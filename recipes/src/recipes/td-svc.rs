@@ -118,7 +118,7 @@ fn declared_modules() -> Vec<&'static str> {
 pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
-    let mut steps = Vec::new();
+    let mut steps = crate::shared::allocation_sources();
     for path in ["{out}/bin", "{src}/td-svc-model/src"] {
         steps.push(Step::MkDir { path: path.into() });
     }
@@ -137,6 +137,50 @@ pub fn recipe() -> Recipe {
         });
     }
     for args in [
+        &[
+            "--edition",
+            "2021",
+            "-C",
+            "opt-level=s",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=static",
+            "-C",
+            "panic=abort",
+            "--crate-name",
+            "td_std",
+            "--crate-type",
+            "rlib",
+            "-o",
+            "{root}/libtd_std.rlib",
+            "{src}/td-std/src/lib.rs",
+        ][..],
+        &[
+            "--edition",
+            "2021",
+            "-C",
+            "opt-level=s",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "-C",
+            "target-feature=+crt-static",
+            "-C",
+            "relocation-model=static",
+            "-C",
+            "panic=abort",
+            "--crate-name",
+            "td_alloc",
+            "--crate-type",
+            "rlib",
+            "--extern",
+            "td_std={root}/libtd_std.rlib",
+            "-o",
+            "{root}/libtd_alloc.rlib",
+            "{src}/td-alloc/src/owned.rs",
+        ],
         &[
             "--edition",
             "2021",
@@ -173,6 +217,10 @@ pub fn recipe() -> Recipe {
             "panic=abort",
             "--extern",
             "td_svc_model={root}/libtd_svc_model.rlib",
+            "--extern",
+            "td_alloc={root}/libtd_alloc.rlib",
+            "-L",
+            "dependency={root}",
             "-o",
             "{out}/bin/td-svc",
             "{src}/main.rs",

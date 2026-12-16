@@ -1002,6 +1002,28 @@ occurrence of a *new* diagnostic, not only repeats of an old one.
 
 ## 7. Log capture
 
+**Supervisor diagnostics.** `td-svc run` appends its own diagnostics to
+`/var/log/svc/td-svc.log`, with Unix time in seconds to millisecond
+precision and the supervisor PID. Each start leaves a marker. The root
+control worker records power requests and replies and can record a
+timeout even if the main loop stalls. The main loop records the shutdown
+marker attempt, each service stop and the handoff to log close. Observer
+requests stay quiet.
+
+The file follows the rotation and observer permissions below. Its live
+name and rotated names are reserved against unit `log=` entries. A
+`log=` path containing a `..` component is refused to prevent aliases.
+File and stderr use independent bounded queues so a stuck console cannot stall
+the main loop or the persistent copy. Only the file writer waits for
+`sync_data` after each supervisor line, to preserve evidence across a
+forced reset. A reset can still lose queued records. File errors go only
+to the console. The file joins the common shutdown close deadline before
+`/etc/shutdown`. Later diagnostics can reach stderr alone and the
+supervisor never waits for the console queue to drain. An exec can
+discard the last console lines. If one writer fails to start the other
+continues alone, so a missing console writer costs file error reports.
+If neither starts, ordinary diagnostics retain synchronous stderr.
+
 Drain threads must never block the service, which rules out writing straight
 through a shared writer — a stalled write backs up into the pipe and blocks
 the service before any error surfaces. A service that stops making progress

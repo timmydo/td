@@ -10,6 +10,7 @@ license = "MIT"
 clippy-all-targets = true
 
 [dependencies]
+td-alloc = { path = "../td-alloc" }
 td-svc-model = { path = "../td-svc-model" }
 
 [[bin]]

@@ -344,9 +344,14 @@ fn main() -> ExitCode {
             }
         },
         Route::Run { path, press } => {
+            let observer = control::observer_group();
+            if let Some(gid) = observer {
+                logs::share_with(gid);
+            }
+            logs::start_diagnostics(logs::SUPERVISOR_LOG);
             if let Err(error) = cgroup::delegate_session() {
-                emit_err(&format!(
-                    "td-svc: application cgroup delegation failed: {error}\n"
+                logs::log_fmt(format_args!(
+                    "application cgroup delegation failed: {error}"
                 ));
             }
             // Reported and survived, exactly as the delegation above is: a
@@ -354,35 +359,25 @@ fn main() -> ExitCode {
             // Each unit reports its own leaf failure at start, so this line is
             // the parent's and not a prediction about any service.
             if let Err(error) = cgroup::prepare_system() {
-                emit_err(&format!(
-                    "td-svc: service cgroup parent unavailable: {error}\n"
-                ));
+                logs::log_fmt(format_args!("service cgroup parent unavailable: {error}"));
             }
             let (units, problems) = load(&path);
             for problem in &problems {
-                emit_err(&format!("td-svc: {problem}\n"));
-            }
-            // Before any service starts, so every shared log is created shared.
-            let observer = control::observer_group();
-            if let Some(gid) = observer {
-                logs::share_with(gid);
+                supervise::log(problem);
             }
             let (mut runtime, complaints) = supervise::Runtime::new(units, &path);
             runtime.set_press(press);
             if let Some(unit) = runtime.attention_unit_undeclared() {
-                // In pieces, as `run` allocates no diagnostic of its own here.
-                emit_err("td-svc: --ctrl-alt-del attention=");
-                emit_err(unit);
-                emit_err(
-                    ": the table declares no such unit, so a Ctrl-Alt-Del press will reboot\n",
-                );
+                logs::log_fmt(format_args!(
+                    "--ctrl-alt-del attention={unit}: the table declares no such unit, so a Ctrl-Alt-Del press will reboot"
+                ));
             }
             control::spawn(runtime.events());
             if let Some(gid) = observer {
                 control::spawn_status(runtime.events(), gid);
             }
             for complaint in &complaints {
-                emit_err(&format!("td-svc: {complaint}\n"));
+                supervise::log(complaint);
             }
             runtime.run()
         }

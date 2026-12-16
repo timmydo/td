@@ -282,7 +282,7 @@ pub(crate) fn nix_getuid() -> u32 {
 ///
 /// A read or write error ends this connection and nothing else. The supervisor
 /// must not fail because a client hung up mid-request.
-fn serve(stream: UnixStream, tx: &Sender<Event>, status_socket: bool) {
+pub(crate) fn serve(stream: UnixStream, tx: &Sender<Event>, status_socket: bool) {
     // What a client causes is not logged on the status socket: its clients
     // are not root, and the console is PID 1's.
     let quiet = status_socket;
@@ -292,11 +292,11 @@ fn serve(stream: UnixStream, tx: &Sender<Event>, status_socket: bool) {
         }
     };
     let Ok(write_half) = stream.try_clone() else {
-        log("control: cannot duplicate a client connection");
+        note("control: cannot duplicate a client connection");
         return;
     };
     if let Err(e) = stream.set_read_timeout(Some(READ_TIMEOUT)) {
-        log(&format!("control: cannot bound a client read: {e}"));
+        note(&format!("control: cannot bound a client read: {e}"));
         return;
     }
     let mut reader = BufReader::new(stream.take(MAX_REQUEST));
@@ -327,6 +327,10 @@ fn serve(stream: UnixStream, tx: &Sender<Event>, status_socket: bool) {
         );
         return;
     }
+    let power = !quiet && matches!(request.as_str(), "reboot" | "poweroff" | "halt");
+    if power {
+        crate::logs::record(format_args!("control: received {request}"));
+    }
     if tx
         .send(Event::Control {
             request,
@@ -336,20 +340,28 @@ fn serve(stream: UnixStream, tx: &Sender<Event>, status_socket: bool) {
     {
         // The main loop is gone. Nothing can answer, and saying so beats
         // leaving the client on a socket that will never speak.
-        respond(
-            write_half,
-            "error: supervisor is not accepting requests\n",
-            quiet,
-        );
+        let reply = "error: supervisor is not accepting requests\n";
+        if power {
+            crate::logs::record(format_args!("control: {}", reply.trim_end()));
+        }
+        respond(write_half, reply, quiet);
         return;
     }
     match reply_rx.recv_timeout(REPLY_TIMEOUT) {
-        Ok(reply) => respond(write_half, &reply, quiet),
-        Err(_) => respond(
-            write_half,
-            "error: supervisor did not answer in time\n",
-            quiet,
-        ),
+        Ok(reply) => {
+            if power {
+                crate::logs::record(format_args!("control: {}", reply.trim_end()));
+            }
+            respond(write_half, &reply, quiet)
+        }
+        Err(_) => {
+            note("control: supervisor did not answer in time");
+            respond(
+                write_half,
+                "error: supervisor did not answer in time\n",
+                quiet,
+            )
+        }
     }
 }
 

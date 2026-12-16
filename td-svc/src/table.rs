@@ -400,8 +400,11 @@ fn apply(unit: &mut Unit, key: &str, value: &str, stanza: &mut Stanza) -> Result
             // An absolute path, because the value names a file the supervisor
             // opens: a relative one would resolve against whatever directory
             // PID 1 happened to leave td-svc in.
-            if !value.starts_with('/') {
-                return Err("log= needs an absolute path".into());
+            if !value.starts_with('/') || crate::logs::reserved_path(value) {
+                return Err(
+                    "log= needs an absolute path without '..' outside the supervisor log and its rotations"
+                        .into(),
+                );
             }
             unit.log = Some(value.to_string());
         }
@@ -755,6 +758,23 @@ mod tests {
             Some("/var/log/svc/g.log")
         );
         assert_eq!(units.first().map(|u| u.console), Some(true));
+    }
+
+    #[test]
+    fn supervisor_owns_its_log_and_rotations() {
+        for path in [
+            "/var/log/svc/td-svc.log",
+            "/var//log/svc/./td-svc.log.1",
+            "/var/log/svc/../svc/td-svc.log",
+            "/var/log/../log/svc/td-svc.log.2",
+            "/var/log/svc/td-svc.log.4",
+        ] {
+            let (units, problems) = parse(&format!("[a]\ntype=daemon\nexec=/x\nlog={path}\n"));
+            assert!(units.is_empty());
+            assert!(problems.iter().any(|p| p.contains("supervisor log")));
+        }
+        let (units, problems) = parse("[a]\ntype=daemon\nexec=/x\nlog=/var/log/td-svc.log\n");
+        assert_eq!(units.len(), 1, "{problems:?}");
     }
 
     /// A relative `log=` would resolve against whatever directory PID 1 left

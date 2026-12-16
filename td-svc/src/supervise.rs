@@ -789,9 +789,7 @@ enum Verdict {
     Wait(Option<Instant>),
 }
 
-pub fn log(msg: &str) {
-    crate::emit_err(&format!("td-svc: {msg}\n"));
-}
+pub use crate::logs::log;
 
 /// Build the child process for a unit.
 ///
@@ -2444,7 +2442,12 @@ impl Runtime {
                 existing.power.as_str()
             );
         }
+        crate::logs::record(format_args!("{}: writing shutdown marker", power.as_str()));
         if let Err(e) = write_marker(&self.marker_path, power) {
+            crate::logs::record(format_args!(
+                "{}: shutdown marker failed: {e}",
+                power.as_str()
+            ));
             let path = &self.marker_path;
             return format!(
                 "error: cannot record the shutdown in {path}: {e}; \
@@ -2516,6 +2519,7 @@ impl Runtime {
             let Some(name) = self.services.get(index).map(|s| s.unit.name.clone()) else {
                 continue;
             };
+            crate::logs::record(format_args!("{}: stopping {name}", power.as_str()));
             let reply = self.control_stop(&name, false);
             if let Some(why) = reply.strip_prefix("error: ") {
                 // A stop that could not be sent is not a reason to wait out a
@@ -2792,6 +2796,7 @@ impl Runtime {
         self.services
             .iter()
             .filter_map(|service| service.log.clone())
+            .chain(crate::logs::supervisor_capture())
             .collect()
     }
 
@@ -3203,6 +3208,10 @@ impl Runtime {
         // open file, `/etc/shutdown` withholds its marker on a failed unmount,
         // and the boot oracle greps for that marker — so one stray descriptor
         // presents as a mount bug rather than a log one (§7).
+        crate::logs::record(format_args!(
+            "{}: closing logs before {SHUTDOWN_SCRIPT}",
+            power.as_str()
+        ));
         self.close_logs();
         run_teardown(SHUTDOWN_SCRIPT);
         let applet = power.applet();
@@ -6209,6 +6218,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         drop(live);
         drop(doomed);
+    }
+
+    #[test]
+    fn supervisor_diagnostics_survive_shutdown() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        // Keep the process-wide diagnostics out of concurrent tests.
+        const CHILD: &str = "TD_SVC_DIAGNOSTICS_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("supervise::tests::supervisor_diagnostics_survive_shutdown")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{child:?}"
+            );
+            return;
+        }
+        let dir = td_fs::TempDir::new("td-svc-power-log").unwrap();
+        let path = dir.path().join("td-svc.log");
+        crate::logs::start_diagnostics(path.to_str().unwrap());
+        let mut rt = runtime("");
+        rt.marker_path = dir.path().join("shutdown").to_str().unwrap().to_owned();
+        let request = |tx: Sender<Event>, observer, verb: &str| {
+            let (mut client, stream) = UnixStream::pair().unwrap();
+            writeln!(client, "{verb}").unwrap();
+            std::thread::spawn(move || {
+                crate::control::serve(stream, &tx, observer);
+                let mut reply = String::new();
+                client.read_to_string(&mut reply).unwrap();
+                reply
+            })
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(rx);
+        assert!(request(tx, false, "halt")
+            .join()
+            .unwrap()
+            .contains("not accepting"));
+        for observer in [true, false] {
+            let client = request(rt.events(), observer, "status");
+            drop(rt.next_event(Duration::from_secs(5)).unwrap());
+            assert!(client.join().unwrap().contains("did not answer"));
+        }
+        let client = request(rt.events(), false, "reboot");
+        let event = rt.next_event(Duration::from_secs(5)).unwrap();
+        rt.dispatch(event);
+        assert_eq!(client.join().unwrap(), "reboot requested\n");
+        assert_eq!(rt.advance_shutdown(), Some(Power::Reboot));
+        assert!(rt.close_logs().is_empty());
+        assert!(crate::logs::supervisor_capture().unwrap().is_closed());
+        let log = std::fs::read_to_string(path).unwrap();
+        assert_eq!(log.matches("did not answer").count(), 1, "{log}");
+        let mut rest = log.as_str();
+        for part in [
+            "supervisor started",
+            "control: received halt",
+            "control: error: supervisor is not accepting requests",
+            "control: received reboot",
+            "reboot: writing shutdown marker",
+            "reboot: stopping every service",
+            "control: reboot requested",
+        ] {
+            rest = rest
+                .split_once(part)
+                .unwrap_or_else(|| panic!("{part} missing in {log}"))
+                .1;
+        }
     }
 
     /// A runtime whose I6 marker is somewhere a test may write.

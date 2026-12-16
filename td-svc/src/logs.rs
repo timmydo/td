@@ -53,6 +53,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+static ADMISSION: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
 /// Rotate at this size, keeping this many older generations beside the live
 /// file — a ceiling of `MAX_BYTES * (GENERATIONS + 1)` per service.
 pub const MAX_BYTES: u64 = 256 * 1024;
@@ -91,6 +93,7 @@ const DIR_MODE: u32 = 0o700;
 /// defines that group (DESIGN.md §8, "Observation"): readable, never
 /// writable, by it.
 pub const SHARED_ROOT: &str = "/var/log/svc";
+pub const SUPERVISOR_LOG: &str = "/var/log/svc/td-svc.log";
 const SHARED_FILE_MODE: u32 = 0o640;
 const SHARED_DIR_MODE: u32 = 0o750;
 
@@ -100,6 +103,97 @@ static OBSERVER: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 /// Share every log directly in `SHARED_ROOT` with `gid`.
 pub fn share_with(gid: u32) {
     let _ = OBSERVER.set(gid);
+}
+
+/// Only the supervisor installs these. A stalled console must not delay
+/// either a control reply or the copy that survives the next boot.
+struct Diagnostics {
+    file: Option<Arc<Capture>>,
+    console: Option<Arc<Capture>>,
+}
+
+static DIAGNOSTICS: std::sync::OnceLock<Diagnostics> = std::sync::OnceLock::new();
+
+/// A second writer could rotate the supervisor's file out from under it.
+pub fn reserved_path(value: &str) -> bool {
+    use std::path::Path;
+    let path = Path::new(value);
+    let live = Path::new(SUPERVISOR_LOG);
+    path.components()
+        .any(|c| c == std::path::Component::ParentDir)
+        || path == live
+        || (path.parent() == live.parent()
+            && path.file_stem() == live.file_name()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .and_then(|ext| ext.parse::<u32>().ok())
+                .is_some_and(|n| (1..=GENERATIONS).contains(&n)))
+}
+
+fn emit_console(msg: std::fmt::Arguments<'_>) {
+    if let Ok(line) = td_alloc::format_in(&ADMISSION, format_args!("td-svc: {msg}\n")) {
+        crate::emit_err(&line);
+    }
+}
+
+pub fn start_diagnostics(path: &str) {
+    DIAGNOSTICS.get_or_init(|| Diagnostics {
+        console: start_writer("svc-console", |line| emit_console(format_args!("{line}"))),
+        file: start("td-svc", Sink::supervisor(path)),
+    });
+    record(format_args!("supervisor started"));
+}
+
+pub fn supervisor_capture() -> Option<Arc<Capture>> {
+    DIAGNOSTICS.get()?.file.as_ref().map(Arc::clone)
+}
+
+impl Diagnostics {
+    fn log(&self, msg: std::fmt::Arguments<'_>) {
+        self.record(msg);
+        self.console(msg);
+    }
+
+    fn console(&self, msg: std::fmt::Arguments<'_>) {
+        if let Some(console) = &self.console {
+            console.message(msg);
+        } else if self.file.is_none() {
+            emit_console(msg);
+        }
+    }
+
+    fn record(&self, msg: std::fmt::Arguments<'_>) {
+        if let Some(file) = &self.file {
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            file.message(format_args!(
+                "{}.{:03} pid={} {msg}",
+                time.as_secs(),
+                time.subsec_millis(),
+                std::process::id()
+            ));
+        }
+    }
+}
+
+pub fn record(msg: std::fmt::Arguments<'_>) {
+    if let Some(outputs) = DIAGNOSTICS.get() {
+        outputs.record(msg);
+    }
+}
+
+pub fn log(msg: &str) {
+    log_fmt(format_args!("{msg}"));
+}
+
+pub fn log_fmt(msg: std::fmt::Arguments<'_>) {
+    if let Some(outputs) = DIAGNOSTICS.get() {
+        outputs.log(msg);
+    } else {
+        emit_console(msg);
+    }
 }
 
 /// The group a log at `path` is shared with: a file directly in `root`,
@@ -165,27 +259,43 @@ pub struct Capture {
 }
 
 impl Capture {
+    fn message(&self, msg: std::fmt::Arguments<'_>) {
+        self.enqueue(td_alloc::format_in(&ADMISSION, msg).ok());
+    }
+
     /// Queue one line, or count it as dropped.
     ///
     /// Never blocks and never fails: the caller is a drain thread, and the
     /// entire design exists so that this call cannot back up into the service.
     pub fn push(&self, line: String) {
+        self.enqueue(Some(line));
+    }
+
+    fn enqueue(&self, line: Option<String>) {
         let mut queue = lock(&self.queue);
         if queue.stopping {
             // The file is closing or closed. Counting these would produce a
             // "lines dropped" marker nothing will ever write.
             return;
         }
-        if queue.lines.len() >= CAPACITY || queue.bytes.saturating_add(line.len()) > CAPACITY_BYTES
-        {
+        let accepted = line.is_some_and(|line| {
+            let bytes = queue.bytes.saturating_add(line.len());
+            if queue.lines.len() >= CAPACITY
+                || bytes > CAPACITY_BYTES
+                || td_alloc::push_back(&ADMISSION, &mut queue.lines, line).is_err()
+            {
+                return false;
+            }
+            queue.bytes = bytes;
+            true
+        });
+        if !accepted {
             queue.dropped = queue.dropped.saturating_add(1);
             if queue.lines.is_empty() {
                 self.wake.notify_all();
             }
             return;
         }
-        queue.bytes = queue.bytes.saturating_add(line.len());
-        queue.lines.push_back(line);
         drop(queue);
         self.wake.notify_all();
     }
@@ -231,6 +341,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Where a service's captured output goes, and the rotation state for it.
 pub struct Sink {
+    supervisor: bool,
     path: String,
     max_bytes: u64,
     generations: u32,
@@ -247,8 +358,26 @@ pub struct Sink {
 }
 
 impl Sink {
+    fn supervisor(path: &str) -> Self {
+        let mut sink = Self::new("td-svc", path, None);
+        sink.supervisor = true;
+        sink
+    }
+
+    fn report(&self, message: &str) {
+        // Never feed a failing writer its own diagnostics.
+        if self.supervisor {
+            if let Some(outputs) = DIAGNOSTICS.get() {
+                outputs.console(format_args!("{message}"));
+            }
+        } else {
+            crate::supervise::log(message);
+        }
+    }
+
     pub fn new(name: &str, path: &str, console: Option<fs::File>) -> Sink {
         Sink {
+            supervisor: false,
             path: path.to_string(),
             max_bytes: MAX_BYTES,
             generations: GENERATIONS,
@@ -288,7 +417,7 @@ impl Sink {
                 // Sharing failing costs the observer the log, not the log.
                 if let Some(gid) = self.group {
                     if let Err(e) = share_dir(dir, gid) {
-                        crate::supervise::log(&format!(
+                        self.report(&format!(
                             "{}: cannot share {}: {e}",
                             self.name,
                             dir.display()
@@ -308,10 +437,7 @@ impl Sink {
                 .open(&self.path)?;
             if let Some(gid) = self.group {
                 if let Err(e) = share_file(&file, gid) {
-                    crate::supervise::log(&format!(
-                        "{}: cannot share {}: {e}",
-                        self.name, self.path
-                    ));
+                    self.report(&format!("{}: cannot share {}: {e}", self.name, self.path));
                 }
             }
             self.size = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -400,7 +526,7 @@ impl Sink {
             return;
         }
         self.complained = true;
-        crate::supervise::log(&format!(
+        self.report(&format!(
             "{}: cannot write {}; its output is being discarded",
             self.name, self.path
         ));
@@ -421,7 +547,29 @@ impl Sink {
 /// `None` if the thread could not be started: the caller then runs the service
 /// WITHOUT capture rather than not at all, because a service that does not
 /// start is a worse answer than a service whose output is not recorded.
-pub fn start(name: &str, sink: Sink) -> Option<Arc<Capture>> {
+pub fn start(name: &str, mut sink: Sink) -> Option<Arc<Capture>> {
+    start_writer(name, move |line| {
+        sink.write_line(line);
+        // A forced reset can follow a stalled teardown. Only the file
+        // worker waits for these infrequent supervisor diagnostics.
+        if sink.supervisor
+            && sink
+                .file
+                .as_ref()
+                .is_some_and(|file| file.sync_data().is_err())
+        {
+            sink.complain();
+        }
+    })
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn start_writer(name: &str, output: impl FnMut(&str) + Send + 'static) -> Option<Arc<Capture>> {
     let capture = Arc::new(Capture {
         queue: Mutex::new(Queue::default()),
         wake: Condvar::new(),
@@ -430,12 +578,12 @@ pub fn start(name: &str, sink: Sink) -> Option<Arc<Capture>> {
     });
     let mine = Arc::clone(&capture);
     let label = format!("{name}-log");
-    let started = crate::supervise::spawn_thread(&label, move || writer(&mine, sink));
+    let started = crate::supervise::spawn_thread(&label, move || writer(&mine, output));
     started.then_some(capture)
 }
 
 /// Empty the queue into the sink until asked to stop.
-fn writer(capture: &Arc<Capture>, mut sink: Sink) {
+fn writer(capture: &Arc<Capture>, mut output: impl FnMut(&str)) {
     let mut batch: Vec<String> = Vec::with_capacity(CAPACITY);
     loop {
         let mut dropped: u64 = 0;
@@ -455,17 +603,17 @@ fn writer(capture: &Arc<Capture>, mut sink: Sink) {
             stopping = queue.stopping;
         }
         for line in batch.drain(..) {
-            sink.write_line(&line);
+            output(&line);
         }
         if dropped > 0 {
             // AFTER the batch, so the marker sits where the gap actually is.
-            sink.write_line(&format!("... {dropped} lines dropped"));
+            output(&format!("... {dropped} lines dropped"));
         }
         if stopping {
             break;
         }
     }
-    sink.close();
+    drop(output);
     // Release/Acquire, not Relaxed: this flag is what tells the shutdown the
     // file is closed, so the `close(2)` above must be visible to whoever sees it.
     capture.closed.store(true, Ordering::Release);
@@ -640,11 +788,53 @@ mod tests {
             name: "a".to_string(),
         });
         capture.stop();
-        writer(&capture, sink());
+        let mut file = sink();
+        writer(&capture, move |line| file.write_line(line));
         assert!(capture.is_closed());
         let idle = start("a", sink()).unwrap();
         assert!(close_all(&[idle], Duration::from_secs(5)).is_empty());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_stalled_console_cannot_delay_supervisor_logging_or_file_close() {
+        use std::sync::mpsc::channel;
+        let dir = td_fs::TempDir::new("td-svc-diagnostics").unwrap();
+        let path = dir.path().join("td-svc.log");
+        let path = path.to_str().unwrap();
+        fs::write(path, "previous boot\n").unwrap();
+        let (entered, blocked) = channel();
+        let (release, wait) = channel::<()>();
+        let console = start_writer("console", move |_| {
+            let _ = entered.send(());
+            let _ = wait.recv();
+        })
+        .unwrap();
+        let file = start("td-svc", Sink::supervisor(path)).unwrap();
+        let outputs = Diagnostics {
+            file: Some(Arc::clone(&file)),
+            console: Some(Arc::clone(&console)),
+        };
+        outputs.log(format_args!("first"));
+        let limit = Duration::from_secs(5);
+        blocked.recv_timeout(limit).unwrap();
+        outputs.log(format_args!("second"));
+        file.enqueue(None);
+        assert!(close_all(&[file], limit).is_empty());
+        outputs.record(format_args!("after close"));
+        drop(release);
+        assert!(close_all(&[console], limit).is_empty());
+
+        let content = read(path);
+        let mut lines = content.lines();
+        assert_eq!(lines.next(), Some("previous boot"));
+        for msg in ["first", "second"] {
+            let (stamp, rest) = lines.next().unwrap().split_once(' ').unwrap();
+            assert!(stamp.parse::<f64>().is_ok());
+            assert_eq!(rest, format!("pid={} {msg}", std::process::id()));
+        }
+        assert_eq!(lines.next(), Some("... 1 lines dropped"));
+        assert_eq!(lines.next(), None);
     }
 
     /// Lines reach the file, in order.
