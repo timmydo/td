@@ -418,7 +418,12 @@ fn a_terminated_module_graph_discards_the_queue_and_falls_back_to_markup() {
     let mut app = app_over(Arc::new(Table::default()));
     let grant = app
         .storage
-        .grant(app.renderer.budget(), &mut app.tab, &app.cookies)
+        .grant(
+            app.renderer.budget(),
+            &mut app.tab,
+            &app.cookies,
+            app.clock.epoch,
+        )
         .unwrap();
     let stopped = Arc::new(AtomicBool::new(false));
     let markup = br#"<title>Fallback</title><p id=x>before</p><noscript>ordinary</noscript>

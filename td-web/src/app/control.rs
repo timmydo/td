@@ -85,7 +85,7 @@ pub const BINDINGS: &[Binding] = &[
         name: "stop",
         chord: Some("Escape"),
         arguments: "",
-        help: "On the page: stop loading, else the pictures to come, else a save fetching, else clear the focused link, find's marks and the selection.",
+        help: "Stop a slow script when warned. On the page, stop a script task, loading, pending scripts or pictures, or a save fetching, else clear the focused link, find's marks and the selection.",
     },
     Binding {
         name: "next-link",

@@ -1055,7 +1055,7 @@ since they were written are removed at the next answer's commit, or at
 startup.
 
 Script reads and writes take the same jar lock. They check for
-cancellation and timeout while waiting and once more after taking
+cancellation while waiting and once more after taking
 it. The lock is released before returning to JavaScript. The script
 budget pays for the scope and one reusable `MAX_HEADER` buffer.
 Script changes take effect in memory
@@ -2099,10 +2099,9 @@ client dimensions. Other measurements use
 
 One task can retain one such layout, reusing it only on equal present
 versions. Its tree shares unchanged blocks with the displayed document.
-The script deadline applies to these reads. The binding charges tree,
+The binding charges tree,
 line and fragment visits. The render thread checks cancellation between
-pipeline steps and during box scans. Before cascade and layout it
-also checks the deadline. A refused measurement terminates the
+pipeline steps and during box scans. A refused measurement terminates the
 task without trying fallbacks. It cannot consume pending edits or change the
 window. It drops before the task publishes its completed snapshot.
 
@@ -2205,8 +2204,18 @@ own share back to the render lane, including when it outlives the
 session. An invalid specifier refused before dispatch needs no
 worker or slot.
 
-The script queue and each click, keydown, edit, timer, Fetch or import
-task have a two-second deadline apiece. A pointer click posts the hit node's identity
+The window measures each page task from the render thread's atomic
+start stamp on the window's monotonic clock. The stamp covers all
+slices, native callbacks and promise jobs until the task finishes
+(td-js-web/DESIGN.md, `PageHost::task_phase`). Loading, queuing and
+network waits outside a task spend none of its time. A task running
+for ten seconds triggers a status warning with the Escape key.
+The warning leaves the task running. Network deadlines still apply.
+While the warning is visible, Escape stops that loading document
+or the current page's script, even from the address row or a field.
+Prompts, choosers and edits in the status row keep priority.
+
+A pointer click posts the hit node's identity
 and generation to the render thread on the same lane
 as relayout. Only one task runs on a page at once. The window polls
 for its answer. A changed document gets a fresh snapshot and layout.

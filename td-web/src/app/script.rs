@@ -297,6 +297,27 @@ impl App {
         self.current.pending.is_some() || self.current.picking.is_some() || self.importing.is_some()
     }
 
+    pub(super) fn warn_script(&self) -> bool {
+        if !self.script
+            || self.blocked_by_prompt()
+            || !matches!(self.focus, super::Focus::Page | super::Focus::Address)
+        {
+            return false;
+        }
+        self.script_activity()
+            .is_some_and(|watch| watch.slow(self.clock.now()))
+    }
+
+    pub(super) fn script_activity(&self) -> Option<&crate::document::script::Activity> {
+        if let Some(loading) = &self.loading {
+            loading.activity.as_deref()
+        } else if self.current.task.is_some() {
+            self.current.doc.script.as_ref().map(|s| &*s.activity)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn timer_wait(&self) -> Option<u64> {
         let script = self.current.doc.script.as_ref()?;
         if self.current.task.is_some()

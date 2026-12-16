@@ -124,6 +124,9 @@ fn toggling_cancels_an_active_click() {
     visit(&mut app, A, "on");
     app.click_at(point(&app, 0, 1), 5000);
     assert!(app.current.task.is_some());
+    super::scripts::advance_past_warning(&mut app);
+    app.poll(0);
+    assert!(app.slow);
     key(&mut app, "C-S-j");
     assert!(app.current.task.is_none());
     settle(&mut app);

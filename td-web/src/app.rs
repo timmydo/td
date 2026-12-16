@@ -457,6 +457,7 @@ struct Saving {
 }
 
 struct Loading {
+    activity: Option<BudgetShared<document::script::Activity>>,
     url: Url,
     fragment: Option<String>,
     motion: Motion,
@@ -967,6 +968,7 @@ struct Viewers {
 
 pub struct App {
     script: bool,
+    slow: bool,
     script_sites: script_sites::Choices,
     storage: storage::Window,
     tab: Option<storage::Tab>,
@@ -1492,6 +1494,7 @@ impl App {
             profile: Err(Unkept::Absent),
             private: false,
             script: false,
+            slow: false,
             script_sites: script_sites::Choices::default(),
             storage: storage::Window::default(),
             tab: None,
@@ -2585,11 +2588,22 @@ impl App {
             refused(self, url, fragment, top, posted);
             return;
         };
+        let mut activity = None;
         if self.script && sheets.held.is_none() && !source && encoding.is_none() {
             sheets.script = self
                 .storage
-                .grant(self.renderer.budget(), &mut self.tab, &sheets.cookies)
-                .and_then(|grant| self.script_sites.permit(grant));
+                .grant(
+                    self.renderer.budget(),
+                    &mut self.tab,
+                    &sheets.cookies,
+                    self.clock.epoch,
+                )
+                .and_then(|grant| {
+                    let watch = grant.activity.try_clone().ok()?;
+                    let permit = self.script_sites.permit(grant)?;
+                    activity = Some(watch);
+                    Some(permit)
+                });
         }
         let (send, answer) = mpsc::channel();
         let (asked, room) = mpsc::channel();
@@ -2641,6 +2655,7 @@ impl App {
         self.end_loading();
         script::cancel_request(&self.current.doc);
         self.loading = Some(Loading {
+            activity,
             url,
             fragment,
             motion,
@@ -3533,7 +3548,9 @@ impl App {
                 return true;
             }
             self.message = Some("stopped".into());
-            self.show_address();
+            if self.focus != Focus::Address {
+                self.show_address();
+            }
             return true;
         }
         if self
@@ -6429,6 +6446,9 @@ impl App {
     /// The window can show a partial status after refusal. A control reply
     /// needs the complete line or a limit error.
     fn try_status_text(&self, budget: &td_alloc::Budget) -> Result<Cow<'_, str>, Cow<'_, str>> {
+        if self.slow && self.warn_script() {
+            return Ok(Cow::Borrowed("Slow page script. Escape stops it."));
+        }
         if let Some(message) = &self.message {
             return Ok(Cow::Borrowed(message));
         }
@@ -6727,15 +6747,19 @@ impl Handler for App {
                 | Input::PasteImage { .. }
                 | Input::Context { .. }
         );
-        let page_escape = matches!(
+        let escape = matches!(
             input,
             Input::Key {
                 chord: "Escape",
                 ..
             }
-        ) && self.focus == Focus::Page
-            && !self.prompted()
-            && self.current.picking.is_none();
+        );
+        let warned = escape && self.slow && self.warn_script();
+        let page_escape = warned
+            || escape
+                && self.focus == Focus::Page
+                && !self.prompted()
+                && self.current.picking.is_none();
         if self.pending_field_input(&input) {
             self.message = Some(Cow::Borrowed("wait for the field to take focus"));
             self.redraw = true;
@@ -6752,6 +6776,10 @@ impl Handler for App {
         }
         let unsent = acts && self.let_unsent();
         match input {
+            Input::Key { .. } if warned => {
+                self.slow = false;
+                self.stop();
+            }
             // A key held past the repeat delay repeats the press that
             // raised a prompt: never its answer, nor anything else while
             // it waits.
@@ -6877,6 +6905,9 @@ impl Handler for App {
         self.settle_pick();
         self.settle_import();
         self.schedule_timer();
+        let slow = self.warn_script();
+        self.redraw |= self.slow != slow;
+        self.slow = slow;
         // A poll may have moved the focus or given the page the keys
         // (a relayout, a link from outside, the control seam): the
         // editor follows.
@@ -11137,6 +11168,7 @@ mod tests {
             let (released, given) = mpsc::channel();
             let (_ask, room) = mpsc::channel();
             app.loading = Some(Loading {
+                activity: None,
                 url: Url::parse("https://example.org/g.gif").unwrap(),
                 fragment: None,
                 motion: Motion::New,

@@ -9,7 +9,7 @@ use crate::subresource::assets::{Access, Limit};
 use crate::subresource::request::{Exchange, Request};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Mutex, PoisonError,
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -34,15 +34,44 @@ pub mod storage;
 pub use storage::Grant;
 
 const SCRIPT: usize = 32 << 20;
-const DEADLINE_MS: u64 = 2_000;
 
 fn elapsed(epoch: Instant) -> u64 {
     u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// One navigation and the tasks of the resulting document. The window
+/// never needs the storage or session lock to read this timestamp.
+pub struct Activity {
+    epoch: Instant,
+    started: AtomicU64,
+}
+
+impl Activity {
+    fn new(epoch: Instant) -> Self {
+        Self {
+            epoch,
+            started: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn phase(&self, phase: td_js_web::TaskPhase) {
+        use td_js_web::TaskPhase;
+        let stamp = match phase {
+            TaskPhase::Started => elapsed(self.epoch),
+            TaskPhase::Suspended => return,
+            TaskPhase::Finished => u64::MAX,
+        };
+        self.started.store(stamp, Ordering::Release);
+    }
+
+    pub fn slow(&self, now: u64) -> bool {
+        now.saturating_sub(self.started.load(Ordering::Acquire)) >= td_js_web::SLOW_TASK_MS
+    }
+}
+
 struct Clock<'a> {
     epoch: Instant,
-    deadline: u64,
+    activity: &'a Activity,
     stopped: &'a AtomicBool,
     cookie: Option<cookie::Access<'a>>,
     layout: Option<Layout<'a>>,
@@ -50,10 +79,10 @@ struct Clock<'a> {
     fragment: Option<&'a str>,
 }
 impl<'a> Clock<'a> {
-    fn new(epoch: Instant, stopped: &'a AtomicBool) -> Self {
+    fn new(epoch: Instant, stopped: &'a AtomicBool, activity: &'a Activity) -> Self {
         Self {
             epoch,
-            deadline: elapsed(epoch).saturating_add(DEADLINE_MS),
+            activity,
             stopped,
             cookie: None,
             layout: None,
@@ -72,13 +101,10 @@ impl Host for Clock<'_> {
         if !call.text(0)?.same(StrView::Latin1(b"cookie")) {
             return Err(denied());
         }
-        let (epoch, stopped, deadline) = (self.epoch, self.stopped, self.deadline);
+        let stopped = self.stopped;
         self.cookie.as_mut().ok_or_else(denied)?.binding(call, || {
             if stopped.load(Ordering::SeqCst) {
                 return Err(td_js::Termination::Cancelled);
-            }
-            if elapsed(epoch) >= deadline {
-                return Err(td_js::Termination::Deadline);
             }
             Ok(())
         })
@@ -96,7 +122,7 @@ impl Host for Clock<'_> {
         elapsed(self.epoch)
     }
     fn deadline(&self) -> Option<u64> {
-        Some(self.deadline)
+        None
     }
     fn cancelled(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
@@ -168,6 +194,7 @@ fn project<'a>(
 }
 
 pub struct Script {
+    pub activity: BudgetShared<Activity>,
     // A stopped document keeps its restrictions, even after giving up
     // the engine. Its snapshots can no longer be used to post a task.
     live: Option<Live>,
@@ -192,7 +219,7 @@ pub(super) fn prepare(
     grant: &Grant,
 ) -> Option<(td_js_web::Prepared, Grant)> {
     let budget = page.child(SCRIPT).ok()?;
-    let mut host = Clock::new(Instant::now(), stopped);
+    let mut host = Clock::new(Instant::now(), stopped, &grant.activity);
     let document = crate::blocking::page_text(url, &budget).ok()?;
     let mut prepared = Session::prepare_with_policy(
         markup,
@@ -227,7 +254,7 @@ pub(super) fn start(
     };
     let epoch = Instant::now();
     let mut cookies = cookie::Document::new(url, &budget).ok()?;
-    let mut host = Clock::new(epoch, stopped);
+    let mut host = Clock::new(epoch, stopped, &grant.activity);
     let page = layout.page;
     let images = prepared
         .image_requests()
@@ -260,6 +287,7 @@ pub(super) fn start(
         None => None,
     };
     let request = Request::take(&mut session, false, encoding)?;
+    let activity = grant.activity.try_clone().ok()?;
     let live = BudgetShared::new(
         &budget,
         Mutex::new(Running {
@@ -273,6 +301,7 @@ pub(super) fn start(
     .ok()?;
     Some((
         Script {
+            activity,
             history,
             images,
             fonts,
@@ -499,7 +528,7 @@ impl Task {
             cookies,
         } = &mut *live;
         let stopped = &self.pending.cancel;
-        let mut host = Clock::new(self.epoch, stopped);
+        let mut host = Clock::new(self.epoch, stopped, &grant.activity);
         host.layout = Some(Layout::for_task(self));
         if host.cancelled() {
             return None;
@@ -674,5 +703,25 @@ impl Drop for Task {
         if slot.is_none() {
             *slot = Some(Err(()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use td_js_web::{TaskPhase, SLOW_TASK_MS};
+
+    #[test]
+    fn only_the_active_task_counts_through_its_suspensions() {
+        let activity = Activity::new(Instant::now());
+        assert!(!activity.slow(u64::MAX));
+        activity.phase(TaskPhase::Started);
+        let start = activity.started.load(Ordering::Acquire);
+        assert!(!activity.slow(start));
+        assert!(!activity.slow(start + SLOW_TASK_MS - 1));
+        activity.phase(TaskPhase::Suspended);
+        assert!(activity.slow(start + SLOW_TASK_MS));
+        activity.phase(TaskPhase::Finished);
+        assert!(!activity.slow(u64::MAX));
     }
 }

@@ -64,7 +64,6 @@ impl<'a> Layout<'a> {
         view: LayoutSource<'_>,
         call: &mut Binding<'_>,
         stopped: &AtomicBool,
-        expired: impl Fn() -> bool,
     ) -> Result<BudgetShared<Laid>, Termination> {
         let document = match self.previous {
             Some(old) => {
@@ -126,11 +125,10 @@ impl<'a> Layout<'a> {
             &mut measure,
             stopped,
             self.page,
-            &expired,
+            || false,
             pictures,
         )
         .map_err(|why| match why {
-            pipeline::Refusal::Cancelled if expired() => Termination::Deadline,
             pipeline::Refusal::Cancelled => Termination::Cancelled,
             pipeline::Refusal::Limit(_) => Termination::OutOfMemory,
         })?;
@@ -139,11 +137,9 @@ impl<'a> Layout<'a> {
     }
 }
 
-fn check(epoch: Instant, deadline: u64, stopped: &AtomicBool) -> Result<(), Termination> {
+fn check(stopped: &AtomicBool) -> Result<(), Termination> {
     if stopped.load(Ordering::SeqCst) {
         Err(Termination::Cancelled)
-    } else if elapsed(epoch) >= deadline {
-        Err(Termination::Deadline)
     } else {
         Ok(())
     }
@@ -155,17 +151,15 @@ impl Clock<'_> {
         view: LayoutSource<'_>,
         call: &mut Binding<'_>,
     ) -> Result<&Laid, Termination> {
-        check(self.epoch, self.deadline, self.stopped)?;
+        check(self.stopped)?;
         let layout = self.layout.as_mut().ok_or(td_js::Fault::Corrupt)?;
         let version = view.version();
         if version.is_none() || layout.version != version {
             layout.version = None;
             layout.cached = None;
-            layout.cached = Some(layout.build(view, call, self.stopped, || {
-                elapsed(self.epoch) >= self.deadline
-            })?);
+            layout.cached = Some(layout.build(view, call, self.stopped)?);
             layout.version = version;
-            check(self.epoch, self.deadline, self.stopped)?;
+            check(self.stopped)?;
         }
         layout
             .cached
@@ -204,6 +198,10 @@ fn viewport(
 }
 
 impl PageHost for Clock<'_> {
+    fn task_phase(&mut self, phase: td_js_web::TaskPhase) {
+        self.activity.phase(phase);
+    }
+
     fn has_history(&self) -> bool {
         self.history
     }
@@ -287,11 +285,11 @@ impl PageHost for Clock<'_> {
         call: &mut Binding<'_>,
     ) -> Result<Geometry, Termination> {
         let scroll = self.layout.as_ref().ok_or(td_js::Fault::Corrupt)?.scroll;
-        let (epoch, deadline, stopped) = (self.epoch, self.deadline, self.stopped);
+        let stopped = self.stopped;
         let laid = self.measure(view, call)?;
         let mut visit = || {
             call.charge(1);
-            check(epoch, deadline, stopped)
+            check(stopped)
         };
         let bounds = laid.client_box(node, scroll, &mut visit)?;
         let (client_width, client_height) =
@@ -330,7 +328,8 @@ mod tests {
         let page = Budget::new(128 << 20).unwrap();
         let script = page.child(SCRIPT).unwrap();
         let stopped = AtomicBool::new(false);
-        let mut host = Clock::new(Instant::now(), &stopped);
+        let activity = Activity::new(Instant::now());
+        let mut host = Clock::new(Instant::now(), &stopped, &activity);
         host.layout = Some(Layout::startup(
             &page,
             markup.len(),

@@ -197,7 +197,12 @@ fn a_refused_header_allocation_cannot_restore_script_access() {
     for (header, expected) in [(REPORT_ONLY, true), (CSP, false)] {
         let grant = app
             .storage
-            .grant(app.renderer.budget(), &mut app.tab, &app.cookies)
+            .grant(
+                app.renderer.budget(),
+                &mut app.tab,
+                &app.cookies,
+                app.clock.epoch,
+            )
             .unwrap();
         let reply = Table::default()
             .reply(

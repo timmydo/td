@@ -22,6 +22,7 @@ impl Drop for Tab {
 }
 
 pub struct Grant {
+    pub(crate) activity: BudgetShared<super::Activity>,
     pub(crate) history: bool,
     pub(crate) fragment: Option<td_alloc::BudgetString>,
     pub(crate) policy: Option<td_js_web::script::Policy>,
@@ -46,6 +47,7 @@ impl Window {
         root: &Budget,
         tab: &mut Option<Tab>,
         cookies: &crate::cookies::Shared,
+        epoch: std::time::Instant,
     ) -> Option<Grant> {
         if self.active.is_none() {
             let b = root.child(STORAGE).ok()?;
@@ -73,6 +75,7 @@ impl Window {
             .ok()?));
         }
         Some(Grant {
+            activity: BudgetShared::new(root, super::Activity::new(epoch)).ok()?,
             history: false,
             fragment: None,
             policy: None,
@@ -153,6 +156,7 @@ impl Grant {
     // only its resulting permissions and the storage handles.
     pub(super) fn for_session(&self) -> Option<Self> {
         Some(Self {
+            activity: self.activity.try_clone().ok()?,
             history: self.history,
             fragment: self
                 .fragment
@@ -198,7 +202,12 @@ mod tests {
         let mut window = Window::default();
         let mut tab = None;
         let grant = window
-            .grant(&root, &mut tab, &crate::fetch::tests::jar())
+            .grant(
+                &root,
+                &mut tab,
+                &crate::fetch::tests::jar(),
+                std::time::Instant::now(),
+            )
             .unwrap();
         let b = grant.backend.budget();
         let _held = b.charge(b.limit() - b.used()).unwrap();
@@ -227,12 +236,22 @@ mod tests {
         let mut window = Window::default();
         let mut tab = None;
         let stale = window
-            .grant(&root, &mut tab, &crate::fetch::tests::jar())
+            .grant(
+                &root,
+                &mut tab,
+                &crate::fetch::tests::jar(),
+                std::time::Instant::now(),
+            )
             .unwrap();
         assert_eq!(stale.with(|_, id| Some(id)), Some(0));
         tab = None;
         let live = window
-            .grant(&root, &mut tab, &crate::fetch::tests::jar())
+            .grant(
+                &root,
+                &mut tab,
+                &crate::fetch::tests::jar(),
+                std::time::Instant::now(),
+            )
             .unwrap();
         assert_eq!(live.with(|_, id| Some(id)), Some(0));
         assert_eq!(stale.with(|_, id| Some(id)), None);

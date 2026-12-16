@@ -179,16 +179,122 @@ fn a_hit_on_an_overlay_does_not_follow_the_link_under_it() {
     assert_eq!(table.sent().len(), 1);
 }
 
+// Wait for an actual start, then advance only the window's test clock.
+pub(super) fn advance_past_warning(app: &mut App) {
+    app.clock.fixed = Some(0);
+    wait(app, |app| {
+        app.script_activity().is_some_and(|a| a.slow(u64::MAX))
+    });
+    assert!(!app.warn_script());
+    let now = u64::try_from(app.clock.epoch.elapsed().as_millis()).unwrap();
+    app.clock.fixed = Some(now.saturating_add(td_js_web::SLOW_TASK_MS));
+}
+
 #[test]
-fn a_script_timeout_does_not_publish_partial_mutations() {
-    let (app, _) = visit(
-        true,
-        200,
-        HTML,
-        "<p>before</p><script>document.body.textContent='never';while(true){}</script>",
+fn a_slow_startup_task_can_be_stopped_without_publishing() {
+    let html = "<p>before</p><script>document.body.textContent='never';while(true){}</script>";
+    let mut app = app_over(Arc::new(site().page(HERE, "text/html", html)));
+    app.script = true;
+    app.open("https://example.org/");
+    settle(&mut app);
+    let before = page_text(&app);
+    app.open(HERE);
+    advance_past_warning(&mut app);
+    app.poll(0);
+    assert_eq!(app.status_text(), "Slow page script. Escape stops it.");
+    key(&mut app, "Escape");
+    assert!(app.loading.is_none());
+    drained(&app.renderer);
+    app.poll(0);
+    assert!(!app.warn_script());
+    assert_eq!(page_text(&app), before);
+}
+
+#[test]
+fn a_slow_load_preserves_address_edits_and_their_suggestions() {
+    let dir = td_fs::TempDir::new("td-web-slow-address").unwrap();
+    let table = Arc::new(site().page(HERE, "text/html", "<script>while(true){}</script>"));
+    let mut app = app_with_profile(table, &dir);
+    app.script = true;
+    typed(&mut app, "example.org/");
+    app.open(HERE);
+    key(&mut app, "C-l");
+    advance_past_warning(&mut app);
+    // Until the poll, Escape still belongs to the address editor.
+    assert!(!app.slow);
+    key(&mut app, "Escape");
+    assert!(app.loading.is_some());
+    app.poll(0);
+    key(&mut app, "C-l");
+    for c in ["Backspace", "e", "x", "a"] {
+        key(&mut app, c);
+    }
+    assert!(app.suggestions.is_some());
+    key(&mut app, "Escape");
+    assert!(app.loading.is_none() && !app.slow);
+    assert_eq!(app.focus, Focus::Address);
+    assert_eq!(app.address.text(), "exa");
+    assert!(app.suggestions.is_some());
+    key(&mut app, "Escape");
+    assert!(app.suggestions.is_none());
+}
+
+#[test]
+fn a_slow_task_yields_the_status_row_to_editors_prompts_and_choosers() {
+    let mut app = timer_page("setTimeout(()=>{while(true){}},0)");
+    advance_past_warning(&mut app);
+    app.poll(0);
+    for focus in [Focus::Find, Focus::Folder, Focus::Encoding] {
+        app.focus = focus;
+        assert!(!app.warn_script());
+        key(&mut app, "Escape");
+        assert_eq!(app.focus, Focus::Page);
+        assert!(app.current.task.is_some());
+    }
+    app.current.pending = Some((Pending::Resend(Motion::Reload), RESEND_PROMPT));
+    app.message = Some(Cow::Borrowed(RESEND_PROMPT));
+    assert_eq!(app.status_text(), RESEND_PROMPT);
+    key(&mut app, "Escape");
+    assert!(app.current.task.is_some());
+    app.importing = Some(Importing {
+        answer: mpsc::channel().1,
+        gone: BudgetShared::new(&app.window_budget, AtomicBool::new(false)).unwrap(),
+    });
+    assert!(!app.warn_script());
+    app.importing = None;
+    app.current.picking = Some(Picking {
+        node: by_id(&app, "t"),
+        answer: mpsc::channel().1,
+        gone: BudgetShared::new(&app.window_budget, AtomicBool::new(false)).unwrap(),
+    });
+    assert!(!app.warn_script());
+    app.current.picking = None;
+    app.poll(0);
+    key(&mut app, "Escape");
+    assert!(app.current.task.is_none());
+}
+
+#[test]
+fn a_slow_native_callback_warns_and_stops_without_a_slice_boundary() {
+    let mut app = timer_page(
+        "setTimeout(()=>Promise.resolve().then(()=>[1].forEach(()=>{
+            t.textContent='never';while(true){}
+        })), 0);",
     );
-    assert_eq!(page_text(&app).trim(), "before");
-    assert!(app.current.doc.script.is_none());
+    advance_past_warning(&mut app);
+    app.redraw = false;
+    app.poll(0);
+    assert!(app.needs_redraw());
+    assert_eq!(app.status_text(), "Slow page script. Escape stops it.");
+    key(&mut app, "C-l");
+    assert_eq!(app.focus, Focus::Address);
+    key(&mut app, "Escape");
+    assert_eq!(app.status_text(), "script stopped");
+    drained(&app.renderer);
+    app.poll(0);
+    assert!(app.current.task.is_none());
+    assert!(!app.current.doc.script.as_ref().unwrap().running());
+    assert_eq!(page_text(&app).trim(), "start");
 }
 
 #[test]
@@ -827,6 +933,7 @@ fn stopped_script_load_keeps_no_cookie_or_request_queue() {
     app.script = true;
     app.open(HERE);
     wait(&mut app, |_| out(&gate) == 2);
+    assert!(!app.script_activity().unwrap().slow(u64::MAX));
     app.poll(0);
     assert!(!notes(&mut app).contains("loading styles"));
     key(&mut app, "Escape");

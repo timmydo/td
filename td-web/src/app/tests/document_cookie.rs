@@ -339,7 +339,7 @@ fn a_script_logout_only_rewrites_for_a_durable_cookie() {
 
 #[test]
 fn a_terminated_page_flushes_completed_cookie_writes() {
-    let dir = td_fs::TempDir::new("td-web-script-cookie-timeout").unwrap();
+    let dir = td_fs::TempDir::new("td-web-script-cookie-stop").unwrap();
     let table = Arc::new(
         site()
             .page(
@@ -354,8 +354,17 @@ fn a_terminated_page_flushes_completed_cookie_writes() {
     );
     let mut app = app_with_profile(table.clone(), &dir);
     app.script = true;
-    visit(&mut app, DOC, "before");
-    assert!(app.current.doc.script.is_none());
+    app.open(DOC);
+    let mut header = app.cookies.header_buffer().unwrap();
+    let url = Url::parse(DOC).unwrap();
+    wait(&mut app, |app| {
+        app.cookies.header(&url, Context::SameSite, &mut header);
+        header.as_str() == "saved=ok"
+    });
+    key(&mut app, "Escape");
+    assert!(app.loading.is_none());
+    drained(&app.renderer);
+    app.poll(0);
     drop(app);
     let mut app = app_with_profile(table.clone(), &dir);
     visit(&mut app, NEXT, "done");
