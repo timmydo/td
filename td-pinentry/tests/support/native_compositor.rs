@@ -69,8 +69,9 @@ impl Prompt {
             if compositor.focused("td-pinentry") {
                 return true;
             }
-            if self.child.try_wait().unwrap().is_some() {
+            if let Some(status) = self.child.try_wait().unwrap() {
                 assert_eq!(self.said(), ON_TD);
+                assert_eq!(status.code(), Some(1));
                 return false;
             }
             assert!(
@@ -165,10 +166,11 @@ fn pinentry_returns_the_passphrase_to_the_agent() {
     let client = Directory::in_memory("td-pinentry-process");
     let mut prompt = Prompt::start(&client, &compositor.display(), &["--display", ":0"]);
     let mut stdin = prompt.child.stdin.take().unwrap();
-    stdin
-        .write_all(b"SETDESC Unlock the key%0A\"Some One\"\nSETPROMPT Passphrase:\nGETPIN\n")
-        .unwrap();
+    // On td the refusal can close stdin before the first write.
+    let opening =
+        stdin.write_all(b"SETDESC Unlock the key%0A\"Some One\"\nSETPROMPT Passphrase:\nGETPIN\n");
     if prompt.mapped(&compositor) {
+        opening.unwrap();
         type_secret(&mut compositor);
         compositor.tap(KEY_ENTER);
         stdin.write_all(b"BYE\n").unwrap();
@@ -179,6 +181,8 @@ fn pinentry_returns_the_passphrase_to_the_agent() {
             "OK Pleased to meet you\nOK\nOK\nD pas%25\nOK\nOK closing connection\n"
         );
         assert!(status.success(), "{status:?}");
+    } else if let Err(error) = opening {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
     }
     compositor.stop();
 }
