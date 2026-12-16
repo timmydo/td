@@ -4,6 +4,7 @@
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    Space { needed: u32, available: u32 },
     Volume(&'static str),
     Damaged(&'static str),
     Foreign(&'static str),
@@ -514,6 +515,60 @@ pub fn put(buf: &mut [u8], at: usize, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Borrowed allocation view. Reachability marks come from the complete
+/// directory walk, with 2 reserved for an earlier staged pair.
+pub struct Allocation<'a> {
+    pub geo: &'a Geometry,
+    pub fats: [&'a [u8]; 2],
+    pub reach: &'a [u8],
+}
+
+impl Allocation<'_> {
+    fn bad(&self, c: u32) -> bool {
+        self.fats.iter().any(|fat| entry(fat, c) == BAD)
+    }
+    fn free(&self, c: u32) -> bool {
+        self.fats.iter().all(|fat| entry(fat, c) == 0)
+    }
+    pub fn free_clusters(&self) -> impl Iterator<Item = u32> + '_ {
+        (2..=self.geo.last_cluster()).filter(|&c| self.free(c))
+    }
+    pub fn reclaimable(&self, c: u32) -> bool {
+        (2..=self.geo.last_cluster()).contains(&c)
+            && self.reach.get(c as usize) == Some(&0)
+            && !self.free(c)
+            && !self.bad(c)
+    }
+    pub fn lost(&self) -> u32 {
+        (2..=self.geo.last_cluster())
+            .filter(|&c| self.reclaimable(c))
+            .fold(0u32, |n, _| n.saturating_add(1))
+    }
+    /// Count what will be free after deleting any staged pair and reclaiming.
+    pub fn clusters_needed(&self, kernel: u64, initrd: u64) -> Result<((u32, u32), (u32, u32))> {
+        let klen = file_len(kernel)?;
+        let ilen = file_len(initrd)?;
+        let kc = self
+            .geo
+            .clusters_for(u64::from(klen))
+            .ok_or(Error::Input("its size overflows"))?;
+        let ic = self
+            .geo
+            .clusters_for(u64::from(ilen))
+            .ok_or(Error::Input("its size overflows"))?;
+        let needed = kc
+            .checked_add(ic)
+            .ok_or(Error::Input("its size overflows"))?;
+        let available = (2..=self.geo.last_cluster())
+            .filter(|&c| matches!(self.reach.get(c as usize), Some(0 | 2)) && !self.bad(c))
+            .fold(0u32, |n, _| n.saturating_add(1));
+        if needed > available {
+            return Err(Error::Space { needed, available });
+        }
+        Ok(((klen, kc), (ilen, ic)))
+    }
+}
+
 pub fn file_len(len: u64) -> Result<u32> {
     if len == 0 {
         return Err(Error::Input("it is empty"));
@@ -533,6 +588,39 @@ fn four(b: &[u8]) -> Result<[u8; 4]> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn both_fat_copies_and_reachability_govern_reclamation() {
+        let geo = Geometry {
+            bps: 512,
+            spc: 1,
+            reserved: 32,
+            fat_sectors: 1,
+            clusters: 5,
+            root: 2,
+        };
+        let mut first = [0; 28];
+        let mut second = first;
+        for at in [8, 12, 16] {
+            set_entry(&mut first, at, EOC).unwrap();
+        }
+        set_entry(&mut second, 20, BAD).unwrap();
+        let view = Allocation {
+            geo: &geo,
+            fats: [&first, &second],
+            reach: &[0, 0, 1, 2, 0, 0, 0],
+        };
+        assert!(view.free_clusters().eq([6]));
+        assert!(view.reclaimable(4));
+        assert_eq!(view.lost(), 1);
+        assert_eq!(view.clusters_needed(513, 512), Ok(((513, 2), (512, 1))));
+        assert_eq!(
+            view.clusters_needed(513, 513),
+            Err(Error::Space {
+                needed: 4,
+                available: 3
+            })
+        );
+    }
     #[test]
     fn runs_preserve_chain_order_and_limit_each_transfer() {
         let geo = Geometry {

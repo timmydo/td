@@ -19,9 +19,9 @@ use std::fmt;
 use std::io::{self, Read};
 
 use td_fat_format::{
-    self as format, delete_entry, file_len, put, put_entry, set_target, BootSector, DirEntry,
-    Geometry, Kind, BACKUP_BOOT_SECTOR, BAD, BOOT_DIR, DELETED, DOT, DOTDOT, EFI_DIR, END, ENTRY,
-    EOC, FSINFO_SECTOR, FSINFO_UNKNOWN,
+    self as format, delete_entry, put, put_entry, set_target, BootSector, DirEntry, Geometry, Kind,
+    BACKUP_BOOT_SECTOR, BOOT_DIR, DELETED, DOT, DOTDOT, EFI_DIR, END, ENTRY, EOC, FSINFO_SECTOR,
+    FSINFO_UNKNOWN,
 };
 pub use td_fat_format::{
     FileEntry, Pair, INITRD, KERNEL, MAX_CLUSTERS, MAX_CLUSTER_BYTES, MAX_DEPTH, MAX_ENTRIES,
@@ -127,6 +127,7 @@ impl std::error::Error for CommitError {}
 impl From<format::Error> for Error {
     fn from(error: format::Error) -> Self {
         match error {
+            format::Error::Space { needed, available } => Self::Space { needed, available },
             format::Error::Volume(why) => Self::Volume(why),
             format::Error::Foreign(why) => Self::Foreign(why),
             format::Error::Damaged(why) => Self::Damaged(why),
@@ -223,13 +224,15 @@ impl<D: Device> Esp<D> {
 
     /// Clusters free in both FATs.
     pub fn free_clusters(&self) -> u32 {
-        self.count(|esp, c| esp.is_free(c))
+        self.allocation()
+            .free_clusters()
+            .fold(0u32, |n, _| n.saturating_add(1))
     }
 
     /// Clusters allocated in either FAT that no directory entry reaches and
     /// that are not marked bad: what the next update reclaims.
     pub fn lost_clusters(&self) -> u32 {
-        self.count(|esp, c| esp.reach_of(c) == 0 && !esp.is_free(c) && !esp.is_bad(c))
+        self.allocation().lost()
     }
 
     /// Stream `file`'s bytes to `sink`, in chain order, at most one MiB at a
@@ -293,24 +296,9 @@ impl<D: Device> Esp<D> {
     /// what an earlier staged pair's deletion and the reclaim will leave
     /// free must hold both files.
     fn clusters_needed(&self, kernel: u64, initrd: u64) -> Result<((u32, u32), (u32, u32))> {
-        let klen = file_len(kernel)?;
-        let ilen = file_len(initrd)?;
-        let kc = self
-            .geo
-            .clusters_for(u64::from(klen))
-            .ok_or(Error::Input("its size overflows"))?;
-        let ic = self
-            .geo
-            .clusters_for(u64::from(ilen))
-            .ok_or(Error::Input("its size overflows"))?;
-        let needed = kc
-            .checked_add(ic)
-            .ok_or(Error::Input("its size overflows"))?;
-        let available = self.count(|esp, c| esp.reach_of(c) != 1 && !esp.is_bad(c));
-        if needed > available {
-            return Err(Error::Space { needed, available });
-        }
-        Ok(((klen, kc), (ilen, ic)))
+        self.allocation()
+            .clusters_needed(kernel, initrd)
+            .map_err(Into::into)
     }
 
     /// The direct form: write the new pair and point `BOOTX64.EFI` and
@@ -417,7 +405,8 @@ impl<D: Device> Esp<D> {
             }
         }
         self.reclaim()?;
-        let mut free = (2..=self.geo.last_cluster()).filter(|&c| self.is_free(c));
+        let allocation = self.allocation();
+        let mut free = allocation.free_clusters();
         let kchain: Vec<u32> = free.by_ref().take(to_usize(kc)?).collect();
         let ichain: Vec<u32> = free.take(to_usize(ic)?).collect();
         if kchain.len() != to_usize(kc)? || ichain.len() != to_usize(ic)? {
@@ -445,7 +434,7 @@ impl<D: Device> Esp<D> {
     fn reclaim(&mut self) -> Result<()> {
         let mut dirty = Vec::new();
         for c in 2..=self.geo.last_cluster() {
-            if self.reach_of(c) == 0 && !self.is_free(c) && !self.is_bad(c) {
+            if self.allocation().reclaimable(c) {
                 self.set_entry(c, 0, &mut dirty)?;
             }
         }
@@ -466,8 +455,10 @@ impl<D: Device> Esp<D> {
     /// afresh, so the value describes the ESP as it now is.
     fn finish(&mut self) -> Result<()> {
         let free = self.free_clusters();
-        let hint = (2..=self.geo.last_cluster())
-            .find(|&c| self.is_free(c))
+        let hint = self
+            .allocation()
+            .free_clusters()
+            .next()
             .unwrap_or(FSINFO_UNKNOWN);
         for sector in [FSINFO_SECTOR, BACKUP_BOOT_SECTOR + 1] {
             let at = u64::from(sector)
@@ -525,34 +516,12 @@ impl<D: Device> Esp<D> {
             .ok_or(Error::Volume("an offset overflows"))
     }
 
-    fn count(&self, pred: impl Fn(&Self, u32) -> bool) -> u32 {
-        let mut n = 0u32;
-        for c in 2..=self.geo.last_cluster() {
-            if pred(self, c) {
-                n = n.saturating_add(1);
-            }
+    fn allocation(&self) -> format::Allocation<'_> {
+        format::Allocation {
+            geo: &self.geo,
+            fats: self.fats.each_ref().map(Vec::as_slice),
+            reach: &self.reach,
         }
-        n
-    }
-
-    fn reach_of(&self, c: u32) -> u8 {
-        self.reach.get(c as usize).copied().unwrap_or(0)
-    }
-
-    /// Cluster `c`'s entry in FAT `which`, its reserved high bits masked; a
-    /// cluster outside the FAT reads as bad.
-    fn entry(&self, which: usize, c: u32) -> u32 {
-        self.fats
-            .get(which)
-            .map_or(BAD, |fat| format::entry(fat, c))
-    }
-
-    fn is_free(&self, c: u32) -> bool {
-        self.entry(0, c) == 0 && self.entry(1, c) == 0
-    }
-
-    fn is_bad(&self, c: u32) -> bool {
-        self.entry(0, c) == BAD || self.entry(1, c) == BAD
     }
 
     /// Set cluster `c`'s entry in both FATs, keeping each entry's reserved
@@ -756,7 +725,7 @@ impl<D: Device> Esp<D> {
         );
         for first in named {
             for c in self.chain(first)? {
-                if self.reach_of(c) != 1 {
+                if self.reach.get(c as usize) != Some(&1) {
                     return Err(Error::Damaged("the walk did not reach EFI/BOOT"));
                 }
             }
