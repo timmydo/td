@@ -314,6 +314,7 @@ mod confinement {
     fn syscall_and_ioctl_rosters_are_exact() {
         for pin in [
             "const SYS_CLOSE: usize = 3;",
+            "const SYS_POLL: usize = 7;",
             "const SYS_MMAP: usize = 9;",
             "const SYS_MUNMAP: usize = 11;",
             "const SYS_IOCTL: usize = 16;",
@@ -328,7 +329,22 @@ mod confinement {
         ] {
             assert!(SYS.contains(pin), "missing syscall pin {pin}");
         }
-        assert_eq!(SYS.matches("const SYS_").count(), 12);
+        assert_eq!(SYS.matches("const SYS_").count(), 13);
+        assert_eq!(SYS.matches("SYS_POLL,").count(), 1);
+        let production = SYS.split_once("#[cfg(test)]").unwrap().0;
+        let compact: String = production.split_whitespace().collect();
+        assert!(!compact.contains("pubfnpoll_readable"));
+        for pin in [
+            "fnpoll_readable(fds:&mut[PollFd],millis:u8)",
+            "pubfnwait(&self,cpus:&[CpuEvents],millis:u8)",
+            "events:POLLIN,",
+            "syscall6(SYS_POLL,fds.as_mut_ptr()asusize,fds.len(),millis.into(),0,0,0",
+            "PollFd::read(-1);crate::report::MAX_PROFILE_CPUS+1",
+            "std::iter::once(self.fd).chain(cpus.iter().map(|cpu|cpu.metadata_fd))",
+            "p.revents&!POLLIN!=0",
+        ] {
+            assert!(compact.contains(pin), "missing poll pin {pin}");
+        }
         for request in [
             "const PERF_EVENT_IOC_ENABLE: usize = 0x2400;",
             "const PERF_EVENT_IOC_DISABLE: usize = 0x2401;",

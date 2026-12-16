@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 compile_error!("td-profiler supports the Linux x86-64 perf ABI only");
 
 const SYS_CLOSE: usize = 3;
+const SYS_POLL: usize = 7;
 const SYS_MMAP: usize = 9;
 const SYS_MUNMAP: usize = 11;
 const SYS_IOCTL: usize = 16;
@@ -52,6 +53,8 @@ const ATTR_MMAP: u64 = 1 << 8;
 const ATTR_COMM: u64 = 1 << 9;
 const ATTR_FREQ: u64 = 1 << 10;
 const ATTR_TASK: u64 = 1 << 13;
+const ATTR_WATERMARK: u64 = 1 << 14;
+const WAKE_BYTES: u32 = 16 * 1024;
 const ATTR_SAMPLE_ID_ALL: u64 = 1 << 18;
 const ATTR_MMAP2: u64 = 1 << 23;
 const ATTR_COMM_EXEC: u64 = 1 << 24;
@@ -182,7 +185,63 @@ pub enum UeventRead {
     Kernel(usize),
 }
 
+const POLLIN: i16 = 1;
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+impl PollFd {
+    const fn read(fd: i32) -> Self {
+        Self {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        }
+    }
+}
+
+fn poll_readable(fds: &mut [PollFd], millis: u8) -> Result<(), &'static str> {
+    let rc = syscall6(
+        SYS_POLL,
+        fds.as_mut_ptr() as usize,
+        fds.len(),
+        millis.into(),
+        0,
+        0,
+        0,
+    );
+    match value(rc) {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(()),
+        Err(_) => Err("perf and CPU notification poll failed"),
+        Ok(_) => match fds.iter().position(|p| p.revents & !POLLIN != 0) {
+            Some(0) => Err("kernel CPU notification descriptor error"),
+            Some(_) => Err("perf ring descriptor error"),
+            None => Ok(()),
+        },
+    }
+}
+
 impl UeventSocket {
+    /// A perf notification belongs to the shared ring. Its metadata
+    /// descriptor also receives wakeups for redirected samples.
+    pub fn wait(&self, cpus: &[CpuEvents], millis: u8) -> Result<(), &'static str> {
+        let mut storage = [PollFd::read(-1); crate::report::MAX_PROFILE_CPUS + 1];
+        let fds = storage
+            .get_mut(..=cpus.len())
+            .ok_or("perf wait exceeds CPU limit")?;
+        for (entry, fd) in fds
+            .iter_mut()
+            .zip(std::iter::once(self.fd).chain(cpus.iter().map(|cpu| cpu.metadata_fd)))
+        {
+            *entry = PollFd::read(fd);
+        }
+        poll_readable(fds, millis)
+    }
+
     pub fn open() -> io::Result<Self> {
         let fd = value(syscall6(
             SYS_SOCKET,
@@ -448,12 +507,13 @@ fn metadata_attr() -> io::Result<[u8; ATTR_BYTES]> {
             | ATTR_MMAP
             | ATTR_COMM
             | ATTR_TASK
+            | ATTR_WATERMARK
             | ATTR_SAMPLE_ID_ALL
             | ATTR_MMAP2
             | ATTR_COMM_EXEC
             | ATTR_USE_CLOCKID,
     )?;
-    put_u32(&mut attr, 48, 1)?;
+    put_u32(&mut attr, 48, WAKE_BYTES)?;
     put_u32(&mut attr, 92, CLOCK_MONOTONIC as u32)?;
     Ok(attr)
 }
@@ -476,10 +536,11 @@ fn sample_attr(rate_hz: u32) -> io::Result<[u8; ATTR_BYTES]> {
             | ATTR_EXCLUDE_KERNEL
             | ATTR_EXCLUDE_HV
             | ATTR_FREQ
+            | ATTR_WATERMARK
             | ATTR_SAMPLE_ID_ALL
             | ATTR_USE_CLOCKID,
     )?;
-    put_u32(&mut attr, 48, 1)?;
+    put_u32(&mut attr, 48, WAKE_BYTES)?;
     put_u32(&mut attr, 92, CLOCK_MONOTONIC as u32)?;
     Ok(attr)
 }
@@ -623,6 +684,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(NetlinkAddress, port), 4);
         assert_eq!(std::mem::offset_of!(NetlinkAddress, groups), 8);
         let socket = UeventSocket::open().unwrap();
+        socket.wait(&[], 0).unwrap();
         let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", socket.fd)).unwrap();
         let flags = info
             .lines()
@@ -635,6 +697,37 @@ mod tests {
             socket.receive(&mut [0; 4096]).unwrap(),
             UeventRead::Empty | UeventRead::Kernel(_)
         ));
+    }
+
+    #[test]
+    fn poll_waits_for_readable_input_and_rejects_hangup() {
+        use super::*;
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        assert_eq!(size_of::<PollFd>(), 8);
+        assert_eq!(std::mem::offset_of!(PollFd, fd), 0);
+        assert_eq!(PollFd::read(0).events, POLLIN);
+        assert_eq!(std::mem::offset_of!(PollFd, events), 4);
+        assert_eq!(std::mem::offset_of!(PollFd, revents), 6);
+        assert_eq!(POLLIN, 1);
+        let (rx, mut tx) = std::io::pipe().unwrap();
+        let mut fd = PollFd::read(rx.as_raw_fd());
+        let fds = std::slice::from_mut(&mut fd);
+        poll_readable(fds, 0).unwrap();
+        assert_eq!(fds.first().unwrap().revents, 0);
+        tx.write_all(b"x").unwrap();
+        poll_readable(fds, 100).unwrap();
+        assert_eq!(fds.first().unwrap().revents, 1);
+        drop(tx);
+        assert_eq!(
+            poll_readable(fds, 0),
+            Err("kernel CPU notification descriptor error")
+        );
+        let mut perf = [PollFd::read(-1), PollFd::read(rx.as_raw_fd())];
+        assert_eq!(
+            poll_readable(&mut perf, 0),
+            Err("perf ring descriptor error")
+        );
     }
 
     #[test]
@@ -654,6 +747,11 @@ mod tests {
         for attr in [&metadata, &sample] {
             let flags = u64::from_le_bytes(attr.get(40..48).unwrap().try_into().unwrap());
             assert_ne!(flags & ATTR_SAMPLE_ID_ALL, 0);
+            assert_ne!(flags & (1 << 14), 0);
+            assert_eq!(
+                u32::from_le_bytes(attr.get(48..52).unwrap().try_into().unwrap()),
+                16384
+            );
         }
         let metadata_flags = u64::from_le_bytes(metadata.get(40..48).unwrap().try_into().unwrap());
         assert_eq!(metadata_flags & (1 << 26), 0);

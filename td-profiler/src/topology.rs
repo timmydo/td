@@ -21,6 +21,10 @@ impl Monitor {
         })
     }
 
+    pub fn wait(&self, cpus: &[sys::CpuEvents], millis: u8) -> Result<(), &'static str> {
+        self.socket.wait(cpus, millis)
+    }
+
     pub fn check(&mut self) -> Result<(), String> {
         check_stream(&mut self.sequence, &mut self.buffer, |buffer| {
             self.socket.receive(buffer)

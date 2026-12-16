@@ -290,6 +290,13 @@ fn start_observation(config: &Config) -> Result<Observation, String> {
     })
 }
 
+fn wait_ms(now: u64, deadline: u64, reporting: bool, full: bool) -> u8 {
+    if now >= deadline || full {
+        return if reporting { 10 } else { 0 };
+    }
+    (deadline - now).div_ceil(1_000_000).min(250) as u8
+}
+
 fn collect_capture(
     config: &Config,
     boot_id: &str,
@@ -356,12 +363,28 @@ fn collect_capture(
     let mut disable_failed = vec![false; observation.cpus.len()];
     let mut loss_fences = vec![start_ns; observation.cpus.len()];
 
+    let mut first = true;
     while fatal_errors.is_empty() {
-        if let Err(error) = observation.topology.check() {
+        let wait = || -> Result<(), String> {
+            if first {
+                return Ok(());
+            }
+            let now = sys::monotonic_ns().map_err(|_| "read perf wait clock")?;
+            let reporting = reporter
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished());
+            let ms = wait_ms(now, deadline, reporting, raw_full);
+            if ms > 0 {
+                observation.topology.wait(&observation.cpus, ms)?;
+            }
+            Ok(())
+        };
+        if let Err(error) = wait().and_then(|()| observation.topology.check()) {
             topology_failed = true;
             fatal_errors.push(error);
             break;
         }
+        first = false;
         if reporter.as_ref().is_some_and(ReportWorker::is_finished) {
             if let Err(error) = finish_report(observation, reporter, false) {
                 fatal_errors.push(format!("finish prior capture: {error}"));
@@ -381,7 +404,6 @@ fn collect_capture(
                 for cpu in &mut observation.cpus {
                     let _ = cpu.drain();
                 }
-                thread::sleep(Duration::from_millis(10));
                 continue;
             }
             break;
@@ -428,9 +450,6 @@ fn collect_capture(
                 )?;
             }
             raw_full = true;
-            continue;
-        } else {
-            thread::sleep(Duration::from_millis(10));
         }
     }
     let mut disable_failure_fence = None;
@@ -2393,6 +2412,17 @@ mod tests {
     use std::path::Path;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    #[test]
+    fn quiet_wait_is_bounded_by_rotation_and_worker_progress() {
+        use super::wait_ms;
+        assert_eq!(wait_ms(0, u64::MAX, false, false), 250);
+        assert_eq!(wait_ms(1, 12_000_002, false, false), 13);
+        assert_eq!(wait_ms(5, 5, false, false), 0);
+        assert_eq!(wait_ms(6, 5, true, false), 10);
+        assert_eq!(wait_ms(0, u64::MAX, true, true), 10);
+        assert_eq!(wait_ms(0, u64::MAX, false, true), 0);
+    }
 
     #[test]
     fn topology_loss_removes_coverage_and_uses_one_reserved_loss_slot() {

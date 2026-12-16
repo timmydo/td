@@ -3,10 +3,10 @@
 One surface record of `UNSAFE.md`, which holds the rule and the
 roster; read it first.
 
-The profiler carries exactly TWELVE syscalls through one x86-64 `syscall6`
+The profiler carries exactly THIRTEEN syscalls through one x86-64 `syscall6`
 instruction: `perf_event_open(2)`, `mmap(2)`, `munmap(2)`, `ioctl(2)`,
 `close(2)`, `clock_gettime(2)`, `setgroups(2)`, `setgid(2)`, `setuid(2)`,
-`socket(2)`, `bind(2)`, and `recvfrom(2)`.
+`socket(2)`, `bind(2)`, `recvfrom(2)` and `poll(2)`.
 One module-level allowance covers that instruction, atomic acquire/release
 accesses to the kernel-owned perf ring head and tail, bounded metadata-header
 reads used to validate the data offset and size, and the bounded copy from the
@@ -55,6 +55,15 @@ endpoint, with the sequence/loss policy in `td-profiler/DESIGN.md`.
 Tests pin all request values, address layout, call counts, close-on-exec
 and nonblocking flags, and the absence of an export or control operation.
 
+The wait uses x86-64 `poll` (7) with a writable slice of eight-byte
+`repr(C)` entries (i32 fd, i16 events, i16 revents), its length and an
+unsigned byte timeout in milliseconds. The stack array holds up to 4,097
+entries. The topology socket and each CPU's metadata descriptor stay
+borrowed throughout the call. No pointer escapes. Only POLLIN is requested.
+Both perf attributes set the watermark bit and 16 KiB wakeup threshold
+for the shared ring. Tests pin the call, descriptor selection, layout,
+attributes and readiness and hangup behavior.
+
 `clock_gettime` is pinned to `CLOCK_MONOTONIC`, the clock selected in both event
 attributes, so startup fences, ring records, and capture coverage share one
 domain. The credential calls occur exactly once in the security order
@@ -66,7 +75,7 @@ and the empty supplementary group list agree.
 Deliberately absent are ptrace, BPF, network/control sockets, `openat`,
 `statx`, caller-supplied ioctl requests, another perf event type, kernel
 samples, and a signal handler. Ordinary capture files, `/proc` and
-`/sys` reads, fsync, and atomic rename use safe `std`. A thirteenth
+`/sys` reads, fsync, and atomic rename use safe `std`. A fourteenth
 syscall, a fifth ioctl request, another socket family/protocol/group or
 receive flag, another event layout, a second scoped unsafe allowance, or
 any pointer escape from `sys.rs` is an amendment here and in

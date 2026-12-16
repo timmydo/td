@@ -252,6 +252,16 @@ requests `IP` and `CALLCHAIN`, which affect only `PERF_RECORD_SAMPLE`. The
 identifier and fixed trailer subset make records from the shared ring
 unambiguous without guessing which event emitted them.
 
+After the first drain the collector waits in `poll(2)` for the topology
+socket or any shared ring's metadata descriptor. Both events request
+byte-based wakeups at 16 KiB in the 256 KiB ring, including redirected
+samples. The low-volume timeout is at most 250 ms, shortened to the
+remaining capture time rounded up to milliseconds. When rotation has
+to wait for a prior report after the deadline or raw limit, the timeout
+is 10 ms. Readiness, timeout and interruption all lead back through the
+topology check before draining. A failed wait or exceptional descriptor
+invalidates coverage and ends observation like a topology failure.
+
 The standard kernel enables upstream SMP and CPU hotplug, with 256 possible
 CPUs matching td-vm's allocation ceiling. CPU topology is not immutable.
 The collector subscribes to kernel `NETLINK_KOBJECT_UEVENT` group 1 before
