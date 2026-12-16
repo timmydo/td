@@ -81,6 +81,7 @@ impl Engine {
 
     fn abandon_output(&mut self, reaction: Reaction) -> X<()> {
         match reaction {
+            Reaction::Module(wait) => self.abort_module(wait)?,
             Reaction::AsyncFromSync { target, .. } => self.abandon_promise(target)?,
             Reaction::Then {
                 intrinsic,
@@ -176,6 +177,15 @@ impl Engine {
                     };
                     e.complete_requests(h, owner, Some((value, rejected)))
                 }),
+                Reaction::Module(wait) => {
+                    let Record::Settled { value, rejected } = self.promise_record(promise)? else {
+                        return Err(fault());
+                    };
+                    let root = self.heap.root(job.into())?;
+                    let result = self.module_ready(h, wait, value, rejected);
+                    self.heap.unroot(root)?;
+                    result
+                }
                 Reaction::Await(owner) => {
                     let Record::Settled { value, rejected } = self.promise_record(promise)? else {
                         return Err(fault());

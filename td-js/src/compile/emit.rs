@@ -76,6 +76,7 @@ pub(crate) struct Unit {
 pub(crate) struct Program {
     pub regexes: BudgetVec<td_alloc::BudgetShared<crate::ast::RegExp>>,
     pub module_body: u32,
+    pub top_level_await: bool,
     pub source: Option<td_alloc::BudgetShared<BudgetVec<u8>>>,
     pub units: BudgetVec<Unit>,
 }
@@ -257,6 +258,7 @@ fn anonymous_function(ast: &Ast, node: NodeId) -> R<bool> {
 
 struct Emitter<'a> {
     module_body: u32,
+    top_level_await: bool,
     ast: &'a Ast,
     an: &'a Analysis,
     budget: &'a Budget,
@@ -305,6 +307,7 @@ pub(crate) fn compile(ast: &Ast, root: NodeId, budget: &Budget) -> R<Program> {
     let an = analyze(ast, root, budget)?;
     let mut e = Emitter {
         module_body: 0,
+        top_level_await: false,
         ast,
         an: &an,
         budget,
@@ -354,7 +357,11 @@ pub(crate) fn compile(ast: &Ast, root: NodeId, budget: &Budget) -> R<Program> {
             .try_push(re.try_clone().map_err(oom)?)
             .map_err(oom)?;
     }
+    if ast.module().is_some() {
+        e.units.first_mut().ok_or(CompileError::Internal)?.kind = CodeKind::Module;
+    }
     Ok(Program {
+        top_level_await: e.top_level_await,
         regexes,
         module_body: e.module_body,
         units: e.units,
@@ -478,7 +485,7 @@ impl Emitter<'_> {
             && self.ast.module().is_some()
             && matches!(op, Op::Await | Op::AsyncIterStart)
         {
-            return Err(CompileError::Unsupported("top-level await"));
+            self.top_level_await = true;
         }
         let operands = op.operands();
         if operands.len() != args.len() {
@@ -913,7 +920,7 @@ impl Emitter<'_> {
             return Err(CompileError::TooLarge);
         }
         self.max_reg = self.next_reg;
-        if ck.async_function() {
+        if ck.async_function() || (ck == CodeKind::Script && self.ast.module().is_some()) {
             // The result promise follows the incoming parameters and
             // stays live through the prologue and every suspension.
             self.temp()?;

@@ -164,7 +164,9 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
     let nregs = unit.nregs;
     let incoming = REG_PARAMS
         .saturating_add(unit.nparams)
-        .saturating_add(u32::from(unit.kind.async_function()));
+        .saturating_add(u32::from(
+            unit.kind.async_function() || unit.kind == crate::bytecode::CodeKind::Module,
+        ));
     if nregs > MAX_REGISTERS || nregs < incoming {
         return Err(Invalid::Bounds("registers"));
     }
@@ -212,6 +214,11 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
     let mut state: BudgetVec<u32> = BudgetVec::filled(budget, len, ROOT - 2).map_err(oom)?;
 
     // Decode: boundaries and static operand bounds.
+    let module = unit.kind == crate::bytecode::CodeKind::Module;
+    if module && (index != 0 || !unit.strict || unit.nparams != 0) {
+        return Err(Invalid::Bounds("module code"));
+    }
+    let mut top_level_await = false;
     let mut pc = 0usize;
     while pc < len {
         let pc32 = pc as u32;
@@ -219,6 +226,9 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
             .get(pc)
             .and_then(|&b| Op::from_byte(b))
             .ok_or(Invalid::Opcode(pc32))?;
+        if module && matches!(op, Op::Await | Op::AsyncIterStart) {
+            top_level_await = true;
+        }
         if matches!(
             op,
             Op::GeneratorStart | Op::Yield | Op::YieldResult | Op::Delegate
@@ -312,6 +322,13 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
     }
     let boundary =
         |state: &BudgetVec<u32>, t: u32| state.get(t as usize).is_some_and(|&s| s == UNSET);
+    if index == 0
+        && (program.top_level_await != top_level_await
+            || !boundary(&state, program.module_body)
+            || (!module && program.module_body != 0))
+    {
+        return Err(Invalid::Bounds("module metadata"));
+    }
     // Jumps and handlers land on boundaries.
     let mut pc = 0usize;
     while pc < len {

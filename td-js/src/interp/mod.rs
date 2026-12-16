@@ -442,6 +442,8 @@ pub struct Engine {
     pub(crate) heap: Heap,
     intrinsics: Rooted,
     result: Rooted,
+    module_result: Option<Rooted>,
+    module_gates: BudgetVec<(usize, Rooted)>,
     ast: Ast,
     scratch: Scratch,
     options: EngineOptions,
@@ -488,6 +490,8 @@ impl Engine {
             heap,
             intrinsics,
             result,
+            module_result: None,
+            module_gates: BudgetVec::new(budget).map_err(oom)?,
             ast,
             scratch,
             options,
@@ -745,9 +749,12 @@ impl Engine {
         match self.drain_jobs(host) {
             Ok(()) => {
                 self.running = false;
-                self.draining
+                let outcome = self
+                    .draining
                     .take()
-                    .ok_or(Termination::Fault(Fault::Corrupt))
+                    .ok_or(Termination::Fault(Fault::Corrupt))?;
+                self.release_gates(usize::MAX)?;
+                self.module_outcome(outcome)
             }
             Err(e) => self.finish(Err(e)),
         }
@@ -790,6 +797,10 @@ impl Engine {
 
     /// Discard work from a cancelled or expired task before reusing the engine.
     fn abort_task(&mut self) -> Result<(), Termination> {
+        self.release_gates(0)?;
+        if let Some(root) = self.module_result.take() {
+            self.heap.unroot(root)?;
+        }
         while let Some(frame) = self.heap.frames.pop() {
             if let Some(owner) = frame.continuation {
                 self.abort_continuation(owner)
@@ -1248,11 +1259,21 @@ impl Engine {
             if let Some(owner) = self.frame()?.continuation {
                 self.complete_frame(owner)?;
             }
-            if self.frame()?.code.kind.async_function() {
+            if self.async_body()? {
                 let promise = self.async_result()?;
                 self.reject_promise(host, promise, self.heap.thrown)?;
                 self.heap.thrown = Value::UNDEFINED;
                 return self.return_to_caller(promise.into(), stop);
+            }
+            // The remaining module frames are siblings or importers,
+            // never callers of a synchronously throwing module.
+            if self.frame()?.code.kind == CodeKind::Module {
+                let rank = self
+                    .reg(self.frame()?.base, crate::bytecode::REG_CALLEE)?
+                    .as_number()
+                    .ok_or_else(fault)? as usize;
+                self.release_gates(rank)?;
+                return Err(Abrupt::Throw);
             }
             self.heap.frames.pop();
             if self.heap.frames.len() > stop {
@@ -2645,6 +2666,13 @@ impl Engine {
         Ok(Flow::Next)
     }
 
+    fn async_body(&self) -> X<bool> {
+        let f = self.frame()?;
+        Ok(f.code.kind.async_function()
+            || (f.code.kind == CodeKind::Module
+                && self.reg(f.base, REG_PARAMS)?.object().is_some()))
+    }
+
     fn async_result(&self) -> X<ObjRef> {
         let f = self.frame()?;
         self.reg(f.base, off(REG_PARAMS, f.code.nparams)?)?
@@ -2681,7 +2709,7 @@ impl Engine {
         if self.frame()?.code.kind.async_generator() {
             return self.finish_async_generator(host, v, false, stop);
         }
-        if self.frame()?.code.kind.async_function() {
+        if self.async_body()? {
             let promise = self.async_result()?;
             if let Some(owner) = self.frame()?.continuation {
                 self.complete_frame(owner)?;

@@ -89,6 +89,12 @@ pub enum Class {
     Ordinary,
     ModuleNamespace,
     ModuleRecord,
+    ModuleWait {
+        prior: BudgetVec<ObjRef>,
+        owner: ObjRef,
+        promise: ObjRef,
+        remaining: usize,
+    },
     /// Private indirection to a module's own lexical or var binding.
     ModuleBinding {
         names: ObjRef,
@@ -565,6 +571,11 @@ impl Heap {
             Class::CollectionIterator { target, .. }
             | Class::ForIn { target, .. }
             | Class::Iterator { target, .. } => *first = Edge::Value(*target),
+            // As for bound arguments, the caller roots the list.
+            Class::ModuleWait { owner, promise, .. } => {
+                *first = Edge::Value((*owner).into());
+                *second = Edge::Value((*promise).into());
+            }
             Class::ModuleBinding { names, key } => {
                 *first = Edge::Value((*names).into());
                 *second = Edge::Value((*key).into());

@@ -7,6 +7,7 @@ use crate::value::{ObjRef, Value};
 #[derive(Clone, Copy)]
 pub(crate) enum Reaction {
     Await(ObjRef),
+    Module(ObjRef),
     AsyncFromSync {
         target: ObjRef,
         done: bool,
@@ -95,9 +96,9 @@ impl Record {
                     Reaction::AsyncFromSync { target, close, .. } => {
                         [target.into(), obj(close), u, u]
                     }
-                    Reaction::Await(owner) | Reaction::AsyncReturn(owner) => {
-                        [owner.into(), u, u, u]
-                    }
+                    Reaction::Await(owner)
+                    | Reaction::AsyncReturn(owner)
+                    | Reaction::Module(owner) => [owner.into(), u, u, u],
                     Reaction::Thenable { receiver, then } => [receiver, then, u, u],
                     Reaction::Then {
                         yes,

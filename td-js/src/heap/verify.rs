@@ -312,6 +312,7 @@ impl Heap {
                         done,
                         close,
                     } => promise(target) && !(done && close.is_some()),
+                    Reaction::Module(o) => matches!(class(o), Some(Class::ModuleWait { .. })),
                     Reaction::Await(o) => matches!(class(o), Some(Class::Continuation(..))),
                     Reaction::AsyncReturn(o) => matches!(
                         class(o),
@@ -367,6 +368,27 @@ impl Heap {
             Class::DataView(v) => {
                 if !v.valid(self) {
                     return fail("data view", index);
+                }
+            }
+            Class::ModuleWait {
+                owner,
+                promise,
+                prior,
+                ..
+            } => {
+                if !matches!(self.class(*owner),Ok(Class::Continuation(_, super::object::Requests::Function(p))) if p == promise)
+                {
+                    return fail("waiting module", index);
+                }
+                for &p in prior.iter().chain(core::iter::once(promise)) {
+                    if !matches!(
+                        self.class(p),
+                        Ok(Class::Promise(
+                            Record::Pending { .. } | Record::Settled { .. }
+                        ))
+                    ) {
+                        return fail("module promise", index);
+                    }
                 }
             }
             Class::ModuleBinding { names, key } => {

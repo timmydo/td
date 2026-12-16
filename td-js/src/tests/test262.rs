@@ -289,7 +289,6 @@ fn execute(
             Ok(root) => match crate::compile::compile(&ast, root, &budget) {
                 Ok(_) if meta.phase == "parse" => return Ok('F'),
                 Ok(_) => {}
-                Err(crate::CompileError::Unsupported(_)) => return Ok('U'),
                 Err(crate::CompileError::Internal) => panic!("compiler internal error"),
                 Err(_) => return Ok('L'),
             },

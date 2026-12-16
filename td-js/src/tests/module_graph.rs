@@ -197,3 +197,188 @@ fn large_reverse_ordered_namespace() {
     );
     assert_eq!(h.out, "1200\nvalue0000\nvalue1199\n");
 }
+
+#[test]
+fn async_dependencies() {
+    run(
+        &[
+            ("a", "import 'b';import 'c';print('a')"),
+            ("b", "print('b');await 1;print('B')"),
+            ("c", "print('c');await 2;print('C')"),
+        ],
+        "b\nc\nB\nC\na\n",
+        Outcome::Normal,
+    );
+    run(
+        &[
+            ("a", "import 'b';import 'd';print('a')"),
+            ("b", "import 'c';print('b');await 0;print('B')"),
+            ("c", "import 'b';print('c');await 0;print('C')"),
+            ("d", "import 'c';print('d')"),
+        ],
+        "c\nC\nb\nB\nd\na\n",
+        Outcome::Normal,
+    );
+    run(
+        &[
+            ("a", "import 'b';import 'c';print('a')"),
+            ("c", "await 1;print('c')"),
+            ("b", "await Promise.reject(1)"),
+        ],
+        "c\n",
+        Outcome::Threw,
+    );
+}
+
+#[test]
+fn module_can_await_a_later_task() {
+    let (_, mut engine) = engine(Opts {
+        stress: true,
+        verify: true,
+        ..Opts::default()
+    });
+    let mut h = TestHost::default();
+    let src = [
+        ("main", "import {x} from 'dep';print(x);"),
+        (
+            "dep",
+            "export let x=await new Promise(r=>{globalThis.finish=r});",
+        ),
+    ];
+    assert_eq!(
+        engine.run_module(&mut h, &Graph(&src), 0, 10000),
+        Ok(Outcome::Normal)
+    );
+    assert!(engine.result().unwrap().object().is_some());
+    assert!(h.out.is_empty());
+    assert_eq!(
+        engine.run_script(&mut h, b"finish(42)", 10000),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(h.out, "42\n");
+}
+
+#[test]
+fn abrupt_modules_stop_unvisited_importers() {
+    run(
+        &[
+            ("entry", "import 'a';import 'c';print('entry')"),
+            ("a", "import 'b';await 1"),
+            ("b", "throw 1"),
+            ("c", "print('c')"),
+        ],
+        "",
+        Outcome::Threw,
+    );
+    run(
+        &[
+            ("entry", "import 'a';import 'b';print('entry')"),
+            ("a", "await 1;print('a')"),
+            ("b", "throw 1"),
+        ],
+        "a\n",
+        Outcome::Threw,
+    );
+}
+
+#[test]
+fn ready_ancestors_run_in_postorder() {
+    run(
+        &[
+            ("entry", "import 'a';import 'b';print('entry')"),
+            ("a", "import 'c';print('a')"),
+            (
+                "c",
+                "import 'leaf';print('c');Promise.resolve().then(()=>print('job'))",
+            ),
+            ("b", "import 'leaf';print('b')"),
+            ("leaf", "await 0;print('leaf')"),
+        ],
+        "leaf\nc\na\nb\nentry\njob\n",
+        Outcome::Normal,
+    );
+}
+
+#[test]
+fn external_resolution_does_not_restart_aborted_importers() {
+    for cancel in [false, true] {
+        let (_, mut e) = engine(Opts::default());
+        let mut h = TestHost::default();
+        let graph = Graph(&[
+            ("entry", "import 'a';import 'b';print('entry')"),
+            ("a", "await new Promise(r=>{ globalThis.finish=r });"),
+            (
+                "b",
+                if cancel {
+                    "print('cancel');while(true){}"
+                } else {
+                    "throw 1"
+                },
+            ),
+        ]);
+        h.cancel_after_lines = cancel.then_some(1);
+        let mut out = e.run_module(&mut h, &graph, 0, 100000);
+        while out == Ok(Outcome::Suspended) {
+            out = e.resume(&mut h, 10000);
+        }
+        assert_eq!(
+            out,
+            if cancel {
+                Err(Termination::Cancelled)
+            } else {
+                Ok(Outcome::Threw)
+            }
+        );
+        h.cancel_after_lines = None;
+        h.cancel = false;
+        h.out.clear();
+        assert_eq!(
+            e.run_script(&mut h, b"finish()", 10000),
+            Ok(Outcome::Normal)
+        );
+        assert!(h.out.is_empty());
+    }
+}
+
+#[test]
+fn early_synchronous_failure_wins_over_pending_sibling() {
+    run(
+        &[
+            ("entry", "import 'a';import 'b';print('entry')"),
+            ("a", "import 'leaf';throw 1"),
+            ("leaf", "await 0"),
+            ("b", "await new Promise(()=>{})"),
+        ],
+        "",
+        Outcome::Threw,
+    );
+}
+
+#[test]
+fn cancelling_during_jobs_after_throw_drops_earlier_waiters() {
+    let (_, mut e) = engine(Opts::default());
+    let mut h = TestHost {
+        cancel_after_lines: Some(1),
+        ..TestHost::default()
+    };
+    let graph = Graph(&[
+        ("entry", "import 'c';import 'x';import 'b'"),
+        ("c", "import 'a';print('c')"),
+        ("a", "await new Promise(r=>{globalThis.finish=r})"),
+        ("x", "await 0;print('cancel');while(true){}"),
+        ("b", "throw 1"),
+    ]);
+    let mut out = e.run_module(&mut h, &graph, 0, 10000);
+    while out == Ok(Outcome::Suspended) {
+        out = e.resume(&mut h, 10000);
+    }
+    assert_eq!(out, Err(Termination::Cancelled));
+    h.cancel_after_lines = None;
+    h.cancel = false;
+    h.out.clear();
+    assert_eq!(
+        e.run_script(&mut h, b"finish()", 10000),
+        Ok(Outcome::Normal)
+    );
+    assert!(h.out.is_empty());
+}

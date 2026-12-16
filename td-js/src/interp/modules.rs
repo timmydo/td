@@ -2,6 +2,9 @@
 //! evaluation. Import aliases point straight to the exporting record.
 use super::*;
 use crate::ast::{Atom, ExportBinding};
+use crate::bytecode::FIN_NORMAL;
+use crate::heap::object::Requests;
+use crate::heap::promise::{Reaction, Record};
 use crate::heap::Scope;
 
 pub trait ModuleLoader {
@@ -35,6 +38,13 @@ struct Export {
 }
 struct Unit {
     id: usize,
+    low: usize,
+    component: Option<usize>,
+    asynchronous: bool,
+    wait: BudgetVec<ObjRef>,
+    prior: BudgetVec<ObjRef>,
+    promise: Option<ObjRef>,
+    gate: Option<ObjRef>,
     deps: BudgetVec<usize>,
     code: ObjRef,
     body: u32,
@@ -120,6 +130,13 @@ impl Link<'_> {
             id,
             code,
             body: program.module_body,
+            low: self.units.len(),
+            component: None,
+            asynchronous: program.top_level_await,
+            promise: None,
+            gate: None,
+            wait: BudgetVec::new(&b).map_err(oom)?,
+            prior: BudgetVec::new(&b).map_err(oom)?,
             names,
             namespace,
             deps: BudgetVec::new(&b).map_err(oom)?,
@@ -231,16 +248,39 @@ impl Link<'_> {
     fn visit(&mut self, e: &mut Engine, id: usize) -> X<BudgetVec<usize>> {
         let mut stack = BudgetVec::new(self.units.budget()).map_err(oom)?;
         let mut order = BudgetVec::new(self.units.budget()).map_err(oom)?;
+        let mut active = BudgetVec::new(self.units.budget()).map_err(oom)?;
         let root = self.load(e, id)?;
+        push_link(e, &mut active, root)?;
         push_link(e, &mut stack, (root, 0usize))?;
         while let Some((at, next)) = stack.pop() {
             if let Some(&id) = self.unit(at)?.deps.get(next) {
                 push_link(e, &mut stack, (at, next + 1))?;
-                if self.find(e, id)?.is_none() {
+                if let Some(child) = self.find(e, id)? {
+                    if self.unit(child)?.component.is_none() {
+                        let unit = self.units.get_mut(at).ok_or_else(fault)?;
+                        unit.low = unit.low.min(child);
+                    }
+                } else {
                     let child = self.load(e, id)?;
+                    push_link(e, &mut active, child)?;
                     push_link(e, &mut stack, (child, 0))?;
                 }
             } else {
+                // Preorder indices double as Tarjan discovery numbers.
+                // An edge into a finished cycle waits for its root.
+                let low = self.unit(at)?.low;
+                if low == at {
+                    loop {
+                        let node = active.pop().ok_or_else(fault)?;
+                        self.units.get_mut(node).ok_or_else(fault)?.component = Some(at);
+                        if node == at {
+                            break;
+                        }
+                    }
+                } else if let Some(&(parent, _)) = stack.last() {
+                    let unit = self.units.get_mut(parent).ok_or_else(fault)?;
+                    unit.low = unit.low.min(low);
+                }
                 push_link(e, &mut order, at)?;
             }
         }
@@ -417,14 +457,58 @@ impl Link<'_> {
         Ok(())
     }
 
+    fn wait_on(&mut self, e: &mut Engine, i: usize, p: ObjRef) -> X<()> {
+        self.spend(e, self.unit(i)?.wait.len())?;
+        let wait = &mut self.units.get_mut(i).ok_or_else(fault)?.wait;
+        if !wait.contains(&p) {
+            push_link(e, wait, p)?;
+        }
+        Ok(())
+    }
+
     fn prepare(&mut self, e: &mut Engine, id: usize) -> X<()> {
         let order = self.visit(e, id)?;
         self.resolve(e)?;
         self.bind_all(e)?;
+        // An async parent waits only for dependencies visited before
+        // it in postorder. A back edge must not await its own cycle.
+        for &i in order.iter() {
+            for n in 0..self.unit(i)?.deps.len() {
+                let dep = *self.unit(i)?.deps.get(n).ok_or_else(fault)?;
+                let child = self.find(e, dep)?.ok_or_else(fault)?;
+                let component = self.unit(child)?.component.ok_or_else(fault)?;
+                let target = if self.unit(i)?.component == Some(component) {
+                    child
+                } else {
+                    component
+                };
+                if let Some(promise) = self.unit(target)?.promise {
+                    if self.unit(target)?.asynchronous {
+                        self.wait_on(e, i, promise)?;
+                    } else {
+                        // Synchronous ancestors of a ready body run in
+                        // postorder in the same job, before its microtasks.
+                        for j in 0..self.unit(target)?.wait.len() {
+                            let p = *self.unit(target)?.wait.get(j).ok_or_else(fault)?;
+                            self.wait_on(e, i, p)?;
+                        }
+                        let unit = self.units.get_mut(i).ok_or_else(fault)?;
+                        push_link(e, &mut unit.prior, promise)?;
+                    }
+                }
+            }
+            let u = self.unit(i)?;
+            self.spend(e, u.wait.len().saturating_mul(u.prior.len()))?;
+            if self.unit(i)?.asynchronous || !self.unit(i)?.wait.is_empty() {
+                let promise = e.pending_promise()?;
+                e.heap.local(self.roots, promise.into())?;
+                self.units.get_mut(i).ok_or_else(fault)?.promise = Some(promise);
+            }
+        }
         // Stack bodies in reverse evaluation order. Run only their
         // declaration prologues, including hoisted functions, now.
-        for &i in order.iter().rev() {
-            let unit = self.unit(i)?;
+        for (rank, &i) in order.iter().enumerate().rev() {
+            let unit = self.units.get_mut(i).ok_or_else(fault)?;
             let (code, names, end) = (unit.code, unit.names, unit.body);
             e.push_script(code)?;
             let env = e.heap.alloc_env(None, 0)?;
@@ -436,7 +520,15 @@ impl Link<'_> {
             f.eval = Some(env);
             let base = f.base;
             let code = f.code.try_clone().map_err(oom)?;
+            e.set_abs(
+                off(base, crate::bytecode::REG_CALLEE)?,
+                Value::number(rank as f64),
+            )?;
             e.set_abs(off(base, REG_THIS)?, Value::UNDEFINED)?;
+            e.set_abs(
+                off(base, REG_PARAMS)?,
+                unit.promise.map_or(Value::UNDEFINED, Value::from),
+            )?;
             while e.frame()?.pc < end {
                 let pc = e.frame()?.pc;
                 if !matches!(e.instruction(self.host, &code, base, pc, 0)?, Flow::Next)
@@ -448,12 +540,172 @@ impl Link<'_> {
             if e.frame()?.pc != end {
                 return Err(fault());
             }
+            if !unit.wait.is_empty() {
+                let promise = unit.promise.ok_or_else(fault)?;
+                let owner = e.heap.alloc_class(
+                    None,
+                    Class::Continuation(Continuation::Executing, Requests::Function(promise)),
+                )?;
+                e.frame_mut()?.continuation = Some(owner);
+                e.save_frame(self.host, owner, NO_REG, NO_REG)?;
+                let gate = e.heap.alloc_class(
+                    None,
+                    Class::ModuleWait {
+                        prior: core::mem::replace(
+                            &mut unit.prior,
+                            BudgetVec::new(&e.heap.budget).map_err(oom)?,
+                        ),
+                        owner,
+                        promise,
+                        remaining: unit.wait.len(),
+                    },
+                )?;
+                e.heap.local(self.roots, gate.into())?;
+                unit.gate = Some(gate);
+                let root = e.heap.root(gate.into())?;
+                e.heap.retry(|_| Ok(e.module_gates.try_reserve(1)?))?;
+                e.module_gates
+                    .push_within_capacity((rank, root))
+                    .map_err(|_| fault())?;
+                e.heap.frames.pop();
+                e.trunc(base);
+            }
+        }
+        e.module_gates.reverse();
+        for &i in order.iter() {
+            let unit = self.unit(i)?;
+            if let Some(gate) = unit.gate {
+                for &promise in unit.wait.iter() {
+                    e.attach_reaction(promise, Reaction::Module(gate))?;
+                }
+            }
+        }
+        if let Some(promise) = self.unit(0)?.promise {
+            e.module_result = Some(e.heap.root(promise.into())?);
         }
         Ok(())
     }
 }
 
 impl Engine {
+    pub(super) fn release_gates(&mut self, stop: usize) -> Result<(), Termination> {
+        while self
+            .module_gates
+            .last()
+            .is_some_and(|(rank, _)| stop == usize::MAX || *rank >= stop)
+        {
+            let (rank, root) = self.module_gates.pop().ok_or(Fault::Corrupt)?;
+            let value = self.heap.rooted(&root)?;
+            self.heap.unroot(root)?;
+            if rank >= stop {
+                self.abort_module(value.object().ok_or(Fault::Corrupt)?)
+                    .map_err(|_| Termination::Fault(Fault::Corrupt))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn module_ready(
+        &mut self,
+        h: &mut dyn Host,
+        gate: ObjRef,
+        v: Value,
+        rejected: bool,
+    ) -> X<()> {
+        let Class::ModuleWait {
+            owner,
+            promise,
+            remaining,
+            prior,
+        } = self.heap.class_mut(gate)?
+        else {
+            return Err(fault());
+        };
+        if *remaining == 0 {
+            return Ok(());
+        }
+        let (owner, promise) = (*owner, *promise);
+        if rejected {
+            *remaining = 0;
+            self.complete_frame(owner)?;
+            return self.reject_promise(h, promise, v);
+        }
+        // A cancelled scan still owns a suspended continuation.
+        let ready = *remaining == 1;
+        // A synchronous dependency may have thrown while another
+        // branch is still pending. Propagate that first rejection now.
+        let count = prior.len();
+        for i in 0..count {
+            self.charge(h, 1)?;
+            let Class::ModuleWait { prior, .. } = self.heap.class(gate)? else {
+                return Err(fault());
+            };
+            let p = *prior.get(i).ok_or_else(fault)?;
+            match self.heap.class(p)? {
+                Class::Promise(Record::Settled {
+                    value,
+                    rejected: true,
+                }) => {
+                    let reason = *value;
+                    let Class::ModuleWait { remaining, .. } = self.heap.class_mut(gate)? else {
+                        return Err(fault());
+                    };
+                    *remaining = 0;
+                    self.complete_frame(owner)?;
+                    return self.reject_promise(h, promise, reason);
+                }
+                Class::Promise(Record::Settled { .. }) => {}
+                Class::Promise(Record::Pending { .. }) if !ready => {}
+                _ => return Err(fault()),
+            }
+        }
+        let Class::ModuleWait { remaining, .. } = self.heap.class_mut(gate)? else {
+            return Err(fault());
+        };
+        *remaining -= 1;
+        if ready {
+            self.restore_frame(h, owner, 0, NO_REG, Value::UNDEFINED, FIN_NORMAL)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn abort_module(&mut self, gate: ObjRef) -> X<()> {
+        let Class::ModuleWait {
+            owner, remaining, ..
+        } = self.heap.class_mut(gate)?
+        else {
+            return Err(fault());
+        };
+        if *remaining != 0 {
+            *remaining = 0;
+            let owner = *owner;
+            self.abort_continuation(owner)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn module_outcome(&mut self, outcome: Outcome) -> Result<Outcome, Termination> {
+        let Some(root) = self.module_result.take() else {
+            return Ok(outcome);
+        };
+        let promise = self.heap.rooted(&root)?;
+        self.heap.unroot(root)?;
+        if outcome != Outcome::Normal {
+            return Ok(outcome);
+        }
+        let (value, rejected) = match self.heap.class(promise.object().ok_or(Fault::Corrupt)?)? {
+            Class::Promise(Record::Settled { value, rejected }) => (*value, *rejected),
+            Class::Promise(Record::Pending { .. }) => (promise, false),
+            _ => return Err(Fault::Corrupt.into()),
+        };
+        self.heap.set_rooted(&self.result, value)?;
+        Ok(if rejected {
+            Outcome::Threw
+        } else {
+            Outcome::Normal
+        })
+    }
+
     fn module_error(&mut self, s: &'static str) -> Abrupt {
         self.throw(ErrorKind::Syntax, &[Piece::S(s)])
     }
@@ -483,6 +735,8 @@ impl Engine {
 
     /// Link and execute one graph, starting at the loader's entry id.
     /// The loader is borrowed only during linking. Resume as for a script.
+    /// After the job checkpoint, a settled graph yields undefined or
+    /// throws its reason. If still waiting, the result is its promise.
     pub fn run_module(
         &mut self,
         host: &mut dyn Host,

@@ -245,6 +245,12 @@ impl Heap {
         let class = &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class;
         let (pair, len) = match class {
             Class::ModuleRecord | Class::ModuleNamespace => return Ok(()),
+            Class::ModuleWait {
+                owner,
+                promise,
+                prior,
+                ..
+            } => ([(*owner).into(), (*promise).into()], prior.len()),
             Class::ModuleBinding { names, key } => ([(*names).into(), (*key).into()], 0),
             Class::TypedArray(a) => ([a.view.buffer.into(), Value::UNDEFINED], 0),
             Class::DataView(v) => ([v.buffer.into(), Value::UNDEFINED], 0),
@@ -365,6 +371,7 @@ impl Heap {
                 Class::Array { elements, .. } => elements.get(i).copied(),
                 Class::Code(code) => code.consts.get(i).copied(),
                 Class::Collection(table) => table.edge(i),
+                Class::ModuleWait { prior, .. } => prior.get(i).copied().map(Value::from),
                 Class::Bound { args, .. } => args.get(i).copied(),
                 _ => None,
             };

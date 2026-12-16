@@ -308,8 +308,19 @@ temporal dead zone. Import cells refer to the exporting record and
 name. Namespace objects expose these cells as live properties in
 UTF-16 order, reject assignment and allow only compatible
 definitions. Bodies run in depth-first postorder as a resumable
-task. Promise jobs drain after evaluation. Dynamic import and
-evaluation of top-level await are still to come.
+task. Dynamic import is still to come.
+
+A module with top-level await, or one waiting on an asynchronous
+dependency, has a result promise. The traversal records strongly
+connected components. Within a cycle a body waits only on earlier
+dependencies in postorder. Outside it an importer waits on the cycle
+root. An importer parked after its declaration prologue uses the
+same saved register window as an async function. Promise jobs count
+down its dependencies, running its body once on success or passing
+on the first rejection without entering the body. Siblings run
+while another body is waiting. A settled entry yields undefined
+or throws the rejection at the job checkpoint. An entry waiting on
+a future task instead returns its promise.
 
 To come, each with the stage that parses it, refused until then as
 "not supported yet" with its span (`Feature`): `import()`, the
@@ -1342,8 +1353,8 @@ refuses every later task; after a deadline or a cancel it runs the
 next, dropping jobs still queued for the terminated task. The engine
 drains promise jobs before reporting the script's completion. An
 exception escaping a job leaves that completion unchanged. There is
-no host notification of unhandled rejections yet. Host task queues and
-module loading join with the stages that use them.
+no host notification of unhandled rejections yet. The synchronous
+module loader accepts a graph gathered by the host before execution.
 
 A host may retain a completed task's plain function or arrow as a
 `Callback` and invoke it as a new task. It is rooted on its own heap

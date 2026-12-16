@@ -319,6 +319,7 @@ pub struct Handler {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeKind {
     Script,
+    Module,
     /// A function declaration or expression: callable and a constructor.
     Normal,
     Generator,
@@ -359,7 +360,7 @@ impl CodeKind {
         matches!(self, Self::Arrow | Self::AsyncArrow)
     }
     pub fn is_async(self) -> bool {
-        self.async_function() || self.async_generator()
+        self == Self::Module || self.async_function() || self.async_generator()
     }
     pub fn async_function(self) -> bool {
         matches!(self, Self::Async | Self::AsyncArrow | Self::AsyncMethod)
@@ -368,6 +369,7 @@ impl CodeKind {
         !matches!(
             self,
             Self::Script
+                | Self::Module
                 | Self::Arrow
                 | Self::AsyncArrow
                 | Self::Normal

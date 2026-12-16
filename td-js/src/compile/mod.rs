@@ -18,8 +18,6 @@ pub enum CompileError {
     /// A function past `MAX_BYTECODE`, `MAX_REGISTERS`, `MAX_CONSTANTS`
     /// or a table's bound: a SyntaxError.
     TooLarge,
-    /// Syntax the parser takes whose meaning comes with a later stage.
-    Unsupported(&'static str),
     /// An invariant of the compiler found broken: an engine fault.
     Internal,
 }
@@ -29,7 +27,6 @@ impl CompileError {
         match self {
             CompileError::OutOfMemory => "out of memory",
             CompileError::TooLarge => "function too large",
-            CompileError::Unsupported(what) => what,
             CompileError::Internal => "engine fault",
         }
     }
