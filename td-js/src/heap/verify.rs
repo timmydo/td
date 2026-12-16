@@ -106,7 +106,10 @@ impl Heap {
             let Some(env) = self.envs.live_at(index) else {
                 continue;
             };
-            for obj in [env.names, env.method].into_iter().flatten() {
+            for obj in [env.names, env.method, env.with_object]
+                .into_iter()
+                .flatten()
+            {
                 self.live_value(obj.into(), "environment names", index)?;
             }
             if let Some(p) = env.parent {

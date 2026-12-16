@@ -1,5 +1,6 @@
 //! PerformEval and CreateDynamicFunction (§19.2.1, §20.2.1).
 use super::super::natives::Args;
+use super::super::props::Key;
 use super::super::{
     fault, off, oom, Engine, ErrorKind, Host, Piece, Prepared, I, MAX_FRAMES, MAX_NATIVE_DEPTH, X,
 };
@@ -301,6 +302,13 @@ impl Engine {
         a: u32,
         b: u32,
     ) -> X<bool> {
+        let receiver = (op == Op::GetCallee).then_some(b);
+        let read_target = op == Op::GetResolved;
+        let op = if receiver.is_some() || read_target {
+            Op::GetGlobal
+        } else {
+            op
+        };
         let eval = self.frame()?.eval;
         let access = matches!(
             op,
@@ -333,7 +341,7 @@ impl Engine {
         // During an RHS a nested eval can add or delete bindings but the
         // caller's environment chain itself cannot change.
         let mut depth = 0u32;
-        let target = if op == Op::PutResolved {
+        let target = if op == Op::PutResolved || read_target {
             let d = self.reg(base, b)?.as_number().ok_or_else(fault)? as u32;
             if d == 0 {
                 return Ok(false);
@@ -352,13 +360,75 @@ impl Engine {
             if target.is_some_and(|t| t != depth) {
                 continue;
             }
+            if let Some(object) = record.with_object {
+                // Declarations skip object environments. A write or
+                // read through a captured reference skips HasBinding.
+                if !access {
+                    continue;
+                }
+                let k = Key::Prop(key);
+                if target.is_none() {
+                    if !self.has(h, object, k)? {
+                        continue;
+                    }
+                    let list = self.get(h, object.into(), self.sym_key(I::SymUnscopables)?)?;
+                    if list.object().is_some()
+                        && self.rooted(|e| {
+                            e.tpush(list)?;
+                            let blocked = e.get(h, list, k)?;
+                            e.truthy(blocked)
+                        })?
+                    {
+                        continue;
+                    }
+                }
+                match op {
+                    Op::Resolve => self.set_reg(base, a, Value::number(f64::from(depth)))?,
+                    Op::PutResolved | Op::SetGlobal => {
+                        if !self.has(h, object, k)? && self.strict()? {
+                            return Err(self.throw(
+                                ErrorKind::Reference,
+                                &[Piece::S("Binding no longer exists")],
+                            ));
+                        }
+                        self.set(h, object.into(), k, self.reg(base, a)?, self.strict()?)?
+                    }
+                    Op::DeleteGlobal => {
+                        let done = self.delete(h, object.into(), k, false)?;
+                        self.set_reg(base, a, Value::bool(done))?;
+                    }
+                    Op::GetGlobal | Op::TypeofGlobal => {
+                        let v = if self.has(h, object, k)? {
+                            self.get(h, object.into(), k)?
+                        } else if self.strict()? {
+                            return Err(self.throw(
+                                ErrorKind::Reference,
+                                &[Piece::S("Binding no longer exists")],
+                            ));
+                        } else {
+                            Value::UNDEFINED
+                        };
+                        let v = if op == Op::TypeofGlobal {
+                            self.type_of(v)?
+                        } else {
+                            v
+                        };
+                        self.set_reg(base, a, v)?;
+                        if let Some(reg) = receiver {
+                            self.set_reg(base, reg, object.into())?;
+                        }
+                    }
+                    _ => return Err(fault()),
+                }
+                return Ok(true);
+            }
             let names = record.names;
             let entry = match names {
                 Some(o) => self.heap.get_own(o, key)?,
                 None => None,
             };
             if entry.is_none() && target.is_some() {
-                if self.strict()? {
+                if read_target || self.strict()? {
                     return Err(self.throw(
                         ErrorKind::Reference,
                         &[Piece::S("Binding no longer exists")],

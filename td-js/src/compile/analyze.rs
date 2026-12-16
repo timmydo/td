@@ -206,7 +206,9 @@ fn push_children(ast: &Ast, node: NodeId, stack: &mut BudgetVec<Item>) -> R<()> 
             consequent,
             alternate,
         } => kids = [Some(test), Some(consequent), alternate, None],
-        Kind::While { test, body } => kids = [Some(test), Some(body), None, None],
+        Kind::With { object: test, body } | Kind::While { test, body } => {
+            kids = [Some(test), Some(body), None, None]
+        }
         Kind::DoWhile { body, test } => kids = [Some(body), Some(test), None, None],
         Kind::Try {
             block,
@@ -875,12 +877,16 @@ pub(crate) fn analyze(ast: &Ast, root: NodeId, budget: &Budget) -> R<Analysis> {
             units.len() == 9 && units.iter().copied().eq("arguments".encode_utf16())
         })
         .map_or(NONE, |i| i as u32);
-    let dynamic = (0..atoms).any(|i| {
-        ast.atom(crate::ast::Atom(i as u32))
-            .iter()
-            .copied()
-            .eq("eval".encode_utf16())
-    });
+    let dynamic = ast
+        .nodes
+        .iter()
+        .any(|n| matches!(n.kind, Kind::With { .. }))
+        || (0..atoms).any(|i| {
+            ast.atom(crate::ast::Atom(i as u32))
+                .iter()
+                .copied()
+                .eq("eval".encode_utf16())
+        });
     let a = Analysis {
         dynamic,
         funcs: BudgetVec::new(budget).map_err(oom)?,

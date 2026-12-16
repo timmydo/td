@@ -311,6 +311,7 @@ pub struct Symbol {
 pub struct Env {
     pub(crate) names: Option<ObjRef>,
     pub(crate) variable: bool,
+    pub(crate) with_object: Option<ObjRef>,
     pub(crate) method: Option<ObjRef>,
     pub(crate) context: [Option<u32>; 2],
     pub(crate) parent: Option<EnvRef>,
@@ -1258,6 +1259,7 @@ impl Heap {
                     slots,
                     names: None,
                     variable: false,
+                    with_object: None,
                     method: None,
                     context: [None; 2],
                 })

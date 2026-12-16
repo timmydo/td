@@ -157,7 +157,7 @@ U+FEFF and the seventeen Zs space separators.
 ## Parser
 
 The parser takes a Script (§16.1) of the core subset and gives a syntax
-tree: every statement of §14 but `with`;
+tree: every statement of §14;
 ordinary, generator, async and async generator function declarations,
 expressions and methods, ordinary and async arrows with either body,
 and getters and setters in object literals, each with parameters including
@@ -206,7 +206,7 @@ in one, arguments, an index, a template substitution, a block, a
 function body), each prefix operator and pending `new`, the right of
 an assignment, a conditional's branches, each `**` waiting for its
 right operand, an arrow's concise body, and each statement inside
-another (an `if`'s branch, a loop's body, a label's statement, a
+another (an `if`'s branch, a loop or `with` body, a label's statement, a
 `switch` clause). A parse lexes each token once under the goal the
 grammar wants where it stands, and again at most when a `}` turns out
 to close a template substitution, when a `/` was looked at before the
@@ -353,9 +353,9 @@ the same name, preserving conflicts with enclosing lexical names.
 In sloppy code a single `var` identifier in a `for`-`in` head may run
 an initializer before the right operand.
 
-Import attributes and the `with` statement in sloppy code are refused
-as "not supported yet" with their span (`Feature`). A strict
-`with` is always an early syntax error. Direct eval inherits its caller's
+Import attributes are refused as "not supported yet" with their
+span (`Feature`). A strict `with` is always an early syntax error.
+Direct eval inherits its caller's
 strictness, private scope and permissions for `new.target`, `super`
 and `arguments`.
 
@@ -780,7 +780,7 @@ same dispatch resumes returns and outer jumps after a successful
 close.
 
 A script's completion value (§14,
-UpdateEmpty) is kept in one register: `if`, loops, `switch` and `try`
+UpdateEmpty) is kept in one register: `if`, loops, `with`, `switch` and `try`
 set it to `undefined` as they begin and as a `catch` begins, expression
 statements write it, and a `finally` block writes one of its own,
 copied out only when the block ends by `break` or `continue`. A
@@ -1195,7 +1195,8 @@ As built:
 Dynamic compilation (§19.2.1, §20.2.1) asks the host's
 `allow_compile_strings` before compiling. A refusal throws EvalError.
 A direct call requires both the identifier and the intrinsic function.
-A script containing the name `eval` keeps local bindings in environments
+A script containing the name `eval` or a `with` statement keeps
+local bindings in environments
 with private maps from names to slots. Eval declarations use a fresh
 lexical record. In sloppy code variables reach the nearest function
 record or the global object. Closures retain those records. Indirect
@@ -1203,6 +1204,13 @@ eval and constructed functions start at the global environment.
 Assignments in dynamic code save the target's environment depth before
 evaluating the right-hand side. A nested eval can change the names in
 that chain while the active caller retains the same environments.
+
+A sloppy `with` statement pushes an object environment. Name lookup
+checks inherited properties and Symbol.unscopables. An assignment
+or update resolves the environment once. Reads and writes still
+check whether the property exists, even through a proxy. A method
+resolved there uses the object as receiver. Closures and direct
+eval retain access to the object through the environment chain.
 Array and argument spread drain the source iterator into a fresh array,
 one step per loop. A call with spread keeps that array in the call's
 new.target slot until the arguments reach their final registers. The

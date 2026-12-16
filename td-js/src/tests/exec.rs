@@ -708,7 +708,7 @@ const VALIDATED: &str = "
         for (let i = 0; i < 2; i++) { try { if (i) throw i } catch (e) { x += e } finally { x++ } }
         return function inner(b) { return x + b + g };
     }
-    print(outer(1)(2), [1, 2][1], {k: 'v'}.k);
+    print(outer(1)(2), [1, 2][1], {k: 'v'}.k, g);
 ";
 
 /// A breach of the validator's rules: its name, the change, the refusal.
@@ -803,19 +803,21 @@ fn validator_refuses_each_breach() {
         }),
         |e| matches!(e, Invalid::Constant(_)),
     ));
-    cases.push((
-        "name not a string",
-        Box::new(move |p: &mut Program| {
-            p.units[0]
-                .consts
-                .try_push(crate::compile::Const::Number(1.0))
-                .unwrap();
-            let n = p.units[0].consts.len() as u32 - 1;
-            let pc = find(p, 0, Op::GetGlobal);
-            set_operand(&mut p.units[0].ops, pc, 1, n);
-        }),
-        |e| matches!(e, Invalid::Constant(_)),
-    ));
+    for op in [Op::GetGlobal, Op::GetCallee] {
+        cases.push((
+            "name not a string",
+            Box::new(move |p: &mut Program| {
+                p.units[0]
+                    .consts
+                    .try_push(crate::compile::Const::Number(1.0))
+                    .unwrap();
+                let n = p.units[0].consts.len() as u32 - 1;
+                let pc = find(p, 0, op);
+                set_operand(&mut p.units[0].ops, pc, 1, n);
+            }),
+            |e| matches!(e, Invalid::Constant(_)),
+        ));
+    }
     cases.push((
         "jump into an instruction",
         Box::new(move |p: &mut Program| {

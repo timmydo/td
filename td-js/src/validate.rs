@@ -408,7 +408,7 @@ fn validate(program: &Program, index: usize, budget: &Budget) -> V<()> {
                 }
                 s
             }
-            Op::CopyEnv | Op::VariableEnv => {
+            Op::CopyEnv | Op::VariableEnv | Op::WithObject => {
                 if s == ROOT {
                     return Err(Invalid::Environment(pc32));
                 }

@@ -149,10 +149,7 @@ fn use_strict_and_legacy_octal() {
         K::StrictReservedWord
     );
     // A directive-like string in a block is no prologue.
-    assert_eq!(
-        err("{ 'use strict'; with (a) b; }"),
-        K::NotSupported(Feature::With)
-    );
+    ok("{ 'use strict'; with (a) b; }");
     ok("{ 'use strict'; 010; }");
     assert_eq!(err("(eval) => { 'use strict'; }"), K::StrictEvalOrArguments);
     assert_eq!(
@@ -183,12 +180,12 @@ fn strict_delete() {
     assert!(p.is_ok());
 }
 
-// §14.11.1: `with` in strict code; in sloppy code, not parsed yet.
+// §14.11.1 rejects `with` in strict code.
 #[test]
 fn with_statements() {
     assert_eq!(strict("with (a) b;"), K::StrictWith);
     assert_eq!(err("'use strict'; with (a) b;"), K::StrictWith);
-    assert_eq!(err("with (a) b;"), K::NotSupported(Feature::With));
+    ok("with (a) b;");
 }
 
 // §15.1.1, §15.2.1, §15.3.1, §15.4.1: duplicate parameters.
@@ -721,6 +718,8 @@ fn declarations_in_statement_positions() {
     assert_eq!(strict("if (a) function f() {}"), K::FunctionInStatement);
     ok("if (a) ; else function f() {}");
     assert_eq!(err("while (a) function f() {}"), K::FunctionInStatement);
+    assert_eq!(err("with (a) function f() {}"), K::FunctionInStatement);
+    assert_eq!(err("with (a) b: function f() {}"), K::FunctionInStatement);
     assert_eq!(err("for (;;) function f() {}"), K::FunctionInStatement);
     assert_eq!(err("do function f() {} while (0)"), K::FunctionInStatement);
     ok("a: function f() {}");
@@ -789,14 +788,9 @@ fn for_await_heads() {
 // The syntax a later stage parses is refused by name.
 #[test]
 fn refusals_name_their_feature() {
-    for (src, feature) in [
-        ("import('a', {})", Feature::ImportAttributes),
-        ("with (a) b;", Feature::With),
-    ] {
-        let e = parse(src).err().unwrap();
-        assert_eq!(e.kind, K::NotSupported(feature), "{src}");
-        assert!(e.kind.message().ends_with("not supported yet"), "{src}");
-    }
+    let e = parse("import('a', {})").err().unwrap();
+    assert_eq!(e.kind, K::NotSupported(Feature::ImportAttributes));
+    assert!(e.kind.message().ends_with("not supported yet"));
 }
 
 // Every error kind has its own message.
@@ -898,12 +892,6 @@ fn every_error_has_a_message() {
         assert!(!kind.message().is_empty());
         for other in all.iter().skip(i + 1) {
             assert_ne!(kind.message(), other.message(), "{kind:?} {other:?}");
-        }
-    }
-    const FEATURES: &[Feature] = &[Feature::ImportAttributes, Feature::With];
-    for (i, f) in FEATURES.iter().enumerate() {
-        for g in FEATURES.iter().skip(i + 1) {
-            assert_ne!(f.message(), g.message());
         }
     }
 }

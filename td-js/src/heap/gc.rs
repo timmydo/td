@@ -456,7 +456,10 @@ impl Heap {
         let env = self.envs.live_at(index).ok_or(Fault::Corrupt)?;
         let parent = env.parent;
         let len = env.slots.len();
-        for obj in [env.names, env.method].into_iter().flatten() {
+        for obj in [env.names, env.method, env.with_object]
+            .into_iter()
+            .flatten()
+        {
             self.mark_value(obj.into())?
         }
         if let Some(p) = parent {

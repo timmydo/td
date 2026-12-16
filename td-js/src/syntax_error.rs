@@ -119,8 +119,6 @@ pub enum ParseErrorKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Feature {
     ImportAttributes,
-    /// The `with` statement.
-    With,
 }
 
 impl Feature {
@@ -128,7 +126,6 @@ impl Feature {
     pub fn message(self) -> &'static str {
         match self {
             Feature::ImportAttributes => "import attributes are not supported yet",
-            Feature::With => "with statements are not supported yet",
         }
     }
 }

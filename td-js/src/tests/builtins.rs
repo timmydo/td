@@ -1423,3 +1423,72 @@ fn annex_b_statements() {
         ("for(var k=3 in null);print(k)", "3\n"),
     ]);
 }
+
+#[test]
+fn with_statements() {
+    cases(&[
+        ("var f=1;with({}){{function f(){return 3}}}print(typeof f, f())","function 3\n"),
+        (r#"let o={f:2};with(o){eval("var f;{function f(){return 3}}")} print(o.f, f())"#,"2 3\n"),
+        (r#"'use strict'; let calls=0;
+           Object.setPrototypeOf(globalThis,new Proxy({},{
+             has(t,k){return k==='missing' && ++calls>1}, get(){return 4}
+           }));try{missing++}catch(e){print(e.name,calls)}"#,"ReferenceError 1\n"),
+        (
+            r#"let o={x:42,f(){return this.x}};
+            with(o) {
+                print(eval("var f; f()"));
+                print(eval("function f(){return 0}; f?.()"));
+                print(eval("var f;function g(){return f``} g()"));
+            }"#,
+            "42\n42\n42\n",
+        ),
+        (
+            r#"let o={x:1};with(o){try{(function(){'use strict';x=(delete o.x,5)})()}catch(e){print(e.name)}}print(o.x)"#,
+            "ReferenceError\nundefined\n",
+        ),
+        (
+            r#"let queries=0,o=new Proxy({x:3},{has(t,k){queries++;return k in t}});with(o){x++}print(o.x,queries)"#,
+            "4 3\n",
+        ),
+        (
+            "let x=1,o={x:2};with(o){x+=3; print(x);let y=9;print(y)}print(x,o.x)",
+            "5\n9\n1 5\n",
+        ),
+        (
+            "let x=0,f;with({x:7}){f=()=>x}print(f(),x)",
+            "7 0\n",
+        ),
+        (
+            "let x=8;with({x:1,[Symbol.unscopables]:{x:true}}){x++}print(x)",
+            "9\n",
+        ),
+        (
+            "let o={x:4,method(){return this.x}};with(o){print(method(),(method)(),method?.(),eval('method()'))}",
+            "4 4 4 4\n",
+        ),
+        (
+            "let x=0,o={x:4};with(o){x=(delete o.x,11)}print(x,o.x);with(o){print(delete x,typeof x)}",
+            "0 11\ntrue number\n",
+        ),
+        (
+            "let x=5;for(let i=0;i<2;i++){with({x:1}){if(i)break;continue}}print(x);try{with(null){}}catch(e){print(e.name)}",
+            "5\nTypeError\n",
+        ),
+        (
+            "let x=5;with({x:2}){try{throw x}catch(y){print(y)}finally{print(x)}}print(x)",
+            "2\n2\n5\n",
+        ),
+        (
+            "let count=0,o={x:3,get [Symbol.unscopables](){count++;return null}};with(o){x++;x*=2}print(o.x,count)",
+            "8 2\n",
+        ),
+        (
+            "let f;with({x:3}){f=function(){'use strict';return x}}print(f())",
+            "3\n",
+        ),
+        (
+            "function* g(){with({x:4}){yield x;yield ++x}}print(...g())",
+            "4 5\n",
+        ),
+    ]);
+}

@@ -106,6 +106,7 @@ opcodes! {
     SetEnv = [Depth, Slot, Reg],
     PushEnv = [Scope],
     VariableEnv = [],
+    WithObject = [Reg],
     BindName = [Name, LocalSlot, Count],
     /// Link one arguments index to its parameter in the current scope.
     MapArgument = [Count, LocalSlot],
@@ -119,6 +120,8 @@ opcodes! {
     /// Throws TypeError: an assignment to a constant binding.
     ThrowConst = [Name],
     GetGlobal = [Reg, Name],
+    GetCallee = [Reg, Name, Reg],
+    GetResolved = [Reg, Name, Reg],
     SetGlobal = [Reg, Name],
     /// Keep the lexical depth of an assignment target across the RHS.
     Resolve = [Reg, Name],

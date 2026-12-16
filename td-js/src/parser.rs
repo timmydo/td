@@ -596,6 +596,13 @@ pub(crate) enum Frame {
         test: NodeId,
         consequent: NodeId,
     },
+    WithObject {
+        start: u32,
+    },
+    WithBody {
+        start: u32,
+        object: NodeId,
+    },
     WhileTest {
         start: u32,
     },
@@ -710,6 +717,7 @@ impl Frame {
                 | Frame::Labeled { .. }
                 | Frame::IfThen { .. }
                 | Frame::IfElse { .. }
+                | Frame::WithBody { .. }
                 | Frame::WhileBody { .. }
                 | Frame::DoBody { .. }
                 | Frame::ForBody { .. }
@@ -1335,6 +1343,21 @@ impl Parser<'_, '_> {
                     test,
                     consequent,
                     alternate: Some(value),
+                },
+                start,
+            ),
+            Frame::WithObject { start } => {
+                self.expect(Punct::RParen, DIV)?;
+                self.push_frame(Frame::WithBody {
+                    start,
+                    object: value,
+                })?;
+                Ok(Step::Start(Want::Stmt(Place::LabelBody)))
+            }
+            Frame::WithBody { start, object } => self.done(
+                Kind::With {
+                    object,
+                    body: value,
                 },
                 start,
             ),
@@ -3389,7 +3412,13 @@ impl Parser<'_, '_> {
                 if self.strict() {
                     Self::fail(K::StrictWith, t.span)
                 } else {
-                    Err(Self::not_supported(Feature::With, t.span))
+                    self.bump();
+                    self.expect(Punct::LParen, DIV)?;
+                    self.push_frame(Frame::WithObject { start })?;
+                    Ok(Step::Start(Want::Expr {
+                        no_in: false,
+                        cover: false,
+                    }))
                 }
             }
             Word::Debugger => {

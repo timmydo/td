@@ -145,6 +145,8 @@ enum W {
     Bind(u32),
     FreeTo(u32),
     Enter(u32),
+    With(u32),
+    EndWith,
     Exit(u32),
     PushCtl(Ctl),
     PopCtl,

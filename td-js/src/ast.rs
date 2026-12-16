@@ -88,6 +88,10 @@ pub enum Kind {
         right: NodeId,
         body: NodeId,
     },
+    With {
+        object: NodeId,
+        body: NodeId,
+    },
     While {
         test: NodeId,
         body: NodeId,

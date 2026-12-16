@@ -110,6 +110,7 @@ pub(crate) fn dump(p: &Parsed, id: NodeId) -> String {
             dump(p, right),
             dump(p, body)
         ),
+        Kind::With { object, body } => format!("(with {} {})", dump(p, object), dump(p, body)),
         Kind::While { test, body } => format!("(while {} {})", dump(p, test), dump(p, body)),
         Kind::DoWhile { body, test } => format!("(do {} {})", dump(p, body), dump(p, test)),
         Kind::Continue(l) => l.map_or("(continue)".into(), |l| {
@@ -455,6 +456,12 @@ fn stmt(p: &Parsed, id: NodeId, out: &mut String) {
         }
         Kind::While { test, body } => {
             out.push_str("while (");
+            expr(p, test, out);
+            out.push_str(") ");
+            stmt(p, body, out);
+        }
+        Kind::With { object: test, body } => {
+            out.push_str("with (");
             expr(p, test, out);
             out.push_str(") ");
             stmt(p, body, out);

@@ -2137,6 +2137,8 @@ impl Engine {
             | Op::GetElem
             | Op::SetElem
             | Op::GetGlobal
+            | Op::GetCallee
+            | Op::GetResolved
             | Op::SetGlobal
             | Op::Resolve
             | Op::PutResolved
@@ -2199,6 +2201,11 @@ impl Engine {
                     .object()
                     .ok_or_else(fault)?;
                 self.map_argument(obj, a(0)?, a(1)?)?;
+            }
+            Op::WithObject => {
+                let env = self.frame()?.env.ok_or_else(fault)?;
+                let o = self.object_of(self.reg(base, a(0)?)?)?;
+                self.heap.env_mut(env)?.with_object = Some(o);
             }
             Op::VariableEnv | Op::BindName | Op::BindContext => {
                 let env = self.frame()?.env.ok_or_else(fault)?;
@@ -2273,6 +2280,8 @@ impl Engine {
                 ));
             }
             Op::GetGlobal
+            | Op::GetCallee
+            | Op::GetResolved
             | Op::SetGlobal
             | Op::Resolve
             | Op::PutResolved
@@ -2897,8 +2906,13 @@ impl Engine {
     ) -> X<()> {
         let ops: &[u8] = &code.ops;
         let a = |i: usize| operand(ops, at, i).ok_or_else(fault);
+        if op == Op::GetCallee {
+            self.set_reg(base, a(2)?, Value::UNDEFINED)?;
+        }
         let name_at = match op {
             Op::GetGlobal
+            | Op::GetCallee
+            | Op::GetResolved
             | Op::TypeofGlobal
             | Op::DeleteGlobal
             | Op::SetGlobal
@@ -2923,7 +2937,7 @@ impl Engine {
                 op,
                 key,
                 a(0)?,
-                if op == Op::PutResolved {
+                if matches!(op, Op::PutResolved | Op::GetCallee | Op::GetResolved) {
                     a(2)?
                 } else if matches!(op, Op::DeclLex | Op::DeclFunc) {
                     a(1)?
@@ -2934,6 +2948,11 @@ impl Engine {
         {
             return Ok(());
         }
+        let op = if op == Op::GetCallee {
+            Op::GetGlobal
+        } else {
+            op
+        };
         let eval = self.frame()?.eval.is_some();
         let decl_attrs = Attrs::new(
             Attrs::WRITABLE | Attrs::ENUMERABLE | if eval { Attrs::CONFIGURABLE } else { 0 },
@@ -2982,7 +3001,10 @@ impl Engine {
         };
         let gkey = Key::Prop(key);
         match op {
-            Op::GetGlobal | Op::TypeofGlobal => {
+            Op::GetGlobal | Op::TypeofGlobal | Op::GetResolved => {
+                if op == Op::GetResolved && self.reg(base, a(2)?)?.as_number() == Some(-1.0) {
+                    return Err(undeclared(self));
+                }
                 let v = match lexical {
                     Some((v, _)) if v == Value::HOLE => return Err(tdz(self)),
                     Some((v, _)) => Some(v),
@@ -2995,8 +3017,8 @@ impl Engine {
                     }
                 };
                 let r = match (op, v) {
-                    (Op::GetGlobal, Some(v)) => v,
-                    (Op::GetGlobal, None) => return Err(undeclared(self)),
+                    (Op::GetGlobal | Op::GetResolved, Some(v)) => v,
+                    (Op::GetGlobal | Op::GetResolved, None) => return Err(undeclared(self)),
                     (_, Some(v)) => self.type_of(v)?,
                     (_, None) => self.intr(I::Undefined)?,
                 };

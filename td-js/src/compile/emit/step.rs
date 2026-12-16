@@ -165,6 +165,21 @@ impl Emitter<'_> {
             W::Bind(l) => self.bind_now(l)?,
             W::FreeTo(r) => self.next_reg = r,
             W::Enter(s) => self.enter(s)?,
+            W::With(value) => {
+                self.push_env(0)?;
+                self.op(Op::WithObject, &[value])?;
+                push(
+                    &mut self.ctl,
+                    Ctl {
+                        kind: CtlKind::Scope,
+                        labels: (0, 0),
+                    },
+                )?;
+            }
+            W::EndWith => {
+                self.ctl.pop().ok_or(CompileError::Internal)?;
+                self.pop_env()?;
+            }
             W::Exit(s) => self.exit(s)?,
             W::PushCtl(c) => push(&mut self.ctl, c)?,
             W::PopCtl => {
@@ -335,7 +350,7 @@ impl Emitter<'_> {
                             .bindings
                             .get(annexb as usize)
                             .ok_or(CompileError::Internal)?;
-                        let (annex, atom) = (var.annex, var.atom);
+                        let (annex, atom) = (var.annex || var.kind == BindKind::Global, var.atom);
                         let t = self.temp()?;
                         self.load(b, NONE, t)?;
                         if annex {
@@ -373,6 +388,15 @@ impl Emitter<'_> {
                     self.add(W::Stmt(a))?;
                 }
                 self.add(W::Bind(end))?;
+            }
+            Kind::With { object, body } => {
+                self.undef_completion()?;
+                let t = self.temp()?;
+                self.add(W::Expr(object, t))?;
+                self.add(W::With(t))?;
+                self.add(W::FreeTo(t))?;
+                self.add(W::Stmt(body))?;
+                self.add(W::EndWith)?;
             }
             Kind::While { test, body } => {
                 self.undef_completion()?;
@@ -1523,6 +1547,16 @@ impl Emitter<'_> {
                 let c = bare(ast, callee)?;
                 match kind(ast, c)? {
                     Kind::Super => self.add_op(Op::SuperCtor, &[call])?,
+                    Kind::Identifier(atom)
+                        if self.an.dynamic
+                            || matches!(
+                                self.binding_kind(self.node_ref(c)?)?,
+                                None | Some(BindKind::Global)
+                            ) =>
+                    {
+                        let k = self.atom(atom.0)?;
+                        self.add_op(Op::GetCallee, &[call, k, call + 1])?;
+                    }
                     _ if self.special_get(c, call, Some(call + 1))? => {}
                     Kind::Member {
                         object,
@@ -1736,7 +1770,11 @@ impl Emitter<'_> {
                 let old = self.temp()?;
                 let new = self.temp()?;
                 let target = self.resolve_store(b, atom.0)?;
-                self.load(b, atom.0, old)?;
+                if let Some((name, depth)) = target {
+                    self.op(Op::GetResolved, &[old, name, depth])?;
+                } else {
+                    self.load(b, atom.0, old)?;
+                }
                 self.op(Op::ToNumeric, &[old, old])?;
                 self.op(step, &[new, old])?;
                 if let Some((name, depth)) = target {
@@ -1806,16 +1844,31 @@ impl Emitter<'_> {
                 if (op == AssignOp::Assign || logical.is_some()) && t == target {
                     self.hint(value, 0, NameSrc::Atom(atom.0))?;
                 }
-                let store = self.prepare_store(b, atom.0, dst, false)?;
+                let resolved = self.resolve_store(b, atom.0)?;
+                let store = if let Some((name, depth)) = resolved {
+                    Self::op3(Op::PutResolved, &[dst, name, depth])
+                } else {
+                    W::Store {
+                        b,
+                        atom: atom.0,
+                        src: dst,
+                        init: false,
+                    }
+                };
+                if logical.is_some() || arith.is_some() {
+                    if let Some((name, depth)) = resolved {
+                        self.op(Op::GetResolved, &[dst, name, depth])?;
+                    } else {
+                        self.load(b, atom.0, dst)?;
+                    }
+                }
                 if let Some(jump) = logical {
                     let end = self.label()?;
-                    self.load(b, atom.0, dst)?;
                     self.add_op(jump, &[dst, end])?;
                     self.add(W::Expr(value, dst))?;
                     self.add(store)?;
                     self.add(W::Bind(end))?;
                 } else if let Some(o) = arith {
-                    self.load(b, atom.0, dst)?;
                     let v = self.temp()?;
                     self.add(W::Expr(value, v))?;
                     self.add_op(o, &[dst, dst, v])?;
