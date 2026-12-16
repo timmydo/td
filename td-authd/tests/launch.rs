@@ -149,6 +149,7 @@ fn the_caller_can_only_start_poll_or_keep_the_channel_alive() {
     assert_eq!(request(&[8]).unwrap(), Request::Start(Program::Editor));
     assert_eq!(request(&[9]).unwrap(), Request::Start(Program::Photo));
     assert_eq!(request(&[0x0a]).unwrap(), Request::Start(Program::Review));
+    assert_eq!(request(&[0x34]).unwrap(), Request::Start(Program::Builder));
     assert_eq!(request(&[0x0b]).unwrap(), Request::Start(Program::Dua));
     assert_eq!(request(&[0x0c]).unwrap(), Request::Start(Program::Agent));
     assert_eq!(request(&[0x30]).unwrap(), Request::Start(Program::Mixer));
@@ -189,6 +190,7 @@ fn the_caller_can_only_start_poll_or_keep_the_channel_alive() {
         vec![8, 0],
         vec![9, 0],
         vec![0x0a, 0],
+        vec![0x34, 0],
         vec![0x0b, 0],
         vec![0x0c, 0],
         vec![0x0d],
@@ -881,6 +883,7 @@ fn every_selection_literal_names_its_program_back() {
         Program::Editor,
         Program::Photo,
         Program::Review,
+        Program::Builder,
         Program::Dua,
         Program::Agent,
         Program::Software,
@@ -919,6 +922,12 @@ fn desktop_programs_exec_fixed_binaries_from_the_validated_home() {
             "review",
             "/bin/td-review",
             &["--choose-repo"][..],
+        ),
+        (
+            Program::Builder,
+            "builder",
+            "/bin/td-review",
+            &["--builder"][..],
         ),
         (Program::Dua, "dua", "/bin/td-dua", none),
         (Program::Agent, "agent", "/bin/td-agent", none),
@@ -1000,6 +1009,7 @@ fn only_launches_placed_in_the_account_require_the_primary_account() {
         Program::Editor,
         Program::Photo,
         Program::Review,
+        Program::Builder,
         Program::Dua,
         Program::Agent,
         Program::Software,

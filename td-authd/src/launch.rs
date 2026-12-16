@@ -356,6 +356,7 @@ fn terminal_command(
         | Program::Editor
         | Program::Photo
         | Program::Review
+        | Program::Builder
         | Program::Dua
         | Program::Agent
         | Program::Mixer
@@ -433,7 +434,7 @@ fn terminal_arguments(
     arguments: &[String],
 ) -> Result<(u32, &str, u64, Program, Option<&str>), String> {
     const USAGE: &str = "terminal-exec requires UID GENERATION HANDLE \
-                         [task|taskmgr|editor|photo|review|dua|agent|mixer|software [APP]]";
+                         [task|taskmgr|editor|photo|review|builder|dua|agent|mixer|software [APP]]";
     let (uid, generation, handle, terminal, select) = match arguments {
         [uid, generation, handle] => (uid, generation, handle, Some(Program::Home), None),
         [uid, generation, handle, literal] => (
@@ -810,6 +811,7 @@ enum Program {
     Editor,
     Photo,
     Review,
+    Builder,
     Dua,
     Agent,
     Software,
@@ -834,6 +836,7 @@ impl Program {
             Self::Editor => Some("editor"),
             Self::Photo => Some("photo"),
             Self::Review => Some("review"),
+            Self::Builder => Some("builder"),
             Self::Dua => Some("dua"),
             Self::Agent => Some("agent"),
             Self::Software => Some("software"),
@@ -851,6 +854,7 @@ impl Program {
             "editor" => Self::Editor,
             "photo" => Self::Photo,
             "review" => Self::Review,
+            "builder" => Self::Builder,
             "dua" => Self::Dua,
             "agent" => Self::Agent,
             "software" => Self::Software,
@@ -866,7 +870,7 @@ impl Program {
             Self::TaskManager => Some("/bin/td-taskmgr"),
             Self::Editor => Some("/bin/td-editor"),
             Self::Photo => Some("/bin/td-photo"),
-            Self::Review => Some("/bin/td-review"),
+            Self::Review | Self::Builder => Some("/bin/td-review"),
             Self::Dua => Some("/bin/td-dua"),
             Self::Agent => Some("/bin/td-agent"),
             Self::Software => Some("/bin/td-software"),
@@ -875,10 +879,10 @@ impl Program {
         }
     }
 
-    /// The fixed arguments a desktop program is started with: none, but
-    /// the review window's choice of repository, which it makes itself.
+    /// Only td-review takes a mode argument. Neither mode takes a path.
     fn desktop_arguments(self) -> &'static [&'static str] {
         match self {
+            Self::Builder => &["--builder"],
             Self::Review => &["--choose-repo"],
             Self::Home
             | Self::Sandbox
@@ -915,6 +919,7 @@ impl Program {
             | Self::TaskManager
             | Self::Editor
             | Self::Photo
+            | Self::Builder
             | Self::Review
             | Self::Dua
             | Self::Mixer => Vec::new(),
@@ -927,7 +932,9 @@ impl Program {
     /// sound panel have no files to open.
     fn starts_in_account_home(self) -> bool {
         match self {
-            Self::Editor | Self::Photo | Self::Review | Self::Dua | Self::Agent => true,
+            Self::Editor | Self::Photo | Self::Review | Self::Builder | Self::Dua | Self::Agent => {
+                true
+            }
             Self::Home
             | Self::Sandbox
             | Self::Task
@@ -951,6 +958,7 @@ fn request(bytes: &[u8]) -> Result<Request, String> {
         [8] => Ok(Request::Start(Program::Editor)),
         [9] => Ok(Request::Start(Program::Photo)),
         [0x0a] => Ok(Request::Start(Program::Review)),
+        [0x34] => Ok(Request::Start(Program::Builder)),
         [0x0b] => Ok(Request::Start(Program::Dua)),
         [0x0c] => Ok(Request::Start(Program::Agent)),
         [0x0d, name @ ..] if !name.is_empty() => {

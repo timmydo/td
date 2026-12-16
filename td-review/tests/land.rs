@@ -3398,6 +3398,22 @@ fn the_landed_sweep_keeps_a_rolling_branch() -> Res<()> {
     Ok(())
 }
 
+#[test]
+fn builder_requires_a_standalone_launch() -> Res<()> {
+    let help = Command::new(BIN).args(["--builder", "--help"]).output()?;
+    assert!(help.status.success() && String::from_utf8_lossy(&help.stdout).contains("--builder"));
+    for args in [
+        &["--builder=yes"][..],
+        &["--list", "--builder"],
+        &["--builder", "-C", "."],
+    ] {
+        let error = Command::new(BIN).args(args).output()?;
+        assert_eq!(error.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&error.stderr).contains("--builder"));
+    }
+    Ok(())
+}
+
 /// `--choose-repo` picks the work tree in a window, so it refuses what would
 /// name one or skip the window before it runs anything.
 #[test]

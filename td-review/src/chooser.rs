@@ -740,6 +740,15 @@ impl<T> Handler for Window<T> {
     }
 }
 
+pub(crate) fn display_stream(
+    socket: Option<std::ffi::OsString>,
+    display: Option<std::ffi::OsString>,
+) -> io::Result<std::os::unix::net::UnixStream> {
+    let endpoint = td_ui::wayland::endpoint(socket, display, std::env::var_os("XDG_RUNTIME_DIR"))
+        .map_err(io::Error::other)?;
+    td_ui::wayland::connect(endpoint).map_err(io::Error::other)
+}
+
 /// Opens the chooser on the compositor the environment names and returns
 /// what `open` made of the folder chosen, or none when the window was
 /// closed without one. `file` is the saved list, for a Delete; `warning`
@@ -761,9 +770,7 @@ pub fn run<T>(
             "--choose-repo needs WAYLAND_DISPLAY: the one connection WAYLAND_SOCKET names is the review window's",
         ));
     }
-    let endpoint = td_ui::wayland::endpoint(None, display, std::env::var_os("XDG_RUNTIME_DIR"))
-        .map_err(io::Error::other)?;
-    let stream = td_ui::wayland::connect(endpoint).map_err(io::Error::other)?;
+    let stream = display_stream(None, display)?;
     let scale = td_ui::raster::Scale::new(1).map_err(|e| io::Error::other(e.to_string()))?;
     let surface = Surface::new(
         td_ui::window::DEFAULT_WIDTH,

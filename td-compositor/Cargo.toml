@@ -8,6 +8,9 @@ license = "MIT"
 # How builder/src/affected.rs gates this crate; absent keys take the defaults.
 [package.metadata.td-gate]
 clippy-all-targets = true
+# Concurrent full-surface raster fixtures share the test process data cap.
+test-args = "--test-threads=4"
+gate-test-args = "-- --test-threads=4"
 
 [[bin]]
 name = "td-compositor"

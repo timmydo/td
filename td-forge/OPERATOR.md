@@ -479,6 +479,13 @@ followed by active or interrupted assignments. Zero means no saved
 profile. `worker disable` preserves the configuration for reuse.
 Re-enroll any worker configured before saved profiles were available.
 
+On the td desktop open **Build Worker** from the local launcher or run
+`td-review --builder`. The window refreshes about every two seconds.
+After setup, click the action or press Return to enable or disable the
+worker. Esc closes the window without changing the service. A running
+service can still be waiting to connect. Use `td-forge worker status`
+to see full job IDs, including any interrupted assignments.
+
 For manual enrollment, use the prepared inputs described above instead.
 This form saves the profile and enables it immediately.
 

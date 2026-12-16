@@ -9,6 +9,7 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 mod app;
+mod builder;
 mod chooser;
 mod cleanup;
 mod git;
@@ -37,6 +38,7 @@ usage: td-review [options]
 
 options:
   -C, --repo <path>   work tree to operate on (default: current directory)
+      --builder       control the local forge worker (use alone)
       --choose-repo   open a window to choose the work tree first: the
                       repositories the window opened before, most recent
                       first, then a folder browser. Each one the window
@@ -81,6 +83,7 @@ keys (window; it opens on $WAYLAND_DISPLAY):
 ";
 
 struct Args {
+    builder: bool,
     /// The work tree `-C` named; the current directory when none did.
     repo: Option<PathBuf>,
     choose_repo: bool,
@@ -101,6 +104,7 @@ struct Args {
 
 fn parse_args() -> Result<Option<Args>, String> {
     let mut args = Args {
+        builder: false,
         repo: None,
         choose_repo: false,
         base: "main".to_string(),
@@ -137,6 +141,10 @@ fn parse_args() -> Result<Option<Args>, String> {
         match flag.as_str() {
             "-h" | "--help" => return Ok(None),
             "-C" | "--repo" => args.repo = Some(PathBuf::from(value("a path")?)),
+            "--builder" => {
+                bare()?;
+                args.builder = true;
+            }
             "--choose-repo" => {
                 bare()?;
                 args.choose_repo = true
@@ -178,6 +186,10 @@ fn parse_args() -> Result<Option<Args>, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+    if args.builder && env::args_os().len() != 2 {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        return Err(td_alloc::string_in(&admission, "use --builder alone").unwrap_or_default());
+    }
     Ok(Some(args))
 }
 
@@ -193,6 +205,7 @@ fn main() -> ExitCode {
 
 fn start() -> io::Result<ExitCode> {
     match parse_args() {
+        Ok(Some(args)) if args.builder => builder::run().map(|()| ExitCode::SUCCESS),
         Ok(Some(args)) => run(args),
         Ok(None) => {
             let mut out = io::stdout().lock();

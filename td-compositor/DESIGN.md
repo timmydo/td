@@ -3790,12 +3790,13 @@ that root's installed set says is installed, sorted by display name and
 labelled with it uppercased, its search text the display name, the row's
 terms and the registry name. The desktop programs are system tools the
 image ships beside the terminal: Software, Task Manager, Sound, Text
-Editor, Photos, Code Review, Disk Usage and Coding Agent issue fixed
-private requests 22, 07, 30, 08, 09, 0a, 0b and 0c, and run with the
+Editor, Photos, Code Review, Build Worker, Disk Usage and Coding Agent issue
+fixed private requests 22, 07, 30, 08, 09, 0a, 34, 0b and 0c, and run with the
 human credentials described in td-authd/DESIGN.md (the task manager with
 its system PID view). No request carries a path; Code Review's fixed
 `--choose-repo`, added by the authority, has td-review ask which
-repository, for the reason td-authd/DESIGN.md gives. Password Notebook,
+repository, for the reason td-authd/DESIGN.md gives. Build Worker opens
+the local worker controls with `--builder` only. Password Notebook,
 last of them, issues the secret session's request 28 instead, and root
 starts td-pass and its vault service itself (td-pass/DESIGN.md, "Trusted
 td backend"); its `a8 01`, that root could not open one, is reported

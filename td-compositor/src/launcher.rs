@@ -51,6 +51,7 @@ pub enum LaunchRequest {
     Editor,
     Photo,
     Review,
+    Builder,
     Dua,
     Agent,
     Software,
@@ -84,6 +85,7 @@ impl LaunchRequest {
             Self::Editor => Some(crate::authority::Program::Editor),
             Self::Photo => Some(crate::authority::Program::Photo),
             Self::Review => Some(crate::authority::Program::Review),
+            Self::Builder => Some(crate::authority::Program::Builder),
             Self::Dua => Some(crate::authority::Program::Dua),
             Self::Agent => Some(crate::authority::Program::Agent),
             Self::Software => Some(crate::authority::Program::Software),
@@ -156,6 +158,11 @@ const AUTHORITY_ENTRIES: &[Entry] = &[
         label: "CODE REVIEW",
         search: "code review git branch repository land merge",
         request: Some(LaunchRequest::Review),
+    },
+    Entry {
+        label: "BUILD WORKER",
+        search: "build worker builder forge jobs slots",
+        request: Some(LaunchRequest::Builder),
     },
     Entry {
         label: "DISK USAGE",
@@ -1062,6 +1069,7 @@ pub(crate) fn launch_command(
         | LaunchRequest::Editor
         | LaunchRequest::Photo
         | LaunchRequest::Review
+        | LaunchRequest::Builder
         | LaunchRequest::Dua
         | LaunchRequest::Agent
         | LaunchRequest::Software
@@ -1954,6 +1962,7 @@ mod authority_entry_tests {
         "TEXT EDITOR",
         "PHOTOS",
         "CODE REVIEW",
+        "BUILD WORKER",
         "DISK USAGE",
         "CODING AGENT",
         "PASSWORD NOTEBOOK",
@@ -2117,6 +2126,7 @@ mod authority_entry_tests {
                 | (LaunchRequest::Editor, Some(Program::Editor))
                 | (LaunchRequest::Photo, Some(Program::Photo))
                 | (LaunchRequest::Review, Some(Program::Review))
+                | (LaunchRequest::Builder, Some(Program::Builder))
                 | (LaunchRequest::Dua, Some(Program::Dua))
                 | (LaunchRequest::Agent, Some(Program::Agent))
                 | (LaunchRequest::Software, Some(Program::Software))
@@ -2140,6 +2150,7 @@ mod authority_entry_tests {
             ("editor", "TEXT EDITOR", LaunchRequest::Editor),
             ("picture", "PHOTOS", LaunchRequest::Photo),
             ("git", "CODE REVIEW", LaunchRequest::Review),
+            ("builder", "BUILD WORKER", LaunchRequest::Builder),
             ("storage", "DISK USAGE", LaunchRequest::Dua),
             ("coding", "CODING AGENT", LaunchRequest::Agent),
             ("flathub", "SOFTWARE", LaunchRequest::Software),
@@ -2351,6 +2362,7 @@ mod authority_entry_tests {
             LaunchRequest::Editor,
             LaunchRequest::Photo,
             LaunchRequest::Review,
+            LaunchRequest::Builder,
             LaunchRequest::Dua,
             LaunchRequest::Agent,
             LaunchRequest::Software,

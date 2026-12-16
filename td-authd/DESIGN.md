@@ -1475,8 +1475,8 @@ account home, derived through the shared primary-account reader as the
 task terminal's worktree is, so its file dialogs begin there rather than
 at `/`. No request carries a path, file or argument.
 
-Request `0a` is the same shape for td-review, the one desktop program
-with a fixed argument: it execs `/bin/td-review --choose-repo` from the
+Request `0a` is the same shape for td-review. It execs
+`/bin/td-review --choose-repo` from the
 verified account home. Every repository td-review could open lies under
 the human's `src`, and git honours a repository's own configuration
 (hooks, fsmonitor, ssh command). This document earlier gave td-review no
@@ -1502,6 +1502,13 @@ configuration to run. It differs from a terminal start in its
 environment, td-login's alone: no ssh agent, `LANG` or
 `XDG_CONFIG_HOME`, and standard streams on `/dev/null`, so a push that
 needs an agent fails from the card where a terminal's may not.
+
+Request `34` opens `/bin/td-review --builder` in the verified account
+home. This local window bypasses repository discovery. It runs
+`/bin/td-forge worker summary` as the human. A local action requests
+`worker enable` or `worker disable` using the human's existing profile.
+Enrollment and interrupted job recovery stay in the terminal. The
+launcher request carries no arguments and cannot itself enable work.
 
 Request `0b` is the same shape as `08` and `09` for td-dua, the disk
 usage analyzer: it execs `/bin/td-dua` with no arguments from the
