@@ -448,7 +448,12 @@ impl Engine {
         Ok(())
     }
 
-    fn promise_species(&mut self, h: &mut dyn Host, v: Value) -> X<Value> {
+    pub(super) fn species_constructor(
+        &mut self,
+        h: &mut dyn Host,
+        v: Value,
+        default: I,
+    ) -> X<Value> {
         let c = self.get(h, v, self.intr_key(I::Constructor)?)?;
         if !c.is_undefined() {
             if c.object().is_none() {
@@ -459,12 +464,12 @@ impl Engine {
             if !s.is_undefined() && !s.is_null() {
                 self.tpush(s)?;
                 if !self.constructor(h, s)? {
-                    return Err(self.type_error("Promise species is not a constructor"));
+                    return Err(self.type_error("Species is not a constructor"));
                 }
                 return Ok(s);
             }
         }
-        self.intr(I::PromiseCtor)
+        self.intr(default)
     }
 
     pub(crate) fn intrinsic_promise_resolve(
@@ -564,7 +569,7 @@ impl Engine {
                 let Some(p) = self.promise_object(this)? else {
                     return Err(self.type_error("Expected a Promise"));
                 };
-                let c = self.promise_species(h, this)?;
+                let c = self.species_constructor(h, this, I::PromiseCtor)?;
                 let cap = self.capability(h, c)?;
                 self.attach_reaction(
                     p,
@@ -583,7 +588,7 @@ impl Engine {
                 if this.object().is_none() {
                     return Err(self.type_error("Expected an object"));
                 }
-                let constructor = self.promise_species(h, this)?;
+                let constructor = self.species_constructor(h, this, I::PromiseCtor)?;
                 if !self.callable(x)? {
                     return self.invoke_then(h, this, &[x, x]);
                 }

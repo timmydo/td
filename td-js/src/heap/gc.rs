@@ -241,7 +241,10 @@ impl Heap {
     fn trace_class(&mut self, index: u32) -> Result<(), Termination> {
         let class = &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class;
         let (pair, len) = match class {
-            Class::Ordinary | Class::Native(_) | Class::Error => return Ok(()),
+            Class::DataView(v) => ([v.buffer.into(), Value::UNDEFINED], 0),
+            Class::ArrayBuffer(_) | Class::Ordinary | Class::Native(_) | Class::Error => {
+                return Ok(())
+            }
             Class::Proxy {
                 target, handler, ..
             } => (

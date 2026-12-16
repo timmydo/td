@@ -10,7 +10,7 @@ const MAX: u64 = (1 << 53) - 1;
 fn number(i: u64) -> Value {
     Value::number(i as f64)
 }
-fn relative(v: f64, len: u64) -> u64 {
+pub(super) fn relative(v: f64, len: u64) -> u64 {
     if v < 0.0 {
         len.saturating_sub((-v) as u64)
     } else {

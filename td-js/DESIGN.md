@@ -311,8 +311,8 @@ its kind and is checked against it: objects, strings, symbols, shapes
 and environments; `BigInt` digits join with the stage that makes them.
 The object arena holds ordinary objects, functions (a closure holding
 its environment and its code; a built-in, its number), arrays, array
-and string iterators, maps and sets and their iterators, proxies and
-revokers, promises and their resolving functions, and the
+and string iterators, maps and sets and their iterators, ArrayBuffers
+and DataViews, proxies and revokers, promises and their resolving functions, and the
 engine's hidden objects no script value ever names: a function's
 compiled code, immutable once made and shared by its closures; an
 accessor property's getter and setter; a `for`-`in` enumeration's
@@ -416,6 +416,16 @@ increasing serial number, preserved through compaction and never reused
 on clear. An iterator or `forEach` resumes at the next serial, by direct
 offset where contiguous and binary search otherwise. WeakMap and
 WeakSet share this table with the serial word available for marking.
+
+An ArrayBuffer owns a budgeted byte vector. A detached buffer has
+no vector. The optional maximum of a resizable buffer reserves no
+storage. Growth reserves before writing and zeroes the new range,
+restoring the original length if interrupted. Shrinking keeps capacity
+for reuse. Transfer moves an exactly sized allocation or builds a
+fresh one before detaching the source. A view holds a traced
+reference to the buffer, a byte
+offset and either a fixed byte length or a length tracked to the end
+of the buffer. It computes bounds afresh after any coercion.
 
 A page's heap is held to a script child of the page's td-alloc budget
 (td-web/DESIGN.md §10, "Memory"; below, "Memory"): every arena, string,
@@ -964,6 +974,14 @@ As built:
   resolving an unfinished `next` or `throw` value closes the source
   while preserving the rejection. A missing `throw` closes the source
   and rejects with TypeError if closing succeeds.
+- **ArrayBuffer and DataView** (§25). Fixed and resizable buffers
+  support `isView`, slicing with species construction, resizing and
+  transfer. DataView reads and writes the Number element types in
+  either byte order at unaligned offsets. The pinned suite's extensions
+  include immutable buffers, the detached getter, half precision
+  (also `Math.f16round`) and zero byte offset and length for an
+  out-of-bounds view. Element access on such a view throws TypeError.
+  BigInt accessors join with BigInt.
 - **Map and Set** (§24.1–2). Their constructors cache the receiver's
   adder before obtaining the iterator and close on entry or adder
   errors. Both provide size, insertion, membership, deletion, clearing,
@@ -1069,7 +1087,7 @@ As built: `FUEL_PLAIN` (1), a property or global access, `in` or
 `instanceof` `FUEL_PROPERTY` (2), an instruction that allocates an
 object, closure or environment `FUEL_ALLOC` (4), a call, `new` or iterator operation
 `FUEL_CALL` (16), and a backward jump `FUEL_BACK_EDGE` (4) more;
-a built-in charges one for each element, key or code unit it visits
+a built-in charges one for each element, key, byte or code unit it visits
 ("Built-ins").
 The interpreter checks fuel at every backward jump, call and iterator
 operation, before charging it, and at every exception handler entered at or
@@ -1863,8 +1881,8 @@ do (td-html/DESIGN.md, "Test contract and work order").
   and ledger structure without the corpus.
   Only the test build loads the corpus (TRUST.md, "Pinned upstream
   data"). Its host supplies `print`, `$262.global`, `$262.evalScript`
-  and `$262.gc`. Buffer detachment rejects non-buffers until typed
-  arrays land. The async harness reports `$DONE` through print.
+  and `$262.gc`. `$262.detachArrayBuffer` detaches mutable ArrayBuffers
+  and rejects other receivers. The async harness reports `$DONE` through print.
   The runner checks for one successful async completion after the
   promise queue drains. It accounts for modules separately. It skips
   `intl402`, `staging` and the features excluded in "Scope". Each file and mode

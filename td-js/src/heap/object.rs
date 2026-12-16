@@ -94,6 +94,8 @@ pub enum Class {
         constructible: bool,
     },
     Revoker(Option<ObjRef>),
+    ArrayBuffer(super::binary::Buffer),
+    DataView(super::binary::View),
     Collection(super::collection::Collection),
     CollectionIterator {
         target: Value,
@@ -536,6 +538,7 @@ impl Heap {
                 *first = Edge::Value(*get);
                 *second = Edge::Value(*set);
             }
+            Class::DataView(view) => *first = Edge::Value(view.buffer.into()),
             Class::CollectionIterator { target, .. }
             | Class::ForIn { target, .. }
             | Class::Iterator { target, .. } => *first = Edge::Value(*target),

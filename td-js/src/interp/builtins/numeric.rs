@@ -136,6 +136,7 @@ impl Engine {
             MathExp => m::exp(x),
             MathExpm1 => m::expm1(x),
             MathFloor => m::floor(x),
+            MathF16round => super::binary::half_number(super::binary::half_bits(x)),
             MathFround => f64::from(x as f32),
             MathImul => f64::from(to_int32(x).wrapping_mul(to_int32(self.number_of(h, second)?))),
             MathLog => m::ln(x),

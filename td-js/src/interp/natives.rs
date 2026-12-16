@@ -141,6 +141,41 @@ natives! {
     ProxyCtor = "Proxy", 2, true;
     ProxyRevocable = "revocable", 2, false;
     ProxyRevoke = "", 0, false;
+    ArrayBufferCtor = "ArrayBuffer", 1, true;
+    DataViewCtor = "DataView", 1, true;
+    BufferIsView = "isView", 1, false;
+    BufferResize = "resize", 1, false;
+    BufferSlice = "slice", 2, false;
+    BufferSliceImmutable = "sliceToImmutable", 2, false;
+    BufferTransfer = "transfer", 0, false;
+    BufferTransferFixed = "transferToFixedLength", 0, false;
+    BufferTransferImmutable = "transferToImmutable", 0, false;
+    BufferByteLength = "get byteLength", 0, false;
+    BufferDetached = "get detached", 0, false;
+    BufferImmutable = "get immutable", 0, false;
+    BufferMaxByteLength = "get maxByteLength", 0, false;
+    BufferResizable = "get resizable", 0, false;
+    ViewBuffer = "get buffer", 0, false;
+    ViewByteLength = "get byteLength", 0, false;
+    ViewByteOffset = "get byteOffset", 0, false;
+    ViewGetInt8 = "getInt8", 1, false;
+    ViewSetInt8 = "setInt8", 2, false;
+    ViewGetUint8 = "getUint8", 1, false;
+    ViewSetUint8 = "setUint8", 2, false;
+    ViewGetInt16 = "getInt16", 1, false;
+    ViewSetInt16 = "setInt16", 2, false;
+    ViewGetUint16 = "getUint16", 1, false;
+    ViewSetUint16 = "setUint16", 2, false;
+    ViewGetInt32 = "getInt32", 1, false;
+    ViewSetInt32 = "setInt32", 2, false;
+    ViewGetUint32 = "getUint32", 1, false;
+    ViewSetUint32 = "setUint32", 2, false;
+    ViewGetFloat16 = "getFloat16", 1, false;
+    ViewSetFloat16 = "setFloat16", 2, false;
+    ViewGetFloat32 = "getFloat32", 1, false;
+    ViewSetFloat32 = "setFloat32", 2, false;
+    ViewGetFloat64 = "getFloat64", 1, false;
+    ViewSetFloat64 = "setFloat64", 2, false;
     MapCtor = "Map", 0, true;
     MapNext = "next", 0, false;
     MapSize = "get size", 0, false;
@@ -234,6 +269,7 @@ natives! {
     MathExp = "exp", 1, false;
     MathExpm1 = "expm1", 1, false;
     MathFloor = "floor", 1, false;
+    MathF16round = "f16round", 1, false;
     MathFround = "fround", 1, false;
     MathHypot = "hypot", 2, false;
     MathImul = "imul", 2, false;
@@ -399,6 +435,41 @@ impl Engine {
         use Native as N;
         let n = native(id)?;
         match n {
+            N::ArrayBufferCtor
+            | N::DataViewCtor
+            | N::BufferIsView
+            | N::BufferResize
+            | N::BufferSlice
+            | N::BufferSliceImmutable
+            | N::BufferTransfer
+            | N::BufferTransferFixed
+            | N::BufferTransferImmutable
+            | N::BufferByteLength
+            | N::BufferDetached
+            | N::BufferImmutable
+            | N::BufferMaxByteLength
+            | N::BufferResizable
+            | N::ViewBuffer
+            | N::ViewByteLength
+            | N::ViewByteOffset
+            | N::ViewGetInt8
+            | N::ViewSetInt8
+            | N::ViewGetUint8
+            | N::ViewSetUint8
+            | N::ViewGetInt16
+            | N::ViewSetInt16
+            | N::ViewGetUint16
+            | N::ViewSetUint16
+            | N::ViewGetInt32
+            | N::ViewSetInt32
+            | N::ViewGetUint32
+            | N::ViewSetUint32
+            | N::ViewGetFloat16
+            | N::ViewSetFloat16
+            | N::ViewGetFloat32
+            | N::ViewSetFloat32
+            | N::ViewGetFloat64
+            | N::ViewSetFloat64 => self.binary_builtin(host, n, &a),
             N::SetDifference
             | N::SetIntersection
             | N::SetIsDisjointFrom
@@ -600,6 +671,7 @@ impl Engine {
             | N::MathExp
             | N::MathExpm1
             | N::MathFloor
+            | N::MathF16round
             | N::MathFround
             | N::MathHypot
             | N::MathImul
@@ -644,7 +716,7 @@ impl Engine {
             #[cfg(test)]
             N::TestScript => self.test_script(host, self.arg(&a, 0)?),
             #[cfg(test)]
-            N::TestDetach => Err(self.type_error("Expected an ArrayBuffer")),
+            N::TestDetach => self.test_detach(self.arg(&a, 0)?),
             N::Eval => self.perform_eval(host, self.arg(&a, 0)?, false),
             N::Noop => Ok(Value::UNDEFINED),
 

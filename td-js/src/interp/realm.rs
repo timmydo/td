@@ -3,6 +3,8 @@
 //! the intrinsics table or on an object already reachable before the next
 //! allocation, or rooted on the register stack until it is.
 
+mod binary;
+
 use super::natives::Native;
 use super::{Engine, I, X};
 use super::{ATOMS, WELL_KNOWN};
@@ -37,6 +39,8 @@ const CONSTRUCTORS: &[(Native, I, &str)] = &[
     (Native::SetCtor, I::SetProto, "Set"),
     (Native::WeakMapCtor, I::WeakMapProto, "WeakMap"),
     (Native::WeakSetCtor, I::WeakSetProto, "WeakSet"),
+    (Native::ArrayBufferCtor, I::ArrayBufferProto, "ArrayBuffer"),
+    (Native::DataViewCtor, I::DataViewProto, "DataView"),
     (Native::ArrayCtor, I::ArrayProto, "Array"),
     (Native::ObjectCtor, I::ObjectProto, "Object"),
     (Native::FunctionCtor, I::FunctionProto, "Function"),
@@ -429,6 +433,8 @@ impl Engine {
         self.set_intr(I::ErrorProto, error_proto.into())?;
         let empty = self.intr(I::Empty)?;
         for (slot, class) in [
+            (I::ArrayBufferProto, Class::Ordinary),
+            (I::DataViewProto, Class::Ordinary),
             (I::BooleanProto, Class::Primitive(Value::FALSE)),
             (I::NumberProto, Class::Primitive(Value::int(0))),
             (I::StringProto, Class::Primitive(empty)),
@@ -516,6 +522,9 @@ impl Engine {
         for &(native, proto, name) in CONSTRUCTORS {
             let key = self.key(K::Str(name))?;
             let f = self.put_native(global, key, native, METHOD)?;
+            if native == Native::ArrayBufferCtor {
+                self.set_intr(I::ArrayBufferCtor, f.into())?;
+            }
             if native == Native::PromiseCtor {
                 self.set_intr(I::PromiseCtor, f.into())?;
             }
@@ -574,6 +583,7 @@ impl Engine {
             let key = self.key(K::Str(name))?;
             self.put_native(target, key, native, METHOD)?;
         }
+        self.make_binary()?;
         self.numeric_globals(global)?;
         let reflect = self.namespace(global, "Reflect")?;
         for (name, native) in [
@@ -1026,6 +1036,7 @@ impl Engine {
             ("exp", Native::MathExp),
             ("expm1", Native::MathExpm1),
             ("floor", Native::MathFloor),
+            ("f16round", Native::MathF16round),
             ("fround", Native::MathFround),
             ("hypot", Native::MathHypot),
             ("imul", Native::MathImul),

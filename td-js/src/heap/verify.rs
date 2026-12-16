@@ -346,6 +346,20 @@ impl Heap {
 
     fn verify_class(&self, class: &Class, index: u32) -> Result<(), Corrupt> {
         match class {
+            Class::ArrayBuffer(b) => {
+                let max = b.max.unwrap_or(super::binary::MAX_BUFFER);
+                if max > super::binary::MAX_BUFFER
+                    || b.len() > max
+                    || (b.immutable && (b.max.is_some() || b.bytes.is_none()))
+                {
+                    return fail("array buffer", index);
+                }
+            }
+            Class::DataView(v) => {
+                if !v.valid(self) {
+                    return fail("data view", index);
+                }
+            }
             Class::Ordinary | Class::Native(_) | Class::Error => {}
             Class::Proxy {
                 target, handler, ..

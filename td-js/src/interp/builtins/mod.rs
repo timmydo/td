@@ -6,6 +6,7 @@
 
 mod array;
 mod async_iterator;
+mod binary;
 mod collections;
 mod dynamic;
 mod error;
