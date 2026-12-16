@@ -331,6 +331,18 @@ pub fn push_list(
     done: &mut Vec<Field>,
     cur: &mut Field,
 ) -> Result<(), Error> {
+    push_values(a, mode, list.iter().map(|(_, v)| v.as_str()), done, cur)
+}
+
+/// Expand borrowed parameters, including slices that start with the shell name.
+/// A slice uses the joined or per-field form even when the result will split.
+pub fn push_values<'a>(
+    a: &impl Reservations,
+    mode: ListMode,
+    list: impl Iterator<Item = &'a str>,
+    done: &mut Vec<Field>,
+    cur: &mut Field,
+) -> Result<(), Error> {
     append_fields(done, cur, |done, cur| append_list(a, mode, list, done, cur))
 }
 
@@ -352,10 +364,10 @@ fn append_fields(
     }
     result
 }
-fn append_list(
+fn append_list<'a>(
     a: &impl Reservations,
     mode: ListMode,
-    list: &[(usize, String)],
+    list: impl Iterator<Item = &'a str>,
     done: &mut Vec<Field>,
     cur: &mut Field,
 ) -> Result<(), Error> {
@@ -366,7 +378,7 @@ fn append_list(
         separator,
     } = mode;
     if !quoted && splitting {
-        for (n, (_, v)) in list.iter().enumerate() {
+        for (n, v) in list.enumerate() {
             if n > 0 {
                 cur.brk(a)?;
             }
@@ -379,7 +391,7 @@ fn append_list(
             cur.quote(a)?;
         }
         let sep = separator;
-        for (n, (_, v)) in list.iter().enumerate() {
+        for (n, v) in list.enumerate() {
             if n > 0 {
                 if let Some(c) = sep {
                     cur.push_text(a, c.encode_utf8(&mut [0; 4]), quoted, true)?;
@@ -389,10 +401,11 @@ fn append_list(
         }
         return Ok(());
     }
-    if quoted && !list.is_empty() {
+    let mut list = list.peekable();
+    if quoted && list.peek().is_some() {
         cur.quote(a)?;
     }
-    for (n, (_, v)) in list.iter().enumerate() {
+    for (n, v) in list.enumerate() {
         if n > 0 {
             allocation::reserve_vec(a, done, 1)?;
             let next = core::mem::replace(cur, Field::opened(a, quoted)?);
@@ -407,6 +420,44 @@ fn append_list(
 mod tests {
     use super::*;
     use crate::allocation::Alloc;
+
+    #[test]
+    fn stars_join_borrowed_values_with_the_first_ifs_character() -> Result<(), Error> {
+        let unbounded = Alloc::UNLIMITED;
+        let render = |a: &Alloc| {
+            let mut done = Vec::new();
+            let mut cur = Field::opened(&unbounded, false)?;
+            cur.push_text(&unbounded, "pre", false, false)?;
+            let mode = ListMode {
+                star: true,
+                quoted: true,
+                splitting: false,
+                separator: Some('é'),
+            };
+            let result = push_values(
+                a,
+                mode,
+                ["one", "", "three"].into_iter(),
+                &mut done,
+                &mut cur,
+            );
+            assert!(done.is_empty());
+            let text = cur.chars().iter().map(|q| q.c).collect::<String>();
+            if result.is_err() {
+                assert_eq!(text, "pre");
+                assert!(cur.cuts.is_empty());
+            } else {
+                assert_eq!(text, "preoneééthree");
+                assert_eq!(cur.cuts, [(3, Cut::Quote)]);
+            }
+            result
+        };
+        assert!(matches!(
+            (0..32).position(|n| render(&Alloc::new(n)).is_ok()),
+            Some(1..)
+        ));
+        render(&unbounded)
+    }
 
     #[test]
     fn nested_fields_restore_the_prefix_on_refusal() -> Result<(), Error> {

@@ -3703,7 +3703,7 @@ td-sh/src/exec.rs	unchecked-growth-or-clone	42
 td-sh/src/expand.rs	allocating-conversion	12
 td-sh/src/expand.rs	allocation-macro	5
 td-sh/src/expand.rs	heap-owner	1
-td-sh/src/expand.rs	unchecked-growth-or-clone	12
+td-sh/src/expand.rs	unchecked-growth-or-clone	9
 td-sh/src/funcs.rs	unchecked-growth-or-clone	1
 td-sh/src/jobs.rs	allocating-conversion	7
 td-sh/src/jobs.rs	allocation-macro	3

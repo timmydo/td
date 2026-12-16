@@ -352,58 +352,21 @@ fn expand_param(
     };
     let element = element.as_ref();
 
-    // `$@` is the one expansion that yields several fields on its own. When
-    // there are no positional parameters it contributes nothing at all — and
-    // deliberately does not mark the field as quoted, so a lone `"$@"` expands
-    // to zero arguments rather than one empty one.
-    //
-    // A plain UNQUOTED `$@` or `$*` that will be split is one run with a
-    // BREAK between parameters, which splitting reads as IFS whitespace
-    // whatever IFS holds -- ash's NUL join, see `Field`. Not a join on IFS's
-    // first character, which leaves bash's null field for an empty parameter
-    // (`one '' two` at `IFS=x`, where ash has `one two`), and not one field
-    // per parameter either, which keeps a null one where a parameter starts
-    // with a non-whitespace separator (`a ":b"` at `IFS=:` is `a b` in ash).
-    // Under an empty IFS only the breaks split. Quoted, `"$*"` still joins
-    // -- and so does a `$*` in a context that takes ONE word (`v=$*`, `case
-    // $*`, a redirect target), where there is no splitting to count
-    // boundaries with.
-    let unquoted_split = !quoted && splitting && (p.name == "@" || p.name == "*");
-    if p.op.is_none() && unquoted_split {
-        for (i, v) in sh.params.clone().iter().enumerate() {
-            if i > 0 {
-                cur.brk(&sh.allowance).map_err(exec::oom)?;
-            }
-            cur.push_text(&sh.allowance, v, false, true)
-                .map_err(exec::oom)?;
-        }
-        return Ok(());
-    }
-    if p.op.is_none() && p.name == "@" {
-        let params = sh.params.clone();
-        // Each positional becomes its own field; when quoted, every one is a
-        // field even if empty (so `"$@"` over ("", "b") yields two args). But a
-        // quoted `$@` over ZERO params must NOT mark the field as quoted, so a
-        // lone `"$@"` expands to no words rather than one empty word (POSIX).
-        if quoted && !params.is_empty() {
-            cur.quote(&sh.allowance).map_err(exec::oom)?;
-        }
-        for (i, v) in params.iter().enumerate() {
-            if i > 0 {
-                crate::allocation::push_in(
-                    &sh.allowance,
-                    done,
-                    std::mem::replace(
-                        cur,
-                        Field::opened(&sh.allowance, quoted).map_err(exec::oom)?,
-                    ),
-                )
-                .map_err(exec::oom)?;
-            }
-            cur.push_text(&sh.allowance, v, quoted, true)
-                .map_err(exec::oom)?;
-        }
-        return Ok(());
+    if p.op.is_none() && matches!(p.name.as_str(), "@" | "*") {
+        let mode = ListMode {
+            star: p.name == "*",
+            quoted,
+            splitting,
+            separator: ifs_text(sh).chars().next(),
+        };
+        return crate::fields::push_values(
+            &sh.allowance,
+            mode,
+            sh.params.iter().map(String::as_str),
+            done,
+            cur,
+        )
+        .map_err(exec::oom);
     }
 
     // `${v:off:len}`. Both operands are arithmetic, and for `$@`/`$*` the slice
@@ -420,55 +383,14 @@ fn expand_param(
             // place `$0` is reachable by index.
             let picked = crate::slices::positionals(&sh.arg0, &sh.params, off, len)
                 .map_err(|n| invalid_length(sh, n))?;
-            if p.name == "*" {
-                // A quoted `$*` is ONE field however few elements it joins, so
-                // this marks the field unconditionally where `$@` below does
-                // not: `set -- "${*:9}"` passes one empty argument and
-                // `set -- "${@:9}"` passes none.
-                if quoted {
-                    cur.quote(&sh.allowance).map_err(exec::oom)?;
-                }
-                // Joined on IFS's first character. A plain unquoted `$*` is
-                // broken at its parameters instead (above); a slice is not,
-                // and is split from this join as bash splits it.
-                let mut buf = [0; 4];
-                let sep = ifs_text(sh)
-                    .chars()
-                    .next()
-                    .map(|c| &*c.encode_utf8(&mut buf))
-                    .unwrap_or_default();
-                for (i, v) in picked.enumerate() {
-                    if i > 0 {
-                        cur.push_text(&sh.allowance, sep, quoted, true)
-                            .map_err(exec::oom)?;
-                    }
-                    cur.push_text(&sh.allowance, v, quoted, true)
-                        .map_err(exec::oom)?;
-                }
-                return Ok(());
-            }
-            // As for a plain `"$@"`: an EMPTY slice must not mark the field
-            // quoted, or `set -- "${@:9}"` would pass one empty argument where
-            // it should pass none.
-            if quoted && picked.clone().next().is_some() {
-                cur.quote(&sh.allowance).map_err(exec::oom)?;
-            }
-            for (i, v) in picked.enumerate() {
-                if i > 0 {
-                    crate::allocation::push_in(
-                        &sh.allowance,
-                        done,
-                        std::mem::replace(
-                            cur,
-                            Field::opened(&sh.allowance, quoted).map_err(exec::oom)?,
-                        ),
-                    )
-                    .map_err(exec::oom)?;
-                }
-                cur.push_text(&sh.allowance, v, quoted, true)
-                    .map_err(exec::oom)?;
-            }
-            return Ok(());
+            let mode = ListMode {
+                star: p.name == "*",
+                quoted,
+                splitting: false,
+                separator: ifs_text(sh).chars().next(),
+            };
+            return crate::fields::push_values(&sh.allowance, mode, picked, done, cur)
+                .map_err(exec::oom);
         }
         // A SCALAR slice is an ordinary quoted expansion, so an empty result is
         // still one empty field -- unlike the positional case above, where an
