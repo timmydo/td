@@ -168,7 +168,7 @@ impl Dom {
             fuel,
         );
         if place.context.is_none() {
-            self.tree.free(context).map_err(refusal)?;
+            self.free_node(context).map_err(refusal)?;
         }
         let fragment = parsed.map_err(edit)?;
         // Inspect every parsed node before committing, including nested
@@ -220,11 +220,11 @@ impl Dom {
             // No wrapper or mutation record can refer to these nodes.
             while let Some(id) = fresh.pop() {
                 check(host)?;
-                self.tree.free(id).map_err(refusal)?;
+                self.free_node(id).map_err(refusal)?;
             }
             return Err(error);
         }
-        self.tree.free(fragment).map_err(refusal)?;
+        self.free_node(fragment).map_err(refusal)?;
         // Parse order can differ from traversal order. Visit slots in
         // order to append new controls to the sorted input table.
         let added = fresh.get_mut(1..).ok_or(BAD)?;

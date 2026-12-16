@@ -147,7 +147,7 @@ impl Sweep {
                 call.charge(128);
                 maps.forget(id);
             }
-            dom.tree.free(id).map_err(refusal)?;
+            dom.free_node(id).map_err(refusal)?;
             freed = true;
         }
         drop(slots);

@@ -1147,9 +1147,16 @@ termination propagates through the task, including through Web Storage.
 The host can reuse a measurement within one session only for equal
 present layout versions with unchanged external inputs. Those include
 the viewport, scroll, fonts, pictures and sheets. The version tracks
-record count, resets and control writes. Overflow or counter exhaustion
-disables reuse. A completed task exposes its version before publication
-so a host can reuse its private layout for display.
+record count, resets, control and bitmap writes, live node count and
+reclaimed slots. This includes detached allocation and slot reuse
+without a mutation record. Overflow or counter exhaustion disables
+reuse. A completed task exposes its version before publication.
+
+The host may call `acknowledge_layout` on Session or StoredSession
+after accepting a measurement from that session for display.
+Only a matching current version clears the pending publication
+records, including control and bitmap changes. A mismatch leaves
+all changes available for a normal snapshot.
 
 ### Computed style
 

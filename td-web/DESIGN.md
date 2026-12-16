@@ -2037,8 +2037,8 @@ files, navigation, windows or clipboard.
 Script pages expose the bounded Canvas 2D subset in td-js-web.
 Each snapshot projects HTML canvas sizes and bitmaps to td-page
 (`Tree::with_canvases`). Pixel edits alone can publish an update.
-The renderer reads only sizes during synchronous measurement, then
-paints the immutable pictures with the usual scaling and clipping.
+Startup measurements read sizes only. Measurements eligible for
+publication also keep immutable pictures for scaling and clipping.
 There is no network or file access through this surface. Pages
 without a script session keep the element's fallback content.
 
@@ -2102,8 +2102,18 @@ versions. Its tree shares unchanged blocks with the displayed document.
 The binding charges tree,
 line and fragment visits. The render thread checks cancellation between
 pipeline steps and during box scans. A refused measurement terminates the
-task without trying fallbacks. It cannot consume pending edits or change the
-window. It drops before the task publishes its completed snapshot.
+task without trying fallbacks. It cannot consume pending edits or
+change the window during the task.
+
+After an update task finishes with pending edits, the renderer
+may publish its last private layout. This requires an exact
+present version, the same view and author style choice, unchanged
+sheet and image inputs and the same canvas revisions. The renderer
+checks the page and only then acknowledges the snapshot. It reuses
+the same tree, cascade and geometry. Each task holds its own fixed
+font, picture and style inputs throughout. Startup, disabled author
+styles and any failed comparison take the usual snapshot path.
+A changed viewport still triggers the window's ordinary relayout.
 
 `getComputedStyle` reads that same private layout. The host lends
 the first box's computed declaration when td-page retains one.
@@ -2123,6 +2133,9 @@ text. It reports the median and 95th percentile of 20 samples each
 at 32 and 1024 rows. The times include polling the browser worker
 with a thread yield between polls and no artificial sleep.
 They exclude window construction, real network service and painting.
+The ignored release test `measure_final_read` alternates the same
+click with a variant that updates the text before its final geometry
+read, reporting the two sets of click timings separately.
 
 **Same-document history.** A scripted GET document starts with the
 address after redirects and its final fragment, within td-url's

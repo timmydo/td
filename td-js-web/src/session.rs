@@ -1029,6 +1029,16 @@ impl Session {
         self.exceptions.saturating_add(self.page.listener_errors())
     }
 
+    /// Acknowledge an immutable snapshot this host took for measurement
+    /// in this session and has now accepted for publication.
+    pub fn acknowledge_layout(&mut self, version: crate::LayoutVersion) -> bool {
+        if self.layout_version() != Some(version) {
+            return false;
+        }
+        self.page.acknowledge();
+        true
+    }
+
     pub fn layout_version(&self) -> Option<crate::LayoutVersion> {
         self.page.layout_version()
     }

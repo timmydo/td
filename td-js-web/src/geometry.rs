@@ -20,6 +20,7 @@ pub struct Geometry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayoutVersion {
     epoch: u64,
+    nodes: usize,
     records: usize,
     writes: u64,
     canvas: u64,
@@ -39,6 +40,7 @@ impl<'a> LayoutSource<'a> {
         }
         Some(LayoutVersion {
             epoch: dom.epoch,
+            nodes: dom.tree.live_nodes(),
             records: dom.tree.record_count(),
             writes: dom.controls.writes,
             canvas: dom.canvases.as_ref().map_or(0, |c| c.version()),

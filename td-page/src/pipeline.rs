@@ -305,6 +305,38 @@ pub fn measure_layout(
     lay(styled, measure, want, 0, cancel, page, pictures, None)
 }
 
+/// Publish a measured author layout. The caller must supply the exact
+/// sheets and markup used in measurement and verify the host inputs.
+pub fn measured_page(
+    tree: BudgetShared<Tree>,
+    laid: BudgetShared<Laid>,
+    markup: Option<BudgetShared<BudgetString>>,
+    sheets: Option<BudgetShared<Sheets>>,
+    cancel: &AtomicBool,
+) -> Result<Page, Refusal> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(Refusal::Cancelled);
+    }
+    if !core::ptr::eq(laid.tree(), tree.as_ref()) || !laid.want.styles || !laid.styled().own {
+        return Err(Refusal::Limit("mismatched measurement"));
+    }
+    let notes = Notes {
+        omitted: omitted(&laid, sheets.as_ref()),
+        late: sheets.as_ref().map_or(0, |s| s.tally().late),
+        ..Notes::default()
+    };
+    Ok(Page {
+        tree,
+        markup,
+        sheets,
+        budget: laid.budget().try_clone()?,
+        laid: Some(laid),
+        rung: Rung::Own,
+        notes,
+        witness: Witnessed::none("page"),
+    })
+}
+
 /// Rungs 1 and 2 of a parsed tree, with `sheets` gathered (none: its
 /// `style` elements alone), then rung 3.
 #[allow(clippy::too_many_arguments)]
@@ -341,19 +373,7 @@ pub fn styled_with_pictures(
         let own = style(&tree, sheets.as_deref(), true, want, input, 0, cancel, page)
             .and_then(|styled| lay(styled, measure, want, 0, cancel, page, pictures, None));
         match own {
-            Ok(laid) => {
-                notes.omitted = omitted(&laid, sheets.as_ref());
-                return Ok(Page {
-                    tree,
-                    markup,
-                    sheets,
-                    laid: Some(laid),
-                    rung: Rung::Own,
-                    notes,
-                    budget: page.try_clone()?,
-                    witness: Witnessed::none("page"),
-                });
-            }
+            Ok(laid) => return measured_page(tree, laid, markup, sheets, cancel),
             Err(Refusal::Cancelled) => return Err(Refusal::Cancelled),
             Err(Refusal::Limit(name)) => {
                 stopped(cancel, Step::Down)?;
@@ -934,6 +954,32 @@ pub(crate) mod tests {
         });
         assert!(matches!(result, Err(Refusal::Cancelled)));
         assert_eq!(steps, [Step::Compile, Step::Cascade]);
+    }
+
+    #[test]
+    fn publication_requires_the_exact_tree_and_no_more_pipeline_steps() {
+        let budget = Budget::new(64 << 20).unwrap();
+        let text = "<p>same content";
+        let original = made(text, WANT, &budget).unwrap();
+        let other = made(text, WANT, &budget).unwrap();
+        let cancel = AtomicBool::new(false);
+        let laid = original.laid.unwrap();
+        assert!(matches!(
+            measured_page(
+                other.tree,
+                laid.try_clone().unwrap(),
+                other.markup,
+                None,
+                &cancel
+            ),
+            Err(Refusal::Limit(_))
+        ));
+        let (published, steps) =
+            passing(|| measured_page(original.tree, laid, original.markup, None, &cancel));
+        let page = published.unwrap();
+        assert!(steps.is_empty());
+        assert_eq!(page.rung, Rung::Own);
+        assert_eq!(page.notes, original.notes);
     }
 
     #[test]

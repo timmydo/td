@@ -475,11 +475,15 @@ impl Page {
             return Err(MutationError::State);
         }
         let doc = copy(&self.dom.tree)?;
+        self.acknowledge();
+        Ok(doc)
+    }
+
+    fn acknowledge(&mut self) {
         self.dom.clear_records();
         self.dom.controls.dirty = false;
         if let Some(maps) = &mut self.dom.canvases {
             maps.dirty = false
         }
-        Ok(doc)
     }
 }

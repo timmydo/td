@@ -127,6 +127,13 @@ immediately. The caller can stop before the cascade and before layout
 on top of the pipeline's normal cancellation checks. A measurement
 cannot trigger the browser's display fallbacks.
 
+`pipeline::measured_page` accepts an author layout from that
+measurement for display. It checks cancellation and the identity
+of the supplied tree. The caller must have kept the same markup,
+resource sets, sheets, view inputs and page budget and must have
+projected everything needed for painting. This path computes the
+same omitted and late sheet counts as a fresh author layout.
+
 `pipeline::styled_with_pictures` also accepts a settled set of inline
 images for display. A host omitting drawings and background images can
 carry this set across a DOM edit if `Tree::same_images` holds. It

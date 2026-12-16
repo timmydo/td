@@ -89,31 +89,38 @@ fn inapplicable_table_edges_return_computed_values() {
 }
 
 fn fixture(rows: usize) -> Arc<Table> {
+    fixture_order(rows, false)
+}
+
+fn fixture_order(rows: usize, final_read: bool) -> Arc<Table> {
     let content = "<div class='row'>item</div>".repeat(rows);
     let markup = format!(
         "<!doctype html><link rel=stylesheet href='/app.css'>
         <div id=toggle>loading</div><main>{content}</main>
         <script type=module src='/app.js'></script>"
     );
+    let script = format!(
+        r#"
+            import {{next}} from './state.js';
+            const toggle=document.getElementById('toggle');
+            toggle.textContent='ready';
+            toggle.addEventListener('click',()=>{{
+                const active=next();toggle.classList.toggle('open',active);
+                if ({final_read}) toggle.textContent=active?'open 174':'closed 112';
+                const style=getComputedStyle(toggle);
+                const actual=toggle.getBoundingClientRect().width;
+                if(style.width!==actual+'px' || actual!==(active?174:112)) {{
+                    toggle.textContent='wrong width';
+                    throw 1;
+                }}
+                if (!{final_read}) toggle.textContent=active?'open '+actual:'closed '+actual;
+            }});
+        "#
+    );
     Arc::new(
         site()
             .page(HERE, "text/html", &markup)
-            .page(
-                "https://example.org/app.js",
-                "text/javascript",
-                r#"
-            import {next} from './state.js';
-            const toggle=document.getElementById('toggle');
-            toggle.textContent='ready';
-            toggle.addEventListener('click',()=>{
-                const active=next();toggle.classList.toggle('open',active);
-                const style=getComputedStyle(toggle);
-                const actual=toggle.getBoundingClientRect().width;
-                if(style.width!==actual+'px')throw 1;
-                toggle.textContent=active?'open '+actual:'closed '+actual;
-            });
-        "#,
-            )
+            .page("https://example.org/app.js", "text/javascript", &script)
             .page(
                 "https://example.org/state.js",
                 "text/javascript",
@@ -135,23 +142,25 @@ fn load(app: &mut App) {
 
 #[test]
 fn measured_layout_in_a_module_matches_the_linked_sheet() {
-    let table = fixture(8);
-    let mut app = app_over(table.clone());
-    load(&mut app);
-    assert!(page_text(&app).starts_with("ready"));
-    for result in ["open 174", "closed 112"] {
-        dispatch(&mut app);
-        assert!(page_text(&app).starts_with(result), "{}", page_text(&app));
+    for final_read in [false, true] {
+        let table = fixture_order(8, final_read);
+        let mut app = app_over(table.clone());
+        load(&mut app);
+        assert!(page_text(&app).starts_with("ready"));
+        for result in ["open 174", "closed 112"] {
+            dispatch(&mut app);
+            assert!(page_text(&app).starts_with(result), "{}", page_text(&app));
+        }
+        assert_eq!(
+            table.urls(),
+            [
+                HERE,
+                "https://example.org/app.js",
+                "https://example.org/state.js",
+                "https://example.org/app.css"
+            ]
+        );
     }
-    assert_eq!(
-        table.urls(),
-        [
-            HERE,
-            "https://example.org/app.js",
-            "https://example.org/state.js",
-            "https://example.org/app.css"
-        ]
-    );
 }
 
 fn poll_until_idle(app: &mut App) {
@@ -199,5 +208,38 @@ fn measure_script_application() {
             "{rows} rows, 20 samples, p50 / p95 navigation {:.2?} / {:.2?}, click {:.2?} / {:.2?}",
             navigation[9], navigation[18], click[9], click[18]
         );
+    }
+}
+
+#[test]
+#[ignore = "host measurement: run alone, release build"]
+fn measure_final_read() {
+    for rows in [32, 1024] {
+        let mut times = [[Duration::ZERO; 2]; 20];
+        for (sample, pair) in times.iter_mut().enumerate() {
+            for turn in 0..2 {
+                let order = (sample + turn) % 2;
+                let mut app = app_over(fixture_order(rows, order == 1));
+                app.script = true;
+                app.open(HERE);
+                poll_until_idle(&mut app);
+                let at = point(&app, 0, 1);
+                let before = Instant::now();
+                app.click_at(at, 5000);
+                poll_until_idle(&mut app);
+                pair[order] = before.elapsed();
+                assert!(page_text(&app).starts_with("open 174"));
+            }
+        }
+        for order in [0, 1] {
+            let mut t = times.map(|pair| pair[order]);
+            t.sort_unstable();
+            println!(
+                "{rows} rows, final read {}, 20 clicks, p50 / p95 {:.2?} / {:.2?}",
+                order == 1,
+                t[9],
+                t[18]
+            );
+        }
     }
 }

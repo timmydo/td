@@ -479,6 +479,10 @@ impl StoredSession {
     pub fn errors(&self) -> u32 {
         self.inner.errors()
     }
+    pub fn acknowledge_layout(&mut self, version: crate::LayoutVersion) -> bool {
+        self.inner.acknowledge_layout(version)
+    }
+
     pub fn layout_version(&self) -> Option<crate::LayoutVersion> {
         self.inner.layout_version()
     }

@@ -319,3 +319,41 @@ fn layout_versions_refuse_reuse_after_record_overflow() {
     p.snapshot(&Budget::new(2 << 20).unwrap()).unwrap();
     assert_ne!(p.layout_version().unwrap(), initial);
 }
+
+#[test]
+fn stale_or_stopped_measurements_do_not_consume_edits() {
+    let mut h = Layout::default();
+    let mut session = start(
+        &mut h,
+        r#"
+        <p id=x>old</p><script>
+        const x=document.getElementById('x');
+        x.textContent='new';
+        x.offsetWidth;
+        document.createElement('span');
+        x.offsetWidth;
+        // Reclaim and reuse detached slots without changing the count.
+        for(let i=0;i<2;++i) {
+            try { x.innerHTML='<img src=blocked>'; } catch(e) {}
+            x.offsetWidth;
+        }
+        </script>"#,
+    )
+    .unwrap();
+    let [first, allocated, reclaimed, last]: &[LayoutVersion; 4] =
+        h.versions.as_slice().try_into().unwrap();
+    for stale in [first, allocated, reclaimed] {
+        assert!(!session.acknowledge_layout(*stale));
+    }
+    assert!(session.dirty());
+    assert!(session.acknowledge_layout(*last));
+    assert!(!session.dirty());
+    assert!(!session.acknowledge_layout(*last));
+    let current = session.layout_version().unwrap();
+    let mut other = Storage::new(&Budget::new(2 << 20).unwrap()).unwrap();
+    assert_eq!(
+        session.run_due_timer(&mut other, &mut h),
+        Err(Termination::Cancelled)
+    );
+    assert!(!session.acknowledge_layout(current));
+}

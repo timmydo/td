@@ -611,7 +611,18 @@ impl Task {
                 Some(false)
             }
         })?;
+        let layout = host.layout.take();
         drop(host);
+        if stopped.load(Ordering::SeqCst) {
+            return None;
+        }
+        // Release a stale private layout before budgeting other replies.
+        let dirty = session.dirty();
+        let measured = layout.filter(|_| dirty).and_then(|layout| {
+            let version = session.layout_version()?;
+            let page = layout.measured_page(version, &self.markup, stopped)?;
+            Some((version, page))
+        });
         let history = Position::changed(self.history.as_deref(), session.history(), &self.page)?;
         let request = if self.take_request {
             let import_first = matches!(&self.event, Event::Request(r) if r.was_fetch());
@@ -622,7 +633,7 @@ impl Task {
             None
         };
         let next = next_task(session);
-        if !session.dirty() {
+        if !dirty {
             return Some(Update {
                 history,
                 page: None,
@@ -632,6 +643,22 @@ impl Task {
                 next,
                 request,
             });
+        }
+        if let Some((_, page)) =
+            measured.filter(|(version, _)| session.acknowledge_layout(*version))
+        {
+            return Some(Update {
+                history,
+                page: Some(page),
+                images_changed: false,
+                sheets_changed: false,
+                prevented,
+                next,
+                request,
+            });
+        }
+        if stopped.load(Ordering::SeqCst) {
+            return None;
         }
         let tree = snapshot(session, &self.page, Some(&self.previous))?;
         drop(live);

@@ -19,6 +19,7 @@ pub(in crate::document) struct Layout<'a> {
     sheets: Option<&'a BudgetShared<Sheets>>,
     version: Option<LayoutVersion>,
     cached: Option<BudgetShared<Laid>>,
+    publishable: Option<BudgetShared<Tree>>,
 }
 
 impl<'a> Layout<'a> {
@@ -40,6 +41,7 @@ impl<'a> Layout<'a> {
             sheets: None,
             version: None,
             cached: None,
+            publishable: None,
         }
     }
 
@@ -60,7 +62,7 @@ impl<'a> Layout<'a> {
     }
 
     fn build(
-        &self,
+        &mut self,
         view: LayoutSource<'_>,
         call: &mut Binding<'_>,
         stopped: &AtomicBool,
@@ -79,15 +81,29 @@ impl<'a> Layout<'a> {
         }
         .map_err(|_| Termination::OutOfMemory)?;
         call.charge(u32::try_from(document.len()).unwrap_or(u32::MAX));
-        // The private layout needs intrinsic sizes only.
+        // A candidate for publication needs the same immutable pixels
+        // as the final snapshot. Startup measurements need only sizes.
+        let display = self.previous.is_some() && self.want.styles;
         let tree = project(
             document,
             self.page,
-            None,
+            self.previous,
             |id| view.control(id),
             |id| {
                 if stopped.load(Ordering::SeqCst) {
                     return None;
+                }
+                if display {
+                    // Up to 128 live contexts can be searched.
+                    call.charge(128);
+                    let bitmap = view.canvas(id)?;
+                    call.charge(u32::try_from(bitmap.rgba.len() / 4).unwrap_or(u32::MAX));
+                    return Some(td_page::canvas::Canvas {
+                        width: bitmap.width,
+                        height: bitmap.height,
+                        revision: bitmap.revision,
+                        rgba: bitmap.rgba,
+                    });
                 }
                 call.charge(1);
                 let (width, height) = view.canvas_size(id)?;
@@ -110,9 +126,8 @@ impl<'a> Layout<'a> {
             .previous
             .is_some_and(|old| Sheets::same_sources(old, &tree));
         let sheets = self.sheets.filter(|_| same).map(|s| s.as_ref());
-        let pictures = self
-            .pictures
-            .filter(|_| self.previous.is_some_and(|old| old.same_images(&tree)));
+        let same_images = self.previous.is_some_and(|old| old.same_images(&tree));
+        let pictures = self.pictures.filter(|_| same_images);
         let mut measure = measure_for(self.fonts, self.want, self.page);
         if self.want.styles && same {
             measure.set_fonts(self.page_fonts.map(BudgetShared::try_clone).transpose()?);
@@ -133,7 +148,33 @@ impl<'a> Layout<'a> {
             pipeline::Refusal::Limit(_) => Termination::OutOfMemory,
         })?;
         call.charge(u32::try_from(laid.lines().len()).unwrap_or(u32::MAX));
+        if display && same && same_images {
+            self.publishable = Some(tree);
+        }
         Ok(laid)
+    }
+
+    pub(super) fn measured_page(
+        self,
+        version: LayoutVersion,
+        markup: &BudgetShared<BudgetString>,
+        stopped: &AtomicBool,
+    ) -> Option<Page> {
+        if self.version != Some(version) || markup.len() != self.input_bytes {
+            return None;
+        }
+        let laid = self.cached?;
+        if laid.want != self.want {
+            return None;
+        }
+        pipeline::measured_page(
+            self.publishable?,
+            laid,
+            Some(markup.try_clone().ok()?),
+            self.sheets.map(BudgetShared::try_clone).transpose().ok()?,
+            stopped,
+        )
+        .ok()
     }
 }
 
@@ -157,6 +198,7 @@ impl Clock<'_> {
         if version.is_none() || layout.version != version {
             layout.version = None;
             layout.cached = None;
+            layout.publishable = None;
             layout.cached = Some(layout.build(view, call, self.stopped)?);
             layout.version = version;
             check(self.stopped)?;
@@ -357,5 +399,80 @@ mod tests {
             Some(Public::Checkbox(true))
         );
         assert!(session.dirty());
+    }
+    fn eligible(before: &str, after: &str, styles: bool, cancel: bool) -> bool {
+        let source = format!(
+            r#"<style id=s>p{{color:red}}</style><p id=x>old</p><input id=q><img id=i src=pic><canvas id=c width=4 height=4></canvas><script>
+        const x=document.getElementById('x'), q=document.getElementById('q');
+        x.textContent='new'; {before}
+        x.offsetWidth;
+        {after}
+        </script>"#
+        );
+        let page = Budget::new(128 << 20).unwrap();
+        let script = page.child(SCRIPT).unwrap();
+        let previous = Tree::parse(&source, Source::Markup, &page).unwrap();
+        let markup = BudgetShared::new(&page, BudgetString::copy(&page, &source).unwrap()).unwrap();
+        let stopped = AtomicBool::new(false);
+        let activity = Activity::new(Instant::now());
+        let mut host = Clock::new(Instant::now(), &stopped, &activity);
+        let want = Want {
+            styles,
+            ..crate::made::WANT
+        };
+        let mut layout = Layout::startup(&page, source.len(), None, want);
+        layout.previous = Some(&previous);
+        host.layout = Some(layout);
+        let options = EngineOptions {
+            hash_key: [2, 3],
+            stress: false,
+            verify: false,
+            print: false,
+        };
+        let mut session = Session::load(&source, &script, options, &mut host)
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.errors(), 0, "{before} ; {after}");
+        let layout = host.layout.take().unwrap();
+        let current = session.layout_version().unwrap();
+        let measured = layout.version.unwrap();
+        let cached = layout.cached.as_ref().unwrap().try_clone().unwrap();
+        stopped.store(cancel, Ordering::SeqCst);
+        if let Some(page) = layout.measured_page(current, &markup, &stopped) {
+            assert!(BudgetShared::ptr_eq(page.laid.as_ref().unwrap(), &cached));
+            assert!(session.acknowledge_layout(measured));
+            assert!(!session.acknowledge_layout(measured));
+            assert!(!session.dirty());
+            return true;
+        }
+        if measured != current {
+            assert!(!session.acknowledge_layout(measured));
+        }
+        assert!(session.dirty());
+        false
+    }
+
+    #[test]
+    fn publish_only_a_matching_complete_measurement() {
+        assert!(eligible("", "", true, false));
+        assert!(!eligible("", "", false, false));
+        assert!(!eligible("", "", true, true));
+        for edit in [
+            "x.textContent='after';",
+            "q.value='edited';",
+            "document.createElement('p');",
+            "queueMicrotask(()=>x.style.width='100px');",
+        ] {
+            assert!(!eligible("", edit, true, false), "{edit}");
+        }
+        let draw = "document.getElementById('c').getContext('2d').fillRect(0,0,4,4);";
+        assert!(eligible(draw, "", true, false));
+        assert!(!eligible("", draw, true, false));
+        for edit in [
+            "document.getElementById('i').remove();",
+            "document.getElementById('s').textContent='p{color:blue}';",
+        ] {
+            assert!(!eligible(edit, "", true, false), "{edit}");
+        }
     }
 }

@@ -570,14 +570,14 @@ impl Dom {
             }
             for &(id, fresh) in &items {
                 if fresh && (!moved || self.tree.node(id).is_some_and(|n| n.parent().is_none())) {
-                    self.tree.free(id).map_err(edit)?;
+                    self.free_node(id).map_err(edit)?;
                 }
             }
         }
         if let Some(id) =
             fragment.filter(|&f| self.tree.node(f).is_some_and(|n| n.first_child().is_none()))
         {
-            self.tree.free(id).map_err(edit)?;
+            self.free_node(id).map_err(edit)?;
         }
         result
     }

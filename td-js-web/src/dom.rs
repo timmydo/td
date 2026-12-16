@@ -183,6 +183,14 @@ impl Dom {
         })
     }
 
+    // Detached allocation leaves no mutation record. Invalidate a private
+    // snapshot even if its slot is reused before publication.
+    fn free_node(&mut self, id: NodeId) -> Result<(), MutationError> {
+        self.tree.free(id)?;
+        self.epoch = self.epoch.saturating_add(1);
+        Ok(())
+    }
+
     pub fn clear_records(&mut self) {
         self.epoch = self.epoch.saturating_add(1);
         self.tree.clear_records();
@@ -385,13 +393,13 @@ impl Dom {
         };
         if let Err(error) = self.tree.replace_children(id, text, fuel) {
             if let Some(c) = text {
-                self.tree.free(c)?;
+                self.free_node(c)?;
             }
             return Err(error);
         }
         // Only an unexposed sole text child can be reused or reclaimed.
         if let Some(c) = old {
-            self.tree.free(c)?;
+            self.free_node(c)?;
         }
         Ok(())
     }
