@@ -2,8 +2,9 @@
 //! the input and audio node assignment path.
 use crate::allocation::format_into;
 use std::fmt;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
 
@@ -21,13 +22,16 @@ fn watch() {
     let mut cpu = CpuPolicy::default();
     enable_hda(sys);
     loop {
-        if cpu.tick(sys) {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "td-seatd: CPU power preference unavailable"
-            );
+        enable_usb(sys);
+        for _ in 0..6 {
+            if cpu.tick(sys) {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "td-seatd: CPU power preference unavailable"
+                );
+            }
+            std::thread::sleep(Duration::from_secs(10));
         }
-        std::thread::sleep(Duration::from_secs(10));
     }
 }
 
@@ -82,6 +86,44 @@ fn store(path: &str, value: &[u8]) -> bool {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => return result.is_ok_and(|n| n == value.len()),
         }
+    }
+}
+
+fn enable_usb(sys: &Path) {
+    for (port, vendor, product) in [("3-1", "5986", "118c"), ("1-5", "27c6", "6594")] {
+        let mut buf = [0; 512];
+        let Ok(path) = format_into(
+            &mut buf,
+            format_args!("{}/bus/usb/devices/{port}", sys.display()),
+        ) else {
+            continue;
+        };
+        // Keep identity checks and the write on the same sysfs object
+        // even if the bus re-enumerates while we read it.
+        if let Ok(device) = File::open(path) {
+            autosuspend(&device, vendor, product);
+        }
+    }
+}
+
+fn autosuspend(device: &File, vendor: &str, product: &str) {
+    let fd = device.as_raw_fd();
+    for (name, expected) in [
+        ("idVendor", vendor),
+        ("idProduct", product),
+        ("removable", "fixed"),
+        ("power/autosuspend_delay_ms", "2000"),
+    ] {
+        if read(format_args!("/proc/self/fd/{fd}/{name}"), &mut [0; 32]) != Some(expected) {
+            return;
+        }
+    }
+    let mut buf = [0; 64];
+    let Ok(path) = format_into(&mut buf, format_args!("/proc/self/fd/{fd}/power/control")) else {
+        return;
+    };
+    if td_power::attribute(Path::new(path), &mut [0; 16]) == Some("on") {
+        let _ = store(path, b"auto\n");
     }
 }
 
@@ -152,6 +194,78 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use std::fs;
+
+    fn usb(sys: &Path, port: &str, vendor: &str, product: &str) -> std::path::PathBuf {
+        let dir = sys.join("bus/usb/devices").join(port);
+        let device = sys.join("devices").join(port);
+        fs::create_dir_all(device.join("power")).unwrap();
+        fs::create_dir_all(sys.join("bus/usb/devices")).unwrap();
+        if !dir.exists() {
+            std::os::unix::fs::symlink(device, &dir).unwrap();
+        }
+        for (name, value) in [
+            ("idVendor", vendor),
+            ("idProduct", product),
+            ("removable", "fixed"),
+            ("power/autosuspend_delay_ms", "2000"),
+            ("power/control", "on"),
+        ] {
+            fs::write(dir.join(name), format!("{value}\n")).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn usb_requires_the_measured_port_id_and_fixed_device() {
+        let root = td_fs::TempDir::new("seat-usb").unwrap();
+        let sys = root.path();
+        let camera = usb(sys, "3-1", "5986", "118c");
+        let reader = usb(sys, "1-5", "27c6", "6594");
+        let other = usb(sys, "1-3.1", "5986", "118c");
+        let control = |dir: &Path| fs::read_to_string(dir.join("power/control")).unwrap();
+        enable_usb(sys);
+        assert_eq!(control(&camera), "auto\n");
+        assert_eq!(control(&reader), "auto\n");
+        assert_eq!(control(&other), "on\n");
+        for (name, value) in [
+            ("idVendor", "27c6"),
+            ("idProduct", "6594"),
+            ("removable", "removable"),
+            ("power/autosuspend_delay_ms", "-1"),
+        ] {
+            usb(sys, "3-1", "5986", "118c");
+            fs::write(camera.join(name), format!("{value}\n")).unwrap();
+            enable_usb(sys);
+            assert_eq!(control(&camera), "on\n");
+        }
+        usb(sys, "3-1", "5986", "118c");
+        for value in ["auto\n", "onx\n"] {
+            fs::write(camera.join("power/control"), value).unwrap();
+            enable_usb(sys);
+            assert_eq!(control(&camera), value);
+        }
+    }
+
+    #[test]
+    fn usb_does_not_follow_a_replacement_at_the_same_port() {
+        let root = td_fs::TempDir::new("seat-usb-replace").unwrap();
+        let sys = root.path();
+        let camera = usb(sys, "3-1", "5986", "118c");
+        let device = File::open(&camera).unwrap();
+        let departed = sys.join("departed");
+        fs::rename(sys.join("devices/3-1"), &departed).unwrap();
+        fs::remove_file(&camera).unwrap();
+        usb(sys, "3-1", "aaaa", "bbbb");
+        autosuspend(&device, "5986", "118c");
+        assert_eq!(
+            fs::read_to_string(departed.join("power/control")).unwrap(),
+            "auto\n"
+        );
+        assert_eq!(
+            fs::read_to_string(camera.join("power/control")).unwrap(),
+            "on\n"
+        );
+    }
 
     #[test]
     fn hda_only_enables_a_disabled_timeout() {

@@ -53,6 +53,15 @@ preserving existing nonzero timeouts. [Audio](applications/audio.md)
 releases the idle Realtek playback PCM after five seconds. Verify the
 closed PCM and rising runtime suspended time separately.
 
+At startup and once a minute the worker allows
+[USB autosuspend](https://docs.kernel.org/driver-api/usb/power-management.html)
+only for the fixed camera on `3-1` (`5986:118c`) and fingerprint
+reader on `1-5` (`27c6:6594`). Each port, ID pair, `removable=fixed`
+and the measured 2000 ms delay must match before `power/control`
+can change from `on` to `auto`. The delay and wake settings stay
+unchanged. Verify runtime suspend, resume and device availability.
+Check that a connected external USB key keeps its existing policy.
+
 ## Follow-up checks
 
 With tickless idle on `60cac11f5` the T14s still saw about 1,880 local
