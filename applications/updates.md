@@ -648,7 +648,8 @@ td-inflate for content decoding. So:
    A counted request may carry `deadline N`, N milliseconds from 1 to
    300,000, which gives its exchange with the origin, redirects included,
    N in place of the five minutes, by the same whole-exchange deadline;
-   a streamed request refuses the line, its bounds being the service's.
+   only a public `https` streaming GET with `redirects 0` may also
+   carry this line, reducing the relay's total below.
    The name lookup stays outside it, the recorded gap below. td-web asks
    it of each subresource hop: for a sheet, what is left of its page's
    wait for its sheets, so a sheet no one will apply holds no worker past
@@ -777,7 +778,7 @@ td-inflate for content decoding. So:
    the frame that would cross it is not sent, and the stream ends `error
    refused: response over N bytes`.
 
-   A stream has no whole-exchange deadline, only idle bounds, so an
+   The stream transport has only idle bounds, so an
    origin can keep one going as long as it likes, a byte within each
    bound at a time, and a blocking read is not interrupted from outside.
    The transport holds a response head to 64 KiB and a chunk-size line
@@ -810,9 +811,9 @@ td-inflate for content decoding. So:
    minute of silence from a provider that sends no comment to fill it;
    thirty minutes is six times the counted budget, tens of thousands of
    tokens at a slow provider's rate, and still an end to an origin that
-   keeps a stream alive a byte at a time. All three are the service's,
-   the same for every request: a client wanting less closes the
-   connection, which is how an application interrupts a stream. A client
+   keeps a stream alive a byte at a time. A public single-hop HTTPS
+   GET can shorten this total with a deadline. Closing the connection
+   also interrupts a stream. A client
    says nothing after its request, so between slices the relay reads its
    connection, and a close, even of its writing half only, or a byte out
    of turn ends the stream and kills the process within a quarter

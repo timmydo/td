@@ -477,8 +477,7 @@ struct Request {
     /// Public destinations only: the egress relay's address predicate
     /// applied as well, for a URL a model chose.
     public: bool,
-    /// A counted exchange's budget with the origin, when the client asks
-    /// for less than `ORIGIN_TIMEOUT`.
+    /// Shortens the counted budget or a public GET stream's relay total.
     deadline: Option<Duration>,
     body: Vec<u8>,
 }
@@ -990,7 +989,10 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
     if method == Method::Post && redirects.unwrap_or(0) > 0 {
         return Err(Fault::Malformed("a POST with redirects".into()));
     }
-    if stream && deadline.is_some() {
+    if stream
+        && deadline.is_some()
+        && !(method == Method::Get && public && redirects == Some(0) && https(&url))
+    {
         return Err(Fault::Malformed(
             "a stream has the service's deadlines, not its own".into(),
         ));
@@ -1652,6 +1654,10 @@ fn serve_stream(
         );
     };
     drop(slot);
+    let limits = Limits {
+        total: request.budget(limits.total),
+        ..limits
+    };
     let ends = Instant::now()
         .checked_add(limits.total)
         .unwrap_or_else(Instant::now);
@@ -3295,8 +3301,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_one_public_https_get_can_shorten_the_stream_total() {
+        let head = |method, scheme, scope| {
+            request_bytes(
+                &format!(
+                    "method {method}\nurl {scheme}://h/\n{scope}stream\ndeadline 250\nbody 0\n"
+                ),
+                b"",
+            )
+        };
+        let scope = "public\nredirects 0\n";
+        let ask = parse(&head("GET", "https", scope)).unwrap();
+        assert_eq!(
+            ask.budget(Duration::from_secs(10)),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            ask.budget(Duration::from_millis(25)),
+            Duration::from_millis(25)
+        );
+        for (method, scheme, scope) in [
+            ("GET", "https", "public\n"),
+            ("GET", "https", "redirects 0\n"),
+            ("GET", "http", scope),
+            ("POST", "https", scope),
+        ] {
+            assert!(parse(&head(method, scheme, scope)).is_err());
+        }
+    }
+
     /// A counted request may ask for less than the service's five minutes
-    /// with the origin, never more, and a stream for none; an origin that
+    /// with the origin, never more. An origin that
     /// never answers is given up at what it asked.
     #[test]
     fn a_counted_request_may_ask_for_a_shorter_deadline() {

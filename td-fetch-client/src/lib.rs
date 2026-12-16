@@ -28,7 +28,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Maximum PEM CA bundle carried by one request.
 pub const MAX_TLS_CA: usize = 64 * 1024;
@@ -131,7 +131,7 @@ impl Frames {
         }
     }
 
-    fn next(&mut self, reader: &mut impl BufRead) -> Result<Option<&[u8]>, Error> {
+    fn size(&mut self, reader: &mut impl Read) -> Result<Option<usize>, Error> {
         if self.done {
             return Ok(None);
         }
@@ -167,11 +167,18 @@ impl Frames {
                 self.limit
             )));
         }
+        self.received = received;
+        Ok(Some(count))
+    }
+
+    fn next(&mut self, reader: &mut impl BufRead) -> Result<Option<&[u8]>, Error> {
+        let Some(count) = self.size(reader)? else {
+            return Ok(None);
+        };
         self.buffer.resize(count, 0);
         reader
             .read_exact(&mut self.buffer)
             .map_err(|e| Error::Io(format!("read chunk: {e}")))?;
-        self.received = received;
         self.done = false;
         Ok(Some(&self.buffer))
     }
@@ -275,6 +282,7 @@ pub fn get_public_within(
         &[],
         limit,
         Shape {
+            watch: None,
             unix_socket: None,
             tls_ca: None,
             redirects: Some(0),
@@ -329,6 +337,7 @@ pub fn post_public_within(
         body,
         limit,
         Shape {
+            watch: None,
             unix_socket: None,
             tls_ca: None,
             redirects: Some(0),
@@ -367,6 +376,7 @@ pub fn request_public_within(
         body,
         limit,
         Shape {
+            watch: None,
             unix_socket: None,
             tls_ca: None,
             redirects: Some(0),
@@ -377,6 +387,191 @@ pub fn request_public_within(
         },
     )?;
     settle(receive(&mut reader, limit, storage), written)
+}
+
+/// A public GET's live body. Drop to close the broker connection and
+/// interrupt the origin, including between pulls.
+pub struct Download {
+    reader: BufReader<UnixStream>,
+    frames: Frames,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct Watch<'a> {
+    deadline: Instant,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl Watch<'_> {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        if (self.stop)() {
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        }
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|wait| !wait.is_zero())
+            .ok_or_else(|| std::io::ErrorKind::TimedOut.into())
+    }
+
+    fn tick(&self) -> std::io::Result<Duration> {
+        Ok(self.remaining()?.min(Duration::from_millis(100)))
+    }
+
+    fn write(&self, socket: &mut UnixStream, mut bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        while !bytes.is_empty() {
+            socket.set_write_timeout(Some(self.tick()?))?;
+            match socket.write(bytes) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => bytes = bytes.get(n..).ok_or(ErrorKind::InvalidData)?,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.remaining().map(|_| ())
+    }
+}
+
+struct Checked<'a> {
+    reader: &'a mut BufReader<UnixStream>,
+    watch: Watch<'a>,
+}
+
+impl Read for Checked<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::ErrorKind;
+        loop {
+            if self.reader.buffer().is_empty() {
+                self.reader
+                    .get_ref()
+                    .set_read_timeout(Some(self.watch.tick()?))?;
+            }
+            match self.reader.read(out) {
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    continue
+                }
+                result => {
+                    self.watch.remaining()?;
+                    return result;
+                }
+            }
+        }
+    }
+}
+
+impl Download {
+    pub const FRAME_CAPACITY: usize = MAX_CHUNK;
+
+    /// Wait for at most one frame, filling caller scratch (FRAME_CAPACITY
+    /// bytes suffice). Zero is end of stream. Errors are terminal.
+    pub fn pull(&mut self, scratch: &mut [u8], stop: &dyn Fn() -> bool) -> Result<usize, Error> {
+        let mut checked = Checked {
+            reader: &mut self.reader,
+            watch: Watch {
+                stop,
+                deadline: self.deadline,
+            },
+        };
+        let Some(count) = self.frames.size(&mut checked)? else {
+            return Ok(0);
+        };
+        let bytes = scratch
+            .get_mut(..count)
+            .ok_or_else(|| Error::Io(String::new()))?;
+        checked
+            .read_exact(bytes)
+            .map_err(|_| Error::Io(String::new()))?;
+        self.frames.done = false;
+        Ok(count)
+    }
+
+    fn head(
+        &mut self,
+        storage: &mut impl ReplySink,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<u16, Error> {
+        let mut checked = Checked {
+            reader: &mut self.reader,
+            watch: Watch {
+                stop,
+                deadline: self.deadline,
+            },
+        };
+        let (status, framing) =
+            parse_head(&mut checked, |name, value| storage.header(name, value))?;
+        if !matches!(framing, Framing::Stream) {
+            return Err(Error::Io(String::new()));
+        }
+        Ok(status)
+    }
+}
+
+/// One public HTTPS GET, with redirects disabled. Only the response
+/// head goes into caller staging. Pull the body using the same deadline.
+/// The caller connects the broker socket by the absolute deadline supplied
+/// to the connector. A late socket is closed without a write.
+pub fn stream_public_within(
+    url: &str,
+    headers: &[(&str, &str)],
+    limit: u64,
+    deadline: Instant,
+    storage: &mut impl ReplySink,
+    stop: &dyn Fn() -> bool,
+    connect: &dyn Fn(&std::path::Path, Instant) -> std::io::Result<UnixStream>,
+) -> Result<(u16, Download), Error> {
+    let wait = deadline.saturating_duration_since(Instant::now());
+    if wait.is_zero() || stop() || !script_https(url) {
+        return Err(Error::Malformed(String::new()));
+    }
+    let watch = Watch { stop, deadline };
+    let open = |path: PathBuf| {
+        let end = deadline.min(Instant::now() + Duration::from_millis(250));
+        let socket = connect(&path, end)?;
+        if Instant::now() >= end {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(socket)
+    };
+    let (reader, written) = send(
+        "GET",
+        url,
+        headers,
+        &[],
+        limit,
+        Shape {
+            watch: Some(watch),
+            unix_socket: None,
+            tls_ca: None,
+            redirects: Some(0),
+            connect: Some(&open),
+            stream: true,
+            public: true,
+            deadline: Some(wait),
+        },
+    )?;
+    if written.as_ref().is_err_and(|e| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::TimedOut
+        )
+    }) {
+        return Err(Error::Io(String::new()));
+    }
+    let mut download = Download {
+        reader,
+        frames: Frames::new(limit),
+        deadline,
+    };
+    let status = settle(download.head(storage, stop), written)?;
+    Ok((status, download))
 }
 
 /// `get`, with the body handed over as the origin sends it, `limit`
@@ -457,6 +652,7 @@ pub fn request_with_ca(
         body,
         limit,
         Shape {
+            watch: None,
             unix_socket: None,
             redirects: Some(0),
             connect: None,
@@ -487,6 +683,7 @@ pub fn request_with_unix_socket(
         body,
         limit,
         Shape {
+            watch: None,
             unix_socket: Some(path),
             tls_ca: None,
             redirects: Some(0),
@@ -515,6 +712,7 @@ fn request(
         body,
         limit,
         Shape {
+            watch: None,
             unix_socket: None,
             tls_ca: None,
             redirects,
@@ -544,6 +742,7 @@ fn stream(
         body,
         limit,
         Shape {
+            watch: None,
             unix_socket: None,
             tls_ca: None,
             redirects,
@@ -592,6 +791,7 @@ fn stream(
 /// A request's optional framing and per-request PEM trust bundle.
 type Connector<'a> = &'a dyn Fn(PathBuf) -> std::io::Result<UnixStream>;
 struct Shape<'a> {
+    watch: Option<Watch<'a>>,
     connect: Option<Connector<'a>>,
     tls_ca: Option<&'a [u8]>,
     unix_socket: Option<&'a str>,
@@ -636,6 +836,7 @@ fn send(
         return Err(Error::Malformed("invalid method or request scope".into()));
     }
     let Shape {
+        watch,
         connect,
         redirects,
         stream,
@@ -670,11 +871,20 @@ fn send(
         None => UnixStream::connect(path),
     }
     .map_err(|e| Error::Io(format!("connect: {e}")))?;
+    let deadline = match watch {
+        Some(w) => Some(w.remaining().map_err(|_| Error::Io(String::new()))?),
+        None => deadline,
+    };
     // Both directions: a service that stopped reading a large body would
     // otherwise hold the writer past the reply's own bound.
+    let timeout = if stream {
+        deadline.unwrap_or(REPLY_TIMEOUT).min(REPLY_TIMEOUT)
+    } else {
+        REPLY_TIMEOUT
+    };
     socket
-        .set_read_timeout(Some(REPLY_TIMEOUT))
-        .and_then(|()| socket.set_write_timeout(Some(REPLY_TIMEOUT)))
+        .set_read_timeout(Some(timeout))
+        .and_then(|()| socket.set_write_timeout(Some(timeout)))
         .map_err(|e| Error::Io(e.to_string()))?;
     let mut head = format!("{PROTOCOL}\nmethod {method}\nurl {url}\n");
     if let Some(path) = unix_socket {
@@ -708,11 +918,18 @@ fn send(
     head.push_str(&format!("body {}\n\n", body.len()));
     // Written whole before anything is read; the service may already have
     // answered and closed, and then the reply is what matters, not EPIPE.
-    let written = socket
-        .write_all(head.as_bytes())
-        .and_then(|()| socket.write_all(tls_ca.unwrap_or_default()))
-        .and_then(|()| socket.write_all(body))
-        .and_then(|()| socket.flush());
+    let written = if let Some(watch) = watch {
+        watch
+            .write(&mut socket, head.as_bytes())
+            .and_then(|()| watch.write(&mut socket, tls_ca.unwrap_or_default()))
+            .and_then(|()| watch.write(&mut socket, body))
+    } else {
+        socket
+            .write_all(head.as_bytes())
+            .and_then(|()| socket.write_all(tls_ca.unwrap_or_default()))
+            .and_then(|()| socket.write_all(body))
+            .and_then(|()| socket.flush())
+    };
     Ok((BufReader::new(socket), written))
 }
 
@@ -759,7 +976,7 @@ fn check_head(url: &str, headers: &[(&str, &str)]) -> Result<(), Error> {
 }
 
 fn read_line<'a>(
-    reader: &mut impl BufRead,
+    reader: &mut impl Read,
     scratch: &'a mut [u8; MAX_LINE],
 ) -> Result<&'a str, Error> {
     let mut used = 0;
@@ -807,7 +1024,7 @@ fn fault(value: &str) -> Error {
 }
 
 fn parse_head(
-    reader: &mut impl BufRead,
+    reader: &mut impl Read,
     mut header: impl FnMut(&str, &str) -> Option<()>,
 ) -> Result<(u16, Framing), Error> {
     let mut scratch = [0; MAX_LINE];
@@ -1093,6 +1310,89 @@ mod tests {
         }
         fn body(&mut self, len: usize) -> Option<&mut [u8]> {
             self.bytes.get_mut(..len)
+        }
+    }
+
+    #[test]
+    fn live_download_reads_on_demand_and_cancels_a_silent_origin() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let mut download = Download {
+            reader: BufReader::new(client),
+            frames: Frames::new(3),
+            deadline: Instant::now() + Duration::from_secs(2),
+        };
+        server
+            .write_all(b"td-fetch 1\nstatus 200\nheader x: y\nstream\n\n")
+            .unwrap();
+        let mut headers = Staging::default();
+        assert_eq!(download.head(&mut headers, &|| false).unwrap(), 200);
+        assert!(headers.one_header);
+        let mut scratch = [0; 4];
+        server.write_all(b"chunk 2\nab").unwrap();
+        assert_eq!(download.pull(&mut scratch, &|| false).unwrap(), 2);
+        assert_eq!(&scratch[..2], b"ab");
+        server.write_all(b"chunk 1\n").unwrap();
+        let start = Instant::now();
+        assert!(download
+            .pull(&mut scratch, &|| start.elapsed()
+                > Duration::from_millis(25))
+            .is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(download.pull(&mut scratch, &|| false).unwrap(), 0);
+    }
+
+    #[test]
+    fn cancellation_stops_a_blocked_write_and_deadlines_reject_late_frames() {
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let start = Instant::now();
+        let watch = Watch {
+            deadline: start + Duration::from_secs(3),
+            stop: &|| start.elapsed() > Duration::from_millis(30),
+        };
+        assert!(watch.write(&mut client, &vec![0; 8 << 20]).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let mut d = Download {
+            reader: BufReader::new(client),
+            frames: Frames::new(2),
+            deadline: Instant::now() + Duration::from_millis(30),
+        };
+        server.write_all(b"chunk 2\na").unwrap();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let _ = server.write_all(b"b");
+        });
+        assert!(d.pull(&mut [0; 2], &|| false).is_err());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn live_download_refuses_short_scratch_excess_bytes_and_counted_framing() {
+        for (head, body) in [
+            ("body 0", ""),
+            ("stream", "chunk 3\nabc"),
+            ("stream", "chunk 4\nabcd"),
+            ("stream", "end\n"),
+        ] {
+            let (mut server, client) = UnixStream::pair().unwrap();
+            let mut d = Download {
+                reader: BufReader::new(client),
+                frames: Frames::new(3),
+                deadline: Instant::now() + Duration::from_secs(2),
+            };
+            write!(server, "td-fetch 1\nstatus 200\n{head}\n\n{body}").unwrap();
+            let got = d.head(&mut Staging::default(), &|| false);
+            if body.is_empty() {
+                assert!(got.is_err());
+                continue;
+            }
+            assert_eq!(got.unwrap(), 200);
+            let read = d.pull(&mut [0; 2], &|| false);
+            if body.starts_with("end") {
+                assert_eq!(read.unwrap(), 0);
+            } else {
+                assert!(read.is_err());
+            }
+            assert_eq!(d.pull(&mut [0; 4], &|| false).unwrap(), 0);
         }
     }
 
