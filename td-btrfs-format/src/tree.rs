@@ -73,6 +73,167 @@ impl Block {
     }
 }
 
+/// The parent supplies an inclusive lower bound and an exclusive upper bound.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Bounds {
+    pub low: Option<Key>,
+    pub high: Option<Key>,
+}
+impl Bounds {
+    fn contains(self, key: Key) -> bool {
+        self.low.is_none_or(|low| key >= low) && self.high.is_none_or(|high| key < high)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Child {
+    pub key: Key,
+    pub address: u64,
+    pub generation: u64,
+    pub high: Option<Key>,
+}
+
+/// Structural errors relative to a tree and block address.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Problem {
+    Level(u8, u8),
+    Owner(u64),
+    Generation(u64, u64),
+    Future,
+    TooMany,
+    ItemOrder(usize),
+    Misplaced(usize),
+    Overlap,
+    EmptyLeaf,
+    Pointers(usize),
+    PointerOrder(usize),
+    Field(Error),
+}
+impl From<Error> for Problem {
+    fn from(e: Error) -> Self {
+        Self::Field(e)
+    }
+}
+impl core::fmt::Display for Problem {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Level(actual, expected) => write!(f, "is level {actual}, not {expected}"),
+            Self::Owner(actual) => write!(f, "is owned by {actual}"),
+            Self::Generation(actual, expected) => {
+                write!(f, "is generation {actual}, its parent expects {expected}")
+            }
+            Self::Future => f.write_str("is from a future generation"),
+            Self::TooMany => f.write_str("claims too many items"),
+            Self::ItemOrder(i) => write!(f, "keys are out of order at item {i}"),
+            Self::Misplaced(i) => write!(f, "item {i} data is misplaced"),
+            Self::Overlap => f.write_str("item data overlaps its item headers"),
+            Self::EmptyLeaf => f.write_str("is an empty non-root leaf"),
+            Self::Pointers(n) => write!(f, "holds {n} pointers"),
+            Self::PointerOrder(i) => write!(f, "keys are out of order at pointer {i}"),
+            Self::Field(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl Block {
+    /// A log tree can name the generation being committed.
+    pub fn check_parent(
+        &self,
+        level: u8,
+        owner: u64,
+        generation: Option<u64>,
+        current: u64,
+    ) -> core::result::Result<(), Problem> {
+        if self.level != level {
+            return Err(Problem::Level(self.level, level));
+        }
+        if self.owner != owner {
+            return Err(Problem::Owner(self.owner));
+        }
+        if let Some(expected) = generation.filter(|&g| g != self.generation) {
+            return Err(Problem::Generation(self.generation, expected));
+        }
+        if self.generation > current.saturating_add(u64::from(owner == crate::superblock::TREE_LOG))
+        {
+            return Err(Problem::Future);
+        }
+        Ok(())
+    }
+
+    /// Visit packed data in key order. Discard partial visits on failure.
+    pub fn leaf<'a>(
+        &'a self,
+        bounds: Bounds,
+        mut item: impl FnMut(Key, &'a [u8]),
+    ) -> core::result::Result<(), Problem> {
+        use crate::format::{get32, slice};
+        if self.level != 0 {
+            return Err(Problem::Level(self.level, 0));
+        }
+        if self.nritems > LEAF_DATA / ITEM_SIZE {
+            return Err(Problem::TooMany);
+        }
+        let mut end = LEAF_DATA;
+        let mut previous = None;
+        for index in 0..self.nritems {
+            let at = HEADER_SIZE + index * ITEM_SIZE;
+            let key = Key::decode(&self.bytes, at)?;
+            let offset = get32(&self.bytes, at + 17)? as usize;
+            let size = get32(&self.bytes, at + 21)? as usize;
+            if previous.is_some_and(|prev| prev >= key) || !bounds.contains(key) {
+                return Err(Problem::ItemOrder(index));
+            }
+            if offset.checked_add(size) != Some(end) {
+                return Err(Problem::Misplaced(index));
+            }
+            end = offset;
+            previous = Some(key);
+            item(key, slice(&self.bytes, HEADER_SIZE + offset, size)?);
+        }
+        if end < self.nritems * ITEM_SIZE {
+            return Err(Problem::Overlap);
+        }
+        if self.nritems == 0 && bounds.low.is_some() {
+            return Err(Problem::EmptyLeaf);
+        }
+        Ok(())
+    }
+
+    /// Decode one child and use the next key to bound its subtree.
+    /// Exhaust the iterator and discard all visits on failure. A child's
+    /// upper bound is checked against its parent on the next step.
+    pub fn children(
+        &self,
+        bounds: Bounds,
+    ) -> core::result::Result<
+        impl Iterator<Item = core::result::Result<Child, Problem>> + '_,
+        Problem,
+    > {
+        use crate::format::{get64, KEY_PTR_SIZE};
+        if self.level == 0 || self.nritems == 0 || self.nritems > NODE_PTRS {
+            return Err(Problem::Pointers(self.nritems));
+        }
+        Ok((0..self.nritems).map(move |index| {
+            let at = HEADER_SIZE + index * KEY_PTR_SIZE;
+            let key = Key::decode(&self.bytes, at)?;
+            let high = if index + 1 < self.nritems {
+                Some(Key::decode(&self.bytes, at + KEY_PTR_SIZE)?)
+            } else {
+                bounds.high
+            };
+            if !bounds.contains(key) || high.is_some_and(|next| next <= key) {
+                return Err(Problem::PointerOrder(index));
+            }
+            Ok(Child {
+                key,
+                address: get64(&self.bytes, at + 17)?,
+                generation: get64(&self.bytes, at + 25)?,
+                high,
+            })
+        }))
+    }
+}
+
 /// Which items each leaf holds, and which children each node above holds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Shape {
@@ -258,6 +419,48 @@ mod tests {
         (0..count)
             .map(|n| Item::new(Key::new(n as u64, 1, 0), vec![n as u8; size]))
             .collect()
+    }
+
+    #[test]
+    fn parent_generation_and_child_bounds_follow_the_disk_keys() {
+        let h = Header {
+            fsid: [1; 16],
+            chunk_tree_uuid: [2; 16],
+            generation: 3,
+            owner: 5,
+        };
+        let k = |n| Key::new(n, 1, 0);
+        let verify = |bytes| Block::verify(4096, h.fsid, h.chunk_tree_uuid, [bytes]).unwrap();
+        let mut node = verify(node_block(&[(k(2), 8), (k(5), 9)], 1, 4096, &h).unwrap());
+        assert_eq!(node.check_parent(1, 5, None, 2), Err(Problem::Future));
+        node.owner = crate::superblock::TREE_LOG;
+        assert_eq!(node.check_parent(1, node.owner, None, 2), Ok(()));
+        assert_eq!(
+            node.check_parent(1, node.owner, Some(4), 3),
+            Err(Problem::Generation(3, 4))
+        );
+        let bounds = Bounds {
+            low: Some(k(2)),
+            high: Some(k(9)),
+        };
+        let mut children = node.children(bounds).unwrap();
+        let first = children.next().unwrap().unwrap();
+        assert_eq!(
+            (first.key, first.address, first.high),
+            (k(2), 8, Some(k(5)))
+        );
+        assert_eq!(children.next().unwrap().unwrap().high, bounds.high);
+        let bad = verify(node_block(&[(k(5), 8), (k(5), 9)], 1, 4096, &h).unwrap());
+        assert!(matches!(
+            bad.children(bounds).unwrap().next(),
+            Some(Err(Problem::PointerOrder(0)))
+        ));
+        let leaf = verify(leaf_block(&items(2, 2), 4096, &h).unwrap());
+        assert_eq!(leaf.leaf(bounds, |_, _| {}), Err(Problem::ItemOrder(0)));
+        let mut n = 0;
+        leaf.leaf(Bounds::default(), |_, bytes| n += bytes.len())
+            .unwrap();
+        assert_eq!(n, 4);
     }
 
     #[test]

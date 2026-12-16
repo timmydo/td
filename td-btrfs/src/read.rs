@@ -239,109 +239,43 @@ impl Volume {
             )));
         }
         let block = self.block(address)?;
-        let what = format!("tree {owner} block {address}");
-        if block.level != level {
-            return Err(invalid(format!(
-                "{what} is level {}, not {level}",
-                block.level
-            )));
-        }
-        if block.owner != owner {
-            return Err(invalid(format!("{what} is owned by {}", block.owner)));
-        }
-        if let Some(expected) = generation.filter(|expected| *expected != block.generation) {
-            return Err(invalid(format!(
-                "{what} is generation {}, its parent expects {expected}",
-                block.generation
-            )));
-        }
-        let limit = self
-            .sb
-            .generation
-            .saturating_add(u64::from(owner == TREE_LOG));
-        if block.generation > limit {
-            return Err(invalid(format!("{what} is from a future generation")));
-        }
+        let problem = |why| invalid(format!("tree {owner} block {address} {why}"));
+        block
+            .check_parent(level, owner, generation, self.sb.generation)
+            .map_err(problem)?;
         visited.blocks.push(Visited {
             address,
             level,
             owner,
         });
-        let in_bounds =
-            |key: Key| low.is_none_or(|low| key >= low) && high.is_none_or(|high| key < high);
+        let bounds = crate::tree::Bounds { low, high };
         if level == 0 {
-            if block.nritems * ITEM_SIZE > LEAF_DATA {
-                return Err(invalid(format!("{what} claims too many items")));
-            }
-            let mut end = LEAF_DATA;
-            let mut previous: Option<Key> = None;
-            for index in 0..block.nritems {
-                let at = HEADER_SIZE + index * ITEM_SIZE;
-                let key = Key::decode(&block.bytes, at).map_err(format_error)?;
-                let offset = get32(&block.bytes, at + 17).map_err(format_error)? as usize;
-                let size = get32(&block.bytes, at + 21).map_err(format_error)? as usize;
-                if previous.is_some_and(|previous| previous >= key) || !in_bounds(key) {
-                    return Err(invalid(format!(
-                        "{what} keys are out of order at item {index}"
-                    )));
-                }
-                if offset + size != end {
-                    return Err(invalid(format!("{what} item {index} data is misplaced")));
-                }
-                end = offset;
-                previous = Some(key);
-                items.push(ReadItem {
-                    key,
-                    data: slice(&block.bytes, HEADER_SIZE + offset, size)
-                        .map_err(format_error)?
-                        .to_vec(),
-                    leaf: address,
-                });
-            }
-            if end < block.nritems * ITEM_SIZE {
-                return Err(invalid(format!(
-                    "{what} item data overlaps its item headers"
-                )));
-            }
-            if block.nritems == 0 && low.is_some() {
-                return Err(invalid(format!("{what} is an empty non-root leaf")));
-            }
-            return Ok(());
+            return block
+                .leaf(bounds, |key, data| {
+                    items.push(ReadItem {
+                        key,
+                        data: data.to_vec(),
+                        leaf: address,
+                    })
+                })
+                .map_err(problem);
         }
-        if block.nritems == 0 || block.nritems > NODE_PTRS {
-            return Err(invalid(format!("{what} holds {} pointers", block.nritems)));
-        }
-        let mut children = Vec::with_capacity(block.nritems);
-        for index in 0..block.nritems {
-            let at = HEADER_SIZE + index * KEY_PTR_SIZE;
-            let key = Key::decode(&block.bytes, at).map_err(format_error)?;
-            children.push((
-                key,
-                get64(&block.bytes, at + 17).map_err(format_error)?,
-                get64(&block.bytes, at + 25).map_err(format_error)?,
-            ));
-        }
-        for (index, (key, pointer, child_generation)) in children.iter().enumerate() {
-            let next = children.get(index + 1).map(|(key, _, _)| *key).or(high);
-            if !in_bounds(*key) || next.is_some_and(|next| next <= *key) {
-                return Err(invalid(format!(
-                    "{what} keys are out of order at pointer {index}"
-                )));
-            }
+        for (index, child) in block.children(bounds).map_err(problem)?.enumerate() {
+            let child = child.map_err(problem)?;
             let first = items.len();
             self.descend(
-                *pointer,
+                child.address,
                 level - 1,
                 owner,
-                Some(*child_generation),
-                Some(*key),
-                next,
+                Some(child.generation),
+                Some(child.key),
+                child.high,
                 items,
                 visited,
             )?;
-            if items.get(first).is_some_and(|item| item.key != *key) {
+            if items.get(first).is_some_and(|item| item.key != child.key) {
                 return Err(invalid(format!(
-                    "{what} pointer {index}'s key is not its child's first key"
+                    "tree {owner} block {address} pointer {index}'s key is not its child's first key"
                 )));
             }
         }
