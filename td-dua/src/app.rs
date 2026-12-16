@@ -787,33 +787,14 @@ impl App {
         format!("{name} ({size})")
     }
 
-    fn queued_size(&self) -> u64 {
-        let Some(tree) = &self.tree else {
-            return 0;
-        };
-        self.covering()
-            .iter()
-            .filter_map(|id| tree.get(*id))
-            .map(|node| node.total.get(self.measure))
-            .sum()
+    fn queued_totals(&self) -> (usize, u64) {
+        self.tree
+            .as_ref()
+            .map_or((0, 0), |tree| tree.queued_totals(&self.queue, self.measure))
     }
 
-    /// The queued nodes no other queued node lies above.
-    fn covering(&self) -> Vec<NodeId> {
-        let Some(tree) = &self.tree else {
-            return Vec::new();
-        };
-        self.queue
-            .iter()
-            .copied()
-            .filter(|id| tree.get(*id).is_some())
-            .filter(|id| {
-                !self
-                    .queue
-                    .iter()
-                    .any(|other| other != id && tree.within(*id, *other))
-            })
-            .collect()
+    fn covering(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.tree.iter().flat_map(|tree| tree.covering(&self.queue))
     }
 
     fn deletable(&mut self) -> Option<NodeId> {
@@ -863,11 +844,12 @@ impl App {
         }
         self.queue.push(id);
         self.queue_changed();
+        let (count, bytes) = self.queued_totals();
         let message = format!(
             "Added {}; the delete list holds {} ({})",
             self.describe(id),
-            self.covering().len(),
-            view::size(self.queued_size())
+            count,
+            view::size(bytes)
         );
         self.say(message);
     }
@@ -877,11 +859,12 @@ impl App {
             return self.say("The delete list is empty");
         };
         self.queue_changed();
+        let (count, bytes) = self.queued_totals();
         let message = format!(
             "Took {} off; the delete list holds {} ({})",
             self.describe(id),
-            self.covering().len(),
-            view::size(self.queued_size())
+            count,
+            view::size(bytes)
         );
         self.say(message);
     }
@@ -927,31 +910,28 @@ impl App {
         if self.refuse_busy() {
             return;
         }
-        let covering = self.covering();
-        if covering.is_empty() {
+        let (count, bytes) = self.queued_totals();
+        if count == 0 {
             return self.say("The delete list is empty: add entries with d");
         }
-        let total = view::size(self.queued_size());
+        let total = view::size(bytes);
         let title = format!(
             "Delete {} entr{} ({total}) for good?",
-            covering.len(),
-            if covering.len() == 1 { "y" } else { "ies" }
+            count,
+            if count == 1 { "y" } else { "ies" }
         );
-        let mut details: Vec<String> = covering
-            .iter()
+        let mut details: Vec<String> = self
+            .covering()
             .take(confirmations::DETAILS - 1)
-            .map(|id| self.describe(*id))
+            .map(|id| self.describe(id))
             .map(|text| {
                 text.chars()
                     .take(confirmations::DETAIL_BYTES / 4)
                     .collect::<String>()
             })
             .collect();
-        if covering.len() >= confirmations::DETAILS {
-            details.push(format!(
-                "and {} more",
-                covering.len() + 1 - confirmations::DETAILS
-            ));
+        if count >= confirmations::DETAILS {
+            details.push(format!("and {} more", count + 1 - confirmations::DETAILS));
         }
         let details: Vec<&str> = details.iter().map(String::as_str).collect();
         let Some(rect) = dialog_rect(self.surface) else {
@@ -975,7 +955,6 @@ impl App {
         }
         let targets: Vec<(NodeId, Target)> = self
             .covering()
-            .into_iter()
             .filter_map(|id| Some((id, self.target(id)?)))
             .collect();
         if targets.is_empty() {
@@ -1414,10 +1393,11 @@ impl App {
             line.push_str(&format!("[list cut at {} rows]  ", tree_table::ROWS));
         }
         if !self.queue.is_empty() {
+            let (count, bytes) = self.queued_totals();
             line.push_str(&format!(
                 "[delete list: {}, {}]  ",
-                self.covering().len(),
-                view::size(self.queued_size())
+                count,
+                view::size(bytes)
             ));
         }
         line.push_str(&self.message);

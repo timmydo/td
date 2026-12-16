@@ -1674,7 +1674,7 @@ td-dom/src/tests.rs	allocation-macro	1
 td-dua-model/src/tree.rs	allocating-conversion	2
 td-dua-model/src/tree.rs	allocation-macro	3
 td-dua-model/src/tree.rs	unchecked-growth-or-clone	11
-td-dua/src/app.rs	allocating-conversion	17
+td-dua/src/app.rs	allocating-conversion	16
 td-dua/src/app.rs	allocation-macro	33
 td-dua/src/app.rs	unchecked-growth-or-clone	36
 td-dua/src/delete.rs	allocating-constructor	1

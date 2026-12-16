@@ -204,6 +204,28 @@ impl<N: Clone + Default + Eq> Arena<N> {
         self.get(at).map(|_| at)
     }
 
+    /// Keep the outermost live entries in queue order. Nested entries
+    /// stay in the queue so undoing a parent restores its children.
+    pub fn covering<'a>(&'a self, queue: &'a [NodeId]) -> impl Iterator<Item = NodeId> + 'a {
+        queue
+            .iter()
+            .copied()
+            .filter(|id| self.get(*id).is_some())
+            .filter(|id| {
+                !queue
+                    .iter()
+                    .any(|other| other != id && self.within(*id, *other))
+            })
+    }
+
+    pub fn queued_totals(&self, queue: &[NodeId], measure: Measure) -> (usize, u64) {
+        self.covering(queue)
+            .filter_map(|id| self.get(id))
+            .fold((0, 0), |(count, size), node| {
+                (count + 1, size.saturating_add(node.total.get(measure)))
+            })
+    }
+
     /// Every live node at `id` and beneath it.
     pub fn subtree(&self, id: NodeId) -> Vec<NodeId> {
         let mut found = Vec::new();
@@ -403,6 +425,41 @@ impl<N: Clone + Default + Eq> Arena<N> {
         }
         self.partial |= sub.partial;
         self.carry(parent, minus, plus);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn outer_entries_cover_children_until_undo() -> Result<(), Error> {
+        let node = |kind, n| {
+            Node::new(
+                "",
+                kind,
+                Size {
+                    allocated: n,
+                    apparent: 2 * n,
+                },
+                0,
+                Identity::default(),
+            )
+        };
+        let mut tree = Arena::new(node(Kind::Dir, 0));
+        let dir = tree.push(ROOT, node(Kind::Dir, 1))?;
+        let child = tree.push(dir, node(Kind::File, 2))?;
+        let peer = tree.push(ROOT, node(Kind::File, 4))?;
+        tree.sum();
+        let queue = [child, peer, dir];
+        assert!(tree.covering(&queue).eq([peer, dir]));
+        assert_eq!(tree.queued_totals(&queue, Measure::Allocated), (2, 7));
+        assert_eq!(
+            tree.queued_totals(&[child, peer], Measure::Apparent),
+            (2, 12)
+        );
+        tree.remove(dir)?;
+        assert!(tree.covering(&queue).eq([peer]));
         Ok(())
     }
 }
