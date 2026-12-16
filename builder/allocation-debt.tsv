@@ -1715,10 +1715,10 @@ td-editor-model/src/spelling.rs	allocation-macro	1
 td-editor-model/src/spelling.rs	heap-owner	1
 td-editor-model/src/spelling.rs	unchecked-growth-or-clone	7
 td-editor/src/control.rs	unchecked-growth-or-clone	4
-td-editor/src/directory.rs	allocating-constructor	2
+td-editor/src/directory.rs	allocating-constructor	1
 td-editor/src/directory.rs	allocating-conversion	5
 td-editor/src/directory.rs	allocation-macro	10
-td-editor/src/directory.rs	unchecked-growth-or-clone	13
+td-editor/src/directory.rs	unchecked-growth-or-clone	9
 td-editor/src/files.rs	allocating-constructor	2
 td-editor/src/files.rs	allocating-conversion	12
 td-editor/src/files.rs	allocation-macro	12

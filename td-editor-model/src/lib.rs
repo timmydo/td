@@ -8,6 +8,7 @@ pub mod command;
 pub mod completion;
 pub mod control_frame;
 pub mod control_jobs;
+pub mod directory;
 pub mod menu;
 pub mod number;
 pub mod replace;

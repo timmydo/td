@@ -62,6 +62,7 @@ fn source_inventory_and_allowances_are_closed() {
     check_inventory(
         &root.join("../td-editor-model"),
         [
+            "directory.rs",
             "command.rs",
             "completion.rs",
             "control_jobs.rs",

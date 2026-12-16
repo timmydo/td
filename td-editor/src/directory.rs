@@ -21,7 +21,18 @@ pub(crate) struct Snapshot {
     parent_identity: (u64, u64),
 }
 
+use td_editor_model::directory::{compare, permissions, Key};
 pub(crate) use td_editor_model::menu::Sort;
+impl Entry {
+    fn key(&self) -> Key<'_> {
+        Key {
+            name: self.name.as_bytes(),
+            kind: self.kind,
+            size: self.size,
+            modified: self.modified,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Entry {
@@ -182,19 +193,8 @@ impl Snapshot {
     pub(crate) fn arrange(&mut self, sort: Sort, reverse: bool) {
         self.sort = sort;
         self.reverse = reverse;
-        self.entries.sort_by(|a, b| {
-            let primary = match sort {
-                Sort::Name => std::cmp::Ordering::Equal,
-                Sort::Size => b.size.cmp(&a.size),
-                Sort::Modified => b.modified.cmp(&a.modified),
-            }
-            .then_with(|| a.name.as_bytes().cmp(b.name.as_bytes()));
-            (a.kind != 'd').cmp(&(b.kind != 'd')).then(if reverse {
-                primary.reverse()
-            } else {
-                primary
-            })
-        });
+        self.entries
+            .sort_by(|a, b| compare(a.key(), b.key(), sort, reverse));
         self.text.clear();
         for entry in &self.entries {
             if !self.text.is_empty() {
@@ -235,27 +235,6 @@ impl Snapshot {
         };
         self.text.lines().take(row).map(|line| line.len() + 1).sum()
     }
-}
-
-fn permissions(kind: char, mode: u32) -> String {
-    let mut text = String::with_capacity(10);
-    text.push(kind);
-    for (shift, special, lower, upper) in [
-        (6, 0o4000, 's', 'S'),
-        (3, 0o2000, 's', 'S'),
-        (0, 0o1000, 't', 'T'),
-    ] {
-        let bits = mode >> shift;
-        text.push(if bits & 4 != 0 { 'r' } else { '-' });
-        text.push(if bits & 2 != 0 { 'w' } else { '-' });
-        text.push(match (bits & 1 != 0, mode & special != 0) {
-            (true, true) => lower,
-            (false, true) => upper,
-            (true, false) => 'x',
-            (false, false) => '-',
-        });
-    }
-    text
 }
 
 /// A modification time to the minute in UTC, or question marks for a year
@@ -376,10 +355,10 @@ mod tests {
 
     #[test]
     fn permission_special_bits_and_signed_utc_dates_are_exact() {
-        assert_eq!(permissions('-', 0o4755), "-rwsr-xr-x");
-        assert_eq!(permissions('d', 0o3770), "drwxrws--T");
-        assert_eq!(permissions('-', 0o7000), "---S--S--T");
-        assert_eq!(permissions('l', 0o777), "lrwxrwxrwx");
+        assert_eq!(permissions('-', 0o4755).to_string(), "-rwsr-xr-x");
+        assert_eq!(permissions('d', 0o3770).to_string(), "drwxrws--T");
+        assert_eq!(permissions('-', 0o7000).to_string(), "---S--S--T");
+        assert_eq!(permissions('l', 0o777).to_string(), "lrwxrwxrwx");
         assert_eq!(timestamp(0), "1970-01-01 00:00Z");
         assert_eq!(timestamp(-1), "1969-12-31 23:59Z");
         assert_eq!(timestamp(951_782_400), "2000-02-29 00:00Z");
