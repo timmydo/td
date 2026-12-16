@@ -284,7 +284,7 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
     std::env::set_current_dir(&home)?;
     let state = Path::new(STATE);
     let enabled = Path::new(PROFILE);
-    if matches!(op, "setup" | "enable") {
+    if matches!(op, "setup" | "setup-new" | "enable") {
         let mut data = [0; MAX];
         let mut tail = &mut data[..];
         for word in args {
@@ -296,7 +296,7 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
         }
         let n = MAX - tail.len();
         let data = data.get(..n).ok_or_else(invalid)?;
-        let plan = (op == "setup").then(|| setup::plan(data)).transpose()?;
+        let plan = (op != "enable").then(|| setup::plan(data)).transpose()?;
         if plan.is_some() {
             td_fs::private_dir(state)?;
         } else if data.is_empty() {
@@ -311,6 +311,14 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
         let dir = directory(Path::new("."))?;
         if !lock(&dir)? || enabled.try_exists()? {
             return Err(io::Error::other("disable and drain before enrolling").into());
+        }
+        // A second Settings window may have finished since the form opened.
+        if op == "setup-new" {
+            match fs::symlink_metadata(SAVED) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(_) => return Err(io::Error::other("builder already configured").into()),
+            }
         }
         for slot in 1..=LIMIT {
             if pending(slot)?.is_some() {

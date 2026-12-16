@@ -559,8 +559,31 @@ cp -a --reflink=auto -- .td-build-cache/crate-vendor "$sources/"
 ### Enable a desktop worker
 
 The td desktop includes Git, SSH, td-forge and an idle supervisor.
-From a **trusted clean td checkout** run the following as the primary
-user. Choose a new private destination outside the checkout and /tmp.
+First authorize this builder on the forge and configure separate SSH
+aliases for reading main and offering jobs. Have the operator's ready
+suite ID and a **trusted clean td checkout** on this machine.
+
+Open **Settings** from the launcher. Under **Optional services**, choose
+**Set up builder**. Enter the checkout's absolute path, a main-only source
+such as `reader:td.git`, a new private cache path outside the checkout
+and /tmp, the builder SSH alias such as `laptop`, 1–16 slots and the
+64-digit lowercase hexadecimal suite ID. The form also accepts absolute
+main paths or simple HTTPS and SSH URLs without credentials. Use Tab to
+switch fields and Ctrl+V to paste a single line. Leave the checkout idle.
+
+Choose **Review setup**. Verify all values, using **Next page** when
+needed. Esc returns to editing or cancels the form. **Trust and prepare**
+or Ctrl+Return runs local checkout code under your account. Setup can
+take time and continues if you close the window. Settings uses
+`worker setup-new`, which refuses to replace a saved profile. If setup
+fails, verify that the checkout is clean, the reader can clone main and
+the destination is fresh with enough disk space. For more detail run
+the setup command below with `setup-new` in place of `setup`.
+After success click **Enable builder** separately.
+
+For terminal setup or to replace a disabled profile, run the following
+as the primary user from the trusted checkout. Choose a new private
+destination outside the checkout and /tmp.
 Set `main_url` to a trusted main-only source with a reader key.
 Use a URL, SSH remote or absolute path. Keep the destination outside
 the source cache and checkout, without colons or parent traversals.
@@ -590,10 +613,8 @@ followed by active or interrupted assignments. Zero means no saved
 profile. `worker disable` preserves the configuration for reuse.
 Re-enroll any worker configured before saved profiles were available.
 
-On the td desktop open **Settings** from the launcher or run
-`td-settings`. Under **Optional services**, find **Forge Builder**.
-After setup, click **Enable builder** or press Return. **Disable builder**
-lets assigned jobs finish. Esc closes Settings without changing the service.
+In **Settings**, **Disable builder** lets assigned jobs finish.
+Esc on the status screen closes Settings without changing the service.
 The focused window refreshes active workers about every two seconds.
 Use **Refresh** or F5 after setup. A running service can still be waiting
 to connect. Use `td-forge worker status` to see full job IDs, including

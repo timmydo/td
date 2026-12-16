@@ -1507,8 +1507,11 @@ Request `34` opens `/bin/td-settings` in the verified account home.
 Its [Optional services](../td-settings/DESIGN.md) section runs
 `/bin/td-forge worker summary` as the human. A local action requests
 `worker enable` or `worker disable` using the human's existing profile.
-Enrollment and interrupted job recovery stay in the terminal. The
-launcher request carries no arguments and cannot itself enable work.
+After explicit review and trust confirmation, Settings can run
+`worker setup-new` for initial local enrollment. The resulting profile
+starts disabled. Replacement and interrupted job recovery stay in
+the terminal. The launcher request carries no arguments and cannot
+itself enable work.
 
 Request `0b` is the same shape as `08` and `09` for td-dua, the disk
 usage analyzer: it execs `/bin/td-dua` with no arguments from the

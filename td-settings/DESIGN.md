@@ -14,9 +14,9 @@ default, effect at next boot and handling of incomplete changes.
 
 ## Optional services
 
-**Forge Builder** offers this computer for checks. Prepare a trusted
-checkout first using [worker setup](../td-forge/OPERATOR.md). An
-unconfigured machine has no enable action. Enabling requests activation
+**Forge Builder** offers this computer for checks. An unconfigured
+machine with no interrupted jobs offers **Set up builder**. A prepared
+machine starts disabled. Enabling requests activation
 and automatic startup, including on battery. Disabling stops new work
 and lets assigned jobs drain. Closing Settings leaves the choice alone.
 
@@ -26,7 +26,7 @@ the window. The local running state does not imply a live scheduler
 connection. Use `td-forge worker status` for complete job IDs and
 interrupted work.
 
-Settings invokes only `/bin/td-forge worker` with one fixed operation.
+Settings invokes only fixed operations of `/bin/td-forge worker`.
 The bounded `summary` response supplies state, capacity and assignment
 IDs. `enable` and `disable` write through the worker's normal interface.
 Settings never reads credentials or parses a launch command. A refused
@@ -42,9 +42,33 @@ calls off the window loop. A submitted frame arms the displayed action.
 A click during a read is honored only if the next summary still offers
 that operation. Focus loss or resizing clears pending input.
 
+### Initial setup
+
+The [desktop enrollment form](../td-forge/OPERATOR.md#enable-a-desktop-worker)
+takes a trusted local checkout, main source, new cache directory,
+builder SSH alias, slot count and suite ID. Accept printable ASCII in
+bounded single-line entries. Ctrl+V requests text for the selected
+field. Changing fields, editing, resizing or losing focus discards
+pending paste input. The review wraps complete values across as many
+pages as needed. Focus loss or resizing returns to editing. Require
+a submitted final review frame and a separate **Trust and prepare**
+click or Ctrl+Return before running any checkout code.
+
+Give **Trust and prepare** a separate target from **Review setup**
+and **Next page**, including in compact layouts. Run `worker setup-new`
+on a background thread with literal arguments. Closing Settings waits
+for the launch attempt to finish. A launched child continues on its own.
+The transport is fixed to `/bin/ssh -T -oBatchMode=yes ALIAS ready`.
+The worker checks for a prior profile under its enrollment lock, builds
+the trusted tools and saves the disabled profile. Closing the window
+does not cancel preparation. On failure, retain editable input only
+while a fresh summary confirms the machine remains unconfigured.
+Settings never enables the builder as part of setup.
+
 ## Verification
 
 The host tests exercise native raster output, controls, stale input,
-idle behavior and summary decoding with a fixture in place of the worker.
+idle behavior, summary decoding, setup review and the fixed preparation
+arguments with a fixture in place of the worker.
 The desktop recipe includes the program and `td-settings-test` checks
 both static binaries, runs help and queries an unconfigured profile.

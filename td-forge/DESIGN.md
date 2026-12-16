@@ -1121,6 +1121,9 @@ during the previous invocation schedules another check on clean exit.
 Portable builds and test binaries never wake an installed worker.
 
 `worker setup` prepares a disabled profile under the enrollment lock.
+Settings uses `worker setup-new` for initial enrollment. It takes the
+same arguments and refuses an existing saved profile under the same
+lock before preparing any inputs. A stale form cannot replace a profile.
 A second directory lock distinguishes `preparing` from `draining`.
 Use a clean, explicitly trusted, idle td checkout. Build the host tools
 offline with its lock, warm the desktop and forge server inputs with

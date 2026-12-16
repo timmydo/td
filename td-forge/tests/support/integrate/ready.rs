@@ -1220,8 +1220,8 @@ fn main(){
     let sources = f.scratch.join(".td/sources");
     fs::create_dir_all(&sources).unwrap();
     fs::write(sources.join("pin"), b"archive").unwrap();
-    let setup = |dest: &Path| {
-        managed(&f, "setup")
+    let prepare = |op, dest: &Path| {
+        managed(&f, op)
             .env(
                 "PATH",
                 format!("{}/bin:{}", paths[3], std::env::var("PATH").unwrap()),
@@ -1237,6 +1237,7 @@ fn main(){
             .output()
             .unwrap()
     };
+    let setup = |dest: &Path| prepare("setup", dest);
     for invalid in [
         root.join("target/dest"),
         sources.join("bad"),
@@ -1246,7 +1247,7 @@ fn main(){
         assert!(!invalid.exists());
     }
     let dest = guard.join("good");
-    let result = setup(&dest);
+    let result = prepare("setup-new", &dest);
     assert!(
         result.status.success(),
         "{}",
@@ -1279,6 +1280,11 @@ fn main(){
     let profile = fs::read(&saved).unwrap();
     assert!(!setup(&dest).status.success());
     let other = guard.join("other");
+    let stale = prepare("setup-new", &other);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("builder already configured"));
+    assert!(!other.exists());
+    assert_eq!(fs::read(&saved).unwrap(), profile);
     fs::write(root.join("dirty"), b"x").unwrap();
     assert!(!setup(&other).status.success());
     assert!(!other.exists());

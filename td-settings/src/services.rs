@@ -1,31 +1,55 @@
 //! Optional services for the current desktop account.
+mod setup;
 use crate::worker::{Action, State, Summary};
 use crate::Section;
+use std::process::Command;
+use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
+use td_alloc::{Budget, BudgetShared};
 use td_ui::chrome::{Button, ROW};
 use td_ui::raster::{
     fill, text_run, Draw, GlyphStyle, Rect, Surface, ACCENT, BORDER, CHROME, INK, PAPER, SELECTED,
     SUCCESS, WARNING,
 };
-use td_ui::window::{Input, PointerPhase};
+use td_ui::window::{Clipboard, Input, PointerPhase};
 use td_ui::CELL_WIDTH;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Control {
     Refresh,
+    Setup,
     Change(Action),
 }
 
 type Outcome = Option<(Summary, bool)>;
 
+// Closing the window may detach a running setup but must not race exec.
+struct Launch(BudgetShared<OnceLock<()>>);
+impl Drop for Launch {
+    fn drop(&mut self) {
+        let _ = self.0.set(());
+    }
+}
+
+impl Drop for Services {
+    fn drop(&mut self) {
+        if let Some(start) = self.launch.take() {
+            start.wait();
+        }
+    }
+}
+
 pub(super) struct Services {
     update: fn(Option<Action>) -> Outcome,
     summary: Option<Summary>,
+    form: Option<setup::Form>,
+    prepare: fn(Command, Launch) -> bool,
+    launch: Option<BudgetShared<OnceLock<()>>>,
     failed_in: Option<State>,
     blurred: bool,
     next: Option<u64>,
     pressed: Option<Control>,
-    shown: Option<Action>,
+    shown: Option<Control>,
     pending: Option<JoinHandle<Outcome>>,
     queued: Option<Action>,
     changing: bool,
@@ -38,6 +62,15 @@ impl Services {
         Self {
             update,
             summary: None,
+            form: None,
+            launch: None,
+            prepare: |mut cmd, launch| {
+                let child = cmd.spawn();
+                drop(launch);
+                child
+                    .and_then(|mut c| c.wait())
+                    .is_ok_and(|status| status.success())
+            },
             failed_in: None,
             blurred: true,
             next: None,
@@ -52,11 +85,68 @@ impl Services {
     }
 
     fn available(&self) -> bool {
-        !self.blurred && !self.changing && self.queued.is_none()
+        !self.blurred && !self.changing && self.queued.is_none() && self.form.is_none()
     }
 
     fn action(&self) -> Option<Action> {
         self.summary?.action().filter(|_| self.available())
+    }
+
+    fn primary(&self) -> Option<Control> {
+        if !self.available() {
+            return None;
+        }
+        let summary = self.summary?;
+        if summary.unconfigured() {
+            return self.pending.is_none().then_some(Control::Setup);
+        }
+        self.action().map(Control::Change)
+    }
+
+    fn open_form(&mut self, layout: Layout) {
+        self.shown = None;
+        self.pressed = None;
+        self.next = None;
+        self.failed_in = None;
+        match setup::Form::new() {
+            Ok(mut form) => {
+                form.reveal(layout);
+                self.form = Some(form);
+            }
+            Err(_) => self.failed_in = Some(State::Disabled),
+        }
+    }
+
+    fn close_form(&mut self) {
+        self.form = None;
+        self.shown = None;
+        self.pressed = None;
+        self.summary = None;
+        self.next = Some(0);
+    }
+
+    fn begin_setup(&mut self, command: Command) {
+        let start = Budget::new(4096)
+            .and_then(|b| BudgetShared::new(&b, OnceLock::new()))
+            .and_then(|gate| Ok((Launch(gate.try_clone()?), gate)));
+        let Ok((launch, gate)) = start else {
+            if let Some(form) = &mut self.form {
+                form.failed();
+            }
+            return;
+        };
+        self.launch = Some(gate);
+        let (prepare, update) = (self.prepare, self.update);
+        self.changing = true;
+        self.pending = thread::Builder::new()
+            .spawn(move || {
+                let ok = prepare(command, launch);
+                update(None).map(|(summary, _)| (summary, ok))
+            })
+            .ok();
+        if self.pending.is_none() {
+            self.receive(None, 0);
+        }
     }
 
     fn failure_visible(&self) -> bool {
@@ -64,7 +154,15 @@ impl Services {
     }
 
     fn receive(&mut self, result: Outcome, now: u64) {
+        self.launch = None;
         let next = result.map(|(s, _)| s);
+        if let Some(form) = &mut self.form {
+            if matches!(result,Some((s,false)) if s.unconfigured()) {
+                form.failed();
+            } else {
+                self.form = None;
+            }
+        }
         if self.changing {
             self.failed_in = result.and_then(|(s, ok)| (!ok).then_some(s.state));
         } else if self.failed_in != next.map(|s| s.state) {
@@ -72,7 +170,7 @@ impl Services {
         }
         self.summary = next;
         self.changing = false;
-        if self.shown != self.action() {
+        if self.shown != self.primary() {
             self.shown = None;
             self.pressed = None;
         }
@@ -107,6 +205,10 @@ impl Services {
             self.queued = action;
             return;
         }
+        if self.shown == Some(Control::Setup) {
+            self.shown = None;
+            self.pressed = None;
+        }
         self.next = None;
         self.changing = action.is_some();
         if self.changing {
@@ -128,10 +230,12 @@ impl Services {
         }
         self.shown
             .filter(|_| layout.toggle().is_some_and(|b| b.hit(x, y)))
-            .map(Control::Change)
     }
 
     fn caption(&self) -> (&'static str, u32) {
+        if self.form.is_some() {
+            return ("Preparing", SELECTED);
+        }
         if self.changing || self.queued.is_some() {
             return ("Saving", SELECTED);
         }
@@ -151,6 +255,12 @@ impl Services {
     }
 
     fn detail(&self) -> (&'static str, &'static str) {
+        if self.form.is_some() {
+            return (
+                "Building tools and warming the cache…",
+                "Setup continues if you close Settings.",
+            );
+        }
         match self.summary {
             None if self.pending.is_some() || self.blurred => ("Reading local settings…", ""),
             None => (
@@ -160,7 +270,7 @@ impl Services {
             Some(s) => match s.state {
                 State::Preparing => (
                     "Preparing tools and cache…",
-                    "Keep the setup terminal open.",
+                    "Refresh to see when setup finishes.",
                 ),
                 State::Draining => (
                     "Waiting for assigned jobs to finish.",
@@ -179,8 +289,8 @@ impl Services {
                     "Run td-forge worker status.",
                 ),
                 State::Disabled if s.slots == 0 => (
-                    "Run td-forge worker setup in a trusted",
-                    "checkout. See the forge operator guide.",
+                    "Prepare from a trusted local td checkout.",
+                    "Keep it idle until setup finishes.",
                 ),
                 State::Disabled => (
                     "Enable to start now and at boot.",
@@ -194,14 +304,58 @@ impl Services {
 impl Section for Services {
     const NAME: &'static str = "Optional services";
     const SHORTCUTS: &'static [(&'static str, &'static str)] = &[
-        ("Return/Space", "enable or disable the configured builder"),
+        ("Return/Space", "set up, enable or disable the builder"),
+        ("Tab/S-Tab", "switch setup fields"),
+        ("C-v", "paste into a setup field"),
+        ("Return", "review setup or see the next page"),
+        ("C-Return", "trust the reviewed checkout and prepare"),
         ("F5", "refresh local status"),
         ("Up/Down", "scroll assignments"),
-        ("Escape", "close Settings"),
+        ("Escape", "edit setup, cancel or close Settings"),
     ];
+
+    fn back(&mut self) -> bool {
+        if self.changing {
+            return false;
+        }
+        if let Some(form) = &mut self.form {
+            if !form.back() {
+                self.close_form();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn paste(&mut self, clipboard: &mut dyn Clipboard) {
+        if !self.blurred && !self.changing {
+            if let Some(form) = &mut self.form {
+                form.paste(clipboard);
+            }
+        }
+    }
 
     fn input(&mut self, input: Input<'_>, surface: Surface) {
         let layout = Layout(surface);
+        if let Some(form) = &mut self.form {
+            match input {
+                Input::Focus(focused) => {
+                    self.blurred = !focused;
+                    form.reset();
+                }
+                Input::Resize(_) => {
+                    form.reset();
+                    form.reveal(layout);
+                }
+                _ if self.blurred || self.changing => {}
+                _ => match form.input(input, layout) {
+                    setup::Event::None => {}
+                    setup::Event::Cancel => self.close_form(),
+                    setup::Event::Prepare(command) => self.begin_setup(command),
+                },
+            }
+            return;
+        }
         let choice = match input {
             Input::Focus(focused) => {
                 self.blurred = !focused;
@@ -247,7 +401,7 @@ impl Section for Services {
             Input::Key {
                 chord: "Return" | " ",
                 repeat: false,
-            } => self.shown.map(Control::Change),
+            } => self.shown,
             Input::Key {
                 chord: "F5",
                 repeat: false,
@@ -268,6 +422,9 @@ impl Section for Services {
         };
         match choice {
             Some(Control::Refresh) => self.start(None),
+            Some(Control::Setup) if self.primary() == Some(Control::Setup) => {
+                self.open_form(layout)
+            }
             Some(Control::Change(op)) if Some(op) == self.action() => self.start(Some(op)),
             _ => {}
         }
@@ -305,10 +462,21 @@ impl Section for Services {
     fn submitted(&mut self, surface: Surface) {
         let layout = Layout(surface);
         self.rows = layout.rows();
-        self.shown = self.action().filter(|_| layout.toggle().is_some());
+        if let Some(form) = &mut self.form {
+            if !self.blurred && !self.changing {
+                form.submitted(layout);
+            }
+        }
+        self.shown = self.primary().filter(|_| layout.toggle().is_some());
     }
 
-    fn status(&self, columns: usize) -> &'static str {
+    fn status(&self, surface: Surface, columns: usize) -> &'static str {
+        if let Some(form) = &self.form {
+            if self.changing {
+                return "Preparing builder    Esc  Close";
+            }
+            return form.status(Layout(surface));
+        }
         if columns < 58 || self.action().is_none() {
             "F5  Refresh    F1  Keys    Esc  Close"
         } else {
@@ -330,6 +498,10 @@ impl Section for Services {
             );
             return;
         };
+        if let Some(form) = self.form.as_ref().filter(|_| !self.changing) {
+            form.emit(layout, !self.blurred, damage, sink);
+            return;
+        }
         let width = layout.width();
         let (badge, bg) = self.caption();
         fill(layout.rect(width - 15, 2, 15), bg, damage, sink);
@@ -412,17 +584,17 @@ impl Section for Services {
                 }
             }
         }
+        let offered = self.primary().is_some();
         toggle.emit(
-            match (
-                self.changing || self.queued.is_some(),
-                self.summary.and_then(|s| s.action()),
-            ) {
-                (true, _) => "Saving…",
-                (_, Some(Action::Disable)) => "Disable builder",
+            match self.summary {
+                _ if self.form.is_some() => "Preparing…",
+                _ if self.changing || self.queued.is_some() => "Saving…",
+                Some(s) if s.unconfigured() => "Set up builder",
+                Some(s) if s.action() == Some(Action::Disable) => "Disable builder",
                 _ => "Enable builder",
             },
-            self.action().is_some(),
-            self.action().is_some(),
+            offered,
+            offered,
             damage,
             sink,
         );
@@ -691,12 +863,259 @@ mod tests {
                 }
                 assert_eq!(
                     app.page.shown.is_some(),
-                    fits && app.page.action().is_some()
+                    fits && app.page.primary().is_some()
                 );
             }
             app.input(Input::Resize(surface), &mut NoClipboard);
             assert!(app.page.shown.is_none());
             assert_eq!(app.input(key("Escape"), &mut NoClipboard), Flow::Quit);
         }
+    }
+
+    struct Selection;
+    impl Clipboard for Selection {
+        fn available(&self) -> bool {
+            true
+        }
+        fn has_text(&self) -> bool {
+            true
+        }
+        fn pasting(&self) -> bool {
+            false
+        }
+        fn paste(&mut self) -> Result<(), td_ui::window::Refusal> {
+            Ok(())
+        }
+        fn copy(&mut self, _: std::sync::Arc<str>) -> Result<(), td_ui::window::Refusal> {
+            Err(td_ui::window::Refusal::NoDevice)
+        }
+    }
+
+    fn frame(app: &mut Settings<Services>) -> String {
+        let surface = app.surface;
+        let font = td_ui::font::pinned().unwrap();
+        let stride = surface.width * 4;
+        let mut pixels = vec![0; surface.height * stride];
+        let mut raster = Raster::new(&mut pixels, &font, surface, stride).unwrap();
+        app.paint(&mut raster, surface).unwrap();
+        let mut text = String::new();
+        app.emit(app.surface.bounds(), &mut |d| {
+            if let Primitive::Glyph { scalar, .. } = d.primitive {
+                text.push(scalar);
+            }
+        });
+        app.frame_submitted(app.surface);
+        text
+    }
+
+    fn populated(surface: Surface) -> Settings<Services> {
+        let mut app = Settings {
+            surface,
+            page: Services::new(fixture),
+            dirty: true,
+        };
+        app.input(Input::Focus(true), &mut Selection);
+        app.page
+            .receive(Some((Summary::parse("disabled 0").unwrap(), true)), 0);
+        assert!(frame(&mut app).contains("Set up builder"));
+        for phase in [PointerPhase::Press, PointerPhase::Release] {
+            app.input(pointer(surface, phase), &mut Selection);
+        }
+        assert!(frame(&mut app).contains("Set up Forge Builder"));
+        app.input(key("Return"), &mut Selection);
+        assert!(frame(&mut app).contains("Enter a value"));
+        app.input(key("C-v"), &mut Selection);
+        app.input(key("Tab"), &mut Selection);
+        app.input(Input::Paste("wrong"), &mut Selection);
+        app.input(key("S-Tab"), &mut Selection);
+        assert!(!frame(&mut app).contains("wrong"));
+        for value in [
+            "/home/me/src/td",
+            "reader:td.git",
+            "/home/me/builds/test",
+            "my-builder",
+            "2",
+        ] {
+            app.input(key("C-a"), &mut Selection);
+            app.input(key("C-v"), &mut Selection);
+            app.input(Input::Paste(value), &mut Selection);
+            app.input(key("Tab"), &mut Selection);
+        }
+        app.input(key("C-v"), &mut Selection);
+        app.input(Input::Paste(&"a".repeat(64)), &mut Selection);
+        app
+    }
+
+    #[test]
+    fn double_click_after_review_submission_does_not_confirm() {
+        for surface in [surface(800, 600, 1), surface(368, 312, 1)] {
+            let mut app = populated(surface);
+            app.page.prepare = |_, _| false;
+            let layout = Layout(surface);
+            let rect = layout.rect(9, layout.rows() + 10, 14);
+            let click = |app: &mut Settings<Services>| {
+                for phase in [PointerPhase::Press, PointerPhase::Release] {
+                    app.input(
+                        Input::Pointer {
+                            phase,
+                            x: rect.x + 5,
+                            y: rect.y + 5,
+                            extend: false,
+                            follow: false,
+                        },
+                        &mut Selection,
+                    );
+                }
+            };
+            click(&mut app);
+            if frame(&mut app).contains("Next page") {
+                click(&mut app);
+            }
+            assert!(frame(&mut app).contains("Trust and prepare"));
+            click(&mut app);
+            assert!(app.page.pending.is_none());
+            assert!(frame(&mut app).contains("Trust and prepare"));
+        }
+    }
+
+    #[test]
+    fn closing_settings_waits_for_the_launch_handoff() {
+        let mut app = populated(surface(800, 600, 1));
+        app.page.prepare = |_, start| {
+            drop(start);
+            true
+        };
+        app.input(key("Return"), &mut Selection);
+        frame(&mut app);
+        app.input(key("C-Return"), &mut Selection);
+        let gate = app.page.launch.as_ref().unwrap().try_clone().unwrap();
+        assert_eq!(app.input(Input::Close, &mut Selection), Flow::Quit);
+        drop(app);
+        assert!(gate.get().is_some());
+    }
+
+    #[test]
+    fn resize_discards_the_review_and_prevents_hidden_confirmation() {
+        let mut app = populated(surface(1600, 1200, 2));
+        app.input(key("Return"), &mut Selection);
+        assert!(frame(&mut app).contains("Trust and prepare"));
+        app.input(Input::Resize(surface(300, 200, 1)), &mut Selection);
+        assert!(frame(&mut app).contains("Enlarge the window"));
+        app.input(key("C-Return"), &mut Selection);
+        app.input(Input::Resize(surface(800, 600, 1)), &mut Selection);
+        assert!(frame(&mut app).contains("Review setup"));
+        assert!(app.page.pending.is_none());
+    }
+
+    #[test]
+    fn local_setup_needs_an_explicit_reviewed_confirmation_and_never_enables() {
+        let mut app = populated(surface(800, 600, 1));
+        app.page.prepare = |cmd, _| {
+            assert_eq!(cmd.get_program(), "/bin/td-forge");
+            assert!(cmd.get_args().eq([
+                "worker",
+                "setup-new",
+                "2",
+                &"a".repeat(64),
+                "/home/me/src/td",
+                "reader:td.git",
+                "/home/me/builds/test",
+                "--connect",
+                "/bin/ssh",
+                "-T",
+                "-oBatchMode=yes",
+                "my-builder",
+                "ready"
+            ]));
+            true
+        };
+        app.input(key("Return"), &mut Selection);
+        app.input(key("C-Return"), &mut Selection);
+        assert!(app.page.pending.is_none());
+        let shown = frame(&mut app);
+        for label in [
+            "reader:td.git",
+            "Trust and prepare",
+            "Setup runs code",
+            "my-builder",
+            "The builder stays disabled",
+        ] {
+            assert!(shown.contains(label), "{label} in {shown}");
+        }
+        app.input(key("Return"), &mut Selection);
+        app.input(
+            Input::Key {
+                chord: "C-Return",
+                repeat: true,
+            },
+            &mut Selection,
+        );
+        assert!(app.page.pending.is_none());
+        app.input(Input::Focus(false), &mut Selection);
+        app.input(Input::Focus(true), &mut Selection);
+        app.input(key("C-Return"), &mut Selection);
+        assert!(frame(&mut app).contains("Review setup"));
+        assert!(app.page.pending.is_none());
+        app.input(key("Return"), &mut Selection);
+        assert!(frame(&mut app).contains("Trust and prepare"));
+        app.input(key("C-Return"), &mut Selection);
+        assert!(frame(&mut app).contains("Preparing"));
+        app.input(key("F5"), &mut Selection);
+        app.input(key("Return"), &mut Selection);
+        finish(&mut app.page);
+        assert!(app.page.form.is_none() && !app.page.failure_visible());
+        app.input(key("Return"), &mut Selection);
+        assert!(app.page.pending.is_none());
+        assert!(frame(&mut app).contains("Enable builder"));
+    }
+
+    #[test]
+    fn compact_review_includes_the_whole_suite_and_failure_keeps_the_form() {
+        let surface = surface(368, 312, 1);
+        let mut app = populated(surface);
+        app.page.prepare = |_, _| false;
+        app.page.update = |_| Some((Summary::parse("disabled 0")?, true));
+        app.input(key("Return"), &mut Selection);
+        let first = frame(&mut app);
+        assert!(
+            first.contains("Next page") && !first.contains("Trust and prepare"),
+            "{first}"
+        );
+        app.input(key("C-Return"), &mut Selection);
+        assert!(app.page.pending.is_none());
+        app.input(key("Return"), &mut Selection);
+        let second = frame(&mut app);
+        assert!(
+            second.contains(&"a".repeat(64)) && second.contains("Trust and prepare"),
+            "{second}"
+        );
+        let rect = Layout(surface).rect(23, 10, 19);
+        let click = |phase| Input::Pointer {
+            phase,
+            x: rect.x + 5,
+            y: rect.y + 5,
+            extend: false,
+            follow: false,
+        };
+        app.input(click(PointerPhase::Press), &mut Selection);
+        app.input(Input::CancelPointer, &mut Selection);
+        app.input(click(PointerPhase::Release), &mut Selection);
+        assert!(app.page.pending.is_none());
+        app.input(click(PointerPhase::Press), &mut Selection);
+        app.input(click(PointerPhase::Release), &mut Selection);
+        finish(&mut app.page);
+        let failed = frame(&mut app);
+        assert!(
+            failed.contains("Setup failed") && failed.contains("my-builder"),
+            "{failed}"
+        );
+        app.input(key("Return"), &mut Selection);
+        assert!(frame(&mut app).contains("Next page"));
+        assert_eq!(app.input(key("Escape"), &mut Selection), Flow::Continue);
+        assert!(frame(&mut app).contains("Review setup"));
+        assert_eq!(app.input(key("Escape"), &mut Selection), Flow::Continue);
+        assert!(app.page.form.is_none());
+        assert_eq!(app.page.wait_ms(1000), 0);
+        assert_eq!(app.input(key("Escape"), &mut Selection), Flow::Quit);
     }
 }

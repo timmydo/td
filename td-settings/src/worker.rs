@@ -61,6 +61,10 @@ impl Summary {
         Some(Self { state, slots, jobs })
     }
 
+    pub fn unconfigured(&self) -> bool {
+        self.state == State::Disabled && self.slots == 0 && self.count() == 0
+    }
+
     pub fn count(self) -> usize {
         self.jobs.iter().flatten().count()
     }
@@ -80,6 +84,10 @@ fn command(action: Option<Action>) -> Command {
         Some(Action::Enable) => "enable",
         Some(Action::Disable) => "disable",
     };
+    worker(op)
+}
+
+fn worker(op: &'static str) -> Command {
     let mut command = Command::new("/bin/td-forge");
     command
         .args(["worker", op])
@@ -104,6 +112,105 @@ pub(super) fn update(action: Option<Action>) -> Option<(Summary, bool)> {
     Some((Summary::parse(text)?, ok))
 }
 
+// Only the preconfigured SSH aliases may select transport identities.
+fn alias(value: &str) -> bool {
+    value
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_'))
+}
+
+fn absolute(value: &str) -> bool {
+    value.starts_with('/') && value.len() > 1 && !value.split('/').any(|part| part == "..")
+}
+
+fn source(value: &str) -> bool {
+    if absolute(value) {
+        return true;
+    }
+    let pair = if let Some(url) = value
+        .strip_prefix("ssh://")
+        .or_else(|| value.strip_prefix("https://"))
+    {
+        url.split_once('/')
+    } else {
+        value.split_once(':').filter(|(_, p)| !p.starts_with("//"))
+    };
+    pair.is_some_and(|(host, path)| {
+        alias(host)
+            && !path.is_empty()
+            && path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_' | b'~'))
+    })
+}
+
+pub(super) type Fields<'a> = [&'a str; 6];
+pub(super) type Problem = (usize, &'static str);
+
+pub(super) fn validate(fields: Fields<'_>) -> Result<(), Problem> {
+    for (i, field) in fields.iter().enumerate() {
+        if field.is_empty() || field.trim() != *field {
+            return Err((i, "Enter a value without surrounding space."));
+        }
+        if field.len() > 1024 || !field.bytes().all(|b| (32..=126).contains(&b)) {
+            return Err((i, "Use one line of printable ASCII text."));
+        }
+    }
+    let [root, main, dest, host, slots, suite] = fields;
+    if !absolute(root) {
+        return Err((0, "Use an absolute path to the td checkout."));
+    }
+    if !source(main) {
+        return Err((1, "Use reader:repo.git or an absolute path."));
+    }
+    let path = std::path::Path::new(dest);
+    if !absolute(dest) || dest.len() > 970 || dest.contains(':') || path.starts_with("/tmp") {
+        return Err((2, "Use a new absolute path outside /tmp."));
+    }
+    if path.starts_with(root) || std::path::Path::new(root).starts_with(path) {
+        return Err((2, "Keep the cache and checkout separate."));
+    }
+    if !alias(host) {
+        return Err((3, "Use the SSH alias for builder access."));
+    }
+    if !matches!(slots.parse::<u8>(), Ok(1..=16)) || !slots.bytes().all(|b| b.is_ascii_digit()) {
+        return Err((4, "Choose 1 to 16 slots."));
+    }
+    if suite.len() != 64
+        || !suite
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || suite.bytes().all(|b| b == b'0')
+    {
+        return Err((5, "Use 64 lowercase hex digits for the suite."));
+    }
+    Ok(())
+}
+
+pub(super) fn prepare(fields: Fields<'_>) -> Result<Command, Problem> {
+    validate(fields)?;
+    let [root, main, dest, host, slots, suite] = fields;
+    let mut cmd = worker("setup-new");
+    cmd.args([
+        slots,
+        suite,
+        root,
+        main,
+        dest,
+        "--connect",
+        "/bin/ssh",
+        "-T",
+        "-oBatchMode=yes",
+        host,
+        "ready",
+    ]);
+    Ok(cmd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,6 +225,71 @@ mod tests {
             let cmd = command(op);
             assert_eq!(cmd.get_program(), "/bin/td-forge");
             assert!(cmd.get_args().eq(["worker", literal]));
+        }
+    }
+
+    #[test]
+    fn setup_only_uses_the_fixed_ssh_and_literal_fields() {
+        let valid = [
+            "/home/test/my checkout",
+            "reader:td.git",
+            "/builds/test",
+            "worker.example",
+            "2",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ];
+        let cmd = prepare(valid).ok();
+        let [root, main, dest, host, slots, suite] = valid;
+        assert!(cmd.is_some_and(|cmd| cmd.get_program() == "/bin/td-forge"
+            && cmd.get_args().eq([
+                "worker",
+                "setup-new",
+                slots,
+                suite,
+                root,
+                main,
+                dest,
+                "--connect",
+                "/bin/ssh",
+                "-T",
+                "-oBatchMode=yes",
+                host,
+                "ready"
+            ])));
+        for (i, bad) in [
+            (0, "../td"),
+            (0, "/a/../td"),
+            (0, "/td\n--connect"),
+            (1, "ext::cmd"),
+            (1, "-o:td.git"),
+            (1, "https://token@example/td.git"),
+            (1, "http://example/td.git"),
+            (1, "other://example/td.git"),
+            (1, "reader:bad;command"),
+            (1, "ssh://example"),
+            (2, "/tmp/cache"),
+            (2, "/home/test/my checkout/cache"),
+            (2, "/home/test"),
+            (2, "/a:b"),
+            (3, "-oUser=nobody"),
+            (3, "host -q"),
+            (3, "host\ncmd"),
+            (4, "0"),
+            (4, "17"),
+            (5, "abcd"),
+        ] {
+            let mut fields = valid;
+            if let Some(slot) = fields.get_mut(i) {
+                *slot = bad;
+            }
+            assert!(matches!(prepare(fields),Err((at,_)) if at==i), "{bad}");
+        }
+        for v in [
+            "/srv/td.git",
+            "ssh://reader/td.git",
+            "https://forge.example/td.git",
+        ] {
+            assert!(source(v));
         }
     }
 

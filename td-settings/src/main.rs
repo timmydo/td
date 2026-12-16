@@ -21,10 +21,12 @@ trait Section {
     const SHORTCUTS: &'static [(&'static str, &'static str)];
 
     fn input(&mut self, input: Input<'_>, surface: Surface);
+    fn back(&mut self) -> bool;
+    fn paste(&mut self, clipboard: &mut dyn Clipboard);
     fn poll(&mut self, now: u64) -> bool;
     fn wait_ms(&self, now: u64) -> u64;
     fn submitted(&mut self, surface: Surface);
-    fn status(&self, columns: usize) -> &'static str;
+    fn status(&self, surface: Surface, columns: usize) -> &'static str;
     fn emit(&self, surface: Surface, damage: Rect, sink: &mut dyn FnMut(Draw));
 }
 
@@ -48,7 +50,11 @@ impl<S: Section> Composition for Settings<S> {
         }
         self.page.emit(self.surface, damage, sink);
         let status = Status::new(self.surface);
-        status.emit(self.page.status(status.columns()).chars(), damage, sink);
+        status.emit(
+            self.page.status(self.surface, status.columns()).chars(),
+            damage,
+            sink,
+        );
     }
 }
 
@@ -61,16 +67,28 @@ impl<S: Section> Handler for Settings<S> {
         "Settings"
     }
 
-    fn input(&mut self, input: Input<'_>, _: &mut dyn Clipboard) -> Flow {
+    fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow {
         match input {
-            Input::Close
-            | Input::Key {
-                chord: "Escape", ..
-            } => return Flow::Quit,
-            Input::Resize(surface) => self.surface = surface,
-            _ => {}
+            Input::Close => return Flow::Quit,
+            Input::Key {
+                chord: "Escape",
+                repeat: false,
+            } => {
+                if !self.page.back() {
+                    return Flow::Quit;
+                }
+            }
+            Input::Key {
+                chord: "C-v",
+                repeat: false,
+            } => self.page.paste(clipboard),
+            _ => {
+                if let Input::Resize(surface) = input {
+                    self.surface = surface;
+                }
+                self.page.input(input, self.surface);
+            }
         }
-        self.page.input(input, self.surface);
         self.dirty = true;
         Flow::Continue
     }
