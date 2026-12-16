@@ -19,9 +19,9 @@ pub mod worker;
 
 mod action_linux;
 pub use action_linux::{deliver_workload_signal, force_quit_peer};
-mod action_plan;
+use td_taskmgr_model::action_plan;
 pub mod action_worker;
-pub mod actions;
+pub use td_taskmgr_model::actions;
 mod signal_sys;
 
 pub mod action_ui;

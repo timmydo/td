@@ -19,8 +19,6 @@ fn source_inventory_and_parser_boundary_are_closed() {
         "ui.rs",
         "window.rs",
         "control.rs",
-        "actions.rs",
-        "action_plan.rs",
         "action_linux.rs",
         "action_worker.rs",
         "action_ui.rs",
@@ -30,6 +28,8 @@ fn source_inventory_and_parser_boundary_are_closed() {
     .collect::<BTreeSet<_>>();
     let model_root = root.join("../td-taskmgr-model");
     let model = [
+        "actions.rs",
+        "action_plan.rs",
         "axis.rs",
         "lib.rs",
         "budget.rs",
@@ -70,15 +70,12 @@ fn source_inventory_and_parser_boundary_are_closed() {
     assert!(std::fs::read_to_string(root.join("src/main.rs"))
         .unwrap()
         .contains("#![forbid(unsafe_code)]"));
-    for name in model.iter().copied().chain([
-        "view.rs",
-        "plots.rs",
-        "ui.rs",
-        "control.rs",
-        "actions.rs",
-        "action_plan.rs",
-        "action_ui.rs",
-    ]) {
+    for name in
+        model
+            .iter()
+            .copied()
+            .chain(["view.rs", "plots.rs", "ui.rs", "control.rs", "action_ui.rs"])
+    {
         let dir = if model.contains(name) {
             model_root.as_path()
         } else {

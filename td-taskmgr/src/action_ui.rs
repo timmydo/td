@@ -176,7 +176,7 @@ impl Controller {
                 }
                 let signals = root + 5;
                 push(Some(root), "Send signal", menus::Item::Submenu)?;
-                for signal in Signal::ALL {
+                for &signal in Signal::ALL {
                     push(
                         Some(signals),
                         signal.label(),

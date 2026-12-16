@@ -2,6 +2,8 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+pub mod action_plan;
+pub mod actions;
 pub mod budget;
 pub mod contributors;
 pub mod format;

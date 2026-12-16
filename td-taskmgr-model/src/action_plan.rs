@@ -3,9 +3,9 @@ use crate::actions::{Scope, TARGETS};
 use crate::budget::{Budget, MemoryVec};
 use crate::hierarchy::{Input, ProcessKey};
 use crate::parsers;
-use std::sync::Arc;
+use td_std::sync::Arc;
 
-type Result<T> = std::result::Result<T, &'static str>;
+type Result<T> = core::result::Result<T, &'static str>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Status {
     pub pid: u32,

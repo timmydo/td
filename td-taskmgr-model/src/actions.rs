@@ -39,7 +39,7 @@ pub enum Signal {
     System,
 }
 impl Signal {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: &[Self] = &[
         Self::Hangup,
         Self::Interrupt,
         Self::Quit,
