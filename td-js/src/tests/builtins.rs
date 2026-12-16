@@ -1392,3 +1392,34 @@ fn legacy_html_strings() {
         ),
     ]);
 }
+
+#[test]
+fn annex_b_statements() {
+    cases(&[
+        (
+            "if (false) function f(){return 1} else function f(){return 2} print(f())",
+            "2\n",
+        ),
+        ("let f = 5; if (true) function f(){} print(f)", "5\n"),
+        ("print(g());a:b:function g(){return 'g'}", "g\n"),
+        ("{a:b:function f(){}} print(typeof f)", "undefined\n"),
+        ("switch(0){case 0: l:function f(){}} print(typeof f)", "undefined\n"),
+        (
+            "var get=()=>f; {l:function f(){} print(get());function f(){}} print(typeof f)",
+            "undefined\nfunction\n",
+        ),
+        (
+            "switch(0){case 0:function f(){return 1} break; default:function f(){return 2}} print(f())",
+            "2\n",
+        ),
+        ("{function f(){} f = 42; function f(){}} print(f)", "42\n"),
+        (
+            "{print(f());function f(){return 1} {function f(){return 3}} function f(){return 2}} print(f())",
+            "2\n2\n",
+        ),
+        ("function f(x){try{throw 4}catch(x){var x=9;print(x)}print(x)} f(5)", "9\n5\n"),
+        ("for(var k=(print(1),7) in (print(k),{x:1})){print(k)}print(k)", "1\n7\nx\nx\n"),
+        ("for(var [letter] in {xyz:1})print(letter)", "x\n"),
+        ("for(var k=3 in null);print(k)", "3\n"),
+    ]);
+}

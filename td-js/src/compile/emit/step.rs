@@ -433,6 +433,8 @@ impl Emitter<'_> {
                 }
                 let labels = (start, len32(&self.label_atoms)? - start);
                 match kind(ast, at)? {
+                    // A LabelledItem never copies the block binding to a var.
+                    Kind::Function(_) => {}
                     Kind::While { .. }
                     | Kind::DoWhile { .. }
                     | Kind::For { .. }
@@ -645,6 +647,18 @@ impl Emitter<'_> {
         }
         let (obj, it, key) = (self.temp()?, self.temp()?, self.temp()?);
         let (brk, top) = (self.label()?, self.label()?);
+        if let Kind::Declaration {
+            kind: DeclKind::Var,
+            declarators,
+        } = kind(self.ast, left)?
+        {
+            let &[d] = self.ast.list(declarators) else {
+                return Err(CompileError::Internal);
+            };
+            if matches!(kind(self.ast, d)?, Kind::Declarator { init: Some(_), .. }) {
+                self.add(W::Declare(d, DeclKind::Var))?;
+            }
+        }
         self.add(W::Expr(right, obj))?;
         // A local continue resumes directly. A local break enters the
         // close path below. Other jumps and returns use finally dispatch.

@@ -62,6 +62,8 @@ pub(crate) struct Binding {
     pub node: u32,
     /// A sloppy block function's function-level `var` (B.3.2.1), or NONE.
     pub annexb: u32,
+    /// At least one direct (unlabelled) function in this block.
+    annex_candidate: bool,
     /// A parameter's position, the last when a name repeats.
     pub pos: u32,
     /// A body var shadowing an outer parameter copies its initial value.
@@ -282,6 +284,8 @@ struct Declarer<'a> {
     a: Analysis,
     /// Per atom: the current function's `var`-scoped binding of it.
     var_map: BudgetVec<u32>,
+    blocks: BudgetVec<u32>,
+    block_undo: BudgetVec<(u32, u32)>,
     var_undo: BudgetVec<(u32, u32)>,
     /// Sloppy block functions awaiting B.3.2.1's decision.
     annexb: BudgetVec<u32>,
@@ -319,6 +323,7 @@ impl Declarer<'_> {
                 captured: false,
                 node: NONE,
                 annexb: NONE,
+                annex_candidate: false,
                 pos: 0,
                 copy_from: NONE,
                 konst: false,
@@ -401,8 +406,18 @@ impl Declarer<'_> {
             b
         } else {
             let strict = func.strict;
-            let b = self.bind(self.cur_scope, atom, BindKind::LexFunction)?;
-            if !strict && annex {
+            let old = *get(&self.blocks, atom)?;
+            let b = if old != NONE && get(&self.a.bindings, old)?.scope == self.cur_scope {
+                old
+            } else {
+                let b = self.bind(self.cur_scope, atom, BindKind::LexFunction)?;
+                *get_mut(&mut self.blocks, atom)? = b;
+                push(&mut self.block_undo, (atom, old))?;
+                b
+            };
+            let binding = get_mut(&mut self.a.bindings, b)?;
+            if !strict && annex && !binding.annex_candidate {
+                binding.annex_candidate = true;
                 push(&mut self.annexb, b)?;
             }
             b
@@ -520,7 +535,17 @@ impl Declarer<'_> {
         while let Some(item) = stack.pop() {
             match item {
                 Item::EnterBody(scope) => self.cur_scope = scope,
-                Item::ExitScope(prev) => self.cur_scope = prev,
+                Item::ExitScope(prev) => {
+                    while let Some(&(atom, old)) = self.block_undo.last() {
+                        let slot = get_mut(&mut self.blocks, atom)?;
+                        if get(&self.a.bindings, *slot)?.scope != self.cur_scope {
+                            break;
+                        }
+                        *slot = old;
+                        self.block_undo.pop();
+                    }
+                    self.cur_scope = prev;
+                }
                 Item::ExitFunc { func, scope, undo } => {
                     self.cur_func = func;
                     let mark = get(&self.annexb_marks, func)?;
@@ -608,8 +633,13 @@ impl Declarer<'_> {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn declare_node(&mut self, node: NodeId, stack: &mut BudgetVec<Item>) -> R<()> {
+    fn declare_node(&mut self, mut node: NodeId, stack: &mut BudgetVec<Item>) -> R<()> {
         let ast = self.ast;
+        let mut labelled = false;
+        while let Kind::Labeled { body, .. } = kind(ast, node)? {
+            node = body;
+            labelled = true;
+        }
         match kind(ast, node)? {
             Kind::Class {
                 declaration,
@@ -643,7 +673,11 @@ impl Declarer<'_> {
                 let name = fun.name.map(|a| a.0);
                 if fun.kind == FunctionKind::Declaration {
                     let atom = name.ok_or(CompileError::Internal)?;
-                    let b = self.declare_function(atom, node, !fun.generator && !fun.is_async)?;
+                    let b = self.declare_function(
+                        atom,
+                        node,
+                        !labelled && !fun.generator && !fun.is_async,
+                    )?;
                     *get_mut(&mut self.a.node_ref, node.0)? = b;
                 }
                 let ck = if fun.is_async && fun.generator {
@@ -859,6 +893,8 @@ pub(crate) fn analyze(ast: &Ast, root: NodeId, budget: &Budget) -> R<Analysis> {
     let mut d = Declarer {
         ast,
         a,
+        blocks: BudgetVec::filled(budget, atoms, NONE).map_err(oom)?,
+        block_undo: BudgetVec::new(budget).map_err(oom)?,
         var_map: BudgetVec::filled(budget, atoms, NONE).map_err(oom)?,
         var_undo: BudgetVec::new(budget).map_err(oom)?,
         annexb: BudgetVec::new(budget).map_err(oom)?,

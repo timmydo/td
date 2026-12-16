@@ -553,6 +553,9 @@ pub(crate) enum Frame {
         base: u32,
         prologue: bool,
     },
+    LegacyBranch {
+        start: u32,
+    },
     BlockEnd {
         start: u32,
         scoped: bool,
@@ -702,6 +705,7 @@ impl Frame {
                 | Frame::Param { .. }
                 | Frame::FnBody { .. }
                 | Frame::ArrowConcise { .. }
+                | Frame::LegacyBranch { .. }
                 | Frame::BlockEnd { .. }
                 | Frame::Labeled { .. }
                 | Frame::IfThen { .. }
@@ -1214,6 +1218,11 @@ impl Parser<'_, '_> {
                 self.export_declaration(value, default, span)
             }
             Frame::DefaultExpression { span } => self.default_expression(value, span),
+            Frame::LegacyBranch { start } => {
+                self.close_scope()?;
+                let list = self.list_of_one(value)?;
+                self.done(Kind::Block(list), start)
+            }
             Frame::ExprStmt { start, place } => {
                 self.resume_expression_statement(start, place, value)
             }
@@ -3541,24 +3550,22 @@ impl Parser<'_, '_> {
     }
 
     fn function_declaration(&mut self, t: &Token, place: Place, is_async: bool) -> R<Step> {
-        let refusal = match place {
-            Place::Item => None,
-            Place::IfBody | Place::LabelItem if !self.strict() && !is_async => {
-                Some(K::NotSupported(Feature::AnnexB))
-            }
-            _ => Some(K::FunctionInStatement),
-        };
         self.bump();
-        if let Some(mut kind) = refusal {
-            // Annex B admits a plain FunctionDeclaration there (B.3.2,
-            // B.3.3), never a generator. The refusal at `function` stands
-            // over any error in the token after it.
-            if kind == K::NotSupported(Feature::AnnexB)
-                && self.peek(DIV).is_ok_and(|n| is_punct(&n, Punct::Star))
+        if place != Place::Item {
+            if self.strict()
+                || is_async
+                || !matches!(place, Place::IfBody | Place::LabelItem)
+                || self.peek(DIV).is_ok_and(|n| is_punct(&n, Punct::Star))
             {
-                kind = K::FunctionInStatement;
+                return Self::fail(K::FunctionInStatement, t.span);
             }
-            return Self::fail(kind, t.span);
+            // B.3.3 treats each arm as its own implicit block.
+            if place == Place::IfBody {
+                self.open_scope()?;
+                self.push_frame(Frame::LegacyBranch {
+                    start: t.span.start,
+                })?;
+            }
         }
         let mode = self.function_mode(is_async)?;
         let n = self.peek(DIV)?;
@@ -3722,23 +3729,17 @@ impl Parser<'_, '_> {
                         return Self::fail(K::ForInMultiple, self.span_of(init));
                     }
                     if let Some(Some(Kind::Declarator {
-                        init: Some(_),
+                        init: Some(initializer),
                         name,
                     })) = first.map(|d| self.kind(d))
                     {
-                        let span = self.span_of(init);
-                        return Self::fail(
-                            if !of
-                                && kind == DeclKind::Var
-                                && !self.strict()
-                                && matches!(self.kind(name), Some(Kind::Identifier(_)))
-                            {
-                                K::NotSupported(Feature::AnnexB)
-                            } else {
-                                K::ForInInitializer
-                            },
-                            span,
-                        );
+                        if of
+                            || kind != DeclKind::Var
+                            || self.strict()
+                            || !matches!(self.kind(name), Some(Kind::Identifier(_)))
+                        {
+                            return Self::fail(K::ForInInitializer, self.span_of(initializer));
+                        }
                     }
                 }
                 None if of && f.starts_let => {

@@ -121,10 +121,6 @@ pub enum Feature {
     ImportAttributes,
     /// The `with` statement.
     With,
-    /// Annex B's syntax: labelled and `if`-bodied function declarations,
-    /// sloppy duplicate block functions, a `var` redeclaring a catch
-    /// parameter, an initializer in a `for`-`in` head.
-    AnnexB,
 }
 
 impl Feature {
@@ -133,7 +129,6 @@ impl Feature {
         match self {
             Feature::ImportAttributes => "import attributes are not supported yet",
             Feature::With => "with statements are not supported yet",
-            Feature::AnnexB => "this legacy (Annex B) syntax is not supported yet",
         }
     }
 }

@@ -650,22 +650,14 @@ fn redeclarations() {
     }
     // Duplicate block functions are Annex B's in sloppy code (B.3.2.4),
     // as is a `var` redeclaring a catch parameter (B.3.4).
-    assert_eq!(
-        err("{ function a() {} function a() {} }"),
-        K::NotSupported(Feature::AnnexB)
-    );
+    ok("{ function a() {} function a() {} }");
     assert_eq!(
         strict("{ function a() {} function a() {} }"),
         K::Redeclaration
     );
-    assert_eq!(
-        err("try {} catch (e) { var e; }"),
-        K::NotSupported(Feature::AnnexB)
-    );
-    assert_eq!(
-        err("try {} catch (e) { { var e; } }"),
-        K::NotSupported(Feature::AnnexB)
-    );
+    ok("try {} catch (e) { var e; }");
+    ok("'use strict'; try {} catch (e) { var e; }");
+    ok("try {} catch (e) { { var e; } }");
     // B.3.4 relaxes only the Catch rule (§14.15.1): a `var` through a
     // catch parameter still conflicts with a `let`, `const` or block
     // function around it in its function (§14.2.1, §14.7.4.1, §16.1.1).
@@ -687,7 +679,7 @@ fn redeclarations() {
         "let e; (function () { try {} catch (e) { var e; } });",
         "try {} catch (e) { { let e; } var e; }",
     ] {
-        assert_eq!(err(src), K::NotSupported(Feature::AnnexB), "{src}");
+        ok(src);
     }
     assert_eq!(err("let let = 1;"), K::LetBinding);
     assert_eq!(err("const let = 1;"), K::LetBinding);
@@ -704,10 +696,7 @@ fn for_in_heads() {
     assert_eq!(err("for (let a = 1 in b);"), K::ForInInitializer);
     assert_eq!(err("for (const a = 1 in b);"), K::ForInInitializer);
     assert_eq!(strict("for (var a = 1 in b);"), K::ForInInitializer);
-    assert_eq!(
-        err("for (var a = 1 in b);"),
-        K::NotSupported(Feature::AnnexB)
-    );
+    ok("for (var a = 1 in b);");
     assert_eq!(err("for (var a, b in c);"), K::ForInMultiple);
     assert_eq!(err("for (let a, b in c);"), K::ForInMultiple);
     assert_eq!(err("for (var a, b of c);"), K::ForInMultiple);
@@ -728,19 +717,13 @@ fn for_in_heads() {
 // stand.
 #[test]
 fn declarations_in_statement_positions() {
-    assert_eq!(
-        err("if (a) function f() {}"),
-        K::NotSupported(Feature::AnnexB)
-    );
+    ok("if (a) function f() {}");
     assert_eq!(strict("if (a) function f() {}"), K::FunctionInStatement);
-    assert_eq!(
-        err("if (a) ; else function f() {}"),
-        K::NotSupported(Feature::AnnexB)
-    );
+    ok("if (a) ; else function f() {}");
     assert_eq!(err("while (a) function f() {}"), K::FunctionInStatement);
     assert_eq!(err("for (;;) function f() {}"), K::FunctionInStatement);
     assert_eq!(err("do function f() {} while (0)"), K::FunctionInStatement);
-    assert_eq!(err("a: function f() {}"), K::NotSupported(Feature::AnnexB));
+    ok("a: function f() {}");
     assert_eq!(strict("a: function f() {}"), K::FunctionInStatement);
     assert_eq!(err("if (a) b: function f() {}"), K::FunctionInStatement);
     assert_eq!(err("while (a) b: function f() {}"), K::FunctionInStatement);
@@ -809,7 +792,6 @@ fn refusals_name_their_feature() {
     for (src, feature) in [
         ("import('a', {})", Feature::ImportAttributes),
         ("with (a) b;", Feature::With),
-        ("if (a) function f() {}", Feature::AnnexB),
     ] {
         let e = parse(src).err().unwrap();
         assert_eq!(e.kind, K::NotSupported(feature), "{src}");
@@ -918,7 +900,7 @@ fn every_error_has_a_message() {
             assert_ne!(kind.message(), other.message(), "{kind:?} {other:?}");
         }
     }
-    const FEATURES: &[Feature] = &[Feature::ImportAttributes, Feature::With, Feature::AnnexB];
+    const FEATURES: &[Feature] = &[Feature::ImportAttributes, Feature::With];
     for (i, f) in FEATURES.iter().enumerate() {
         for g in FEATURES.iter().skip(i + 1) {
             assert_ne!(f.message(), g.message());
@@ -933,6 +915,7 @@ fn error_spans() {
         let e = parse(src).err().unwrap();
         src[e.span.start as usize..e.span.end as usize].to_string()
     };
+    assert_eq!(span("for (let x = 42 in y);"), "42");
     assert_eq!(span("var if;"), "if");
     assert_eq!(span("a b"), "b");
     assert_eq!(span("let a; let a;"), "a");

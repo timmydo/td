@@ -41,8 +41,8 @@ test/annexB/built-ins/TypedArrayConstructors/from FF
 test/annexB/built-ins/escape PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
 test/annexB/built-ins/unescape PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
 test/annexB/language/comments PP PP S S S PP PP PP
-test/annexB/language/eval-code/direct P P P P P P P P P P P P P P P P P P P F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P FP P P P
-test/annexB/language/eval-code/indirect P P P P P P P P P P P P P P P P P P P P F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F F P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P
+test/annexB/language/eval-code/direct P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P FP P P P
+test/annexB/language/eval-code/indirect P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P
 test/annexB/language/expressions/assignment/dstr FF FF
 test/annexB/language/expressions/assignmenttargettype S S S S S S S
 test/annexB/language/expressions/coalesce FF
@@ -58,19 +58,19 @@ test/annexB/language/expressions/strict-equals FF
 test/annexB/language/expressions/template-literal P P
 test/annexB/language/expressions/typeof PP
 test/annexB/language/expressions/yield FF FF
-test/annexB/language/function-code P P P P P P P P P P P P P P P P P P P P P P U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U U P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P
-test/annexB/language/global-code P P P P P P P P P P P P P P P P P P P U U U U U F F U U U U U U U U U U U U U U U U U F F U U U U U U U U U U U U U U U U U F F U U U U U U U U U U U U U U U U U F F U U U U U U U U U U U U U U U U U F F U U U U U U U U U U U U P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P
+test/annexB/language/function-code P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P
+test/annexB/language/global-code P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P
 test/annexB/language/literals/regexp PP PP PP PP PP PP PP PP
 test/annexB/language/statements/class/subclass FF FF
 test/annexB/language/statements/const/dstr FF FF
 test/annexB/language/statements/for-await-of AA
-test/annexB/language/statements/for-in PP PP PP U P PP PP
+test/annexB/language/statements/for-in PP PP PP P P PP PP
 test/annexB/language/statements/for-of FF
 test/annexB/language/statements/function FF
 test/annexB/language/statements/if PP
-test/annexB/language/statements/labeled U
+test/annexB/language/statements/labeled P
 test/annexB/language/statements/switch FF
-test/annexB/language/statements/try UU UU UU UU UU
+test/annexB/language/statements/try PP PP PP PP PP
 test/built-ins/AbstractModuleSource M M M M M
 test/built-ins/AbstractModuleSource/prototype M M M
 test/built-ins/AggregateError PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP FF PP

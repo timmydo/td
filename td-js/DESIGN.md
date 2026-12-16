@@ -344,17 +344,18 @@ while another body is waiting. A settled entry yields undefined
 or throws the rejection at the job checkpoint. An entry waiting on
 a future task instead returns its promise.
 
-To come, each with the stage that parses it, refused until then as
-"not supported yet" with its span (`Feature`): import attributes, the
-`with` statement in sloppy code and Annex B's
-syntax: function declarations
-labelled or as an `if` statement's branch, duplicate function
-declarations in a sloppy block, a `var` redeclaring a catch parameter,
-and an initializer in a `for`-`in` head. Where the language refuses
-such syntax anyway, the specific error is reported, not "not supported
-yet": a generator or async function where only a statement may stand,
-Annex B admitting a plain function alone, and a getter's parameter or
-a setter's second or rest one, of whatever form. Direct eval inherits its caller's
+Annex B admits a labelled function and wraps a plain function in
+an implicit block when it is an `if` branch in sloppy code. Duplicate
+plain functions in a sloppy block share one binding initialized from
+the last declaration. Only an unlabelled declaration copies it to a
+function-level variable. A simple catch parameter permits a `var` of
+the same name, preserving conflicts with enclosing lexical names.
+In sloppy code a single `var` identifier in a `for`-`in` head may run
+an initializer before the right operand.
+
+Import attributes and the `with` statement in sloppy code are refused
+as "not supported yet" with their span (`Feature`). A strict
+`with` is always an early syntax error. Direct eval inherits its caller's
 strictness, private scope and permissions for `new.target`, `super`
 and `arguments`.
 

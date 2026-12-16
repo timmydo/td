@@ -13,7 +13,7 @@
 
 use crate::ast::{Atom, FunctionKind, Text};
 use crate::parser::Parser;
-use crate::syntax_error::{Feature, ParseError, ParseErrorKind as K};
+use crate::syntax_error::{ParseError, ParseErrorKind as K};
 use crate::token::{Span, Word, WordClass, MAX_SOURCE};
 
 // The clock, and the scope, atom and label indices plus one, grow by at
@@ -334,16 +334,12 @@ impl Parser<'_, '_> {
             // Two parameters are the caller's to judge; sloppy code's
             // duplicate block functions are Annex B's (B.3.2.4).
             let both_functions = kind == LexKind::Function && info.lex_kind == LexKind::Function;
-            return Err(if both_functions && !strict {
-                ParseError {
-                    kind: K::NotSupported(Feature::AnnexB),
-                    span,
-                }
-            } else {
-                ParseError {
-                    kind: K::Redeclaration,
-                    span,
-                }
+            if both_functions && !strict {
+                return Ok(());
+            }
+            return Err(ParseError {
+                kind: K::Redeclaration,
+                span,
             });
         }
         if info.var_fn == fn_index.saturating_add(1) && info.var_stamp > scope.stamp {
@@ -418,13 +414,6 @@ impl Parser<'_, '_> {
         if in_function(info.decl) {
             return Err(ParseError {
                 kind: K::Redeclaration,
-                span,
-            });
-        }
-        if in_function(info.lex) && info.lex_kind == LexKind::CatchParam {
-            // A `var` redeclaring a catch parameter is Annex B's (B.3.4).
-            return Err(ParseError {
-                kind: K::NotSupported(Feature::AnnexB),
                 span,
             });
         }
