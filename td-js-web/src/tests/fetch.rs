@@ -546,3 +546,192 @@ fn upload_snapshots_follow_argument_getters_and_ignore_detached_bytes() {
         assert!(req.body.unwrap().as_bytes().is_empty());
     }
 }
+
+#[test]
+fn xhr_is_async_and_uses_the_fetch_ticket_and_event_path() {
+    let mut h = Clock::default();
+    let mut s = session(
+        r#"<p id=x></p><script>
+        const n=document.getElementById("x"), req=new XMLHttpRequest();
+        if(!(req instanceof EventTarget) || req.readyState!==req.UNSENT)throw 1;
+        req.onreadystatechange=e=>{
+            if(e.target!==req || !e.isTrusted)throw 2;
+            n.textContent+=req.readyState;
+        };
+        req.onloadstart=()=>n.textContent+="S";
+        req.onload=()=>{
+            if(req.responseURL!=="https://t.example/" || req.status!==404 ||
+               req.response.id!==7 || req.response!==req.response)throw 3;
+            n.textContent+="L";
+        };
+        req.addEventListener("loadend",()=>n.textContent+="E");
+        req.open("get","/api");req.responseType="json";req.send();
+    </script>"#,
+    );
+    assert_timer_text(&mut s, "1S");
+    let req = s.take_fetch().unwrap();
+    assert_eq!(req.reference.as_str(), "/api");
+    assert_eq!(req.method, FetchMethod::Get);
+    assert!(s
+        .deliver_reply(&mut h, &req.ticket, response(404, r#"{"id":7}"#))
+        .unwrap());
+    assert_eq!(s.errors(), 0);
+    assert_timer_text(&mut s, "1S234LE");
+}
+
+#[test]
+fn xhr_reopen_abort_and_binary_reply_are_isolated() {
+    let mut h = Clock::default();
+    let mut s = session(
+        r#"<p id=x></p><script>
+        const n=document.getElementById("x"), x=new XMLHttpRequest();
+        x.open("GET","/a");x.send();
+        x.open("GET","/b");x.responseType="arraybuffer";
+        x.onload=()=>n.textContent+=new Uint8Array(x.response)[1];
+        x.onabort=()=>n.textContent+="A";
+        x.onloadend=()=>n.textContent+="E";
+        x.send();
+        setTimeout(()=>x.abort(),0);
+    </script>"#,
+    );
+    let r = s.take_fetch().unwrap();
+    assert_eq!(r.reference.as_str(), "/b");
+    assert!(s.run_due_timer(&mut h).unwrap());
+    assert!(r.ticket.cancelled());
+    assert!(!s
+        .deliver_reply(&mut h, &r.ticket, response(200, "bad"))
+        .unwrap());
+    assert_eq!(s.errors(), 0);
+    assert_timer_text(&mut s, "AE");
+    let mut s = session(
+        r#"<p id=x></p><script>
+        const n=document.getElementById("x"), x=new XMLHttpRequest();
+        x.open("POST","/b");x.responseType="arraybuffer";
+        x.onload=()=>n.textContent+=new Uint8Array(x.response)[1];
+        x.send(new Uint8Array([1,2]));
+    </script>"#,
+    );
+    let r = s.take_fetch().unwrap();
+    assert_eq!(r.method, FetchMethod::Post);
+    s.deliver_reply(&mut h, &r.ticket, response(200, "AB"))
+        .unwrap();
+    assert_eq!(s.errors(), 0);
+    assert_timer_text(&mut s, "66");
+}
+
+#[test]
+fn completed_or_reopened_requests_never_take_a_later_slot() {
+    let mut h = Clock::default();
+    let mut s = session(
+        r#"<p id=x></p><script>
+        const n=document.getElementById("x"), x=new XMLHttpRequest();
+        x.open("GET","/one");
+        x.onreadystatechange=()=>{
+            if(x.readyState===2) {x.open("GET","/two");x.send();}
+        };
+        x.onload=()=>n.textContent+="bad";
+        x.onerror=()=>n.textContent+="e";
+        x.onloadend=()=>n.textContent+="!";
+        x.send();
+    </script>"#,
+    );
+    let first = s.take_fetch().unwrap();
+    s.deliver_reply(&mut h, &first.ticket, response(200, "stale"))
+        .unwrap();
+    let next = s.take_fetch().unwrap();
+    assert_eq!(next.reference.as_str(), "/two");
+    s.deliver_reply(&mut h, &next.ticket, FetchReply::NetworkError)
+        .unwrap();
+    assert_eq!(s.errors(), 0);
+    assert_timer_text(&mut s, "e!");
+}
+
+#[test]
+fn fetch_abort_signal_is_a_single_use_event_target() {
+    let mut s = session(
+        r#"<p id=x></p><script>
+        const n=document.getElementById("x"), c=new AbortController(), a=c.signal;
+        if(!(a instanceof EventTarget)) throw 1;
+        a.addEventListener("abort",e=>{
+            if(!a.aborted || a.reason!==7 || e.target!==a || !e.isTrusted)throw 2;
+            n.textContent+="A";
+        });
+        a.onabort=()=>n.textContent+="B";
+        fetch("/a",{signal:a}).catch(e=>n.textContent+=e);
+        c.abort(7);c.abort(8);
+    </script>"#,
+    );
+    assert!(s.take_fetch().is_none());
+    assert_timer_text(&mut s, "AB7");
+}
+
+#[test]
+fn xhr_refused_tickets_fail_later_and_abort_suppresses_queued_error() {
+    let mut h = Clock::default();
+    let mut s = session(
+        r#"<p id=x></p><script>
+        const n=document.getElementById("x");
+        for(let i=0;i<4;i++)fetch("/pending");
+        const x=new XMLHttpRequest();
+        x.onloadstart=()=>n.textContent+="s";
+        x.onerror=()=>n.textContent+="e";
+        x.onloadend=()=>n.textContent+="!";
+        x.open("GET","/overflow");x.send();n.textContent+="q";
+        const y=new XMLHttpRequest();
+        y.open("POST","/");y.onerror=()=>n.textContent+="bad";
+        y.send("x".repeat(1048577));y.abort();
+        if(y.readyState!==0 || x.readyState!==1)throw 1;
+    </script>"#,
+    );
+    assert_eq!(s.errors(), 0);
+    assert_timer_text(&mut s, "sq");
+    assert!(s.run_due_timer(&mut h).unwrap());
+    assert_timer_text(&mut s, "sqe!");
+    while s.run_due_timer(&mut h).unwrap() {}
+    assert_timer_text(&mut s, "sqe!");
+    assert_eq!(s.errors(), 0);
+}
+
+#[test]
+fn xhr_checks_modes_and_preserves_recycled_slots_on_reentrant_abort() {
+    let mut h = Clock::default();
+    let mut s = session(
+        r#"<p id=x></p><script>
+        const n=document.getElementById("x"), x=new XMLHttpRequest();
+        if(Object.getPrototypeOf(XMLHttpRequest)!==EventTarget ||
+            Object.getPrototypeOf(AbortSignal)!==EventTarget) throw 1;
+        for(const args of [["GET","/",false],["GET","/",true,"u"],["patch","/"],
+                           ["TRACE","/"],["GET","/".repeat(2049)]]){
+            try{x.open(...args);throw 2}catch(e){if(!(e instanceof TypeError))throw e}
+        }
+        try{x.send();throw 3}catch(e){if(e.name!=="InvalidStateError")throw e}
+        x.open("GET","/first");
+        x.onreadystatechange=()=>{
+            if(x.readyState===2){
+                const y=new XMLHttpRequest();
+                y.open("GET","/other");y.responseType="blob";
+                y.onload=()=>{
+                    y.responseType="ignored";
+                    if(!(y.response instanceof Blob))throw 4;
+                    try{y.responseText;throw 5}catch(e){if(e.name!=="InvalidStateError")throw e}
+                    n.textContent+=y.response.size;
+                };
+                y.send();x.abort();
+            }
+        };
+        x.onabort=()=>n.textContent+="a";
+        x.send("ignored");
+    </script>"#,
+    );
+    let r = s.take_fetch().unwrap();
+    assert!(r.body.is_none());
+    s.deliver_reply(&mut h, &r.ticket, response(200, "x"))
+        .unwrap();
+    assert_eq!(s.errors(), 0);
+    let next = s.take_fetch().unwrap();
+    assert_eq!(next.reference.as_str(), "/other");
+    s.deliver_reply(&mut h, &next.ticket, response(200, "data"))
+        .unwrap();
+    assert_eq!(s.errors(), 0);
+    assert_timer_text(&mut s, "a4");
+}

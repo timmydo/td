@@ -1,0 +1,128 @@
+// A whole-response event adapter over the existing Fetch tickets.
+((events,blobs,request,cancel,methodId,string,expose)=>{
+    "use strict";
+    const calls=new WeakMap(), get=WeakMap.prototype.get, set=WeakMap.prototype.set;
+    const apply=Reflect.apply, define=Object.defineProperty, parse=JSON.parse;
+    const Bad=TypeError, Failure=Error;
+    function state(object) {
+        const s=apply(get,calls,[object]);
+        if(!s) throw new Bad("Illegal invocation");
+        return s;
+    }
+    function invalid() {
+        const e=new Failure("Invalid request state");
+        define(e,"name",{__proto__:null,value:"InvalidStateError",configurable:true});
+        throw e;
+    }
+    function init(object,ready,method,url,type) {
+        const s={__proto__:null,object,ready,method,url,type,id:null,sent:false,
+                 status:0,finalURL:"",body:null,text:"",done:null};
+        apply(set,calls,[object,s]);
+        return s;
+    }
+    function change(s,ready) {
+        s.ready=ready;
+        events.emit(s.object,"readystatechange");
+        return state(s.object)===s && s.ready===ready;
+    }
+    function finish(s,event) {
+        s.sent=false;
+        if(!change(s,4)) return;
+        events.emit(s.object,event);
+        if(state(s.object)===s && s.ready===4) events.emit(s.object,"loadend");
+    }
+    function stop(s) {
+        if(s.sent) cancel(s.id,s);
+    }
+    function complete(s,status,url,bytes) {
+        if(status<=0) return finish(s,status<0?"abort":"error");
+        s.status=status;
+        s.finalURL=url;
+        if(!change(s,2)) return;
+        if(s.type==="arraybuffer") s.body=bytes;
+        else if(s.type==="blob") s.body=blobs.readBytes(bytes,"blob");
+        else {
+            const text=blobs.readBytes(bytes,"text");
+            if(s.type==="json") {
+                try{s.body=parse(text);}catch{}
+            } else s.text=text;
+        }
+        if(change(s,3)) finish(s,"load");
+    }
+    class XMLHttpRequest {
+        constructor() {
+            events.register(this,null,XMLHttpRequest);
+            init(this,0,null,null,"");
+        }
+        get readyState(){return state(this).ready;}
+        get status(){return state(this).status;}
+        get responseURL(){return state(this).finalURL;}
+        get responseType(){return state(this).type;}
+        set responseType(value) {
+            state(this);
+            const type=string(value), s=state(this);
+            if(type!=="" && type!=="text" && type!=="json" && type!=="arraybuffer" && type!=="blob")
+                return;
+            if(s.ready>=3) invalid();
+            s.type=type;
+        }
+        get response() {
+            const s=state(this);
+            if(!s.type || s.type==="text") return s.text;
+            return s.ready===4?s.body:null;
+        }
+        get responseText() {
+            const s=state(this);
+            if(s.type && s.type!=="text") invalid();
+            return s.text;
+        }
+        open(method,url,async=true,user=null,password=null) {
+            state(this);
+            if(arguments.length<2 || !async || user!=null || password!=null)
+                throw new Bad("Expected asynchronous request");
+            const verb=string(method), ref=string(url);
+            methodId(verb);
+            if(ref.length>2048) throw new Bad("Invalid URL");
+            const old=state(this);
+            stop(old);
+            const s=init(this,1,verb,ref,old.type);
+            if(old.ready!==1) change(s,1);
+        }
+        send(body=null) {
+            const s=state(this);
+            if(s.ready!==1 || s.sent) invalid();
+            const method=s.method;
+            if(methodId(method)<=1) body=null;
+            s.done=(status,url,bytes)=>complete(s,status,url,bytes);
+            try {
+                s.id=request(1,s.url,{__proto__:null,method,body},s);
+            } catch {
+                events.post(()=>{
+                    if(state(this)===s && s.sent) finish(s,"error");
+                });
+            }
+            s.sent=true;
+            events.emit(this,"loadstart");
+        }
+        abort() {
+            const s=state(this);
+            if(s.sent) {
+                stop(s);
+                const empty=init(this,4,null,null,s.type);
+                finish(empty,"abort");
+                if(state(this)===empty) empty.ready=0;
+            } else if(s.ready===4) init(this,0,null,null,s.type);
+        }
+    }
+    const proto=XMLHttpRequest.prototype;
+    Object.setPrototypeOf(XMLHttpRequest,events.EventTarget);
+    Object.setPrototypeOf(proto,events.EventTarget.prototype);
+    for(const type of ["readystatechange","loadstart","load","error","abort","loadend"])
+        events.handlerProperty(proto,XMLHttpRequest,type);
+    for(const object of [proto,XMLHttpRequest]) {
+        let i=0;
+        for(const name of ["UNSENT","OPENED","HEADERS_RECEIVED","LOADING","DONE"])
+            events.constant(object,name,i++);
+    }
+    expose("XMLHttpRequest",XMLHttpRequest);
+})

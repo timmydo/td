@@ -479,7 +479,22 @@ answer per live ticket via `deliver_reply`. Tickets match by allocation
 identity. Aborted, stale, duplicate and foreign answers cannot settle
 a promise. A completion is its own sliced task and drains microtasks.
 Script abort rejects with the signal reason, host abort with an error
-named AbortError. Abort event listeners remain to come.
+named AbortError. The signal is an EventTarget. Script abort emits
+one synchronous abort event after cancelling all matching tickets.
+
+The same grant exposes asynchronous XMLHttpRequest. open admits
+the same methods, send queues a ticket and ignores GET/HEAD bodies.
+Other methods take the same body types as Fetch. Queue and body
+refusals dispatch error on a later task. A new open cancels
+the previous ticket. Completion dispatches readystatechange for
+headers, loading and done in the same task on a whole response.
+Success including HTTP errors emits load, network failure emits
+error and cancellation emits abort. Each ends with loadend unless
+a handler resets or reopens the object. The object exposes status,
+responseURL, responseText and text, JSON, arraybuffer or Blob
+responses. Invalid JSON returns null. There are no synchronous
+requests, custom headers, progress, timeouts, upload listeners,
+cross-origin credentials or document responses.
 
 The host supplies the final URL (at most 2048 bytes), HTTP status,
 redirect flag and body bytes after transport decoding. No raw

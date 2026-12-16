@@ -1634,10 +1634,10 @@
         return e.cancelled;
     }
 
+    const post=handler=>repair(heap.length,{
+        handler,args:[],id:0,level:0,repeat:false,due:native("timerNow"),order:++order,index:-1
+    });
     if(indexed) {
-        const post=handler=>repair(heap.length,{
-            handler,args:[],id:0,level:0,repeat:false,due:native("timerNow"),order:++order,index:-1
-        });
         indexed(native,codec,dataRecord,post,fn=>apply(then,tick,[fn]),EventTarget,Event,register,handlerProperty,dispatch,constant);
     }
     let workerReply;
@@ -1695,7 +1695,12 @@
             return dispatch(target,event,true);
         };
     }
+    const reply=installFetch && installFetch({
+        __proto__:null,EventTarget,register,handlerProperty,constant,post,
+        emit(target,type){dispatch(target,new Event(type),true);}
+    });
     return (type,id,payload,code,flags)=>{
+        if(typeof type==="number") return reply(type,id,payload,code,flags);
         if(type==="worker") return workerReply(id,payload);
         if(type==="fragment" || type==="traverse") return moveHistory(type,id);
         if(type==="timer") return fireTimer();

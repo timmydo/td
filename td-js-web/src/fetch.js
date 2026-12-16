@@ -1,5 +1,5 @@
 // Only an explicitly granted session installs this closure.
-((native,blobs) => {
+((native,blobs,events,installXHR) => {
     "use strict";
     const create=Object.create, define=Object.defineProperty, apply=Reflect.apply, keys=Object.keys;
     const Bad=TypeError, Failure=Error, make=Promise, parse=JSON.parse;
@@ -31,9 +31,13 @@
             if(s.aborted) throw s.reason;
         }
     }
+    Object.setPrototypeOf(AbortSignal,events.EventTarget);
+    Object.setPrototypeOf(AbortSignal.prototype,events.EventTarget.prototype);
+    events.handlerProperty(AbortSignal.prototype,AbortSignal,"abort");
     class AbortController {
         constructor() {
             const signal=create(AbortSignal.prototype);
+            events.register(signal,null,AbortSignal);
             apply(set,signals,[signal,{aborted:false,reason:undefined}]);
             apply(set,controllers,[this,signal]);
         }
@@ -52,6 +56,7 @@
                     entry.reject(s.reason);
                 }
             }
+            events.emit(signal,"abort");
         }
     }
     function response(data,bytes) {
@@ -94,22 +99,30 @@
     }
     const fetch={
         fetch(input,init=undefined) {
-            return request(arguments.length,input,init);
+            return new make((resolve,reject)=>{
+                request(arguments.length,input,init,{__proto__:null,resolve,reject});
+            });
         }
     }.fetch;
-    const request=(count,input,init)=>new make((resolve,reject)=>{
+    function methodId(verb) {
+        if(verb.length>7) throw new Bad("Unsupported method");
+        for(let i=0;i<verb.length;i++) if(verb[i]>"z") throw new Bad("Unsupported method");
+        const method=methods[apply(upper,verb,[])];
+        if(method===undefined || (method===5 && verb!=="PATCH"))
+            throw new Bad("Unsupported method");
+        return method;
+    }
+    function request(count,input,init,entry) {
         if(count===0) throw new Bad("Missing URL");
         if(init!=null && typeof init!=="object" && typeof init!=="function")
             throw new Bad("Invalid fetch options");
         const url=string(input), options=init==null ? create(null) : init;
         const option=options.method, verb=option===undefined ? "GET" : string(option);
         // Check lengths before any operation that can flatten a rope.
-        if(url.length>2048 || verb.length>7) throw new Bad("Fetch failed");
-        for(let i=0;i<verb.length;i++) if(verb[i]>"z") throw new Bad("Unsupported method");
-        const method=methods[apply(upper,verb,[])];
+        if(url.length>2048) throw new Bad("Fetch failed");
+        const method=methodId(verb);
         const c=options.credentials, mode=options.mode, redirects=options.redirect;
-        if(method===undefined || (method===5 && verb!=="PATCH") ||
-           (c!==undefined && c!=="omit" && c!=="same-origin" && c!=="include") ||
+        if((c!==undefined && c!=="omit" && c!=="same-origin" && c!=="include") ||
            (mode!==undefined && mode!=="same-origin" && mode!=="cors") ||
            (redirects!==undefined && redirects!=="error" && redirects!=="follow") ||
            options.headers!==undefined || options.integrity!==undefined)
@@ -143,8 +156,16 @@
         const flags=(c==="omit"?1:0)+(mode==="same-origin"?2:0)+(redirects==="error"?4:0)+(kind<<3);
         const id=native("fetch",0,method,flags,url,body,type);
         if(id===null) throw new Bad("Fetch failed");
-        pending[id]={resolve,reject,signal};
-    });
+        entry.signal=signal;
+        pending[id]=entry;
+        return id;
+    }
+    function cancel(id,entry) {
+        if(pending[id]===entry) {
+            delete pending[id];
+            native("fetch",id);
+        }
+    }
     function expose(name,value){
         define(globalThis,name,{value,writable:true,configurable:true});
     }
@@ -152,9 +173,11 @@
     expose("AbortController",AbortController);
     expose("AbortSignal",AbortSignal);
     expose("Response",Response);
+    installXHR(events,blobs,request,cancel,methodId,string,expose);
     return (id,status,url,bytes,flags)=>{
         const entry=pending[id];
         delete pending[id];
+        if(entry.done) return entry.done(status,url,bytes);
         if(status<=0) entry.reject(status<0 ? aborted() : new Bad("Fetch failed"));
         else entry.resolve(response({status,url,redirected:!!(flags&1),empty:!!(flags&2)},bytes));
     };

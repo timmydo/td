@@ -71,7 +71,6 @@ struct Grants<'a> {
 pub struct Page {
     engine: Engine,
     dispatch: Callback,
-    reply: Option<Callback>,
     dom: Dom,
     stopped: Option<Termination>,
     collecting: Option<Outcome>,
@@ -95,34 +94,56 @@ enum Task<'a> {
 }
 
 const SETUP: &[u8] = include_bytes!("platform.js");
-const WITH_DATABASE: &[u8] = concat!(
-    "((native,root)=>(",
-    include_str!("platform.js"),
-    ")(native,root,(",
-    include_str!("codec.js"),
-    ")(native),undefined,(",
-    include_str!("indexed.js"),
-    ")))"
-)
-.as_bytes();
-const WITH_WORKERS: &[u8] = concat!(
-    "((native,root)=>(",
-    include_str!("platform.js"),
-    ")(native,root,(",
-    include_str!("codec.js"),
-    ")(native)))"
-)
-.as_bytes();
-// Pass the private Blob operations directly between the trusted
-// installers, without ever publishing them on a page-visible object.
-const WITH_FETCH: &[u8] = concat!(
-    "((native)=>(",
+const CODEC: &[u8] = concat!("(", include_str!("codec.js"), ")(native)").as_bytes();
+const FETCH: &[u8] = concat!(
+    "events=>(",
     include_str!("fetch.js"),
     ")(native,(",
     include_str!("blob.js"),
-    ")(native)))"
+    ")(native),events,(",
+    include_str!("xhr.js"),
+    "))"
 )
 .as_bytes();
+
+fn platform(
+    engine: &mut Engine,
+    env: &mut Environment<'_>,
+    storage: bool,
+) -> Result<(), Termination> {
+    let fetch = env.dom.fetch.is_some();
+    let workers = env.dom.workers.is_some();
+    if !storage && !workers && !fetch {
+        return install(engine, env, SETUP);
+    }
+    // Combine only trusted installers, without retaining a separate
+    // copy of platform.js in the binary for every grant combination.
+    let parts: &[&[u8]] = &[
+        b"((native,root)=>(",
+        SETUP,
+        b")(native,root,",
+        if storage || workers {
+            CODEC
+        } else {
+            b"undefined"
+        },
+        b",",
+        if fetch { FETCH } else { b"undefined" },
+        b",",
+        if storage {
+            include_bytes!("indexed.js")
+        } else {
+            b"undefined"
+        },
+        b"))",
+    ];
+    let len = parts.iter().map(|s| s.len()).sum();
+    let mut program = td_alloc::BudgetVec::with_capacity(env.dom.tree.budget(), len)?;
+    for part in parts {
+        program.try_extend_from_slice(part)?;
+    }
+    install(engine, env, &program)
+}
 
 fn install(
     engine: &mut Engine,
@@ -177,13 +198,6 @@ impl Page {
         dom.document_cookie = grants.document_cookie;
         dom.address = grants.address;
         dom.workers = grants.workers;
-        let setup = if grants.storage {
-            WITH_DATABASE
-        } else if dom.workers.is_some() {
-            WITH_WORKERS
-        } else {
-            SETUP
-        };
         if let Some(url) = dom.address.as_ref().filter(|_| host.has_history()) {
             dom.history = Some(history::History::new(host, url)?);
         }
@@ -195,21 +209,17 @@ impl Page {
         if grants.storage {
             install(&mut engine, &mut env, include_bytes!("storage.js"))?;
         }
-        let reply = if let Some(budget) = grants.fetch {
+        if let Some(budget) = grants.fetch {
             env.dom.fetch = Some(fetch::Queue::new(budget)?);
-            install(&mut engine, &mut env, WITH_FETCH)?;
-            Some(engine.retain_callback()?.ok_or(Fault::Corrupt)?)
         } else {
             install(&mut engine, &mut env, include_bytes!("blob.js"))?;
-            None
-        };
+        }
         install(&mut engine, &mut env, include_bytes!("url.js"))?;
-        install(&mut engine, &mut env, setup)?;
+        platform(&mut engine, &mut env, grants.storage)?;
         let dispatch = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
         Ok(Self {
             engine,
             dispatch,
-            reply,
             dom,
             stopped: None,
             collecting: None,
@@ -338,12 +348,9 @@ impl Page {
                     &[Argument::Text("timer")],
                     fuel,
                 ),
-                Task::Reply(args) => self.engine.run_callback(
-                    &mut env,
-                    self.reply.as_ref().ok_or(Fault::Corrupt)?,
-                    args,
-                    fuel,
-                ),
+                Task::Reply(args) => self
+                    .engine
+                    .run_callback(&mut env, &self.dispatch, args, fuel),
                 Task::Resume => self.engine.resume(&mut env, fuel),
             }?;
             if outcome == Outcome::Suspended {
