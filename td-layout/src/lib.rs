@@ -356,6 +356,12 @@ impl Charges {
 /// Immutable text, borrowed or shared; one style per equivalence class.
 pub struct StyledDocument<'d> {
     document: DocumentOwner<'d>,
+    data: BudgetShared<BoxTree>,
+}
+
+/// The cascade and the boxes it generated depend on HTML elements and
+/// text presence. Text bytes belong to each snapshot's own document.
+struct BoxTree {
     styles: StylePool,
     boxes: BudgetVec<BoxNode>,
     first: Option<BoxId>,
@@ -614,8 +620,7 @@ impl<'d> StyledDocument<'d> {
             .len()
             .checked_add(extra)
             .ok_or(Error::Limit("MAX_PAGE_BYTES"))?;
-        let mut out = Self {
-            document: DocumentOwner::Borrowed(document),
+        let mut out = BoxTree {
             styled_bytes: own + extra_own + styles.charged_bytes(),
             index_bytes,
             scratch_bytes: scratch_bytes + extra_scratch,
@@ -740,6 +745,7 @@ impl<'d> StyledDocument<'d> {
                     if let Some(style) = generation.style_of(node_id.index(), PseudoElement::Before)
                     {
                         out.pseudo_boxes(
+                            document,
                             (id, depth),
                             (PseudoElement::Before, style),
                             &mut generation,
@@ -770,6 +776,7 @@ impl<'d> StyledDocument<'d> {
                         if b.node == cursor && matches!(b.kind, BoxKind::Block | BoxKind::Inline) {
                             let depth = depths.get(cursor.index()).copied().unwrap_or(0);
                             out.pseudo_boxes(
+                                document,
                                 (owner, depth),
                                 (PseudoElement::After, style),
                                 &mut generation,
@@ -800,8 +807,14 @@ impl<'d> StyledDocument<'d> {
             .styled_bytes
             .checked_add(list_bytes)
             .ok_or(Error::Invalid)?;
-        Ok(out)
+        Ok(Self {
+            document: DocumentOwner::Borrowed(document),
+            data: BudgetShared::new(memory, out)?,
+        })
     }
+}
+
+impl BoxTree {
     /// A new box of `kind` in `style`: what layout must look for, and the
     /// geometry it lays; `child` unless it is the root.
     fn note(&mut self, style: StyleId, kind: BoxKind, child: bool) -> Result<(), Error> {
@@ -836,6 +849,7 @@ impl<'d> StyledDocument<'d> {
     /// text, a generated text box (DESIGN.md, "Generated content").
     fn pseudo_boxes(
         &mut self,
+        document: &Document,
         (owner, depth): (BoxId, usize),
         (pseudo, style): (PseudoElement, StyleId),
         generation: &mut generated::Generation,
@@ -864,7 +878,7 @@ impl<'d> StyledDocument<'d> {
         let own = link(self, (&mut *last, &mut *previous_root), b)?;
         let leaf = BoxId(self.boxes.len());
         let computed = self.styles.get(style).ok_or(Error::Invalid)?;
-        let element = self.document().node(node).and_then(|n| n.element());
+        let element = document.node(node).and_then(|n| n.element());
         if generation.text(leaf, computed, element, charge)? {
             self.admit(depth.saturating_add(2))?;
             let b = BoxNode {
@@ -876,27 +890,31 @@ impl<'d> StyledDocument<'d> {
         }
         Ok(())
     }
+}
+
+impl StyledDocument<'_> {
     /// A generated text box's text, and where it starts in the styled
     /// document's generated text; None for any other box.
     pub fn generated_text(&self, id: BoxId) -> Option<(usize, &str)> {
         let at = self
+            .data
             .generated
             .binary_search_by_key(&id.0, |g| g.id.0)
             .ok()?;
-        let g = self.generated.get(at)?;
+        let g = self.data.generated.get(at)?;
         let (start, end) = (g.start as usize, g.end as usize);
-        Some((start, self.generated_text.get(start..end)?))
+        Some((start, self.data.generated_text.get(start..end)?))
     }
     /// Bytes of the generated text.
     pub(crate) fn generated_slice(&self, range: core::ops::Range<usize>) -> Option<&str> {
-        self.generated_text.get(range)
+        self.data.generated_text.get(range)
     }
     /// The text a fragment shows bytes of: its text node's, or, for a
     /// generated fragment, the styled document's generated text.
     pub fn fragment_text(&self, fragment: &inline::TextFragment) -> Option<&str> {
         let range = fragment.range.start..fragment.range.end;
         if fragment.generated {
-            self.generated_text.get(range)
+            self.data.generated_text.get(range)
         } else {
             self.document().node(fragment.node)?.text()?.get(range)
         }
@@ -908,8 +926,9 @@ impl<'d> StyledDocument<'d> {
             return None;
         }
         let start = u32::try_from(fragment.range.start).ok()?;
-        let at = self.generated.partition_point(|g| g.end <= start);
-        self.generated
+        let at = self.data.generated.partition_point(|g| g.end <= start);
+        self.data
+            .generated
             .get(at)
             .filter(|g| g.start <= start)
             .map(|g| g.id)
@@ -921,25 +940,25 @@ impl<'d> StyledDocument<'d> {
         }
     }
     pub fn budget(&self) -> &Budget {
-        self.boxes.budget()
+        self.data.boxes.budget()
     }
     pub fn boxes(&self) -> &[BoxNode] {
-        &self.boxes
+        &self.data.boxes
     }
     pub fn box_node(&self, id: BoxId) -> Option<&BoxNode> {
-        self.boxes.get(id.0)
+        self.data.boxes.get(id.0)
     }
     pub fn first_box(&self) -> Option<BoxId> {
-        self.first
+        self.data.first
     }
     /// Whether box `index` of `boxes` is laid as a float (DESIGN.md §5,
     /// "Floats"), by the rule layout floats it by: never the root, nor a
     /// table, which keeps its place in flow whatever its `float`.
     pub fn box_floats(&self, index: usize) -> bool {
-        let Some(b) = self.boxes.get(index) else {
+        let Some(b) = self.data.boxes.get(index) else {
             return false;
         };
-        self.floats
+        self.data.floats
             && b.parent.is_some()
             && self
                 .style(b.style)
@@ -949,10 +968,10 @@ impl<'d> StyledDocument<'d> {
     /// inline-block or an inline table (DESIGN.md §5, "Inline-blocks"):
     /// never the root.
     pub fn box_is_inline_block(&self, index: usize) -> bool {
-        let Some(b) = self.boxes.get(index) else {
+        let Some(b) = self.data.boxes.get(index) else {
             return false;
         };
-        self.inline_blocks
+        self.data.inline_blocks
             && b.parent.is_some()
             && self
                 .style(b.style)
@@ -961,10 +980,14 @@ impl<'d> StyledDocument<'d> {
     /// Whether `geometry` was laid for a float (DESIGN.md §5, "Floats"):
     /// never the root's, nor any on a page without floats.
     pub fn is_float(&self, geometry: &crate::block::BoxGeometry) -> bool {
-        if !self.floats {
+        if !self.data.floats {
             return false;
         }
-        let root = self.first.and_then(|id| self.box_node(id)).map(|b| b.node);
+        let root = self
+            .data
+            .first
+            .and_then(|id| self.box_node(id))
+            .map(|b| b.node);
         let kind = if geometry.replaced {
             BoxKind::Image
         } else {
@@ -979,10 +1002,14 @@ impl<'d> StyledDocument<'d> {
     /// (DESIGN.md §5, "Inline-blocks"): never the root's, nor any on a
     /// page without them.
     pub fn is_inline_block(&self, geometry: &crate::block::BoxGeometry) -> bool {
-        if !self.inline_blocks || geometry.replaced {
+        if !self.data.inline_blocks || geometry.replaced {
             return false;
         }
-        let root = self.first.and_then(|id| self.box_node(id)).map(|b| b.node);
+        let root = self
+            .data
+            .first
+            .and_then(|id| self.box_node(id))
+            .map(|b| b.node);
         (geometry.pseudo.is_some() || root != Some(geometry.node))
             && self
                 .style(geometry.style)
@@ -992,7 +1019,7 @@ impl<'d> StyledDocument<'d> {
     /// "Flex"), whose items paint as inline-blocks do: none on a page
     /// without one.
     pub fn is_flex_container(&self, geometry: &crate::block::BoxGeometry) -> bool {
-        self.flex
+        self.data.flex
             && !geometry.replaced
             && self
                 .style(geometry.style)
@@ -1002,98 +1029,99 @@ impl<'d> StyledDocument<'d> {
     /// "Grid"), whose items paint as flex items do: none on a page without
     /// one.
     pub fn is_grid_container(&self, geometry: &crate::block::BoxGeometry) -> bool {
-        self.grid
+        self.data.grid
             && !geometry.replaced
             && self
                 .style(geometry.style)
                 .is_some_and(|style| grid_container(style, BoxKind::Block))
     }
     pub fn style(&self, id: StyleId) -> Option<&ComputedStyle> {
-        self.styles.get(id)
+        self.data.styles.get(id)
     }
     pub fn style_work(&self) -> usize {
-        self.styles.work()
+        self.data.styles.work()
     }
     pub fn style_count(&self) -> usize {
-        self.styles.len()
+        self.data.styles.len()
     }
     /// Its declared charges, by owner: a page's ledger takes `styled`
     /// from each styled document and `tree` once from the document.
     pub fn charges(&self) -> Charges {
         Charges {
             tree: self.document().charged_bytes(),
-            styled: self.styled_bytes,
-            index: self.index_bytes,
-            scratch: self.scratch_bytes,
+            styled: self.data.styled_bytes,
+            index: self.data.index_bytes,
+            scratch: self.data.scratch_bytes,
         }
     }
     /// The clamped limits it was built under, without the build's flag.
     pub fn limits(&self) -> Limits<'static> {
-        self.limits
+        self.data.limits
     }
     pub fn cascade_work(&self) -> CascadeWork {
-        self.cascade
+        self.data.cascade
     }
     /// A list-item box's ordinal value (HTML §4.4.8), clamped to i32; None
     /// for any other box.
     pub fn ordinal(&self, id: BoxId) -> Option<i32> {
-        self.list_items
+        self.data
+            .list_items
             .binary_search_by_key(&id.0, |item| item.id.0)
             .ok()
-            .and_then(|at| self.list_items.get(at))
+            .and_then(|at| self.data.list_items.get(at))
             .map(|item| item.ordinal)
     }
     /// The number of list-item boxes.
     pub fn list_item_count(&self) -> usize {
-        self.list_items.len()
+        self.data.list_items.len()
     }
     /// The list items with a marker, which a whole layout keeps each one of.
     pub fn marker_count(&self) -> usize {
-        self.marker_count
+        self.data.marker_count
     }
     pub(crate) fn list_items(&self) -> &[list::ListItem] {
-        &self.list_items
+        &self.data.list_items
     }
     /// A block box's part in a table, by its display: what a consumer
     /// walking box parents needs to tell cells and rows apart.
     pub fn table_role(&self, id: BoxId) -> Option<TableRole> {
-        let b = self.boxes.get(id.0)?;
+        let b = self.data.boxes.get(id.0)?;
         if b.kind != BoxKind::Block {
             return None;
         }
-        TableRole::of(keyword(self.styles.get(b.style)?, Property::Display))
+        TableRole::of(keyword(self.data.styles.get(b.style)?, Property::Display))
     }
     /// Whether any box has a table display.
     pub fn has_tables(&self) -> bool {
-        self.tables
+        self.data.tables
     }
     /// Whether any box floats (DESIGN.md §5, "Floats").
     pub fn has_floats(&self) -> bool {
-        self.floats
+        self.data.floats
     }
     /// Whether any box is an inline-block or an inline table (DESIGN.md
     /// §5, "Inline-blocks").
     pub fn has_inline_blocks(&self) -> bool {
-        self.inline_blocks
+        self.data.inline_blocks
     }
     /// Whether any line may lie within another: a float's, an
     /// inline-block's or an absolutely positioned box's lines lie within
     /// the line holding it.
     pub fn has_nested_lines(&self) -> bool {
-        self.floats || self.inline_blocks || self.absolutes
+        self.data.floats || self.data.inline_blocks || self.data.absolutes
     }
     /// Whether any box is absolutely positioned (DESIGN.md §5,
     /// "Positioning").
     pub fn has_absolutes(&self) -> bool {
-        self.absolutes
+        self.data.absolutes
     }
     /// Whether box `index` of `boxes` is laid out of flow, absolutely or
     /// fixed positioned: never the root.
     pub fn box_is_absolute(&self, index: usize) -> bool {
-        let Some(b) = self.boxes.get(index) else {
+        let Some(b) = self.data.boxes.get(index) else {
             return false;
         };
-        self.absolutes
+        self.data.absolutes
             && b.parent.is_some()
             && self
                 .style(b.style)
@@ -1101,16 +1129,16 @@ impl<'d> StyledDocument<'d> {
     }
     /// Whether any box is a flex container (DESIGN.md §5, "Flex").
     pub fn has_flex(&self) -> bool {
-        self.flex
+        self.data.flex
     }
     /// Whether any box is a grid container (DESIGN.md §5, "Grid").
     pub fn has_grid(&self) -> bool {
-        self.grid
+        self.data.grid
     }
     /// Whether any box is a flex or grid container: one test where
     /// layout gathers what their items' content wants.
     pub(crate) fn lays_apart(&self) -> bool {
-        self.flex | self.grid
+        self.data.flex | self.data.grid
     }
 }
 impl StyledDocument<'static> {
@@ -1123,50 +1151,81 @@ impl StyledDocument<'static> {
         memory: &Budget,
     ) -> Result<Self, Error> {
         let built = StyledDocument::with_budget(&document, sheets, input_bytes, limits, memory)?;
-        let StyledDocument {
-            styles,
-            boxes,
-            first,
-            geometry_count,
-            styled_bytes,
-            index_bytes,
-            scratch_bytes,
-            limits,
-            cascade,
-            list_items,
-            marker_count,
-            tables,
-            floats,
-            inline_blocks,
-            flex,
-            grid,
-            absolutes,
-            generated_text,
-            generated,
-            ..
-        } = built;
+        let data = built.data;
         Ok(Self {
             document: DocumentOwner::Shared(document),
-            styles,
-            boxes,
-            first,
-            geometry_count,
-            styled_bytes,
-            index_bytes,
-            scratch_bytes,
-            limits,
-            cascade,
-            list_items,
-            marker_count,
-            tables,
-            floats,
-            inline_blocks,
-            flex,
-            grid,
-            absolutes,
-            generated_text,
-            generated,
+            data,
         })
+    }
+
+    /// Reuse a shared document's cascade under unchanged sheets, media,
+    /// limits, input and state. Only text bytes may change. A new text
+    /// node or even an empty/nonempty transition can change selector
+    /// matches. The callback sees candidate edits and must tolerate a
+    /// later refusal. The caller still needs to lay the new text.
+    pub fn with_text_changes(
+        &self,
+        document: BudgetShared<Document>,
+        cancel: &AtomicBool,
+        mut changed: impl FnMut(NodeId, &str, &str),
+    ) -> Result<Option<Self>, Error> {
+        let DocumentOwner::Shared(previous) = &self.document else {
+            return Ok(None);
+        };
+        if cancelled(Some(cancel)) {
+            return Err(Error::Cancelled);
+        }
+        if previous.root() != document.root()
+            || previous.len() != document.len()
+            || previous.quirks_mode() != document.quirks_mode()
+            || !document.budget().ptr_eq(previous.budget())
+        {
+            return Ok(None);
+        }
+        let charges = Charges {
+            tree: document.charged_bytes(),
+            ..self.charges()
+        };
+        if charges.construction() > self.data.limits.bytes {
+            return Ok(None);
+        }
+        {
+            let mut newer = document.nodes();
+            let mut edited = false;
+            for (at, (id, old)) in previous.nodes().enumerate() {
+                if at.is_multiple_of(CANCEL_INTERVAL) && cancelled(Some(cancel)) {
+                    return Err(Error::Cancelled);
+                }
+                let Some((next, new)) = newer.next() else {
+                    return Ok(None);
+                };
+                if next != id {
+                    return Ok(None);
+                }
+                if core::ptr::eq(old, new) || old == new {
+                    continue;
+                }
+                let (Some(before), Some(after)) = (old.text(), new.text()) else {
+                    return Ok(None);
+                };
+                if before.is_empty() != after.is_empty()
+                    || old.parent() != new.parent()
+                    || old.previous_sibling() != new.previous_sibling()
+                    || old.next_sibling() != new.next_sibling()
+                {
+                    return Ok(None);
+                }
+                changed(id, before, after);
+                edited = true;
+            }
+            if !edited || newer.next().is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Self {
+            document: DocumentOwner::Shared(document),
+            data: self.data.try_clone()?,
+        }))
     }
 }
 /// Whether `node` is an element laid as a replaced box or a break, whose
@@ -1200,7 +1259,7 @@ fn no_pseudo_elements(node: &Node) -> bool {
 }
 /// Pushes `b`, its parent's last child so far, or the last root.
 fn link(
-    out: &mut StyledDocument<'_>,
+    out: &mut BoxTree,
     (last, previous_root): (&mut BudgetVec<Option<BoxId>>, &mut Option<BoxId>),
     b: BoxNode,
 ) -> Result<BoxId, Error> {
@@ -1317,6 +1376,90 @@ mod tests {
     fn sheets(css: &str) -> StyleSet {
         StyleSet::new(&[(Origin::UserAgent, HTML_UA_CSS), (Origin::Author, css)]).unwrap()
     }
+    #[test]
+    fn a_text_refresh_shares_boxes_but_uses_the_new_document() {
+        use td_html::document::{
+            mutable::{Fuel, MutableDocument},
+            parse_with_budget,
+        };
+        let memory = Budget::new(8 << 20).unwrap();
+        let initial = memory.used();
+        let sheet = sheets("li:empty{display:none}li::before{content:'item'}");
+        let stopped = AtomicBool::new(false);
+        {
+            let html = "<ol><li>one<li>two</ol>";
+            let mut tree = MutableDocument::new(
+                parse_with_budget(html, Default::default(), &memory).unwrap(),
+                Default::default(),
+            )
+            .unwrap();
+            let snap = |tree: &MutableDocument| {
+                BudgetShared::new(&memory, tree.snapshot(&memory).unwrap()).unwrap()
+            };
+            let first =
+                StyledDocument::shared(snap(&tree), &sheet, html.len(), Limits::default(), &memory)
+                    .unwrap();
+            let node = first
+                .document()
+                .nodes()
+                .find(|(_, n)| n.text() == Some("one"))
+                .unwrap()
+                .0;
+            let mut fuel = Fuel::new(1_000_000);
+            tree.set_data(node, "different", &mut fuel).unwrap();
+            let changed = snap(&tree);
+            let mut edits = 0;
+            let second = first
+                .with_text_changes(
+                    changed.try_clone().unwrap(),
+                    &stopped,
+                    |id, before, after| {
+                        assert_eq!((id, before, after), (node, "one", "different"));
+                        edits += 1;
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(edits, 1);
+            assert!(core::ptr::eq(first.boxes(), second.boxes()));
+            assert_eq!(first.document().node(node).unwrap().text(), Some("one"));
+            assert_eq!(
+                second.document().node(node).unwrap().text(),
+                Some("different")
+            );
+            assert_eq!(second.charges().tree, changed.charged_bytes());
+            assert_eq!(first.charges().styled, second.charges().styled);
+            assert!(second
+                .with_text_changes(changed.try_clone().unwrap(), &stopped, |_, _, _| {})
+                .unwrap()
+                .is_none());
+            assert!(matches!(
+                first.with_text_changes(changed, &AtomicBool::new(true), |_, _, _| {}),
+                Err(Error::Cancelled)
+            ));
+            tree.set_data(node, "", &mut fuel).unwrap();
+            assert!(first
+                .with_text_changes(snap(&tree), &stopped, |_, _, _| {})
+                .unwrap()
+                .is_none());
+            let other = parse_with_budget(
+                "<ol><li class=q>new<li>two</ol>",
+                Default::default(),
+                &memory,
+            )
+            .unwrap();
+            assert!(first
+                .with_text_changes(
+                    BudgetShared::new(&memory, other).unwrap(),
+                    &stopped,
+                    |_, _, _| {}
+                )
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(memory.used(), initial);
+    }
+
     #[test]
     fn canvas_replacement_leaves_the_dom_and_ordinary_fallback_alone() {
         let html = "<canvas><b>fallback</b></canvas><p>after";
@@ -1444,7 +1587,7 @@ mod tests {
             dom.len() * (size_of::<Option<StyleId>>() + 4 * size_of::<Option<BoxId>>())
         );
         let own = dom.len() * size_of::<BoxNode>() + html.len() + 1024;
-        assert_eq!(charges.styled, own + styled.styles.charged_bytes());
+        assert_eq!(charges.styled, own + styled.data.styles.charged_bytes());
         assert_eq!(charges.held(), charges.tree + charges.styled);
         // The four are the single charge construction admitted before.
         assert_eq!(
@@ -1457,7 +1600,7 @@ mod tests {
                 + dom.charged_bytes()
                 + html.len()
                 + 1024
-                + styled.styles.charged_bytes()
+                + styled.data.styles.charged_bytes()
         );
         // A longer text grows the tree's charge, and the styled term only
         // by the input the caller declares: declared as the short page's,
@@ -1571,7 +1714,7 @@ mod tests {
             // The input is the caller's, not in the budget; what remains is
             // the boxes, list items and pool, within the styled term less it.
             let own = charges.styled - html.len() - 1024;
-            assert!(used >= styled.boxes.capacity() * size_of::<BoxNode>());
+            assert!(used >= styled.data.boxes.capacity() * size_of::<BoxNode>());
             assert!(used <= own);
             assert!(
                 own - used < dom.len() * slack,

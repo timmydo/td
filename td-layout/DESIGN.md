@@ -60,6 +60,28 @@ Hash collisions have a named work limit. td-css owns the small pooling and
 storage-accounting API because its computed custom-property representation
 is private. It acquires no dependency on a DOM or layout.
 
+### Text updates
+
+For successive immutable snapshots of one document,
+`StyledDocument::with_text_changes` can attach a new text source to
+the same immutable boxes, style pool, list ordinals and generated
+content. The caller keeps the sheet set, media, input bytes and all
+other cascade inputs fixed. This applies to documents constructed
+with `shared`, with the default state provider. A linear comparison
+checks node identities and generations, links and all non-text nodes.
+Text presence must also match because td-dom supplies it to `:empty`.
+The comparison skips identical shared nodes and polls cancellation.
+It returns no update on a mismatch or if no text changed.
+
+The caller can inspect candidate changes during the comparison and
+must ignore these observations on refusal. Geometry still needs to
+be laid out unless the caller proves that source ranges, transformations,
+line breaking and measurements all remain equivalent.
+Each snapshot keeps its own document charge. Admission checks the
+original construction bounds against the replacement document too.
+The common box tree takes one td-alloc shared owner and retains none
+of the previous snapshot's document nodes.
+
 ### Whole-page memory
 
 The target is approximately 300 MB for a page's DOM, retained styles and

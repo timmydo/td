@@ -233,7 +233,7 @@ pub fn layout_with_budget(
     let initial = counters.bytes;
     // Every ordinary block and block-level image emits one geometry record,
     // independently of wrapping or the requested window.
-    let capacity = styled.geometry_count;
+    let capacity = styled.data.geometry_count;
     if capacity != 0 {
         counters.charge(
             capacity
