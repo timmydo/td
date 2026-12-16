@@ -904,3 +904,57 @@ fn classic_source_encoding_is_unambiguous() {
     settle(&mut app);
     assert_eq!(page_text(&app).trim(), "startaçδ");
 }
+
+#[test]
+fn snapshots_reuse_unchanged_nodes_but_keep_fields_and_attributes_independent() {
+    use td_page::controls::Public;
+    let padding = "<span>x</span>".repeat(96);
+    let html = format!(
+        r#"<p id=x>tap</p><input id=q>
+        {padding}<span id=middle>present</span>{padding}
+        <script>
+            const x=document.getElementById('x');
+            const q=document.getElementById('q');
+            q.value='old';
+            let edits=0;
+            x.addEventListener('click',()=>{{
+                if (++edits===1) q.value='new';
+                else x.setAttribute('title','changed');
+            }});
+        </script>"#
+    );
+    let (mut app, _) = visit(true, 200, HTML, &html);
+    let x = by_id(&app, "x");
+    let q = by_id(&app, "q");
+    let middle = by_id(&app, "middle");
+    let first = app.current.doc.page().unwrap().tree.try_clone().unwrap();
+    dispatch(&mut app);
+    let second = app.current.doc.page().unwrap().tree.try_clone().unwrap();
+    assert_eq!(first.public(q), Some(Public::Text("old")));
+    assert_eq!(second.public(q), Some(Public::Text("new")));
+    dispatch(&mut app);
+    let third = laid(&app).tree();
+    let title = |doc: &td_html::document::Document| {
+        doc.node(x).unwrap().element().unwrap().attribute("title") == Some("changed")
+    };
+    assert!(!title(first.document()));
+    assert!(!title(second.document()));
+    assert!(title(third.document()));
+    assert_eq!(third.public(q), Some(Public::Text("new")));
+    let original = first.document();
+    for doc in [second.document(), third.document()] {
+        assert!(doc.budget().ptr_eq(original.budget()));
+        assert!(std::ptr::eq(
+            doc.node(middle).unwrap(),
+            original.node(middle).unwrap()
+        ));
+    }
+    assert!(std::ptr::eq(
+        second.document().node(x).unwrap(),
+        original.node(x).unwrap()
+    ));
+    assert!(!std::ptr::eq(
+        third.document().node(x).unwrap(),
+        original.node(x).unwrap()
+    ));
+}

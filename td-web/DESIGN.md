@@ -2018,8 +2018,13 @@ the ordinary markup fallback before any execution. The script
 budget holds admitted text until the queue runs on the render thread.
 
 A scripting session, including its live document, has a 32 MiB
-child of the page budget inside `PAGES`. Each snapshot has a fresh
-tree term. The host uses UTC, millisecond clocks and separate keyed
+child of the page budget inside `PAGES`. A separate tree child
+bounded by `MAX_TREE_BYTES` plus metadata holds the sequence of
+immutable snapshots. A task borrows the displayed document through
+a shared handle. A new snapshot reuses unchanged node blocks from
+that document on the same budget, without retaining the previous
+snapshot. Each version has its own tree tables and public control
+values. The host uses UTC, millisecond clocks and separate keyed
 hashes for engine keys and random words. It disables compilation of
 strings and printing. The window grants storage and cookies (§6)
 alongside DOM and events. There is no direct script access to

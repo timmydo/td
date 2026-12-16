@@ -13,7 +13,10 @@ use std::sync::{
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use td_charset::Encoding;
-use td_html::{document::NodeId, html5::MAX_TREE_BYTES};
+use td_html::{
+    document::{Document, NodeId},
+    html5::MAX_TREE_BYTES,
+};
 use td_js::{Binding, BindingError, EngineOptions, Host, Reply, StrView};
 use td_js_web::{Session, StoredSession};
 use td_page::{
@@ -99,12 +102,23 @@ pub struct Running {
     cookies: cookie::Document,
 }
 
-fn snapshot(session: &mut StoredSession, page: &Budget) -> Option<BudgetShared<Tree>> {
-    let budget = page
-        .child(MAX_TREE_BYTES.saturating_add(Budget::metadata_bytes()))
-        .ok()?;
+fn snapshot(
+    session: &mut StoredSession,
+    page: &Budget,
+    previous: Option<&Document>,
+) -> Option<BudgetShared<Tree>> {
     use td_page::controls::Public;
-    let tree = Tree::from_snapshot_with_controls(session.snapshot(&budget).ok()?, page, |id| {
+    let document = match previous {
+        Some(old) => session.snapshot_over(old.budget(), Some(old)),
+        None => {
+            let budget = page
+                .child(MAX_TREE_BYTES.saturating_add(Budget::metadata_bytes()))
+                .ok()?;
+            session.snapshot_over(&budget, None)
+        }
+    }
+    .ok()?;
+    let tree = Tree::from_snapshot_with_controls(document, page, |id| {
         session.control(id).map(|v| match v {
             td_js_web::Control::Text(t) => Public::Text(t),
             td_js_web::Control::Checkbox(b) => Public::Checkbox(b),
@@ -184,7 +198,7 @@ pub(super) fn start(
         .ok()?
     })?;
     drop(host);
-    let tree = snapshot(&mut session, page)?;
+    let tree = snapshot(&mut session, page, None)?;
     let next = session.next_timer_ms();
     let request = Request::take(&mut session, false, encoding)?;
     let live = BudgetShared::new(
@@ -294,6 +308,7 @@ impl Pending {
 
 pub struct Task {
     live: Live,
+    previous: BudgetShared<Document>,
     event: Event,
     take_request: bool,
     epoch: Instant,
@@ -339,6 +354,7 @@ impl Script {
         let answer = BudgetShared::new(&page.budget, Mutex::new(None)).ok()?;
         let task = Task {
             live: self.live.as_ref()?.try_clone().ok()?,
+            previous: page.tree.shared().ok()?,
             event,
             take_request: self.request.is_none(),
             epoch: self.epoch,
@@ -438,7 +454,7 @@ impl Task {
                 request,
             });
         }
-        let tree = snapshot(session, &self.page)?;
+        let tree = snapshot(session, &self.page, Some(&self.previous))?;
         drop(live);
         let mut measure = measure_for(self.fonts.as_ref().as_ref(), self.want, &self.page);
         let mut page = pipeline::styled_page(
