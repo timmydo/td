@@ -3557,13 +3557,9 @@ impl App {
             }
             return true;
         }
-        if self
-            .current
-            .doc
-            .script
-            .as_ref()
-            .is_some_and(|script| script.timer_wait().is_some() || script.request.is_some())
-        {
+        if self.current.doc.script.as_ref().is_some_and(|script| {
+            script.timer_wait().is_some() || script.request.is_some() || script.sockets.active()
+        }) {
             self.stop_script();
             self.message = Some(Cow::Borrowed("script stopped"));
             return true;
@@ -7373,6 +7369,7 @@ mod tests {
     mod script_sites;
     mod scripts;
     mod session_history;
+    mod sockets;
     mod storage;
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;

@@ -8,8 +8,11 @@ use crate::{
 use td_page::{page::Laid, pipeline::Page};
 
 pub(super) fn cancel_request(doc: &super::Document) {
-    if let Some(request) = doc.script.as_ref().and_then(|s| s.request.as_ref()) {
-        request.cancel();
+    if let Some(script) = doc.script.as_ref() {
+        script.sockets.cancel();
+        if let Some(request) = &script.request {
+            request.cancel();
+        }
     }
 }
 
@@ -334,7 +337,7 @@ impl App {
             return Some(0);
         }
         let next = script.timer_wait();
-        if script.request.is_some() {
+        if script.request.is_some() || script.sockets.active() {
             Some(next.unwrap_or(u64::MAX).min(super::LOADING_WAIT_MS))
         } else {
             next
@@ -353,7 +356,14 @@ impl App {
             self.run_step(step);
             return;
         }
-        let event = if script.request.as_mut().is_some_and(|request| {
+        let socket = script.sockets.poll(
+            &self.slots,
+            doc.url.as_ref(),
+            &self.fetcher,
+            &self.blocking,
+            self.current.tally.as_ref(),
+        );
+        let request_ready = script.request.as_mut().is_some_and(|request| {
             request.ready(
                 &self.renderer,
                 doc.url.as_ref(),
@@ -363,7 +373,10 @@ impl App {
                 self.current.tally.as_ref(),
                 &self.cookies,
             )
-        }) {
+        });
+        let event = if socket.is_some() && (!script.socket_last || !request_ready && wait != 0) {
+            socket.map(Event::Socket)
+        } else if request_ready {
             script.request.take().map(|request| {
                 self.redraw |= request.tally_changed(self.current.tally.as_ref());
                 Event::Request(request)
@@ -374,6 +387,10 @@ impl App {
         let Some(event) = event else {
             return;
         };
+        script.socket_last = matches!(event, Event::Socket(_));
+        if let Event::Socket(i) = &event {
+            self.redraw |= script.sockets.blocked(*i);
+        }
         self.post_background(event, Follow::default())
     }
 
@@ -424,6 +441,7 @@ impl App {
         };
         let Ok(Update {
             history,
+            sockets,
             page,
             images_changed,
             sheets_changed,
@@ -441,6 +459,7 @@ impl App {
             return;
         };
         if let Some(script) = self.current.doc.script.as_mut() {
+            script.sockets = sockets;
             script.schedule(next);
             if request.is_some() {
                 script.request = request;

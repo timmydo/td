@@ -2051,10 +2051,19 @@ task runs one transaction, with changes staged until commit.
 
 ### WebSocket
 
-td-js-web has an optional same-origin WSS outbox for an embedding.
-It requires HTTPS, no CSP and both the Fetch and WebSocket grants.
-The browser does not grant it. A live transport needs a separate
-network policy and resource budget before use.
+With `--script`, a scripted HTTPS page with the Fetch grant and no
+enforcing CSP may open same-origin WSS connections. Match the exact
+host and port, require public reach and check the socket URL against
+the page's blocking policy. Only the fetch service speaks to the peer.
+Allow no redirects, cookies, custom headers, extensions or subprotocols.
+No worker has this grant.
+
+Two socket workers per window have their own slots. Each script
+session has at most two channels with bounded whole messages
+(td-js-web/DESIGN.md, "WebSocket host interface"). Delivery uses
+tasks on the same render lane as timers. The window cancels the
+connections when the page leaves the foreground or its script stops
+(td-web/DESIGN.md §10, "Page scripts").
 
 ### Fetch
 
@@ -2196,8 +2205,9 @@ reported.
 ### Blocking
 
 Blocking (td-web/DESIGN.md §4, "Blocking") checks a `<script src>` as
-kind `script` and a script's requests as kind `xmlhttprequest`; a
-blocked script fires its element's `error` event and never runs. With
+kind `script`, Fetch and XMLHttpRequest as `xmlhttprequest` and WSS
+as `websocket`. A blocked script fires its element's `error` event
+and never runs. With
 script, element hiding (td-web/DESIGN.md §11, "Blocking beyond
 requests") matters more, since scripts fill a page's ad slots in place.
 

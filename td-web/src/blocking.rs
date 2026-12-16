@@ -212,13 +212,17 @@ impl<'a> Screen<'a> {
     /// decide (td-adblock/DESIGN.md, "A check"), which lets the request
     /// go.
     pub fn blocks(&self, url: &Url) -> Option<Hit<'static>> {
+        self.blocking?;
+        let mut text = [0u8; td_adblock::MAX_URL];
+        self.blocks_text(written(url, &mut text)?)
+    }
+
+    pub fn blocks_text(&self, url: &str) -> Option<Hit<'static>> {
         let blocking = self.blocking?;
         let filters = blocking.filters()?;
         if blocking.is_off(self.site) {
             return None;
         }
-        let mut text = [0u8; td_adblock::MAX_URL];
-        let url = written(url, &mut text)?;
         let page = match self.kind {
             Kind::Document => url,
             _ => self.page,

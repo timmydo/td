@@ -482,8 +482,10 @@ existing temporary parser storage. No parser object survives a call.
 
 A prepared HTTPS page without a response or meta policy can be
 granted a WebSocket outbox with `enable_sockets`. It requires a
-Fetch grant as well. No td-web path enables this outbox. It opens
-no network connection and consumes no Fetch slot.
+Fetch grant as well. td-web enables the outbox only for admitted
+`--script` pages and owns the transport (td-web/DESIGN.md §10,
+"Page scripts"). The binding opens no network connection itself.
+Socket workers consume no Fetch slot.
 
 The constructor takes one URL and no protocols. Relative references
 use the current base. Only WSS and its HTTPS spelling with the

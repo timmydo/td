@@ -24,8 +24,8 @@ td-web shows documents: HTML, plain text and images reached by
 same-origin HTTPS sources, including static and dynamic imports
 and parser-inserted async scripts and dedicated worker sources,
 in this window (§10, "Page scripts"). It also
-grants in-memory Web Storage, IndexedDB and a same-origin HTTPS
-subset of Fetch.
+grants in-memory Web Storage, IndexedDB, a same-origin HTTPS
+subset of Fetch and same-origin secure WebSockets.
 The application entry never passes it. Script runs
 in td-web's process through td-js, td's own interpreter. Enabling it
 by default requires a content process per site (td-js/DESIGN.md,
@@ -347,7 +347,9 @@ hold the window's thread, td-ui's, the render thread, `MAX_WORKERS`
 fetches and `MAX_SUBRESOURCES` subresource fetches (§10,
 "Subresources"), 15, and the link intake's thread with its passing
 connect thread (§7), 17, and while files are chosen the one chooser
-thread, which connects itself ("Form controls"), 18, with room, since
+thread, which connects itself ("Form controls"), 18. With `--script`
+there may be two additional socket workers (§10, "Page scripts"),
+20, still leaving headroom under 32. Leave this margin since
 td-svc does not restart a program that exits on the cap. One CPU,
 twice news's, since a page is made and laid out again on the render
 thread while the window's paints (§10).
@@ -415,8 +417,10 @@ TLS trust beyond the service's compiled roots.
 
 Every byte td-web reads from the network comes through its fetch
 service (`td-fetch-client`), which holds TLS, name resolution, the
-timeouts and the body ceilings; td-web holds a unix socket. It speaks
-`http` and `https` only, and asks for GET but for a form's POST, its
+timeouts and the body ceilings. td-web holds a Unix socket. Secure
+WebSockets for admitted scripts (§10, "Page scripts") require the
+service's `td-websocket 1` protocol. For `http` and `https` td-web
+asks for GET but for a form's POST, its
 body in its form's encoding and its `content-type` that encoding's
 ("Form controls"), through the client's `post`, or `post_public`
 for a hop asked `public`. To come: a page's script also asks `HEAD`,
@@ -509,7 +513,10 @@ one that does not load, its text in the next source or td's faces
 ("Web fonts"). Each hop of a `<script src>` is checked as kind
 `script`. A blocked source dispatches an `error` on its element
 instead of running. Script Fetch requests use `xmlhttprequest`
-(td-js/DESIGN.md, "Blocking"). A check td-adblock cannot decide
+(td-js/DESIGN.md, "Blocking"). Check a socket as `websocket` against
+its `wss` URL and its initiating document. A request blocked before
+the handshake fails like any other connection error.
+A check td-adblock cannot decide
 within its bounds (td-adblock/DESIGN.md, "A check") lets the request
 go: a check past its bound errs toward allowing. A URL of 4,000 bytes
 written of the pinned lists' commonest words is
@@ -2192,6 +2199,35 @@ every byte. HTTP error statuses resolve normally. Denied,
 late or malformed responses reject with a network error. See
 td-js-web/DESIGN.md, "Asynchronous Fetch", for the JS surface.
 
+An admitted HTTPS document with this grant and no enforcing CSP
+may also open WebSockets (td-js-web/DESIGN.md, "WebSocket host
+interface"). Only the displayed page starts a connection. Require a
+canonical WSS URL matching the document host and port. Check this
+again at handoff and apply blocking (§4). td-fetch-client asks the
+fetch service to enforce public reach, TLS, the opening handshake
+and framing. The service must supply the requesting HTTPS origin.
+Failure to negotiate this protocol fails the connection.
+Permit no redirects, cookies, subprotocols or extensions.
+
+Two worker slots per window are separate from the twelve requests.
+A worker holds its slot until exit, even after cancellation. Refuse
+a third worker. The handshake has 30 seconds on the service stream,
+each write two seconds, a partial read 30 seconds and a local close
+five seconds including the write. Each worker lends the render
+thread one complete message at a time in a reusable 1 MiB buffer.
+The queue, buffer and the single outgoing write in flight are all
+charged to the script budget.
+
+Poll active sockets on the loading cadence. Rotate among ready
+sockets and alternate them with other ready requests and timer
+turns. Only the render thread delivers events or hands out writes.
+Closing before open cancels the handshake. Escape, navigation,
+parking, changing privacy mode and stopping script signal cancellation
+without waiting for the renderer or the network. An interrupted
+connection reports failure when its page resumes. Publish a terminal
+event only after releasing the worker slot so a close handler can
+open its replacement.
+
 A scripted HTTPS page without an enforcing header or meta policy
 can start up to four dedicated workers (td-js-web/DESIGN.md,
 “Dedicated workers”). The live base resolves each URL. Worker
@@ -2713,6 +2749,10 @@ relayout does not fit beside it and lets the old layout go first.
   `MAX_SUBRESOURCE`, below, "Subresources"), a sheet's at most 1 MiB
   and a picture's 4 MiB (`MAX_PICTURE_BODY`), each held by its fetch
   thread, and so by its slot, until the render thread has decoded it;
+- the two WebSocket workers, each a 256 KiB stack and 64 KiB for URL
+  parsing and service setup, 640 KiB in all. Their buffers, queued
+  writes and shared mailboxes stay in the 32 MiB script child of
+  `PAGES`. Neither worker needs a cookie header or HTTP body slot;
 - the cookie jars, 4.4 MB: each its 2 MiB `TERM` and its headers' 96 KiB
   `HEADERS` (§6, "Cookies"), two while the window is private, its own
   kept aside beside the private one (§6, "Private windows"); every
@@ -2737,7 +2777,8 @@ relayout does not fit beside it and lets the old layout go first.
   GitHub's sheets.
 
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
-13.5 + 67.1 + 33.6 + 4.4 + 10.5 + 6.8 + 67.1 + 335.5 = 683.5 MB, 21 MB
+13.5 + 67.1 + 33.6 + 0.66 + 4.4 + 10.5 + 6.8 + 67.1 + 335.5 ≈ 684.2 MB,
+over 20 MB
 under `memory-high` (704 MB), with `memory-max` 800 MiB, §3's keyfile. A
 test,
 `the_page_budgets_fit_the_jail`, holds that sum at least 20 MB under

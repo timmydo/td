@@ -35,6 +35,10 @@ mod tests {
         // A font's body too, which shares the subresources' slots.
         assert!(crate::fonts::MAX_FONT_BODY as usize <= MAX_SUBRESOURCE);
         let subresources = crate::subresource::MAX_SUBRESOURCES * MAX_SUBRESOURCE;
+        // Socket bodies stay in the page's script child budget. Count
+        // two worker stacks plus URL and service setup separately.
+        use crate::subresource::socket;
+        let sockets = socket::LIMIT * (socket::STACK + (64 << 10));
         // td-page holds a page's terms to their sum and the tree and
         // sheets to their terms.
         assert_eq!(PAGE + SHEETS + PICTURES + FONTS, PAGES);
@@ -67,6 +71,7 @@ mod tests {
             + cookies
             + profile
             + subresources
+            + sockets
             + td_layout::WORKING_BYTES
             // The filter lists' index and the text it reads ("Blocking").
             + crate::blocking::MEMORY

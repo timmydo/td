@@ -105,6 +105,8 @@ pub struct Resent {
 pub trait Fetcher: Send + Sync {
     fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String>;
 
+    fn socket(&self, _link: &crate::subresource::socket::Connection, _origin: &str) {}
+
     /// `body` POSTed as `media`, its content type, following no
     /// redirect, as `get` asks.
     fn post(&self, url: &str, ask: Ask, cookie: &str, body: Body<'_>) -> Result<Reply, String> {
@@ -120,6 +122,10 @@ pub type Shared = Arc<dyn Fetcher>;
 pub struct Service;
 
 impl Fetcher for Service {
+    fn socket(&self, link: &crate::subresource::socket::Connection, origin: &str) {
+        link.connect(origin);
+    }
+
     fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
         let all = [
             ("accept", ask.accept),

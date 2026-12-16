@@ -24,6 +24,7 @@ use td_url::{Reference, Url};
 pub mod assets;
 pub mod request;
 mod scripts;
+pub mod socket;
 pub(crate) use scripts::MAX_SOURCES;
 
 /// The most subresource fetches out at once, across the window's pages.
@@ -55,6 +56,7 @@ const SCRIPT_SLOTS: usize = 4;
 struct Counts {
     out: AtomicUsize,
     scripts: AtomicUsize,
+    sockets: AtomicUsize,
 }
 
 /// The window's subresource slots: how many fetches are out.

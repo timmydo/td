@@ -520,6 +520,43 @@ fn inline_script_updates_the_reading_queue_only_when_enabled() {
     }
 }
 
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
+fn a_secure_socket_uses_the_fetch_service_without_cookies() {
+    use td_fs::TempDir;
+    const HOME: &str = "https://example.org/monitor";
+    const PAGE: &[u8] = br#"<title>Connecting</title><p>Monitor</p>
+    <script>
+      const s=new WebSocket("/events");
+      s.binaryType="arraybuffer";
+      let log="";
+      s.onopen=()=>{s.send("go");s.send(new Uint8Array([0,255]))};
+      s.onmessage=e=>{
+        if(typeof e.data==="string")log+=e.data;
+        else {log+=new Uint8Array(e.data)[1];s.close(1000,"ok")}
+      };
+      s.onclose=e=>document.querySelector("title").textContent=[log,e.code,e.reason,e.wasClean].join("/");
+    </script>"#;
+    let server = TempDir::new_in(Path::new("/dev/shm"), "td-wss-seat").unwrap();
+    let mut compositor = Compositor::start(server.path(), Controls::default());
+    let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-wss").unwrap();
+    let service = MockFetch::start_with(
+        runtime.path(),
+        vec![(HOME, "text/html", PAGE.to_vec())],
+        vec![(HOME, "set-cookie: private=1; Path=/; Secure")],
+    );
+    let web = Web::launch(runtime.path(), &compositor.display(), HOME, true);
+    web.placement(&compositor);
+    web.until(&[
+        ("loading", "none"),
+        ("title", "go255/1000/ok/true - td-web"),
+    ]);
+    assert_eq!(service.asked(), [HOME, "wss://example.org/events"]);
+    web.request(&["action", "close"]);
+    assert!(web.finish(), "td-web did not close well");
+    compositor.stop();
+}
+
 /// An inline module waits for JSON, handles clicks, and resumes at the
 /// saved card after JavaScript is switched off and back on for the site.
 #[test]

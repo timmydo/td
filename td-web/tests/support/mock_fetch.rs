@@ -4,10 +4,11 @@
 //! body; a reply of `status`, `header` and `body N` lines and the bytes),
 //! served from a thread at `RUNTIME/td-fetch/socket` and answered from a
 //! fixed table of URLs, a `404` for any other, each with any headers
-//! given for its URL. td-mail's `tests/mock_fetch.rs` is the precedent.
+//! given for its URL. One fixed socket peer echoes the three messages
+//! of the WebSocket case over the service's local stream.
 //! No test reaches the network.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -111,6 +112,17 @@ fn serve(stream: UnixStream, pages: &[Page], headers: &[Header], asked: &Asked) 
         return;
     };
     let mut reader = BufReader::new(stream);
+    let mut protocol = String::new();
+    if reader.read_line(&mut protocol).is_err() {
+        return;
+    }
+    if protocol == "td-websocket 1\n" {
+        let _ = echo(&mut reader, &mut writer, asked);
+        return;
+    }
+    if protocol.strip_suffix('\n') != Some(PROTOCOL) {
+        return;
+    }
     let reply = match request_of(&mut reader) {
         Ok((url, sent)) => {
             asked.lock().unwrap().push((url.clone(), sent));
@@ -134,6 +146,35 @@ fn serve(stream: UnixStream, pages: &[Page], headers: &[Header], asked: &Asked) 
     let _ = writer.shutdown(std::net::Shutdown::Write);
 }
 
+fn echo(reader: &mut impl Read, writer: &mut impl Write, asked: &Asked) -> std::io::Result<()> {
+    const HEAD: &[u8] = b"url wss://example.org/events\n\n";
+    let mut head = [0u8; HEAD.len()];
+    reader.read_exact(&mut head)?;
+    if head != HEAD {
+        return Ok(());
+    }
+    asked
+        .lock()
+        .unwrap()
+        .push(("wss://example.org/events".into(), Vec::new()));
+    writer.write_all(b"td-fetch 1\nwebsocket\n\n")?;
+    let frames: &[&[u8]] = &[
+        b"\x01\0\0\0\x02go",
+        b"\x02\0\0\0\x02\0\xff",
+        b"\x08\0\0\0\x04\x03\xe8ok",
+    ];
+    for &expected in frames {
+        let mut bytes = [0u8; 16];
+        let frame = &mut bytes[..expected.len()];
+        reader.read_exact(frame)?;
+        if frame != expected {
+            return Ok(());
+        }
+        writer.write_all(frame)?;
+    }
+    Ok(())
+}
+
 /// The request's URL and the `name: value` of each header it sent, its
 /// head and body read whole; only GET is served.
 fn request_of(reader: &mut impl BufRead) -> Result<(String, Vec<String>), String> {
@@ -149,10 +190,6 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, Vec<String>), String
             Err(error) => Err(format!("read: {error}")),
         }
     };
-    next(&mut line)?;
-    if line != PROTOCOL {
-        return Err("not a td-fetch request".into());
-    }
     let (mut url, mut get, mut body, mut sent) = (None, false, 0usize, Vec::new());
     loop {
         next(&mut line)?;

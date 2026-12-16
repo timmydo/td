@@ -7,6 +7,7 @@ use super::{
 use crate::cookies::script as cookie;
 use crate::subresource::assets::{Access, Limit};
 use crate::subresource::request::{Exchange, Request};
+use crate::subresource::socket::Sockets;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -210,6 +211,8 @@ pub struct Script {
     epoch: Instant,
     next: Option<u64>,
     pub request: Option<Request>,
+    pub sockets: Sockets,
+    pub socket_last: bool,
     pub history: Option<History>,
     pub images: Option<Access>,
     pub fonts: Option<Access>,
@@ -279,6 +282,7 @@ pub(super) fn start(
     host.cookie = Some(cookies.access(&grant.cookies));
     if url.https {
         prepared.enable_worker_requests().ok()?;
+        prepared.enable_sockets().ok()?;
     }
     prepared.enable_document_cookie();
     let origin = url.origin();
@@ -298,6 +302,8 @@ pub(super) fn start(
         None => None,
     };
     let request = Request::take(&mut session, false, encoding)?;
+    let mut sockets = Sockets::default();
+    sockets.refresh(&mut session)?;
     let activity = grant.activity.try_clone().ok()?;
     let next = next_task(&session);
     let live = BudgetShared::new(
@@ -315,6 +321,8 @@ pub(super) fn start(
     Some((
         Script {
             activity,
+            sockets,
+            socket_last: false,
             history,
             images,
             fonts,
@@ -371,12 +379,14 @@ pub enum Event {
     Traverse(i32),
     Fragment(BudgetString),
     Request(Request),
+    Socket(usize),
 }
 
 /// A task updates the window's copy of the next deadline even if
 /// nothing in the document changed.
 pub struct Update {
     pub history: Option<Position>,
+    pub sockets: Sockets,
     pub page: Option<Page>,
     pub images_changed: bool,
     pub sheets_changed: bool,
@@ -417,6 +427,7 @@ impl Pending {
 
 pub struct Task {
     live: Live,
+    sockets: Sockets,
     history: Option<BudgetShared<history::Cursor>>,
     pictures: Option<td_page::inline::Set>,
     page_fonts: Option<BudgetShared<td_page::faces::PageFonts>>,
@@ -434,6 +445,12 @@ pub struct Task {
     rung: pipeline::Rung,
     omitted: usize,
     done: bool,
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        self.sockets.cancel();
+    }
 }
 
 impl Script {
@@ -456,6 +473,8 @@ impl Script {
         }
         self.next = None;
         self.request = None;
+        self.sockets.cancel();
+        self.sockets = Sockets::default();
         if let Some(live) = self.live.take() {
             renderer.let_go(super::Dropped::Session(live))
         }
@@ -476,6 +495,7 @@ impl Script {
         let cancel = BudgetShared::new(&page.budget, AtomicBool::new(false)).ok()?;
         let answer = BudgetShared::new(&page.budget, Mutex::new(None)).ok()?;
         let task = Task {
+            sockets: self.sockets.try_clone()?,
             history: self
                 .history
                 .as_ref()
@@ -531,7 +551,8 @@ impl Script {
 }
 
 impl Task {
-    fn execute(&self) -> Option<Update> {
+    fn execute(&mut self) -> Option<Update> {
+        let mut sockets = std::mem::take(&mut self.sockets);
         let mut live = self.live.lock().ok()?;
         let Running {
             transfer,
@@ -589,6 +610,7 @@ impl Task {
                 Some(false)
             }
             Event::Request(request) => request.deliver(session, storage, &mut host),
+            Event::Socket(index) => sockets.deliver(*index, session, storage, &mut host),
             Event::Traverse(delta) => session
                 .traverse(storage, &mut host, *delta)
                 .ok()
@@ -623,6 +645,7 @@ impl Task {
             let page = layout.measured_page(version, &self.markup, stopped)?;
             Some((version, page))
         });
+        sockets.refresh(session)?;
         let history = Position::changed(self.history.as_deref(), session.history(), &self.page)?;
         let request = if self.take_request {
             let import_first = matches!(&self.event, Event::Request(r) if r.was_fetch());
@@ -636,6 +659,7 @@ impl Task {
         if !dirty {
             return Some(Update {
                 history,
+                sockets,
                 page: None,
                 images_changed: false,
                 sheets_changed: false,
@@ -649,6 +673,7 @@ impl Task {
         {
             return Some(Update {
                 history,
+                sockets,
                 page: Some(page),
                 images_changed: false,
                 sheets_changed: false,
@@ -716,6 +741,7 @@ impl Task {
         }
         (page.tree.source() == Source::Markup).then_some(Update {
             history,
+            sockets,
             page: Some(page),
             images_changed,
             sheets_changed,
