@@ -1850,7 +1850,10 @@ already have, but what this section grants it.
   guard, as it is in every browser.
 - The scripting flag is off for a site the person turned script off
   for, its `noscript` content shown, as for every page while script is
-  off.
+  off. In developer mode `Ctrl+Shift+J` changes that preference for
+  the final scheme and host in the window's current mode
+  (td-web/DESIGN.md, "Page scripts"). It cannot enable scripting in
+  an ordinary window.
 
 ### Navigation and windows
 

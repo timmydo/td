@@ -156,8 +156,11 @@ thread. An `inline::Witnessed` rides on a page, each decoded picture and
 each fitted copy, and tells a witness, when one is given, what dropped
 on the thread that dropped it; none is given in production.
 
-A caller with a live HTML document can give `Tree::from_snapshot`
-an immutable copy charged to the page's tree child. Node identities
+A caller with a live scripting-enabled HTML document can give
+`Tree::from_snapshot` an immutable copy charged to the page's tree
+child. The user-agent sheet hides `noscript` on these copies, even
+with the page's own styles disabled. The ordinary parse keeps
+`noscript` as fallback content. Node identities
 and generations carry across. Tree order, links, sheets, pictures and
 form ownership are rebuilt from the connected tree on each copy.
 `View::node_at` reports the snapshot node at a window point, including

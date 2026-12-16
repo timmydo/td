@@ -71,6 +71,7 @@ use td_ui::prose::PageFaces;
 
 pub mod control;
 mod script;
+mod script_sites;
 
 const MAX_ADDRESS: usize = 4096;
 const MAX_QUERY: usize = td_page::search::MAX_QUERY;
@@ -518,7 +519,7 @@ enum Chooser {
 /// What a navigation's fetch thread fetches its page and its sheets with,
 /// and how its first hop stands to the site that led to it.
 struct Sheets {
-    script: Option<document::script::Grant>,
+    script: Option<script_sites::Permit>,
     fetcher: fetch::Shared,
     cookies: cookies::Shared,
     /// The window's blocking, and what the navigation's page had blocked.
@@ -949,6 +950,7 @@ struct Viewers {
 
 pub struct App {
     script: bool,
+    script_sites: script_sites::Choices,
     storage: storage::Window,
     tab: Option<storage::Tab>,
     fetcher: fetch::Shared,
@@ -1155,7 +1157,7 @@ fn arrive(
             let script = sheets
                 .script
                 .take()
-                .filter(|_| script::admit(&loaded.reply));
+                .and_then(|permit| permit.admit(&loaded.url, &loaded.reply));
             let content_type = loaded.reply.header("content-type").map(str::to_string);
             // Moved out, not copied: it names a saved file.
             let disposition = loaded
@@ -1464,6 +1466,7 @@ impl App {
             profile: Err(Unkept::Absent),
             private: false,
             script: false,
+            script_sites: script_sites::Choices::default(),
             storage: storage::Window::default(),
             tab: None,
             cookies_aside: None,
@@ -2544,7 +2547,10 @@ impl App {
             return;
         };
         if self.script && sheets.held.is_none() && !source && encoding.is_none() {
-            sheets.script = self.storage.grant(self.renderer.budget(), &mut self.tab);
+            sheets.script = self
+                .storage
+                .grant(self.renderer.budget(), &mut self.tab)
+                .and_then(|grant| self.script_sites.permit(grant));
         }
         let (send, answer) = mpsc::channel();
         let (asked, room) = mpsc::channel();
@@ -5885,6 +5891,7 @@ impl App {
         self.tabs.close_others(drop);
         self.tab = None;
         self.storage.change_mode(self.private, &self.renderer);
+        self.script_sites.change_mode(self.private);
         self.tabs_counted(before);
         self.let_suggestions_go();
         self.show_title();
@@ -5961,6 +5968,7 @@ impl App {
             "C-S-x" => return self.export_bookmarks(),
             "C-S-p" => return self.toggle_private(),
             "C-S-b" => return self.toggle_blocking(),
+            "C-S-j" => return self.toggle_site_scripts(),
             "F8" => return self.toggle_body(),
             "F9" => return self.toggle_styles(),
             _ => {}
@@ -6344,6 +6352,12 @@ impl App {
             if self.blocking.is_off(host) {
                 add_part(format_args!("blocking off for {host} (Ctrl+Shift+B)"));
             }
+            if self.script_sites.is_off(url) {
+                let scheme = if url.https { "https" } else { "http" };
+                add_part(format_args!(
+                    "script off for {scheme}://{host} (Ctrl+Shift+J)"
+                ));
+            }
         }
         if let Some(page) = doc.page() {
             let notes = page.notes;
@@ -6519,6 +6533,10 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     (
         "Ctrl+Shift+B",
         "blocking off for the page's site, or on again",
+    ),
+    (
+        "Ctrl+Shift+J",
+        "with --script, turn JavaScript off or on for this site",
     ),
     ("F8", "body text in Sans or Serif"),
     ("F9", "the page without its own styles, or with them"),
@@ -7147,6 +7165,7 @@ fn run_window(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
     mod requests;
+    mod script_sites;
     mod scripts;
     mod storage;
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;

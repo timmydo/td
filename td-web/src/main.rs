@@ -109,6 +109,7 @@ const USAGE: &str = "usage: td-web [--private] [--script] [--control-socket PATH
 td's document browser: HTML, text, PNG, JPEG, GIF, WebP and AVIF over http and https,
 fetched through td's fetch service. Script is off by default.
 --script enables experimental inline and same-origin HTTPS classic JavaScript.
+With --script, Ctrl+Shift+J toggles JavaScript for the current site and reloads.
 An address without a scheme is taken as https. --control-socket serves
 td-ui's driven seam on a private socket at PATH, an absolute path in a
 directory of mode 0700. --private starts a private window, which reads

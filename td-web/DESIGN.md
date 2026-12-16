@@ -1374,6 +1374,7 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Ctrl+Shift+Backspace` | forget the history (§6, "History") |
 | `Ctrl+Shift+P` | make the window private, or not (§6, "Private windows") |
 | `Ctrl+Shift+B` | turn blocking off for the page's site for this session, or on again, and load the page again ("Blocking") |
+| `Ctrl+Shift+J` | with `--script`, turn scripting off for this site or allow it again and reload ("Page scripts") |
 | `F8` | body text in Noto Sans or Noto Serif, for this run |
 | `F9` | the page without its own styles, or with them (§10, "Without the page's styles") |
 | `Ctrl+T` | a new tab with no page, shown, the address row focused ("Tabs") |
@@ -1723,7 +1724,7 @@ prints the action table.
   `page-up`, `top`, `bottom`, `select-all`, `copy`, `save`,
   `forget-cookies`, `history`, `forget-history`, `bookmark`,
   `file-bookmark`, `bookmarks`, `import-bookmarks`, `export-bookmarks`,
-  `private`, `blocking`, `body-face`, `page-styles`, `new-tab`,
+  `private`, `blocking`, `site-script`, `body-face`, `page-styles`, `new-tab`,
   `next-tab`, `previous-tab`, `close-tab`, `reopen-tab`, `source`, `reader` and `close`. The
   seam's inputs reach no
   clipboard, so a copy through it is refused and the status row says
@@ -1899,6 +1900,22 @@ again; a layout is replaced whole, never edited.
 mutable document in td-js-web. It hands the window an immutable
 snapshot of the connected tree at each update. The stored markup
 remains the original source.
+
+`Ctrl+Shift+J` toggles scripting for the page's site within this
+window. It applies after redirects by scheme and host, across ports
+as for Strict cookies. The worker checks this before the scripting
+parse and any external script request. A disabled site uses the
+ordinary parse, with `noscript` content. Scripting snapshots hide
+that content in the user-agent sheet (td-page/DESIGN.md).
+The key grants nothing without `--script` and overrides no policy.
+
+Changing the switch stops current tasks and any outstanding
+navigation, then reloads through the ordinary path including the
+prompt before sending a POST again. Kept pages on that site give
+up their sessions and reload when next shown. The status row
+names a disabled site. The window budget holds up to 64 disabled
+sites per mode. A private window starts with separate choices
+and discards them on leaving private mode. Nothing reaches disk.
 
 Only a fetched 200 reply with one explicit `text/html` type, no
 Content-Range, no encoding override and a complete decode fits this

@@ -13,6 +13,13 @@ use td_css::{Origin, Sheet, StyleSet, HTML_UA_CSS};
 pub const PAGE_CSS: &str = include_str!("page.css");
 /// The user-agent sheets, in cascade order.
 const USER_AGENT: &[&str] = &[HTML_UA_CSS, PAGE_CSS];
+const SCRIPTING: &[&str] = &[
+    HTML_UA_CSS,
+    concat!(
+        include_str!("page.css"),
+        "\nnoscript { display: none !important }\n"
+    ),
+];
 
 /// What a compilation left out of the page's own sheets: past td-css's
 /// count and byte bounds, in tree order, and refused alone by a bound of
@@ -54,11 +61,11 @@ struct Cut<'a> {
 }
 
 impl<'a> Cut<'a> {
-    fn new(memory: &Budget) -> Result<Self, td_alloc::BudgetError> {
+    fn new(memory: &Budget, ua: &[&str]) -> Result<Self, td_alloc::BudgetError> {
         Ok(Self {
-            kept: td_alloc::BudgetVec::with_capacity(memory, MAX_SHEETS - USER_AGENT.len())?,
-            count: USER_AGENT.len(),
-            total: USER_AGENT
+            kept: td_alloc::BudgetVec::with_capacity(memory, MAX_SHEETS.saturating_sub(ua.len()))?,
+            count: ua.len(),
+            total: ua
                 .iter()
                 .fold(0usize, |sum, sheet| sum.saturating_add(sheet.len())),
             left_out: 0,
@@ -129,7 +136,12 @@ pub fn compile(
     environment: &Environment,
     memory: &Budget,
 ) -> Result<(StyleSet, Omitted, Bases), td_css::Error> {
-    let mut cut = Cut::new(memory).map_err(td_css::Error::Memory)?;
+    let ua = if tree.scripting {
+        SCRIPTING
+    } else {
+        USER_AGENT
+    };
+    let mut cut = Cut::new(memory, ua).map_err(td_css::Error::Memory)?;
     match (own, sheets) {
         (false, _) => {}
         (true, Some(sheets)) => sheets
@@ -144,12 +156,12 @@ pub fn compile(
             }
         }
     }
-    let count = USER_AGENT.len() + cut.kept.len();
+    let count = ua.len() + cut.kept.len();
     let mut sheets =
         td_alloc::BudgetVec::with_capacity(memory, count).map_err(td_css::Error::Memory)?;
     let mut bases =
         td_alloc::BudgetVec::with_capacity(memory, count).map_err(td_css::Error::Memory)?;
-    for source in USER_AGENT {
+    for source in ua {
         sheets
             .try_push(Sheet::new(Origin::UserAgent, source))
             .map_err(td_css::Error::Memory)?;
@@ -309,7 +321,7 @@ mod tests {
         // Filled to a few bytes short of the set's, a sheet whose list
         // passes them is left out where its text alone would fit.
         let memory = Budget::new(1 << 20).unwrap();
-        let mut cut = Cut::new(&memory).unwrap();
+        let mut cut = Cut::new(&memory, USER_AGENT).unwrap();
         let room = MAX_STYLE_BYTES - cut.total;
         let quarter = "a".repeat((room - 8) / 4);
         for _ in 0..4 {

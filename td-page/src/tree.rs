@@ -35,6 +35,7 @@ pub enum Source {
 
 pub struct Tree {
     document: BudgetShared<Document>,
+    pub(crate) scripting: bool,
     source: Source,
     /// Each node's place in tree order, by its index.
     rank: BudgetVec<u32>,
@@ -421,19 +422,25 @@ impl Tree {
             },
         )?;
         let document = BudgetShared::new(page, document)?;
-        Self::over(document, source, page)
+        Self::over(document, source, page, false)
     }
 
-    /// Adopt an immutable copy of the live HTML document. The caller
+    /// Adopt an immutable copy of the scripting-enabled HTML document. The caller
     /// charges the copy to the page's tree child, as in `parse`.
     pub fn from_snapshot(document: Document, page: &Budget) -> Result<Self, Refusal> {
-        Self::over(BudgetShared::new(page, document)?, Source::Markup, page)
+        Self::over(
+            BudgetShared::new(page, document)?,
+            Source::Markup,
+            page,
+            true,
+        )
     }
 
     fn over(
         document: BudgetShared<Document>,
         source: Source,
         page: &Budget,
+        scripting: bool,
     ) -> Result<Self, Refusal> {
         let count = document.len();
         let mut rank = BudgetVec::filled(page, count, NONE)?;
@@ -550,6 +557,7 @@ impl Tree {
         }
         Ok(Self {
             document,
+            scripting,
             source,
             rank,
             link,

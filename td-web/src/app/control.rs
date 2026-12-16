@@ -232,6 +232,12 @@ pub const BINDINGS: &[Binding] = &[
         help: "Turn ad and tracker blocking off for the page's site for this session, or on again, and load the page again.",
     },
     Binding {
+        name: "site-script",
+        chord: Some("C-S-j"),
+        arguments: "",
+        help: "With --script, turn JavaScript off or on for this site and reload.",
+    },
+    Binding {
         name: "body-face",
         chord: Some("F8"),
         arguments: "",
@@ -800,6 +806,22 @@ mod tests {
         crate::app::tests::settle(&mut app);
         assert_eq!(table.urls(), ["https://example.org/"]);
         assert!(app.blocking.is_off("example.org"));
+    }
+
+    #[test]
+    fn site_script_is_the_keys_action() {
+        let url = "https://example.org/";
+        let table =
+            std::sync::Arc::new(Table::default().page(url, "text/html", "<script>0</script>"));
+        let mut app = crate::app::tests::app_over(table.clone());
+        app.script = true;
+        open(&mut app, url);
+        assert!(app.current.doc.script.is_some());
+        let reply = ask(&mut app, "1\t4\taction\tsite-script");
+        assert_eq!(body(&reply), "changed");
+        settle(&mut app);
+        assert_eq!(table.urls(), [url, url]);
+        assert!(app.current.doc.script.is_none());
     }
 
     /// The page's words read back apart: the painter draws each space,

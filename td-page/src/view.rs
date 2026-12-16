@@ -838,6 +838,46 @@ mod tests {
     }
 
     #[test]
+    fn scripting_snapshots_hide_noscript_with_and_without_author_styles() {
+        use crate::tree::{Source, Tree};
+        use td_html::document::{parse_with_options, ParseOptions};
+        let markup="<style>noscript{display:block!important}</style><body>before<noscript id=n>fallback</noscript>after";
+        for scripting in [false, true] {
+            for styles in [false, true] {
+                let page = td_alloc::Budget::new(64 << 20).unwrap();
+                let tree = if scripting {
+                    let (doc, _) = parse_with_options(
+                        markup,
+                        Default::default(),
+                        &page,
+                        ParseOptions { scripting },
+                    );
+                    Tree::from_snapshot(doc.unwrap(), &page).unwrap()
+                } else {
+                    Tree::parse(markup, Source::Markup, &page).unwrap()
+                };
+                let node = tree.target("n").unwrap();
+                let mut want = WANT;
+                want.styles = styles;
+                let laid = crate::page::tests::laid_tree(
+                    (page, tree),
+                    markup.len(),
+                    want,
+                    &mut measure(want),
+                    |_, _| None,
+                    None,
+                    None,
+                );
+                assert_eq!(
+                    laid.styled().box_of(node).is_none(),
+                    scripting,
+                    "styles = {styles}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_reused_slot_is_laid_and_pointed_at_in_its_new_generation() {
         use crate::tree::{Sheet, Tree};
         use td_alloc::Budget;
