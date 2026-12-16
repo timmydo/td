@@ -2730,6 +2730,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn same_slot_pictures_are_identified_by_generation() {
+        use crate::inline::{Inline, Set, Shown};
+        use td_alloc::{Budget, BudgetShared, BudgetVec};
+        use td_html::document::{
+            mutable::{Fuel, MutableDocument},
+            Namespace,
+        };
+        let term = Budget::new(4 << 20).unwrap();
+        let doc = td_html::document::parse("<img>").unwrap();
+        let old = doc
+            .nodes()
+            .find(|(_, n)| n.element().is_some_and(|e| e.name.as_str() == "img"))
+            .unwrap()
+            .0;
+        let mut live = MutableDocument::new(doc, Default::default()).unwrap();
+        live.free(old).unwrap();
+        let new = live
+            .create_element("img", Namespace::Html, &mut Fuel::new(10000))
+            .unwrap();
+        assert_eq!(old.index(), new.index());
+        let mut shown = BudgetVec::new(&term).unwrap();
+        let mut add = |n| {
+            let image = Inline::new(empty(&term).unwrap(), (1, 1), None);
+            let id = image.serial();
+            shown
+                .try_push(Shown::new(n, BudgetShared::new(&term, image).unwrap()))
+                .unwrap();
+            id
+        };
+        let fresh = add(new);
+        let stale = add(old);
+        let set = Set::new(shown, &term, 1000).unwrap();
+        assert_eq!(set.get(old).unwrap().serial(), stale);
+        assert_eq!(set.get(new).unwrap().serial(), fresh);
+    }
+
     /// `body` painted at scale 1 for `object`, if any, with `color`,
     /// inline or not.
     fn drawn(body: &str, color: [u8; 4], inline: bool, object: Option<(f64, f64)>) -> Painted {

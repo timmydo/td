@@ -48,6 +48,12 @@ pub struct ControlPoint {
     pub y: f64,
 }
 
+struct Pointed {
+    node: Option<NodeId>,
+    action: Option<NodeId>,
+    layer: usize,
+}
+
 /// What the reader sees, kept through a relayout: the place the first
 /// line reaching below the pane's top begins, and the CSS px from that
 /// line's top to the pane's.
@@ -284,6 +290,32 @@ impl View {
         text::place_at_scrolled(laid, measure, x, y, self.frame(pane).scroll())
     }
 
+    /// The snapshot node under a point. Unlike a link hit, this also
+    /// identifies ordinary text and the empty area of a block.
+    pub fn node_at(
+        &self,
+        laid: &Laid,
+        measure: &mut dyn FontMetrics,
+        pane: &Pane,
+        x: i64,
+        y: i64,
+    ) -> Option<NodeId> {
+        if !pane.rect.contains(x, y) {
+            return None;
+        }
+        let hit = self.pointed(laid, measure, pane, x, y);
+        let (px, py) = self.point(pane, x, y);
+        let top = laid.pointed_box(px, py, self.frame(pane).scroll(), false);
+        if let Some(hit) = hit {
+            if let Some(node) = hit.node {
+                if top.is_none_or(|at| laid.layer(at) <= hit.layer) {
+                    return Some(node);
+                }
+            }
+        }
+        Some(laid.geometry(top?)?.node)
+    }
+
     /// The link under a point of the window: its index among the laid
     /// links.
     pub fn link_at(
@@ -294,6 +326,19 @@ impl View {
         x: i64,
         y: i64,
     ) -> Option<usize> {
+        let hit = self.pointed(laid, measure, pane, x, y)?;
+        self.index_of(laid, hit.action?)
+    }
+
+    /// The piece or control and any default action in the view's ring.
+    fn pointed(
+        &self,
+        laid: &Laid,
+        measure: &mut dyn FontMetrics,
+        pane: &Pane,
+        x: i64,
+        y: i64,
+    ) -> Option<Pointed> {
         if !pane.rect.contains(x, y) {
             return None;
         }
@@ -303,50 +348,86 @@ impl View {
         // holds lines of its own: each pointed at by its box.
         if self.controls {
             if let Some(node) = laid.control_box_at(px, py, scroll) {
-                return self.index_of(laid, node);
+                let layer = laid.geometry_of(node).map_or(0, |at| laid.inner_layer(at));
+                return Some(Pointed {
+                    node: Some(node),
+                    action: Some(node),
+                    layer,
+                });
             }
         }
-        let spot = self.spot(laid, measure, pane, x, y);
-        let Some(item) = spot.and_then(|(_, item)| item) else {
+        let Some(item) = text::item_at(laid, measure, px, py, scroll) else {
             // Generated text is no piece, but its link is pointed at
             // through it, as an icon a `::before` draws in a link.
             // Nor is a pseudo-element's box, but its link is pointed at
             // over it.
-            let link = match text::generated_at(laid, px, py, scroll) {
-                Some(node) => laid.tree().link(node),
-                None => laid
-                    .pseudo_at(px, py, scroll)
-                    .and_then(|at| laid.link_of(at)),
+            let (node, layer) = match text::generated_hit(laid, px, py, scroll) {
+                Some(hit) => hit,
+                None => {
+                    let at = laid.pseudo_at(px, py, scroll)?;
+                    (laid.geometry(at)?.node, laid.layer(at))
+                }
             };
-            return self.index_of(laid, link?);
+            return Some(Pointed {
+                node: Some(node),
+                action: laid.tree().link(node),
+                layer,
+            });
         };
         let line = laid.lines().get(text::line_of(laid, item.start))?;
         // A pseudo-element's box painted over the line takes the point
         // from it, as a link stretched over its card from the card's
         // text: its link, or none.
         if let Some(at) = laid.pseudo_over(line, px, py, scroll) {
-            return self.index_of(laid, laid.link_of(at)?);
+            return Some(Pointed {
+                node: Some(laid.geometry(at)?.node),
+                action: laid.link_of(at),
+                layer: laid.layer(at),
+            });
         }
+        let layer = laid
+            .line_geometry(line)
+            .map_or(0, |at| laid.inner_layer(at));
         let (_, ly) = text::line_point(laid, line, (px, py), scroll);
-        let (node, style, drawn) = match item.piece {
-            Piece::Text(i) => line.fragments.get(i).map(|f| (f.node, f.style, false)),
+        let (node, style, drawn, atomic) = match item.piece {
+            Piece::Text(i) => line
+                .fragments
+                .get(i)
+                .map(|f| (f.node, f.style, false, false)),
             Piece::Replaced(i) => line
                 .replaced
                 .get(i)
-                .map(|r| (r.node, r.style, drawn_at(laid, r, ly))),
+                .map(|r| (r.node, r.style, drawn_at(laid, r, ly), r.atomic)),
         }?;
         // A control drawn under the point is its own ring entry, before
         // any link it is in; one not (hidden, of `pointer-events: none`,
         // or the point beside its box in a taller line) is the link's, as
         // the rest of the line is, where the link takes the point.
         if self.controls && drawn && crate::controls::is_control(laid.tree().document(), node) {
-            return self.index_of(laid, node);
+            return Some(Pointed {
+                node: Some(node),
+                action: Some(node),
+                layer,
+            });
         }
         if !laid.takes_point(node, style) {
             return None;
         }
-        let link = laid.tree().link(node)?;
-        self.index_of(laid, link)
+        let link = laid.tree().link(node);
+        let node = if atomic || crate::page::invisible(laid.styled(), style) {
+            None
+        } else if laid.inert_style(style) {
+            link
+        } else if matches!(item.piece, Piece::Replaced(_)) && !drawn {
+            None
+        } else {
+            Some(node)
+        };
+        Some(Pointed {
+            node,
+            action: link,
+            layer,
+        })
     }
 
     /// The form control drawn under a point of the window: its node, its
@@ -728,6 +809,157 @@ mod tests {
         view.restore(&laid, &pane, anchor);
         assert_eq!(view.y, 37);
         assert_eq!(view.bottom(&laid, &pane), (8, 40));
+    }
+
+    #[test]
+    fn node_hits_include_unlinked_text_and_boxes() {
+        let laid =
+            laid("<body style=margin:0><div id=d style='width:100px;height:50px'>hello</div>");
+        let view = View::default();
+        let mut m = measure(WANT);
+        let pane = pane();
+        let x = pane.rect.x + pane.inset;
+        let y = pane.rect.y;
+        let target = laid.tree().target("d").unwrap();
+        let text = laid
+            .tree()
+            .document()
+            .node(target)
+            .unwrap()
+            .first_child()
+            .unwrap();
+        assert_eq!(view.node_at(&laid, &mut m, &pane, x + 3, y + 6), Some(text));
+        assert_eq!(
+            view.node_at(&laid, &mut m, &pane, x + 90, y + 36),
+            Some(target)
+        );
+        assert_eq!(view.link_at(&laid, &mut m, &pane, x + 90, y + 36), None);
+        assert_eq!(view.node_at(&laid, &mut m, &pane, x, y - 1), None);
+    }
+
+    #[test]
+    fn a_reused_slot_is_laid_and_pointed_at_in_its_new_generation() {
+        use crate::tree::{Sheet, Tree};
+        use td_alloc::Budget;
+        use td_html::document::{
+            mutable::{Fuel, MutableDocument},
+            parse_with_budget, Namespace,
+        };
+        use td_html::html5::ParseLimits;
+        let page = Budget::new(128 << 20).unwrap();
+        let limits = ParseLimits::default();
+        let html = "<style>body{margin:</style><body>old";
+        let doc = parse_with_budget(html, limits, &page).unwrap();
+        let element = |name: &str| {
+            doc.nodes()
+                .find(|(_, n)| n.element().is_some_and(|e| e.name.as_str() == name))
+                .unwrap()
+                .0
+        };
+        let style = element("style");
+        let body = element("body");
+        let stale = doc.node(body).unwrap().first_child().unwrap();
+        let mut live = MutableDocument::new(doc, limits).unwrap();
+        let mut fuel = Fuel::new(1000000);
+        live.replace_children(body, None, &mut fuel).unwrap();
+        live.free(stale).unwrap();
+        let button = live
+            .create_element("button", Namespace::Html, &mut fuel)
+            .unwrap();
+        assert_eq!(button.index(), stale.index());
+        assert_ne!(button, stale);
+        live.append_child(body, button, &mut fuel).unwrap();
+        let label = live.create_text("new", &mut fuel).unwrap();
+        live.append_child(button, label, &mut fuel).unwrap();
+        let part = live.create_text("0}", &mut fuel).unwrap();
+        live.append_child(style, part, &mut fuel).unwrap();
+        let tree = Tree::from_snapshot(live.snapshot(&page).unwrap(), &page).unwrap();
+        assert!(matches!(
+            tree.sheet(style),
+            Some(Sheet::Inline {
+                text: "body{margin:0}",
+                ..
+            })
+        ));
+        let mut m = measure(WANT);
+        let laid = crate::page::tests::laid_tree(
+            (page, tree),
+            html.len(),
+            WANT,
+            &mut m,
+            |_, _| None,
+            None,
+            None,
+        );
+        assert!(laid.control_box(stale).is_none());
+        assert!(laid.styled().box_of(stale).is_none());
+        let b = laid.control_box(button).unwrap();
+        let pane = pane();
+        let view = View {
+            controls: true,
+            ..View::default()
+        };
+        let at = view.node_at(
+            &laid,
+            &mut m,
+            &pane,
+            pane.rect.x + pane.inset + b.x as i64 + 2,
+            pane.rect.y + b.y as i64 + 2,
+        );
+        assert_eq!(at, Some(button));
+    }
+
+    #[test]
+    fn node_hits_follow_clipping_visibility_and_stacking() {
+        let pane = pane();
+        let mut m = measure(WANT);
+        let view = View {
+            controls: true,
+            ..View::default()
+        };
+        let cases = [
+            ("<div style='height:1px;overflow:hidden'>hello</div>", "outer"),
+            ("<div style='visibility:hidden'>hello</div>", "outer"),
+            ("<div style='pointer-events:none'>hello</div>", "outer"),
+            ("hello<div id=top style='position:absolute;inset:0;z-index:1'></div>", "top"),
+            ("<div style='display:inline-block'><div id=child style='width:50px;height:50px'></div></div>", "child"),
+            ("<div style='height:1px;overflow:hidden'><div style='height:50px'></div></div>", "outer"),
+            (
+                "<a href='/x'>x<span style='display:inline-block;pointer-events:none'>\
+                 <div id=child style='pointer-events:auto;width:50px;height:50px'></div></span></a>",
+                "child",
+            ),
+        ];
+        for (body, expected) in cases {
+            let html = format!(
+                "<body style='margin:0'><div id=outer style='position:relative;height:60px'>\
+                 {body}</div>"
+            );
+            let page = laid(&html);
+            let hit = view.node_at(
+                &page,
+                &mut m,
+                &pane,
+                pane.rect.x + pane.inset + 12,
+                pane.rect.y + 6,
+            );
+            assert_eq!(hit, page.tree().target(expected), "{body}");
+        }
+    }
+
+    #[test]
+    fn clipped_line_does_not_hide_a_visible_link() {
+        let page = laid(
+            "<body style='margin:0'><div style='height:1px;overflow:hidden'>clipped</div>\
+             <p style='margin:0'><a href='/x'>visible</a></p>",
+        );
+        let pane = pane();
+        let mut m = measure(WANT);
+        let view = View::default();
+        let (x, y) = (pane.rect.x + pane.inset + 3, pane.rect.y + 6);
+        assert_eq!(view.link_at(&page, &mut m, &pane, x, y), Some(0));
+        let node = view.node_at(&page, &mut m, &pane, x, y).unwrap();
+        assert!(page.tree().link(node).is_some());
     }
 
     #[test]
@@ -1554,6 +1786,7 @@ mod tests {
         let b = laid.control_box(by("b")).unwrap();
         for (dx, dy) in [(2.0, 2.0), (b.width / 2.0, b.height / 2.0)] {
             let (x, y) = window(b.x + dx, b.y + dy);
+            assert_eq!(view.node_at(&laid, &mut m, &pane, x, y), Some(by("b")));
             assert_eq!(view.link_at(&laid, &mut m, &pane, x, y), Some(1), "{dx}");
         }
         let inner = laid.control_box(by("in")).unwrap();

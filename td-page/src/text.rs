@@ -1803,7 +1803,27 @@ pub fn horizontal(line: &Line) -> (f64, f64) {
 /// or `::after`'s text holds no place, but a link holding it is pointed
 /// at through it.
 pub fn generated_at(laid: &Laid, x: f64, y: f64, scroll: (f64, f64)) -> Option<NodeId> {
-    let generated = |line: &Line| line.fragments.iter().any(|f| f.generated);
+    generated_hit(laid, x, y, scroll).map(|(node, _)| node)
+}
+
+fn visible_at(laid: &Laid, line: &Line, x: f64, y: f64, scroll: (f64, f64)) -> bool {
+    let (x, y) = line_point(laid, line, (x, y), scroll);
+    let c = laid.line_clip(line);
+    x >= f64::from(c.left)
+        && x < f64::from(c.right)
+        && y >= f64::from(c.top)
+        && y < f64::from(c.bottom)
+}
+
+pub(crate) fn generated_hit(
+    laid: &Laid,
+    x: f64,
+    y: f64,
+    scroll: (f64, f64),
+) -> Option<(NodeId, usize)> {
+    let generated = |line: &Line| {
+        visible_at(laid, line, x, y, scroll) && line.fragments.iter().any(|f| f.generated)
+    };
     let line = laid
         .lines()
         .get(line_near(laid, x, y, scroll, generated)?)?;
@@ -1815,7 +1835,17 @@ pub fn generated_at(laid: &Laid, x: f64, y: f64, scroll: (f64, f64)) -> Option<N
         .iter()
         .find(|f| f.generated && x >= f.x && x < f.x + f.width && !hidden(laid, f.style))
         .filter(|f| laid.takes_point(f.node, f.style))
-        .map(|f| f.node)
+        .and_then(|f| {
+            let node = if laid.inert_style(f.style) {
+                laid.tree().link(f.node)?
+            } else {
+                f.node
+            };
+            let layer = laid
+                .line_geometry(line)
+                .map_or(0, |at| laid.inner_layer(at));
+            Some((node, layer))
+        })
 }
 
 /// The place nearest a point in CSS px: on a line, between the scalars by
@@ -1840,6 +1870,32 @@ pub fn place_at_scrolled(
     scroll: (f64, f64),
 ) -> Option<(Place, Option<Item>)> {
     let at = line_at_scrolled(laid, x, y, scroll)?;
+    place_on(laid, measure, x, y, scroll, at)
+}
+
+/// Hit testing skips clipped lines before breaking ties. A drag still
+/// uses the nearest line, even outside the clip.
+pub(crate) fn item_at(
+    laid: &Laid,
+    measure: &mut dyn FontMetrics,
+    x: f64,
+    y: f64,
+    scroll: (f64, f64),
+) -> Option<Item> {
+    let at = line_near(laid, x, y, scroll, |line| {
+        visible_at(laid, line, x, y, scroll) && items(laid, line).next().is_some()
+    })?;
+    place_on(laid, measure, x, y, scroll, at)?.1
+}
+
+fn place_on(
+    laid: &Laid,
+    measure: &mut dyn FontMetrics,
+    x: f64,
+    y: f64,
+    scroll: (f64, f64),
+    at: usize,
+) -> Option<(Place, Option<Item>)> {
     let line = laid.lines().get(at)?;
     let (x, y) = line_point(laid, line, (x, y), scroll);
     let (start, end) = bounds(laid, line)?;

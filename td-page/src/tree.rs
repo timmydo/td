@@ -45,6 +45,8 @@ pub struct Tree {
     /// `style` elements whose type is CSS's and `<link rel=stylesheet>`s
     /// with an `href`, in tree order.
     sheets: BudgetVec<NodeId>,
+    /// Split inline sheets from snapshots, sorted by rank.
+    joined: BudgetVec<(u32, BudgetString)>,
     /// `img` elements with a `src` not blank, a `srcset` or a
     /// `picture`'s `source` with one, and inline drawings
     /// (`Tree::drawing`), in tree order: the first `MAX_PICTURES` of
@@ -422,6 +424,12 @@ impl Tree {
         Self::over(document, source, page)
     }
 
+    /// Adopt an immutable copy of the live HTML document. The caller
+    /// charges the copy to the page's tree child, as in `parse`.
+    pub fn from_snapshot(document: Document, page: &Budget) -> Result<Self, Refusal> {
+        Self::over(BudgetShared::new(page, document)?, Source::Markup, page)
+    }
+
     fn over(
         document: BudgetShared<Document>,
         source: Source,
@@ -432,6 +440,7 @@ impl Tree {
         let mut link = BudgetVec::filled(page, count, None)?;
         let mut fieldset = BudgetVec::filled(page, count, 0u8)?;
         let mut sheets = BudgetVec::new(page)?;
+        let mut joined = BudgetVec::new(page)?;
         let mut pictures = BudgetVec::new(page)?;
         let mut past = 0usize;
         let mut base = None;
@@ -485,7 +494,16 @@ impl Tree {
                     "base" if href.is_some() && base.is_none() => base = Some(id),
                     "title" if title.is_none() => title = Some(id),
                     "style" if css(element) && in_set(element, &mut preferred) => {
-                        sheets.try_push(id)?
+                        sheets.try_push(id)?;
+                        let mut parts = document.children(id).filter_map(|(_, child)| child.text());
+                        if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+                            let mut text = BudgetString::copy(page, a)?;
+                            text.try_push_str(b)?;
+                            for part in parts {
+                                text.try_push_str(part)?;
+                            }
+                            joined.try_push((order.saturating_sub(1), text))?;
+                        }
                     }
                     "link" if linked(element) && in_set(element, &mut preferred) => {
                         sheets.try_push(id)?
@@ -537,6 +555,7 @@ impl Tree {
             link,
             fieldset,
             sheets,
+            joined,
             pictures,
             past,
             base,
@@ -560,6 +579,9 @@ impl Tree {
 
     /// `id`'s place in tree order; `NONE` outside the tree.
     pub fn rank(&self, id: NodeId) -> u32 {
+        if self.document.node(id).is_none() {
+            return NONE;
+        }
         self.rank.get(id.index()).copied().unwrap_or(NONE)
     }
 
@@ -571,6 +593,7 @@ impl Tree {
 
     /// The link `id` lies in, itself included.
     pub fn link(&self, id: NodeId) -> Option<NodeId> {
+        self.document.node(id)?;
         self.link.get(id.index()).copied().flatten()
     }
 
@@ -590,9 +613,11 @@ impl Tree {
     /// Whether a disabled `fieldset` above `id` disables it: `id` lies
     /// outside that fieldset's first `legend` child.
     pub fn fieldset_disabled(&self, id: NodeId) -> bool {
-        self.fieldset
-            .get(id.index())
-            .is_some_and(|&bits| bits & OFF != 0)
+        self.document.node(id).is_some()
+            && self
+                .fieldset
+                .get(id.index())
+                .is_some_and(|&bits| bits & OFF != 0)
     }
 
     /// A link's `href`, as written; none for any other element, a form
@@ -688,6 +713,12 @@ impl Tree {
         if element.name.as_str() == "link" {
             let href = element.attribute("href")?;
             return Some(Sheet::Linked { href, media });
+        }
+        if !self.joined.is_empty() {
+            if let Ok(i) = self.joined.binary_search_by_key(&self.rank(id), |v| v.0) {
+                let text = self.joined.get(i)?.1.as_str();
+                return Some(Sheet::Inline { text, media });
+            }
         }
         let text = self
             .document
@@ -1113,6 +1144,48 @@ pub(crate) mod tests {
             .node(id)
             .and_then(|node| node.element())
             .map_or("#text", |element| element.name.as_str())
+    }
+
+    #[test]
+    fn snapshots_rebuild_tables_and_reject_a_reused_slot() {
+        use td_html::document::mutable::{Fuel, MutableDocument};
+        let page = Budget::new(16 << 20).unwrap();
+        let limits = ParseLimits::default();
+        let doc = parse_with_budget(
+            "<a id=a href=/x>old</a><p id=p><i id=child>child</i></p>",
+            limits,
+            &page,
+        )
+        .unwrap();
+        let a = doc
+            .nodes()
+            .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some("a"))
+            .unwrap()
+            .0;
+        let old = doc.node(a).unwrap().first_child().unwrap();
+        let mut live = MutableDocument::new(doc, limits).unwrap();
+        let mut fuel = Fuel::new(1 << 20);
+        let before = Tree::from_snapshot(live.snapshot(&page).unwrap(), &page).unwrap();
+        let p = before.target("p").unwrap();
+        let child = before.target("child").unwrap();
+        live.replace_children(p, None, &mut fuel).unwrap();
+        live.replace_children(a, None, &mut fuel).unwrap();
+        live.free(old).unwrap();
+        let new = live.create_text("new", &mut fuel).unwrap();
+        assert_eq!(new.index(), old.index());
+        assert_ne!(new, old);
+        live.append_child(a, new, &mut fuel).unwrap();
+        let after = Tree::from_snapshot(live.snapshot(&page).unwrap(), &page).unwrap();
+        assert_eq!(after.target("a"), Some(a));
+        assert_eq!(after.target("child"), None);
+        assert_eq!(after.rank(child), NONE);
+        assert_eq!(before.link(old), Some(a));
+        assert_eq!(after.link(new), Some(a));
+        assert_eq!(after.rank(old), NONE);
+        assert_eq!(after.link(old), None);
+        assert_eq!(after.rank(new), before.rank(old));
+        assert_eq!(before.document().node(old).unwrap().text(), Some("old"));
+        assert_eq!(after.document().node(new).unwrap().text(), Some("new"));
     }
 
     #[test]

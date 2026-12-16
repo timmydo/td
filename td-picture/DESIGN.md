@@ -37,7 +37,8 @@ and its own `Limits`, and gets a td-pixels picture or a refusal.
 `inline` shares each decoded or painted picture and its budget charge
 with the layouts that display it. A process-wide counter gives each picture
 a serial so callers can identify the source of a fitted copy. A layout’s node-indexed set records
-the selected density and the budget for fitted copies. td-page
+the selected density and the budget for fitted copies. A lookup checks
+the whole node id so a reused slot cannot inherit an older picture. td-page
 re-exports these types for browser and mail callers.
 
 The set also holds a layout's background pictures by the URL a style

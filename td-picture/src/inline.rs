@@ -589,7 +589,7 @@ impl Set {
     /// `shown`, ordered here by node; copies charged to `term` within
     /// `work` overlap steps.
     pub fn new(mut shown: BudgetVec<Shown>, term: &Budget, work: u64) -> Result<Self, BudgetError> {
-        shown.sort_unstable_by_key(|shown| shown.node.index());
+        shown.sort_unstable_by_key(|shown| (shown.node.index(), shown.node.generation()));
         Ok(Self {
             shown,
             backdrops: BudgetVec::new(term)?,
@@ -658,7 +658,9 @@ impl Set {
     fn find(&self, node: NodeId) -> Option<&Shown> {
         let at = self
             .shown
-            .binary_search_by_key(&node.index(), |shown| shown.node.index())
+            .binary_search_by_key(&(node.index(), node.generation()), |shown| {
+                (shown.node.index(), shown.node.generation())
+            })
             .ok()?;
         self.shown.get(at)
     }

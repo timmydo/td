@@ -245,6 +245,7 @@ impl Styled {
 
     /// `node`'s first box's index.
     pub fn box_of(&self, node: NodeId) -> Option<usize> {
+        self.tree().document().node(node)?;
         let at = *self.node_box.get(node.index())?;
         (at != NONE).then_some(at as usize)
     }
@@ -1377,6 +1378,7 @@ impl Laid {
 
     /// The fitted copy of `node`'s picture, if it was laid with one.
     fn fit_of(&self, node: NodeId) -> Option<&Fit> {
+        self.tree().document().node(node)?;
         let at = self
             .fits
             .binary_search_by_key(&node.index(), |fit| fit.node)
@@ -1398,6 +1400,7 @@ impl Laid {
     /// The size in device pixels of the box of `node`'s picture whose copy
     /// was refused, if it was.
     fn short_box(&self, node: NodeId) -> Option<(usize, usize)> {
+        self.tree().document().node(node)?;
         let at = self
             .short
             .binary_search_by_key(&node.index(), |&(node, ..)| node)
@@ -1426,6 +1429,7 @@ impl Laid {
     /// as `replaced` gives it: the viewport an inline drawing laid there
     /// reads.
     pub fn laid_size(&self, node: NodeId) -> Option<(f32, f32)> {
+        self.tree().document().node(node)?;
         if let Some(fit) = self.fit_of(node) {
             return Some(fit.size);
         }
@@ -1446,6 +1450,7 @@ impl Laid {
 
     /// The id a paint names `node`'s picture by, if it was laid with one.
     pub fn fitted(&self, node: NodeId) -> Option<u64> {
+        self.tree().document().node(node)?;
         let at = self
             .fits
             .binary_search_by_key(&node.index(), |fit| fit.node)
@@ -1821,6 +1826,18 @@ impl Laid {
     /// card by an empty `::after` is pointed at anywhere on the card, its
     /// text included where the box lies in a layer above it.
     pub fn pseudo_at(&self, x: f64, y: f64, scroll: (f64, f64)) -> Option<u32> {
+        self.pointed_box(x, y, scroll, true)
+    }
+
+    /// Reverse paint order, stopping at the first ground for a
+    /// pseudo-element lookup. A DOM hit also takes a transparent box.
+    pub(crate) fn pointed_box(
+        &self,
+        x: f64,
+        y: f64,
+        scroll: (f64, f64),
+        pseudo_only: bool,
+    ) -> Option<u32> {
         let chunks = self.box_spans.len();
         for chunk in (0..chunks).rev() {
             if !self.chunk_meets(chunk, y, scroll) {
@@ -1839,10 +1856,17 @@ impl Laid {
                     .styled
                     .style(g.style)
                     .is_some_and(|s| !crate::stack::hidden(s));
-                if g.pseudo.is_some() && inside && shown && !self.inert(at) {
-                    return Some(at);
+                if (!pseudo_only || g.pseudo.is_some()) && inside && shown && !self.inert(at) {
+                    let clip = self.outer_clip(at);
+                    if px >= f64::from(clip.left)
+                        && px < f64::from(clip.right)
+                        && py >= f64::from(clip.top)
+                        && py < f64::from(clip.bottom)
+                    {
+                        return Some(at);
+                    }
                 }
-                if self.covers(at, x, y, scroll) {
+                if pseudo_only && self.covers(at, x, y, scroll) {
                     return None;
                 }
             }
@@ -2024,6 +2048,7 @@ impl Laid {
 
     /// A node's geometry.
     pub fn geometry_of(&self, node: NodeId) -> Option<u32> {
+        self.tree().document().node(node)?;
         let at = *self.node_geometry.get(node.index())?;
         (at != NONE).then_some(at)
     }
@@ -2034,6 +2059,7 @@ impl Laid {
         let Some(pseudo) = b.pseudo else {
             return self.geometry_of(b.node);
         };
+        self.tree().document().node(b.node)?;
         let key = pseudo_key(b.node, pseudo);
         // The first of the key's, should a pseudo-element lay two.
         let at = self
@@ -2253,7 +2279,28 @@ pub(crate) mod tests {
         reuse: Option<&Laid>,
     ) -> Laid {
         let page = Budget::new(256 << 20).unwrap();
-        let tree = BudgetShared::new(&page, Tree::parse(markup, source, &page).unwrap()).unwrap();
+        let tree = Tree::parse(markup, source, &page).unwrap();
+        laid_tree(
+            (page, tree),
+            markup.len(),
+            want,
+            measure,
+            fonts,
+            pictures,
+            reuse,
+        )
+    }
+
+    pub(crate) fn laid_tree(
+        (page, tree): (Budget, Tree),
+        input_bytes: usize,
+        want: Want,
+        measure: &mut Measure,
+        fonts: impl FnOnce(&Styled, &Budget) -> Option<crate::faces::PageFonts>,
+        pictures: Option<&Set>,
+        reuse: Option<&Laid>,
+    ) -> Laid {
+        let tree = BudgetShared::new(&page, tree).unwrap();
         let environment = sheets::environment(want.width, want.height, u32::from(want.scale));
         let (set, omitted, bases) =
             sheets::compile(&tree, None, want.styles, &environment, &page).unwrap();
@@ -2267,7 +2314,7 @@ pub(crate) mod tests {
             tree,
             &set,
             &bases,
-            markup.len(),
+            input_bytes,
             limits,
             omitted,
             coloured,

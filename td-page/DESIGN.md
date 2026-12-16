@@ -156,6 +156,15 @@ thread. An `inline::Witnessed` rides on a page, each decoded picture and
 each fitted copy, and tells a witness, when one is given, what dropped
 on the thread that dropped it; none is given in production.
 
+A caller with a live HTML document can give `Tree::from_snapshot`
+an immutable copy charged to the page's tree child. Node identities
+and generations carry across. Tree order, links, sheets, pictures and
+form ownership are rebuilt from the connected tree on each copy.
+`View::node_at` reports the snapshot node at a window point, including
+text outside a link, controls and the empty area of a block. The
+caller routes that identity to its live document. `View::link_at`
+continues to report just entries in the focus ring.
+
 To come with td-web's script (td-js/DESIGN.md, "Form state", "Regular
 expressions"): a control's state lives in td-html's mutable document,
 and `controls::State` reads it there rather than from the caller's
