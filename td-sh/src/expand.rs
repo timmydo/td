@@ -16,7 +16,7 @@ use crate::exec::{command_subst, Shell, Sig, R};
 use crate::pattern;
 use crate::{arith, exec};
 
-use crate::fields::{split_fields, Field};
+use crate::fields::{is_always_set, list_absent, push_list, split_fields, Field, ListMode};
 use crate::pattern::QChar;
 
 /// Full expansion of one word in an argument position: splitting and pathname
@@ -768,20 +768,20 @@ fn expand_elements(
             crate::slices::elements(&mut list, off, len).map_err(|n| invalid_length(sh, n))?;
         }
         Some(ParamOp::Default { word, colon }) => {
-            if list_absent(sh, &list, *colon, star, quoted, splitting) {
+            if list_absent(ifs_text(sh), &list, *colon, star, quoted, splitting) {
                 return push_word(sh, word, quoted, splitting, done, cur);
             }
         }
         // Absent, the alternative is NOTHING -- not even an empty field when
         // quoted: bash's `"${a[@]+x}"` over an empty array is no argument.
         Some(ParamOp::Alt { word, colon }) => {
-            if list_absent(sh, &list, *colon, star, quoted, splitting) {
+            if list_absent(ifs_text(sh), &list, *colon, star, quoted, splitting) {
                 return Ok(());
             }
             return push_word(sh, word, quoted, splitting, done, cur);
         }
         Some(ParamOp::Error { word, colon }) => {
-            if list_absent(sh, &list, *colon, star, quoted, splitting) {
+            if list_absent(ifs_text(sh), &list, *colon, star, quoted, splitting) {
                 let msg = expand_text(sh, word, quoted)?;
                 let msg = if msg.is_empty() {
                     "parameter not set"
@@ -798,7 +798,7 @@ fn expand_elements(
         }
         // bash cannot assign through `[@]` and says so only when it would.
         Some(ParamOp::Assign { colon, .. }) => {
-            if list_absent(sh, &list, *colon, star, quoted, splitting) {
+            if list_absent(ifs_text(sh), &list, *colon, star, quoted, splitting) {
                 let sub = if star { '*' } else { '@' };
                 return Err(exec::fatal_args(
                     sh,
@@ -830,90 +830,19 @@ fn expand_elements(
             }
         }
     }
-    push_list(sh, &list, star, quoted, splitting, done, cur)
-}
-
-/// Whether a list operand is absent to `-`, `+`, `?` and `=`: no elements at
-/// all, or with the colon, null. Null is `$@`'s rule here: unquoted and split,
-/// no element or one empty one; otherwise an empty JOIN, which for `@` (joined
-/// on a space) is again one empty element.
-fn list_absent(
-    sh: &Shell,
-    list: &[(usize, String)],
-    colon: bool,
-    star: bool,
-    quoted: bool,
-    splitting: bool,
-) -> bool {
-    if list.is_empty() {
-        return true;
-    }
-    if !colon {
-        return false;
-    }
-    let all_empty = list.iter().all(|(_, v)| v.is_empty());
-    let one = list.len() == 1;
-    if (!quoted && splitting) || !star {
-        return one && all_empty;
-    }
-    all_empty && (one || ifs_value(sh).is_empty())
-}
-
-/// A list's fields, by this shell's rules for `$@` and `$*` (see
-/// `expand_param`): broken at elements wherever an unquoted one is split; one
-/// field joined on IFS's first character for a quoted `*`; otherwise a field
-/// per element, none at all for an empty list.
-fn push_list(
-    sh: &Shell,
-    list: &[(usize, String)],
-    star: bool,
-    quoted: bool,
-    splitting: bool,
-    done: &mut Vec<Field>,
-    cur: &mut Field,
-) -> R<()> {
-    if !quoted && splitting {
-        for (n, (_, v)) in list.iter().enumerate() {
-            if n > 0 {
-                cur.brk(&sh.allowance).map_err(exec::oom)?;
-            }
-            cur.push_text(&sh.allowance, v, false, true)
-                .map_err(exec::oom)?;
-        }
-        return Ok(());
-    }
-    if star {
-        if quoted {
-            cur.quote(&sh.allowance).map_err(exec::oom)?;
-        }
-        let sep = ifs_value(sh).chars().next();
-        for (n, (_, v)) in list.iter().enumerate() {
-            if n > 0 {
-                if let Some(c) = sep {
-                    cur.push_text(&sh.allowance, c.encode_utf8(&mut [0; 4]), quoted, true)
-                        .map_err(exec::oom)?;
-                }
-            }
-            cur.push_text(&sh.allowance, v, quoted, true)
-                .map_err(exec::oom)?;
-        }
-        return Ok(());
-    }
-    if quoted && !list.is_empty() {
-        cur.quote(&sh.allowance).map_err(exec::oom)?;
-    }
-    for (n, (_, v)) in list.iter().enumerate() {
-        if n > 0 {
-            let next = std::mem::replace(
-                cur,
-                Field::opened(&sh.allowance, quoted).map_err(exec::oom)?,
-            );
-            crate::allocation::push_in(&sh.allowance, done, next).map_err(exec::oom)?;
-        }
-        cur.push_text(&sh.allowance, v, quoted, true)
-            .map_err(exec::oom)?;
-    }
-    Ok(())
+    push_list(
+        &sh.allowance,
+        ListMode {
+            star,
+            quoted,
+            splitting,
+            separator: ifs_text(sh).chars().next(),
+        },
+        &list,
+        done,
+        cur,
+    )
+    .map_err(exec::oom)
 }
 
 /// Expand a compound assignment's elements: a `[sub]=value` one to
@@ -1015,12 +944,6 @@ fn nounset_check(sh: &mut Shell, name: &str) -> R<()> {
         return Err(sh.fatal(&format!("{name}: parameter not set"), 2));
     }
     Ok(())
-}
-
-/// Parameters that are always set, so `set -u` never fires on them.
-fn is_always_set(name: &str) -> bool {
-    // `!` is deliberately ABSENT: it is unset until a background job runs.
-    matches!(name, "?" | "#" | "$" | "-" | "0" | "@" | "*")
 }
 
 /// One draw from ash's `$RANDOM`, which also REWRITES the stored text (ash's

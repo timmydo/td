@@ -208,10 +208,160 @@ fn tokens(field: Field) -> impl Iterator<Item = Tok> {
     })
 }
 
+/// Parameters that are always set, so `set -u` never fires on them.
+pub fn is_always_set(name: &str) -> bool {
+    // `!` is deliberately ABSENT: it is unset until a background job runs.
+    matches!(name, "?" | "#" | "$" | "-" | "0" | "@" | "*")
+}
+
+pub struct ListMode {
+    pub star: bool,
+    pub quoted: bool,
+    pub splitting: bool,
+    pub separator: Option<char>,
+}
+/// Whether a list operand is absent to `-`, `+`, `?` and `=`: no elements at
+/// all, or with the colon, null. Null is `$@`'s rule here: unquoted and split,
+/// no element or one empty one; otherwise an empty JOIN, which for `@` (joined
+/// on a space) is again one empty element.
+pub fn list_absent(
+    ifs: &str,
+    list: &[(usize, String)],
+    colon: bool,
+    star: bool,
+    quoted: bool,
+    splitting: bool,
+) -> bool {
+    if list.is_empty() {
+        return true;
+    }
+    if !colon {
+        return false;
+    }
+    let all_empty = list.iter().all(|(_, v)| v.is_empty());
+    let one = list.len() == 1;
+    if (!quoted && splitting) || !star {
+        return one && all_empty;
+    }
+    all_empty && (one || ifs.is_empty())
+}
+
+/// A list's fields, by this shell's rules for `$@` and `$*` (see
+/// `expand_param`): broken at elements wherever an unquoted one is split; one
+/// field joined on IFS's first character for a quoted `*`; otherwise a field
+/// per element, none at all for an empty list.
+/// On refusal restore both the prefix and previously completed fields.
+pub fn push_list(
+    a: &impl Reservations,
+    mode: ListMode,
+    list: &[(usize, String)],
+    done: &mut Vec<Field>,
+    cur: &mut Field,
+) -> Result<(), Error> {
+    let (fields, chars, cuts) = (done.len(), cur.chars.len(), cur.cuts.len());
+    let result = append_list(a, mode, list, done, cur);
+    if result.is_err() {
+        if let Some(prefix) = done.get_mut(fields) {
+            core::mem::swap(cur, prefix);
+        }
+        done.truncate(fields);
+        cur.chars.truncate(chars);
+        cur.cuts.truncate(cuts);
+    }
+    result
+}
+fn append_list(
+    a: &impl Reservations,
+    mode: ListMode,
+    list: &[(usize, String)],
+    done: &mut Vec<Field>,
+    cur: &mut Field,
+) -> Result<(), Error> {
+    let ListMode {
+        star,
+        quoted,
+        splitting,
+        separator,
+    } = mode;
+    if !quoted && splitting {
+        for (n, (_, v)) in list.iter().enumerate() {
+            if n > 0 {
+                cur.brk(a)?;
+            }
+            cur.push_text(a, v, false, true)?;
+        }
+        return Ok(());
+    }
+    if star {
+        if quoted {
+            cur.quote(a)?;
+        }
+        let sep = separator;
+        for (n, (_, v)) in list.iter().enumerate() {
+            if n > 0 {
+                if let Some(c) = sep {
+                    cur.push_text(a, c.encode_utf8(&mut [0; 4]), quoted, true)?;
+                }
+            }
+            cur.push_text(a, v, quoted, true)?;
+        }
+        return Ok(());
+    }
+    if quoted && !list.is_empty() {
+        cur.quote(a)?;
+    }
+    for (n, (_, v)) in list.iter().enumerate() {
+        if n > 0 {
+            allocation::reserve_vec(a, done, 1)?;
+            let next = core::mem::replace(cur, Field::opened(a, quoted)?);
+            crate::allocation::push_in(a, done, next)?;
+        }
+        cur.push_text(a, v, quoted, true)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::allocation::Alloc;
+
+    #[test]
+    fn list_growth_propagates_refusal_until_the_whole_list_fits() {
+        let list = [(0, String::from("a")), (1, String::from("b"))];
+        let expand = |a: &Alloc| {
+            let mut done = Vec::new();
+            let unlimited = Alloc::UNLIMITED;
+            let mut cur = Field::opened(&unlimited, true)?;
+            cur.push_text(&unlimited, "prefix", false, false)?;
+            let result = push_list(
+                a,
+                ListMode {
+                    star: false,
+                    quoted: true,
+                    splitting: true,
+                    separator: None,
+                },
+                &list,
+                &mut done,
+                &mut cur,
+            );
+            if result.is_err() {
+                assert_eq!(
+                    cur.chars().iter().map(|ch| ch.c).collect::<String>(),
+                    "prefix"
+                );
+                assert_eq!(cur.cuts, [(0, Cut::Quote)]);
+                assert!(done.is_empty());
+            }
+            result?;
+            Ok::<_, Error>((done.len(), cur.chars().len()))
+        };
+        let first = (0..32).position(|n| expand(&Alloc::new(n)).is_ok());
+        assert!(matches!(first, Some(1..)));
+        let a = Alloc::UNLIMITED;
+        assert_eq!(expand(&a), Ok((1, 1)));
+    }
 
     fn split(a: &Alloc) -> Result<Vec<Vec<QChar>>, Error> {
         let mut field = Field::opened(a, true)?;
