@@ -46,14 +46,7 @@ const PROBE_GAP: Duration = Duration::from_millis(200);
 /// dependents and leaks a process per attempt.
 const PROBE_ATTEMPT: Duration = Duration::from_secs(5);
 
-/// How long a `tty=` unit waits for its dependencies before starting regardless.
-///
-/// I5's runtime half. Every other console defence reasons about the GRAPH — the
-/// table refuses `requires=`, the plan refuses to skip — and none of them
-/// engages when a dependency simply never settles. A console that is waiting
-/// indefinitely is a console that is not there, which is the same outcome by a
-/// slower route, so its wait is bounded and its ordering is a preference.
-const CONSOLE_PATIENCE: Duration = Duration::from_secs(30);
+use td_svc_model::ordering::{self, Dependency, CONSOLE_PATIENCE};
 
 /// How often a supervisor with NO units repeats that fact. Slow, because it is a
 /// standing condition rather than news, but never silent — see `run`.
@@ -129,55 +122,7 @@ const O_NOCTTY: i32 = 0o400;
 /// if it cannot open that, the message about why must still land somewhere.
 const CONSOLE: &str = "/dev/console";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Phase {
-    /// Never started, or waiting out a restart delay.
-    Down,
-    /// Spawned; for a daemon with `ready=`, not yet probed successfully.
-    Starting,
-    /// A oneshot that exited 0, or a daemon that is up and (if declared) probed.
-    Ready,
-    /// Reached a decision that is not success: exited non-zero, failed to
-    /// spawn, timed out, or failed its readiness probe. Terminal for ordering
-    /// purposes — dependents proceed — but a restarting daemon still retries.
-    Failed,
-    /// Too many consecutive fast failures; retried only at the capped interval.
-    Held,
-    /// Stopped because someone ASKED, over the control socket.
-    ///
-    /// Distinct from `Failed` because the restart policy must not see it: a
-    /// `restart=always` daemon that an operator stopped has to STAY stopped, or
-    /// the socket cannot stop anything. It still settles, so a dependent that
-    /// was waiting on it proceeds rather than hanging on a decision an operator
-    /// already made.
-    Stopped,
-}
-
-impl Phase {
-    /// Has this unit reached a decision? `after=` waits for one; it does NOT
-    /// require success. A unit stuck at `Down` with a pending retry is NOT
-    /// settled on its first attempt but IS once it has failed one, or a missing
-    /// binary would block every dependent — the console included — for the ~7
-    /// minutes it takes backoff to reach the hold.
-    fn settled(self) -> bool {
-        matches!(
-            self,
-            Phase::Ready | Phase::Failed | Phase::Held | Phase::Stopped
-        )
-    }
-
-    /// How `status` names it. Stable strings — this is the socket's output.
-    fn label(self) -> &'static str {
-        match self {
-            Phase::Down => "down",
-            Phase::Starting => "starting",
-            Phase::Ready => "ready",
-            Phase::Failed => "failed",
-            Phase::Held => "held",
-            Phase::Stopped => "stopped",
-        }
-    }
-}
+pub use td_svc_model::ordering::Phase;
 
 pub struct Service {
     pub unit: Unit,
@@ -1291,13 +1236,10 @@ impl Runtime {
     /// Are this unit's dependencies settled? Both `after=` and `requires=`
     /// order; only `requires=` gates on success.
     fn deps_settled(&self, unit: &Unit) -> bool {
-        unit.after
-            .iter()
-            .chain(unit.requires.iter())
-            .all(|dep| match self.lookup(dep) {
-                None => true,
-                Some(service) => service.phase.settled(),
-            })
+        ordering::settled(
+            unit.after.iter().chain(&unit.requires).map(String::as_str),
+            |name| self.lookup(name).map(|s| s.phase),
+        )
     }
 
     /// May this unit start now, or must it keep waiting?
@@ -1309,61 +1251,35 @@ impl Runtime {
         let Some(service) = self.services.get(index) else {
             return Verdict::Wait(None);
         };
-        // A console the plan could not order was started with its ordering
-        // ignored; honouring it here would contradict the complaint that says
-        // so, and deadlock on dependencies already called unsatisfiable.
-        if service.forced {
-            return Verdict::Go;
-        }
-        if self.deps_settled(&service.unit) {
-            return Verdict::Go;
-        }
-        if !service.unit.is_console() {
-            return Verdict::Wait(None);
-        }
-        // I5: a console's wait is bounded. Everything else may wait forever;
-        // this one starts anyway and says what it gave up on.
         let since = service.waiting_since.unwrap_or(now);
-        if now.duration_since(since) >= CONSOLE_PATIENCE {
-            log(&format!(
-                "{}: its dependencies have not settled in {CONSOLE_PATIENCE:?}; \
+        match ordering::dependency(
+            service.forced,
+            service.unit.is_console(),
+            now.duration_since(since),
+            || self.deps_settled(&service.unit),
+        ) {
+            Dependency::Start => Verdict::Go,
+            Dependency::Wait => Verdict::Wait(None),
+            Dependency::WaitForConsole => Verdict::Wait(since.checked_add(CONSOLE_PATIENCE)),
+            Dependency::ConsoleTimeout => {
+                log(&format!(
+                    "{}: its dependencies have not settled in {CONSOLE_PATIENCE:?}; \
                  starting it anyway — a console is never withheld",
-                service.unit.name
-            ));
-            return Verdict::Go;
+                    service.unit.name
+                ));
+                Verdict::Go
+            }
         }
-        Verdict::Wait(since.checked_add(CONSOLE_PATIENCE))
     }
 
     /// A strict dependency that failed skips this unit — unless it is the
     /// console, which is never skippable (DESIGN.md I5). The table rejects
     /// `requires=` on a console unit, so this is the second line of that.
-    fn requires_failed(&self, unit: &Unit) -> Option<String> {
-        if unit.is_console() {
-            return None;
-        }
-        for dep in &unit.requires {
-            // `Held` counts. It is a daemon that has failed so many times in a
-            // row that retries are capped at five minutes — strictly worse news
-            // than a single failure, and gating on `Failed` alone let a strict
-            // dependent start while what it requires was crash-looping.
-            // `Stopped` counts too. It settles for ORDERING (`after=` waits
-            // for a decision, and an operator's stop is one), but `requires=`
-            // asks whether the dependency is THERE — and a service someone
-            // stopped is exactly as absent as one that failed.
-            // A stop IN FLIGHT counts for the same reason `Stopped` does, and
-            // it has to be read off the flag rather than the phase: the phase
-            // stays `Ready` until the stop completes, so a unit whose leader is
-            // already reaped would otherwise satisfy a strict dependency while
-            // nothing of it is left to depend on.
-            let failed = self.lookup(dep).is_some_and(|s| {
-                s.stopping || matches!(s.phase, Phase::Failed | Phase::Held | Phase::Stopped)
-            });
-            if failed {
-                return Some(dep.clone());
-            }
-        }
-        None
+    fn requires_failed<'a>(&self, unit: &'a Unit) -> Option<&'a str> {
+        ordering::failed_requirement(unit.is_console(), &unit.requires, |dep| {
+            self.lookup(dep).map(|s| (s.phase, s.stopping))
+        })
+        .map(String::as_str)
     }
 
     fn start(&mut self, index: usize) {
@@ -1770,20 +1686,10 @@ impl Runtime {
             let Some(service) = self.services.get(index) else {
                 continue;
             };
-            // Cleanup owns the unit regardless of its saved restart phase.
-            if service.stopping {
-                continue;
-            }
-            // Eligible when it has never run, or when a retry is due. `Failed`
-            // with a `retry_at` is a restarting daemon, not a dead unit.
-            let eligible = match service.phase {
-                Phase::Down | Phase::Held => true,
-                Phase::Failed => service.retry_at.is_some(),
-                // Stopped is a standing decision by an operator, not a state to
-                // recover from. Only an explicit `start` leaves it.
-                Phase::Starting | Phase::Ready | Phase::Stopped => false,
-            };
-            if !eligible {
+            if !service
+                .phase
+                .eligible(service.stopping, service.retry_at.is_some())
+            {
                 continue;
             }
             if let Some(at) = service.retry_at {
@@ -1814,12 +1720,14 @@ impl Runtime {
                 continue;
             };
             if let Some(dep) = self.requires_failed(&service.unit) {
-                let name = service.unit.name.clone();
+                let name = &service.unit.name;
+                crate::logs::log_fmt(format_args!(
+                    "{name}: skipped, requires '{dep}' which failed"
+                ));
                 if let Some(service) = self.services.get_mut(index) {
                     service.phase = Phase::Failed;
                     service.retry_at = None;
                 }
-                log(&format!("{name}: skipped, requires '{dep}' which failed"));
                 continue;
             }
             if self.skip_start(index) {
@@ -5007,7 +4915,7 @@ mod tests {
         );
         rt.lookup_mut("dep").unwrap().phase = Phase::Failed;
         let svc = rt.lookup("svc").unwrap().unit.clone();
-        assert_eq!(rt.requires_failed(&svc), Some("dep".into()));
+        assert_eq!(rt.requires_failed(&svc), Some("dep"));
     }
 
     /// DESIGN.md I5, enforced in four places: the table refuses `requires=` on
@@ -8092,7 +8000,7 @@ mod tests {
         );
         let b = rt.lookup("b").unwrap().unit.clone();
         assert_eq!(
-            rt.requires_failed(&b).as_deref(),
+            rt.requires_failed(&b),
             Some("a"),
             "a strict dependent started against a service that was being torn down"
         );
@@ -8680,7 +8588,7 @@ mod tests {
         rt.lookup_mut("a").unwrap().phase = Phase::Stopped;
         let b = rt.lookup("b").unwrap().unit.clone();
         assert_eq!(
-            rt.requires_failed(&b).as_deref(),
+            rt.requires_failed(&b),
             Some("a"),
             "a strict dependent started while what it requires was stopped"
         );
@@ -8891,7 +8799,7 @@ mod tests {
         );
         rt.lookup_mut("dep").unwrap().phase = Phase::Held;
         let svc = rt.lookup("svc").unwrap().unit.clone();
-        assert_eq!(rt.requires_failed(&svc), Some("dep".into()));
+        assert_eq!(rt.requires_failed(&svc), Some("dep"));
     }
 
     /// A TERM the unit ignores must escalate. Without the KILL the process runs

@@ -3856,9 +3856,9 @@ td-svc/src/procfs.rs	allocation-macro	3
 td-svc/src/procfs.rs	unchecked-growth-or-clone	3
 td-svc/src/supervise.rs	allocating-constructor	1
 td-svc/src/supervise.rs	allocating-conversion	29
-td-svc/src/supervise.rs	allocation-macro	126
+td-svc/src/supervise.rs	allocation-macro	125
 td-svc/src/supervise.rs	heap-owner	2
-td-svc/src/supervise.rs	unchecked-growth-or-clone	48
+td-svc/src/supervise.rs	unchecked-growth-or-clone	46
 td-svc/src/table.rs	allocating-conversion	6
 td-svc/src/table.rs	allocation-macro	32
 td-svc/src/table.rs	unchecked-growth-or-clone	39

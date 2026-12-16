@@ -100,9 +100,173 @@ fn reaches_self(nodes: &mut [Node<'_>], root: usize) -> bool {
     false
 }
 
+use core::time::Duration;
+
+/// How long a `tty=` unit waits for its dependencies before starting regardless.
+///
+/// I5's runtime half. Every other console defence reasons about the GRAPH — the
+/// table refuses `requires=`, the plan refuses to skip — and none of them
+/// engages when a dependency simply never settles. A console that is waiting
+/// indefinitely is a console that is not there, which is the same outcome by a
+/// slower route, so its wait is bounded and its ordering is a preference.
+pub const CONSOLE_PATIENCE: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Never started, or waiting out a restart delay.
+    Down,
+    /// Spawned; for a daemon with `ready=`, not yet probed successfully.
+    Starting,
+    /// A oneshot that exited 0, or a daemon that is up and (if declared) probed.
+    Ready,
+    /// Reached a decision that is not success: exited non-zero, failed to
+    /// spawn, timed out, or failed its readiness probe. Terminal for ordering
+    /// purposes — dependents proceed — but a restarting daemon still retries.
+    Failed,
+    /// Too many consecutive fast failures; retried only at the capped interval.
+    Held,
+    /// Stopped because someone ASKED, over the control socket.
+    ///
+    /// Distinct from `Failed` because the restart policy must not see it: a
+    /// `restart=always` daemon that an operator stopped has to STAY stopped, or
+    /// the socket cannot stop anything. It still settles, so a dependent that
+    /// was waiting on it proceeds rather than hanging on a decision an operator
+    /// already made.
+    Stopped,
+}
+
+impl Phase {
+    /// `after=` waits for a decision. `Down` is unsettled. A failed spawn
+    /// sets `Failed` even with a retry pending, so a missing binary cannot
+    /// block every dependent through the entire backoff.
+    pub fn settled(self) -> bool {
+        matches!(
+            self,
+            Phase::Ready | Phase::Failed | Phase::Held | Phase::Stopped
+        )
+    }
+
+    /// How `status` names it. Stable strings — this is the socket's output.
+    pub fn label(self) -> &'static str {
+        match self {
+            Phase::Down => "down",
+            Phase::Starting => "starting",
+            Phase::Ready => "ready",
+            Phase::Failed => "failed",
+            Phase::Held => "held",
+            Phase::Stopped => "stopped",
+        }
+    }
+}
+
+impl Phase {
+    /// Cleanup and an operator stop both suppress automatic starts.
+    pub fn eligible(self, stopping: bool, retry: bool) -> bool {
+        !stopping
+            && match self {
+                Self::Down | Self::Held => true,
+                Self::Failed => retry,
+                Self::Starting | Self::Ready | Self::Stopped => false,
+            }
+    }
+}
+
+/// Unknown edges have already been handled when the table was ordered.
+pub fn settled<'a>(
+    mut edges: impl Iterator<Item = &'a str>,
+    mut lookup: impl FnMut(&str) -> Option<Phase>,
+) -> bool {
+    edges.all(|name| lookup(name).is_none_or(Phase::settled))
+}
+
+/// Unlike an ordering edge, a strict prerequisite gates on success.
+/// A console must remain reachable even after a broken plan.
+pub fn failed_requirement<T: AsRef<str>>(
+    console: bool,
+    requirements: &[T],
+    mut lookup: impl FnMut(&str) -> Option<(Phase, bool)>,
+) -> Option<&T> {
+    if console {
+        return None;
+    }
+    requirements.iter().find(|name| {
+        lookup(name.as_ref()).is_some_and(|(phase, stopping)| {
+            stopping || matches!(phase, Phase::Failed | Phase::Held | Phase::Stopped)
+        })
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Dependency {
+    Start,
+    Wait,
+    WaitForConsole,
+    ConsoleTimeout,
+}
+
+pub fn dependency(
+    forced: bool,
+    console: bool,
+    elapsed: Duration,
+    ready: impl FnOnce() -> bool,
+) -> Dependency {
+    if forced || ready() {
+        Dependency::Start
+    } else if !console {
+        Dependency::Wait
+    } else if elapsed >= CONSOLE_PATIENCE {
+        Dependency::ConsoleTimeout
+    } else {
+        Dependency::WaitForConsole
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordering_strict_edges_and_console_fallback() {
+        use Dependency::*;
+        use Phase::*;
+        assert_eq!(dependency(true, true, Duration::ZERO, || panic!()), Start);
+        assert_eq!(dependency(false, false, Duration::MAX, || false), Wait);
+        assert_eq!(
+            dependency(
+                false,
+                true,
+                CONSOLE_PATIENCE - Duration::from_nanos(1),
+                || false
+            ),
+            WaitForConsole
+        );
+        assert_eq!(
+            dependency(false, true, CONSOLE_PATIENCE, || false),
+            ConsoleTimeout
+        );
+        assert_eq!(dependency(false, true, CONSOLE_PATIENCE, || true), Start);
+        assert!(settled(["missing", "ready"].into_iter(), |name| (name
+            == "ready")
+            .then_some(Ready)));
+        assert!(!settled(["dep"].into_iter(), |_| Some(Starting)));
+        let names = ["a", "b"];
+        for phase in [Failed, Held, Stopped] {
+            assert!(phase.settled());
+            assert_eq!(
+                failed_requirement(false, &names, |n| (n == "b").then_some((phase, false))),
+                Some(&"b")
+            );
+        }
+        assert_eq!(failed_requirement(true, &names, |_| panic!()), None);
+        assert_eq!(
+            failed_requirement(false, &names, |_| Some((Ready, true))),
+            Some(&"a")
+        );
+        assert!(!Failed.eligible(false, false));
+        assert!(Failed.eligible(false, true));
+        assert!(!Down.eligible(true, true));
+        assert!(!Stopped.eligible(false, true));
+    }
 
     #[test]
     #[allow(clippy::indexing_slicing)]

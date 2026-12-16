@@ -977,7 +977,8 @@ ready — the failure is silent and looks exactly like success.
 
 ## 6. Restart policy
 
-`td-svc-model` owns restart eligibility, failure counts, delays and the
+`td-svc-model` owns the runtime phase, start eligibility, ordering and
+strict dependency decisions, console patience, failure counts, delays and the
 reporting threshold. It uses `core` and forbids unsafe code. The supervisor
 samples uptime, schedules retries and writes the diagnostics.
 
