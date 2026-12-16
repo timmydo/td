@@ -1070,13 +1070,27 @@ Run a single foreground `td-forge worker serve` per builder account.
 The td desktop starts it as the primary user. Any Linux supervisor
 can start the same command. Enrollment is local and opt-in, independent
 of server-side authorization, priority and capacity. Keep the validated
-profile in a private `$HOME/.td-forge-worker/enabled` file with one
-literal command argument per line. Only the trusted account configures
-tools or transport. Never accept these from the scheduler.
+profile in a private `$HOME/.td-forge-worker/configured` file with one
+literal command argument per line. Enabling validates the saved profile
+and atomically publishes a copy as `enabled`. Disable removes just the
+active copy. The supervisor only reads that active copy. Only the
+trusted account configures tools or transport. Never accept these
+from the scheduler.
+
+`worker setup` prepares a disabled profile under the enrollment lock.
+A second directory lock distinguishes `preparing` from `draining`.
+Use a clean, explicitly trusted, idle td checkout. Build the host tools
+offline with its lock, warm the desktop and forge server inputs with
+the recipe evaluator, then copy the builder, source archives and vendor
+cache into a fresh private destination beside a new bare main clone.
+Keep the installed sysroot stable. No other checkout, previous verdict
+or running build daemon enters a job. A setup failure leaves any
+previous configuration selected. Keep the separate manual enrollment
+form for other suites, offline farms and optional build snapshots.
 
 Hold an exclusive directory lock across all active slots. Offer one
 outbound ready daemon per configured slot (1–16), including on battery.
-Disabling removes the profile. Exit idle sessions at the next heartbeat
+Disabling removes the active copy. Exit idle sessions at the next heartbeat
 and finish assignments already in flight. Require transport timeouts
 for stalled connections. Wait for the lock to clear before re-enrolling.
 

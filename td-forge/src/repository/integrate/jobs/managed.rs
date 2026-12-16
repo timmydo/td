@@ -1,5 +1,7 @@
 //! Optional per-user supervisor for the existing outbound ready protocol.
 use super::*;
+mod setup;
+const SAVED: &str = "./configured";
 use std::fs::{self, TryLockError};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::thread;
@@ -224,10 +226,10 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
     if op == "serve" && args.next().is_none() {
         return serve(Path::new(&home));
     }
-    std::env::set_current_dir(home)?;
+    std::env::set_current_dir(&home)?;
     let state = Path::new(STATE);
     let enabled = Path::new(PROFILE);
-    if op == "enable" {
+    if matches!(op, "setup" | "enable") {
         let mut data = [0; MAX];
         let mut tail = &mut data[..];
         for word in args {
@@ -239,10 +241,18 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
         }
         let n = MAX - tail.len();
         let data = data.get(..n).ok_or_else(invalid)?;
-        let (_, profile) = parse(data)?;
-        work(profile, Mode::Validate)?;
-        td_fs::private_dir(state)?;
+        let plan = (op == "setup").then(|| setup::plan(data)).transpose()?;
+        if plan.is_some() {
+            td_fs::private_dir(state)?;
+        } else if data.is_empty() {
+            td_fs::check_private_dir(state)?;
+        } else {
+            let (_, profile) = parse(data)?;
+            work(profile, Mode::Validate)?;
+            td_fs::private_dir(state)?;
+        }
         std::env::set_current_dir(state)?;
+        let preparing;
         let dir = directory(Path::new("."))?;
         if !lock(&dir)? || enabled.try_exists()? {
             return Err(io::Error::other("disable and drain before enrolling").into());
@@ -254,20 +264,49 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
                 );
             }
         }
-        td_fs::replace(enabled, data, 0o600)?;
+        let mut prepared = [0; MAX];
+        let data = if let Some(plan) = plan {
+            let path = Path::new("./preparing");
+            td_fs::private_dir(path)?;
+            preparing = directory(path)?;
+            preparing.lock()?;
+            let n = setup::prepare(Path::new(&home), plan, &mut prepared)?;
+            let data = prepared.get(..n).ok_or_else(invalid)?;
+            let (_, profile) = parse(data)?;
+            work(profile, Mode::Validate)?;
+            data
+        } else {
+            data
+        };
+        let saved = Path::new(SAVED);
+        if data.is_empty() {
+            let bytes = td_fs::read_bounded_real_file(saved, "worker configuration", MAX as u64)?;
+            let (_, profile) = parse(&bytes)?;
+            work(profile, Mode::Validate)?;
+            td_fs::replace(enabled, &bytes, 0o600)?;
+        } else {
+            td_fs::replace(saved, data, 0o600)?;
+            if op == "enable" {
+                td_fs::replace(enabled, data, 0o600)?;
+            }
+        }
         return Ok(());
     }
     let request = (op, args.next(), args.next(), args.next());
     match &request {
-        ("status" | "disable", None, None, None) => match td_fs::check_private_dir(state) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if op == "status" {
-                    writeln!(io::stdout().lock(), "disabled")?;
+        ("status" | "summary" | "disable", None, None, None) => {
+            match td_fs::check_private_dir(state) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if op == "status" {
+                        writeln!(io::stdout().lock(), "disabled")?;
+                    } else if op == "summary" {
+                        writeln!(io::stdout().lock(), "disabled 0")?;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                other => other?,
             }
-            other => other?,
-        },
+        }
         ("acknowledge", Some(_), Some(_), None) => td_fs::check_private_dir(state)?,
         _ => return Err(Failure::Usage),
     }
@@ -281,16 +320,35 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
             }
             Ok(())
         }
-        ("status", None, None, None) => {
-            let active = active(&dir)?;
+        ("status" | "summary", None, None, None) => {
+            let busy = active(&dir)?;
             let mut out = io::stdout().lock();
-            let state = match (enabled.try_exists()?, active) {
+            let state = match (enabled.try_exists()?, busy) {
                 (true, true) => "running",
                 (true, false) => "enabled",
+                (false, true)
+                    if Path::new("./preparing").try_exists()?
+                        && active(&directory(Path::new("./preparing"))?)? =>
+                {
+                    "preparing"
+                }
                 (false, true) => "draining",
                 (false, false) => "disabled",
             };
-            writeln!(out, "{state}")?;
+            if op == "summary" {
+                let slots = match td_fs::read_bounded_real_file(
+                    Path::new(SAVED),
+                    "worker configuration",
+                    MAX as u64,
+                ) {
+                    Ok(data) => parse(&data)?.0,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+                    Err(e) => return Err(e.into()),
+                };
+                writeln!(out, "{state} {slots}")?;
+            } else {
+                writeln!(out, "{state}")?;
+            }
             for slot in 1..=LIMIT {
                 if let Some(id) = pending(slot)? {
                     writeln!(

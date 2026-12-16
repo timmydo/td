@@ -959,7 +959,17 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
     };
     assert_eq!(status(), "disabled\n");
     let state = f.scratch.join(".td-forge-worker");
-    for op in ["enable", "status", "disable", "serve", "acknowledge"] {
+    assert_eq!(cmd("summary").output().unwrap().stdout, b"disabled 0\n");
+    assert!(!cmd("enable").output().unwrap().status.success());
+    for op in [
+        "setup",
+        "summary",
+        "enable",
+        "status",
+        "disable",
+        "serve",
+        "acknowledge",
+    ] {
         let error = cmd(op).arg("extra").output().unwrap();
         assert!(!error.status.success() && error.stderr.starts_with(b"usage:"));
     }
@@ -993,6 +1003,21 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
     assert!(!enroll(&bad).status.success());
     let result = enroll(&paths);
     assert!(result.status.success(), "{result:?}");
+    assert_eq!(cmd("summary").output().unwrap().stdout, b"enabled 2\n");
+    assert!(!cmd("setup")
+        .args([
+            "1",
+            SUITE,
+            &paths[4],
+            "origin",
+            &paths[5],
+            "--connect",
+            SERVER
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
     assert!(!enroll(&paths).status.success());
     assert_eq!(status(), "enabled\n");
     f.run(&["set-builder", "repo", "laptop", "0", "10", "2"]);
@@ -1002,7 +1027,13 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
     assert_eq!(status(), "running\n");
     assert!(cmd("disable").status().unwrap().success());
     wait_for(|| status() == "disabled\n");
+    assert_eq!(cmd("summary").output().unwrap().stdout, b"disabled 2\n");
+    assert!(cmd("enable").status().unwrap().success());
+    wait_for(|| f.run(&["builder-status", "repo"]).contains("laptop 2 0"));
+    assert!(cmd("disable").status().unwrap().success());
+    wait_for(|| status() == "disabled\n");
     drop(worker);
+    fs::remove_file(state.join("configured")).unwrap();
     fs::remove_dir(&state).unwrap();
     assert!(enable(&f, &paths, "1").status.success());
     fs::write(state.join("slot-1"), b"unknown").unwrap();
@@ -1015,6 +1046,7 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
         .status()
         .unwrap()
         .success());
+    fs::remove_file(state.join("configured")).unwrap();
     fs::remove_dir(&state).unwrap();
     docs(&f, true);
     assert!(enroll(&paths).status.success());
@@ -1098,4 +1130,125 @@ fn managed_worker_drain_and_persistence_failure() {
             .status(&f)
             .starts_with(if fail { "running " } else { "pass " }));
     }
+}
+
+#[test]
+#[ignore = "requires host Git and Cargo"]
+fn managed_worker_trusted_setup() {
+    let (f, _) = start("sha1", "candidate");
+    let (guard, paths) = inputs(&f);
+    let root = f.scratch.join("trusted");
+    f.git(&["clone", "--local", ".", "trusted"]);
+    fs::create_dir_all(root.join("builder/src")).unwrap();
+    fs::create_dir_all(root.join("builder/eval/src")).unwrap();
+    fs::write(root.join(".gitignore"), "/target\n/.td-build-cache\n").unwrap();
+    fs::write(root.join("builder/Cargo.toml"),"[workspace]\nmembers=['eval']\n[package]\nname='td-builder'\nversion='0.1.0'\nedition='2021'\n").unwrap();
+    fs::write(root.join("builder/src/main.rs"), "fn main(){}").unwrap();
+    fs::write(root.join("builder/eval/Cargo.toml"),"[package]\nname='td-recipe'\nversion='0.1.0'\nedition='2021'\n[[bin]]\nname='td-recipe-eval'\npath='src/main.rs'\n").unwrap();
+    fs::write(
+        root.join("builder/eval/src/main.rs"),
+        r#"
+fn main(){
+    assert_eq!(std::env::args().nth(1).unwrap(),"warm");
+    assert!(std::env::var("TD_BUILDER_SELF").unwrap().ends_with("target/release/td-builder"));
+    let base=std::path::Path::new(".td-build-cache/crate-vendor");
+    std::fs::create_dir_all(base).unwrap();
+    std::fs::write(base.join(std::env::args().nth(2).unwrap()),b"warm").unwrap();
+}
+"#,
+    )
+    .unwrap();
+    assert!(Command::new("cargo")
+        .current_dir(root.join("builder"))
+        .args(["generate-lockfile", "--offline"])
+        .status()
+        .unwrap()
+        .success());
+    f.git(&["-C", "trusted", "add", "."]);
+    f.git(&[
+        "-C",
+        "trusted",
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=t@example.test",
+        "commit",
+        "-m",
+        "tools",
+    ]);
+    let sources = f.scratch.join(".td/sources");
+    fs::create_dir_all(&sources).unwrap();
+    fs::write(sources.join("pin"), b"archive").unwrap();
+    let setup = |dest: &Path| {
+        managed(&f, "setup")
+            .env(
+                "PATH",
+                format!("{}/bin:{}", paths[3], std::env::var("PATH").unwrap()),
+            )
+            .args(["2", SUITE])
+            .arg(&root)
+            .arg(f.scratch.path())
+            .arg(dest)
+            .args(["--connect", SERVER])
+            .env("GIT_DIR", "wrong")
+            .env("TD_BUILDER_SELF", "wrong")
+            .env("RUSTC", "wrong")
+            .output()
+            .unwrap()
+    };
+    for invalid in [
+        root.join("target/dest"),
+        sources.join("bad"),
+        guard.join("bad:dest"),
+    ] {
+        assert!(!setup(&invalid).status.success());
+        assert!(!invalid.exists());
+    }
+    let dest = guard.join("good");
+    let result = setup(&dest);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let inputs = dest.join("inputs");
+    for target in ["system-x86-64", "forge-server-x86-64"] {
+        assert_eq!(
+            fs::read(inputs.join("sources/crate-vendor").join(target)).unwrap(),
+            b"warm"
+        );
+    }
+    assert_eq!(fs::read(inputs.join("sources/pin")).unwrap(), b"archive");
+    assert_eq!(
+        managed(&f, "summary").output().unwrap().stdout,
+        b"disabled 2\n"
+    );
+    let saved = f.scratch.join(".td-forge-worker/configured");
+    {
+        let state = saved.parent().unwrap();
+        let preparing = fs::File::open(state.join("preparing")).unwrap();
+        let guard = fs::File::open(state).unwrap();
+        guard.lock().unwrap();
+        preparing.lock().unwrap();
+        assert_eq!(
+            managed(&f, "summary").output().unwrap().stdout,
+            b"preparing 2\n"
+        );
+    }
+    let profile = fs::read(&saved).unwrap();
+    assert!(!setup(&dest).status.success());
+    let other = guard.join("other");
+    fs::write(root.join("dirty"), b"x").unwrap();
+    assert!(!setup(&other).status.success());
+    assert!(!other.exists());
+    fs::remove_file(root.join("dirty")).unwrap();
+    fs::create_dir(sources.join("crate-vendor")).unwrap();
+    assert!(!setup(&other).status.success());
+    assert!(!other.join("inputs").exists());
+    assert_eq!(fs::read(&saved).unwrap(), profile);
+    assert!(managed(&f, "enable").status().unwrap().success());
+    assert_eq!(
+        managed(&f, "summary").output().unwrap().stdout,
+        b"enabled 2\n"
+    );
 }

@@ -1,0 +1,337 @@
+//! Trusted, local preparation. Only immutable inputs and the main mirror enter the profile.
+use super::*;
+use std::process::{Command, Stdio};
+
+fn run(cmd: &mut Command, error: &'static str) -> io::Result<()> {
+    if cmd.stdin(Stdio::null()).status()?.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(error))
+    }
+}
+
+fn line(command: &mut Command, slot: &mut [u8; 1025]) -> io::Result<usize> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let read = (|| {
+        let mut pipe = child.stdout.take().ok_or_else(invalid)?;
+        let mut n = 0;
+        while n < slot.len() {
+            let len = match pipe.read(slot.get_mut(n..).ok_or_else(invalid)?) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if len == 0 {
+                return Ok(n);
+            }
+            n += len;
+        }
+        Err(invalid())
+    })();
+    if read.is_err() {
+        let _ = child.kill();
+    }
+    if !child.wait()?.success() {
+        return Err(invalid());
+    }
+    read
+}
+
+fn git(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root)
+        .env_clear()
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .args(["-c", "core.hooksPath=/dev/null"]);
+    for name in ["PATH", "HOME", "SSH_AUTH_SOCK"] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    cmd
+}
+
+fn clean(root: &Path) -> io::Result<()> {
+    let mut buf = [0; 1025];
+    if line(git(root).args(["rev-parse", "--show-prefix"]), &mut buf)? != 1
+        || buf.first() != Some(&b'\n')
+    {
+        return Err(io::Error::other("use the checkout root"));
+    }
+    let status = line(
+        git(root).args(["status", "--porcelain", "--untracked-files=normal"]),
+        &mut buf,
+    );
+    if !matches!(status, Ok(0)) {
+        return Err(io::Error::other("use a clean trusted checkout"));
+    }
+    Ok(())
+}
+
+fn absent(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(io::Error::other("worker input already exists")),
+    }
+}
+
+fn resolved(path: &Path) -> io::Result<std::path::PathBuf> {
+    if path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(invalid());
+    }
+    for parent in path.ancestors() {
+        match parent.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => {
+                result?;
+            }
+        }
+        let base = fs::canonicalize(parent)?;
+        let rest = path.strip_prefix(parent).map_err(|_| invalid())?;
+        let mut buf = [0; 4096];
+        let name = format_into(
+            &mut buf,
+            format_args!(
+                "{}/{}",
+                base.to_str().ok_or_else(invalid)?,
+                rest.to_str().ok_or_else(invalid)?
+            ),
+        )
+        .map_err(|_| invalid())?;
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        return Ok(td_alloc::string_in(&alloc, name)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?
+            .into());
+    }
+    Err(invalid())
+}
+
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    absent(to)?;
+    if !from.symlink_metadata()?.is_dir() {
+        return Err(invalid());
+    }
+    run(
+        Command::new("cp")
+            .args(["-a", "--reflink=auto", "--"])
+            .arg(from)
+            .arg(to),
+        "copying worker cache",
+    )
+}
+
+pub(super) struct Plan<'a> {
+    slots: &'a str,
+    suite: &'a str,
+    root: &'a Path,
+    origin: &'a str,
+    dest: &'a Path,
+    transport: &'a str,
+}
+pub(super) fn plan(data: &[u8]) -> Result<Plan<'_>, Failure> {
+    let text = std::str::from_utf8(data).map_err(|_| invalid())?;
+    let (head, transport) = text.split_once("\n--connect\n").ok_or(Failure::Usage)?;
+    let mut fields = head.lines();
+    let (Some(slots), Some(suite), Some(root), Some(origin), Some(dest), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return Err(Failure::Usage);
+    };
+    slot_number(slots)?;
+    checks::digest(suite)?;
+    let (root, dest) = (Path::new(root), Path::new(dest));
+    if !root.is_absolute()
+        || !dest.is_absolute()
+        || origin.starts_with('-')
+        || !(origin.starts_with('/')
+            || origin.split_once(':').is_some_and(|(host, rest)| {
+                !host.is_empty() && !host.contains('/') && !rest.is_empty()
+            }))
+        || dest.starts_with("/tmp")
+    {
+        return Err(Failure::Usage);
+    }
+    if transport.lines().count() > 32 {
+        return Err(Failure::Usage);
+    }
+    let program = transport.lines().next().ok_or(Failure::Usage)?;
+    if !Path::new(program).is_absolute() {
+        return Err(Failure::Usage);
+    }
+    executable(Path::new(program))?;
+    Ok(Plan {
+        slots,
+        suite,
+        root,
+        origin,
+        dest,
+        transport,
+    })
+}
+
+pub(super) fn prepare(home: &Path, plan: Plan<'_>, out: &mut [u8; MAX]) -> Result<usize, Failure> {
+    let Plan {
+        slots,
+        suite,
+        root,
+        origin,
+        dest,
+        transport,
+    } = plan;
+    let target = resolved(dest)?;
+    let mut buf = [0; 4096];
+    let sources = ready::child_path(home, ".td/sources", &mut buf)?;
+    if target.starts_with("/tmp")
+        || target.as_os_str().len() > 970
+        || arg(target.as_os_str())?.contains([':', '\r', '\n'])
+        || dest.as_os_str().len() > 970
+    {
+        return Err(Failure::Usage);
+    }
+    for avoid in [
+        fs::canonicalize(root)?,
+        resolved(sources)?,
+        fs::canonicalize(".")?,
+    ] {
+        if target.starts_with(&avoid) || avoid.starts_with(&target) {
+            return Err(Failure::Usage);
+        }
+    }
+    clean(root)?;
+    td_fs::private_dir(dest)?;
+    let guard = directory(dest)?;
+    if !lock(&guard)? {
+        return Err(io::Error::other("worker inputs busy").into());
+    }
+    let mut name = [0; 4096];
+    let inputs = ready::child_path(dest, "inputs", &mut name)?;
+    absent(inputs)?;
+    if fs::canonicalize(dest)? != target {
+        return Err(Failure::Usage);
+    }
+    let temp = td_fs::TempDir::new_in(dest, "prepare")?;
+    let stage = temp.path();
+    let mut tools = [0; 1025];
+    let n = line(
+        Command::new("rustc")
+            .args(["--print", "sysroot"])
+            .current_dir(root),
+        &mut tools,
+    )?;
+    let sysroot = std::str::from_utf8(tools.get(..n).ok_or_else(invalid)?)
+        .map_err(|_| invalid())?
+        .trim_end();
+    if sysroot.len() > 1024 || !Path::new(sysroot).is_absolute() || sysroot.contains(['\r', '\n']) {
+        return Err(invalid().into());
+    }
+    let mut rust_path = [0; 4096];
+    let rustc = ready::child_path(Path::new(sysroot), "bin/rustc", &mut rust_path)?;
+    let mut cargo_path = [0; 4096];
+    let cargo = ready::child_path(Path::new(sysroot), "bin/cargo", &mut cargo_path)?;
+    executable(rustc)?;
+    executable(cargo)?;
+    let profile = |dir: &Path, out: &mut [u8; MAX]| -> Result<usize, Failure> {
+        let mut tail = &mut out[..];
+        let prefix = arg(dir.as_os_str())?;
+        writeln!(
+            tail,
+            "{slots}\n{suite}\n{prefix}/td-builder\n{prefix}/main.git/objects"
+        )?;
+        writeln!(
+            tail,
+            "{prefix}/sources\n{sysroot}\n{prefix}/scratch\n{prefix}/reports\n--connect"
+        )?;
+        for word in transport.lines() {
+            writeln!(tail, "{word}")?;
+        }
+        Ok(MAX - tail.len())
+    };
+    profile(inputs, out)?;
+    run(
+        git(stage).args([
+            "clone",
+            "--bare",
+            "--no-local",
+            "--single-branch",
+            "--branch",
+            "main",
+            "--no-tags",
+            "--",
+            origin,
+            "main.git",
+        ]),
+        "cloning trusted main",
+    )?;
+    run(
+        Command::new(cargo)
+            .env("RUSTC", rustc)
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .current_dir(root)
+            .env_remove("CARGO_BUILD_TARGET")
+            .args([
+                "build",
+                "--release",
+                "--locked",
+                "--offline",
+                "--target-dir",
+                "target",
+                "--manifest-path",
+                "builder/Cargo.toml",
+                "--package",
+                "td-builder",
+                "--package",
+                "td-recipe",
+            ]),
+        "building trusted host tools",
+    )?;
+    let mut builder_path = [0; 4096];
+    let builder = ready::child_path(root, "target/release/td-builder", &mut builder_path)?;
+    for target in ["system-x86-64", "forge-server-x86-64"] {
+        run(
+            Command::new(ready::child_path(
+                root,
+                "target/release/td-recipe-eval",
+                &mut [0; 4096],
+            )?)
+            .current_dir(root)
+            .env("TD_BUILDER_SELF", builder)
+            .args(["warm", target]),
+            "warming pinned inputs",
+        )?;
+    }
+    clean(root)?;
+    let mut a = [0; 4096];
+    let mut b = [0; 4096];
+    fs::copy(builder, ready::child_path(stage, "td-builder", &mut b)?)?;
+    copy(sources, ready::child_path(stage, "sources", &mut b)?)?;
+    fs::set_permissions(
+        ready::child_path(stage, "sources", &mut b)?,
+        fs::Permissions::from_mode(0o700),
+    )?;
+    copy(
+        ready::child_path(root, ".td-build-cache/crate-vendor", &mut a)?,
+        ready::child_path(stage, "sources/crate-vendor", &mut b)?,
+    )?;
+    for name in ["scratch", "reports"] {
+        td_fs::private_dir(ready::child_path(stage, name, &mut a)?)?;
+    }
+    let n = profile(stage, out)?;
+    work(parse(out.get(..n).ok_or_else(invalid)?)?.1, Mode::Validate)?;
+    let size = profile(inputs, out)?;
+    fs::rename(stage, inputs)?;
+    guard.sync_all()?;
+    Ok(size)
+}

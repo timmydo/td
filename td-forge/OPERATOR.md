@@ -448,10 +448,39 @@ cp -a --reflink=auto -- .td-build-cache/crate-vendor "$sources/"
 ### Enable a desktop worker
 
 The td desktop includes Git, SSH, td-forge and an idle supervisor.
-Use the on-demand Rust launchers once from a trusted checkout to
-prepare the sysroot and build the host control plane. Keep this
-checkout separate from agent work and refresh it with the suite.
-The image does not bake in a full toolchain or source cache.
+From a **trusted clean td checkout** run the following as the primary
+user. Choose a new private destination outside the checkout and /tmp.
+Set `main_url` to a trusted main-only source with a reader key.
+Use a URL, SSH remote or absolute path. Keep the destination outside
+the source cache and checkout, without colons or parent traversals.
+Reserve `crate-vendor` for the copy from the warmed checkout.
+Configure the separate SSH alias `laptop` for the builder role.
+
+```sh
+td-forge worker setup 1 "$suite" "$PWD" "$main_url" "$HOME/builds/first" \
+    --connect /bin/ssh -T -oBatchMode=yes laptop ready
+td-forge worker summary
+td-forge worker enable
+```
+
+Setup runs local Cargo and build scripts with your account's privileges.
+Never point it at a submission. It prepares the Rust toolchain through
+the desktop launchers, builds the trusted control plane, warms the
+desktop and forge server graphs, and copies the source and vendor caches.
+Reserve space for a private copy and keep the checkout and source cache
+idle during preparation. Cold preparation can download pinned inputs.
+Other jobs may require additional pins. Keep the selected sysroot
+installed. Refresh with a new destination after disabling and draining,
+then explicitly enable again. Keep earlier destinations until you have
+retained their reports. The setup command never deletes an old snapshot.
+
+`worker summary` prints the local state and configured slot count
+followed by active or interrupted assignments. Zero means no saved
+profile. `worker disable` preserves the configuration for reuse.
+Re-enroll any worker configured before saved profiles were available.
+
+For manual enrollment, use the prepared inputs described above instead.
+This form saves the profile and enables it immediately.
 
 ```sh
 tools=$(rustc --print sysroot)
