@@ -127,8 +127,86 @@ fn last_component(name: &[u8]) -> &[u8] {
     }
 }
 
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// The `-w` test splits in two, and this half depends only on the START. That is what
+/// lets the scan rule out a start position without matching there (see `regex::Filter`),
+/// so both callers must agree on it — hence one function rather than two copies.
+pub fn word_start_ok(line: &[u8], s: usize) -> bool {
+    s.checked_sub(1)
+        .is_none_or(|i| line.get(i).is_none_or(|b| !is_word(*b)))
+}
+
+/// The other half: the byte AFTER the span must not be a word byte either. Past the
+/// end of the line counts as a boundary.
+pub fn word_end_ok(line: &[u8], e: usize) -> bool {
+    line.get(e).is_none_or(|b| !is_word(*b))
+}
+
+fn eq_fold(a: u8, b: u8, icase: bool) -> bool {
+    if icase {
+        return a.eq_ignore_ascii_case(&b);
+    }
+    a == b
+}
+
+/// Leftmost occurrence of `needle` in `hay` at or after `from`.
+pub fn locate(hay: &[u8], needle: &[u8], from: usize, icase: bool) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return if from <= hay.len() {
+            Some((from, from))
+        } else {
+            None
+        };
+    }
+    let last = hay.len().checked_sub(needle.len())?;
+    let mut start = from;
+    while start <= last {
+        let mut ok = true;
+        for (i, want) in needle.iter().enumerate() {
+            let Some(got) = hay.get(start + i) else {
+                ok = false;
+                break;
+            };
+            if !eq_fold(*got, *want, icase) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Some((start, start + needle.len()));
+        }
+        start += 1;
+    }
+    None
+}
+
+/// Prefer the leftmost span, then the longest — the order `grep -o` prints in.
+pub fn better(cur: Option<(usize, usize)>, cand: (usize, usize)) -> (usize, usize) {
+    match cur {
+        None => cand,
+        Some((s, e)) => {
+            if cand.0 < s || (cand.0 == s && cand.1 > e) {
+                cand
+            } else {
+                (s, e)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn byte_offsets_and_span_precedence_are_bounded() {
+        assert_eq!(super::locate(b"aB", b"b", usize::MAX, true), None);
+        assert_eq!(super::locate(b"aB", b"b", 0, true), Some((1, 2)));
+        assert_eq!(super::locate(b"xyz", b"", 3, false), Some((3, 3)));
+        assert_eq!(super::better(Some((1, 3)), (0, 1)), (0, 1));
+        assert_eq!(super::better(Some((1, 3)), (1, 4)), (1, 4));
+    }
     use super::*;
     #[test]
     fn refusal_preserves_the_list_and_literal_escapes() {

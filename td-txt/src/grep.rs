@@ -677,9 +677,7 @@ fn shorter_at(
         .map(|len| start + len))
 }
 
-fn is_word(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
+use crate::selection::{better, locate, word_end_ok, word_start_ok};
 
 /// GNU's `start_ptr`: whether the caller needs the exact SPAN or only whether the
 /// line matches at all. Under `-w` these are not one question at two costs but two
@@ -696,57 +694,6 @@ enum Want {
     Selection,
     /// Which span? GNU's retry loop — see `Grep::word_match`.
     Span,
-}
-
-/// The `-w` test splits in two, and this half depends only on the START. That is what
-/// lets the scan rule out a start position without matching there (see `regex::Filter`),
-/// so both callers must agree on it — hence one function rather than two copies.
-fn word_start_ok(line: &[u8], s: usize) -> bool {
-    s.checked_sub(1)
-        .is_none_or(|i| line.get(i).is_none_or(|b| !is_word(*b)))
-}
-
-/// The other half: the byte AFTER the span must not be a word byte either. Past the
-/// end of the line counts as a boundary.
-fn word_end_ok(line: &[u8], e: usize) -> bool {
-    line.get(e).is_none_or(|b| !is_word(*b))
-}
-
-fn eq_fold(a: u8, b: u8, icase: bool) -> bool {
-    if icase {
-        return a.eq_ignore_ascii_case(&b);
-    }
-    a == b
-}
-
-/// Leftmost occurrence of `needle` in `hay` at or after `from`.
-fn locate(hay: &[u8], needle: &[u8], from: usize, icase: bool) -> Option<(usize, usize)> {
-    if needle.is_empty() {
-        return if from <= hay.len() {
-            Some((from, from))
-        } else {
-            None
-        };
-    }
-    let mut start = from;
-    while start + needle.len() <= hay.len() {
-        let mut ok = true;
-        for (i, want) in needle.iter().enumerate() {
-            let Some(got) = hay.get(start + i) else {
-                ok = false;
-                break;
-            };
-            if !eq_fold(*got, *want, icase) {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            return Some((start, start + needle.len()));
-        }
-        start += 1;
-    }
-    None
 }
 
 impl Grep {
@@ -962,20 +909,6 @@ impl Grep {
 /// caller asked existence: `-o` and sed compare spans ACROSS patterns and need them all.
 fn settles(on_budget: OnBudget, best: Option<(usize, usize)>) -> bool {
     on_budget == OnBudget::Existence && best.is_some()
-}
-
-/// Prefer the leftmost span, then the longest — the order `grep -o` prints in.
-fn better(cur: Option<(usize, usize)>, cand: (usize, usize)) -> (usize, usize) {
-    match cur {
-        None => cand,
-        Some((s, e)) => {
-            if cand.0 < s || (cand.0 == s && cand.1 > e) {
-                cand
-            } else {
-                (s, e)
-            }
-        }
-    }
 }
 
 fn err(msg: &str) {
