@@ -12,6 +12,10 @@ and up to 96 connected sockets, 64 ordinary HTTPS connections and 32 event
 streams; SMTP uses at most 64 of them. SMTP borrows TCP sockets. HTTPS also
 admits Unix sockets. The ACME HTTP-01 responder borrows a private stop
 receiver, at most one TCP listener and up to eight connected TCP sockets.
+Each td-https accept worker borrows one private Unix receiver and the
+shared TCP listener with a one-second timeout. Connected sockets use
+the existing single-socket transport wait for TCP read or write
+readiness in slices of at most 250 ms.
 Only connected sockets can request writable
 readiness. The single-socket transport wait passes one connected TCP
 socket and no wake receiver; a PostgreSQL connection does not use

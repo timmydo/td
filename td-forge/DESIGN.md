@@ -21,14 +21,16 @@ serve a selected branch. The [operator walkthrough](OPERATOR.md) covers
 preparing a private submission, recording checks, approving and landing
 on protected main, publishing to independent Git destinations, and
 switching the public snapshot. The native publisher speaks receive-pack
-over an operator-supplied transport. A read-only CGI adapter serves
-the public browser and Git protocol v2. A separate private CGI
+over an operator-supplied transport. A persistent SCGI handler or
+one-shot CGI adapter serves the public browser and Git protocol v2.
+The [td-https gateway](../td-mta/HTTPS.md) supports the public handler
+and automatic certificate management. A separate private CGI
 adapter shows the queue, checks and proposed changes. The integrator
 can approve and land a ticket there and see mirror progress. A queue
 command prepares submissions and hands checks to an operator-supplied
 bridge. Builders can also connect outbound to request a job. A separate
 command can publish a page of landings to a bound destination. The
-operator provides supervision, login and the HTTPS listener. The optional
+operator provides supervision, login and the private HTTPS listener. The optional
 td runner uses a trusted td-builder and local Git on the worker.
 A [ready pool](#shared-ready-reports) can retain its check reports
 on the forge, deliver a prior pass to another machine for a clean

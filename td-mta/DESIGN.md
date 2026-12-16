@@ -6,6 +6,10 @@ and response scratch. PostgreSQL is the sole mail and configuration store.
 
 ## 1. Status and scope
 
+The separate [td-https executable](HTTPS.md) reuses the service
+library for a single-host public SCGI gateway. It has its own private
+ACME checkpoint and no access to the mail configuration or database.
+
 The foreground service receives SMTP and serves the implemented td-mail JMAP
 flows from named database profiles. It retains fixed transport workers,
 bounded requests, database snapshots and verified immutable body readers.
@@ -922,8 +926,11 @@ through each deadline-bounded wait. HTTPS and direct SMTP each wait on a
 fixed set sized for a private wake receiver, 16 listeners and 96 client slots.
 Single-connection transport waits use one entry. The dedicated
 HTTP-01 responder waits on its private stop receiver, one TCP listener and
-up to eight connected TCP sockets. UNSAFE.md
-section 22 pins the syscall ABI.
+up to eight connected TCP sockets. Each td-https accept worker waits
+on a private receiver and one TCP listener. When blocked on TLS I/O,
+it waits on that connection for at most 250 ms before checking the
+stop flag and deadline again. The shared ABI is recorded
+in [unsafe/td-mta.md](../unsafe/td-mta.md).
 The binary denies unsafe code
 with function-scoped termination and listener exceptions recorded in
 `unsafe/td-mta.md`. The signal boundary stays in `signal_sys.rs`. On
@@ -2191,6 +2198,9 @@ targets and unambiguous framing. Duplicate security/framing fields,
 obs-fold, Content-Length with Transfer-Encoding, request content coding,
 upgrades and declared trailers refuse. Only chunked transfer coding is
 supported. Host is passive syntax, never configured-origin authority.
+The separate SCGI gateway opts into single Content-Encoding and
+Git-Protocol fields for its handler. Mail listeners retain the default
+parser and continue to refuse request content coding.
 Authorization, optional Origin and Last-Event-ID are borrowed without Debug
 output; duplicate security/event fields refuse. Other unrecognized fields
 are discarded; future endpoints needing additional fields must add explicit

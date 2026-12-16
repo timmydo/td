@@ -243,8 +243,7 @@ impl Exchange for Ca {
         }
     }
 }
-fn setup() -> (Settings, State, Store, Ca) {
-    let state = State::initial().unwrap();
+fn issue(state: &State) -> Vec<u8> {
     let key = Provider
         .load_p256_pem(state.certificate_key.as_bytes())
         .unwrap();
@@ -259,6 +258,12 @@ fn setup() -> (Settings, State, Store, Ca) {
         "CERTIFICATE",
         &certificate::certificate_names(&root, &root, true, 1, &[], false),
     ));
+    issued
+}
+
+fn setup() -> (Settings, State, Store, Ca) {
+    let state = State::initial().unwrap();
+    let issued = issue(&state);
     let saved = Arc::new(Mutex::new(Saved::default()));
     let mut store = Store(saved.clone(), None);
     store.save(&state, None).unwrap();
@@ -567,7 +572,15 @@ fn complete_issuance_over_verified_local_https() {
         authorization: String::new(),
         expires: Instant::now() + ATTEMPT_DURATION * ATTEMPTS,
     }));
-    store.1 = Some(current.clone());
+    let directory = td_fs::TempDir::new("https-order").unwrap();
+    let path = directory.join("checkpoint");
+    let challenge = current.clone();
+    let alloc = td_alloc::Alloc::UNLIMITED;
+    {
+        let mut account =
+            td_mta::https_gateway::Account::open(&path, &settings, &challenge, &alloc).unwrap();
+        account.save(&state, None).unwrap();
+    }
     let stop = Arc::new(acme::challenge::Control::default());
     let http_stop = stop.clone();
     let http_worker = std::thread::spawn(move || {
@@ -685,13 +698,23 @@ fn complete_issuance_over_verified_local_https() {
     let mut now = NOW;
     for _ in 0..ATTEMPTS {
         let mut https = acme::http::Https {
-            executable: Path::new(env!("CARGO_BIN_EXE_td-mta")),
+            executable: Path::new(env!("CARGO_BIN_EXE_td-https")),
             directory: &settings.directory,
             trust: &trust,
             deadline: Instant::now() + ATTEMPT_DURATION,
         };
-        acme::order::advance(&settings, &mut state, &mut https, &mut store, now).unwrap();
-        state = State::decode(&store.0.lock().unwrap().bytes).unwrap();
+        let mut account =
+            td_mta::https_gateway::Account::open(&path, &settings, &challenge, &alloc).unwrap();
+        state = account.resume().unwrap();
+        acme::order::advance(
+            &settings,
+            &mut state,
+            &mut https,
+            &mut Recorder(&mut account, &mut store),
+            now,
+        )
+        .unwrap();
+        assert_eq!(account.resume().unwrap().encode(), state.encode());
         now = now.max(state.next_ms);
         if store.0.lock().unwrap().pair.is_some() {
             break;
@@ -699,4 +722,198 @@ fn complete_issuance_over_verified_local_https() {
     }
     assert!(store.0.lock().unwrap().pair.is_some());
     drop(guard);
+    verify_https(&settings, &path, &trust);
+}
+
+struct Recorder<'a, 'b>(&'a mut td_mta::https_gateway::Account<'b>, &'a mut Store);
+impl Persistence for Recorder<'_, '_> {
+    fn save(&mut self, state: &State, pair: Option<(&[u8], &[u8])>) -> Result<(), Error> {
+        self.0.save(state, pair)?;
+        self.1.save(state, pair)
+    }
+}
+
+#[test]
+fn renewed_pair_survives_failure_and_restart() {
+    use td_mta::https_gateway::Account;
+    let dir = td_fs::TempDir::new("https-renew").unwrap();
+    let path = dir.join("state");
+    let (mut settings, mut state, mut store, mut ca) = setup();
+    let current = std::sync::RwLock::new(acme::challenge::Current {
+        names: settings.names.clone(),
+        token: String::new(),
+        authorization: String::new(),
+        expires: std::time::Instant::now(),
+    });
+    let alloc = td_alloc::Alloc::UNLIMITED;
+    assert!(matches!(
+        Account::open(&path, &settings, &current, &td_alloc::Alloc::new(0)),
+        Err(Error::Capacity)
+    ));
+    let mut account = Account::open(&path, &settings, &current, &alloc).unwrap();
+    assert!(matches!(
+        Account::open(&path, &settings, &current, &alloc),
+        Err(Error::Conflict)
+    ));
+    account.save(&state, None).unwrap();
+    let mut now = NOW;
+    for generation in 1..=2 {
+        let previous = account.pair().unwrap().0.to_vec();
+        let mut saved = store.0.lock().unwrap();
+        saved.acknowledged = false;
+        saved.finalized = false;
+        saved.pair = None;
+        drop(saved);
+        ca.issued = issue(&state);
+        for _ in 0..8 {
+            acme::order::advance(
+                &settings,
+                &mut state,
+                &mut ca,
+                &mut Recorder(&mut account, &mut store),
+                now,
+            )
+            .unwrap();
+            drop(account);
+            current.write().unwrap().token.clear();
+            account = Account::open(&path, &settings, &current, &alloc).unwrap();
+            state = account.resume().unwrap();
+            assert_eq!(state.token, current.read().unwrap().token);
+            now = now.max(state.next_ms);
+            if store.0.lock().unwrap().pair.is_some() {
+                break;
+            }
+            assert_eq!(account.pair().unwrap().0, previous);
+        }
+        assert_eq!(account.pair().unwrap().0, ca.issued);
+        assert_ne!(account.pair().unwrap().0, previous);
+        assert_eq!(store.0.lock().unwrap().order_calls, generation);
+        assert_eq!(store.0.lock().unwrap().account_calls, 1);
+        state.failed(now);
+        account.save(&state, None).unwrap();
+        assert_eq!(account.pair().unwrap().0, ca.issued);
+        now = state.next_ms;
+    }
+    drop(account);
+    settings.contact = "different@example.test".into();
+    assert!(matches!(
+        Account::open(&path, &settings, &current, &alloc),
+        Err(Error::Conflict)
+    ));
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &bytes[..50]).unwrap();
+    settings.contact = "operator@example.test".into();
+    assert!(Account::open(&path, &settings, &current, &alloc).is_err());
+}
+
+fn verify_https(settings: &Settings, path: &std::path::Path, trust: &td_crypto::TrustStore) {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        os::{fd::AsRawFd, unix::net::UnixListener},
+        time::{Duration, Instant},
+    };
+    use td_mta::outbound_http::{Client, Request};
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let https = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("https://localhost:{}/", https.local_addr().unwrap().port());
+    let dir = std::fs::File::open(path.parent().unwrap()).unwrap();
+    let socket = std::path::PathBuf::from(format!("/proc/self/fd/{}/application", dir.as_raw_fd()));
+    let app = UnixListener::bind(&socket).unwrap();
+    app.set_nonblocking(true).unwrap();
+    let stop = acme::challenge::Control::default();
+    struct Stop<'a>(&'a acme::challenge::Control);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.stop();
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    std::thread::scope(|scope| {
+        let _stop = Stop(&stop);
+        scope.spawn(|| {
+            let result = td_mta::https_gateway::run(settings, path, &socket, http, https, &stop);
+            assert!(stop.stopped(), "{result:?}");
+        });
+        scope.spawn(|| {
+            while Instant::now() < deadline && !stop.stopped() {
+                match app.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        let mut request = String::new();
+                        stream.read_to_string(&mut request).unwrap();
+                        assert!(request.contains("REQUEST_METHOD\0GET\0PATH_INFO\0/\0"));
+                        assert!(!request.contains("private"));
+                        stream
+                            .write_all(b"Status: 200 OK\r\nContent-Length: 4\r\n\r\nmain")
+                            .unwrap();
+                        return;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        });
+        let client = Client {
+            trust,
+            executable: std::path::Path::new(env!("CARGO_BIN_EXE_td-https")),
+            origin: &origin,
+            deadline,
+        };
+        let mut body = Vec::new();
+        loop {
+            let result = client.exchange_success(
+                Request {
+                    method: "GET",
+                    url: &origin,
+                    body: &[],
+                    body_limit: 8,
+                    content_type: "text/plain",
+                    accept: "text/plain",
+                    authorization: Some("Basic private"),
+                },
+                |chunk| {
+                    body.extend_from_slice(chunk);
+                    Ok(())
+                },
+            );
+            if result.is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline && !stop.stopped(),
+                "{:?}",
+                result.err()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(body, b"main");
+    });
+}
+
+#[test]
+fn gateway_requires_terms_and_exact_resolver_invocation() {
+    for args in [
+        &["--internal-resolve", "extra"][..],
+        &[
+            "localhost",
+            "operator@example.test",
+            "https://localhost/directory",
+            "/missing/state",
+            "/missing/socket",
+            "127.0.0.1:1027",
+            "127.0.0.1:1028",
+        ],
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_td-https"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("usage: td-https"));
+    }
 }

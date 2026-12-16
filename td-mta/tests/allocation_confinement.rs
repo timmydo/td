@@ -48,6 +48,33 @@ fn readiness_users(relative: &str, source: &str) {
             }
             0
         }
+        "td-mta/src/https_gateway/tls.rs" => {
+            let compact: String = source.split_whitespace().collect();
+            assert!(compact.contains("letsocket=self.tls.socket().map_err(transport)?;"));
+            assert!(compact.contains("readiness_sys::wait(Connected::Tcp(socket),Interest{read:turn.read_blocked&&!turn.write_blocked,write:turn.write_blocked,}"));
+            assert_eq!(words(source, "Connected"), 2);
+            2
+        }
+        "td-mta/src/https_gateway.rs" => {
+            let compact: String = source.split_whitespace().collect();
+            for expected in [
+                "let(wake,_owner)=UnixStream::pair()?;",
+                "PollSet::new(&wake)",
+                "poll.add_tcp_listener(listener)",
+                "poll.wait(Instant::now()+Duration::from_secs(1))",
+            ] {
+                assert!(compact.contains(expected), "{relative}: {expected}");
+            }
+            for (token, count) in [
+                ("PollSet", 2),
+                ("add_tcp_listener", 1),
+                ("add_unix_listener", 0),
+                ("add_connected", 0),
+            ] {
+                assert_eq!(words(source, token), count, "{relative}: {token}");
+            }
+            1
+        }
         "td-mta/src/acme/challenge.rs" => {
             let compact: String = source.split_whitespace().collect();
             for expected in [

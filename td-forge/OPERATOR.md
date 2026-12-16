@@ -1005,6 +1005,15 @@ expose the other slot directly.
 
 ### Serve the browser and Git over HTTPS
 
+For a dedicated public hostname follow the
+[td-https deployment guide](../td-mta/HTTPS.md). It runs
+`td-forge public-scgi DIR RUN` continuously with automatic HTTP-01
+issuance and renewal at the gateway. The clone URL is the root of that
+hostname. Only the public service needs DNS and inbound ports 80 and
+443. Keep private review and submissions separate.
+
+#### Using an existing CGI host
+
 A Linux web server with a CGI adapter can run the release binary
 on td or another distribution. Give its isolated viewer a read-only
 mount of the public store, with the owner UID mapped so it can

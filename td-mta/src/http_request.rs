@@ -67,8 +67,14 @@ pub struct HeadReader<B: AsRef<[u8]> + AsMut<[u8]>> {
     cr: bool,
     complete: bool,
     failure: Option<Error>,
+    gateway: bool,
 }
 impl<B: AsRef<[u8]> + AsMut<[u8]>> HeadReader<B> {
+    pub(crate) fn gateway(storage: B) -> Self {
+        let mut reader = Self::new(storage);
+        reader.gateway = true;
+        reader
+    }
     pub fn new(storage: B) -> Self {
         Self {
             storage,
@@ -77,6 +83,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> HeadReader<B> {
             cr: false,
             complete: false,
             failure: None,
+            gateway: false,
         }
     }
     pub fn feed(&mut self, input: &[u8]) -> Result<Progress, Error> {
@@ -121,7 +128,10 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> HeadReader<B> {
             self.complete = self.line == 2;
             self.line = 0;
             if self.complete {
-                parse(self.storage.as_ref().get(..self.used).ok_or(Error::Limit)?)?;
+                parse(
+                    self.storage.as_ref().get(..self.used).ok_or(Error::Limit)?,
+                    self.gateway,
+                )?;
             }
         } else if byte == b'\r' {
             self.cr = true;
@@ -131,13 +141,19 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> HeadReader<B> {
         Ok(())
     }
     pub fn head(&self) -> Result<Head<'_>, Error> {
+        self.fields().map(|(head, _)| head)
+    }
+    pub(crate) fn fields(&self) -> Result<(Head<'_>, GatewayFields<'_>), Error> {
         if let Some(error) = self.failure {
             return Err(error);
         }
         if !self.complete {
             return Err(Error::Incomplete);
         }
-        parse(self.storage.as_ref().get(..self.used).ok_or(Error::Limit)?)
+        parse(
+            self.storage.as_ref().get(..self.used).ok_or(Error::Limit)?,
+            self.gateway,
+        )
     }
     /// Retire this parser and recover cleared backing for a fresh request owner.
     pub fn into_storage(mut self) -> B
@@ -269,7 +285,13 @@ fn request_target(value: &str) -> Result<(&str, Option<&str>), Error> {
     }
     Ok((path, Some(origin)))
 }
-fn parse(bytes: &[u8]) -> Result<Head<'_>, Error> {
+#[derive(Default)]
+pub(crate) struct GatewayFields<'a> {
+    pub encoding: Option<&'a str>,
+    pub protocol: Option<&'a str>,
+}
+fn parse(bytes: &[u8], gateway: bool) -> Result<(Head<'_>, GatewayFields<'_>), Error> {
+    let mut fields = GatewayFields::default();
     let text = std::str::from_utf8(bytes).map_err(|_| Error::Syntax)?;
     let mut lines = text.split("\r\n");
     let mut request = lines.next().ok_or(Error::Syntax)?.split(' ');
@@ -326,6 +348,10 @@ fn parse(bytes: &[u8]) -> Result<Head<'_>, Error> {
             once(&mut connection, value)?;
         } else if name.eq_ignore_ascii_case("expect") {
             once(&mut expect, value)?;
+        } else if gateway && name.eq_ignore_ascii_case("content-encoding") {
+            once(&mut fields.encoding, value)?;
+        } else if gateway && name.eq_ignore_ascii_case("git-protocol") {
+            once(&mut fields.protocol, value)?;
         } else if ["content-encoding", "upgrade", "trailer"]
             .iter()
             .any(|n| name.eq_ignore_ascii_case(n))
@@ -354,19 +380,22 @@ fn parse(bytes: &[u8]) -> Result<Head<'_>, Error> {
     if expect.is_some_and(|v| !v.eq_ignore_ascii_case("100-continue")) {
         return Err(Error::Unsupported);
     }
-    Ok(Head {
-        method,
-        target: uri,
-        target_origin,
-        host,
-        authorization,
-        content_type,
-        origin,
-        last_event_id,
-        framing,
-        close,
-        expect_continue: expect.is_some(),
-    })
+    Ok((
+        Head {
+            method,
+            target: uri,
+            target_origin,
+            host,
+            authorization,
+            content_type,
+            origin,
+            last_event_id,
+            framing,
+            close,
+            expect_continue: expect.is_some(),
+        },
+        fields,
+    ))
 }
 
 #[derive(Clone, Copy)]

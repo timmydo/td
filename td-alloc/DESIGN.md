@@ -306,6 +306,15 @@ reserve reusable storage. Other owning surfaces need their own audit under
 UNSAFE.md. The stable global allocator API does not
 currently provide a safe fallible replacement for every collection.
 
+The standalone HTTPS gateway records four fixed shared ownership
+sites in `td-mta/src/https_gateway/tls.rs`. The existing TLS adapter
+requires `Arc` for the runtime clock, TLS clock handle, server identity
+and server configuration. The first two are created once at startup
+and the others once per admitted certificate generation. Workers
+retain a reference only for their current connection. A request cannot
+create a generation. Migrate these sites with the transport and
+td-crypto shared ownership APIs.
+
 
 The host recipe definition for `td-desktop-test` uses four fixed
 `vec!` literals for its build steps, executable and result paths, and

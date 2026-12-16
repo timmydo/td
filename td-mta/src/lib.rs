@@ -77,6 +77,7 @@ pub mod https_api;
 pub mod https_api_storage;
 pub mod https_download;
 mod https_exchange;
+pub mod https_gateway;
 pub mod https_upload;
 pub mod identity_catalog;
 pub mod ids;
