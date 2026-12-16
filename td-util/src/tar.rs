@@ -53,11 +53,7 @@ hard-linked files and files with extended attributes need a new destination name
 Exit status: 0, done; 1, an archive made whole but with a file that changed while it\n\
 was stored; 2, an error. A streamed archive may be incomplete.\n";
 
-#[derive(Clone, Copy)]
-enum Mode {
-    Extract,
-    Create,
-}
+use crate::model_archive::{tar_options, Mode, Tar, TarError};
 
 /// Every error is status 2, as GNU tar's is, so that `-c`'s 1 says only that a
 /// file changed in an archive that is whole.
@@ -88,64 +84,32 @@ fn tar(args: &[String]) -> Result<u8, String> {
         crate::emit(HELP)?;
         return Ok(0);
     }
-    let mut mode = None;
-    let mut gzip = false;
-    let mut archive = None;
-    let mut directory = None;
+    let admission = crate::allocation::Alloc::UNLIMITED;
     let mut paths = Vec::new();
-    let mut options = true;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if options && arg == "--" {
-            options = false;
-            continue;
+    let Tar {
+        mode,
+        gzip,
+        archive,
+        directory,
+    } = match tar_options(&admission, args.iter().map(String::as_str), &mut paths) {
+        Ok(t) => t,
+        Err(TarError::Memory) => {
+            crate::emit_err("tar: out of memory\n");
+            return Ok(2);
         }
-        let Some(flags) = arg
-            .strip_prefix('-')
-            .filter(|flags| options && !flags.is_empty())
-        else {
-            paths.push(arg.as_str());
-            continue;
-        };
-        for (offset, flag) in flags.char_indices() {
-            match flag {
-                'x' if mode.is_none() => mode = Some(Mode::Extract),
-                'c' if mode.is_none() => mode = Some(Mode::Create),
-                'z' if !gzip => gzip = true,
-                'f' | 'C' => {
-                    let rest = arg.get(offset + 2..).unwrap_or("");
-                    let value = if rest.is_empty() {
-                        args.next()
-                            .map(String::as_str)
-                            .ok_or_else(|| format!("-{flag} requires a value"))?
-                    } else {
-                        rest
-                    };
-                    if flag == 'C' && !paths.is_empty() {
-                        return Err("-C comes before the PATHs it applies to".to_string());
-                    }
-                    let slot = if flag == 'f' {
-                        &mut archive
-                    } else {
-                        &mut directory
-                    };
-                    if slot.replace(value).is_some() {
-                        return Err(format!("duplicate -{flag}"));
-                    }
-                    break;
-                }
-                _ => {
-                    return Err(format!(
-                        "unsupported or duplicate option -{flag}; see tar --help"
-                    ))
+        Err(e) => {
+            return match crate::allocation::format_in(&admission, format_args!("{e}")) {
+                Ok(message) => Err(message),
+                Err(_) => {
+                    crate::emit_err("tar: out of memory\n");
+                    Ok(2)
                 }
             }
         }
-    }
+    };
     match mode {
-        Some(Mode::Extract) => extract(gzip, archive, directory, &paths),
-        Some(Mode::Create) => create(gzip, archive, directory, &paths),
-        None => Err("-x or -c is required; see tar --help".to_string()),
+        Mode::Extract => extract(gzip, archive, directory, &paths),
+        Mode::Create => create(gzip, archive, directory, &paths),
     }
 }
 

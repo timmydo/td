@@ -1,4 +1,4 @@
-//! Decode newc archives completely before the caller applies any member.
+//! Archive operands and complete newc decoding before extraction.
 use crate::allocation::{push_in, Reservations};
 use td_std::prelude::*;
 #[derive(Debug)]
@@ -14,6 +14,111 @@ pub enum Error<'a> {
     Memory,
 }
 pub const HEADER: usize = 110;
+#[derive(Clone, Copy)]
+pub enum Mode {
+    Extract,
+    Create,
+}
+
+pub struct Tar<'a> {
+    pub mode: Mode,
+    pub archive: Option<&'a str>,
+    pub directory: Option<&'a str>,
+    pub gzip: bool,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum TarError {
+    Memory,
+    Missing(char),
+    Directory,
+    Duplicate(char),
+    Unsupported(char),
+    Mode,
+}
+impl core::fmt::Display for TarError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Memory => f.write_str("out of memory"),
+            Self::Missing(flag) => write!(f, "-{flag} requires a value"),
+            Self::Directory => f.write_str("-C comes before the PATHs it applies to"),
+            Self::Duplicate(flag) => write!(f, "duplicate -{flag}"),
+            Self::Unsupported(flag) => {
+                write!(f, "unsupported or duplicate option -{flag}; see tar --help")
+            }
+            Self::Mode => f.write_str("-x or -c is required; see tar --help"),
+        }
+    }
+}
+pub fn tar_options<'a>(
+    admission: &impl Reservations,
+    mut args: impl Iterator<Item = &'a str>,
+    paths: &mut Vec<&'a str>,
+) -> Result<Tar<'a>, TarError> {
+    let start = paths.len();
+    let result = (|| {
+        let mut mode = None;
+        let mut gzip = false;
+        let mut archive = None;
+        let mut directory = None;
+
+        let mut options = true;
+
+        while let Some(arg) = args.next() {
+            if options && arg == "--" {
+                options = false;
+                continue;
+            }
+            let Some(flags) = arg
+                .strip_prefix('-')
+                .filter(|flags| options && !flags.is_empty())
+            else {
+                push_in(admission, paths, arg).map_err(|_| TarError::Memory)?;
+                continue;
+            };
+            for (offset, flag) in flags.char_indices() {
+                match flag {
+                    'x' if mode.is_none() => mode = Some(Mode::Extract),
+                    'c' if mode.is_none() => mode = Some(Mode::Create),
+                    'z' if !gzip => gzip = true,
+                    'f' | 'C' => {
+                        let rest = arg.get(offset + 2..).unwrap_or("");
+                        let value = if rest.is_empty() {
+                            args.next().ok_or(TarError::Missing(flag))?
+                        } else {
+                            rest
+                        };
+                        if flag == 'C' && paths.len() != start {
+                            return Err(TarError::Directory);
+                        }
+                        let slot = if flag == 'f' {
+                            &mut archive
+                        } else {
+                            &mut directory
+                        };
+                        if slot.is_some() {
+                            return Err(TarError::Duplicate(flag));
+                        }
+                        *slot = Some(value);
+                        break;
+                    }
+                    _ => return Err(TarError::Unsupported(flag)),
+                }
+            }
+        }
+
+        Ok(Tar {
+            mode: mode.ok_or(TarError::Mode)?,
+            archive,
+            directory,
+            gzip,
+        })
+    })();
+    if result.is_err() {
+        paths.truncate(start);
+    }
+    result
+}
+
 const TRAILER: &[u8] = b"TRAILER!!!";
 /// One member as the archive describes it.
 pub struct Member<'a> {
@@ -133,6 +238,38 @@ pub fn target(name: &[u8]) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tar_flags_end_at_a_value_and_fail_atomically() {
+        let run = |a: &crate::allocation::Alloc| {
+            let mut paths = vec!["kept"];
+            let r = tar_options(
+                a,
+                ["-czfout", "-C", "base", "--", "-x"].into_iter(),
+                &mut paths,
+            );
+            if let Ok(t) = r.as_ref() {
+                assert!(matches!(t.mode, Mode::Create) && t.gzip);
+                assert_eq!((t.archive, t.directory), (Some("out"), Some("base")));
+                assert_eq!(paths, ["kept", "-x"]);
+            } else {
+                assert_eq!(paths, ["kept"]);
+            }
+            r.map(|_| ())
+        };
+        assert_eq!(
+            run(&crate::allocation::Alloc::new(0)),
+            Err(TarError::Memory)
+        );
+        assert_eq!(run(&crate::allocation::Alloc::new(1)), Ok(()));
+        let a = crate::allocation::Alloc::UNLIMITED;
+        assert_eq!(run(&a), Ok(()));
+        let mut paths = vec!["prefix"];
+        assert!(matches!(
+            tar_options(&a, ["-x", "a", "-Cb"].into_iter(), &mut paths),
+            Err(TarError::Directory)
+        ));
+        assert_eq!(paths, ["prefix"]);
+    }
     use super::*;
     #[test]
     fn names_preserve_raw_relative_spelling() {
