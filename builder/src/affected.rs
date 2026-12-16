@@ -482,6 +482,7 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-profiler/src", "recipes/src/recipes/td-profiler.rs"),
     ("td-power/src", "recipes/src/recipes/td-profiler.rs"),
     ("td-seatd/src", "recipes/src/recipes/td-seatd.rs"),
+    ("td-power/src", "recipes/src/recipes/td-seatd.rs"),
     ("td-std/src", "recipes/src/recipes/td-seatd.rs"),
     ("td-vm-guest/src", "recipes/src/recipes/td-vm-guest.rs"),
     ("td-update/src", "recipes/src/recipes/td-update.rs"),

@@ -6,7 +6,7 @@ trust boundary and lists every part; read it first.
 | component | uid | why |
 |---|---|---|
 | `td-svc` | root | the supervisor |
-| `td-seatd` | root, oneshot, and the `[seat-watch]` daemon (`td-seatd watch`) | assigns `/dev/fb0`, the DRM card it selects when present, its eligible amdgpu render node, and `/dev/input/event*`, at boot and, through `watch`, each event node that appears later; makes human `/run/user/1000`, compositor `/run/td-compositor/1000`, audio `/run/td-audio` and voice `/run/td-voice`; assigns `/dev/snd/pcmC*D*p` playback, `/dev/snd/pcmC*D*c` capture and `/dev/snd/controlC*` card control nodes to `audio`, at boot, at each audio start and, through `watch`, each that appears later |
+| `td-seatd` | root, oneshot, and the `[seat-watch]` daemon (`td-seatd watch`) | assigns `/dev/fb0`, the DRM card it selects when present, its eligible amdgpu render node, and `/dev/input/event*`, at boot and, through `watch`, each event node that appears later; makes human `/run/user/1000`, compositor `/run/td-compositor/1000`, audio `/run/td-audio` and voice `/run/td-voice`; assigns `/dev/snd/pcmC*D*p` playback, `/dev/snd/pcmC*D*c` capture and `/dev/snd/controlC*` card control nodes to `audio`, at boot, at each audio start and, through `watch`, each that appears later. On the T14s Gen 4 type 21F9 the watcher also applies the fixed [sysfs power policy](../KERNEL-POWER.md) |
 | `td-compositor` | 993 (`tdc1000`) | owns display/input devices and the private root authority endpoint |
 | `td-busd` | 992 (`tdb1000`) | protected runtime and explicit kernel-UID admission |
 | `td-portal` | 991 (`tdp1000`) | owns the credential store and reads a fixed read-only Downloads view |

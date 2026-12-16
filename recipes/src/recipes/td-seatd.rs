@@ -7,7 +7,11 @@ pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
     let [directory, facade, compile_facade] = crate::shared::direct_td_std(rustc);
+    let [power_source, power_library] =
+        crate::shared::direct_td_power(rustc, include_str!("../../../td-power/src/lib.rs"));
     let steps = vec![
+        power_source,
+        power_library,
         directory,
         facade,
         compile_facade,
@@ -17,6 +21,11 @@ pub fn recipe() -> Recipe {
         Step::WriteFile {
             path: "{src}/main.rs".into(),
             content: MAIN_RS.into(),
+            exec: false,
+        },
+        Step::WriteFile {
+            path: "{src}/power.rs".into(),
+            content: include_str!("../../../td-seatd/src/power.rs").into(),
             exec: false,
         },
         Step::WriteFile {
@@ -69,6 +78,8 @@ pub fn recipe() -> Recipe {
             &[
                 "--extern",
                 "td_backlight={src}/libtd_backlight.rlib",
+                "--extern",
+                "td_power={src}/libtd_power.rlib",
                 "--extern",
                 "td_std={root}/libtd_std.rlib",
                 "--cfg",
@@ -127,13 +138,18 @@ mod tests {
         assert!(production.contains("#![forbid(unsafe_code)]"));
         assert!(steps.iter().any(|step| matches!(step, Step::Run { argv, .. }
             if argv.iter().any(|arg| arg == "{out}/bin/td-seatd")
+                && argv.windows(2).any(|pair| pair == ["--extern", "td_power={src}/libtd_power.rlib"])
                 && argv.windows(2).any(|pair| pair == ["--extern", "td_std={root}/libtd_std.rlib"])
                 && argv.windows(2).any(|pair| pair == ["--cfg", "feature=\"target-recipe\""])
         )));
-        for name in ["allocation", "render_node", "workload_accounts"] {
+        for name in ["allocation", "power", "render_node", "workload_accounts"] {
             assert!(production.contains(&format!("mod {name};")));
         }
         for (file, source) in [
+            (
+                "{src}/power.rs",
+                include_str!("../../../td-seatd/src/power.rs"),
+            ),
             (
                 "{src}/allocation.rs",
                 include_str!("../../../td-alloc/src/lib.rs"),

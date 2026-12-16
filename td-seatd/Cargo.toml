@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 td-backlight = { path = "../td-backlight" }
+td-power = { path = "../td-power" }
 td-std = { path = "../td-std" }
 
 [dev-dependencies]

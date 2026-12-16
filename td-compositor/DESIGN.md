@@ -7940,10 +7940,12 @@ rules ("Playback nodes" below;
 between accounts: section 1's absent live seat reassignment stays
 absent.
 
-**Root: `td-seatd watch`.** A new root daemon unit, `[seat-watch]`
+**Root: `td-seatd watch`.** The root daemon unit `[seat-watch]`
 (`type=daemon`, `after=seat`, `requires=seat`, `restart=always`, its own
 log), runs `td-seatd watch` with the oneshot's exact account arguments
-and validation. The `[seat]` oneshot stays, since the runtime
+and validation. The [T14s power worker](../KERNEL-POWER.md) shares
+the daemon lifetime. Its sysfs operations run independently of the
+assignment loop. The `[seat]` oneshot stays, since the runtime
 directories and every `requires=seat` edge depend on its completion, and
 it still fails when `/dev/input` holds no event node at boot: hotplug
 does not rescue such a boot. Every 250 ms the watcher reads `/dev/input`
@@ -7969,7 +7971,7 @@ form lacks. td-seatd stays `#![forbid(unsafe_code)]`: `read_dir`,
 `symlink_metadata`, `lchown` and `set_permissions` are `std`, so no
 syscall joins `UNSAFE.md`.
 
-The watcher makes no per-device distinction: every evdev node is the
+Input assignment makes no per-device distinction: every evdev node is the
 compositor's, as at boot, and it reads no sysfs. Classification stays in
 the compositor. Removal needs nothing from root: devtmpfs deletes the
 node, and a node recreated under the same name is root:root mode 0600
@@ -8332,8 +8334,8 @@ The options not taken:
 
 *Q2: is a new long-running root service acceptable?* Answered: yes,
 option (i), the `[seat-watch]` unit running `td-seatd watch` ("Root"
-above): safe `std`, no new syscall, no sysfs reads and no per-device
-policy, at the cost of a root poller. The options not taken:
+above): safe `std`, no new syscall, no sysfs reads or per-device
+policy for input, at the cost of a root poller. The options not taken:
 
 - (ii) td-authd, the existing paired root authority, taking a typed
   request from the compositor to assign one named `/dev/input/eventN`.

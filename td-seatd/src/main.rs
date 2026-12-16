@@ -3,6 +3,7 @@
 #[allow(dead_code, reason = "render discovery formats paths in caller storage")]
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-alloc/src/lib.rs")]
 mod allocation;
+mod power;
 #[allow(dead_code, reason = "the jail also needs the PCI path and minor")]
 #[cfg_attr(
     not(feature = "target-recipe"),
@@ -814,6 +815,7 @@ fn settled(path: &Path, class: NodeClass, account: Account, require_char: bool) 
 /// each event node, playback node and card control node that appears after the `[seat]` oneshot.
 /// Nothing it meets ends it.
 fn watch(assignment: Assignment) -> Result<(), String> {
+    power::start();
     let mut input = NodeWatch::default();
     let mut playback = NodeWatch::default();
     let mut capture = NodeWatch::default();

@@ -28,6 +28,25 @@ explains why idle tick suppression is sufficient for a general desktop.
 The [idle governor guide](https://docs.kernel.org/admin-guide/pm/cpuidle.html)
 describes how idle state selection and tick suppression interact.
 
+## T14s power policy
+
+The Lenovo ThinkPad T14s Gen 4 machine type 21F9 opts in through
+`td-power`'s read-only DMI check. Other machines keep their defaults.
+On this model only, the desktop's root `td-seatd watch` runs one
+independent worker. It has no command channel, caller-supplied paths
+or persistent state. Errors leave the seat running.
+
+The worker checks `/sys/class/power_supply/AC/online` at startup and
+every ten seconds. On a change and once a minute it checks up to 16
+`/sys/devices/system/cpu/cpufreq/policyN` directories. Absent policies are skipped.
+Failures retry at the next tick. Only an
+`amd-pstate-epp` policy already using one of the two managed values
+can change. Its `energy_performance_preference` becomes
+`balance_power` on battery or `balance_performance` on AC. An unknown
+supply leaves the policies alone. The scaling governor and the platform
+profile are never written. Check all policies after unplug, replug
+and resume. Compare frame delivery and interactive latency on battery.
+
 ## Follow-up checks
 
 With tickless idle on `60cac11f5` the T14s still saw about 1,880 local
