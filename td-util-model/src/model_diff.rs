@@ -291,10 +291,230 @@ fn middle_snake<T: PartialEq>(
     Ok(None)
 }
 
+/// Append a normal or unified body, preserving the caller's prefix on failure.
+pub fn render(
+    alloc: &impl Reservations,
+    left: &[u8],
+    right: &[u8],
+    context: Option<usize>,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for (data, lines) in [(left, &mut a), (right, &mut b)] {
+        for line in data.split_inclusive(|&c| c == b'\n') {
+            push_in(alloc, lines, line)?;
+        }
+    }
+    let mut ops = Vec::new();
+    script(alloc, &a, &b, &mut ops)?;
+    let mut all = Vec::new();
+    changes(alloc, &ops, &mut all)?;
+    let before = out.len();
+    let result = match context {
+        Some(ctx) => unified(alloc, &a, &b, &all, ctx, out),
+        None => normal(alloc, &a, &b, &all, out),
+    };
+    if result.is_err() {
+        out.truncate(before);
+    }
+    result
+}
+
+struct Range(usize, usize);
+impl core::fmt::Display for Range {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.1 - self.0 <= 1 {
+            write!(f, "{}", self.0 + 1)
+        } else {
+            write!(f, "{},{}", self.0 + 1, self.1)
+        }
+    }
+}
+struct Span(usize, usize);
+impl core::fmt::Display for Span {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.1 - self.0 {
+            0 => write!(f, "{},0", self.0),
+            1 => write!(f, "{}", self.0 + 1),
+            n => write!(f, "{},{n}", self.0 + 1),
+        }
+    }
+}
+
+fn header(
+    alloc: &impl Reservations,
+    out: &mut Vec<u8>,
+    args: core::fmt::Arguments<'_>,
+) -> Result<(), Error> {
+    // Four decimal usize values plus delimiters.
+    let mut buf = [0; 96];
+    let line = allocation::format_into(&mut buf, args).map_err(|_| Error)?;
+    allocation::extend_from_slice_in(alloc, out, line.as_bytes())
+}
+/// A maximal change: lines `a[i0..i1]` replaced by `b[j0..j1]`.
+struct Change {
+    i0: usize,
+    i1: usize,
+    j0: usize,
+    j1: usize,
+}
+
+fn changes(alloc: &impl Reservations, ops: &[Op], out: &mut Vec<Change>) -> Result<(), Error> {
+    let (mut i, mut j) = (0, 0);
+
+    let mut k = 0;
+    while k < ops.len() {
+        if ops.get(k) == Some(&Op::Keep) {
+            i += 1;
+            j += 1;
+            k += 1;
+            continue;
+        }
+        let (i0, j0) = (i, j);
+        while let Some(op) = ops.get(k).filter(|&&o| o != Op::Keep) {
+            if *op == Op::Del {
+                i += 1;
+            } else {
+                j += 1;
+            }
+            k += 1;
+        }
+        push_in(
+            alloc,
+            out,
+            Change {
+                i0,
+                i1: i,
+                j0,
+                j1: j,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn push_line(
+    alloc: &impl Reservations,
+    out: &mut Vec<u8>,
+    prefix: &[u8],
+    line: &[u8],
+) -> Result<(), Error> {
+    allocation::extend_from_slice_in(alloc, out, prefix)?;
+    allocation::extend_from_slice_in(alloc, out, line)?;
+    if line.last() != Some(&b'\n') {
+        allocation::extend_from_slice_in(alloc, out, b"\n\\ No newline at end of file\n")?;
+    }
+    Ok(())
+}
+
+fn normal(
+    alloc: &impl Reservations,
+    a: &[&[u8]],
+    b: &[&[u8]],
+    all: &[Change],
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    for c in all {
+        match (c.i0 == c.i1, c.j0 == c.j1) {
+            (true, _) => header(alloc, out, format_args!("{}a{}\n", c.i0, Range(c.j0, c.j1)))?,
+            (_, true) => header(alloc, out, format_args!("{}d{}\n", Range(c.i0, c.i1), c.j0))?,
+            _ => header(
+                alloc,
+                out,
+                format_args!("{}c{}\n", Range(c.i0, c.i1), Range(c.j0, c.j1)),
+            )?,
+        };
+
+        for l in a.get(c.i0..c.i1).unwrap_or(&[]) {
+            push_line(alloc, out, b"< ", l)?;
+        }
+        if c.i0 != c.i1 && c.j0 != c.j1 {
+            allocation::extend_from_slice_in(alloc, out, b"---\n")?;
+        }
+        for l in b.get(c.j0..c.j1).unwrap_or(&[]) {
+            push_line(alloc, out, b"> ", l)?;
+        }
+    }
+    Ok(())
+}
+
+fn unified(
+    alloc: &impl Reservations,
+    a: &[&[u8]],
+    b: &[&[u8]],
+    all: &[Change],
+    ctx: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let mut g = 0;
+    while let Some(first) = all.get(g) {
+        // Group changes whose context windows touch.
+        let mut last = g;
+        while let Some(next) = all.get(last + 1) {
+            let prev = all.get(last).map_or(0, |c| c.i1);
+            if next.i0 - prev > ctx.saturating_mul(2) {
+                break;
+            }
+            last += 1;
+        }
+        let Some(end) = all.get(last) else { break };
+        let lo_a = first.i0.saturating_sub(ctx);
+        let lo_b = first.j0 - (first.i0 - lo_a);
+        let hi_a = end.i1.saturating_add(ctx).min(a.len());
+        let hi_b = end.j1 + (hi_a - end.i1);
+        header(
+            alloc,
+            out,
+            format_args!("@@ -{} +{} @@\n", Span(lo_a, hi_a), Span(lo_b, hi_b)),
+        )?;
+        let mut i = lo_a;
+        for c in all.get(g..=last).unwrap_or(&[]) {
+            for l in a.get(i..c.i0).unwrap_or(&[]) {
+                push_line(alloc, out, b" ", l)?;
+            }
+            for l in a.get(c.i0..c.i1).unwrap_or(&[]) {
+                push_line(alloc, out, b"-", l)?;
+            }
+            for l in b.get(c.j0..c.j1).unwrap_or(&[]) {
+                push_line(alloc, out, b"+", l)?;
+            }
+            i = c.i1;
+        }
+        for l in a.get(i..hi_a).unwrap_or(&[]) {
+            push_line(alloc, out, b" ", l)?;
+        }
+        g = last + 1;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::allocation::Alloc;
+    #[test]
+    fn maximum_context_and_truncated_output() {
+        let mut ok = false;
+        for n in 0..64 {
+            let mut out = vec![b'!'];
+            if render(
+                &Alloc::new(n),
+                b"a\nb\nc\n",
+                b"x\nb\ny\n",
+                Some(usize::MAX),
+                &mut out,
+            )
+            .is_err()
+            {
+                assert_eq!(out, b"!");
+                continue;
+            }
+            assert_eq!(out, b"!@@ -1,3 +1,3 @@\n-a\n+x\n b\n-c\n+y\n");
+            ok = true;
+            break;
+        }
+        assert!(ok);
+    }
     #[test]
     fn script_appends_only_when_the_workspace_fits() {
         let mut success = false;

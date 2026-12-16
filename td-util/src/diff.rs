@@ -206,200 +206,49 @@ fn files_pair(a: &Path, b: &Path, o: &Opts, in_dir: bool) -> Result<u8, String> 
         crate::emit(&format!("Binary files {sa} and {sb} differ\n"))?;
         return Ok(1);
     }
-    let la = lines(&da);
-    let lb = lines(&db);
-    let mut ops = Vec::new();
     let admission = Alloc::UNLIMITED;
-    script(&admission, &la, &lb, &mut ops).map_err(memory)?;
     let mut out = Vec::new();
     if in_dir {
-        out.extend_from_slice(b"diff ");
+        crate::allocation::extend_from_slice_in(&admission, &mut out, b"diff ").map_err(memory)?;
         for f in &o.flags {
-            out.extend_from_slice(f.as_bytes());
-            out.push(b' ');
+            crate::allocation::extend_from_slice_in(&admission, &mut out, f.as_bytes())
+                .map_err(memory)?;
+            crate::allocation::push_in(&admission, &mut out, b' ').map_err(memory)?;
         }
-        out.extend_from_slice(ra);
-        out.push(b' ');
-        out.extend_from_slice(rb);
-        out.push(b'\n');
+        crate::allocation::extend_from_slice_in(&admission, &mut out, ra).map_err(memory)?;
+        crate::allocation::push_in(&admission, &mut out, b' ').map_err(memory)?;
+        crate::allocation::extend_from_slice_in(&admission, &mut out, rb).map_err(memory)?;
+        crate::allocation::push_in(&admission, &mut out, b'\n').map_err(memory)?;
     }
-    match o.context {
-        Some(n) => {
-            for (mark, path) in [(&b"--- "[..], ra), (&b"+++ "[..], rb)] {
-                out.extend_from_slice(mark);
-                out.extend_from_slice(path);
-                out.push(b'\n');
-            }
-            unified(&la, &lb, &ops, n, &mut out);
+    if o.context.is_some() {
+        for (mark, path) in [(b"--- ", ra), (b"+++ ", rb)] {
+            crate::allocation::extend_from_slice_in(&admission, &mut out, mark).map_err(memory)?;
+            crate::allocation::extend_from_slice_in(&admission, &mut out, path).map_err(memory)?;
+            crate::allocation::push_in(&admission, &mut out, b'\n').map_err(memory)?;
         }
-        None => normal(&la, &lb, &ops, &mut out),
     }
+    crate::model_diff::render(&admission, &da, &db, o.context, &mut out).map_err(memory)?;
     crate::emit_bytes(&out)?;
     Ok(1)
 }
 
-/// Lines with their terminators; a final line without one is kept as it is.
-fn lines(d: &[u8]) -> Vec<&[u8]> {
-    let mut v = Vec::new();
-    let mut start = 0;
-    for (i, &c) in d.iter().enumerate() {
-        if c == b'\n' {
-            v.push(d.get(start..=i).unwrap_or(&[]));
-            start = i + 1;
-        }
-    }
-    if start < d.len() {
-        v.push(d.get(start..).unwrap_or(&[]));
-    }
-    v
-}
-
 use crate::allocation::{Alloc, Error};
-use crate::model_diff::{script, Op};
 
 fn memory(_: Error) -> String {
     crate::emit_err("diff: out of memory\n");
     String::new()
 }
 
-/// A maximal change: lines `a[i0..i1]` replaced by `b[j0..j1]`.
-struct Change {
-    i0: usize,
-    i1: usize,
-    j0: usize,
-    j1: usize,
-}
-
-fn changes(ops: &[Op]) -> Vec<Change> {
-    let (mut i, mut j) = (0, 0);
-    let mut out = Vec::new();
-    let mut k = 0;
-    while k < ops.len() {
-        if ops.get(k) == Some(&Op::Keep) {
-            i += 1;
-            j += 1;
-            k += 1;
-            continue;
-        }
-        let (i0, j0) = (i, j);
-        while let Some(op) = ops.get(k).filter(|&&o| o != Op::Keep) {
-            if *op == Op::Del {
-                i += 1;
-            } else {
-                j += 1;
-            }
-            k += 1;
-        }
-        out.push(Change {
-            i0,
-            i1: i,
-            j0,
-            j1: j,
-        });
-    }
-    out
-}
-
-fn push_line(out: &mut Vec<u8>, prefix: &[u8], line: &[u8]) {
-    out.extend_from_slice(prefix);
-    out.extend_from_slice(line);
-    if line.last() != Some(&b'\n') {
-        out.extend_from_slice(b"\n\\ No newline at end of file\n");
-    }
-}
-
-fn range(lo: usize, hi: usize) -> String {
-    if hi - lo <= 1 {
-        format!("{}", lo + 1)
-    } else {
-        format!("{},{}", lo + 1, hi)
-    }
-}
-
-fn normal(a: &[&[u8]], b: &[&[u8]], ops: &[Op], out: &mut Vec<u8>) {
-    for c in changes(ops) {
-        let head = match (c.i0 == c.i1, c.j0 == c.j1) {
-            (true, _) => format!("{}a{}\n", c.i0, range(c.j0, c.j1)),
-            (_, true) => format!("{}d{}\n", range(c.i0, c.i1), c.j0),
-            _ => format!("{}c{}\n", range(c.i0, c.i1), range(c.j0, c.j1)),
-        };
-        out.extend_from_slice(head.as_bytes());
-        for l in a.get(c.i0..c.i1).unwrap_or(&[]) {
-            push_line(out, b"< ", l);
-        }
-        if c.i0 != c.i1 && c.j0 != c.j1 {
-            out.extend_from_slice(b"---\n");
-        }
-        for l in b.get(c.j0..c.j1).unwrap_or(&[]) {
-            push_line(out, b"> ", l);
-        }
-    }
-}
-
-fn unified(a: &[&[u8]], b: &[&[u8]], ops: &[Op], ctx: usize, out: &mut Vec<u8>) {
-    let all = changes(ops);
-    let mut g = 0;
-    while let Some(first) = all.get(g) {
-        // Group changes whose context windows touch.
-        let mut last = g;
-        while let Some(next) = all.get(last + 1) {
-            let prev = all.get(last).map_or(0, |c| c.i1);
-            if next.i0 - prev > 2 * ctx {
-                break;
-            }
-            last += 1;
-        }
-        let Some(end) = all.get(last) else { break };
-        let lo_a = first.i0.saturating_sub(ctx);
-        let lo_b = first.j0 - (first.i0 - lo_a);
-        let hi_a = (end.i1 + ctx).min(a.len());
-        let hi_b = end.j1 + (hi_a - end.i1);
-        let span = |lo: usize, hi: usize| {
-            let len = hi - lo;
-            match len {
-                0 => format!("{lo},0"),
-                1 => format!("{}", lo + 1),
-                _ => format!("{},{len}", lo + 1),
-            }
-        };
-        out.extend_from_slice(
-            format!("@@ -{} +{} @@\n", span(lo_a, hi_a), span(lo_b, hi_b)).as_bytes(),
-        );
-        let mut i = lo_a;
-        for c in all.get(g..=last).unwrap_or(&[]) {
-            for l in a.get(i..c.i0).unwrap_or(&[]) {
-                push_line(out, b" ", l);
-            }
-            for l in a.get(c.i0..c.i1).unwrap_or(&[]) {
-                push_line(out, b"-", l);
-            }
-            for l in b.get(c.j0..c.j1).unwrap_or(&[]) {
-                push_line(out, b"+", l);
-            }
-            i = c.i1;
-        }
-        for l in a.get(i..hi_a).unwrap_or(&[]) {
-            push_line(out, b" ", l);
-        }
-        g = last + 1;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+    use crate::model_diff::{script, Op};
 
     fn d(a: &str, b: &str, ctx: Option<usize>) -> String {
-        let (la, lb) = (lines(a.as_bytes()), lines(b.as_bytes()));
-        let mut ops = Vec::new();
         let admission = Alloc::UNLIMITED;
-        script(&admission, &la, &lb, &mut ops).unwrap();
         let mut out = Vec::new();
-        match ctx {
-            Some(n) => unified(&la, &lb, &ops, n, &mut out),
-            None => normal(&la, &lb, &ops, &mut out),
-        }
+        crate::model_diff::render(&admission, a.as_bytes(), b.as_bytes(), ctx, &mut out).unwrap();
         String::from_utf8(out).unwrap()
     }
 

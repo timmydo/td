@@ -4043,8 +4043,8 @@ td-util/src/deflate.rs	allocating-constructor	2
 td-util/src/deflate.rs	allocation-macro	3
 td-util/src/deflate.rs	unchecked-growth-or-clone	9
 td-util/src/diff.rs	allocating-conversion	11
-td-util/src/diff.rs	allocation-macro	22
-td-util/src/diff.rs	unchecked-growth-or-clone	25
+td-util/src/diff.rs	allocation-macro	13
+td-util/src/diff.rs	unchecked-growth-or-clone	6
 td-util/src/dmesg.rs	allocating-constructor	1
 td-util/src/dmesg.rs	allocating-conversion	1
 td-util/src/dmesg.rs	allocation-macro	7
