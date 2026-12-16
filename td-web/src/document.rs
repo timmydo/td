@@ -643,8 +643,9 @@ impl Gathered {
             }
             let allowed = self.url.https && prepared.stylesheet_requests();
             let inline = prepared.inline_style_imports();
+            let layout = script::Layout::startup(&self.budget, self.markup.len(), fonts, self.want);
             let Some((script, tree)) =
-                script::start(prepared, &self.budget, stopped, grant, &self.url, encoding)
+                script::start(prepared, layout, stopped, grant, &self.url, encoding)
             else {
                 if stopped.load(Ordering::SeqCst) {
                     return None;

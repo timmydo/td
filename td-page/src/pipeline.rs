@@ -272,6 +272,38 @@ pub fn markup_page(
     }
 }
 
+/// A private measurement needs the chosen cascade or no answer.
+/// Do not step down the display ladder or extract a text page.
+#[allow(clippy::too_many_arguments)]
+pub fn measure_layout(
+    tree: &BudgetShared<Tree>,
+    input_bytes: usize,
+    sheets: Option<&Sheets>,
+    want: Want,
+    measure: &mut Measure,
+    cancel: &AtomicBool,
+    page: &Budget,
+    expired: impl Fn() -> bool,
+) -> Result<BudgetShared<Laid>, Refusal> {
+    if cancel.load(Ordering::SeqCst) || expired() {
+        return Err(Refusal::Cancelled);
+    }
+    let styled = style(
+        tree,
+        sheets,
+        want.styles,
+        want,
+        input_bytes,
+        0,
+        cancel,
+        page,
+    )?;
+    if expired() {
+        return Err(Refusal::Cancelled);
+    }
+    lay(styled, measure, want, 0, cancel, page, None, None)
+}
+
 /// Rungs 1 and 2 of a parsed tree, with `sheets` gathered (none: its
 /// `style` elements alone), then rung 3.
 #[allow(clippy::too_many_arguments)]
@@ -862,6 +894,28 @@ pub(crate) mod tests {
         let scale = Scale::new(want.scale).unwrap();
         let mut metrics = Measure::from_data(None, scale, want.body, page);
         markup_page(markup(page, text), want, &mut metrics, &cancel, page)
+    }
+
+    #[test]
+    fn a_measurement_deadline_after_cascade_never_enters_layout_or_fallback() {
+        let page = Budget::new(256 << 20).unwrap();
+        let text = "<p>measure";
+        let doc = made(text, WANT, &page).unwrap();
+        let entered = Cell::new(false);
+        let (result, steps) = passing(|| {
+            measure_layout(
+                &doc.tree,
+                text.len(),
+                None,
+                WANT,
+                &mut measure(WANT),
+                &AtomicBool::new(false),
+                &page,
+                || entered.replace(true),
+            )
+        });
+        assert!(matches!(result, Err(Refusal::Cancelled)));
+        assert_eq!(steps, [Step::Compile, Step::Cascade]);
     }
 
     #[test]

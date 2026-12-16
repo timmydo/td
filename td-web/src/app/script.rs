@@ -212,6 +212,7 @@ impl App {
             &self.renderer,
             page,
             self.want(),
+            self.current.view.frame(&self.pane()).scroll(),
             Event::Click(click.target),
         ) else {
             self.redraw = true;
@@ -357,7 +358,8 @@ impl App {
             Event::Reset(form, _) => Origin::Reset(*form),
             _ => Origin::Background(follow),
         };
-        if let Some(task) = script.dispatch(&self.renderer, page, self.want(), event) {
+        let scroll = self.current.view.frame(&self.pane()).scroll();
+        if let Some(task) = script.dispatch(&self.renderer, page, self.want(), scroll, event) {
             if let Some(relayout) = self.current.relayout.take() {
                 self.cancel_relayout(relayout);
                 self.current.again = true;

@@ -2053,6 +2053,26 @@ an unchanged set across edits. Embedded styles still update. There are
 no further sheet requests and no font or picture requests, even after
 the script stops.
 
+Element geometry reads (td-js-web/DESIGN.md, "Synchronous
+measurements") run on the render thread. The host lays out a private
+copy of the live tree and public controls with the task's viewport,
+scale, base fonts and style choice. Startup reads use embedded styles
+and zero scroll. Later tasks use the displayed page's scroll at dispatch
+and the collected sheets when their sources still match. Reads initiate
+no requests. A root in standards mode or the document's first body
+in quirks mode with block geometry reports the CSS viewport for its
+client dimensions. Other measurements use
+`Laid::client_box`, including its limits for inline bounds.
+
+One task can retain one such layout, reusing it only on equal present
+versions. Its tree shares unchanged blocks with the displayed document.
+The script deadline applies to these reads. The binding charges tree,
+line and fragment visits. The render thread checks cancellation between
+pipeline steps and during box scans. Before cascade and layout it
+also checks the deadline. A refused measurement terminates the
+task without trying fallbacks. It cannot consume pending edits or change the
+window. It drops before the task publishes its completed snapshot.
+
 Scripts can read the final fetched address after redirects through
 document.URL, document.documentURI and the shared window and document
 location. The address includes the query and omits the fragment.

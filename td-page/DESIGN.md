@@ -121,6 +121,12 @@ is not restated here.
 
 ### Element measurements
 
+`pipeline::measure_layout` builds one private layout for the supplied
+style choice, viewport and fonts. A refusal returns to the caller
+immediately. The caller can stop before the cascade and before layout
+on top of the pipeline's normal cancellation checks. A measurement
+cannot trigger the browser's display fallbacks.
+
 `Laid::client_box` reads an immutable layout in CSS pixels at a supplied
 scroll position. Block geometry gives the border rectangle and padding
 box dimensions. Fixed layers retain their coordinates. Inline bounds

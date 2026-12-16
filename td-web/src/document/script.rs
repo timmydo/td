@@ -25,6 +25,8 @@ use td_page::{
     tree::{Source, Tree},
 };
 
+mod layout;
+pub(super) use layout::Layout;
 pub mod storage;
 pub use storage::Grant;
 
@@ -40,6 +42,7 @@ struct Clock<'a> {
     deadline: u64,
     stopped: &'a AtomicBool,
     cookie: Option<cookie::Access<'a>>,
+    layout: Option<Layout<'a>>,
 }
 impl<'a> Clock<'a> {
     fn new(epoch: Instant, stopped: &'a AtomicBool) -> Self {
@@ -48,10 +51,10 @@ impl<'a> Clock<'a> {
             deadline: elapsed(epoch).saturating_add(DEADLINE_MS),
             stopped,
             cookie: None,
+            layout: None,
         }
     }
 }
-impl td_js_web::PageHost for Clock<'_> {}
 impl Host for Clock<'_> {
     fn allow_compile_strings(&self) -> bool {
         false
@@ -109,7 +112,6 @@ fn snapshot(
     page: &Budget,
     previous: Option<&Document>,
 ) -> Option<BudgetShared<Tree>> {
-    use td_page::controls::Public;
     let document = match previous {
         Some(old) => session.snapshot_over(old.budget(), Some(old)),
         None => {
@@ -120,8 +122,17 @@ fn snapshot(
         }
     }
     .ok()?;
+    project(document, page, |id| session.control(id))
+}
+
+fn project<'a>(
+    document: Document,
+    page: &Budget,
+    mut control: impl FnMut(NodeId) -> Option<td_js_web::Control<'a>>,
+) -> Option<BudgetShared<Tree>> {
+    use td_page::controls::Public;
     let tree = Tree::from_snapshot_with_controls(document, page, |id| {
-        session.control(id).map(|v| match v {
+        control(id).map(|v| match v {
             td_js_web::Control::Text(t) => Public::Text(t),
             td_js_web::Control::Checkbox(b) => Public::Checkbox(b),
         })
@@ -172,7 +183,7 @@ pub(super) fn prepare(
 
 pub(super) fn start(
     mut prepared: td_js_web::Prepared,
-    page: &Budget,
+    layout: Layout<'_>,
     stopped: &AtomicBool,
     grant: Grant,
     url: &td_url::Url,
@@ -188,6 +199,8 @@ pub(super) fn start(
     let epoch = Instant::now();
     let mut cookies = cookie::Document::new(url, &budget).ok()?;
     let mut host = Clock::new(epoch, stopped);
+    let page = layout.page;
+    host.layout = Some(layout);
     host.cookie = Some(cookies.access(&grant.cookies));
     prepared.enable_document_cookie();
     let origin = url.origin();
@@ -316,6 +329,7 @@ pub struct Task {
     take_request: bool,
     epoch: Instant,
     want: Want,
+    scroll: (f64, f64),
     markup: BudgetShared<BudgetString>,
     page: Budget,
     fonts: SharedFonts,
@@ -351,6 +365,7 @@ impl Script {
         renderer: &Renderer,
         page: &Page,
         want: Want,
+        scroll: (f64, f64),
         event: Event,
     ) -> Option<Pending> {
         let cancel = BudgetShared::new(&page.budget, AtomicBool::new(false)).ok()?;
@@ -368,6 +383,7 @@ impl Script {
             take_request: self.request.is_none(),
             epoch: self.epoch,
             want,
+            scroll,
             markup: page.markup.as_ref()?.try_clone().ok()?,
             page: page.budget.try_clone().ok()?,
             fonts: renderer.0.fonts.try_clone().ok()?,
@@ -395,6 +411,7 @@ impl Task {
         } = &mut *live;
         let stopped = &self.pending.cancel;
         let mut host = Clock::new(self.epoch, stopped);
+        host.layout = Some(Layout::for_task(self));
         if host.cancelled() {
             return None;
         }
