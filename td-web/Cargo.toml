@@ -7,6 +7,10 @@ license = "MIT"
 
 [package.metadata.td-gate]
 clippy-all-targets = true
+# Parallel drawing and page fixtures can exhaust the 1 GiB test process
+# at 32 threads. The native compositor cases have their own runner.
+test-args = "--test-threads=4"
+gate-test-args = "-- --test-threads=4"
 # The native cases launch the window under the real headless td-compositor
 # at the outputs its pages were measured at (tests/control_process.rs).
 native-compositor-tests = true
