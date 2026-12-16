@@ -142,8 +142,8 @@ access defeats this boundary, as it does td-boot's.
 ## Removable media
 
 The td-disks-model media module handles filesystem signatures,
-label mapping, the identify reply grammar, mount options and the
-watcher's decisions. Device reads stay in the worker. The host
+label mapping, candidate checks, request and identify reply grammar,
+mount options, mount name resolution and the watcher's decisions. Device reads stay in the worker. The host
 owns the socket, deadlines, identity checks and mount operations.
 
 Removable media are USB mass storage (`sd*` on a USB bus) and SD cards

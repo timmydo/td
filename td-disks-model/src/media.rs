@@ -177,7 +177,13 @@ pub fn printable(text: &str) -> String {
 /// A label as a mount-point name: `[A-Za-z0-9._-]`, at most 32, never
 /// starting with `.` or `-`.
 pub fn label_name(label: &str) -> Option<String> {
-    let name: String = label
+    let name: String = label_chars(label).collect();
+    name.chars()
+        .any(|c| c.is_ascii_alphanumeric())
+        .then_some(name)
+}
+fn label_chars(label: &str) -> impl Iterator<Item = char> + '_ {
+    label
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
@@ -188,8 +194,57 @@ pub fn label_name(label: &str) -> Option<String> {
         })
         .skip_while(|c| matches!(c, '.' | '-'))
         .take(MAX_LABEL)
-        .collect();
-    (!name.is_empty() && name.chars().any(|c| c.is_ascii_alphanumeric())).then_some(name)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request<'a> {
+    Mount(&'a str),
+    Unmount(&'a str),
+    Eject(&'a str),
+    List,
+}
+
+pub fn request(text: &str) -> Option<Request<'_>> {
+    if text == "list" {
+        return Some(Request::List);
+    }
+    let (op, name) = text.split_once(' ')?;
+    let canonical =
+        || name.bytes().any(|c| c.is_ascii_alphanumeric()) && label_chars(name).eq(name.chars());
+    match op {
+        "mount" if media_name(name) => Some(Request::Mount(name)),
+        "unmount" if canonical() => Some(Request::Unmount(name)),
+        "eject" if canonical() => Some(Request::Eject(name)),
+        _ => None,
+    }
+}
+
+/// A mounted label takes priority over a device with the same name.
+pub fn resolve<'a>(owned: &'a [(String, String)], which: &str) -> Option<(&'a str, &'a str)> {
+    let (device, leaf) = owned
+        .iter()
+        .find(|(_, leaf)| leaf == which)
+        .or_else(|| owned.iter().find(|(device, _)| device == which))?;
+    Some((device, leaf))
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Check {
+    Removable,
+    Unheld,
+    Unpartitioned,
+    Present,
+}
+pub fn candidate(name: &str, mut passes: impl FnMut(Check) -> bool) -> bool {
+    media_name(name)
+        && [
+            Check::Removable,
+            Check::Unheld,
+            Check::Unpartitioned,
+            Check::Present,
+        ]
+        .into_iter()
+        .all(&mut passes)
 }
 
 /// Block device names removable media take: `sd*` disks and partitions,
@@ -308,6 +363,37 @@ mod tests {
         assert!(udf(&wide, 4096), "4 KiB blocks space the sequence wider");
     }
 
+    #[test]
+    fn requests_use_canonical_names_and_prefer_label_matches() {
+        for name in [
+            "ok",
+            "-first",
+            ".dot",
+            "_",
+            "with space",
+            "a/b",
+            "ümlaut",
+            &"x".repeat(MAX_LABEL + 1),
+        ] {
+            assert_eq!(
+                request(&format!("eject {name}")).is_some(),
+                label_name(name).as_deref() == Some(name)
+            );
+        }
+        assert_eq!(request("mount sda1"), Some(Request::Mount("sda1")));
+        assert_eq!(request("mount sda1 "), None);
+        let owned = [
+            ("sda".into(), "backup".into()),
+            ("sdb".into(), "sda".into()),
+        ];
+        assert_eq!(resolve(&owned, "sda"), Some(("sdb", "sda")));
+        let mut checks = Vec::new();
+        assert!(!candidate("sda", |step| {
+            checks.push(step);
+            false
+        }));
+        assert_eq!(checks, [Check::Removable]);
+    }
     #[test]
     fn labels_become_safe_names() {
         assert_eq!(label_name("CAMERA").as_deref(), Some("CAMERA"));

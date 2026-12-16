@@ -22,11 +22,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 #[cfg(test)]
 use td_disks_model::media::MAX_LABEL;
+use td_disks_model::media::{self as model, printable, trimmed, Check, Request};
 pub use td_disks_model::media::{
     exfat, ext4_refusal, fat, iso9660, label_name, lock_reply, media_name, parse_identity, step,
     udf, Lock, Media,
 };
-use td_disks_model::media::{printable, trimmed};
 
 const NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
 const MAX_REQUEST: u64 = 256;
@@ -184,11 +184,18 @@ fn sysfs_text(path: &Path) -> io::Result<String> {
 /// and with media in it (a card reader reports size 0 when empty).
 pub fn candidate(sys: &Path, name: &str) -> bool {
     let entry = sys.join(name);
-    media_name(name)
-        && (probe::on_usb(&entry).unwrap_or(false) || on_mmc(&entry).unwrap_or(false))
-        && fs::read_dir(entry.join("holders")).is_ok_and(|mut held| held.next().is_none())
-        && !probe::partitioned(&entry, name).unwrap_or(true)
-        && sysfs_text(&entry.join("size")).is_ok_and(|size| size != "0" && !size.is_empty())
+    model::candidate(name, |check| match check {
+        Check::Removable => {
+            probe::on_usb(&entry).unwrap_or(false) || on_mmc(&entry).unwrap_or(false)
+        }
+        Check::Unheld => {
+            fs::read_dir(entry.join("holders")).is_ok_and(|mut held| held.next().is_none())
+        }
+        Check::Unpartitioned => !probe::partitioned(&entry, name).unwrap_or(true),
+        Check::Present => {
+            sysfs_text(&entry.join("size")).is_ok_and(|size| size != "0" && !size.is_empty())
+        }
+    })
 }
 
 /// Every candidate under `sys`, sorted.
@@ -536,7 +543,7 @@ impl Serve {
             })
             .find(|leaf| !taken.contains(leaf))
             .ok_or("too many media share that label")?;
-        let target = self.root.join(&leaf);
+        let target = self.root.join(leaf);
         match fs::DirBuilder::new().mode(0o755).create(&target) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -559,21 +566,12 @@ impl Serve {
         Ok(at)
     }
 
-    /// The owned mount `which` names: a mount-point name first, then a
-    /// device name.
-    fn resolve(owned: &[(String, String)], which: &str) -> Option<(String, String)> {
-        owned
-            .iter()
-            .find(|(_, leaf)| leaf == which)
-            .or_else(|| owned.iter().find(|(device, _)| device == which))
-            .cloned()
-    }
-
     /// Unmount by mount-point name or device name; refused while busy.
     pub fn unmount(&self, which: &str) -> Result<String, String> {
-        let (_, leaf) = Self::resolve(&self.owned()?, which)
+        let owned = self.owned()?;
+        let (_, leaf) = model::resolve(&owned, which)
             .ok_or_else(|| format!("nothing of {which} is mounted"))?;
-        let target = self.root.join(&leaf);
+        let target = self.root.join(leaf);
         let at = target.display().to_string();
         self.run(&self.umount, &[&at])
             .map_err(|e| format!("{leaf} is in use: {e}"))?;
@@ -601,13 +599,13 @@ impl Serve {
     /// detach it, so it can be pulled.
     pub fn eject(&self, which: &str) -> Result<String, String> {
         let owned = self.owned()?;
-        let device = Self::resolve(&owned, which).map_or_else(|| which.to_string(), |(d, _)| d);
-        let entry = self.sys.join(&device);
+        let device = model::resolve(&owned, which).map_or(which, |(d, _)| d);
+        let entry = self.sys.join(device);
         let removable = probe::on_usb(&entry).unwrap_or(false) || on_mmc(&entry).unwrap_or(false);
-        if !media_name(&device) || !removable {
+        if !media_name(device) || !removable {
             return Err(format!("{which} is not removable media"));
         }
-        let disk = self.disk(&device)?;
+        let disk = self.disk(device)?;
         if self.system_disk(&disk)? {
             return Err(format!("{disk} carries the system's own filesystems"));
         }
@@ -661,14 +659,11 @@ impl Serve {
     }
 
     pub fn answer(&self, request: &str) -> String {
-        let words: Vec<&str> = request.split(' ').collect();
-        let result = match words.as_slice() {
-            ["mount", name] if media_name(name) => self.mount(name),
-            ["unmount", which] if label_name(which).as_deref() == Some(*which) => {
-                self.unmount(which)
-            }
-            ["eject", which] if label_name(which).as_deref() == Some(*which) => self.eject(which),
-            ["list"] => self.list(),
+        let result = match model::request(request) {
+            Some(Request::Mount(name)) => self.mount(name),
+            Some(Request::Unmount(which)) => self.unmount(which),
+            Some(Request::Eject(which)) => self.eject(which),
+            Some(Request::List) => self.list(),
             _ => Err("expected mount NAME, unmount NAME, eject NAME or list".into()),
         };
         match result {
