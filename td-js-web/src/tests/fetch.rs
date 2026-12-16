@@ -928,3 +928,114 @@ fn response_body_options_validate_the_receiver_before_observing_properties() {
         ".ok",
     )
 }
+
+#[test]
+fn constructed_request_snapshots_clones_and_transfers_the_upload() {
+    let mut s = session(
+        r#"<p id=x>.</p><script>
+        const n=document.getElementById("x"),c=new AbortController();
+        const bytes=new Uint8Array([0,97,98,0]);
+        const r=new Request("https://example.org/a",{method:"put",body:bytes.subarray(1,3),credentials:"omit",mode:"same-origin",redirect:"error",signal:c.signal});
+        bytes.fill(0);
+        const a=r.clone(), b=new Request(a);
+        if(!a.bodyUsed || b.bodyUsed || r.bodyUsed || b.url!=="https://example.org/a" || b.method!=="PUT" ||
+            b.mode!=="same-origin" || b.redirect!=="error" || b.credentials!=="omit" || b.signal.aborted) throw 1;
+        fetch(b).catch(e=>n.textContent+=e);
+        if(!b.bodyUsed)throw 2;
+        r.text().then(text=>n.textContent+=text);
+        fetch(b).catch(e=>n.textContent+=e.name);
+        setTimeout(()=>c.abort("!"),0);
+    </script>"#,
+    );
+    let request = s.take_fetch().unwrap();
+    assert_eq!(request.method, FetchMethod::Put);
+    assert_eq!(request.credentials, FetchCredentials::Omit);
+    assert!(request.same_origin_only && request.reject_redirects);
+    assert_eq!(request.body.unwrap().as_bytes(), b"ab");
+    assert!(s.take_fetch().is_none());
+    assert_timer_text(&mut s, ".abTypeError");
+    s.run_due_timer(&mut Clock::default()).unwrap();
+    assert!(request.ticket.cancelled());
+    assert_timer_text(&mut s, ".abTypeError!");
+}
+
+#[test]
+fn constructed_response_streams_private_bytes_and_checks_status() {
+    let mut s = session(
+        r#"<p id=x>.</p><script>
+        const n=document.getElementById("x");
+        const r=new Response("abc",{status:201,statusText:"Created"});
+        if(!r.ok || r.status!==201 || r.statusText!=="Created" || r.url!=="" || r.redirected)throw 1;
+        const b=r.clone();
+        Promise.all([r.text(),b.blob(),new Response().text()]).then(([a,blob,c])=>{
+            n.textContent+=a+" "+blob.type+c;
+        });
+        if(!r.bodyUsed || !b.bodyUsed || new Response().body!==null)throw 2;
+        for(const bad of [
+            ()=>new Response("x",{status:204}),()=>new Response(null,{status:199}),
+            ()=>new Response(null,{statusText:"a\r\nb"}),()=>new Request("bad:"),
+            ()=>new Request("https://example.org/",{body:"x"}),
+            ()=>new Request("https://example.org/",{method:"POST",body:new Uint8Array(1048577)}),
+            ()=>new Request("https://example.org/",{headers:{cookie:"x"}})
+        ]){let threw=false; try{bad()}catch(e){threw=true;}if(!threw)throw 3;}
+    </script>"#,
+    );
+    assert_timer_text(&mut s, ".abc text/plain;charset=utf-8");
+}
+
+#[test]
+fn request_resolves_against_the_document_and_rechecks_body_ownership() {
+    let b = Budget::new(48 << 20).unwrap();
+    let mut host = Clock::default();
+    let page=Session::prepare_scripts(r#"<p id=x>.</p><script>
+        const r=new Request("item",{method:"POST",body:"original"});
+        if(r.url!=="https://example.org/news/item")throw 1;
+        const s=r.clone();
+        const reader=s.body.getReader();
+        let bad=false;
+        try{s.clone()}catch(e){bad=e instanceof TypeError;}
+        if(!bad)throw 2;
+        reader.releaseLock();
+        fetch(s,{body:"new"});
+        if(s.bodyUsed)throw 3;
+        fetch(r,{get signal(){ r.text();return null; }}).catch(e=>document.getElementById("x").textContent=e.name);
+    </script>"#,&b,&mut host,false,"https://example.org/news/article").unwrap().unwrap();
+    let mut session = page
+        .start_with_fetch(
+            EngineOptions {
+                hash_key: [1, 2],
+                stress: false,
+                verify: false,
+                print: false,
+            },
+            &mut host,
+            &b,
+        )
+        .unwrap();
+    assert_eq!(session.errors(), 0);
+    let req = session.take_fetch().unwrap();
+    assert_eq!(req.reference.as_str(), "https://example.org/news/item");
+    assert_eq!(req.body.unwrap().as_bytes(), b"new");
+    assert!(session.take_fetch().is_none());
+    assert_timer_text(&mut session, "TypeError");
+}
+
+#[test]
+fn request_option_getters_can_clone_before_transfer() {
+    let mut s = session(
+        r#"<p id=x>.</p><script>
+        const r=new Request("https://example.org/",{method:"POST",body:"data"});
+        const a=new Request(r,{get signal(){r.clone();return null;}});
+        if(!r.bodyUsed || a.bodyUsed) throw 1;
+        fetch(a,{get body(){a.clone();return null;}});
+        if(!a.bodyUsed)throw 2;
+        const c=new AbortController();
+        const local=new Request("https://example.org/",{method:"POST",body:"ok",signal:c.signal});
+        c.abort();
+        local.text().then(v=>document.getElementById("x").textContent=v);
+    </script>"#,
+    );
+    let req = s.take_fetch().unwrap();
+    assert_eq!(req.body.unwrap().as_bytes(), b"data");
+    assert_timer_text(&mut s, "ok");
+}

@@ -6,7 +6,8 @@
     const stringify=String, upper=String.prototype.toUpperCase;
     const get=WeakMap.prototype.get, set=WeakMap.prototype.set;
     const controllers=new WeakMap(), signals=new WeakMap(), replies=new WeakMap();
-    const streams=new WeakMap(), readers=new WeakMap();
+    const streams=new WeakMap(), readers=new WeakMap(), requests=new WeakMap();
+    const Buffer=ArrayBuffer, Limit=RangeError, integer=Number.isInteger;
     const Bytes=Uint8Array, min=Math.min, iterate=Symbol.asyncIterator;
     const write=Bytes.prototype.set, length=Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,"byteLength").get;
     const Waiting=Set, add=Set.prototype.add, remove=Set.prototype.delete, each=Set.prototype.forEach;
@@ -69,10 +70,10 @@
     }
     // A stream cursor is private to a response. Only fresh copies
     // of chunks cross into page code, including after clone().
-    function response(data,bytes,r=create(Response.prototype)) {
+    function response(data,bytes,r=create(Response.prototype),table=replies) {
         const stream=data.empty?null:create(ReadableStream.prototype);
         const s={__proto__:null,data,bytes,stream,reader:null,offset:0,used:false,closed:!data.size};
-        apply(set,replies,[r,s]);
+        apply(set,table,[r,s]);
         if(stream) apply(set,streams,[stream,s]);
         return r;
     }
@@ -202,9 +203,9 @@
         values(options=undefined){return values(this,options);}
     }
     define(ReadableStream.prototype,iterate,{value:ReadableStream.prototype.values,writable:true,configurable:true});
-    function consume(object,mode) {
+    function consume(object,mode,table=replies) {
         return new make(resolve=>{
-            const s=state(replies,object);
+            const s=state(table,object);
             if(s.used || s.reader) throw new Bad("Body already used");
             const bytes=s.bytes;
             if(!s.data.empty) {
@@ -214,11 +215,76 @@
                 s.closed=true;
                 s.bytes=undefined;
             }
-            resolve(mode==="json" ? parse(blobs.readBytes(bytes,"text")) : blobs.readBytes(bytes,mode));
+            resolve(mode==="json" ? parse(blobs.readBytes(bytes,"text")) : blobs.readBytes(bytes,mode,s.data.type));
         });
     }
+    function clone(object,table,prototype) {
+        const s=state(table,object);
+        if(s.used || s.reader) throw new Bad("Body already used");
+        const other=response(s.data,s.bytes,create(prototype),table);
+        // Lock the old stream and fork its private snapshot.
+        if(s.stream) {
+            response(s.data,s.bytes,object,table);
+            s.reader=true;
+            s.bytes=undefined;
+        }
+        return other;
+    }
+    function snapshot(body,limit) {
+        if(body==null) return {bytes:new Buffer(0),size:0,type:""};
+        if(typeof body==="string") {
+            if(body.length>limit) throw new Bad("Invalid body");
+            const bytes=native("blob","encode",body,0,limit);
+            return {bytes,size:apply(length,bytes,[]),type:"text/plain;charset=UTF-8"};
+        }
+        const blob=blobs.lookup(body);
+        if(blob) {
+            if(blob.size>limit || blob.type.length>2048) throw new Bad("Invalid body");
+            return blob;
+        }
+        const size=native("blob","size",body);
+        if(size===null || size>limit) throw new Bad("Invalid body");
+        return {bytes:native("blob","copy",body,0,size),size,type:""};
+    }
+    function optionsOf(init) {
+        if(init==null) return create(null);
+        if(typeof init!=="object" && typeof init!=="function") throw new Bad("Invalid options");
+        return init;
+    }
+    class Request {
+        constructor(input,init=undefined){request(arguments.length,input,init,null,this);}
+        get url(){return state(requests,this).data.url;}
+        get method(){return state(requests,this).data.verb;}
+        get mode(){return state(requests,this).data.mode;}
+        get credentials(){return state(requests,this).data.credentials;}
+        get redirect(){return state(requests,this).data.redirect;}
+        get signal(){return state(requests,this).data.controller;}
+        get body(){return state(requests,this).stream;}
+        get bodyUsed(){return state(requests,this).used;}
+        clone(){return clone(this,requests,Request.prototype);}
+        text(){return consume(this,"text",requests);}
+        json(){return consume(this,"json",requests);}
+        arrayBuffer(){return consume(this,"buffer",requests);}
+        bytes(){return consume(this,"bytes",requests);}
+        blob(){return consume(this,"blob",requests);}
+    }
     class Response {
-        constructor(){ throw new Bad("Illegal constructor"); }
+        constructor(body=null,init=undefined) {
+            const options=optionsOf(init), code=options.status, status=code===undefined?200:+code;
+            const label=options.statusText, statusText=label===undefined?"":string(label);
+            if(options.headers!==undefined) throw new Bad("Unsupported response headers");
+            if(!integer(status)||status<200||status>599) throw new Limit("Invalid response status");
+            if(statusText.length>2048) throw new Bad("Invalid status text");
+            for(let i=0;i<statusText.length;i++) {
+                const c=statusText[i];
+                if((c<" " && c!=="\t") || c==="\x7f" || c>"\xff") throw new Bad("Invalid status text");
+            }
+            if(body!=null && (status===204 || status===205 || status===304)) throw new Bad("Invalid body");
+            const value=snapshot(body,4194304);
+            response({__proto__:null,status,statusText,url:"",redirected:false,
+                      empty:body==null,size:value.size,type:value.type},value.bytes,this);
+        }
+        get statusText(){return state(replies,this).data.statusText;}
         get url(){return state(replies,this).data.url;}
         get status(){return state(replies,this).data.status;}
         get ok(){
@@ -228,19 +294,7 @@
         get redirected(){return state(replies,this).data.redirected;}
         get body(){return state(replies,this).stream;}
         get bodyUsed(){return state(replies,this).used;}
-        clone(){
-            const s=state(replies,this);
-            if(s.used || s.reader) throw new Bad("Body already used");
-            const other=response(s.data,s.bytes);
-            // Fork the immutable snapshot. Any previously exposed source
-            // stays locked, and each new branch starts at offset zero.
-            if(s.stream) {
-                response(s.data,s.bytes,this);
-                s.reader=true;
-                s.bytes=undefined;
-            }
-            return other;
-        }
+        clone(){return clone(this,replies,Response.prototype);}
         text(){return consume(this,"text");}
         json(){return consume(this,"json");}
         arrayBuffer(){return consume(this,"buffer");}
@@ -262,24 +316,52 @@
             throw new Bad("Unsupported method");
         return method;
     }
-    function request(count,input,init,entry) {
+    function request(count,input,init,entry,target=undefined) {
         if(count===0) throw new Bad("Missing URL");
-        if(init!=null && typeof init!=="object" && typeof init!=="function")
-            throw new Bad("Invalid fetch options");
-        const url=string(input), options=init==null ? create(null) : init;
-        const option=options.method, verb=option===undefined ? "GET" : string(option);
-        // Check lengths before any operation that can flatten a rope.
+        const options=optionsOf(init), old=apply(get,requests,[input])?.data;
+        let url=old?old.url:string(input);
         if(url.length>2048) throw new Bad("Fetch failed");
+        if(target && !old) {
+            const base=native("documentURL");
+            url=base===null?native("url","parse",url):native("url","join",url,base);
+            if(url===null || url.length>2048) throw new Bad("Invalid URL");
+        }
+        const option=options.method, verb=option===undefined ? (old?old.verb:"GET") : string(option);
         const method=methodId(verb);
-        const c=options.credentials, mode=options.mode, redirects=options.redirect;
+        let c=options.credentials, mode=options.mode, redirects=options.redirect;
+        if(old) {
+            if(c===undefined) c=old.credentials;
+            if(mode===undefined) mode=old.mode;
+            if(redirects===undefined) redirects=old.redirect;
+        }
         if((c!==undefined && c!=="omit" && c!=="same-origin" && c!=="include") ||
            (mode!==undefined && mode!=="same-origin" && mode!=="cors") ||
            (redirects!==undefined && redirects!=="error" && redirects!=="follow") ||
            options.headers!==undefined || options.integrity!==undefined)
             throw new Bad("Unsupported fetch option");
         let body=options.body, type="", kind=0;
-        if(body!=null) {
-            if(method<=1) throw new Bad("Invalid body");
+        const provided=options.signal;
+        let signal=provided===undefined && old?old.controller:provided;
+        if(target && signal==null) signal=apply(get,controllers,[new AbortController()]);
+        const abort=signal==null?null:state(signals,signal);
+        const source=old && state(requests,input);
+        const transfer=source && body==null && !old.empty;
+        if((transfer || body!=null) && method<=1) throw new Bad("Invalid body");
+        if(transfer) {
+            if(source.used || source.reader) throw new Bad("Body already used");
+            kind=3;
+            type=old.type;
+            body=source.bytes;
+        }
+        if(target) {
+            const value=transfer?{bytes:body,size:old.size,type}:snapshot(body,1048576);
+            response({__proto__:null,url,verb:apply(upper,verb,[]),credentials:c||"same-origin",
+                redirect:redirects||"follow",mode:mode||"cors",signal:null,controller:signal,
+                empty:body==null,size:value.size,type:value.type},value.bytes,target,requests);
+            if(transfer) transferBody(source);
+            return;
+        }
+        if(body!=null && !transfer) {
             if(typeof body==="string") {
                 kind=1;
                 if(body.length>1048576) throw new Bad("Invalid body");
@@ -294,14 +376,13 @@
                 }
             }
         }
-        const signal=options.signal;
-        const abort=signal==null ? null : state(signals,signal);
         // A signal getter may have detached the source. Validate the
         // final visible range before honoring a prior abort.
         if(kind>=2) {
             const size=native("blob","size",body);
             if(size===null || size>1048576) throw new Bad("Invalid body");
         }
+        if(transfer) transferBody(source);
         if(abort && abort.aborted) throw abort.reason;
         const flags=(c==="omit"?1:0)+(mode==="same-origin"?2:0)+(redirects==="error"?4:0)+(kind<<3);
         const id=native("fetch",0,method,flags,url,body,type);
@@ -309,6 +390,12 @@
         entry.signal=signal;
         pending[id]=entry;
         return id;
+    }
+    function transferBody(s) {
+        s.used=true;
+        s.reader=true;
+        s.closed=true;
+        s.bytes=undefined;
     }
     function cancel(id,entry) {
         if(pending[id]===entry) {
@@ -322,6 +409,7 @@
     expose("fetch",fetch);
     expose("AbortController",AbortController);
     expose("AbortSignal",AbortSignal);
+    expose("Request",Request);
     expose("Response",Response);
     expose("ReadableStream",ReadableStream);
     expose("ReadableStreamDefaultReader",ReadableStreamDefaultReader);
@@ -331,7 +419,7 @@
         delete pending[id];
         if(entry.done) return entry.done(status,url,bytes);
         if(status<=0) entry.reject(status<0 ? aborted() : new Bad("Fetch failed"));
-        else entry.resolve(response({status,url,redirected:!!(flags&1),empty:!!(flags&2),
+        else entry.resolve(response({__proto__:null,status,statusText:"",url,redirected:!!(flags&1),empty:!!(flags&2),
                                      signal:entry.signal?state(signals,entry.signal):null,
                                      size:apply(length,bytes,[])},bytes));
     };

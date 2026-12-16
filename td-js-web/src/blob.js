@@ -98,10 +98,10 @@
         apply(put,state,[result,{bytes,size,type,name:undefined,time:undefined}]);
         return result;
     }
-    function readBytes(bytes,mode) {
+    function readBytes(bytes,mode,type="") {
         if(mode==="text") return native("blob","text",bytes);
         const size=native("blob","size",bytes);
-        if(mode==="blob") return wrap(bytes,size,"");
+        if(mode==="blob") return wrap(bytes,size,apply(lower,type,[]));
         const copy=native("blob","copy",bytes,0,size);
         return mode==="bytes"?new Bytes(copy):copy;
     }

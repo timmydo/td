@@ -614,13 +614,30 @@ error for denial or timeout. td-web grants all seven methods over public HTTPS
 with CORS and preflight (§10 of td-web/DESIGN.md). Any enforced
 policy pins the queue to same-origin mode, including for XHR.
 
-Request inputs support a URL string, the seven script methods,
+Request inputs support a URL string or a Request, the seven script methods,
 credentials capped at same-origin, cors or same-origin mode, follow
 or error redirects and AbortSignal. Unsupported methods, request
 headers and integrity options reject. The reference is bounded to
 2048 bytes and the upload to 1 MiB. A full queue or a refused request
 allocation rejects too.
 Only uppercase PATCH is supported for that method.
+
+`new Request` resolves against the document URL and snapshots
+its upload. A Request carries method, credentials, redirect mode,
+request mode and a signal. Copies share the abort signal and keep
+independent body cursors. Constructing or fetching from a Request
+transfers its unconsumed body unless a replacement is supplied.
+A locked or used body cannot be transferred or cloned. Request
+body reads follow Response below, except that the signal cancels
+network work and the resulting response body. Reading the original
+local upload does not depend on its signal. Both constructors reject
+headers.
+
+`new Response` accepts a body up to 4 MiB of the same kinds as
+an upload, a status from 200 to 599 and status text. Status 204,
+205 and 304 forbid a body. No transport capability is involved.
+An author body preserves its type for blob(), while network replies
+expose neither a type nor status text.
 
 An upload can be a UTF-8 string, a fixed buffer source, a Blob or
 a File. The queue copies the bytes before returning to page code.
@@ -684,8 +701,8 @@ Aborting the Fetch signal rejects pending reader.closed promises and
 subsequent reads of open bodies with its reason.
 
 Network delivery still completes before the response is exposed.
-Live transport streaming, BYOB readers, piping, user-created streams,
-Request objects and author-constructed Responses remain to come.
+Live transport streaming, BYOB readers, piping and user-created streams
+remain to come.
 
 ## Document cookies
 
