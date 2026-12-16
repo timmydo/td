@@ -677,7 +677,7 @@ impl Editor {
                 true => browse.checked_sub(1),
                 false => Some(*browse),
             };
-            match from.and_then(|f| self.search_back(&pattern, f)) {
+            match from.and_then(|f| crate::line_edit::search_back(&self.history, &pattern, f)) {
                 Some((h, at)) => {
                     // Park the draft before leaving it, exactly as `browse`
                     // does, or arrowing back down to it restores a stale one.
@@ -702,24 +702,6 @@ impl Editor {
         }
     }
 
-    /// The newest history line at or before `from` containing `pattern`, and
-    /// where in it the match starts.
-    ///
-    /// `match_indices` rather than the obvious search method, whose bare name
-    /// is a token the ladder's host-tool guard refuses anywhere in these
-    /// sources.
-    fn search_back(&self, pattern: &str, from: usize) -> Option<(usize, usize)> {
-        for i in (0..=from).rev() {
-            let Some(line) = self.history.get(i) else {
-                continue;
-            };
-            if let Some((at, _)) = line.match_indices(pattern).next() {
-                return Some((i, at));
-            }
-        }
-        None
-    }
-
     /// Step `delta` through the history, parking the line being typed at the
     /// far end so browsing away and back does not lose it.
     fn browse(
@@ -731,13 +713,8 @@ impl Editor {
         draft: &mut String,
     ) {
         let len = self.history.len();
-        let next = match delta {
-            d if d < 0 => match browse.checked_sub(1) {
-                Some(n) => n,
-                None => return,
-            },
-            _ if *browse >= len => return,
-            _ => *browse + 1,
+        let Some(next) = crate::line_edit::history_step(len, *browse, delta) else {
+            return;
         };
         if *browse == len {
             *draft = buf.clone();
@@ -933,41 +910,8 @@ fn history_path(sh: &mut Shell) -> Option<PathBuf> {
     Some(sh.resolve(&path.to_string_lossy()))
 }
 
-/// `$HISTFILESIZE`, on ash's exact rule (`size_from_HISTFILESIZE`,
-/// lineedit.c:1403): unset is the built-in maximum, anything above it is
-/// capped, and zero or below asks for ONE line rather than for none — so
-/// `HISTFILESIZE=0` does not turn history off.
-///
-/// Read with `atoi`'s tolerance, which is what ash uses: leading ASCII blanks
-/// and a sign, then digits up to the first character that is not one, so `50x`
-/// is fifty and `x` is zero. `parse` would reject both and make them one line.
-///
-/// One value does NOT match: where C's `atoi` overflows an `int`, glibc's
-/// wraps to a negative and busybox reads `HISTFILESIZE=4000000000` as one
-/// line. This saturates to the ceiling instead, which is the more defensible
-/// reading of a number that large and not worth reproducing signed overflow
-/// for.
 fn history_size(sh: &Shell) -> NonZeroUsize {
-    let Some(v) = sh.get_var("HISTFILESIZE") else {
-        return DEFAULT_MAX;
-    };
-    let s = v.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let (neg, digits) = match s.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, s.strip_prefix('+').unwrap_or(s)),
-    };
-    let mut n: usize = 0;
-    for c in digits.chars() {
-        let Some(d) = c.to_digit(10) else {
-            break;
-        };
-        n = n.saturating_mul(10).saturating_add(d as usize);
-    }
-    match (neg, NonZeroUsize::new(n)) {
-        (false, Some(n)) => n.min(DEFAULT_MAX),
-        // Zero or below asks for ONE line, not for none.
-        _ => NonZeroUsize::MIN,
-    }
+    crate::line_edit::history_limit(sh.get_var("HISTFILESIZE").as_deref(), DEFAULT_MAX)
 }
 
 /// What `edit` needs of the terminal, gathered rather than reached for.
