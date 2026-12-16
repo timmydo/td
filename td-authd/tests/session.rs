@@ -353,17 +353,21 @@ fn a_hostname_change_is_admitted_by_the_table_then_described_then_saved_once() {
     let fixture = Fixture::new("td");
     let mut session = quiet();
     assert_eq!(Request::decode(&[0x1e]).unwrap(), Request::Hostname);
-    assert_eq!(Request::decode(&[0x1f]).unwrap(), Request::HostnameState);
+    assert_eq!(Request::decode(&[0x1f]).unwrap(), Request::MenuState);
     assert!(Request::decode(&[0x1e, 0]).is_err());
     assert!(Request::decode(&[0x1f, 0]).is_err());
     let unasked = || -> Result<Table, String> { panic!("table read while busy") };
     assert_eq!(session.begin_hostname(unasked).unwrap(), [0x9e, 0]);
     prepare(&mut session);
+    fn settings(session: &mut Session) -> [u8; 3] {
+        let answer = session.answer(Request::MenuState).unwrap();
+        let [tag, queue, denied, 0xaf, 0..=7] = answer.as_slice() else {
+            panic!("invalid menu reply {answer:?}");
+        };
+        [*tag, *queue, *denied]
+    }
     // No intake, as on a live boot: nothing waits.
-    assert_eq!(
-        session.answer(Request::HostnameState).unwrap(),
-        [0x9f, 0, 0]
-    );
+    assert_eq!(settings(&mut session), [0x9f, 0, 0]);
     assert_eq!(
         session.begin_hostname(|| Table::parse(V1)).unwrap(),
         [0x9e, 0]
@@ -377,10 +381,7 @@ fn a_hostname_change_is_admitted_by_the_table_then_described_then_saved_once() {
     let mut first = submit_as(&fixture, intake, "my-laptop", 1000);
     // Counted at admission; the menu's count leaves the waiting one out.
     assert_eq!(fixture.backoff().read().unwrap().count(), 1);
-    assert_eq!(
-        session.answer(Request::HostnameState).unwrap(),
-        [0x9f, 1, 0]
-    );
+    assert_eq!(settings(&mut session), [0x9f, 1, 0]);
     // A table that does not grant the owner refuses before the queue is
     // touched or the backoff written again.
     for table in [
@@ -390,10 +391,7 @@ fn a_hostname_change_is_admitted_by_the_table_then_described_then_saved_once() {
     ] {
         assert_eq!(session.begin_hostname(|| table).unwrap(), [0x9e, 1]);
         assert!(session.operation.is_none());
-        assert_eq!(
-            session.answer(Request::HostnameState).unwrap(),
-            [0x9f, 1, 0]
-        );
+        assert_eq!(settings(&mut session), [0x9f, 1, 0]);
     }
     assert_eq!(fixture.backoff().read().unwrap().count(), 1);
     let answer = session.begin_hostname(|| Table::parse(V1)).unwrap();
@@ -414,10 +412,7 @@ fn a_hostname_change_is_admitted_by_the_table_then_described_then_saved_once() {
     assert_eq!(described.owner(), 1000);
     // Counted once, at admission, and still open.
     assert_eq!(fixture.backoff().read().unwrap().count(), 1);
-    assert_eq!(
-        session.answer(Request::HostnameState).unwrap(),
-        [0x9f, 0, 0]
-    );
+    assert_eq!(settings(&mut session), [0x9f, 0, 0]);
     // The slot is held.
     assert_eq!(session.begin_hostname(unasked).unwrap(), [0x9e, 0]);
     assert_eq!(
@@ -444,10 +439,7 @@ fn a_hostname_change_is_admitted_by_the_table_then_described_then_saved_once() {
     assert_eq!(byte, [0]);
     assert_eq!(fixture.saved(), b"td\n");
     assert_eq!(fixture.backoff().read().unwrap().count(), 1);
-    assert_eq!(
-        session.answer(Request::HostnameState).unwrap(),
-        [0x9f, 0, 1]
-    );
+    assert_eq!(settings(&mut session), [0x9f, 0, 1]);
     // Within the backoff a new request is refused at the intake, which
     // says why.
     let intake = session.hostnames.as_mut().unwrap();
@@ -467,10 +459,7 @@ fn a_hostname_change_is_admitted_by_the_table_then_described_then_saved_once() {
     );
     stranger.read_exact(&mut byte).unwrap();
     assert_eq!(byte, [0]);
-    assert_eq!(
-        session.answer(Request::HostnameState).unwrap(),
-        [0x9f, 0, 2]
-    );
+    assert_eq!(settings(&mut session), [0x9f, 0, 2]);
     // A new request's right key: one commit saves the name and clears the
     // count.
     fixture.lapse();
@@ -494,10 +483,7 @@ fn a_hostname_change_is_admitted_by_the_table_then_described_then_saved_once() {
     assert_eq!(byte, [1]);
     assert_eq!(fixture.saved(), b"my-laptop\n");
     assert_eq!(fixture.backoff().read().unwrap().count(), 0);
-    assert_eq!(
-        session.answer(Request::HostnameState).unwrap(),
-        [0x9f, 0, 0]
-    );
+    assert_eq!(settings(&mut session), [0x9f, 0, 0]);
     // A requester gone before commit: the commit acts on nothing.
     let intake = session.hostnames.as_mut().unwrap();
     let third = submit_as(&fixture, intake, "third", 1000);
@@ -2624,13 +2610,13 @@ fn the_menus_update_admits_by_table_and_reports_its_submission() {
     session.close_with(|_| fixture("cleanup_child")).unwrap();
 }
 
-/// Request `2f`: which of the menu's conditional rows apply, beside any
+/// Request `1f`: which of the menu's conditional rows apply, beside any
 /// operation. With no intake bound nothing waits; bit 2 follows the
 /// selectors, which must name two deployments.
 #[test]
 fn the_menu_state_names_what_waits_and_a_previous_system() {
     use crate::rollback::tests::volume;
-    assert_eq!(Request::decode(&[0x2f]).unwrap(), Request::MenuState);
+    assert!(Request::decode(&[0x2f]).is_err());
     assert!(Request::decode(&[0x2f, 0]).is_err());
     assert!(!Request::MenuState.takes_slot());
     let (a, b) = ("a".repeat(64), "b".repeat(64));

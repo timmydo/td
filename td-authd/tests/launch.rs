@@ -1238,7 +1238,7 @@ fn reap_all(launches: &mut Launches) {
 }
 
 #[test]
-fn a_start_request_that_failed_reads_failed() {
+fn the_idle_menu_heartbeat_reaps_a_failed_start() {
     let generation = "000102030405060708090a0b0c0d0e0f".to_string();
     let mut launches = Launches::with_status(generation.clone(), idle);
     launches.unit.restart("firefox");
@@ -1249,7 +1249,23 @@ fn a_start_request_that_failed_reads_failed() {
             Instant::now(),
         ),
     );
-    reap_all(&mut launches);
+    let mut session =
+        crate::session::Session::new(crate::allocation::Alloc::UNLIMITED, 1000, "tester").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut frame = [0; crate::channel::MAX_MESSAGE];
+    while !launches.supervised.is_empty() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+        let answer = launches
+            .dispatch(
+                &config(),
+                &mut session,
+                request(&[0x1f]).unwrap(),
+                &mut frame,
+            )
+            .unwrap();
+        assert!(matches!(answer.as_ref(), [0x9f, 0, 0, 0xaf, 0 | 4]));
+    }
     assert_eq!(
         launches
             .answer(&config(), Request::UnitState("firefox".into()))

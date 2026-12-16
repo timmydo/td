@@ -447,7 +447,7 @@ impl Intake {
         Ok(captured)
     }
     /// Whether an acknowledged update waits for `I`, its requester alive:
-    /// the menu's `I` row (`2f`), after the session's tick. Changes nothing.
+    /// the menu's `I` row (`1f`), after the session's tick. Changes nothing.
     pub fn waiting(&self) -> bool {
         self.pending.as_ref().is_some_and(|pending| {
             pending.acknowledged

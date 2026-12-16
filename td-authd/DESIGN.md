@@ -3536,7 +3536,7 @@ admits a write. `applications/privilege-separation.md#the-v1-operations`
 says what `deploy-rollback`, `set-hostname` and `deploy-publish` are
 and why; `td-compositor/DESIGN.md`, "Elevation consent", says which
 presses confirm. At `10` and above the private channel routes requests
-`10` to `21`, `25`, `26`, `28` to `2b` and `2d` to `2f` to the secret
+`10` to `21`, `25`, `26`, `28` to `2b`, `2d` and `2e` to the secret
 session, and `22` to `24`, `27`, `2c` and `30` to their own handlers,
 and refuses the rest; `20` is the storage operations' ("Login keys and
 session lock", amendment 10).
@@ -3604,8 +3604,15 @@ first, so a consumed nonce is never reused, even when the operation then
 fails. Escape, expiry or, for a hostname, requester loss before commit
 cancels without acting.
 
-`1f`, which takes no operand and holds no slot, answers `9f`, the
-hostname intake's queue byte and its backoff count: `00` when nothing
+`1f` takes no operand and holds no slot. Its five-byte answer combines
+the settings prefix `9f QUEUE COUNT` and the row suffix `af FLAGS`.
+The compositor validates both before publishing either. Each request
+advances launch housekeeping and runs one session tick before reading
+the menu state. This is the idle heartbeat. Explicit `03` remains
+available during suspend preparation. The paired image ships both
+ends together under TDLA003. The standalone `2f` is refused.
+
+The hostname intake's queue byte is `00` when nothing
 waits and `01` when an admitted request does, each followed by the count
 of consecutive requests that ended unapproved, 255 when it is larger,
 which leaves out the one admitted and not yet ended; or `02 00` while
@@ -3638,18 +3645,15 @@ finished one nobody asked after is dropped at the next `2e 00`, and
 generation teardown reaps one still running. Root cannot observe the
 `U` press: it trusts the paired compositor for it, as for Enter.
 
-`2f`, which takes no operand and holds no slot, answers `af` and a flag
-byte for the attention menu's conditional rows: bit 0 while an
+The `af` suffix carries a flag byte for the attention menu's
+conditional rows. Bit 0 is set while an
 acknowledged installation waits for `I`, its requester alive; bit 1
 while an acknowledged, complete credential write waits for `W`; bit 2
 while the selectors name two deployments, read as rollback's admission
 reads them. No bit consults the principal table, the login state or a
 setup in progress, so a row can show for a request its key will see
-refused. Like `1f` it runs the session's tick first, then reads the
-intakes without changing them, and it selects, captures and grants
-nothing: each selection checks again. The compositor asks it
-after `1f` on each turn of its authority worker. Request `30` is
-unassigned.
+refused. Reading the flags leaves the intakes unchanged and grants
+nothing. Each selection checks again.
 
 **Principal table.** `elevation.rs` reads it at each `1d`, `1e` and
 `2e 00`, at each request 19 on an installed system, and at each hostname

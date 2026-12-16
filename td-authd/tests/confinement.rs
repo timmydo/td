@@ -729,7 +729,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert_eq!(rename.matches("places.backoff.admitted(").count(), 1);
     assert_eq!(rename.matches("self.unwritten = None;").count(), 1);
     // A failed write is sticky: `1f` answers 02 while one stands.
-    assert!(rename.contains("            _ => vec![0x9f, 2, 0],"));
+    assert!(rename.contains("            _ => [0x9f, 2, 0],"));
     assert_eq!(rename.matches("Command::new(").count(), 5);
     assert!(rename.contains(
         "            command\n                .arg(\"submit\")\n                .args(crate::consent::admin_update_words(*source, *reboot));\n            // The client's own exchange with the service is bounded inside\n            // this: two seconds to send, ten to answer.\n            self.helper = Some(Inspection::printing(command, 511, ADMIN_SUBMIT)?);"
@@ -1991,21 +1991,21 @@ const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 
 const CACHE_FINGERPRINT: u64 = 0x9088d4cbbbc3ec2d;
 const SOFTWARE_FINGERPRINT: u64 = 0xd11a11dc2d125b1b;
-const LAUNCH_FINGERPRINT: u64 = 0x07d37fc369aaaa6c;
+const LAUNCH_FINGERPRINT: u64 = 0x35100ede250aaf35;
 const MAIN_FINGERPRINT: u64 = 0xb93f88cbd76383db;
 const STDERR_TAIL_FINGERPRINT: u64 = 0xbdb65e9deb0791c8;
-const SESSION_FINGERPRINT: u64 = 0x7e248d866bef1ad4;
+const SESSION_FINGERPRINT: u64 = 0x8f74dabd5278612c;
 
 const INTAKE_RAW_FINGERPRINT: u64 = 0x320c8b6ddbfe29af;
-const INTAKE_FINGERPRINT: u64 = 0xca50da9225e5e54e;
+const INTAKE_FINGERPRINT: u64 = 0x813bb7bfe5917313;
 const WRITE_REQUEST_FINGERPRINT: u64 = 0x368ac6e54431d9ce;
 
-const INSTALLATION_FINGERPRINT: u64 = 0xfaa09d0fcd131ee5;
+const INSTALLATION_FINGERPRINT: u64 = 0x699af1916bc94644;
 const SHARED_LOGIN_TIER_FINGERPRINT: u64 = 0xb0d5ccf021f64f9d;
 const SHARED_MEMORY_FINGERPRINT: u64 = 0xe860c6bf21db03b0;
 const ROLLBACK_FINGERPRINT: u64 = 0xf96a32041165e345;
 const ELEVATION_FINGERPRINT: u64 = 0x293654d2125dd0a7;
-const SET_HOSTNAME_FINGERPRINT: u64 = 0xabd5973fb6b28ecb;
+const SET_HOSTNAME_FINGERPRINT: u64 = 0xe1d4d1ca01a19cb1;
 const BACKOFF_FINGERPRINT: u64 = 0x44907b8671cafe6b;
 const SHARED_SAVED_FINGERPRINT: u64 = 0x181983faf45559fa;
 const REVOCATION_FINGERPRINT: u64 = 0x65addeaec2b8d9eb;

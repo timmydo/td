@@ -1434,7 +1434,7 @@ mod confinement {
     const SYS: &str = include_str!("sys.rs");
     const SCM: &str = include_str!("../../td-secret/src/scm.rs");
     const DRM: &str = include_str!("drm.rs");
-    const AUTHORITY_FINGERPRINT: u64 = 0xc726bee595f90a05;
+    const AUTHORITY_FINGERPRINT: u64 = 0xd4d669813dfd0f06;
     const AUTH_SYS_FINGERPRINT: u64 = 0x586a2f9a37d9bcee;
     const AUTH_CHANNEL_FINGERPRINT: u64 = 0xdf20e4130b2d96e2;
     const AUTHORITY: &str = include_str!("authority.rs");

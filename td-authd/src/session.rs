@@ -50,7 +50,7 @@ const CLEANUP_TIME: Duration = Duration::from_secs(2);
 /// as for the settings intake's approved update.
 const UPDATE_SUBMIT: Duration = Duration::from_secs(15);
 
-/// A two-byte answer, `2e`'s `ae` and `2f`'s `af`: one allocation site.
+/// A two-byte update answer.
 fn short_reply(code: u8, byte: u8) -> Vec<u8> {
     vec![code, byte]
 }
@@ -89,8 +89,8 @@ pub(crate) enum Request {
     Rollback,
     /// `1e`: the queued hostname change.
     Hostname,
-    /// `1f`: whether a hostname change waits, and the intake's backoff.
-    HostnameState,
+    /// `1f`: settings queue, denial count and conditional menu rows.
+    MenuState,
     Power(crate::consent::Power),
     Suspend {
         locked: bool,
@@ -102,8 +102,6 @@ pub(crate) enum Request {
     Update,
     /// `2e 01`: whether that update's submission finished.
     UpdateStatus,
-    /// `2f`: which of the menu's conditional rows apply.
-    MenuState,
 }
 
 impl Request {
@@ -139,14 +137,13 @@ impl Request {
             [0x1a] => Ok(Self::LoginState),
             [0x1d] => Ok(Self::Rollback),
             [0x1e] => Ok(Self::Hostname),
-            [0x1f] => Ok(Self::HostnameState),
+            [0x1f] => Ok(Self::MenuState),
             [0x25, locked @ 0..=1] => Ok(Self::Suspend {
                 locked: *locked == 1,
             }),
             [0x26] => Ok(Self::SuspendStatus),
             [0x2e, 0] => Ok(Self::Update),
             [0x2e, 1] => Ok(Self::UpdateStatus),
-            [0x2f] => Ok(Self::MenuState),
             [0x21, choice] => Ok(Self::Power(crate::consent::Power::decode(*choice)?)),
             [0x12, 1] => Ok(Self::Begin(Role::Primary)),
             [0x12, 2] => Ok(Self::Begin(Role::Recovery)),
@@ -561,18 +558,15 @@ impl Session {
                 self.tick()?;
                 self.update_status()
             }
-            // Beside any operation: the menu's rows read it.
+            // One tick keeps all menu rows current without taking a slot.
             Request::MenuState => {
                 self.tick()?;
-                Ok(self.menu_state(Path::new(crate::login_tier::VOLUME)))
-            }
-            // Beside any operation: the menu's row reads it.
-            Request::HostnameState => {
-                self.tick()?;
-                Ok(self
+                let [tag, queue, denied] = self
                     .hostnames
                     .as_mut()
-                    .map_or_else(|| vec![0x9f, 0, 0], |intake| intake.state()))
+                    .map_or([0x9f, 0, 0], |intake| intake.state());
+                let [rows, flags] = self.menu_state(Path::new(crate::login_tier::VOLUME));
+                Ok(vec![tag, queue, denied, rows, flags])
             }
             // Beside any operation, which it neither needs nor takes. Only
             // a live boot binds the setup intake. The generation's first
@@ -802,11 +796,11 @@ impl Session {
         }
     }
 
-    /// `2f`: `af` and a flag byte, bit 0 an installation waits for `I`,
+    /// Suffix of `1f`, `af` and a flag byte, bit 0 an installation waits for `I`,
     /// bit 1 a credential write waits for `W`, bit 2 the selectors name a
     /// previous system for `B`. It grants nothing: each selection checks
     /// again. The caller ticks first; reading the intakes changes neither.
-    fn menu_state(&self, volume: &Path) -> Vec<u8> {
+    fn menu_state(&self, volume: &Path) -> [u8; 2] {
         let install = self
             .installations
             .as_ref()
@@ -816,10 +810,10 @@ impl Session {
             .as_ref()
             .is_some_and(crate::secret_intake::Intake::waiting);
         let previous = crate::rollback::Selectors::read(volume).is_ok();
-        short_reply(
+        [
             0xaf,
             u8::from(install) | u8::from(write) << 1 | u8::from(previous) << 2,
-        )
+        ]
     }
 
     /// `2e 01`: `ae 00` while `td-admin submit` runs, `ae 04` once it

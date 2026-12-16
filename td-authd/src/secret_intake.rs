@@ -354,7 +354,7 @@ impl Intake {
     }
 
     /// Whether an acknowledged, complete write waits for `W`, its
-    /// requester alive: the menu's `W` row (`2f`), after the session's
+    /// requester alive: the menu's `W` row (`1f`), after the session's
     /// tick. Changes nothing.
     pub fn waiting(&self) -> bool {
         self.pending.as_ref().is_some_and(|pending| {

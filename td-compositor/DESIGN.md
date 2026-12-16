@@ -7376,8 +7376,9 @@ carries a one-slot reply the worker answers once, without waiting,
 whether or not the control thread still listens.
 The worker serializes starts and polls one retained handle per loop iteration.
 It waits at most 250 ms for a new request before polling; sustained launches
-can poll sooner, and each wire exchange spends its bounded deadline. It sends
-a heartbeat when no handle remains. Sixteen retained handles bound
+can poll sooner, and each wire exchange spends its bounded deadline.
+With no handle the regular `1f` menu query is the heartbeat. Root also
+advances launch housekeeping on that query. Sixteen retained handles bound
 its table. Completed handles retire exactly once, reused/nonmonotonic handles
 and malformed responses fail the generation, and capacity/spawn failures are
 reported without retry. A send failure may follow delivery and is never
@@ -7508,17 +7509,18 @@ packed 36 pixels apart from 312 on 1280x800 (title at 276): `W` while a
 credential write waits, `I` while an installation waits, `B` while the
 selectors name a previous system, and `H` while a settings change waits,
 a request went unapproved or the intake refuses. The others always
-show. The first three come from root's `2f` answer (td-authd/DESIGN.md,
-"Elevation operations"), which the authority worker asks after `1f` on
-each turn and keeps beside it; until its first answer, and in the
-direct profile, `W`, `I` and `B` show. The menu reads both as it opens
-and keeps them for that lifetime. Only the drawing follows them: a
+show. The first three come from the `af FLAGS` suffix of root's
+five-byte `1f` answer (td-authd/DESIGN.md, "Elevation operations").
+The worker asks once each turn and validates the `9f QUEUE COUNT`
+prefix and suffix together before publishing. Until its first answer,
+and in the direct profile, `W`, `I` and `B` show. The menu reads the
+answer as it opens and keeps it for that lifetime. Only the drawing follows it: a
 hidden row's key still asks root, which says when nothing waits, so an
 answer a turn behind hides a row but never refuses a request that just
 arrived. With every row shown the twelve are 410 pixels tall at double
 scale, start at 176 on 800x600 and close to a 17-pixel pitch from 0 on
-320x200; any `af` answer other than `af` and a flag byte of bits 0 to 2
-ends the paired generation.
+320x200. A malformed `af` suffix or any flag outside bits 0 to 2 ends
+the paired generation.
 
 **The update key.** A fresh physical `U` on the menu, under the menu's
 rules, selects trusted main's update with no prompt and no Enter

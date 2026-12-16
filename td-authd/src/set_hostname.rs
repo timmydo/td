@@ -573,7 +573,7 @@ impl Intake {
     /// then the count of requests that ended unapproved, at most 255, which
     /// leaves out the one admitted and not yet ended. A backoff that could
     /// not be read is read again first.
-    pub fn state(&mut self) -> Vec<u8> {
+    pub fn state(&mut self) -> [u8; 3] {
         if self.status.entry.is_err() {
             self.status.entry = self.places.backoff.read();
         }
@@ -585,12 +585,12 @@ impl Intake {
             .as_ref()
             .is_some_and(|pending| pending.name.is_some());
         match (&self.status.entry, &self.status.unwritten) {
-            (Ok(entry), None) => vec![
+            (Ok(entry), None) => [
                 0x9f,
                 u8::from(waiting),
                 u8::try_from(entry.count().saturating_sub(u32::from(open))).unwrap_or(u8::MAX),
             ],
-            _ => vec![0x9f, 2, 0],
+            _ => [0x9f, 2, 0],
         }
     }
 

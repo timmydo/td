@@ -144,6 +144,11 @@ fn peer(denied: bool, placement_denied: bool) {
     assert_eq!(connection.receive().unwrap(), [0x80]);
     connection.send(&[3]).unwrap();
     assert_eq!(connection.receive().unwrap(), [0x83]);
+    connection.send(&[0x1f]).unwrap();
+    assert!(matches!(
+        connection.receive().unwrap().as_slice(),
+        [0x9f, 0, 0, 0xaf, 0 | 4]
+    ));
     connection.send(&[1]).unwrap();
     let started = connection.receive().unwrap();
     assert_eq!(started, [0x81, 0, 0, 0, 0, 0, 0, 0, 1]);

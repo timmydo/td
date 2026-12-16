@@ -334,7 +334,7 @@ fn real_transport_admits_only_one_bounded_descriptor_free_frame() {
     client.read_exact(&mut greeting).unwrap();
 }
 
-/// The menu's `I` row (`2f`): an acknowledged update waits until it is
+/// The menu's `I` row (`1f`): an acknowledged update waits until it is
 /// selected or its requester leaves, and asking selects nothing.
 #[test]
 fn a_queued_update_waits_until_selected_or_its_requester_leaves() {
@@ -347,7 +347,7 @@ fn a_queued_update_waits_until_selected_or_its_requester_leaves() {
     intake.finish(false);
     assert!(!intake.waiting());
     // A requester that breaks the protocol: the intake's tick, which the
-    // session runs before `2f`, drops it.
+    // session runs before `1f`, drops it.
     let fixture = Fixture::new();
     let (mut intake, mut client) = queued(&fixture);
     client.write_all(&[0]).unwrap();

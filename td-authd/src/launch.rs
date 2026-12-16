@@ -992,7 +992,7 @@ fn request(bytes: &[u8]) -> Result<Request, String> {
             Ok(Request::Poll(handle))
         }
         [3] => Ok(Request::Heartbeat),
-        [0x10..=0x21 | 0x25 | 0x26 | 0x28..=0x2b | 0x2d..=0x2f, ..] => {
+        [0x10..=0x21 | 0x25 | 0x26 | 0x28..=0x2b | 0x2d..=0x2e, ..] => {
             Ok(Request::Secret(crate::session::Request::decode(bytes)?))
         }
         [0x24, operands @ ..] => Ok(Request::Software(crate::software::Request::decode(
@@ -1164,12 +1164,7 @@ impl Launches {
             .is_some())
     }
 
-    fn answer_into<'a>(
-        &mut self,
-        config: &Config,
-        request: Request,
-        frame: &'a mut ReplyFrame,
-    ) -> Result<Cow<'a, [u8]>, String> {
+    fn advance(&mut self) {
         self.reap_supervised();
         if self
             .stopping
@@ -1186,6 +1181,37 @@ impl Launches {
         }
         self.unit.advance();
         self.software.advance();
+    }
+
+    fn dispatch<'a>(
+        &mut self,
+        config: &Config,
+        secrets: &mut crate::session::Session,
+        request: Request,
+        frame: &'a mut ReplyFrame,
+    ) -> Result<Cow<'a, [u8]>, String> {
+        match request {
+            Request::Secret(request) => {
+                // The menu poll also serves as the idle launch heartbeat.
+                if request == crate::session::Request::MenuState {
+                    self.advance();
+                }
+                Ok(Cow::Owned(secrets.answer(request)?))
+            }
+            request => {
+                secrets.tick()?;
+                self.answer_into(config, request, frame)
+            }
+        }
+    }
+
+    fn answer_into<'a>(
+        &mut self,
+        config: &Config,
+        request: Request,
+        frame: &'a mut ReplyFrame,
+    ) -> Result<Cow<'a, [u8]>, String> {
+        self.advance();
         match request {
             Request::ForceQuit {
                 pid,
@@ -1379,14 +1405,7 @@ pub(crate) fn serve(mut channel: Channel, config: Config) -> Result<(), String> 
             let decoded = request(&bytes);
             // A PIN request's bytes live on only in its clearing owner.
             bytes.fill(0);
-            let request = decoded?;
-            let answer = match request {
-                Request::Secret(request) => Cow::Owned(secrets.answer(request)?),
-                request => {
-                    secrets.tick()?;
-                    launches.answer_into(&config, request, &mut frame)?
-                }
-            };
+            let answer = launches.dispatch(&config, &mut secrets, decoded?, &mut frame)?;
             channel.send(&answer).map_err(|e| e.to_string())?;
         }
     })();
@@ -1456,7 +1475,7 @@ fn enrollment_dispatch_reaches_the_secret_decoder() -> Result<(), String> {
     );
     assert_eq!(
         request(&[0x1f])?,
-        Request::Secret(crate::session::Request::HostnameState)
+        Request::Secret(crate::session::Request::MenuState)
     );
     assert_eq!(
         request(&[0x20, 1])?,
@@ -1557,10 +1576,7 @@ fn enrollment_dispatch_reaches_the_secret_decoder() -> Result<(), String> {
         request(&[0x2e, 1])?,
         Request::Secret(crate::session::Request::UpdateStatus)
     );
-    assert_eq!(
-        request(&[0x2f])?,
-        Request::Secret(crate::session::Request::MenuState)
-    );
+    assert!(request(&[0x2f]).is_err());
     for bad in [
         &[0x2e][..],
         &[0x2e, 2],

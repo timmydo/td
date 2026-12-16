@@ -1121,7 +1121,7 @@ pub(crate) enum Queue {
 
 /// Root's `9f` answer, which the attention menu's `H` row shows: the queue
 /// and the intake's consecutive unapproved requests; and its `af`, which of
-/// the menu's other conditional rows apply (td-authd/DESIGN.md, `2f`).
+/// the menu's other conditional rows apply (td-authd/DESIGN.md, `1f`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct HostnameIntake {
     queue: Queue,
@@ -1217,10 +1217,11 @@ impl Hostnames {
         Ok(())
     }
 
-    /// Asks root's `1f` and `2f` and keeps the answers.
+    /// Validate both parts of the menu heartbeat before publishing either.
     fn follow(&self, wire: &mut impl Exchange) -> Result<(), String> {
-        let intake = HostnameIntake::decode(&wire.exchange(&[0x1f])?)?;
-        self.set(intake.with_rows(&wire.exchange(&[0x2f])?)?);
+        let reply = wire.exchange(&[0x1f])?;
+        let (settings, rows) = reply.split_at_checked(3).ok_or("short menu reply")?;
+        self.set(HostnameIntake::decode(settings)?.with_rows(rows)?);
         Ok(())
     }
 }
@@ -1784,9 +1785,7 @@ impl Processes {
 
     fn poll(&mut self, wire: &mut impl Exchange) -> Result<Option<&'static str>, String> {
         let Some(handle) = self.handles.pop_front() else {
-            if wire.exchange(&[3])? != [0x83] {
-                return Err("invalid program authority heartbeat".into());
-            }
+            // The unconditional menu query also advances launch state.
             return Ok(None);
         };
         let mut request = [0u8; 9];
@@ -2685,7 +2684,6 @@ mod tests {
             vec![0x82, 0],
             vec![0x82, 2],
             vec![0x82, 1],
-            vec![0x83],
         ]);
         assert_eq!(p.start(&mut w, Program::Home).unwrap(), None);
         assert_eq!(p.start(&mut w, Program::Task).unwrap(), None);
@@ -2698,7 +2696,7 @@ mod tests {
         assert_eq!(w.requests[2], [2, 0, 0, 0, 0, 0, 0, 0, 1]);
         assert_eq!(w.requests[3], [2, 0, 0, 0, 0, 0, 0, 0, 3]);
         assert_eq!(w.requests[4], w.requests[2]);
-        assert_eq!(w.requests[5], [3]);
+        assert_eq!(w.requests.len(), 5);
     }
 
     #[test]
@@ -2772,7 +2770,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_status_and_heartbeat_answers_are_fatal() {
+    fn malformed_status_answers_are_fatal() {
         for status in [
             vec![],
             vec![0x82],
@@ -2784,9 +2782,6 @@ mod tests {
             let mut wire = wire(vec![handle(1), status]);
             processes.start(&mut wire, Program::Home).unwrap();
             assert!(processes.poll(&mut wire).is_err());
-        }
-        for status in [vec![], vec![0x83, 0], vec![0x82, 1]] {
-            assert!(Processes::new().poll(&mut wire(vec![status])).is_err());
         }
         for response in [vec![0xff, 1], vec![0xff, 2]] {
             let mut processes = Processes::new();
@@ -2845,8 +2840,35 @@ mod tests {
         assert_eq!(application.outcome().sent, 6);
     }
 
-    /// A watched launch's turn: the start, the heartbeat, the hostname
-    /// intake, then `0f`, whose answer is kept for the start just sent.
+    #[test]
+    fn one_menu_exchange_per_idle_turn_and_no_partial_publication() {
+        let (send, receive) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let mut script = wire(vec![vec![0x9f, 1, 2, 0xaf, 5], vec![0x9f, 0, 0, 0xaf, 8]]);
+        let hostnames = Hostnames::default();
+        let result = worker(
+            &mut script,
+            receive,
+            idle(),
+            LoginPoll::new(Login::default()),
+            (
+                hostnames.clone(),
+                Application::default(),
+                Installed::default(),
+            ),
+        );
+        drop(send);
+        assert_eq!(result, Err("invalid menu state answer".into()));
+        assert_eq!(script.requests, [vec![0x1f], vec![0x1f]]);
+        assert_eq!(
+            hostnames.current(),
+            HostnameIntake::decode(&[0x9f, 1, 2])
+                .unwrap()
+                .with_rows(&[0xaf, 5])
+                .unwrap()
+        );
+    }
+
+    /// A watched launch asks for menu state before the unit status.
     #[test]
     fn a_watched_worker_asks_the_unit_state_after_its_start() {
         struct Shared(std::rc::Rc<std::cell::RefCell<Wire>>);
@@ -2860,9 +2882,7 @@ mod tests {
         }
         let script = std::rc::Rc::new(std::cell::RefCell::new(wire(vec![
             vec![0x84],
-            vec![0x83],
-            vec![0x9f, 0, 0],
-            vec![0xaf, 0],
+            vec![0x9f, 0, 0, 0xaf, 0],
             vec![0x85, 2],
         ])));
         let application = Application::default();
@@ -2886,13 +2906,7 @@ mod tests {
         .is_err());
         assert_eq!(
             script.borrow().requests,
-            [
-                b"\x0dfirefox".to_vec(),
-                vec![3],
-                vec![0x1f],
-                vec![0x2f],
-                b"\x0ffirefox".to_vec()
-            ]
+            [b"\x0dfirefox".to_vec(), vec![0x1f], b"\x0ffirefox".to_vec()]
         );
         assert_eq!(
             application.outcome(),
@@ -2985,7 +2999,7 @@ mod tests {
         assert_eq!(calls.get(), 1);
     }
 
-    /// Root's `9f` answer, exactly: the queue, then the count, which is
+    /// The `9f` prefix carries the queue and the count, which is
     /// `00` while the intake refuses. The worker asks `1f` after each turn
     /// and keeps the answer for the menu.
     #[test]
@@ -3003,18 +3017,24 @@ mod tests {
             assert!(intake.install() && intake.write() && intake.previous());
             assert_eq!(intake.settings(), queue != Queue::Empty || denied != 0);
             let hostnames = Hostnames::default();
-            let mut wire = wire(vec![answer, vec![0xaf, 5]]);
+            let mut wire = wire(vec![[answer, vec![0xaf, 5]].concat()]);
             hostnames.follow(&mut wire).unwrap();
-            assert_eq!(wire.requests, [vec![0x1f], vec![0x2f]]);
+            assert_eq!(wire.requests, [vec![0x1f]]);
             let followed = hostnames.current();
             assert_eq!(followed, intake.with_rows(&[0xaf, 5]).unwrap());
             assert!(followed.install() && !followed.write() && followed.previous());
         }
-        for answer in [vec![0xaf], vec![0xaf, 8], vec![0xaf, 0, 0], vec![0x9f, 0]] {
+        for answer in [
+            vec![],
+            vec![0xaf],
+            vec![0xaf, 8],
+            vec![0xaf, 0, 0],
+            vec![0x9f, 0],
+        ] {
             assert!(HostnameIntake::default().with_rows(&answer).is_err());
             let hostnames = Hostnames::default();
             assert!(hostnames
-                .follow(&mut wire(vec![vec![0x9f, 0, 0], answer]))
+                .follow(&mut wire(vec![[vec![0x9f, 0, 0], answer].concat()]))
                 .is_err());
         }
         for answer in [
@@ -3028,7 +3048,9 @@ mod tests {
         ] {
             assert!(HostnameIntake::decode(&answer).is_err(), "{answer:?}");
             let hostnames = Hostnames::default();
-            assert!(hostnames.follow(&mut wire(vec![answer])).is_err());
+            assert!(hostnames
+                .follow(&mut wire(vec![[answer, vec![0xaf, 0]].concat()]))
+                .is_err());
             assert_eq!(hostnames.current(), HostnameIntake::default());
         }
         assert_eq!(
@@ -3178,9 +3200,7 @@ mod tests {
         let mut script = wire(vec![
             vec![0x84],
             vec![0x86],
-            vec![0x83],
-            vec![0x9f, 0, 0],
-            vec![0xaf, 0],
+            vec![0x9f, 0, 0, 0xaf, 0],
             b"\x88\x00".to_vec(),
         ]);
         assert!(worker(
@@ -3403,13 +3423,7 @@ checked=never\nrefused=none\nprogress=none\n";
             .try_send(Work::Supervised(Supervised::Start("mail".into())))
             .is_ok());
         drop(send);
-        let mut script = wire(vec![
-            vec![0x84],
-            vec![0x86],
-            vec![0x83],
-            vec![0x9f, 0, 0],
-            vec![0xaf, 0],
-        ]);
+        let mut script = wire(vec![vec![0x84], vec![0x86], vec![0x9f, 0, 0, 0xaf, 0]]);
         assert!(worker(
             &mut script,
             receive,
@@ -3428,9 +3442,7 @@ checked=never\nrefused=none\nprogress=none\n";
             [
                 b"\x0dmail".to_vec(),
                 b"\x24\x01firefox".to_vec(),
-                vec![3],
-                vec![0x1f],
-                vec![0x2f]
+                vec![0x1f]
             ]
         );
         // A malformed answer ends the generation.
@@ -3857,14 +3869,14 @@ checked=never\nrefused=none\nprogress=none\n";
         let (_, asked, answer) = run(vec![
             page(2, 7, b"\x00\x00\x01a"),
             page(2, 8, b"\x01\x00\x01c"),
-            vec![0x83],
+            vec![0x9f, 0, 0, 0xaf, 0],
         ]);
         assert_eq!(answer, Some(GrantAnswer::Moved));
         assert!(asked > 3, "the worker stopped after a moved listing");
-        let (_, asked, answer) = run(vec![b"\x8bno".to_vec(), vec![0x83]]);
+        let (_, asked, answer) = run(vec![b"\x8bno".to_vec(), vec![0x9f, 0, 0, 0xaf, 0]]);
         assert_eq!(answer, Some(GrantAnswer::Refused("no".into())));
         assert!(asked > 2, "the worker stopped after a refusal");
-        let (error, asked, answer) = run(vec![vec![0x8a, 0], vec![0x83]]);
+        let (error, asked, answer) = run(vec![vec![0x8a, 0], vec![0x9f, 0, 0, 0xaf, 0]]);
         assert!(error.contains("invalid grant request answer"), "{error}");
         assert_eq!((asked, answer), (2, None));
     }
@@ -3888,13 +3900,7 @@ checked=never\nrefused=none\nprogress=none\n";
             .try_send(Work::Supervised(Supervised::Start("mail".into())))
             .is_ok());
         drop(send);
-        let mut script = wire(vec![
-            vec![0x84],
-            vec![0x8a, 3],
-            vec![0x83],
-            vec![0x9f, 0, 0],
-            vec![0xaf, 0],
-        ]);
+        let mut script = wire(vec![vec![0x84], vec![0x8a, 3], vec![0x9f, 0, 0, 0xaf, 0]]);
         assert!(worker(
             &mut script,
             receive,
