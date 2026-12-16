@@ -10,11 +10,11 @@
     field(scope,"close",()=>native("close"));
     field(scope,"postMessage",function(value,transfer=undefined) {
         if(!arguments.length) throw new Bad("Expected a message");
-        native("post",codec.encode(value,transfer,x=>x!==scope));
+        codec.post(value,transfer,x=>x!==scope,wire=>native("post",wire));
     });
     return wire=>{
         const callback=scope.onmessage;
         if(typeof callback==="function")
-            apply(callback,scope,[{type:"message",data:codec.decode(wire),target:scope}]);
+            apply(callback,scope,[{type:"message",data:codec.decode(wire,true),target:scope}]);
     };
 })

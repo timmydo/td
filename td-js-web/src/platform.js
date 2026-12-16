@@ -1629,7 +1629,7 @@
             define(e,"name",{__proto__:null,value:"DataCloneError",configurable:true});
             throw e;
         }
-        function clone(value) {
+        function clone(value,moves=undefined) {
             const seen=new Table(), stack=nullArray([],null);
             let work=0;
             function charge() {
@@ -1653,7 +1653,7 @@
                 else if(kind==="buffer") {
                     const src=new bytes(x);
                     out=(new bytes(apply(length,src,[])));
-                    apply(copy,out,[src]);
+                    if(!moves || !apply(get,moves.selected,[x])) apply(copy,out,[src]);
                     out=apply(backing,out,[]);
                 } else if(kind==="view") {
                     out=new view(buffer(data,x),apply(start,x,[]),apply(size,x,[]));
@@ -1700,6 +1700,7 @@
                                     writable:true,configurable:true});
                 }
             }
+            if(moves) moves.finish(seen);
             return result;
         }
         const api={
@@ -1708,8 +1709,7 @@
                 if(options!=null && typeof options!=="object" && typeof options!=="function")
                     throw new BadReceiver("Expected clone options");
                 const list=options==null?undefined:options.transfer;
-                if(list!==undefined) for(const entry of list) refuse();
-                return clone(value);
+                return clone(value,list===undefined?undefined:codec.transfers(list));
             }
         };
         define(window,"structuredClone",{value:api.structuredClone,enumerable:true,
@@ -1941,7 +1941,7 @@
             postMessage(value,transfer=undefined) {
                 const id=workerId(this);
                 if(!arguments.length) throw new BadReceiver("Expected a message");
-                native("worker","post",id,codec.encode(value,transfer,dataRecord));
+                codec.post(value,transfer,dataRecord,wire=>native("worker","post",id,wire));
             }
             terminate() {
                 const id=workerId(this);
@@ -1959,7 +1959,7 @@
             const target=apply(get,targets,[id]);
             const message=typeof wire==="string";
             const event=new Event(message?"message":"error");
-            if(message) constant(event,"data",codec.decode(wire));
+            if(message) constant(event,"data",codec.decode(wire,true));
             else apply(erase,targets,[id]);
             return dispatch(target,event,true);
         };

@@ -824,10 +824,16 @@ members before walking them. An explicit work list bounds traversal
 to 65,536 value visits and collection entries together, under the
 ordinary script budget. The native brand check never invokes a proxy.
 
+The transfer option accepts up to 4,096 distinct mutable fixed
+ArrayBuffers. After getters have run, recheck the entire list, copy
+the final bytes of reachable transfers and detach all listed sources,
+including unreferenced ones. Transfers preserve observable ownership
+by copying within the ordinary allocation and execution limits.
+
 Functions, proxies, registered DOM nodes, other unsupported classes,
-nonempty transfer lists and excess visits raise an Error named
-DataCloneError. The binding implements neither DOMException nor
-transfers. An ordinary wrapper from another installer whose prototype
+invalid transfer entries and excess visits raise an Error named
+DataCloneError. There is no DOMException.
+An ordinary wrapper from another installer whose prototype
 was replaced with Object.prototype or null may copy as a record.
 Only enumerable fields copy, never its private state. Dropping
 the last copy releases its graph to ordinary GC.
@@ -871,12 +877,17 @@ checks within a running slice.
 Worker is an EventTarget with onmessage and onerror. Page listeners
 receive trusted Events with a read-only data field for messages.
 The worker's onmessage receives a record with type, target and data.
-There are no MessagePorts or transfer arguments. Each postMessage
-snapshots primitives except symbols, plain records and arrays. It
+There are no MessagePorts. Each postMessage snapshots primitives
+except symbols, plain records, arrays, fixed mutable ArrayBuffers
+and views. Either an iterable list or a transfer option moves buffers
+as in structuredClone. Detach only after queue admission. The worker
+codec uses one UTF-16 code unit per byte before JSON escaping, with
+each view naming its buffer by graph index. IndexedDB still uses the
+record and array subset. Each postMessage
 preserves cycles, aliases, sparse indices and own enumerable string
 fields as in “Cloning data”. Only a private JSON representation of
 this graph crosses the heap boundary. The encoder limits visits to
-4,096 and strings and keys together to 262,144 UTF-16 units. Each
+4,096 and strings, bytes and keys together to 262,144 UTF-16 units. Each
 direction holds at most 32 FIFO messages and 1 MiB per worker,
 at most 256 KiB per encoded message. Unsupported data and transfers
 throw DataCloneError. Queue and wire limits throw RangeError.

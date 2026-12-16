@@ -32,6 +32,59 @@ fn cloning_tracks_cycles_holes_and_shared_data_without_calling_setters() {
 }
 
 #[test]
+fn transfers_commit_only_after_serializing_the_whole_graph() {
+    let mut p = page("<body>", false);
+    run(
+        &mut p,
+        r#"
+        const a=new ArrayBuffer(8), b=new ArrayBuffer(8), v=new Uint8Array(a);
+        const bad=transfer=>{try{structuredClone(1,{transfer});throw 1}catch(e){if(e.name!=="DataCloneError")throw e}};
+    "#,
+    );
+    run(
+        &mut p,
+        r#"
+        bad([a,b,a]);bad([a,v]);bad([a,new ArrayBuffer(1,{maxByteLength:2})]);
+    "#,
+    );
+    run(
+        &mut p,
+        r#"
+        try{structuredClone([a,()=>1],{transfer:[a,b]});throw 2}catch(e){if(e.name!=="DataCloneError")throw e}
+        if(a.detached || b.detached)throw 3;
+    "#,
+    );
+    run(
+        &mut p,
+        r#"
+        const unused=new ArrayBuffer(1);
+        const result=structuredClone({v,a,get late(){v[1]=231;return v}},{transfer:[a,unused]});
+    "#,
+    );
+    run(
+        &mut p,
+        r#"
+        if(!a.detached || !unused.detached || v.length || result.a!==result.v.buffer ||
+           result.v!==result.late || result.v[1]!==231)throw 4;
+    "#,
+    );
+    run(
+        &mut p,
+        r#"
+        bad([b,a]);
+    "#,
+    );
+    run(
+        &mut p,
+        r#"
+        const c=new ArrayBuffer(2);
+        try{structuredClone({get late(){c.transfer()}},{transfer:[b,c]});throw 5}catch(e){if(e.name!=="DataCloneError")throw e}
+        if(b.detached)throw 6;
+    "#,
+    );
+}
+
+#[test]
 fn clone_rejects_non_data_and_uses_captured_methods() {
     let mut p = page("<body>", false);
     run(
@@ -42,7 +95,7 @@ fn clone_rejects_non_data_and_uses_captured_methods() {
         for(const x of [document,document.body,window,Symbol(),()=>{},Promise.resolve(1),
                        new Proxy({},{ownKeys(){invoked=true;return []}}),new WeakMap()])reject([x]);
         const a=new ArrayBuffer(4);
-        try{structuredClone(1,{transfer:[a]});throw 1}catch(e){if(e.name!=="DataCloneError")throw e}
+        try{structuredClone(1,{transfer:[a,a]});throw 1}catch(e){if(e.name!=="DataCloneError")throw e}
         if(invoked || a.byteLength!==4) throw 2;
         const err={};
         try{structuredClone({get a(){throw err}});throw 1}catch(e){if(e!==err)throw e}

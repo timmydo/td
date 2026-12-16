@@ -140,7 +140,7 @@ fn post(
     }
     call.charge(wire.len() as u32);
     queue.try_push(wire).map_err(Termination::from)?;
-    Ok(Reply::Undefined)
+    Ok(Reply::Bool(true))
 }
 
 impl Pool {
@@ -316,6 +316,8 @@ impl Pool {
             slot.ending = None;
         } else if slot.live() {
             return post(&mut slot.inbound, host, call, 3);
+        } else {
+            return Ok(Reply::Bool(false));
         }
         Ok(Reply::Undefined)
     }

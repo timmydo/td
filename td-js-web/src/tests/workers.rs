@@ -210,6 +210,66 @@ fn catalog_policy_and_constructor_checks() {
 }
 
 #[test]
+fn transfers_preserve_worker_views_and_aliases() {
+    let mut s = session(
+        r#"<p id=out>?</p><script>
+        const w=new Worker('work.js'), b=new ArrayBuffer(16), v=new Uint16Array(b,4,2);
+        w.onmessage=e=>{
+            const x=e.data;
+            if(x==="detached"){document.getElementById('out').textContent+=":detached";return}
+            if(x.v.buffer===x.d.buffer && x.d.buffer===x.b && x.d.byteOffset===3 &&
+               x.v.length===2 && x.v.byteOffset===4 && x.v[1]===332 && x.v===x.alias)
+                document.getElementById('out').textContent='done';
+        };
+        w.postMessage({v,b,d:new DataView(b,3,9),get late(){v[1]=331;return v}},{transfer:[b]});
+        if(!b.detached)throw 1;
+        </script>"#,
+        r#"
+        onmessage=e=>{
+            const x=e.data;
+            if(x.late!==x.v || x.v.buffer!==x.b || x.d.buffer!==x.b)throw 2;
+            x.v[1]++;x.alias=x.v;
+            postMessage(x,[x.b]);
+            if(x.b.detached)postMessage("detached");
+        };
+    "#,
+    );
+    drain(&mut s);
+    result(&mut s, "done:detached");
+}
+
+#[test]
+fn transfer_admission_and_large_worker_payload() {
+    let mut s = session(
+        r#"<p id=out>?</p><script>
+        const idle=new Worker('work.js'), w=new Worker('work.js');
+        const b=new ArrayBuffer(2);
+        idle.terminate();
+        idle.postMessage(b,[b]);
+        if(b.detached)throw 1;
+        w.onmessage=e=>{
+            if(e.data.length===256000 && e.data[255999]===65)
+                document.getElementById('out').textContent='done';
+        };
+        </script>"#,
+        r#"
+        const v=new Uint8Array(256000);
+        v.fill(65);
+        postMessage(v,[v.buffer]);
+    "#,
+    );
+    let mut h = Clock::default();
+    for _ in 0..4096 {
+        if !s.run_worker_slice(&mut h).unwrap() {
+            break;
+        }
+    }
+    assert!(!s.worker_pending());
+    assert_eq!(s.errors(), 0);
+    result(&mut s, "done");
+}
+
+#[test]
 fn stored_session_and_limits() {
     let p = prepare(
         r#"<p id=out>?</p><script>
@@ -219,9 +279,10 @@ fn stored_session_and_limits() {
         for(const x of [document,()=>1,new Date(),new Proxy({},{})]) {
             try{w.postMessage(x)}catch(e){if(e.name==='DataCloneError')count++}
         }
-        try{w.postMessage(1,[])}catch(e){if(e.name==='DataCloneError')count++}
+        try{w.postMessage(1,[{}])}catch(e){if(e.name==='DataCloneError')count++}
         for(let i=0;i<32;i++) w.postMessage(i);
-        try{w.postMessage(42)}catch(e){if(e instanceof RangeError)count++}
+        const full=new ArrayBuffer(8);
+        try{w.postMessage(42,[full])}catch(e){if(e instanceof RangeError&&!full.detached)count++}
         for(let i=0;i<3;i++) new Worker('work.js').terminate();
         try{new Worker('work.js')}catch(e){if(e instanceof RangeError)count++}
         w.addEventListener('message',e=>{

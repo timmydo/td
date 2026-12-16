@@ -124,21 +124,13 @@ fn platform(
     storage: bool,
 ) -> Result<(), Termination> {
     let fetch = env.dom.fetch.is_some();
-    let workers = env.dom.workers.is_some();
-    if !storage && !workers && !fetch {
-        return install(engine, env, SETUP);
-    }
     // Combine only trusted installers, without retaining a separate
     // copy of platform.js in the binary for every grant combination.
     let parts: &[&[u8]] = &[
         b"((native,root)=>(",
         SETUP,
         b")(native,root,",
-        if storage || workers {
-            CODEC
-        } else {
-            b"undefined"
-        },
+        CODEC,
         b",",
         if fetch { FETCH } else { b"undefined" },
         b",",
