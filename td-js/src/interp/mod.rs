@@ -2473,7 +2473,7 @@ impl Engine {
                 let key = code.consts.get(a(2)? as usize).copied().ok_or_else(fault)?;
                 let v = match self
                     .heap
-                    .named_data(&mut self.property_cache, pc, o, key, None)?
+                    .named_data(&mut self.property_cache, o, key, None)?
                 {
                     Some(v) => v,
                     None => {
@@ -2489,7 +2489,7 @@ impl Engine {
                 let v = self.reg(base, a(2)?)?;
                 if self
                     .heap
-                    .named_data(&mut self.property_cache, pc, o, key, Some(v))?
+                    .named_data(&mut self.property_cache, o, key, Some(v))?
                     .is_none()
                 {
                     let key = self.key_of(host, key, true)?;

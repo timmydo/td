@@ -279,8 +279,11 @@ struct CachedSlot {
     writable: bool,
 }
 
+const PROPERTY_SETS: usize = 32;
+const _: () = assert!(PROPERTY_SETS > 1 && PROPERTY_SETS.is_power_of_two());
+
 pub(crate) struct PropertyCache {
-    slots: [Option<CachedSlot>; 64],
+    sets: [[Option<CachedSlot>; 2]; PROPERTY_SETS],
     #[cfg(test)]
     pub(crate) disabled: bool,
     #[cfg(test)]
@@ -290,7 +293,7 @@ pub(crate) struct PropertyCache {
 impl PropertyCache {
     pub(crate) fn new() -> Self {
         Self {
-            slots: [None; 64],
+            sets: [[None; 2]; PROPERTY_SETS],
             #[cfg(test)]
             disabled: false,
             #[cfg(test)]
@@ -750,7 +753,6 @@ impl Heap {
     pub(crate) fn named_data(
         &mut self,
         cache: &mut PropertyCache,
-        pc: u32,
         base: Value,
         key: Value,
         write: Option<Value>,
@@ -766,10 +768,15 @@ impl Heap {
         let (Class::Ordinary, Props::Shaped(shape)) = (&object.class, &object.props) else {
             return Ok(None);
         };
-        let index = (pc ^ name.raw().index()) as usize % cache.slots.len();
-        let entry = cache.slots.get_mut(index).ok_or(Fault::Corrupt)?;
-        let site = match *entry {
-            Some(site) if site.shape == *shape && site.name == name => {
+        // Mix high bits of both products so regular strides in either
+        // arena need not collide. The full guards decide each hit.
+        let hash = shape.raw().index().wrapping_mul(0x9e37_79b9)
+            ^ name.raw().index().wrapping_mul(0x85eb_ca6b);
+        let index = (hash >> (u32::BITS - PROPERTY_SETS.ilog2())) as usize;
+        let [first, second] = cache.sets.get_mut(index).ok_or(Fault::Corrupt)?;
+        let matches = |site: &CachedSlot| site.shape == *shape && site.name == name;
+        let site = match first.filter(matches).or_else(|| second.filter(matches)) {
+            Some(site) => {
                 #[cfg(test)]
                 if write.is_none() {
                     cache.hits.0 += 1;
@@ -794,7 +801,8 @@ impl Heap {
                 if write.is_some() && !site.writable {
                     return Ok(None);
                 }
-                *entry = Some(site);
+                *second = *first;
+                *first = Some(site);
                 site
             }
         };

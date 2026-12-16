@@ -2,7 +2,7 @@
 //! "Collection", "Strings"), one test per invariant, and a reachability
 //! walk of the tests' own that holds a collection exact.
 
-use crate::heap::object::{Class, Props};
+use crate::heap::object::{Class, PropertyCache, Props};
 use crate::heap::Edge;
 use crate::{
     Attrs, Counts, Fault, Heap, HeapOptions, ObjRef, PropertyKey, StrView, Termination, Value,
@@ -1627,6 +1627,109 @@ fn wide_array(h: &mut Heap, len: usize) -> ObjRef {
         },
     )
     .unwrap()
+}
+
+#[test]
+fn named_property_cache_collisions_use_both_ways() {
+    let mut h = heap_with(&budget(), false);
+    h.set_gc_threshold(usize::MAX);
+    let object = h.alloc_object(None).unwrap();
+    let mut fields = Vec::new();
+    for i in 0..96 {
+        let name = key(&mut h, &format!("field{i}"));
+        let value = Value::int(i);
+        h.define_own(object, name, value, Attrs::DEFAULT).unwrap();
+        fields.push((name.value(), value));
+    }
+    let mut cache = PropertyCache::new();
+    for &(name, value) in fields.iter().chain(fields.iter().rev()) {
+        assert_eq!(
+            h.named_data(&mut cache, object.into(), name, None),
+            Ok(Some(value))
+        );
+    }
+    // Reverse lookup visits retained slots before the evicted ones.
+    assert!((33..=64).contains(&cache.hits.0));
+}
+
+#[test]
+fn named_property_cache_rejects_recycled_shapes() {
+    let mut h = heap_with(&budget(), false);
+    h.set_gc_threshold(usize::MAX);
+    let field = key(&mut h, "field");
+    h.push_register(field.value()).unwrap();
+    let mut cache = PropertyCache::new();
+    let shape = |h: &Heap, o| match h.obj(o).unwrap().props {
+        Props::Shaped(s) => s,
+        Props::Dict(_) => panic!("dictionary"),
+    };
+    let old = h.alloc_object(None).unwrap();
+    h.define_own(old, field, Value::TRUE, Attrs::DEFAULT)
+        .unwrap();
+    let before = shape(&h, old);
+    assert_eq!(
+        h.named_data(&mut cache, old.into(), field.value(), None),
+        Ok(Some(Value::TRUE))
+    );
+    h.collect().unwrap();
+    assert_eq!(h.proto(old), Err(STALE));
+    assert_eq!(h.counts().shapes, 1);
+
+    let new = h.alloc_object(None).unwrap();
+    let ro = Attrs::new(Attrs::ENUMERABLE);
+    h.define_own(new, field, Value::FALSE, ro).unwrap();
+    let after = shape(&h, new);
+    assert_eq!(before.raw().index(), after.raw().index());
+    assert_ne!(before.raw().generation(), after.raw().generation());
+    assert_eq!(
+        h.named_data(&mut cache, new.into(), field.value(), Some(Value::TRUE)),
+        Ok(None)
+    );
+    assert_eq!(cache.hits, (0, 0));
+    assert_eq!(h.get_own(new, field), Ok(Some((Value::FALSE, ro))));
+}
+
+#[test]
+fn named_property_cache_writes_during_mark() {
+    let mut h = heap_with(&budget(), false);
+    h.set_gc_threshold(usize::MAX);
+    let a = wide_array(&mut h, 4096);
+    h.push_register(a.into()).unwrap();
+    let receiver = h.alloc_object(None).unwrap();
+    h.push_register(receiver.into()).unwrap();
+    let field = key(&mut h, "field");
+    h.define_own(receiver, field, Value::TRUE, Attrs::DEFAULT)
+        .unwrap();
+    let mut cache = PropertyCache::new();
+    assert_eq!(
+        h.named_data(&mut cache, receiver.into(), field.value(), None),
+        Ok(Some(Value::TRUE))
+    );
+    let child = h.alloc_object(None).unwrap();
+    h.set_gc_threshold(0);
+    h.safepoint().unwrap();
+    assert!(h.marking);
+    assert!(h.objects.is_marked(receiver.0.index));
+    assert!(h.strings.is_marked(field.value().string().unwrap().0.index));
+    assert!(!h.objects.is_marked(child.0.index));
+    let value = Some(child.into());
+    assert_eq!(
+        h.named_data(&mut cache, receiver.into(), field.value(), value),
+        Ok(value)
+    );
+    assert_eq!(cache.hits, (0, 1));
+    for _ in 0..8 {
+        if !h.marking {
+            break;
+        }
+        h.safepoint().unwrap();
+    }
+    assert!(!h.marking);
+    assert_eq!(h.proto(child), Ok(None));
+    h.verify().unwrap();
+    h.truncate_registers(0);
+    assert_exact(&mut h);
+    assert_eq!(h.proto(child), Err(STALE));
 }
 
 #[test]

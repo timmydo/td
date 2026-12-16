@@ -472,15 +472,17 @@ with holes, one further, or below a length already past them, is an
 ordinary property keyed by the index's atom, so `a[4294967294] = x`
 costs one property, not four billion slots.
 
-A per-engine direct-mapped cache holds 64 named-property sites,
-selected by the bytecode offset and atom index. Only an ordinary
-object with a shaped own data property qualifies. Each entry guards
-both the shape and name by full identity including generation.
-The offset selects a candidate and need not be unique. Guards are
-weak and never dereferenced. Reads fetch the current slot, and writes
-require its writable bit. Attribute changes or deletion switch to a
-dictionary and bypass the cache. A miss on accessors, inherited
-names or exotic receivers takes the ordinary interpreter path.
+A per-engine cache holds 64 named-property entries in 32 two-way sets.
+The high bits of mixed shape and atom indices select a set, shared
+across bytecode sites and reads and writes. A new entry replaces the
+older of the two. Only an ordinary object with a shaped own data
+property qualifies. Each entry guards both shape and name by full
+identity including generation. Guards are weak and never dereferenced.
+Reads fetch the current slot. Writes require its writable bit and
+use the same object mutation barrier as uncached writes. Attribute
+changes or deletion switch to a dictionary and bypass the cache.
+Accessors, inherited names and exotic receivers take the ordinary
+interpreter path.
 
 Maps and sets share an insertion-ordered table. Each slot holds an
 entry and the head of an independent hash bucket. Keys use the same

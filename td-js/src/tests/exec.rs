@@ -1472,3 +1472,107 @@ fn inline_property_guards() {
     assert_eq!(h.out, "7\n");
     assert_eq!(e.cache_hits(), (reads, writes));
 }
+
+fn field_loop(shapes: usize, extra: usize, rounds: usize) -> String {
+    let rest = (0..extra).map(|i| format!(",p{i}:0")).collect::<String>();
+    let mut objects = String::new();
+    for n in 0..4 {
+        let kind = n % shapes;
+        objects.push_str(&format!("let o{n}={{field:0,kind{kind}:0{rest}}};"));
+    }
+    format!(
+        "function run(){{{objects}
+        for (let i=0;i<{rounds};i++) {{
+            const o=i&2?(i&1?o3:o2):(i&1?o1:o0);
+            o.field=o.field+1;
+        }}
+        print(o0.field+o1.field+o2.field+o3.field)
+        }}
+        run()"
+    )
+}
+
+#[test]
+fn named_property_cache_across_shapes_and_slices() {
+    let src = r#"
+        function run() {
+            let o0={field:0,a:10}, o1={a:20,field:0};
+            let o2={a:30,b:31,c:32,d:33,field:0};
+            let o3={a:40,b:41,c:42,d:43,e:44,field:0};
+            for (let i=0;i<32;i++) {
+                const o=i&2?(i&1?o3:o2):(i&1?o1:o0);
+                o.field=o.field+1;
+            }
+            print(o0.field,o1.field,o2.field,o3.field);
+            print(o0.a,o1.a,o2.d,o3.e);
+        }
+        run()
+    "#;
+    for opts in [Opts::default(), STRESS] {
+        for enabled in [false, true] {
+            let (_, mut e) = engine(opts);
+            let mut h = TestHost::default();
+            if !enabled {
+                e.disable_property_cache();
+            }
+            let mut result = e.run_script(&mut h, src.as_bytes(), 7).unwrap();
+            for _ in 0..1000 {
+                if result != Outcome::Suspended {
+                    break;
+                }
+                result = e.resume(&mut h, 7).unwrap();
+            }
+            assert_eq!(result, Outcome::Normal);
+            assert_eq!(h.out, "8 8 8 8\n10 20 33 44\n");
+            let (reads, writes) = e.cache_hits();
+            if enabled {
+                // Four misses, then hits on all writes, repeat reads and
+                // the four final reads at separate bytecode offsets.
+                assert_eq!((reads, writes), (32, 32));
+            } else {
+                assert_eq!((reads, writes), (0, 0));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "release-mode cache measurement"]
+fn measure_named_property_cache() {
+    use std::time::{Duration, Instant};
+    for (shapes, extra) in [(1, 2), (2, 2), (4, 24), (4, 96)] {
+        let src = field_loop(shapes, extra, 50_000);
+        let mut elapsed = [[Duration::ZERO; 2]; 9];
+        let mut hits = (0, 0);
+        for (trial, pair) in elapsed.iter_mut().enumerate() {
+            for order in [trial % 2, 1 - trial % 2] {
+                let (_, mut e) = engine(Opts::default());
+                let mut h = TestHost::default();
+                if order == 0 {
+                    e.disable_property_cache();
+                }
+                let start = Instant::now();
+                assert_eq!(
+                    e.run_script(&mut h, src.as_bytes(), ALL_FUEL),
+                    Ok(Outcome::Normal)
+                );
+                pair[order] = start.elapsed();
+                assert_eq!(h.out, "50000\n");
+                if order == 1 {
+                    hits = e.cache_hits();
+                }
+            }
+        }
+        let median = |mode: usize| {
+            let mut times = elapsed.map(|row| row[mode]);
+            times.sort_unstable();
+            times[4]
+        };
+        eprintln!(
+            "{shapes} shapes, {} fields, uncached {:?}, cached {:?}, hits {hits:?}",
+            extra + 2,
+            median(0),
+            median(1)
+        );
+    }
+}
