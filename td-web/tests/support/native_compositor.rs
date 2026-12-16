@@ -1080,3 +1080,100 @@ fn fragmented_get_finishes_and_escape_interrupts_a_body_after_header_delivery() 
     assert!(web.finish(), "td-web did not close well");
     compositor.stop();
 }
+
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
+fn toolbar_and_address_completion_revisit_a_streamed_page() {
+    use td_fs::TempDir;
+    const HOME: &str = "https://example.org/index";
+    const OTHER: &str = "https://other.example/";
+    const LIVE: &str = "https://example.org/live";
+    const READY: &str = "https://example.org/ready";
+    const PAGE: &[u8] = br#"<title>Waiting</title>
+    <style>body{margin:0}div{height:120px}button{width:100%;height:110px}</style>
+    <div id=box>fallback</div>
+    <script>
+    const host=document.getElementById('box'), root=host.attachShadow({mode:'open'});
+    root.innerHTML='<button type="button">Read</button>';
+    const button=root.querySelector('button');
+    let seen=false, got=0, timer=false;
+    function check(){if(seen && got===65 && timer)document.title='Ready'}
+    new ResizeObserver((entries,observer)=>{
+        observer.disconnect();
+        seen=true;
+        check();
+    }).observe(host);
+    setTimeout(()=>{timer=true;check()},0);
+    fetch('/live').then(async response=>{
+        await (await fetch('/ready')).text();
+        const reader=response.body.getReader();
+        const first=await reader.read();
+        await reader.cancel();
+        got=first.value[0];
+        check();
+    });
+    button.addEventListener('click',()=>{
+        button.textContent='Opened';
+        document.title='Opened';
+    });
+    </script>"#;
+    let server = TempDir::new_in(Path::new("/dev/shm"), "td-toolbar-seat").unwrap();
+    let mut compositor = Compositor::start(server.path(), Controls::default());
+    let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-toolbar").unwrap();
+    let service = MockFetch::start(
+        runtime.path(),
+        vec![
+            (HOME, "text/html", PAGE.to_vec()),
+            (LIVE, "text/plain", Vec::new()),
+            (READY, "text/plain", b"done".to_vec()),
+            (
+                OTHER,
+                "text/html",
+                b"<title>Next</title><p>Other</p>".to_vec(),
+            ),
+        ],
+    );
+    let web = Web::launch(runtime.path(), &compositor.display(), HOME, true);
+    let p = web.placement(&compositor);
+    let ready = [("loading", "none"), ("title", "Ready - td-web")];
+    let next = [("loading", "none"), ("title", "Next - td-web")];
+    web.until(&ready);
+    assert_eq!(service.asked(), [HOME, LIVE, READY]);
+    compositor.click(p.x + p.width / 2, p.y + 85);
+    web.until(&[("title", "Opened - td-web")]);
+    assert!(web.text().contains("Opened"));
+
+    web.request(&["action", "open", &hex(OTHER.as_bytes())]);
+    web.until(&next);
+    compositor.click(p.x + 25, p.y + 10);
+    web.until(&ready);
+    compositor.click(p.x + 97, p.y + 10);
+    web.until(&next);
+    let count = service.asked().len();
+    compositor.click(p.x + 168, p.y + 10);
+    let end = Instant::now() + TIMEOUT;
+    while service.asked().len() == count && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(service.asked().get(count).map(String::as_str), Some(OTHER));
+    let reloaded = web.until(&next);
+    assert_eq!(reloaded["back"], "1");
+    assert_eq!(reloaded["forward"], "0");
+
+    // Ctrl+L, then the prefix "exa". Both URLs contain it.
+    compositor.chord(&[KEY_LEFTCTRL], 38);
+    for key in [14, 18, 45, 30] {
+        compositor.chord(&[], key);
+    }
+    web.until(&[
+        ("address", "exa"),
+        ("line", "Down: https://example.org/index and more"),
+    ]);
+    compositor.click(p.x + 320, p.y + td_ui::chrome::ROW + 10);
+    let opened = web.until(&ready);
+    assert_eq!(opened["back"], "2");
+    assert_eq!(opened["forward"], "0");
+    web.request(&["action", "close"]);
+    assert!(web.finish());
+    compositor.stop();
+}
