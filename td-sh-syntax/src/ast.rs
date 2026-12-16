@@ -694,7 +694,11 @@ pub fn assignment_prefix(w: &Word) -> Option<(&str, &str)> {
 /// ash's `BUILTIN_ASSIGN` table entries (ash.c:10160), the only ones for which
 /// `pseudovarflag` is set.
 pub fn is_assignment_builtin(word: &str) -> bool {
-    matches!(word, "export" | "readonly" | "local" | "alias")
+    use builtin::Builtin::{Alias, Export, Local, Readonly};
+    matches!(
+        builtin::lookup(word),
+        Some(Export | Readonly | Local | Alias)
+    )
 }
 
 /// The parts of a `name=(…)` or `name+=(…)` word.
@@ -775,6 +779,175 @@ pub fn assignment_literal(
         out.truncate(before);
     }
     result
+}
+
+/// Command classification shared by expansion, execution and completion.
+pub mod builtin {
+    #[derive(Clone, Copy, Debug)]
+    pub enum Builtin {
+        Colon,
+        True,
+        Ulimit,
+        Umask,
+        False,
+        Echo,
+        Printf,
+        Exit,
+        Return,
+        Break,
+        Continue,
+        Shift,
+        Set,
+        Unset,
+        Export,
+        Readonly,
+        Read,
+        Getopts,
+        Test,
+        Eval,
+        Cd,
+        Pwd,
+        Dot,
+        Times,
+        Command,
+        Wait,
+        Alias,
+        Unalias,
+        Jobs,
+        Fg,
+        Bg,
+        Exec,
+        Trap,
+        Local,
+        Type,
+    }
+
+    // Generate both consumers from the same spellings. The original
+    // argv still distinguishes test from [ and source from dot.
+    macro_rules! names {
+        ($($name:literal => $kind:ident,)*) => {
+            pub const NAMES: &[&str] = &[$($name,)*];
+            pub fn lookup(name: &str) -> Option<Builtin> {
+                match name {
+                    $($name => Some(Builtin::$kind),)*
+                    _ => None,
+                }
+            }
+        }
+    }
+    names! {
+        ":" => Colon,
+        "[" => Test,
+        "." => Dot,
+        "alias" => Alias,
+        "bg" => Bg,
+        "break" => Break,
+        "cd" => Cd,
+        "command" => Command,
+        "continue" => Continue,
+        "echo" => Echo,
+        "eval" => Eval,
+        "exec" => Exec,
+        "exit" => Exit,
+        "export" => Export,
+        "false" => False,
+        "fg" => Fg,
+        "getopts" => Getopts,
+        "jobs" => Jobs,
+        "local" => Local,
+        "printf" => Printf,
+        "pwd" => Pwd,
+        "read" => Read,
+        "readonly" => Readonly,
+        "return" => Return,
+        "set" => Set,
+        "shift" => Shift,
+        "source" => Dot,
+        "test" => Test,
+        "times" => Times,
+        "trap" => Trap,
+        "true" => True,
+        "type" => Type,
+        "ulimit" => Ulimit,
+        "umask" => Umask,
+        "unalias" => Unalias,
+        "unset" => Unset,
+        "wait" => Wait,
+    }
+
+    /// POSIX "special built-in" (2.14): a variable assignment prefixed on one persists
+    /// in the current environment, and (outside interactive use) an error aborts the
+    /// script. Regular builtins get transient prefix assignments instead.
+    pub fn is_special(bi: Builtin) -> bool {
+        matches!(
+            bi,
+            Builtin::Colon
+                | Builtin::Dot
+                | Builtin::Break
+                | Builtin::Exec
+                | Builtin::Continue
+                | Builtin::Eval
+                | Builtin::Exit
+                | Builtin::Export
+                | Builtin::Readonly
+                | Builtin::Return
+                | Builtin::Set
+                | Builtin::Shift
+                | Builtin::Times
+                | Builtin::Trap
+                | Builtin::Unset
+        )
+    }
+
+    /// ash's `spclbltin` (`IS_BUILTIN_SPECIAL`, ash.c:10419): the POSIX list above
+    /// plus `local`. ash decides two things from that one value -- whether a
+    /// redirection error is fatal (10484) and whether the prefix assignments get a
+    /// local frame (10420) -- so both call sites read it here rather than each
+    /// restating the exception.
+    pub fn is_ash_special(bi: Builtin) -> bool {
+        is_special(bi) || matches!(bi, Builtin::Local)
+    }
+
+    /// Whether this command WORD is in ash's `spclbltin` set: the POSIX list above,
+    /// plus `local`, ash's own addition -- which is what keeps a top-level `local` an
+    /// error rather than a frame that authorises itself.
+    ///
+    /// A plain lookup with nothing named by hand: every word ash marks special
+    /// resolves to a `Builtin` here, `times` and `source` last. A hand-named arm
+    /// would be a second source of truth able to keep a word special after its
+    /// `is_special` entry went, which is why there is none.
+    ///
+    /// One bit in ash (`name[0] & 1`, ash.c:8205), of whose three consequences this
+    /// answers two: it blocks the local-var frame `evalcommand` pushes, and it is
+    /// what `type` reports as "special". The third -- a redirection failure being
+    /// FATAL rather than a skipped command -- is decided on the `Builtin` itself,
+    /// which every special word now has.
+    pub fn is_ash_special_word(word: &str) -> bool {
+        lookup(word).is_some_and(is_ash_special)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn completion_and_execution_share_the_special_spellings() {
+            for (i, name) in NAMES.iter().enumerate() {
+                assert!(lookup(name).is_some());
+                assert!(!NAMES.iter().take(i).any(|n| n == name));
+            }
+            for name in ["source", ".", "times", ":"] {
+                assert!(is_ash_special_word(name));
+            }
+            for name in ["test", "["] {
+                assert!(matches!(lookup(name), Some(Builtin::Test)));
+                assert!(!is_ash_special_word(name));
+            }
+            assert!(is_ash_special_word("local"));
+            assert!(!is_special(Builtin::Local));
+            assert!(!is_ash_special_word("command"));
+            assert!(lookup("Test").is_none());
+        }
+    }
 }
 
 #[cfg(test)]
