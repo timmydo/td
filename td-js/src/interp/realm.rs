@@ -597,6 +597,10 @@ impl Engine {
             let key = self.key(K::Str(name))?;
             self.put_native(reflect, key, native, METHOD)?;
         }
+        let key = PropertyKey::String(self.heap.intern_str("Proxy")?);
+        let proxy = self.put_native(global, key, Native::ProxyCtor, METHOD)?;
+        let key = PropertyKey::String(self.heap.intern_str("revocable")?);
+        self.put_native(proxy, key, Native::ProxyRevocable, METHOD)?;
         let json = self.namespace(global, "JSON")?;
         for (name, native) in [
             ("parse", Native::JsonParse),

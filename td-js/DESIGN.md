@@ -311,8 +311,8 @@ its kind and is checked against it: objects, strings, symbols, shapes
 and environments; `BigInt` digits join with the stage that makes them.
 The object arena holds ordinary objects, functions (a closure holding
 its environment and its code; a built-in, its number), arrays, array
-and string iterators, maps and sets and their iterators, promises and
-their resolving functions, and the
+and string iterators, maps and sets and their iterators, proxies and
+revokers, promises and their resolving functions, and the
 engine's hidden objects no script value ever names: a function's
 compiled code, immutable once made and shared by its closures; an
 accessor property's getter and setter; a `for`-`in` enumeration's
@@ -687,10 +687,13 @@ record, `Object.prototype`, `Function.prototype`, `Array.prototype`,
 the error prototypes, and the atoms the interpreter names. A script is
 parsed, compiled and validated, each unit's code then installed as a
 heap object, inner functions first, under a handle scope until the
-script's frame roots it. Parsing, compiling, validating, building a
-unit's code and gathering a `for`-`in`'s keys change nothing in the
-heap until they finish, so a refusal of the budget there collects and
-runs the step again once before it is out of memory.
+script's frame roots it. Parsing, compiling, validating and building a
+unit's code leave the heap unchanged until they finish, so a refusal
+of the budget there collects and runs the step again once before it
+is out of memory. A `for`-`in` enumeration can run script as it goes.
+Only the failed reservation retries, so no trap runs twice. Its set
+of visited keys and the duplicate check for proxy keys use the
+heap's keyed value hash.
 
 A frame holds its code, its current environment and how many it pushed,
 the first of its registers, the next instruction and where its caller
@@ -879,6 +882,19 @@ As built:
   they gather array-like elements in rooted registers and reuse the
   call window. A distinct `new.target` survives bound functions and
   determines the constructed object's prototype.
+- **Proxy** (§10.5, §28.2). Each of the thirteen internal methods
+  captures the target and handler before trap lookup and forwards a
+  missing trap. Calls and construction retain the original receiver
+  or new target. Revocation releases both references and the revoker's
+  reference to the proxy, keeping callability and constructibility
+  fixed. Successful traps are checked against the target after the
+  call, including nested proxies and non-extensible targets. Trap keys
+  are strings or symbols. `ownKeys` preserves trap order and rejects
+  duplicates before filtering by key kind. A `for`-`in` enumerator
+  snapshots one object's keys at a time, checks descriptors as it
+  visits them and retains the keys that shadow inherited properties
+  across prototype changes. A cyclic or indefinitely expanding
+  prototype walk throws `RangeError` past its initial object count.
 - **Function** (§20.2): `Function.prototype` itself (a function giving
   `undefined`), restricted `caller` and `arguments` accessors, `apply`,
   `bind` (bound functions, §10.4.1, their `length` and `bound` name),
@@ -1081,7 +1097,10 @@ to the task that forced it, counting toward its slices and
   suspend without a Rust stack. A built-in that calls back into script
   (a comparator, an accessor, a Proxy trap, a callback of `forEach`)
   re-enters the interpreter, at most `MAX_NATIVE_DEPTH` (64, initial)
-  deep.
+  deep. Proxy property and internal slot operations can nest through
+  forwarding and target checks alone. Each reserves four units of that
+  same depth budget and throws `RangeError` on exhaustion. Untrapped
+  calls and construction forward in the dispatch loop.
 - **Parsing.** The parser keeps an explicit stack, never recursing in
   Rust, and refuses nesting past `MAX_NESTING` (1,024, initial) with a
   `SyntaxError`. One source is at most `MAX_SOURCE` (4 MiB of UTF-8 or

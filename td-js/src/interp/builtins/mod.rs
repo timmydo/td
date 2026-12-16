@@ -213,56 +213,31 @@ impl Engine {
 
     /// FromPropertyDescriptor (§6.2.6.4) of an own property as found.
     pub(crate) fn desc_object(&mut self, host: &mut dyn Host, own: Own) -> X<Value> {
-        let attrs = match own {
-            Own::None => return Ok(Value::UNDEFINED),
-            Own::Data(_, a) | Own::Accessor(_, _, a) => a,
+        let Some(d) = own.descriptor() else {
+            return Ok(Value::UNDEFINED);
         };
         self.rooted(|e| {
-            // The values may be new (a string wrapper's unit): rooted
-            // before the descriptor object is made.
-            match own {
-                Own::Data(v, _) => {
-                    e.tpush(v)?;
-                }
-                Own::Accessor(g, s, _) => {
-                    e.tpush(g)?;
-                    e.tpush(s)?;
-                }
-                Own::None => {}
-            }
-            let proto = e.intr_obj(I::ObjectProto)?;
-            let o = e.heap.alloc_object(Some(proto))?;
+            e.root_own(&own)?;
+            e.descriptor_object(host, d)
+        })
+    }
+
+    pub(super) fn descriptor_object(&mut self, host: &mut dyn Host, d: Desc) -> X<Value> {
+        self.rooted(|e| {
+            let o = e.heap.alloc_object(Some(e.intr_obj(I::ObjectProto)?))?;
             e.tpush(o.into())?;
-            let mut put = |e: &mut Self, name: I, v: Value| -> X<()> {
-                let key = e.intr_key(name)?;
-                e.define_data(host, o.into(), key, v)?;
-                Ok(())
-            };
-            match own {
-                Own::Data(v, a) => {
-                    put(e, I::Value, v)?;
-                    put(
-                        e,
-                        I::Writable,
-                        Value::bool(a.has(crate::heap::Attrs::WRITABLE)),
-                    )?;
+            for (name, v) in [
+                (I::Value, d.value),
+                (I::Writable, d.writable.map(Value::bool)),
+                (I::Get, d.get),
+                (I::Set, d.set),
+                (I::Enumerable, d.enumerable.map(Value::bool)),
+                (I::Configurable, d.configurable.map(Value::bool)),
+            ] {
+                if let Some(v) = v {
+                    e.define_data(host, o.into(), e.intr_key(name)?, v)?;
                 }
-                Own::Accessor(g, s, _) => {
-                    put(e, I::Get, g)?;
-                    put(e, I::Set, s)?;
-                }
-                Own::None => {}
             }
-            put(
-                e,
-                I::Enumerable,
-                Value::bool(attrs.has(crate::heap::Attrs::ENUMERABLE)),
-            )?;
-            put(
-                e,
-                I::Configurable,
-                Value::bool(attrs.has(crate::heap::Attrs::CONFIGURABLE)),
-            )?;
             Ok(o.into())
         })
     }

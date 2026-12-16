@@ -5,13 +5,13 @@
 //! (§14.7.5.9).
 //!
 //! A key that is an array index is kept as its number; as the key of an
-//! ordinary object it is the atom of its decimal string. Reads never
-//! allocate a key: a string with no atom names no property anywhere.
+//! ordinary object it is the atom of its decimal string. Reads probe
+//! without interning missing names. A proxy still sees the full key.
 
 use super::ops::Hint;
 use super::{fault, Engine, ErrorKind, Host, Piece, I, X};
 use crate::heap::object::Class;
-use crate::heap::{Attrs, PropertyKey, StrView};
+use crate::heap::{Attrs, Fault, Heap, PropertyKey, StrView, Termination};
 use crate::value::{EnvRef, ObjRef, StrRef, Value, ValueKind};
 use td_alloc::BudgetVec;
 
@@ -24,8 +24,7 @@ pub(crate) enum Key {
     /// An array index (§6.1.7), below 2³² − 1.
     Index(u32),
     Prop(PropertyKey),
-    /// A string no atom holds: no object has it.
-    Missing,
+    Missing(StrRef),
 }
 
 /// An own property as found.
@@ -33,6 +32,33 @@ pub(crate) enum Own {
     None,
     Data(Value, Attrs),
     Accessor(Value, Value, Attrs),
+}
+
+impl Own {
+    pub(super) fn descriptor(&self) -> Option<Desc> {
+        let (mut d, a) = match *self {
+            Own::None => return None,
+            Own::Data(v, a) => (
+                Desc {
+                    value: Some(v),
+                    writable: Some(a.has(Attrs::WRITABLE)),
+                    ..Desc::default()
+                },
+                a,
+            ),
+            Own::Accessor(g, s, a) => (
+                Desc {
+                    get: Some(g),
+                    set: Some(s),
+                    ..Desc::default()
+                },
+                a,
+            ),
+        };
+        d.enumerable = Some(a.has(Attrs::ENUMERABLE));
+        d.configurable = Some(a.has(Attrs::CONFIGURABLE));
+        Some(d)
+    }
 }
 
 /// The array index a canonical numeric string names (§6.1.7).
@@ -85,8 +111,8 @@ impl Engine {
         Ok(Some(self.heap.intern(s)?))
     }
 
-    /// ToPropertyKey (§7.1.19); with `create` a string key is interned,
-    /// else looked up.
+    /// ToPropertyKey (§7.1.19). Even a previously unseen name may
+    /// reach a proxy trap on the prototype chain.
     pub(crate) fn key_of(&mut self, host: &mut dyn Host, v: Value, create: bool) -> X<Key> {
         if let Some(i) = v.as_int() {
             if i >= 0 {
@@ -126,7 +152,7 @@ impl Engine {
             } else {
                 Ok(match self.heap.lookup_atom(view) {
                     Some(a) => Key::Prop(PropertyKey::String(a)),
-                    None => Key::Missing,
+                    None => Key::Missing(s),
                 })
             }
         })();
@@ -144,7 +170,12 @@ impl Engine {
         Ok(match key {
             Key::Prop(k) => Some(k),
             Key::Index(i) => self.index_atom(i, create)?.map(PropertyKey::String),
-            Key::Missing => None,
+            // A trap can install the missing key before forwarding or
+            // before the target's descriptor is checked.
+            Key::Missing(s) => self
+                .heap
+                .lookup_atom(self.heap.string(s)?)
+                .map(PropertyKey::String),
         })
     }
 
@@ -266,7 +297,7 @@ impl Engine {
         match key {
             Key::Index(i) => Value::number(f64::from(i)),
             Key::Prop(k) => k.value(),
-            Key::Missing => Value::UNDEFINED,
+            Key::Missing(s) => s.into(),
         }
     }
 
@@ -304,6 +335,9 @@ impl Engine {
         };
         let limit = self.heap.counts().objects;
         for _ in 0..=limit {
+            if self.is_proxy(at)? {
+                return self.proxy_get(host, at, key, receiver);
+            }
             match self.own(at, key)? {
                 Own::Data(v, _) => return Ok(v),
                 Own::Accessor(getter, ..) => {
@@ -322,10 +356,13 @@ impl Engine {
     }
 
     /// [[HasProperty]] (§7.3.12).
-    pub(crate) fn has(&mut self, _host: &mut dyn Host, o: ObjRef, key: Key) -> X<bool> {
+    pub(crate) fn has(&mut self, host: &mut dyn Host, o: ObjRef, key: Key) -> X<bool> {
         let mut at = o;
         let limit = self.heap.counts().objects;
         for _ in 0..=limit {
+            if self.is_proxy(at)? {
+                return self.proxy_presence(host, at, key, false);
+            }
             if !matches!(self.own(at, key)?, Own::None) {
                 return Ok(true);
             }
@@ -408,6 +445,9 @@ impl Engine {
         };
         let limit = self.heap.counts().objects;
         for _ in 0..=limit {
+            if self.is_proxy(at)? {
+                return self.proxy_set(host, at, key, v, receiver);
+            }
             match self.own(at, key)? {
                 Own::Data(_, attrs) => {
                     if !attrs.has(Attrs::WRITABLE) {
@@ -431,6 +471,24 @@ impl Engine {
         let Some(o) = receiver.object() else {
             return Ok(false);
         };
+        if self.is_proxy(o)? {
+            return self.rooted(|e| {
+                e.tpush(Self::key_value(key))?;
+                match e.get_own_property(host, o, key)? {
+                    Own::None => e.define_data(host, receiver, key, v),
+                    Own::Data(_, a) if a.has(Attrs::WRITABLE) => e.define_property(
+                        host,
+                        o,
+                        key,
+                        Desc {
+                            value: Some(v),
+                            ..Desc::default()
+                        },
+                    ),
+                    _ => Ok(false),
+                }
+            });
+        }
         // The receiver's own property, found again: an accessor met on
         // the way may have changed it.
         match self.own(o, key)? {
@@ -541,7 +599,13 @@ impl Engine {
 
     /// [[Delete]] (§10.1.10); a non-configurable property is kept, which
     /// throws TypeError in strict code.
-    pub(crate) fn delete(&mut self, base: Value, key: Key, strict: bool) -> X<bool> {
+    pub(crate) fn delete(
+        &mut self,
+        host: &mut dyn Host,
+        base: Value,
+        key: Key,
+        strict: bool,
+    ) -> X<bool> {
         let Some(o) = base.object() else {
             // A string's indices and `length` are its own, non-configurable
             // (§10.4.3); other primitives' properties are their prototype's.
@@ -565,6 +629,13 @@ impl Engine {
             }
             return Ok(!kept);
         };
+        if self.is_proxy(o)? {
+            let ok = self.proxy_presence(host, o, key, true)?;
+            if !ok && strict {
+                return Err(self.type_error("Proxy refused to delete property"));
+            }
+            return Ok(ok);
+        }
         if let Class::Array { elements, .. } = self.heap.class_mut(o)? {
             if let Key::Index(i) = key {
                 if let Some(slot) = elements.get_mut(i as usize) {
@@ -813,218 +884,112 @@ impl Engine {
 
     // Enumeration.
 
-    /// An object's own enumerable string keys in property order: indices
-    /// ascending, then strings as added; every own key goes to `seen`.
-    fn enum_keys(&mut self, o: ObjRef, out: &mut BudgetVec<Value>, seen: &mut KeySet) -> X<()> {
-        if let Class::Primitive(v) = self.heap.class(o)? {
-            if let Some(s) = v.string() {
-                let len = self.heap.string_len(s)?;
-                out.try_reserve(len)
-                    .map_err(|_| super::Abrupt::from(crate::Termination::OutOfMemory))?;
-                for i in 0..len {
-                    let k = Value::int(i32::try_from(i).map_err(|_| fault())?);
-                    if seen.add(k)? {
-                        out.push_within_capacity(k).map_err(|_| fault())?;
-                    }
-                }
+    /// EnumerateObjectProperties (§14.7.5.9). Only visit a prototype
+    /// after finishing the object, since each step can run script.
+    pub(crate) fn for_in_start(&mut self, host: &mut dyn Host, v: Value) -> X<ObjRef> {
+        self.rooted(|e| {
+            let target = if v.is_null() || v.is_undefined() {
+                Value::UNDEFINED
+            } else {
+                e.object_of(v)?.into()
+            };
+            e.tpush(target)?;
+            let keys = e.heap.retry(|h| Ok(BudgetVec::new(&h.budget)?))?;
+            let seen = KeySet::new(&mut e.heap)?;
+            let remaining = e.heap.counts().objects;
+            let it = e.heap.alloc_class(
+                None,
+                Class::ForIn {
+                    target,
+                    keys,
+                    seen,
+                    next: 0,
+                    remaining,
+                },
+            )?;
+            e.tpush(it.into())?;
+            if let Some(o) = target.object() {
+                e.enumerate_level(host, it, o)?;
             }
-        }
-        if let Class::Array { elements, .. } = self.heap.class(o)? {
-            let n = elements.len();
-            out.try_reserve(n)
-                .map_err(|_| super::Abrupt::from(crate::Termination::OutOfMemory))?;
-            for i in 0..n {
-                let present = match self.heap.class(o)? {
-                    Class::Array { elements, .. } => {
-                        elements.get(i).is_some_and(|&v| v != Value::HOLE)
-                    }
-                    _ => false,
+            Ok(it)
+        })
+    }
+
+    fn enumerate_level(&mut self, host: &mut dyn Host, it: ObjRef, o: ObjRef) -> X<()> {
+        self.rooted(|e| {
+            e.tpush(o.into())?;
+            let list = e.own_keys_list(host, o, Keys::Strings)?;
+            e.tpush(list.into())?;
+            let n = e.elements_len(list)?;
+            e.heap.retry(|heap| {
+                let Class::ForIn { keys, .. } = heap.class_mut(it)? else {
+                    return Err(crate::heap::Fault::Corrupt.into());
                 };
-                if present {
-                    let k = Value::int(i32::try_from(i).map_err(|_| fault())?);
-                    if seen.add(k)? {
-                        out.push_within_capacity(k).map_err(|_| fault())?;
-                    }
-                }
+                keys.try_reserve(n as usize)?;
+                Ok(())
+            })?;
+            for i in 0..n {
+                e.charge(host, 1)?;
+                let k = e.element(list, i)?;
+                let Class::ForIn { keys, .. } = e.heap.class_mut(it)? else {
+                    return Err(fault());
+                };
+                keys.push_within_capacity(k).map_err(|_| fault())?;
             }
-        }
-        let mut keys: BudgetVec<PropertyKey> =
-            self.heap.retry(|h| Ok(BudgetVec::new(&h.budget)?))?;
-        if self.heap.own_keys(o, &mut keys).is_err() {
-            self.heap.collect()?;
-            keys.clear();
-            self.heap.own_keys(o, &mut keys)?;
-        }
-        out.try_reserve(keys.len())
-            .map_err(|_| super::Abrupt::from(crate::Termination::OutOfMemory))?;
-        // Indices first, ascending; the rest in order.
-        let mut indices: BudgetVec<u32> = self.heap.retry(|h| Ok(BudgetVec::new(&h.budget)?))?;
-        for &k in keys.iter() {
-            if let PropertyKey::String(s) = k {
-                if let Some(i) = index_of(self.heap.string(s)?) {
-                    indices
-                        .try_push(i)
-                        .map_err(|_| super::Abrupt::from(crate::Termination::OutOfMemory))?;
-                }
-            }
-        }
-        indices.sort_unstable();
-        for &i in indices.iter() {
-            let k = Value::number(f64::from(i));
-            let atom = self.index_atom(i, false)?.ok_or_else(fault)?;
-            let enumerable = matches!(
-                self.heap.get_own(o, PropertyKey::String(atom))?,
-                Some((_, a)) if a.has(Attrs::ENUMERABLE)
-            );
-            if seen.add(k)? && enumerable {
-                out.push_within_capacity(k).map_err(|_| fault())?;
-            }
-        }
-        for &k in keys.iter() {
-            let PropertyKey::String(s) = k else { continue };
-            if index_of(self.heap.string(s)?).is_some() {
-                continue;
-            }
-            let enumerable =
-                matches!(self.heap.get_own(o, k)?, Some((_, a)) if a.has(Attrs::ENUMERABLE));
-            let v: Value = s.into();
-            if seen.add(v)? && enumerable {
-                out.push_within_capacity(v).map_err(|_| fault())?;
-            }
-        }
-        Ok(())
+            let Class::ForIn { target, .. } = e.heap.class_mut(it)? else {
+                return Err(fault());
+            };
+            *target = o.into();
+            Ok(())
+        })
     }
 
-    /// EnumerateObjectProperties (§14.7.5.9): the keys of the object and
-    /// its prototypes, each once, a shadowed one not at all.
-    pub(crate) fn for_in_start(&mut self, v: Value) -> X<ObjRef> {
-        let target = if v.is_undefined() || v.is_null() {
-            Value::UNDEFINED
-        } else {
-            v
-        };
-        let keys = self.heap.retry(|h| Ok(BudgetVec::new(&h.budget)?))?;
-        let it = self.heap.alloc_class(
-            None,
-            Class::ForIn {
-                target,
-                keys,
-                next: 0,
-            },
-        )?;
-        let mark = self.tpush(it.into())?;
-        // Gathering the keys changes nothing until it stores them: a refusal
-        // collects and gathers again once.
-        let r = match self.fill_keys(it, target) {
-            Err(super::Abrupt::Term(crate::Termination::OutOfMemory)) => {
-                self.heap.collect()?;
-                self.fill_keys(it, target)
-            }
-            done => done,
-        };
-        self.trunc(mark);
-        r?;
-        Ok(it)
-    }
-
-    fn fill_keys(&mut self, it: ObjRef, target: Value) -> X<()> {
-        let mut out: BudgetVec<Value> = self.heap.retry(|h| Ok(BudgetVec::new(&h.budget)?))?;
-        let mut seen = KeySet::new(&self.heap.budget)?;
-        let mut at = match target.kind() {
-            ValueKind::Object => target.object(),
-            ValueKind::Undefined => None,
-            ValueKind::String => {
-                let len = self.heap.string_len(target.string().ok_or_else(fault)?)?;
-                out.try_reserve(len)
-                    .map_err(|_| super::Abrupt::from(crate::Termination::OutOfMemory))?;
-                for i in 0..len {
-                    let k = Value::int(i32::try_from(i).map_err(|_| fault())?);
-                    seen.add(k)?;
-                    out.push_within_capacity(k).map_err(|_| fault())?;
-                }
-                Some(self.proto_of_primitive(target)?)
-            }
-            _ => Some(self.proto_of_primitive(target)?),
-        };
-        let limit = self.heap.counts().objects;
-        for _ in 0..=limit {
-            let Some(o) = at else { break };
-            self.enum_keys(o, &mut out, &mut seen)?;
-            at = self.heap.proto(o)?;
-        }
-        // No allocation between the keys' collection and their move into
-        // the enumeration, which traces them from here on.
-        match self.heap.class_mut(it)? {
-            Class::ForIn { keys, .. } => *keys = out,
-            _ => return Err(fault()),
-        }
-        Ok(())
-    }
-
-    /// Whether the property a lookup of `key` from `o` finds is still
-    /// enumerable (§14.7.5.9): one deleted before it is processed is
-    /// ignored, a non-enumerable one it uncovered included.
-    fn still_enumerable(&mut self, _host: &mut dyn Host, o: ObjRef, key: Key) -> X<bool> {
-        let mut at = o;
-        let limit = self.heap.counts().objects;
-        for _ in 0..=limit {
-            match self.own(at, key)? {
-                Own::None => {}
-                Own::Data(_, attrs) | Own::Accessor(_, _, attrs) => {
-                    return Ok(attrs.has(Attrs::ENUMERABLE));
-                }
-            }
-            match self.heap.proto(at)? {
-                Some(p) => at = p,
-                None => return Ok(false),
-            }
-        }
-        Err(fault())
-    }
-
-    /// The next key still present, as a string, or none when done.
     pub(crate) fn for_in_next(&mut self, host: &mut dyn Host, it: ObjRef) -> X<Option<Value>> {
         loop {
-            let (target, key) = match self.heap.class_mut(it)? {
-                Class::ForIn { target, keys, next } => {
-                    let Some(&k) = keys.get(*next as usize) else {
-                        return Ok(None);
-                    };
-                    *next += 1;
-                    (*target, k)
+            self.charge(host, 1)?;
+            let hash_key = self.heap.hash_key;
+            let Class::ForIn {
+                target,
+                keys,
+                seen,
+                next,
+                remaining,
+            } = self.heap.class_mut(it)?
+            else {
+                return Err(fault());
+            };
+            let Some(o) = target.object() else {
+                return Ok(None);
+            };
+            let Some(&k) = keys.get(*next) else {
+                if *remaining == 0 {
+                    return Err(self.recursion_error());
                 }
-                _ => return Err(fault()),
+                *remaining -= 1;
+                let Some(p) = self.get_prototype(host, o)? else {
+                    return Ok(None);
+                };
+                self.enumerate_level(host, it, p)?;
+                continue;
             };
-            let k = match key.as_number() {
-                Some(i) => Key::Index(i as u32),
-                None => Key::Prop(PropertyKey::String(key.string().ok_or_else(fault)?)),
-            };
-            // A primitive is enumerated as its wrapper (§14.7.5.6 ToObject):
-            // a string's own indices stay, fixed (§10.4.3); every other key
-            // is its prototype's, and goes if deleted there.
-            let present = match target.object() {
-                Some(o) => self.still_enumerable(host, o, k)?,
-                None if target.is_undefined() => false,
-                None => {
-                    let own_index = match (target.string(), k) {
-                        (Some(s), Key::Index(i)) => (i as usize) < self.heap.string_len(s)?,
-                        _ => false,
-                    };
-                    if own_index {
-                        true
-                    } else {
-                        let proto = self.proto_of_primitive(target)?;
-                        self.still_enumerable(host, proto, k)?
-                    }
-                }
-            };
-            if !present {
+            *next += 1;
+            if seen.contains(k, hash_key)? {
                 continue;
             }
-            return Ok(Some(match key.as_number() {
-                Some(i) => self.number_string(i)?.into(),
-                None => key,
-            }));
+            let attrs = match self.get_own_property(host, o, Self::key_from_list(k)?)? {
+                Own::None => continue,
+                Own::Data(_, a) | Own::Accessor(_, _, a) => a,
+            };
+            // Retry just the reservation, never replay the descriptor trap.
+            self.heap.retry(|heap| {
+                let Class::ForIn { seen, .. } = heap.class_mut(it)? else {
+                    return Err(Fault::Corrupt.into());
+                };
+                seen.add(k, hash_key)
+            })?;
+            if attrs.has(Attrs::ENUMERABLE) {
+                return Ok(Some(self.key_for_script(k)?));
+            }
         }
     }
 }
@@ -1058,7 +1023,12 @@ impl Desc {
     }
 }
 
-fn attrs_of(enumerable: bool, configurable: bool, writable: bool, accessor: bool) -> Attrs {
+pub(super) fn attrs_of(
+    enumerable: bool,
+    configurable: bool,
+    writable: bool,
+    accessor: bool,
+) -> Attrs {
     let mut bits = 0;
     if enumerable {
         bits |= Attrs::ENUMERABLE;
@@ -1102,6 +1072,9 @@ impl Engine {
         key: Key,
         d: Desc,
     ) -> X<bool> {
+        if self.is_proxy(o)? {
+            return self.proxy_define(host, o, key, d);
+        }
         self.rooted(|e| e.define_property_rooted(host, o, key, d))
     }
 
@@ -1348,6 +1321,9 @@ impl Engine {
         o: ObjRef,
         which: Keys,
     ) -> X<ObjRef> {
+        if self.is_proxy(o)? {
+            return self.proxy_keys(host, o, which);
+        }
         // Every key visited is charged, before anything is made.
         let leading = match self.heap.class(o)? {
             Class::Array { elements, .. } => u32::try_from(elements.len()).unwrap_or(u32::MAX),
@@ -1467,60 +1443,64 @@ impl Engine {
     }
 }
 
-/// A set of keys by their bits, open-addressed: atoms and indices are
-/// equal exactly when their bits are.
-struct KeySet {
-    table: BudgetVec<u64>,
+/// Open-addressed set of canonical keys. The caller retains the key
+/// lists that keep its entries live through collection.
+pub(crate) struct KeySet {
+    table: BudgetVec<Value>,
     len: usize,
 }
 
 impl KeySet {
-    fn new(budget: &td_alloc::Budget) -> X<KeySet> {
-        Ok(KeySet {
-            table: BudgetVec::filled(budget, 16, 0)
-                .map_err(|_| super::Abrupt::from(crate::Termination::OutOfMemory))?,
-            len: 0,
-        })
+    pub(super) fn new(heap: &mut Heap) -> X<Self> {
+        let table = heap.retry(|h| Ok(BudgetVec::filled(&h.budget, 16, Value::HOLE)?))?;
+        Ok(Self { table, len: 0 })
     }
 
-    fn mix(bits: u64) -> u64 {
-        let x = bits.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        x ^ (x >> 29)
-    }
-
-    /// Adds `v`, whose bits are never zero; whether it was new.
-    fn add(&mut self, v: Value) -> X<bool> {
-        if (self.len + 1) * 2 > self.table.len() {
-            let size = self.table.len().saturating_mul(2);
-            let grown = BudgetVec::filled(self.table.budget(), size, 0)
-                .map_err(|_| super::Abrupt::from(crate::Termination::OutOfMemory))?;
+    /// Called inside Heap::retry. Only the initial reservation can fail
+    /// for lack of space, before any entry moves.
+    pub(super) fn add(&mut self, v: Value, hash_key: [u64; 2]) -> Result<bool, Termination> {
+        if self.len >= self.table.len() / 2 {
+            let size = self
+                .table
+                .len()
+                .checked_mul(2)
+                .ok_or(Termination::OutOfMemory)?;
+            let grown = BudgetVec::filled(self.table.budget(), size, Value::HOLE)?;
             let old = core::mem::replace(&mut self.table, grown);
             self.len = 0;
-            for &bits in old.iter() {
-                if bits != 0 {
-                    self.place(bits)?;
+            for &key in old.iter() {
+                if key != Value::HOLE {
+                    self.place(key, hash_key)?;
                 }
             }
         }
-        self.place(v.bits())
+        self.place(v, hash_key)
     }
 
-    fn place(&mut self, bits: u64) -> X<bool> {
+    fn find(&self, v: Value, hash_key: [u64; 2]) -> Result<(usize, bool), Termination> {
         let mask = self.table.len() - 1;
-        let mut at = (Self::mix(bits) as usize) & mask;
+        let mut at = (Heap::value_hash(hash_key, v) as usize) & mask;
         for _ in 0..self.table.len() {
-            let slot = self.table.get_mut(at).ok_or_else(fault)?;
-            if *slot == bits {
-                return Ok(false);
-            }
-            if *slot == 0 {
-                *slot = bits;
-                self.len += 1;
-                return Ok(true);
+            let slot = *self.table.get(at).ok_or(Fault::Corrupt)?;
+            if slot == v || slot == Value::HOLE {
+                return Ok((at, slot == v));
             }
             at = (at + 1) & mask;
         }
-        Err(fault())
+        Err(Fault::Corrupt.into())
+    }
+
+    pub(super) fn contains(&self, v: Value, hash_key: [u64; 2]) -> Result<bool, Termination> {
+        Ok(self.find(v, hash_key)?.1)
+    }
+
+    fn place(&mut self, v: Value, hash_key: [u64; 2]) -> Result<bool, Termination> {
+        let (at, found) = self.find(v, hash_key)?;
+        if !found {
+            *self.table.get_mut(at).ok_or(Fault::Corrupt)? = v;
+            self.len += 1;
+        }
+        Ok(!found)
     }
 }
 

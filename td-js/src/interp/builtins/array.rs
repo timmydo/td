@@ -27,29 +27,57 @@ impl Engine {
             Ok(Key::Prop(PropertyKey::String(self.number_atom(i as f64)?)))
         }
     }
-    fn existing_position(&self, i: u64) -> X<Option<Key>> {
+    // Missing large indices need no atom unless a proxy can observe
+    // the key. Deletion only consults the receiver.
+    fn existing_position(
+        &mut self,
+        h: &mut dyn Host,
+        o: Value,
+        i: u64,
+        inherited: bool,
+    ) -> X<Option<Key>> {
         if i < u32::MAX as u64 {
             return Ok(Some(Key::Index(i as u32)));
         }
         use super::super::numconv::{number_to_text, NUMBER_TEXT};
         let mut buf = [0; NUMBER_TEXT];
         let n = number_to_text(i as f64, &mut buf);
-        Ok(self
+        if let Some(s) = self
             .heap
             .lookup_atom(crate::StrView::Latin1(buf.get(..n).ok_or_else(fault)?))
-            .map(|s| Key::Prop(PropertyKey::String(s))))
+        {
+            return Ok(Some(Key::Prop(PropertyKey::String(s))));
+        }
+        let mut at = o.object();
+        while let Some(obj) = at {
+            self.charge(h, 1)?;
+            if self.is_proxy(obj)? {
+                return Ok(Some(self.position(i)?));
+            }
+            if !inherited {
+                break;
+            }
+            at = self.heap.proto(obj)?;
+        }
+        Ok(None)
     }
+
     fn read_at(&mut self, h: &mut dyn Host, o: Value, i: u64, skip: bool) -> X<Option<Value>> {
         self.charge(h, 1)?;
-        let Some(k) = self.existing_position(i)? else {
-            return Ok(if skip { None } else { Some(Value::UNDEFINED) });
-        };
-        if skip && !self.has(h, o.object().ok_or_else(fault)?, k)? {
-            return Ok(None);
-        }
-        Ok(Some(self.get(h, o, k)?))
+        self.rooted(|e| {
+            let Some(k) = e.existing_position(h, o, i, true)? else {
+                return Ok(if skip { None } else { Some(Value::UNDEFINED) });
+            };
+            if let Key::Prop(p) = k {
+                e.tpush(p.value())?;
+            }
+            if skip && !e.has(h, o.object().ok_or_else(fault)?, k)? {
+                return Ok(None);
+            }
+            Ok(Some(e.get(h, o, k)?))
+        })
     }
-    pub(super) fn read_item(&mut self, h: &mut dyn Host, o: Value, i: u64) -> X<Value> {
+    pub(crate) fn read_item(&mut self, h: &mut dyn Host, o: Value, i: u64) -> X<Value> {
         self.read_at(h, o, i, false)?.ok_or_else(fault)
     }
     fn write_at(
@@ -66,7 +94,7 @@ impl Engine {
                 e.tpush(v)?;
             }
             let key = if v.is_none() {
-                let Some(k) = e.existing_position(i)? else {
+                let Some(k) = e.existing_position(h, o, i, false)? else {
                     return Ok(());
                 };
                 k
@@ -78,7 +106,7 @@ impl Engine {
             }
             match v {
                 None => {
-                    e.delete(o, key, true)?;
+                    e.delete(h, o, key, true)?;
                 }
                 Some(x) if create => {
                     if !e.define_data(h, o, key, x)? {
@@ -122,6 +150,7 @@ impl Engine {
                         matches!(self.heap.class(*c)?,Class::Code(c) if c.kind.constructor()),
                     )
                 }
+                Class::Proxy { constructible, .. } => return Ok(*constructible),
                 Class::Bound { target, .. } => v = *target,
                 _ => return Ok(false),
             }
@@ -130,7 +159,7 @@ impl Engine {
     }
     /// ArraySpeciesCreate (§10.4.2.3). The result stays on the root stack.
     fn species(&mut self, h: &mut dyn Host, o: Value, len: u64) -> X<Value> {
-        if self.is_array(o)? {
+        if self.is_array(h, o)? {
             let mut c = self.get(h, o, self.intr_key(I::Constructor)?)?;
             if c.object().is_some() {
                 self.tpush(c)?;
@@ -161,7 +190,7 @@ impl Engine {
             return Ok(a.this);
         }
         if n == ArrayIsArray {
-            return Ok(Value::bool(self.is_array(x)?));
+            return Ok(Value::bool(self.is_array(h, x)?));
         }
         if n == ArrayCtor || n == ArrayOf {
             let len = u64::from(a.argc);
@@ -592,7 +621,7 @@ impl Engine {
             } else {
                 let s = self.get(h, v, self.sym_key(I::SymIsConcatSpreadable)?)?;
                 if s.is_undefined() {
-                    self.is_array(v)?
+                    self.is_array(h, v)?
                 } else {
                     self.truthy(s)?
                 }
@@ -655,7 +684,7 @@ impl Engine {
             if map && slot == root {
                 v = self.call(h, x, self.arg(a, 1)?, &[v, number(pos), o])?;
             }
-            if left > 0 && self.is_array(v)? {
+            if left > 0 && self.is_array(h, v)? {
                 if stack.len() >= super::super::MAX_FRAMES {
                     return Err(self.throw(ErrorKind::Range, &[Piece::S("too much recursion")]));
                 }

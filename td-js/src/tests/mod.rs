@@ -18,6 +18,8 @@ mod interp;
 mod iterator_helpers;
 mod mutator;
 mod promises;
+mod proxy;
+mod proxy_calls;
 mod reflect;
 pub(crate) mod run;
 mod set_methods;

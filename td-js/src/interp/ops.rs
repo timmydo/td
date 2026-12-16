@@ -335,7 +335,7 @@ impl Engine {
             Op::ToKey => match self.key_of(host, v, true)? {
                 Key::Index(i) => Value::number(f64::from(i)),
                 Key::Prop(k) => k.value(),
-                Key::Missing => return Err(fault()),
+                Key::Missing(_) => return Err(fault()),
             },
             _ => return Err(fault()),
         })
@@ -447,11 +447,21 @@ impl Engine {
         result
     }
 
-    pub(crate) fn is_array(&self, v: Value) -> X<bool> {
-        Ok(match v.object() {
-            Some(o) => matches!(self.heap.class(o)?, Class::Array { .. }),
-            None => false,
-        })
+    pub(crate) fn is_array(&mut self, host: &mut dyn Host, v: Value) -> X<bool> {
+        let Some(mut o) = v.object() else {
+            return Ok(false);
+        };
+        loop {
+            match self.heap.class(o)? {
+                Class::Proxy {
+                    target: Some(t), ..
+                } => o = *t,
+                Class::Proxy { .. } => return Err(self.type_error("Revoked proxy")),
+                Class::Array { .. } => return Ok(true),
+                _ => return Ok(false),
+            }
+            self.charge(host, 1)?;
+        }
     }
 }
 

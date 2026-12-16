@@ -347,6 +347,29 @@ impl Heap {
     fn verify_class(&self, class: &Class, index: u32) -> Result<(), Corrupt> {
         match class {
             Class::Ordinary | Class::Native(_) | Class::Error => {}
+            Class::Proxy {
+                target, handler, ..
+            } => {
+                if target.is_some() != handler.is_some() {
+                    return fail("partially revoked proxy", index);
+                }
+                for o in [target, handler].into_iter().flatten() {
+                    self.live_value((*o).into(), "proxy reference", index)?;
+                }
+            }
+            Class::Revoker(o) => {
+                if let Some(o) = o {
+                    if !matches!(
+                        self.objects.get(o.0).map(|o| &o.class),
+                        Some(Class::Proxy {
+                            target: Some(_),
+                            ..
+                        })
+                    ) {
+                        return fail("revoker proxy", index);
+                    }
+                }
+            }
             Class::Promise(r) => {
                 for v in r.edges() {
                     self.live_value(v, "promise record", index)?;
@@ -541,9 +564,11 @@ impl Heap {
                     return fail("collection iterator source", index);
                 }
             }
-            Class::ForIn { target, keys, next } => {
+            Class::ForIn {
+                target, keys, next, ..
+            } => {
                 self.live_value(*target, "enumerated object", index)?;
-                if *next as usize > keys.len() {
+                if *next > keys.len() {
                     return fail("enumeration past its keys", index);
                 }
                 for &value in keys.iter() {

@@ -242,6 +242,19 @@ impl Heap {
         let class = &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class;
         let (pair, len) = match class {
             Class::Ordinary | Class::Native(_) | Class::Error => return Ok(()),
+            Class::Proxy {
+                target, handler, ..
+            } => (
+                [
+                    target.map_or(Value::UNDEFINED, Value::from),
+                    handler.map_or(Value::UNDEFINED, Value::from),
+                ],
+                0,
+            ),
+            Class::Revoker(o) => (
+                [o.map_or(Value::UNDEFINED, Value::from), Value::UNDEFINED],
+                0,
+            ),
             Class::Promise(r) => {
                 for v in r.edges() {
                     self.mark_value(v)?;

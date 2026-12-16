@@ -138,6 +138,9 @@ natives! {
     WeakSetAdd = "add", 1, false;
     WeakSetDelete = "delete", 1, false;
     WeakSetHas = "has", 1, false;
+    ProxyCtor = "Proxy", 2, true;
+    ProxyRevocable = "revocable", 2, false;
+    ProxyRevoke = "", 0, false;
     MapCtor = "Map", 0, true;
     MapNext = "next", 0, false;
     MapSize = "get size", 0, false;
@@ -403,6 +406,7 @@ impl Engine {
             | N::SetIsSupersetOf
             | N::SetSymmetricDifference
             | N::SetUnion => self.set_method(host, n, &a),
+            N::ProxyCtor | N::ProxyRevocable | N::ProxyRevoke => self.proxy_builtin(host, n, &a),
             N::WeakMapCtor
             | N::WeakMapDelete
             | N::WeakMapGet

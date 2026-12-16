@@ -103,7 +103,9 @@ impl Engine {
             }
             Native::ObjectPreventExtensions => {
                 if let Some(o) = a0.object() {
-                    self.heap.prevent_extensions(o)?;
+                    if !self.prevent_extensions(host, o)? {
+                        return Err(self.type_error("Cannot prevent extensions"));
+                    }
                 }
                 Ok(a0)
             }
@@ -119,7 +121,7 @@ impl Engine {
                 Ok(Value::bool(self.test_integrity(host, o, level)?))
             }
             Native::ObjectIsExtensible => Ok(Value::bool(match a0.object() {
-                Some(o) => self.heap.is_extensible(o)?,
+                Some(o) => self.extensible(host, o)?,
                 None => false,
             })),
             Native::ObjectGetOwnPropertyDescriptor => {
@@ -127,7 +129,7 @@ impl Engine {
                 self.rooted(|e| {
                     e.tpush(o.into())?;
                     let key = e.key_of(host, a1, false)?;
-                    let own = e.own(o, key)?;
+                    let own = e.get_own_property(host, o, key)?;
                     e.desc_object(host, own)
                 })
             }
@@ -143,7 +145,7 @@ impl Engine {
                     for i in 0..e.elements_len(keys)? {
                         e.charge(host, 1)?;
                         let key = Engine::key_from_list(e.element(keys, i)?)?;
-                        let own = e.own(o, key)?;
+                        let own = e.get_own_property(host, o, key)?;
                         let d = e.desc_object(host, own)?;
                         if !d.is_undefined() {
                             let at = e.tpush(d)?;
@@ -165,7 +167,9 @@ impl Engine {
             }
             Native::ObjectGetPrototypeOf => {
                 let o = self.object_of(a0)?;
-                Ok(self.heap.proto(o)?.map_or(Value::NULL, Value::from))
+                Ok(self
+                    .get_prototype(host, o)?
+                    .map_or(Value::NULL, Value::from))
             }
             Native::ObjectSetPrototypeOf => {
                 if a0.is_undefined() || a0.is_null() {
@@ -177,7 +181,7 @@ impl Engine {
                 let Some(o) = a0.object() else {
                     return Ok(a0);
                 };
-                if !self.set_prototype(o, proto)? {
+                if !self.set_prototype(host, o, proto)? {
                     return Err(self.type_error("Cannot set the prototype of this object"));
                 }
                 Ok(a0)
@@ -187,7 +191,10 @@ impl Engine {
                 self.rooted(|e| {
                     e.tpush(o.into())?;
                     let key = e.key_of(host, a1, false)?;
-                    Ok(Value::bool(!matches!(e.own(o, key)?, Own::None)))
+                    Ok(Value::bool(!matches!(
+                        e.get_own_property(host, o, key)?,
+                        Own::None
+                    )))
                 })
             }
             Native::ObjectIs => Ok(Value::bool(self.same_value(a0, a1)?)),
@@ -196,7 +203,7 @@ impl Engine {
                 e.tpush(Engine::key_value(key))?;
                 let o = e.object_of(a.this)?;
                 e.tpush(o.into())?;
-                Ok(Value::bool(match e.own(o, key)? {
+                Ok(Value::bool(match e.get_own_property(host, o, key)? {
                     Own::None => false,
                     Own::Data(_, attrs) | Own::Accessor(_, _, attrs) => {
                         n == Native::ObjectHasOwnProperty || attrs.has(Attrs::ENUMERABLE)
@@ -204,18 +211,11 @@ impl Engine {
                 }))
             }),
             Native::ObjectIsPrototypeOf => {
-                let Some(mut v) = a0.object() else {
+                let Some(v) = a0.object() else {
                     return Ok(Value::FALSE);
                 };
                 let o = self.object_of(a.this)?;
-                for _ in 0..=self.heap.counts().objects {
-                    match self.heap.proto(v)? {
-                        Some(p) if p == o => return Ok(Value::TRUE),
-                        Some(p) => v = p,
-                        None => return Ok(Value::FALSE),
-                    }
-                }
-                Err(fault())
+                Ok(Value::bool(self.prototype_contains(host, v, o)?))
             }
             Native::ObjectToLocaleString => {
                 let key = self.intr_key(I::ToString)?;
@@ -232,7 +232,9 @@ impl Engine {
             Native::ObjectValueOf => Ok(self.object_of(a.this)?.into()),
             Native::ObjectProtoGet => {
                 let o = self.object_of(a.this)?;
-                Ok(self.heap.proto(o)?.map_or(Value::NULL, Value::from))
+                Ok(self
+                    .get_prototype(host, o)?
+                    .map_or(Value::NULL, Value::from))
             }
             Native::ObjectProtoSet => {
                 if a.this.is_undefined() || a.this.is_null() {
@@ -248,7 +250,7 @@ impl Engine {
                 let Some(o) = a.this.object() else {
                     return Ok(Value::UNDEFINED);
                 };
-                if !self.set_prototype(o, proto)? {
+                if !self.set_prototype(host, o, proto)? {
                     return Err(self.type_error("Cannot set the prototype of this object"));
                 }
                 Ok(Value::UNDEFINED)
@@ -287,9 +289,12 @@ impl Engine {
                 self.rooted(|e| {
                     e.tpush(o.into())?;
                     let key = e.key_of(host, a0, false)?;
+                    e.tpush(Self::key_value(key))?;
+                    let slot = e.tpush(o.into())?;
                     let mut at = o;
                     for _ in 0..=e.heap.counts().objects {
-                        match e.own(at, key)? {
+                        e.charge(host, 1)?;
+                        match e.get_own_property(host, at, key)? {
                             Own::Accessor(g, s, _) => {
                                 return Ok(if n == Native::ObjectLookupGetter {
                                     g
@@ -298,13 +303,16 @@ impl Engine {
                                 })
                             }
                             Own::Data(..) => return Ok(Value::UNDEFINED),
-                            Own::None => match e.heap.proto(at)? {
-                                Some(p) => at = p,
+                            Own::None => match e.get_prototype(host, at)? {
+                                Some(p) => {
+                                    e.set_abs(slot, p.into())?;
+                                    at = p;
+                                }
                                 None => return Ok(Value::UNDEFINED),
                             },
                         }
                     }
-                    Err(fault())
+                    Err(e.recursion_error())
                 })
             }
             _ => Err(fault()),
@@ -340,7 +348,7 @@ impl Engine {
         })
     }
 
-    pub(super) fn proto_arg(&mut self, v: Value) -> X<Option<ObjRef>> {
+    pub(crate) fn proto_arg(&mut self, v: Value) -> X<Option<ObjRef>> {
         match (v.object(), v.is_null()) {
             (Some(p), _) => Ok(Some(p)),
             (None, true) => Ok(None),
@@ -366,12 +374,20 @@ impl Engine {
 
     /// OrdinarySetPrototypeOf (§10.1.2.1), with `Object.prototype`'s
     /// immutable prototype (§10.4.7): whether it took.
-    pub(crate) fn set_prototype(&mut self, o: ObjRef, proto: Option<ObjRef>) -> X<bool> {
+    pub(crate) fn set_prototype(
+        &mut self,
+        host: &mut dyn Host,
+        o: ObjRef,
+        proto: Option<ObjRef>,
+    ) -> X<bool> {
+        if self.is_proxy(o)? {
+            return self.proxy_set_proto(host, o, proto);
+        }
         let current = self.heap.proto(o)?;
         if current == proto {
             return Ok(true);
         }
-        if !self.heap.is_extensible(o)? || o == self.intr_obj(I::ObjectProto)? {
+        if !self.extensible(host, o)? || o == self.intr_obj(I::ObjectProto)? {
             return Ok(false);
         }
         let mut at = proto;
@@ -382,6 +398,7 @@ impl Engine {
                     return Ok(true);
                 }
                 Some(p) if p == o => return Ok(false),
+                Some(p) if self.is_proxy(p)? => at = None,
                 Some(p) => at = self.heap.proto(p)?,
             }
         }
@@ -428,7 +445,7 @@ impl Engine {
                         continue;
                     }
                 }
-                let enumerable = match e.own(from, key)? {
+                let enumerable = match e.get_own_property(host, from, key)? {
                     Own::None => false,
                     Own::Data(_, attrs) | Own::Accessor(_, _, attrs) => {
                         attrs.has(Attrs::ENUMERABLE)
@@ -462,7 +479,7 @@ impl Engine {
             for i in 0..e.elements_len(keys)? {
                 e.charge(host, 1)?;
                 let key = Engine::key_from_list(e.element(keys, i)?)?;
-                let enumerable = match e.own(props, key)? {
+                let enumerable = match e.get_own_property(host, props, key)? {
                     Own::None => false,
                     Own::Data(_, attrs) | Own::Accessor(_, _, attrs) => {
                         attrs.has(Attrs::ENUMERABLE)
@@ -500,7 +517,7 @@ impl Engine {
                 e.charge(host, 1)?;
                 let k = e.element(keys, i)?;
                 let key = Engine::key_from_list(k)?;
-                let enumerable = match e.own(o, key)? {
+                let enumerable = match e.get_own_property(host, o, key)? {
                     Own::None => false,
                     Own::Data(_, attrs) | Own::Accessor(_, _, attrs) => {
                         attrs.has(Attrs::ENUMERABLE)
@@ -531,7 +548,9 @@ impl Engine {
 
     /// SetIntegrityLevel (§7.3.15).
     fn set_integrity(&mut self, host: &mut dyn Host, o: ObjRef, level: Level) -> X<bool> {
-        self.heap.prevent_extensions(o)?;
+        if !self.prevent_extensions(host, o)? {
+            return Ok(false);
+        }
         self.rooted(|e| {
             e.tpush(o.into())?;
             let keys = e.own_keys_list(host, o, Keys::All)?;
@@ -543,8 +562,12 @@ impl Engine {
                     configurable: Some(false),
                     ..Desc::default()
                 };
-                if level == Level::Frozen && matches!(e.own(o, key)?, Own::Data(..)) {
-                    d.writable = Some(false);
+                if level == Level::Frozen {
+                    match e.get_own_property(host, o, key)? {
+                        Own::None => continue,
+                        Own::Data(..) => d.writable = Some(false),
+                        Own::Accessor(..) => {}
+                    }
                 }
                 if !e.define_property(host, o, key, d)? {
                     return Ok(false);
@@ -556,7 +579,7 @@ impl Engine {
 
     /// TestIntegrityLevel (§7.3.16).
     fn test_integrity(&mut self, host: &mut dyn Host, o: ObjRef, level: Level) -> X<bool> {
-        if self.heap.is_extensible(o)? {
+        if self.extensible(host, o)? {
             return Ok(false);
         }
         self.rooted(|e| {
@@ -565,7 +588,7 @@ impl Engine {
             for i in 0..e.elements_len(keys)? {
                 e.charge(host, 1)?;
                 let key = Engine::key_from_list(e.element(keys, i)?)?;
-                match e.own(o, key)? {
+                match e.get_own_property(host, o, key)? {
                     Own::None => {}
                     Own::Data(_, attrs) => {
                         if attrs.has(Attrs::CONFIGURABLE)
@@ -596,11 +619,12 @@ impl Engine {
         let o = self.object_of(this)?;
         self.rooted(|e| {
             e.tpush(o.into())?;
-            let builtin = if e.callable(o.into())? {
+            let builtin = if e.is_array(host, o.into())? {
+                "Array"
+            } else if e.callable(o.into())? {
                 "Function"
             } else {
                 match e.heap.class(o)? {
-                    Class::Array { .. } => "Array",
                     Class::Arguments { .. } => "Arguments",
                     Class::Error => "Error",
                     Class::Primitive(v) if v.as_bool().is_some() => "Boolean",

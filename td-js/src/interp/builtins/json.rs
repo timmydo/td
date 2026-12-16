@@ -285,7 +285,7 @@ impl Engine {
         cb: Value,
         space: Value,
     ) -> X<()> {
-        if self.is_array(cb)? {
+        if self.is_array(h, cb)? {
             let list = self.new_array()?;
             self.tpush(list.into())?;
             opts.properties = Some(list);
@@ -509,7 +509,7 @@ impl Engine {
                     if opt.revive && depth >= MAX_FRAMES {
                         return Err(self.json_depth());
                     }
-                    let (keys, len) = if self.is_array(v)? {
+                    let (keys, len) = if self.is_array(h, v)? {
                         (None, self.length_of(h, v)? as u64)
                     } else {
                         let keys = if let Some(k) = opt.properties {
@@ -597,7 +597,7 @@ impl Engine {
         let value = self.call(h, cb, holder, &[name, v])?;
         self.tpush(value)?;
         if value.is_undefined() {
-            self.delete(holder, key, false)?;
+            self.delete(h, holder, key, false)?;
         } else {
             self.define_data(h, holder, key, value)?;
         }

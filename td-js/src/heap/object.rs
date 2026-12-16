@@ -87,6 +87,13 @@ pub(crate) struct Request {
 
 pub enum Class {
     Ordinary,
+    Proxy {
+        target: Option<ObjRef>,
+        handler: Option<ObjRef>,
+        callable: bool,
+        constructible: bool,
+    },
+    Revoker(Option<ObjRef>),
     Collection(super::collection::Collection),
     CollectionIterator {
         target: Value,
@@ -124,12 +131,14 @@ pub enum Class {
         get: Value,
         set: Value,
     },
-    /// A `for`-`in` enumeration (§14.7.5.9): the object, the keys still to
-    /// visit and how many it has visited; never a value script holds.
+    /// A `for`-`in` enumeration (§14.7.5.9). Keys already visited
+    /// keep the atoms in the shadow set alive.
     ForIn {
         target: Value,
         keys: BudgetVec<Value>,
-        next: u32,
+        seen: crate::interp::KeySet,
+        next: usize,
+        remaining: u32,
     },
     /// The adapter retains the synchronous record, including its cached next.
     AsyncFromSync {
@@ -540,6 +549,13 @@ impl Heap {
                 *second = Edge::Value(request.promise.into());
                 *next_pin = Edge::Value(request.next.map_or(Value::UNDEFINED, Value::from));
             }
+            Class::Proxy {
+                target, handler, ..
+            } => {
+                *first = Edge::Value(target.map_or(Value::UNDEFINED, Value::from));
+                *second = Edge::Value(handler.map_or(Value::UNDEFINED, Value::from));
+            }
+            Class::Revoker(Some(o)) => *first = Edge::Value((*o).into()),
             Class::Promise(record) => {
                 let [a, b, c, d, e, f] = record.edges();
                 *first = Edge::Value(a);

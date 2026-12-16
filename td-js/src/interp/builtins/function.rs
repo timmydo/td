@@ -64,7 +64,7 @@ impl Engine {
             let v = self.arg(a, i + 1)?;
             args.push_within_capacity(v).map_err(|_| fault())?;
         }
-        let proto = self.heap.proto(target_obj)?;
+        let proto = self.get_prototype(host, target_obj)?;
         let f = self
             .heap
             .alloc_class(proto, Class::Bound { target, this, args })?;
@@ -74,7 +74,7 @@ impl Engine {
             let length_key = e.intr_key(I::Length)?;
             let mut length = 0.0;
             if !matches!(
-                e.own(target_obj, length_key)?,
+                e.get_own_property(host, target_obj, length_key)?,
                 super::super::props::Own::None
             ) {
                 let l = e.get(host, target, length_key)?;
@@ -134,7 +134,7 @@ impl Engine {
                 }
                 ""
             }
-            Class::Bound { .. } | Class::Promise(crate::heap::promise::Record::Function(..)) => "",
+            _ if self.callable(this)? => "",
             _ => {
                 return Err(self
                     .type_error("Function.prototype.toString requires that 'this' be a Function"))
@@ -216,7 +216,7 @@ impl Engine {
             let target = *target;
             return self.instance_of(host, v, target);
         }
-        let Some(mut o) = v.object() else {
+        let Some(o) = v.object() else {
             return Ok(false);
         };
         let key: Key = self.intr_key(I::Prototype)?;
@@ -224,14 +224,7 @@ impl Engine {
         let Some(p) = proto.object() else {
             return Err(self.type_error("Function has non-object prototype in instanceof check"));
         };
-        for _ in 0..=self.heap.counts().objects {
-            match self.heap.proto(o)? {
-                Some(next) if next == p => return Ok(true),
-                Some(next) => o = next,
-                None => return Ok(false),
-            }
-        }
-        Err(fault())
+        self.prototype_contains(host, o, p)
     }
 
     /// Whether `v` is a function object of built-in `native`.

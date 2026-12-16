@@ -21,6 +21,7 @@ mod natives;
 mod numconv;
 mod ops;
 mod props;
+mod proxy;
 mod realm;
 
 use crate::ast::Ast;
@@ -36,6 +37,7 @@ use crate::syntax_error::ParseErrorKind;
 use crate::validate::{validate_program, Invalid};
 use crate::value::{EnvRef, ObjRef, StrRef, Value};
 use props::Key;
+pub(crate) use props::KeySet;
 use td_alloc::{Budget, BudgetShared, BudgetVec};
 
 pub(crate) use natives::Native;
@@ -1185,6 +1187,8 @@ impl Engine {
                 | Class::Native(_)
                 | Class::Promise(Record::Function(..))
                 | Class::Bound { .. }
+                | Class::Proxy { callable: true, .. }
+                | Class::Revoker(_)
         ))
     }
 
@@ -1236,6 +1240,12 @@ impl Engine {
                         ..
                     } => Callee::Closure(*code, *env),
                     Class::Native(id) => Callee::Native(*id),
+                    Class::Revoker(_) => Callee::Native(Native::ProxyRevoke as u32),
+                    Class::Proxy {
+                        callable: true,
+                        constructible,
+                        ..
+                    } => Callee::Proxy(o, *constructible),
                     Class::Promise(Record::Function(id, _)) => Callee::Native(*id as u32),
                     Class::Bound { target, this, args } => {
                         Callee::Bound(*target, *this, args.len())
@@ -1251,6 +1261,19 @@ impl Engine {
                         ErrorKind::Type,
                         &[Piece::V(callee), Piece::S(" is not a function")],
                     ));
+                }
+                Callee::Proxy(proxy, constructible) => {
+                    if construct && !constructible {
+                        return Err(self.type_error("Proxy target is not a constructor"));
+                    }
+                    // Forwarding replaces the callee. Keep the original
+                    // new.target live across further lookups and calls.
+                    if construct {
+                        self.set_reg(base, REG_NEW_TARGET, new_target)?;
+                    }
+                    if let Some(v) = self.call_proxy(host, proxy, base, argc, new_target)? {
+                        return Ok(Entered::Value(v));
+                    }
                 }
                 Callee::Native(id) => {
                     let n = natives::native(id)?;
@@ -1464,6 +1487,54 @@ impl Engine {
             construct,
         })?;
         Ok(Entered::Frame)
+    }
+
+    /// Proxy [[Call]] and [[Construct]] (§10.5.12–13). An absent trap
+    /// continues the caller's dispatch loop with the same arguments.
+    fn call_proxy(
+        &mut self,
+        host: &mut dyn Host,
+        proxy: ObjRef,
+        base: u32,
+        argc: u32,
+        new_target: Value,
+    ) -> X<Option<Value>> {
+        self.rooted(|e| {
+            let construct = !new_target.is_undefined();
+            let name = if construct { "construct" } else { "apply" };
+            let (target, handler, trap) = e.proxy_trap(host, proxy, name)?;
+            let Some(trap) = trap else {
+                e.set_abs(base, target.into())?;
+                return Ok(None);
+            };
+            // The originals stay in registers through array creation.
+            let start = off(base, REG_PARAMS)?;
+            let mut elements = e
+                .heap
+                .retry(|h| Ok(BudgetVec::with_capacity(&h.budget, argc as usize)?))?;
+            for i in 0..argc {
+                e.charge(host, 1)?;
+                let value = e.abs(off(start, i)?)?;
+                elements.push_within_capacity(value).map_err(|_| fault())?;
+            }
+            let array = e.heap.alloc_class(
+                Some(e.intr_obj(I::ArrayProto)?),
+                Class::Array {
+                    elements,
+                    length: argc,
+                },
+            )?;
+            let args = if construct {
+                [target.into(), array.into(), new_target]
+            } else {
+                [target.into(), e.reg(base, REG_THIS)?, array.into()]
+            };
+            let result = e.call(host, trap, handler.into(), &args)?;
+            if construct && result.object().is_none() {
+                return Err(e.type_error("Proxy construct trap must return an object"));
+            }
+            Ok(Some(result))
+        })
     }
 
     fn spread_arguments(&mut self, host: &mut dyn Host, call: u32, direct_eval: bool) -> X<u32> {
@@ -1840,6 +1911,7 @@ enum Callee {
     Closure(ObjRef, Option<EnvRef>),
     Native(u32),
     Bound(Value, Value, usize),
+    Proxy(ObjRef, bool),
     None,
 }
 
@@ -2246,7 +2318,7 @@ impl Engine {
                     ));
                 }
                 let key = self.key_of(host, key, false)?;
-                let done = self.delete(o, key, self.strict()?)?;
+                let done = self.delete(host, o, key, self.strict()?)?;
                 self.set_reg(base, a(0)?, Value::bool(done))?;
             }
             Op::Call | Op::Eval | Op::New | Op::SuperCall => {
@@ -2451,7 +2523,7 @@ impl Engine {
             }
             Op::ForInStart => {
                 let o = self.reg(base, a(1)?)?;
-                let it = self.for_in_start(o)?;
+                let it = self.for_in_start(host, o)?;
                 self.set_reg(base, a(0)?, it.into())?;
             }
             Op::ForInNext => {
@@ -2782,7 +2854,7 @@ impl Engine {
                     // DeleteBinding (§9.1.1.4.7): an own property deleted
                     // leaves [[VarNames]] too.
                     let own = self.heap.get_own(global, key)?.is_some();
-                    let done = self.delete(global.into(), gkey, false)?;
+                    let done = self.delete(host, global.into(), gkey, false)?;
                     if own && done {
                         let names = self.intr_obj(I::GlobalVarNames)?;
                         self.heap.delete_own(names, key)?;

@@ -45,7 +45,7 @@ impl Engine {
         } else {
             self.sym_key(I::SymToStringTag)?
         };
-        if matches!(self.own(o, key)?, Own::None) {
+        if matches!(self.get_own_property(h, o, key)?, Own::None) {
             if !self.define_data(h, a.this, key, v)? {
                 return Err(self.type_error("Cannot create property"));
             }
