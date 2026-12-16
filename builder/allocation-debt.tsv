@@ -3703,7 +3703,7 @@ td-sh/src/bin/spec_helpers.rs	allocating-conversion	32
 td-sh/src/bin/spec_helpers.rs	allocation-macro	26
 td-sh/src/bin/spec_helpers.rs	heap-owner	5
 td-sh/src/bin/spec_helpers.rs	unchecked-growth-or-clone	116
-td-sh/src/builtin.rs	allocating-conversion	51
+td-sh/src/builtin.rs	allocating-conversion	50
 td-sh/src/builtin.rs	allocation-macro	70
 td-sh/src/builtin.rs	heap-owner	3
 td-sh/src/builtin.rs	unchecked-growth-or-clone	110
