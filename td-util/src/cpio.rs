@@ -13,117 +13,17 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::glob;
 
 const USAGE: &str = "usage: cpio -t|-i [-dduv] [-F ARCHIVE] [PATTERN...]";
-const HEADER: usize = 110;
-const TRAILER: &[u8] = b"TRAILER!!!";
 const S_IFMT: u32 = 0o170_000;
 const S_IFDIR: u32 = 0o040_000;
 const S_IFREG: u32 = 0o100_000;
 const S_IFLNK: u32 = 0o120_000;
 
-/// One member as the archive describes it.
-pub struct Member<'a> {
-    pub name: &'a [u8],
-    pub ino: u32,
-    pub mode: u32,
-    pub nlink: u32,
-    pub mtime: u32,
-    /// The device the inode was on, which with `ino` names a hard-link group.
-    pub dev: (u32, u32),
-    pub data: &'a [u8],
-}
-
-/// Every member of a newc archive up to its trailer.
-pub fn members(archive: &[u8]) -> Result<Vec<Member<'_>>, String> {
-    let mut out = Vec::new();
-    let mut at = 0usize;
-    loop {
-        let h = archive
-            .get(at..at + HEADER)
-            .ok_or_else(|| format!("truncated header at offset {at}"))?;
-        let magic = h.get(..6).unwrap_or(&[]);
-        if magic != b"070701" && magic != b"070702" {
-            return Err(format!("bad magic at offset {at} (newc only)"));
-        }
-        let field = |i: usize| -> Result<u32, String> {
-            let hex = h.get(6 + i * 8..14 + i * 8).unwrap_or(&[]);
-            let text =
-                std::str::from_utf8(hex).map_err(|_| format!("bad header field at offset {at}"))?;
-            u32::from_str_radix(text, 16).map_err(|_| format!("bad header field at offset {at}"))
-        };
-        let ino = field(0)?;
-        let mode = field(1)?;
-        let nlink = field(4)?;
-        let mtime = field(5)?;
-        let dev = (field(7)?, field(8)?);
-        let size = field(6)? as usize;
-        let namesize = field(11)? as usize;
-        let name_start = at + HEADER;
-        // The whole name field, NUL included, as newc requires: a stream cut
-        // inside the trailer's name or its terminator is not a whole archive.
-        let (nul, name) = archive
-            .get(name_start..name_start + namesize)
-            .ok_or_else(|| format!("truncated name at offset {at}"))?
-            .split_last()
-            .ok_or_else(|| format!("empty name at offset {at}"))?;
-        if *nul != 0 {
-            return Err(format!("name at offset {at} lacks its NUL"));
-        }
-        let data_start = align4(name_start + namesize);
-        if name == TRAILER {
-            if archive.len() < data_start {
-                return Err(format!("truncated trailer padding at offset {at}"));
-            }
-            return Ok(out);
-        }
-        let data = archive
-            .get(data_start..data_start + size)
-            .ok_or_else(|| format!("truncated data for {}", String::from_utf8_lossy(name)))?;
-        out.push(Member {
-            name,
-            ino,
-            mode,
-            nlink,
-            mtime,
-            dev,
-            data,
-        });
-        at = align4(data_start + size);
-    }
-}
-
-/// A symlink member's target: its data up to the first NUL, since
-/// `gen_init_cpio` stores the target with its C string terminator.
-fn link_target(data: &[u8]) -> &[u8] {
-    data.iter()
-        .position(|b| *b == 0)
-        .and_then(|n| data.get(..n))
-        .unwrap_or(data)
-}
-
-fn align4(n: usize) -> usize {
-    (n + 3) & !3
-}
-
-/// Where an archive name lands under the current directory, or None for a
-/// name that would leave it.
-fn target(name: &[u8]) -> Option<PathBuf> {
-    let text = std::str::from_utf8(name).ok()?;
-    let rel = text.trim_start_matches('/');
-    if rel.is_empty() || rel == "." {
-        return None;
-    }
-    let path = Path::new(rel);
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return None;
-    }
-    Some(path.to_path_buf())
-}
-
+use crate::model_archive::{link_target, members, target, Error, Member};
 pub fn run(args: &[String]) -> Result<u8, String> {
     let (mut list, mut extract, mut make_dirs, mut unconditional, mut verbose) =
         (false, false, false, false, false);
@@ -183,7 +83,25 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         dirs: Vec::new(),
         links: HashMap::new(),
     };
-    for m in members(&archive)? {
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    let mut entries = Vec::new();
+    if let Err(error) = members(&admission, &archive, &mut entries) {
+        return Err(match error {
+            Error::Header(at) => format!("truncated header at offset {at}"),
+            Error::Magic(at) => format!("bad magic at offset {at} (newc only)"),
+            Error::Field(at) => format!("bad header field at offset {at}"),
+            Error::Name(at) => format!("truncated name at offset {at}"),
+            Error::Empty(at) => format!("empty name at offset {at}"),
+            Error::Nul(at) => format!("name at offset {at} lacks its NUL"),
+            Error::Padding(at) => format!("truncated trailer padding at offset {at}"),
+            Error::Data(name) => format!("truncated data for {}", String::from_utf8_lossy(name)),
+            Error::Memory => {
+                crate::emit_err("cpio: out of memory\n");
+                return Ok(1);
+            }
+        });
+    }
+    for m in entries {
         if !wanted(m.name) {
             if extract {
                 if let Err(e) = ex.skipped(&m) {
@@ -219,7 +137,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
             }
             continue;
         };
-        if let Err(e) = ex.member(&path, &m) {
+        if let Err(e) = ex.member(Path::new(path), &m) {
             crate::emit_err(&format!("cpio: {shown}: {e}\n"));
             status = 1;
         }
@@ -433,6 +351,43 @@ fn when(mtime: u32) -> std::time::SystemTime {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use crate::model_archive::HEADER;
+    fn members(archive: &[u8]) -> Result<Vec<Member<'_>>, Error<'_>> {
+        let a = crate::allocation::Alloc::UNLIMITED;
+        let mut out = Vec::new();
+        super::members(&a, archive, &mut out)?;
+        Ok(out)
+    }
+    #[test]
+    fn decoding_rolls_back_before_extraction() {
+        let prefix = archive(&[("prefix", S_IFREG, b"one")]);
+        let archive = archive(&[("entry", S_IFREG, b"two".as_slice()); 32]);
+        let mut succeeded = false;
+        for n in 0..64 {
+            let mut out = members(&prefix).unwrap();
+            let a = crate::allocation::Alloc::new(n);
+            match super::members(&a, &archive, &mut out) {
+                Err(Error::Memory) => {
+                    assert_eq!(out.len(), 1);
+                    assert_eq!(out[0].name, b"prefix");
+                    assert_eq!(out[0].data, b"one");
+                }
+                Err(_) => break,
+                Ok(()) => {
+                    assert_eq!(out.len(), 33);
+                    succeeded = true;
+                    break;
+                }
+            }
+        }
+        assert!(succeeded);
+        let unlimited = crate::allocation::Alloc::UNLIMITED;
+        let mut out = Vec::new();
+        assert!(super::members(&unlimited, &archive, &mut out).is_ok());
+        assert!(super::members(&unlimited, &archive[..archive.len() - 1], &mut out).is_err());
+        assert_eq!(out.len(), 32);
+    }
+
     use super::*;
 
     fn header(out: &mut Vec<u8>, mode: u32, size: usize, name: &str) {
@@ -513,8 +468,8 @@ mod tests {
 
     #[test]
     fn names_that_leave_the_directory_are_refused() {
-        assert_eq!(target(b"a/b"), Some(PathBuf::from("a/b")));
-        assert_eq!(target(b"/etc/passwd"), Some(PathBuf::from("etc/passwd")));
+        assert_eq!(target(b"a/b"), Some("a/b"));
+        assert_eq!(target(b"/etc/passwd"), Some("etc/passwd"));
         assert_eq!(target(b"../x"), None);
         assert_eq!(target(b"a/../../x"), None);
         assert_eq!(target(b"."), None);

@@ -17,3 +17,5 @@ pub mod model_predicate;
 pub mod model_bytes;
 
 pub mod model_printf;
+
+pub mod model_archive;

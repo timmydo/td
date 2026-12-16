@@ -4036,9 +4036,9 @@ td-util/src/cat.rs	unchecked-growth-or-clone	2
 td-util/src/cmp.rs	allocating-conversion	1
 td-util/src/cmp.rs	allocation-macro	7
 td-util/src/cmp.rs	unchecked-growth-or-clone	1
-td-util/src/cpio.rs	allocating-conversion	21
-td-util/src/cpio.rs	allocation-macro	24
-td-util/src/cpio.rs	unchecked-growth-or-clone	10
+td-util/src/cpio.rs	allocating-conversion	20
+td-util/src/cpio.rs	allocation-macro	23
+td-util/src/cpio.rs	unchecked-growth-or-clone	9
 td-util/src/deflate.rs	allocating-constructor	2
 td-util/src/deflate.rs	allocation-macro	3
 td-util/src/deflate.rs	unchecked-growth-or-clone	9

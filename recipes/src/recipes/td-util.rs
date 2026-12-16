@@ -113,6 +113,11 @@ const MODULES: &[(&str, &str)] = &[
 // text for the destination of every `#[path]` include it routes here.
 const ENGINE: &[(&str, &str, &str)] = &[
     (
+        "model_archive",
+        "{src}/td-util-model/src/model_archive.rs",
+        include_str!("../../../td-util-model/src/model_archive.rs"),
+    ),
+    (
         "model_printf",
         "{src}/td-util-model/src/model_printf.rs",
         include_str!("../../../td-util-model/src/model_printf.rs"),

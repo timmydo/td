@@ -422,7 +422,9 @@ mod tests {
         );
         let out = packed(&list);
         assert_eq!(out.len() % 512, 0);
-        let members = crate::cpio::members(&out).unwrap();
+        let mut members = Vec::new();
+        let a = crate::allocation::Alloc::UNLIMITED;
+        crate::model_archive::members(&a, &out, &mut members).unwrap();
         let names: Vec<&[u8]> = members.iter().map(|m| m.name).collect();
         assert_eq!(
             names,
