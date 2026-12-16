@@ -814,6 +814,7 @@ mod tests {
                 "td-util",
                 "td-vtpm",
                 "td-web",
+                "td-web-content",
                 "td-webp",
                 "td-widgets",
                 "td-woff",

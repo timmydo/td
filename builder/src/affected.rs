@@ -1747,8 +1747,9 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // is re-derived live, and packaged as the `web` application. Its source
     // takes the cargo-test preflight and the realized-output proofs (the
     // `web` package check, rust-userland-auto-test) through recipe-checks.
-    // The opt-in script engine and its Unicode tables ship in that binary.
+    // Its script engine, site launcher and Unicode tables ship with it.
     if (p.starts_with("td-web/")
+        || p.starts_with("td-web-content/")
         || p.starts_with("td-js/")
         || p.starts_with("td-js-web/")
         || p.starts_with("td-nfc/")
@@ -12662,6 +12663,7 @@ mod tests {
             "td-ecma-regex gained a reader, revisit its routing"
         );
         let chains: &[(&str, &[&str])] = &[
+            ("td-web-content", &["td-web", "td-web-site"]),
             ("td-js-web", &["td-web"]),
             ("td-js", &["td-js-web", "td-web"]),
             ("td-ecma-regex", &["td-js", "td-js-web", "td-web"]),

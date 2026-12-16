@@ -1814,42 +1814,33 @@ is read as, and recorded as the person's:
   it is still single-threaded: a filter binds the thread that installs
   it and every thread that thread makes later, so one installed before
   the control thread ("Bounded work") is made binds them all, with no
-  `SECCOMP_FILTER_FLAG_TSYNC`. The jail's filter admits both
-  `prctl(PR_SET_SECCOMP)` and `seccomp(2)` (applications/jail.md, "The
-  seccomp filter"), and the `web` list gains whichever the realized
-  binary makes (below). That program is an allowlist, not a list of
-  what it takes from the `web` program, and admits
-  computation alone: memory (`mmap` and `mprotect` never with
+  `SECCOMP_FILTER_FLAG_TSYNC`. The outer `web` list admits
+  `seccomp(SECCOMP_SET_MODE_FILTER)` with flags zero. The inner
+  program allows computation alone. It admits memory
+  (`mmap` and `mprotect` never with
   `PROT_EXEC`, `munmap`, `madvise`, `brk`), `futex`, the clocks and
-  `nanosleep`, `getrandom`, reading, writing and waiting on the
-  descriptors it holds, `clone` with exactly a thread's flags, the
+  `clock_nanosleep`, `getrandom`, reading and writing on the inherited
+  stream, `clone` with exactly a thread's flags, the
   signal-return and exit calls, and `tgkill` held to its own process,
   which the program can name since the process builds it. Every call
   that names a path (opening, `stat` and `access` in all their forms,
   `readlink`, `unlink`, `rename`, `mkdir`, `chdir`), every socket call
   (`socket`, `socketpair`, `connect`), `prlimit64`, `prctl`,
   `seccomp`, `execve`, `kill` and a `clone` that would make a process
-  are refused. So it holds no descriptor but its inherited pair to
-  td-web's process (no fetch socket, Wayland connection or profile),
-  which its control thread reads, reaches no file of the
-  profile or Downloads, changes no process's limits, makes itself
-  dumpable again or starts nothing; and td-web's own process is not
-  dumpable either, so no process reaches another's memory through
-  `/proc`. Filters stack, so the program only takes away from the
-  jail's; its exact list is derived from the realized binary and
-  recorded beside the `web` list (applications/jail.md, "td-web's
-  content processes").
-  td-web's crate stays `#![forbid(unsafe_code)]`: installing the filter
-  goes through a surface UNSAFE.md records, an amendment in that
-  landing.
+  are refused. Only the private stream to td-web remains. The child
+  has no fetch socket, Wayland connection, profile or Downloads
+  access. It cannot change limits, restore dumpability or launch
+  another process. The browser disables dumping too. The child
+  filter stacks on the web allowlist and can only narrow it.
+  td-web's crate stays `#![forbid(unsafe_code)]`. The installation
+  surface is in [td-web-content](../unsafe/td-web-content.md).
 - Each content process has its own memory ceiling, its own td-alloc
   root under a per-process share and a kernel-enforced bound beside it
-  (an address-space limit set through `prlimit64` at its spawn, or a
-  cgroup leaf td-jail's delegation would have to give, decided at that
-  stage), so a page that exhausts one ends its site's process, not
-  td-web; its
-  own font data, and atlas if it paints; and its threads, counted in
-  the jail's `pids-max` (today 18 of 32 at td-web's peak,
+  (a hard address-space limit at most 512 MiB set through `prlimit64`
+  at spawn). An exhausted site can lose its process independently
+  of the window. Each process counts its own font data and atlas
+  if it paints. Its threads count against the jail's `pids-max`
+  (today 18 of 32 at td-web's peak,
   td-web/DESIGN.md §3), which the stage raises with its measurement.
   At most `MAX_SITE_PROCESSES`, set by that measurement, run at once;
   past it the least recently
@@ -1858,19 +1849,13 @@ is read as, and recorded as the person's:
   (td-web/DESIGN.md §6, "Private windows"), lets every page go, so
   every content process ends then and none carries script state from
   one mode into the other.
-- Spawning them, by exec of td-web's own binary or a fork from a
-  single-threaded process made at startup, installing their filter
-  (`prctl`'s `PR_SET_SECCOMP` or `seccomp(2)`) and ending one that
-  outlives its pair (`pidfd_send_signal`) reach calls the shared
-  allowlist holds for td-jail's stage 2 but td-web's binary has never
-  made; the stage derives the `web` list again from the realized
-  binary, as any new reach does, and records the content processes'
-  narrower program beside it (applications/jail.md, "Per-application
-  allowlists").
+- The [td-web-content launcher](../td-web-content/DESIGN.md) re-execs
+  the browser binary with a private stream and tears down a child
+  that outlives it through a confirmed process descriptor. The outer
+  program's argument rules and child filter are recorded together in
+  applications/jail.md, "Per-application allowlists".
 
-The host-only [td-web-content prototype](../td-web-content/DESIGN.md)
-exercises a restricted child, a hard address-space limit and
-descriptor-based teardown. The [site runtime](../td-web-site/DESIGN.md)
+The [site runtime](../td-web-site/DESIGN.md)
 runs separate scripted documents in one child for a given scheme
 and host. A second thread accepts cancellation while a callback is
 running. The window-side test checks the peer, request and drawing

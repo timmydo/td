@@ -1,11 +1,12 @@
 # td-web-content
 
-This standalone host prototype has three function-scoped
+This browser dependency has three function-scoped
 allowances in private `src/sys.rs`. Its only caller is the crate
 root. The root denies unsafe code and the crate requires x86-64
 Linux with 64-bit pointers. See [the launch and filter
-contract](../td-web-content/DESIGN.md). No browser or jail binary
-gains this surface.
+contract](../td-web-content/DESIGN.md). The browser's web allowlist
+admits these operations for launch and termination. The child's
+stacked filter retains just the read and write of this surface.
 
 The first allowance is one `syscall` instruction. Its eight syscall
 numbers are closed. It passes the first four arguments in rdi,
@@ -51,7 +52,7 @@ the endpoint can be used. The third adopts the fresh nonnegative
 pidfd_open result once into OwnedFd. No raw descriptor or pointer
 crosses the crate boundary. Standard library types own the pair,
 parent I/O, timeouts, waits and descriptor closure. Only the
-parent can configure the child endpoint's read timeout, before
+parent can configure the child endpoint's read and write timeouts, before
 exec. No socket option call runs under the child filter.
 
 Confinement tests pin the entire source inventory and fingerprints

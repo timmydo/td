@@ -77,12 +77,12 @@ tables are WHATWG data under BSD-3-Clause, so the `web` package carries
 its notice, td-charset's `data/LICENSE-WHATWG` byte for byte, at
 `files/share/licenses/td-charset/LICENSE-WHATWG`, copied from the
 `td-charset-notice` recipe (td-charset/DESIGN.md). It adds no external
-dependency and no `unsafe`: it declares `#![forbid(unsafe_code)]`; the
-only raw syscall surface in its closure is td-ui's Wayland transport,
-already recorded in UNSAFE.md, whose safe descriptor receipt
-(`td_ui::rights`) is how td-web takes a chosen file's descriptor, and
-td-fetch-client forbids `unsafe` as td-web does. It follows AGENTS.md's production-code rules (no panicking
-calls or indexing; bounded inputs).
+dependency. Both td-web and td-fetch-client forbid unsafe code. The
+raw syscall surfaces in the browser closure are td-ui's Wayland
+transport and td-web-content's process launcher, each recorded
+in UNSAFE.md. The safe descriptor receipt in `td_ui::rights` is how
+td-web takes a chosen file's descriptor. Its production code follows
+AGENTS.md's rules on panics, indexing and bounded inputs.
 
 Web content is hostile input. Every parser td-web feeds is bounded by
 the limits below and by its crate's own (td-html's tree limits,
@@ -358,7 +358,11 @@ td-jail gives td-web an allowlist seccomp program in place of the
 standard one, derived from its realized binary as mail's and news's
 were (`applications/jail.md#per-application-allowlists`): the list every
 td static application shares and td-kv's `fdatasync`, which mail and
-news add too. What is off it answers `ENOSYS`;
+news add too. Web also admits the [site launcher](../td-web-content/DESIGN.md)
+through argument rules for `shutdown`, `close_range`, `seccomp`,
+`pidfd_open` and `pidfd_send_signal`. A launched child stacks a
+computation filter before receiving page input. What is off the
+outer list answers `ENOSYS`;
 `socket` is `AF_UNIX` alone and `ioctl` `FIONBIO` alone. A change that
 reaches for another operating-system facility, in td-web or a crate it
 links, derives the list again, or that path fails in the jail. The
@@ -384,10 +388,9 @@ heap and snapshots are charged within `PAGES`, the jail's limits raised
 only once measurement shows the need. Script on by default runs each
 site's pages in a content process of its own inside this jail, each
 narrowing its own seccomp filter and holding no fetch socket and no
-Wayland connection: that landing derives the allowlist again, records
-the content processes' narrower program, and raises `pids-max` and
-the memory terms above by what it measures, each content process
-counting its own threads, font data and memory.
+Wayland connection. That integration uses the launch policy above
+and raises `pids-max` and the memory terms by what it measures,
+counting each content process's threads, font data and memory.
 
 **Its own fetch service.** A service-account jail takes the fetch
 socket only from its own runtime directory, owned by its own UID

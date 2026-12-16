@@ -442,7 +442,11 @@ development, mail, news and web programs is an amendment here. The mail, news
 and web programs (`applications/jail.md#per-application-allowlists`) add
 no syscall or installation path: stage 2 installs one of them through
 the same wrapper and flags, in place of the standard program, for the
-name and runtime stage 1 selects.
+name and runtime stage 1 selects. The web program's additional
+argument rules for shutdown, seccomp filter installation, pidfd_open,
+pidfd_send_signal and close_range admit [td-web-content's
+launcher](td-web-content.md). Its child's computation filter is
+installed by that crate, independently of td-jail.
 
 The development workspace device plan includes /dev/tty through the
 typed character-device bind, not a further syscall. Its offline variant

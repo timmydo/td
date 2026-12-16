@@ -1,4 +1,4 @@
-//! Host prototype. Call [enter] first in main, then [Process::spawn]
+//! Call [enter] first in main, then [Process::spawn]
 //! from the normal invocation. See DESIGN.md for the launch contract.
 
 #![deny(unsafe_code)]
@@ -187,24 +187,37 @@ impl Process {
     /// Re-exec this binary with a private stream. Permanently disables
     /// dumpability of this parent. Leave child reaping to this handle.
     pub fn spawn() -> io::Result<Self> {
-        Self::start(None)
+        Self::start(None, None)
     }
 
     /// As [Self::spawn], with a positive child read timeout of at most
     /// one second. A timeout returns WouldBlock or TimedOut. Use read
     /// and track progress when a frame spans multiple reads.
     pub fn spawn_with_poll(interval: Duration) -> io::Result<Self> {
-        if interval.is_zero() || interval > Duration::from_secs(1) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        Self::start(Some(interval))
+        Self::start(Some(interval), None)
     }
 
-    fn start(poll: Option<Duration>) -> io::Result<Self> {
+    /// As [Self::spawn_with_poll], with a positive child write timeout
+    /// of at most 30 seconds. Check cancellation and advance by the
+    /// bytes transferred after each read or write, including short I/O.
+    /// Use [Self::set_timeout] separately for the parent end.
+    pub fn spawn_with_timeouts(read: Duration, write: Duration) -> io::Result<Self> {
+        Self::start(Some(read), Some(write))
+    }
+
+    fn start(poll: Option<Duration>, write: Option<Duration>) -> io::Result<Self> {
+        if poll.is_some_and(|d| d.is_zero() || d > Duration::from_secs(1))
+            || write.is_some_and(|d| d.is_zero() || d > Duration::from_secs(30))
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         sys::protect()?;
         let (mut pair, endpoint) = UnixStream::pair()?;
         if let Some(interval) = poll {
             endpoint.set_read_timeout(Some(interval))?;
+        }
+        if let Some(interval) = write {
+            endpoint.set_write_timeout(Some(interval))?;
         }
         let mut child = launch(endpoint)?;
         match confirm(&child, &mut pair) {

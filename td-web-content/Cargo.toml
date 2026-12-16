@@ -3,7 +3,7 @@ name = "td-web-content"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Host prototype of a browser content process launcher and computation filter"
+description = "Browser content process launcher and computation filter"
 
 [package.metadata.td-gate]
 clippy-all-targets = true

@@ -1,12 +1,11 @@
 # td-web content process launcher
 
-This is a Linux x86-64 host prototype of td-js/DESIGN.md, “Process
-model”. No image recipe or browser executable depends on it. See
-[the raw boundary](../unsafe/td-web-content.md) for every direct
-syscall and [the jail](../applications/jail.md) for the conditions
-on a future rollout. Enabling the browser still requires the outer
-jail's measured syscall and task limits, site isolation, validated
-messages, scheduling and resource accounting.
+The Linux x86-64 launcher is a target dependency of td-web.
+See [the raw boundary](../unsafe/td-web-content.md) for every
+direct syscall and [the jail](../applications/jail.md) for the
+outer web allowlist and probes. The embedding owns site selection,
+message validation, scheduling and aggregate resource accounting
+(td-js/DESIGN.md, “Process model”).
 
 ## Launch
 
@@ -52,6 +51,14 @@ launch. It affects neither direction of the parent's stream nor
 the child's writes. Startup retries timeouts on its two one-byte
 reads so a short interval cannot race the handshake. The parent
 owns the handshake timeout and shuts down the pair on failure.
+
+`Process::spawn_with_timeouts` sets the same read interval and a
+positive write interval up to 30 seconds on the child endpoint.
+The child writes only its eight ready bytes before authorization,
+to an empty stream. A timed write can return a short count or time
+out. Keep the unwritten suffix, check the deadline and cancellation,
+and resume with `write`. Retrying a whole frame risks duplicating
+its prefix. The parent sets its own intervals with `set_timeout`.
 
 `Channel::split` consumes the channel and hands out one `Reader`
 and one `Writer`. They can move to different threads. Splitting
@@ -110,10 +117,11 @@ glibc's thread startup to use its checked clone fallback.
   exit and exit_group.
 
 No path, network, descriptor transfer, process creation, exec,
-prctl, seccomp or resource-limit operation remains. The stock
-application jail must still surround the eventual shipped
-executable. This host experiment alone supplies no aggregate
-thread limit, browser profile boundary or script admission policy.
+prctl, seccomp or resource-limit operation remains. The outer application jail
+also applies, so only calls allowed by both programs can succeed.
+In particular the libc sleep path uses clock_nanosleep and the
+outer program refuses plain nanosleep. The outer jail supplies
+aggregate task and memory limits.
 
 The suite interprets the emitted program over syscall numbers and
 argument cases, pins the source and runs a real child. It checks
@@ -124,3 +132,5 @@ sibling remains alive, and the grace period on drop. A confined
 reader thread waits through a timeout in the middle of a frame
 while the other thread acknowledges the timeout to the parent.
 The test completes the frame and checks the prefix survived.
+Another transfers four MiB from the child through repeated reader
+stalls and checks the complete byte sequence and a write timeout.

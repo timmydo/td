@@ -421,6 +421,51 @@ static int expect_refused(long number, long a, long b, const char *what) {
 
 static void *probe_thread(void *argument) { return argument; }
 
+/* Invalid descriptors and a NULL filter let the kernel witness the web
+ * rules without sending a signal or installing another filter. */
+static int prove_launcher(int web) {
+    long fd;
+    long range;
+    errno = 0;
+    if (expect_errno(syscall(SYS_shutdown, -1, SHUT_RDWR), web ? EBADF : ENOSYS,
+                     "web shutdown") != 0)
+        return 1;
+    errno = 0;
+    if (expect_errno(syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, NULL),
+                     web ? EFAULT : ENOSYS, "web filter install") != 0)
+        return 1;
+    errno = 0;
+    if (expect_errno(syscall(SYS_pidfd_send_signal, -1, SIGKILL, NULL, 0),
+                     web ? EBADF : ENOSYS, "web termination") != 0)
+        return 1;
+    errno = 0;
+    if (expect_errno(syscall(SYS_pidfd_send_signal, -1, SIGKILL, 1UL << 32, 0),
+                     ENOSYS, "non-null signal info") != 0)
+        return 1;
+    errno = 0;
+    fd = syscall(SYS_pidfd_open, getpid(), 0);
+    if (web) {
+        if (fd < 0 || close((int)fd) != 0)
+            return fail("web pidfd_open");
+    } else if (expect_errno(fd, ENOSYS, "pidfd_open") != 0) {
+        return 1;
+    }
+    errno = 0;
+    range = syscall(SYS_close_range, 3, UINT32_MAX, 4);
+    if (web) {
+        if (range != 0)
+            return fail("web close-on-exec");
+    } else if (expect_errno(range, ENOSYS, "close_range") != 0) {
+        return 1;
+    }
+    return expect_refused(SYS_shutdown, -1, SHUT_RD, "one-way shutdown") ||
+           expect_refused(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 1, "filter flags") ||
+           expect_refused(SYS_pidfd_send_signal, -1, 0, "pidfd query") ||
+           expect_refused(SYS_pidfd_open, 1, 0, "pidfd for init") ||
+           expect_refused(SYS_pidfd_open, getpid(), 1, "pidfd flags") ||
+           expect_refused(SYS_close_range, UINT32_MAX, UINT32_MAX, "unmarked close");
+}
+
 static int prove_application_filter(int mail) {
     struct timeval timeout = {.tv_sec = 1, .tv_usec = 0};
     pthread_t thread;
@@ -542,6 +587,7 @@ int main(int argc, char **argv) {
     int allow_inherited_confinement = 0;
     int application = 0;
     int mail = 0;
+    int web = 0;
     int initial_nnp;
     int initial_seccomp;
     int fd;
@@ -563,7 +609,9 @@ int main(int argc, char **argv) {
         application = 1;
         if (strcmp(argv[2], "mail") == 0)
             mail = 1;
-        else if (strcmp(argv[2], "news") != 0 && strcmp(argv[2], "web") != 0)
+        else if (strcmp(argv[2], "web") == 0)
+            web = 1;
+        else if (strcmp(argv[2], "news") != 0)
             return fail("application filter must be mail, news or web");
         argc -= 2;
         argv += 2;
@@ -601,7 +649,14 @@ int main(int argc, char **argv) {
     if (require_status() != 0)
         return 1;
     if (application) {
-        if (prove_application_filter(mail) != 0 || prove_i386_boundary(1) != 0)
+        /* Use a non-init pid and confine CLOEXEC changes to this child. */
+        pid_t launcher = fork();
+        if (launcher < 0)
+            return fail("fork launcher probe");
+        if (launcher == 0)
+            _exit(prove_launcher(web));
+        if (wait_success(launcher, "launcher probe") != 0 ||
+            prove_application_filter(mail) != 0 || prove_i386_boundary(1) != 0)
             return 1;
         puts(TD_APPLICATION_MARKER);
         return 0;
@@ -759,7 +814,24 @@ mod tests {
             .find("syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0")
             .unwrap();
         let prove = main.find("prove_application_filter(mail)").unwrap();
-        assert!(install < prove);
+        let launcher = main.find("prove_launcher(web)").unwrap();
+        assert!(install < launcher && launcher < prove);
+        let operations = source
+            .split_once("static int prove_launcher(int web)")
+            .unwrap()
+            .1
+            .split_once("static int prove_application_filter")
+            .unwrap()
+            .0;
+        for (call, count) in [
+            ("SYS_shutdown", 2),
+            ("SYS_seccomp", 2),
+            ("SYS_close_range", 2),
+            ("SYS_pidfd_send_signal", 3),
+            ("SYS_pidfd_open", 3),
+        ] {
+            assert_eq!(operations.matches(call).count(), count, "{call}");
+        }
         let witnesses = source
             .split_once("static int prove_application_filter(int mail)")
             .unwrap()

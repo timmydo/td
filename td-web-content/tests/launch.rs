@@ -58,6 +58,27 @@ fn split(channel: Channel) -> io::Result<i32> {
     Ok(0)
 }
 
+const CHUNK: usize = 32 << 10;
+const ROUNDS: u8 = 128;
+
+fn transfer(mut channel: Channel) -> io::Result<i32> {
+    let mut stalled = false;
+    for round in 0..ROUNDS {
+        let bytes = [round; CHUNK];
+        let mut pending = bytes.as_slice();
+        while !pending.is_empty() {
+            match channel.write(pending) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => pending = pending.get(n..).unwrap(),
+                Err(error) if poll(&error) => stalled = true,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(if stalled { 0 } else { 5 })
+}
+
 fn child(mut channel: Channel) -> io::Result<i32> {
     let mut command = [0];
     loop {
@@ -68,6 +89,9 @@ fn child(mut channel: Channel) -> io::Result<i32> {
                 break;
             }
         }
+    }
+    if command == [3] {
+        return transfer(channel);
     }
     if command == [2] {
         return split(channel);
@@ -141,6 +165,31 @@ fn main() -> io::Result<()> {
         assert_eq!(&frame, b"abcd");
         assert!(process.finish()?.success());
     }
+
+    let tick = Duration::from_millis(5);
+    for (read, write) in [
+        (Duration::ZERO, tick),
+        (Duration::from_secs(2), tick),
+        (tick, Duration::ZERO),
+        (tick, Duration::from_secs(30) + Duration::from_nanos(1)),
+    ] {
+        assert!(
+            matches!(Process::spawn_with_timeouts(read, write), Err(e) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+    }
+    let mut bulk = Process::spawn_with_timeouts(tick, tick)?;
+    bulk.set_timeout(Duration::from_secs(5))?;
+    bulk.write_all(&[3])?;
+    for round in 0..ROUNDS {
+        let mut buffer = [0; CHUNK];
+        bulk.read_exact(&mut buffer)?;
+        assert_eq!(buffer, [round; CHUNK]);
+        // Deliberately let the sender fill its buffer several times.
+        if round % 16 == 0 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    assert!(bulk.finish()?.success());
 
     let mut page = Process::spawn()?;
     page.set_timeout(Duration::from_secs(5))?;

@@ -39,15 +39,22 @@ const OFFSET_ARCH: u32 = 4;
 const OFFSET_ARG0_LOW: u32 = 16;
 const OFFSET_ARG1_LOW: u32 = 24;
 const OFFSET_ARG2_LOW: u32 = 32;
+const OFFSET_ARG2_HIGH: u32 = 36;
+const OFFSET_ARG3_LOW: u32 = 40;
 
 const SYS_IOCTL: u32 = 16;
 const SYS_SOCKET: u32 = 41;
+const SYS_SHUTDOWN: u32 = 48;
 const SYS_SOCKETPAIR: u32 = 53;
 const SYS_SETSOCKOPT: u32 = 54;
 const SYS_CLONE: u32 = 56;
 const SYS_GETPPID: u32 = 110;
 const SYS_PERSONALITY: u32 = 135;
+const SYS_SECCOMP: u32 = 317;
+const SYS_PIDFD_SEND_SIGNAL: u32 = 424;
+const SYS_PIDFD_OPEN: u32 = 434;
 const SYS_CLONE3: u32 = 435;
+const SYS_CLOSE_RANGE: u32 = 436;
 const CLONE_NEWUSER: u32 = 0x1000_0000;
 const X32_SYSCALL_MASK: u32 = 0xc000_0000;
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
@@ -846,19 +853,62 @@ const NEWS_ALLOWED: &[u32] = &[
     75, // fdatasync: td-kv
 ];
 
-// td-kv's sync_data, for td-web's profile. Beyond it td-web reaches what
-// every application does: its threads, fetches, decoders, unwinding and
-// td-kv's file calls name no other number.
+// The web launcher's five additional calls all have argument rules.
 const WEB_ALLOWED: &[u32] = &[
     75, // fdatasync: td-kv
+];
+
+// The browser's child launcher. Each argument branch returns before
+// the next dispatch, so a miss still has the syscall number loaded.
+const WEB_LAUNCH: &[SockFilter] = &[
+    jump_eq(SYS_SHUTDOWN, 0, 4),
+    load(OFFSET_ARG1_LOW),
+    jump_eq(2, 0, 1), // SHUT_RDWR
+    ret(SECCOMP_RET_ALLOW),
+    ret(errno(ENOSYS)),
+    jump_eq(SYS_SECCOMP, 0, 6),
+    load(OFFSET_ARG0_LOW),
+    jump_eq(1, 0, 3), // SECCOMP_SET_MODE_FILTER
+    load(OFFSET_ARG1_LOW),
+    jump_eq(0, 0, 1),
+    ret(SECCOMP_RET_ALLOW),
+    ret(errno(ENOSYS)),
+    jump_eq(SYS_PIDFD_SEND_SIGNAL, 0, 10),
+    load(OFFSET_ARG1_LOW),
+    jump_eq(9, 0, 7), // SIGKILL
+    load(OFFSET_ARG2_LOW),
+    jump_eq(0, 0, 5), // NULL siginfo
+    load(OFFSET_ARG2_HIGH),
+    jump_eq(0, 0, 3),
+    load(OFFSET_ARG3_LOW),
+    jump_eq(0, 0, 1),
+    ret(SECCOMP_RET_ALLOW),
+    ret(errno(ENOSYS)),
+    jump_eq(SYS_PIDFD_OPEN, 0, 7),
+    load(OFFSET_ARG0_LOW),
+    jump_ge(2, 0, 4), // a child, never the namespace init
+    jump_ge(0x8000_0000, 3, 0),
+    load(OFFSET_ARG1_LOW),
+    jump_eq(0, 0, 1),
+    ret(SECCOMP_RET_ALLOW),
+    ret(errno(ENOSYS)),
+    jump_eq(SYS_CLOSE_RANGE, 0, 8),
+    load(OFFSET_ARG0_LOW),
+    jump_eq(3, 0, 5),
+    load(OFFSET_ARG1_LOW),
+    jump_eq(u32::MAX, 0, 3),
+    load(OFFSET_ARG2_LOW),
+    jump_eq(4, 0, 1), // CLOSE_RANGE_CLOEXEC
+    ret(SECCOMP_RET_ALLOW),
+    ret(errno(ENOSYS)),
 ];
 
 pub(crate) fn application_program(filter: ApplicationFilter) -> io::Result<Vec<SockFilter>> {
     match filter {
         ApplicationFilter::Standard => Ok(standard_program()?.instructions().to_vec()),
-        ApplicationFilter::Mail => allowlist_program(MAIL_ALLOWED),
-        ApplicationFilter::News => allowlist_program(NEWS_ALLOWED),
-        ApplicationFilter::Web => allowlist_program(WEB_ALLOWED),
+        ApplicationFilter::Mail => allowlist_program(MAIL_ALLOWED, &[]),
+        ApplicationFilter::News => allowlist_program(NEWS_ALLOWED, &[]),
+        ApplicationFilter::Web => allowlist_program(WEB_ALLOWED, WEB_LAUNCH),
     }
 }
 
@@ -866,7 +916,7 @@ pub(crate) fn application_program(filter: ApplicationFilter) -> io::Result<Vec<S
 // ENOTTY for an ioctl, as a descriptor without the request does. No such
 // program has a terminal grant, so tcgetattr answers as it would anyway.
 // Neither is a kill: a program must be able to report what failed.
-fn allowlist_program(extra: &[u32]) -> io::Result<Vec<SockFilter>> {
+fn allowlist_program(extra: &[u32], launch: &[SockFilter]) -> io::Result<Vec<SockFilter>> {
     let mut program = vec![
         load(OFFSET_ARCH),
         jump_eq(AUDIT_ARCH_X86_64, 1, 0),
@@ -917,9 +967,9 @@ fn allowlist_program(extra: &[u32]) -> io::Result<Vec<SockFilter>> {
         ret(errno(EPERM)),
         ret(SECCOMP_RET_ALLOW),
     ];
+    program.extend_from_slice(launch);
     for syscall in APPLICATION_ALLOWED.iter().chain(extra) {
-        program.push(jump_eq(*syscall, 0, 1));
-        program.push(ret(SECCOMP_RET_ALLOW));
+        program.extend_from_slice(&[jump_eq(*syscall, 0, 1), ret(SECCOMP_RET_ALLOW)]);
     }
     // clone3 is among what this refuses: libc retries with clone, above.
     program.push(ret(errno(ENOSYS)));
@@ -974,6 +1024,8 @@ fn validate(instructions: &[SockFilter], declared_len: usize) -> io::Result<Prog
                             | OFFSET_ARG0_LOW
                             | OFFSET_ARG1_LOW
                             | OFFSET_ARG2_LOW
+                            | OFFSET_ARG2_HIGH
+                            | OFFSET_ARG3_LOW
                     )
                 {
                     return Err(invalid_instruction(index));
@@ -1074,6 +1126,8 @@ mod tests {
                         OFFSET_ARG0_LOW => data.args[0] as u32,
                         OFFSET_ARG1_LOW => data.args[1] as u32,
                         OFFSET_ARG2_LOW => data.args[2] as u32,
+                        OFFSET_ARG2_HIGH => (data.args[2] >> 32) as u32,
+                        OFFSET_ARG3_LOW => data.args[3] as u32,
                         offset => return Err(format!("unsupported load offset {offset}")),
                     };
                     pc += 1;
@@ -1537,6 +1591,11 @@ mod tests {
                             | SYS_IOCTL
                             | SYS_CLONE
                             | SYS_CLONE3
+                            | SYS_SHUTDOWN
+                            | SYS_SECCOMP
+                            | SYS_PIDFD_SEND_SIGNAL
+                            | SYS_PIDFD_OPEN
+                            | SYS_CLOSE_RANGE
                     ),
                     "has an argument rule: {syscall}"
                 );
@@ -1598,6 +1657,55 @@ mod tests {
                 interpret(&program, data((X32_SYSCALL_BIT | 1) as i32)).unwrap(),
                 SECCOMP_RET_KILL_PROCESS
             );
+        }
+    }
+
+    #[test]
+    fn only_web_admits_the_exact_site_launcher_operations() {
+        for (filter, program) in allowlist_programs() {
+            for (nr, args, invalid) in [
+                (48, [5, 2, 0, 0, 0, 0], &[(1, 0), (1, 1)][..]),
+                (
+                    317,
+                    [1, 0, 0x1234, 0, 0, 0],
+                    &[(0, 0), (0, 2), (1, 1), (1, 8)],
+                ),
+                (
+                    424,
+                    [4, 9, 0, 0, 0, 0],
+                    &[(1, 15), (2, 1), (2, 1 << 32), (3, 1)],
+                ),
+                (434, [2, 0, 0, 0, 0, 0], &[(0, 1), (0, 0x8000_0000), (1, 1)]),
+                (
+                    436,
+                    [3, 0xffff_ffff, 4, 0, 0, 0],
+                    &[(0, 2), (1, 55), (2, 0), (2, 6)],
+                ),
+            ] {
+                assert!(!DENIED_SYSCALLS.contains(&(nr as u32)));
+                assert!(!unreviewed_number(nr as u32));
+                let mut call = data(nr);
+                call.args = args;
+                let expected = if filter == ApplicationFilter::Web {
+                    SECCOMP_RET_ALLOW
+                } else {
+                    errno(ENOSYS)
+                };
+                assert_eq!(
+                    interpret(&program, call).unwrap(),
+                    expected,
+                    "{filter:?} {nr}"
+                );
+                for &(index, bad) in invalid {
+                    call.args = args;
+                    call.args[index] = bad;
+                    assert_eq!(
+                        interpret(&program, call).unwrap(),
+                        errno(ENOSYS),
+                        "{filter:?} {nr} {index}"
+                    );
+                }
+            }
         }
     }
 

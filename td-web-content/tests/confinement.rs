@@ -11,7 +11,7 @@ fn reviewed_sources() {
     let src = root.join("src");
     let audited: &[(&str, u64)] = &[
         ("filter.rs", 0xc1fac6de81530e84),
-        ("lib.rs", 0xa66e860d82afca93),
+        ("lib.rs", 0xff31d9fdac5a2d79),
         ("sys.rs", 0x6d6373e76852eed5),
     ];
     assert_eq!(fs::read_dir(&src).unwrap().count(), audited.len());
@@ -143,6 +143,7 @@ fn halves_keep_the_original_stream_and_only_the_parent_sets_timeouts() {
         "impl Read for Reader",
         "impl Write for Writer",
         "endpoint.set_read_timeout(Some(interval))?",
+        "endpoint.set_write_timeout(Some(interval))?",
     ] {
         assert_eq!(caller.matches(declaration).count(), 1);
     }
@@ -160,5 +161,6 @@ fn halves_keep_the_original_stream_and_only_the_parent_sets_timeouts() {
     let (_, setup) = caller.split_once("fn confine()").unwrap();
     let (setup, _) = setup.split_once("pub fn enter(").unwrap();
     assert!(!setup.contains("set_read_timeout"));
+    assert!(!setup.contains("set_write_timeout"));
     assert_eq!(setup.matches("channel.handshake(").count(), 2);
 }

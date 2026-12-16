@@ -45,7 +45,8 @@ indexing_slicing = "deny"
 # legacy text encodings, civil dates for cookies' expiry, the bounded
 # picture path over the PNG, JPEG, GIF, WebP and AVIF decoders, the
 # shared UI toolkit, URLs, CSP SHA-256 and base64, the filter lists
-# requests are blocked by, and the store the profile is kept in.
+# requests are blocked by, the site process launcher and the store
+# the profile is kept in.
 [dependencies]
 td-adblock = { path = "../td-adblock" }
 td-alloc = { path = "../td-alloc" }
@@ -64,6 +65,7 @@ td-picture = { path = "../td-picture" }
 td-primitives = { path = "../td-primitives" }
 td-ui = { path = "../td-ui" }
 td-url = { path = "../td-url" }
+td-web-content = { path = "../td-web-content" }
 td-woff = { path = "../td-woff" }
 
 # Test scratch, owned by td-fs's TempDir guard (AGENTS.md "Parallel work"),

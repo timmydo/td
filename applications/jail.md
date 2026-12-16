@@ -943,7 +943,8 @@ for: `TCGETS`, `TCSETSF` and `TIOCSPGRP`, in `tcgetattr`, td-secret's
 PIN terminal and `tcsetpgrp`, need the terminal none of these packages
 has a grant for; `FIONREAD`, `SIOCGIFCONF` and the other `SIOCGIF*`
 requests are glibc's resolver and interface helpers, which no td program
-calls; `PIDFD_GET_INFO` needs a pidfd no td program asks for.
+calls. The site launcher uses its pidfd only for termination
+and never asks for `PIDFD_GET_INFO`.
 
 **How the lists are derived, and how to do it again.** Tests cannot
 supply a list: they reach what they exercise, and what they miss would
@@ -970,11 +971,12 @@ it. And what linked code contains but only an option td never sets can
 reach is left out, because a call the program never makes is one an
 attacker in the jail has and it does not need: through `Command` or
 `posix_spawn`, `setsid`, `setpgid`, `getpgid`, `chroot`, the `setuid`
-family, `setgroups`, `close_range` and the `sched_set*` calls; a
-thread's priority protection, `sched_get_priority_max` and `_min`; a
-process's pidfd, `pidfd_open` and `pidfd_send_signal`; and the resolver,
-`bind` and `sendmmsg`. td-web's `Ctrl+O` reaches `Command` only where a
-td-pdf-view sits beside its program file, which td's image never places
+family, `setgroups` and the `sched_set*` calls, a thread's priority
+protection, `sched_get_priority_max` and `_min`, and the resolver,
+`bind` and `sendmmsg`. Only the web launcher below needs `close_range`
+and the two pidfd operations. td-web's `Ctrl+O` reaches `Command`
+only where a td-pdf-view sits beside its program file, which
+td's image never places
 (td-pdf/DESIGN.md §8.5): on td it starts nothing, and finding none makes
 no call the list lacks. Linked code an ordinary path might reach stays,
 whether or not a test reached it: `pause` is how std parks a thread that
@@ -990,14 +992,14 @@ binaries hold, are numbers already listed. The shared list is what all
 three packages and td-jail's stage 2 reach. The mail list adds what
 td-mail and td-secret reach and td-news and td-open do not; and all
 three add td-kv's `fdatasync`, td-web for its profile (td-web/DESIGN.md
-§6, "The profile"). td-web's binary names no number td-news's does
-not: its profile reaches td-kv's calls as td-news's cache does (`openat`,
+§6, "The profile"). Its profile reaches td-kv's calls as td-news's
+cache does (`openat`,
 `flock`, `read`, `write`, `lseek`, `fdatasync`, `fsync`,
 `ftruncate`, `rename`, `unlink`, `mkdir`, `statx`), and its render
 and fetch threads (`clone`, glibc having tried `clone3`), each thread's
 malloc arena (`mmap`, `mprotect`, `madvise`), its decoders and the
 unwinding that catches a rendering's panic reach only listed calls, and
-the spawn and resolver code it links is left out as above. Its saves
+the site launcher adds its five argument rules below. Its saves
 into a granted Downloads (td-web/DESIGN.md §5, "Saving") read its own
 mount table and create, write, sync, empty and unlink a file (`openat`,
 `read`, `write`, `fsync`, `ftruncate`, `statx`, `unlink`), calls td-ui's
@@ -1013,7 +1015,12 @@ probe installs each exported program through witnesses: `getppid` and
 `FIONREAD` on a socket succeed on any kernel without the filter, so
 their refusal can only be the filter's, `memfd_create` tells mail's
 program from the others, and `fdatasync` on no descriptor answers
-`EBADF` under each, as any kernel does. It starts a thread under each. The td-vmm leg runs that on the
+`EBADF` under each, as any kernel does. Only web admits a read-write
+shutdown, a flags-zero filter install, a process descriptor for the
+probe itself, a SIGKILL request on an invalid descriptor and marking
+higher descriptors close-on-exec. The probe uses a null filter and
+invalid sockets or process descriptors for the kernel's `EFAULT` and
+`EBADF` witnesses. Every program refuses nearby argument combinations. It starts a thread under each. The td-vmm leg runs that on the
 target kernel with no allowance for inherited confinement, as part of
 `TD-JAIL-SECCOMP-PROBE-OK`; `td-jail-test` also runs it, and skips it as
 it does the standard program's when its build is already confined. A
@@ -1040,7 +1047,7 @@ to a program in those packages or a crate they link, such as td-mail,
 td-news, td-open, td-secret, td-web, td-ui, td-fs, td-kv, td-html,
 td-css, td-dom, td-layout, td-charset, td-png, td-jpeg, td-url or
 td-fetch-client. Each new reach for an operating-system facility is a
-question for this section: `std::fs::hard_link`, `UnixStream::shutdown`,
+question for this section: `std::fs::hard_link`,
 `File::set_times`, `UnixListener`, td-pty's PTY and td-ui's
 `Connection::waker` datagram pair are all off these lists today.
 Deriving them again is the reviewer's to do; a number gone missing fails
@@ -1053,37 +1060,39 @@ removes the rest: over two hundred calls and the whole `ioctl` space,
 for the three programs that parse the most untrusted mail, news and web
 pages.
 
-**td-web's content processes.** To come (td-js/DESIGN.md, "Process
-model"): with script on by default, td-web runs each site's pages in a
-content process of its own inside its one jail, as Firefox's children
-run inside theirs (below), with no nested namespace. Each makes itself
-not dumpable and installs a program of its own, which stacks on the
-`web` program and can only take from it, before it runs any page's
-script and while it is still single-threaded, so the program binds
-every thread it makes later without `SECCOMP_FILTER_FLAG_TSYNC`; the
-filter above admits both `prctl(PR_SET_SECCOMP)` and `seccomp(2)` for
-that. The program is an allowlist of computation's calls alone
-(memory without `PROT_EXEC`, `futex`, the clocks, `getrandom`, I/O on
-the descriptors it holds, a thread's `clone`, exit, and `tgkill` held
-to its own process); every call that names a path, every socket call
-(`socketpair` among them), `prlimit64`, `prctl`, `seccomp`, `execve`,
-`kill` and a process-making `clone` are refused, so it holds no
-descriptor but its inherited pair to td-web's process and reaches no
-file. td-js/DESIGN.md, "Process model", gives the list's terms.
-Spawning them, giving each its pair and its memory bound, installing
-that program and ending one that outlives its pair reach `execve`,
-`wait4`, `prctl` or `seccomp` and whatever else the realized binary
-shows (`socketpair` for the pair, `prlimit64` for the bound,
-`pidfd_send_signal` for the ending, where the `web` list lacks them),
-so that landing derives the `web` list again from its realized binary,
-records the content processes' program here and in `unsafe/td-jail.md`
-or the surface that installs it, and proves it with the probe's
-witnesses as the others are.
+**td-web's content processes.** The [site launcher](../td-web-content/DESIGN.md)
+uses the same browser executable and jail as the parent, with no
+nested namespace. Its Unix stream pair, read and write timeouts,
+`execve`, `prlimit64`, `prctl`, procfs checks, `wait4` and sleep use
+the shared list. Only web admits these five additional operations,
+with all other argument combinations returning `ENOSYS`:
 
-The host-only [td-web-content prototype](../td-web-content/DESIGN.md)
-exercises the child filter and launch protocol in a test executable.
-No shipped allowlist changes. The realized browser and its outer
-filter still require the separate derivation and witnesses above.
+- `shutdown` (48) only with SHUT_RDWR for stream teardown.
+- `seccomp` (317) only with SECCOMP_SET_MODE_FILTER and flags zero
+  to install a stricter program on the sole startup thread.
+- `pidfd_send_signal` (424) only with SIGKILL, null siginfo (both
+  words) and flags zero to end a child that ignores EOF.
+- `pidfd_open` (434) only for a positive pid above 1 and flags zero.
+  The launcher gets the pid from its own Child. The filter cannot
+  prove ownership. The launcher permits termination only through a
+  process descriptor confirmed by a fresh handshake on the pair.
+- `close_range` (436) only for 3 through UINT_MAX with
+  CLOSE_RANGE_CLOEXEC to preserve the spawn error pipe until exec.
+
+The parent disables dumping before spawn. Before admitting page input
+the child checks the equal hard and soft address-space limits, a
+single task, exactly the stream on descriptors 0, 1 and 2, a zero
+personality and no-new-privileges. It disables dumping and stacks
+the computation filter, inherited by every later thread. The
+intersection admits read on 0, write on 1, private anonymous memory
+without PROT_EXEC, thread creation with fixed flags, thread-local
+runtime setup, futex, realtime and monotonic clocks and sleep,
+getrandom, tgkill within the thread group and exit. It refuses every
+path, socket operation and descriptor transfer, process creation and
+exec, prlimit64, prctl, seccomp and both pidfd calls. The exact list
+and real-child tests are in the launcher design and [its syscall
+record](../unsafe/td-web-content.md). The outer program still
+refuses plain nanosleep. The linked libc uses clock_nanosleep.
 
 ## Firefox's nested sandbox
 

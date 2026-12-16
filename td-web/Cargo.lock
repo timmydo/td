@@ -362,8 +362,13 @@ dependencies = [
  "td-test-compositor",
  "td-ui",
  "td-url",
+ "td-web-content",
  "td-woff",
 ]
+
+[[package]]
+name = "td-web-content"
+version = "0.1.0"
 
 [[package]]
 name = "td-webp"
