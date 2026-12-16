@@ -1954,7 +1954,7 @@ impl App {
             .as_ref()
             .and_then(|k| k.page.doc.script.as_ref()?.site.as_ref())
         {
-            if site.alive() {
+            if site.resumable() {
                 site.touch();
             } else if let Some(lost) = parked.kept.take() {
                 self.let_go_current(lost.page);

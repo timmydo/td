@@ -243,6 +243,14 @@ impl Process {
         self.pair.set_write_timeout(Some(duration))
     }
 
+    /// Poll without waiting. The child retains its exit status for finish.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child
+            .as_mut()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .try_wait()
+    }
+
     /// Shut down the stream, allow one second for cooperative exit, then
     /// terminate a survivor through the retained process descriptor.
     pub fn finish(mut self) -> io::Result<ExitStatus> {

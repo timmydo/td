@@ -11,7 +11,7 @@ fn reviewed_sources() {
     let src = root.join("src");
     let audited: &[(&str, u64)] = &[
         ("filter.rs", 0xc1fac6de81530e84),
-        ("lib.rs", 0xff31d9fdac5a2d79),
+        ("lib.rs", 0xb2f215779f7cefc8),
         ("sys.rs", 0x6d6373e76852eed5),
     ];
     assert_eq!(fs::read_dir(&src).unwrap().count(), audited.len());

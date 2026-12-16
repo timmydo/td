@@ -28,6 +28,12 @@ older generations before admitting a site.
 
 Each site accepts up to 32 live document routes including work in
 flight. The last handle marks the document released without locking.
+Before resuming a parked tab, the window tries to poll the child's
+exit status. If the renderer owns the registry, the window uses the
+last known state. It never waits for the renderer. Each renderer
+cleanup and admission also polls for exit before reusing a stream.
+Loss of a child invalidates all its routes. Restoring a lost tab uses
+normal navigation, including any form resubmission prompt.
 Renderer cleanup asks the child to forget each started document and
 waits for acknowledgement. Each site's cleanup pass has one second
 to finish. An idle process can then serve other tabs at the site.

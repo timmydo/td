@@ -19,7 +19,7 @@ fn pair() -> (UnixStream, UnixStream) {
 }
 
 fn unused() -> Option<Connection> {
-    Some(Connection::Mock(pair().0))
+    Some(Connection::Mock(pair().0, true))
 }
 fn url() -> Url {
     Url::parse("https://example.org:8443/test").unwrap()
@@ -127,7 +127,7 @@ fn with_child(test: impl FnOnce(&Budget, &Pool, Document, &AtomicU64)) {
         let handler = Echo(&released);
         scope.spawn(move || child::serve_parts(reader, &mut writer, handler, || {}).unwrap());
         let doc = pool
-            .open_using(&url(), || Some(Connection::Mock(client)))
+            .open_using(&url(), || Some(Connection::Mock(client, true)))
             .unwrap();
         test(&memory, &pool, doc, &released);
         pool.reset();
@@ -247,7 +247,7 @@ fn broken_peer(reply: impl FnOnce(&mut UnixStream, Key) + Send) {
         let pool = Pool::new(&memory).unwrap();
         let (client, mut peer) = pair();
         let doc = pool
-            .open_using(&url(), || Some(Connection::Mock(client)))
+            .open_using(&url(), || Some(Connection::Mock(client, true)))
             .unwrap();
         let other = sibling(&pool);
         scope.spawn(move || {
@@ -318,7 +318,7 @@ fn a_peer_sending_pulses_cannot_hold_the_renderer_after_stop() {
         let pool = Pool::new(&memory).unwrap();
         let (client, mut peer) = pair();
         let doc = pool
-            .open_using(&url(), || Some(Connection::Mock(client)))
+            .open_using(&url(), || Some(Connection::Mock(client, true)))
             .unwrap();
         let other = sibling(&pool);
         scope.spawn(move || {
@@ -449,7 +449,7 @@ fn discard_late_body_without_needing_task_budget_or_losing_siblings() {
         let pool = Pool::new(&memory).unwrap();
         let (client, mut peer) = pair();
         let doc = pool
-            .open_using(&url(), || Some(Connection::Mock(client)))
+            .open_using(&url(), || Some(Connection::Mock(client, true)))
             .unwrap();
         let other = sibling(&pool);
         scope.spawn(move || {
@@ -468,4 +468,44 @@ fn discard_late_body_without_needing_task_budget_or_losing_siblings() {
         assert!(!doc.alive());
         assert!(other.alive());
     })
+}
+
+#[test]
+fn idle_exit_invalidates_siblings_and_readmission_replaces_the_site() {
+    let b = Budget::new(1 << 20).unwrap();
+    let pool = Pool::new(&b).unwrap();
+    let one = pool.open_using(&url(), unused).unwrap();
+    let two = sibling(&pool);
+    let other = pool
+        .open_using(&Url::parse("https://other.example/").unwrap(), unused)
+        .unwrap();
+    {
+        let _busy = pool.0.lock().unwrap();
+        assert!(one.resumable());
+    }
+    let exit = |doc: &Document| {
+        let mut registry = pool.0.lock().unwrap();
+        let site = registry
+            .sites
+            .iter_mut()
+            .find(|site| BudgetShared::ptr_eq(&site.identity, &doc.0.identity))
+            .unwrap();
+        let Connection::Mock(_, running) = &mut site.connection else {
+            panic!("expected mock site")
+        };
+        *running = false;
+        assert!(doc.alive());
+    };
+    exit(&one);
+    assert!(!one.resumable());
+    assert!(!two.alive());
+    let fresh = pool.open_using(&url(), unused).unwrap();
+    assert!(fresh.resumable());
+    exit(&fresh);
+    let again = pool.open_using(&url(), unused).unwrap();
+    assert!(!fresh.alive());
+    assert!(again.resumable());
+    assert!(other.resumable());
+    assert!(!one.resumable());
+    assert_eq!(pool.0.lock().unwrap().sites.len(), 2);
 }

@@ -92,7 +92,9 @@ parent shuts down the pair and polls for exit. After one second it
 requests SIGKILL through the confirmed process descriptor only and
 waits for exit. The grace period bounds polling. It cannot bound
 kernel teardown. `finish` reports errors and the exit status.
-The caller must leave reaping to this handle. The child callback
+The caller must leave reaping to this handle. `try_wait` polls for
+exit without waiting. A completed child's status remains available
+to later polls and to `finish`. The child callback
 owns observing EOF and ending all work if the parent disappears.
 
 ## Computation filter

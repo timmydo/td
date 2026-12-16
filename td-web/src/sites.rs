@@ -77,7 +77,7 @@ impl Drop for Site {
 enum Connection {
     Child(Process),
     #[cfg(test)]
-    Mock(std::os::unix::net::UnixStream),
+    Mock(std::os::unix::net::UnixStream, bool),
 }
 
 impl Connection {
@@ -91,7 +91,7 @@ impl Connection {
         match self {
             Self::Child(child) => child,
             #[cfg(test)]
-            Self::Mock(stream) => stream,
+            Self::Mock(stream, _) => stream,
         }
     }
 }
@@ -143,7 +143,21 @@ impl Registry {
 }
 
 impl Site {
+    fn running(&mut self) -> bool {
+        let active = match &mut self.connection {
+            Connection::Child(process) => matches!(process.try_wait(), Ok(None)),
+            #[cfg(test)]
+            Connection::Mock(_, running) => *running,
+        };
+        if !active {
+            self.identity.live.store(false, Ordering::Release);
+        }
+        self.identity.live.load(Ordering::Acquire)
+    }
     fn reap(&mut self, serial: &mut u64) -> Option<()> {
+        if !self.running() {
+            return None;
+        }
         let start = Instant::now();
         while let Some(i) = self
             .docs
@@ -208,6 +222,7 @@ impl Pool {
         self.open_using(url, || {
             Some(Connection::Mock(
                 std::os::unix::net::UnixStream::pair().ok()?.0,
+                true,
             ))
         })
     }
@@ -308,6 +323,24 @@ impl Document {
         self.0.pool.generation.load(Ordering::Acquire) == self.0.identity.generation
             && self.0.identity.live.load(Ordering::Acquire)
             && !self.0.entry.released.load(Ordering::Acquire)
+    }
+    /// An idle child can exit without any exchange observing EOF.
+    /// The window never waits for a task or performs registry cleanup.
+    pub fn resumable(&self) -> bool {
+        if !self.alive() {
+            return false;
+        }
+        let mut registry = match self.0.pool.registry.try_lock() {
+            Ok(registry) => registry,
+            Err(TryLockError::WouldBlock) => return self.alive(),
+            Err(TryLockError::Poisoned(_)) => return false,
+        };
+        registry
+            .sites
+            .iter_mut()
+            .find(|s| BudgetShared::ptr_eq(&s.identity, &self.0.identity))
+            .is_some_and(Site::running)
+            && self.alive()
     }
     /// Called on display. Background execution must not improve recency.
     pub fn touch(&self) {
