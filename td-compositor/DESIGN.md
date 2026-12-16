@@ -904,16 +904,25 @@ pointer frame. Commit pointer and focus changes only after the target
 queue accepts delivery. This path handles no shell gesture, held button, drag or
 repeat. A final pointer action pauses the prompt.
 
-Application requests are exactly `OPEN A`, `SPLIT A B` or
-`SPLIT A B C`, with distinct names from `firefox`, `mail` and
-`news`. A single window gets focus. A split puts A on the left,
+APPS lists installed launcher names with app IDs. SWITCH selects
+workspace 1 through 9. TILE takes a destination and a grid of current
+window numbers, with commas between columns and plus signs within a
+column. Revalidate each identity and geometry and reserve the tree
+before moving any window. Require all current tiles or an empty
+destination. LAYOUT supplies bounded saved preferences from the
+broker. The model applies them through ordinary actions.
+
+Application requests are `OPEN A`, `SPLIT A B` or
+`SPLIT A B C`, with distinct names from `firefox`, `mail`,
+`news`, `term` and installed registry names prefixed by @. A single window gets focus. A split puts A on the left,
 B on the right and optional C below B in the right column.
 The compositor requires a single visible, unparented tile for
 each running app. It refuses ambiguous IDs, windows on another
 workspace, fullscreen and mapped child dialogs. The Firefox IDs
 above count as the same app. No title becomes a launch argument.
 
-For missing windows, check every missing name against the launcher
+For a terminal use the fixed home-terminal authority request. For
+other missing windows, check every missing name against the launcher
 table and installed set. Start only those apps through the
 launcher's supervised start path. The status tick advances the list
 after each window maps. The whole wait lasts
@@ -965,7 +974,8 @@ on the same tile. Wait at most eight seconds. Keep bounded results
 as untrusted task context. All observations count against the round
 limit. Firefox supports NEWTAB, NEXTTAB, PREVTAB, RELOAD and FORWARD
 through the same checked key path as ADDRESS.
-Opcode 4 with that number checks
+Opcode 14 rechecks the active workspace, task budget and idle seat
+before a saved layout operation. Opcode 4 with that number checks
 that the collected request is still active before dispatch, returning
 one byte, 1 or 0. Opcode 3 takes the number and 512 zero-padded answer
 bytes. Opcode 6 carries a failure in that format and leaves the model

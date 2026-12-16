@@ -6552,6 +6552,14 @@ impl Runtime {
             && (!self.desktop.attached || self.desktop_available())
     }
 
+    fn registry_app(&self, key: SurfaceKey) -> Option<crate::screenshot::App> {
+        let id = self.scene.app_id(key)?;
+        self.launcher_rows
+            .iter()
+            .find(|r| r.app_id == id)
+            .and_then(|row| crate::screenshot::App::installed(&row.name))
+    }
+
     fn prompt_label(&self, key: SurfaceKey) -> Option<&'static str> {
         match self.scene.app_id(key)? {
             "td-term" => Some("td-term"),
@@ -6559,6 +6567,7 @@ impl Runtime {
             "td-news" => Some("td-news"),
             "firefox" => Some("firefox"),
             "org.mozilla.firefox" => Some("org.mozilla.firefox"),
+            id if self.launcher_rows.iter().any(|r| r.app_id == id) => Some("installed"),
             _ => None,
         }
     }
@@ -6578,6 +6587,7 @@ impl Runtime {
                 && self.scene.is_mapped(key)
                 && self.topmost_parented(key) == key)
                 .then(|| crate::screenshot::PromptTile {
+                    registry: self.registry_app(key),
                     app,
                     surface: crate::commit::Target {
                         key,
@@ -6631,6 +6641,13 @@ impl Runtime {
         Some(point)
     }
 
+    fn tile_label(&self, t: crate::screenshot::PromptTile) -> &str {
+        if t.app == "installed" {
+            self.scene.app_id(t.surface.key).unwrap_or_default()
+        } else {
+            t.app
+        }
+    }
     fn navigation_choices(&self) -> Option<(crate::screenshot::Choices, String)> {
         let mut choices = [None; 8];
         let mut text =
@@ -6648,7 +6665,7 @@ impl Runtime {
                 format_args!(
                     "{} {} x={} y={} width={} height={}\n",
                     i + 1,
-                    t.app,
+                    self.tile_label(t),
                     t.rect.x,
                     t.rect.y,
                     t.rect.width,
@@ -6685,15 +6702,21 @@ impl Runtime {
         let mut reused = 0;
         for slot in plan.slots.iter_mut().flatten() {
             let app = slot.app;
-            let mut matches = self
-                .scene
-                .mapped_app_ids()
-                .filter(|(_, id)| app.matches(id));
-            let Some((key, id)) = matches.next() else {
+            let mut matches = self.scene.mapped_app_ids().filter(|(_, id)| {
+                app.matches(id)
+                    || matches!(app, crate::screenshot::App::Installed(_))
+                        && self
+                            .launcher_row(app.name())
+                            .is_some_and(|r| r.app_id == *id)
+            });
+            let Some((key, _)) = matches.next() else {
                 if slot.tile.is_some() {
                     return Err(b"Window closed or changed. Ask again.");
                 }
                 // launch_application borrows the starter across its repaint.
+                if app == crate::screenshot::App::Term && self.desktop.authority.is_some() {
+                    continue;
+                }
                 if (plan.starting.is_none() && self.starter.is_none())
                     || self.launcher_row(app.name()).is_none()
                     || self.application_installed(app.name()) != Some(Some(true))
@@ -6725,7 +6748,8 @@ impl Runtime {
             // may bind new identities or accept the resulting reflow.
             if let Some(previous) = slot.tile {
                 if previous.surface != surface
-                    || previous.app != id
+                    || previous.registry != self.registry_app(key)
+                    || previous.app != self.prompt_label(key).unwrap_or_default()
                     || (plan.starting.is_none() && previous.rect != tile.rect)
                 {
                     return Err(b"Window changed. Ask again.");
@@ -6734,6 +6758,7 @@ impl Runtime {
                 return Err(b"Window appeared since the request. Ask again.");
             }
             slot.tile = Some(crate::screenshot::PromptTile {
+                registry: self.registry_app(key),
                 surface,
                 rect: tile.rect,
                 app: self.prompt_label(key).ok_or(b"Unknown app.".as_slice())?,
@@ -6758,6 +6783,19 @@ impl Runtime {
     }
 
     fn start_plan_app(&mut self, app: crate::screenshot::App) -> Result<(), String> {
+        if app == crate::screenshot::App::Term {
+            if !self
+                .desktop
+                .authority
+                .as_ref()
+                .is_some_and(|a| a.start(crate::authority::Program::Home))
+            {
+                if let Some(p) = self.prompt_mut() {
+                    p.finish(b"Could not start terminal.");
+                }
+            }
+            return Ok(());
+        }
         let Some(starter) = self.starter.take() else {
             return Ok(());
         };
@@ -6792,9 +6830,10 @@ impl Runtime {
         };
         let valid = self.check_app_plan(&mut plan);
         let idle = self.desktop_action_idle();
-        let waiting = self.launch.as_ref().is_some_and(|(row, pending)| {
-            plan.starting.is_some_and(|app| app.name() == row.name) && pending.blocks_start()
-        });
+        let waiting = plan.starting == Some(crate::screenshot::App::Term)
+            || self.launch.as_ref().is_some_and(|(row, pending)| {
+                plan.starting.is_some_and(|app| app.name() == row.name) && pending.blocks_start()
+            });
         let Some(p) = self.prompt_mut().filter(|p| !p.paused) else {
             return Ok(false);
         };
@@ -7781,7 +7820,7 @@ impl Runtime {
                     format_args!(
                         "{} {} x={} y={} width={} height={}\n",
                         index + 1,
-                        target.app,
+                        self.tile_label(target),
                         r.x,
                         r.y,
                         r.width,
@@ -7821,10 +7860,15 @@ impl Runtime {
         }
         if list {
             let names = names.strip_prefix(prefix).unwrap_or_default();
+            let workspace = self.scene.layout().active_workspace();
+            let size = self.desktop_dimensions();
             crate::allocation::write_fmt_in(
                 &self.admission,
                 &mut header,
-                format_args!("\n{names}"),
+                format_args!(
+                    "\nWorkspace {workspace}, logical desktop {}x{}\n{names}",
+                    size.width, size.height
+                ),
             )
             .map_err(|_| String::new())?;
         }
@@ -7870,7 +7914,12 @@ impl Runtime {
                 crate::allocation::write_fmt_in(
                     &self.admission,
                     &mut header,
-                    format_args!("\nWindow crop {} origin x={} y={}\n", target.app, r.x, r.y),
+                    format_args!(
+                        "\nWindow crop {} origin x={} y={}\n",
+                        self.tile_label(target),
+                        r.x,
+                        r.y
+                    ),
                 )
                 .map_err(|_| String::new())?;
                 (
@@ -8212,6 +8261,15 @@ impl Runtime {
         }
     }
 
+    fn keep_window_result(
+        &mut self,
+        tile: crate::screenshot::PromptTile,
+        text: &str,
+    ) -> Result<(), String> {
+        let label = crate::allocation::string_in(&self.admission, self.tile_label(tile))
+            .map_err(|_| String::new())?;
+        self.keep_result(&label, text)
+    }
     fn keep_result(&mut self, label: &str, text: &str) -> Result<(), String> {
         self.desktop
             .prompt
@@ -8243,8 +8301,8 @@ impl Runtime {
             return;
         }
         let ok = self
-            .keep_result(
-                tile.app,
+            .keep_window_result(
+                tile,
                 if text.is_empty() {
                     "No matches in local history."
                 } else {
@@ -8263,6 +8321,77 @@ impl Runtime {
         }
     }
 
+    fn layout_available(&self) -> bool {
+        let size = self.desktop_dimensions();
+        self.agent_scene_available()
+            && self.desktop_action_idle()
+            && self
+                .scene
+                .clear_of_popups(&self.scene.tiled_placements(size.width, size.height))
+    }
+
+    pub(crate) fn layout_live(&mut self, id: u64) -> bool {
+        let ws = self.scene.layout().active_workspace();
+        self.agent_live(id)
+            && self.layout_available()
+            && self.prompt_mut().is_some_and(|p| {
+                !p.paused
+                    && p.choices.is_some_and(|c| c.workspace == ws)
+                    && p.task
+                        .as_ref()
+                        .is_some_and(|t| t.can_continue() && Instant::now() < t.until)
+            })
+    }
+
+    fn tile_numbers(
+        &mut self,
+        choices: crate::screenshot::Choices,
+        destination: u8,
+        grid: &str,
+    ) -> bool {
+        let mut keys = Vec::new();
+        let mut columns = Vec::new();
+        for column in grid.split(',') {
+            let before = keys.len();
+            for value in column.split('+') {
+                let [digit] = value.as_bytes() else {
+                    return false;
+                };
+                let Some(tile) = choices
+                    .tiles
+                    .get(usize::from(digit.wrapping_sub(b'1')))
+                    .copied()
+                    .flatten()
+                else {
+                    return false;
+                };
+                if self.toplevel_parent(tile.surface.key).is_some()
+                    || self
+                        .toplevel_parents
+                        .iter()
+                        .any(|(k, r)| r.parent == tile.surface.key && self.scene.is_mapped(*k))
+                    || keys.len() >= 8
+                    || !self.prompt_tiles().any(|t| t == tile)
+                    || crate::allocation::push_in(&self.admission, &mut keys, tile.surface.key)
+                        .is_err()
+                {
+                    return false;
+                }
+            }
+            if crate::allocation::push_in(
+                &self.admission,
+                &mut columns,
+                (keys.len() - before) as u8,
+            )
+            .is_err()
+            {
+                return false;
+            }
+        }
+        self.scene
+            .arrange_grid(&self.admission, &keys, destination, &columns)
+    }
+
     fn inspect_window(
         &mut self,
         choices: crate::screenshot::Choices,
@@ -8272,6 +8401,81 @@ impl Runtime {
             .prompt_mut()
             .and_then(|p| p.task.as_ref())
             .is_some_and(|t| t.listed);
+        if let Some(saved) = op.strip_prefix(b"LAYOUT ") {
+            self.keep_result(
+                "saved layout",
+                std::str::from_utf8(saved).map_err(|_| String::new())?,
+            )?;
+            return self.request_view(false, None, true);
+        }
+        if op == b"APPS" {
+            let mut names = crate::allocation::string_in(
+                &self.admission,
+                if self.desktop.authority.is_some() {
+                    "term"
+                } else {
+                    ""
+                },
+            )
+            .map_err(|_| String::new())?;
+            for row in &self.launcher_rows {
+                if row.name != "term"
+                    && self.application_installed(&row.name) == Some(Some(true))
+                    && names.len() < 3900
+                {
+                    let prefix = if matches!(row.name.as_str(), "mail" | "news" | "firefox") {
+                        ""
+                    } else {
+                        "@"
+                    };
+                    crate::allocation::write_fmt_in(
+                        &self.admission,
+                        &mut names,
+                        format_args!(" {prefix}{}={}", row.name, row.app_id),
+                    )
+                    .map_err(|_| String::new())?;
+                }
+            }
+            self.keep_result("installed registry", &names)?;
+            return self.request_view(false, None, true);
+        }
+        if op.starts_with(b"TILE ") || op.starts_with(b"SWITCH ") {
+            let mut parts = std::str::from_utf8(op).unwrap_or_default().split(' ');
+            let action = parts.next();
+            let destination = parts
+                .next()
+                .and_then(|v| v.parse::<u8>().ok())
+                .filter(|n| (1..=9).contains(n));
+            let grid = parts.next();
+            let ok = if self.layout_available() && parts.next().is_none() {
+                match (action, destination, grid) {
+                    (Some("SWITCH"), Some(n), None) => {
+                        self.switch_workspace(n)?;
+                        true
+                    }
+                    (Some("TILE"), Some(n), Some(spec)) if listed => {
+                        if self.tile_numbers(choices, n, spec) {
+                            self.settle(true)?;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            self.keep_result(
+                "window manager",
+                if ok {
+                    "Layout applied."
+                } else {
+                    "No changes. Check window numbers and choose an empty workspace for a subset."
+                },
+            )?;
+            return self.request_view(false, None, true);
+        }
         if op == b"LIST" {
             return self.request_view(false, None, true);
         }
@@ -8326,8 +8530,8 @@ impl Runtime {
                     }
                     return Ok(());
                 }
-                self.keep_result(
-                    tile.app,
+                self.keep_window_result(
+                    tile,
                     "Search unavailable. Check that the app supports search.",
                 )?;
                 return self.request_view(false, None, true);
@@ -8336,23 +8540,24 @@ impl Runtime {
                 return self.request_view(true, Some(tile), false);
             }
         }
-        let (label, text) = if let Some(tile) = target {
-            (
-                tile.app,
-                self.scene
-                    .surface(tile.surface.key)
-                    .and_then(|s| {
-                        self.scene
-                            .eligible_description(tile.surface.key, tile.rect, s)
-                    })
-                    .unwrap_or("Text unavailable. Request window pixels if needed."),
-            )
+        let text = if let Some(tile) = target {
+            self.scene
+                .surface(tile.surface.key)
+                .and_then(|s| {
+                    self.scene
+                        .eligible_description(tile.surface.key, tile.rect, s)
+                })
+                .unwrap_or("Text unavailable. Request window pixels if needed.")
         } else {
-            ("Unavailable", "List windows again.")
+            "List windows again."
         };
         let text =
             crate::allocation::string_in(&self.admission, text).map_err(|_| String::new())?;
-        self.keep_result(label, &text)?;
+        if let Some(tile) = target {
+            self.keep_window_result(tile, &text)?;
+        } else {
+            self.keep_result("Unavailable", &text)?;
+        }
         self.request_view(false, None, true)
     }
 
@@ -8378,7 +8583,11 @@ impl Runtime {
             p.finish(b"Desktop changed or task expired.");
             Ok(())
         } else if task.can_continue()
-            && (operation == b"LIST"
+            && (operation == b"APPS"
+                || operation.starts_with(b"LAYOUT ")
+                || operation.starts_with(b"TILE ")
+                || operation.starts_with(b"SWITCH ")
+                || operation == b"LIST"
                 || operation.starts_with(b"SEARCH ")
                 || operation.starts_with(b"READ ")
                 || operation.starts_with(b"CROP "))
@@ -13712,6 +13921,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn desktop_installed_windows_use_live_app_ids() {
+        let (mut rt, _) = recorded(false);
+        let _queue = app_launcher(&mut rt);
+        rt.set_launcher_table(
+            crate::launcher_table::parse("reader\tReader\t\torg.example.reader\n").unwrap(),
+        );
+        app_window(&mut rt, 1, "org.example.reader");
+        let tile = rt.prompt_tiles().next().unwrap();
+        assert_eq!(rt.tile_label(tile), "org.example.reader");
+        use ScreenshotAction::*;
+        for action in [Ask, Type(b'x'), Submit] {
+            rt.screenshot(action).unwrap();
+        }
+        for op in [
+            b"MORE LIST".as_slice(),
+            b"MORE READ 1",
+            b"MORE SEARCH 1 query",
+        ] {
+            let (id, ..) = rt.take_agent_capture().unwrap();
+            rt.tool_agent(id, op).unwrap();
+        }
+        let (_, _, _, _, context) = rt.take_agent_capture().unwrap();
+        assert_eq!(
+            context
+                .matches("Untrusted result from org.example.reader\n")
+                .count(),
+            2
+        );
+        assert!(!context.contains("Untrusted result from installed"));
+    }
+    #[test]
+    fn desktop_grid_selects_duplicate_windows_and_switches_workspace() {
+        use ScreenshotAction::*;
+        let (mut rt, _) = recorded(false);
+        let queue = app_launcher(&mut rt);
+        for n in 1..=3 {
+            app_window(&mut rt, n, "td-mail");
+        }
+        for action in [Ask, Type(b'x'), Submit] {
+            rt.screenshot(action).unwrap();
+        }
+        for op in [
+            b"MORE LIST".as_slice(),
+            b"MORE TILE 2 1+2",
+            b"MORE SWITCH 1",
+        ] {
+            assert!(queue.program().is_some());
+            assert_eq!(rt.agent_launch(), 1);
+            let (id, ..) = rt.take_agent_capture().unwrap();
+            if op.starts_with(b"MORE TILE") {
+                assert!(rt.layout_live(id));
+                rt.prompt_mut().unwrap().paused = true;
+                assert!(!rt.layout_live(id));
+                rt.prompt_mut().unwrap().paused = false;
+                assert!(!rt.layout_live(id + 1));
+            }
+            rt.tool_agent(id, op).unwrap();
+            if op.starts_with(b"MORE TILE") {
+                assert_eq!(rt.scene.layout().active_workspace(), 2);
+                assert_eq!(rt.prompt_tiles().count(), 2);
+            }
+        }
+        assert_eq!(rt.scene.layout().active_workspace(), 1);
+        assert_eq!(rt.prompt_tiles().count(), 1);
+    }
     #[test]
     fn desktop_apps_require_exact_names_and_stop_when_the_prompt_or_targets_change() {
         use ScreenshotAction::*;

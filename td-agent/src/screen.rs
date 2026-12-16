@@ -21,6 +21,11 @@ const MAX_PIXELS: usize = 4096 * 2160;
 const MAX_CONTEXT: usize = 20480;
 const OUTPUT: u64 = 1024;
 const TOOLS: &str = r#"[
+{"type":"function","function":{"name":"list_apps","description":"Discover installed launcher names and window app IDs.","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}},
+{"type":"function","function":{"name":"tile_windows","description":"Tile listed numbers in left-to-right columns. Comma separates columns and + stacks windows top to bottom. Example 1,2+3. Use workspace 1-9. For a subset choose an empty workspace.","parameters":{"type":"object","properties":{"workspace":{"type":"integer"},"grid":{"type":"string"}},"required":["workspace","grid"],"additionalProperties":false}}},
+{"type":"function","function":{"name":"switch_workspace","description":"Show workspace 1 through 9.","parameters":{"type":"object","properties":{"workspace":{"type":"integer"}},"required":["workspace"],"additionalProperties":false}}},
+{"type":"function","function":{"name":"save_layout","description":"Only on explicit request, replace the preferred layout with a workspace number and a grid of launcher names like firefox,mail+news. Use empty url or a user-requested public HTTPS Firefox URL without credentials, query or fragment.","parameters":{"type":"object","properties":{"workspace":{"type":"integer"},"grid":{"type":"string"},"url":{"type":"string"}},"required":["workspace","grid","url"],"additionalProperties":false}}},
+{"type":"function","function":{"name":"load_layout","description":"Read the user's saved desktop layout to restore on request.","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}},
 {"type":"function","function":{"name":"search_history","description":"Search a listed app's local history, including all cached Mail accounts, all News feeds or terminal scrollback.","parameters":{"type":"object","properties":{"window":{"type":"integer"},"query":{"type":"string"}},"required":["window","query"],"additionalProperties":false}}},
 {"type":"function","function":{"name":"list_windows","description":"List visible desktop windows and their geometry without pixels.","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}},
 {"type":"function","function":{"name":"read_window","description":"Read visible text from a listed native window without pixels.","parameters":{"type":"object","properties":{"window":{"type":"integer"}},"required":["window"],"additionalProperties":false}}},
@@ -48,8 +53,9 @@ pub(crate) const INSTRUCTION: &str = "Answer the current request in plain ASCII 
     Mail supports COMPOSE and on messages REPLY. In Mail draft use TYPE, ENTER for newline, SAVE or SEND. \
     In Firefox use ADDRESS to select the location bar, TYPE, ENTER, NEWTAB, NEXTTAB, PREVTAB, RELOAD, FORWARD or BACK. TYPE only in a visible focused field. \
     Observe between controls. Only send messages or submit forms when explicitly requested. \
-    For opening and arranging applications use names instead of numbers, even on \
-    an empty desktop. The only names are firefox, mail and news. Use OPEN A for one app, \
+    For desktop setup or restore call load_layout. Switch to its workspace, open missing apps, list windows, then tile by number. \
+    Navigate Firefox to a saved public URL via ADDRESS, TYPE, ENTER. Use list_apps for installed names including @ prefixes. \
+    With duplicate apps use list_windows and tile_windows. Common names are firefox, mail, term and news. Use OPEN A for one app, \
     SPLIT A B for left and right, or SPLIT A B C for left half, upper right and lower right. \
     Replace letters with distinct names. These plans reuse visible windows and start missing \
     apps. For example, Firefox on the left and Mail above News on the right is SPLIT firefox mail news. \
@@ -517,6 +523,106 @@ fn build_body(
 }
 
 // Never normalize, truncate or display a proposed action before validating it.
+fn layout_valid(spec: &str) -> bool {
+    let mut fields = spec.split(' ');
+    let (Some(ws), Some(grid)) = (fields.next(), fields.next()) else {
+        return false;
+    };
+    let url = fields.next().unwrap_or_default();
+    if fields.next().is_some() || !matches!(ws.as_bytes(), [b'1'..=b'9']) || spec.len() > 420 {
+        return false;
+    }
+    let mut firefox = false;
+    let mut count = 0;
+    for app in grid.split([',', '+']) {
+        count += 1;
+        firefox |= app == "firefox";
+        if !matches!(app, "term" | "mail" | "news" | "firefox")
+            && !app.strip_prefix('@').is_some_and(|s| {
+                (1..=64).contains(&s.len())
+                    && !matches!(s, "mail" | "term" | "firefox" | "news")
+                    && s.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                    && s.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b)
+                    })
+            })
+        {
+            return false;
+        }
+    }
+    count <= 8
+        && (url.is_empty()
+            || (firefox
+                && url.len() <= 240
+                && url.strip_prefix("https://").is_some_and(|rest| {
+                    let host = rest.split('/').next().unwrap_or_default();
+                    host.contains('.')
+                        && host.rsplit('.').next().is_some_and(|t| {
+                            t.len() >= 2
+                                && t.bytes().all(|b| b.is_ascii_alphabetic())
+                                && ![
+                                    "local",
+                                    "localhost",
+                                    "internal",
+                                    "lan",
+                                    "home",
+                                    "arpa",
+                                    "localdomain",
+                                    "corp",
+                                    "intranet",
+                                    "private",
+                                ]
+                                .iter()
+                                .any(|suffix| suffix.eq_ignore_ascii_case(t))
+                        })
+                        && host.split('.').all(|label| {
+                            !label.is_empty()
+                                && label
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        })
+                        && rest
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_./~".contains(&b))
+                })))
+}
+
+fn layout_tool(root: &Path, admission: &td_alloc::Alloc, command: &str) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    const NAME: &str = "desktop-layout.txt";
+    if let Some(spec) = command.strip_prefix("SAVE ") {
+        if !layout_valid(spec) {
+            return None;
+        }
+        crate::store::replace(root, NAME, spec.as_bytes()).ok()?;
+        return td_alloc::string_in(admission, "MORE LAYOUT Saved.").ok();
+    }
+    if command != "LOAD" {
+        return None;
+    }
+    let mut path = [0u8; 4096];
+    let mut out = path.as_mut_slice();
+    out.write_all(root.as_os_str().as_bytes()).ok()?;
+    write!(out, "/{NAME}").ok()?;
+    let len = 4096 - out.len();
+    let file = Path::new(std::ffi::OsStr::from_bytes(path.get(..len)?));
+    match crate::store::read_bounded(file, 420) {
+        Ok(bytes) => {
+            let spec = std::str::from_utf8(&bytes).ok()?;
+            if !layout_valid(spec) {
+                return None;
+            }
+            td_alloc::format_in(admission, format_args!("MORE LAYOUT {spec}")).ok()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => td_alloc::string_in(
+            admission,
+            "MORE LAYOUT None saved. Use Desktop instructions.",
+        )
+        .ok(),
+        Err(_) => None,
+    }
+}
+
 fn tool(
     admission: &td_alloc::Alloc,
     answer: &client::Completion,
@@ -540,6 +646,44 @@ fn tool(
     let fields = args.as_obj()?.len();
     if call.name == "get_screen" && fields == 0 && !observed {
         return td_alloc::string_in(admission, "LOOK").ok();
+    }
+    if fields == 0 && matches!(call.name.as_str(), "load_layout" | "list_apps") {
+        return td_alloc::string_in(
+            admission,
+            if call.name == "load_layout" {
+                "LOAD"
+            } else {
+                "MORE APPS"
+            },
+        )
+        .ok();
+    }
+    if matches!(
+        call.name.as_str(),
+        "save_layout" | "switch_workspace" | "tile_windows"
+    ) {
+        let ws = args.get("workspace")?.as_u64()?;
+        if !(1..=9).contains(&ws) {
+            return None;
+        }
+        if fields == 1 && call.name == "switch_workspace" {
+            return td_alloc::format_in(admission, format_args!("MORE SWITCH {ws}")).ok();
+        }
+        let grid = args.get("grid")?.as_str()?;
+        if fields == 2
+            && call.name == "tile_windows"
+            && (1..=15).contains(&grid.len())
+            && grid.bytes().all(|b| matches!(b, b'1'..=b'8' | b',' | b'+'))
+        {
+            return td_alloc::format_in(admission, format_args!("MORE TILE {ws} {grid}")).ok();
+        }
+        if fields == 3 && call.name == "save_layout" {
+            let url = args.get("url")?.as_str()?;
+            let cmd =
+                td_alloc::format_in(admission, format_args!("SAVE {ws} {grid} {url}")).ok()?;
+            return layout_valid(cmd.strip_prefix("SAVE ")?).then_some(cmd);
+        }
+        return None;
     }
     if call.name == "list_windows" && fields == 0 {
         return td_alloc::string_in(admission, "MORE LIST").ok();
@@ -808,8 +952,28 @@ fn ask(
                 if mode == Mode::Caption {
                     reply(endpoint, id, "Caption unavailable.");
                 } else if let Some(command) = tool(admission, &answer, mode == Mode::Screen) {
-                    instructions.continuing(u64::from_be_bytes(id), &command, Instant::now());
-                    let _ = deliver(endpoint, id, &command, 11);
+                    let command = if command == "LOAD" || command.starts_with("SAVE ") {
+                        let mut ok = [0];
+                        let valid = connect(endpoint, 14).is_some_and(|mut s| {
+                            s.write_all(&id)
+                                .and_then(|()| s.read_exact(&mut ok))
+                                .is_ok()
+                                && ok == [1]
+                        });
+                        if valid {
+                            layout_tool(root, admission, &command)
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some(command)
+                    };
+                    if let Some(command) = command {
+                        instructions.continuing(u64::from_be_bytes(id), &command, Instant::now());
+                        let _ = deliver(endpoint, id, &command, 11);
+                    } else {
+                        reply(endpoint, id, "Could not read or save the desktop layout.");
+                    }
                 } else {
                     reply(endpoint, id, "Invalid desktop tool call. No action taken.");
                 }
@@ -992,6 +1156,34 @@ mod tests {
     }
 
     #[test]
+    fn desktop_layout_round_trip_excludes_commands_and_private_urls() {
+        let dir = td_fs::TempDir::new("desktop-layout").unwrap();
+        let a = td_alloc::Alloc::UNLIMITED;
+        for invalid in [
+            "0 news",
+            "2 mail+",
+            "1 term ls",
+            "1 firefox https://a@b.com",
+            "1 firefox https://a.b/?x",
+            "1 firefox file:///etc/passwd",
+            "1 firefox https://a.b/path#fragment",
+            "1 firefox https://127.0.0.1",
+            "1 firefox https://foo.LOCAL/admin",
+            "1 firefox https://box.home.arpa/",
+            "1 firefox https://a.b/",
+            "1 @mail",
+        ] {
+            assert!(!layout_valid(invalid));
+        }
+        let spec = "3 firefox,mail+news https://example.org/news";
+        assert!(layout_tool(dir.path(), &a, &format!("SAVE {spec}")).is_some());
+        assert_eq!(
+            layout_tool(dir.path(), &a, "LOAD").unwrap(),
+            format!("MORE LAYOUT {spec}")
+        );
+    }
+
+    #[test]
     fn desktop_bounded_gain_and_long_rounds() {
         for (level, expected) in [
             (0i16, 0i16),
@@ -1086,7 +1278,7 @@ mod tests {
                     .as_str(),
                 Some(expected)
             );
-            assert_eq!(value.get("tools").unwrap().as_arr().unwrap().len(), 8);
+            assert_eq!(value.get("tools").unwrap().as_arr().unwrap().len(), 13);
         };
         instruction(&value, INSTRUCTION);
         let mut spoken = frame(1, 1);
@@ -1220,7 +1412,7 @@ mod tests {
             Some("now")
         );
         assert!(messages.index(5).is_some());
-        assert_eq!(value.get("tools").unwrap().as_arr().unwrap().len(), 8);
+        assert_eq!(value.get("tools").unwrap().as_arr().unwrap().len(), 13);
         assert_eq!(value.get("max_tokens").unwrap().as_u64(), Some(256));
         assert_eq!(
             value

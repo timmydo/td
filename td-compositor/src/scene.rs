@@ -3083,6 +3083,22 @@ impl Scene {
         self.workspace_records().1
     }
 
+    pub(crate) fn arrange_grid(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+        keys: &[SurfaceKey],
+        destination: u8,
+        columns: &[u8],
+    ) -> bool {
+        if destination != self.layout.active_workspace()
+            && self.workspace_records().0.contains(&destination)
+        {
+            return false;
+        }
+        self.layout
+            .arrange_grid(admission, keys, destination, columns)
+    }
+
     pub(crate) fn arrange_columns(
         &mut self,
         admission: &impl crate::allocation::Reservations,

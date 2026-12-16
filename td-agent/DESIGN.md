@@ -997,8 +997,21 @@ starts missing installed apps, reuses visible windows and applies
 the layout as soon as the windows are ready. One app gets focus,
 two share the screen side by side, and three split the right column.
 Other windows stay behind on the original workspace. Install missing
-apps in td-software first. Bring existing windows onto the visible
-workspace and close duplicates.
+apps in td-software first. Use `list_apps` for installed names and `term` for a terminal.
+`switch_workspace` chooses 1 through 9. Use `tile_windows` with a
+window list to disambiguate duplicates or arrange up to eight tiles
+on the logical desktop. Commas separate equal columns and plus signs
+stack rows. A subset needs an empty destination workspace.
+
+Ask to save a preferred layout, then say “set up my desktop” to
+restore it. The desktop model constructs the plan from your request
+and observations. `save_layout` replaces `desktop-layout.txt` under
+the agent state root. It accepts one workspace, a grid of launcher
+names and optionally a public Firefox HTTPS URL without credentials,
+a query or fragment. Paths can still identify private documents.
+`load_layout` returns this data on request. The model applies the plan
+through the same desktop tools and Firefox gestures. No program
+arguments, terminal commands or session data are replayed.
 
 While waiting, Backspace or a mouse press cancels the action and
 keeps the request for editing. Tab cancels and pauses. Escape ends the
@@ -1015,8 +1028,8 @@ Quiet PCM with a peak between 64 and 4095 gets up to 8× gain before
 encoding. The recording card warns of peaks at or above 32000.
 
 Each round is a fresh Chat Completions request. Offer `list_windows`, `read_window`, `search_history`, `get_window`,
-`get_screen`,
-`move_mouse`, `click` and `desktop_action` as function tools. Accept
+`list_apps`, `tile_windows`, `switch_workspace`, `save_layout`, `load_layout`,
+`get_screen`, `move_mouse`, `click` and `desktop_action` as function tools. Accept
 one complete call per step. A screen call supplies the next round's
 image and numbered windows. Pointer and key tools require that view.
 Opening and arranging apps by name needs no screen. A tool requesting

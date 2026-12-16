@@ -126,6 +126,7 @@ pub(crate) struct Job {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PromptTile {
+    pub registry: Option<App>,
     pub surface: crate::commit::Target,
     pub rect: crate::layout::Rect,
     pub app: &'static str,
@@ -144,14 +145,33 @@ pub(crate) enum App {
     Firefox,
     Mail,
     News,
+    Term,
+    Installed([u8; 64]),
 }
 
 impl App {
-    pub fn name(self) -> &'static str {
+    pub fn installed(name: &str) -> Option<Self> {
+        if !crate::authority::consent::application_name(name)
+            || matches!(name, "mail" | "news" | "term" | "firefox")
+        {
+            return None;
+        }
+        let mut bytes = [0; 64];
+        bytes
+            .get_mut(..name.len())?
+            .copy_from_slice(name.as_bytes());
+        Some(Self::Installed(bytes))
+    }
+    pub fn name(&self) -> &str {
         match self {
             Self::Firefox => "firefox",
             Self::Mail => "mail",
             Self::News => "news",
+            Self::Term => "term",
+            Self::Installed(bytes) => {
+                std::str::from_utf8(bytes.split(|b| *b == 0).next().unwrap_or_default())
+                    .unwrap_or_default()
+            }
         }
     }
 
@@ -161,6 +181,7 @@ impl App {
             (Self::Firefox, "firefox" | "org.mozilla.firefox")
                 | (Self::Mail, "td-mail")
                 | (Self::News, "td-news")
+                | (Self::Term, "td-term")
         )
     }
 }
@@ -190,6 +211,8 @@ impl AppPlan {
                 b"firefox" => App::Firefox,
                 b"mail" => App::Mail,
                 b"news" => App::News,
+                b"term" => App::Term,
+                [b'@', name @ ..] => App::installed(std::str::from_utf8(name).ok()?)?,
                 _ => return None,
             };
             if slots.iter().flatten().any(|s| s.app == app) {
@@ -199,7 +222,7 @@ impl AppPlan {
                 .tiles
                 .into_iter()
                 .flatten()
-                .find(|t| app.matches(t.app));
+                .find(|t| app.matches(t.app) || t.registry == Some(app));
             *slots.get_mut(i)? = Some(AppSlot { app, tile });
         }
         if !matches!(
@@ -406,7 +429,7 @@ impl<'a> DesktopAction<'a> {
         let [index] = words.next()? else { return None };
         let slot = usize::from(index.checked_sub(b'1')?);
         let target = (*choices.tiles.get(slot)?)?;
-        if target.app == "td-term" {
+        if matches!(target.app, "td-term" | "installed") {
             return None;
         }
         if matches!(action, b"KEY" | b"TYPE") {
@@ -1627,14 +1650,17 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             }
             return Ok(());
         }
-        [3] | [4] | [6] | [7] | [11] => {
+        [3] | [4] | [6] | [7] | [11] | [14] => {
             let mut id = [0; 8];
             stream.read_exact(&mut id).map_err(|_| String::new())?;
-            if request == [4] {
-                let live = runtime
-                    .lock()
-                    .map_err(|_| String::new())?
-                    .agent_live(u64::from_be_bytes(id));
+            if matches!(request, [4] | [14]) {
+                let mut rt = runtime.lock().map_err(|_| String::new())?;
+                let live = if request == [14] {
+                    rt.layout_live(u64::from_be_bytes(id))
+                } else {
+                    rt.agent_live(u64::from_be_bytes(id))
+                };
+                drop(rt);
                 return crate::control::write_answer(&mut stream, &[u8::from(live)], deadline);
             }
             let mut answer = [0; 512];

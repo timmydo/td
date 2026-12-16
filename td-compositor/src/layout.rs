@@ -729,15 +729,37 @@ impl Layout {
         keys: &[SurfaceKey],
         destination: u8,
     ) -> bool {
+        let columns: &[u8] = match keys.len() {
+            2 => &[1, 1],
+            3 => &[1, 2],
+            _ => return false,
+        };
+        self.arrange_grid(admission, keys, destination, columns)
+    }
+
+    pub(crate) fn arrange_grid(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+        keys: &[SurfaceKey],
+        destination: u8,
+        columns: &[u8],
+    ) -> bool {
         use crate::allocation::{copy_vec, push_in};
-        let [left, top, rest @ ..] = keys else {
+        let Some(first) = keys.first() else {
             return false;
         };
+        if columns.is_empty()
+            || keys.len() > 8
+            || columns.len() > 8
+            || columns.contains(&0)
+            || columns.iter().map(|n| usize::from(*n)).sum::<usize>() != keys.len()
+        {
+            return false;
+        }
         let Some(source) = self.workspaces.get(&self.active) else {
             return false;
         };
-        if rest.len() > 1
-            || !valid_workspace(destination)
+        if !valid_workspace(destination)
             || source.fullscreen.is_some()
             || keys.iter().any(|k| {
                 !source.recent.contains(k)
@@ -753,24 +775,30 @@ impl Layout {
         {
             return false;
         }
-        let split = |axis, a, b| {
-            let mut children = Vec::new();
-            push_in(admission, &mut children, a).ok()?;
-            push_in(admission, &mut children, b).ok()?;
-            Some(Node::Split {
-                axis,
-                children,
-                presentation: Presentation::Split,
-            })
-        };
-        let mut right = Node::Leaf(*top);
-        if let [bottom] = rest {
-            let Some(column) = split(Axis::Vertical, right, Node::Leaf(*bottom)) else {
-                return false;
-            };
-            right = column;
+        fn group(mut children: Vec<Node>, axis: Axis) -> Option<Node> {
+            if children.len() == 1 {
+                children.pop()
+            } else {
+                Some(Node::Split {
+                    axis,
+                    children,
+                    presentation: Presentation::Split,
+                })
+            }
         }
-        let Some(root) = split(Axis::Horizontal, Node::Leaf(*left), right) else {
+        let build = || {
+            let mut tiles = keys.iter();
+            let mut groups = Vec::new();
+            for count in columns {
+                let mut nodes = Vec::new();
+                for _ in 0..*count {
+                    push_in(admission, &mut nodes, Node::Leaf(*tiles.next()?)).ok()?;
+                }
+                push_in(admission, &mut groups, group(nodes, Axis::Vertical)?).ok()?;
+            }
+            group(groups, Axis::Horizontal)
+        };
+        let Some(root) = build() else {
             return false;
         };
         let Ok(recent) = copy_vec(admission, keys) else {
@@ -787,7 +815,7 @@ impl Layout {
         self.active = destination;
         let workspace = self.workspace_mut(destination);
         workspace.root = Some(root);
-        workspace.focused = Some(*left);
+        workspace.focused = Some(*first);
         workspace.presentation = Presentation::Split;
         workspace.recent = recent;
         true
@@ -2314,6 +2342,22 @@ mod tests {
         SurfaceKey { client: 1, object }
     }
 
+    #[test]
+    fn desktop_tiling_honors_column_sizes_and_workspace() {
+        let mut layout = Layout::new();
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        let keys = [key(1), key(2), key(3), key(4)];
+        for k in keys {
+            layout.map(k);
+        }
+        for bad in [&[0, 4][..], &[2, 1], &[5]] {
+            assert!(!layout.arrange_grid(&admission, &keys, 2, bad));
+        }
+        assert!(layout.arrange_grid(&admission, &keys, 2, &[2, 1, 1]));
+        assert_eq!(layout.active_workspace(), 2);
+        assert_eq!(layout.focused(), Some(key(1)));
+        layout.check_invariants().unwrap();
+    }
     #[test]
     fn arranging_columns_rejects_occupied_destinations_and_refusals_atomically() {
         use crate::allocation::Alloc;
