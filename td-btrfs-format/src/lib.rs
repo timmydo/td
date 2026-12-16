@@ -27,6 +27,7 @@ pub enum Error {
     DeviceSize(u64),
     OversizedItem(Key, usize),
     ExtentType(u8),
+    InlineReference(u8),
     DirectoryIndex(Key),
     Magic(u64),
     ChecksumType(u16),
@@ -53,6 +54,7 @@ impl fmt::Display for Error {
             Self::OversizedItem(key, len) => {
                 write!(f, "item {key:?} is {len} bytes, more than a leaf holds")
             }
+            Self::InlineReference(kind) => write!(f, "unknown inline back reference type {kind}"),
             Self::ExtentType(kind) => write!(f, "unknown file extent type {kind}"),
             Self::DirectoryIndex(key) => write!(f, "item {key:?}: a DIR_INDEX holds one entry"),
             Self::Magic(offset) => write!(f, "no Btrfs superblock at byte {offset}"),

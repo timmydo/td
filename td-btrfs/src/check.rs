@@ -18,8 +18,6 @@ use crate::format::*;
 use crate::fstree::{mode_kind, FsTree, INODE_NODATASUM};
 use crate::read::{roots, ReadItem, Super, Visited, Visits, Volume, TREE_LOG};
 
-const SHARED_BLOCK_REF: u8 = 182;
-const SHARED_DATA_REF: u8 = 184;
 const FREE_SPACE_USING_BITMAPS: u32 = 1;
 const UUID_KEY_RECEIVED_SUBVOL: u8 = 252;
 const VERIFY_BUFFER: usize = 1 << 20;
@@ -59,37 +57,16 @@ struct Refs {
 
 fn parse_inline_refs(data: &[u8], mut at: usize, refs: &mut Refs) -> io::Result<()> {
     while at < data.len() {
-        let kind = get8(data, at).map_err(format_error)?;
-        match kind {
-            TREE_BLOCK_REF => {
-                refs.tree.push(get64(data, at + 1).map_err(format_error)?);
-                at += 9;
-            }
-            SHARED_BLOCK_REF => {
-                refs.shared = true;
-                at += 9;
-            }
-            EXTENT_DATA_REF => {
-                let key = (
-                    get64(data, at + 1).map_err(format_error)?,
-                    get64(data, at + 9).map_err(format_error)?,
-                    get64(data, at + 17).map_err(format_error)?,
-                );
+        let (reference, next) = inline_ref(data, at).map_err(format_error)?;
+        match reference {
+            InlineRef::Tree(id) => refs.tree.push(id),
+            InlineRef::Shared => refs.shared = true,
+            InlineRef::Data(key, n) => {
                 let count = refs.data.entry(key).or_default();
-                *count =
-                    count.saturating_add(u64::from(get32(data, at + 25).map_err(format_error)?));
-                at += 29;
-            }
-            SHARED_DATA_REF => {
-                refs.shared = true;
-                at += 13;
-            }
-            other => {
-                return Err(invalid(format!(
-                    "unknown inline back reference type {other}"
-                )))
+                *count = count.saturating_add(n);
             }
         }
+        at = next;
     }
     Ok(())
 }
@@ -250,17 +227,12 @@ pub fn check(path: &Path) -> io::Result<Report> {
             },
             EXTENT_DATA_REF => match data_extents.get_mut(&key.objectid) {
                 Some((_, refs)) => {
-                    let triple = (
-                        get64(&item.data, 0).map_err(format_error)?,
-                        get64(&item.data, 8).map_err(format_error)?,
-                        get64(&item.data, 16).map_err(format_error)?,
-                    );
+                    let (triple, n) = data_ref(&item.data, 0).map_err(format_error)?;
                     if crc32c::extent_data_ref_hash(triple.0, triple.1, triple.2) != key.offset {
                         report.error(format!("data back reference {key:?} has the wrong hash"));
                     }
                     let count = refs.data.entry(triple).or_default();
-                    *count = count
-                        .saturating_add(u64::from(get32(&item.data, 24).map_err(format_error)?));
+                    *count = count.saturating_add(n);
                 }
                 None => report.error(format!("back reference {key:?} has no extent")),
             },
@@ -1167,6 +1139,19 @@ fn check_tree(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
+    #[test]
+    fn truncated_shared_reference_is_invalid() {
+        for (kind, len) in [(SHARED_BLOCK_REF, 9), (SHARED_DATA_REF, 13)] {
+            let mut bytes = vec![kind; len];
+            let mut refs = Refs::default();
+            assert!(parse_inline_refs(&bytes, 0, &mut refs).is_ok());
+            assert!(refs.shared);
+            bytes.pop();
+            let mut refs = Refs::default();
+            assert!(parse_inline_refs(&bytes, 0, &mut refs).is_err());
+            assert!(!refs.shared);
+        }
+    }
     use super::*;
 
     fn item(objectid: u64, kind: u8, offset: u64, data: Vec<u8>) -> ReadItem {

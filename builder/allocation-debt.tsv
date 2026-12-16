@@ -1322,7 +1322,7 @@ td-btrfs-format/src/tree.rs	allocating-conversion	2
 td-btrfs-format/src/tree.rs	allocation-macro	1
 td-btrfs-format/src/tree.rs	unchecked-growth-or-clone	17
 td-btrfs/src/check.rs	allocating-conversion	10
-td-btrfs/src/check.rs	allocation-macro	99
+td-btrfs/src/check.rs	allocation-macro	98
 td-btrfs/src/check.rs	unchecked-growth-or-clone	30
 td-btrfs/src/export.rs	allocating-conversion	2
 td-btrfs/src/export.rs	allocation-macro	9

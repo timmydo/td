@@ -66,6 +66,43 @@ pub const EXTENT_ITEM: u8 = 168;
 pub const METADATA_ITEM: u8 = 169;
 pub const TREE_BLOCK_REF: u8 = 176;
 pub const EXTENT_DATA_REF: u8 = 178;
+pub const SHARED_BLOCK_REF: u8 = 182;
+pub const SHARED_DATA_REF: u8 = 184;
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum InlineRef {
+    Tree(u64),
+    Data((u64, u64, u64), u64),
+    Shared,
+}
+
+pub fn data_ref(data: &[u8], at: usize) -> Result<((u64, u64, u64), u64)> {
+    let root = get64(data, at)?;
+    Ok((
+        (root, get64(data, at + 8)?, get64(data, at + 16)?),
+        u64::from(get32(data, at + 24)?),
+    ))
+}
+
+/// Shared references are unsupported, but their complete payload still has
+/// to be present before a reference can be counted.
+pub fn inline_ref(data: &[u8], at: usize) -> Result<(InlineRef, usize)> {
+    let kind = get8(data, at)?;
+    let (value, size) = match kind {
+        TREE_BLOCK_REF => (InlineRef::Tree(get64(data, at + 1)?), 9),
+        EXTENT_DATA_REF => {
+            let (key, count) = data_ref(data, at + 1)?;
+            (InlineRef::Data(key, count), 29)
+        }
+        SHARED_BLOCK_REF | SHARED_DATA_REF => {
+            let n = if kind == SHARED_BLOCK_REF { 9 } else { 13 };
+            slice(data, at, n)?;
+            (InlineRef::Shared, n)
+        }
+        other => return Err(Error::InlineReference(other)),
+    };
+    Ok((value, at + size))
+}
 pub const BLOCK_GROUP_ITEM: u8 = 192;
 pub const FREE_SPACE_INFO: u8 = 198;
 pub const FREE_SPACE_EXTENT: u8 = 199;
@@ -695,6 +732,20 @@ mod tests {
         assert!(!chunk_fits(&broken));
         assert!(!chunk_holds(&broken, u64::MAX - 1, 1));
         assert_eq!(super_stripes(&[broken]).next(), None);
+    }
+    #[test]
+    fn inline_reference_lengths_match_the_encoder() {
+        let data = data_extent(1, 2, 3, 4);
+        assert_eq!(
+            inline_ref(&data, 24),
+            Ok((InlineRef::Data((2, 3, 4), 1), data.len()))
+        );
+        let tree = metadata_extent(1, 42);
+        assert_eq!(inline_ref(&tree, 24), Ok((InlineRef::Tree(42), tree.len())));
+        for end in 24..data.len() {
+            assert!(inline_ref(data.get(..end).unwrap_or_default(), 24).is_err());
+        }
+        assert_eq!(inline_ref(&[255], 0), Err(Error::InlineReference(255)));
     }
     #[test]
     fn encodings_have_their_on_disk_sizes() {
