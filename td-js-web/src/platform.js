@@ -1,0 +1,203 @@
+// Closed over the binding, before any page code runs.
+((native, root) => {
+    "use strict";
+    const window = globalThis, create = Object.create, stringify = String;
+    const apply = Reflect.apply, BadReceiver = TypeError, Invalid = SyntaxError;
+    const weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;
+    const slice = String.prototype.slice, states = new WeakMap();
+    const elements = create(null);
+    function string(value) {
+        if (typeof value === "symbol") throw new BadReceiver("Expected a string");
+        return stringify(value);
+    }
+    function state(object, kind) {
+        const s = apply(weakGet, states, [object]);
+        if (!s || (kind && s.kind !== kind)) throw new BadReceiver("Illegal invocation");
+        return s;
+    }
+    function register(object, id, kind) {
+        apply(weakSet, states, [object, {id, kind, head:null, tail:null, tokens:null}]);
+    }
+    function receiver(object) {
+        return state(object, Element).id;
+    }
+    function wrap(id) {
+        if (id === null) return null;
+        if (!elements[id]) {
+            const node = create(Element.prototype);
+            register(node, id, Element);
+            elements[id] = node;
+        }
+        return elements[id];
+    }
+
+    function remove(s, entry) {
+        if (entry.previous) entry.previous.next = entry.next;
+        else s.head = entry.next;
+        if (entry.next) entry.next.previous = entry.previous;
+        else s.tail = entry.previous;
+        entry.removed = true;
+    }
+    function listen(object, type, callback, options, add) {
+        const s = state(object);
+        if (s.kind === TokenList) throw new BadReceiver("Expected an event target");
+        type = string(type);
+        if (callback == null) return;
+        if (typeof callback !== "function" && typeof callback !== "object")
+            throw new BadReceiver("Expected a listener");
+        const dict = options!==null && (typeof options==="object" || typeof options==="function");
+        const capture = dict ? !!options.capture : !!options;
+        const once = add && dict && !!options.once, passive = add && dict && !!options.passive;
+        for (let p=s.head; p; p=p.next) {
+            if (p.type===type && p.callback===callback && p.capture===capture) {
+                if (!add) remove(s,p);
+                return;
+            }
+        }
+        if (!add) return;
+        const entry = {type, callback, capture, once, passive, previous:s.tail, next:null, removed:false};
+        if (s.tail) s.tail.next=entry;
+        else s.head=entry;
+        s.tail=entry;
+    }
+    class EventTarget {
+        addEventListener(type, callback, options) { listen(this,type,callback,options,true); }
+        removeEventListener(type, callback, options) { listen(this,type,callback,options,false); }
+    }
+
+    // Preserve insertion order, including for tokens that look like indices.
+    function space(c) {
+        return c===" " || c==="\t" || c==="\n" || c==="\r" || c==="\f";
+    }
+    function tokens(list, op, args, force) {
+        const id=state(list,TokenList).id, add=create(null), remove=create(null);
+        let token;
+        for (let i=0; i<args.length; i++) {
+            token=string(args[i]);
+            if (op!=="contains") {
+                if (!token) throw new Invalid("Empty class token");
+                for (let j=0; j<token.length; j++)
+                    if (space(token[j])) throw new Invalid("Whitespace in class token");
+            }
+            args[i]=token;
+            if (op==="remove") remove[token]=true;
+        }
+        const original=native("class",id), value=original ?? "";
+        let result="", found=false;
+        function append(word) {
+            if (add[word] || remove[word]) return;
+            add[word]=true;
+            result+=(result?" ":"")+word;
+        }
+        for (let at=0; at<value.length;) {
+            if (space(value[at])) {at++;continue}
+            const start=at++;
+            while (at<value.length && !space(value[at])) at++;
+            const word=apply(slice,value,[start,at]);
+            if (word===token) {
+                found=true;
+                if (op==="toggle" && !force) continue;
+            }
+            append(word);
+        }
+        if (op==="contains") return found;
+        if (op==="toggle") {
+            if (force!==undefined && !!force===found) return found;
+            if (!found) append(token);
+        }
+        if (op==="add") for (let i=0; i<args.length; i++) append(args[i]);
+        if (original!==null || result) native("setClass",id,result);
+        if (op==="toggle") return !found;
+    }
+    class TokenList {
+        constructor() {throw new BadReceiver("Illegal constructor");}
+        contains(token) {return tokens(this,"contains",[token]);}
+        add(...words) {tokens(this,"add",words);}
+        remove(...words) {tokens(this,"remove",words);}
+        toggle(word,force) {return tokens(this,"toggle",[word],force);}
+        get value() {return native("class",state(this,TokenList).id) ?? "";}
+        set value(v) {native("setClass",state(this,TokenList).id,string(v));}
+        toString() {return this.value;}
+    }
+    class Element extends EventTarget {
+        constructor() {throw new BadReceiver("Illegal constructor");}
+        get textContent() {return native("text",receiver(this));}
+        set textContent(value) {native("setText",receiver(this),value==null?"":string(value));}
+        get className() {return native("class",receiver(this)) ?? "";}
+        set className(value) {native("setClass",receiver(this),string(value));}
+        get classList() {
+            const s=state(this,Element);
+            if(!s.tokens) {
+                s.tokens=create(TokenList.prototype);
+                register(s.tokens,s.id,TokenList);
+            }
+            return s.tokens;
+        }
+        get parentElement() {
+            const id=native("parent",receiver(this));
+            return id===root ? null : wrap(id);
+        }
+    }
+    class Document extends EventTarget {
+        constructor() {throw new BadReceiver("Illegal constructor");}
+        getElementById(id) {state(this,Document);return wrap(native("id",string(id)));}
+        get body() {state(this,Document);return wrap(native("body"));}
+    }
+    const document=create(Document.prototype);
+    register(document,root,Document);
+    register(window,null,EventTarget);
+    elements[root]=document;
+    window.window=window;
+    window.document=document;
+    window.addEventListener=(type,callback,options)=>listen(window,type,callback,options,true);
+    window.removeEventListener=(type,callback,options)=>listen(window,type,callback,options,false);
+
+    return (type,id)=>{
+        const path=create(null);
+        let length=0, current=null, phase=0, cancelled=false, stop=false, immediate=false, passive=false;
+        while (id!==null) {
+            path[length++]=wrap(id);
+            id=native("parent",id);
+        }
+        path[length++]=window;
+        const event={
+            get target(){return path[0]},
+            get currentTarget(){return current},
+            get eventPhase(){return phase},
+            get type(){return type},
+            get bubbles(){return true},
+            get cancelable(){return type==="click"},
+            get defaultPrevented(){return cancelled},
+            preventDefault(){if(!passive && type==="click") cancelled=true},
+            stopPropagation(){stop=true},
+            stopImmediatePropagation(){immediate=stop=true}
+        };
+        function invoke(index,capture) {
+            current=path[index];
+            phase=index===0?2:capture?1:3;
+            const s=state(current);
+            // Snapshot this invocation, but notice removal during a listener.
+            const list=create(null);
+            let n=0;
+            for(let p=s.head;p;p=p.next)
+                if(p.type===type && p.capture===capture) list[n++]=p;
+            for(let i=0;i<n&&!immediate;i++) {
+                const p=list[i];
+                if(p.removed) continue;
+                if(p.once) remove(s,p);
+                passive=p.passive;
+                try {
+                    const f=p.callback;
+                    if(typeof f==="function") apply(f,current,[event]);
+                    else apply(f.handleEvent,f,[event]);
+                } catch(e) {native("error");}
+                passive=false;
+            }
+        }
+        for(let i=length-1;i>=0&&!stop;i--) invoke(i,true);
+        for(let i=0;i<length&&!stop;i++) invoke(i,false);
+        current=null;
+        phase=0;
+        return cancelled;
+    };
+})

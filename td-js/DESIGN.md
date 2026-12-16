@@ -1374,6 +1374,10 @@ uses the usual budgeted UTF-16 buffer and string length bound.
 
 ## Web bindings
 
+The first inline classic script queue, DOM bindings, event dispatch
+and snapshot API are built. td-js-web/DESIGN.md defines their current
+scope. The rest of this section describes the target platform.
+
 td-js-web gives a page's script the platform it expects, over the
 crates td-web already makes pages with. What it binds at the
 bindings stage, and what is breadth after it, "Stages" lists; this

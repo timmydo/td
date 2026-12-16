@@ -1,0 +1,153 @@
+//! A script realm over one mutable HTML document. The caller owns
+//! admission, clocks, task scheduling and publication of snapshots.
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+mod dom;
+mod session;
+pub use session::Session;
+#[cfg(test)]
+mod tests;
+
+use dom::{Dom, Environment};
+use td_alloc::Budget;
+use td_html::document::{mutable::MutationError, Document, NodeId};
+use td_html::html5::ParseLimits;
+use td_js::{Argument, Callback, Engine, EngineOptions, Fault, Host, Outcome, Termination};
+
+pub struct Page {
+    engine: Engine,
+    dispatch: Callback,
+    dom: Dom,
+    stopped: Option<Termination>,
+}
+
+enum Task<'a> {
+    Script(&'a [u8]),
+    Dispatch(&'static str, NodeId),
+    Resume,
+}
+
+const SETUP: &[u8] = include_bytes!("platform.js");
+
+impl Page {
+    /// The document, its heap and all binding storage share the
+    /// document's caller-supplied script budget.
+    pub fn new(
+        doc: Document,
+        limits: ParseLimits,
+        options: EngineOptions,
+        host: &mut dyn Host,
+    ) -> Result<Self, Termination> {
+        dom::check(host)?;
+        let mut engine = Engine::new(doc.budget(), options)?;
+        let mut dom = Dom::new(doc, limits)?;
+        let mut env = Environment {
+            dom: &mut dom,
+            host,
+        };
+        // Only the fixed setup program receives the native binding.
+        if engine.run_script(&mut env, SETUP, u64::MAX)? != Outcome::Normal {
+            return Err(Fault::Corrupt.into());
+        }
+        let init = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
+        let root = Argument::Number(env.dom.tree.root().index() as f64);
+        if engine.run_callback(&mut env, &init, &[Argument::Binding, root], u64::MAX)?
+            != Outcome::Normal
+        {
+            return Err(Fault::Corrupt.into());
+        }
+        engine.release_callback(init)?;
+        let dispatch = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
+        Ok(Self {
+            engine,
+            dispatch,
+            dom,
+            stopped: None,
+        })
+    }
+
+    pub fn document(&self) -> &Document {
+        self.dom.tree.document()
+    }
+
+    /// Evaluate a classic script admitted by the caller's policy.
+    pub fn run_script(
+        &mut self,
+        host: &mut dyn Host,
+        source: &[u8],
+        fuel: u64,
+    ) -> Result<Outcome, Termination> {
+        self.step(host, Task::Script(source), fuel)
+    }
+
+    /// Dispatch an input hit against the current tree. A detached
+    /// target falls back to the document.
+    pub fn click(
+        &mut self,
+        host: &mut dyn Host,
+        target: NodeId,
+        fuel: u64,
+    ) -> Result<Outcome, Termination> {
+        let id = self.dom.event_target(target);
+        self.step(host, Task::Dispatch("click", id), fuel)
+    }
+
+    pub fn resume(&mut self, host: &mut dyn Host, fuel: u64) -> Result<Outcome, Termination> {
+        self.step(host, Task::Resume, fuel)
+    }
+
+    fn step(
+        &mut self,
+        host: &mut dyn Host,
+        task: Task<'_>,
+        fuel: u64,
+    ) -> Result<Outcome, Termination> {
+        if let Some(t) = self.stopped {
+            return Err(t);
+        }
+        let result = dom::check(host).and_then(|()| {
+            let mut env = Environment {
+                dom: &mut self.dom,
+                host,
+            };
+            match task {
+                Task::Script(source) => self.engine.run_script(&mut env, source, fuel),
+                Task::Dispatch(name, id) => self.engine.run_callback(
+                    &mut env,
+                    &self.dispatch,
+                    &[Argument::Text(name), Argument::Number(id.index() as f64)],
+                    fuel,
+                ),
+                Task::Resume => self.engine.resume(&mut env, fuel),
+            }
+        });
+        self.dom.trim();
+        self.stopped = result.err();
+        result
+    }
+
+    /// Read immediately after a normal dispatch, before another task.
+    pub fn default_prevented(&self) -> bool {
+        self.engine.result().ok().and_then(|v| v.as_bool()) == Some(true)
+    }
+
+    pub fn listener_errors(&self) -> u32 {
+        self.dom.errors
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.dom.tree.dropped_records() != 0 || self.dom.tree.records().next().is_some()
+    }
+
+    /// Publish only a complete task. A refused snapshot leaves the
+    /// change records intact for a later attempt.
+    pub fn snapshot(&mut self, memory: &Budget) -> Result<Document, MutationError> {
+        if self.stopped.is_some() || self.engine.suspended() {
+            return Err(MutationError::State);
+        }
+        let doc = self.dom.tree.snapshot(memory)?;
+        self.dom.tree.clear_records();
+        Ok(doc)
+    }
+}

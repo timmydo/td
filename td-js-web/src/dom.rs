@@ -1,0 +1,333 @@
+//! Only document and element identities cross the binding. No parsed
+//! numeric value is ever used to construct a NodeId.
+use td_alloc::{BudgetString, BudgetVec};
+use td_html::document::{
+    mutable::{Fuel, MutableDocument, MutationError},
+    Document, Namespace, NodeId,
+};
+use td_html::html5::{ParseLimits, MAX_WORK};
+use td_js::{Binding, BindingError, Fault, Host, Reply, StrView, Termination};
+
+pub(super) struct Dom {
+    pub tree: MutableDocument,
+    ids: BudgetVec<Option<NodeId>>,
+    scratch: BudgetString,
+    pub errors: u32,
+}
+
+pub(super) struct Environment<'a> {
+    pub dom: &'a mut Dom,
+    pub host: &'a mut dyn Host,
+}
+
+pub(super) fn refusal(e: MutationError) -> Termination {
+    match e {
+        MutationError::Bytes | MutationError::Allocation => Termination::OutOfMemory,
+        MutationError::Work => Termination::Deadline,
+        _ => Termination::Fault(Fault::Bound),
+    }
+}
+
+fn edit(e: MutationError) -> BindingError {
+    match e {
+        MutationError::HierarchyRequest | MutationError::Depth => {
+            BindingError::Type("HierarchyRequestError")
+        }
+        MutationError::NotFound => BindingError::Type("NotFoundError"),
+        MutationError::AttributeBytes
+        | MutationError::AttributesPerTag
+        | MutationError::Nodes
+        | MutationError::Attributes => BindingError::Range("Document limit exceeded"),
+        _ => refusal(e).into(),
+    }
+}
+
+fn string(host: &mut dyn Host, out: &mut BudgetString, v: StrView<'_>) -> Result<(), BindingError> {
+    out.clear();
+    for (i, c) in char::decode_utf16(v.units()).enumerate() {
+        if i % 1024 == 0 {
+            check(host)?;
+        }
+        out.try_push(c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .map_err(Termination::from)?;
+    }
+    Ok(())
+}
+
+pub(super) fn check(host: &mut dyn Host) -> Result<(), Termination> {
+    if host.cancelled() {
+        return Err(Termination::Cancelled);
+    }
+    if host.deadline().is_some_and(|d| host.now() >= d) {
+        return Err(Termination::Deadline);
+    }
+    Ok(())
+}
+
+impl Dom {
+    pub fn new(doc: Document, limits: ParseLimits) -> Result<Self, Termination> {
+        let mut ids = BudgetVec::filled(doc.budget(), doc.len(), None)?;
+        for (id, node) in doc.nodes() {
+            if id == doc.root() || node.element().is_some() {
+                *ids.get_mut(id.index()).ok_or(Fault::Corrupt)? = Some(id);
+            }
+        }
+        let scratch = BudgetString::new(doc.budget())?;
+        let tree = MutableDocument::new(doc, limits).map_err(refusal)?;
+        Ok(Self {
+            tree,
+            ids,
+            scratch,
+            errors: 0,
+        })
+    }
+
+    fn resolve(&self, value: f64) -> Result<NodeId, BindingError> {
+        let index = value as usize;
+        if index as f64 == value {
+            if let Some(&Some(id)) = self.ids.get(index) {
+                if self.tree.node(id).is_some() {
+                    return Ok(id);
+                }
+            }
+        }
+        Err(BindingError::Type("Invalid DOM receiver"))
+    }
+
+    pub fn event_target(&self, mut id: NodeId) -> NodeId {
+        let root = self.tree.root();
+        let mut element = None;
+        while let Some(node) = self.tree.node(id) {
+            if id == root {
+                return element.unwrap_or(root);
+            }
+            if element.is_none() && node.element().is_some() {
+                element = Some(id)
+            }
+            let Some(parent) = node.parent() else { break };
+            id = parent;
+        }
+        root
+    }
+
+    pub fn trim(&mut self) {
+        if self.scratch.capacity() > 4096 {
+            if let Ok(empty) = BudgetString::new(self.scratch.budget()) {
+                self.scratch = empty;
+            }
+        }
+    }
+    fn body(
+        &self,
+        host: &mut dyn Host,
+        call: &mut Binding<'_>,
+    ) -> Result<Reply<'static>, BindingError> {
+        let doc = self.tree.document();
+        for (id, n) in doc.children(doc.root()) {
+            call.charge(1);
+            check(host)?;
+            if n.element()
+                .is_some_and(|e| e.namespace == Namespace::Html && e.name.as_str() == "html")
+            {
+                for (child, n) in doc.children(id) {
+                    call.charge(1);
+                    check(host)?;
+                    if n.element().is_some_and(|e| {
+                        e.namespace == Namespace::Html
+                            && matches!(e.name.as_str(), "body" | "frameset")
+                    }) {
+                        return Ok(Reply::Number(child.index() as f64));
+                    }
+                }
+                break;
+            }
+        }
+        Ok(Reply::Null)
+    }
+    fn find(
+        &self,
+        host: &mut dyn Host,
+        call: &mut Binding<'_>,
+    ) -> Result<Reply<'static>, BindingError> {
+        if self.scratch.is_empty() {
+            return Ok(Reply::Null);
+        }
+        let doc = self.tree.document();
+        for (id, node) in descendants(doc, doc.root()) {
+            call.charge(1);
+            check(host)?;
+            if let Some(e) = node.element() {
+                call.charge(e.attributes.len() as u32);
+                if e.attribute("id").is_some_and(|id| {
+                    call.charge(id.len() as u32);
+                    id == self.scratch.as_str()
+                }) {
+                    return Ok(Reply::Number(id.index() as f64));
+                }
+            }
+        }
+        Ok(Reply::Null)
+    }
+
+    fn set_text(&mut self, id: NodeId, fuel: &mut Fuel) -> Result<(), MutationError> {
+        let old = self
+            .tree
+            .node(id)
+            .and_then(|n| n.first_child())
+            .filter(|&c| {
+                self.tree
+                    .node(c)
+                    .is_some_and(|n| n.next_sibling().is_none() && n.text().is_some())
+            });
+        if let Some(child) = old.filter(|_| !self.scratch.is_empty()) {
+            return self.tree.set_data(child, self.scratch.as_str(), fuel);
+        }
+        let text = if self.scratch.is_empty() {
+            None
+        } else {
+            Some(self.tree.create_text(self.scratch.as_str(), fuel)?)
+        };
+        if let Err(error) = self.tree.replace_children(id, text, fuel) {
+            if let Some(c) = text {
+                self.tree.free(c)?;
+            }
+            return Err(error);
+        }
+        // Text nodes have no wrappers in this binding. Elements can
+        // still be reachable from a closure after removal.
+        if let Some(c) = old {
+            self.tree.free(c)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn descendants(
+    doc: &Document,
+    root: NodeId,
+) -> impl Iterator<Item = (NodeId, &td_html::document::Node)> {
+    let mut next = doc.node(root).and_then(|n| n.first_child());
+    core::iter::from_fn(move || {
+        let id = next?;
+        let node = doc.node(id)?;
+        next = node.first_child().or_else(|| {
+            let mut at = id;
+            while at != root {
+                let n = doc.node(at)?;
+                if let Some(s) = n.next_sibling() {
+                    return Some(s);
+                }
+                at = n.parent()?;
+            }
+            None
+        });
+        Some((id, node))
+    })
+}
+
+impl Host for Environment<'_> {
+    fn wall_time_ms(&mut self) -> i64 {
+        self.host.wall_time_ms()
+    }
+    fn utc_offset_seconds(&self, seconds: i64) -> i32 {
+        self.host.utc_offset_seconds(seconds)
+    }
+    fn time_zone_offsets(&self) -> &[i32] {
+        self.host.time_zone_offsets()
+    }
+    fn now(&mut self) -> u64 {
+        self.host.now()
+    }
+    fn deadline(&self) -> Option<u64> {
+        self.host.deadline()
+    }
+    fn cancelled(&self) -> bool {
+        self.host.cancelled()
+    }
+    fn random_u64(&mut self) -> u64 {
+        self.host.random_u64()
+    }
+    fn print(&mut self, s: StrView<'_>) {
+        self.host.print(s)
+    }
+    fn allow_compile_strings(&self) -> bool {
+        self.host.allow_compile_strings()
+    }
+
+    fn binding(&mut self, call: &mut Binding<'_>) -> Result<Reply<'_>, BindingError> {
+        let dom = &mut self.dom;
+        dom.trim();
+        let op = call.text(0)?;
+        let is = |name: &[u8]| op.same(StrView::Latin1(name));
+        if is(b"error") {
+            dom.errors = dom.errors.saturating_add(1);
+            return Ok(Reply::Undefined);
+        }
+        if is(b"body") {
+            return dom.body(self.host, call);
+        }
+        if is(b"id") {
+            string(self.host, &mut dom.scratch, call.text(1)?)?;
+            let found = dom.find(self.host, call);
+            dom.trim();
+            return found;
+        }
+        let (parent, get_text, set_text, get_class, set_class) = (
+            is(b"parent"),
+            is(b"text"),
+            is(b"setText"),
+            is(b"class"),
+            is(b"setClass"),
+        );
+        let id = dom.resolve(call.number(1)?)?;
+        let node = dom
+            .tree
+            .node(id)
+            .ok_or(BindingError::Type("Stale DOM node"))?;
+        if parent {
+            return Ok(node
+                .parent()
+                .map_or(Reply::Null, |p| Reply::Number(p.index() as f64)));
+        }
+        if node.element().is_none() {
+            return Err(BindingError::Type("Expected an element"));
+        }
+        if get_class {
+            let element = dom
+                .tree
+                .node(id)
+                .and_then(|n| n.element())
+                .ok_or(Termination::Fault(Fault::Corrupt))?;
+            let Some(class) = element.attribute("class") else {
+                return Ok(Reply::Null);
+            };
+            return Ok(Reply::Text(class));
+        }
+        if get_text {
+            dom.scratch.clear();
+            for (_, n) in descendants(dom.tree.document(), id) {
+                call.charge(1);
+                check(self.host)?;
+                if let Some(s) = n.text() {
+                    dom.scratch.try_push_str(s).map_err(Termination::from)?;
+                }
+            }
+            return Ok(Reply::Text(dom.scratch.as_str()));
+        }
+        if !(set_text || set_class) {
+            return Err(BindingError::Type("Unknown DOM operation"));
+        }
+        string(self.host, &mut dom.scratch, call.text(2)?)?;
+        let mut fuel = Fuel::new(MAX_WORK);
+        let result = if set_text {
+            dom.set_text(id, &mut fuel)
+        } else {
+            dom.tree
+                .set_attribute(id, "class", dom.scratch.as_str(), &mut fuel)
+        };
+        call.charge((MAX_WORK - fuel.left()) as u32);
+        dom.trim();
+        result.map_err(edit)?;
+        Ok(Reply::Undefined)
+    }
+}

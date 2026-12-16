@@ -1,0 +1,449 @@
+#![allow(clippy::unwrap_used)]
+use super::*;
+use td_html::document::{parse_with_options, ParseOptions};
+use td_js::{StrView, Termination};
+
+#[derive(Default)]
+struct Clock {
+    stop: bool,
+}
+impl Host for Clock {
+    fn allow_compile_strings(&self) -> bool {
+        false
+    }
+    fn random_u64(&mut self) -> u64 {
+        4
+    }
+    fn print(&mut self, _: StrView<'_>) {}
+    fn wall_time_ms(&mut self) -> i64 {
+        0
+    }
+    fn now(&mut self) -> u64 {
+        0
+    }
+    fn deadline(&self) -> Option<u64> {
+        None
+    }
+    fn cancelled(&self) -> bool {
+        self.stop
+    }
+}
+
+fn page(markup: &str, stress: bool) -> Page {
+    let budget = Budget::new(32 << 20).unwrap();
+    let limits = ParseLimits::default();
+    let (doc, _) = parse_with_options(markup, limits, &budget, ParseOptions { scripting: true });
+    Page::new(
+        doc.unwrap(),
+        limits,
+        EngineOptions {
+            hash_key: [13, 14],
+            stress,
+            verify: stress,
+            print: false,
+        },
+        &mut Clock::default(),
+    )
+    .unwrap()
+}
+
+fn finish(p: &mut Page, h: &mut Clock, mut out: Outcome) -> Outcome {
+    while out == Outcome::Suspended {
+        out = p.resume(h, 1).unwrap();
+    }
+    out
+}
+fn run(p: &mut Page, src: &str) {
+    let mut h = Clock::default();
+    let out = p.run_script(&mut h, src.as_bytes(), 1).unwrap();
+    assert_eq!(finish(p, &mut h, out), Outcome::Normal, "{src}");
+}
+
+fn by_id(doc: &Document, id: &str) -> NodeId {
+    doc.nodes()
+        .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some(id))
+        .unwrap()
+        .0
+}
+fn first(doc: &Document, n: NodeId) -> &str {
+    doc.node(doc.node(n).unwrap().first_child().unwrap())
+        .unwrap()
+        .text()
+        .unwrap()
+}
+
+#[test]
+fn counter() {
+    for stress in [false, true] {
+        let mut p = page(
+            "<button id=inc class='go go'>+</button><p id=n>0</p>",
+            stress,
+        );
+        run(
+            &mut p,
+            r#"
+            let b=document.getElementById('inc'), n=document.getElementById('n');
+            if (b!==document.getElementById('inc') || document.getElementById('missing')!==null) throw 1;
+            let count=0;
+            b.addEventListener('click',function(event){
+                if (this!==b || event.target!==b || event.currentTarget!==b) throw 2;
+                n.textContent=++count;
+                b.classList.toggle('odd',count%2!==0);
+                Promise.resolve().then(()=>n.textContent+='!');
+            })
+        "#,
+        );
+        let budget = Budget::new(4 << 20).unwrap();
+        let before = p.snapshot(&budget).unwrap();
+        let b = by_id(&before, "inc");
+        let n = by_id(&before, "n");
+        let mut h = Clock::default();
+        for (expected, class) in [("1!", "go odd"), ("2!", "go")] {
+            let out = p.click(&mut h, b, 1).unwrap();
+            assert_eq!(finish(&mut p, &mut h, out), Outcome::Normal);
+            assert!(!p.default_prevented());
+            assert!(p.dirty());
+            let after = p.snapshot(&budget).unwrap();
+            assert_eq!(first(&after, n), expected);
+            assert_eq!(
+                after.node(b).unwrap().element().unwrap().attribute("class"),
+                Some(class)
+            );
+            assert_eq!(first(&before, n), "0");
+            assert!(!p.dirty());
+        }
+        assert_eq!(p.listener_errors(), 0);
+    }
+}
+
+#[test]
+fn dispatch_and_listener_changes() {
+    let mut p = page("<div id=p><button id=b><i>press</i></button></div>", false);
+    run(
+        &mut p,
+        r#"
+        let b=document.getElementById('b'), parent=b.parentElement, log='';
+        function later(){log+='L'}
+        function removed(){log+='X'}
+        function change(e) {
+            log+='b';
+            b.addEventListener('click',later);
+            b.removeEventListener('click',removed);
+        }
+        window.addEventListener('click',()=>log+='W',true);
+        document.addEventListener('click',e=>{log+=e.eventPhase},{capture:true});
+        parent.addEventListener('click',()=>log+='P',true);
+        b.addEventListener('click',e=>{log+='A';e.preventDefault()},{once:true});
+        b.addEventListener('click',change);
+        b.addEventListener('click',change);
+        b.addEventListener('click',removed);
+        b.addEventListener('click',()=>{throw 123});
+        parent.addEventListener('click',{handleEvent(e){log+=e.eventPhase;e.preventDefault()}},{passive:true});
+        document.addEventListener('click',e=>{log+='D';e.stopPropagation()});
+        window.addEventListener('click',()=>log+='X');
+    "#,
+    );
+    let b = by_id(p.document(), "b");
+    let mut h = Clock::default();
+    for prevented in [true, false] {
+        assert_eq!(p.click(&mut h, b, 100000), Ok(Outcome::Normal));
+        assert_eq!(p.default_prevented(), prevented);
+    }
+    assert_eq!(p.listener_errors(), 2);
+    run(&mut p, "b.textContent=log");
+    assert_eq!(first(p.document(), b), "W1PAb3DW1PbL3D");
+}
+
+#[test]
+fn node_identity_detachment_and_unicode() {
+    let mut p=page("<template><b id=x>hidden</b></template><div id=p><i id=x>ok</i><!-- C --></div><b id=x>2</b>",false);
+    run(
+        &mut p,
+        r#"
+        let x=document.getElementById('x'), p=x.parentElement;
+        if (p.textContent!=='ok' || p.parentElement!==document.body) throw 1;
+        p.textContent='\ud83c\udf40\ud800';
+        if (p.textContent!=='\ud83c\udf40\ufffd' || x.parentElement!==null) throw 2;
+        x.textContent='detached';
+        if (document.getElementById('x').textContent!=='2') throw 3;
+        let classes=p.classList;
+        p.className='  z  2 z\t1 ';
+        classes.add('a','__proto__');
+        try{classes.add('no','two words')}catch(e){}
+        if (classes!==p.classList || classes.value!=='z 2 1 a __proto__') throw 4;
+        if (!classes.contains('2') || classes.toggle('a') || !classes.toggle('a')) throw 5;
+        classes.remove('z','1');
+        if (p.className!=='2 __proto__ a') throw 6;
+    "#,
+    );
+    assert_eq!(first(p.document(), by_id(p.document(), "p")), "🍀�");
+}
+
+#[test]
+fn snapshot_refusals_and_task_cancellation() {
+    let mut p = page("<p id=a>x</p>", false);
+    let mut h = Clock::default();
+    let budget = Budget::new(2 << 20).unwrap();
+    let src=b"let a=document.getElementById('a');a.textContent='y';for(let i=0;i<10;i++)a.textContent=i";
+    let out = p.run_script(&mut h, src, 1).unwrap();
+    assert_eq!(out, Outcome::Suspended);
+    assert!(matches!(p.snapshot(&budget), Err(MutationError::State)));
+    assert_eq!(finish(&mut p, &mut h, out), Outcome::Normal);
+    let tiny = Budget::new(128).unwrap();
+    assert!(p.snapshot(&tiny).is_err());
+    assert!(p.dirty());
+    let doc = p.snapshot(&budget).unwrap();
+    let a = by_id(&doc, "a");
+    assert_eq!(first(&doc, a), "9");
+    assert!(!p.dirty());
+    h.stop = true;
+    assert_eq!(p.click(&mut h, a, 100), Err(Termination::Cancelled));
+    h.stop = false;
+    assert_eq!(p.click(&mut h, a, 100000), Err(Termination::Cancelled));
+    assert!(matches!(p.snapshot(&budget), Err(MutationError::State)));
+}
+
+#[test]
+fn private_binding_survives_page_changes() {
+    let mut p = page("<p id=a>A</p>", false);
+    run(
+        &mut p,
+        r#"
+        if(typeof native!=="undefined" || typeof states!=="undefined") throw 1;
+        Reflect.apply=()=>{throw 2};
+        WeakMap.prototype.get=()=>{throw 3};
+        Object.create=()=>{throw 4};
+        String.prototype.slice=()=>{throw 5};
+        let a=document.getElementById('a');
+        a.addEventListener('click',()=>{a.classList.add('ok'); a.textContent=a.className});
+    "#,
+    );
+    let a = by_id(p.document(), "a");
+    assert_eq!(
+        p.click(&mut Clock::default(), a, 100000),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(first(p.document(), a), "ok");
+}
+
+fn load(markup: &str, h: &mut Clock) -> Result<Option<Session>, Termination> {
+    let memory = Budget::new(32 << 20).unwrap();
+    Session::load(
+        markup,
+        &memory,
+        EngineOptions {
+            hash_key: [21, 22],
+            stress: false,
+            verify: false,
+            print: false,
+        },
+        h,
+    )
+}
+
+#[test]
+fn inline_tasks_run_in_order_over_one_document() {
+    fn send<T: Send>() {}
+    send::<Session>();
+    let mut h = Clock::default();
+    let mut session = load(
+        r#"
+    <script>
+      let output=document.getElementById('n'), b=document.getElementById('b');
+      document.addEventListener("DOMContentLoaded",e=>{
+        if(e.cancelable || e.target!==document) throw 1;
+        output.textContent+='D';
+      });
+      let x='A';
+      Promise.resolve().then(()=>x+='B');
+      document.getElementById("later").textContent="x='unexpected'";
+    </script>
+    <script>throw 'ignored'</script>
+    <script>bad(@</script>
+    <script type=" TeXt/JavaScript " id=later>x+='C';</script>
+    <button id=b>add</button><div id=n></div>
+    <script>
+      output.textContent=x;
+      b.addEventListener('click',e=>{output.textContent+='!';e.preventDefault()});
+    </script>
+    "#,
+        &mut h,
+    )
+    .unwrap()
+    .unwrap();
+    let memory = Budget::new(4 << 20).unwrap();
+    assert_eq!(session.errors(), 2);
+    let before = session.snapshot(&memory).unwrap();
+    let n = by_id(&before, "n");
+    assert_eq!(first(&before, n), "ABCD");
+    assert!(!session.dirty());
+    assert!(session.click(&mut h, by_id(&before, "b")).unwrap());
+    let after = session.snapshot(&memory).unwrap();
+    assert_eq!(first(&after, n), "ABCD!");
+    assert_eq!(first(&before, n), "ABCD");
+}
+
+#[test]
+fn no_inline_task_without_an_eligible_classic() {
+    let mut h = Clock::default();
+    for markup in [
+        "<script src=''>a()</script><script nomodule>1</script>",
+        "<script type=module>x</script><script type=application/json>1</script>",
+        "<script language=vbscript>x</script>",
+        "<template><script>1</script></template><svg><script>x</script></svg>",
+        "<noscript><script>1</script></noscript>",
+        "<script>1</script><meta http-equiv='Content-Security-Policy' content='script-src none'>",
+    ] {
+        assert!(load(markup, &mut h).unwrap().is_none(), "{markup}");
+    }
+    h.stop = true;
+    assert!(matches!(
+        load("<script>1</script>", &mut h),
+        Err(Termination::Cancelled)
+    ));
+}
+
+#[test]
+fn cancelled_mutations_are_never_published() {
+    let mut p = page("<p id=a>old</p>", false);
+    let mut h = Clock::default();
+    let memory = Budget::new(2 << 20).unwrap();
+    let source = b"document.body.textContent='partial';while(true){}";
+    assert_eq!(p.run_script(&mut h, source, 10000), Ok(Outcome::Suspended));
+    assert!(p.dirty());
+    h.stop = true;
+    assert_eq!(p.resume(&mut h, 1), Err(Termination::Cancelled));
+    assert!(matches!(p.snapshot(&memory), Err(MutationError::State)));
+    assert_eq!(
+        p.run_script(&mut Clock::default(), b"1", 1),
+        Err(Termination::Cancelled)
+    );
+    let mut fresh = page("<p></p>", false);
+    assert_eq!(
+        fresh.run_script(&mut h, b"bad(@", 1000),
+        Err(Termination::Cancelled)
+    );
+}
+
+#[test]
+fn listeners_get_text_hits_and_ignore_primitive_option_properties() {
+    let mut p = page("<p id=n>old</p>", false);
+    run(
+        &mut p,
+        r#"
+        let n=document.getElementById("n");
+        Object.prototype.once=true;
+        Object.prototype.passive=true;
+        n.addEventListener('click',e=>{
+            e.preventDefault();e.stopImmediatePropagation();
+            n.textContent+="!";
+        },1);
+        n.addEventListener('click',()=>{throw 1},true);
+    "#,
+    );
+    let n = by_id(p.document(), "n");
+    let text = p.document().node(n).unwrap().first_child().unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            p.click(&mut Clock::default(), text, 100000),
+            Ok(Outcome::Normal)
+        );
+        assert!(p.default_prevented());
+    }
+    assert_eq!(first(p.document(), n), "old!!");
+    assert_eq!(p.listener_errors(), 0);
+    run(
+        &mut p,
+        r#"document.body.textContent="";document.addEventListener("click",e=>{if(e.target===document)e.preventDefault()})"#,
+    );
+    assert_eq!(
+        p.click(&mut Clock::default(), n, 100000),
+        Ok(Outcome::Normal)
+    );
+    assert!(p.default_prevented());
+}
+
+#[test]
+fn replacing_text_at_the_document_node_limit() {
+    let memory = Budget::new(16 << 20).unwrap();
+    let (doc, _) = parse_with_options(
+        "<p id=a>first</p>",
+        ParseLimits::default(),
+        &memory,
+        ParseOptions { scripting: true },
+    );
+    let doc = doc.unwrap();
+    let limits = ParseLimits {
+        nodes: doc.len(),
+        ..ParseLimits::default()
+    };
+    let mut page = Page::new(
+        doc,
+        limits,
+        EngineOptions {
+            hash_key: [2, 3],
+            stress: false,
+            verify: false,
+            print: false,
+        },
+        &mut Clock::default(),
+    )
+    .unwrap();
+    let n = by_id(page.document(), "a");
+    let old = page.document().node(n).unwrap().first_child().unwrap();
+    run(
+        &mut page,
+        "let a=document.getElementById('a');a.textContent='second'",
+    );
+    assert_eq!(first(page.document(), n), "second");
+    run(&mut page,"a.textContent='';a.textContent='third';document.addEventListener('click',e=>{if(e.target===document)e.preventDefault()})");
+    assert!(page.document().node(old).is_none());
+    assert_eq!(
+        page.click(&mut Clock::default(), old, 100000),
+        Ok(Outcome::Normal)
+    );
+    assert!(page.default_prevented());
+}
+
+#[test]
+fn body_in_a_frameset_document() {
+    use td_html::document::{
+        mutable::{Fuel, MutableDocument},
+        Namespace,
+    };
+    // td-html's parser ignores frameset markup. Exercise an adopted tree.
+    let memory = Budget::new(16 << 20).unwrap();
+    let limits = ParseLimits::default();
+    let (doc, _) = parse_with_options(
+        "<html id=h></html>",
+        limits,
+        &memory,
+        ParseOptions { scripting: true },
+    );
+    let mut live = MutableDocument::new(doc.unwrap(), limits).unwrap();
+    let html = by_id(live.document(), "h");
+    let mut fuel = Fuel::new(50000);
+    let frames = live
+        .create_element("frameset", Namespace::Html, &mut fuel)
+        .unwrap();
+    live.set_attribute(frames, "id", "frames", &mut fuel)
+        .unwrap();
+    live.replace_children(html, Some(frames), &mut fuel)
+        .unwrap();
+    let mut p = Page::new(
+        live.snapshot(&memory).unwrap(),
+        limits,
+        EngineOptions {
+            hash_key: [3, 4],
+            stress: false,
+            verify: false,
+            print: false,
+        },
+        &mut Clock::default(),
+    )
+    .unwrap();
+    run(
+        &mut p,
+        "if(document.body!==document.getElementById('frames')) throw 1",
+    );
+}

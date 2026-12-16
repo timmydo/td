@@ -1,0 +1,75 @@
+# td-js-web
+
+This crate implements the first page bindings of td-js/DESIGN.md,
+"Web bindings". It uses td-js and td-html on the caller's content
+thread. It has no system, network, profile or window access.
+
+## Admission and tasks
+
+The browser admits the reply, including its provenance, media type
+and header policy, and supplies the script budget, hash key, clocks,
+deadline, cancel flag and policy on compiling strings. A browser uses
+`Session::load` only on a reply without a Content Security Policy
+header. Any HTML meta Content Security Policy in the parsed tree
+declines the session too. The caller then uses its ordinary script-off
+path, as it does if there is no eligible script.
+
+A session parses the whole document with scripting on. It copies the
+text of nonempty inline classic HTML scripts in tree order before
+executing any of them. The queue excludes templates, external scripts,
+modules, nomodule scripts and data blocks. Editing, detaching or
+replacing text never puts another script on the queue or changes code
+already queued. A script runs as one task, its promise jobs drained
+before the next. An uncaught script exception increments the error
+count and the queue continues. After the queue comes DOMContentLoaded.
+The caller delivers clicks separately.
+
+Each task runs in slices of 50,000 fuel. Session resumes on the same
+thread, checking the host between slices as well as at the engine's
+checks. The caller can stop a task with cancellation or a deadline.
+Termination permanently closes the page to execution and snapshots.
+The browser drops the session and keeps the last published page.
+The lower-level `Page` interface accepts already
+admitted source and lets the caller choose when to resume.
+
+## The binding
+
+A fixed setup program, compiled before page code, is the only code
+given the private host binding. Its closure retains the dispatcher,
+wrapper cache, listener lists, receiver checks and the built-ins it
+uses. The engine roots the dispatcher across tasks. Native operations
+take primitives and perform no script conversions. Strings entering
+td-html replace each unpaired surrogate with U+FFFD. Work on strings,
+tree walks and mutable document operations is charged to the engine.
+Storage for the live tree, script sources, heap and binding tables
+comes from the same script budget.
+
+Only the document and parsed elements have wrappers. Their slots live
+until the page is dropped, including detached subtrees. Repeated
+textContent replacements update a sole text child in place and
+reclaim it on clearing. No text
+node has a wrapper. A host operation resolves an index through the
+binding's table and checks the stored generation against the live
+tree. The caller targets a click with the snapshot's full NodeId.
+A text hit goes to its nearest element, a stale or detached hit to
+the document. The binding exposes window, document, body, lookup
+by id, parentElement, textContent, className and a live classList
+with value, contains, add, remove and toggle.
+
+Window, document and elements accept listeners. Dispatch fixes the path
+before capture, then visits the target and bubbles up the same path.
+Each invocation snapshots its listeners and respects removals, once,
+passive, both propagation stops and click cancellation. Listener
+exceptions are counted. This first surface uses ordinary script
+objects for events and built-in errors for DOM errors. It has no
+synthetic dispatch API, inline handler attributes or element creation.
+
+## Publication
+
+Only a completed task can supply a snapshot. The caller gives a
+separate tree budget. Node ids and their generations survive the
+copy. A successful snapshot consumes mutation records, a refused
+copy leaves them pending. Any change, including an overflow of the
+record queue, calls for a full new layout. The live document stays
+with its session. The browser owns input, any default actions, and
+the timing and adoption of layouts.
