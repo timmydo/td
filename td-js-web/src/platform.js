@@ -1292,7 +1292,27 @@
         querySelectorAll(selector) {return select("all",state(this,Document).id,arguments);}
         getElementById(id) {state(this,Document);return wrap(native("id",string(id)));}
         get documentElement() {return wrap(native("firstChild",state(this,Document).id,1));}
+        get head() {state(this,Document);return wrap(native("head"));}
         get body() {state(this,Document);return wrap(native("body"));}
+        get title() {state(this,Document);return native("title");}
+        set title(value) {
+            state(this,Document);
+            const text=string(value);
+            let id=native("titleTarget");
+            if(id===undefined) return;
+            if(id===null) {
+                const head=native("head");
+                if(head===null) return;
+                id=native("element",root,"title");
+                edit("insert",head,id,-1);
+            } else if(id===false) {
+                const svg=native("firstChild",root,1);
+                const first=native("firstChild",svg,0);
+                id=native("svgTitle",root);
+                edit("insert",svg,id,first===null?-1:first);
+            }
+            edit("setText",id,text);
+        }
     }
     if(native("cookieEnabled")) {
         define(Document.prototype,"cookie",{

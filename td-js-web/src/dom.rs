@@ -233,8 +233,9 @@ impl Dom {
             }
         }
     }
-    fn body(
+    fn section(
         &self,
+        head: bool,
         host: &mut dyn Host,
         call: &mut Binding<'_>,
     ) -> Result<Reply<'static>, BindingError> {
@@ -250,7 +251,11 @@ impl Dom {
                     check(host)?;
                     if n.element().is_some_and(|e| {
                         e.namespace == Namespace::Html
-                            && matches!(e.name.as_str(), "body" | "frameset")
+                            && if head {
+                                e.name.as_str() == "head"
+                            } else {
+                                matches!(e.name.as_str(), "body" | "frameset")
+                            }
                     }) {
                         return Ok(Reply::Number(child.index() as f64));
                     }
@@ -260,6 +265,87 @@ impl Dom {
         }
         Ok(Reply::Null)
     }
+    fn title(
+        &mut self,
+        host: &mut dyn Host,
+        call: &mut Binding<'_>,
+        target: bool,
+    ) -> Result<Reply<'_>, BindingError> {
+        let doc = self.tree.document();
+        let mut root = None;
+        for (id, n) in doc.children(doc.root()) {
+            call.charge(1);
+            check(host)?;
+            if let Some(e) = n.element() {
+                root = Some((id, e.namespace, e.name.as_str() == "svg"));
+                break;
+            }
+        }
+        let mut title = None;
+        if let Some((svg, Namespace::Svg, true)) = root {
+            for (id, n) in doc.children(svg) {
+                call.charge(1);
+                check(host)?;
+                if n.element()
+                    .is_some_and(|e| e.namespace == Namespace::Svg && e.name.as_str() == "title")
+                {
+                    title = Some(id);
+                    break;
+                }
+            }
+            if target && title.is_none() {
+                // Only an SVG root inserts its title before the first child.
+                return Ok(Reply::Bool(false));
+            }
+        } else {
+            if target && !matches!(root, Some((_, Namespace::Html, _))) {
+                return Ok(Reply::Undefined);
+            }
+            for (id, n) in descendants(doc, doc.root()) {
+                call.charge(1);
+                check(host)?;
+                if n.element()
+                    .is_some_and(|e| e.namespace == Namespace::Html && e.name.as_str() == "title")
+                {
+                    title = Some(id);
+                    break;
+                }
+            }
+        }
+        if target {
+            return match title {
+                Some(id) => self.expose(id),
+                None => Ok(Reply::Null),
+            };
+        }
+        let Some(title) = title else {
+            return Ok(Reply::Text(""));
+        };
+        self.scratch.clear();
+        let mut space = false;
+        for (_, child) in doc.children(title) {
+            call.charge(1);
+            check(host)?;
+            let Some(text) = child.text() else { continue };
+            call.charge(text.len() as u32);
+            for (index, c) in text.chars().enumerate() {
+                if index % 1024 == 0 {
+                    check(host)?
+                }
+                if c.is_ascii_whitespace() {
+                    space = !self.scratch.is_empty();
+                } else {
+                    if space {
+                        self.scratch.try_push(' ').map_err(Termination::from)?;
+                        space = false;
+                    }
+                    self.scratch.try_push(c).map_err(Termination::from)?;
+                }
+            }
+        }
+        Ok(Reply::Text(self.scratch.as_str()))
+    }
+
     fn find(
         &self,
         host: &mut dyn Host,
@@ -657,8 +743,12 @@ impl Host for Environment<'_> {
             dom.errors = dom.errors.saturating_add(1);
             return Ok(Reply::Undefined);
         }
-        if is(b"body") {
-            return dom.body(self.host, call);
+        if is(b"body") || is(b"head") {
+            return dom.section(is(b"head"), self.host, call);
+        }
+        if is(b"title") || is(b"titleTarget") {
+            let target = is(b"titleTarget");
+            return dom.title(self.host, call, target);
         }
         if is(b"id") {
             string(self.host, &mut dom.scratch, call.text(1)?)?;

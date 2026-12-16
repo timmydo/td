@@ -21,6 +21,7 @@ pub(super) enum Action {
     Text,
     SetText,
     CreateElement,
+    SvgTitle,
     CreateText,
     Insert,
     Remove,
@@ -55,6 +56,7 @@ impl Action {
             (b"text", Text),
             (b"setText", SetText),
             (b"element", CreateElement),
+            (b"svgTitle", SvgTitle),
             (b"newText", CreateText),
             (b"insert", Insert),
             (b"remove", Remove),
@@ -229,6 +231,7 @@ impl Dom {
                 | RemoveAttribute
                 | SetText
                 | CreateElement
+                | SvgTitle
                 | CreateText
                 | Insert
                 | Remove
@@ -372,6 +375,13 @@ impl Dom {
             string(host, &mut self.scratch, call.text(2)?)?;
         }
         match action {
+            SvgTitle => {
+                let title = self
+                    .tree
+                    .create_element("title", Namespace::Svg, fuel)
+                    .map_err(edit)?;
+                return self.expose(title);
+            }
             CreateElement | CreateText => {
                 let fresh = if matches!(action, CreateElement) {
                     // Binding::text already charged decoding. Charge validation too.

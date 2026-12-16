@@ -814,6 +814,14 @@ the document. The binding exposes window, document, body, lookup
 by id, parentElement, textContent, className and a live classList
 with value, contains, add, remove and toggle.
 Document.documentElement follows the first element child of the root.
+Document.head is the first HTML head child of the html element.
+[Document.title](https://html.spec.whatwg.org/multipage/dom.html#document.title)
+reads the first HTML title in tree order, joining direct text children
+and collapsing ASCII whitespace. Assigning replaces its children
+through the usual observable edits or appends a new title to head.
+When the document element is an SVG svg, use its first SVG title
+child and create one at the start when needed. The window retains
+its own title selection, length and display filtering rules.
 
 Element also exposes getAttribute, getAttributeNames, hasAttribute,
 setAttribute, removeAttribute and toggleAttribute. HTML elements

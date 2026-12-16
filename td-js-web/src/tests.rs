@@ -1753,3 +1753,72 @@ mod history;
 
 mod canvas;
 mod sockets;
+
+#[test]
+fn document_titles_track_live_text_and_head_identity() {
+    let mut p = page(
+        "<title> \ta  b\n</title><title>spare</title><body><svg><title>icon</title></svg>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const d=document,h=d.head,first=h.firstElementChild;
+        if(h!==d.querySelector('head')||d.title!=='a b')throw 1;
+        const b=d.createElement('b');
+        b.textContent='ignore';
+        first.append(b,' c\f\td\u00a0\u000b ');
+        if(d.title!=='a b c d\u00a0\u000b')throw 2;
+        d.title={toString(){first.remove();return '   replacement   '}};
+        if(d.title!=='replacement'||h.firstChild.textContent!=='   replacement   ')throw 3;
+        h.firstChild.remove();
+        if(d.title!=='')throw 4;
+        const mo=new MutationObserver(()=>{});
+        mo.observe(h,{childList:true,subtree:true});
+        d.title=null;
+        const records=mo.takeRecords();
+        if(records.length!==2||records[0].target!==h||records[1].target!==h.lastChild||d.title!=='null')throw 5;
+        let threw=false;
+        try{d.title=Symbol()}catch(e){threw=e instanceof TypeError}
+        if(!threw||d.title!=='null')throw 6;
+        h.remove();
+        d.title='ignored';
+        if(d.head!==null||d.title!=='')throw 7;
+        d.body.appendChild(first);
+        d.title='new';
+        if(first.textContent!=='new'||d.title!=='new')throw 8;
+        const desc=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(d),'title');
+        let touched=false;
+        try{desc.set.call({}, {toString(){touched=true}})}catch(e){}
+        if(touched)throw 9;
+    "#,
+    );
+}
+
+#[test]
+fn document_titles_distinguish_html_from_svg() {
+    let mut p = page("<body><svg><g><title>nested</title></g></svg>", false);
+    run(
+        &mut p,
+        r#"
+        let svg=document.querySelector('svg');
+        if(document.title!=='')throw 1;
+        document.documentElement.remove();
+        let coerced=false;
+        document.title={toString(){coerced=true;return 'none'}};
+        if(!coerced||document.head!==null||document.title!=='')throw 4;
+        const g=svg.firstChild;
+        document.appendChild(g);
+        document.title='ignored';
+        if(g.firstChild.textContent!=='nested'||document.title!=='')throw 5;
+        svg.appendChild(g);
+        document.appendChild(svg);
+        document.title='  plot ';
+        if(svg.firstChild.tagName!=='title'||svg.firstChild.textContent!=='  plot '||document.title!=='plot')throw 2;
+        document.title='axis';
+        if(svg.childElementCount!==2||document.title!=='axis')throw 3;
+        document.title='';
+        if(document.title!==''||svg.firstChild.firstChild!==null||svg.childElementCount!==2)throw 6;
+    "#,
+    );
+}
