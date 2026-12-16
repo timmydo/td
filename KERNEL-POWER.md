@@ -1,0 +1,80 @@
+# Idle power on x86-64
+
+Use the [resolved kernel configuration](recipes/src/recipes/linux-x86-64.config)
+when reviewing [recipe choices](recipes/src/recipes/linux-x86-64.rs).
+The recipe starts with `allnoconfig`, so upstream defaults can be absent
+even when the machine has all its drivers.
+
+## Configuration audit
+
+| Area | td choice and remaining checks |
+| --- | --- |
+| Scheduler tick | `NO_HZ_IDLE` allows an idle CPU to stop the periodic tick. Keep 250 Hz under load. Full adaptive ticks on designated busy CPUs have no current desktop use case. |
+| Timer precision | `HIGH_RES_TIMERS` allows short deadlines between scheduler ticks. The lock also enables one-shot ticks, deferred hrtimer rearming and scheduler hrtick support. Verify the running clock source and wake cadence. |
+| CPU idle | `CPU_IDLE` selects the menu governor in this configuration. ACPI processor idle and Intel idle are built in. Haltpoll remains available for guests. TEO is an alternative for comparison if measured residency warrants a change. |
+| CPU frequency | Intel and AMD P-state drivers, ACPI CPPC and schedutil are present. The legacy `X86_ACPI_CPUFREQ` fallback is absent. Check older machines for a scaling driver before deciding whether to add it. |
+| Platform sleep | Suspend, the freezer, AMD PMC and ACPI power, battery, button, thermal and fan support are present. Firmware determines available sleep states. Test suspend separately from display blanking. |
+| Device power | PCIe ASPM follows firmware defaults. USB has a two-second autosuspend delay. Per-device runtime policy, active audio streams, display links and device interrupts can still prevent deep idle. Check actual runtime status before changing policy. |
+| Audio | `SND_HDA_POWER_SAVE_DEFAULT=0` disables automatic HDA power saving. Check both open PCM handles and runtime suspend residency. |
+| Workqueues | `WQ_POWER_EFFICIENT_DEFAULT` is off. Measure CPU placement and latency before changing where eligible kernel work runs. |
+| Profiling | The [profiler](td-profiler/DESIGN.md) samples at 99 Hz per online CPU. Waiting for ring notifications reduces collector activity. Per-CPU sampling still uses timers. |
+
+The [upstream x86-64 defaults](https://github.com/torvalds/linux/blob/master/arch/x86/configs/x86_64_defconfig)
+request tickless operation and high-resolution timers.
+[openSUSE](https://github.com/openSUSE/kernel-source/blob/master/config/x86_64/default)
+and [Void](https://github.com/void-linux/void-packages/blob/master/srcpkgs/linux6.12/files/x86_64-dotconfig)
+build full adaptive tick support. The [Linux timer guide](https://docs.kernel.org/timers/no_hz.html)
+explains why idle tick suppression is sufficient for a general desktop.
+The [idle governor guide](https://docs.kernel.org/admin-guide/pm/cpuidle.html)
+describes how idle state selection and tick suppression interact.
+
+## Follow-up checks
+
+On the T14s at `5ac1e9383`, `amd-pstate-epp` and `acpi_idle` were
+active with the ladder governor. Both HDA controllers reported active
+across two snapshots. The Realtek playback PCM was in `PREPARED` under
+`td-audio` and its controller reported zero runtime suspended time.
+This identifies a device to measure, without establishing a wattage cost.
+
+1. Compare `/proc/asound/card*/pcm*/sub*/status` to each card's
+   `runtime_status` and `runtime_suspended_time` under
+   `/sys/class/sound/card*/device/power/` after
+   playback ends. Isolate the held PCM from the
+   [HDA timeout](https://docs.kernel.org/sound/designs/powersave.html)
+   in separate trials. Check first sound, clicks, headset insertion,
+   HDMI playback and resume before adopting a timeout.
+2. If idle CPUs still wake frequently, compare the default with
+   [power-efficient workqueues](https://github.com/torvalds/linux/blob/master/kernel/power/Kconfig)
+   in isolation. Check input latency and video frame delivery too.
+3. On Intel systems with poor suspend residency, check whether the
+   [Intel PMC driver](https://github.com/torvalds/linux/blob/master/drivers/platform/x86/intel/pmc/Kconfig)
+   supports the chipset. It is absent here. On machines lacking a
+   scaling driver, check firmware support for
+   [ACPI P-states](https://github.com/torvalds/linux/blob/master/drivers/cpufreq/Kconfig.x86).
+
+## Compare deployments
+
+Use the same machine, AC or battery state, brightness, display sleep
+setting and workload. Record `BUILD_ID` from `/etc/os-release` and
+the online CPU list. Let startup finish and close all windows.
+Take two snapshots several minutes apart, without a fast monitoring
+loop. Repeat with the display asleep and after wake.
+
+- Read the current driver and governor under
+  `/sys/devices/system/cpu/cpuidle`, the per-CPU `cpuidle/state*/time`
+  and `usage` deltas, and the scaling driver and policy under
+  `/sys/devices/system/cpu/cpufreq/policy*/`.
+- Compare the local timer row of `/proc/interrupts` per CPU per second.
+  Interrupts can still come from timers, including profiling, and devices.
+- For each thread present throughout the interval, subtract the first
+  `/proc/PID/task/TID/schedstat` reading from the second. Sum runtime
+  deltas (field 1, nanoseconds) and scheduling count deltas (field 3)
+  separately, counting each thread once. Divide total runtime by elapsed
+  nanoseconds for CPU use in units of one core. Check CPU and I/O pressure
+  separately.
+  [Load average](https://github.com/torvalds/linux/blob/master/kernel/sched/loadavg.c)
+  samples runnable and uninterruptible tasks. Periodic waits can line up
+  with those samples even when the tasks consume very little CPU time.
+- Compare energy discharged over a longer battery interval when available.
+  Verify capture continuity and loss counters, pointer responsiveness,
+  audio, video playback, and suspend and resume on each deployment.

@@ -198,6 +198,9 @@ and its licences, Noto's eight faces and their licence), per commit.
 
 ## Kernel config lock
 
+For timer, idle and power policy changes, also review the
+[x86-64 power audit and comparison procedure](KERNEL-POWER.md).
+
 `recipes/src/recipes/linux-x86-64.config` is the kernel's resolved config:
 the sorted `CONFIG_` lines `olddefconfig` makes of the recipe's `CONFIG`
 table over `allnoconfig`, on the build root's compiler. The recipe compares

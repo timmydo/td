@@ -241,6 +241,9 @@ const CONFIG: &[&str] = &[
     "CONFIG_CPU_FREQ=y",
     "CONFIG_X86_INTEL_PSTATE=y",
     "CONFIG_CPU_IDLE=y",
+    "# CONFIG_HZ_PERIODIC is not set",
+    "CONFIG_NO_HZ_IDLE=y",
+    "CONFIG_HIGH_RES_TIMERS=y",
     "CONFIG_INTEL_IDLE=y",
     "CONFIG_SUSPEND=y",
     "CONFIG_USB_EHCI_HCD=y",
@@ -826,6 +829,10 @@ pub fn recipe() -> Recipe {
     //    quietly enabled `sound/core/oss/pcm_oss.c` would put that shim in the image
     //    while every td-audio ioctl kept using the native interface. FUSE_FS is
     //    still deliberately absent: it lands with the Documents portal.
+    //
+    //    allnoconfig selects periodic ticks. Keep the normal tick rate
+    //    under load, stop it in idle and let short timers expire between
+    //    ticks. CPU_IDLE selects the menu governor for tickless idle.
     //
     //    ThinkPad T430s drivers arrive ahead of its hardware validation
     //    (td-install/INSTALLER.md): i915, e1000e, thinkpad_acpi with the ACPI
@@ -1502,6 +1509,9 @@ mod tests {
         ("CONFIG_CPU_FREQ=y", "CPU_FREQ off — the CPU runs at one frequency, on battery as on AC"),
         ("CONFIG_X86_INTEL_PSTATE=y", "X86_INTEL_PSTATE off — Intel CPUs get no P-state scaling driver"),
         ("CONFIG_CPU_IDLE=y", "CPU_IDLE off — idle CPUs enter no deep C-states"),
+        ("CONFIG_NO_HZ_IDLE=y", "idle CPUs must be able to stop the scheduler tick"),
+        ("CONFIG_HIGH_RES_TIMERS=y", "short waits must not depend on the 250 Hz scheduler tick"),
+        ("CONFIG_CPU_IDLE_GOV_MENU=y", "missing tickless idle governor"),
         ("CONFIG_INTEL_IDLE=y", "INTEL_IDLE off — Intel CPUs get no native idle driver"),
         ("CONFIG_SUSPEND=y", "SUSPEND off — the machine cannot suspend to RAM"),
         ("CONFIG_USB_EHCI_HCD=y", "USB_EHCI_HCD off — a stick in a USB 2.0 port is invisible (the T430s has one EHCI-only port)"),
@@ -1639,6 +1649,8 @@ mod tests {
 
     /// What the resolved lock must not turn on, and why.
     const HELD_OFF: &[(&str, &str)] = &[
+        ("CONFIG_HZ_PERIODIC", "periodic scheduling ticks wake idle CPUs"),
+        ("CONFIG_CPU_IDLE_GOV_LADDER", "recheck the tickless idle governor selection"),
         (
             "CONFIG_INTEL_IOMMU_SCALABLE_MODE_DEFAULT_ON",
             "VT-d scalable mode on - no Intel machine has booted it",
@@ -1766,6 +1778,22 @@ mod tests {
     #[test]
     fn the_lock_holds_no_placeholder() {
         assert!(!CONFIG_LOCK.contains(['{', '}']));
+    }
+
+    #[test]
+    fn tickless_idle_replaces_the_periodic_default() {
+        let script = config_script();
+        assert!(script.contains("/^#? *CONFIG_HZ_PERIODIC[ =]/d;"));
+        assert!(script.contains("'# CONFIG_HZ_PERIODIC is not set'"));
+        for line in ["CONFIG_NO_HZ_IDLE=y", "CONFIG_HIGH_RES_TIMERS=y"] {
+            assert!(
+                script.contains(&format!("'{line}'")) && locked(line),
+                "{line}"
+            );
+        }
+        assert!(locked("CONFIG_TICK_ONESHOT=y"));
+        assert!(locked("CONFIG_CPU_IDLE_GOV_MENU=y"));
+        assert!(locked("CONFIG_HZ=250"));
     }
 
     /// The ThinkPad T430s's hardware is built in and survives config
