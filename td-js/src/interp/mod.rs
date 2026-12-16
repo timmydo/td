@@ -15,7 +15,9 @@
 mod async_generators;
 mod bigint;
 mod bindings;
-pub use bindings::{Argument, Binding, BindingError, Callback, Reply};
+pub use bindings::{
+    serve_binding, Argument, Binding, BindingError, Callback, Reply, BINDING_BYTES,
+};
 mod builtins;
 mod classes;
 mod generators;

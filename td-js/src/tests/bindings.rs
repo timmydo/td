@@ -95,6 +95,40 @@ impl Host for Page {
                 call.text_storage(usize::MAX)?;
                 Ok(Reply::Undefined)
             }
+            17.0 => Ok(call.data_kind(1)?.map_or(Reply::Null, Reply::Text)),
+            18.0 => Ok(Reply::Number(call.number(1)?)),
+            19.0 => {
+                call.charge(100_001);
+                let mut s = call.text_storage(4)?;
+                s.push_str_within_capacity("okay")
+                    .map_err(Termination::from)?;
+                self.value.clear();
+                self.value.push_str(&s);
+                Ok(Reply::Text(&self.value))
+            }
+            20.0 => {
+                let too_big = crate::BINDING_BYTES - 10;
+                assert!(matches!(
+                    call.byte_storage(too_big),
+                    Err(BindingError::Range(_))
+                ));
+                assert!(matches!(
+                    call.text_storage(too_big),
+                    Err(BindingError::Range(_))
+                ));
+                let budget = td_alloc::Budget::new(1024).unwrap();
+                let mut data = td_alloc::BudgetVec::new(&budget).unwrap();
+                let mut utf16 = td_alloc::BudgetVec::new(&budget).unwrap();
+                assert!(matches!(
+                    call.encode_request(&mut data),
+                    Err(BindingError::Terminate(Termination::Fault(Fault::Corrupt)))
+                ));
+                assert!(matches!(
+                    call.decode_reply(&data, &mut utf16),
+                    Err(BindingError::Terminate(Termination::Fault(Fault::Corrupt)))
+                ));
+                Ok(Reply::Bool(false))
+            }
             _ => Err(BindingError::Type("Unknown operation")),
         }
     }
@@ -454,4 +488,243 @@ fn byte_argument_deadline_releases_the_partial_copy_and_excess_input_faults() {
         Err(Termination::Fault(Fault::Bound))
     );
     e.release_callback(cb).unwrap();
+}
+
+struct Relay {
+    host: Page,
+    suspensions: usize,
+    inject: Option<Vec<u8>>,
+    request: td_alloc::BudgetVec<u8>,
+    reply: td_alloc::BudgetVec<u8>,
+    units: td_alloc::BudgetVec<u16>,
+}
+impl Host for Relay {
+    fn allow_compile_strings(&self) -> bool {
+        false
+    }
+    fn random_u64(&mut self) -> u64 {
+        1
+    }
+    fn print(&mut self, _: StrView<'_>) {}
+    fn wall_time_ms(&mut self) -> i64 {
+        0
+    }
+    fn now(&mut self) -> u64 {
+        0
+    }
+    fn deadline(&self) -> Option<u64> {
+        None
+    }
+    fn cancelled(&self) -> bool {
+        false
+    }
+    fn binding(&mut self, call: &mut Binding<'_>) -> Result<Reply<'_>, BindingError> {
+        if let Some(reply) = &self.inject {
+            return call.decode_reply(reply, &mut self.units);
+        }
+        call.encode_request(&mut self.request)?;
+        crate::serve_binding(
+            &mut self.host,
+            self.request.budget(),
+            &self.request,
+            &mut self.reply,
+        )?;
+        call.decode_reply(&self.reply, &mut self.units)
+    }
+}
+impl Relay {
+    fn new() -> Self {
+        let budget = td_alloc::Budget::new(8 << 20).unwrap();
+        Self {
+            host: Page::default(),
+            suspensions: 0,
+            inject: None,
+            request: td_alloc::BudgetVec::new(&budget).unwrap(),
+            reply: td_alloc::BudgetVec::new(&budget).unwrap(),
+            units: td_alloc::BudgetVec::new(&budget).unwrap(),
+        }
+    }
+    fn run(&mut self, source: &str) -> Result<bool, Termination> {
+        let (_, mut e) = engine(Opts {
+            stress: self.inject.is_none(),
+            verify: self.inject.is_none(),
+            ..Opts::default()
+        });
+        let mut outcome = e.run_script(self, source.as_bytes(), 100_000)?;
+        while outcome == Outcome::Suspended {
+            outcome = e.resume(self, 100_000)?
+        }
+        assert_eq!(outcome, Outcome::Normal);
+        let callback = e.retain_callback()?.unwrap();
+        outcome = e.run_callback(self, &callback, &[Argument::Binding], 100_000)?;
+        while outcome == Outcome::Suspended {
+            self.suspensions += 1;
+            outcome = e.resume(self, 100_000)?
+        }
+        assert_eq!(outcome, Outcome::Normal);
+        Ok(e.result().unwrap().as_bool() == Some(true))
+    }
+}
+
+#[test]
+fn synchronous_binding_round_trips_without_heap_handles() {
+    let mut relay = Relay::new();
+    let source = r#"host=>{
+       if (host(0)!==1 || !host(5) || host(6)!==undefined || host(7)!==null) return false;
+       if (host(1,"caf\xe9")!=="caf\xe9" || host(8)!=="caf\xe9") return false;
+       if (host(9,'a'.repeat(128)+'\ud800','\udc00'+'b'.repeat(128))!=='\udc00\0\ud800') return false;
+       const a=new Uint8Array([8,7,6,5]);
+       if (!Object.is(host(18,-0),-0) || !Number.isNaN(host(18,NaN)) || host(18,-Infinity)!==-Infinity) return false;
+       const kinds=[{},[],new Date(),new Map(),new Set(),a.buffer,new DataView(a.buffer), a];
+       if (kinds.map(x=>host(17,x)).join()!=="record,array,date,map,set,buffer,view,typed") return false;
+       if (host(17,new Proxy({},{get(){throw 1}}))!==null || host(17,1n)!==null) return false;
+       const b=host(12,new DataView(a.buffer,1,2));
+       a[1]=0;
+       if (!(b instanceof ArrayBuffer) || b.byteLength!==2 || new Uint8Array(b)[0]!==7) return false;
+       if (host(12,a.subarray(1,2)).byteLength!==1 || host(12,{} )!==null) return false;
+       a.buffer.transfer();
+       if (host(12,a).byteLength!==0 || host(12,a.buffer).byteLength!==0 || host(20)!==false) return false;
+       const resizable=new ArrayBuffer(0,{maxByteLength:4});
+       for (const r of [resizable,new DataView(resizable),new Uint8Array(resizable)]) {
+           try { host(12,r);return false } catch(e){ if (!(e instanceof TypeError))return false }
+       }
+       try { host(3);return false } catch(e) { if (!(e instanceof RangeError))return false }
+       try { host(2);return false } catch(e) { if (!(e instanceof TypeError))return false }
+       try { host(...new Array(65));return false } catch(e){ if (!(e instanceof RangeError))return false }
+       const large=new Uint8Array(1<<23);
+       if (host(12,large.subarray(1,3)).byteLength!==2) return false;
+       try { host(12,large,large);return false } catch(e){ if (!(e instanceof RangeError))return false }
+       return host(19)==="okay";
+    }"#;
+    assert_eq!(relay.run(source), Ok(true));
+    assert!(relay.suspensions > 0);
+    assert_eq!(relay.run("host=>host(4)"), Err(Termination::Cancelled));
+    assert_eq!(
+        relay.run("host=>host(10,new WeakMap(),new Set())"),
+        Err(Termination::Fault(Fault::Corrupt))
+    );
+    assert_eq!(
+        relay.run("host=>host(13)"),
+        Err(Termination::Fault(Fault::Bound))
+    );
+    assert!(relay.reply.is_empty());
+}
+
+#[test]
+fn binding_rejects_malformed_messages_before_dispatch_or_publication() {
+    use td_alloc::{Budget, BudgetVec};
+    let budget = Budget::new(8 << 10).unwrap();
+    let mut reply = BudgetVec::new(&budget).unwrap();
+    let mut host = Page::default();
+    let mut verify = |request: &[u8]| {
+        assert_eq!(
+            crate::serve_binding(&mut host, &budget, request, &mut reply),
+            Err(Termination::Fault(Fault::Corrupt))
+        );
+        assert!(reply.is_empty());
+    };
+    let valid = b"B\x01\x02\x01\0\0\0\0\0\0\0\0\x03\x02\0\0\0\0\xd8";
+    for n in 0..valid.len() {
+        verify(&valid[..n]);
+    }
+    verify(&[valid.as_slice(), &[0]].concat());
+    for malformed in [
+        b"B\x02\x00".as_slice(),
+        b"B\x01\x41",
+        b"B\x01\x01\xff",
+        b"B\x01\x01\x02\xff\xff\xff\xff",
+        b"B\x01\x01\x03\x01\0\0\0x",
+        b"B\x01\x01\x09\x02\0\0\0x",
+    ] {
+        verify(malformed);
+    }
+    verify(&vec![0; crate::BINDING_BYTES + 1]);
+    assert_eq!(host.calls, 0);
+    crate::serve_binding(&mut host, &budget, valid, &mut reply).unwrap();
+    assert_eq!(host.calls, 1);
+    let tiny = Budget::with_reservation_limit(1024, 0).unwrap();
+    let bad = b"B\x01\x02\x03\x02\0\0\0\0\0\xff";
+    assert_eq!(
+        crate::serve_binding(&mut host, &tiny, bad, &mut reply),
+        Err(Termination::Fault(Fault::Corrupt))
+    );
+    host.stop = true;
+    assert_eq!(
+        crate::serve_binding(&mut host, &tiny, valid, &mut reply),
+        Err(Termination::Cancelled)
+    );
+    assert!(reply.is_empty());
+    assert_eq!(host.calls, 1);
+
+    let mut relay = Relay::new();
+    relay.units = BudgetVec::new(&tiny).unwrap();
+    for bytes in [
+        b"R\x02\0\0\0\0\0".as_slice(),
+        b"R\x01\0\0\0",
+        b"R\x01\0\0\0\0\x00x",
+        b"R\x01\0\0\0\0\x04\0\0",
+        b"R\x01\0\0\0\0\x05\x01\0\0\0\xff",
+        b"R\x01\0\0\0\0\x06\x01\0\0\0x",
+        b"R\x01\0\0\0\0\x06\x02\0\0\0ab!",
+        b"R\x01\0\0\0\0\x07\x02\0\0\0ab!",
+        b"R\x01\0\0\0\0\x07\x02\0\0\0x",
+        b"R\x01\0\0\0\0\x08x",
+        b"R\x01\0\0\0\0\x0a\xff",
+        b"R\x01\0\0\0\0\xff",
+    ] {
+        relay.inject = Some(bytes.to_vec());
+        assert_eq!(
+            relay.run("host=>host(0)"),
+            Err(Termination::Fault(Fault::Corrupt))
+        );
+    }
+}
+
+#[test]
+fn binding_allowance_refusals_release_decoded_storage() {
+    use td_alloc::{Budget, BudgetVec};
+    let mut request = b"B\x01\x03\x01".to_vec();
+    request.extend(12.0f64.to_le_bytes());
+    request.extend(b"\x0b\x02\0\0\0ab\x03\x02\0\0\0\0\xd8");
+    let mut success = false;
+    for attempts in 0..32 {
+        let budget = Budget::with_reservation_limit(16 << 10, attempts).unwrap();
+        let used = budget.used();
+        let mut host = Page::default();
+        let mut out = BudgetVec::new(&budget).unwrap();
+        match crate::serve_binding(&mut host, &budget, &request, &mut out) {
+            Err(e) => {
+                assert_eq!(e, Termination::OutOfMemory);
+                assert!(out.is_empty());
+            }
+            Ok(()) => {
+                assert_eq!(&*out, b"R\x01\0\0\0\0\x07\x02\0\0\0ab");
+                success = true;
+            }
+        }
+        drop(out);
+        assert_eq!(budget.used(), used);
+        if success {
+            break;
+        }
+    }
+    assert!(success);
+}
+
+#[test]
+fn oversized_binding_reply_does_not_publish_a_header() {
+    let budget = td_alloc::Budget::new(1024).unwrap();
+    let mut reply = td_alloc::BudgetVec::new(&budget).unwrap();
+    let mut arg = b"B\x01\x01\x01".to_vec();
+    arg.extend(8f64.to_le_bytes());
+    let mut host = Page {
+        value: "x".repeat(crate::BINDING_BYTES),
+        ..Page::default()
+    };
+    assert_eq!(
+        crate::serve_binding(&mut host, &budget, &arg, &mut reply),
+        Err(Termination::Fault(Fault::Bound))
+    );
+    assert!(reply.is_empty());
+    assert_eq!(reply.capacity(), 0);
 }

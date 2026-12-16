@@ -1,9 +1,11 @@
 //! Embedding boundary. An embedder supplies a private native function to
 //! its setup closure. The returned dispatcher can run as a fresh task.
+mod wire;
 use super::{
     fault, natives::Args, Class, CodeKind, Engine, Entered, ErrorKind, Fault, Heap, Host, Native,
     Outcome, Piece, Rooted, StrView, Termination, Value, MAX_ARGUMENTS, NO_REG, X,
 };
+pub use wire::{serve_binding, BINDING_BYTES};
 
 /// A function retained between tasks. Release it on its originating engine.
 #[must_use]
@@ -49,9 +51,18 @@ impl From<Termination> for BindingError {
 /// A synchronous call from script. Arguments are already rooted in the
 /// caller's registers. Accessors never invoke JavaScript conversions.
 pub struct Binding<'a> {
+    backing: Backing<'a>,
+    work: u32,
+}
+
+enum Backing<'a> {
+    Local(Local<'a>),
+    Remote(wire::Request<'a>),
+}
+
+struct Local<'a> {
     heap: &'a mut Heap,
     args: &'a Args,
-    work: u32,
 }
 
 fn byte_storage(heap: &mut Heap, size: usize) -> Result<td_alloc::BudgetVec<u8>, Termination> {
@@ -59,7 +70,7 @@ fn byte_storage(heap: &mut Heap, size: usize) -> Result<td_alloc::BudgetVec<u8>,
     heap.retry(|heap| Ok(td_alloc::BudgetVec::with_capacity(heap.budget(), size)?))
 }
 
-impl Binding<'_> {
+impl Local<'_> {
     fn value(&self, index: u32) -> Result<Value, BindingError> {
         if index >= self.args.argc {
             return Ok(Value::UNDEFINED);
@@ -72,15 +83,7 @@ impl Binding<'_> {
         Ok(self.heap.register(at)?)
     }
 
-    pub fn number(&self, index: u32) -> Result<f64, BindingError> {
-        self.value(index)?
-            .as_number()
-            .ok_or(BindingError::Type("Expected a number"))
-    }
-
-    /// Internal data brand for a binding that copies object graphs.
-    /// Inspect the argument itself without traps or prototype walks.
-    pub fn data_kind(&self, index: u32) -> Result<Option<&'static str>, BindingError> {
+    fn data_kind(&self, index: u32) -> Result<Option<&'static str>, BindingError> {
         let Some(o) = self.value(index)?.object() else {
             return Ok(None);
         };
@@ -100,10 +103,7 @@ impl Binding<'_> {
         })
     }
 
-    /// Borrow the visible bytes of a fixed ArrayBuffer or view. Web
-    /// IDL copies a detached source as an empty sequence. A non-source
-    /// returns None. No property reads or JavaScript conversions.
-    pub fn buffer_source(&self, index: u32) -> Result<Option<&[u8]>, BindingError> {
+    fn buffer_source(&self, index: u32) -> Result<Option<&[u8]>, BindingError> {
         let Some(o) = self.value(index)?.object() else {
             return Ok(None);
         };
@@ -132,53 +132,19 @@ impl Binding<'_> {
         Ok(Some(slice))
     }
 
-    /// Reserve byte storage for Reply::ArrayBuffer, retrying after
-    /// collection. Fill only with bounded host work and poll the host.
-    pub fn byte_storage(&mut self, size: usize) -> Result<td_alloc::BudgetVec<u8>, BindingError> {
-        if size > crate::heap::binary::MAX_BUFFER {
-            return Err(BindingError::Range("Invalid buffer length"));
-        }
-        Ok(byte_storage(self.heap, size)?)
-    }
-
-    /// Allocate UTF-8 scratch for Reply::Text, retrying after collection.
-    pub fn text_storage(&mut self, size: usize) -> Result<td_alloc::BudgetString, BindingError> {
-        if size > 3 * crate::MAX_STRING {
-            return Err(BindingError::Range("Invalid string length"));
-        }
-        self.heap.safepoint()?;
-        Ok(self
-            .heap
-            .retry(|heap| Ok(td_alloc::BudgetString::with_capacity(heap.budget(), size)?))?)
-    }
-
-    fn flat(&mut self, index: u32) -> Result<crate::value::StrRef, BindingError> {
+    fn flat(&mut self, index: u32, work: &mut u32) -> Result<crate::value::StrRef, BindingError> {
         let s = self
             .value(index)?
             .string()
             .ok_or(BindingError::Type("Expected a string"))?;
-        self.charge(self.heap.string_len(s)? as u32);
+        *work = work.saturating_add(self.heap.string_len(s)? as u32);
         self.heap.flatten(s)?;
         Ok(s)
     }
 
-    pub fn text(&mut self, index: u32) -> Result<StrView<'_>, BindingError> {
-        let s = self.flat(index)?;
-        Ok(self.heap.string(s)?)
-    }
-
-    pub fn texts(&mut self, a: u32, b: u32) -> Result<(StrView<'_>, StrView<'_>), BindingError> {
-        let a = self.flat(a)?;
-        let b = self.flat(b)?;
-        Ok((self.heap.string(a)?, self.heap.string(b)?))
-    }
-
-    /// A private binding's collection checkpoint. Supply a private WeakMap
-    /// whose values trace related wrappers, plus an empty private Set.
-    /// Copy surviving keys to the set without exposing a raw object handle
-    /// or calling script. Never pass page-controlled collections here.
-    pub fn collect_weak_keys(
+    fn collect_weak_keys(
         &mut self,
+        work: &mut u32,
         map: u32,
         set: u32,
         mut check: impl FnMut() -> Result<(), Termination>,
@@ -206,7 +172,7 @@ impl Binding<'_> {
                 check()?;
             }
             i = i.checked_add(1).ok_or(bad)?;
-            self.charge(1);
+            *work = work.saturating_add(1);
             if key == Value::HOLE {
                 continue;
             }
@@ -222,6 +188,110 @@ impl Binding<'_> {
             })?;
         }
         Ok(())
+    }
+}
+
+impl Binding<'_> {
+    pub fn number(&self, index: u32) -> Result<f64, BindingError> {
+        match &self.backing {
+            Backing::Local(call) => call.value(index)?.as_number(),
+            Backing::Remote(request) => request.number(index),
+        }
+        .ok_or(BindingError::Type("Expected a number"))
+    }
+
+    /// Internal data brand for a binding that copies object graphs.
+    /// Inspect the argument itself without traps or prototype walks.
+    pub fn data_kind(&self, index: u32) -> Result<Option<&'static str>, BindingError> {
+        match &self.backing {
+            Backing::Local(call) => call.data_kind(index),
+            Backing::Remote(request) => Ok(request.data_kind(index)),
+        }
+    }
+
+    /// Borrow the visible bytes of a fixed ArrayBuffer or view. Web
+    /// IDL copies a detached source as an empty sequence. A non-source
+    /// returns None. No property reads or JavaScript conversions.
+    pub fn buffer_source(&self, index: u32) -> Result<Option<&[u8]>, BindingError> {
+        match &self.backing {
+            Backing::Local(call) => call.buffer_source(index),
+            Backing::Remote(request) => request.buffer_source(index),
+        }
+    }
+
+    /// Reserve byte storage for Reply::ArrayBuffer, retrying after
+    /// collection. Fill only with bounded host work and poll the host.
+    pub fn byte_storage(&mut self, size: usize) -> Result<td_alloc::BudgetVec<u8>, BindingError> {
+        if size > crate::heap::binary::MAX_BUFFER
+            || (matches!(self.backing, Backing::Remote(_)) && size > wire::PAYLOAD)
+        {
+            return Err(BindingError::Range("Invalid buffer length"));
+        }
+        Ok(match &mut self.backing {
+            Backing::Local(call) => byte_storage(call.heap, size)?,
+            Backing::Remote(request) => td_alloc::BudgetVec::with_capacity(request.budget(), size)
+                .map_err(Termination::from)?,
+        })
+    }
+
+    /// Allocate UTF-8 scratch for Reply::Text, retrying after collection.
+    pub fn text_storage(&mut self, size: usize) -> Result<td_alloc::BudgetString, BindingError> {
+        if size > 3 * crate::MAX_STRING
+            || (matches!(self.backing, Backing::Remote(_)) && size > wire::PAYLOAD)
+        {
+            return Err(BindingError::Range("Invalid string length"));
+        }
+        Ok(match &mut self.backing {
+            Backing::Local(call) => {
+                call.heap.safepoint()?;
+                call.heap
+                    .retry(|heap| Ok(td_alloc::BudgetString::with_capacity(heap.budget(), size)?))?
+            }
+            Backing::Remote(request) => {
+                td_alloc::BudgetString::with_capacity(request.budget(), size)
+                    .map_err(Termination::from)?
+            }
+        })
+    }
+
+    pub fn text(&mut self, index: u32) -> Result<StrView<'_>, BindingError> {
+        match &mut self.backing {
+            Backing::Local(call) => {
+                let s = call.flat(index, &mut self.work)?;
+                Ok(call.heap.string(s)?)
+            }
+            Backing::Remote(request) => request.text(index, &mut self.work),
+        }
+    }
+
+    pub fn texts(&mut self, a: u32, b: u32) -> Result<(StrView<'_>, StrView<'_>), BindingError> {
+        match &mut self.backing {
+            Backing::Local(call) => {
+                let a = call.flat(a, &mut self.work)?;
+                let b = call.flat(b, &mut self.work)?;
+                Ok((call.heap.string(a)?, call.heap.string(b)?))
+            }
+            Backing::Remote(request) => Ok((
+                request.text(a, &mut self.work)?,
+                request.text(b, &mut self.work)?,
+            )),
+        }
+    }
+
+    /// A private binding's collection checkpoint. Supply a private WeakMap
+    /// whose values trace related wrappers, plus an empty private Set.
+    /// Copy surviving keys to the set without exposing a raw object handle
+    /// or calling script. Never pass page-controlled collections here.
+    pub fn collect_weak_keys(
+        &mut self,
+        map: u32,
+        set: u32,
+        check: impl FnMut() -> Result<(), Termination>,
+    ) -> Result<(), BindingError> {
+        match &mut self.backing {
+            Backing::Local(call) => call.collect_weak_keys(&mut self.work, map, set, check),
+            Backing::Remote(_) => Err(Termination::Fault(Fault::Corrupt).into()),
+        }
     }
 
     /// Debit bounded host work before returning to script. The host
@@ -257,8 +327,10 @@ impl Engine {
     pub(super) fn binding(&mut self, host: &mut dyn Host, a: &Args) -> X<Value> {
         self.check_host(host)?;
         let mut call = Binding {
-            heap: &mut self.heap,
-            args: a,
+            backing: Backing::Local(Local {
+                heap: &mut self.heap,
+                args: a,
+            }),
             work: 1,
         };
         let reply = host.binding(&mut call);
