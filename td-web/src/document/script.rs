@@ -6,6 +6,7 @@ use super::{
 };
 use crate::cookies::script as cookie;
 use crate::subresource::assets::{Access, Limit};
+use crate::subresource::download::Downloads;
 use crate::subresource::request::{Exchange, Request};
 use crate::subresource::socket::Sockets;
 use std::hash::{BuildHasher, RandomState};
@@ -232,7 +233,8 @@ pub struct Script {
     pub watch: Watch,
     pub request: Option<Request>,
     pub sockets: Sockets,
-    pub socket_last: bool,
+    pub downloads: Downloads,
+    pub next_turn: usize,
     pub history: Option<History>,
     pub images: Option<Access>,
     pub fonts: Option<Access>,
@@ -381,7 +383,8 @@ pub(super) fn start(
             refit_work: Some(crate::pictures::FIT_WORK),
             activity,
             sockets,
-            socket_last: false,
+            next_turn: 0,
+            downloads: Downloads::default(),
             history,
             images,
             fonts,
@@ -441,6 +444,7 @@ pub enum Event {
     Fragment(BudgetString),
     Request(Request),
     Socket(usize),
+    Download(usize),
 }
 
 /// A task updates the window's copy of the next deadline even if
@@ -449,6 +453,7 @@ pub struct Update {
     pub watch: Watch,
     pub history: Option<Position>,
     pub sockets: Sockets,
+    pub downloads: Downloads,
     pub page: Option<Page>,
     pub images_changed: bool,
     pub sheets_changed: bool,
@@ -493,6 +498,7 @@ pub struct Task {
     refit: Option<(BudgetShared<td_page::page::Laid>, u64)>,
     live: Live,
     sockets: Sockets,
+    downloads: Downloads,
     history: Option<BudgetShared<history::Cursor>>,
     pictures: Option<td_page::inline::Set>,
     page_fonts: Option<BudgetShared<td_page::faces::PageFonts>>,
@@ -515,6 +521,7 @@ pub struct Task {
 impl Drop for Script {
     fn drop(&mut self) {
         self.sockets.cancel();
+        self.downloads.cancel();
     }
 }
 
@@ -577,7 +584,9 @@ impl Script {
         self.watch = Watch::default();
         self.request = None;
         self.sockets.cancel();
+        self.downloads.cancel();
         self.sockets = Sockets::default();
+        self.downloads = Downloads::default();
         self.site = None;
         if let Some(live) = self.live.take() {
             renderer.let_go(super::Dropped::Session(live))
@@ -610,6 +619,7 @@ impl Script {
                 None
             },
             sockets: self.sockets.try_clone()?,
+            downloads: self.downloads.try_clone()?,
             history: self
                 .history
                 .as_ref()
@@ -667,6 +677,7 @@ impl Script {
 impl Task {
     fn execute(&mut self) -> Option<Update> {
         let mut sockets = std::mem::take(&mut self.sockets);
+        let mut downloads = std::mem::take(&mut self.downloads);
         let mut live = self.live.lock().ok()?;
         let Running {
             route,
@@ -737,6 +748,7 @@ impl Task {
                 Some(false)
             }
             Event::Request(request) => request.deliver(session, storage, &mut host),
+            Event::Download(i) => downloads.deliver(*i, session, storage, &mut host),
             Event::Socket(index) => sockets.deliver(*index, session, storage, &mut host),
             Event::Traverse(delta) => session
                 .traverse(storage, &mut host, *delta)
@@ -777,6 +789,7 @@ impl Task {
             Some((version, page))
         });
         sockets.refresh(session)?;
+        downloads.refresh();
         let history = Position::changed(self.history.as_deref(), session.history(), &self.page)?;
         let request = if self.take_request {
             let import_first = matches!(&self.event, Event::Request(r) if r.was_fetch());
@@ -806,6 +819,7 @@ impl Task {
                 watch,
                 history,
                 sockets,
+                downloads,
                 page: None,
                 images_changed: false,
                 sheets_changed: false,
@@ -849,6 +863,7 @@ impl Task {
                 watch,
                 history,
                 sockets,
+                downloads,
                 page: Some(page),
                 images_changed: false,
                 sheets_changed: false,
@@ -942,6 +957,7 @@ impl Task {
             watch,
             history,
             sockets,
+            downloads,
             page: Some(page),
             images_changed,
             sheets_changed,

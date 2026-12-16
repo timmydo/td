@@ -3573,6 +3573,7 @@ impl App {
                 || script.watch.active
                 || script.request.is_some()
                 || script.sockets.active()
+                || script.downloads.active()
         }) {
             self.stop_script();
             self.message = Some(Cow::Borrowed("script stopped"));
@@ -6979,6 +6980,15 @@ impl Handler for App {
     }
 
     fn wait_ms(&self, now: u64) -> u64 {
+        if self
+            .current
+            .doc
+            .script
+            .as_ref()
+            .is_some_and(|s| s.downloads.recent())
+        {
+            return 1;
+        }
         let wait = if self.gesture.drag_past(&self.pane()).is_some() {
             DRAG_SCROLL_MS
         } else if self.loading.is_some()

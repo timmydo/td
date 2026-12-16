@@ -991,3 +991,92 @@ fn private_startup_uses_the_same_script_policy_without_a_profile() {
         compositor.stop();
     }
 }
+
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
+fn script_fetch_headers_precede_frames_and_cancel_closes_the_connection() {
+    use td_fs::TempDir;
+    const HOME: &str = "https://example.org/index";
+    const LIVE: &str = "https://example.org/live";
+    const READY: &str = "https://example.org/ready";
+    const PAGE: &[u8] = br#"<title>Waiting</title><p>Viewer</p><script>
+      fetch(new Request("/live")).then(async response=>{
+        const ready=await fetch("/ready");
+        const other=ready.clone();
+        const reader=response.body.getReader();
+        const first=await reader.read();
+        await reader.cancel();
+        await reader.closed;
+        const text=await ready.text();
+        document.title=first.value[0]+" "+text+" "+await other.text();
+      }).catch(e=>document.title="Failed "+e.name);
+    </script>"#;
+    let server = TempDir::new_in(Path::new("/dev/shm"), "td-live-seat").unwrap();
+    let mut compositor = Compositor::start(server.path(), Controls::default());
+    let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-live").unwrap();
+    let service = MockFetch::start(
+        runtime.path(),
+        vec![
+            (HOME, "text/html", PAGE.to_vec()),
+            (LIVE, "text/plain", Vec::new()),
+            (READY, "text/plain", b"done".to_vec()),
+        ],
+    );
+    let web = Web::launch(runtime.path(), &compositor.display(), HOME, true);
+    web.placement(&compositor);
+    web.until(&[("loading", "none"), ("title", "65 done done - td-web")]);
+    assert_eq!(service.asked(), [HOME, LIVE, READY]);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !service.cancelled() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        service.cancelled(),
+        "cancelling the body must close a silent socket"
+    );
+    web.request(&["action", "close"]);
+    assert!(web.finish(), "td-web did not close well");
+    compositor.stop();
+}
+
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
+fn fragmented_get_finishes_and_escape_interrupts_a_body_after_header_delivery() {
+    use td_fs::TempDir;
+    const HOME: &str = "https://example.org/index";
+    const PARTS: &str = "https://example.org/fragments";
+    const STALL: &str = "https://example.org/stall";
+    const PAGE: &[u8] = br#"<title>Waiting</title><p>Viewer</p><script>
+        fetch("/fragments").then(async r=>{
+            const bytes=await r.bytes();
+            const silent=await fetch("/stall");
+            document.title="Waiting "+bytes.length;
+            await silent.text();
+            document.title="Unexpected";
+        }).catch(e=>document.title="Failed "+e.name);
+    </script>"#;
+    let server = TempDir::new_in(Path::new("/dev/shm"), "td-body-seat").unwrap();
+    let mut compositor = Compositor::start(server.path(), Controls::default());
+    let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-body").unwrap();
+    let service = MockFetch::start(
+        runtime.path(),
+        vec![
+            (HOME, "text/html", PAGE.to_vec()),
+            (PARTS, "application/octet-stream", vec![42; 1 << 20]),
+            (STALL, "text/plain", Vec::new()),
+        ],
+    );
+    let web = Web::launch(runtime.path(), &compositor.display(), HOME, true);
+    web.placement(&compositor);
+    web.until(&[("loading", "none"), ("title", "Waiting 1048576 - td-web")]);
+    assert_eq!(service.asked(), [HOME, PARTS, STALL]);
+    web.request(&["action", "stop"]);
+    let end = Instant::now() + Duration::from_secs(3);
+    while !service.cancelled() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(service.cancelled(), "Escape must close a stalled download");
+    web.request(&["action", "close"]);
+    assert!(web.finish(), "td-web did not close well");
+    compositor.stop();
+}

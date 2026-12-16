@@ -493,6 +493,44 @@ impl Download {
         Ok(count)
     }
 
+    /// Wait for one frame, then fold in only complete frames already
+    /// buffered on this side of the socket. No speculative blocking reads.
+    pub fn pull_available(
+        &mut self,
+        scratch: &mut [u8],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize, Error> {
+        let limit = scratch.len().min(MAX_CHUNK);
+        let mut used = self.pull(scratch, stop)?;
+        while used > 0 && used < limit {
+            let input = self.reader.buffer();
+            let Some(header) = input.iter().position(|b| *b == b'\n') else {
+                break;
+            };
+            let Some(count) = input
+                .get(..header)
+                .and_then(|s| s.strip_prefix(b"chunk "))
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .and_then(|s| s.parse::<usize>().ok())
+            else {
+                break;
+            };
+            if count > limit - used || count > input.len().saturating_sub(header + 1) {
+                break;
+            }
+            // pull still enforces the full framing and cumulative limit.
+            let tail = scratch
+                .get_mut(used..limit)
+                .ok_or_else(|| Error::Io(String::new()))?;
+            let n = self.pull(tail, stop)?;
+            if n == 0 {
+                break;
+            }
+            used += n;
+        }
+        Ok(used)
+    }
+
     fn head(
         &mut self,
         storage: &mut impl ReplySink,
@@ -1311,6 +1349,26 @@ mod tests {
         fn body(&mut self, len: usize) -> Option<&mut [u8]> {
             self.bytes.get_mut(..len)
         }
+    }
+
+    #[test]
+    fn a_pull_coalesces_buffered_frames_without_waiting_for_the_next() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let mut d = Download {
+            reader: BufReader::new(client),
+            frames: Frames::new(5),
+            deadline: Instant::now() + Duration::from_secs(2),
+        };
+        server
+            .write_all(b"chunk 1\nachunk 2\nbcchunk 2\nd")
+            .unwrap();
+        let mut scratch = [0; 8];
+        assert_eq!(d.pull_available(&mut scratch, &|| false).unwrap(), 3);
+        assert_eq!(&scratch[..3], b"abc");
+        server.write_all(b"eend\n").unwrap();
+        assert_eq!(d.pull_available(&mut scratch, &|| false).unwrap(), 2);
+        assert_eq!(&scratch[..2], b"de");
+        assert_eq!(d.pull_available(&mut scratch, &|| false).unwrap(), 0);
     }
 
     #[test]

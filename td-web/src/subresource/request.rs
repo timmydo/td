@@ -1,10 +1,12 @@
 //! One script request handoff per displayed script session. Only the window
 //! starts a worker. Only the render lane can deliver its answer.
+use super::download::{Downloads, Feed};
 use super::{
     blocking, cookies, fetch, fetch_thread, scripts, Ask, Blocking, BudgetShared, BudgetString,
     Kind, Reference, Screen, Site, Slot, Slots, Tally, Url,
 };
 use crate::document::{Dropped, Renderer};
+use std::cell::Cell;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, OnceLock,
@@ -50,6 +52,7 @@ enum Response {
 }
 
 struct Fetched {
+    live: Option<BudgetShared<Feed>>,
     url: BudgetString,
     status: u16,
     body: td_alloc::Buffer<u8>,
@@ -89,6 +92,7 @@ impl Exchange {
         blocking: &Blocking,
         tally: &Tally,
         cookies: &cookies::Shared,
+        stream: &Cell<Option<td_fetch_client::Download>>,
     ) -> Option<Response> {
         let doc = Url::parse(page).ok()?;
         let req = match &self.request {
@@ -158,7 +162,7 @@ impl Exchange {
         if !doc.https || !url.https {
             return None;
         }
-        let bound = fetch::RequestPolicy::script(doc.origin(), req)?;
+        let bound = fetch::RequestPolicy::script(doc.origin(), req, stream)?;
         let sent = req.body.as_ref().map_or(0, |b| b.as_bytes().len() as u64);
         let budget = req.reference.budget();
         let site = Site::of(&doc, budget).ok()?;
@@ -190,7 +194,19 @@ impl Exchange {
         if self.gone() || loaded.reply.body.len() as u64 > ask.limit {
             return None;
         }
+        let live = if let Some(body) = stream.take() {
+            if matches!(loaded.reply.status, 204 | 205 | 304) {
+                None
+            } else {
+                let feed = Feed::new(&req.ticket, self.deadline, budget)?;
+                stream.set(Some(body));
+                Some(feed)
+            }
+        } else {
+            None
+        };
         Some(Response::Fetch(Fetched {
+            live,
             url: blocking::page_text(&loaded.url, budget).ok()?,
             status: loaded.reply.status,
             body: td_alloc::Buffer::copy(budget, &loaded.reply.body).ok()?,
@@ -343,13 +359,50 @@ impl Request {
                 let Some(exchange) = work.exchange.as_ref() else {
                     return;
                 };
-                let response = exchange.fetch(page.as_str(), &fetcher, &blocking, &tally, &cookies);
-                // The raw body has gone. Only a budgeted copy can wait.
-                drop(slot);
-                let _ = exchange.answer.set(response.filter(|_| !exchange.gone()));
+                let stream = Cell::new(None);
+                let response = exchange
+                    .fetch(
+                        page.as_str(),
+                        &fetcher,
+                        &blocking,
+                        &tally,
+                        &cookies,
+                        &stream,
+                    )
+                    .filter(|_| !exchange.gone());
+                if let Some(body) = stream.take() {
+                    let _ = exchange.answer.set(response);
+                    if let Some(Some(Response::Fetch(r))) = exchange.answer.get() {
+                        if let Some(feed) = &r.live {
+                            feed.run(body, &exchange.stopped, exchange.budget());
+                        }
+                    }
+                } else {
+                    // The raw body has gone. Only a budgeted copy can wait.
+                    drop(slot);
+                    let _ = exchange.answer.set(response);
+                }
             })
             .ok()?;
         Some(())
+    }
+
+    /// Register the cancellation handle before dispatching to the renderer.
+    pub fn handoff(&self, downloads: &mut Downloads) {
+        let Some(answer) = self.exchange.answer.get() else {
+            // An expired request can race a worker publishing its head.
+            // The renderer must never resolve a body we did not attach.
+            self.cancel();
+            return;
+        };
+        if let Some(Response::Fetch(Fetched {
+            live: Some(feed), ..
+        })) = answer
+        {
+            if downloads.attach(feed).is_none() {
+                self.cancel();
+            }
+        }
     }
 
     pub fn deliver(
@@ -381,6 +434,17 @@ impl Request {
             Job::Fetch(req) => req,
         };
         let reply = match answer {
+            Some(Some(Response::Fetch(Fetched {
+                live: Some(_),
+                url,
+                status,
+                redirected,
+                ..
+            }))) if !stopped && !req.ticket.cancelled() => FetchReply::Stream {
+                url: url.as_str(),
+                status: *status,
+                redirected: *redirected,
+            },
             Some(Some(Response::Fetch(r))) if !stopped => FetchReply::Response {
                 url: r.url.as_str(),
                 status: r.status,
@@ -399,5 +463,108 @@ impl Request {
 impl Drop for Request {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    struct Clock;
+    impl td_js::Host for Clock {
+        fn allow_compile_strings(&self) -> bool {
+            false
+        }
+        fn random_u64(&mut self) -> u64 {
+            25
+        }
+        fn print(&mut self, _: td_js::StrView<'_>) {}
+        fn wall_time_ms(&mut self) -> i64 {
+            0
+        }
+        fn now(&mut self) -> u64 {
+            0
+        }
+        fn deadline(&self) -> Option<u64> {
+            None
+        }
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+    impl PageHost for Clock {}
+
+    fn head(deadline: Instant) -> (td_js_web::Session, Request, BudgetShared<Feed>, Fetched) {
+        let b = td_alloc::Budget::new(48 << 20).unwrap();
+        let mut session = td_js_web::Session::load_with_fetch(
+            "<script>fetch('/stream')</script>",
+            &b,
+            td_js::EngineOptions {
+                hash_key: [5, 8],
+                stress: false,
+                verify: false,
+                print: false,
+            },
+            &mut Clock,
+            &b,
+        )
+        .unwrap()
+        .unwrap();
+        let req = session.take_fetch().unwrap();
+        let feed = Feed::new(&req.ticket, deadline, &b).unwrap();
+        let request = Request {
+            exchange: BudgetShared::new(
+                &b,
+                Exchange {
+                    request: Job::Fetch(req),
+                    stopped: AtomicBool::new(false),
+                    deadline,
+                    answer: OnceLock::new(),
+                },
+            )
+            .unwrap(),
+            started: true,
+            refused: false,
+            blocked_before_start: None,
+        };
+        let response = Fetched {
+            url: BudgetString::copy(&b, "https://example.org/stream").unwrap(),
+            status: 200,
+            body: td_alloc::Buffer::copy(&b, &[]).unwrap(),
+            redirected: false,
+            live: Some(feed.try_clone().unwrap()),
+        };
+        (session, request, feed, response)
+    }
+
+    #[test]
+    fn deadline_handoff_rejects_a_head_published_before_renderer_delivery() {
+        let (_session, request, _feed, response) = head(Instant::now());
+        assert!(request.exchange.gone());
+        let mut window = Downloads::default();
+        request.handoff(&mut window);
+        assert!(request
+            .exchange
+            .answer
+            .set(Some(Response::Fetch(response)))
+            .is_ok());
+        assert!(!window.active());
+        assert!(request.exchange.stopped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_window_can_cancel_while_the_renderer_holds_the_header_task() {
+        let (_session, request, feed, response) = head(Instant::now() + WAIT);
+        assert!(request
+            .exchange
+            .answer
+            .set(Some(Response::Fetch(response)))
+            .is_ok());
+        let mut window = Downloads::default();
+        request.handoff(&mut window);
+        let _renderer = (request, window.try_clone().unwrap());
+        assert!(!feed.cancelled());
+        window.cancel();
+        assert!(feed.cancelled());
     }
 }

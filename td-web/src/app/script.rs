@@ -7,9 +7,41 @@ use crate::{
 };
 use td_page::{page::Laid, pipeline::Page};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    Download(usize),
+    Socket(usize),
+    Request,
+    Timer,
+}
+
+fn turn(
+    next: &mut usize,
+    download: Option<usize>,
+    socket: Option<usize>,
+    request: bool,
+    timer: bool,
+) -> Option<Turn> {
+    let ready = [
+        download.map(Turn::Download),
+        socket.map(Turn::Socket),
+        request.then_some(Turn::Request),
+        timer.then_some(Turn::Timer),
+    ];
+    for offset in 0..ready.len() {
+        let index = (*next + offset) % ready.len();
+        if let Some(&Some(event)) = ready.get(index) {
+            *next = (index + 1) % ready.len();
+            return Some(event);
+        }
+    }
+    None
+}
+
 pub(super) fn cancel_request(doc: &super::Document) {
     if let Some(script) = doc.script.as_ref() {
         script.sockets.cancel();
+        script.downloads.cancel();
         if let Some(request) = &script.request {
             request.cancel();
         }
@@ -358,7 +390,7 @@ impl App {
             .into_iter()
             .chain(self.observation_wait())
             .min();
-        if script.request.is_some() || script.sockets.active() {
+        if script.request.is_some() || script.sockets.active() || script.downloads.active() {
             Some(next.unwrap_or(u64::MAX).min(super::LOADING_WAIT_MS))
         } else {
             next
@@ -401,22 +433,27 @@ impl App {
                 &self.cookies,
             )
         });
-        let event = if socket.is_some() && (!script.socket_last || !request_ready && !timer) {
-            socket.map(Event::Socket)
-        } else if request_ready {
-            script.request.take().map(|request| {
+        let event = match turn(
+            &mut script.next_turn,
+            script.downloads.poll(),
+            socket,
+            request_ready,
+            timer,
+        ) {
+            Some(Turn::Download(i)) => Event::Download(i),
+            Some(Turn::Socket(i)) => Event::Socket(i),
+            Some(Turn::Request) => {
+                let Some(request) = script.request.take() else {
+                    return;
+                };
+                request.handoff(&mut script.downloads);
                 self.redraw |= request.tally_changed(self.current.tally.as_ref());
                 Event::Request(request)
-            })
-        } else if timer {
-            Some(Event::Timer)
-        } else {
-            observe.then_some(Event::Observe)
+            }
+            Some(Turn::Timer) => Event::Timer,
+            None if observe => Event::Observe,
+            None => return,
         };
-        let Some(event) = event else {
-            return;
-        };
-        script.socket_last = matches!(event, Event::Socket(_));
         if let Event::Socket(i) = &event {
             self.redraw |= script.sockets.blocked(*i);
         }
@@ -495,6 +532,7 @@ impl App {
             watch,
             history,
             sockets,
+            downloads,
             page,
             images_changed,
             sheets_changed,
@@ -514,6 +552,7 @@ impl App {
         if let Some(script) = self.current.doc.script.as_mut() {
             script.sockets = sockets;
             script.watch = watch;
+            script.downloads = downloads;
             script.schedule(next);
             if request.is_some() {
                 script.request = request;
@@ -814,5 +853,40 @@ impl App {
             return;
         };
         self.send_edit(Event::Reset(form, tree));
+    }
+}
+
+#[test]
+fn continuous_downloads_and_ready_requests_leave_due_timer_turns() {
+    let mut next = 0;
+    assert_eq!(turn(&mut next, None, None, false, false), None);
+    for _ in 0..2 {
+        for expected in [
+            Turn::Download(2),
+            Turn::Socket(3),
+            Turn::Request,
+            Turn::Timer,
+        ] {
+            assert_eq!(
+                turn(&mut next, Some(2), Some(3), true, true),
+                Some(expected)
+            );
+        }
+    }
+    // A new request starts while a frame is delivered and answers
+    // before the next poll. The due timer still gets a turn.
+    for _ in 0..2 {
+        assert_eq!(
+            turn(&mut next, Some(0), None, false, true),
+            Some(Turn::Download(0))
+        );
+        assert_eq!(
+            turn(&mut next, Some(0), None, true, true),
+            Some(Turn::Request)
+        );
+        assert_eq!(
+            turn(&mut next, Some(0), None, false, true),
+            Some(Turn::Timer)
+        );
     }
 }

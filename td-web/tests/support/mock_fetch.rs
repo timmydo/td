@@ -31,6 +31,7 @@ type Asked = Mutex<Vec<(String, String, Vec<String>)>>;
 pub struct MockFetch {
     stop: Arc<AtomicBool>,
     asked: Arc<Asked>,
+    cancelled: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -50,14 +51,19 @@ impl MockFetch {
         let stop = Arc::new(AtomicBool::new(false));
         let asked = Arc::new(Mutex::new(Vec::new()));
         let site = Arc::new((pages, headers));
+        let cancelled = Arc::new(AtomicBool::new(false));
         let thread = {
+            let cancelled = Arc::clone(&cancelled);
             let (stop, asked) = (Arc::clone(&stop), Arc::clone(&asked));
             thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let (site, asked) = (Arc::clone(&site), Arc::clone(&asked));
-                            thread::spawn(move || serve(stream, &site.0, &site.1, &asked));
+                            let cancelled = Arc::clone(&cancelled);
+                            thread::spawn(move || {
+                                serve(stream, &site.0, &site.1, &asked, &cancelled)
+                            });
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(5));
@@ -70,6 +76,7 @@ impl MockFetch {
         Self {
             stop,
             asked,
+            cancelled,
             thread: Some(thread),
         }
     }
@@ -78,6 +85,10 @@ impl MockFetch {
     pub fn asked(&self) -> Vec<String> {
         let asked = self.asked.lock().unwrap();
         asked.iter().map(|(url, _, _)| url.clone()).collect()
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
     }
 
     pub fn methods(&self) -> Vec<String> {
@@ -115,7 +126,13 @@ impl Drop for MockFetch {
     }
 }
 
-fn serve(stream: UnixStream, pages: &[Page], headers: &[Header], asked: &Asked) {
+fn serve(
+    stream: UnixStream,
+    pages: &[Page],
+    headers: &[Header],
+    asked: &Asked,
+    cancelled: &AtomicBool,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let Ok(mut writer) = stream.try_clone() else {
         return;
@@ -133,7 +150,7 @@ fn serve(stream: UnixStream, pages: &[Page], headers: &[Header], asked: &Asked) 
         return;
     }
     let reply = match request_of(&mut reader) {
-        Ok((url, method, sent)) => {
+        Ok((url, method, sent, live)) => {
             let preflight = method == "OPTIONS";
             asked.lock().unwrap().push((url.clone(), method, sent));
             let (status, kind, body) = match pages.iter().find(|(at, _, _)| *at == url) {
@@ -148,6 +165,53 @@ fn serve(stream: UnixStream, pages: &[Page], headers: &[Header], asked: &Asked) 
             let mut head = format!("{PROTOCOL}\nstatus {status}\nheader content-type: {kind}\n");
             for (_, header) in headers.iter().filter(|(at, _)| *at == url) {
                 head.push_str(&format!("header {header}\n"));
+            }
+            if live {
+                head.push_str("stream\n\n");
+                if url == "https://example.org/stall" {
+                    let _ = writer.write_all(head.as_bytes());
+                    let _ = reader
+                        .get_ref()
+                        .set_read_timeout(Some(Duration::from_secs(15)));
+                    if matches!(reader.read(&mut [0]), Ok(0)) {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                    return;
+                }
+                if url == "https://example.org/live" {
+                    let _ = writer.write_all(head.as_bytes());
+                    // Withhold even the first frame until the page reacts to headers.
+                    let end = std::time::Instant::now() + Duration::from_secs(10);
+                    while !asked
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(u, _, _)| u == "https://example.org/ready")
+                    {
+                        if std::time::Instant::now() >= end {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    let _ = writer.write_all(b"chunk 1\nA");
+                    if matches!(reader.read(&mut [0]), Ok(0)) {
+                        cancelled.store(true, Ordering::Release);
+                    }
+                    return;
+                }
+                let mut wire = head.into_bytes();
+                let size = if url == "https://example.org/fragments" {
+                    1024
+                } else {
+                    2
+                };
+                for frame in body.chunks(size) {
+                    wire.extend_from_slice(format!("chunk {}\n", frame.len()).as_bytes());
+                    wire.extend_from_slice(frame);
+                }
+                wire.extend_from_slice(b"end\n");
+                let _ = writer.write_all(&wire);
+                return;
             }
             let mut head = head.into_bytes();
             head.extend_from_slice(format!("body {}\n\n", body.len()).as_bytes());
@@ -193,7 +257,7 @@ fn echo(reader: &mut impl Read, writer: &mut impl Write, asked: &Asked) -> std::
 /// The request's URL and the `name: value` of each header it sent, its
 /// head and body read whole. The script submission fixture additionally
 /// requires a public, deadline-bound POST without service redirects.
-fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>), String> {
+fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>, bool), String> {
     let mut line = String::new();
     let mut next = |line: &mut String| -> Result<(), String> {
         line.clear();
@@ -206,6 +270,7 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>)
             Err(error) => Err(format!("read: {error}")),
         }
     };
+    let mut live = false;
     let mut method = String::new();
     let mut cap = 0;
     let (mut url, mut get, mut body, mut sent) = (None, false, 0usize, Vec::new());
@@ -232,6 +297,7 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>)
             }
             "redirects" => direct = value == "0",
             "public" => public = true,
+            "stream" => live = true,
             "deadline" => deadline = matches!(value.parse::<u64>(), Ok(1..=30000)),
             other => return Err(format!("head key {other:?}")),
         }
@@ -241,6 +307,17 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>)
         .read_exact(&mut rest)
         .map_err(|error| format!("body: {error}"))?;
     let url = url.ok_or("no url")?;
+    if live && !(get && public && direct && deadline && cap == 4194304 && body == 0) {
+        return Err("unexpected live request".into());
+    }
+    if !live
+        && matches!(
+            url.as_str(),
+            "https://example.org/live" | "https://example.org/ready"
+        )
+    {
+        return Err("expected stream".into());
+    }
     if url == "https://example.org:444/submit" {
         if !(post
             && public
@@ -288,5 +365,5 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>)
     } else if !get {
         return Err("only GET is served".into());
     }
-    Ok((url, method, sent))
+    Ok((url, method, sent, live))
 }

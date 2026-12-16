@@ -55,6 +55,7 @@ td-civil = { path = "../td-civil" }
 td-css = { path = "../td-css" }
 td-encoding = { path = "../td-encoding" }
 td-fetch-client = { path = "../td-fetch-client" }
+td-fs = { path = "../td-fs" }
 td-html = { path = "../td-html" }
 td-js = { path = "../td-js" }
 td-js-web = { path = "../td-js-web" }
@@ -68,11 +69,10 @@ td-url = { path = "../td-url" }
 td-web-content = { path = "../td-web-content" }
 td-woff = { path = "../td-woff" }
 
-# Test scratch, owned by td-fs's TempDir guard (AGENTS.md "Parallel work"),
+# Tests use
 # the native cases' headless compositor harness; the PNG and JPEG
-# encoders its picture fixtures are made with.
+# encoders their picture fixtures are made with.
 [dev-dependencies]
-td-fs = { path = "../td-fs" }
 td-jpeg = { path = "../td-jpeg" }
 td-png = { path = "../td-png" }
 td-test-compositor = { path = "../td-test-compositor" }

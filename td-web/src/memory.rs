@@ -43,6 +43,11 @@ mod tests {
         use crate::subresource::socket;
         let sockets = socket::LIMIT * (socket::STACK + (64 << 10));
         assert_eq!(sockets, 1280 << 10);
+        // A blocked helper can outlive its requesting script slot.
+        const DIALS: usize = crate::subresource::SCRIPT_SLOTS;
+        assert!(DIALS <= td_fs::UNIX_CONNECTORS);
+        let connectors = DIALS * (td_fs::UNIX_CONNECT_STACK_BYTES + (64 << 10));
+        assert_eq!(connectors, 1280 << 10);
         // td-page holds a page's terms to their sum and the tree and
         // sheets to their terms.
         assert_eq!(PAGE + SHEETS + PICTURES + FONTS, PAGES);
@@ -76,6 +81,7 @@ mod tests {
             + profile
             + subresources
             + sockets
+            + connectors
             + td_layout::WORKING_BYTES
             // The filter lists' index and the text it reads ("Blocking").
             + crate::blocking::MEMORY
@@ -88,7 +94,8 @@ mod tests {
             + crate::app::MAX_WORKERS
             + crate::subresource::MAX_SUBRESOURCES
             + socket::LIMIT
+            + DIALS
             + SITE_COUNT * 2;
-        assert!(tasks + 18 <= PIDS_MAX);
+        assert!(tasks + 14 <= PIDS_MAX);
     }
 }

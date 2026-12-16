@@ -13,8 +13,8 @@ use crate::types::Recipe;
 /// checksums, td-inflate for its decoder and td-util for its DEFLATE
 /// encoder, td-woff for a page's own fonts' containers, td-civil for
 /// cookies' expiry dates, td-kv for its profile, td-adblock for the
-/// filter lists it blocks requests by, the dev-only td-fs its
-/// tests' scratch comes from and td-test-compositor its native cases
+/// filter lists it blocks requests by, td-fs for bounded socket connects
+/// and test scratch, and td-test-compositor its native cases
 /// drive the compositor with, the
 /// `td-web-source` seed pinned by the compiled local-source roster, and the
 /// crate's committed lock naming itself and those crates.

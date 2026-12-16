@@ -22,6 +22,7 @@ use td_page::sheets::SheetBase;
 use td_url::{Reference, Url};
 
 pub mod assets;
+pub mod download;
 pub mod request;
 mod scripts;
 pub mod socket;
@@ -50,7 +51,7 @@ pub(crate) const SHEET: Ask = Ask {
     deadline: None,
 };
 
-const SCRIPT_SLOTS: usize = 4;
+pub(crate) const SCRIPT_SLOTS: usize = 4;
 
 #[derive(Default)]
 struct Counts {

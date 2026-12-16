@@ -60,7 +60,8 @@ and td's own crates by path: `td-ui` for the window, `td-page` for
 making, laying out and painting a page (§10) with `td-html` for
 markup's tree, `td-css` for style sheets, `td-dom` for the tree's HTML
 projection and `td-layout` for layout, `td-charset` for text in
-other encodings, `td-fetch-client` for the network, `td-url` for URLs,
+other encodings, `td-fetch-client` for the network, `td-fs` for bounded
+service socket connections, `td-url` for URLs,
 `td-civil` for cookies' expiry dates, `td-kv` for the profile (§6, "The
 profile"), as td-mail's and td-news's stores, and `td-picture` for pictures,
 the bounded path over the shared decoders (`td-png`, `td-jpeg`,
@@ -348,8 +349,10 @@ fetches and `MAX_SUBRESOURCES` subresource fetches (§10,
 connect thread (§7), 17, and while files are chosen the one chooser
 thread, which connects itself ("Form controls"), 18. When scripting is enabled
 there may be four additional socket workers (§10, "Page scripts"),
-22. Allow two threads each for up to four site processes, 30 in
-all, leaving 18 under 48. Leave this margin since
+22. Allow two threads each for up to four site processes, 30. The
+deadline-bound GET connector can have up to four td-fs helper
+threads, including those completing after a caller timeout, for
+34 in all, leaving 14 under 48. Leave this margin since
 td-svc does not restart a program that exits on the cap. One CPU,
 twice news's, since a page is made and laid out again on the render
 thread while the window's paints (§10).
@@ -2346,6 +2349,29 @@ every byte. HTTP error statuses resolve normally. Denied,
 late or malformed responses reject with a network error. See
 td-js-web/DESIGN.md, "Asynchronous Fetch", for the JS surface.
 
+For same-origin Fetch GETs the host requests a public HTTPS stream
+with no automatic redirects. XHR, other methods and any hop after
+leaving the origin use counted replies. An intermediate stream closes
+before the next hop. A bodyless status releases the socket at once.
+Only the final admitted head resolves the promise. A later transport
+failure errors the body. There is no retry as a counted GET.
+
+A live body keeps the script worker and its slot, sharing the 30 s
+deadline with the initial queue wait, redirects and body transfer.
+The broker dial uses td-fs with a deadline of at most 250 ms. Socket
+reads and writes check cancellation at most 100 ms apart while blocked.
+The worker takes one frame up to 64 KiB into fixed scratch on demand.
+Coalesce complete frames already buffered locally up to that cap.
+Only one budgeted chunk waits for the renderer. The worker waits for
+its delivery before another pull. The render lane alone delivers
+frames and settles reads. The window uses 1 ms polling through a
+burst, returning to the loading cadence after 100 ms without a frame.
+The window registers cancellation before posting the header task.
+Rotate among ready streams. The window serves one ready class per
+turn, cycling through downloads, sockets, request completions and
+due timers. Aborting or cancelling the last reader closes the socket,
+as does cancelling the page.
+
 An admitted HTTPS document with this grant and no enforcing CSP
 may also open WebSockets (td-js-web/DESIGN.md, "WebSocket host
 interface"). Only the displayed page starts a connection. Require a
@@ -2900,6 +2926,9 @@ relayout does not fit beside it and lets the old layout go first.
   parsing and service setup, 1,280 KiB in all. Their buffers, queued
   writes and shared mailboxes stay in the 32 MiB script child of
   `PAGES`. No socket worker needs a cookie header or HTTP body slot;
+- the live GET connector group, capped at `SCRIPT_SLOTS` including
+  late helpers. Allow four 256 KiB stacks and 64 KiB per helper
+  for transport setup, 1,280 KiB in all;
 - the cookie jars, 4.4 MB: each its 2 MiB `TERM` and its headers' 96 KiB
   `HEADERS` (§6, "Cookies"), two while the window is private, its own
   kept aside beside the private one (§6, "Private windows"); every
@@ -2924,7 +2953,7 @@ relayout does not fit beside it and lets the old layout go first.
   GitHub's sheets.
 
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
-13.5 + 67.1 + 33.6 + 1.31 + 4.4 + 16.8 + 6.8 + 67.1 + 335.5 ≈ 691.1 MB,
+13.5 + 67.1 + 33.6 + 2.62 + 4.4 + 16.8 + 6.8 + 67.1 + 335.5 ≈ 692.4 MB,
 over 20 MB below 680 MiB. The jail also allows four site processes
 of 160 MiB each and 64 MiB for the renderer's transport. Each child gets a 128 MiB
 allocation root, leaving 32 MiB for executable pages, two thread

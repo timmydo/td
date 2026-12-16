@@ -6,6 +6,7 @@
 //! sent `public` and refused at any hop that would take an `https`
 //! page's subresource over `http`.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -155,6 +156,20 @@ fn preflight_headers(origin: &str, method: FetchMethod) -> [(&str, &str); 5] {
 pub trait Fetcher: Send + Sync {
     fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String>;
 
+    /// Script GETs may hand back a live body in addition to the head.
+    /// Fixture transports may return a counted response instead.
+    fn live_get(
+        &self,
+        url: &str,
+        ask: Ask,
+        cookie: &str,
+        _stopped: &dyn Fn() -> bool,
+        reply: &mut Reply,
+    ) -> Result<Option<td_fetch_client::Download>, Failure> {
+        *reply = self.get(url, ask, cookie).map_err(|_| Failure::Fetch)?;
+        Ok(None)
+    }
+
     fn socket(&self, _link: &crate::subresource::socket::Connection, _origin: &str) {}
 
     /// An origin-bearing script hop. Never fall back to an ordinary
@@ -210,7 +225,42 @@ fn script_headers<'a>(
     )
 }
 
+static GET_CONNECTORS: td_fs::UnixConnectGroup =
+    td_fs::UnixConnectGroup::new(crate::subresource::SCRIPT_SLOTS);
+
 impl Fetcher for Service {
+    fn live_get(
+        &self,
+        url: &str,
+        ask: Ask,
+        cookie: &str,
+        stopped: &dyn Fn() -> bool,
+        reply: &mut Reply,
+    ) -> Result<Option<td_fetch_client::Download>, Failure> {
+        let all = [
+            ("accept", ask.accept),
+            ("user-agent", USER_AGENT),
+            ("cookie", cookie),
+        ];
+        let headers = if cookie.is_empty() {
+            all.get(..2).ok_or(Failure::Fetch)?
+        } else {
+            &all
+        };
+        let deadline = ask.deadline.ok_or(Failure::Stopped)?;
+        let (status, download) = td_fetch_client::stream_public_within(
+            url,
+            headers,
+            ask.limit,
+            deadline,
+            reply,
+            stopped,
+            &|path, end| GET_CONNECTORS.connect_until(td_fs::SocketPath::new(path)?, end),
+        )
+        .map_err(|_| Failure::Fetch)?;
+        reply.status = status;
+        Ok(Some(download))
+    }
     fn socket(&self, link: &crate::subresource::socket::Connection, origin: &str) {
         link.connect(origin);
     }
@@ -556,6 +606,7 @@ pub struct RequestPolicy<'a> {
     origin: &'a str,
     cors: bool,
     reject_redirects: bool,
+    stream: Option<&'a Cell<Option<td_fetch_client::Download>>>,
     method: FetchMethod,
     body: Option<Body<'a>>,
 }
@@ -566,12 +617,17 @@ impl<'a> RequestPolicy<'a> {
             origin,
             cors: false,
             reject_redirects,
+            stream: None,
             method: FetchMethod::Get,
             body: None,
         }
     }
 
-    pub fn script(origin: &'a str, request: &'a td_js_web::FetchRequest) -> Option<Self> {
+    pub fn script(
+        origin: &'a str,
+        request: &'a td_js_web::FetchRequest,
+        stream: &'a Cell<Option<td_fetch_client::Download>>,
+    ) -> Option<Self> {
         let body = match &request.body {
             Some(_) if matches!(request.method, FetchMethod::Get | FetchMethod::Head) => {
                 return None
@@ -594,6 +650,7 @@ impl<'a> RequestPolicy<'a> {
             origin,
             cors: !request.same_origin_only,
             reject_redirects: request.reject_redirects,
+            stream: (request.allow_stream && request.method == FetchMethod::Get).then_some(stream),
             method: request.method,
             body,
         })
@@ -769,6 +826,7 @@ pub fn subresource_request(
             bound.map_or("", |b| b.origin)
         };
         let target = url.text();
+        let mut download = None;
         let reply = if let Some(b) = bound.filter(|b| cross || b.method != FetchMethod::Get) {
             let mut reply = Reply::default();
             if cross {
@@ -785,6 +843,10 @@ pub fn subresource_request(
                 },
                 &mut reply,
             )?;
+            reply
+        } else if bound.is_some_and(|b| b.stream.is_some()) {
+            let mut reply = Reply::default();
+            download = fetcher.live_get(&target, ask, cookie, stopped, &mut reply)?;
             reply
         } else {
             fetcher
@@ -822,6 +884,9 @@ pub fn subresource_request(
         let location = match reply.header("location") {
             Some(location) if REDIRECTS.contains(&reply.status) => location,
             _ => {
+                if let Some(stream) = bound.and_then(|b| b.stream) {
+                    stream.set(download);
+                }
                 return Ok((
                     Loaded {
                         url,
@@ -832,7 +897,7 @@ pub fn subresource_request(
                         posted: None,
                     },
                     hops > 0,
-                ))
+                ));
             }
         };
         crossed = cross;
