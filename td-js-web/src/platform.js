@@ -870,7 +870,7 @@
         }
     }
     function edit(...args) {
-        if(!watching) return apply(native,undefined,args);
+        if(!watching && !defined) return apply(native,undefined,args);
         // A sole text child becomes observable through removedNodes.
         if(args[0]==="setText") {
             let observable=false, replace=false;
@@ -879,13 +879,15 @@
                 if(r.characterData) observable=true;
             });
             if(replace) native("firstChild",args[1],0);
-            else if(!observable) return apply(native,undefined,args);
+            else if(!observable && (!defined || native("firstChild",args[1],1)===null))
+                return apply(native,undefined,args);
         }
         const start=native("recordCount");
         try {return apply(native,undefined,args);}
         finally {
             const end=native("recordCount");
-            for(let i=start;i<end;i++) queueRecord(i);
+            if(watching) for(let i=start;i<end;i++) queueRecord(i);
+            if(defined) customRecords(start,end,args[0]==="setHTML");
         }
     }
     const lower = String.prototype.toLowerCase;
@@ -1144,7 +1146,242 @@
         define(type.prototype,Symbol.toStringTag,{value:type.name,configurable:true});
         define(window,type.name,{value:type,configurable:true,writable:true});
     }
-    class HTMLElement extends Element {}
+    // Autonomous HTML elements share the ordinary node wrapper. Snapshot
+    // reaction targets before running constructors or lifecycle callbacks.
+    const registry=new Table(), byConstructor=new Table(), waiting=new Table();
+    const instances=new WeakTable(), ResultPromise=Promise, construct=Reflect.construct;
+    const reserved={__proto__:null,"annotation-xml":1,"color-profile":1,
+        "font-face":1,"font-face-src":1,"font-face-uri":1,"font-face-format":1,
+        "font-face-name":1,"missing-glyph":1};
+    let defining=false, defined=false, building=null;
+    function validName(name) {
+        let dash=false;
+        for(let i=0;i<name.length;i++) {
+            const c=name[i];
+            if(c>="a" && c<="z") continue;
+            if(!i) return false;
+            if(c==="-") dash=true;
+            else if(c!=="." && c!=="_" && !(c>="0" && c<="9")) return false;
+        }
+        return dash && !reserved[name];
+    }
+    function lifecycle(node,fn,args) {
+        if(fn) try {apply(fn,node,args);} catch(e) {native("error");}
+    }
+    const attached=new WeakTable(), reactions=new WeakTable();
+    function upgradeOne(node,def,fresh=false) {
+        if(apply(weakGet,instances,[node])) return;
+        const id=receiver(node), previous=building, frame={__proto__:null,def,node,used:false};
+        const names=attributeNames(id,false), initial=nullArray([],null);
+        for(let i=0;i<names.length;i++) {
+            const name=names[i];
+            if(def.observed[name]) initial[initial.length]=[name,null,native("getAttribute",id,name),null];
+        }
+        const initiallyConnected=contains(root,id);
+        apply(weakSet,instances,[node,frame]);
+        building=frame;
+        try {
+            if(construct(def.ctor,[])!==node || !frame.used)
+                throw new BadReceiver("Expected an HTMLElement");
+            if(fresh && (native("parent",id)!==null || native("firstChild",id,0)!==null ||
+                         native("attributeAt",id,0)!==null))
+                throw new BadReceiver("Modified element in constructor");
+        } catch(e) {
+            native("error");
+            if(fresh) {
+                const failed=wrap(native("element",root,def.name));
+                apply(weakSet,instances,[failed,create(null)]);
+                return failed;
+            }
+            return;
+        } finally {building=previous;}
+        apply(weakSet,instances,[node,def]);
+        const connected=contains(root,id);
+        apply(weakSet,attached,[node,connected]);
+        const callbacks=nullArray([],null);
+        for(let i=0;i<initial.length;i++)
+            callbacks[callbacks.length]={__proto__:null,node,fn:def.attribute,args:initial[i]};
+        if(initiallyConnected) callbacks[callbacks.length]={__proto__:null,node,fn:def.connected,args:[]};
+        flushCustom(callbacks);
+        return node;
+    }
+    function candidates(id,kind,list,only) {
+        const stack=nullArray([id],null);
+        while(stack.length) {
+            const at=stack[stack.length-1];
+            stack.length--;
+            const type=native("kind",at);
+            if(type===1 && native("namespaceURI",at)===htmlURI) {
+                const def=apply(get,registry,[native("localName",at)]);
+                if(def && (!only || def===only)) {
+                    const node=wrap(at), instance=apply(weakGet,instances,[node]);
+                    if(!instance && kind!=="removed") list[list.length]={__proto__:null,node,def};
+                    else if(instance===def && kind!=="upgrade") {
+                        const active=kind==="added";
+                        if(active!==!!apply(weakGet,attached,[node])) {
+                            apply(weakSet,attached,[node,active]);
+                            const fn=active?def.connected:def.disconnected;
+                            if(fn) list[list.length]={__proto__:null,node,fn,args:[]};
+                        }
+                    }
+                }
+            }
+            if(type===1 || type===9 || type===11)
+                for(let child=native("lastChild",at,1);child!==null;child=native("previous",child,1))
+                    stack[stack.length]=child;
+        }
+    }
+    function flushCustom(list) {
+        // A nested edit must first drain older reactions for that element.
+        for(let i=0;i<list.length;i++) {
+            const r=list[i];
+            let q=apply(weakGet,reactions,[r.node]);
+            if(!q) {
+                q={__proto__:null,all:nullArray([],null),at:0};
+                apply(weakSet,reactions,[r.node,q]);
+            }
+            q.all[q.all.length]=r;
+        }
+        for(let i=0;i<list.length;i++) {
+            const node=list[i].node, q=apply(weakGet,reactions,[node]);
+            if(!q) continue;
+            while(q.at<q.all.length) {
+                const r=q.all[q.at++];
+                if(r.def) upgradeOne(node,r.def);
+                else lifecycle(node,r.fn,r.args);
+            }
+            apply(weakSet,reactions,[node,null]);
+        }
+    }
+    function upgradeTree(id,only) {
+        const list=nullArray([],null);
+        candidates(id,"upgrade",list,only);
+        flushCustom(list);
+    }
+    function customRecords(start,end,parsed) {
+        const list=nullArray([],null);
+        for(let i=start;i<end;i++) {
+            const type=native("record",i,"type");
+            if(type==="characterData") continue;
+            const id=native("record",i,"target");
+            if(id===null) continue;
+            if(type==="attributes") {
+                const node=apply(get,wrappers,[id]);
+                if(!node) continue;
+                const def=apply(weakGet,instances,[node]), name=native("record",i,"name");
+                if(def && def.observed && def.observed[name])
+                    list[list.length]={__proto__:null,node,fn:def.attribute,
+                        args:[name,native("record",i,"old"),native("getAttribute",id,name),null]};
+            } else if(type==="childList") {
+                const connected=contains(root,id);
+                for(let pass=0;pass<2;pass++) {
+                    const key=pass?"addedElement":"removedElement";
+                    for(let j=0;;j++) {
+                        const child=native("record",i,key,j);
+                        if(child===null) break;
+                        if(child===-1) continue;
+                        if(!pass || connected) candidates(child,pass?"added":"removed",list);
+                        else if(parsed) candidates(child,"upgrade",list);
+                    }
+                }
+            }
+        }
+        flushCustom(list);
+    }
+    class HTMLElement extends Element {
+        constructor() {
+            const def=apply(get,byConstructor,[new.target]);
+            if(!def) throw new BadReceiver("Illegal constructor");
+            if(building && building.def===def) {
+                if(building.used) throw new BadReceiver("Already constructed");
+                building.used=true;
+                return setPrototype(building.node,def.prototype);
+            }
+            const node=wrap(native("element",root,def.name));
+            apply(weakSet,instances,[node,def]);
+            return setPrototype(node,def.prototype);
+        }
+    }
+    function checkRegistry(that) {
+        if(that!==customElements) throw new BadReceiver("Illegal invocation");
+    }
+    class CustomElementRegistry {
+        constructor() {throw new BadReceiver("Illegal constructor");}
+        define(name,ctor,options=undefined) {
+            checkRegistry(this);
+            name=string(name);
+            if(!validName(name)) throw new Invalid("Invalid custom element name");
+            if(typeof ctor!=="function" || (options!=null && options.extends!==undefined))
+                throw new BadReceiver("Expected an autonomous element constructor");
+            if(defining || apply(get,registry,[name]) || apply(get,byConstructor,[ctor]))
+                throw new BadReceiver("Duplicate or nested definition");
+            defining=true;
+            let def;
+            try {
+                // Verify constructability without invoking the page constructor.
+                construct(new ProxyType(ctor,{__proto__:null,construct(){return {};}}),[]);
+                const prototype=ctor.prototype;
+                if(!prototype || (typeof prototype!=="object" && typeof prototype!=="function"))
+                    throw new BadReceiver("Expected an element prototype");
+                function callback(key) {
+                    const fn=prototype[key];
+                    if(fn!==undefined && typeof fn!=="function") throw new BadReceiver("Expected callback");
+                    return fn;
+                }
+                const connected=callback("connectedCallback"), disconnected=callback("disconnectedCallback");
+                const attribute=callback("attributeChangedCallback"), observed=create(null);
+                if(attribute) {
+                    const names=ctor.observedAttributes;
+                    if(names!==undefined) for(const entry of names) observed[string(entry)]=true;
+                }
+                def={__proto__:null,name,ctor,prototype,connected,disconnected,attribute,observed};
+            } finally {defining=false;}
+            apply(put,registry,[name,def]);
+            apply(put,byConstructor,[ctor,def]);
+            defined=true;
+            const list=nullArray([],null);
+            candidates(root,"upgrade",list,def);
+            const pending=apply(get,waiting,[name]);
+            if(pending) {
+                apply(erase,waiting,[name]);
+                pending.resolve(ctor);
+            }
+            flushCustom(list);
+        }
+        get(name) {
+            checkRegistry(this);
+            const def=apply(get,registry,[string(name)]);
+            return def && def.ctor;
+        }
+        getName(ctor) {
+            checkRegistry(this);
+            const def=apply(get,byConstructor,[ctor]);
+            return def?def.name:null;
+        }
+        whenDefined(name) {
+            checkRegistry(this);
+            name=string(name);
+            const pending=apply(get,waiting,[name]);
+            if(pending) return pending.promise;
+            const next=create(null);
+            next.promise=new ResultPromise((resolve,reject)=>{
+                if(!validName(name)) reject(new Invalid("Invalid custom element name"));
+                else {
+                    const def=apply(get,registry,[name]);
+                    if(def) resolve(def.ctor);
+                    else {next.resolve=resolve;apply(put,waiting,[name,next]);}
+                }
+            });
+            return next.promise;
+        }
+        upgrade(node) {
+            checkRegistry(this);
+            upgradeTree(nodeId(node));
+        }
+    }
+    const customElements=create(CustomElementRegistry.prototype);
+    define(window,"customElements",{value:customElements,configurable:true,enumerable:true});
+    define(window,"CustomElementRegistry",{value:CustomElementRegistry,configurable:true,writable:true});
     class HTMLIFrameElement extends HTMLElement {}
     class HTMLInputElement extends HTMLElement {
         get value() {return native("value",inputId(this));}
@@ -1551,7 +1788,9 @@
         createElement(name) {
             const id=state(this,Document).id;
             if(!arguments.length) throw new BadReceiver("Expected an element name");
-            return wrap(native("element",id,string(name)));
+            const node=wrap(native("element",id,string(name)));
+            const def=defined && apply(get,registry,[native("localName",nodeId(node))]);
+            return def?upgradeOne(node,def,true):node;
         }
         createElementNS(namespace,name) {
             const id=state(this,Document).id;

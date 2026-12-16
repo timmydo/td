@@ -168,6 +168,20 @@ impl Dom {
             r.previous_sibling
         } else if is(b"next") {
             r.next_sibling
+        } else if is(b"addedElement") || is(b"removedElement") {
+            // Lifecycle inspection must not expose reusable text slots.
+            let nodes = if is(b"addedElement") {
+                r.added
+            } else {
+                r.removed
+            };
+            let Some(&child) = nodes.get(call.number(3)? as usize) else {
+                return Ok(Reply::Null);
+            };
+            if self.tree.node(child).and_then(Node::element).is_none() {
+                return Ok(Reply::Number(-1.0));
+            }
+            Some(child)
         } else if is(b"added") || is(b"removed") {
             let nodes = if is(b"added") { r.added } else { r.removed };
             nodes.get(call.number(3)? as usize).copied()

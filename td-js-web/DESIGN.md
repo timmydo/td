@@ -1018,7 +1018,23 @@ getRootNode follows the live parent chain. Document creates HTML
 elements, text, comments and fragments with createElement,
 createTextNode, createComment and createDocumentFragment. Element names follow the DOM Standard's
 [valid element local name](https://dom.spec.whatwg.org/#valid-element-local-name)
-check and ASCII lowercasing. There is no custom element registry.
+check and ASCII lowercasing.
+
+The document registry supports autonomous HTML custom elements with
+lowercase ASCII names, define, get, getName, whenDefined and upgrade.
+Definition scans the connected tree in document order. Creation and
+explicit upgrades use the same wrapper as the parser. An element's
+upgrade can fail only once. Registered classes can be constructed
+directly. No customized built-ins or scoped registries are supported.
+
+The binding snapshots connected, disconnected and observed attribute
+reactions from the same bounded native record suffix as observers.
+Callbacks run synchronously after the edit, before observer delivery.
+Errors count with listener errors. Operations outside script bindings
+do not enter the registry, and the ordinary attribute allowlist still
+applies. Definitions and pending names live for the realm, instance
+metadata is weak. There is no separate unbounded reaction log.
+
 The SVG subset of createElementNS accepts the SVG namespace URI
 and unprefixed ASCII names beginning with a letter or underscore,
 then letters, digits, underscores, dots and hyphens. Names retain

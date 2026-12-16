@@ -412,7 +412,7 @@ fn replacing_text_at_the_document_node_limit() {
     let old = page.document().node(n).unwrap().first_child().unwrap();
     run(
         &mut page,
-        "let a=document.getElementById('a');a.textContent='second'",
+        "customElements.define('x-idle',class extends HTMLElement{});let a=document.getElementById('a');new MutationObserver(()=>{}).observe(a,{attributes:true});a.textContent='second'",
     );
     assert_eq!(first(page.document(), n), "second");
     run(&mut page,"a.textContent='';a.textContent='third';document.addEventListener('click',e=>{if(e.target===document)e.preventDefault()})");
@@ -1811,6 +1811,7 @@ fn publication_checks_the_last_connected_parent_and_control_changes() {
 mod geometry;
 
 mod clone_data;
+mod custom_elements;
 
 mod history;
 
