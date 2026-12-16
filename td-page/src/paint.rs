@@ -1205,8 +1205,7 @@ fn paint_box(
     let b = g.border;
     // A block-level form control draws itself over its border box, as an
     // inline one does: the page's background and border are not its.
-    let document = laid.tree().document();
-    if let Some(control) = crate::controls::control(document, g.node).filter(|_| g.replaced) {
+    if let Some(control) = laid.tree().control(g.node).filter(|_| g.replaced) {
         let place = Placed {
             node: g.node,
             style: g.style,
@@ -1339,7 +1338,7 @@ fn paint_box(
     // colour, two CSS px thick.
     if marks.focus == Some(g.node)
         && g.pseudo.is_none()
-        && crate::controls::is_button(document, g.node)
+        && crate::controls::is_button(laid.tree().document(), g.node)
     {
         if let Some(rect) = frame.rect(b.x, b.y, b.width, b.height) {
             let one = u32::try_from(frame.scale.max(1))
@@ -1904,7 +1903,7 @@ fn paint_picture(
     let Some(inner) = rect.intersection(clip) else {
         return;
     };
-    if let Some(control) = crate::controls::control(laid.tree().document(), r.node) {
+    if let Some(control) = laid.tree().control(r.node) {
         return paint_control(
             p,
             measure,
@@ -2032,10 +2031,8 @@ fn frame_sides(p: &mut Painter, rect: Rect, one: u32, edge: u32, clip: Rect) {
     }
 }
 
-/// A form control in the state its markup gives it (td-web/DESIGN.md
-/// §10, "Form controls"): its frame, then its value or placeholder, its
-/// check, its label or its option chosen, in its font, within its
-/// padding; a one-line control's line centred down it.
+/// Paint each control over the value from the snapshot or markup
+/// (td-web/DESIGN.md §10, "Form controls").
 #[allow(clippy::too_many_arguments)]
 fn paint_control(
     p: &mut Painter,
@@ -2051,7 +2048,6 @@ fn paint_control(
 ) {
     use crate::controls::{self, Control, ARROW, BORDER as EDGE, BUTTON_PADDING, FIELD_PADDING};
     let document = tree.document();
-    // As the person changed it, else as its markup gives it.
     let control = &match marks.controls {
         Some(state) => control.with(tree, r.node, state),
         None => *control,
@@ -2229,8 +2225,6 @@ fn paint_control(
             masked,
             ..
         } => {
-            // As the person typed it, else as its markup gives it; edited
-            // only while focused.
             let value = state.and_then(|s| s.typed(r.node)).unwrap_or(value);
             let editing = state.and_then(|s| s.editing(r.node)).filter(|_| focused);
             let masked = masked && !editing.is_some_and(|e| e.shown);
@@ -3991,6 +3985,77 @@ mod tests {
         }
         fn chosen(&self, _: &td_html::document::Document, _: NodeId) -> Option<NodeId> {
             Some(self.chosen)
+        }
+    }
+
+    #[test]
+    fn block_and_inline_controls_paint_local_edits_over_a_snapshot() {
+        use crate::controls::{Public, State};
+        #[derive(Debug)]
+        struct Local;
+        impl State for Local {
+            fn checked(&self, _: &crate::tree::Tree, _: NodeId) -> Option<bool> {
+                Some(false)
+            }
+            fn typed(&self, _: NodeId) -> Option<&str> {
+                Some("local")
+            }
+        }
+        for (display, value, expected) in [("block", "live", "live"), ("inline-block", "", "hint")]
+        {
+            let markup = format!("<body style=margin:0><input style=display:{display} value=original placeholder=hint> <input style=display:{display} type=checkbox>");
+            let page = Budget::new(64 << 20).unwrap();
+            let doc = td_html::document::parse(&markup).unwrap();
+            let first = doc
+                .nodes()
+                .find(|(_, n)| n.element().is_some_and(|e| e.name == "input"))
+                .unwrap()
+                .0;
+            let tree = crate::tree::Tree::from_snapshot_with_controls(doc, &page, |id| {
+                Some(if id == first {
+                    Public::Text(value)
+                } else {
+                    Public::Checkbox(true)
+                })
+            })
+            .unwrap();
+            let laid = crate::page::tests::laid_tree(
+                (page, tree),
+                markup.len(),
+                WANT,
+                &mut measure(WANT),
+                |_, _| None,
+                None,
+                None,
+            );
+            let paint_with = |controls: Option<&dyn State>| {
+                let memory = Budget::new(64 << 20).unwrap();
+                let mut out = Vec::new();
+                paint(
+                    &laid,
+                    &mut measure(WANT),
+                    &frame(),
+                    frame().pane,
+                    &Marks {
+                        controls,
+                        ..Marks::default()
+                    },
+                    &mut Scratch::new(&memory),
+                    &mut |d| out.push(d),
+                );
+                let checked = fills(&out).iter().any(|&(_, c)| c == CONTROL_INK);
+                (glyphs(&out), checked)
+            };
+            let (text, checked) = paint_with(None);
+            assert!(
+                text.contains(expected) && checked,
+                "{display} {text:?} {checked}"
+            );
+            let (text, checked) = paint_with(Some(&Local));
+            assert!(
+                text.contains("local") && !checked,
+                "{display} {text:?} {checked}"
+            );
         }
     }
 

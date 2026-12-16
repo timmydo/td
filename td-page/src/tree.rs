@@ -4,6 +4,7 @@
 //! link it lies in. The markup td-web writes for its own pages and for a
 //! text page is made here too.
 
+use crate::controls::{self, Control, Public};
 use td_alloc::{Budget, BudgetError, BudgetShared, BudgetString, BudgetVec};
 use td_html::document::{parse_with_budget, Document, Namespace, NodeId, NodeKind};
 use td_html::html5::{ParseError, ParseLimits, MAX_TREE_BYTES};
@@ -59,6 +60,47 @@ pub struct Tree {
     /// The form controls with a `form` attribute, in tree order, each
     /// with the form it names (`Tree::named_owner`).
     named: BudgetVec<Named>,
+    /// Live input values for painting and editing, sorted by rank.
+    public: BudgetVec<(u32, Display)>,
+}
+
+enum Display {
+    Text(BudgetString),
+    Checkbox(bool),
+}
+
+impl Display {
+    fn copy<'a>(
+        element: &td_html::document::Element,
+        page: &Budget,
+        value: impl FnOnce() -> Option<Public<'a>>,
+    ) -> Result<Option<Self>, BudgetError> {
+        if element
+            .attribute("autocomplete")
+            .is_some_and(|a| !a.eq_ignore_ascii_case("on") && !a.eq_ignore_ascii_case("off"))
+        {
+            return Ok(None);
+        }
+        let kind = element.attribute("type").unwrap_or("text");
+        if kind.eq_ignore_ascii_case("checkbox") {
+            if let Some(Public::Checkbox(b)) = value() {
+                return Ok(Some(Self::Checkbox(b)));
+            }
+        } else if kind.eq_ignore_ascii_case("text") || kind.eq_ignore_ascii_case("search") {
+            if let Some(Public::Text(text)) = value() {
+                let bytes = controls::field_scalars(text).map(char::len_utf8).sum();
+                if bytes == text.len() {
+                    return Ok(Some(Self::Text(BudgetString::copy(page, text)?)));
+                }
+                let mut out = td_alloc::BudgetString::with_capacity(page, bytes)?;
+                for c in controls::field_scalars(text) {
+                    out.try_push(c)?;
+                }
+                return Ok(Some(Self::Text(out)));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// A form control with a `form` attribute (HTML §4.10.17.3): its form
@@ -422,25 +464,37 @@ impl Tree {
             },
         )?;
         let document = BudgetShared::new(page, document)?;
-        Self::over(document, source, page, false)
+        Self::over(document, source, page, false, |_| None)
     }
 
     /// Adopt an immutable copy of the scripting-enabled HTML document. The caller
     /// charges the copy to the page's tree child, as in `parse`.
     pub fn from_snapshot(document: Document, page: &Budget) -> Result<Self, Refusal> {
+        Self::from_snapshot_with_controls(document, page, |_| None)
+    }
+
+    /// Copy the live document's public input values alongside its markup.
+    /// The callback reads the same generation of each attached input.
+    pub fn from_snapshot_with_controls<'a>(
+        document: Document,
+        page: &Budget,
+        values: impl FnMut(NodeId) -> Option<Public<'a>>,
+    ) -> Result<Self, Refusal> {
         Self::over(
             BudgetShared::new(page, document)?,
             Source::Markup,
             page,
             true,
+            values,
         )
     }
 
-    fn over(
+    fn over<'a>(
         document: BudgetShared<Document>,
         source: Source,
         page: &Budget,
         scripting: bool,
+        mut values: impl FnMut(NodeId) -> Option<Public<'a>>,
     ) -> Result<Self, Refusal> {
         let count = document.len();
         let mut rank = BudgetVec::filled(page, count, NONE)?;
@@ -465,6 +519,7 @@ impl Tree {
         // The last node of the outermost `datalist` the walk is in.
         let mut datalist: Option<NodeId> = None;
         let mut named = BudgetVec::new(page)?;
+        let mut public = BudgetVec::new(page)?;
         while let Some(id) = at {
             if let Some(slot) = rank.get_mut(id.index()) {
                 *slot = order;
@@ -497,6 +552,11 @@ impl Tree {
                     datalist = Some(last_within(&document, id));
                 }
                 match name {
+                    "input" if scripting => {
+                        if let Some(value) = Display::copy(element, page, || values(id))? {
+                            public.try_push((order.saturating_sub(1), value))?;
+                        }
+                    }
                     "a" | "area" if href.is_some() => own = Some(id),
                     "base" if href.is_some() && base.is_none() => base = Some(id),
                     "title" if title.is_none() => title = Some(id),
@@ -569,7 +629,30 @@ impl Tree {
             base,
             title: text,
             named,
+            public,
         })
+    }
+
+    /// The projected input value, if supplied for this connected node.
+    pub fn public(&self, id: NodeId) -> Option<Public<'_>> {
+        let rank = self.rank(id);
+        let at = self.public.binary_search_by_key(&rank, |(r, _)| *r).ok()?;
+        Some(match &self.public.get(at)?.1 {
+            Display::Text(s) => Public::Text(s.as_str()),
+            Display::Checkbox(b) => Public::Checkbox(*b),
+        })
+    }
+
+    /// The control as displayed before local edits. For the markup's
+    /// defaults, including form submission, use `controls::control`.
+    pub fn control(&self, id: NodeId) -> Option<Control<'_>> {
+        let mut control = controls::control(self.document(), id)?;
+        match (&mut control, self.public(id)) {
+            (Control::Field { value, .. }, Some(Public::Text(s))) => *value = s,
+            (Control::Check { checked, .. }, Some(Public::Checkbox(b))) => *checked = b,
+            _ => {}
+        }
+        Some(control)
     }
 
     pub fn document(&self) -> &Document {
@@ -1152,6 +1235,80 @@ pub(crate) mod tests {
             .node(id)
             .and_then(|node| node.element())
             .map_or("#text", |element| element.name.as_str())
+    }
+
+    #[test]
+    fn refused_projections_release_their_page_charge() {
+        let page = Budget::new(1 << 20).unwrap();
+        let text = "x".repeat(controls::MAX_FIELD + 1);
+        let mut partial = false;
+        for attempts in 0.. {
+            let narrow = page
+                .child_with_reservation_limit(page.limit(), attempts)
+                .unwrap();
+            let doc = td_html::document::parse("<input><input><input type=checkbox>").unwrap();
+            let mut visited = 0;
+            let result = Tree::from_snapshot_with_controls(doc, &narrow, |_| {
+                visited += 1;
+                Some(match visited {
+                    1 => Public::Text("short"),
+                    2 => Public::Text(&text),
+                    _ => Public::Checkbox(true),
+                })
+            });
+            let done = match result {
+                Ok(tree) => {
+                    assert_eq!(tree.public.len(), 3);
+                    drop(tree);
+                    true
+                }
+                Err(refusal) => {
+                    assert_eq!(refusal, Refusal::Memory);
+                    partial |= visited > 1;
+                    false
+                }
+            };
+            assert_eq!(narrow.used(), Budget::metadata_bytes());
+            if done {
+                assert!(partial);
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_projection_skips_detached_inputs_and_rejects_stale_ids() {
+        use td_html::document::mutable::{Fuel, MutableDocument};
+        let page = Budget::new(16 << 20).unwrap();
+        let limits = ParseLimits::default();
+        let doc = parse_with_budget("<p><input><input>", limits, &page).unwrap();
+        let mut inputs = doc
+            .nodes()
+            .filter_map(|(id, n)| n.element().filter(|e| e.name == "input").map(|_| id));
+        let old = inputs.next().unwrap();
+        let detached = inputs.next().unwrap();
+        drop(inputs);
+        let parent = doc.node(old).unwrap().parent().unwrap();
+        let mut live = MutableDocument::new(doc, limits).unwrap();
+        let mut fuel = Fuel::new(1 << 20);
+        live.replace_children(parent, None, &mut fuel).unwrap();
+        live.free(old).unwrap();
+        let new = live
+            .create_element("input", Namespace::Html, &mut fuel)
+            .unwrap();
+        assert_eq!(new.index(), old.index());
+        assert_ne!(new, old);
+        live.append_child(parent, new, &mut fuel).unwrap();
+        let tree = Tree::from_snapshot_with_controls(live.snapshot(&page).unwrap(), &page, |id| {
+            assert_eq!(id, new);
+            Some(Public::Text("live"))
+        })
+        .unwrap();
+        assert_eq!(tree.public(new), Some(Public::Text("live")));
+        assert!(tree.document().node(detached).is_some());
+        assert_eq!(tree.public(detached), None);
+        assert_eq!(tree.public(old), None);
+        assert_eq!(tree.control(old), None);
     }
 
     #[test]

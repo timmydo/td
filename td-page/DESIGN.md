@@ -163,6 +163,18 @@ with the page's own styles disabled. The ordinary parse keeps
 `noscript` as fallback content. Node identities
 and generations carry across. Tree order, links, sheets, pictures and
 form ownership are rebuilt from the connected tree on each copy.
+
+`Tree::from_snapshot_with_controls` also asks the caller for live values
+of connected HTML inputs outside foreign subtrees. It accepts text,
+search and checkbox inputs with absent autocomplete or the on or off
+keyword. It copies matching `controls::Public` values under the page
+budget, bounding text with `controls::field_scalars`. The table uses
+tree order and lookups check the full node identity. `Tree::public`
+reads this copy. `Tree::control` overlays it on the markup defaults
+for paint and editing. Local `controls::State` edits take precedence
+in paint. The projection leaves attributes, form submission and
+validity unchanged.
+
 `View::node_at` reports the snapshot node at a window point, including
 text outside a link, controls and the empty area of a block. The
 caller routes that identity to its live document. `View::link_at`

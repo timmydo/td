@@ -1,8 +1,8 @@
 //! Form controls as a page lays and paints them (td-web/DESIGN.md §10,
 //! "Form controls"): an `input`, a `select` and a `textarea` are replaced
 //! boxes (td-layout), each sized here from its attributes and the page's
-//! font, and painted in the state the markup gives it, its value or
-//! placeholder, a box checked, an option chosen.
+//! font. Paint starts with the markup or a live snapshot and shows
+//! the caller's edits over either.
 
 use td_css::ComputedStyle;
 use td_html::document::{Document, Namespace, NodeId};
@@ -33,7 +33,14 @@ pub const BUTTON_PADDING: (u32, u32) = (6, 1);
 pub const CHECK: u32 = 13;
 pub const ARROW: u32 = 16;
 
-/// What a control shows, as its markup gives it.
+/// Display state supplied by the owner of a live document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Public<'a> {
+    Text(&'a str),
+    Checkbox(bool),
+}
+
+/// What a control shows, from its markup or a snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Control<'a> {
     /// A one-line field: its value, else its placeholder, `size`
@@ -2474,6 +2481,69 @@ mod tests {
         })
         .unwrap();
         (list, entries)
+    }
+
+    #[test]
+    fn a_snapshot_shows_public_inputs_and_keeps_the_markup_for_submission() {
+        let markup = "<form id=f><input id=q name=q value=default type=SEARCH autocomplete=On>\
+                <input id=c name=c type=Checkbox checked required><input id=t autocomplete=off required>\
+                <input id=no><input id=wrong type=checkbox><input id=mismatch type=text>\
+                <input type=password><input type=''><input type=bogus><input autocomplete=''>\
+                <input type=text autocomplete=current-password><input type=file>\
+                <input type=radio><input type=email><textarea></textarea></form>\
+                <template><input></template><svg><foreignObject><input></foreignObject></svg>";
+        let (document, q) = first(markup, "input");
+        let id = |name| {
+            document
+                .nodes()
+                .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some(name))
+                .unwrap()
+                .0
+        };
+        let (c, t, no, wrong, mismatch) = (id("c"), id("t"), id("no"), id("wrong"), id("mismatch"));
+        let page = td_alloc::Budget::new(1 << 20).unwrap();
+        let text = "é".repeat(MAX_FIELD);
+        let mut seen = Vec::new();
+        let tree = Tree::from_snapshot_with_controls(document, &page, |id| {
+            seen.push(id);
+            if id == c || id == mismatch {
+                Some(Public::Checkbox(false))
+            } else if id == t {
+                Some(Public::Text(&text))
+            } else if id == no {
+                None
+            } else {
+                Some(Public::Text("e\nd\u{2028}it"))
+            }
+        })
+        .unwrap();
+        drop(text);
+        assert_eq!(seen, [q, c, t, no, wrong, mismatch]);
+        assert!(matches!(
+            tree.control(q),
+            Some(Control::Field { value: "edit", .. })
+        ));
+        assert!(matches!(
+            tree.control(c),
+            Some(Control::Check { checked: false, .. })
+        ));
+        assert!(matches!(tree.public(t), Some(Public::Text(s)) if s.len() == MAX_FIELD));
+        let invalid =
+            crate::validity::first_invalid(&tree, node_by_id(&tree, "f"), &Unchanged, &page)
+                .unwrap();
+        assert_eq!(invalid.map(|(id, _)| id), Some(t));
+        for node in [no, wrong, mismatch] {
+            assert_eq!(tree.public(node), None);
+            assert_eq!(tree.control(node), control(tree.document(), node));
+        }
+        let (entries, _) = entries_of(&tree, "f", None, &Unchanged);
+        assert_eq!(
+            entries,
+            [
+                ("q".to_string(), "default".to_string()),
+                ("c".to_string(), "on".to_string())
+            ]
+        );
     }
 
     /// A form's entry list as HTML builds it: in tree order, each control
