@@ -28,6 +28,7 @@ const COLOR: [u8; 3] = [0x67, 0x23, 0xe1];
 enum Error {
     Unsupported,
     Encoding,
+    Log,
     System(sys::Request, i32),
     Mapping,
     Reset(u64),
@@ -220,7 +221,7 @@ fn submit(device: &impl Device, pass: Pass, budget: Duration) -> Result<(u64, Du
     Ok((seq, start.elapsed()))
 }
 
-fn verify(device: &impl Device, pass: Pass, expected: &mut Image) -> Result<()> {
+fn verify(device: &impl Device, pass: Pass, expected: &mut Image) -> Result<Page> {
     let mut actual = [[0; 1024]; 4];
     let read = device.read(&mut actual, pass);
     device.state()?;
@@ -240,7 +241,32 @@ fn verify(device: &impl Device, pass: Pass, expected: &mut Image) -> Result<()> 
             });
         }
     }
-    Ok(())
+    let [_, packets, ..] = actual;
+    Ok(packets)
+}
+
+// One complete submitted IB per line, including preamble and NOP padding.
+const RECORD_BYTES: usize = 64 + 3 * SLOT as usize * 2;
+
+fn packet_record<'a>(
+    chip: Chip,
+    pass: Pass,
+    packets: &Page,
+    storage: &'a mut [u8],
+) -> Result<&'a str> {
+    use std::io::Write;
+    let words = packets
+        .get((pass.offset() / 4) as usize..)
+        .and_then(|tail| tail.get(..(pass.bytes() / 4) as usize))
+        .ok_or(Error::Encoding)?;
+    let mut record = std::io::Cursor::new(&mut *storage);
+    write!(record, "TD-GPU-PM4 {chip:?} {pass:?} ").map_err(|_| Error::Encoding)?;
+    for word in words {
+        write!(record, "{word:08x}").map_err(|_| Error::Encoding)?;
+    }
+    writeln!(record).map_err(|_| Error::Encoding)?;
+    let used = record.position() as usize;
+    std::str::from_utf8(storage.get(..used).ok_or(Error::Encoding)?).map_err(|_| Error::Encoding)
 }
 
 const SAMPLES: usize = 120;
@@ -274,7 +300,13 @@ fn latency(samples: &mut [Duration; SAMPLES]) -> Result<Latency> {
     })
 }
 
-fn execute(device: impl Device, mut expected: Image, budget: Duration) -> Result<()> {
+fn execute(
+    device: impl Device,
+    chip: Chip,
+    mut expected: Image,
+    budget: Duration,
+    mut emit: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
     device.upload(&expected)?;
     for pass in passes() {
         let (seq, elapsed) = submit(&device, pass, budget)?;
@@ -292,9 +324,13 @@ fn execute(device: impl Device, mut expected: Image, budget: Duration) -> Result
     verify(&device, Pass::Move, &mut expected)?;
     eprintln!("TD-GPU-SELFTEST final Move ok fence={last}");
     let (seq, _) = submit(&device, Pass::Desktop, budget)?;
-    verify(&device, Pass::Desktop, &mut expected)?;
+    let packets = verify(&device, Pass::Desktop, &mut expected)?;
     eprintln!("TD-GPU-SELFTEST final Desktop ok fence={seq}");
     device.release()?;
+    let mut storage = [0; RECORD_BYTES];
+    for pass in passes() {
+        emit(packet_record(chip, pass, &packets, &mut storage)?)?;
+    }
     for (pass, times) in [(Pass::Desktop, &mut full), (Pass::Move, &mut damage)] {
         let stats = latency(times)?;
         eprintln!("TD-GPU-SELFTEST {pass:?} samples={SAMPLES} submit_to_fence={stats:?}");
@@ -310,7 +346,18 @@ fn run() -> Result<()> {
     eprintln!("TD-GPU-SELFTEST {chip:?} compute ring 0");
     let mut image = [[0; 1024]; 4];
     prepare(chip, &mut image)?;
-    execute(sys::Compute::create(card)?, image, Duration::from_secs(1))
+    execute(
+        sys::Compute::create(card)?,
+        chip,
+        image,
+        Duration::from_secs(1),
+        |line| {
+            use std::io::Write;
+            std::io::stderr()
+                .write_all(line.as_bytes())
+                .map_err(|_| Error::Log)
+        },
+    )
 }
 
 fn main() -> ExitCode {

@@ -228,6 +228,17 @@ for each set of 120 samples. These are offscreen latencies with no
 pacing, presentation or client work.
 Each reported time runs from before submission to observing a clean
 fence. It includes polling delay and excludes readback and comparison.
+
+After final readback verification and successful release, log one
+`TD-GPU-PM4` line per pass from the verified command page. Each line
+contains the chip, pass name and entire indirect buffer in order,
+eight lowercase hex digits per u32 including preamble and padding.
+The line and newline fit together in one pipe write. Only the five
+fixed-scene command ranges appear. This captures the submitted user
+packets, excluding kernel-generated synchronization and queue state.
+The host test `packet_records_cover_exactly_the_submitted_words` prints
+the encoder's matching lines for each chip with `--nocapture`.
+
 Only a successful run unmaps and releases
 the object and frees the context. Failure can retain that single
 allocation and context until the DRM file closes. Nothing in this

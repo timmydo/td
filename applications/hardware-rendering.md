@@ -1047,6 +1047,11 @@ overwrite a frame on glass.
   Move and Desktop verification, both 120-sample latency summaries
   and a final `PASS`. Each readback must agree exactly with the
   scalar reference. A command acknowledgement alone cannot establish that.
+  Save the five `TD-GPU-PM4` lines with the chip and revision. Compare
+  them word for word with that chip's output from the host test
+  `packet_records_cover_exactly_the_submitted_words` run with
+  `--nocapture`. These are readbacks of the submitted indirect buffers.
+  They cannot show the kernel's additions to the command stream.
   Check separately for `TD-GPU-PRIMARY PASS` with the display dimensions,
   pitch, primary plane and two framebuffer IDs. This proves KMS accepted
   both private amdgpu GEM objects in primary-plane tests. The requested

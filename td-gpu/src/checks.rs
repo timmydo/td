@@ -14,6 +14,8 @@ enum Fault {
     ResetDuringRun,
     BadLastRead,
     BadMoveRead,
+    BadPacket,
+    Release,
 }
 struct Fake {
     image: RefCell<Image>,
@@ -91,14 +93,70 @@ impl Device for &Fake {
             });
         }
         *image = *self.image.borrow();
+        if self.fault == Fault::BadPacket && self.reads.get() == 7 {
+            image[1][0] ^= 1;
+        }
         if self.fault == Fault::Corrupt {
             image[3][65] = 0;
         }
         Ok(())
     }
     fn release(self) -> Result<()> {
+        if self.fault == Fault::Release {
+            return Err(Error::Mapping);
+        }
         self.released.set(true);
         Ok(())
+    }
+}
+
+#[test]
+fn packet_records_cover_exactly_the_submitted_words() {
+    for chip in [Chip::Gfx1103, Chip::Gfx1151] {
+        let mut image = [[0; 1024]; 4];
+        prepare(chip, &mut image).unwrap();
+        let mut storage = [0; RECORD_BYTES];
+        let mut next = 0;
+        for pass in passes() {
+            let [_, address, size_and_engine, _] = sys::ib_descriptor(pass);
+            let count = (size_and_engine as u32 / 4) as usize;
+            assert_eq!(address, IB + 4 * next as u64);
+            let line = packet_record(chip, pass, &image[1], &mut storage).unwrap();
+            eprint!("{line}");
+            assert!(line.len() <= 4096);
+            let prefix = match chip {
+                Chip::Gfx1103 => "TD-GPU-PM4 Gfx1103 ",
+                Chip::Gfx1151 => "TD-GPU-PM4 Gfx1151 ",
+            };
+            let name = match pass {
+                Pass::Fill => "Fill ",
+                Pass::Copy => "Copy ",
+                Pass::Over => "Over ",
+                Pass::Desktop => "Desktop ",
+                Pass::Move => "Move ",
+            };
+            let hex = line
+                .strip_prefix(prefix)
+                .unwrap()
+                .strip_prefix(name)
+                .unwrap()
+                .strip_suffix('\n')
+                .unwrap();
+            assert!(hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+            assert_eq!(hex.len(), count * 8);
+            for (i, word) in image[1][next..next + count].iter().enumerate() {
+                assert_eq!(u32::from_str_radix(&hex[i * 8..][..8], 16).unwrap(), *word);
+            }
+            next += count;
+            let short = line.len() - 1;
+            assert_eq!(
+                packet_record(chip, pass, &image[1], &mut storage[..short]),
+                Err(Error::Encoding)
+            );
+        }
+        assert_eq!(next, 576);
     }
 }
 
@@ -106,6 +164,16 @@ impl Device for &Fake {
 fn execution_requires_fence_and_clean_context_before_read_or_reuse() {
     for (fault, expected, reads) in [
         (Fault::None, Ok(()), 7),
+        (Fault::Release, Err(Error::Mapping), 7),
+        (
+            Fault::BadPacket,
+            Err(Error::Mismatch {
+                word: 1024,
+                expected: COMPUTE_PREAMBLE[0],
+                actual: COMPUTE_PREAMBLE[0] ^ 1,
+            }),
+            7,
+        ),
         (Fault::ResetDuringRun, Err(Error::Reset(5)), 5),
         (
             Fault::BadLastRead,
@@ -159,12 +227,27 @@ fn execution_requires_fence_and_clean_context_before_read_or_reuse() {
             reads: Cell::new(0),
             released: Cell::new(false),
         };
-        assert_eq!(execute(&fake, image, budget), expected);
+        let mut remaining = passes();
+        let mut emitted = 0;
+        let result = execute(&fake, Chip::Gfx1103, image, budget, |line| {
+            assert!(fake.released.get());
+            assert_eq!(fake.reads.get(), 7);
+            let pass = remaining.next().unwrap();
+            let mut storage = [0; RECORD_BYTES];
+            assert_eq!(
+                line,
+                packet_record(Chip::Gfx1103, pass, &image[1], &mut storage).unwrap()
+            );
+            emitted += 1;
+            Ok(())
+        });
+        assert_eq!(result, expected);
+        assert_eq!(emitted, if expected.is_ok() { 5 } else { 0 });
         assert_eq!(fake.reads.get(), reads);
         assert_eq!(
             fake.submits.get(),
             match fake.fault {
-                Fault::None | Fault::BadLastRead => 246,
+                Fault::None | Fault::BadLastRead | Fault::BadPacket | Fault::Release => 246,
                 Fault::BadMoveRead => 245,
                 Fault::ResetDuringRun => 70,
                 _ => 1,
