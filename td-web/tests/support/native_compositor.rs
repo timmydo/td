@@ -903,7 +903,11 @@ fn a_public_script_post_uses_cors_without_cookies() {
     const PAGE: &[u8] = br#"<title>Draft</title><p>Editor</p>
     <script>
     fetch("https://example.org:444/submit",{method:"POST",credentials:"include",body:"save"})
-      .then(r=>r.text()).then(text=>document.title=text).catch(()=>document.title="Failed");
+      .then(async r=>{
+        let text="";
+        for await(const chunk of r.body) text+=String.fromCharCode(...chunk);
+        document.title=text;
+      }).catch(()=>document.title="Failed");
     </script>"#;
     let server = TempDir::new_in(Path::new("/dev/shm"), "td-post-seat").unwrap();
     let mut compositor = Compositor::start(server.path(), Controls::default());

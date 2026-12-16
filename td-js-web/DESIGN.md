@@ -647,8 +647,23 @@ statuses give repeatable empty reads. text() and json() decode as
 UTF-8 with replacement and strip one leading BOM. arrayBuffer() and
 bytes() give fresh mutable copies. blob() shares the private snapshot
 with a Blob whose type is empty because the host passes no response
-headers. Streams, Request objects and author-constructed Responses
-remain to come.
+headers.
+
+Response.body exposes a ReadableStream over the already admitted
+reply in the script heap. HEAD and null-body responses expose null.
+The default reader and async iteration yield fresh Uint8Array chunks
+of at most 64 KiB. Chunks are copied inside the realm. Reader locks
+exclude other readers, whole-body reads and cloning. Cloning locks the
+old stream and creates two independent cursors on the immutable bytes.
+Reading or cancelling marks the body used. Releasing an unread reader
+does not. Iteration releases its lock on completion, error and early
+return, cancelling on early return unless preventCancel was requested.
+Aborting the Fetch signal rejects pending reader.closed promises and
+subsequent reads of open bodies with its reason.
+
+Network delivery still completes before the response is exposed.
+Live transport streaming, BYOB readers, piping, user-created streams,
+Request objects and author-constructed Responses remain to come.
 
 ## Document cookies
 

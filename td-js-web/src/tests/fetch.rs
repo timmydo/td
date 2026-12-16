@@ -79,7 +79,7 @@ fn explicit_queue_and_policy_inputs() {
     send::<FetchRequest>();
     let mut h = Clock::default();
     let mut ungranted = super::load(
-        "<script>if('fetch' in window || 'Response' in window) throw 1;</script>",
+        "<script>if('fetch' in window || 'Response' in window || 'ReadableStream' in window || 'ReadableStreamDefaultReader' in window) throw 1;</script>",
         &mut h,
     )
     .unwrap()
@@ -734,4 +734,197 @@ fn xhr_checks_modes_and_preserves_recycled_slots_on_reentrant_abort() {
         .unwrap();
     assert_eq!(s.errors(), 0);
     assert_timer_text(&mut s, "a4");
+}
+
+fn stream_test(markup: &str, status: u16, bytes: &[u8], want: &str) {
+    let mut s = session(markup);
+    let request = s.take_fetch().unwrap();
+    s.deliver_reply(
+        &mut Clock::default(),
+        &request.ticket,
+        FetchReply::Response {
+            url: "https://api.example/",
+            status,
+            body: bytes,
+            redirected: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+    assert_timer_text(&mut s, want);
+}
+
+#[test]
+fn response_body_reader_shares_disturbance_but_clones_are_independent() {
+    stream_test(
+        r#"<p id=x>.</p><script>
+    const n=document.getElementById("x");
+    fetch("/").then(async r=>{
+        const original=r.body, c=r.clone(), b=r.body, reader=b.getReader();
+        if(!original.locked || original===b) throw 8;
+        if(b!==r.body || !(b instanceof ReadableStream) ||
+            !(reader instanceof ReadableStreamDefaultReader) || r.bodyUsed || !b.locked) throw 1;
+        for (const op of [()=>b.getReader(),()=>r.clone(),()=>r.bytes(),()=>b.cancel()]){
+            try{await op();throw 2}catch(e){if(!(e instanceof TypeError))throw e}
+        }
+        const first=await reader.read();
+        if(first.done || !(first.value instanceof Uint8Array) || first.value.join()!=="0,1,255")throw 3;
+        first.value[0]=77;
+        await reader.closed;
+        if(!(await reader.read()).done || !r.bodyUsed || c.bodyUsed)throw 4;
+        reader.releaseLock();
+        try {await reader.read(); throw 5} catch(e) {if(!(e instanceof TypeError))throw e}
+        if (b.locked || !(await b.getReader().read()).done)throw 6;
+        n.textContent+=(await c.bytes()).join();
+    }).catch(e=>n.textContent+="error"+e)
+    </script>"#,
+        200,
+        &[0, 1, 255],
+        ".0,1,255",
+    )
+}
+
+#[test]
+fn response_body_iteration_is_chunked_and_releases_on_break_or_end() {
+    let memory = Budget::new(1 << 20).unwrap();
+    let bytes = td_alloc::BudgetVec::filled(&memory, (2 << 16) + 1, 77).unwrap();
+    stream_test(
+        r#"<p id=x>.</p><script>
+    const n=document.getElementById("x");
+    fetch("/").then(async r=>{
+        const c=r.clone().body, d=r.clone().body, b=r.body;
+        const seen=[];
+        for await(const chunk of b){
+            if(chunk[0]!==77 || chunk[chunk.length-1]!==77) throw 1;
+            seen.push(chunk.length);
+            chunk[0]=0;
+        }
+        if(b.locked || !r.bodyUsed)throw 2;
+        for await(const part of c) {if(part[0]!==77)throw 3;break}
+        if(c.locked || !(await c.getReader().read()).done)throw 4;
+        for await(const chunk of d.values({preventCancel:true})){break}
+        if(d.locked)throw 5;
+        const reader=d.getReader();
+        const next=await reader.read();
+        if(next.value.length!==65536)throw 6;
+        await reader.cancel("stop");
+        if(!(await reader.read()).done)throw 7;
+        n.textContent+=seen.join();
+    }).catch(e=>n.textContent+="error"+e)
+    </script>"#,
+        200,
+        &bytes,
+        ".65536,65536,1",
+    )
+}
+
+#[test]
+fn response_body_release_abort_and_cancel_settle_pending_readers() {
+    stream_test(
+        r#"<p id=x>.</p><script>
+    const n=document.getElementById("x"), c=new AbortController();
+    fetch("/",{signal:c.signal}).then(async r=>{
+        const other=r.clone(), third=r.clone(), b=r.body, a=b.getReader();
+        const closed=a.closed;
+        a.releaseLock();
+        if(a.closed!==closed)throw 6;
+        try{await closed;throw 1}catch(e){if(!(e instanceof TypeError))throw e}
+        if(b.locked || r.bodyUsed)throw 2;
+        await other.body.cancel();
+        if(!other.bodyUsed || !(await other.body.getReader().read()).done)throw 3;
+        const reader=b.getReader(), done=reader.closed;
+        c.abort("aborted");
+        for(const result of [done,reader.read(),third.text()]){
+            try{await result;throw 4}catch(e){if(e!=="aborted")throw e}
+        }
+        if(!third.body.locked || !third.bodyUsed)throw 7;
+        reader.releaseLock();
+        if(reader.closed===done) throw 8;
+        try{await reader.closed;throw 9}catch(e){if(!(e instanceof TypeError))throw e}
+        n.textContent+="ok";
+    }).catch(e=>n.textContent+="error"+e)
+    </script>"#,
+        200,
+        b"data",
+        ".ok",
+    )
+}
+
+#[test]
+fn response_body_distinguishes_empty_streams_from_null_bodies() {
+    stream_test(
+        r#"<p id=x>.</p><script>
+    const controller=new AbortController();
+    fetch("/",{signal:controller.signal}).then(async r=>{
+        const a=r.body.getReader();
+        await a.closed;
+        controller.abort("late");
+        if(r.bodyUsed || !(await a.read()).done || !r.bodyUsed)throw 1;
+        await a.cancel();
+        a.releaseLock();
+        await r.body.getReader().closed;
+        document.getElementById("x").textContent+="empty";
+    })
+    </script>"#,
+        200,
+        b"",
+        ".empty",
+    );
+    stream_test(
+        r#"<p id=x>.</p><script>
+    fetch("/").then(async r=>{
+        if(r.body!==null || r.clone().body!==null || await r.text()!=="" || r.bodyUsed)throw 1;
+        document.getElementById("x").textContent+="null";
+    })
+    </script>"#,
+        204,
+        b"ignored",
+        ".null",
+    );
+}
+
+#[test]
+fn response_body_uses_private_intrinsics_to_copy_byte_ranges() {
+    stream_test(
+        r#"<p id=x>.</p><script>
+    const n=document.getElementById("x");
+    fetch("/").then(async r=>{
+        const original=Uint8Array, bad=()=>{throw 1};
+        Uint8Array.prototype.set=bad;
+        Object.defineProperty(ArrayBuffer.prototype,"byteLength",{get:bad});
+        Uint8Array=bad;
+        WeakMap.prototype.get=bad;
+        const {value}=await r.body.getReader().read();
+        if(!(value instanceof original) || value.join()!=="1,2") throw 2;
+        n.textContent+="ok";
+    }).catch(e=>n.textContent+="error"+e);
+    </script>"#,
+        200,
+        &[1, 2],
+        ".ok",
+    )
+}
+
+#[test]
+fn response_body_options_validate_the_receiver_before_observing_properties() {
+    stream_test(
+        r#"<p id=x>.</p><script>
+    fetch("/").then(async r=>{
+        const s=r.body, p=ReadableStream.prototype;
+        if(Object.getPrototypeOf(s)!==p||s.values!==s[Symbol.asyncIterator])throw 1;
+        const bad={get mode(){throw 2},get preventCancel(){throw 2}};
+        for(const fn of [s.values,s.getReader]){
+            try{fn.call({},bad);throw 3}catch(e){if(!(e instanceof TypeError))throw e}
+            try{fn.call(s,1);throw 4}catch(e){if(!(e instanceof TypeError))throw e}
+        }
+        const getter=Object.getOwnPropertyDescriptor(ReadableStreamDefaultReader.prototype,"closed").get;
+        const result=getter.call({});
+        try{await result;throw 5}catch(e){if(!(e instanceof TypeError))throw e}
+        if(!s.locked)document.getElementById("x").textContent+="ok";
+    })
+    </script>"#,
+        200,
+        b"data",
+        ".ok",
+    )
 }
