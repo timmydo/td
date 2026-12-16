@@ -175,7 +175,7 @@ fn member_call_and_new() {
     assert_eq!(err("a."), K::UnexpectedEnd);
     assert_eq!(err("super.a"), K::Unexpected);
     assert_eq!(err("import('a')"), K::NotSupported(Feature::Modules));
-    assert_eq!(err("import.meta"), K::NotSupported(Feature::Modules));
+    assert_eq!(err("import.meta"), K::Unexpected);
 }
 
 // §13.3.9 Optional chains: the whole chain is one `Chain`.

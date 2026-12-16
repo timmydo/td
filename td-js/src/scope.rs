@@ -27,6 +27,7 @@ pub(crate) struct AtomInfo {
     pub word: Option<Word>,
     /// An unresolved private use already queued for direct eval.
     pub eval_private: bool,
+    pub exported: bool,
     /// The innermost open scope declaring the atom lexically, plus one.
     pub lex: u32,
     pub lex_kind: LexKind,
@@ -608,6 +609,10 @@ impl Parser<'_, '_> {
                 .is_some_and(|i| i.hash == hash)
                 && self.ast.atom(Atom(atom)) == units;
             if same {
+                // A quoted module name can precede its first use as a word.
+                if word.is_some() {
+                    self.info_mut(Atom(atom))?.word = word;
+                }
                 self.ast.units.truncate(start);
                 return Ok(Atom(atom));
             }
@@ -626,6 +631,7 @@ impl Parser<'_, '_> {
             lex: 0,
             lex_kind: LexKind::Let,
             eval_private: false,
+            exported: false,
             decl: 0,
             var_fn: 0,
             var_stamp: 0,

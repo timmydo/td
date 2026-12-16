@@ -31,8 +31,8 @@ mod value;
 mod tests;
 
 pub use ast::{
-    AssignOp, Ast, Atom, BinaryOp, DeclKind, Function, FunctionKind, Kind, List, Node, NodeId,
-    PropertyKind, Text, UnaryOp, UpdateOp,
+    AssignOp, Ast, Atom, BinaryOp, DeclKind, Export, ExportBinding, Function, FunctionKind, Import,
+    Kind, List, Module, Node, NodeId, PropertyKind, Text, UnaryOp, UpdateOp,
 };
 pub use bytecode::{MAX_BYTECODE, MAX_CONSTANTS, MAX_ENV_SLOTS, MAX_REGISTERS};
 pub use compile::CompileError;
@@ -47,7 +47,7 @@ pub use interp::{
     MAX_NATIVE_DEPTH, SLICE_FUEL,
 };
 pub use lexer::{Checkpoint, Goal, Lexer, Options};
-pub use parser::{parse_script, ParseOptions, Scratch, Work, MAX_NESTING};
+pub use parser::{parse_module, parse_script, ParseOptions, Scratch, Work, MAX_NESTING};
 pub use syntax_error::{Feature, ParseError, ParseErrorKind};
 pub use token::{
     Cooked, Error, ErrorKind, Flags, Legacy, Part, Punct, Span, Token, TokenKind, Word, WordClass,

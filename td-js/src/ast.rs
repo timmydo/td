@@ -265,6 +265,7 @@ pub enum Kind {
     /// short-circuits to its end.
     Chain(NodeId),
     NewTarget,
+    ImportMeta,
     Yield {
         value: Option<NodeId>,
         delegate: bool,
@@ -487,10 +488,65 @@ impl AssignOp {
     }
 }
 
+/// Static linkage attached to the strict body of a Module (§16.2).
+pub struct Module {
+    pub(crate) requests: BudgetVec<Atom>,
+    pub(crate) imports: BudgetVec<Import>,
+    pub(crate) exports: BudgetVec<Export>,
+}
+
+impl Module {
+    pub(crate) fn new(budget: &Budget) -> Result<Self, BudgetError> {
+        Ok(Self {
+            requests: BudgetVec::new(budget)?,
+            imports: BudgetVec::new(budget)?,
+            exports: BudgetVec::new(budget)?,
+        })
+    }
+    /// Source order, including side-effect imports and repeated requests.
+    #[must_use]
+    pub fn requests(&self) -> &[Atom] {
+        &self.requests
+    }
+    #[must_use]
+    pub fn imports(&self) -> &[Import] {
+        &self.imports
+    }
+    #[must_use]
+    pub fn exports(&self) -> &[Export] {
+        &self.exports
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Import {
+    pub request: Atom,
+    /// None imports the whole namespace.
+    pub name: Option<Atom>,
+    pub local: Atom,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Export {
+    /// None for a star export.
+    pub name: Option<Atom>,
+    pub binding: ExportBinding,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExportBinding {
+    Local(Atom),
+    Indirect { request: Atom, name: Atom },
+    Namespace(Atom),
+    Star(Atom),
+}
+
 /// The tree's storage, the caller's to make, reuse and drop: each parse
 /// clears it and fills it again, its growth charged to the budget it was
 /// made from.
 pub struct Ast {
+    pub(crate) module: Option<Module>,
     pub(crate) regexes: BudgetVec<td_alloc::BudgetShared<RegExp>>,
     pub(crate) nodes: BudgetVec<Node>,
     pub(crate) lists: BudgetVec<NodeId>,
@@ -508,6 +564,7 @@ impl Ast {
     /// Empty storage charged to `budget`.
     pub fn new(budget: &Budget) -> Result<Ast, BudgetError> {
         Ok(Ast {
+            module: None,
             regexes: BudgetVec::new(budget)?,
             nodes: BudgetVec::new(budget)?,
             lists: BudgetVec::new(budget)?,
@@ -517,11 +574,17 @@ impl Ast {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.module = None;
         self.regexes.clear();
         self.nodes.clear();
         self.lists.clear();
         self.units.clear();
         self.atoms.clear();
+    }
+
+    #[must_use]
+    pub fn module(&self) -> Option<&Module> {
+        self.module.as_ref()
     }
 
     #[must_use]

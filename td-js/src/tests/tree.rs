@@ -183,6 +183,7 @@ pub(crate) fn dump(p: &Parsed, id: NodeId) -> String {
         | Kind::ClassElement { .. }
         | Kind::Private(_)
         | Kind::Super => source(p, node.span).to_string(),
+        Kind::ImportMeta => "import.meta".into(),
         Kind::This => "this".into(),
         Kind::Null => "null".into(),
         Kind::Boolean(b) => b.to_string(),
@@ -590,6 +591,7 @@ fn expr(p: &Parsed, id: NodeId, out: &mut String) {
             out.push_str("...");
             expr(p, argument, out);
         }
+        Kind::ImportMeta => out.push_str("import.meta"),
         Kind::This => out.push_str("this"),
         Kind::Null => out.push_str("null"),
         Kind::Boolean(b) => out.push_str(if b { "true" } else { "false" }),
@@ -875,6 +877,7 @@ pub(crate) fn same(a: &Parsed, x: NodeId, b: &Parsed, y: NodeId) -> bool {
         | (K::This, K::This)
         | (K::Null, K::Null)
         | (K::Hole, K::Hole)
+        | (K::ImportMeta, K::ImportMeta)
         | (K::NewTarget, K::NewTarget) => true,
         (
             K::Pattern {

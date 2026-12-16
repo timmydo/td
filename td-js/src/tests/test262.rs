@@ -181,11 +181,22 @@ fn negative(e: &Engine, error: &str) -> bool {
 }
 
 fn execute(src: &str, meta: &Meta, strict: bool, files: &Files) -> Result<char, Termination> {
-    if meta.has("module") {
+    let module = meta.has("module");
+    if module
+        && meta.features.iter().any(|f| {
+            matches!(
+                *f,
+                "import-defer"
+                    | "import-attributes"
+                    | "source-phase-imports"
+                    | "explicit-resource-management"
+            )
+        })
+    {
         return Ok('M');
     }
     let strict_source;
-    let script = if strict {
+    let script = if strict && !module {
         strict_source = if src.starts_with("#!") {
             let (hash, body) = src
                 .split_once(['\n', '\r', '\u{2028}', '\u{2029}'])
@@ -202,7 +213,12 @@ fn execute(src: &str, meta: &Meta, strict: bool, files: &Files) -> Result<char, 
         let budget = td_alloc::Budget::new(64 << 20).unwrap();
         let mut ast = crate::Ast::new(&budget).unwrap();
         let mut scratch = crate::Scratch::new(&budget).unwrap();
-        match crate::parse_script(
+        let parse = if module {
+            crate::parse_module
+        } else {
+            crate::parse_script
+        };
+        match parse(
             script.as_bytes(),
             &super::options(false),
             &mut ast,
@@ -220,6 +236,7 @@ fn execute(src: &str, meta: &Meta, strict: bool, files: &Files) -> Result<char, 
                     _ => 'S',
                 });
             }
+            Ok(_) if module => return Ok(if meta.phase == "parse" { 'F' } else { 'M' }),
             Ok(root) => match crate::compile::compile(&ast, root, &budget) {
                 Ok(_) if meta.phase == "parse" => return Ok('F'),
                 Ok(_) => {}

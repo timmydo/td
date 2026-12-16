@@ -283,9 +283,18 @@ an assignment target. Async generators (§15.6) admit both `yield` and
 `await` in the body and neither in parameters. Nested functions have
 their own grammar.
 
+The Module goal (§16.2) uses strict syntax throughout, including
+the module lexer goal, top-level await and `import.meta`. Static
+imports and exports leave the executable statements in the strict
+body and record the requested modules, local bindings, indirect
+exports, namespace exports and stars on the AST. Atom equality checks
+duplicate exports, including quoted names. Checking local exports
+at the end permits forward declarations. The parser does no loading
+or linking. Evaluation and dynamic import are still to come.
+
 To come, each with the stage that parses it, refused until then as
-"not supported yet" with its span (`Feature`): modules, `import()`
-and `import.meta`; the `with` statement in sloppy code; and Annex B's
+"not supported yet" with its span (`Feature`): `import()`, the
+`with` statement in sloppy code and Annex B's
 syntax: function declarations
 labelled or as an `if` statement's branch, duplicate function
 declarations in a sloppy block, a `var` redeclaring a catch parameter,
@@ -1950,7 +1959,10 @@ do (td-html/DESIGN.md, "Test contract and work order").
   and `$262.gc`. `$262.detachArrayBuffer` detaches mutable ArrayBuffers
   and rejects other receivers. The async harness reports `$DONE` through print.
   The runner checks for one successful async completion after the
-  promise queue drains. It accounts for modules separately. It skips
+  promise queue drains. For modules it checks syntax errors under the Module goal,
+  counting those still awaiting evaluation separately. Cases tagged for
+  deferred imports, import attributes, source phase imports or explicit
+  resource management remain in that separate count without parsing. It skips
   `intl402`, `staging` and the features excluded in "Scope". Each file and mode
   has a committed expectation. Both gains and losses fail the check
   until reviewed. An engine fault always fails it.

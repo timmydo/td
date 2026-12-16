@@ -951,7 +951,7 @@ fn error_spans() {
     assert_eq!(span("x = import a;"), "a");
     assert_eq!(err("x = import a;"), K::Unexpected);
     assert_eq!(span("x = import('a');"), "import");
-    assert_eq!(err("x = import.meta;"), K::NotSupported(Feature::Modules));
+    assert_eq!(err("x = import.meta;"), K::Unexpected);
     assert_eq!(err("import"), K::UnexpectedEnd);
     assert_eq!(span("export var a;"), "export");
     let e = parse("a +").err().unwrap();

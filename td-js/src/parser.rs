@@ -16,6 +16,7 @@
 //! is linear in the source.
 
 mod classes;
+mod modules;
 mod pattern;
 use crate::ast::{
     AssignOp, Ast, Atom, BinaryOp, DeclKind, Function, FunctionKind, Kind, List, Node, NodeId,
@@ -62,6 +63,8 @@ impl ParseOptions {
 /// parse clears it, its growth charged to the budget it was made from.
 pub struct Scratch {
     private: BudgetVec<classes::PrivateEvent>,
+    imports: BudgetVec<(Option<Atom>, Atom, Span)>,
+    exports: BudgetVec<(Token, Atom, Atom)>,
     pub(crate) frames: BudgetVec<Frame>,
     pub(crate) stack: BudgetVec<NodeId>,
     pub(crate) ops: BudgetVec<OpEntry>,
@@ -92,6 +95,8 @@ impl Scratch {
     pub fn new(budget: &Budget) -> Result<Scratch, BudgetError> {
         Ok(Scratch {
             private: BudgetVec::new(budget)?,
+            imports: BudgetVec::new(budget)?,
+            exports: BudgetVec::new(budget)?,
             frames: BudgetVec::new(budget)?,
             stack: BudgetVec::new(budget)?,
             ops: BudgetVec::new(budget)?,
@@ -120,6 +125,8 @@ impl Scratch {
     /// go, so a large parse does not make every later one zero it.
     fn clear(&mut self) {
         self.private.clear();
+        self.imports.clear();
+        self.exports.clear();
         self.frames.clear();
         self.stack.clear();
         self.ops.clear();
@@ -155,8 +162,33 @@ pub fn parse_script(
     parse_dynamic(source, options, ast, scratch, &[], EvalContext::default())
 }
 
+/// Parse a Module (§16.2). Its strict body is a Script node and
+/// `ast.module()` holds its module requests and binding entries.
+pub fn parse_module(
+    source: &[u8],
+    options: &ParseOptions,
+    ast: &mut Ast,
+    scratch: &mut Scratch,
+) -> Result<NodeId, ParseError> {
+    parse_dynamic(
+        source,
+        &ParseOptions {
+            strict: true,
+            ..*options
+        },
+        ast,
+        scratch,
+        &[],
+        EvalContext {
+            module: true,
+            ..Default::default()
+        },
+    )
+}
+
 #[derive(Default, Clone, Copy)]
 pub(crate) struct EvalContext {
+    pub module: bool,
     pub direct: bool,
     pub target: bool,
     pub method: bool,
@@ -172,12 +204,24 @@ pub(crate) fn parse_dynamic(
     lone: &[(usize, u16)],
     eval: EvalContext,
 ) -> Result<NodeId, ParseError> {
+    let previous = ast.module.take();
     ast.clear();
     scratch.clear();
+    if eval.module {
+        ast.module = Some(match previous {
+            Some(mut m) => {
+                m.requests.clear();
+                m.imports.clear();
+                m.exports.clear();
+                m
+            }
+            None => crate::ast::Module::new(ast.nodes.budget())?,
+        });
+    }
     let mut lexer = Lexer::new(
         source,
         Options {
-            module: false,
+            module: eval.module,
             strict: options.strict,
             hashbang: true,
         },
@@ -612,6 +656,13 @@ pub(crate) enum Frame {
         sw: SwitchState,
         start: u32,
     },
+    ExportDeclaration {
+        default: bool,
+        span: Span,
+    },
+    DefaultExpression {
+        span: Span,
+    },
     CaseBody {
         sw: SwitchState,
         start: u32,
@@ -767,12 +818,23 @@ impl Parser<'_, '_> {
     // ---- the loop ----
 
     fn script(&mut self, len: usize) -> R<NodeId> {
-        self.enter_function(None, None, Mode::Ordinary)?;
+        self.enter_function(
+            None,
+            None,
+            if self.eval.module {
+                Mode::Async
+            } else {
+                Mode::Ordinary
+            },
+        )?;
         let body = match self.run(Want::List(ListKind::Script))? {
             Ret::List(list) => list,
             Ret::Node(_) => return Err(self.internal()),
         };
         self.check_private()?;
+        if self.eval.module {
+            self.check_exports()?;
+        }
         let strict = self.strict();
         let end = u32::try_from(len).map_err(|_| self.too_large())?;
         self.node(Kind::Script { body, strict }, Span { start: 0, end })
@@ -1120,6 +1182,10 @@ impl Parser<'_, '_> {
                 base,
                 prologue,
             } => self.resume_statement_list(kind, base, prologue, value),
+            Frame::ExportDeclaration { default, span } => {
+                self.export_declaration(value, default, span)
+            }
+            Frame::DefaultExpression { span } => self.default_expression(value, span),
             Frame::ExprStmt { start, place } => {
                 self.resume_expression_statement(start, place, value)
             }
@@ -1745,6 +1811,9 @@ impl Parser<'_, '_> {
         }) {
             return Self::fail(K::Unexpected, t.span);
         }
+        if word == Word::Await && self.eval.module {
+            return Self::fail(K::Unexpected, t.span);
+        }
         if word == Word::Await {
             // The cover may turn out to be an async arrow's parameters.
             self.note_await(t.span)?;
@@ -2253,12 +2322,25 @@ impl Parser<'_, '_> {
                         Word::Class => return self.class_start(t, false),
                         Word::Super => return self.super_expr(t),
                         Word::Import => {
-                            // Only ImportCall and ImportMeta begin with
-                            // `import` in a Script (§13.3); past it, the
-                            // first token neither takes is the error.
+                            // Only a module admits the meta-property.
                             self.bump();
                             let next = self.peek(DIV)?;
-                            if is_punct(&next, Punct::LParen) || is_punct(&next, Punct::Dot) {
+                            if self.eval.module && is_punct(&next, Punct::Dot) {
+                                self.bump();
+                                let meta = self.peek(DIV)?;
+                                if matches!(meta.kind, TokenKind::Name { escaped: true, .. }) {
+                                    let name = self.intern(&meta)?;
+                                    if self.atom_is(name, "meta") {
+                                        return Self::fail(K::EscapedKeyword, meta.span);
+                                    }
+                                }
+                                if self.lexer.text(meta.span) != "meta" {
+                                    return Err(self.unexpected(&meta));
+                                }
+                                self.bump();
+                                return self.done(Kind::ImportMeta, t.span.start);
+                            }
+                            if is_punct(&next, Punct::LParen) {
                                 return Err(Self::not_supported(Feature::Modules, t.span));
                             }
                             return Err(self.unexpected(&next));
@@ -2898,7 +2980,9 @@ impl Parser<'_, '_> {
             // The expression's own name follows the inner grammar,
             // unlike a declaration's name (§15.2, §15.5, §15.6, §15.8).
             let atom = match word {
-                Some(Word::Await) if is_async => return Self::fail(K::Unexpected, t.span),
+                Some(Word::Await) if is_async || self.eval.module => {
+                    return Self::fail(K::Unexpected, t.span)
+                }
                 Some(Word::Yield) if mode.is_generator() => {
                     return Self::fail(K::Unexpected, t.span)
                 }
@@ -3039,6 +3123,14 @@ impl Parser<'_, '_> {
             base,
             prologue,
         })?;
+        if self.eval.module && matches!(kind, ListKind::Script) {
+            if is_word(&t, Word::Export) {
+                return self.export_item(t);
+            }
+            if is_word(&t, Word::Import) {
+                return self.import_item(t);
+            }
+        }
         Ok(Step::Start(Want::Stmt(Place::Item)))
     }
 
@@ -3419,7 +3511,7 @@ impl Parser<'_, '_> {
         let mode = self.function_mode(is_async)?;
         let n = self.peek(DIV)?;
         let atom = self.binding(&n)?;
-        if self.at_function_top() {
+        if self.at_function_top() && !(self.eval.module && self.s.fns.len() == 1) {
             self.declare_var(atom, n.span)?;
         } else {
             // Only a plain block function qualifies for Annex B.
