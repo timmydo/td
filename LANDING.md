@@ -20,6 +20,12 @@ branches and their review records, `r` replays the branch's commits onto main,
 `p` pushes, and `w` sweeps fully landed worktrees. Rebase landing preserves
 each commit, subject, body, and review record. The post-push branch and worktree
 sweeps remove fully landed ordinary branches and skip `-rolling` workstreams.
+In a review, press `f` or click the title to list changed files. Click a
+row or use the arrows and Return to read that file's patch. Use `[` and
+`]` to move between files, Escape to reopen the list and `a` for **All
+files**. The list and individual patches come from the original preview.
+Only All files offers `r` and `s`. Both land the whole branch.
+
 Press `C` to preview remote branches whose fetched tip's committer date is
 more than seven days old. The plan covers all rows across pushable remotes,
 including unmerged branches and `-rolling` workstreams. It keeps the

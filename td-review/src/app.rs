@@ -13,6 +13,8 @@ use crate::record;
 use crate::view::{self, Document, Frame, Key, Line, Style, Ui, CYAN, GREEN, MAGENTA, RED, YELLOW};
 use crate::worktrees;
 
+mod files;
+
 pub enum Flow {
     Continue,
     Quit,
@@ -99,6 +101,7 @@ struct Reviewing {
     base_oid: String,
     /// The preview, whole, for the window's document pane.
     document: Arc<Document>,
+    files: files::Files,
     empty: bool,
 }
 
@@ -612,20 +615,7 @@ impl App {
             self.footer(f, " q back");
             return;
         };
-        let name = r.refname.as_str();
-        self.title(f, &format!(" review  {name}  vs {}", self.base));
-        // The window's document pane is the whole preview, wrapped to the
-        // window: it scrolls it, selects in it and copies from it, and takes
-        // the reading keys unless a prompt is up to take them.
-        f.pane(
-            f.rows.saturating_sub(2),
-            Arc::clone(&r.document),
-            self.prompt.is_none(),
-        );
-        self.footer(
-            f,
-            &format!(" {KEYS_HINT} · j/k scroll · g/G ends · C-c copy · s squash · r rebase now · q back"),
-        );
+        self.render_files(f, r);
     }
 
     fn log_lines(&self) -> impl Iterator<Item = &Line> {
@@ -970,6 +960,19 @@ impl App {
     }
 
     fn handle_review(&mut self, key: Key, term: &mut dyn Ui) -> io::Result<Flow> {
+        if let Some(review) = self.reviewing.as_mut() {
+            if review.files.focused() && matches!(key, Key::Char('s' | 'r')) {
+                self.note(
+                    "Press a for All files to land the whole branch",
+                    Style::fg(YELLOW),
+                );
+                return Ok(Flow::Continue);
+            }
+            if let Some(drain) = review.files.key(key, term.size().0) {
+                self.stale_typeahead = drain;
+                return Ok(Flow::Continue);
+            }
+        }
         match key {
             Key::Char('q') | Key::Esc | Key::Char('h') | Key::Left => {
                 self.show_list();
@@ -1045,10 +1048,22 @@ impl App {
     /// click on the same row — reviews it, as Enter does. Read by name rather
     /// than by position, because the list can have scrolled, filtered or been
     /// laid out again since that frame was drawn; a branch no longer listed is
-    /// nothing. A press answers no prompt and is nothing off the list. One
+    /// nothing. Review rows carry document-scoped file choices instead.
+    /// A press answers no prompt. One
     /// under the filter's bar ends the editing, as Enter would, so the review
     /// a double click opens takes its keys.
     pub fn pick(&mut self, refname: &str, double: bool, rows: usize) -> io::Result<()> {
+        if self.prompt.is_none() && matches!(self.screen, Screen::Review) {
+            if let Some(drain) = self
+                .reviewing
+                .as_mut()
+                .and_then(|r| r.file_pick(refname, rows))
+            {
+                self.status = Cow::Borrowed("");
+                self.stale_typeahead |= drain;
+            }
+            return Ok(());
+        }
         if self.prompt.is_some() || !matches!(self.screen, Screen::List) {
             return Ok(());
         }
@@ -1103,7 +1118,11 @@ impl App {
                 self.top = scroll_top(self.sel, self.top, height);
             }
             // The window's pane scrolls under the wheel itself.
-            (None, Screen::Review) => {}
+            (None, Screen::Review) => {
+                if let Some(r) = self.reviewing.as_mut() {
+                    r.files.wheel(delta, rows);
+                }
+            }
         }
     }
 
@@ -1239,11 +1258,18 @@ impl App {
         let empty = preview.is_empty();
         let lines = preview_lines(branch, &preview, &self.base, self.now);
         self.documents = self.documents.saturating_add(1);
+        let document = Arc::new(Document::new(self.documents, &lines));
+        let files = files::Files::index(
+            &document,
+            preview.diff.lines().count(),
+            self.git.admission(),
+        )?;
         self.reviewing = Some(Reviewing {
             refname,
             oid: preview.branch_oid.clone(),
             base_oid: preview.base_oid.clone(),
-            document: Arc::new(Document::new(self.documents, &lines)),
+            document,
+            files,
             empty,
         });
         self.screen = Screen::Review;
@@ -2344,6 +2370,7 @@ pub(crate) fn reviewing_fixture() -> App {
         oid: "1".repeat(40),
         base_oid: "2".repeat(40),
         document: Arc::new(Document::new(1, &[Line::plain("diff")])),
+        files: files::Files::default(),
         empty: false,
     });
     app.screen = Screen::Review;
@@ -5265,6 +5292,115 @@ mod tests {
         app.prompt = Some(Prompt::Squash);
         app.wheel(4, 24, 80);
         assert!(matches!(app.prompt, Some(Prompt::Squash)));
+    }
+
+    #[test]
+    #[ignore = "uses git"]
+    fn file_review_uses_the_original_patch_even_after_the_ref_moves() {
+        let (_root, work) = repo("file-review");
+        git_in(
+            &work,
+            &["checkout", "-b", "add-files", "origin/work-0001-feature"],
+        );
+        std::fs::write(
+            work.join("a file.rs"),
+            "line\n".repeat(2000) + "last line\n",
+        )
+        .unwrap();
+        std::fs::write(work.join("binary"), [0, 255, 0]).unwrap();
+        git_in(&work, &["add", "."]);
+        git_in(
+            &work,
+            &["commit", "-m", "example\n\ndiff --git a/fake b/fake"],
+        );
+        git_in(&work, &["push", "origin", "HEAD:work-0001-feature"]);
+        git_in(&work, &["checkout", "main"]);
+        let mut app = app_on(&work);
+        let mut ui = FakeUi::new();
+        app.pick("origin/work-0001-feature", true, 24).unwrap();
+        let all = app.render(24, 120);
+        let whole = &all.shows().unwrap().document.text;
+        assert!(whole.contains("diff --git a/fake b/fake"));
+        let tip = git_in(&work, &["rev-parse", "main"]);
+        git_in(
+            &work,
+            &[
+                "update-ref",
+                "refs/remotes/origin/work-0001-feature",
+                "main",
+            ],
+        );
+        app.pick(all.picked(0).unwrap(), false, 24).unwrap();
+        let picker = app.render(24, 120);
+        assert!(picker.shows().is_none());
+        assert!(picker.text().contains("Changed files (3)"));
+        assert!(picker.text().contains("+2001"));
+        assert!(picker.text().contains("a file.rs"));
+        app.handle(Key::Down, &mut ui).unwrap();
+        app.handle(Key::Enter, &mut ui).unwrap();
+        let mut chunks = Vec::new();
+        for i in 1..=3 {
+            let frame = app.render(24, 120);
+            assert!(frame.text().contains(&format!("{i}/3")));
+            let pane = frame.shows().unwrap();
+            assert!(Arc::ptr_eq(&pane.document, &all.shows().unwrap().document));
+            chunks.push(&whole[pane.range.clone()]);
+            app.handle(Key::Char(']'), &mut ui).unwrap();
+        }
+        assert!(chunks[0].ends_with("+last line"));
+        assert!(chunks[1].contains("Binary files"));
+        assert_eq!(chunks.join("\n"), whole.split_once("\ndiff\n").unwrap().1);
+        for key in [Key::Char('r'), Key::Char('s')] {
+            app.handle(key, &mut ui).unwrap();
+            assert!(app.prompt.is_none());
+            assert!(app.render(24, 120).text().contains("All files to land"));
+        }
+        app.handle(Key::Char('['), &mut ui).unwrap();
+        assert!(app.render(24, 120).text().contains("2/3"));
+        app.handle(Key::Esc, &mut ui).unwrap();
+        app.pick(picker.picked(1).unwrap(), false, 24).unwrap();
+        assert!(app.stale_typeahead());
+        assert_eq!(app.render(24, 120).shows().unwrap().range, 0..whole.len());
+        assert_eq!(git_in(&work, &["rev-parse", "main"]), tip);
+    }
+
+    #[test]
+    fn file_picker_scrolls_and_rejects_a_stale_row() {
+        let mut app = reviewing_fixture();
+        let mut ui = FakeUi::new();
+        let review = app.reviewing.as_mut().unwrap();
+        let lines: Vec<_> = (0..40)
+            .map(|n| Line::plain(format!("diff --git a/{n} b/{n}")))
+            .collect();
+        review.document = Arc::new(Document::new(8, &lines));
+        review.files =
+            files::Files::index(&review.document, lines.len(), app.git.admission()).unwrap();
+        app.handle(Key::Char('f'), &mut ui).unwrap();
+        app.wheel(100, 6, 90);
+        let picker = app.render(6, 90);
+        assert_eq!(picker.scroll().unwrap().first, 37);
+        for key in [Key::Char('r'), Key::Char('s')] {
+            app.handle(key, &mut ui).unwrap();
+            assert!(app.prompt.is_none());
+            assert!(app.render(6, 90).text().contains("All files to land"));
+        }
+        app.stale_typeahead = true;
+        app.pick(":files:7:40", false, 6).unwrap();
+        assert!(app.stale_typeahead());
+        assert!(app.render(6, 90).text().contains("All files to land"));
+        app.settle_prompt(&mut ui).unwrap();
+        assert!(app.render(6, 90).shows().is_none());
+        app.pick(picker.picked(4).unwrap(), false, 6).unwrap();
+        assert!(app.render(6, 90).text().contains("40/40"));
+        app.handle(Key::Char('h'), &mut ui).unwrap();
+        assert!(app.render(6, 90).text().contains("Changed files"));
+        app.handle(Key::Up, &mut ui).unwrap();
+        app.handle(Key::Char('l'), &mut ui).unwrap();
+        assert!(app.render(6, 90).text().contains("39/40"));
+        app.feed(vec![Key::Char('a'), Key::Char('r')], &mut ui)
+            .unwrap();
+        assert!(app.stale_typeahead());
+        assert!(app.render(6, 90).text().contains("All files"));
     }
 
     /// The review hands the window's pane the preview whole, a long line

@@ -64,7 +64,9 @@ use td_ui::{CELL_HEIGHT, CELL_WIDTH};
 
 use crate::app::{self, App};
 use crate::keys;
-use crate::view::{self, Document, Frame, Key, Pane, Style, Ui, CYAN, GREEN, MAGENTA, RED, YELLOW};
+#[cfg(test)]
+use crate::view::Document;
+use crate::view::{self, Frame, Key, Pane, Style, Ui, CYAN, GREEN, MAGENTA, RED, YELLOW};
 
 /// A row's height at scale one: a cell with a pixel of leading above and
 /// below, so the bars' fills do not touch the glyphs of the rows beside them.
@@ -518,6 +520,7 @@ struct Shown {
 /// lines are drawn in.
 struct Held {
     id: u64,
+    range: Range<usize>,
     tab: Option<TabId>,
     inks: Vec<(Range<usize>, u32)>,
 }
@@ -603,7 +606,8 @@ impl Session {
     /// document it holds.
     fn showing(&self) -> Option<(TabId, u64)> {
         let held = self.held.as_ref()?;
-        if self.region()?.document.id != held.id {
+        let region = self.region()?;
+        if region.document.id != held.id || region.range != held.range {
             return None;
         }
         let tab = held.tab?;
@@ -637,13 +641,18 @@ impl Session {
         if self
             .held
             .as_ref()
-            .is_none_or(|held| held.id != region.document.id)
+            .is_none_or(|held| held.id != region.document.id || held.range != region.range)
         {
-            self.load(&region.document);
+            self.load(&region);
         }
     }
 
-    fn load(&mut self, document: &Document) {
+    fn load(&mut self, region: &Pane) {
+        let document = &region.document;
+        let text = document
+            .text
+            .get(region.range.start..region.range.end)
+            .unwrap_or_default();
         if let Some(tab) = self.held.take().and_then(|held| held.tab) {
             if let Ok(revision) = self.pane.editor().document(tab).map(|doc| doc.revision()) {
                 self.pane_event(editor::Event::Close { tab, revision });
@@ -653,14 +662,20 @@ impl Session {
         let mut inks: Vec<(Range<usize>, u32)> = document
             .styles
             .iter()
-            .map(|(range, style)| (range.clone(), paint_of(*style).1.ink))
+            .filter(|(range, _)| range.start >= region.range.start && range.end <= region.range.end)
+            .map(|(range, style)| {
+                (
+                    (range.start - region.range.start)..(range.end - region.range.start),
+                    paint_of(*style).1.ink,
+                )
+            })
             .collect();
-        let mut loaded = self.pane_event(editor::Event::Load(document.text.as_bytes()));
+        let mut loaded = self.pane_event(editor::Event::Load(text.as_bytes()));
         if !matches!(loaded, Outcome::Created(_)) {
             inks.clear();
             let refused = format!(
                 "This preview cannot be shown here: its {} bytes are past what the pane holds.",
-                document.text.len()
+                text.len()
             );
             loaded = self.pane_event(editor::Event::Load(refused.as_bytes()));
         }
@@ -673,6 +688,7 @@ impl Session {
         };
         self.held = Some(Held {
             id: document.id,
+            range: region.range.clone(),
             tab,
             inks,
         });
@@ -1115,7 +1131,15 @@ impl Handler for Session {
     }
 
     fn keys(&self) -> Vec<td_ui::keys::Section> {
-        keys::sections(self.region().is_some())
+        keys::sections(
+            self.region().is_some()
+                || self.shown.as_ref().is_some_and(|(_, frame)| {
+                    frame
+                        .picks()
+                        .iter()
+                        .any(|(_, tag)| tag.starts_with(":files:"))
+                }),
+        )
     }
 
     fn take_show_keys(&mut self) -> bool {
@@ -1669,7 +1693,22 @@ mod tests {
             .as_ref()
             .is_some_and(|(_, frame)| frame.text().contains(" review ")));
         assert!(click(&mut session, footer, at), "the review's footer");
-        assert!(!click(&mut session, 0, at), "the title row");
+        session.input_at(
+            Input::Pointer {
+                phase: PointerPhase::Press,
+                x: 10,
+                y: 5,
+                extend: false,
+                follow: false,
+            },
+            at,
+        );
+        assert!(!session.take_show_keys(), "the title opens the file list");
+        let at = until(&mut session, "Changed files");
+        assert_eq!(session.keys().first().unwrap().title, "Review");
+        assert!(click(&mut session, footer, at), "the file list's footer");
+        session.input_at(press("Escape", false), at);
+        let at = until(&mut session, " review ");
         session.note = Some(" copied to the clipboard".into());
         assert!(!click(&mut session, footer, at), "under a note");
         assert!(click(&mut session, footer, at), "the note gone");
@@ -1677,6 +1716,10 @@ mod tests {
         session.input_at(press("s", false), at);
         let at = until(&mut session, "squash into one commit");
         assert!(!click(&mut session, footer, at), "a prompt");
+        assert!(
+            !click(&mut session, 0, at),
+            "the picker is inactive under a prompt"
+        );
         session.input_at(press("n", false), at);
         let at = until(&mut session, "cancelled");
         assert!(!click(&mut session, footer, at), "a status");
@@ -1864,7 +1907,7 @@ mod tests {
     fn reviewing(document: &Arc<Document>, keys: bool) -> Frame {
         let mut frame = Frame::new(20, 80);
         frame.push(&Line::new(" review", Style::bar(CYAN)));
-        frame.pane(18, Arc::clone(document), keys);
+        frame.pane(18, Arc::clone(document), keys, 0..document.text.len());
         frame.push(&Line::new(" keys", Style::dim().with_invert()));
         frame
     }
@@ -1911,6 +1954,41 @@ mod tests {
             .unwrap()
             .selection()
             .range()
+    }
+
+    #[test]
+    fn switching_review_ranges_reloads_text_and_rebases_ink() {
+        let (mut session, _, _) = session();
+        let document = Arc::new(Document::new(
+            1,
+            &[
+                Line::plain("summary"),
+                Line::new("+first", Style::fg(GREEN)),
+                Line::new("-second", Style::fg(RED)),
+            ],
+        ));
+        for (n, (range, expected)) in [
+            (8..14, "+first"),
+            (15..22, "-second"),
+            (0..22, "summary\n+first\n-second"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut frame = Frame::new(20, 80);
+            frame.push_blank();
+            frame.pane(18, Arc::clone(&document), true, range);
+            showing(&mut session, n as u64 + 1, frame);
+            let mut kept = Kept::default();
+            session.input_with(press("C-a", false), Instant::now(), &mut kept);
+            session.input_with(press("C-c", false), Instant::now(), &mut kept);
+            assert_eq!(kept.0.as_deref(), Some(expected));
+            if n < 2 {
+                let inks = &session.held.as_ref().unwrap().inks;
+                assert_eq!(inks.len(), 1);
+                assert_eq!(inks[0].0, 0..expected.len());
+            }
+        }
     }
 
     /// A drag in the review's pane selects, and `C-c` offers the selection to

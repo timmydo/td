@@ -336,6 +336,7 @@ pub struct Pane {
     pub row: usize,
     pub rows: usize,
     pub document: Arc<Document>,
+    pub range: Range<usize>,
     pub keys: bool,
 }
 
@@ -359,7 +360,7 @@ pub struct Frame {
     lines: Vec<Line>,
     scroll: Option<Scroll>,
     pane: Option<Pane>,
-    /// The branch each list row shows, by frame row, so a press is read
+    /// The branch or file choice each row shows, so a press is read
     /// against the frame it was made on rather than whatever the list has
     /// become since.
     picks: Vec<(usize, String)>,
@@ -411,12 +412,13 @@ impl Frame {
 
     /// The next `rows` rows, as many as there is room for, show `document`
     /// in the pane; `keys` hands it the reading keys.
-    pub fn pane(&mut self, rows: usize, document: Arc<Document>, keys: bool) {
+    pub fn pane(&mut self, rows: usize, document: Arc<Document>, keys: bool, range: Range<usize>) {
         let rows = rows.min(self.room());
         self.pane = Some(Pane {
             row: self.lines.len(),
             rows,
             document,
+            range,
             keys,
         });
         for _ in 0..rows {
@@ -428,19 +430,19 @@ impl Frame {
         self.pane.as_ref()
     }
 
-    /// The row pushed next shows the branch `refname`.
+    /// The row pushed next selects this ref or review-local file token.
     pub fn pick(&mut self, refname: &str) {
         if self.lines.len() < self.rows {
             self.picks.push((self.lines.len(), refname.to_string()));
         }
     }
 
-    /// The branch each list row shows, by frame row.
+    /// Click targets by frame row.
     pub fn picks(&self) -> &[(usize, String)] {
         &self.picks
     }
 
-    /// The branch frame row `row` shows, if it shows one.
+    /// The target frame row `row` shows, if it shows one.
     pub fn picked(&self, row: usize) -> Option<&str> {
         self.picks
             .iter()
@@ -489,7 +491,12 @@ impl Frame {
         let mut shown = self.pane.as_ref().map(|pane| {
             (
                 pane.row..pane.row + pane.rows,
-                pane.document.text.lines().map(str::to_string),
+                pane.document
+                    .text
+                    .get(pane.range.start..pane.range.end)
+                    .unwrap()
+                    .lines()
+                    .map(str::to_string),
             )
         });
         let mut out = String::new();

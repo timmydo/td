@@ -93,6 +93,19 @@ const READY: &[(&str, &str)] = &[
 
 const REVIEW: &[(&str, &str)] = &[
     ("j/k", "scroll a line"),
+    (
+        "f",
+        "choose a file or All files. Click the title to open the list",
+    ),
+    (
+        "Return",
+        "open the selected file. Escape returns to the file list",
+    ),
+    ("[/]", "previous or next file"),
+    (
+        "a",
+        "All files with commits and summary. Land only from this view",
+    ),
     ("Space/b", "scroll a page"),
     ("g/G", "top or end"),
     ("drag", "select"),

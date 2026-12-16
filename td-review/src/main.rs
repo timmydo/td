@@ -77,7 +77,8 @@ keys (window; it opens on $WAYLAND_DISPLAY):
   f fetch the base's remote   F fetch every remote
   p push the base to its remote   P push the base to every remote that has
   not set remote.<name>.skipPushAll
-  in review: j/k or Space/b scroll, s squash + land, r rebase + land
+  in review: f files, [/] previous/next file, a All files, j/k or Space/b scroll
+  in All files: s squash + land, r rebase + land
   landing commits only; p publishes it afterwards, unconfirmed, and
   deletes the branches it published from the remotes it reached
 ";
