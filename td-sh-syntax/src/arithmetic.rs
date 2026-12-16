@@ -1167,6 +1167,142 @@ pub mod printf {
         }
     }
 
+    pub const MAX_FIELD: usize = 65535;
+
+    /// Append the unsigned magnitude. The exponent and fixed forms share
+    /// the same rounded decimal digits for %g.
+    pub fn float_in(
+        a: &dyn Reservations,
+        out: &mut String,
+        scratch: &mut String,
+        value: f64,
+        conv: char,
+        precision: usize,
+        hash: bool,
+    ) -> Result<(), allocation::Error> {
+        let start = out.len();
+        let prec = precision.min(MAX_FIELD);
+        let upper = conv.is_ascii_uppercase();
+        let mag = value.abs();
+        let result = (|| {
+            if mag.is_nan() {
+                return allocation::push_str_in(a, out, if upper { "NAN" } else { "nan" });
+            }
+            if mag.is_infinite() {
+                return allocation::push_str_in(a, out, if upper { "INF" } else { "inf" });
+            }
+            let general = matches!(conv, 'g' | 'G');
+            if !general && !matches!(conv, 'e' | 'E') {
+                allocation::write_fmt_in(a, out, format_args!("{:.*}", prec, mag))
+                    .map_err(|_| allocation::Error)?;
+                if hash && prec == 0 {
+                    allocation::push_str_in(a, out, ".")?;
+                }
+                return Ok(());
+            }
+            let p = prec.max(1);
+            let frac = if general { p - 1 } else { prec };
+            scratch.clear();
+            allocation::write_fmt_in(a, scratch, format_args!("{:.*e}", frac, mag))
+                .map_err(|_| allocation::Error)?;
+            let (mantissa, exponent) = scratch.split_once('e').ok_or(allocation::Error)?;
+            let exp = exponent.parse::<i32>().map_err(|_| allocation::Error)?;
+            let (first, rest) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+            if !general || exp < -4 || exp >= p as i32 {
+                allocation::push_str_in(a, out, first)?;
+                let digits = if !general {
+                    rest
+                } else if !hash {
+                    rest.trim_end_matches('0')
+                } else {
+                    // glibc keeps zero fraction digits on a carry from fixed to exponential.
+                    let mut buf = [0; 32];
+                    let before = allocation::format_into(&mut buf, format_args!("{mag:e}"))
+                        .map_err(|_| allocation::Error)?;
+                    let original = before
+                        .split_once('e')
+                        .and_then(|(_, n)| n.parse::<i32>().ok())
+                        .ok_or(allocation::Error)?;
+                    if (-4..p as i32).contains(&original) {
+                        ""
+                    } else {
+                        rest
+                    }
+                };
+                if hash || !digits.is_empty() {
+                    allocation::push_str_in(a, out, ".")?;
+                }
+                let letter = if upper { 'E' } else { 'e' };
+                allocation::write_fmt_in(a, out, format_args!("{digits}{letter}{exp:+03}"))
+                    .map_err(|_| allocation::Error)?;
+            } else {
+                if exp < 0 {
+                    allocation::push_str_in(a, out, "0.")?;
+                    for _ in 0..(-exp - 1) {
+                        allocation::push_str_in(a, out, "0")?;
+                    }
+                    allocation::push_str_in(a, out, first)?;
+                    allocation::push_str_in(a, out, rest)?;
+                } else {
+                    let (whole, fraction) = rest
+                        .split_at_checked(exp as usize)
+                        .ok_or(allocation::Error)?;
+                    allocation::push_str_in(a, out, first)?;
+                    allocation::push_str_in(a, out, whole)?;
+                    if hash || !fraction.is_empty() {
+                        allocation::push_str_in(a, out, ".")?;
+                    }
+                    allocation::push_str_in(a, out, fraction)?;
+                }
+                if !hash {
+                    let field = out.get(start..).ok_or(allocation::Error)?;
+                    if field.contains('.') {
+                        out.truncate(
+                            start + field.trim_end_matches('0').trim_end_matches('.').len(),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            out.truncate(start);
+        }
+        result
+    }
+
+    #[cfg(test)]
+    mod output_tests {
+        use super::*;
+        #[test]
+        fn rounded_magnitudes_restore_output_after_every_refusal() {
+            for (v, c, p, hash, want) in [
+                (999999.5, 'g', 6, true, "1.e+06"),
+                (0.0001, 'g', 1, false, "0.0001"),
+                (0.00001, 'G', 2, true, "1.0E-05"),
+                (12.5, 'f', 0, true, "12."),
+                (1.0, 'e', 3, false, "1.000e+00"),
+                (100.0, 'g', 4, false, "100"),
+            ] {
+                let run = |a: &allocation::Alloc| {
+                    let mut out = String::from("!.");
+                    let r = float_in(a, &mut out, &mut String::new(), v, c, p, hash);
+                    if r.is_err() {
+                        assert_eq!(out, "!.");
+                    } else {
+                        assert_eq!(out, format!("!.{want}"));
+                    }
+                    r
+                };
+                assert!(matches!(
+                    (0..32).position(|n| run(&allocation::Alloc::new(n)).is_ok()),
+                    Some(1..)
+                ));
+                let a = allocation::Alloc::UNLIMITED;
+                assert_eq!(run(&a), Ok(()));
+            }
+        }
+    }
     // The result of C's `strtod` — the conversion dash's `getdouble` and busybox-ash's
     // float path both delegate to: the value, how many bytes it consumed (0 == no
     // conversion at all), and whether it over/underflowed (C's ERANGE).

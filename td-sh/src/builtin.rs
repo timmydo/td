@@ -434,7 +434,7 @@ fn format_once(format: &str, args: &[&str], out: &mut Vec<u8>, st: &mut Pf) {
 // Rust's float formatter panics at precision >= 65536, and an unbounded width or
 // integer precision would drive a multi-gigabyte allocation that aborts under
 // panic=abort. No real format approaches this (the corpus max is ~10).
-const MAX_FIELD: usize = 65535;
+use crate::arithmetic::printf::{float_in, MAX_FIELD};
 
 fn conversion(
     chars: &[char],
@@ -667,172 +667,35 @@ fn emit_float(out: &mut Vec<u8>, args: &[&str], st: &mut Pf, conv: char, spec: &
         _ => 6,
     };
     let flags = spec.flags;
-    let upper = matches!(conv, 'F' | 'E' | 'G');
-    let mut sign: Vec<u8> = Vec::new();
-    if value.is_sign_negative() {
-        sign.push(b'-');
+    let sign: &[u8] = if value.is_sign_negative() {
+        b"-"
     } else if flags.plus {
-        sign.push(b'+');
+        b"+"
     } else if flags.space {
-        sign.push(b' ');
-    }
-    let mag = value.abs();
-    // C spells these "inf"/"nan" (uppercased by an uppercase conversion) and
-    // ignores both the precision and the 0 flag for them.
-    let (body, numeric) = if mag.is_nan() {
-        (String::from(if upper { "NAN" } else { "nan" }), false)
-    } else if mag.is_infinite() {
-        (String::from(if upper { "INF" } else { "inf" }), false)
+        b" "
     } else {
-        let s = match conv {
-            'e' | 'E' => fmt_e(mag, prec, upper, flags.hash),
-            'g' | 'G' => fmt_g(mag, prec, upper, flags.hash),
-            _ => fmt_f(mag, prec, flags.hash),
-        };
-        (s, true)
+        b""
     };
+    let mut body = String::new();
+    if float_in(
+        st.admission,
+        &mut body,
+        &mut String::new(),
+        value,
+        conv,
+        prec,
+        flags.hash,
+    )
+    .is_err()
+    {
+        st.stop = true;
+        st.memory = true;
+        return;
+    }
+    let numeric = value.is_finite();
     // Unlike integers, a precision does NOT disable the 0 flag for floats.
     let zero = flags.zero && !spec.left && numeric;
-    pad_bytes(
-        out,
-        &sign,
-        &[],
-        body.as_bytes(),
-        spec.width,
-        spec.left,
-        zero,
-    );
-}
-
-// C `%f`: `prec` fraction digits, and `#` keeps the point that `.0` would drop.
-// Rust's fixed formatting is correctly rounded (ties to even) like glibc's.
-fn fmt_f(mag: f64, prec: usize, hash: bool) -> String {
-    let mut s = format!("{:.*}", prec, mag);
-    if hash && prec == 0 {
-        s.push('.');
-    }
-    s
-}
-
-// C `%e`: one digit, `prec` fraction digits, then `e±dd` (at least two exponent
-// digits). Rust rounds the same way but spells the exponent as "3.14e0".
-fn fmt_e(mag: f64, prec: usize, upper: bool, hash: bool) -> String {
-    let (digits, exp) = exp_digits(mag, prec);
-    let mut s = String::new();
-    s.push_str(digits.get(0..1).unwrap_or("0"));
-    let frac = digits.get(1..).unwrap_or("");
-    if !frac.is_empty() || hash {
-        s.push('.');
-    }
-    s.push_str(frac);
-    push_exp(&mut s, exp, upper);
-    s
-}
-
-// C `%g`: `prec` significant digits (0 means 1); style `e` when the exponent is
-// below -4 or at least the precision, else style `f`; without `#`, trailing
-// fraction zeros (and a bare point) are dropped. Both styles are built from the
-// ONE rounded digit string so they cannot round differently.
-fn fmt_g(mag: f64, prec: usize, upper: bool, hash: bool) -> String {
-    let p = prec.max(1);
-    let (digits, exp) = exp_digits(mag, p - 1);
-    if exp < -4 || exp >= p as i32 {
-        let mut s = String::new();
-        s.push_str(digits.get(0..1).unwrap_or("0"));
-        let frac = digits.get(1..).unwrap_or("");
-        let frac = if hash {
-            // glibc quirk, reproduced because dash/ash print THROUGH glibc: when
-            // rounding carries the exponent out of style f's range, glibc keeps
-            // style f's fraction count (always 0 there) instead of style e's, so
-            // `%#.6g` of 999999.5 is `1.e+06`, not C's `1.00000e+06`. Only a value
-            // style f would have taken UNROUNDED carries like that; one already in
-            // style e (exponent below -4) is formatted normally.
-            if (-4..p as i32).contains(&decimal_exponent(mag)) {
-                ""
-            } else {
-                frac
-            }
-        } else {
-            frac.trim_end_matches('0')
-        };
-        if !frac.is_empty() || hash {
-            s.push('.');
-        }
-        s.push_str(frac);
-        push_exp(&mut s, exp, upper);
-        s
-    } else {
-        let mut s = fixed_from_digits(&digits, exp);
-        if hash {
-            if !s.contains('.') {
-                s.push('.');
-            }
-        } else if s.contains('.') {
-            s = s.trim_end_matches('0').trim_end_matches('.').to_string();
-        }
-        s
-    }
-}
-
-// The `prec + 1` correctly rounded significant digits of `mag` and its decimal
-// exponent, read back out of Rust's exponential form ("d.ddde<exp>"). `mag` is
-// finite and non-negative, so the shape is fixed; the fallbacks only keep a
-// malformed read from panicking.
-// `prec` MUST stay <= MAX_FIELD: Rust's formatter panics at 65536, so the clamp
-// in `conversion()` is what keeps this call safe, with nothing to spare.
-fn exp_digits(mag: f64, prec: usize) -> (String, i32) {
-    let s = format!("{:.*e}", prec, mag);
-    let (mant, e) = match s.split_once('e') {
-        Some(parts) => parts,
-        None => (s.as_str(), "0"),
-    };
-    let digits: String = mant.chars().filter(|c| *c != '.').collect();
-    (digits, e.parse::<i32>().unwrap_or(0))
-}
-
-// The decimal exponent `mag` has BEFORE any rounding to a precision. Rust's
-// shortest round-trip form carries the true one (it cannot round up into the
-// next decade, since that would need the value to be that decade already).
-fn decimal_exponent(mag: f64) -> i32 {
-    let s = format!("{mag:e}");
-    match s.split_once('e') {
-        Some((_, e)) => e.parse::<i32>().unwrap_or(0),
-        None => 0,
-    }
-}
-
-// C's exponent suffix: sign always, at least two digits.
-fn push_exp(s: &mut String, exp: i32, upper: bool) {
-    s.push(if upper { 'E' } else { 'e' });
-    s.push(if exp < 0 { '-' } else { '+' });
-    let a = exp.unsigned_abs();
-    if a < 10 {
-        s.push('0');
-    }
-    s.push_str(&a.to_string());
-}
-
-// Lay significant `digits` out as plain fixed-point with the decimal exponent
-// `exp` (the value is `0.digits * 10^(exp+1)`). Callers guarantee `exp` is small
-// enough that the string stays bounded by the field clamp.
-fn fixed_from_digits(digits: &str, exp: i32) -> String {
-    let mut s = String::new();
-    if exp < 0 {
-        s.push_str("0.");
-        for _ in 0..(-exp - 1) {
-            s.push('0');
-        }
-        s.push_str(digits);
-        return s;
-    }
-    let split = (exp as usize).saturating_add(1).min(digits.len());
-    s.push_str(digits.get(0..split).unwrap_or(""));
-    let frac = digits.get(split..).unwrap_or("");
-    if !frac.is_empty() {
-        s.push('.');
-        s.push_str(frac);
-    }
-    s
+    pad_bytes(out, sign, &[], body.as_bytes(), spec.width, spec.left, zero);
 }
 
 fn push_char(out: &mut Vec<u8>, c: char) {
