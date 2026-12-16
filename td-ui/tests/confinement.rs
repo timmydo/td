@@ -912,10 +912,11 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
             .count(),
         1
     );
-    assert_eq!(replay.matches("output.write_all(").count(), 2);
-    assert!(replay.contains("output.write_all(&header)?;"));
-    assert!(replay.contains("output.write_all(body)?;"));
-    assert_eq!(replay.matches("output.flush()").count(), 1);
+    assert_eq!(replay.matches("replay::write_reply(").count(), 1);
+    assert_eq!(replay.matches("output.write(part)").count(), 1);
+    assert_eq!(replay.matches("Write::flush").count(), 1);
+    assert!(codec.contains("for mut part in [header.as_slice(), body]"));
+    assert!(codec.contains("flush(output).map_err(WriteError::Output)"));
     assert!(!replay.contains("struct "));
     assert!(!replay.contains("static "));
 }

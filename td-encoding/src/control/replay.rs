@@ -95,9 +95,102 @@ pub fn reply_in<'a>(
     super::frame_parts(reply.as_bytes())
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum WriteError<E> {
+    Length,
+    Stalled,
+    InvalidCount,
+    Output(E),
+}
+
+/// Write exactly one framed response. The transport retries interruptions.
+/// A malformed pair or a failed prefix never reaches the flush callback.
+pub fn write_reply<W, E>(
+    output: &mut W,
+    header: [u8; 4],
+    body: &[u8],
+    mut write: impl FnMut(&mut W, &[u8]) -> Result<usize, E>,
+    flush: impl FnOnce(&mut W) -> Result<(), E>,
+) -> Result<(), WriteError<E>> {
+    if crate::frame::length(header, MAX_FRAME).ok() != Some(body.len()) {
+        return Err(WriteError::Length);
+    }
+    for mut part in [header.as_slice(), body] {
+        while !part.is_empty() {
+            let count = write(output, part).map_err(WriteError::Output)?;
+            if count == 0 {
+                return Err(WriteError::Stalled);
+            }
+            part = part.get(count..).ok_or(WriteError::InvalidCount)?;
+        }
+    }
+    flush(output).map_err(WriteError::Output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_failure_at_every_prefix_skips_flush() {
+        let expected = b"\0\0\0\x02ab";
+        for stop in 0..=expected.len() {
+            let mut emitted = Vec::new();
+            let mut flushed = false;
+            let result = write_reply(
+                &mut emitted,
+                2u32.to_be_bytes(),
+                b"ab",
+                |out, part| {
+                    if out.len() == stop {
+                        return Err("broken");
+                    }
+                    out.extend(part.first().copied());
+                    Ok(1)
+                },
+                |_| {
+                    flushed = true;
+                    Ok(())
+                },
+            );
+            assert_eq!(flushed, stop == expected.len());
+            assert_eq!(
+                result,
+                if flushed {
+                    Ok(())
+                } else {
+                    Err(WriteError::Output("broken"))
+                }
+            );
+            assert_eq!(Some(emitted.as_slice()), expected.get(..stop));
+        }
+    }
+    #[test]
+    fn output_rejects_invalid_frames_and_progress() {
+        for (len, n, err) in [
+            (0u32, 1, WriteError::Length),
+            (2, 1, WriteError::Length),
+            (1, 0, WriteError::Stalled),
+            (1, usize::MAX, WriteError::InvalidCount),
+            (1, 1, WriteError::Output("flush")),
+        ] {
+            let mut attempts = 0;
+            assert_eq!(
+                write_reply(
+                    &mut attempts,
+                    len.to_be_bytes(),
+                    b"a",
+                    |count, _| {
+                        *count += 1;
+                        Ok(n)
+                    },
+                    |_| Err("flush")
+                ),
+                Err(err)
+            );
+            assert_eq!(attempts == 0, len != 1);
+        }
+    }
 
     #[test]
     fn every_truncation_stops_before_publishing_a_partial_request() {

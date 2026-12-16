@@ -91,9 +91,24 @@ fn send(output: &mut impl Write, frame: control::Result<([u8; 4], &[u8])>) -> io
         Error::Protocol => io::Error::from(io::ErrorKind::Other),
         Error::Limit => io::Error::other(error),
     })?;
-    output.write_all(&header)?;
-    output.write_all(body)?;
-    output.flush()
+    use replay::WriteError;
+    replay::write_reply(
+        output,
+        header,
+        body,
+        |output, part| loop {
+            match output.write(part) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => break result,
+            }
+        },
+        Write::flush,
+    )
+    .map_err(|error| match error {
+        WriteError::Output(e) => e,
+        WriteError::Stalled => io::ErrorKind::WriteZero.into(),
+        WriteError::Length | WriteError::InvalidCount => io::ErrorKind::InvalidData.into(),
+    })
 }
 
 #[cfg(test)]
@@ -229,6 +244,51 @@ mod tests {
         assert!(error.get_ref().is_none());
         assert_eq!(sink.0, frame(b"abc").unwrap());
         assert_eq!(sink.1, 1);
+    }
+
+    #[test]
+    fn buffered_flush_failure_stops_before_dispatching_again() {
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(28))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut output = io::BufWriter::with_capacity(16, Full);
+        let mut input = &b"\0\0\0\x01a\0\0\0\x01b"[..];
+        let mut dispatched = 0;
+        let error = run(&mut input, &mut output, |bytes| {
+            dispatched += 1;
+            assert_eq!(bytes, b"a");
+            "ok".into()
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(28));
+        assert_eq!(output.buffer(), b"\0\0\0\x02ok");
+        assert_eq!(dispatched, 1);
+        assert_eq!(input, b"\0\0\0\x01b");
+    }
+    #[test]
+    fn interrupted_and_impossible_writes_do_not_advance_the_next_request() {
+        struct Sink(bool);
+        impl Write for Sink {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(usize::MAX)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let mut input = &b"\0\0\0\x01a\0\0\0\x01b"[..];
+        let error = run(&mut input, &mut Sink(true), |_| "a".into()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(input, b"\0\0\0\x01b");
     }
 
     #[test]

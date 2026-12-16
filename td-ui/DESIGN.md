@@ -1521,6 +1521,9 @@ leaves the last reply untouched. For each complete request the codec's
 `reply_in` clears the reply before calling the handler, which controls
 reply growth. The no_std codec's `frame_parts` checks the reply length
 and returns a header and the borrowed bytes for separate writes.
+The codec's `write_reply` checks the pair, advances by each reported
+count and flushes only after both parts finish. The host retries
+interrupted writes. Zero or excessive progress ends the session.
 The worker's `OwnedFrame` uses the same check before retaining a reply.
 EOF between frames ends the session
 normally; a partial header, a zero or over-ceiling length, a short body
