@@ -6,6 +6,11 @@
 //! a scene the toolkit paints; `main` owns the files.
 
 use std::fmt;
+pub use td_photo_core::adjust::{
+    adjust_at, adjust_step, exposure_at, exposure_value, intensity_at, intensity_step, ADJUSTS,
+    ADJUST_STEPS, CLARITY_STEP, CONTRAST_STEP, EXPOSURE_FINE, EXPOSURE_STEP, EXPOSURE_STEPS,
+    INTENSITY_STEPS, LIGHTING_STEP, LOOK_INTENSITY_STEP, SHADOWS_STEP,
+};
 use td_photo_core::grid;
 
 use td_ui::chrome::{Block, Button, Buttons, Item, List, Slider, Status, DISABLED, ROW};
@@ -57,22 +62,6 @@ pub const MAX_WAIT_MS: u64 = 4_000;
 pub const CONTROL_JOBS_PER_TURN: usize = 8;
 /// Where a thumbnail goes until it is painted: a neutral ground.
 pub const PLACEHOLDER: u32 = 0xd6d1c7;
-/// The coarse exposure step, a third of a stop in hundredths.
-pub const EXPOSURE_STEP: i32 = 33;
-/// The fine exposure step, a tenth of a stop in hundredths.
-pub const EXPOSURE_FINE: i32 = 10;
-/// The contrast step, a tenth in hundredths: `2^0.1` the tone's
-/// steepness.
-pub const CONTRAST_STEP: i32 = 10;
-/// The shadows step, a twentieth in hundredths: the pane's slider step.
-pub const SHADOWS_STEP: i32 = 5;
-/// The clarity step, a twentieth in hundredths, as the shadows'.
-pub const CLARITY_STEP: i32 = 5;
-/// The lighting step, a twentieth in hundredths, as the clarity's.
-pub const LIGHTING_STEP: i32 = 5;
-/// The look intensity step, a tenth of the look in hundredths.
-pub const LOOK_INTENSITY_STEP: i32 = 10;
-
 pub use td_photo_core::actions::{Action, Group, Mode};
 
 /// Why an action or an input is refused; the codes travel on the wire.
@@ -898,43 +887,9 @@ pub const NO_LOOK: &str = "None";
 pub const PREFETCH_DEPTH: usize = 2;
 /// The actions that pick the first nine looks by place, the look
 /// buttons' hints after `NO_LOOK`'s (which has none).
-const LOOK_ACTIONS: [&str; 9] = [
+const LOOK_ACTIONS: &[&str] = &[
     "look-1", "look-2", "look-3", "look-4", "look-5", "look-6", "look-7", "look-8", "look-9",
 ];
-
-/// The exposure slider's steps: a tenth of a stop each over the range,
-/// so value 0 is `-MAX_EXPOSURE`, 50 is zero and 100 is `MAX_EXPOSURE`.
-pub const EXPOSURE_STEPS: usize = 100;
-const _: () = assert!(library::MAX_EXPOSURE == 5 * EXPOSURE_STEPS as i32);
-
-/// The slider's value for an exposure in hundredths of a stop.
-pub fn exposure_value(hundredths: i32) -> usize {
-    let offset = (hundredths.clamp(-library::MAX_EXPOSURE, library::MAX_EXPOSURE)
-        + library::MAX_EXPOSURE) as usize;
-    (offset + 5) / 10
-}
-
-/// The exposure, in hundredths of a stop, at a slider value.
-pub fn exposure_at(value: usize) -> i32 {
-    (value.min(EXPOSURE_STEPS) as i32) * 10 - library::MAX_EXPOSURE
-}
-
-/// The look intensity slider's steps: a twentieth of the look each, so
-/// value 0 is none of the look, 20 the whole and 40 twice it, few enough
-/// to fit after the looks on their last row where a step a hundredth
-/// would not.
-pub const INTENSITY_STEPS: usize = 40;
-const _: () = assert!(library::MAX_LOOK_INTENSITY == 5 * INTENSITY_STEPS as i32);
-
-/// The intensity slider's value for a look intensity in hundredths.
-pub fn intensity_step(hundredths: i32) -> usize {
-    (hundredths.clamp(0, library::MAX_LOOK_INTENSITY) as usize + 2) / 5
-}
-
-/// The look intensity, in hundredths, at an intensity slider value.
-pub fn intensity_at(value: usize) -> i32 {
-    (value.min(INTENSITY_STEPS) as i32) * 5
-}
 
 /// A labelled slider row of the history pane: the label's cell run (the
 /// name and the value in force) and the slider after it.
@@ -944,42 +899,8 @@ pub struct Adjust {
     pub slider: Slider,
 }
 
-/// The pane's labelled slider rows, in order: each one's name and the
-/// develop key it sets, a signed value in hundredths within 1.00.
-pub const ADJUSTS: &[(&str, Key)] = &[
-    ("Contrast", Key::Contrast),
-    ("Highlights", Key::Highlights),
-    ("Shadows", Key::Shadows),
-    ("Whites", Key::Whites),
-    ("Blacks", Key::Blacks),
-    ("Clarity", Key::Clarity),
-    ("Lighting", Key::Lighting),
-];
 /// A row label's width in cells: its name, a space and a signed value.
 const ADJUST_LABEL_CELLS: usize = 16;
-/// The labelled sliders' steps: a twentieth of the way from -1.00 to 1.00
-/// each (0.05), zero in the middle.
-pub const ADJUST_STEPS: usize = 40;
-const _: () = assert!(library::MAX_CONTRAST == 5 * (ADJUST_STEPS / 2) as i32);
-const _: () = assert!(library::MAX_TONE == library::MAX_CONTRAST);
-// `s` and `S` land on the shadows row's steps, `k` and `K` on the
-// clarity's, `i` and `I` on the lighting's.
-const _: () = assert!(library::MAX_TONE == SHADOWS_STEP * (ADJUST_STEPS / 2) as i32);
-const _: () = assert!(library::MAX_CLARITY == CLARITY_STEP * (ADJUST_STEPS / 2) as i32);
-const _: () = assert!(library::MAX_LIGHTING == LIGHTING_STEP * (ADJUST_STEPS / 2) as i32);
-const _: () = assert!(library::MAX_CLARITY == library::MAX_CONTRAST);
-
-/// A labelled slider's value for a signed value in hundredths, the
-/// nearest step.
-pub fn adjust_step(hundredths: i32) -> usize {
-    (hundredths.clamp(-100, 100) + 100 + 2) as usize / 5
-}
-
-/// The signed value, in hundredths, at a labelled slider's value.
-pub fn adjust_at(value: usize) -> i32 {
-    (value.min(ADJUST_STEPS) as i32) * 5 - 100
-}
-
 /// Which slider a drag moves: develop's exposure, look intensity or a
 /// pane row's key, or the export view's quality.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
