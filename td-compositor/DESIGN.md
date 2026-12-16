@@ -6826,9 +6826,12 @@ replacement immutable across retries and reject stale completions.
 If a reset invalidates the replacement, finish the displacement with
 the cursor hidden and force a full repaint before exposing a shadow.
 Reset retirement and resource recreation remain separate requirements.
-Cursor changes travel with primary commits while a compute frame is
-on glass in this test. Independent cursor flips over a compute primary
-still need a way to restore that primary on watchdog recovery.
+Cursor changes travel with pending compute work. Over a healthy idle
+compute front the test queues a cursor-only commit with no primary
+properties. It retains the front slot for watchdog recovery. Only a
+matching cookie and still-valid front allow completion or a blocking
+restore of that same framebuffer and cursor. A reset requires fresh CPU
+displacement instead. Cursor motion never retires a compute slot.
 Compute framebuffer registration and submission stay out of the live
 display path.
 

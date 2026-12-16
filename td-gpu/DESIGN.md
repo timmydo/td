@@ -161,7 +161,9 @@ flip holds both slots until completion or a blocking recovery modeset.
 Even CPU fallback must respect KMS serialization. Call `cpu_presented`
 only after confirmed displacement onto independent CPU storage by
 a blocking modeset or a matching primary flip. A cursor-only commit
-never displaces the primary.
+never displaces the primary. Only an idle, healthy output can supply
+its front slot for cursor-only recovery. The caller serializes that
+commit with submissions and checks the slot again before restoration.
 
 Reset status takes precedence over a fence signal. Any reset requires
 a whole repaint. After an innocent reset, retain even a submission

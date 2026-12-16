@@ -277,6 +277,12 @@ impl<const N: usize> Composition<N> {
     pub fn flipped(&mut self, job: Job) -> bool {
         self.frames.flipped(job)
     }
+    pub fn rendering(&self) -> bool {
+        self.frames.rendering()
+    }
+    pub fn idle_front(&self) -> Option<Slot> {
+        self.frames.idle_front()
+    }
     pub fn cpu_presented(&mut self) {
         self.frames.cpu_presented();
     }
@@ -351,6 +357,12 @@ impl<const N: usize> Output<N> {
     }
     pub fn flipped(&mut self, job: Job) -> bool {
         self.composition.flipped(job)
+    }
+    pub fn rendering(&self) -> bool {
+        self.composition.rendering()
+    }
+    pub fn idle_front(&self) -> Option<Slot> {
+        self.composition.idle_front()
     }
     pub fn cpu_presented(&mut self) {
         self.composition.cpu_presented();

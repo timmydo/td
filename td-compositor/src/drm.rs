@@ -2024,6 +2024,8 @@ enum Primary {
     #[cfg(test)]
     Compute(td_gpu::frames::Job),
     #[cfg(test)]
+    ComputeCursor(td_gpu::frames::Slot),
+    #[cfg(test)]
     Replacing(usize),
 }
 
@@ -2032,7 +2034,7 @@ impl Primary {
         match self {
             Self::Cpu(index) => Ok(index),
             #[cfg(test)]
-            Self::Compute(_) | Self::Replacing(_) => {
+            Self::Compute(_) | Self::ComputeCursor(_) | Self::Replacing(_) => {
                 Err("compute flip requires its owning output".into())
             }
         }
@@ -2288,7 +2290,8 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
             return Err("cannot flip a busy or sleeping display".into());
         }
         let frame = self.next;
-        let Some(cursor) = self.queue(primary, frame, matches!(buffer, Primary::Cpu(_)))? else {
+        let retry_image = primary.is_none() || matches!(buffer, Primary::Cpu(_));
+        let Some(cursor) = self.queue(primary, frame, retry_image)? else {
             return Ok(None);
         };
         self.next = frame.next();
@@ -3456,6 +3459,42 @@ mod compute {
     }
 
     impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static, const N: usize> Display<C, M, N> {
+        fn commit_cursor(&mut self) -> Option<FrameId> {
+            if self.compute.rendering() && self.eligible.is_some() {
+                return None;
+            }
+            if self.chain.shown {
+                return self.chain.commit_cursor();
+            }
+            let front = self.compute.idle_front()?;
+            self.chain.cursor_change()?;
+            self.chain
+                .enqueue(None, Primary::ComputeCursor(front))
+                .ok()?
+        }
+
+        /// A cursor commit never flips the compute slots. Restore the
+        /// same primary, or require CPU displacement if it was invalidated.
+        fn recover_cursor(&mut self, frame: FrameId) -> Result<(), String> {
+            let queued = self.chain.queued_for(frame)?;
+            let Primary::ComputeCursor(front) = queued.buffer else {
+                return Err("expected a cursor commit over compute".into());
+            };
+            if self.compute.idle_front() != Some(front) {
+                return Err("compute front invalidated".into());
+            }
+            let fb = match front {
+                ComputeSlot::First => self.first,
+                ComputeSlot::Second => self.second,
+            };
+            let cursor = self.chain.set_with_cursor(fb, queued.cursor)?;
+            self.chain.queued = None;
+            if let Some(images) = self.chain.cursor.as_mut() {
+                images.glass = cursor;
+            }
+            Ok(())
+        }
+
         fn render(
             &mut self,
             clients: &[Client<'_>],
@@ -3547,6 +3586,7 @@ mod compute {
                     return Ok(());
                 }
                 Primary::Compute(job) if self.compute.flipped(job) => {}
+                Primary::ComputeCursor(slot) if self.compute.idle_front() == Some(slot) => {}
                 _ => return Err("compute flip is no longer eligible".into()),
             }
             chain.queued = None;
@@ -3576,7 +3616,7 @@ mod compute {
             let back = match queued.buffer {
                 Primary::Cpu(_) => return Err("CPU flip has its own recovery".into()),
                 Primary::Replacing(index) => index,
-                Primary::Compute(_) => {
+                Primary::Compute(_) | Primary::ComputeCursor(_) => {
                     self.compute.record(Damage::Whole);
                     chain.hide_cursor();
                     paint(chain.begin_frame(Damage::Whole)?);
@@ -3686,6 +3726,142 @@ mod compute {
                 hotspot: (0, 0),
             };
             display.chain.show_cursor(cursor, (2, 3)).unwrap();
+        }
+
+        #[test]
+        fn cursor_only_flips_preserve_either_compute_front() {
+            let (mut display, log) = screen();
+            for fb in [61, 62] {
+                let job = send(&mut display).unwrap();
+                stage_cursor(&mut display);
+                assert_eq!(display.commit_cursor(), None);
+                let id = queue(&mut display, job);
+                display.complete(id).unwrap();
+                display.chain.move_cursor((7, 9)).unwrap();
+                log.lock().unwrap().busy_next_cursor = true;
+                assert_eq!(display.commit_cursor(), None);
+                let motion = display.commit_cursor().unwrap();
+                assert_eq!(motion, id.next());
+                assert_eq!(send(&mut display), Err(Action::Ignore));
+                assert!(display.complete(id).is_err());
+                assert!(matches!(
+                    log.lock().unwrap().calls.last(),
+                    Some(CrtcCall::Flip {
+                        fb_id: None,
+                        cursor: Some(CursorState::Shown { x: 7, y: 9, .. }),
+                        ..
+                    })
+                ));
+                display.chain.hide_cursor();
+                display.complete(motion).unwrap();
+                assert!(!display.chain.cursor_settled());
+                let hide = display.commit_cursor().unwrap();
+                log.lock().unwrap().fail_next_set = true;
+                assert!(display.recover_cursor(hide).is_err());
+                assert!(display.recover_cursor(motion).is_err());
+                display.recover_cursor(hide).unwrap();
+                assert_eq!(
+                    log.lock().unwrap().calls.last(),
+                    Some(&CrtcCall::Set {
+                        fb_id: fb,
+                        cursor: CursorState::Hidden
+                    })
+                );
+                assert!(display.complete(hide).is_err());
+                assert_eq!(display.compute.idle_front(), Some(job.slot()));
+                assert!(display.chain.cursor_settled());
+                assert!(display.chain.completed().is_none());
+            }
+        }
+
+        #[test]
+        fn abandoned_compute_work_cannot_block_cursor_motion_on_cpu() {
+            for reset in [true, false] {
+                let (mut display, _) = screen();
+                let job = send(&mut display).unwrap();
+                stage_cursor(&mut display);
+                assert_eq!(display.commit_cursor(), None);
+                if reset {
+                    assert_eq!(display.compute.reset(Reset::Guilty), Action::Disabled);
+                } else {
+                    assert_eq!(display.compute.disable(), Action::Disabled);
+                }
+                assert_eq!(
+                    display.poll(job, Poll::Signalled, false, no_draw),
+                    (Action::Ignore, None)
+                );
+                let frame = display.commit_cursor().unwrap();
+                display.complete(frame).unwrap();
+                assert!(display.chain.cursor_settled());
+                assert!(display.chain.completed().is_some());
+            }
+        }
+
+        #[test]
+        fn restoring_a_visible_compute_cursor_can_abandon_the_plane() {
+            for fail in [false, true] {
+                let (mut display, log) = screen();
+                let job = send(&mut display).unwrap();
+                let id = queue(&mut display, job);
+                display.complete(id).unwrap();
+                stage_cursor(&mut display);
+                let motion = display.commit_cursor().unwrap();
+                log.lock().unwrap().fail_next_set = fail;
+                display.recover_cursor(motion).unwrap();
+                assert_eq!(display.chain.take_cursor_fault().is_some(), fail);
+                let glass = display.chain.cursor_glass();
+                assert_eq!(glass == CursorState::Hidden, fail);
+                assert_eq!(
+                    log.lock().unwrap().calls.last(),
+                    Some(&CrtcCall::Set {
+                        fb_id: 61,
+                        cursor: glass
+                    })
+                );
+                assert_eq!(display.compute.idle_front(), Some(job.slot()));
+                if !fail {
+                    display.chain.move_cursor((4, 5)).unwrap();
+                    log.lock().unwrap().fail_next_cursor = true;
+                    assert_eq!(display.commit_cursor(), None);
+                    assert!(display.chain.take_cursor_fault().is_some());
+                    let clear = display.commit_cursor().unwrap();
+                    display.complete(clear).unwrap();
+                    assert_eq!(display.chain.cursor_glass(), CursorState::Hidden);
+                }
+                assert!(matches!(
+                    display.compute.reset(Reset::Innocent),
+                    Action::Recover(_)
+                ));
+                assert_eq!(display.commit_cursor(), None);
+            }
+        }
+
+        #[test]
+        fn a_reset_during_cursor_motion_requires_cpu_displacement() {
+            let (mut display, log) = screen();
+            let job = send(&mut display).unwrap();
+            let id = queue(&mut display, job);
+            display.complete(id).unwrap();
+            stage_cursor(&mut display);
+            let motion = display.commit_cursor().unwrap();
+            assert!(matches!(
+                display.compute.reset(Reset::Innocent),
+                Action::Recover(_)
+            ));
+            assert!(display.complete(motion).is_err());
+            assert!(display.recover_cursor(motion).is_err());
+            display
+                .displace(motion, |frame| frame.pixels.fill(4))
+                .unwrap();
+            assert!(display.chain.completed().is_some());
+            assert!(matches!(
+                log.lock().unwrap().calls.last(),
+                Some(CrtcCall::Set {
+                    fb_id: 42,
+                    cursor: CursorState::Hidden
+                })
+            ));
+            assert!(display.complete(motion).is_err());
         }
 
         #[test]

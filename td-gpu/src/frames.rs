@@ -105,6 +105,21 @@ pub struct Frames {
 }
 
 impl Frames {
+    /// Only a timely job can still take the next display commit.
+    pub fn rendering(&self) -> bool {
+        matches!(self.state, State::Running(_))
+    }
+
+    /// A cursor-only commit can restore this primary on a missed flip.
+    /// Pending work carries cursor changes with its own frame instead.
+    pub fn idle_front(&self) -> Option<Slot> {
+        if self.state == State::Idle {
+            self.front
+        } else {
+            None
+        }
+    }
+
     /// Prepare the selected slot and submit after checking all input fences.
     pub fn submit(
         &mut self,
@@ -289,6 +304,36 @@ mod tests {
             }),
             Action::Display(Flip::Queued)
         );
+    }
+
+    #[test]
+    fn only_a_healthy_idle_front_can_be_restored() {
+        let mut f = Frames::default();
+        assert_eq!(f.idle_front(), None);
+        let first = start(&mut f);
+        queue(&mut f, first);
+        assert!(f.flipped(first));
+        assert_eq!(f.idle_front(), Some(first.slot()));
+        let second = start(&mut f);
+        assert!(f.rendering());
+        assert_eq!(f.idle_front(), None);
+        assert_eq!(f.poll(second, Poll::Busy, true, no_queue), Action::Late);
+        assert!(!f.rendering());
+        assert_eq!(f.idle_front(), None);
+        assert_eq!(
+            f.poll(second, Poll::Signalled, true, no_queue),
+            Action::Retired
+        );
+        assert_eq!(f.idle_front(), Some(first.slot()));
+        let third = start(&mut f);
+        queue(&mut f, third);
+        assert_eq!(f.idle_front(), None);
+        assert!(f.flipped(third));
+        assert_eq!(f.idle_front(), Some(third.slot()));
+        assert!(matches!(f.reset(Reset::Innocent), Action::Recover(_)));
+        assert_eq!(f.idle_front(), None);
+        assert_eq!(f.disable(), Action::Disabled);
+        assert_eq!(f.idle_front(), None);
     }
 
     #[test]
