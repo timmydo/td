@@ -12,7 +12,7 @@ use std::process::Command;
 /// The default per-invocation argument budget, far under any ARG_MAX.
 const DEFAULT_SIZE: usize = 128 * 1024;
 
-use crate::model_bytes::{arguments, Split, SplitError};
+use crate::model_bytes::{arguments, replace_in, Batch, Split, SplitError};
 
 struct Opts {
     split: Split,
@@ -112,11 +112,21 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     }
     if let Some(repl) = &o.replace {
         let mut status = 0u8;
+        let mut argv = Vec::new();
         for line in items {
-            let argv: Vec<OsString> = cmd
-                .iter()
-                .map(|a| OsString::from_vec(replace(a.as_bytes(), repl, &line)))
-                .collect();
+            argv.clear();
+            for arg in &cmd {
+                let mut bytes = Vec::new();
+                if replace_in(&admission, arg.as_bytes(), repl, &line, &mut bytes)
+                    .and_then(|()| {
+                        crate::allocation::push_in(&admission, &mut argv, OsString::from_vec(bytes))
+                    })
+                    .is_err()
+                {
+                    crate::emit_err("xargs: out of memory\n");
+                    return Ok(1);
+                }
+            }
             match invoke(&argv, o.trace) {
                 Outcome::Ok => {}
                 Outcome::Failed => status = 123,
@@ -136,15 +146,16 @@ pub fn run(args: &[String]) -> Result<u8, String> {
             Outcome::Stop(code) => code,
         });
     }
-    let base: usize = cmd.iter().map(|a| a.len() + 1).sum();
-    let mut status = 0u8;
-    let mut batch: Vec<OsString> = Vec::new();
-    let mut used = base;
-    let mut flush = |batch: &mut Vec<OsString>, used: &mut usize| -> Option<u8> {
-        let mut argv = cmd.clone();
-        argv.append(batch);
-        *used = base;
-        match invoke(&argv, o.trace) {
+    let base = cmd.iter().fold(0usize, |used, a| {
+        used.saturating_add(a.len()).saturating_add(1)
+    });
+    let mut batch = Batch::new(base, o.size, o.max_args);
+    let fixed = cmd.len();
+    let mut status = 0;
+    let mut flush = |argv: &mut Vec<OsString>| {
+        let result = invoke(argv, o.trace);
+        argv.truncate(fixed);
+        match result {
             Outcome::Ok => None,
             Outcome::Failed => {
                 status = 123;
@@ -154,24 +165,25 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         }
     };
     for item in items {
-        let len = item.len() + 1;
-        if base + len > o.size {
-            return Err("argument line too long".to_string());
-        }
-        let full = !batch.is_empty()
-            && (used + len > o.size || o.max_args.is_some_and(|n| batch.len() >= n));
-        if full {
-            if let Some(code) = flush(&mut batch, &mut used) {
-                return Ok(code);
+        match batch.admit(item.len()) {
+            Err(_) => {
+                crate::emit_err("xargs: argument line too long\n");
+                return Ok(1);
             }
+            Ok(true) => {
+                if let Some(code) = flush(&mut cmd) {
+                    return Ok(code);
+                }
+            }
+            Ok(false) => {}
         }
-        used += len;
-        batch.push(OsString::from_vec(item));
+        if crate::allocation::push_in(&admission, &mut cmd, OsString::from_vec(item)).is_err() {
+            crate::emit_err("xargs: out of memory\n");
+            return Ok(1);
+        }
     }
-    if !batch.is_empty() {
-        if let Some(code) = flush(&mut batch, &mut used) {
-            return Ok(code);
-        }
+    if let Some(code) = flush(&mut cmd) {
+        return Ok(code);
     }
     Ok(status)
 }
@@ -198,24 +210,6 @@ fn delimiter(d: &str) -> Result<u8, String> {
         b"\\\\" => Ok(b'\\'),
         _ => Err(format!("invalid delimiter '{d}' (one character)")),
     }
-}
-
-fn replace(arg: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
-    if from.is_empty() {
-        return arg.to_vec();
-    }
-    let mut out = Vec::with_capacity(arg.len());
-    let mut i = 0;
-    while i < arg.len() {
-        if arg.get(i..i + from.len()) == Some(from) {
-            out.extend_from_slice(to);
-            i += from.len();
-        } else if let Some(&b) = arg.get(i) {
-            out.push(b);
-            i += 1;
-        }
-    }
-    out
 }
 
 enum Outcome {
@@ -272,9 +266,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn delimiter_and_replacement() {
+    fn delimiter_values() {
         assert_eq!(delimiter("\\n").unwrap(), b'\n');
         assert!(delimiter("ab").is_err());
-        assert_eq!(replace(b"<{}>{}", b"{}", b"Q"), b"<Q>Q".to_vec());
     }
 }

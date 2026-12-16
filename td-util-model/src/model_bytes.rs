@@ -194,6 +194,79 @@ fn words(
     }
     Ok(())
 }
+/// Byte budget includes one terminating NUL per argument, including
+/// the command and its fixed operands.
+pub struct Batch {
+    base: usize,
+    used: usize,
+    count: usize,
+    limit: usize,
+    max_args: Option<usize>,
+}
+#[derive(Debug, Eq, PartialEq)]
+pub struct TooLong;
+impl Batch {
+    pub fn new(base: usize, limit: usize, max_args: Option<usize>) -> Self {
+        Self {
+            base,
+            used: base,
+            count: 0,
+            limit,
+            max_args,
+        }
+    }
+
+    /// Admit the next item, reporting whether to first flush the current
+    /// batch. An individually oversized item must fail before any flush.
+    pub fn admit(&mut self, len: usize) -> Result<bool, TooLong> {
+        let cost = len.checked_add(1).ok_or(TooLong)?;
+        let first = self
+            .base
+            .checked_add(cost)
+            .filter(|n| *n <= self.limit)
+            .ok_or(TooLong)?;
+        let flush = self.count != 0
+            && (cost > self.limit - self.used || self.max_args.is_some_and(|n| self.count >= n));
+        if flush {
+            self.count = 1;
+            self.used = first;
+        } else {
+            self.count += 1;
+            self.used += cost;
+        }
+        Ok(flush)
+    }
+}
+
+/// Append non-overlapping replacements. Never rescan replacement bytes.
+pub fn replace_in(
+    admission: &impl Reservations,
+    arg: &[u8],
+    from: &[u8],
+    to: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), allocation::Error> {
+    if from.is_empty() {
+        return allocation::extend_from_slice_in(admission, out, arg);
+    }
+    let start = out.len();
+    let mut rest = arg;
+    while let Some((first, tail)) = rest.split_first() {
+        let result = if let Some(after) = rest.strip_prefix(from) {
+            rest = after;
+            allocation::extend_from_slice_in(admission, out, to)
+        } else {
+            rest = tail;
+            push_in(admission, out, *first)
+        };
+        if let Err(e) = result {
+            out.truncate(start);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 /// Pager display units, wrapping and matching in original byte coordinates.
 pub mod pager {
     use super::{allocation, Vec};
@@ -539,6 +612,41 @@ mod argument_tests {
     }
     fn lines(input: &[u8], how: &Split) -> Result<Vec<Vec<u8>>, SplitError> {
         parse(input, how, true)
+    }
+    #[test]
+    fn batching_charges_terminators_and_rejects_before_flushing() {
+        let mut batch = Batch::new(5, 10, Some(2));
+        assert_eq!(batch.admit(3), Ok(false));
+        assert_eq!(batch.admit(0), Ok(false));
+        assert_eq!(batch.admit(5), Err(TooLong));
+        assert_eq!(batch.admit(usize::MAX), Err(TooLong));
+        assert_eq!(batch.admit(0), Ok(true));
+        assert_eq!(batch.admit(0), Ok(false));
+        assert_eq!(batch.admit(0), Ok(true));
+        assert_eq!(batch.admit(4), Ok(true));
+    }
+    #[test]
+    fn replacement_rolls_back_each_refusal() {
+        let run = |a: &Alloc| {
+            let mut out = vec![b'!'];
+            let result = replace_in(a, b"<{}>{}", b"{}", b"Q{}Q", &mut out);
+            if result.is_err() {
+                assert_eq!(out, b"!");
+            } else {
+                assert_eq!(out, b"!<Q{}Q>Q{}Q");
+            }
+            result
+        };
+        assert!(matches!(
+            (0..16).position(|n| run(&Alloc::new(n)).is_ok()),
+            Some(1..)
+        ));
+        let a = Alloc::UNLIMITED;
+        assert_eq!(run(&a), Ok(()));
+        let mut out = Vec::new();
+        assert_eq!(replace_in(&a, b"aaaa", b"aa", b"b", &mut out), Ok(()));
+        assert_eq!(replace_in(&a, b"xy", b"", b"q", &mut out), Ok(()));
+        assert_eq!(out, b"bbxy");
     }
     fn s(v: &[&str]) -> Vec<Vec<u8>> {
         v.iter().map(|x| x.as_bytes().to_vec()).collect()
