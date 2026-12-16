@@ -158,9 +158,88 @@ pub fn plan(kind: Kind, restart: Restart, previous: u32, outcome: Outcome) -> Pl
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activation {
+    Schedule,
+    Recheck,
+    Pending,
+    Refuse,
+}
+
+/// For an admitted activation, coalesce requests until the instance exits.
+/// Keep a scheduled retry intact, even in a capped hold.
+pub fn activation(phase: Phase, running: bool, retry: bool) -> Activation {
+    match phase {
+        Phase::Ready if !running => Activation::Schedule,
+        Phase::Ready | Phase::Starting => Activation::Recheck,
+        Phase::Down => Activation::Pending,
+        Phase::Held | Phase::Failed if retry => Activation::Pending,
+        Phase::Held | Phase::Failed | Phase::Stopped => Activation::Refuse,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    Retired,
+    Unordered,
+    AfterStop,
+    Running,
+    Reset,
+}
+
+/// Only planned units can be picked up by the start walk. A stop outlives
+/// its leader when survivors still hold the containment (I4).
+pub fn explicit_start(retired: bool, ordered: bool, stopping: bool, running: bool) -> Start {
+    if retired {
+        Start::Retired
+    } else if !ordered {
+        Start::Unordered
+    } else if stopping {
+        Start::AfterStop
+    } else if running {
+        Start::Running
+    } else {
+        Start::Reset
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_coalesces_and_preserves_existing_retries() {
+        use Activation::*;
+        for retry in [false, true] {
+            assert_eq!(activation(Phase::Ready, false, retry), Schedule);
+            assert_eq!(activation(Phase::Ready, true, retry), Recheck);
+            for running in [false, true] {
+                assert_eq!(activation(Phase::Starting, running, retry), Recheck);
+                assert_eq!(activation(Phase::Down, running, retry), Pending);
+                assert_eq!(activation(Phase::Stopped, running, retry), Refuse);
+                for phase in [Phase::Failed, Phase::Held] {
+                    assert_eq!(
+                        activation(phase, running, retry),
+                        if retry { Pending } else { Refuse }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_explicit_start_observes_plan_exclusion_and_waits_for_survivors() {
+        for running in [false, true] {
+            assert_eq!(explicit_start(true, false, true, running), Start::Retired);
+            assert_eq!(
+                explicit_start(false, false, true, running),
+                Start::Unordered
+            );
+            assert_eq!(explicit_start(false, true, true, running), Start::AfterStop);
+        }
+        assert_eq!(explicit_start(false, true, false, true), Start::Running);
+        assert_eq!(explicit_start(false, true, false, false), Start::Reset);
+    }
 
     #[test]
     fn capped_retries_and_clean_reactivation_share_one_plan() {

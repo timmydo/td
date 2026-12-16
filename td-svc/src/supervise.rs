@@ -3382,17 +3382,19 @@ impl Runtime {
         let Some(service) = self.services.get_mut(index) else {
             return REFUSED;
         };
-        match service.phase {
-            Phase::Ready if service.pid.is_none() => {
+        use backoff::Activation;
+        match backoff::activation(
+            service.phase,
+            service.pid.is_some(),
+            service.retry_at.is_some(),
+        ) {
+            Activation::Schedule => {
                 service.phase = Phase::Down;
                 service.retry_at = service.activation_floor;
             }
-            // The daemon may already have observed a disabled configuration.
-            // Never interrupt a running job. Coalesce until this instance exits.
-            Phase::Ready | Phase::Starting => service.recheck = true,
-            Phase::Down => {}
-            Phase::Held | Phase::Failed if service.retry_at.is_some() => {}
-            Phase::Held | Phase::Failed | Phase::Stopped => return REFUSED,
+            Activation::Recheck => service.recheck = true,
+            Activation::Pending => {}
+            Activation::Refuse => return REFUSED,
         }
         crate::control::ACTIVATED
     }
@@ -3401,42 +3403,35 @@ impl Runtime {
         let Some(index) = self.index_of(name) else {
             return unknown(name);
         };
-        // `start_eligible` walks `self.order`, and the plan drops a unit whose
-        // dependencies could not be resolved — a cycle, or anything downstream
-        // of one. Setting it `Down` would reply "starting" and then nothing
-        // would ever pick it up, forever. Answer with the reason instead.
-        // A retired unit is out of the order for a different reason, and saying
-        // "dependency cycle" would send an operator hunting a graph problem
-        // that does not exist.
-        if self.services.get(index).is_some_and(|s| s.retired) {
-            return format!(
-                "error: {name}: no longer in the table; reload after declaring it again\n"
-            );
-        }
-        if !self.order.contains(&index) {
-            return format!(
-                "error: {name}: the plan could not order it (a dependency cycle, or a \
-                 unit downstream of one), so nothing would start it; fix the table and \
-                 restart the supervisor\n"
-            );
-        }
         let Some(service) = self.services.get_mut(index) else {
             return unknown(name);
         };
-        // Checked BEFORE the pid, not inside it. A stop is still in flight
-        // after its leader is reaped whenever survivors hold the containment
-        // (I4), and that state has `pid == None`. Reading it as "not running"
-        // cleared `stopping` and started a SECOND instance alongside the
-        // processes an operator had just asked to end.
-        if service.stopping {
-            // Replying "already running" and doing nothing would instead leave
-            // the unit STOPPED while the client exited 0 believing it started.
-            service.start_after_stop = true;
-            service.pair_resume = None;
-            return format!("{name}: stop in progress; will start again once it exits\n");
-        }
-        if service.pid.is_some() {
-            return format!("{name}: already running\n");
+        use backoff::Start;
+        match backoff::explicit_start(
+            service.retired,
+            self.order.contains(&index),
+            service.stopping,
+            service.pid.is_some(),
+        ) {
+            Start::Retired => {
+                return format!(
+                    "error: {name}: no longer in the table; reload after declaring it again\n"
+                );
+            }
+            Start::Unordered => {
+                return format!(
+                    "error: {name}: the plan could not order it (a dependency cycle, or a \
+                        unit downstream of one), so nothing would start it; fix the table and \
+                        restart the supervisor\n"
+                );
+            }
+            Start::AfterStop => {
+                service.start_after_stop = true;
+                service.pair_resume = None;
+                return format!("{name}: stop in progress; will start again once it exits\n");
+            }
+            Start::Running => return format!("{name}: already running\n"),
+            Start::Reset => {}
         }
         // Clearing the failure count is the point of an explicit start: an
         // operator asking again should not serve out a backoff they are

@@ -980,8 +980,9 @@ ready — the failure is silent and looks exactly like success.
 `td-svc-model` owns the runtime phase, start eligibility, ordering and
 strict dependency decisions, console patience, failure counts, delays and the
 reporting threshold. It returns the phase and retry or activation schedule
-for each spawn failure and ordinary exit. The supervisor
-samples uptime, schedules retries and writes the diagnostics.
+for each spawn failure and ordinary exit. It distinguishes explicit starts
+from activation requests that coalesce or preserve a pending retry. The
+supervisor samples uptime, schedules retries and writes the diagnostics.
 
 ```
 delay = min(BASE * 2^(consecutive_failures - 1), CAP)
