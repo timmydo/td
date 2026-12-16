@@ -88,6 +88,8 @@ mod gzip;
 mod gzip_file;
 mod hwcheck;
 mod less;
+#[path = "../../td-util-model/src/model_diff.rs"]
+mod model_diff;
 #[path = "../../td-util-model/src/model_memory.rs"]
 mod model_memory;
 #[path = "../../td-util-model/src/model_process.rs"]
@@ -407,6 +409,10 @@ mod confinement {
     /// The sibling files this crate compiles by `#[path]`, and the squeezed
     /// attribute that reaches each. Nothing else may leave `src/`.
     const ENGINE: &[(&str, &str)] = &[
+        (
+            "model_diff.rs",
+            concat!("#[", "path=\"../../td-util-model/src/model_diff.rs\"]"),
+        ),
         (
             "model_process.rs",
             concat!("#[", "path=\"../../td-util-model/src/model_process.rs\"]"),

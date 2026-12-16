@@ -25,7 +25,9 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     match start(args) {
         Ok(code) => Ok(code),
         Err(msg) => {
-            crate::emit_err(&format!("diff: {msg}\n"));
+            if !msg.is_empty() {
+                crate::emit_err(&format!("diff: {msg}\n"));
+            }
             Ok(2)
         }
     }
@@ -164,7 +166,9 @@ fn dirs(a: &Path, b: &Path, o: &Opts) -> Result<u8, String> {
 /// A nested comparison's status, or 2 after reporting why it had none.
 fn go(r: Result<u8, String>) -> u8 {
     r.unwrap_or_else(|e| {
-        crate::emit_err(&format!("diff: {e}\n"));
+        if !e.is_empty() {
+            crate::emit_err(&format!("diff: {e}\n"));
+        }
         2
     })
 }
@@ -204,7 +208,9 @@ fn files_pair(a: &Path, b: &Path, o: &Opts, in_dir: bool) -> Result<u8, String> 
     }
     let la = lines(&da);
     let lb = lines(&db);
-    let ops = script(&la, &lb);
+    let mut ops = Vec::new();
+    let admission = Alloc::UNLIMITED;
+    script(&admission, &la, &lb, &mut ops).map_err(memory)?;
     let mut out = Vec::new();
     if in_dir {
         out.extend_from_slice(b"diff ");
@@ -248,259 +254,12 @@ fn lines(d: &[u8]) -> Vec<&[u8]> {
     v
 }
 
-/// One step of the edit script: keep a[i]==b[j], delete a[i], insert b[j].
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Op {
-    Keep,
-    Del,
-    Ins,
-}
+use crate::allocation::{Alloc, Error};
+use crate::model_diff::{script, Op};
 
-/// The shortest edit script from `a` to `b`.
-fn script(a: &[&[u8]], b: &[&[u8]]) -> Vec<Op> {
-    let mut matched = vec![false; a.len()];
-    let mut pair = vec![usize::MAX; a.len()];
-    // Each distinct line once, as an integer the search compares instead.
-    let mut ids: std::collections::HashMap<&[u8], u32> = std::collections::HashMap::new();
-    let mut ia: Vec<u32> = Vec::with_capacity(a.len());
-    let mut ib: Vec<u32> = Vec::with_capacity(b.len());
-    for (lines, out) in [(a, &mut ia), (b, &mut ib)] {
-        for &line in lines {
-            let next = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-            out.push(*ids.entry(line).or_insert(next));
-        }
-    }
-    // The common ends first, matched as they stand, so the filter below
-    // cannot pair a line inside the change with its twin outside it.
-    let head = ia.iter().zip(&ib).take_while(|(x, y)| x == y).count();
-    let tail = ia
-        .get(head..)
-        .unwrap_or(&[])
-        .iter()
-        .rev()
-        .zip(ib.get(head..).unwrap_or(&[]).iter().rev())
-        .take_while(|(x, y)| x == y)
-        .count();
-    for i in 0..head {
-        if let (Some(m), Some(p)) = (matched.get_mut(i), pair.get_mut(i)) {
-            *m = true;
-            *p = i;
-        }
-    }
-    for k in 1..=tail {
-        let (i, j) = (a.len() - k, b.len() - k);
-        if let (Some(m), Some(p)) = (matched.get_mut(i), pair.get_mut(i)) {
-            *m = true;
-            *p = j;
-        }
-    }
-    let ma = ia.get(head..ia.len() - tail).unwrap_or(&[]);
-    let mb = ib.get(head..ib.len() - tail).unwrap_or(&[]);
-    // A line absent from the other side is in no common subsequence, so the
-    // LCS of what is left is the LCS of the whole, and the edit stays minimal.
-    // Two files with nothing in common then cost nothing to compare.
-    let mut seen = vec![0u8; ids.len()];
-    for &x in ma {
-        if let Some(f) = seen.get_mut(x as usize) {
-            *f |= 1;
-        }
-    }
-    for &y in mb {
-        if let Some(f) = seen.get_mut(y as usize) {
-            *f |= 2;
-        }
-    }
-    let both = |x: &u32| seen.get(*x as usize) == Some(&3);
-    let ka: Vec<usize> = (0..ma.len())
-        .filter(|&i| ma.get(i).is_some_and(both))
-        .collect();
-    let kb: Vec<usize> = (0..mb.len())
-        .filter(|&j| mb.get(j).is_some_and(both))
-        .collect();
-    let fa: Vec<u32> = ka.iter().filter_map(|&i| ma.get(i).copied()).collect();
-    let fb: Vec<u32> = kb.iter().filter_map(|&j| mb.get(j).copied()).collect();
-    let mut fmatched = vec![false; fa.len()];
-    let mut fpair = vec![usize::MAX; fa.len()];
-    lcs(
-        &fa,
-        &fb,
-        0,
-        fa.len(),
-        0,
-        fb.len(),
-        &mut fmatched,
-        &mut fpair,
-    );
-    for (k, &i) in ka.iter().enumerate() {
-        if fmatched.get(k) == Some(&true) {
-            let j = fpair.get(k).and_then(|&fj| kb.get(fj)).copied();
-            if let (Some(m), Some(p), Some(j)) =
-                (matched.get_mut(head + i), pair.get_mut(head + i), j)
-            {
-                *m = true;
-                *p = head + j;
-            }
-        }
-    }
-    let mut ops = Vec::with_capacity(a.len() + b.len());
-    let mut j = 0;
-    for (i, &m) in matched.iter().enumerate() {
-        if m {
-            let pj = pair.get(i).copied().unwrap_or(j);
-            while j < pj {
-                ops.push(Op::Ins);
-                j += 1;
-            }
-            ops.push(Op::Keep);
-            j += 1;
-        } else {
-            ops.push(Op::Del);
-        }
-    }
-    while j < b.len() {
-        ops.push(Op::Ins);
-        j += 1;
-    }
-    // Present each change as its deletions then its insertions.
-    let mut k = 0;
-    while k < ops.len() {
-        let end = ops
-            .get(k..)
-            .and_then(|r| r.iter().position(|&o| o == Op::Keep))
-            .map_or(ops.len(), |p| k + p);
-        if let Some(run) = ops.get_mut(k..end) {
-            run.sort_by_key(|&o| o == Op::Ins);
-        }
-        k = end + 1;
-    }
-    ops
-}
-
-/// Myers' divide and conquer: mark the lines of `a[a0..a1]` that belong to a
-/// longest common subsequence with `b[b0..b1]`, and the `b` line each pairs with.
-#[allow(clippy::too_many_arguments)]
-fn lcs<T: PartialEq>(
-    a: &[T],
-    b: &[T],
-    mut a0: usize,
-    mut a1: usize,
-    mut b0: usize,
-    mut b1: usize,
-    matched: &mut [bool],
-    pair: &mut [usize],
-) {
-    let mark = |i: usize, j: usize, matched: &mut [bool], pair: &mut [usize]| {
-        if let Some(m) = matched.get_mut(i) {
-            *m = true;
-        }
-        if let Some(p) = pair.get_mut(i) {
-            *p = j;
-        }
-    };
-    while a0 < a1 && b0 < b1 && a.get(a0) == b.get(b0) {
-        mark(a0, b0, matched, pair);
-        a0 += 1;
-        b0 += 1;
-    }
-    while a0 < a1 && b0 < b1 && a.get(a1 - 1) == b.get(b1 - 1) {
-        mark(a1 - 1, b1 - 1, matched, pair);
-        a1 -= 1;
-        b1 -= 1;
-    }
-    if a0 == a1 || b0 == b1 {
-        return;
-    }
-    // No snake is only possible for an empty range, excluded above; treating
-    // the range as unmatched is still a valid, if longer, script.
-    let Some((x, y, u, v)) = middle_snake(a, b, a0, a1, b0, b1) else {
-        return;
-    };
-    for k in 0..(u - x) {
-        mark(x + k, y + k, matched, pair);
-    }
-    lcs(a, b, a0, x, b0, y, matched, pair);
-    lcs(a, b, u, a1, v, b1, matched, pair);
-}
-
-/// The middle snake of the edit graph for `a[a0..a1]` x `b[b0..b1]`: a
-/// diagonal run (x,y)..(u,v) on some shortest path. Both ranges are nonempty
-/// and their first and last lines differ.
-fn middle_snake<T: PartialEq>(
-    a: &[T],
-    b: &[T],
-    a0: usize,
-    a1: usize,
-    b0: usize,
-    b1: usize,
-) -> Option<(usize, usize, usize, usize)> {
-    let n = (a1 - a0) as isize;
-    let m = (b1 - b0) as isize;
-    let delta = n - m;
-    let odd = delta & 1 != 0;
-    let max = ((n + m + 1) / 2) as usize + 1;
-    let off = max as isize;
-    let size = 2 * max + 2;
-    let mut vf = vec![0isize; size];
-    let mut vb = vec![0isize; size];
-    let at = |v: &[isize], k: isize| v.get((k + off) as usize).copied().unwrap_or(0);
-    let eq = |x: isize, y: isize| a.get(a0 + x as usize) == b.get(b0 + y as usize);
-    for d in 0..=(max as isize) {
-        let mut k = -d;
-        while k <= d {
-            let mut x = if k == -d || (k != d && at(&vf, k - 1) < at(&vf, k + 1)) {
-                at(&vf, k + 1)
-            } else {
-                at(&vf, k - 1) + 1
-            };
-            let mut y = x - k;
-            let (sx, sy) = (x, y);
-            while x < n && y < m && eq(x, y) {
-                x += 1;
-                y += 1;
-            }
-            if let Some(s) = vf.get_mut((k + off) as usize) {
-                *s = x;
-            }
-            let kb = delta - k;
-            if odd && (-(d - 1)..=(d - 1)).contains(&kb) && x + at(&vb, kb) >= n {
-                return Some((
-                    a0 + sx as usize,
-                    b0 + sy as usize,
-                    a0 + x as usize,
-                    b0 + y as usize,
-                ));
-            }
-            k += 2;
-        }
-        let mut k = -d;
-        while k <= d {
-            let mut x = if k == -d || (k != d && at(&vb, k - 1) < at(&vb, k + 1)) {
-                at(&vb, k + 1)
-            } else {
-                at(&vb, k - 1) + 1
-            };
-            let mut y = x - k;
-            let (ex, ey) = (x, y);
-            while x < n && y < m && eq(n - x - 1, m - y - 1) {
-                x += 1;
-                y += 1;
-            }
-            if let Some(s) = vb.get_mut((k + off) as usize) {
-                *s = x;
-            }
-            let kf = delta - k;
-            if !odd && (-d..=d).contains(&kf) && x + at(&vf, kf) >= n {
-                return Some((
-                    a0 + (n - x) as usize,
-                    b0 + (m - y) as usize,
-                    a0 + (n - ex) as usize,
-                    b0 + (m - ey) as usize,
-                ));
-            }
-            k += 2;
-        }
-    }
-    None
+fn memory(_: Error) -> String {
+    crate::emit_err("diff: out of memory\n");
+    String::new()
 }
 
 /// A maximal change: lines `a[i0..i1]` replaced by `b[j0..j1]`.
@@ -633,7 +392,9 @@ mod tests {
 
     fn d(a: &str, b: &str, ctx: Option<usize>) -> String {
         let (la, lb) = (lines(a.as_bytes()), lines(b.as_bytes()));
-        let ops = script(&la, &lb);
+        let mut ops = Vec::new();
+        let admission = Alloc::UNLIMITED;
+        script(&admission, &la, &lb, &mut ops).unwrap();
         let mut out = Vec::new();
         match ctx {
             Some(n) => unified(&la, &lb, &ops, n, &mut out),
@@ -685,7 +446,9 @@ mod tests {
             let b: Vec<String> = sb.chars().map(|c| format!("{c}\n")).collect();
             let la: Vec<&[u8]> = a.iter().map(|s| s.as_bytes()).collect();
             let lb: Vec<&[u8]> = b.iter().map(|s| s.as_bytes()).collect();
-            let ops = script(&la, &lb);
+            let mut ops = Vec::new();
+            let admission = Alloc::UNLIMITED;
+            script(&admission, &la, &lb, &mut ops).unwrap();
             let (mut i, mut j) = (0, 0);
             let mut rebuilt: Vec<&[u8]> = Vec::new();
             for op in &ops {
