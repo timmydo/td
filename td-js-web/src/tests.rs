@@ -1324,6 +1324,7 @@ mod url;
 mod workers;
 
 mod fetch;
+mod live;
 
 mod script;
 

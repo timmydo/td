@@ -116,7 +116,9 @@ const FETCH: &[u8] = concat!(
     include_str!("fetch.js"),
     ")(native,blobs,events,(",
     include_str!("xhr.js"),
-    "),socket)"
+    "),socket,(",
+    include_str!("live.js"),
+    "))"
 )
 .as_bytes();
 

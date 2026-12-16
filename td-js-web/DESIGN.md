@@ -652,8 +652,8 @@ apply its request policy before using it. The browser requires a preflight grant
 cross-origin upload with a type outside its simple request subset.
 
 The host checks `ticket.cancelled()` to stop work on abort, page
-termination or session destruction. It returns one policy-filtered
-answer per live ticket via `deliver_reply`. Tickets match by allocation
+termination or session destruction. It returns a policy-filtered
+answer via `deliver_reply`. Tickets match by allocation
 identity. Aborted, stale, duplicate and foreign answers cannot settle
 a promise. A completion is its own sliced task and drains microtasks.
 Script abort rejects with the signal reason, host abort with an error
@@ -690,8 +690,8 @@ bytes() give fresh mutable copies. blob() shares the private snapshot
 with a Blob whose type is empty because the host passes no response
 headers.
 
-Response.body exposes a ReadableStream over the already admitted
-reply in the script heap. HEAD and null-body responses expose null.
+Response.body exposes a ReadableStream. HEAD and null-body
+responses expose null.
 The default reader and async iteration yield fresh Uint8Array chunks
 of at most 64 KiB. Chunks are copied inside the realm. Reader locks
 exclude other readers, whole-body reads and cloning. Cloning locks the
@@ -702,8 +702,21 @@ return, cancelling on early return unless preventCancel was requested.
 Aborting the Fetch signal rejects pending reader.closed promises and
 subsequent reads of open bodies with its reason.
 
-Network delivery still completes before the response is exposed.
-Live transport streaming, BYOB readers, piping and user-created streams
+A Fetch GET may take a live reply. Only a host-filtered head starts
+a stream. Each outstanding body read marks demand on the ticket.
+The host checks `wants_chunk()` before handing over up to 64 KiB.
+The queue accepts one frame per pull and enforces the cumulative
+4 MiB limit. An empty frame ends the response. A transport failure
+after the head errors the stream and pending reads. Each task
+rechecks its grant before resuming the script.
+
+Clones keep independent cursors over shared immutable frames. A
+waiting branch can advance the producer. The slowest branch can
+retain at most one capped body. Releasing a reader rejects its
+waiters while preserving the pending frame for the next reader.
+Cancelling the last branch or aborting cancels the ticket. Whole
+body reads collect the frames before decoding. XHR still takes a
+complete response. BYOB readers, piping and user-created streams
 remain to come.
 
 ## Document cookies

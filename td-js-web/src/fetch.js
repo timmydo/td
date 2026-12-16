@@ -1,5 +1,5 @@
 // Only an explicitly granted session installs this closure.
-((native,blobs,events,installXHR,socket) => {
+((native,blobs,events,installXHR,socket,installLive) => {
     "use strict";
     const create=Object.create, define=Object.defineProperty, apply=Reflect.apply, keys=Object.keys;
     const Bad=TypeError, Failure=Error, make=Promise, parse=JSON.parse;
@@ -11,7 +11,8 @@
     const Bytes=Uint8Array, min=Math.min, iterate=Symbol.asyncIterator;
     const write=Bytes.prototype.set, length=Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,"byteLength").get;
     const Waiting=Set, add=Set.prototype.add, remove=Set.prototype.delete, each=Set.prototype.forEach;
-    const pending=create(null);
+    const pending=create(null), locked=create(null);
+    const pulls=installLive(native,pending,finish,unwatch,readBytes);
     const methods={__proto__:null,GET:0,HEAD:1,POST:2,PUT:3,DELETE:4,PATCH:5,OPTIONS:6};
     function state(table,object) {
         const s=apply(get,table,[object]);
@@ -62,7 +63,8 @@
                 if(entry && entry.signal===signal){
                     delete pending[id];
                     native("fetch",id);
-                    entry.reject(s.reason);
+                    if(entry.live) pulls.answer(entry.live,null,s.reason);
+                    else entry.reject(s.reason);
                 }
             }
             events.emit(signal,"abort");
@@ -78,7 +80,9 @@
         return r;
     }
     function check(s) {
+        if(s.failed) throw s.error;
         if(!s.closed && s.data.signal?.aborted) {
+            if(s.live) pulls.error(s,s.data.signal.reason);
             s.bytes=undefined;
             throw s.data.signal.reason;
         }
@@ -100,7 +104,8 @@
     function cancelBody(s) {
         s.used=true;
         check(s);
-        finish(s);
+        if(s.live) pulls.close(s);
+        else finish(s);
     }
     function lock(stream) {
         const s=state(streams,stream);
@@ -117,13 +122,16 @@
             unwatch(r.s,r);
             r.reject(new Bad("Reader released"));
         } else r.closed=null;
+        const s=r.s;
         r.s.reader=null;
         r.s=r.resolve=r.reject=null;
+        if(s.live) pulls.release(s);
     }
-    function step(s) {
+    function step(s,resolve,reject) {
         // Null-prototype results keep an inherited "then" out of Promise resolution.
         s.used=true;
         check(s);
+        if(s.live) return pulls.read(s,resolve,reject);
         if(s.bytes!==undefined) {
             const remaining=s.data.size-s.offset;
             if(remaining>0) {
@@ -134,15 +142,15 @@
                 apply(write,value,[new Bytes(s.bytes,s.offset,count)]);
                 s.offset+=count;
                 if(count===remaining) finish(s);
-                return {__proto__:null,value,done:false};
+                return resolve({__proto__:null,value,done:false});
             }
             finish(s);
         }
-        return {__proto__:null,value:undefined,done:true};
+        resolve({__proto__:null,value:undefined,done:true});
     }
     class ReadableStreamDefaultReader {
         constructor(stream){ apply(set,readers,[this,lock(stream)]); }
-        read(){ return new make(resolve=>resolve(step(active(state(readers,this))))); }
+        read(){ return new make((resolve,reject)=>step(active(state(readers,this)),resolve,reject)); }
         cancel(){ return new make(resolve=>resolve(cancelBody(active(state(readers,this))))); }
         releaseLock(){ release(state(readers,this)); }
         get closed(){
@@ -172,12 +180,11 @@
         checkOptions(stream,options);
         const keep=!!options?.preventCancel, r=lock(stream);
         return {
-            next(){ return new make(resolve=>{
+            next(){ return new make((resolve,reject)=>{
                 if(!r.s) return resolve({__proto__:null,value:undefined,done:true});
-                let item;
-                try { item=step(r.s); }
-                finally { if(!item || item.done) release(r); }
-                resolve(item);
+                const failed=error=>{release(r);reject(error);};
+                try { step(r.s,item=>{if(item.done) release(r);resolve(item);},failed); }
+                catch(e){failed(e);}
             }); },
             return(value){ return new make(resolve=>{
                 try { if(r.s && !keep) cancelBody(r.s); }
@@ -203,29 +210,35 @@
         values(options=undefined){return values(this,options);}
     }
     define(ReadableStream.prototype,iterate,{value:ReadableStream.prototype.values,writable:true,configurable:true});
+    function readBytes(bytes,mode,type=undefined) {
+        return mode==="json" ? parse(blobs.readBytes(bytes,"text")) : blobs.readBytes(bytes,mode,type);
+    }
     function consume(object,mode,table=replies) {
-        return new make(resolve=>{
+        return new make((resolve,reject)=>{
             const s=state(table,object);
             if(s.used || s.reader) throw new Bad("Body already used");
-            const bytes=s.bytes;
+            const bytes=s.bytes===undefined?new Buffer(0):s.bytes;
             if(!s.data.empty) {
                 s.used=true;
-                s.reader=true;
+                s.reader=locked;
                 check(s);
+                if(s.live) return pulls.consume(s,mode,resolve,reject);
                 s.closed=true;
                 s.bytes=undefined;
             }
-            resolve(mode==="json" ? parse(blobs.readBytes(bytes,"text")) : blobs.readBytes(bytes,mode,s.data.type));
+            resolve(readBytes(bytes,mode,s.data.type));
         });
     }
     function clone(object,table,prototype) {
         const s=state(table,object);
         if(s.used || s.reader) throw new Bad("Body already used");
+        if(s.failed) throw new Bad("Body failed");
         const other=response(s.data,s.bytes,create(prototype),table);
         // Lock the old stream and fork its private snapshot.
         if(s.stream) {
             response(s.data,s.bytes,object,table);
-            s.reader=true;
+            if(s.live) pulls.fork(s,state(table,object),state(table,other));
+            s.reader=locked;
             s.bytes=undefined;
         }
         return other;
@@ -384,7 +397,7 @@
         }
         if(transfer) transferBody(source);
         if(abort && abort.aborted) throw abort.reason;
-        const flags=(c==="omit"?1:0)+(mode==="same-origin"?2:0)+(redirects==="error"?4:0)+(kind<<3);
+        const flags=(c==="omit"?1:0)+(mode==="same-origin"?2:0)+(redirects==="error"?4:0)+(kind<<3)+(method===0 && !entry.done?32:0);
         const id=native("fetch",0,method,flags,url,body,type);
         if(id===null) throw new Bad("Fetch failed");
         entry.signal=signal;
@@ -393,7 +406,7 @@
     }
     function transferBody(s) {
         s.used=true;
-        s.reader=true;
+        s.reader=locked;
         s.closed=true;
         s.bytes=undefined;
     }
@@ -416,12 +429,17 @@
     installXHR(events,blobs,request,cancel,methodId,string,expose);
     const answer=(id,status,url,bytes,flags)=>{
         const entry=pending[id];
-        delete pending[id];
+        if(entry.live) return pulls.answer(entry.live,status>0?bytes:null,status<0?aborted():new Bad("Fetch failed"));
+        if(!(flags&4)) delete pending[id];
         if(entry.done) return entry.done(status,url,bytes);
         if(status<=0) entry.reject(status<0 ? aborted() : new Bad("Fetch failed"));
-        else entry.resolve(response({__proto__:null,status,statusText:"",url,redirected:!!(flags&1),empty:!!(flags&2),
+        else {
+            const result=response({__proto__:null,status,statusText:"",url,redirected:!!(flags&1),empty:!!(flags&2),
                                      signal:entry.signal?state(signals,entry.signal):null,
-                                     size:apply(length,bytes,[])},bytes));
+                                     size:apply(length,bytes,[])},bytes);
+            if(flags&4) pulls.open(id,entry,state(replies,result));
+            entry.resolve(result);
+        }
     };
     return {__proto__:null,fetch:answer,socket:socket && socket(native,events,blobs,string,expose)};
 })

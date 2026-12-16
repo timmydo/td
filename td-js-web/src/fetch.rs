@@ -29,13 +29,27 @@ pub enum FetchCredentials {
     SameOrigin,
 }
 
-pub struct FetchTicket(BudgetShared<AtomicBool>);
+struct Signal {
+    cancelled: AtomicBool,
+    pull: AtomicBool,
+}
+
+pub struct FetchTicket(BudgetShared<Signal>);
 
 impl FetchTicket {
     /// Stop work when the request is no longer pending. Also true
     /// after delivery, page termination and destruction of the session.
     pub fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn try_clone(&self) -> Result<Self, td_alloc::BudgetError> {
+        self.0.try_clone().map(Self)
+    }
+
+    /// A live response has at least one waiting body read.
+    pub fn wants_chunk(&self) -> bool {
+        !self.cancelled() && self.0.pull.load(Ordering::Acquire)
     }
 }
 
@@ -77,6 +91,8 @@ pub struct FetchRequest {
     pub credentials: FetchCredentials,
     pub same_origin_only: bool,
     pub reject_redirects: bool,
+    /// An ordinary Fetch GET. The host may still supply a complete response.
+    pub allow_stream: bool,
 }
 
 /// The host must filter the final URL and body according to the
@@ -88,6 +104,14 @@ pub enum FetchReply<'a> {
         body: &'a [u8],
         redirected: bool,
     },
+    /// Open a pull-driven response. A null-body status is immediately final.
+    Stream {
+        url: &'a str,
+        status: u16,
+        redirected: bool,
+    },
+    /// One requested frame, at most 64 KiB. An empty frame ends the stream.
+    Chunk(&'a [u8]),
     NetworkError,
     Abort,
 }
@@ -100,7 +124,9 @@ pub(super) struct Queue {
 
 struct Pending {
     id: u32,
-    identity: BudgetShared<AtomicBool>,
+    identity: BudgetShared<Signal>,
+    allow_stream: bool,
+    streaming: bool,
     request: Option<FetchRequest>,
     head: bool,
     sent: usize,
@@ -109,7 +135,7 @@ struct Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.identity.store(true, Ordering::Release);
+        self.identity.cancelled.store(true, Ordering::Release);
     }
 }
 
@@ -134,6 +160,60 @@ impl Queue {
             .pending
             .iter()
             .position(|p| p.request.is_none() && BudgetShared::ptr_eq(&p.identity, &ticket.0))?;
+        let p = self.pending.get_mut(pos)?;
+        let id = Argument::Number(f64::from(p.id));
+        if p.streaming {
+            match reply {
+                FetchReply::Chunk(bytes) => {
+                    if !p.identity.pull.swap(false, Ordering::AcqRel) {
+                        return None;
+                    }
+                    if bytes.len() <= 65536 && bytes.len() <= MAX_RESPONSE - p.sent {
+                        p.sent += bytes.len();
+                        if bytes.is_empty() {
+                            self.pending.remove(pos)?;
+                        }
+                        return Some([
+                            id,
+                            Argument::Number(200.0),
+                            Argument::Text(""),
+                            Argument::Bytes(bytes),
+                            Argument::Number(8.0),
+                        ]);
+                    }
+                }
+                FetchReply::NetworkError | FetchReply::Abort => {}
+                _ => return None,
+            }
+        } else if let FetchReply::Stream {
+            url,
+            status,
+            redirected,
+        } = reply
+        {
+            if p.allow_stream
+                && (200..=599).contains(&status)
+                && url.len() <= MAX_URL
+                && !(redirected && p.reject_redirects)
+            {
+                let empty = matches!(status, 204 | 205 | 304);
+                if empty {
+                    self.pending.remove(pos)?;
+                } else {
+                    p.streaming = true;
+                }
+                let flags = u8::from(redirected) + if empty { 2 } else { 4 };
+                return Some([
+                    id,
+                    Argument::Number(f64::from(status)),
+                    Argument::Text(url),
+                    Argument::Bytes(&[]),
+                    Argument::Number(f64::from(flags)),
+                ]);
+            }
+        } else if matches!(reply, FetchReply::Chunk(_)) {
+            return None;
+        }
         let p = self.pending.remove(pos)?;
         let (status, url, body, flags): (i32, &str, &[u8], u8) = match reply {
             FetchReply::Response {
@@ -171,7 +251,18 @@ impl Queue {
         host: &mut dyn Host,
         call: &mut Binding<'_>,
     ) -> Result<Reply<'static>, BindingError> {
-        let cancel = call.number(1)? as u32;
+        let control = call.number(1)?;
+        if control < 0.0 {
+            if let Some(p) = self
+                .pending
+                .iter()
+                .find(|p| p.id == (-control) as u32 && p.streaming)
+            {
+                p.identity.pull.store(true, Ordering::Release);
+            }
+            return Ok(Reply::Undefined);
+        }
+        let cancel = control as u32;
         if cancel != 0 {
             if let Some(pos) = self.pending.iter().position(|p| p.id == cancel) {
                 self.pending.remove(pos);
@@ -202,7 +293,8 @@ impl Queue {
         let reject_redirects = flags & 4 != 0;
         let b = self.pending.budget();
         let reference = text(b, host, call.text(4)?, MAX_URL)?;
-        let body = match flags >> 3 {
+        let allow_stream = method == FetchMethod::Get && flags & 32 != 0;
+        let body = match (flags & !32) >> 3 {
             0 => None,
             1 => Some(FetchBody::Text(text(b, host, call.text(5)?, MAX_BODY)?)),
             kind @ (2 | 3) => {
@@ -228,7 +320,14 @@ impl Queue {
             _ => return Err(refused()),
         };
         let sent = body.as_ref().map_or(0, |s| s.as_bytes().len());
-        let identity = BudgetShared::new(b, AtomicBool::new(false)).map_err(|_| refused())?;
+        let identity = BudgetShared::new(
+            b,
+            Signal {
+                cancelled: AtomicBool::new(false),
+                pull: AtomicBool::new(false),
+            },
+        )
+        .map_err(|_| refused())?;
         let ticket = FetchTicket(identity.try_clone().map_err(|_| refused())?);
         let request = FetchRequest {
             ticket,
@@ -238,11 +337,14 @@ impl Queue {
             credentials,
             same_origin_only,
             reject_redirects,
+            allow_stream,
         };
         self.pending
             .push_within_capacity(Pending {
                 id,
                 identity,
+                allow_stream,
+                streaming: false,
                 request: Some(request),
                 head: method == FetchMethod::Head,
                 sent,
