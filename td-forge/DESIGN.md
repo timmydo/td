@@ -95,7 +95,10 @@ is capped at 64 with at most 256 MiB of results along one active path.
 All final object bodies together may total 8 GiB. These are data limits.
 Allow additional memory for allocator capacity, indexes and hash scratch.
 
-`Tip::verify_with` accepts a caller's scheduler. In a full pack with
+`Tip::verify_with` and `Tip::snapshot_index_with` accept a caller's
+scheduler. Both verify the same closure. Only the former generates
+per-entry CRCs for Git's v2 index. Packs contain no such field and
+the private snapshot index stores none. In a full pack with
 only offset deltas, each whole blob and all its descendants form an
 independent job unit. The verifier reads the delta sizes first and
 balances these units across at most eight workers by total body bytes.
@@ -118,6 +121,9 @@ The snapshot must contain exactly the objects reachable from its tip.
 td-git records typed links while each reconstructed body is available.
 After resolving all deltas it walks the graph iteratively, rejecting
 cycles, missing objects, mismatched types and unreachable objects.
+For graphs of 4,096 nodes or more a 16-bit prefix table narrows the
+binary search within the sorted ID array. Always match the complete
+ID and expected type, including when IDs share a prefix.
 The graph may have at most 8,388,608 local links. A shared subtree or
 merge ancestor needs just one visit. A delta base does not become
 reachable merely because the pack compressor chose it.

@@ -256,6 +256,16 @@ fn entry(
 struct Section<'a> {
     data: &'a [u8],
     count: usize,
+    crc: bool,
+}
+
+impl Section<'_> {
+    // Git's v2 index records a CRC per packed object. The private
+    // snapshot index discards those values. Neither checks against
+    // an expected CRC during verification, as packs carry none.
+    fn private(self) -> Self {
+        Self { crc: false, ..self }
+    }
 }
 
 type ReadAt<'a> = dyn Fn(usize, &mut [u8]) -> Result<(), Error> + 'a;
@@ -286,7 +296,11 @@ impl Increment<'_> {
         if count + self.extra.count > MAX_ENTRIES {
             return Err(Error::Limit);
         }
-        Ok(Section { data, count })
+        Ok(Section {
+            data,
+            count,
+            crc: false,
+        })
     }
 
     /// For a cache miss, verify the old closure from an authenticated
@@ -436,7 +450,7 @@ fn entries(
             offset,
             base,
             data,
-            crc: crc32::crc32(packed),
+            crc: if section.crc { crc32::crc32(packed) } else { 0 },
         };
         push_in(admission, &mut entries, item)?;
     }
@@ -699,7 +713,8 @@ impl Tip<'_> {
         hash: &impl Fn(Format, &[u8]) -> Id,
     ) -> Result<SnapshotIndex, Error> {
         let mut limits = Limits::default();
-        let objects = self.verify_section(admission, section, tip, hash, None, &mut limits)?;
+        let objects =
+            self.verify_section(admission, section.private(), tip, hash, None, &mut limits)?;
         Self::collect_index(admission, tip, limits, objects)
     }
 
@@ -759,7 +774,7 @@ impl Tip<'_> {
         let mut limits = index.limits;
         let objects = self.verify_section(
             admission,
-            extra,
+            extra.private(),
             new,
             hash,
             Some((index, base)),
@@ -889,6 +904,7 @@ impl Tip<'_> {
                 .get(12..pack.len() - self.format.width())
                 .ok_or(Error::Framing)?,
             count,
+            crc: true,
         })
     }
 

@@ -15,9 +15,7 @@ pub struct Verified<'a, H> {
     branch: Tip<'a>,
     pack: &'a [u8],
     hash: H,
-    tip: Id,
     objects: Vec<Object>,
-    limits: Limits,
 }
 
 impl<H: Fn(Format, &[u8]) -> Id> Verified<'_, H> {
@@ -28,13 +26,6 @@ impl<H: Fn(Format, &[u8]) -> Id> Verified<'_, H> {
     pub fn encode_index(&self, admission: &impl Reservations) -> Result<Vec<u8>, Error> {
         self.branch
             .encode_index(admission, self.pack, &self.hash, &self.objects)
-    }
-
-    pub fn into_snapshot_index(
-        self,
-        admission: &impl Reservations,
-    ) -> Result<SnapshotIndex, Error> {
-        Tip::collect_index(admission, self.tip, self.limits, self.objects)
     }
 }
 
@@ -49,6 +40,38 @@ impl<'a> Tip<'a> {
         workers: &impl Workers,
     ) -> Result<Verified<'a, H>, Error> {
         let section = self.section(pack, &hash)?;
+        let (_, objects, _) =
+            self.resolve_complete(admission, section, pack.len(), &hash, workers)?;
+        Ok(Verified {
+            branch: self,
+            pack,
+            hash,
+            objects,
+        })
+    }
+
+    /// Verify the same closure without computing CRCs for Git's v2 index.
+    pub fn snapshot_index_with(
+        self,
+        admission: &(impl Reservations + Sync),
+        pack: &[u8],
+        hash: impl Fn(Format, &[u8]) -> Id + Sync,
+        workers: &impl Workers,
+    ) -> Result<SnapshotIndex, Error> {
+        let section = self.section(pack, &hash)?.private();
+        let (tip, objects, limits) =
+            self.resolve_complete(admission, section, pack.len(), &hash, workers)?;
+        Self::collect_index(admission, tip, limits, objects)
+    }
+
+    fn resolve_complete(
+        self,
+        admission: &(impl Reservations + Sync),
+        section: Section<'_>,
+        size: usize,
+        hash: &(impl Fn(Format, &[u8]) -> Id + Sync),
+        workers: &impl Workers,
+    ) -> Result<(Id, Vec<Object>, Limits), Error> {
         let tip = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
         let mut limits = Limits::default();
         let mut graph = graph::Graph::default();
@@ -56,23 +79,16 @@ impl<'a> Tip<'a> {
             admission,
             self.format,
             section,
-            &hash,
+            hash,
             Some(&mut graph),
             None,
             &mut limits,
         )?;
-        let blobs_done = resolver.blobs(&entries, workers, workers.parallelism(pack.len()))?;
+        let blobs_done = resolver.blobs(&entries, workers, workers.parallelism(size))?;
         let objects = resolver.finish(&entries, None, &mut limits, blobs_done)?;
         limits.links = graph.link_count();
         graph.check(admission, tip, None)?;
-        Ok(Verified {
-            branch: self,
-            pack,
-            hash,
-            tip,
-            objects,
-            limits,
-        })
+        Ok((tip, objects, limits))
     }
 }
 
@@ -324,9 +340,20 @@ mod tests {
         assert_eq!(checked.objects().len(), 5);
         assert_eq!(checked.encode_index(&a).unwrap(), expected);
         let serial = TIP.snapshot_index(&a, &input, digest).unwrap();
-        let parallel = checked.into_snapshot_index(&a).unwrap();
+        let private = |a: &Alloc| TIP.snapshot_index_with(a, &input, digest, &workers);
         let encode = |index: SnapshotIndex| index.encode(&a, &[7; 32], |_| [8; 32]).unwrap();
-        assert_eq!(encode(serial), encode(parallel));
+        let expected_index = encode(serial);
+        workers.jobs.set(0);
+        assert_eq!(expected_index, encode(private(&a).unwrap()));
+        assert_eq!(workers.jobs.get(), 2);
+        let success = (0..128).find(|&n| match private(&Alloc::new(n)) {
+            Err(Error::Allocation) => false,
+            result => {
+                assert_eq!(encode(result.unwrap()), expected_index);
+                true
+            }
+        });
+        assert!(success.is_some_and(|n| n > 0));
         let success = (0..128).find(|&n| match verify(&Alloc::new(n)) {
             Err(Error::Allocation) => false,
             result => {

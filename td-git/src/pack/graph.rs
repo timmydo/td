@@ -18,6 +18,44 @@ enum State {
     Done,
 }
 
+// Bound repeated lookups into large, ID-sorted closures. A shared
+// prefix still costs at most a binary search of the full table.
+struct Fanout(Vec<u32>);
+impl Fanout {
+    fn prefix(id: &Id) -> Result<usize, Error> {
+        Ok(usize::from(u16::from_be_bytes(
+            *id.as_bytes().first_chunk().ok_or(Error::Missing)?,
+        )))
+    }
+    fn new(admission: &impl Reservations, nodes: &[Node]) -> Result<Self, Error> {
+        if nodes.len() < 4096 {
+            return Ok(Self(Vec::new()));
+        }
+        let mut ends = td_alloc::filled_vec(admission, (1 << 16) + 1, 0u32)?;
+        for node in nodes {
+            *ends
+                .get_mut(Self::prefix(&node.id)? + 1)
+                .ok_or(Error::Missing)? += 1;
+        }
+        let mut total = 0;
+        for end in &mut ends {
+            total += *end;
+            *end = total;
+        }
+        Ok(Self(ends))
+    }
+    fn range(&self, id: &Id, len: usize) -> Result<Range<usize>, Error> {
+        if self.0.is_empty() {
+            return Ok(0..len);
+        }
+        let start = Self::prefix(id)?;
+        let [lo, hi] = self.0.get(start..start + 2).ok_or(Error::Missing)? else {
+            return Err(Error::Missing);
+        };
+        Ok(*lo as usize..*hi as usize)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Graph {
     prior_links: usize,
@@ -87,11 +125,15 @@ impl Graph {
         Ok(())
     }
 
-    fn find(&self, link: Link) -> Result<usize, Error> {
-        let i = self
-            .nodes
-            .binary_search_by_key(&link.id, |n| n.id)
-            .map_err(|_| Error::Missing)?;
+    fn find(&self, link: Link, fanout: &Fanout) -> Result<usize, Error> {
+        let range = fanout.range(&link.id, self.nodes.len())?;
+        let i = range.start
+            + self
+                .nodes
+                .get(range)
+                .ok_or(Error::Missing)?
+                .binary_search_by_key(&link.id, |n| n.id)
+                .map_err(|_| Error::Missing)?;
         if self.nodes.get(i).ok_or(Error::Missing)?.kind != link.kind {
             return Err(Error::WrongKind);
         }
@@ -110,11 +152,15 @@ impl Graph {
     ) -> Result<(), Error> {
         let mut reached = prior.is_none();
         self.nodes.sort_unstable_by_key(|n| n.id);
+        let fanout = Fanout::new(admission, &self.nodes)?;
         let root = self
-            .find(Link {
-                kind: Kind::Commit,
-                id: tip,
-            })
+            .find(
+                Link {
+                    kind: Kind::Commit,
+                    id: tip,
+                },
+                &fanout,
+            )
             .map_err(|_| Error::Tip)?;
         let mut stack = Vec::new();
         push_in(admission, &mut stack, root)?;
@@ -138,7 +184,7 @@ impl Graph {
                     continue;
                 }
             }
-            let target = self.find(link)?;
+            let target = self.find(link, &fanout)?;
             match self.nodes.get(target).ok_or(Error::Missing)?.state {
                 State::Done => {}
                 State::Visiting => return Err(Error::Cycle),
@@ -165,6 +211,48 @@ mod tests {
 
     fn id(n: u8) -> Id {
         Id::Sha1([n; 20])
+    }
+
+    #[test]
+    fn narrow_large_closures_by_id_prefix_but_compare_full_ids() {
+        let make = |prefix: u16, suffix: u8| {
+            let mut bytes = [suffix; 20];
+            *bytes.first_chunk_mut().unwrap() = prefix.to_be_bytes();
+            Id::Sha1(bytes)
+        };
+        let a = Alloc::UNLIMITED;
+        let root = make(65535, 1);
+        let tree = make(65535, 2);
+        let commit = format!("tree {tree}\nauthor T <a> 1 +0000\ncommitter T <a> 2 +0000\n\n");
+        let build = |extra: Id| {
+            let mut graph = Graph::default();
+            let mut body = Vec::new();
+            for n in 0..4094 {
+                let id = make((4093 - n) * 2, 1);
+                graph.record(&a, Format::Sha1, id, Kind::Blob, &[]).unwrap();
+                body.extend_from_slice(format!("100644 {n:04}\0").as_bytes());
+                body.extend_from_slice(id.as_bytes());
+            }
+            body.extend_from_slice(b"100644 extra\0");
+            body.extend_from_slice(extra.as_bytes());
+            graph
+                .record(&a, Format::Sha1, tree, Kind::Tree, &body)
+                .unwrap();
+            graph
+                .record(&a, Format::Sha1, root, Kind::Commit, commit.as_bytes())
+                .unwrap();
+            graph
+        };
+        let valid = make(0, 1);
+        assert_eq!(build(valid).check(&a, root, None), Ok(()));
+        assert_eq!(
+            build(valid).check(&Alloc::new(0), root, None),
+            Err(Error::Allocation)
+        );
+        for missing in [make(1, 1), make(65535, 3)] {
+            assert_eq!(build(missing).check(&a, root, None), Err(Error::Missing));
+        }
+        assert_eq!(build(tree).check(&a, root, None), Err(Error::WrongKind));
     }
 
     fn check(a: &Alloc, root: &[u8], extra: &[(Kind, u8, &[u8])]) -> Result<(), Error> {

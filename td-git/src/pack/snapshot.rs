@@ -5,6 +5,7 @@ const MAGIC: &[u8; 8] = b"tdgit\0\0\x02";
 const HEADER: usize = MAGIC.len() + 32 + 3 * 4 + 8;
 const CHECKSUM: usize = 32;
 
+#[derive(Clone, Copy)]
 pub(super) struct Record {
     pub(super) id: Id,
     pub(super) kind: Kind,
@@ -127,7 +128,10 @@ impl<'a> View<'a> {
         let size = self.format.width() + 5;
         let pos = i.checked_mul(size).ok_or(Error::Index)?;
         let end = pos.checked_add(size).ok_or(Error::Index)?;
-        let mut input = self.records.get(pos..end).ok_or(Error::Index)?;
+        self.parse(self.records.get(pos..end).ok_or(Error::Index)?)
+    }
+
+    fn parse(&self, mut input: &[u8]) -> Result<Record, Error> {
         let id = Id::read(self.format, &mut input)?;
         let kind = match byte(&mut input)? {
             1 => Kind::Commit,
@@ -189,29 +193,38 @@ impl SnapshotIndex {
         // Both lists are sorted by ID. Old offsets precede every new
         // offset, so only the new entries need a physical sort.
         let mut records = with_capacity_in(admission, self.records.len() + objects.len())?;
-        let mut moved = with_capacity_in(admission, self.records.len())?;
+        let mut moved = td_alloc::filled_vec(admission, self.records.len(), 0u32)?;
         let mut added = with_capacity_in(admission, objects.len())?;
-        let mut old = self.records.drain(..).peekable();
+        let mut old = self.records.as_slice();
+        let mut shifts = moved.as_mut_slice();
+        // A binary search in the pack takes at most 19 comparisons.
+        // Keep a linear scan when many objects arrive together.
+        let sparse = objects.len().saturating_mul(20) < old.len();
         for object in objects {
-            while old.peek().is_some_and(|r| r.id < object.id) {
-                push_in(admission, &mut moved, records.len() as u32)?;
-                push_in(admission, &mut records, old.next().ok_or(Error::Index)?)?;
-            }
+            let n = if sparse {
+                old.partition_point(|r| r.id < object.id)
+            } else {
+                old.iter().take_while(|r| r.id < object.id).count()
+            };
+            let (batch, rest) = old.split_at_checked(n).ok_or(Error::Index)?;
+            let (shift, later) = shifts.split_at_mut_checked(n).ok_or(Error::Index)?;
+            shift.fill(added.len() as u32);
+            shifts = later;
+            extend_from_slice_in(admission, &mut records, batch)?;
+            old = rest;
             let Object {
                 id, kind, offset, ..
             } = object;
             push_in(admission, &mut added, (offset as u32, records.len() as u32))?;
             push_in(admission, &mut records, Record { id, kind, offset })?;
         }
-        for r in old {
-            push_in(admission, &mut moved, records.len() as u32)?;
-            push_in(admission, &mut records, r)?;
-        }
+        shifts.fill(added.len() as u32);
+        extend_from_slice_in(admission, &mut records, old)?;
+        td_alloc::reserve_vec_exact(admission, &mut self.order, added.len())?;
         for i in &mut self.order {
-            *i = *moved.get(*i as usize).ok_or(Error::Index)?;
+            *i += *moved.get(*i as usize).ok_or(Error::Index)?;
         }
         added.sort_unstable();
-        td_alloc::reserve_vec_exact(admission, &mut self.order, added.len())?;
         for (_, i) in added {
             push_in(admission, &mut self.order, i)?;
         }
@@ -270,8 +283,8 @@ impl SnapshotIndex {
     ) -> Result<Self, Error> {
         let view = View::open(tip, count, end, digest, data, hash)?;
         let mut records = with_capacity_in::<Record>(admission, count)?;
-        for i in 0..count {
-            let r = view.record(i)?;
+        for input in view.records.chunks_exact(view.format.width() + 5) {
+            let r = view.parse(input)?;
             if records.last().is_some_and(|prev| prev.id >= r.id) {
                 return Err(Error::Index);
             }
@@ -361,5 +374,42 @@ impl SnapshotIndex {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use td_alloc::Alloc;
+
+    #[test]
+    fn dense_and_sparse_updates_preserve_both_index_orders() {
+        let a = Alloc::UNLIMITED;
+        let tip = Id::Sha1([0; 20]);
+        let collect = |objects| Tip::collect_index(&a, tip, Limits::default(), objects).unwrap();
+        let encode = |index: SnapshotIndex| index.encode(&a, &[0; 32], |_| [0; 32]).unwrap();
+        let object = |n, offset| Object {
+            id: Id::Sha1([n; 20]),
+            kind: Kind::Blob,
+            offset,
+            size: 0,
+            depth: 0,
+            crc: 0,
+        };
+        let old = || (0..127u8).map(|n| object(n * 2 + 1, 140 - usize::from(n)));
+        for step in [1, 43] {
+            let extra = || {
+                (0..127u8)
+                    .step_by(step)
+                    .map(|n| object(n * 2, 300 - usize::from(n)))
+                    .chain([object(254, 173), object(255, 172)])
+            };
+            let mut merged = collect(old().collect());
+            merged.include(&a, extra().collect()).unwrap();
+            let mut all: Vec<_> = old().chain(extra()).collect();
+            all.sort_unstable_by_key(|r| r.id);
+            assert_eq!(encode(merged), encode(collect(all)));
+        }
     }
 }

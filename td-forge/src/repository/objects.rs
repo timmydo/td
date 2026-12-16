@@ -16,8 +16,7 @@ fn verify_root(
     workers: &impl Workers,
 ) -> Result<pack::SnapshotIndex, pack::Error> {
     timed("verify-root", || {
-        tip.verify_with(admission, bytes, hash, workers)?
-            .into_snapshot_index(admission)
+        tip.snapshot_index_with(admission, bytes, hash, workers)
     })
 }
 
