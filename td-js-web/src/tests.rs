@@ -1258,6 +1258,7 @@ mod style;
 mod sweep;
 mod tasks;
 mod url;
+mod workers;
 
 mod fetch;
 

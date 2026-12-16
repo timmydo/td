@@ -10,6 +10,7 @@ struct Watch {
     suspended: usize,
     finished: usize,
     stop_at_yield: bool,
+    expire: bool,
     stop: bool,
     lines: usize,
     ms: Cell<u64>,
@@ -53,7 +54,7 @@ impl Host for Watch {
         self.ms.get()
     }
     fn deadline(&self) -> Option<u64> {
-        None
+        (self.expire && self.active.is_some()).then_some(0)
     }
     fn cancelled(&self) -> bool {
         if let Some(start) = self.active {
@@ -182,4 +183,33 @@ fn task_start_is_visible_while_a_native_callback_holds_the_slice() {
     assert_eq!(h.lines, 1);
     assert_eq!(h.ms.get(), SLOW_TASK_MS);
     assert_eq!((h.started, h.suspended, h.finished), (1, 0, 1));
+}
+
+#[test]
+fn worker_intervals_cover_setup_and_deadline() {
+    let b = Budget::new(32 << 20).unwrap();
+    let mut h = Watch::default();
+    let mut p = Session::prepare_scripts(
+        "<script>new Worker('x');new Worker('x')</script>",
+        &b,
+        &mut h,
+        false,
+        "https://a.example/",
+    )
+    .unwrap()
+    .unwrap();
+    assert!(p
+        .enable_workers(&[WorkerScript {
+            url: "https://a.example/x",
+            source: "1"
+        }])
+        .unwrap());
+    let mut s = p.start(options(), &mut h).unwrap();
+    let n = h.finished;
+    assert!(s.run_worker_slice(&mut h).unwrap());
+    assert_eq!((h.started, h.finished), (n + 1, n + 1));
+    h.expire = true;
+    assert_eq!(s.run_worker_slice(&mut h), Err(Termination::Deadline));
+    assert!(!s.worker_pending());
+    assert_eq!((h.started, h.finished), (n + 2, n + 2));
 }

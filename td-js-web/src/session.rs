@@ -3,7 +3,7 @@
 use super::{
     dom,
     script::{classify, trim, Kind, Policy},
-    Control, KeyEvent, Page, PageHost, Task,
+    workers, Control, KeyEvent, Page, PageHost, Task, WorkerScript,
 };
 use td_alloc::{Budget, BudgetString, BudgetVec};
 use td_html::{
@@ -51,9 +51,25 @@ pub struct Prepared {
     images: bool,
     fonts: bool,
     inline_imports: bool,
+    workers: Option<workers::Pool>,
+    has_policy: bool,
 }
 
 impl Prepared {
+    /// Grant a fixed catalog of host-admitted classic worker scripts.
+    /// Requires a matching HTTPS document and no CSP. No network
+    /// request is made. A refusal leaves any prior grant intact.
+    pub fn enable_workers(&mut self, scripts: &[WorkerScript<'_>]) -> Result<bool, Termination> {
+        let Some(address) = self.address.as_deref() else {
+            return Ok(false);
+        };
+        if self.has_policy || self.workers.is_some() {
+            return Ok(false);
+        }
+        self.workers = workers::Pool::grant(self.doc.budget(), address, scripts)?;
+        Ok(self.workers.is_some())
+    }
+
     /// Whether the policy-aware host may request stylesheets on the
     /// document's HTTPS origin. The host must check every hop.
     pub fn stylesheet_requests(&self) -> bool {
@@ -412,6 +428,7 @@ impl Session {
         }
         let mut meta = Policy::new(script)?;
         let mut has_base = false;
+        let mut has_policy = header.is_some();
         for (_, node) in dom::descendants(&doc, doc.root()) {
             dom::check(host)?;
             let Some(e) = node.element().filter(|e| e.namespace == Namespace::Html) else {
@@ -420,9 +437,11 @@ impl Session {
             if e.name.as_str() == "meta"
                 && e.attribute("http-equiv")
                     .is_some_and(|s| trim(s).eq_ignore_ascii_case("content-security-policy"))
-                && (digest.is_none() || !meta.meta(e.attribute("content").unwrap_or_default()))
             {
-                return Ok(None);
+                has_policy = true;
+                if digest.is_none() || !meta.meta(e.attribute("content").unwrap_or_default()) {
+                    return Ok(None);
+                }
             }
             has_base |= e.name.as_str() == "base";
         }
@@ -532,6 +551,8 @@ impl Session {
             doc.hide_nonces()?;
         }
         Ok(Some(Prepared {
+            workers: None,
+            has_policy,
             strings: policies.iter().flatten().all(|p| p.strings()),
             connect: policies.iter().flatten().all(|p| p.connect()),
             styles: digest.is_some() && external && policies.iter().flatten().all(|p| p.styles()),
@@ -567,12 +588,16 @@ impl Session {
             doc,
             limits,
             sources,
+            mut workers,
             address,
             document_cookie,
             strings,
             connect,
             ..
         } = page;
+        if let Some(pool) = &mut workers {
+            pool.configure(options);
+        }
         let fetch = fetch.filter(|_| connect);
         let mut session = Session {
             page: Page::new_inner(
@@ -582,6 +607,7 @@ impl Session {
                 host,
                 super::Grants {
                     storage,
+                    workers,
                     fetch,
                     document_cookie,
                     address,
@@ -654,6 +680,7 @@ impl Session {
 
     pub(super) fn stop(&mut self, reason: Termination) -> Termination {
         self.page.dom.fetch = None;
+        self.page.dom.workers = None;
         *self.page.stopped.get_or_insert(reason)
     }
 
@@ -821,6 +848,32 @@ impl Session {
             return Err(self.stop(Fault::Corrupt.into()));
         }
         Ok(self.page.default_prevented())
+    }
+
+    /// Whether a worker or one of its replies can make progress.
+    pub fn worker_pending(&self) -> bool {
+        self.page
+            .dom
+            .workers
+            .as_ref()
+            .is_some_and(workers::Pool::pending)
+    }
+
+    /// Run one worker slice or deliver one reply as a complete page task.
+    pub fn run_worker_slice(&mut self, host: &mut dyn PageHost) -> Result<bool, Termination> {
+        if let Some(t) = self.page.stopped {
+            return Err(t);
+        }
+        if !self.worker_pending() {
+            return Ok(false);
+        }
+        dom::check(host).map_err(|t| self.stop(t))?;
+        let pool = self.page.dom.workers.as_mut().ok_or(Fault::Corrupt)?;
+        if let Some((id, wire)) = pool.step(host, SLICE).map_err(|t| self.stop(t))? {
+            let out = self.page.step(host, Task::Worker(id, &wire), SLICE)?;
+            self.dispatched(host, out)?;
+        }
+        Ok(true)
     }
 
     /// Earliest absolute deadline on the session's monotonic millisecond clock.

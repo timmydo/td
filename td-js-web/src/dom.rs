@@ -39,6 +39,7 @@ pub(super) struct Dom {
     pub document_cookie: bool,
     pub history: Option<super::history::History>,
     pub address: Option<BudgetString>,
+    pub workers: Option<super::workers::Pool>,
     pub fetch: Option<super::fetch::Queue>,
 }
 
@@ -173,6 +174,7 @@ impl Dom {
             strings: true,
             dynamic_import: false,
             fetch: None,
+            workers: None,
             document_cookie: false,
             history: None,
             address: None,
@@ -493,6 +495,13 @@ impl Host for Environment<'_> {
         dom.trim();
         let op = call.text(0)?;
         let is = |name: &[u8]| op.same(StrView::Latin1(name));
+        if is(b"worker") {
+            return dom
+                .workers
+                .as_mut()
+                .ok_or(Termination::Fault(Fault::Corrupt))?
+                .binding(self.host, call);
+        }
         if is(b"dataKind") {
             return Ok(call.data_kind(1)?.map_or(Reply::Null, Reply::Text));
         }

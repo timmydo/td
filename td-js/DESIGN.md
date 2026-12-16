@@ -2130,8 +2130,9 @@ subtracts the request upload from the maximum reply size.
 ### Timing
 
 `Date.now` and `performance.now` are coarsened to 1 ms. There is no
-`SharedArrayBuffer`, no `Atomics.wait` and, at first, no worker, so a
-page has no finer clock to build.
+`SharedArrayBuffer` or `Atomics.wait`. The opt-in dedicated workers in
+td-js-web run cooperatively on the content thread, sharing no JS heap
+or memory and exposing no higher resolution clock.
 
 ### Content Security Policy
 

@@ -1,5 +1,5 @@
 // Closed over the binding, before any page code runs.
-((native, root) => {
+((native, root, codec) => {
     "use strict";
     const window = globalThis, create = Object.create, stringify = String;
     const apply = Reflect.apply, BadReceiver = TypeError, Invalid = SyntaxError;
@@ -1336,6 +1336,12 @@
         constant(object,"BUBBLING_PHASE",3);
     }
 
+    function dataRecord(x) {
+        return x!==performance && !apply(weakGet,states,[x]) && !apply(weakGet,events,[x]) &&
+               !apply(weakGet,observerStates,[x]) && !apply(weakGet,boxes,[x]) &&
+               apply(weakGet,listLengths,[x])===undefined;
+    }
+
     // An independent graph for structuredClone and same-document history.
     const cloneData=(()=>{
         const keys=Object.keys, prototype=Object.getPrototypeOf, plain=Object.prototype;
@@ -1401,10 +1407,7 @@
                         if(kind==="array") {
                             out=[];
                             out.length=x.length;
-                        } else if(kind==="record" && x!==performance &&
-                                  !apply(weakGet,states,[x]) && !apply(weakGet,events,[x]) &&
-                                  !apply(weakGet,observerStates,[x]) && !apply(weakGet,boxes,[x]) &&
-                                  apply(weakGet,listLengths,[x])===undefined &&
+                        } else if(kind==="record" && dataRecord(x) &&
                                   (prototype(x)===plain || prototype(x)===null)) out={};
                         else refuse();
                         list=keys(x);
@@ -1626,7 +1629,63 @@
         return e.cancelled;
     }
 
+    let workerReply;
+    if(codec) {
+        const ids=new WeakMap(), targets=new Table();
+        function workerId(object) {
+            const id=apply(weakGet,ids,[object]);
+            if(id===undefined) throw new BadReceiver("Illegal invocation");
+            return id;
+        }
+        class Worker {
+            constructor(url,options=undefined) {
+                if(!arguments.length)
+                    throw new BadReceiver("Expected a worker URL");
+                const specifier=string(url);
+                if(options!=null && typeof options!=="object" && typeof options!=="function")
+                    throw new BadReceiver("Expected worker options");
+                const mode=options==null?undefined:options.type;
+                if(mode!==undefined && string(mode)!=="classic")
+                    throw new BadReceiver("Unsupported worker type");
+                const address=native("url","join",specifier,native("baseURI"));
+                const id=address===null?null:native("worker","start",address);
+                if(id===null) {
+                    const e=new Failure("Worker not admitted");
+                    define(e,"name",{__proto__:null,value:"SecurityError",configurable:true});
+                    throw e;
+                }
+                register(this,null,Worker);
+                apply(weakSet,ids,[this,id]);
+                apply(put,targets,[id,this]);
+            }
+            postMessage(value,transfer=undefined) {
+                const id=workerId(this);
+                if(!arguments.length) throw new BadReceiver("Expected a message");
+                native("worker","post",id,codec.encode(value,transfer,dataRecord));
+            }
+            terminate() {
+                const id=workerId(this);
+                native("worker","terminate",id);
+                apply(erase,targets,[id]);
+            }
+        }
+        setPrototype(Worker.prototype,EventTarget.prototype);
+        setPrototype(Worker,EventTarget);
+        handlerProperty(Worker.prototype,Worker,"message");
+        handlerProperty(Worker.prototype,Worker,"error");
+        define(window,"Worker",{value:Worker,writable:true,configurable:true});
+        workerReply=(id,wire)=>{
+            if(wire===1) {apply(erase,targets,[id]);return false;}
+            const target=apply(get,targets,[id]);
+            const message=typeof wire==="string";
+            const event=new Event(message?"message":"error");
+            if(message) constant(event,"data",codec.decode(wire));
+            else apply(erase,targets,[id]);
+            return dispatch(target,event,true);
+        };
+    }
     return (type,id,payload,code,flags)=>{
+        if(type==="worker") return workerReply(id,payload);
         if(type==="fragment" || type==="traverse") return moveHistory(type,id);
         if(type==="timer") return fireTimer();
         if(type==="sweep") return collect();

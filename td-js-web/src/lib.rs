@@ -33,9 +33,11 @@ pub mod script;
 mod session;
 mod storage;
 mod url;
+mod workers;
 pub use session::{ImportRequest, Prepared, Session};
 pub use storage::{Storage, StoredSession};
 pub use url::escaped_fragment;
+pub use workers::WorkerScript;
 #[cfg(test)]
 mod tests;
 
@@ -60,6 +62,7 @@ pub enum TaskPhase {
 #[derive(Default)]
 struct Grants<'a> {
     storage: bool,
+    workers: Option<workers::Pool>,
     fetch: Option<&'a Budget>,
     document_cookie: bool,
     address: Option<td_alloc::BudgetString>,
@@ -85,12 +88,21 @@ enum Task<'a> {
     Key(NodeId, KeyEvent<'a>),
     Input(NodeId, Option<&'a str>),
     Timer,
+    Worker(usize, &'a workers::Delivery),
     Cleanup,
     Reply(&'a [Argument<'a>]),
     Resume,
 }
 
 const SETUP: &[u8] = include_bytes!("platform.js");
+const WITH_WORKERS: &[u8] = concat!(
+    "((native,root)=>(",
+    include_str!("platform.js"),
+    ")(native,root,(",
+    include_str!("codec.js"),
+    ")(native)))"
+)
+.as_bytes();
 // Pass the private Blob operations directly between the trusted
 // installers, without ever publishing them on a page-visible object.
 const WITH_FETCH: &[u8] = concat!(
@@ -107,12 +119,21 @@ fn install(
     env: &mut Environment<'_>,
     program: &[u8],
 ) -> Result<(), Termination> {
+    let root = Argument::Number(env.dom.tree.root().index() as f64);
+    bootstrap(engine, env, program, root)
+}
+
+fn bootstrap(
+    engine: &mut Engine,
+    env: &mut dyn td_js::Host,
+    program: &[u8],
+    arg: Argument<'_>,
+) -> Result<(), Termination> {
     if engine.run_script(env, program, u64::MAX)? != Outcome::Normal {
         return Err(Fault::Corrupt.into());
     }
     let init = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
-    let root = Argument::Number(env.dom.tree.root().index() as f64);
-    if engine.run_callback(env, &init, &[Argument::Binding, root], u64::MAX)? != Outcome::Normal {
+    if engine.run_callback(env, &init, &[Argument::Binding, arg], u64::MAX)? != Outcome::Normal {
         return Err(Fault::Corrupt.into());
     }
     engine.release_callback(init)
@@ -145,6 +166,12 @@ impl Page {
         }
         dom.document_cookie = grants.document_cookie;
         dom.address = grants.address;
+        dom.workers = grants.workers;
+        let setup = if dom.workers.is_some() {
+            WITH_WORKERS
+        } else {
+            SETUP
+        };
         if let Some(url) = dom.address.as_ref().filter(|_| host.has_history()) {
             dom.history = Some(history::History::new(host, url)?);
         }
@@ -165,7 +192,7 @@ impl Page {
             None
         };
         install(&mut engine, &mut env, include_bytes!("url.js"))?;
-        install(&mut engine, &mut env, SETUP)?;
+        install(&mut engine, &mut env, setup)?;
         let dispatch = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
         Ok(Self {
             engine,
@@ -283,6 +310,16 @@ impl Page {
                     .engine
                     .run_cleanup(&mut env, fuel)?
                     .unwrap_or(Outcome::Normal)),
+                Task::Worker(id, wire) => self.engine.run_callback(
+                    &mut env,
+                    &self.dispatch,
+                    &[
+                        Argument::Text("worker"),
+                        Argument::Number(id as f64),
+                        wire.argument(),
+                    ],
+                    fuel,
+                ),
                 Task::Timer => self.engine.run_callback(
                     &mut env,
                     &self.dispatch,
@@ -332,6 +369,7 @@ impl Page {
         self.stopped = result.err();
         if self.stopped.is_some() {
             self.dom.fetch = None;
+            self.dom.workers = None;
             self.dom.discard_sweep();
         }
         if starting || active {

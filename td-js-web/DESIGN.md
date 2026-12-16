@@ -568,6 +568,62 @@ was replaced with Object.prototype or null may copy as a record.
 Only enumerable fields copy, never its private state. Dropping
 the last copy releases its graph to ordinary GC.
 
+## Dedicated workers
+
+`Prepared::enable_workers` grants a closed catalog of one to eight
+classic scripts, at most 512 KiB of UTF-8 source together. The
+embedding admits the bytes, origin, script type, encoding and policy
+before granting the catalog. Each address must be canonical HTTPS
+on the document origin. A document without an address, any supplied
+CSP or a meta policy, ambiguous duplicate addresses and a second
+grant are refused. Worker policy directives are unsupported. No
+browser grant or network loader is implied.
+
+With the grant, `new Worker(url)` resolves against the live base and
+requires an exact catalog match. A refused address throws SecurityError.
+Only the classic type is accepted. The page may start four workers
+over its lifetime. Each runs in a fresh td-js engine with an 8 MiB
+child budget of the script budget, and its own hash key, globals,
+heap, GC, jobs and fuel. Catalog and queues share the page budget.
+The worker receives self, onmessage, postMessage and close on top
+of ECMAScript with string compilation disabled. It has no DOM, fetch,
+storage, imports, timer or nested worker bindings. It sees the host
+clocks and random bits with the usual clock resolution and UTC dates.
+
+`Session` and `StoredSession` expose `worker_pending` and
+`run_worker_slice`. The caller interleaves these turns with input,
+timers and other work on the content thread. A turn selects the
+next runnable slot round-robin and delivers one queued reply as an
+ordinary page task or runs one 50,000-unit worker slice. Outbound
+messages can be delivered between slices. A worker drains jobs for
+one task before taking its next message. Each worker slice, including
+the first one's setup, reports Started and Finished as a separate
+content-thread interval. Native callbacks and compilation have the
+engine's usual limits on suspension. A deadline or host cancellation
+stops the session and drops all workers. The host must support stop
+checks within a running slice.
+
+Worker is an EventTarget with onmessage and onerror. Page listeners
+receive trusted Events with a read-only data field for messages.
+The worker's onmessage receives a record with type, target and data.
+There are no MessagePorts or transfer arguments. Each postMessage
+snapshots primitives except symbols, plain records and arrays. It
+preserves cycles, aliases, sparse indices and own enumerable string
+fields as in “Cloning data”. Only a private JSON representation of
+this graph crosses the heap boundary. The encoder limits visits to
+4,096 and strings and keys together to 262,144 UTF-16 units. Each
+direction holds at most 32 FIFO messages and 1 MiB per worker,
+at most 256 KiB per encoded message. Unsupported data and transfers
+throw DataCloneError. Queue and wire limits throw RangeError.
+
+`terminate()` discards the realm and queues immediately. Worker
+`close()` ends execution immediately and preserves pending replies.
+An uncaught worker exception or worker allocation failure ends that
+worker with a generic error event after earlier replies. No source,
+stack or exception value crosses the boundary. Close or error delivery
+releases the page's strong reference to the Worker object. A page
+allocation failure retains the ordinary session termination rules.
+
 ## The binding
 
 Only fixed setup programs, compiled before page code, receive the

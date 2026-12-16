@@ -372,6 +372,19 @@ impl StoredSession {
         self.inner.change(&mut access, target)
     }
 
+    pub fn worker_pending(&self) -> bool {
+        self.inner.worker_pending()
+    }
+
+    pub fn run_worker_slice(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn PageHost,
+    ) -> Result<bool, Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.run_worker_slice(&mut access)
+    }
+
     pub fn run_due_timer(
         &mut self,
         storage: &mut Storage,
