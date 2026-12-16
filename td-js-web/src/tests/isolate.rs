@@ -35,7 +35,18 @@ impl Peer for Window<'_> {
     }
 }
 thread_local! {
-    static SITE:RefCell<Child>=RefCell::new(Child::new(&Budget::new(128<<20).unwrap()).unwrap());
+    static SITE_BUDGET: Budget = Budget::new(128 << 20).unwrap();
+    static SITE: RefCell<Child> = SITE_BUDGET.with(|b| RefCell::new(Child::new(b).unwrap()));
+}
+pub(super) fn site_bytes() -> usize {
+    SITE_BUDGET.with(Budget::used)
+}
+pub(super) fn empty_site_bytes() -> usize {
+    // Prime the child realm vector, whose capacity survives release.
+    const KEY: u64 = 0x5741524d;
+    drop(begin(KEY, "<script>0</script>"));
+    release(KEY);
+    site_bytes()
 }
 pub(super) fn relay(key: u64, req: &[u8], service: &mut Service<'_>) -> Option<Buffer<u8>> {
     let b = Budget::new(32 << 20).ok()?;

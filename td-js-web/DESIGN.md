@@ -1201,6 +1201,31 @@ and key transfers charge fuel and check cancellation. The heap's
 full mark and sweep runs synchronously as for allocation retries.
 Any stop during this process closes the page.
 
+### Sustained interaction check
+
+The `tests::spa` regression keeps one page open for 80 input, frame
+and click cycles. Each frame replaces 24 custom elements and their
+controls. Its listeners capture both the rows and a transferred
+512 KiB buffer. The run traverses session history, observes mutations
+and checks snapshots while the previous publication is still live.
+It runs locally and through the isolated realm protocol using an
+in-process relay. Both runs require bounded growth in sampled budget
+use even as the transfers alone exceed the realm budget.
+
+To measure 1,024 cycles locally, run
+
+```text
+cargo test --release --frozen --manifest-path td-js-web/Cargo.toml tests::spa::sustained_interaction -- --ignored --nocapture --test-threads=1
+```
+
+The script sample includes the host document and realm at task starts,
+suspensions and finishes. The separate snapshot sample includes
+overlapping publications. These measure charged bytes, with transient
+allocations between samples outside the measurement. The p50 and p95
+times cover each interaction including publication and validation,
+excluding startup, network, layout and painting. They are diagnostic
+only. Animation frames advance on a simulated clock.
+
 ## Mutation observation
 
 The dispatcher sequences MutationObserver delivery on the same

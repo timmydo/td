@@ -1315,6 +1315,7 @@ mod blob;
 mod events;
 mod markup;
 mod observers;
+mod spa;
 mod storage;
 mod style;
 mod sweep;
