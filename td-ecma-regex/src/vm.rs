@@ -183,6 +183,12 @@ impl Program {
     fn node_at(&self, id: usize) -> R<Node> {
         self.nodes.get(id).copied().ok_or(Error::InvalidState)
     }
+    fn exit_possible(&self, next: Pc, text: Text<'_>, at: usize) -> R<bool> {
+        let Some(id) = next else { return Ok(true) };
+        let node = self.node_at(id)?;
+        Ok(assert_anchor(node, text, at).unwrap_or(true))
+    }
+
     fn transition(
         &self,
         text: Text<'_>,
@@ -236,7 +242,9 @@ impl Program {
                     *state = state.jump(node.next);
                     return Ok(true);
                 }
-                if count >= q.min {
+                // An immediate anchor excludes most exit positions.
+                // Never save choices for those, even on a lazy repeat.
+                if count >= q.min && self.exit_possible(node.next, text, state.at)? {
                     let exit = state.jump(node.next);
                     if q.lazy {
                         s.save(State {
@@ -288,12 +296,9 @@ impl Program {
                 };
                 return Ok(true);
             }
-            Op::Begin => (at == 0
-                || flags.has(Flags::MULTILINE) && text.unit(at - 1).is_some_and(line))
-            .then_some(at),
-            Op::End => (at == text.len()
-                || flags.has(Flags::MULTILINE) && text.unit(at).is_some_and(line))
-            .then_some(at),
+            Op::Begin | Op::End => assert_anchor(node, text, at)
+                .ok_or(Error::InvalidState)?
+                .then_some(at),
             Op::Boundary(want) => {
                 let is_word = |reverse| -> R<bool> {
                     let Some((c, _)) = text.read(at, reverse, full) else {
@@ -357,6 +362,15 @@ impl Program {
             Op::Split(..) | Op::Named(_) => return Err(Error::InvalidState),
         };
         Ok(end.is_some_and(|pos| finish(state, node, count, pos)))
+    }
+}
+
+fn assert_anchor(node: Node, text: Text<'_>, at: usize) -> Option<bool> {
+    let multiline = node.flags.has(Flags::MULTILINE);
+    match node.op {
+        Op::Begin => Some(at == 0 || multiline && text.unit(at - 1).is_some_and(line)),
+        Op::End => Some(at == text.len() || multiline && text.unit(at).is_some_and(line)),
+        _ => None,
     }
 }
 

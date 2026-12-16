@@ -223,6 +223,29 @@ impl crate::ModuleLoader for Corpus<'_> {
     }
 }
 
+const SLICE: u64 = 1_000_000;
+const RESUMES: u8 = 63;
+fn finish(
+    e: &mut Engine,
+    host: &mut TestHost,
+    mut out: Outcome,
+    resumes: &mut u8,
+) -> Result<Outcome, Termination> {
+    while out == Outcome::Suspended && *resumes > 0 {
+        *resumes -= 1;
+        out = e.resume(host, SLICE)?;
+    }
+    Ok(out)
+}
+
+fn harness_result(out: Outcome) -> Option<char> {
+    match out {
+        Outcome::Normal => None,
+        Outcome::Suspended => Some('L'),
+        Outcome::Threw => Some('H'),
+    }
+}
+
 fn execute(
     name: &str,
     src: &str,
@@ -300,10 +323,11 @@ fn execute(
     });
     e.install_test262().unwrap();
     let mut host = TestHost {
-        deadline: Some(2048),
+        deadline: Some(16_384),
         imports: true,
         ..TestHost::default()
     };
+    let mut resumes = RESUMES;
     if !meta.has("raw") {
         let done = meta.has("async").then_some("doneprintHandle.js");
         for name in ["assert.js", "sta.js"]
@@ -312,8 +336,9 @@ fn execute(
             .chain(meta.includes.iter().copied())
         {
             let text = &files[&format!("harness/{name}")];
-            if e.run_script(&mut host, text, 1_000_000)? != Outcome::Normal {
-                return Ok('H');
+            let out = e.run_script(&mut host, text, SLICE)?;
+            if let Some(code) = harness_result(finish(&mut e, &mut host, out, &mut resumes)?) {
+                return Ok(code);
             }
         }
     }
@@ -323,13 +348,11 @@ fn execute(
         entry: script.as_bytes(),
     };
     let (mut out, link_error) = if module {
-        e.run_graph(&mut host, &loader, 0, 1_000_000)?
+        e.run_graph(&mut host, &loader, 0, SLICE)?
     } else {
-        (
-            e.run_script(&mut host, script.as_bytes(), 1_000_000)?,
-            false,
-        )
+        (e.run_script(&mut host, script.as_bytes(), SLICE)?, false)
     };
+    out = finish(&mut e, &mut host, out, &mut resumes)?;
     let entry = if module && out == Outcome::Normal && e.result()?.object().is_some() {
         Some(e.heap.root(e.result()?)?)
     } else {
@@ -347,7 +370,8 @@ fn execute(
             from.unwrap_or(0),
             &spec.units().collect::<Vec<_>>(),
         );
-        out = e.run_import(&mut host, &loader, id, 1_000_000)?;
+        out = e.run_import(&mut host, &loader, id, SLICE)?;
+        out = finish(&mut e, &mut host, out, &mut resumes)?;
     }
     if out == Outcome::Normal && e.pending_import()?.is_some() {
         return Ok('L');
@@ -497,6 +521,26 @@ fn pinned_suite() {
         ledger == EXPECTED,
         "{changes} changed expectations or a stale ledger"
     );
+}
+
+#[test]
+fn resumptions_share_one_allowance() {
+    let (_budget, mut e) = engine(Opts::default());
+    let mut host = TestHost::default();
+    let mut resumes = 1;
+    let out = e
+        .run_script(&mut host, b"let x=3;x++;if(x!==4) throw 1", 1)
+        .unwrap();
+    assert_eq!(out, Outcome::Suspended);
+    assert_eq!(
+        finish(&mut e, &mut host, out, &mut resumes),
+        Ok(Outcome::Normal)
+    );
+    let out = e.run_script(&mut host, b"x++;x++;", 1).unwrap();
+    let include = finish(&mut e, &mut host, out, &mut resumes).unwrap();
+    assert_eq!(include, Outcome::Suspended);
+    assert_eq!(harness_result(include), Some('L'));
+    assert_eq!(harness_result(Outcome::Threw), Some('H'));
 }
 
 #[test]

@@ -38,11 +38,13 @@ error during linking, before executing a module body. Dynamic imports
 use the same resolver. Each reply is a separate host task, limited to
 1024 tasks per mode and the original host deadline.
 The syntax and compilation precheck
-and the executing realm get separate 64 MiB budgets. The script gets
-one million fuel units in one slice. Suspension counts as a limit
-even if only final instructions remain after a long native callback.
-The host deadline bounds work even during native callbacks. Worker
-order does not affect the ledger.
+and the executing realm get separate 64 MiB budgets. Each task starts with one
+million fuel. A mode shares up to 63 further million-fuel slices
+across harness scripts, the entry and all imports. Suspension past
+that allowance counts as a limit. This allows exhaustive Unicode
+checks to build subjects of over a million code points in JavaScript.
+An overall deadline of 16,384 host polls bounds work even during
+native callbacks. Worker order does not affect the ledger.
 
 `test262.expected` groups cases by directory. Each space-separated
 token after the path represents one included file in bytewise filename

@@ -36,8 +36,11 @@ empty iteration fails and may backtrack to other choices inside the term.
 
 The matcher keeps three budgeted histories. A choice records the next
 state and lengths of the open group history and capture undo log.
-Failure restores those lengths and capture contents. A successful
-lookaround removes its internal choices. A negative lookaround saves a
+Failure restores those lengths and capture contents. Before saving a
+repeat's exit or trying a lazy continuation, the VM checks any
+immediately following start or end anchor at that position. An
+impossible exit takes no choice storage. A successful lookaround
+removes its internal choices. A negative lookaround saves a
 success continuation before its body and discards it on success of the
 body. Neither pattern depth nor matching depth requires native recursion.
 Every transition, undo step, class test, input comparison in a reference

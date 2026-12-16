@@ -325,3 +325,19 @@ fn arbitrary_syntax_and_input_never_produce_an_internal_error() {
         );
     }
 }
+
+#[test]
+fn mandatory_end_assertion_avoids_per_character_history() {
+    let subject = vec![b'a'; 100_000];
+    let mut scratch = Scratch::new(&Budget::new(4096).unwrap()).unwrap();
+    for pattern in [r"^\p{ASCII}+$", r"^[a-z]+?$", r"$(?<=^a+)"] {
+        let p = compile(pattern, "u").unwrap();
+        assert!(p
+            .find(Text::Latin1(&subject), 0, false, &mut scratch, &mut || true)
+            .unwrap());
+        assert_eq!(scratch.captures()[0].unwrap().end, subject.len());
+    }
+    assert_eq!(matches(r"^a+$", "m", "aaa\nb"), [Some("aaa".into())]);
+    assert_eq!(matches(r"^a+?$", "m", "aaa\nb"), [Some("aaa".into())]);
+    assert_eq!(matches(r"^a+?$(?=b)|b", "m", "aaa\nb"), [Some("b".into())]);
+}
