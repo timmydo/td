@@ -62,7 +62,13 @@ fn begin(key: u64, body: &str) -> Session {
     assert!(prepared
         .enable_workers(&[WorkerScript {
             url: "https://a.example/w",
-            source: "onmessage=e=>postMessage(e.data+1)"
+            source: r#"onmessage=e=>{
+                const bytes=new TextEncoder().encode(String(e.data+1)+"😀");
+                const split=bytes.length-2;
+                const decoder=new TextDecoder("utf-8",{fatal:true});
+                const head=decoder.decode(bytes.subarray(0,split),{stream:true});
+                postMessage(head+decoder.decode(bytes.subarray(split)));
+            }"#
         }])
         .unwrap());
     let mut session = prepared.start(options(), &mut host).unwrap();
@@ -112,7 +118,7 @@ fn site_slots_cover_workers_callbacks_and_collection() {
     let memory = Budget::new(8 << 20).unwrap();
     let doc = s.snapshot(&memory).unwrap();
     let button = by_id(&doc, "out");
-    assert_eq!(first(&doc, button), "100001:alive");
+    assert_eq!(first(&doc, button), "100001😀:alive");
     assert!(s.click(&mut Clock::default(), button).unwrap());
     assert_eq!(first(&s.snapshot(&memory).unwrap(), button), "clicked");
     SITE.with(|site| site.borrow_mut().release(1));
