@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
+pub mod script;
+
 use crate::worker::{Process, SubmitError, Worker};
 
 use crate::memory;
@@ -108,6 +110,7 @@ pub struct Document {
     /// A page's source shown as text, not the page (DESIGN.md,
     /// "Source").
     pub source: bool,
+    pub script: Option<script::Script>,
     /// Told the thread the document is dropped on, in tests.
     #[cfg(test)]
     pub recorder: Option<std::sync::mpsc::Sender<std::thread::ThreadId>>,
@@ -156,6 +159,7 @@ impl Document {
             pdf: false,
             own_list: false,
             source: false,
+            script: None,
             #[cfg(test)]
             recorder: None,
         }
@@ -207,7 +211,7 @@ impl Document {
         match Self::from_reply(
             url,
             status,
-            (content_type, None, false),
+            (content_type, None, false, false),
             body,
             want,
             fonts,
@@ -255,7 +259,7 @@ impl Document {
     fn from_reply(
         url: Url,
         status: u16,
-        reading: (Option<&str>, Option<Encoding>, bool),
+        reading: (Option<&str>, Option<Encoding>, bool, bool),
         body: Vec<u8>,
         want: Want,
         fonts: Option<&FontData>,
@@ -282,7 +286,7 @@ impl Document {
     fn read_reply(
         url: Url,
         status: u16,
-        (content_type, chosen, source): (Option<&str>, Option<Encoding>, bool),
+        (content_type, chosen, source, script): (Option<&str>, Option<Encoding>, bool, bool),
         body: Vec<u8>,
         want: Want,
         fonts: Option<&FontData>,
@@ -353,9 +357,41 @@ impl Document {
                 } else {
                     let markup = BudgetString::copy(&memory, &decoded.text)
                         .and_then(|markup| BudgetShared::new(&memory, markup));
+                    let run = script
+                        && status == 200
+                        && media == "text/html"
+                        && chosen.is_none()
+                        && decoded.read == size;
                     drop(decoded);
                     let parsed = match markup {
-                        Ok(markup) => pipeline::parse(markup, want, &mut measure, stopped, &memory),
+                        Ok(markup) => {
+                            if let Some((script, tree)) = run
+                                .then(|| script::load(&markup, &memory, stopped))
+                                .flatten()
+                            {
+                                let made = pipeline::styled_page(
+                                    tree,
+                                    Some(markup),
+                                    None,
+                                    want,
+                                    &mut measure,
+                                    stopped,
+                                    &memory,
+                                );
+                                let mut doc = Self::of_page(made, url, status, note)?;
+                                if doc.page().is_some_and(|p| {
+                                    p.tree.source() == td_page::tree::Source::Markup
+                                        && p.markup.is_some()
+                                }) {
+                                    doc.script = Some(script);
+                                }
+                                return Some(Ok(doc));
+                            }
+                            if stopped.load(Ordering::SeqCst) {
+                                return None;
+                            }
+                            pipeline::parse(markup, want, &mut measure, stopped, &memory)
+                        }
                         Err(_) => Err(Refusal::Limit("memory")),
                     };
                     match parsed {
@@ -532,6 +568,7 @@ struct Reply {
     chosen: Option<Encoding>,
     /// Its source shown, not its page.
     source: bool,
+    script: bool,
     body: Vec<u8>,
     want: Want,
     fonts: SharedFonts,
@@ -815,6 +852,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
         kind,
         chosen,
         source,
+        script,
         body,
         want,
         fonts,
@@ -826,7 +864,12 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
     let made = Document::from_reply(
         url,
         status,
-        (kind.as_ref().map(ContentType::as_str), chosen, source),
+        (
+            kind.as_ref().map(ContentType::as_str),
+            chosen,
+            source,
+            script,
+        ),
         body,
         want,
         fonts.as_ref().as_ref(),
@@ -851,6 +894,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
             kind,
             chosen,
             source,
+            script,
             body,
             want,
             fonts,
@@ -876,6 +920,7 @@ pub enum Lane {
     /// A page or layout let go, dropped here so its last drop is the
     /// render thread's.
     Drop(Dropped),
+    Click(script::Task),
     /// A page laid out again, answered through `answer`.
     Again {
         again: Again,
@@ -897,6 +942,7 @@ pub enum Lane {
 #[allow(clippy::large_enum_variant)]
 pub enum Dropped {
     Document(Document),
+    Session(BudgetShared<Mutex<td_js_web::Session>>),
     Page(Page),
     /// A navigation's answer, with whatever it holds or is yet sent it.
     Arrival(Receiver<Option<(Document, Option<String>)>>),
@@ -927,6 +973,8 @@ impl Drop for Unanswered<'_> {
 
 fn lane(item: Lane, _: &Budget) {
     match item {
+        Lane::Click(task) => task.run(),
+        Lane::Drop(Dropped::Session(session)) => drop(session),
         Lane::Drop(Dropped::Document(document)) => drop(document),
         Lane::Drop(Dropped::Page(page)) => drop(page),
         Lane::Drop(Dropped::Arrival(answer)) => drop(answer),
@@ -1232,7 +1280,7 @@ impl Renderer {
         name: Option<String>,
         stopped: &Arc<AtomicBool>,
     ) -> Option<Result<Made, Retry>> {
-        let reply = (content_type, None, false);
+        let reply = (content_type, None, false, false);
         self.navigated_as(handoff, url, status, reply, body, want, name, stopped)
     }
 
@@ -1250,7 +1298,7 @@ impl Renderer {
         handoff: &Budget,
         url: Url,
         status: u16,
-        (content_type, chosen, source): (Option<&str>, Option<Encoding>, bool),
+        (content_type, chosen, source, script): (Option<&str>, Option<Encoding>, bool, bool),
         body: Vec<u8>,
         want: Want,
         name: Option<String>,
@@ -1270,6 +1318,7 @@ impl Renderer {
                 kind,
                 chosen,
                 source,
+                script,
                 body,
                 want,
                 fonts: self.0.fonts.try_clone()?,
@@ -1644,7 +1693,7 @@ pub(crate) mod tests {
         let made = Document::from_reply(
             base(),
             200,
-            (Some(content_type), None, false),
+            (Some(content_type), None, false, false),
             body.to_vec(),
             WANT,
             None,

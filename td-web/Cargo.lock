@@ -90,6 +90,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-ecma-regex"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-unicode",
+]
+
+[[package]]
 name = "td-encoding"
 version = "0.1.0"
 dependencies = [
@@ -146,6 +154,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-js"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-calendar",
+ "td-ecma-regex",
+ "td-math",
+ "td-nfc",
+ "td-unicode",
+]
+
+[[package]]
+name = "td-js-web"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-html",
+ "td-js",
+]
+
+[[package]]
 name = "td-keyboard"
 version = "0.1.0"
 dependencies = [
@@ -182,6 +211,10 @@ dependencies = [
 
 [[package]]
 name = "td-math"
+version = "0.1.0"
+
+[[package]]
+name = "td-nfc"
 version = "0.1.0"
 
 [[package]]
@@ -282,6 +315,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-unicode"
+version = "0.1.0"
+
+[[package]]
 name = "td-url"
 version = "0.1.0"
 dependencies = [
@@ -301,6 +338,8 @@ dependencies = [
  "td-fs",
  "td-html",
  "td-jpeg",
+ "td-js",
+ "td-js-web",
  "td-kv",
  "td-layout",
  "td-page",

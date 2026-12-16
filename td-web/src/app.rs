@@ -69,6 +69,7 @@ use td_page::{
 use td_ui::prose::PageFaces;
 
 pub mod control;
+mod script;
 
 const MAX_ADDRESS: usize = 4096;
 const MAX_QUERY: usize = td_page::search::MAX_QUERY;
@@ -515,6 +516,7 @@ enum Chooser {
 /// What a navigation's fetch thread fetches its page and its sheets with,
 /// and how its first hop stands to the site that led to it.
 struct Sheets {
+    script: bool,
     fetcher: fetch::Shared,
     cookies: cookies::Shared,
     /// The window's blocking, and what the navigation's page had blocked.
@@ -706,6 +708,7 @@ fn refill(entry: &mut EntryModel, value: &str, area: bool) {
 
 struct Current {
     doc: Document,
+    click: Option<script::ClickTask>,
     fragment: Option<String>,
     view: View,
     /// The measure the shown layout was laid with: its faces, scale and
@@ -765,6 +768,7 @@ impl Current {
     fn new(doc: Document, fragment: Option<String>) -> Self {
         Self {
             doc,
+            click: None,
             fragment,
             view: View {
                 controls: true,
@@ -942,6 +946,7 @@ struct Viewers {
 }
 
 pub struct App {
+    script: bool,
     fetcher: fetch::Shared,
     /// The session's cookies (DESIGN.md §6, "Cookies"), which its
     /// navigations, saves and own-site subresources send and keep.
@@ -1066,6 +1071,10 @@ impl Drop for App {
     /// joins it, so closing does not wait for a page no one will see.
     fn drop(&mut self) {
         self.end_loading();
+        self.stop_click();
+        if let Some(script) = self.current.doc.script.as_mut() {
+            script.stop(&self.renderer);
+        }
         // Parked tabs' pages go on the render thread, as does a page
         // kept beside its reader view.
         self.evict_kept(usize::MAX);
@@ -1109,7 +1118,7 @@ fn arrive(
     // made into its page with no fetch, in UTF-8, as its label says,
     // under the status its page was answered with.
     if let Some((body, status)) = sheets.held.take() {
-        let reading = (Some("text/html; charset=utf-8"), None, sheets.source);
+        let reading = (Some("text/html; charset=utf-8"), None, sheets.source, false);
         let budget = renderer.budget();
         return match renderer
             .navigated_as(budget, url, status, reading, body, want, None, stopped)?
@@ -1141,6 +1150,7 @@ fn arrive(
     ) {
         Ok(mut loaded) => {
             let came = Instant::now();
+            let script = sheets.script && script::admit(&loaded.reply);
             let content_type = loaded.reply.header("content-type").map(str::to_string);
             // Moved out, not copied: it names a saved file.
             let disposition = loaded
@@ -1165,7 +1175,12 @@ fn arrive(
                 renderer.budget(),
                 loaded.url,
                 loaded.reply.status,
-                (content_type.as_deref(), sheets.encoding, sheets.source),
+                (
+                    content_type.as_deref(),
+                    sheets.encoding,
+                    sheets.source,
+                    script,
+                ),
                 loaded.reply.body,
                 want,
                 name,
@@ -1441,6 +1456,7 @@ impl App {
             cookies,
             profile: Err(Unkept::Absent),
             private: false,
+            script: false,
             cookies_aside: None,
             private_terms,
             suggestions: None,
@@ -1646,6 +1662,7 @@ impl App {
                 let shown = self.current.doc.url.as_ref();
                 let same = shown == Some(&url);
                 if same && fragment.is_some() && self.loading.is_none() {
+                    self.stop_click();
                     // A navigation too, if within the page: what waited
                     // on the person goes.
                     self.let_pending_go();
@@ -1751,6 +1768,7 @@ impl App {
             Some((false, entry)) => Some(entry),
             None => shown,
         };
+        self.stop_click();
         let mut old = std::mem::replace(&mut self.current, Current::new(Document::blank(), None));
         let page = if keep {
             // The render thread lays no parked page; shown again, it is
@@ -2430,6 +2448,7 @@ impl App {
         held: Option<(Vec<u8>, u16)>,
     ) {
         // The page it makes may want the room a parked tab's page holds.
+        self.stop_click();
         self.evict_kept(self.keep_reserve);
         // A navigation leaves a reader view for its page, so its entry is
         // the page's.
@@ -2471,6 +2490,7 @@ impl App {
             let renderer = self.renderer.try_clone().ok()?;
             let tally = Tally::new(budget).ok()?;
             let sheets = Sheets {
+                script: self.script,
                 fetcher: Arc::clone(&self.fetcher),
                 cookies: self.cookies.try_clone().ok()?,
                 blocking: self.blocking.try_clone().ok()?,
@@ -2806,6 +2826,9 @@ impl App {
     /// laid for now, and again by `rechoose` for another (DESIGN.md §10,
     /// "Subresources").
     fn start_pictures(&mut self) {
+        if self.current.doc.script.is_some() {
+            return;
+        }
         let Some(url) = self.current.doc.url.as_ref() else {
             return;
         };
@@ -2942,6 +2965,9 @@ impl App {
     /// navigation is out; and those come laid by one relayout once
     /// `FONT_SETTLE` has passed, never while a relayout runs.
     fn fonts(&mut self) {
+        if self.current.doc.script.is_some() {
+            return;
+        }
         let now = self.clock.now();
         if !self.current.fonts_asked {
             self.start_fonts();
@@ -3312,11 +3338,15 @@ impl App {
     fn let_go_current(&self, old: Current) {
         let Current {
             doc,
+            click,
             relayout,
             pictures,
             fonts,
             ..
         } = old;
+        if let Some(click) = click {
+            click.cancel(&self.renderer);
+        }
         if let Some(fonts) = fonts {
             fonts.leave();
             self.renderer.let_go(Dropped::Fonts(fonts));
@@ -3350,6 +3380,10 @@ impl App {
     }
 
     fn stop(&mut self) -> bool {
+        if self.stop_click() {
+            self.message = Some(Cow::Borrowed("script stopped"));
+            return true;
+        }
         let restoring = self.loading.as_ref().is_some_and(|l| l.restores);
         if self.end_loading() {
             // Stopped on the paper a page left for a picture's room: that
@@ -3679,6 +3713,10 @@ impl App {
     /// `relayout` keeping `top` at the top: the top's place shown, or the
     /// one a relayout that let the layout go took with it.
     fn relayout_from(&mut self, top: Option<Anchor>) {
+        if self.current.click.is_some() {
+            self.current.again = true;
+            return;
+        }
         self.evict_kept(self.keep_reserve);
         if self.current.relay_after {
             // Set only by a navigation that cancelled a relayout kept
@@ -3909,6 +3947,9 @@ impl App {
                 // Stepped down to another tree, rung 3's: no picture of
                 // the old one is in it, nor a change to its controls.
                 if !same {
+                    if let Some(script) = self.current.doc.script.as_mut() {
+                        script.stop(&self.renderer);
+                    }
                     self.let_go_pictures();
                     self.let_go_fonts();
                     self.current.forms.clear();
@@ -3935,6 +3976,9 @@ impl App {
             }
             Err(Refusal::Limit(_)) if !running.let_go => self.current.kept = true,
             Err(Refusal::Limit(_)) => {
+                if let Some(script) = self.current.doc.script.as_mut() {
+                    script.stop(&self.renderer);
+                }
                 let old = std::mem::replace(&mut self.current.doc.body, Body::Resources);
                 if let Body::Page(page) = old {
                     self.renderer.let_go(Dropped::Page(page));
@@ -4773,9 +4817,9 @@ impl App {
             (url, &base),
             (self.renderer.budget(), self.current.forms.files_total()),
         );
-        // A password over plain http, to a host not this machine's.
+        let downgrade = url.https && self.current.doc.script.is_some();
         let exposed = |entries: &td_page::controls::Entries, to: &Url| {
-            entries.password && !to.https && !crate::submit::local(to)
+            !to.https && (downgrade || (entries.password && !crate::submit::local(to)))
         };
         let pending = match made {
             Ok(crate::submit::Submission::Get(reference, entries)) => {
@@ -4807,8 +4851,13 @@ impl App {
         };
         match pending {
             Ok(waits) => {
-                self.current.pending = Some((waits, PASSWORD_PROMPT));
-                self.message = Some(Cow::Borrowed(PASSWORD_PROMPT));
+                let prompt = if downgrade {
+                    "this form sends data unencrypted (http): Enter sends it, any other key does not"
+                } else {
+                    PASSWORD_PROMPT
+                };
+                self.current.pending = Some((waits, prompt));
+                self.message = Some(Cow::Borrowed(prompt));
             }
             Err(now) => self.do_pending(now),
         }
@@ -6072,6 +6121,14 @@ impl App {
         let Some(click) = self.gesture.release((x, y), self.clock.now()) else {
             return;
         };
+        if self.current.doc.script.is_some() {
+            self.script_click(click, x, y);
+        } else {
+            self.activate(click, x, y);
+        }
+    }
+
+    fn activate(&mut self, click: Click<Target>, x: i64, y: i64) {
         match click {
             Click::Activate(Target::Link(link, behind)) => {
                 // A control clicked is focused and acted on, not followed.
@@ -6453,6 +6510,18 @@ impl Handler for App {
                 | Input::PasteImage { .. }
                 | Input::Context { .. }
         );
+        let page_escape = matches!(
+            input,
+            Input::Key {
+                chord: "Escape",
+                ..
+            }
+        ) && self.focus == Focus::Page
+            && !self.prompted()
+            && self.current.picking.is_none();
+        if acts || !page_escape && matches!(input, Input::Key { .. } | Input::CancelPointer) {
+            self.stop_click();
+        }
         let unsent = acts && self.let_unsent();
         match input {
             // A key held past the repeat delay repeats the press that
@@ -6538,6 +6607,7 @@ impl Handler for App {
         // the room a parked tab's page holds.
         self.evict_kept(self.keep_reserve);
         self.renderer.release();
+        self.settle_click();
         if self.loading.is_some() {
             self.settle();
             self.redraw = true;
@@ -6588,6 +6658,7 @@ impl Handler for App {
         if self.gesture.drag_past(&self.pane()).is_some() {
             DRAG_SCROLL_MS
         } else if self.loading.is_some()
+            || self.current.click.is_some()
             || self.saving.is_some()
             || self.current.relayout.is_some()
             || self.current.again
@@ -6619,6 +6690,7 @@ impl Handler for App {
     /// selection (DESIGN.md, "Tabs").
     fn middle(&mut self, x: i64, y: i64) -> Flow {
         self.track_field();
+        self.stop_click();
         // A press, as `input` takes one: a waiting submission goes unsent.
         let unsent = self.let_unsent();
         self.message = None;
@@ -6629,7 +6701,10 @@ impl Handler for App {
         } else if self.page_rect().contains(x, y) {
             // A form control in the ring has no address: it opens nothing.
             match self.link_at(x, y) {
+                Some(link)
+                    if self.current.doc.script.is_some() && !self.link_on_path(link, x, y) => {}
                 Some(link) => self.follow_link(link, true),
+                None if self.current.doc.script.is_some() => {}
                 None => {
                     if let Some(image) = self.image_at(x, y) {
                         self.follow_src(image, true);
@@ -6940,7 +7015,12 @@ impl fmt::Display for RunError {
 /// The window on the display, on `start` if given, serving td-ui's seam on
 /// a private socket at `control` if given. The socket is bound before the
 /// display is connected, so a bad path fails before a window appears.
-pub fn run(start: Option<String>, control: Option<PathBuf>, private: bool) -> Result<(), RunError> {
+pub fn run(
+    start: Option<String>,
+    control: Option<PathBuf>,
+    private: bool,
+    script: bool,
+) -> Result<(), RunError> {
     let control = control
         .map(|path| {
             Socket::bind(&path)
@@ -6948,13 +7028,14 @@ pub fn run(start: Option<String>, control: Option<PathBuf>, private: bool) -> Re
                 .map_err(|cause| RunError::Control { path, cause })
         })
         .transpose()?;
-    run_window(start, control, private).map_err(RunError::Window)
+    run_window(start, control, private, script).map_err(RunError::Window)
 }
 
 fn run_window(
     start: Option<String>,
     control: Option<Control<Payload>>,
     private: bool,
+    script: bool,
 ) -> Result<(), String> {
     let endpoint = td_ui::wayland::endpoint(
         std::env::var_os("WAYLAND_SOCKET"),
@@ -6986,6 +7067,7 @@ fn run_window(
         )
     };
     app.private = private;
+    app.script = script;
     app.keep_profile(opened);
     app.show_title();
     app.control = control;
@@ -7010,6 +7092,7 @@ fn run_window(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+    mod scripts;
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
 
@@ -8702,7 +8785,7 @@ mod tests {
 
     #[test]
     fn browser_diagnostic_for_a_control_socket_keeps_its_path_and_cause() {
-        let error = run(None, Some("relative".into()), false).unwrap_err();
+        let error = run(None, Some("relative".into()), false, false).unwrap_err();
         assert!(error
             .to_string()
             .starts_with("control socket relative: control socket needs an absolute"));
@@ -10077,6 +10160,7 @@ mod tests {
         });
         let app = app_over(fetcher.clone());
         let mut sheets = Sheets {
+            script: false,
             fetcher,
             cookies: app.cookies.try_clone().unwrap(),
             blocking: app.blocking.try_clone().unwrap(),

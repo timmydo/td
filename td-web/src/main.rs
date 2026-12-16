@@ -1,6 +1,6 @@
 //! td-web, td's own document browser (td-web/DESIGN.md): HTML, text,
 //! PNG, JPEG, GIF, WebP and AVIF over `http` and `https`, fetched through td's fetch
-//! service and shown in a td-ui window. No script runs.
+//! service and shown in a td-ui window. Script requires --script.
 #![forbid(unsafe_code)]
 
 mod app;
@@ -103,15 +103,16 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: td-web [--private] [--control-socket PATH] [URL]
+const USAGE: &str = "usage: td-web [--private] [--script] [--control-socket PATH] [URL]
        td-web --help actions
 
 td's document browser: HTML, text, PNG, JPEG, GIF, WebP and AVIF over http and https,
-fetched through td's fetch service. No script runs. An address without
-a scheme is taken as https. --control-socket serves td-ui's driven seam
-on a private socket at PATH, an absolute path in a directory of mode 0700;
---private starts a private window, which reads and keeps nothing of
-the profile; --help actions lists its actions.
+fetched through td's fetch service. Script is off by default.
+--script enables experimental inline classic JavaScript in this window.
+An address without a scheme is taken as https. --control-socket serves
+td-ui's driven seam on a private socket at PATH, an absolute path in a
+directory of mode 0700. --private starts a private window, which reads
+and keeps nothing of the profile. --help actions lists its actions.
 ";
 
 /// What the command line asks.
@@ -120,6 +121,7 @@ enum Command {
         start: Option<String>,
         control: Option<PathBuf>,
         private: bool,
+        script: bool,
     },
     Help,
     Actions,
@@ -136,10 +138,13 @@ fn parse(args: Vec<OsString>) -> Option<Command> {
     let mut start = None;
     let mut control = None;
     let mut private = false;
+    let mut script = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         if arg == "--private" && !private {
             private = true;
+        } else if arg == "--script" && !script {
+            script = true;
         } else if arg == "--control-socket" && control.is_none() {
             control = Some(PathBuf::from(args.next()?));
         } else if start.is_none() && !arg.to_str()?.starts_with('-') {
@@ -152,17 +157,19 @@ fn parse(args: Vec<OsString>) -> Option<Command> {
         start,
         control,
         private,
+        script,
     })
 }
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let (start, control, private) = match parse(args) {
+    let (start, control, private, script) = match parse(args) {
         Some(Command::Run {
             start,
             control,
             private,
-        }) => (start, control, private),
+            script,
+        }) => (start, control, private, script),
         Some(Command::Help) => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -180,7 +187,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match app::run(start, control, private) {
+    match app::run(start, control, private, script) {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
             eprintln!("td-web: {why}");
@@ -205,6 +212,7 @@ mod tests {
                 start,
                 control,
                 private: false,
+                script: false,
             } => Some((start, control)),
             _ => panic!("not a run: {list:?}"),
         }
@@ -230,6 +238,15 @@ mod tests {
             parse(args(&["--version"])),
             Some(Command::Version)
         ));
+    }
+
+    #[test]
+    fn script_is_an_explicit_developer_switch() {
+        assert!(matches!(
+            parse(args(&["--private", "--script", "example.org"])),
+            Some(Command::Run { script: true, .. })
+        ));
+        assert!(parse(args(&["--script", "--script"])).is_none());
     }
 
     /// `--private` asks a private window, once, anywhere on the line.

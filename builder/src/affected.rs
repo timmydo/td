@@ -1583,12 +1583,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // These recipe-free shared crates route through their readers. Std crates
     // use ordinary Cargo; only the admitted crates use `crypto-cargo`, which
     // enforces pinned manifests, locks, Cargo config and backend features.
-    if (p.starts_with("td-crypto/")
-        || p.starts_with("td-header/")
-        || p.starts_with("td-mime/")
-        || p.starts_with("td-nfc/")
-        || p.starts_with("td-ecma-regex/")
-        || p.starts_with("td-unicode/"))
+    if (p.starts_with("td-crypto/") || p.starts_with("td-header/") || p.starts_with("td-mime/"))
         && !p.contains("..")
     {
         sel.add_preflight("cargo-test");
@@ -1745,7 +1740,15 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // is re-derived live, and packaged as the `web` application. Its source
     // takes the cargo-test preflight and the realized-output proofs (the
     // `web` package check, rust-userland-auto-test) through recipe-checks.
-    if p.starts_with("td-web/") && !p.contains("..") {
+    // The opt-in script engine and its Unicode tables ship in that binary.
+    if (p.starts_with("td-web/")
+        || p.starts_with("td-js/")
+        || p.starts_with("td-js-web/")
+        || p.starts_with("td-nfc/")
+        || p.starts_with("td-ecma-regex/")
+        || p.starts_with("td-unicode/"))
+        && !p.contains("..")
+    {
         sel.add_preflight("cargo-test");
         sel.add_target("check");
         sel.add_target("recipe-checks");
@@ -12586,7 +12589,7 @@ mod tests {
     }
 
     #[test]
-    fn unicode_paths_run_js_and_mail_consumers_without_distro_checks() {
+    fn script_paths_run_browser_and_mail_consumers_and_the_package_check() {
         let root = repo_root();
         if !root.join("td-mta/Cargo.toml").is_file() {
             eprintln!("SKIP: builder-only sandbox has no mail sources");
@@ -12603,26 +12606,23 @@ mod tests {
             ["td-js"],
             "td-ecma-regex gained a reader, revisit its routing"
         );
-        let regex_path = "td-ecma-regex/src/lib.rs";
-        let commands = cargo_test_cmds(&root, &[regex_path.to_string()]).unwrap();
-        for action in ["test", "clippy"] {
-            for krate in ["td-ecma-regex", "td-js"] {
-                assert!(
-                    commands.iter().any(|command| command.contains(&format!(
-                        "cargo {action} --frozen --manifest-path {krate}/Cargo.toml"
-                    ))),
-                    "{commands:?}"
-                );
-            }
-        }
-        assert!(!path_output(&root, regex_path).contains("td-builder check"));
-        for name in ["td-nfc", "td-unicode"] {
+        let chains: &[(&str, &[&str])] = &[
+            ("td-js-web", &["td-web"]),
+            ("td-js", &["td-js-web", "td-web"]),
+            ("td-ecma-regex", &["td-js", "td-js-web", "td-web"]),
+            ("td-nfc", &["td-js", "td-js-web", "td-web", "td-mime"]),
+            (
+                "td-unicode",
+                &["td-ecma-regex", "td-js", "td-js-web", "td-web", "td-mime"],
+            ),
+        ];
+        for &(name, readers) in chains {
             assert!(roster.iter().any(|krate| krate.name == name));
             for leaf in ["src/lib.rs", "Cargo.toml", "Cargo.lock"] {
                 let path = format!("{name}/{leaf}");
                 let commands = cargo_test_cmds(&root, std::slice::from_ref(&path)).unwrap();
                 for action in ["test", "clippy"] {
-                    for krate in [name, "td-mime", "td-js"] {
+                    for krate in std::iter::once(name).chain(readers.iter().copied()) {
                         assert!(
                             commands.iter().any(|command| command.contains(&format!(
                                 "cargo {action} --frozen --manifest-path {krate}/Cargo.toml"
@@ -12630,14 +12630,22 @@ mod tests {
                             "{commands:?}"
                         );
                     }
-                    assert!(
-                        commands.iter().any(|command| command.contains(&format!(
+                    if readers.contains(&"td-mime") {
+                        let leg = format!(
                             " gate-crates crypto-cargo {action} --manifest-path td-mta/Cargo.toml"
-                        ))),
-                        "{commands:?}"
-                    );
+                        );
+                        assert!(
+                            commands.iter().any(|command| command.contains(&leg)),
+                            "{commands:?}"
+                        );
+                    }
                 }
-                assert!(!path_output(&root, &path).contains("td-builder check"));
+                let output = path_output(&root, &path);
+                assert!(
+                    output.contains("check check recipe-checks"),
+                    "{path}: {output}"
+                );
+                assert!(!output.contains("discovered crate"), "{path}: {output}");
             }
             assert!(
                 path_output(&root, &format!("{name}/DESIGN.md")).contains("Selected checks: none")
@@ -12999,13 +13007,7 @@ mod tests {
             .collect();
         // These crates share the recipe-free routing arm until packaging gains
         // a consumer. Any such admission must revisit that arm too.
-        for name in names.into_iter().chain([
-            "td-header",
-            "td-mime",
-            "td-nfc",
-            "td-unicode",
-            "td-ecma-regex",
-        ]) {
+        for name in names.into_iter().chain(["td-header", "td-mime"]) {
             for (path, text) in &texts {
                 assert!(
                     !text.contains(name),

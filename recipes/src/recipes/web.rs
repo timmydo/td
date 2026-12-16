@@ -22,6 +22,8 @@ const PROGRAM_RECIPE: &str = "td-web";
 /// it), copied from the `td-charset-notice` recipe into the package.
 const CHARSET_NOTICE: &str = "{in:td-charset-notice}/share/licenses/td-charset/LICENSE-WHATWG";
 const CHARSET_NOTICE_SHIPPED: &str = "{out}/files/share/licenses/td-charset/LICENSE-WHATWG";
+const UNICODE_NOTICE: &str = "{in:td-charset-notice}/share/licenses/td-unicode/LICENSE-UNICODE";
+const UNICODE_NOTICE_SHIPPED: &str = "{out}/files/share/licenses/td-unicode/LICENSE-UNICODE";
 /// The notice of the filter lists td-adblock compiles into td-web
 /// (EasyList and EasyPrivacy, whose licences ask for their attribution
 /// and licence beside a copy), copied from the `td-adblock-notice` recipe
@@ -119,6 +121,11 @@ pub fn recipe() -> Recipe {
                 to: ADBLOCK_NOTICE_SHIPPED.into(),
                 exec: false,
             },
+            Step::CopyFile {
+                file: UNICODE_NOTICE.into(),
+                to: UNICODE_NOTICE_SHIPPED.into(),
+                exec: false,
+            },
             Step::validate_static_application(&declaration),
         ])
         .application(declaration)
@@ -212,6 +219,12 @@ mod tests {
             Step::CopyFile { file, to, exec: false }
                 if file == "{in:td-charset-notice}/share/licenses/td-charset/LICENSE-WHATWG"
                     && to == "{out}/files/share/licenses/td-charset/LICENSE-WHATWG"
+        )));
+        assert!(steps.iter().any(|step| matches!(
+            step,
+            Step::CopyFile { file, to, exec: false }
+                if file == "{in:td-charset-notice}/share/licenses/td-unicode/LICENSE-UNICODE"
+                    && to == "{out}/files/share/licenses/td-unicode/LICENSE-UNICODE"
         )));
         // So does the filter lists' (td-adblock-notice holds it to
         // td-adblock's retained copy).

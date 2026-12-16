@@ -19,18 +19,18 @@ what a replacement would need.
 ## 1. Scope
 
 td-web shows documents: HTML, plain text and images reached by
-`http` and `https`. It runs no script yet. Script is to come through
-td-js, td's own JavaScript interpreter (td-js/DESIGN.md), in the stages
-that design gives: first in td-web's own process behind a developer
-flag only, then on by default once each site's script runs in a content
-process of its own (td-js/DESIGN.md, "Process model"). Every surface
-below is specified as if no script ran, but the passages naming
-script, which state what holds once it does; td-js/DESIGN.md,
-"Security contract", holds the rest. Script is interpreted: td-web
-never maps executable memory and never carries a JIT (§2).
+`http` and `https`. Script is off by default. The developer switch
+`td-web --script` enables inline classic JavaScript in this window (§10,
+"Inline script"). The application entry never passes it. Script runs
+in td-web's process through td-js, td's own interpreter. Enabling it
+by default requires a content process per site (td-js/DESIGN.md,
+"Process model"). The sections below describe ordinary browsing unless
+they name script. td-js/DESIGN.md, "Security contract", governs each
+new script facility. td-web never maps executable memory or carries a
+JIT (§2).
 
 What td-web does not do, so a reader can say so: it runs no plugin or
-WebAssembly, and no script yet; it speaks to the session bus only to
+WebAssembly. It speaks to the session bus only to
 hold its link-intake name and take the calls by which the portal hands
 it a link (§7), and to ask the portal's FileChooser for the files the
 person picks for a form ("Form controls") or a bookmarks file to import
@@ -94,15 +94,13 @@ the interpreter reads, not code the processor executes
 (td-js/DESIGN.md, "Scope"). A JIT would be a new UNSAFE.md surface and
 an amendment to this section; it is out of scope.
 
-To come with script (td-js/DESIGN.md, "Crates"): td-js, td-js-web and
-td-ecma-regex, with td-unicode's tables, join the closure above, each a
-roster crate that forbids `unsafe` and adds no external dependency;
-td-civil-std too, which loads the session's zone for `Date`, td-nfc,
-whose engine `String.prototype.normalize` runs, and a td crate's
-SHA-256 for Content Security Policy's hashes, named in that landing.
-td-unicode's tables are Unicode data, so the `web` package then
-carries the Unicode License V3 notice (td-mime/UNICODE.md, "Pinned
-license notice"), as it carries the filter lists' and td-charset's.
+The closure includes td-js-web for the bindings and td-js for script,
+with td-ecma-regex, td-unicode and td-nfc (td-js/DESIGN.md, "Crates").
+The `web` package copies the Unicode License V3 notice
+(td-mime/UNICODE.md, "Pinned license notice") from `td-charset-notice`
+to `files/share/licenses/td-unicode/LICENSE-UNICODE`. That recipe writes
+td-unicode's retained license byte for byte. Loading a zone for `Date`
+and checking hashes for Content Security Policy are future increments.
 
 ## 3. Account and confinement
 
@@ -372,8 +370,7 @@ reads, appends and syncs it (`read`, `write`, `lseek`, `fdatasync`,
 `fsync`), cuts a torn tail (`ftruncate`), and renames a rewritten log,
 or a damaged one set aside, into place (`rename`), each on the list.
 
-**Script.** To come (td-js/DESIGN.md, "Threads", "Memory" and "Process
-model"). Run in this process behind the developer flag, script is
+**Script.** Behind the developer flag, script is
 computation on the render thread, which becomes the content thread,
 and adds no syscall, so the allowlist is derived as before; a page's
 heap and snapshots are charged within `PAGES`, the jail's limits raised
@@ -1865,11 +1862,48 @@ cascade scratch. td-web's own tables are td-alloc `BudgetVec`s in
 the page's budget. The tree, sheets and styled document are immutable
 and shared (`Arc`) between the window thread, which paints, hit-tests,
 finds and copies from them, and the render thread, which lays them out
-again; a layout is replaced whole, never edited. Once script runs the
-render thread is the content thread, its page's live tree mutable,
-and what it hands the window stays immutable: a snapshot of that tree
-at each rendering update, cascaded and laid out as these steps do
-(to come, td-js/DESIGN.md, "Rendering updates").
+again; a layout is replaced whole, never edited.
+
+**Inline script.** With `--script`, the render thread can also hold a
+mutable document in td-js-web. It hands the window an immutable
+snapshot of the connected tree at each update. The stored markup
+remains the original source.
+
+Only a fetched 200 reply with one explicit `text/html` type, no
+Content-Range, no encoding override and a complete decode fits this
+path. Source, reader markup and td-web's own pages stay script-free.
+Any Content-Security-Policy or Content-Security-Policy-Report-Only
+header disables it, even empty. td-js-web declines meta CSP before
+running any code. See td-js-web/DESIGN.md for the inline queue,
+exceptions, DOMContentLoaded and promise checkpoints. If admission,
+execution or the first snapshot fails, the ordinary parse still has
+the original source.
+
+A scripting session, including its live document, has a 32 MiB
+child of the page budget inside `PAGES`. Each snapshot has a fresh
+tree term. The host uses UTC, millisecond clocks and separate keyed
+hashes for engine keys and random words. It disables compilation of
+strings, printing and every host binding beyond td-js-web's DOM and
+events. There is no script access to cookies, form edits, files,
+storage, network, navigation, windows or clipboard. On a scripted
+page only embedded styles apply. Even after stopping script, the page
+requests no sheets, fonts or pictures.
+
+The inline queue and each later click have a two-second deadline
+apiece in this first integration. A pointer click posts the hit
+node's identity and generation to the render thread on the same lane
+as relayout. Only one click runs on a page at once. The window polls
+for its answer. A changed document gets a fresh snapshot and layout.
+The window drops stale focus, selection and find positions and keeps
+form edits by node identity. A link or control must lie on the hit
+path at both dispatch and activation. A changed base, a changed tree
+for a control, or `preventDefault` cancels the action. There is no
+image activation on this path. Keyboard actions stay with the window.
+A superseding key or press, wheel, paste, context action, cancelled
+gesture, navigation or tab switch cancels an outstanding click.
+Cancellation, termination or refusal to publish leaves the last
+layout in place and stops that session. The person can stop the
+load or click with Escape.
 
 **Handover.** The render thread sends a finished layout, or page, to
 the window thread, which installs it on its next turn and sends the one
@@ -3382,7 +3416,7 @@ own. CSS Fonts 4 fetches a font in CORS mode, so a browser draws
 another origin's font only when it answers with
 `Access-Control-Allow-Origin`; td-web asks no CORS and draws such a
 font all the same. CORS keeps a page's script from reading another
-origin's bytes; td-web runs no script yet ("Scope"), and nothing of a
+origin's bytes. Only unscripted pages fetch fonts, and nothing of a
 font reaches a page but the glyphs drawn on the window, so a page
 learns nothing it could not by naming the font's URL in an `img`. Its
 cost is that a site's fonts withheld from other origins by CORS are
@@ -4770,13 +4804,13 @@ that prompt is what the person sees (the row still says it, the page
 has the keys; a navigation begun lets it go): `Enter` sends it, any other key does
 not; any other input but the pointer's moving (a paste, a press, the
 wheel) lets it go unsent, and a key once the prompt is gone is the
-window's. To come with script: a password's `value` reads empty to
+window's. On a scripted page reached over `https`, every submission
+to plain `http` waits so, including one to this machine. When control
+bindings arrive a password's `value` reads empty to
 the script of a page not reached over `https`, whatever its `type`
 becomes, so no script carries away what this wait guards; the wait is
 judged as a submission is sent, a script's included, by the form's
-controls and target then; and on a page reached over `https` whose
-script is on, every submission to plain `http` waits so, whatever it
-carries (td-js/DESIGN.md, "Pages and frames").
+controls and target then (td-js/DESIGN.md, "Pages and frames").
 Line breaks in every entry's name and value are CR LF,
 as HTML's "create an entry" makes them; an option disabled by its
 group is never sent; a `multiple` select sends the person's choice
@@ -4828,7 +4862,7 @@ zeroed as the check ends.
 
 ### Out, and the security posture
 
-Not shown, each a later amendment: script, until td-js's stages land
+Not shown, each a later amendment: script beyond "Inline script"
 (§1; td-js/DESIGN.md); forms beyond
 focusing, checking, choosing, typing and submission (§10,
 "Form controls": a `pattern` checked, and a date or time input
@@ -4851,8 +4885,8 @@ ground and hides what lies under it (a fixed or sticky header's
 `box-shadow` blanks a band of the content below it, a visible
 `position: fixed; inset: 0` translucent backdrop the page) until
 td-ui composes a fill over what is drawn; content a page hides with
-`opacity: 0` for its script to fade in stays hidden, while td runs no
-script: honouring `opacity: 0` keeps tooltips and menus hidden at
+`opacity: 0` for its script to fade in stays hidden with script off.
+Honouring `opacity: 0` keeps tooltips and menus hidden at
 that cost; flex layout's reversed lines and columns
 (`wrap-reverse` laid as `wrap`, `column-reverse` as `column`), a
 column's wrapping and shrinking, `order` in a row wrapping onto
@@ -4924,12 +4958,12 @@ fetches as a picture ("Background pictures"), and from an
 sheet index (td-css/DESIGN.md, "Font faces") and td-web fetches as
 "Web fonts" says: with no CORS while no script runs, since no font's
 bytes are readable by a page and only its glyphs are drawn, and in
-CORS mode once it does (td-js/DESIGN.md, "Fetch"); td-css skips the
+CORS mode when scripted pages gain fonts (td-js/DESIGN.md, "Fetch"). td-css skips the
 other properties that would hold one (a cursor, a list-style image);
 a custom property keeps a `url()` among its tokens, and nothing
 fetches it but a background image it is substituted into. While no
 script runs, every subresource request is `public` (§4) and of the
-kinds above alone; script adds its own, `<script src>`, `fetch` and
+kinds above alone. A later increment adds `<script src>`, `fetch` and
 `XMLHttpRequest`, whose reach td-js/DESIGN.md, "Fetch", gives. A
 `data:` URL makes none. No executable memory (§2).
 

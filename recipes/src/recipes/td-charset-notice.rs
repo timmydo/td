@@ -12,12 +12,23 @@ use crate::types::{Recipe, Step};
 const NOTICE: &str = "{out}/share/licenses/td-charset/LICENSE-WHATWG";
 const LICENSE: &str = include_str!("../../../td-charset/data/LICENSE-WHATWG");
 
+/// The Unicode data td-js compiles through td-unicode and td-nfc.
+const UNICODE: &str = "{out}/share/licenses/td-unicode/LICENSE-UNICODE";
+const V3: &str = include_str!("../../../td-unicode/unicode/17.0.0/license.txt");
+
 pub fn recipe() -> Recipe {
-    Recipe::mesboot("td-charset-notice", "1").steps(vec![Step::WriteFile {
-        path: NOTICE.into(),
-        content: LICENSE.into(),
-        exec: false,
-    }])
+    Recipe::mesboot("td-charset-notice", "1").steps(vec![
+        Step::WriteFile {
+            path: NOTICE.into(),
+            content: LICENSE.into(),
+            exec: false,
+        },
+        Step::WriteFile {
+            path: UNICODE.into(),
+            content: V3.into(),
+            exec: false,
+        },
+    ])
 }
 
 #[cfg(test)]
@@ -36,11 +47,19 @@ mod tests {
         assert_eq!(recipe.inputs, None);
         assert_eq!(recipe.native_inputs, None);
         let steps = recipe.steps.expect("steps");
+        let unicode = include_bytes!("../../../td-unicode/unicode/17.0.0/license.txt");
+        assert!(unicode.starts_with(b"UNICODE LICENSE V3"));
+        assert!(!unicode.contains(&b'{'));
         assert!(matches!(
             steps.as_slice(),
-            [Step::WriteFile { path, content, exec: false }]
+            [
+                Step::WriteFile { path, content, exec: false },
+                Step::WriteFile { path: u, content: v3, exec: false }
+            ]
                 if path == "{out}/share/licenses/td-charset/LICENSE-WHATWG"
                     && content.as_bytes() == retained
+                    && u == "{out}/share/licenses/td-unicode/LICENSE-UNICODE"
+                    && v3.as_bytes() == unicode
         ));
     }
 }
