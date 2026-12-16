@@ -873,11 +873,12 @@ to direct the prompt to the remote machine. Speak for up to 11.5 seconds.
 Enter submits the recording. Typing switches to text and drops
 the clip. Escape cancels. Recording failures leave text available.
 
-The viewer's td-agent sends cumulative audio to its configured provider
+The viewer's td-agent sends successive audio segments to its configured provider
 for captions while you speak, even if you later type or cancel. These
-requests can cost money on the viewer. Each two-second block above the
-silence threshold can trigger a new transcription. Provider latency can
-delay updates. An all-zero question on collection marks a caption. Its
+requests can cost money on the viewer. The microphone streams in 200 ms
+blocks. Transcribe new speech in up to eight requests, preferring
+breaks between words. Provider latency and segment boundaries can
+delay updates or cut words. An all-zero question on collection marks a caption. Its
 only payload is a length-prefixed clip. No tools, desktop context or
 history accompany it. The transcript stays on the viewer as display text.
 

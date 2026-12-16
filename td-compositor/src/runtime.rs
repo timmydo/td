@@ -7308,6 +7308,7 @@ impl Runtime {
             return false;
         }
         if let Some(r) = self.prompt_mut().and_then(|p| p.recording.as_mut()) {
+            r.sent();
             r.caption = Some(crate::screenshot::Caption {
                 id,
                 until: Instant::now() + Duration::from_secs(10),
@@ -7725,7 +7726,7 @@ impl Runtime {
         }
         if let Some(p) = self.prompt_mut() {
             if let Some(r) = &mut p.recording {
-                crate::screenshot::Prompt::display(&mut r.words, answer);
+                r.transcript(answer, false);
             } else {
                 p.preview(answer);
             }
@@ -7749,7 +7750,7 @@ impl Runtime {
             if let Some(r) = &mut p.recording {
                 r.caption = None;
                 r.failed |= !success;
-                crate::screenshot::Prompt::display(&mut r.words, answer);
+                r.transcript(if success { answer } else { b"" }, true);
             } else if success {
                 p.complete(answer);
             } else {
@@ -12070,7 +12071,7 @@ mod tests {
             crate::screenshot::Recording::begin(&DESKTOP_ALLOWANCE, viewer, move || Some(client));
         let mut control = [0];
         mic.read_exact(&mut control).unwrap();
-        assert_eq!(control, [2]);
+        assert_eq!(control, [3]);
         mic
     }
 
@@ -12167,14 +12168,17 @@ mod tests {
             rt.screenshot(ScreenshotAction::Ask).unwrap();
             let dest = rt.voice_destination().unwrap();
             let mut mic = test_microphone(&mut rt, dest);
-            mic.write_all(&[255]).unwrap();
-            mic.write_all(&[42; 64000]).unwrap();
+            for _ in 0..5 {
+                mic.write_all(&[255]).unwrap();
+                mic.write_all(&[42; crate::screenshot::BLOCK_BYTES])
+                    .unwrap();
+            }
             wait_voice(&mut rt);
             assert!(queue.program().is_some());
             assert_eq!(rt.agent_launch(), 1);
             assert!(rt.take_agent_capture().is_none());
             let (id, sample) = rt.take_caption().unwrap();
-            assert_eq!(sample, vec![42; 64000]);
+            assert_eq!(sample, vec![42; 5 * crate::screenshot::BLOCK_BYTES]);
             assert!(rt.take_caption().is_none());
             assert!(rt.preview_agent(id, b"open mail").unwrap());
             let p = rt.prompt_mut().unwrap();
@@ -12206,12 +12210,24 @@ mod tests {
         let _queue = app_launcher(&mut rt);
         rt.screenshot(ScreenshotAction::Ask).unwrap();
         let mut mic = test_microphone(&mut rt, None);
-        mic.write_all(&[255]).unwrap();
-        mic.write_all(&[42; 64000]).unwrap();
+        for _ in 0..5 {
+            mic.write_all(&[255]).unwrap();
+            mic.write_all(&[42; crate::screenshot::BLOCK_BYTES])
+                .unwrap();
+        }
         wait_voice(&mut rt);
         let (id, _) = rt.take_caption().unwrap();
+        rt.prompt_mut()
+            .unwrap()
+            .recording
+            .as_mut()
+            .unwrap()
+            .transcript(b"Open", true);
+        assert!(rt.preview_agent(id, b"ma").unwrap());
         rt.answer_agent(id, b"No model", false).unwrap();
-        assert!(rt.prompt_mut().unwrap().recording.as_ref().unwrap().failed);
+        let r = rt.prompt_mut().unwrap().recording.as_ref().unwrap();
+        assert!(r.failed);
+        assert_eq!(&r.words[..5], b"Open\0");
         rt.screenshot(ScreenshotAction::Backspace).unwrap();
         let status = rt.prompt_mut().unwrap().answer().to_vec();
         assert!(!status.is_empty());

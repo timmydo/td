@@ -466,7 +466,7 @@ fn columns(width: usize) -> usize {
     (width.saturating_sub(16).min(800).saturating_sub(24) / crate::text::CELL_WIDTH).max(1)
 }
 
-const BLOCK_BYTES: usize = 64000;
+pub(crate) const BLOCK_BYTES: usize = 6400;
 const BLOCKS: usize = crate::desktop_wire::MAX_VOICE / BLOCK_BYTES;
 
 pub(crate) struct Caption {
@@ -481,7 +481,10 @@ pub(crate) struct Recording {
     pub held: Option<Vec<u8>>,
     snapshots: Receiver<Vec<u8>>,
     prefix: Vec<u8>,
-    changed: bool,
+    audible: bool,
+    quiet: usize,
+    segments: u8,
+    confirmed: usize,
     pub failed: bool,
     pub caption: Option<Caption>,
     pub words: [u8; 512],
@@ -511,7 +514,7 @@ impl Recording {
         let clip =
             crate::allocation::filled_vec(admission, crate::desktop_wire::MAX_VOICE, 0u8).ok()?;
         // Reserve all blocks before the microphone starts. Only the final
-        // clip and new two-second increments cross the worker boundary.
+        // clip and 200 ms increments cross the worker boundary.
         let mut blocks: [Vec<u8>; BLOCKS] = std::array::from_fn(|_| Vec::new());
         for block in &mut blocks {
             *block = crate::allocation::filled_vec(admission, BLOCK_BYTES, 0u8).ok()?;
@@ -539,7 +542,10 @@ impl Recording {
             held: None,
             snapshots,
             prefix,
-            changed: false,
+            audible: false,
+            quiet: 0,
+            segments: 0,
+            confirmed: 0,
             failed: false,
             caption: None,
             words: [0; 512],
@@ -569,7 +575,8 @@ impl Recording {
             return None;
         }
         stream.set_nonblocking(true).ok()?;
-        stream.write_all(&[2]).ok()?;
+        stream.write_all(&[3]).ok()?;
+        let mut received = 0;
         let mut blocks = blocks.into_iter();
         let mut stopping = false;
         stream.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
@@ -607,6 +614,9 @@ impl Recording {
             stream.set_nonblocking(false).ok()?;
             let mut block = blocks.next()?;
             stream.read_exact(&mut block).ok()?;
+            let end = received + BLOCK_BYTES;
+            clip.get_mut(received..end)?.copy_from_slice(&block);
+            received = end;
             if !stopping {
                 stream.set_nonblocking(true).ok()?;
                 samples.try_send(block).ok()?;
@@ -615,11 +625,11 @@ impl Recording {
         let mut header = [0; 4];
         stream.read_exact(header.get_mut(1..)?).ok()?;
         let len = u32::from_be_bytes(header) as usize;
-        if !crate::desktop_wire::valid_voice(len) {
+        if !crate::desktop_wire::valid_voice(len) || len.checked_sub(received)? >= BLOCK_BYTES {
             return None;
         }
         clip.truncate(len);
-        stream.read_exact(&mut clip).ok()?;
+        stream.read_exact(clip.get_mut(received..)?).ok()?;
         Some(clip)
     }
 
@@ -628,30 +638,72 @@ impl Recording {
         admission: &impl crate::allocation::Reservations,
         now: Instant,
     ) -> Option<Vec<u8>> {
-        if self.submitting || self.failed {
+        if self.submitting || self.failed || self.segments >= 8 {
             return None;
         }
         if self.caption.as_ref().is_some_and(|c| now >= c.until) {
             self.caption = None;
         }
-        // Keep accumulating while the previous transcription streams.
-        for block in self.snapshots.try_iter() {
+        while !self.segment_ready() {
+            let Ok(block) = self.snapshots.try_recv() else {
+                break;
+            };
+            let speech = block
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|s| i16::from_le_bytes(*s).unsigned_abs() > 128);
+            if !self.audible && !speech {
+                continue;
+            }
             if crate::allocation::extend_from_slice_in(admission, &mut self.prefix, &block).is_err()
             {
                 self.failed = true;
                 return None;
             }
-            self.changed |= block
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .any(|s| i16::from_le_bytes(*s).unsigned_abs() > 128);
+            self.audible = true;
+            self.quiet = if speech { 0 } else { self.quiet + 1 };
         }
-        if self.caption.is_some() || !self.changed {
+        if self.caption.is_some() || !self.audible || (!self.segment_ready() && self.held.is_none())
+        {
             return None;
         }
-        self.changed = false;
         crate::allocation::copy_vec(admission, &self.prefix).ok()
+    }
+
+    fn segment_ready(&self) -> bool {
+        let due = if self.segments == 0 { 5 } else { 9 };
+        self.prefix.len() >= due * BLOCK_BYTES
+            || (self.quiet >= 2 && self.prefix.len() >= 4 * BLOCK_BYTES)
+    }
+
+    pub fn sent(&mut self) {
+        self.prefix.clear();
+        self.segments += 1;
+        self.audible = false;
+        self.quiet = 0;
+    }
+
+    pub fn transcript(&mut self, text: &[u8], done: bool) {
+        if let Some(out) = self.words.get_mut(self.confirmed..) {
+            let text = text
+                .split(|&b| b == 0)
+                .next()
+                .unwrap_or_default()
+                .trim_ascii();
+            out.fill(0);
+            let gap = usize::from(self.confirmed != 0 && !text.is_empty());
+            if out.len() <= gap {
+                return;
+            }
+            if let Some((prefix, tail)) = out.split_at_mut_checked(gap) {
+                prefix.fill(b' ');
+                Prompt::display(tail, text);
+                if done {
+                    self.confirmed += gap + tail.iter().take_while(|&&b| b != 0).count();
+                }
+            }
+        }
     }
 
     pub fn stop(&mut self) {
@@ -966,7 +1018,11 @@ impl Prompt {
             );
             line(
                 1,
-                "Provider captions on   Enter sends audio   Type for text",
+                if recording.failed {
+                    "Captions unavailable   Enter sends audio   Type for text"
+                } else {
+                    "Provider captions on   Enter sends audio   Type for text"
+                },
                 accent,
             );
             line(2, "Esc discard   Desktop tools enabled", accent);
@@ -1428,6 +1484,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_caption_segments_preserve_confirmed_words_and_do_not_resend_audio() {
+        use std::io::Read;
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        let (client, mut mic) = UnixStream::pair().unwrap();
+        mic.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut r = Recording::begin(&admission, None, move || Some(client)).unwrap();
+        mic.read_exact(&mut [0]).unwrap();
+        for value in [5, 9] {
+            for sample in [value, value, 0, 0] {
+                mic.write_all(&[255]).unwrap();
+                mic.write_all(&[sample; BLOCK_BYTES]).unwrap();
+            }
+            let now = Instant::now();
+            let chunk = loop {
+                if let Some(chunk) = r.latest(&admission, Instant::now()) {
+                    break chunk;
+                }
+                assert!(now.elapsed() < Duration::from_secs(2));
+                thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(chunk.len(), 4 * BLOCK_BYTES);
+            assert_eq!(chunk[0], value);
+            r.sent();
+            if value == 5 {
+                let mut wire = [0; 512];
+                wire[..6].copy_from_slice(b" Open ");
+                r.transcript(&wire, true);
+                wire.fill(0);
+                r.transcript(&wire, true);
+                wire[0] = b' ';
+                r.transcript(&wire, true);
+                assert_eq!(r.confirmed, 4);
+            } else {
+                r.transcript(b"ma", false);
+                assert_eq!(&r.words[..7], b"Open ma");
+                r.transcript(b"news", true);
+                assert_eq!(&r.words[..9], b"Open news");
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_caption_keeps_pause_boundary_across_retries_and_caps_requests() {
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        let (client, _mic) = UnixStream::pair().unwrap();
+        let mut r = Recording::begin(&admission, None, move || Some(client)).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(60);
+        r.snapshots = rx;
+        let now = Instant::now();
+        for value in [0, 0, 0, 0, 0, 0, 1] {
+            tx.send(vec![value; BLOCK_BYTES]).unwrap();
+        }
+        assert!(r.latest(&admission, now).is_none());
+        for value in [2, 0, 0, 3] {
+            tx.send(vec![value; BLOCK_BYTES]).unwrap();
+        }
+        for _ in 0..2 {
+            let clip = r.latest(&admission, now).unwrap();
+            assert_eq!(clip.len(), 4 * BLOCK_BYTES);
+            assert_eq!(clip[0], 1);
+        }
+        r.sent();
+        assert!(r.latest(&admission, now).is_none());
+        r.held = Some(Vec::new());
+        r.segments = 7;
+        assert_eq!(r.latest(&admission, now).unwrap(), [3; BLOCK_BYTES]);
+        r.sent();
+        tx.send(vec![4; BLOCK_BYTES]).unwrap();
+        assert!(r.latest(&admission, now).is_none());
+    }
+
+    #[test]
     fn desktop_caption_timeout_keeps_newest_speech_and_stop_drains_inflight_block() {
         use std::io::Read;
         let admission = crate::allocation::Alloc::UNLIMITED;
@@ -1436,7 +1564,7 @@ mod tests {
         let mut r = Recording::begin(&admission, None, move || Some(client)).unwrap();
         let mut control = [0];
         mic.read_exact(&mut control).unwrap();
-        assert_eq!(control, [2]);
+        assert_eq!(control, [3]);
         let now = Instant::now();
         let until = now + Duration::from_secs(10);
         r.caption = Some(Caption {
@@ -1444,32 +1572,32 @@ mod tests {
             until,
             pcm: None,
         });
-        for b in [0, 2, 3] {
+        for b in [1, 1, 2, 2, 3] {
             mic.write_all(&[255]).unwrap();
             mic.write_all(&[b; BLOCK_BYTES]).unwrap();
         }
-        while r.prefix.len() < 3 * BLOCK_BYTES {
+        while r.prefix.len() < 5 * BLOCK_BYTES {
             assert!(r.latest(&admission, now).is_none());
             assert!(now.elapsed() < Duration::from_secs(2));
             thread::sleep(Duration::from_millis(1));
         }
         let latest = r.latest(&admission, until).unwrap();
         assert!(r.caption.is_none());
-        assert_eq!(latest.len(), 3 * BLOCK_BYTES);
-        assert_eq!(&latest[2 * BLOCK_BYTES..], &[3; BLOCK_BYTES]);
+        assert_eq!(latest.len(), 5 * BLOCK_BYTES);
+        assert_eq!(&latest[4 * BLOCK_BYTES..], &[3; BLOCK_BYTES]);
         r.stop();
         mic.read_exact(&mut control).unwrap();
         assert_eq!(control, [1]);
         mic.write_all(&[255]).unwrap();
         mic.write_all(&[4; BLOCK_BYTES]).unwrap();
-        mic.write_all(&(4 * BLOCK_BYTES as u32).to_be_bytes())
+        mic.write_all(&(6 * BLOCK_BYTES as u32 + 2).to_be_bytes())
             .unwrap();
-        mic.write_all(&latest).unwrap();
-        mic.write_all(&[4; BLOCK_BYTES]).unwrap();
+        mic.write_all(&[5; 2]).unwrap();
         loop {
             if let Some(clip) = r.poll().unwrap() {
                 assert_eq!(&clip[..latest.len()], latest.as_slice());
-                assert_eq!(&clip[latest.len()..], &[4; BLOCK_BYTES]);
+                assert_eq!(&clip[latest.len()..6 * BLOCK_BYTES], &[4; BLOCK_BYTES]);
+                assert_eq!(&clip[6 * BLOCK_BYTES..], &[5; 2]);
                 break;
             }
             thread::sleep(Duration::from_millis(1));

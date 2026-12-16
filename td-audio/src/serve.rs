@@ -77,16 +77,24 @@ impl Mono {
     }
 }
 
-fn record(mut stream: UnixStream, card: u32, device: u32, mut clip: Vec<u8>) -> io::Result<()> {
+fn record(stream: UnixStream, card: u32, device: u32, clip: Vec<u8>) -> io::Result<()> {
+    record_from(stream, clip, || crate::alsa::microphone(card, device))
+}
+
+fn record_from<R: Read>(
+    mut stream: UnixStream,
+    mut clip: Vec<u8>,
+    open: impl FnOnce() -> io::Result<R>,
+) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     let mut begin = [0];
     stream.read_exact(&mut begin)?;
-    if begin != [2] {
+    if begin != [3] {
         return Ok(());
     }
     stream.set_nonblocking(true)?;
     let start = Instant::now();
-    let mut file = crate::alsa::microphone(card, device)?;
+    let mut file = open()?;
     let mut mono = Mono::default();
     let mut sent = 0;
     let mut buffer = [0; 8192];
@@ -113,8 +121,8 @@ fn record(mut stream: UnixStream, card: u32, device: u32, mut clip: Vec<u8>) -> 
             }
             Err(e) => return Err(e),
         }
-        // Two seconds of mono PCM. The final length always starts with zero.
-        let end = sent + 64000;
+        // Stream 200 ms at a time. The final length starts with zero.
+        let end = sent + 6400;
         if mono.bytes >= end {
             stream.set_nonblocking(false)?;
             stream.set_write_timeout(Some(Duration::from_millis(300)))?;
@@ -131,7 +139,10 @@ fn record(mut stream: UnixStream, card: u32, device: u32, mut clip: Vec<u8>) -> 
     stream.set_nonblocking(false)?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     stream.write_all(&(mono.bytes as u32).to_be_bytes())?;
-    stream.write_all(clip.get(..mono.bytes).ok_or(io::ErrorKind::InvalidData)?)
+    stream.write_all(
+        clip.get(sent..mono.bytes)
+            .ok_or(io::ErrorKind::InvalidData)?,
+    )
 }
 
 /// applications/audio.md#the-daemon-and-its-account: "the socket is 0666", because the gate is
@@ -2324,6 +2335,35 @@ fn report_disconnect(
 #[cfg(test)]
 pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
+    #[test]
+    fn voice_record_sends_only_tail_after_complete_blocks() {
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        struct Mic(std::io::Cursor<Vec<u8>>);
+        impl Read for Mic {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                match self.0.read(out)? {
+                    0 => Err(io::ErrorKind::WouldBlock.into()),
+                    n => Ok(n),
+                }
+            }
+        }
+        let source = Mic(std::io::Cursor::new(vec![1; 38412]));
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let worker =
+            std::thread::spawn(move || record_from(stream, vec![0; CLIP_BYTES], || Ok(source)));
+        client.write_all(&[3]).unwrap();
+        let mut packet = [0; 6401];
+        client.read_exact(&mut packet).unwrap();
+        assert_eq!(packet[0], 255);
+        assert_eq!(&packet[1..], &[1; 6400]);
+        client.write_all(&[1]).unwrap();
+        worker.join().unwrap().unwrap();
+        let mut tail = Vec::new();
+        client.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, [0, 0, 25, 2, 1, 1]);
+    }
     #[test]
     fn voice_mixes_complete_stereo_frames_across_periods_and_stops_at_capacity() {
         let mut mono = super::Mono::default();

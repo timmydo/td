@@ -464,7 +464,7 @@ start td-seatd creates the directory with owner audio, group tdc1000
 and mode 0750, outside the playback mount. The daemon checks kernel
 peer credentials on the 0666 socket. Each pass drains up to the native
 accept limit when idle. A single worker holds the capture device.
-Byte 2 starts recording, byte 1 ends the clip and requests delivery.
+Byte 3 starts streaming, byte 1 requests the final tail.
 Closing cancels. A mute interrupts capture even if cleared again in
 the same pass. The worker discards an unfinished clip at 12 seconds.
 
@@ -472,10 +472,10 @@ Use a duplex PCM on the active output, otherwise the first offered
 duplex PCM. Verify identity and configure 48 kHz S16_LE interleaved
 stereo as for playback. Prepare and start explicitly. Read nonblocking
 on the worker and average three frames into each 16 kHz mono sample.
-Every two seconds write byte 255 followed by the next 64000 bytes
-of mono PCM for captions. The final reply starts with a big-endian
-u32 byte count (first byte zero) and repeats the entire clip, 3200
-to 384000 bytes of little endian PCM. EOF without a complete reply
+Every 200 ms write byte 255 followed by the next 6400 bytes of mono
+PCM. The final reply starts with the total byte count as a big-endian
+u32 (first byte zero) and contains only the unsent tail, shorter than
+one block. The clip totals 3200 to 384000 bytes of little endian PCM. EOF without a complete reply
 means failure. Only the local Super+A prompt opens this socket. The compositor owns the indicator,
 destination and cancellation (td-compositor/DESIGN.md, “Desktop questions”).
 

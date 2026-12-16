@@ -746,10 +746,12 @@ The card identifies the destination. Enter submits the original audio.
 Typing cancels it and switches to text. Escape, a pointer
 press, Backspace or pausing discards it. The worker stops just before
 12 seconds and holds the clip for Enter for up to another minute.
-Closing cancels the worker. Every two seconds an audible block can
-queue the clip so far for captions on the physical seat. Bound this
-to one outstanding request and keep the newest cumulative prefix while
-it runs. A request expires in ten seconds. A provider failure stops
+Closing cancels the worker. Stream 200 ms blocks to the physical seat.
+Send new speech for captions after a short pause or about one second
+of initial speech and 1.8 seconds thereafter. Keep at most one request
+active, accumulate new blocks while it runs and limit each recording to
+eight caption requests. Append each confirmed segment and replace only
+its unfinished suffix during streaming. A request expires in ten seconds. A provider failure stops
 further caption requests for the clip. Use the normal wake,
 claim and liveness protocol. An empty 256-byte question precedes only
 the length and PCM. Keep captions in the recording card alone. Dropping
