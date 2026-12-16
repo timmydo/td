@@ -245,7 +245,12 @@ impl Engine {
             }
             return Ok(Some((self.text_value(&[first])?, i + 1)));
         }
-        if i >= self.length_of(h, target)? as u64 {
+        let len = if let Some(t) = self.typed(target)? {
+            self.typed_length(t)? as u64
+        } else {
+            self.length_of(h, target)? as u64
+        };
+        if i >= len {
             return Ok(None);
         }
         let key = Value::number(i as f64);

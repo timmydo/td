@@ -251,6 +251,20 @@ impl Engine {
             return self.array_concat(h, a, o);
         }
         let len = self.length_of(h, o)? as u64;
+        self.array_elements(h, n, a, o, len)
+    }
+
+    pub(super) fn array_elements(
+        &mut self,
+        h: &mut dyn Host,
+        n: N,
+        a: &Args,
+        o: Value,
+        len: u64,
+    ) -> X<Value> {
+        use N::*;
+        let x = self.arg(a, 0)?;
+        let y = self.arg(a, 1)?;
         match n {
             ArrayAt | ArrayWith => {
                 let r = self.integer_of(h, x)?;
@@ -292,13 +306,17 @@ impl Engine {
                 self.write_length(h, out, len)?;
                 Ok(out)
             }
-            ArrayJoin | ArrayToLocaleString => {
-                let sep = if n == ArrayJoin && !x.is_undefined() {
+            ArrayJoin | ArrayToLocaleString | TypedJoin | TypedToLocaleString => {
+                let sep = if matches!(n, ArrayJoin | TypedJoin) && !x.is_undefined() {
                     self.string_of(h, x)?
                 } else {
                     self.heap.intern_str(",")?
                 };
                 self.tpush(sep.into())?;
+                // Typed elements cannot form cycles.
+                if matches!(n, TypedJoin | TypedToLocaleString) {
+                    return self.join_items(h, o, len, sep, n == TypedToLocaleString);
+                }
                 if self.joining.contains(&o) {
                     return self.intr(I::Empty);
                 }
@@ -355,7 +373,7 @@ impl Engine {
             }
             ArrayEvery | ArraySome | ArrayFilter | ArrayMap | ArrayForEach | ArrayFind
             | ArrayFindLast | ArrayFindIndex | ArrayFindLastIndex | ArrayReduce
-            | ArrayReduceRight => self.array_visit(h, n, a, o, len),
+            | ArrayReduceRight => self.array_visit(h, n, a, o, len, false),
             ArraySlice => {
                 let start = relative(self.integer_of(h, x)?, len);
                 let end = if y.is_undefined() {
@@ -459,7 +477,7 @@ impl Engine {
                 Ok(number(size))
             }
             ArraySplice | ArrayToSpliced => self.array_splice(h, a, o, len, n == ArrayToSpliced),
-            ArraySort | ArrayToSorted => self.array_sort(h, o, len, x, n == ArrayToSorted),
+            ArraySort | ArrayToSorted => self.array_sort(h, o, len, x, n == ArrayToSorted, false),
             ArrayFlat | ArrayFlatMap => self.array_flat(h, a, o, len, n == ArrayFlatMap),
             _ => Err(fault()),
         }
@@ -547,7 +565,15 @@ impl Engine {
         Ok(out)
     }
 
-    fn array_visit(&mut self, h: &mut dyn Host, n: N, a: &Args, o: Value, len: u64) -> X<Value> {
+    pub(super) fn array_visit(
+        &mut self,
+        h: &mut dyn Host,
+        n: N,
+        a: &Args,
+        o: Value,
+        len: u64,
+        typed: bool,
+    ) -> X<Value> {
         use N::*;
         let cb = self.arg(a, 0)?;
         if !self.callable(cb)? {
@@ -575,7 +601,7 @@ impl Engine {
         let mark = self.heap.registers_len();
         for step in 0..len {
             let i = if back { len - step - 1 } else { step };
-            let Some(v) = self.read_at(h, o, i, !find)? else {
+            let Some(v) = self.read_at(h, o, i, !find && !typed)? else {
                 continue;
             };
             self.tpush(v)?;
@@ -740,7 +766,14 @@ impl Engine {
         }
         Ok(self.heap.alloc_string(crate::StrView::Utf16(&text))?.into())
     }
-    fn compare_items(&mut self, h: &mut dyn Host, x: Value, y: Value, cmp: Value) -> X<bool> {
+    fn compare_items(
+        &mut self,
+        h: &mut dyn Host,
+        x: Value,
+        y: Value,
+        cmp: Value,
+        typed: bool,
+    ) -> X<bool> {
         self.charge(h, 1)?;
         if x.is_undefined() || y.is_undefined() {
             return Ok(!x.is_undefined());
@@ -751,6 +784,17 @@ impl Engine {
                 e.tpush(v)?;
                 return Ok(e.number_of(h, v)? < 0.0);
             }
+            if typed {
+                let a = x.as_number().ok_or_else(fault)?;
+                let b = y.as_number().ok_or_else(fault)?;
+                return Ok(!a.is_nan()
+                    && (b.is_nan()
+                        || a < b
+                        || (a == 0.0
+                            && b == 0.0
+                            && a.is_sign_negative()
+                            && b.is_sign_positive())));
+            }
             let a = e.string_of(h, x)?;
             e.tpush(a.into())?;
             let b = e.string_of(h, y)?;
@@ -760,15 +804,23 @@ impl Engine {
     }
     /// SortIndexedProperties (§23.1.3.30.1). Collect before comparing,
     /// merge stably over rooted registers and only then write back.
-    fn array_sort(
+    pub(super) fn array_sort(
         &mut self,
         h: &mut dyn Host,
         o: Value,
         len: u64,
         cmp: Value,
         copy: bool,
+        typed: bool,
     ) -> X<Value> {
-        let out = if copy { self.sized_array(h, len)? } else { o };
+        let out = if !copy {
+            o
+        } else if typed {
+            let t = self.typed(o)?.ok_or_else(fault)?;
+            self.typed_create_same(h, t, len as usize)?
+        } else {
+            self.sized_array(h, len)?
+        };
         let mut src = self.heap.registers_len();
         for i in 0..len {
             if let Some(v) = self.read_at(h, o, i, !copy)? {
@@ -794,6 +846,7 @@ impl Engine {
                                 self.abs(src + hi)?,
                                 self.abs(src + lo)?,
                                 cmp,
+                                typed,
                             )?;
                     let index = if take_hi {
                         hi += 1;

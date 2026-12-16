@@ -186,6 +186,11 @@ impl Engine {
 
     pub(super) fn prevent_extensions(&mut self, h: &mut dyn Host, o: ObjRef) -> X<bool> {
         if !self.is_proxy(o)? {
+            if let Class::TypedArray(t) = self.heap.class(o)? {
+                if self.heap.buffer(t.view.buffer)?.max.is_some() {
+                    return Ok(false);
+                }
+            }
             self.heap.prevent_extensions(o)?;
             return Ok(true);
         }

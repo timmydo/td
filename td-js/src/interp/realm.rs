@@ -4,6 +4,7 @@
 //! allocation, or rooted on the register stack until it is.
 
 mod binary;
+mod typed;
 
 use super::natives::Native;
 use super::{Engine, I, X};
@@ -705,6 +706,7 @@ impl Engine {
             self.put_native(target, key, native, METHOD)?;
         }
         self.make_binary()?;
+        self.make_typed(global)?;
         self.numeric_globals(global)?;
         let reflect = self.namespace(global, "Reflect")?;
         for (name, native) in [

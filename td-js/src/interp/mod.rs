@@ -23,6 +23,7 @@ mod ops;
 mod props;
 mod proxy;
 mod realm;
+mod typed;
 
 use crate::ast::Ast;
 use crate::bytecode::{
@@ -180,6 +181,28 @@ pub(crate) enum I {
     GlobalVarNames,
     ObjectProto,
     FunctionProto,
+    TypedArrayProto,
+    TypedArrayCtor,
+    Int8ArrayProto,
+    Int8ArrayCtor,
+    Uint8ArrayProto,
+    Uint8ArrayCtor,
+    Int16ArrayProto,
+    Int16ArrayCtor,
+    Uint16ArrayProto,
+    Uint16ArrayCtor,
+    Int32ArrayProto,
+    Int32ArrayCtor,
+    Uint32ArrayProto,
+    Uint32ArrayCtor,
+    Float16ArrayProto,
+    Float16ArrayCtor,
+    Float32ArrayProto,
+    Float32ArrayCtor,
+    Float64ArrayProto,
+    Float64ArrayCtor,
+    Uint8ClampedArrayProto,
+    Uint8ClampedArrayCtor,
     ArrayBufferProto,
     ArrayBufferCtor,
     DataViewProto,

@@ -355,6 +355,15 @@ impl Heap {
                     return fail("array buffer", index);
                 }
             }
+            Class::TypedArray(a) => {
+                let width = a.element.width();
+                if !a.view.valid(self)
+                    || !a.view.offset.is_multiple_of(width)
+                    || a.view.bytes.is_some_and(|n| !n.is_multiple_of(width))
+                {
+                    return fail("typed array", index);
+                }
+            }
             Class::DataView(v) => {
                 if !v.valid(self) {
                     return fail("data view", index);

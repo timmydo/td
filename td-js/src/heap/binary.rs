@@ -66,6 +66,7 @@ impl Heap {
 pub(crate) enum Element {
     Int8,
     Uint8,
+    Uint8Clamped,
     Int16,
     Uint16,
     Int32,
@@ -78,10 +79,35 @@ pub(crate) enum Element {
 impl Element {
     pub(crate) fn width(self) -> usize {
         match self {
-            Self::Int8 | Self::Uint8 => 1,
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
             Self::Int16 | Self::Uint16 | Self::Float16 => 2,
             Self::Int32 | Self::Uint32 | Self::Float32 => 4,
             Self::Float64 => 8,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Typed {
+    pub(crate) view: View,
+    pub(crate) element: Element,
+}
+
+impl Typed {
+    pub(crate) fn length(self, heap: &Heap) -> Result<Option<usize>, Termination> {
+        Ok(self
+            .view
+            .length(heap.buffer(self.view.buffer)?)
+            .map(|bytes| bytes / self.element.width()))
+    }
+
+    pub(crate) fn position(self, index: usize) -> Result<usize, Termination> {
+        let offset = index
+            .checked_mul(self.element.width())
+            .ok_or(Fault::Corrupt)?;
+        self.view
+            .offset
+            .checked_add(offset)
+            .ok_or(Fault::Corrupt.into())
     }
 }

@@ -141,6 +141,54 @@ natives! {
     ProxyCtor = "Proxy", 2, true;
     ProxyRevocable = "revocable", 2, false;
     ProxyRevoke = "", 0, false;
+    TypedArrayCtor = "TypedArray", 0, true;
+    Int8ArrayCtor = "Int8Array", 3, true;
+    Uint8ArrayCtor = "Uint8Array", 3, true;
+    Int16ArrayCtor = "Int16Array", 3, true;
+    Uint16ArrayCtor = "Uint16Array", 3, true;
+    Int32ArrayCtor = "Int32Array", 3, true;
+    Uint32ArrayCtor = "Uint32Array", 3, true;
+    Float16ArrayCtor = "Float16Array", 3, true;
+    Float32ArrayCtor = "Float32Array", 3, true;
+    Float64ArrayCtor = "Float64Array", 3, true;
+    Uint8ClampedArrayCtor = "Uint8ClampedArray", 3, true;
+    TypedFrom = "from", 1, false;
+    TypedOf = "of", 0, false;
+    TypedTag = "get [Symbol.toStringTag]", 0, false;
+    TypedBuffer = "get buffer", 0, false;
+    TypedByteLength = "get byteLength", 0, false;
+    TypedByteOffset = "get byteOffset", 0, false;
+    TypedLength = "get length", 0, false;
+    TypedAt = "at", 1, false;
+    TypedCopyWithin = "copyWithin", 2, false;
+    TypedEntries = "entries", 0, false;
+    TypedEvery = "every", 1, false;
+    TypedFill = "fill", 1, false;
+    TypedFilter = "filter", 1, false;
+    TypedFind = "find", 1, false;
+    TypedFindIndex = "findIndex", 1, false;
+    TypedFindLast = "findLast", 1, false;
+    TypedFindLastIndex = "findLastIndex", 1, false;
+    TypedForEach = "forEach", 1, false;
+    TypedIncludes = "includes", 1, false;
+    TypedIndexOf = "indexOf", 1, false;
+    TypedJoin = "join", 1, false;
+    TypedKeys = "keys", 0, false;
+    TypedLastIndexOf = "lastIndexOf", 1, false;
+    TypedMap = "map", 1, false;
+    TypedReduce = "reduce", 1, false;
+    TypedReduceRight = "reduceRight", 1, false;
+    TypedReverse = "reverse", 0, false;
+    TypedSet = "set", 1, false;
+    TypedSlice = "slice", 2, false;
+    TypedSome = "some", 1, false;
+    TypedSort = "sort", 1, false;
+    TypedSubarray = "subarray", 2, false;
+    TypedToLocaleString = "toLocaleString", 0, false;
+    TypedToReversed = "toReversed", 0, false;
+    TypedToSorted = "toSorted", 1, false;
+    TypedValues = "values", 0, false;
+    TypedWith = "with", 2, false;
     ArrayBufferCtor = "ArrayBuffer", 1, true;
     DataViewCtor = "DataView", 1, true;
     BufferIsView = "isView", 1, false;
@@ -485,6 +533,54 @@ impl Engine {
         use Native as N;
         let n = native(id)?;
         match n {
+            N::TypedArrayCtor
+            | N::Int8ArrayCtor
+            | N::Uint8ArrayCtor
+            | N::Int16ArrayCtor
+            | N::Uint16ArrayCtor
+            | N::Int32ArrayCtor
+            | N::Uint32ArrayCtor
+            | N::Float16ArrayCtor
+            | N::Float32ArrayCtor
+            | N::Float64ArrayCtor
+            | N::Uint8ClampedArrayCtor
+            | N::TypedFrom
+            | N::TypedOf
+            | N::TypedTag
+            | N::TypedBuffer
+            | N::TypedByteLength
+            | N::TypedByteOffset
+            | N::TypedLength
+            | N::TypedAt
+            | N::TypedCopyWithin
+            | N::TypedEntries
+            | N::TypedEvery
+            | N::TypedFill
+            | N::TypedFilter
+            | N::TypedFind
+            | N::TypedFindIndex
+            | N::TypedFindLast
+            | N::TypedFindLastIndex
+            | N::TypedForEach
+            | N::TypedIncludes
+            | N::TypedIndexOf
+            | N::TypedJoin
+            | N::TypedKeys
+            | N::TypedLastIndexOf
+            | N::TypedMap
+            | N::TypedReduce
+            | N::TypedReduceRight
+            | N::TypedReverse
+            | N::TypedSet
+            | N::TypedSlice
+            | N::TypedSome
+            | N::TypedSort
+            | N::TypedSubarray
+            | N::TypedToLocaleString
+            | N::TypedToReversed
+            | N::TypedToSorted
+            | N::TypedValues
+            | N::TypedWith => self.typed_builtin(host, n, &a),
             N::ArrayBufferCtor
             | N::DataViewCtor
             | N::BufferIsView

@@ -98,6 +98,7 @@ pub enum Class {
     Revoker(Option<ObjRef>),
     ArrayBuffer(super::binary::Buffer),
     DataView(super::binary::View),
+    TypedArray(super::binary::Typed),
     Collection(super::collection::Collection),
     CollectionIterator {
         target: Value,
@@ -540,6 +541,7 @@ impl Heap {
                 *first = Edge::Value(*get);
                 *second = Edge::Value(*set);
             }
+            Class::TypedArray(a) => *first = Edge::Value(a.view.buffer.into()),
             Class::DataView(view) => *first = Edge::Value(view.buffer.into()),
             Class::CollectionIterator { target, .. }
             | Class::ForIn { target, .. }

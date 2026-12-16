@@ -312,8 +312,9 @@ its kind and is checked against it: objects, strings, symbols, shapes
 and environments; `BigInt` digits join with the stage that makes them.
 The object arena holds ordinary objects, functions (a closure holding
 its environment and its code; a built-in, its number), arrays, array
-and string iterators, maps and sets and their iterators, ArrayBuffers
-and DataViews, proxies and revokers, promises and their resolving functions, and the
+and string iterators, maps and sets and their iterators, ArrayBuffers,
+DataViews, typed arrays, proxies and revokers, promises and their
+resolving functions, and the
 engine's hidden objects no script value ever names: a function's
 compiled code, immutable once made and shared by its closures; an
 accessor property's getter and setter; a `for`-`in` enumeration's
@@ -990,6 +991,23 @@ As built:
   resolving an unfinished `next` or `throw` value closes the source
   while preserving the rejection. A missing `throw` closes the source
   and rejects with TypeError if closing succeeds.
+- **Typed arrays** (§10.4.5, §23.2). The ten Number element kinds,
+  including the pinned suite's Float16Array, share the abstract
+  TypedArray constructor and prototype. Their views use little-endian
+  elements. Length-tracking views ignore an incomplete trailing element.
+  Canonical numeric strings stop lookup even for an invalid index.
+  Other names are ordinary properties. Indexed assignment converts
+  before checking bounds. Immutable buffers reject indexed writes
+  without conversion, including inherited and invalid indices. As
+  in the pinned suite, methods validate writable species results
+  at creation, even with zero elements. This precedes mapping.
+  Construction and `from` consume an iterator before conversion or
+  read and convert one array-like element at a time. The prototype
+  methods use the internal length. Iterators check it on each step.
+  `set` preserves the original elements across overlapping views.
+  `slice` copies forwards even when the species result overlaps.
+  Sorting is stable, with negative zero before positive zero and NaNs
+  last by default. BigInt element kinds join with BigInt.
 - **ArrayBuffer and DataView** (§25). Fixed and resizable buffers
   support `isView`, slicing with species construction, resizing and
   transfer. DataView reads and writes the Number element types in

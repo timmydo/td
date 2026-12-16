@@ -30,6 +30,7 @@ pub(crate) mod unicode_inputs;
 use unicode_inputs::sha256;
 mod test262;
 mod tree;
+mod typed;
 mod value;
 mod weak_collections;
 

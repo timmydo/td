@@ -86,7 +86,7 @@ impl Engine {
                 };
                 Ok(Value::bool(matches!(
                     self.heap.class(o)?,
-                    Class::DataView(_)
+                    Class::DataView(_) | Class::TypedArray(_)
                 )))
             }
             BufferByteLength
@@ -451,7 +451,9 @@ impl Engine {
         }
         let bits = u64::from_le_bytes(bytes);
         Ok(Value::number(match kind {
-            Element::Uint8 | Element::Uint16 | Element::Uint32 => bits as f64,
+            Element::Uint8 | Element::Uint8Clamped | Element::Uint16 | Element::Uint32 => {
+                bits as f64
+            }
             Element::Int8 => f64::from(bits as i8),
             Element::Int16 => f64::from(bits as i16),
             Element::Int32 => f64::from(bits as i32),
@@ -471,6 +473,12 @@ impl Engine {
     ) -> X<()> {
         let width = kind.width();
         let bits = match kind {
+            Element::Uint8Clamped => {
+                let x = x.clamp(0.0, 255.0);
+                let n = x as u8;
+                let frac = x - f64::from(n);
+                u64::from(n) + u64::from(frac > 0.5 || (frac == 0.5 && n & 1 != 0))
+            }
             Element::Float16 => u64::from(half_bits(x)),
             Element::Float32 => u64::from((x as f32).to_bits()),
             Element::Float64 => x.to_bits(),

@@ -181,6 +181,17 @@ impl Engine {
 
     /// [[GetOwnProperty]] (§10.1.5.1, §10.4.2, §10.4.3.1).
     pub(crate) fn own(&mut self, o: ObjRef, key: Key) -> X<Own> {
+        if let Some((t, i)) = self.typed_index(o, key)? {
+            let Some(v) = self.typed_get(t, i)? else {
+                return Ok(Own::None);
+            };
+            let attrs = if self.heap.buffer(t.view.buffer)?.immutable {
+                Attrs::new(Attrs::ENUMERABLE)
+            } else {
+                Attrs::DEFAULT
+            };
+            return Ok(Own::Data(v, attrs));
+        }
         match self.heap.class(o)? {
             Class::Array { elements, length } => match key {
                 Key::Index(i) => {
@@ -346,6 +357,7 @@ impl Engine {
                     }
                     return self.call(host, getter, receiver, &[]);
                 }
+                Own::None if self.typed_index(at, key)?.is_some() => return Ok(Value::UNDEFINED),
                 Own::None => match self.heap.proto(at)? {
                     Some(p) => at = p,
                     None => return Ok(Value::UNDEFINED),
@@ -365,6 +377,9 @@ impl Engine {
             }
             if !matches!(self.own(at, key)?, Own::None) {
                 return Ok(true);
+            }
+            if self.typed_index(at, key)?.is_some() {
+                return Ok(false);
             }
             match self.heap.proto(at)? {
                 Some(p) => at = p,
@@ -448,6 +463,19 @@ impl Engine {
             if self.is_proxy(at)? {
                 return self.proxy_set(host, at, key, v, receiver);
             }
+            if let Some((t, i)) = self.typed_index(at, key)? {
+                if self.heap.buffer(t.view.buffer)?.immutable {
+                    return Ok(false);
+                }
+                if receiver.object() == Some(at) {
+                    self.typed_set(host, t, i, v)?;
+                    return Ok(true);
+                }
+                if self.typed_get(t, i)?.is_none() {
+                    return Ok(true);
+                }
+                break;
+            }
             match self.own(at, key)? {
                 Own::Data(_, attrs) => {
                     if !attrs.has(Attrs::WRITABLE) {
@@ -502,6 +530,17 @@ impl Engine {
     /// Writes an own data property, adding it when absent and the object
     /// is extensible; whether it took.
     fn write_own(&mut self, host: &mut dyn Host, o: ObjRef, key: Key, v: Value) -> X<bool> {
+        if let Some((t, i)) = self.typed_index(o, key)? {
+            return self.typed_define(
+                host,
+                t,
+                i,
+                Desc {
+                    value: Some(v),
+                    ..Desc::default()
+                },
+            );
+        }
         if matches!(self.heap.class(o)?, Class::Array { .. }) {
             if let Key::Index(i) = key {
                 return self.array_put(o, i, v);
@@ -645,6 +684,13 @@ impl Engine {
             }
         }
         let fixed_unit = match self.heap.class(o)? {
+            Class::TypedArray(_) => {
+                if let Some((t, i)) = self.typed_index(o, key)? {
+                    self.typed_get(t, i)?.is_some()
+                } else {
+                    false
+                }
+            }
             Class::Primitive(p) => match p.string() {
                 Some(s) => {
                     let len = self.heap.string_len(s)?;
@@ -1075,6 +1121,9 @@ impl Engine {
         if self.is_proxy(o)? {
             return self.proxy_define(host, o, key, d);
         }
+        if let Some((t, i)) = self.typed_index(o, key)? {
+            return self.typed_define(host, t, i, d);
+        }
         self.rooted(|e| e.define_property_rooted(host, o, key, d))
     }
 
@@ -1324,23 +1373,14 @@ impl Engine {
         if self.is_proxy(o)? {
             return self.proxy_keys(host, o, which);
         }
-        // Every key visited is charged, before anything is made.
-        let leading = match self.heap.class(o)? {
-            Class::Array { elements, .. } => u32::try_from(elements.len()).unwrap_or(u32::MAX),
-            Class::Primitive(v) => match v.string() {
-                Some(s) => u32::try_from(self.heap.string_len(s)?).unwrap_or(u32::MAX),
-                None => 0,
-            },
-            _ => 0,
-        };
-        let visits = self.heap.property_count(o)?.saturating_add(leading);
-        self.charge(host, visits)?;
+        // Indexed keys are charged while gathering them.
+        self.charge(host, self.heap.property_count(o)?)?;
         let arr = self.new_array()?;
         let mark = self.tpush(arr.into())?;
-        let r = match self.gather_keys(o, which) {
+        let r = match self.gather_keys(host, o, which) {
             Err(super::Abrupt::Term(crate::Termination::OutOfMemory)) => {
                 self.heap.collect()?;
-                self.gather_keys(o, which)
+                self.gather_keys(host, o, which)
             }
             done => done,
         }
@@ -1357,13 +1397,14 @@ impl Engine {
         Ok(arr)
     }
 
-    fn gather_keys(&mut self, o: ObjRef, which: Keys) -> X<BudgetVec<Value>> {
+    fn gather_keys(&mut self, host: &mut dyn Host, o: ObjRef, which: Keys) -> X<BudgetVec<Value>> {
         let oom = |_| super::Abrupt::from(crate::Termination::OutOfMemory);
         let mut out: BudgetVec<Value> = BudgetVec::new(&self.heap.budget).map_err(oom)?;
         let mut keys: BudgetVec<PropertyKey> = BudgetVec::new(&self.heap.budget).map_err(oom)?;
         self.heap.own_keys(o, &mut keys)?;
         if which != Keys::Symbols {
             let leading = match self.heap.class(o)? {
+                Class::TypedArray(t) => t.length(&self.heap)?.unwrap_or(0),
                 Class::Array { elements, .. } => elements.len(),
                 Class::Primitive(v) => match v.string() {
                     Some(s) => self.heap.string_len(s)?,
@@ -1373,6 +1414,7 @@ impl Engine {
             };
             out.try_reserve(leading).map_err(oom)?;
             for i in 0..leading {
+                self.charge(host, 1)?;
                 let present = match self.heap.class(o)? {
                     Class::Array { elements, .. } => {
                         elements.get(i).is_some_and(|&v| v != Value::HOLE)
