@@ -2006,7 +2006,7 @@ td-install/src/inventory.rs	unchecked-growth-or-clone	10
 td-install/src/loop_device.rs	allocating-conversion	4
 td-install/src/loop_device.rs	allocation-macro	12
 td-install/src/main.rs	allocating-constructor	2
-td-install/src/main.rs	allocating-conversion	83
+td-install/src/main.rs	allocating-conversion	79
 td-install/src/main.rs	allocation-macro	127
 td-install/src/main.rs	direct-reservation	1
 td-install/src/main.rs	heap-owner	2

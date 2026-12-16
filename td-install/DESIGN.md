@@ -411,6 +411,11 @@ once installation begins. There is no implicit reboot in this mechanism.
 
 ## 4. Disk layout
 
+The adapter gets usable sector bounds from the shared GPT code. The
+no_std installation plan module computes inclusive partition ranges
+from those bounds and the protocol sizes, including whole encryption
+sectors for device-bound volumes. The adapter retains disk I/O.
+
 Published VM volumes additionally carry `td/source/repository.bundle` and
 `td/source/revision`, with `td/source/upstream` naming
 `https://github.com/timmydo/td.git` and branch `main` by default. Explicit

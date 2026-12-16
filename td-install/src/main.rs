@@ -2639,72 +2639,9 @@ fn logical_sector_size(file: &File) -> io::Result<u64> {
     Ok(size)
 }
 
-/// Where the two partitions go, in sectors.
-#[derive(Debug, Eq, PartialEq)]
-struct Plan {
-    sector_size: u64,
-    /// Partition alignment in SECTORS, computed and validated once. Carried
-    /// rather than recomputed at the call site for the reason the layout
-    /// constants live in `protocol.rs`: two expressions of one value can
-    /// disagree.
-    align_sectors: u64,
-    disk_sectors: u64,
-    esp_start: u64,
-    esp_end: u64,
-    volume_start: u64,
-    volume_end: u64,
-}
-
-impl Plan {
-    fn esp_offset(&self) -> Option<u64> {
-        self.esp_start.checked_mul(self.sector_size)
-    }
-
-    fn esp_sectors(&self) -> Option<u64> {
-        self.esp_end.checked_sub(self.esp_start)?.checked_add(1)
-    }
-
-    fn volume_bytes(&self) -> Option<u64> {
-        self.volume_end
-            .checked_sub(self.volume_start)?
-            .checked_add(1)?
-            .checked_mul(self.sector_size)
-    }
-}
-
-/// Round `sectors` up to the next multiple of the alignment.
-fn align_up(sectors: u64, align: u64) -> Option<u64> {
-    if align == 0 {
-        return None;
-    }
-    let remainder = sectors % align;
-    if remainder == 0 {
-        return Some(sectors);
-    }
-    sectors.checked_add(align - remainder)
-}
-
-/// Where the volume partition ends.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum VolumeEnd {
-    /// At the last usable LBA: an unencrypted volume, Btrfs over the whole
-    /// partition.
-    LastUsable,
-    /// At the last usable LBA that leaves the partition whole 4 KiB
-    /// encryption sectors: a device-bound volume, whose LUKS2 segment is
-    /// the rest of the partition, which dm-crypt maps only in whole
-    /// sectors (DESIGN.md "Device-bound formatting").
-    EncryptionSectors,
-}
-
-impl VolumeEnd {
-    fn of(storage: installation_plan::Storage) -> Self {
-        match storage {
-            installation_plan::Storage::Unencrypted => Self::LastUsable,
-            installation_plan::Storage::DeviceBound => Self::EncryptionSectors,
-        }
-    }
-}
+#[cfg(test)]
+use installation_plan::align_up;
+use installation_plan::{Layout as Plan, VolumeEnd};
 
 /// Compute the layout, or say why the disk cannot hold one.
 ///
@@ -2739,72 +2676,39 @@ fn plan(sector_size: u64, disk_bytes: u64, end: VolumeEnd) -> Result<Plan, Strin
     let first_usable = gpt::first_usable_lba(sector_size)?;
     let last_usable = gpt::last_usable_lba(sector_size, disk_sectors)?;
 
-    let esp_start = align_up(first_usable, align)
-        .ok_or_else(|| "aligning the ESP start overflowed".to_string())?;
-    let esp_sectors = protocol::ESP_BYTES / sector_size;
-    let esp_end = esp_start
-        .checked_add(esp_sectors)
-        .and_then(|end| end.checked_sub(1))
-        .ok_or_else(|| "the ESP does not fit in an LBA".to_string())?;
-
-    let volume_start = align_up(
-        esp_end
-            .checked_add(1)
-            .ok_or_else(|| "the volume start overflowed".to_string())?,
+    use installation_plan::{Bounds, LayoutError};
+    Bounds {
+        sector_size,
+        disk_sectors,
+        first_usable,
+        last_usable,
         align,
-    )
-    .ok_or_else(|| "aligning the volume start overflowed".to_string())?;
-    if volume_start > last_usable {
-        return Err(format!(
+        esp_bytes: protocol::ESP_BYTES,
+        minimum_volume: protocol::MIN_VOLUME_BYTES,
+        encryption_sector: device_bound::SECTOR_BYTES,
+    }
+    .layout(end)
+    .map_err(|e| match e {
+        LayoutError::Invalid(why) => why.to_string(),
+        LayoutError::EspTooLarge(esp_end, last_usable) => format!(
             "destination is too small — the ESP alone reaches LBA \
              {esp_end} and the last usable LBA is {last_usable}"
-        ));
-    }
-    let mut volume_sectors = last_usable
-        .checked_sub(volume_start)
-        .and_then(|s| s.checked_add(1))
-        .unwrap_or(0);
-    if end == VolumeEnd::EncryptionSectors {
-        // The start is already 1 MiB-aligned; only the end moves, and never
-        // past the last usable LBA.
-        let granule = device_bound::SECTOR_BYTES / sector_size;
-        if granule == 0 || !device_bound::SECTOR_BYTES.is_multiple_of(sector_size) {
-            return Err(format!(
-                "a {sector_size}-byte sector does not divide a {}-byte encryption sector",
-                device_bound::SECTOR_BYTES
-            ));
-        }
-        let start = volume_start.saturating_mul(sector_size);
-        if !start.is_multiple_of(device_bound::SECTOR_BYTES) {
-            return Err(format!(
-                "the volume would start at byte {start}, not on a {}-byte \
+        ),
+        LayoutError::Sector(sector_size, encryption_sector) => format!(
+            "a {sector_size}-byte sector does not divide a {}-byte encryption sector",
+            encryption_sector
+        ),
+        LayoutError::Start(start, encryption_sector) => format!(
+            "the volume would start at byte {start}, not on a {}-byte \
                  encryption sector",
-                device_bound::SECTOR_BYTES
-            ));
-        }
-        volume_sectors -= volume_sectors % granule;
-    }
-    let volume_end = volume_start
-        .checked_add(volume_sectors)
-        .and_then(|end| end.checked_sub(1))
-        .ok_or_else(|| "the destination holds no volume".to_string())?;
-    let volume_bytes = volume_sectors.saturating_mul(sector_size);
-    if volume_bytes < protocol::MIN_VOLUME_BYTES {
-        return Err(format!(
+            encryption_sector
+        ),
+        LayoutError::VolumeTooSmall(volume_bytes, minimum_volume) => format!(
             "the td volume would be {volume_bytes} bytes and needs at \
              least {} — a disk this size cannot retain two deployments while \
              publishing an update",
-            protocol::MIN_VOLUME_BYTES
-        ));
-    }
-    Ok(Plan {
-        sector_size,
-        align_sectors: align,
-        disk_sectors,
-        esp_start,
-        esp_end,
-        volume_start,
-        volume_end,
+            minimum_volume
+        ),
     })
 }
 

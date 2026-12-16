@@ -818,6 +818,214 @@ pub fn backing_disk<'a, I: Iterator<Item = Block<'a>>>(
     Ok(disk.name)
 }
 
+/// Where the two partitions go, in sectors.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Layout {
+    pub sector_size: u64,
+    /// Partition alignment in SECTORS, computed and validated once. Carried
+    /// rather than recomputed at the call site for the reason the layout
+    /// constants live in `protocol.rs`: two expressions of one value can
+    /// disagree.
+    pub align_sectors: u64,
+    pub disk_sectors: u64,
+    pub esp_start: u64,
+    pub esp_end: u64,
+    pub volume_start: u64,
+    pub volume_end: u64,
+}
+
+impl Layout {
+    pub fn esp_offset(&self) -> Option<u64> {
+        self.esp_start.checked_mul(self.sector_size)
+    }
+
+    pub fn esp_sectors(&self) -> Option<u64> {
+        self.esp_end.checked_sub(self.esp_start)?.checked_add(1)
+    }
+
+    pub fn volume_bytes(&self) -> Option<u64> {
+        self.volume_end
+            .checked_sub(self.volume_start)?
+            .checked_add(1)?
+            .checked_mul(self.sector_size)
+    }
+}
+
+/// Round `sectors` up to the next multiple of the alignment.
+pub fn align_up(sectors: u64, align: u64) -> Option<u64> {
+    if align == 0 {
+        return None;
+    }
+    let remainder = sectors % align;
+    if remainder == 0 {
+        return Some(sectors);
+    }
+    sectors.checked_add(align - remainder)
+}
+
+/// Where the volume partition ends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VolumeEnd {
+    /// At the last usable LBA: an unencrypted volume, Btrfs over the whole
+    /// partition.
+    LastUsable,
+    /// At the last usable LBA that leaves the partition whole 4 KiB
+    /// encryption sectors: a device-bound volume, whose LUKS2 segment is
+    /// the rest of the partition, which dm-crypt maps only in whole
+    /// sectors (DESIGN.md "Device-bound formatting").
+    EncryptionSectors,
+}
+
+impl VolumeEnd {
+    pub fn of(storage: Storage) -> Self {
+        match storage {
+            Storage::Unencrypted => Self::LastUsable,
+            Storage::DeviceBound => Self::EncryptionSectors,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum LayoutError {
+    Invalid(&'static str),
+    EspTooLarge(u64, u64),
+    Sector(u64, u64),
+    Start(u64, u64),
+    VolumeTooSmall(u64, u64),
+}
+
+/// Inclusive GPT limits from the caller's disk geometry.
+pub struct Bounds {
+    pub sector_size: u64,
+    pub disk_sectors: u64,
+    pub first_usable: u64,
+    pub last_usable: u64,
+    pub align: u64,
+    pub esp_bytes: u64,
+    pub minimum_volume: u64,
+    pub encryption_sector: u64,
+}
+impl Bounds {
+    pub fn layout(self, end: VolumeEnd) -> Result<Layout, LayoutError> {
+        let Self {
+            sector_size,
+            disk_sectors,
+            first_usable,
+            last_usable,
+            align,
+            esp_bytes,
+            minimum_volume,
+            encryption_sector,
+        } = self;
+        if sector_size == 0
+            || last_usable >= disk_sectors
+            || first_usable > last_usable
+            || disk_sectors.checked_mul(sector_size).is_none()
+            || esp_bytes < sector_size
+            || !esp_bytes.is_multiple_of(sector_size)
+        {
+            return Err(LayoutError::Invalid("invalid disk bounds"));
+        }
+        let esp_start = align_up(first_usable, align)
+            .ok_or(LayoutError::Invalid("aligning the ESP start overflowed"))?;
+        let esp_sectors = esp_bytes / sector_size;
+        let esp_end = esp_start
+            .checked_add(esp_sectors)
+            .and_then(|end| end.checked_sub(1))
+            .ok_or(LayoutError::Invalid("the ESP does not fit in an LBA"))?;
+
+        let volume_start = align_up(
+            esp_end
+                .checked_add(1)
+                .ok_or(LayoutError::Invalid("the volume start overflowed"))?,
+            align,
+        )
+        .ok_or(LayoutError::Invalid("aligning the volume start overflowed"))?;
+        if volume_start > last_usable {
+            return Err(LayoutError::EspTooLarge(esp_end, last_usable));
+        }
+        let mut volume_sectors = last_usable
+            .checked_sub(volume_start)
+            .and_then(|s| s.checked_add(1))
+            .unwrap_or(0);
+        if end == VolumeEnd::EncryptionSectors {
+            // The start is already 1 MiB-aligned; only the end moves, and never
+            // past the last usable LBA.
+            let granule = encryption_sector / sector_size;
+            if granule == 0 || !encryption_sector.is_multiple_of(sector_size) {
+                return Err(LayoutError::Sector(sector_size, encryption_sector));
+            }
+            let start = volume_start.saturating_mul(sector_size);
+            if !start.is_multiple_of(encryption_sector) {
+                return Err(LayoutError::Start(start, encryption_sector));
+            }
+            volume_sectors -= volume_sectors % granule;
+        }
+        let volume_end = volume_start
+            .checked_add(volume_sectors)
+            .and_then(|end| end.checked_sub(1))
+            .ok_or(LayoutError::Invalid("the destination holds no volume"))?;
+        let volume_bytes = volume_sectors.saturating_mul(sector_size);
+        if volume_sectors == 0 || volume_bytes < minimum_volume {
+            return Err(LayoutError::VolumeTooSmall(volume_bytes, minimum_volume));
+        }
+        Ok(Layout {
+            sector_size,
+            align_sectors: align,
+            disk_sectors,
+            esp_start,
+            esp_end,
+            volume_start,
+            volume_end,
+        })
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    fn disk() -> Bounds {
+        Bounds {
+            sector_size: 512,
+            disk_sectors: 10000,
+            first_usable: 34,
+            last_usable: 9900,
+            align: 2048,
+            esp_bytes: 1 << 20,
+            minimum_volume: 1024,
+            encryption_sector: 4096,
+        }
+    }
+    #[test]
+    fn volume_ends_stay_inside_the_usable_range() {
+        assert!(Bounds {
+            esp_bytes: (1 << 20) + 1,
+            ..disk()
+        }
+        .layout(VolumeEnd::LastUsable)
+        .is_err());
+        let plain = disk().layout(VolumeEnd::LastUsable);
+        let bound = disk().layout(VolumeEnd::EncryptionSectors);
+        assert_eq!(
+            plain.map(|p| (p.esp_start, p.esp_end, p.volume_start, p.volume_end)),
+            Ok((2048, 4095, 4096, 9900))
+        );
+        assert_eq!(bound.map(|p| p.volume_end), Ok(9895));
+        assert!(Bounds {
+            sector_size: 0,
+            ..disk()
+        }
+        .layout(VolumeEnd::LastUsable)
+        .is_err());
+        assert!(Bounds {
+            encryption_sector: 0,
+            ..disk()
+        }
+        .layout(VolumeEnd::EncryptionSectors)
+        .is_err());
+    }
+}
+
 #[cfg(test)]
 mod topology_tests {
     use super::*;
