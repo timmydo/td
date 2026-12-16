@@ -13,6 +13,7 @@ use td_primitives::sha::{sha1, Digest, Sha256};
 
 mod appliance;
 mod html;
+mod job_runtime;
 mod repository;
 mod snapshot;
 mod workers;

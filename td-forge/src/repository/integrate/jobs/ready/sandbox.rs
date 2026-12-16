@@ -8,16 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 const BUILDER: &str = "/tools/td-builder";
-const PATH: &str = "/toolchain/bin:/bin:/usr/bin";
 const REJECTED: u8 = 20;
-const RUNTIME: &[&str] = &[
-    "/bin",
-    "/lib",
-    "/lib64",
-    "/usr",
-    "/td/store",
-    "/etc/os-release",
-];
 
 // Expose only immutable inputs from an operator's quiescent snapshot.
 const CACHE: &[(&str, &str)] = &[
@@ -61,7 +52,7 @@ fn seed_vendor() -> io::Result<()> {
 }
 
 fn copy_seed<'a>(inputs: impl IntoIterator<Item = &'a str>, dest: &str) -> io::Result<()> {
-    let status = Command::new("/bin/cp")
+    let status = Command::new("cp")
         .args(["-a", "--reflink=auto", "--"])
         .args(inputs)
         .arg(dest)
@@ -117,14 +108,9 @@ pub(super) fn check(
     let mut cmd = Command::new(&config.builder);
     cmd.current_dir(dir)
         .env_clear()
-        .env("PATH", PATH)
         .stdin(Stdio::null())
         .args(["host-sandbox", "--job-cwd"]);
-    for path in RUNTIME {
-        if Path::new(path).try_exists()? {
-            cmd.args(["--store-item-at", path, path]);
-        }
-    }
+    crate::job_runtime::configure(&mut cmd)?;
     if let Some(cache) = config.cache.as_deref().filter(|_| request.prior.is_none()) {
         mount_cache(Path::new(cache), |path, dest| {
             cmd.arg("--store-item-at").arg(path).arg(dest);

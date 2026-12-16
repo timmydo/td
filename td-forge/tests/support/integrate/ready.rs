@@ -52,11 +52,25 @@ fn isolated_ready_and_record() {
         }
         let tip = docs(&f, pass);
         let plan = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
+        // run-check clears the transport environment. Configure the
+        // worker's tool search path explicitly, as on a remote host.
+        let env = td_fs::executable_on_path("env").unwrap();
+        let bins = ["git", "cp", "sh"].map(|name| td_fs::executable_on_path(name).unwrap());
+        let mut profiles = Vec::new();
+        for parent in bins.iter().filter_map(|p| p.parent()) {
+            if !profiles.contains(&parent) {
+                profiles.push(parent);
+            }
+        }
+        let dirs = std::env::join_paths(profiles).unwrap();
+        let path = format!("PATH={}", dirs.to_str().unwrap());
         let cmd = [
             "run-check",
             "repo",
             SUITE,
             "--",
+            env.to_str().unwrap(),
+            &path,
             SERVER,
             "ready-runner",
             SUITE,
@@ -114,13 +128,52 @@ fn isolated_ready_and_record() {
 
 #[test]
 #[ignore = "requires Linux host sandbox"]
+fn profile_provides_env_without_an_fhs_bin_directory() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let scratch = TempDir::new_in(&root.join("target/release"), "guix-job").unwrap();
+    let mut cmd = Command::new(root.join("target/release/td-builder"));
+    cmd.current_dir(scratch.path())
+        .env_clear()
+        .args(["host-sandbox", "--job-cwd"]);
+    // Keep the loader and libraries, but no /bin or /usr/bin fallback.
+    for dir in ["/lib", "/lib64", "/usr/lib", "/usr/lib64", "/td/store"] {
+        if Path::new(dir).is_dir() {
+            cmd.args(["--store-item-at", dir, dir]);
+        }
+    }
+    let env = td_fs::executable_on_path("env").unwrap();
+    let real = env.canonicalize().unwrap();
+    let profile = if real.starts_with("/gnu/store") {
+        cmd.args(["--store-item-at", "/gnu/store", "/gnu/store"]);
+        real.parent().unwrap()
+    } else {
+        cmd.arg("--store-item-at")
+            .arg(env)
+            .arg("/gnu/store/test-profile/bin/env");
+        Path::new("/gnu/store/test-profile/bin")
+    };
+    let mut buf = [0; 4096];
+    let path = crate::job_runtime::search(&mut buf, std::iter::once(profile)).unwrap();
+    assert!(path.ends_with(profile.to_str().unwrap()));
+    cmd.env("PATH", path);
+    let output = cmd.args(["--", "env"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let vars = String::from_utf8(output.stdout).unwrap();
+    assert!(vars.lines().any(|v| v == "HOME=/job/home"), "{vars}");
+    assert!(
+        vars.lines().any(|v| v.strip_prefix("PATH=") == Some(path)),
+        "{vars}"
+    );
+}
+
+#[test]
+#[ignore = "requires Linux host sandbox"]
 fn direct_job_sandbox_omits_host_environment() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let scratch = TempDir::new_in(&root.join("target/release"), "job-test").unwrap();
     let mut cmd = Command::new(root.join("target/release/td-builder"));
     cmd.current_dir(scratch.path())
         .env_clear()
-        .env("PATH", "/bin:/usr/bin")
         .env("HOME", root)
         .env("TD_CHECK_HOST_RUNTIME", root)
         .args(["host-sandbox", "--job-cwd"]);
@@ -133,11 +186,7 @@ fn direct_job_sandbox_omits_host_environment() {
     ] {
         cmd.env(key, "outside");
     }
-    for path in ["/bin", "/usr", "/lib", "/lib64", "/td/store"] {
-        if Path::new(path).exists() {
-            cmd.args(["--store-item-at", path, path]);
-        }
-    }
+    crate::job_runtime::configure(&mut cmd).unwrap();
     let output = cmd.args(["--", "env"]).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let vars = String::from_utf8(output.stdout).unwrap();
@@ -215,7 +264,8 @@ fn main() {{
     assert!(!std::path::Path::new("../candidate.bundle").exists());
     assert!(std::fs::read_to_string(std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".td/sources/input")).is_ok());
     std::fs::write("Cargo.toml","[workspace]\n").unwrap();
-    assert!(std::process::Command::new("/toolchain/bin/cargo").env_clear().args(["locate-project","--workspace"]).status().unwrap().success());
+    let cargo=std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|dir|dir.join("cargo")).find(|bin|bin.is_file()).unwrap();
+    assert!(std::process::Command::new(cargo).env_clear().args(["locate-project","--workspace"]).status().unwrap().success());
     assert!(!std::path::Path::new("{reports}/private").exists());
     assert_eq!(std::fs::read_to_string("/sources/input").unwrap(),"warm");
     assert!(std::fs::write("/sources/input","changed").is_err());

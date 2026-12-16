@@ -2,6 +2,8 @@
 #![allow(clippy::unwrap_used)]
 #[path = "support/inbox.rs"]
 mod inbox;
+#[path = "../src/job_runtime.rs"]
+mod job_runtime;
 #[path = "support/perf.rs"]
 mod perf;
 mod support;

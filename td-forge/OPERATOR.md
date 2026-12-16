@@ -353,7 +353,8 @@ Set the following absolute paths.
   It must support `host-sandbox --job-cwd`, which mounts the job
   at `/job` with a private home at `/job/home`. The forge runs
   checks in `/job/repo`.
-- `tools` is a prepared Rust sysroot with Cargo and the check tools.
+- `tools` is a prepared Rust sysroot. Make Cargo and the check tools
+  available in that sysroot or on the job's search path.
   Use real binaries that work under an empty home. For full td
   checks include the native static standard library on td, or
   the self-contained x86_64 musl target on a foreign Linux host.
@@ -362,7 +363,7 @@ Set the following absolute paths.
   with Rust registry dependencies include the full prepared
   `crate-vendor` tree. A flat archive cache alone misses upstream
   package metadata needed offline. Full jobs copy the tree with
-  `/bin/cp -a --reflink=auto`. Allow disk space for this copy.
+  `cp -a --reflink=auto`. Allow disk space for this copy.
   The builder checks archive hashes against the candidate's locks.
 - `scratch` and `reports` are separate private directories. Choose
   disk-backed scratch outside /tmp with room for a fresh build.
@@ -373,6 +374,15 @@ Set the following absolute paths.
   key forced to run `td-forge upload-ref refs/heads/main REPO` with
   TD_FORGE_RUN set. Do not prune or replace mounted
   inputs during a job.
+
+Jobs search `/toolchain/bin`, `/bin` and `/usr/bin` first. On Guix put
+Git, cp and other tools in a trusted profile on the worker's PATH.
+The worker resolves the profile before starting the job and mounts
+`/gnu/store` read-only. Keep private data outside the store. Include
+the profile in the suite definition. A local `run-check` starts its
+transport with an empty environment. For user profiles use an absolute
+path to `env`, then `PATH=/absolute/profile/bin`, then the absolute
+forge executable and `ready-runner` arguments.
 
 To prepare a fresh `sources` directory from a trusted main build,
 run the following from its warmed checkout while idle. Use only
@@ -428,8 +438,9 @@ cp -a --reflink=auto -- "$ladder/build-cache" "$ladder/seed-db" \
 Install this snapshot under the worker account with that account
 owning the copy. Refresh it only between worker runs. Put the
 installed snapshot and scratch on the same reflink-capable filesystem
-for copy-on-write. Otherwise allow space for a full copy per job. The worker needs a compatible `/bin/cp` when
-using this option. Leave it off for a cold build.
+for copy-on-write. Otherwise allow space for a full copy per job.
+The job needs a compatible `cp` when using this option. Leave it off
+for a cold build.
 
 The forge saves each report with the private repository. Include
 these objects in the [logical backup](DESIGN.md#backing-up-a-repository).

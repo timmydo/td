@@ -987,8 +987,8 @@ The operator supplies fixed absolute paths to a private worker running
 as an unprivileged development account. Use a trusted, stable td-builder
 executable, a dedicated Git objects directory containing only trusted
 main history through AGAINST, a warmed td source cache, a prepared Rust
-sysroot including Cargo, disk-backed private scratch outside /tmp and
-a separate private directory for retained reports. Include all tools,
+sysroot with Cargo available to the job, disk-backed private scratch
+outside /tmp and a separate private directory for reports. Include all tools,
 runtime, check rules and reuse policy in the suite digest. Keep the
 inputs stable for the entire exchange. Do not use a Flathub runtime.
 
@@ -999,9 +999,17 @@ that Unix socket paths fit even on deeply nested hosts. It supplies a
 private `/job/home`, an empty environment apart from fixed
 runtime settings, private `/tmp` and offline networking.
 Expose the machine's trusted system runtime (/bin, /usr, /lib, /lib64,
-/td/store and /etc/os-release where present), a synthetic account
-for tools that clear HOME, the two trusted programs, base objects,
+/td/store, /gnu/store and /etc/os-release where present), a synthetic
+account for tools that clear HOME, the two trusted programs, base objects,
 toolchain and sources read-only. Supply only dedicated input trees.
+The job searches /toolchain/bin, /bin and /usr/bin. On Guix it then
+searches immutable store bin and sbin directories resolved from absolute
+worker PATH entries and /run/current-system/profile/bin. Include the
+selected profiles in the suite definition. The store must contain only
+public inputs. Never mount a home profile or forward the worker's PATH.
+For a local `run-check` with tools in a user profile, configure a fixed
+worker PATH via an absolute `env` program before `ready-runner`. The
+transport itself starts with an empty environment.
 If present, `SOURCES/crate-vendor` must be a real directory from an
 idle, trusted main build. Full jobs copy it into a fresh checkout
 cache with the same private copy procedure as the build cache.
@@ -1022,7 +1030,7 @@ an absolute path to a consistent offline snapshot from trusted main.
 Use just its `build-cache`, `seed-db` and `seed-store` directories
 from [the shared ladder](../BUILD-CACHE.md). Mount them read-only.
 The inner helper copies them into the job's private ladder using
-the worker's existing `/bin/cp -a --reflink=auto`. Keep the snapshot
+the job's trusted `cp -a --reflink=auto`. Keep the snapshot
 stable, owned by the builder and free of unrelated files. Never
 import verdicts, daemon connections, scratch, personal data or
 unreviewed output. Never write back from a job. Use an independent
