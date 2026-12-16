@@ -66,7 +66,7 @@ impl Volume {
         }
         // The system chunks map the chunk tree's own walk, so they are held
         // to the same geometry before it.
-        if let Some(chunk) = sb.sys_chunks.iter().find(|chunk| !fits(chunk)) {
+        if let Some(chunk) = sb.sys_chunks.iter().find(|chunk| !chunk_fits(chunk)) {
             return Err(invalid(format!(
                 "system chunk {} has an impossible length",
                 chunk.logical
@@ -111,7 +111,7 @@ impl Volume {
                 )));
             }
         }
-        if let Some(chunk) = chunks.iter().find(|chunk| !fits(chunk)) {
+        if let Some(chunk) = chunks.iter().find(|chunk| !chunk_fits(chunk)) {
             return Err(invalid(format!(
                 "chunk {} has an impossible length",
                 chunk.logical
@@ -159,14 +159,14 @@ impl Volume {
     pub fn chunk(&self, logical: u64) -> Option<&Chunk> {
         self.chunks
             .iter()
-            .find(|chunk| logical >= chunk.logical && logical < chunk.logical + chunk.length)
+            .find(|chunk| chunk_holds(chunk, logical, 1))
     }
 
     /// Read `len` bytes at `logical` from every stripe that holds them.
     pub fn read_copies(&self, logical: u64, len: usize) -> io::Result<Vec<Vec<u8>>> {
         let chunk = self
             .chunk(logical)
-            .filter(|chunk| holds(chunk, logical, len as u64))
+            .filter(|chunk| chunk_holds(chunk, logical, len as u64))
             .ok_or_else(|| invalid(format!("logical range {logical}+{len} is in no chunk")))?;
         let mut copies = Vec::with_capacity(chunk.stripes.len());
         for stripe in &chunk.stripes {
@@ -187,7 +187,7 @@ impl Volume {
     pub fn read_stripe_into(&self, logical: u64, copy: usize, out: &mut [u8]) -> io::Result<()> {
         let chunk = self
             .chunk(logical)
-            .filter(|chunk| holds(chunk, logical, out.len() as u64))
+            .filter(|chunk| chunk_holds(chunk, logical, out.len() as u64))
             .ok_or_else(|| {
                 invalid(format!(
                     "logical range {logical}+{} is in no chunk",
@@ -403,31 +403,6 @@ impl Volume {
     }
 }
 
-/// Every later sum of a chunk's address or a stripe's offset and the
-/// chunk's length is within these. Sector alignment, which the kernel also
-/// requires, puts every chunk's exclusive end at most `u64::MAX - 4095`, so a
-/// sum that saturates is past every chunk.
-fn fits(chunk: &Chunk) -> bool {
-    let sector = u64::from(SECTORSIZE);
-    chunk.length > 0
-        && chunk.logical.is_multiple_of(sector)
-        && chunk.length.is_multiple_of(sector)
-        && chunk.logical.checked_add(chunk.length).is_some()
-        && chunk
-            .stripes
-            .iter()
-            .all(|s| s.offset.checked_add(chunk.length).is_some())
-}
-
-/// `chunk` holds `len` bytes at `logical`, an end that is itself a `u64`:
-/// every address read is then followed by its length without overflow.
-fn holds(chunk: &Chunk, logical: u64, len: u64) -> bool {
-    logical >= chunk.logical
-        && logical
-            .checked_add(len)
-            .is_some_and(|end| end <= chunk.logical + chunk.length)
-}
-
 /// A regular file's length, or a block device's.
 pub fn device_size(file: &File) -> io::Result<u64> {
     use std::io::{Seek, SeekFrom};
@@ -464,16 +439,16 @@ mod tests {
             flags: 0,
             stripes: Vec::new(),
         };
-        assert!(!fits(&chunk));
+        assert!(!chunk_fits(&chunk));
         let aligned = Chunk {
             logical: u64::MAX - length - 4095,
             ..chunk.clone()
         };
-        assert!(fits(&aligned));
+        assert!(chunk_fits(&aligned));
         let node = u64::from(NODESIZE);
-        assert!(holds(&chunk, chunk.logical, node));
-        assert!(holds(&chunk, u64::MAX - node, node));
-        assert!(!holds(&chunk, 0xffff_ffff_ffff_f000, node));
-        assert!(!holds(&chunk, chunk.logical - 1, 1));
+        assert!(chunk_holds(&chunk, chunk.logical, node));
+        assert!(chunk_holds(&chunk, u64::MAX - node, node));
+        assert!(!chunk_holds(&chunk, 0xffff_ffff_ffff_f000, node));
+        assert!(!chunk_holds(&chunk, chunk.logical - 1, 1));
     }
 }

@@ -8,7 +8,7 @@ and, in tests, `btrfs check`, `restore` and `inspect-internal
 dump-tree`.
 
 The `no_std` library `td-btrfs-format` owns disk fields and items,
-superblock parsing, CRC32C, chunk layout, inode grouping, tree encoding
+superblock parsing, CRC32C, chunk and stripe bounds, inode grouping, tree encoding
 and extent coverage. Free space checks merge the caller’s ranges in place
 and stream differences to the first missing and extra ranges. It takes heap types from `td-std` and returns typed errors.
 `td-btrfs` maps these failures to `InvalidData` at the I/O boundary

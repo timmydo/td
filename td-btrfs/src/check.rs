@@ -473,7 +473,7 @@ pub fn check(path: &Path) -> io::Result<Report> {
             log_blocks
                 .iter()
                 .map(|block| (block.address, block.address + u64::from(NODESIZE)))
-                .chain(super_stripes(&volume))
+                .chain(super_stripes(&volume.chunks))
                 .collect::<Vec<_>>(),
         );
         check_free_space(&items, &groups, &allocated, &excused, &mut report)?;
@@ -641,28 +641,6 @@ fn check_devices(volume: &Volume, items: &[ReadItem], report: &mut Report) {
     {
         report.error("a device extent is in the first megabyte");
     }
-}
-
-/// The logical ranges the kernel excludes around each superblock copy.
-fn super_stripes(volume: &Volume) -> Vec<(u64, u64)> {
-    let mut out = Vec::new();
-    for chunk in &volume.chunks {
-        for stripe in &chunk.stripes {
-            for &mirror in SUPER_MIRRORS {
-                if mirror >= stripe.offset && mirror < stripe.offset + chunk.length {
-                    let logical =
-                        chunk.logical + (mirror - stripe.offset) / STRIPE_LEN * STRIPE_LEN;
-                    out.push((
-                        logical,
-                        logical
-                            .saturating_add(SUPER_EXCLUDE)
-                            .min(chunk.logical + chunk.length),
-                    ));
-                }
-            }
-        }
-    }
-    out
 }
 
 fn check_free_space(

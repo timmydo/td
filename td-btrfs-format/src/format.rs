@@ -478,6 +478,53 @@ pub struct Chunk {
     pub stripes: Vec<Stripe>,
 }
 
+/// Every later sum of a chunk's address or a stripe's offset and the
+/// chunk's length is within these. Sector alignment, which the kernel also
+/// requires, puts every chunk's exclusive end at most `u64::MAX - 4095`, so a
+/// sum that saturates is past every chunk.
+pub fn chunk_fits(chunk: &Chunk) -> bool {
+    let sector = u64::from(SECTORSIZE);
+    chunk.length > 0
+        && chunk.logical.is_multiple_of(sector)
+        && chunk.length.is_multiple_of(sector)
+        && chunk.logical.checked_add(chunk.length).is_some()
+        && chunk
+            .stripes
+            .iter()
+            .all(|s| s.offset.checked_add(chunk.length).is_some())
+}
+
+/// `chunk` holds `len` bytes at `logical`, an end that is itself a `u64`:
+/// every address read is then followed by its length without overflow.
+pub fn chunk_holds(chunk: &Chunk, logical: u64, len: u64) -> bool {
+    logical >= chunk.logical
+        && logical.checked_add(len).is_some_and(|end| {
+            chunk
+                .logical
+                .checked_add(chunk.length)
+                .is_some_and(|limit| end <= limit)
+        })
+}
+
+/// Logical ranges excluded around superblock copies in physical stripes.
+pub fn super_stripes(chunks: &[Chunk]) -> impl Iterator<Item = (u64, u64)> + '_ {
+    chunks.iter().flat_map(|chunk| {
+        chunk.stripes.iter().flat_map(move |stripe| {
+            SUPER_MIRRORS.iter().filter_map(move |&mirror| {
+                let delta = mirror.checked_sub(stripe.offset)?;
+                if delta >= chunk.length {
+                    return None;
+                }
+                let start = chunk.logical.checked_add(delta / STRIPE_LEN * STRIPE_LEN)?;
+                let end = start
+                    .saturating_add(SUPER_EXCLUDE)
+                    .min(chunk.logical.checked_add(chunk.length)?);
+                Some((start, end))
+            })
+        })
+    })
+}
+
 impl Chunk {
     pub fn encode(&self, dev_uuid: &[u8; 16]) -> Vec<u8> {
         let mut out = Vec::with_capacity(48 + 32 * self.stripes.len());
@@ -623,6 +670,32 @@ fn hex(digit: u8) -> Result<u8> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mirrors_are_clipped_at_the_logical_end() {
+        let chunk = Chunk {
+            logical: MIB,
+            length: 4096,
+            flags: 0,
+            stripes: vec![
+                Stripe {
+                    devid: 1,
+                    offset: SUPER_OFFSET,
+                },
+                Stripe {
+                    devid: 1,
+                    offset: SUPER_OFFSET + 4096,
+                },
+            ],
+        };
+        assert!(super_stripes(core::slice::from_ref(&chunk)).eq([(MIB, MIB + 4096)]));
+        let broken = Chunk {
+            logical: u64::MAX - 1,
+            ..chunk
+        };
+        assert!(!chunk_fits(&broken));
+        assert!(!chunk_holds(&broken, u64::MAX - 1, 1));
+        assert_eq!(super_stripes(&[broken]).next(), None);
+    }
     #[test]
     fn encodings_have_their_on_disk_sizes() {
         let mut inode = Vec::new();
