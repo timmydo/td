@@ -51,7 +51,7 @@ const DEFAULT_LINE_WRAP: usize = 70;
 
 // ---- script model --------------------------------------------------------
 
-use crate::address::{Addr, Addr2, AddrKind, Probe, RangeState};
+use crate::address::{Addr, Addr2, AddrKind, Branch, Condition, Probe, RangeState};
 
 #[derive(Debug)]
 struct Subst {
@@ -63,22 +63,12 @@ struct Subst {
     wfile: Option<FileTarget>,
 }
 
-/// A branch destination: a label name until `resolve_labels` turns it into a
-/// command index. `None` means the end of the script.
-#[derive(Debug)]
-enum Target {
-    Name(Vec<u8>),
-    At(Option<usize>),
-}
-
 #[derive(Debug)]
 enum Kind {
     Block(usize), // index just past the matching `}`
     BlockEnd,
     Label,
-    Branch(Target),
-    BranchIfSub(Target),
-    BranchIfNoSub(Target),
+    Branch(Branch),
     /// `None` is a text GNU writes NOTHING for, which only a script ENDING in a
     /// bare backslash produces: `sed 'a\\'` appends no line at all where `sed 'a\\\\'`
     /// appends an empty one, and `sed 'c\\'` still deletes.
@@ -345,24 +335,7 @@ impl<'a> ScriptParser<'a> {
     }
 
     fn parse_number(&mut self) -> Option<u64> {
-        let start = self.pos;
-        let mut n: u64 = 0;
-        while let Some(b) = self.peek() {
-            if !b.is_ascii_digit() {
-                break;
-            }
-            // GNU's `in_integer` accumulates into a `countT` and lets it WRAP, so
-            // a number past 2^64 is its remainder and not a clamp: `2^64+1` is
-            // line 1 and `2^64` is line 0, which is then refused as an address.
-            // Saturating instead was a silent wrong ANSWER -- the script ran,
-            // matched nothing, and said nothing.
-            n = n.wrapping_mul(10).wrapping_add(u64::from(b - b'0'));
-            self.pos += 1;
-        }
-        if self.pos == start {
-            return None;
-        }
-        Some(n)
+        crate::address::parse_number(self.src, &mut self.pos)
     }
 
     /// `add_regex`, raising the confusing-bracket lint at once. Everything but
@@ -769,25 +742,13 @@ impl<'a> ScriptParser<'a> {
         Ok(Some(normalize_buffer(out)?))
     }
 
-    /// A label ends at a BLANK as much as at `;`, `}`, `#` or a newline, so `sed -n
-    /// ':a p'` is the label `a` and then `p` -- reading to the end of the command
-    /// instead swallows commands that follow one on the same line. Leading blanks are
-    /// skipped, which is why `b lbl` names `lbl`. Also `v`'s optional version.
-    fn parse_label(&mut self) -> Vec<u8> {
-        self.skip_blank();
-        let start = self.pos;
-        while !matches!(
-            self.peek(),
-            None | Some(b'\n' | b' ' | b'\t' | b';' | b'}' | b'#')
-        ) {
-            self.pos += 1;
-        }
-        // GNU's `read_label` NUL-terminates its buffer and `xstrdup`s it, so the
-        // label ENDS at a NUL the script put in it while the bytes after it are
-        // still CONSUMED: `b\0x` branches to the EMPTY label, which is the end of
-        // the script. Keeping the byte instead made `:\0` and `b\0` agree on a
-        // label neither GNU spelling has, and the script jump to itself for ever.
-        crate::util::cstr(self.src.get(start..self.pos).unwrap_or_default()).to_vec()
+    fn parse_label(&mut self) -> &'a [u8] {
+        crate::address::parse_label(self.src, &mut self.pos)
+    }
+
+    fn owned_label(&mut self) -> Result<Vec<u8>, Fatal> {
+        allocation::copy_vec(self.admission, self.parse_label())
+            .map_err(|_| Fatal::runtime_msg(Vec::new()))
     }
 
     /// r/R/w/W and the `s///w` flag all take a file name to end of line. An
@@ -1189,9 +1150,9 @@ fn parse_commands(p: &mut ScriptParser) -> Result<Script, Fatal> {
             b'a' => Kind::Append(p.parse_text()?),
             b'i' => Kind::Insert(p.parse_text()?),
             b'c' => Kind::Change(p.parse_text()?),
-            b'b' => Kind::Branch(Target::Name(p.parse_label())),
-            b't' => Kind::BranchIfSub(Target::Name(p.parse_label())),
-            b'T' => Kind::BranchIfNoSub(Target::Name(p.parse_label())),
+            b'b' => Kind::Branch(Branch::new(Condition::Always, p.owned_label()?)),
+            b't' => Kind::Branch(Branch::new(Condition::Substituted, p.owned_label()?)),
+            b'T' => Kind::Branch(Branch::new(Condition::Unchanged, p.owned_label()?)),
             b':' => {
                 // One of the FOUR rules GNU enforces at compile time for HOW
                 // MANY addresses a command takes: `#`, `}` and `:` take none,
@@ -1203,7 +1164,7 @@ fn parse_commands(p: &mut ScriptParser) -> Result<Script, Fatal> {
                 if addr.a1.is_some() {
                     return Err(": doesn't want any addresses".to_string().into());
                 }
-                let name = p.parse_label();
+                let name = p.owned_label()?;
                 if name.is_empty() {
                     return Err("\":\" lacks a label".to_string().into());
                 }
@@ -1303,7 +1264,7 @@ fn parse_commands(p: &mut ScriptParser) -> Result<Script, Fatal> {
                 // swallowing the line lost. GNU compares against its own version, so
                 // td-txt compares against the GNU level it implements: comparing
                 // against its OWN 0.1.0 would refuse `v 4.2`, which real scripts use.
-                if version_is_newer(&p.parse_label()) {
+                if version_is_newer(p.parse_label()) {
                     return Err("expected newer version of sed".to_string().into());
                 }
                 // Everything COMPILED after this is POSIXLY_EXTENDED, later `-e`
@@ -1333,8 +1294,6 @@ fn parse_commands(p: &mut ScriptParser) -> Result<Script, Fatal> {
             | Kind::Label
             | Kind::Block(_)
             | Kind::Branch(_)
-            | Kind::BranchIfSub(_)
-            | Kind::BranchIfNoSub(_)
             | Kind::Append(_)
             | Kind::Insert(_)
             | Kind::Change(_)
@@ -1373,34 +1332,14 @@ fn parse_commands(p: &mut ScriptParser) -> Result<Script, Fatal> {
 /// the jump it names is the LAST unresolvable one in the script, not the first.
 fn resolve_labels(cmds: &mut [Cmd], labels: &BTreeMap<Vec<u8>, usize>) -> Result<(), Vec<u8>> {
     for cmd in cmds.iter_mut().rev() {
-        let target = match &cmd.kind {
-            Kind::Branch(Target::Name(n))
-            | Kind::BranchIfSub(Target::Name(n))
-            | Kind::BranchIfNoSub(Target::Name(n)) => {
-                // An empty label is a jump to the end of the script, not a name
-                // to look up: GNU passes it over with `if (*go->name)`.
-                if n.is_empty() {
-                    None
-                } else {
-                    match labels.get(n) {
-                        Some(t) => Some(*t),
-                        None => {
-                            return Err(crate::util::name_in(
-                                "can't find label for jump to `",
-                                n,
-                                "'",
-                            ))
-                        }
-                    }
-                }
-            }
-            _ => continue,
-        };
-        cmd.kind = match &cmd.kind {
-            Kind::Branch(_) => Kind::Branch(Target::At(target)),
-            Kind::BranchIfSub(_) => Kind::BranchIfSub(Target::At(target)),
-            _ => Kind::BranchIfNoSub(Target::At(target)),
-        };
+        if let Kind::Branch(branch) = &mut cmd.kind {
+            branch.resolve(|n| {
+                labels
+                    .get(n)
+                    .copied()
+                    .ok_or_else(|| crate::util::name_in("can't find label for jump to `", n, "'"))
+            })?;
+        }
     }
     Ok(())
 }
@@ -4022,36 +3961,11 @@ impl Sed {
             match self.script.cmds.get(pc).map(|c| &c.kind) {
                 None => break,
                 Some(Kind::Block(_) | Kind::BlockEnd | Kind::Label | Kind::Comment) => {}
-                Some(Kind::Branch(Target::At(target))) => match target {
-                    Some(t) => next = *t,
-                    None => return Ok(Flow::Done),
+                Some(Kind::Branch(branch)) => match branch.advance(&mut self.replaced, next) {
+                    Ok(Some(t)) => next = t,
+                    Ok(None) => return Ok(Flow::Done),
+                    Err(n) => return Err(crate::util::name_in("unresolved branch to `", n, "'")),
                 },
-                Some(Kind::BranchIfSub(Target::At(target))) => {
-                    if self.replaced {
-                        self.replaced = false;
-                        match target {
-                            Some(t) => next = *t,
-                            None => return Ok(Flow::Done),
-                        }
-                    }
-                }
-                Some(Kind::BranchIfNoSub(Target::At(target))) => {
-                    if self.replaced {
-                        self.replaced = false;
-                    } else {
-                        match target {
-                            Some(t) => next = *t,
-                            None => return Ok(Flow::Done),
-                        }
-                    }
-                }
-                // `resolve_labels` rewrote every branch, so a name here is a bug
-                // in that pass rather than a script error.
-                Some(
-                    Kind::Branch(Target::Name(n))
-                    | Kind::BranchIfSub(Target::Name(n))
-                    | Kind::BranchIfNoSub(Target::Name(n)),
-                ) => return Err(crate::util::name_in("unresolved branch to `", n, "'")),
                 Some(Kind::Append(text)) => self.appends.push(Append::Text(text.clone())),
                 Some(Kind::Insert(text)) => {
                     if let Some(text) = text {
@@ -4697,6 +4611,28 @@ mod tests {
         assert!(matches!(
             (0..64).position(|n| run(&allocation::Alloc::new(n))),
             Some(1..)
+        ));
+        let a = allocation::Alloc::UNLIMITED;
+        assert!(run(&a));
+    }
+
+    #[test]
+    fn label_refusal_reaches_the_script_boundary_without_a_diagnostic_allocation() {
+        let src = b"b end;:end";
+        let run = |a: &allocation::Alloc| match parse_script(a, src, Vec::new(), EXTENDED, PLAIN) {
+            Err(f) => {
+                assert_eq!(f.status, 4);
+                assert!(f.msg.is_empty() && f.locus.is_none());
+                false
+            }
+            Ok(script) => {
+                assert_eq!(script.cmds.len(), 2);
+                true
+            }
+        };
+        assert!(matches!(
+            (0..=2).position(|n| run(&allocation::Alloc::new(n))),
+            Some(2)
         ));
         let a = allocation::Alloc::UNLIMITED;
         assert!(run(&a));

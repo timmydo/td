@@ -1,4 +1,100 @@
 //! Sed address selection and per-command range state.
+use td_std::prelude::*;
+
+#[derive(Debug, Clone, Copy)]
+pub enum Condition {
+    Always,
+    Substituted,
+    Unchanged,
+}
+
+#[derive(Debug)]
+enum Target {
+    Name(Vec<u8>),
+    At(Option<usize>),
+}
+
+#[derive(Debug)]
+pub struct Branch {
+    condition: Condition,
+    target: Target,
+}
+impl Branch {
+    pub fn new(condition: Condition, name: Vec<u8>) -> Self {
+        Self {
+            condition,
+            target: Target::Name(name),
+        }
+    }
+
+    pub fn resolve<E>(&mut self, lookup: impl FnOnce(&[u8]) -> Result<usize, E>) -> Result<(), E> {
+        if let Target::Name(name) = &mut self.target {
+            let at = if name.is_empty() {
+                None
+            } else {
+                Some(lookup(name)?)
+            };
+            self.target = Target::At(at);
+        }
+        Ok(())
+    }
+
+    /// Conditional jumps consume the substitution flag on either outcome.
+    /// A taken branch without a label completes the script.
+    pub fn advance(&self, replaced: &mut bool, fallthrough: usize) -> Result<Option<usize>, &[u8]> {
+        let at = match &self.target {
+            Target::At(at) => *at,
+            Target::Name(name) => return Err(name),
+        };
+        let take = match self.condition {
+            Condition::Always => true,
+            Condition::Substituted => core::mem::take(replaced),
+            Condition::Unchanged => !core::mem::take(replaced),
+        };
+        Ok(if take { at } else { Some(fallthrough) })
+    }
+}
+
+/// Consume the entire token even when a NUL shortens the label GNU uses.
+pub fn parse_label<'a>(src: &'a [u8], pos: &mut usize) -> &'a [u8] {
+    while matches!(src.get(*pos), Some(b' ' | b'\t')) {
+        *pos += 1;
+    }
+    let start = *pos;
+    while !matches!(
+        src.get(*pos),
+        None | Some(b'\n' | b' ' | b'\t' | b';' | b'}' | b'#')
+    ) {
+        *pos += 1;
+    }
+    src.get(start..*pos)
+        .unwrap_or_default()
+        .split(|b| *b == 0)
+        .next()
+        .unwrap_or_default()
+}
+
+pub fn parse_number(src: &[u8], pos: &mut usize) -> Option<u64> {
+    let start = *pos;
+    let mut n: u64 = 0;
+    while let Some(b) = src.get(*pos).copied() {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        // GNU's `in_integer` accumulates into a `countT` and lets it WRAP, so
+        // a number past 2^64 is its remainder and not a clamp: `2^64+1` is
+        // line 1 and `2^64` is line 0, which is then refused as an address.
+        // Saturating instead was a silent wrong ANSWER -- the script ran,
+        // matched nothing, and said nothing.
+        n = n.wrapping_mul(10).wrapping_add(u64::from(b - b'0'));
+        *pos += 1;
+    }
+    if *pos == start {
+        return None;
+    }
+    Some(n)
+}
+
 #[derive(Debug)]
 pub enum AddrKind {
     Line(u64),
@@ -147,6 +243,40 @@ pub enum Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn branch_conditions_consume_the_flag_only_when_tested() {
+        for (condition, hit, miss) in [
+            (Condition::Always, 3, 3),
+            (Condition::Substituted, 3, 1),
+            (Condition::Unchanged, 1, 3),
+        ] {
+            let mut branch = Branch::new(condition, b"go".to_vec());
+            assert_eq!(branch.resolve(|n| Err(n.to_vec())), Err(b"go".to_vec()));
+            branch
+                .resolve(|n| (n == b"go").then_some(3).ok_or(()))
+                .unwrap();
+            for (mut replaced, want) in [(true, hit), (false, miss)] {
+                let keep = replaced && matches!(condition, Condition::Always);
+                assert_eq!(branch.advance(&mut replaced, 1), Ok(Some(want)));
+                assert_eq!(replaced, keep);
+            }
+        }
+        let mut end = Branch::new(Condition::Always, Vec::new());
+        end.resolve::<()>(|_| panic!("empty label")).unwrap();
+        assert_eq!(end.advance(&mut false, 2), Ok(None));
+    }
+
+    #[test]
+    fn script_tokens_wrap_counts_and_consume_hidden_label_suffixes() {
+        let src = b"18446744073709551617 \tname\0extra;";
+        let mut p = 0;
+        assert_eq!(parse_number(src, &mut p), Some(1));
+        assert_eq!(parse_label(src, &mut p), b"name");
+        assert_eq!(p, src.len() - 1);
+        assert_eq!(parse_number(src, &mut p), None);
+        assert_eq!(p, src.len() - 1);
+    }
+
     #[test]
     fn skipped_numeric_ranges_close_and_never_rearm() {
         let addr = Addr {

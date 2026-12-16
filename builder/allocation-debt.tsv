@@ -3988,7 +3988,7 @@ td-txt/src/lib.rs	unchecked-growth-or-clone	62
 td-txt/src/main.rs	allocating-conversion	5
 td-txt/src/main.rs	allocation-macro	1
 td-txt/src/main.rs	unchecked-growth-or-clone	1
-td-txt/src/sed.rs	allocating-conversion	67
+td-txt/src/sed.rs	allocating-conversion	66
 td-txt/src/sed.rs	allocation-macro	28
 td-txt/src/sed.rs	direct-reservation	1
 td-txt/src/sed.rs	unchecked-growth-or-clone	68
