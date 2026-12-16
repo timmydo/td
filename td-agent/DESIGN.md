@@ -935,6 +935,18 @@ Playback goes through td-pulse from the human's td-agent process.
 Check compositor liveness before dispatch and every 100 ms of playback.
 The viewer needs a usable desktop model for the normal reservation.
 
+For incremental Realtime transcription, set
+`realtime_transcription_model = "gpt-live-transcribe"` and omit
+`speech_transcription_model`. Optional `realtime_base_url` (HTTPS API
+base including the version) and `realtime_key_file` go together and
+override the speech endpoint and key for transcription alone. Otherwise
+use the same endpoint and key as speech. For each caption segment or
+final clip convert 16 kHz PCM to 24 kHz and start one transcription
+session via td-fetch's TRANSCRIBE request (applications/updates.md).
+Use deltas for preview and only the completion for submission. The same
+per-request speech charge applies. Each socket ends with that segment.
+Reasoning, tools and speech output remain separate.
+
 Look in the conversation list on the answering machine for **▣ Desktop**
 followed by your first question. Each completed exchange appends the
 question and final displayed answer or status to that conversation.
@@ -8048,7 +8060,8 @@ default; `jev_threshold`'s is calibrated (§11):
   protected beside it whatever it says
 - `desktop_rounds`, `desktop_timeout`, `speech_base_url`, `speech_key_file`,
   `speech_transcription_model`, `speech_output_model`, `speech_voice` and
-  `speech_request_cost` as in “Desktop questions”
+  `speech_request_cost`, `realtime_transcription_model`, `realtime_base_url`
+  and `realtime_key_file` as in “Desktop questions”
 - `fetch_interval`, a whole number of seconds from 60 to 86,400, and
   `fetch_concurrency`; defaults 600 (ten minutes) and 4
 - `max_background`, a whole number from 1 to 16, and

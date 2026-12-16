@@ -374,6 +374,20 @@ pub fn post_stream(
     stream("POST", url, headers, body, limit, None, None)
 }
 
+/// A single Realtime transcription. Body is the model, newline and
+/// 24 kHz mono PCM. Each chunk is a complete server JSON event.
+pub fn transcribe(url: &str, authorization: &str, body: &[u8]) -> Result<Stream, Error> {
+    stream(
+        "TRANSCRIBE",
+        url,
+        &[("authorization", authorization)],
+        body,
+        Some(262144),
+        Some(0),
+        None,
+    )
+}
+
 /// A counted GET or POST using public roots when `tls_ca` is absent,
 /// or HTTPS with only the supplied PEM roots when present. Redirects
 /// are returned to the caller so it can decide the next origin's trust.
@@ -498,10 +512,25 @@ fn stream(
             .set_read_timeout(Some(wait))
             .map_err(|e| Error::Io(e.to_string()))
     };
-    timed(&reader, STREAM_HEAD_TIMEOUT)?;
+    let realtime = method == "TRANSCRIBE";
+    timed(
+        &reader,
+        if realtime {
+            Duration::from_secs(15)
+        } else {
+            STREAM_HEAD_TIMEOUT
+        },
+    )?;
     let head = read_stream_head(&mut reader);
     let (status, headers) = settle(head, written)?;
-    timed(&reader, REPLY_TIMEOUT)?;
+    timed(
+        &reader,
+        if realtime {
+            Duration::from_secs(15)
+        } else {
+            REPLY_TIMEOUT
+        },
+    )?;
     Ok(Stream {
         status,
         headers,
@@ -534,7 +563,7 @@ fn send(
     limit: u64,
     shape: Shape,
 ) -> Result<(BufReader<UnixStream>, std::io::Result<()>), Error> {
-    if !matches!(method, "GET" | "POST") {
+    if !(matches!(method, "GET" | "POST") || method == "TRANSCRIBE" && shape.stream) {
         return Err(Error::Malformed("method must be GET or POST".into()));
     }
     let Shape {

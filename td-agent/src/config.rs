@@ -1055,6 +1055,9 @@ const KEYS: &[(&str, Use)] = &[
     ("protected_branches", Use::Read),
     ("fetch_interval", Use::Read),
     ("desktop_rounds", Use::Read),
+    ("realtime_base_url", Use::Read),
+    ("realtime_key_file", Use::Read),
+    ("realtime_transcription_model", Use::Read),
     ("speech_base_url", Use::Read),
     ("speech_key_file", Use::Read),
     ("speech_transcription_model", Use::Read),
@@ -1109,6 +1112,9 @@ impl Default for DesktopLimits {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Speech {
+    pub realtime: Option<String>,
+    pub realtime_base: Option<String>,
+    pub realtime_key: Option<String>,
     pub charge: Option<u64>,
     pub base: Option<String>,
     pub key_file: Option<String>,
@@ -1126,6 +1132,9 @@ impl Speech {
                 .ok()
         };
         Some(Self {
+            realtime: copy(&self.realtime)?,
+            realtime_base: copy(&self.realtime_base)?,
+            realtime_key: copy(&self.realtime_key)?,
             charge: self.charge,
             base: copy(&self.base)?,
             key_file: copy(&self.key_file)?,
@@ -2224,6 +2233,20 @@ pub fn parse(text: &str) -> Result<Config, String> {
     speech.base = text("speech_base_url")?
         .map(|s| base_url(s).map_err(|_| "speech_base_url must be an HTTPS API base"))
         .transpose()?;
+    speech.realtime_base = text("realtime_base_url")?
+        .map(|s| base_url(s).map_err(|_| "realtime_base_url must be an HTTPS API base"))
+        .transpose()?;
+    if let Some(path) = text("realtime_key_file")? {
+        if !Path::new(path).is_absolute() {
+            return Err("realtime_key_file requires an absolute path".into());
+        }
+        let admission = td_alloc::Alloc::UNLIMITED;
+        speech.realtime_key =
+            Some(td_alloc::string_in(&admission, path).map_err(|_| String::new())?);
+    }
+    if speech.realtime_base.is_some() != speech.realtime_key.is_some() {
+        return Err("Set realtime_base_url and realtime_key_file together".into());
+    }
     if let Some(path) = text("speech_key_file")? {
         if !Path::new(path).is_absolute() {
             return Err("speech_key_file requires an absolute path".into());
@@ -2235,11 +2258,24 @@ pub fn parse(text: &str) -> Result<Config, String> {
         return Err("Set speech_base_url and speech_key_file together".into());
     }
     for (name, slot) in [
+        ("realtime_transcription_model", &mut speech.realtime),
         ("speech_transcription_model", &mut speech.transcription),
         ("speech_output_model", &mut speech.output),
         ("speech_voice", &mut speech.voice),
     ] {
         *slot = text(name)?.map(|s| model_id(name, s)).transpose()?;
+    }
+    if let Some(model) = &speech.realtime {
+        if speech.transcription.is_some()
+            || model.len() > 128
+            || !model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+        {
+            return Err("Choose one valid transcription model".into());
+        }
+    } else if speech.realtime_base.is_some() {
+        return Err("Set realtime_transcription_model with realtime_base_url".into());
     }
     if let Some(url) = text("base_url")? {
         client.base_url = base_url(url)?;
@@ -2915,6 +2951,16 @@ mod tests {
             .contains("`auto_compact` is `true` or `false`"));
     }
 
+    #[test]
+    fn desktop_realtime_uses_one_transcriber_and_a_paired_override() {
+        assert!(parse("realtime_transcription_model='provider/test'").is_ok());
+        assert!(parse(
+            "realtime_transcription_model='m'\nrealtime_base_url='https://a.example/v1'"
+        )
+        .is_err());
+        assert!(parse("realtime_transcription_model='m'\nspeech_transcription_model='m'").is_err());
+        assert!(parse("realtime_transcription_model='m'\nrealtime_key_file='/demo'\nrealtime_base_url='https://a.example/v1'").is_ok());
+    }
     #[test]
     fn desktop_speech_endpoints_require_their_own_key() {
         assert!(parse("speech_request_cost='0'").is_err());

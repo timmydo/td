@@ -1025,6 +1025,93 @@ fn speech_live(endpoint: &Path, id: [u8; 8]) -> Option<()> {
     (active == [1]).then_some(())
 }
 
+fn realtime_body(admission: &td_alloc::Alloc, model: &str, pcm: &[u8]) -> Option<Vec<u8>> {
+    let (samples, extra) = pcm.as_chunks::<2>();
+    if !extra.is_empty() || !(1600..=192000).contains(&samples.len()) {
+        return None;
+    }
+    let count = samples.len() * 3 / 2;
+    let mut body = td_alloc::filled_vec(admission, model.len() + 1 + count * 2, 0u8).ok()?;
+    let mut out = body.as_mut_slice();
+    out.write_all(model.as_bytes()).ok()?;
+    out.write_all(b"\n").ok()?;
+    // Linear interpolation from the viewer's 16 kHz to 24 kHz.
+    for i in 0..count {
+        let index = i * 2 / 3;
+        let phase = (i * 2 % 3) as i32;
+        let a = i32::from(i16::from_le_bytes(*samples.get(index)?));
+        let b = samples
+            .get(index + 1)
+            .map_or(a, |s| i32::from(i16::from_le_bytes(*s)));
+        let value = (a * (3 - phase) + b * phase) / 3;
+        out.write_all(&(value as i16).to_le_bytes()).ok()?;
+    }
+    Some(body)
+}
+
+fn realtime_transcribe(
+    (endpoint, id): (&Path, [u8; 8]),
+    admission: &td_alloc::Alloc,
+    base: &str,
+    model: &str,
+    key: &Secret,
+    input: &mut UnixStream,
+) -> Option<bool> {
+    let wav = wave_file(admission, true, input).ok()?;
+    let body = realtime_body(admission, model, wav.get(44..)?)?;
+    drop(wav);
+    let auth = td_alloc::format_in(admission, format_args!("Bearer {}", key.expose())).ok()?;
+    let url = td_alloc::format_in(
+        admission,
+        format_args!("{base}/realtime?intent=transcription"),
+    )
+    .ok()?;
+    speech_live(endpoint, id)?;
+    let success = (|| -> Option<()> {
+        let mut stream = td_fetch_client::transcribe(&url, &auth, &body).ok()?;
+        drop(body);
+        if stream.status != 200 {
+            return None;
+        }
+        let mut words = String::new();
+        let mut capped = false;
+        let mut next_preview = Instant::now();
+        while let Some(bytes) = stream.next_chunk().ok()? {
+            let event = td_json::parse(std::str::from_utf8(bytes).ok()?).ok()?;
+            match event.get("type")?.as_str()? {
+                "conversation.item.input_audio_transcription.completed" => {
+                    return match transcript("stop", Some(event.get("transcript")?.as_str()?)) {
+                        Ok(text) => deliver(endpoint, id, text, 3).then_some(()),
+                        Err(message) => {
+                            reply(endpoint, id, message);
+                            Some(())
+                        }
+                    };
+                }
+                "conversation.item.input_audio_transcription.delta" => {
+                    let delta = event.get("delta")?.as_str()?;
+                    if words.len() + delta.len() > 512 {
+                        capped = true;
+                    }
+                    if !capped && !delta.is_empty() {
+                        td_alloc::push_str_in(admission, &mut words, delta).ok()?;
+                        if Instant::now() >= next_preview {
+                            if !deliver(endpoint, id, &words, 7) {
+                                return None;
+                            }
+                            next_preview = Instant::now() + Duration::from_millis(100);
+                        }
+                    }
+                }
+                "conversation.item.input_audio_transcription.failed" | "error" => return None,
+                _ => {}
+            }
+        }
+        None
+    })();
+    Some(success.is_some())
+}
+
 fn speech_request(
     (endpoint, id): (&Path, [u8; 8]),
     admission: &td_alloc::Alloc,
@@ -1033,17 +1120,25 @@ fn speech_request(
     speaking: bool,
     input: &mut UnixStream,
 ) -> Option<bool> {
-    let override_key = speech
-        .key_file
+    let realtime = speech.realtime.as_deref().filter(|_| !speaking);
+    let (override_base, key_file) = if realtime.is_some() && speech.realtime_base.is_some() {
+        (&speech.realtime_base, &speech.realtime_key)
+    } else {
+        (&speech.base, &speech.key_file)
+    };
+    let override_key = key_file
         .as_deref()
         .map(|path| crate::key::read(Path::new(path)))
         .transpose()
         .ok()?;
-    let (base, key) = match (&speech.base, &override_key) {
+    let (base, key) = match (override_base, &override_key) {
         (Some(url), Some(secret)) => (url.as_str(), secret),
         (None, None) => (base, key?),
         _ => return None,
     };
+    if let Some(model) = realtime {
+        return realtime_transcribe((endpoint, id), admission, base, model, key, input);
+    }
     let mut headers = client::headers(key.expose());
     let route = if speaking { "speech" } else { "transcriptions" };
     let url = td_alloc::format_in(admission, format_args!("{base}/audio/{route}")).ok()?;
@@ -1137,7 +1232,9 @@ fn ask(
     if stream.read_exact(&mut marker).is_err() {
         return 0;
     }
-    if marker == [255; 256] || (marker == [0; 256] && speech.transcription.is_some()) {
+    if marker == [255; 256]
+        || (marker == [0; 256] && (speech.transcription.is_some() || speech.realtime.is_some()))
+    {
         let speaking = marker == [255; 256];
         let sent = if request.speech_reserve == 0 {
             None
@@ -1432,6 +1529,16 @@ mod tests {
         assert!(stereo(&[0], &mut buf).is_none());
         response.headers[0].1 = "application/json".into();
         assert!(audio_bytes(&response).is_none());
+    }
+    #[test]
+    fn realtime_audio_has_one_model_line_and_24khz_samples() {
+        let mut pcm = [0; 3200];
+        pcm[2] = 12;
+        let a = td_alloc::Alloc::UNLIMITED;
+        let body = realtime_body(&a, "m", &pcm).unwrap();
+        assert_eq!(body.len(), 4802);
+        assert_eq!(&body[..10], b"m\n\x00\x00\x08\x00\x08\x00\x00\x00");
+        assert!(realtime_body(&a, "m", &pcm[1..]).is_none());
     }
     #[test]
     fn captions_accept_silence_but_never_submit_partial_or_lossy_text() {
@@ -2076,6 +2183,70 @@ data: [DONE]
         assert!(matches!(next(false), Err(Failure::Interrupted { .. })));
         provider.wait_closed(2);
         assert!(matches!(next(true), Err(Failure::Interrupted { .. })));
+        let path = dir.join("transcribe");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let peer = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(5);
+            for op in [4, 7, 3] {
+                let mut socket = loop {
+                    if let Ok((s, _)) = listener.accept() {
+                        break s;
+                    }
+                    assert!(Instant::now() < end);
+                    std::thread::sleep(Duration::from_millis(2));
+                };
+                let mut header = [0; 9];
+                socket.read_exact(&mut header).unwrap();
+                assert_eq!(header[0], op);
+                assert_eq!(&header[1..], &[1; 8]);
+                if op != 4 {
+                    let mut words = [0; 512];
+                    socket.read_exact(&mut words).unwrap();
+                    assert!(words.starts_with(b"hello"));
+                }
+                if op != 3 {
+                    socket.write_all(&[1]).unwrap();
+                }
+            }
+        });
+        let delta =
+            r#"{"type":"conversation.item.input_audio_transcription.delta","delta":"hello"}"#;
+        let done = r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"hello there"}"#;
+        provider.then(vec![Reply::Stream {
+            status: 200,
+            headers: vec![],
+            body: format!("{delta:width$}{done}", width = done.len()).into_bytes(),
+            frame: done.len(),
+            tail: Tail::End,
+        }]);
+        let (mut input, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(&3200u32.to_be_bytes()).unwrap();
+        writer.write_all(&[3; 3200]).unwrap();
+        assert_eq!(
+            realtime_transcribe(
+                (&path, [1; 8]),
+                &admission,
+                "https://speech.example/v1",
+                "demo",
+                &Secret::new("test".into()),
+                &mut input
+            ),
+            Some(true)
+        );
+        peer.join().unwrap();
+        let requests = provider.requests();
+        let last = requests.last().unwrap();
+        assert_eq!(last.method, "TRANSCRIBE");
+        assert!(last.stream);
+        assert_eq!(last.redirects, Some(0));
+        assert_eq!(last.header("authorization"), Some("Bearer test"));
+        assert_eq!(
+            last.url,
+            "https://speech.example/v1/realtime?intent=transcription"
+        );
+        assert!(last.body.starts_with(b"demo\n"));
+        assert_eq!(last.body.len(), 4805);
     }
 
     #[test]

@@ -543,7 +543,20 @@ td-inflate for content decoding. So:
    verify with it; unbinding it from such jails is a td-jail change for
    a later landing. Firefox keeps `shared=network`; it has its own TLS.
 3. One request per Unix connection, a text header block and then the body.
-   The client writes `td-fetch 1`, `method GET` or `POST`, `url …`, zero
+   For a single Realtime transcription, `TRANSCRIBE` requires a stream,
+   zero redirects, HTTPS, the path suffix `/realtime?intent=transcription`
+   and only a bearer authorization header. Send a model ID of up to 128
+   ASCII letters, digits, slashes, underscores, hyphens and dots, LF and
+   4,800 to 576,000 bytes of whole 24 kHz S16LE mono PCM samples. The
+   stream worker uses the normal resolver and TLS transport, with a
+   dedicated RFC 6455 handshake and no connection reuse. Only the worker
+   constructs the transcription session, append and commit messages.
+   Return one complete UTF-8 event per chunk, at most 64 KiB per event,
+   256 KiB in all, 512 events, 128 frames per event. The client drops
+   the stream on completion. The stream's worker and memory limits
+   apply. Each origin read or write waits at most 12 seconds.
+
+   The client writes `td-fetch 1`, `method GET`, `POST` or `TRANSCRIBE`, `url …`, zero
    or more `header name: value` lines with the name in lower case and
    the spaces and tabs around the value not part of it, as in HTTP,
    `limit N` for the most response bytes it will take, `redirects N`

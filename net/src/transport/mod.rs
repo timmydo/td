@@ -698,6 +698,14 @@ impl Client {
         (fresh && idle.reach == *reach && conn.idle()).then_some(conn)
     }
 
+    pub(crate) fn transcription_socket(
+        &self,
+        url: &td_url::Url,
+        timing: Timing,
+    ) -> Result<impl Read + Write, Error> {
+        self.open(url, Deadline(timing.deadline), timing)
+    }
+
     /// A connection to `url`'s origin: straight there, or through the
     /// proxy's tunnel (over TLS to an `https` proxy); TLS to the origin over
     /// either for `https`. One connect budget, started after the lookup,

@@ -70,6 +70,7 @@
 // socket 0600, so only that uid connects. This crate forbids `unsafe`, so
 // peer credentials are not read; the mode is the whole of it.
 mod fetch_pool;
+mod transcription;
 #[path = "fetchd/unix.rs"]
 mod unix;
 mod websocket;
@@ -435,6 +436,7 @@ const LIMITS: Limits = Limits {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Method {
+    Transcribe,
     Get,
     Post,
 }
@@ -442,6 +444,7 @@ enum Method {
 impl Method {
     fn as_str(self) -> &'static str {
         match self {
+            Method::Transcribe => "TRANSCRIBE",
             Method::Get => "GET",
             Method::Post => "POST",
         }
@@ -853,6 +856,7 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
         match key {
             "method" => {
                 method = Some(match value {
+                    "TRANSCRIBE" => Method::Transcribe,
                     "GET" => Method::Get,
                     "POST" => Method::Post,
                     other => return Err(Fault::Malformed(format!("method {other:?}"))),
@@ -938,6 +942,16 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
         return Err(Fault::Refused(format!(
             "request body over {MAX_REQUEST_BODY} bytes"
         )));
+    }
+    if method == Method::Transcribe
+        && (!stream
+            || redirects != Some(0)
+            || transcription::endpoint(&url).is_err()
+            || !(4802..=576_129).contains(&body_len)
+            || limit > 262144
+            || !matches!(headers.as_slice(),[(name,value)] if name=="authorization"&&value.starts_with("Bearer ")&&value.bytes().all(|b|b==b' '||b.is_ascii_graphic())))
+    {
+        return Err(Fault::Refused("invalid transcription request".into()));
     }
     if method == Method::Get && body_len > 0 {
         return Err(Fault::Malformed("a GET with a body".into()));
@@ -1108,7 +1122,7 @@ impl Timing {
 fn redirects(method: Method, asked: Option<u32>) -> transport::Redirects {
     let follow = match method {
         Method::Get => asked.unwrap_or(MAX_REDIRECTS),
-        Method::Post => 0,
+        Method::Post | Method::Transcribe => 0,
     };
     transport::Redirects {
         follow,
@@ -1394,6 +1408,9 @@ fn send_origin(
             url: &target,
             fields: &fields,
             body: match method {
+                Method::Transcribe => {
+                    return Err(Fault::Refused("transcription requires streaming".into()))
+                }
                 Method::Get => None,
                 Method::Post => Some(transport::Payload::Bytes(&request_body)),
             },
@@ -2072,6 +2089,9 @@ fn stream_from_origin(
     idle: Duration,
     output: &mut impl Write,
 ) -> io::Result<()> {
+    if request.method == Method::Transcribe {
+        return transcription::serve(request, policy, idle, output);
+    }
     let limit = request.limit;
     let ((status, headers), response) = match open(request, policy, Timing::Idle(idle)) {
         Ok(opened) => opened,
