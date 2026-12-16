@@ -6,7 +6,20 @@ use std::io::{Read, Seek};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::FileExt;
-use td_git::pack;
+use std::sync::atomic::{AtomicBool, Ordering};
+use td_git::pack::{self, Workers};
+
+fn verify_root(
+    admission: &(impl Reservations + Sync),
+    tip: td_git::Tip<'_>,
+    bytes: &[u8],
+    workers: &impl Workers,
+) -> Result<pack::SnapshotIndex, pack::Error> {
+    timed("verify-root", || {
+        tip.verify_with(admission, bytes, hash, workers)?
+            .into_snapshot_index(admission)
+    })
+}
 
 struct Hex<'a>(&'a [u8]);
 
@@ -534,21 +547,73 @@ impl Objects {
         tip: td_git::Tip<'_>,
         bytes: &[u8],
     ) -> Result<(Id, Pack), Failure> {
-        let index = timed("verify-root", || {
-            tip.verify_with(admission, bytes, hash, &crate::workers::Threads)?
-                .into_snapshot_index(admission)
-        })?;
-        self.store_root(admission, tip, bytes, index)
+        let count = crate::workers::Threads.parallelism(bytes.len());
+        if count > 1
+            && bytes.len() <= pack::MAX_PACK
+            && bytes
+                .first_chunk()
+                .is_some_and(|prefix| tip.accepts_pack(prefix, bytes.len() as u64))
+        {
+            if let Some(result) = self.stage_root(admission, tip, bytes, count) {
+                return result;
+            }
+        }
+        let index = verify_root(admission, tip, bytes, &crate::workers::Threads)?;
+        let stored = timed("store-root", || self.store_verified(tip, bytes))?;
+        self.cache_root(admission, tip, bytes, index, stored)
     }
 
-    fn store_root(
+    fn stage_root(
+        &self,
+        admission: &(impl Reservations + Sync),
+        tip: td_git::Tip<'_>,
+        bytes: &[u8],
+        count: usize,
+    ) -> Option<Result<(Id, Pack), Failure>> {
+        let rejected = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    let result =
+                        verify_root(admission, tip, bytes, &crate::workers::BesideWriter(count));
+                    if result.is_err() {
+                        rejected.store(true, Ordering::Relaxed);
+                    }
+                    result
+                })
+                .ok()?;
+            let mut pending = Some(worker);
+            let mut checked = Err(pack::Error::Worker);
+            let mut require = || {
+                if let Some(worker) = pending.take() {
+                    checked = timed("await-verification", || {
+                        std::thread::ScopedJoinHandle::join(worker)
+                            .unwrap_or(Err(pack::Error::Worker))
+                    });
+                }
+                checked.as_ref().map(|_| ()).map_err(|_| invalid())
+            };
+            let stored = timed("store-root", || {
+                self.place(tip, bytes, Some(&rejected), &mut require)
+            });
+            // An existing pack or failed write can bypass the link callback.
+            let _ = require();
+            Some(
+                checked
+                    .map_err(Failure::from)
+                    .and_then(|index| self.cache_root(admission, tip, bytes, index, stored?)),
+            )
+        })
+    }
+
+    fn cache_root(
         &self,
         admission: &impl Reservations,
         tip: td_git::Tip<'_>,
         bytes: &[u8],
         index: pack::SnapshotIndex,
+        (id, pack): (Id, Pack),
     ) -> Result<(Id, Pack), Failure> {
-        let (id, pack) = timed("store-root", || self.store_verified(tip, bytes))?;
         // Index publication is optional. The next advance can rebuild it.
         let binding = bind_pack(&[0; 32], &pack, bytes, tip.format().width())?;
         let bytes = timed("encode-index", || {
@@ -649,8 +714,9 @@ impl Objects {
                 };
                 if checkpoint {
                     let bytes = update.checkpoint(admission, body, hash)?;
+                    let stored = timed("store-root", || self.store_verified(tip, &bytes))?;
                     return Ok(Installed {
-                        branch: self.store_root(admission, tip, &bytes, index)?,
+                        branch: self.cache_root(admission, tip, &bytes, index, stored)?,
                         index: None,
                     });
                 }
@@ -673,8 +739,26 @@ impl Objects {
     }
 
     fn store_verified(&self, tip: td_git::Tip<'_>, bytes: &[u8]) -> Result<(Id, Pack), Failure> {
+        self.place(tip, bytes, None, || Ok(()))
+    }
+
+    fn place(
+        &self,
+        tip: td_git::Tip<'_>,
+        bytes: &[u8],
+        rejected: Option<&AtomicBool>,
+        permit: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(Id, Pack), Failure> {
         let id = Id::from_hex(tip.format(), tip.id()).ok_or(pack::Error::Tip)?;
         let digest = timed("pack-digest", || Sha256::digest(bytes));
+        // Best-effort cancellation only. Publication always waits for permit.
+        let cancelled = || {
+            if rejected.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(invalid());
+            }
+            Ok(())
+        };
+        cancelled()?;
         let pack = Pack {
             digest,
             size: bytes.len() as u64,
@@ -696,8 +780,18 @@ impl Objects {
             &self.packs,
             leaf.as_ref(),
             0o600,
-            |f| f.write_all(bytes),
+            |f| {
+                if rejected.is_none() {
+                    return f.write_all(bytes);
+                }
+                for chunk in bytes.chunks(1 << 20) {
+                    f.write_all(chunk)?;
+                    cancelled()?;
+                }
+                Ok(())
+            },
             |stage, dest| {
+                permit()?;
                 fs::hard_link(stage, dest)?;
                 fs::remove_file(stage)
             },
@@ -710,6 +804,8 @@ impl Objects {
             }
             other => other?,
         }
+        // Require directory sync even on filesystems where replace_stream
+        // would accept EINVAL, and after losing the link race.
         self.packs.sync_all()?;
         Ok((id, pack))
     }
@@ -813,6 +909,72 @@ mod tests {
     use super::*;
     use td_alloc::Alloc;
     use td_fs::TempDir;
+
+    #[test]
+    fn staged_storage_error_then_success_and_reuse() {
+        let dir = TempDir::new("forge-staged-store").unwrap();
+        let repo = dir.join("repo");
+        let objects = Objects::open(&repo, &[0; 16], true).unwrap();
+        // git pack-objects --compression=0 for a commit and its empty tree.
+        let raw = b"PACK\0\0\0\x02\0\0\0\x02\x9c\x05x\x01\x01\\\0\xa3\xff\
+            tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+            author T <a> 1 +0000\ncommitter T <a> 2 +0000\n\n\
+            \xd5}\x19' x\x01\x01\0\0\xff\xff\0\0\0\x01\
+            \xe96G\x025#G<= \xf6\xceb\xec\xdf\x15<\xecX\xdf";
+        let tip = td_git::Tip::from_ref(
+            Format::Sha1,
+            "682da9b15829ca61668bd6ce0a542d21b001c4f2",
+            "refs/heads/topic",
+        )
+        .unwrap();
+        let admission = Alloc::UNLIMITED;
+        let stage = || objects.stage_root(&admission, tip, raw, 2).unwrap();
+        let digest = Sha256::digest(raw);
+        let packs = repo.join(format!("objects-{}", Hex(&[0; 16])));
+        let file = packs.join(Hex(&digest).to_string());
+        let cache = repo.join(format!("verified-root-{}", Hex(&digest)));
+        fs::write(&file, b"corrupt").unwrap();
+        assert!(matches!(stage(), Err(Failure::Pack(pack::Error::Checksum))));
+        assert!(!cache.exists());
+        assert_eq!(fs::read(&file).unwrap(), b"corrupt");
+        fs::remove_file(&file).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(stage(), Ok((_, pack)) if pack.digest == digest));
+            assert_eq!(fs::read_dir(&packs).unwrap().count(), 1);
+            assert_eq!(fs::read(&file).unwrap(), raw);
+            assert!(cache.is_file());
+        }
+    }
+
+    #[test]
+    fn staged_rejection_leaves_no_pack_and_preexisting_bytes_still_need_verification() {
+        let dir = TempDir::new("forge-stage").unwrap();
+        let repo = dir.join("repo");
+        let objects = Objects::open(&repo, &[0; 16], true).unwrap();
+        let raw = [b"PACK\0\0\0\x02\0\0\0\x01abcdefghi".as_slice(), &[0; 20]].concat();
+        let tip = td_git::Tip::from_ref(
+            Format::Sha1,
+            "1111111111111111111111111111111111111111",
+            "refs/heads/topic",
+        )
+        .unwrap();
+        let admission = Alloc::UNLIMITED;
+        let check = || {
+            assert!(matches!(
+                objects.stage_root(&admission, tip, &raw, 2),
+                Some(Err(Failure::Pack(pack::Error::Checksum)))
+            ));
+            assert_eq!(fs::read_dir(&repo).unwrap().count(), 1);
+        };
+        check();
+        let packs = repo.join(format!("objects-{}", Hex(&[0; 16])));
+        assert_eq!(fs::read_dir(&packs).unwrap().count(), 0);
+        let file = packs.join(Hex(&Sha256::digest(&raw)).to_string());
+        fs::write(&file, &raw).unwrap();
+        check();
+        assert_eq!(fs::read_dir(&packs).unwrap().count(), 1);
+        assert_eq!(fs::read(&file).unwrap(), raw);
+    }
 
     #[test]
     fn suffix_checks_bounds_framing_and_short_reads() {

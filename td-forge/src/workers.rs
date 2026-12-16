@@ -4,6 +4,22 @@ use td_git::pack::{Error, Workers, MAX_WORKERS};
 
 pub struct Threads;
 
+/// The calling thread is staging the pack while another runs verification.
+pub struct BesideWriter(pub usize);
+
+impl Workers for BesideWriter {
+    fn parallelism(&self, _: usize) -> usize {
+        self.0.min(MAX_WORKERS).saturating_sub(1).max(1)
+    }
+
+    fn run<T: Send>(&self, jobs: &mut [T], work: impl Fn(&mut T) + Sync) -> Result<(), Error> {
+        if jobs.len() > self.parallelism(0) {
+            return Err(Error::Worker);
+        }
+        Threads.run(jobs, work)
+    }
+}
+
 impl Workers for Threads {
     fn parallelism(&self, pack_bytes: usize) -> usize {
         if pack_bytes < 1 << 20 {
@@ -52,6 +68,15 @@ mod tests {
 
     #[test]
     fn bounded_worker_group_joins_every_job() {
+        for count in 0..=2 {
+            assert_eq!(BesideWriter(count).parallelism(1 << 20), 1);
+        }
+        let pool = BesideWriter(MAX_WORKERS + 1);
+        assert_eq!(pool.parallelism(1 << 20), MAX_WORKERS - 1);
+        let mut staged = [0; MAX_WORKERS - 1];
+        assert_eq!(pool.run(&mut staged, |i| *i += 1), Ok(()));
+        assert_eq!(staged, [1; MAX_WORKERS - 1]);
+        assert_eq!(BesideWriter(2).run(&mut [0; 2], |_| {}), Err(Error::Worker));
         assert_eq!(Threads.parallelism((1 << 20) - 1), 1);
         assert!((1..=MAX_WORKERS).contains(&Threads.parallelism(1 << 20)));
         let mut jobs = [0; MAX_WORKERS + 1];

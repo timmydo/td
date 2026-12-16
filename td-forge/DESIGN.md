@@ -323,6 +323,15 @@ one file. Writers sync the file before linking it without replacement,
 verify an existing file before reuse and sync the directory before
 committing any reference. Keep installed packs immutable.
 
+For a complete pack of at least 1 MiB, a writer with spare parallelism
+can stage a private temporary file and sync it during verification.
+Reserve one thread from that bounded pool for the writer. Abandon
+pending writes on observing verifier rejection. Before linking the
+file at its digest, require the verifier to finish successfully.
+Reusing an existing file requires the same verification. A failed
+check leaves no new pack under its digest. Interrupted staging can
+leave a temporary file, which is never used for lookup.
+
 After reconnecting, require the same store and epoch, reload the
 branches and recheck the batch. In one td-db transaction, compare and
 advance the generation, register the packs, change the branches and
@@ -2632,6 +2641,11 @@ includes the raw pack digest, publication includes the database
 transaction round trip, and command time covers the receiver. Sum
 repeated stages within a push. Only stages present every round
 have medians.
+
+Root storage and verification can overlap. `store-root` measures
+storage wall time, including any `await-verification` before linking.
+An existing file or an I/O error can defer that wait until after the
+storage operation.
 
 For pack indexing alone, substitute `perf::compare_index` for
 `perf::compare_git` in the same command. Build one self-contained

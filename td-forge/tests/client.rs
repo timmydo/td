@@ -393,6 +393,50 @@ fn packs(root: &Path) -> Vec<std::path::PathBuf> {
 
 #[test]
 #[ignore = "requires host Git"]
+fn install_large_root_and_reuse_identical_pack() {
+    let db = Database::start();
+    let scratch = TempDir::new("forge-install").unwrap();
+    let root = scratch.path();
+    let forge = |args: &[&str]| {
+        let output = Command::new(SERVER)
+            .env("TD_FORGE_RUN", db.run())
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {output:?}");
+    };
+    forge(&["init", "repo", "sha1"]);
+    git(root, &["init", "--object-format=sha1", "-b", "main"]);
+    fs::write(root.join("input"), vec![0; 1 << 20]).unwrap();
+    git(root, &["add", "input"]);
+    git(root, &["commit", "-m", "large"]);
+    let tip = git(root, &["rev-parse", "HEAD"]);
+    let pack = git_bytes(
+        root,
+        &[
+            "pack-objects",
+            "--stdout",
+            "--no-reuse-object",
+            "--compression=0",
+            "--all",
+        ],
+    );
+    assert!(pack.len() >= 1 << 20);
+    for name in ["refs/heads/main", "refs/heads/second"] {
+        let mut bundle = format!("# v2 git bundle\n{} {name}\n\n", tip.trim()).into_bytes();
+        bundle.extend_from_slice(&pack);
+        fs::write(root.join("input.bundle"), &bundle).unwrap();
+        forge(&["update-refs", "repo", name, "-", "input.bundle"]);
+        assert_eq!(packs(root).len(), 1);
+        assert!(repo_entry(root, "verified-root-").is_file());
+        assert_eq!(fs::read(packs(root).first().unwrap()).unwrap(), pack);
+        forge(&["fsck", "repo", name, tip.trim()]);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn fork_shares_files_and_isolates_updates() {
     let source = "refs/heads/main";
     let topic = "refs/heads/work/topic";
