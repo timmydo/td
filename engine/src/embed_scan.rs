@@ -161,17 +161,23 @@ pub fn has_unresolved_modules(code: &str) -> bool {
 pub fn cfg_test_spans(code: &str) -> Vec<(usize, usize)> {
     const ATTR: &str = "#[cfg(test)]";
     let mut out = Vec::new();
+    if !code.contains(ATTR) {
+        return out;
+    }
     let mut at = 0usize;
     while let Some(rest) = code.get(at..).filter(|r| !r.is_empty()) {
         if let Some(len) = literal_len_at(code, at) {
             at = at.saturating_add(len);
             continue;
         }
-        let first_on_line = code
-            .get(..at)
-            .and_then(|before| before.rsplit('\n').next())
-            .is_some_and(|line| line.trim().is_empty());
-        if !(first_on_line && rest.starts_with(ATTR)) {
+        // Looking back to the newline at every character is quadratic
+        // on long lines. Only a candidate attribute needs that check.
+        if !rest.starts_with(ATTR)
+            || !code
+                .get(..at)
+                .and_then(|before| before.rsplit('\n').next())
+                .is_some_and(|line| line.trim().is_empty())
+        {
             at = at.saturating_add(rest.chars().next().map_or(1, char::len_utf8));
             continue;
         }
@@ -253,23 +259,26 @@ fn module_body_at(code: &str, from: usize) -> Option<usize> {
 /// none starts there.
 fn literal_len_at(code: &str, at: usize) -> Option<usize> {
     let rest = code.get(at..)?;
-    let c = rest.chars().next()?;
-    let before = code.get(..at).and_then(|s| s.chars().next_back());
-    let bounded = !before.is_some_and(|p| p.is_alphanumeric() || matches!(p, '_' | '\''));
-    let len = if c == '"' || (c == 'r' && bounded) {
-        string_literal_span(rest).map(|(_, len)| len)
-    } else if matches!(c, 'b' | 'c') && bounded {
-        let body = rest.get(1..)?;
-        if c == 'b' && body.starts_with('\'') {
-            Some(char_literal_len(body).saturating_add(1))
-        } else {
-            string_literal_span(body).map(|(_, len)| len.saturating_add(1))
+    let bounded = || {
+        !code
+            .get(..at)
+            .and_then(|s| s.chars().next_back())
+            .is_some_and(|p| p.is_alphanumeric() || matches!(p, '_' | '\''))
+    };
+    let len = match *rest.as_bytes().first()? {
+        b'"' => string_literal_span(rest)?.1,
+        b'\'' => char_literal_len(rest),
+        b'r' if bounded() => string_literal_span(rest)?.1,
+        prefix @ (b'b' | b'c') if bounded() => {
+            let body = rest.get(1..)?;
+            if prefix == b'b' && body.starts_with('\'') {
+                char_literal_len(body).saturating_add(1)
+            } else {
+                string_literal_span(body)?.1.saturating_add(1)
+            }
         }
-    } else if c == '\'' {
-        Some(char_literal_len(rest))
-    } else {
-        None
-    }?;
+        _ => return None,
+    };
     // A suffix belongs to this token, even inside a macro. Its trailing r
     // must not be mistaken for the opener of another raw string.
     let suffix = if len > 1 {
@@ -310,7 +319,11 @@ pub fn td_dirs_named_beside_embeds(text: &str) -> Vec<String> {
 pub fn production_code(text: &str) -> String {
     let code = strip_comments(text);
     let spans = cfg_test_spans(&code);
-    blank(&code, &spans)
+    if spans.is_empty() {
+        code
+    } else {
+        blank(&code, &spans)
+    }
 }
 
 /// `code` with each byte span in `spans` (inclusive ends) replaced by
@@ -809,6 +822,18 @@ pub fn block_end(code: &str, open: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_line_leading_attributes_outside_literals_gate_modules() {
+        let quoted = "br#\"\n#[cfg(test)] mod quoted;\n\"#";
+        let prefix = "λ".repeat(8192);
+        let live = "#[cfg(test)] mod hidden;";
+        let code = format!("{prefix} #[cfg(test)] mod visible;\n{quoted}\n\u{2003}{live}");
+        let start = code.len() - live.len();
+        assert_eq!(cfg_test_spans(&code), [(start, code.len() - 1)]);
+        assert_eq!(super::production_code(quoted), quoted);
+        assert_eq!(super::production_code(&prefix), prefix);
+    }
+
     #[test]
     fn byte_c_and_suffixed_literals_keep_the_scan_synchronized() {
         for literal in [r##"br#"a " /* }"#"##, r##"cr#"a " /* }"#"##] {
