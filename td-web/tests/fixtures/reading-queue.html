@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Reading queue</title>
+<style>
+  body { margin: 0; background: #f8f5eb; color: #273748 }
+  button { display: block; width: 100%; height: 120px; background: #164e53; color: white; font-size: 24px }
+  main { max-width: 34em; margin: 24px auto; padding: 12px }
+  h1 { font-size: 26px }
+  li { padding: 12px; border-bottom: 1px solid #b6c8c6 }
+  .current { color: #0b625e; font-weight: bold }
+</style>
+<button type="button">Reading queue</button>
+<main>
+  <h1>Reading queue</h1>
+  <ol><li>Enable inline script to start the reading queue.</li></ol>
+  <p id="status">Waiting for script</p>
+</main>
+<script>
+  let pending = false;
+  const book = ["The Arrival", "New Neighbours", "The Orchard"];
+  const list = document.querySelector("main ol");
+  const statusLine = document.querySelector("#status");
+  const button = document.querySelector("button");
+  const title = document.querySelector("title");
+
+  function update() {
+    pending = false;
+    const count = list.querySelectorAll("li").length;
+    if (count) {
+      list.querySelector("li").classList.add("current");
+      statusLine.textContent = count === 1 ? "1 chapter left" : count + " chapters left";
+    } else {
+      statusLine.textContent = "Book complete";
+      button.textContent = "Start again";
+    }
+    title.textContent = statusLine.textContent;
+  }
+
+  function start() {
+    button.textContent = "Finish the first chapter";
+    for (const name of book) {
+      const chapter = document.createElement("li");
+      chapter.appendChild(document.createTextNode(name));
+      list.appendChild(chapter);
+    }
+    update();
+  }
+
+  list.removeChild(list.querySelector("li"));
+  start();
+  button.addEventListener("click", () => {
+    if (pending) return;
+    const chapter = list.querySelector(".current");
+    if (!chapter) {
+      start();
+      return;
+    }
+    pending = true;
+    list.removeChild(chapter);
+    statusLine.textContent = "Updating";
+    setTimeout(() => queueMicrotask(update), 20);
+  });
+</script>
+</html>

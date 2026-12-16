@@ -34,18 +34,26 @@ struct Web {
 
 impl Web {
     fn start(runtime: &Directory, display: &Path, address: &str) -> Self {
-        let log = runtime.0.join("stderr");
-        let socket = runtime.0.join("control");
-        let child = Command::new(env!("CARGO_BIN_EXE_td-web"))
+        Self::launch(&runtime.0, display, address, false)
+    }
+
+    fn launch(runtime: &Path, display: &Path, address: &str, script: bool) -> Self {
+        let log = runtime.join("stderr");
+        let socket = runtime.join("control");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_td-web"));
+        if script {
+            command.arg("--script");
+        }
+        let child = command
             .arg("--control-socket")
             .arg(&socket)
             .arg(address)
             .env_clear()
             .env("WAYLAND_DISPLAY", display)
-            .env("XDG_RUNTIME_DIR", &runtime.0)
-            .env("XDG_CONFIG_HOME", runtime.0.join("config"))
-            .env("HOME", &runtime.0)
-            .env("TMPDIR", &runtime.0)
+            .env("XDG_RUNTIME_DIR", runtime)
+            .env("XDG_CONFIG_HOME", runtime.join("config"))
+            .env("HOME", runtime)
+            .env("TMPDIR", runtime)
             // The cell face alone, as the seam's frame is painted, so the
             // window's pixels and the seam's can be held equal.
             .env("TD_UI_FACE", "bitmap")
@@ -422,6 +430,98 @@ fn the_window_at_each_measured_output() {
         web.request(&["action", "open", &open]);
         web.until(&[("title", "Next - td-web"), ("loading", "none")]);
         compositor.chord(&[KEY_LEFTCTRL], KEY_Q);
+        assert!(web.finish(), "td-web did not close well");
+        compositor.stop();
+    }
+}
+
+/// A normal window and a developer window load exactly the same document.
+/// Drive the queue with the compositor's pointer.
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
+fn inline_script_updates_the_reading_queue_only_when_enabled() {
+    use td_fs::TempDir;
+    const HOME: &str = "https://example.org/queue";
+    const QUEUE: &[u8] = include_bytes!("../fixtures/reading-queue.html");
+    for script in [false, true] {
+        let server = TempDir::new_in(Path::new("/dev/shm"), "td-queue-seat").unwrap();
+        let mut compositor = Compositor::start(server.path(), Controls::default());
+        let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-queue").unwrap();
+        let service = MockFetch::start(runtime.path(), vec![(HOME, "text/html", QUEUE.to_vec())]);
+        let web = Web::launch(runtime.path(), &compositor.display(), HOME, script);
+        let deadline = Instant::now() + TIMEOUT;
+        let place = loop {
+            if let Some(place) = compositor.focused_placement("td-web") {
+                break place;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no td-web window: {}",
+                web.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let expected = if script {
+            "3 chapters left - td-web"
+        } else {
+            "Reading queue - td-web"
+        };
+        web.until(&[("loading", "none"), ("title", expected)]);
+        // The button spans the page's top 120 pixels below the address.
+        let (x, y) = (place.x + place.width / 2, place.y + 85);
+        if script {
+            let first = web.text();
+            assert!(
+                first.contains("The Arrival") && first.contains("3 chapters left"),
+                "{first}"
+            );
+            for title in [
+                "2 chapters left",
+                "1 chapter left",
+                "Book complete",
+                "3 chapters left",
+            ] {
+                compositor.click(x, y);
+                web.until(&[("title", &format!("{title} - td-web"))]);
+                let text = web.text();
+                assert!(text.contains(title), "{text}");
+                assert_eq!(
+                    text.contains("New Neighbours"),
+                    matches!(title, "3 chapters left" | "2 chapters left"),
+                    "{text}"
+                );
+                assert_eq!(
+                    text.contains("Start again"),
+                    title == "Book complete",
+                    "{text}"
+                );
+                assert_eq!(
+                    text.contains("Finish the first chapter"),
+                    title != "Book complete",
+                    "{text}"
+                );
+                assert_eq!(
+                    text.contains("The Arrival"),
+                    title == "3 chapters left",
+                    "{text}"
+                );
+                assert_eq!(
+                    text.contains("The Orchard"),
+                    title != "Book complete",
+                    "{text}"
+                );
+            }
+        } else {
+            web.request(&["action", "address"]);
+            web.until(&[("focus", "address")]);
+            compositor.click(x, y);
+            web.until(&[("focus", "page"), ("title", expected)]);
+            let text = web.text();
+            assert!(text.contains("Waiting for script"), "{text}");
+            assert!(!text.contains("The Arrival"), "{text}");
+        }
+        assert_eq!(service.asked(), [HOME]);
+        web.request(&["action", "close"]);
         assert!(web.finish(), "td-web did not close well");
         compositor.stop();
     }
