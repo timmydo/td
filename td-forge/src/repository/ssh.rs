@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use td_db_client::wire::Ready;
 
 use integrate::MAIN;
+pub(super) mod mail;
 pub(super) mod task;
 
 #[derive(Clone, Copy)]
@@ -344,7 +345,7 @@ fn serve(
     project: &str,
     actor: &str,
     grant: &str,
-    out: impl Write,
+    mut out: impl Write,
 ) -> Result<(), Failure> {
     let (version, epoch) = parse_grant(grant)?;
     let original = std::env::var("SSH_ORIGINAL_COMMAND").map_err(|_| Failure::Usage)?;
@@ -354,10 +355,36 @@ fn serve(
         std::thread::sleep(std::time::Duration::from_secs(600));
         std::process::exit(1)
     })?;
-    if original.strip_prefix("task ") == Some(project) {
+    let feedback = original.strip_prefix("feedback ");
+    if original.strip_prefix("task ") == Some(project) || feedback.is_some() {
         integrate::check_name(actor)?;
         integrate::check_name(project)?;
-        return connect(|db| {
+        let delivery = if let Some(request) = feedback {
+            let mut words = request.split(' ');
+            if words.next() != Some(project) {
+                return Err(Failure::Usage);
+            }
+            let delivery = words.next().map(revision_number).transpose()?;
+            if words.next().is_some() {
+                return Err(Failure::Usage);
+            }
+            delivery
+        } else {
+            None
+        };
+        // A slow reader must not pin a database snapshot.
+        let mut reply = td_alloc::filled_vec(
+            admission,
+            if feedback.is_some() {
+                96 << 10
+            } else {
+                2 << 10
+            },
+            0u8,
+        )
+        .map_err(|_| refs::Error::Allocation)?;
+        let mut dst = reply.as_mut_slice();
+        connect(|db| {
             if epoch != db.ready.store_epoch {
                 return Err(Failure::AccessDenied);
             }
@@ -365,9 +392,15 @@ fn serve(
             db.snapshot(|db| {
                 let (format, _) = current(db)?;
                 authorized(db, admission, actor, version, format)?;
-                task::read(db, actor, version, out, Failure::AccessDenied)
+                if feedback.is_some() {
+                    return mail::read(db, actor, version, delivery, &mut dst);
+                }
+                task::read(db, actor, version, &mut dst, Failure::AccessDenied)
             })
-        });
+        })?;
+        let left = dst.len();
+        out.write_all(reply.get(..reply.len() - left).ok_or_else(invalid)?)?;
+        return Ok(out.flush()?);
     }
     let request = parse(project, &original)?;
     let Session {

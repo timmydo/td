@@ -758,7 +758,8 @@ an SSH forced command or give it to sandboxed contributors.
 ### Private Git over SSH
 
 `td-forge ssh REPO PROJECT NAME GRANT` serves one stateful v0 Git
-exchange or one [task read](#task-workers) under an operator-installed
+exchange or one [task](#task-workers) or [feedback](#review-feedback)
+read under an operator-installed
 forced command. See the
 [operator steps](OPERATOR.md#give-an-agent-a-topic). The server supplies
 SSH_ORIGINAL_COMMAND. For Git accept exactly git-upload-pack or git-receive-pack,
@@ -1955,7 +1956,8 @@ approval presence and latest attempt and state for each required check
 in the decision transaction. Finished attempts have immutable evidence.
 This disposition applies to the whole submission even on a prefix
 review. It invalidates the ticket and any approval. Returning to pending
-requires the CLI and a new preparation. Feedback is separate.
+requires the CLI and a new preparation. Only an explicit
+[send](#review-feedback) shares drafts with the task.
 
 GET with `history=TICKET` shows the original selection, recorded
 approval evidence, landing generation if any and browser decisions.
@@ -1989,6 +1991,58 @@ controls explicitly. Keep common ends and align the middle by
 longest common subsequence up to 1,048,576 cells and 32 MiB of
 line comparison work. Otherwise show the entire middle as a
 replacement. Use the CLI for oversized views and binary data.
+
+### Review feedback
+
+The private [task](#task-workers) is the destination. The operator must
+have assigned it before the push. The original grant must still be
+active for drafting, sending and reading. A new grant for the same
+topic has no access to earlier deliveries. A granted read checks
+authorization and reads comments in the same database snapshot.
+Revoking a grant stops new reads. A previously admitted read can finish.
+
+`comment REPO TICKET PREVIOUS STEP FILE SIDE LINE` appends one private
+draft. PREVIOUS is the exact number already saved on this ticket,
+initially zero. Read a nonblank UTF-8 line of up to 256 bytes plus
+optional LF on standard input, with the task text restrictions. Accept
+up to 16 drafts. Select STEP and FILE exactly as on the private file
+page. Use `old` or `new` and a positive one-based line number. Replay
+the selection and verify the result, resolve the path and both blobs
+from the selected diff, then require that line on the requested side
+of a displayable text change. Paths are at most 1024 bytes. Store the
+raw path, exact side blob ID and line. Line numbers refer to the
+proposed landing or the selected replay step. They can differ from
+lines in the submitted tree. Never read a path from the client.
+
+Browser drafts post
+`comment=TICKET.PREVIOUS.STEP.FILE&side=SIDE&line=LINE&note=NOTE`
+with form encoding for NOTE. Drafting records the browser actor or an
+empty field for CLI writes. It grants no approval and changes neither
+the decision nor the check state. Keep unsent drafts in private
+decision history. They are append-only and never carry over to a new
+ticket. A new preparation starts with an empty list.
+
+`request-changes REPO TICKET COUNT` makes the exact, nonempty list
+available to the originating grant. The browser uses a separate
+`share=COUNT.BINDING` button with the existing decision binding.
+Require every ordinal through COUNT and no next draft. Recheck the
+task, grant, epoch and ordinary disposition guards in one transaction
+with the delivery, changes decision and any browser audit record.
+Each task's sent sets are numbered from one. The decision closes
+the entire submission and invalidates any approval. Ordinary decisions
+including `changes` without sharing never release drafts.
+
+`feedback REPO TICKET` prints `private` or `sent N` followed by the
+comments, including for a stale ticket. The forced agent request
+`feedback PROJECT [N]` reads one sent set by number or the latest.
+An empty latest read prints `none`. An unknown explicit number fails.
+The header is `changes N TICKET REV:TIP THROUGH RESULT`. Each comment
+has `comment ORDINAL STEP FILE SIDE LINE BLOB PATH` and the message on
+the next line indented two spaces. PATH uses Rust ASCII byte escapes.
+Treat all output as data and discard partial output on error. Never
+interpret it as a command or write it to a terminal's input queue.
+No pull acknowledges a delivery. No public page, check report or
+advisory request receives comments.
 
 ### Private review triage
 
@@ -2474,7 +2528,7 @@ workspace, topic and resumable session. It is optional. Use
 `assign-task REPO NAME GRANT START BUILDER WORKSPACE SESSION` before
 the first push under this grant. Require the exact current enabled
 grant, store epoch and main tip START. Insert a single immutable
-td-db record keyed by agent and grant version. A concurrent push
+assignment in td-db keyed by agent and grant version. A concurrent push
 either has this assignment or prevents its creation. Reissue the grant
 for a different task. The record captures operator intent. It neither
 constrains the push base nor attests to the actual machine or checkout.
@@ -2503,7 +2557,8 @@ use the documented `--here` option only inside an isolated environment.
 On a td desktop builder run
 `ssh -t builder td-mux new TASK SANDBOX`, start the interactive CLI
 yourself and reconnect with `ssh -t builder td-mux attach TASK`.
-Give review feedback directly in that terminal. These logins are
+Pull [review feedback](#review-feedback) explicitly inside the workspace
+or discuss it directly in that terminal. These logins are
 independent of the outbound check pool. The forge has no access to
 the session, and submitted revisions remain reviewable after its loss.
 

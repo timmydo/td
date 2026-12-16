@@ -161,6 +161,9 @@ pub(crate) fn run(
         };
         return review::run(admission, path, arg(&host)?, arg(&actor)?, out);
     }
+    if matches!(command, "comment" | "request-changes" | "feedback") {
+        return review::feedback::run(admission, command, path, args, out);
+    }
     if command == "review-audit" {
         let (Some(ticket), None) = (args.next(), args.next()) else {
             return Err(Failure::Usage);

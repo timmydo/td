@@ -94,10 +94,14 @@ pub(super) fn buttons(
     result: Id,
     state: &str,
     checks: &Checks,
+    drafts: Option<u64>,
 ) -> Render {
     let mut buf = [0; 512];
     let value = binding(&mut buf, token, result, state, checks)?;
     page.text("<h2>Your decision</h2>")?;
+    if let Some(count) = drafts.filter(|n| *n > 0) {
+        page.markup(format_args!(r#"<p>Share all {count} drafts with the original task. This closes review for the entire submission and withdraws approval.</p><form method="post" action="?"><button name="share" value="{count}.{value}">Send comments ({count}) and request changes</button></form>"#))?;
+    }
     page.text("<form method=\"post\" action=\"?\">")?;
     let button = |page: &mut Page<'_, _>, name: &str, label: &str| {
         page.markup(format_args!(
@@ -119,7 +123,7 @@ pub(super) fn buttons(
         }
         _ => page.text("<p>Approval requires passing checks.</p>")?,
     }
-    page.text("<details><summary>Other decisions</summary><p>Close this review for the entire submission, including any unselected commits. This withdraws any approval and leaves the branch intact. Send feedback separately.</p><div class=\"options\">")?;
+    page.text("<details><summary>Other decisions</summary><p>Close this review for the entire submission, including any unselected commits. This withdraws any approval and leaves the branch intact. These actions do not send comments.</p><div class=\"options\">")?;
     for (name, label) in [
         ("deferred", "Defer"),
         ("changes", "Request changes"),
@@ -235,13 +239,22 @@ pub(super) fn submit(
     if let Some(value) = body.strip_prefix("brief=") {
         return advisory::request(page, path, actor, requested, value);
     }
+    if let Some(value) = body.strip_prefix("comment=") {
+        return feedback::submit(page, path, actor, requested, value);
+    }
     let (action, value) = body.split_once('=').ok_or(Failure::Usage)?;
     if !matches!(
         action,
-        "approve" | "land" | "deferred" | "changes" | "rejected"
+        "approve" | "land" | "deferred" | "changes" | "rejected" | "share"
     ) {
         return Err(Failure::Usage);
     }
+    let (action, value, drafts) = if action == "share" {
+        let (count, key) = value.split_once('.').ok_or(Failure::Usage)?;
+        ("changes", key, Some(feedback::delivery_count(count)?))
+    } else {
+        (action, value, None)
+    };
     let token = parse(value)?;
     *requested = Target::Ticket(Id::Sha256(token));
     let (proposed, checks, state) = snapshot(path, &token)?;
@@ -271,18 +284,27 @@ pub(super) fn submit(
                 "<h1>{}</h1><p>Main is unchanged.</p><a href=\"?\">Return to queue</a>",
                 label(action)
             ))?;
-            disposition(path, &token, actor, action, &checks)
+            if drafts.is_some() {
+                page.text("<p>Comments are available to the original task.</p>")?;
+            }
+            disposition(path, &token, Some(actor), action, &checks, drafts)
         }
         _ => Err(refs::Error::Stale.into()),
     }
 }
 
+pub(super) fn request_changes(path: &Path, token: &[u8; 32], count: u64) -> Result<(), Failure> {
+    let (_, checks, _) = snapshot(path, token)?;
+    disposition(path, token, None, "changes", &checks, Some(count))
+}
+
 fn disposition(
     path: &Path,
     token: &[u8; 32],
-    actor: &str,
+    actor: Option<&str>,
     action: &str,
     checks: &Checks,
+    drafts: Option<u64>,
 ) -> Result<(), Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
@@ -301,7 +323,23 @@ fn disposition(
                 Arg::Value(Text(record.map_or("none", |c| c.state))),
             ],
         };
-        if !commit(db, token, Some(actor), action, None, change)? {
+        let args = [
+            Arg::Value(Bytes(token)),
+            Arg::Value(Bytes(&epoch)),
+            Arg::Value(Uint(drafts.unwrap_or(0))),
+        ];
+        let release = if drafts.is_some() {
+            if action != "changes" {
+                return Err(Failure::Usage);
+            }
+            Some(CallIn {
+                statement: db.statement("deliver_feedback")?,
+                args: &args,
+            })
+        } else {
+            None
+        };
+        if !commit(db, token, actor, action, release, change)? {
             return Err(refs::Error::Stale.into());
         }
         Ok(())

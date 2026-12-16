@@ -4,8 +4,8 @@ use td_git::object::{Commit, Committer};
 
 #[derive(Clone, Copy)]
 pub(super) struct FileChoice {
-    step: usize,
-    file: usize,
+    pub(super) step: usize,
+    pub(super) file: usize,
 }
 
 pub(super) fn parse(query: &str) -> Result<([u8; 32], Option<FileChoice>), Failure> {
@@ -137,7 +137,7 @@ impl<'a> Change<'a> {
         format: Format,
         topic: &mut Reader<'_, A>,
         onto: &mut Reader<'_, A>,
-    ) -> Result<(), Failure> {
+    ) -> Result<bool, Failure> {
         page.text("<h2><bdi>")?;
         page.review_text(self.path, false)?;
         page.markup(format_args!("</bdi></h2><p>{}</p><dl><dt>Before &middot; {}</dt><dd><code>{}</code></dd><dt>After &middot; {}</dt><dd><code>{}</code></dd></dl>",self.status,self.old.mode,self.old.id,self.new.mode,self.new.id))?;
@@ -147,16 +147,15 @@ impl<'a> Change<'a> {
                 .into_iter()
                 .all(|m| matches!(m, "000000" | "160000"))
             {
-                return Ok(());
+                return Ok(false);
             }
         } else if self.old.id == self.new.id {
             page.text("<p>No content change.</p>")?;
-            return Ok(());
+            return Ok(false);
         }
         let old = self.old.read(format, onto, topic)?;
         let new = self.new.read(format, topic, onto)?;
-        lines::show(page, &old, &new)?;
-        Ok(())
+        Ok(lines::show(page, &old, &new)? && self.path.len() <= feedback::PATH_LIMIT)
     }
 }
 
@@ -167,30 +166,93 @@ fn field<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Failure> {
     Ok(item)
 }
 
-fn changes<'a>(
-    page: &mut Page<'_, impl Reservations>,
-    raw: &mut &'a [u8],
-    key: Id,
-    step: usize,
-    choice: Option<FileChoice>,
-) -> Result<Option<Change<'a>>, Failure> {
-    let mut n = 0;
-    while raw.starts_with(b":") {
-        let header = field(raw)?;
-        let change = Change::parse(header, field(raw)?)?;
-        n += 1;
-        if let Some(choice) = choice {
-            if choice.step == step && choice.file == n {
-                return Ok(Some(change));
-            }
-        } else {
-            change.link(page, key, step, n)?;
+fn choose<'a>(raw: &mut &'a [u8], choice: FileChoice) -> Result<Change<'a>, Failure> {
+    for n in 1..=choice.file {
+        if !raw.starts_with(b":") {
+            break;
+        }
+        let change = Change::parse(field(raw)?, field(raw)?)?;
+        if n == choice.file {
+            return Ok(change);
         }
     }
-    if n == 0 && choice.is_none() {
+    Err(Failure::Usage)
+}
+
+fn changes(
+    page: &mut Page<'_, impl Reservations>,
+    raw: &mut &[u8],
+    key: Id,
+    step: usize,
+) -> Result<(), Failure> {
+    let mut n = 0;
+    while raw.starts_with(b":") {
+        let change = Change::parse(field(raw)?, field(raw)?)?;
+        n += 1;
+        change.link(page, key, step, n)?;
+    }
+    if n == 0 {
         page.text("<p>No file changes.</p>")?;
     }
-    Ok(None)
+    Ok(())
+}
+
+pub(super) fn anchor<'a>(
+    admission: &impl Reservations,
+    ticket: &Ticket,
+    selected: Selected,
+    choice: FileChoice,
+    side: &str,
+    line: u64,
+    path: &'a mut [u8; feedback::PATH_LIMIT],
+) -> Result<(&'a [u8], Id), Failure> {
+    let pair = ticket.pair(selected)?;
+    let who = Committer::parse(&ticket.who).ok_or_else(invalid)?;
+    let (len, blob) = pair.inspect(admission, |topic, onto| {
+        let mut series = Vec::new();
+        let mut raw = Vec::new();
+        topic
+            .landing_review(
+                onto,
+                ticket.through,
+                who,
+                Some(choice.step),
+                &mut series,
+                &mut raw,
+            )
+            .map_err(|e| match e {
+                td_git::pack::ReplayError::NoSelection => Failure::Usage,
+                other => other.into(),
+            })?;
+        if series.last().ok_or_else(invalid)?.id != ticket.result {
+            return Err(Failure::CandidateMismatch);
+        }
+        let mut input = raw.as_slice();
+        if choice.step != 0 {
+            original(ticket.format, &mut input)?;
+        }
+        let change = choose(&mut input, choice)?;
+        if change.old.id == change.new.id || change.path.len() > path.len() {
+            return Err(Failure::Usage);
+        }
+        let old = change.old.read(ticket.format, onto, topic)?;
+        let new = change.new.read(ticket.format, topic, onto)?;
+        let (before, after) = lines::preview(&old, &new).map_err(|_| Failure::Usage)?;
+        let (value, oid) = match side {
+            "old" => (before, change.old.id),
+            "new" => (after, change.new.id),
+            _ => return Err(Failure::Usage),
+        };
+        if line == 0 || line > value.split_inclusive('\n').count() as u64 {
+            return Err(Failure::Usage);
+        }
+        let blob = Id::from_hex(ticket.format, oid).ok_or_else(invalid)?;
+        path.get_mut(..change.path.len())
+            .ok_or(Failure::Usage)?
+            .copy_from_slice(change.path);
+        Ok((change.path.len(), blob))
+    })?;
+    Ok((path.get(..len).ok_or_else(invalid)?, blob))
 }
 
 pub(super) fn render<A: Reservations>(
@@ -199,6 +261,7 @@ pub(super) fn render<A: Reservations>(
     selected: Selected,
     key: Id,
     choice: Option<FileChoice>,
+    drafts: Option<u64>,
 ) -> Result<(), Failure> {
     let pair = ticket.pair(selected)?;
     let who = Committer::parse(&ticket.who).ok_or_else(invalid)?;
@@ -231,8 +294,7 @@ pub(super) fn render<A: Reservations>(
             } else {
                 None
             };
-            let change =
-                changes(page, &mut input, key, choice.step, Some(choice))?.ok_or(Failure::Usage)?;
+            let change = choose(&mut input, choice)?;
             page.markup(format_args!(
                 "<p><a href=\"?ticket={key}\">Back to review</a></p>"
             ))?;
@@ -241,7 +303,12 @@ pub(super) fn render<A: Reservations>(
             } else {
                 page.text("<h2>Combined diff against main</h2>")?;
             }
-            return change.preview(page, ticket.format, topic, onto);
+            if change.preview(page, ticket.format, topic, onto)? {
+                if let Some(count) = drafts {
+                    feedback::form(page, key, choice, count)?;
+                }
+            }
+            return Ok(());
         }
         let tree = Commit::parse(ticket.format, &last.body)
             .ok_or_else(invalid)?
@@ -254,12 +321,12 @@ pub(super) fn render<A: Reservations>(
             "<dt>Result tree</dt><dd><code>{tree}</code></dd></dl>"
         ))?;
         page.text("<h2>All file changes</h2>")?;
-        changes(page, &mut input, key, 0, None)?;
+        changes(page, &mut input, key, 0)?;
         page.markup(format_args!("<h2>Commit series ({})</h2>", series.len()))?;
         for (i, commit) in series.iter().enumerate() {
             let source = original(ticket.format, &mut input)?;
             heading(page, i + 1, source, commit, false)?;
-            changes(page, &mut input, key, i + 1, None)?;
+            changes(page, &mut input, key, i + 1)?;
         }
         if !input.is_empty() {
             return Err(invalid().into());

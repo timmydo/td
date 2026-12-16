@@ -185,9 +185,12 @@ pub(super) fn changed(
     compare(admission, out, &a, &b)
 }
 
-pub(super) fn show(page: &mut Page<'_, impl Reservations>, old: &[u8], new: &[u8]) -> Render {
+pub(super) fn preview<'a>(
+    old: &'a [u8],
+    new: &'a [u8],
+) -> Result<(&'a str, &'a str), &'static str> {
     if old == new {
-        return page.text("<p>No content change.</p>");
+        return Err("<p>No content change.</p>");
     }
     if [old, new].iter().any(|b| {
         b.len() > MAX_BYTES
@@ -195,7 +198,7 @@ pub(super) fn show(page: &mut Page<'_, impl Reservations>, old: &[u8], new: &[u8
                 + usize::from(!b.is_empty() && !b.ends_with(b"\n"))
                 > MAX_LINES
     }) {
-        return page.text("<p>Text preview limit exceeded. Inspect this change with the CLI.</p>");
+        return Err("<p>Text preview limit exceeded. Inspect this change with the CLI.</p>");
     }
     let text = |bytes| {
         std::str::from_utf8(bytes)
@@ -203,13 +206,29 @@ pub(super) fn show(page: &mut Page<'_, impl Reservations>, old: &[u8], new: &[u8
             .filter(|s| !s.contains('\0'))
     };
     let (Some(old), Some(new)) = (text(old), text(new)) else {
-        return page.text("<p>Binary content. Inspect the blobs with the CLI.</p>");
+        return Err("<p>Binary content. Inspect the blobs with the CLI.</p>");
+    };
+    Ok((old, new))
+}
+
+pub(super) fn show(
+    page: &mut Page<'_, impl Reservations>,
+    old: &[u8],
+    new: &[u8],
+) -> Result<bool, Error> {
+    let (old, new) = match preview(old, new) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            page.text(msg)?;
+            return Ok(false);
+        }
     };
     let (mut a, mut b) = (Vec::new(), Vec::new());
     split(page.admission, old, &mut a)?;
     split(page.admission, new, &mut b)?;
     compare(page.admission, page, &a, &b)?;
-    page.text("</pre>")
+    page.text("</pre>")?;
+    Ok(true)
 }
 
 #[cfg(test)]

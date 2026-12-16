@@ -5,6 +5,7 @@ pub(crate) mod advisory;
 mod capacity;
 pub(super) use actions::{audit, commit};
 mod diff;
+pub(super) mod feedback;
 mod history;
 mod lines;
 mod origin;
@@ -429,30 +430,38 @@ fn task(
     db: &mut Db<'_>,
     page: &mut Page<'_, impl Reservations>,
     revision: u64,
-) -> Result<(), Failure> {
-    db.query("submission_task", &[Arg::Value(Uint(revision))], |row| {
-        page.text("<details><summary>Task &middot; ")?;
-        page.escape(text(&row, 5)?.as_bytes(), false)?;
-        page.text("</summary><dl>")?;
-        for (i, name) in [
-            (0, "Agent"),
-            (3, "Builder"),
-            (4, "Workspace"),
-            (5, "td-mux session"),
-            (2, "Starting main"),
-        ] {
-            page.markup(format_args!("<dt>{name}</dt><dd><code>"))?;
-            page.escape(text(&row, i)?.as_bytes(), false)?;
-            if i == 0 {
-                page.markup(format_args!(" &middot; grant {}", number(&row, 1)?))?;
+) -> Result<bool, Failure> {
+    let mut active = false;
+    let epoch = db.ready.store_epoch;
+    db.query(
+        "submission_task",
+        &[Arg::Value(Uint(revision)), Arg::Value(Bytes(&epoch))],
+        |row| {
+            active = matches!(row.get(7), Some(Value::Bool(true)));
+            page.text("<details><summary>Task &middot; ")?;
+            page.escape(text(&row, 5)?.as_bytes(), false)?;
+            page.text("</summary><dl>")?;
+            for (i, name) in [
+                (0, "Agent"),
+                (3, "Builder"),
+                (4, "Workspace"),
+                (5, "td-mux session"),
+                (2, "Starting main"),
+            ] {
+                page.markup(format_args!("<dt>{name}</dt><dd><code>"))?;
+                page.escape(text(&row, i)?.as_bytes(), false)?;
+                if i == 0 {
+                    page.markup(format_args!(" &middot; grant {}", number(&row, 1)?))?;
+                }
+                page.text("</code></dd>")?;
             }
-            page.text("</code></dd>")?;
-        }
-        page.text("</dl><p>")?;
-        page.review_text(text(&row, 6)?.as_bytes(), true)?;
-        page.text("</p></details>")?;
-        Ok(())
-    })
+            page.text("</dl><p>")?;
+            page.review_text(text(&row, 6)?.as_bytes(), true)?;
+            page.text("</p></details>")?;
+            Ok(())
+        },
+    )?;
+    Ok(active)
 }
 
 fn detail(
@@ -467,6 +476,7 @@ fn detail(
         body: Vec::new(),
         tip: "",
     };
+    let mut drafts = None;
     let (ticket, selected, (revision, context, checks, state, policy, full_origin, record_origin)) =
         Ticket::load(
             page.admission,
@@ -479,10 +489,17 @@ fn detail(
                     return Err(refs::Error::Stale.into());
                 }
                 let policy = policy(db)?.ok_or_else(invalid)?;
+                let active = task(db, &mut notes, revision)?;
+                let count = feedback::list(db, &mut notes, token, true)?;
+                if active {
+                    drafts = Some(count);
+                } else if count > 0 {
+                    notes.text("<p>This grant is no longer active. Drafts cannot be sent.</p>")?;
+                }
                 if choice.is_some() {
                     return Ok((revision, context, checks, state, policy, None, None));
                 }
-                task(db, &mut notes, revision)?;
+
                 advice = advisory::lookup(db, token, state)?;
                 let full = origin::read(
                     page.admission,
@@ -525,9 +542,9 @@ fn detail(
     ))?;
     history::link(page, Id::Sha256(*token))?;
     if choice.is_some() {
-        return diff::render(page, &ticket, selected, Id::Sha256(*token), choice);
+        diff::render(page, &ticket, selected, Id::Sha256(*token), choice, drafts)?;
+        return Ok(page.add(&notes.body)?);
     }
-    page.add(&notes.body)?;
     page.text("<h2>Checks</h2>")?;
     policy_info(page, &policy)?;
     check_info(
@@ -548,8 +565,9 @@ fn detail(
     if let Some(advice) = advice {
         advice.link(page, token)?;
     }
-    diff::render(page, &ticket, selected, Id::Sha256(*token), None)?;
-    actions::buttons(page, token, ticket.result, state, &checks)?;
+    diff::render(page, &ticket, selected, Id::Sha256(*token), None, None)?;
+    page.add(&notes.body)?;
+    actions::buttons(page, token, ticket.result, state, &checks, drafts)?;
     Ok(())
 }
 

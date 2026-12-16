@@ -78,6 +78,7 @@ fn render(
         Ok(())
     })?;
     task(db, page, revision)?;
+    feedback::list(db, page, token, false)?;
     let checks = Checks::read(db, revision, &context, token, split)?;
     let state = classify(db, token, current, &checks)?;
     if state == "landed" {

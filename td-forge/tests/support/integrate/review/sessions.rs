@@ -175,3 +175,35 @@ fn review_runtime() {
     assert_eq!(fs::read(file).unwrap(), b"keep");
     f.reject(&["review-scgi", "repo", HOST, USER, "repo"]);
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn paired_line_comments_are_private_until_sent() {
+    let (f, _, _, plan) = feedback::setup("sha256");
+    let (_service, fd) = handler(&f);
+    let ticket = format!("ticket={}", plan.ticket);
+    let token = pair(&f, &fd);
+    let page = visit(
+        &fd,
+        &format!("{ticket}&step=1&file=1"),
+        &token,
+        "",
+        HOST,
+        200,
+    );
+    let draft = format!(
+        "{}&side=new&line=1&note=Check+the+parser",
+        form(&page, "comment")
+    );
+    visit(&fd, "", "", &draft, HOST, 401);
+    visit(&fd, "", &token, &draft, "other.example", 403);
+    visit(&fd, "", &token, &draft, HOST, 200);
+    assert_eq!(ssh::read(&f, "feedback td.git", true), "none\n");
+    let page = visit(&fd, &ticket, &token, "", HOST, 200);
+    let release = form(&page, "share");
+    visit(&fd, "", "", &release, HOST, 401);
+    visit(&fd, "", &token, &release, "other.example", 403);
+    visit(&fd, "", &token, &release, HOST, 200);
+    let reply = ssh::read(&f, "feedback td.git", true);
+    assert!(reply.contains("Check the parser") && !reply.contains(USER));
+}

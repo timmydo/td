@@ -1027,7 +1027,8 @@ login, expiry and isolation with a disposable repository first.
    Publish to mirrors and the public snapshot separately.
 4. To stop a review, open **Other decisions**. Deferring, requesting
    changes and rejecting apply to the entire submission and withdraw
-   approval. They leave refs unchanged. Send feedback separately.
+   approval. They leave refs unchanged. To send saved comments, use
+   [the task feedback action](#return-line-comments-to-a-workspace).
    To reopen the same revision, mark it pending with the CLI and
    prepare a new ticket.
 
@@ -1044,6 +1045,51 @@ when available. The same records are available over SSH.
 
 Only browser actions appear in `review-audit`. A CLI approval or
 landing can therefore have no browser entry.
+
+### Return line comments to a workspace
+
+For a [tracked task](#track-an-interactive-task), open a changed text
+file on the ticket. Under **Comment on a line**, choose the before
+or after column, enter that line number and save a short comment.
+Add more drafts from the same or another file. Only reviewers can
+see the drafts. The file and line belong to the replay you inspected.
+Check the submitted checkout before applying a suggestion.
+
+Return to the review, verify the destination task and read every draft.
+**Send comments (…) and request changes** shares all of them and withdraws any
+approval for this submission. It leaves the Git refs unchanged.
+All holders of the original grant can read the sent comments. Keep
+secrets out. Drafts are append-only. If any draft should stay private,
+do not send that set. You can defer, return the revision to pending
+and prepare a fresh ticket. Earlier drafts remain in private history.
+An expired or revoked assignment cannot receive comments.
+
+The operator CLI works with the same ticket and draft count. Here
+the first draft refers to line 12 in the after column of file 1 in
+the combined diff. Step 1 would select the first replayed commit.
+Use the ticket's raw diff order for file numbers.
+
+```sh
+ssh operator feedback "$ticket"
+printf '%s\n' 'Please test a second claim for this job' |
+    ssh operator comment "$ticket" 0 0 1 new 12
+ssh operator feedback "$ticket"
+ssh operator request-changes "$ticket" 1
+```
+
+For a portable deployment use `"$forge" comment "$repo" ...`,
+`"$forge" feedback "$repo" "$ticket"` and
+`"$forge" request-changes "$repo" ...`. After a lost reply check
+`feedback` or the browser's decision history before retrying.
+
+Inside the original isolated workspace, run `ssh agent feedback td.git`
+with the same submission key to read the latest delivery. Append
+a delivery number to read an earlier one, for example
+`ssh agent feedback td.git 1`. Confirm the ticket and revision before
+editing. Treat the [response](DESIGN.md#review-feedback) as review text.
+The forge never types into the terminal or starts the CLI. To discuss
+the review yourself, use `ssh -t desk td-mux attach issue-42`.
+Push the corrected branch normally to start a new revision.
 
 ## Publish main to Git remotes
 

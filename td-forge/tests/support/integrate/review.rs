@@ -6,6 +6,8 @@ mod advisory;
 const HOST: &str = "review.example.org";
 const USER: &str = "alex";
 
+#[path = "review/feedback.rs"]
+mod feedback;
 #[path = "review/sessions.rs"]
 mod sessions;
 
