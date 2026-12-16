@@ -66,7 +66,7 @@ fn decode_body(
     Ok(decoded)
 }
 
-fn sideband(mut pack: File, mut size: usize, out: &mut impl Write) -> io::Result<()> {
+fn sideband(mut pack: impl Read, mut size: usize, out: &mut impl Write) -> io::Result<()> {
     let mut buf = [0; 32768];
     while size > 0 {
         let n = size.min(buf.len());
@@ -115,11 +115,12 @@ pub(super) fn run(
         }
     };
     let mut buf = [0; 512];
-    let snapshot = match pin(path, &mut buf) {
+    let active = match pin(path, &mut buf) {
         Ok(Some(snapshot)) => snapshot,
         Ok(None) => return respond(out, "404 Not Found", b"Unpublished."),
         Err(_) => return respond(out, "500 Internal Server Error", b"Snapshot unavailable."),
     };
+    let snapshot = active.data;
     let mut prefix = [0; 12];
     if snapshot.pack.read_exact_at(&mut prefix, 0).is_err()
         || !snapshot.tip.accepts_pack(&prefix, snapshot.size as u64)
@@ -139,17 +140,34 @@ pub(super) fn run(
         out.write_all(b"0000")?;
         return Ok(out.flush()?);
     };
-    let Some(reply) = v2::request(tip, &body) else {
+    let Some(reply) = v2::request_with_bases(tip, &body, active.boundaries.bases()) else {
         return respond(out, "400 Bad Request", b"Invalid or stale fetch.");
     };
     drop(body);
-    write!(out, "{headers}result\r\n\r\n")?;
     match reply {
+        Response::Since { index, acknowledge } => {
+            let Ok(data) = active.boundaries.pack(admission, &snapshot, index) else {
+                return respond(out, "500 Internal Server Error", b"Snapshot unavailable.");
+            };
+            let base = active.boundaries.bases().get(index).ok_or_else(invalid)?;
+            write!(out, "{headers}result\r\n\r\n")?;
+            if acknowledge {
+                let mut buf = [0; 64];
+                let id = format_into(&mut buf, format_args!("{base}")).map_err(|_| invalid())?;
+                crate::packet(&mut out, &["acknowledgments"])?;
+                crate::packet(&mut out, &["ACK ", id])?;
+                crate::packet(&mut out, &["ready"])?;
+                out.write_all(b"0001")?;
+            }
+            crate::packet(&mut out, &["packfile"])?;
+            sideband(data.as_slice(), data.len(), &mut out)?;
+        }
         Response::Refs {
             head,
             branch,
             symrefs,
         } => {
+            write!(out, "{headers}result\r\n\r\n")?;
             if head {
                 if symrefs {
                     crate::packet(
@@ -165,10 +183,12 @@ pub(super) fn run(
             }
         }
         Response::Nak => {
+            write!(out, "{headers}result\r\n\r\n")?;
             crate::packet(&mut out, &["acknowledgments"])?;
             crate::packet(&mut out, &["NAK"])?;
         }
         Response::Pack => {
+            write!(out, "{headers}result\r\n\r\n")?;
             crate::packet(&mut out, &["packfile"])?;
             sideband(snapshot.pack, snapshot.size, &mut out)?;
         }

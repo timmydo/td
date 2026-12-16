@@ -96,6 +96,36 @@ fn publish_only_landed_main_and_pin_old_fetch() {
                 .split_at(first.windows(2).position(|p| p == b"\n\n").unwrap() + 2)
                 .1
         ));
+        let upload = || {
+            f.command(&["upload-public", "site"])
+                .env_remove("TD_FORGE_RUN")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let suffix = fetch_since(upload(), &c.tip, &a.tip);
+        let recent = fetch_since(upload(), &c.tip, &b.tip);
+        assert!(recent.len() < suffix.len() && suffix.len() < c.export(&f).len());
+        let other = "7".repeat(a.tip.len());
+        let full = request_pack(upload(), &c.tip, Some(&other));
+        assert!(full.status.success() && full.stdout.windows(8).any(|w| w == b"NAK\nPACK"));
+        let selector = root.join("site/current");
+        let original = fs::read(&selector).unwrap();
+        let mut changed = original.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        fs::write(&selector, &changed).unwrap();
+        f.reject(STATUS);
+        fs::write(&selector, original).unwrap();
+        let pack = root.join("site/a/snapshot.pack");
+        let original = fs::read(&pack).unwrap();
+        let mut damaged = original.clone();
+        let last = damaged.len() - c.tip.len() / 2 - 1;
+        *damaged.get_mut(last).unwrap() ^= 1;
+        fs::write(&pack, damaged).unwrap();
+        let bad = request_pack(upload(), &c.tip, Some(&b.tip));
+        assert!(!bad.status.success() && !bad.stdout.windows(4).any(|w| w == b"PACK"));
+        fs::write(&pack, original).unwrap();
         let secret = f.submit("private");
         f.git(&[
             "-C",

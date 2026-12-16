@@ -1041,8 +1041,9 @@ For a dedicated public hostname follow the
 [td-https deployment guide](../td-mta/HTTPS.md). It runs
 `td-forge public-scgi DIR RUN` continuously with automatic HTTP-01
 issuance and renewal at the gateway. The clone URL is the root of that
-hostname. Only the public service needs DNS and inbound ports 80 and
-443. Keep private review and submissions separate.
+hostname. Each enabled HTTPS origin needs DNS and inbound ports 80
+and 443. Use a separate address for paired review. Submissions and
+builders use SSH. Builders can connect outbound without public names.
 
 #### Using an existing CGI host
 
@@ -1087,9 +1088,10 @@ git -C public.git fsck --strict
 ```
 
 The [HTTP service](DESIGN.md#smart-http-for-public-main) serves only
-public main. Each transfer sends a full pack. If the tip changes
-during negotiation, restart the fetch. Push and private review
-remain separate.
+public main. A client that offers a recent common base and accepts
+thin packs can receive just the missing increments. Otherwise expect
+a full snapshot. If the tip changes during negotiation, restart the
+fetch. Push and private review remain separate.
 
 ### Export a standalone snapshot for offline use
 

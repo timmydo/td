@@ -205,7 +205,7 @@ pub(super) fn bundle(
     expected: &str,
     mut out: impl Write,
 ) -> Result<(), Failure> {
-    let (tip, bytes) = materialize(admission, path, ticket, expected)?;
+    let (tip, bytes) = materialize(admission, path, ticket, expected, None)?;
     tip.verify_with(admission, &bytes, crate::hash, &crate::workers::Threads)?;
     let mut buf = [0; 128];
     out.write_all(header(tip, &mut buf)?)?;
@@ -231,6 +231,7 @@ pub(super) fn materialize<'a>(
     path: &Path,
     ticket: &[u8; 32],
     expected: &'a str,
+    boundaries: Option<&mut Vec<(Id, usize, u32)>>,
 ) -> Result<(td_git::Tip<'a>, Vec<u8>), Failure> {
     let (objects, format, head) = connect(|db| {
         let objects = Objects::open(path, &db.ready.store_id, false)?;
@@ -250,6 +251,9 @@ pub(super) fn materialize<'a>(
         return Err(Failure::CandidateMismatch);
     }
     let tip = td_git::Tip::from_ref(format, expected, MAIN).ok_or_else(invalid)?;
-    let bytes = objects.load_snapshot(admission, &head, pack::MAX_PACK)?;
+    let bytes = match boundaries {
+        Some(parts) => objects.publication(admission, &head, parts)?,
+        None => objects.load_snapshot(admission, &head, pack::MAX_PACK)?,
+    };
     Ok((tip, bytes))
 }

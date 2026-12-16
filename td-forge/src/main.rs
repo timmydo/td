@@ -660,7 +660,7 @@ fn run() -> Result<(), Failure> {
         return snapshot::public::status(Path::new(&path), out);
     }
     if command == "upload-public" {
-        return snapshot::public::upload(Path::new(&path), io::stdin().lock(), out);
+        return snapshot::public::upload(&admission, Path::new(&path), io::stdin().lock(), out);
     }
     if command == "show-ref" || command == "ref-log" {
         return repository::list(Path::new(&path), command == "ref-log", out);

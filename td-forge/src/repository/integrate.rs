@@ -237,7 +237,8 @@ pub(crate) fn run(
             "-" => None,
             text => Some(Id::from_hex(format, text).ok_or(Failure::Usage)?),
         };
-        let (tip, pack) = land::materialize(admission, path, &ticket, expected)?;
+        let mut parts = Vec::new();
+        let (tip, pack) = land::materialize(admission, path, &ticket, expected, Some(&mut parts))?;
         let mut buf = [0; 128];
         crate::snapshot::public::publish(
             admission,
@@ -246,6 +247,7 @@ pub(crate) fn run(
             tip,
             land::header(tip, &mut buf)?,
             &pack,
+            &parts,
         )?;
         return Ok(());
     }

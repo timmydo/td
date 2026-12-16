@@ -92,7 +92,7 @@ fn heads(db: &mut Db<'_>, admission: &impl Reservations, format: Format) -> Resu
     Ok(refs)
 }
 
-const MAX_INCREMENTS: usize = 64;
+pub(crate) const MAX_INCREMENTS: usize = 64;
 
 struct Head {
     integrated: Option<Id>,

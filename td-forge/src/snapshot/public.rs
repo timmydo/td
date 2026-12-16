@@ -1,6 +1,8 @@
 //! Atomic selection of an independently verified, wholly public main.
 use super::*;
 use td_git::refs;
+mod increments;
+pub(crate) use increments::MAX_SUFFIX;
 pub(crate) mod web;
 
 const CURRENT: &str = "current";
@@ -40,6 +42,7 @@ pub(crate) fn init(path: &Path) -> Result<(), Failure> {
 }
 
 struct Active<'a> {
+    boundaries: increments::Boundaries,
     name: char,
     id: Id,
     dir: File,
@@ -48,7 +51,7 @@ struct Active<'a> {
 
 fn active<'a>(root: &File, buf: &'a mut [u8; 512]) -> Result<Option<Active<'a>>, Failure> {
     let (mut file, len) = open(root, CURRENT)?;
-    let mut value = [0; 67];
+    let mut value = [0; increments::LIMIT];
     let raw = value
         .get_mut(..usize::try_from(len).map_err(|_| invalid())?)
         .ok_or_else(invalid)?;
@@ -57,9 +60,10 @@ fn active<'a>(root: &File, buf: &'a mut [u8; 512]) -> Result<Option<Active<'a>>,
     if raw == b"-\n" {
         return Ok(None);
     }
-    let [name @ (b'a' | b'b'), b' ', text @ .., b'\n'] = &*raw else {
+    let [name @ (b'a' | b'b'), b' ', tail @ ..] = &*raw else {
         return Err(invalid().into());
     };
+    let text = tail.split(|&c| c == b'\n').next().ok_or_else(invalid)?;
     let name = char::from(*name);
     let dir = slot(root, name, false)?;
     let data = snapshot(&dir, buf)?;
@@ -67,7 +71,9 @@ fn active<'a>(root: &File, buf: &'a mut [u8; 512]) -> Result<Option<Active<'a>>,
         return Err(invalid().into());
     }
     let id = Id::from_hex(data.tip.format(), data.tip.id()).ok_or_else(invalid)?;
+    let boundaries = increments::Boundaries::decode(&data, raw)?;
     Ok(Some(Active {
+        boundaries,
         name,
         id,
         dir,
@@ -82,6 +88,7 @@ pub(crate) fn publish(
     tip: Tip<'_>,
     header: &[u8],
     bytes: &[u8],
+    parts: &[(Id, usize, u32)],
 ) -> Result<(), Failure> {
     let root = directory(path)?;
     // Slot A is permanent. Serialize publishers without blocking readers.
@@ -104,33 +111,34 @@ pub(crate) fn publish(
     }) {
         return Err(refs::Error::Stale.into());
     }
-    let index = verified.encode_index(admission)?;
-    drop(verified);
     let name = if before.is_some_and(|p| p.name == 'a') {
         'b'
     } else {
         'a'
     };
+    let mut text = [0; increments::LIMIT];
+    let selector = increments::encode(&mut text, name, id, bytes, verified.objects(), parts)?;
+    let index = verified.encode_index(admission)?;
+    drop(verified);
     let target = slot(&root, name, false)?;
     store(&target, header, bytes, &index, tip.format())?;
     target.sync_all()?;
-    let mut text = [0; 67];
-    let selector = format_into(&mut text, format_args!("{name} {id}\n")).map_err(|_| invalid())?;
     root.lock()?;
-    let result = install(&root, CURRENT, selector.as_bytes(), &[]);
+    let result = install(&root, CURRENT, selector, &[]);
     drop(root);
     Ok(result?)
 }
 
-fn pin<'a>(path: &Path, buf: &'a mut [u8; 512]) -> Result<Option<Snapshot<'a>>, Failure> {
+fn pin<'a>(path: &Path, buf: &'a mut [u8; 512]) -> Result<Option<Active<'a>>, Failure> {
     let root = directory(path)?;
     root.lock_shared()?;
-    Ok(active(&root, buf)?.map(|p| p.data))
+    active(&root, buf)
 }
 
 pub(crate) fn status(path: &Path, mut out: impl Write) -> Result<(), Failure> {
     let mut buf = [0; 512];
-    if let Some(data) = pin(path, &mut buf)? {
+    if let Some(active) = pin(path, &mut buf)? {
+        let data = active.data;
         writeln!(out, "{} {}", data.tip.format().name(), data.tip.id())?;
     } else {
         writeln!(out, "-")?;
@@ -138,13 +146,34 @@ pub(crate) fn status(path: &Path, mut out: impl Write) -> Result<(), Failure> {
     Ok(out.flush()?)
 }
 
-pub(crate) fn upload(path: &Path, input: impl Read, out: impl Write) -> Result<(), Failure> {
+pub(crate) fn upload(
+    admission: &impl Reservations,
+    path: &Path,
+    input: impl Read,
+    out: impl Write,
+) -> Result<(), Failure> {
     let mut buf = [0; 512];
-    let data = pin(path, &mut buf)?.ok_or(Failure::MissingBranch)?;
-    send(data, input, out)
+    let active = pin(path, &mut buf)?.ok_or(Failure::MissingBranch)?;
+    let data = active.data;
+    let mut out = out;
+    let mut prefix = [0; 12];
+    data.pack.read_exact_at(&mut prefix, 0)?;
+    if !data.tip.accepts_pack(&prefix, data.size as u64) {
+        return Err(invalid().into());
+    }
+    match crate::negotiate(data.tip, active.boundaries.bases(), input, &mut out)? {
+        crate::Transfer::Finish => Ok(()),
+        crate::Transfer::Full => Ok(crate::copy_exact(data.pack, data.size as u64, &mut out)?),
+        crate::Transfer::Since(i) => {
+            let bytes = active.boundaries.pack(admission, &data, i)?;
+            out.write_all(&bytes)?;
+            Ok(out.flush()?)
+        }
+    }
 }
 
 struct Indexed<'a> {
+    boundaries: increments::Boundaries,
     data: Snapshot<'a>,
     index: File,
     len: u64,
@@ -180,6 +209,7 @@ fn select<'a>(
     }
     let (index, len) = open(&active.dir, INDEX)?;
     Ok(Indexed {
+        boundaries: active.boundaries,
         data: active.data,
         index,
         len,
@@ -193,6 +223,7 @@ pub(crate) fn verify(
 ) -> Result<(), Failure> {
     let mut buf = [0; 512];
     let Indexed {
+        boundaries,
         mut data,
         mut index,
         len,
@@ -205,10 +236,11 @@ pub(crate) fn verify(
     let mut bytes = filled_vec(admission, data.size, 0).map_err(|_| pack::Error::Allocation)?;
     data.pack.read_exact(&mut bytes)?;
     require_eof(data.pack)?;
-    let encoded = data
+    let verified = data
         .tip
-        .verify_with(admission, &bytes, hash, &crate::workers::Threads)?
-        .encode_index(admission)?;
+        .verify_with(admission, &bytes, hash, &crate::workers::Threads)?;
+    boundaries.verify(&bytes, data.tip.format().width(), verified.objects())?;
+    let encoded = verified.encode_index(admission)?;
     if len != encoded.len() as u64 {
         return Err(pack::Error::Index.into());
     }

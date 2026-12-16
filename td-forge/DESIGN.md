@@ -1446,8 +1446,19 @@ writes only public Git data. It creates no links to private storage,
 records no mirror progress and changes no database state.
 
 The permanent directories `a` and `b` alternate as snapshot slots.
-`current` contains a dash or the slot letter, a space and its tip,
-followed by LF. The publisher locks directory a exclusively, syncs
+An unpublished `current` contains a dash and LF. A published selector
+starts with the slot letter, a space, the tip hex and LF. Append up to
+64 fixed-width increment records, newest first, then SHA-256 over this
+prefix and the active Git pack trailer. Each record stores the raw base
+commit ID, the payload start and object count as big-endian u32s and
+SHA-256 of just this increment's payload. Its end is the newer start or
+the start of the pack trailer. Derive boundaries from the authenticated
+main series at the landing, keeping only suffixes within 8 MiB including
+the trailer. Check base membership, start and count against the verified
+public object table at publication and scrub. The selector and pack
+require the same trusted writer as the public head.
+
+The publisher locks directory a exclusively, syncs
 the root to settle a prior interrupted switch and checks the selector
 against the active head. Write the inactive slot by synced replacements
 in the immutable snapshot format. Sync it before taking the exclusive
@@ -1459,7 +1470,11 @@ files still held open by readers.
 
 `public-status DIR` prints `-` or `FORMAT ID`. It checks selection
 and head binding only. `upload-public DIR` serves the active snapshot
-as for `upload-pack`. An empty store cannot be cloned. Both commands
+using v0. Offer thin-pack only with published boundaries. A matching
+have from a thin-capable client selects a suffix. Recheck each selected
+payload digest, then rebuild the header and Git trailer around the
+unchanged compressed bytes. Other clients receive the full snapshot.
+An empty store cannot be cloned. Both commands
 pin the active files under a shared root lock and release it before
 client I/O. A later switch can reuse the slot while the old pack
 descriptor remains readable. Neither command needs the private store
@@ -1546,11 +1561,12 @@ advertises ls-refs, fetch and the repository object format. List
 HEAD and main subject to ref prefixes. Reject a fetch unless every
 want matches this request's published main. Restart discovery after
 a switch. Bound requests to 1,048,576 data packets with payloads
-of at most 1,024 bytes. For a have round without done report NAK.
-With done and ofs-delta send a full pack in sideband channel one,
-at most 32 KiB of pack data per packet. No shallow, filtered, thin,
-write or arbitrary object requests are served. This is independent
-of the stateful v0 session used by `upload-public`.
+of at most 1,024 bytes. For thin-pack with an eligible have use the
+same suffix as v0. Without done, precede it with ACK, ready and a
+delimiter. With no match report NAK until done and then send a full
+pack. Require ofs-delta and send at most 32 KiB of pack data per
+packet in sideband channel one. No shallow, filtered, write or
+arbitrary object requests are served. Each request stands alone.
 
 ### Mirror destinations
 
@@ -2432,6 +2448,15 @@ listing and a blob read. Verify each clone with strict fsck and compare
 the exact listing and blob bytes against the clone. Report initial
 snapshot installation separately and scrub it before the comparisons.
 These timings exclude CGI and HTTP.
+
+Set `TD_FORGE_BENCH_CLIENTS` to 1 through 16 to also measure concurrent
+public reads. Start identical stock Git processes for both endpoints
+on local pipes using protocol v0. Time one batch of bare clones and
+another of fetches from independent local copies at HEAD~2. Include
+thread and process startup. Report batch wall time, operations per
+second, the slowest client and the median batch ratio across rounds.
+Check each main, symbolic HEAD and strict fsck outside the timings.
+Shared-host scheduling can dominate these short samples.
 
 Check the expected refs, the cloned and fetched
 tips and run `git fsck --strict` outside the timings.

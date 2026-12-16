@@ -365,6 +365,36 @@ fn reject_stale_wants_and_bound_http_requests() {
     assert!(post(done.as_bytes(), done.len(), "").starts_with(b"Status: 200 "));
     let b = next(&f, &a.tip, 5, "advance");
     f.run(&publish(&b, &a.tip));
+    let fetch = "0012command=fetch\n0001000eofs-delta\n";
+    let common = format!("0032want {}\n0032have {}\n", b.tip, a.tip);
+    let fallback = format!("{fetch}{common}0000");
+    assert!(post(fallback.as_bytes(), fallback.len(), "").ends_with(b"NAK\n0000"));
+    let full = format!("{fetch}{common}0009done\n0000");
+    let complete = post(full.as_bytes(), full.len(), "");
+    assert!(complete.starts_with(b"Status: 200 "));
+    for end in ["", "0009done\n"] {
+        let thin = format!("{fetch}000ethin-pack\n{common}{end}0000");
+        let reply = post(thin.as_bytes(), thin.len(), "");
+        assert!(reply.starts_with(b"Status: 200 "));
+        assert!(reply.windows(4).any(|w| w == b"PACK"));
+        if !end.is_empty() {
+            assert!(reply.len() < complete.len());
+            let file = f.scratch.join("site/b/snapshot.pack");
+            let stored = fs::read(&file).unwrap();
+            let mut damaged = stored.clone();
+            *damaged.get_mut(stored.len() - 21).unwrap() ^= 1;
+            fs::write(&file, damaged).unwrap();
+            let err = post(thin.as_bytes(), thin.len(), "");
+            assert!(err.starts_with(b"Status: 500 "));
+            assert!(!err.windows(4).any(|w| w == b"PACK"));
+            fs::write(file, stored).unwrap();
+        }
+        let ack = format!("ACK {}\n000aready\n0001", a.tip);
+        assert_eq!(
+            reply.windows(ack.len()).any(|w| w == ack.as_bytes()),
+            end.is_empty()
+        );
+    }
     let stale = post(done.as_bytes(), done.len(), "");
     assert!(stale.starts_with(b"Status: 400 "));
     assert!(!stale.windows(4).any(|w| w == b"PACK"));

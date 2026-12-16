@@ -1,5 +1,5 @@
 //! Stateless v2 commands for a single published branch.
-use crate::{request_length, Format, Tip};
+use crate::{pack::Id, request_length, Format, Tip};
 use core::str;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -11,6 +11,10 @@ pub enum Response {
     },
     Nak,
     Pack,
+    Since {
+        index: usize,
+        acknowledge: bool,
+    },
 }
 
 struct Request<'a> {
@@ -60,7 +64,9 @@ impl<'a> Request<'a> {
         })
     }
 
-    fn fetch(&mut self, tip: Tip<'_>) -> Option<Response> {
+    fn fetch(&mut self, tip: Tip<'_>, bases: &[Id]) -> Option<Response> {
+        let mut thin = false;
+        let mut matched = None;
         let (mut want, mut offsets, mut done, mut have) = (false, false, false, false);
         while !self.take(b"0000") {
             let line = str::from_utf8(self.line()?).ok()?;
@@ -69,15 +75,23 @@ impl<'a> Request<'a> {
             }
             match line {
                 "ofs-delta" => offsets = true,
-                "thin-pack" | "no-progress" | "include-tag" => {}
+                "thin-pack" => thin = true,
+                "no-progress" | "include-tag" => {}
                 "done" if want => done = true,
                 _ if line.strip_prefix("want ") == Some(tip.id()) => want = true,
-                _ if want
-                    && line
-                        .strip_prefix("have ")
-                        .is_some_and(|id| tip.format().valid_id(id)) =>
-                {
-                    have = true
+                _ if want => {
+                    let id = line.strip_prefix("have ")?;
+                    if !tip.format().valid_id(id) {
+                        return None;
+                    }
+                    have = true;
+                    let better = bases.get(..matched.unwrap_or(bases.len()))?;
+                    if !better.is_empty() {
+                        let id = Id::from_hex(tip.format(), id)?;
+                        if let Some(index) = better.iter().position(|&b| b == id) {
+                            matched = Some(index);
+                        }
+                    }
                 }
                 _ => return None,
             }
@@ -85,7 +99,12 @@ impl<'a> Request<'a> {
         if !offsets || !want {
             return None;
         }
-        if done {
+        if let Some(index) = matched.filter(|_| thin) {
+            Some(Response::Since {
+                index,
+                acknowledge: !done,
+            })
+        } else if done {
             Some(Response::Pack)
         } else if have {
             Some(Response::Nak)
@@ -98,6 +117,12 @@ impl<'a> Request<'a> {
 /// Parse a complete request before writing any response. Never consult
 /// another ref or use haves to select objects outside this snapshot.
 pub fn request(tip: Tip<'_>, bytes: &[u8]) -> Option<Response> {
+    request_with_bases(tip, bytes, &[])
+}
+
+/// Supply verified incremental boundaries in preference order. Choose
+/// the best offered boundary across this entire request.
+pub fn request_with_bases(tip: Tip<'_>, bytes: &[u8], bases: &[Id]) -> Option<Response> {
     let mut input = Request {
         bytes,
         remaining: 1 << 20,
@@ -126,7 +151,7 @@ pub fn request(tip: Tip<'_>, bytes: &[u8]) -> Option<Response> {
     }
     let result = match command {
         b"ls-refs" => input.refs(tip)?,
-        b"fetch" => input.fetch(tip)?,
+        b"fetch" => input.fetch(tip, bases)?,
         _ => return None,
     };
     input.bytes.is_empty().then_some(result)
@@ -286,6 +311,65 @@ mod tests {
                 "done",
             ]);
             assert_eq!(request(tip, complete.as_bytes()), Some(Response::Pack));
+            let old = "2".repeat(id.len());
+            let common = format!("have {old}");
+            let bases = [Id::from_hex(format, &old).unwrap()];
+            let other = "3".repeat(id.len());
+            let two = [
+                Id::from_hex(format, &other).unwrap(),
+                Id::from_hex(format, &old).unwrap(),
+            ];
+            let latest = format!("have {other}");
+            let input = packet(&[
+                command,
+                &algo,
+                "delim",
+                "ofs-delta",
+                "thin-pack",
+                &want,
+                &common,
+                &latest,
+                "done",
+            ]);
+            assert_eq!(
+                request_with_bases(tip, input.as_bytes(), &two),
+                Some(Response::Since {
+                    index: 0,
+                    acknowledge: false
+                })
+            );
+            for done in [false, true] {
+                let mut lines = vec![
+                    command,
+                    &algo,
+                    "delim",
+                    "ofs-delta",
+                    "thin-pack",
+                    &want,
+                    &common,
+                ];
+                if done {
+                    lines.push("done");
+                }
+                let q = packet(&lines);
+                assert_eq!(
+                    request_with_bases(tip, q.as_bytes(), &bases),
+                    Some(Response::Since {
+                        index: 0,
+                        acknowledge: !done
+                    })
+                );
+                assert_eq!(
+                    request(tip, q.as_bytes()),
+                    Some(if done { Response::Pack } else { Response::Nak })
+                );
+                let no_thin =
+                    packet(&[command, &algo, "delim", "ofs-delta", &want, &common, "done"]);
+                assert_eq!(
+                    request_with_bases(tip, no_thin.as_bytes(), &bases),
+                    Some(Response::Pack)
+                );
+            }
             for bad in [
                 packet(&[command, &algo, "delim", "ofs-delta", &want]),
                 packet(&[command, &algo, "delim", "ofs-delta", &have, &want, "done"]),
