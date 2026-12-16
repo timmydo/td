@@ -2456,7 +2456,12 @@ for its answer. A changed document gets a fresh snapshot and layout.
 The window drops stale focus, selection and find positions and keeps
 form edits by node identity. A link or control must lie on the hit
 path at both dispatch and activation. A changed link target or base,
-a changed tree for a control, or `preventDefault` cancels the action. There is no
+a changed tree for a control, or `preventDefault` cancels the action.
+Writes only to public values preserve submit and public checkbox clicks
+when the hit still matches. An explicit request made by clicking the
+current editor in this case retains the editor until the request is
+handled. The session compares document, canvas and control versions
+to certify this case. There is no
 image activation or image preview on this path. A link under an
 overlay has no hover preview and its unprevented click blurs focus
 as a click on plain text does.
@@ -2513,13 +2518,39 @@ The render thread copies public values into each immutable snapshot,
 leaving markup defaults intact. The editor, paint, validation and
 submission use the same values, with local edits taking precedence
 until publication. A matching user edit still counts for minlength
-and maxlength. Untouched markup, a script replacement and a reset
-do not. Reset restores defaults by form owner on the render thread
+and maxlength, including a paste replacing the same selected text.
+Untouched markup, any script assignment (including
+the same text) and a reset do not. Carry the edit flag with the value
+through both fresh snapshots and control-only updates.
+Reset restores defaults by form owner on the render thread
 without input or change events. Only on success does the window
 drop the matching local edits. A reset request is refused while
 the session is busy or stopped. A pending reset holds off Tab and
-survives scrolling and repeated reset presses. Only the person's ordinary submit
-action can send the form and the usual prompts still apply.
+survives scrolling and repeated reset presses.
+
+A scripted submit button click can be canceled through validation
+or its submit event. Ordinary submit actions keep the window's
+validation, chooser boundaries and prompts. In addition, a script
+can request one public GET from a live click via requestSubmit.
+All requests are untrusted node identities. Clear any pending
+intent before dispatch and accept one only from a click task.
+Discard it on a simultaneous history change, stale hit, changed
+base or unsafe publication. The window checks the published HTML
+form and any enabled, owned submitter. Only public text, search,
+checkbox inputs, buttons and unnamed submit inputs may belong to
+the form. Its effective method must be GET, its target empty or
+_self and its resolved destination same-origin. Run native validation
+and encode the entries from the displayed state. A failed explicit
+request does not consume the default click.
+
+A validation-only request from an ordinary submit click can focus
+the first uncanceled invalid public field or submit button even on
+a POST or a form containing private controls. Verify the clicked
+submitter and both controls' ownership. Present native text, using
+a generic message for a custom error. This path cannot navigate.
+Neither request carries the user's files or passwords. Script-only FileList
+assignments never reach the window (td-js-web/DESIGN.md, "Form
+validation and requests").
 
 The window keeps the next timer deadline returned with each completed
 task, on the session's monotonic millisecond clock. It waits at most

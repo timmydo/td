@@ -187,6 +187,13 @@ const UNCHECKED: &[&str] = &[
     "hidden", "submit", "image", "reset", "button", "file", "range", "color",
 ];
 
+/// Native feedback for a public field whose invalid event was not
+/// canceled. The window checks ownership and candidacy before use.
+pub fn public_error<'a>(tree: &'a Tree, id: NodeId, state: &'a dyn State) -> Option<Invalid<'a>> {
+    tree.public(id)?;
+    check(tree, id, tree.document().node(id)?.element()?, state)
+}
+
 /// Why candidate control `id`, not a radio button, does not satisfy
 /// its constraints, if it does not.
 fn check<'a>(

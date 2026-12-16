@@ -319,7 +319,10 @@ in paint. The projection leaves attributes, form submission and
 validity unchanged. A caller choosing to supply live text and search
 values through `controls::State` can distinguish the person's edits
 from script values with `user_edit`, keeping length constraints specific
-to user edits.
+to user edits. The `from_snapshot_with_edits` and
+`control_page_with_edits` variants also preserve a user-edit flag
+on each public text value. `Tree::edited_text` reports that provenance
+independently of the value, even for an identical script assignment.
 
 `pipeline::control_page` refreshes a scripted author layout after
 public value writes alone. The caller must keep the same document,

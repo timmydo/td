@@ -38,6 +38,7 @@ pub(super) struct Dom {
     timer_origin: Option<u64>,
     pub next_timer: Option<u64>,
     pub observations: Option<bool>,
+    pub submission: Option<crate::FormRequest>,
     pub timer_level: u32,
     pub pending_scripts: BudgetVec<NodeId>,
     pub strings: bool,
@@ -182,6 +183,7 @@ impl Dom {
             timer_origin: None,
             next_timer: None,
             observations: None,
+            submission: None,
             timer_level: 0,
             pending_scripts,
             strings: true,
@@ -660,6 +662,34 @@ impl Host for Environment<'_> {
         }
         if is(b"hasGeometry") {
             return Ok(Reply::Bool(self.host.has_geometry()));
+        }
+        if is(b"publicField") {
+            let node = dom.resolve(call.number(1)?)?;
+            return Ok(Reply::Bool(dom.controls.read(node).is_some()));
+        }
+        if is(b"editedText") {
+            let node = dom.resolve(call.number(1)?)?;
+            return Ok(Reply::Bool(dom.controls.edited_text(node)));
+        }
+        if is(b"requestSubmit") || is(b"reportInvalid") {
+            let report_only = is(b"reportInvalid");
+            let form = dom.resolve(call.number(1)?)?;
+            let which = call.number(2)?;
+            let button = if which == -1.0 {
+                None
+            } else {
+                Some(dom.resolve(which)?)
+            };
+            dom.submission = Some(crate::FormRequest {
+                form,
+                button,
+                invalid: if report_only {
+                    Some(dom.resolve(call.number(3)?)?)
+                } else {
+                    None
+                },
+            });
+            return Ok(Reply::Undefined);
         }
         if is(b"observeGeometry") {
             dom.observations = (call.number(1)? > 0.0).then_some(true);

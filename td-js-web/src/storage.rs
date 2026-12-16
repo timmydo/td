@@ -345,9 +345,30 @@ impl StoredSession {
         self.inner.click(&mut access, target)
     }
 
+    pub fn click_with_activation(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn PageHost,
+        target: NodeId,
+        activation: Option<NodeId>,
+    ) -> Result<bool, Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner
+            .click_with_activation(&mut access, target, activation)
+    }
+
     /// Public values from a completed task, as for Session::control.
     pub fn control(&self, target: NodeId) -> Option<super::Control<'_>> {
         self.inner.control(target)
+    }
+
+    pub fn edited_text(&self, target: NodeId) -> bool {
+        self.inner.edited_text(target)
+    }
+
+    /// See `Session::take_submission`.
+    pub fn take_submission(&mut self) -> Option<crate::FormRequest> {
+        self.inner.take_submission()
     }
 
     /// Restore only the browser-selected public controls.

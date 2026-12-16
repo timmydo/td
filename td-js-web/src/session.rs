@@ -311,6 +311,12 @@ impl Session {
     pub fn take_socket(&mut self) -> Option<super::SocketRequest> {
         self.page.dom.sockets.as_mut()?.take()
     }
+
+    /// An untrusted intent. The host must check the current gesture,
+    /// form, submitter, all controls and destination before use.
+    pub fn take_submission(&mut self) -> Option<crate::FormRequest> {
+        self.page.dom.submission.take()
+    }
     /// Accept one queued message or closing request for transmission.
     pub fn take_socket_write(
         &mut self,
@@ -823,9 +829,33 @@ impl Session {
         self.dispatched(host, out)
     }
 
+    /// Dispatch to the hit element with the window's separate default
+    /// action target. Nested controls may have overlapping boxes.
+    pub fn click_with_activation(
+        &mut self,
+        host: &mut dyn PageHost,
+        target: NodeId,
+        activation: Option<NodeId>,
+    ) -> Result<bool, Termination> {
+        use td_js::Argument;
+        let hit = self.page.dom.event_target(target);
+        let args = [
+            Argument::Text("click"),
+            Argument::Number(hit.index() as f64),
+            Argument::Number(activation.map_or(-1.0, |id| id.index() as f64)),
+        ];
+        let out = self.page.step(host, Task::Reply(&args), SLICE)?;
+        self.dispatched(host, out)
+    }
+
     /// Current public edit state. HTML snapshots preserve default attributes.
     pub fn control(&self, target: NodeId) -> Option<Control<'_>> {
         self.page.control(target)
+    }
+
+    /// Whether the last public text assignment came from the user.
+    pub fn edited_text(&self, target: NodeId) -> bool {
+        self.control(target).is_some() && self.page.dom.controls.edited_text(target)
     }
 
     fn attached(&mut self, host: &mut dyn PageHost, target: NodeId) -> Result<bool, Termination> {
@@ -864,7 +894,7 @@ impl Session {
                     Control::Text(_) => Control::Text(e.attribute("value").unwrap_or("")),
                     Control::Checkbox(_) => Control::Checkbox(e.attribute("checked").is_some()),
                 };
-                dom.controls.write(id, default)?;
+                dom.controls.write(id, default, false)?;
             }
             dom::check(host)
         };
@@ -916,7 +946,7 @@ impl Session {
             .page
             .dom
             .controls
-            .write(target, value)
+            .write(target, value, true)
             .map_err(|t| self.stop(t))?;
         if !changed {
             return Ok(false);

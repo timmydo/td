@@ -361,6 +361,19 @@ pub fn control_page<'a>(
     cancel: &AtomicBool,
     mut read: impl FnMut(td_html::document::NodeId) -> Option<crate::controls::Public<'a>>,
 ) -> Result<Page, Refusal> {
+    control_page_with_edits(old, markup, sheets, cancel, |id| {
+        read(id).map(|v| (v, false))
+    })
+}
+
+/// As for control_page, with the provenance flag of from_snapshot_with_edits.
+pub fn control_page_with_edits<'a>(
+    old: &BudgetShared<Laid>,
+    markup: Option<BudgetShared<BudgetString>>,
+    sheets: Option<BudgetShared<Sheets>>,
+    cancel: &AtomicBool,
+    mut read: impl FnMut(td_html::document::NodeId) -> Option<(crate::controls::Public<'a>, bool)>,
+) -> Result<Page, Refusal> {
     let page = old.budget();
     let refreshed = old.refresh_controls(page, |id| {
         if cancel.load(Ordering::SeqCst) {
@@ -1197,7 +1210,7 @@ pub(crate) mod tests {
                 .child_with_reservation_limit(32 << 20, attempts)
                 .unwrap();
             let start = memory.used();
-            match old.refresh_controls(&memory, updated) {
+            match old.refresh_controls(&memory, |id| updated(id).map(|v| (v, true))) {
                 Ok(laid) => {
                     drop(laid);
                     passed = true;

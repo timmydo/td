@@ -1313,6 +1313,7 @@ mod address;
 mod attributes;
 mod blob;
 mod events;
+mod forms;
 mod markup;
 mod observers;
 mod spa;

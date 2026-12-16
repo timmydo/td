@@ -30,6 +30,14 @@ pub struct Canvas<'a> {
     pub revision: u64,
 }
 pub use dom::controls::{Control, KeyEvent, KeyKind};
+/// A page intent without authority to navigate or read private controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormRequest {
+    pub form: NodeId,
+    pub button: Option<NodeId>,
+    /// If present, only report this invalid control. Never navigate.
+    pub invalid: Option<NodeId>,
+}
 pub use fetch::{FetchBody, FetchCredentials, FetchMethod, FetchReply, FetchRequest, FetchTicket};
 pub use geometry::{Geometry, LayoutSource, LayoutVersion, PageHost, ResolvedStyle};
 pub mod script;
@@ -107,6 +115,8 @@ const SETUP: &[u8] = concat!(
     include_str!("blob.js"),
     ",",
     include_str!("geometry.js"),
+    ",",
+    include_str!("forms.js"),
     ")"
 )
 .as_bytes();

@@ -410,7 +410,9 @@ impl Forms {
             // Retain the edit marker for length validation until a script
             // replaces that value or the form is reset.
             keep(list, |(node, text)| match tree.public(*node) {
-                Some(controls::Public::Text(public)) => text.text() == Some(public),
+                Some(controls::Public::Text(public)) => {
+                    tree.edited_text(*node) && text.text() == Some(public)
+                }
                 _ => true,
             });
         }
@@ -419,7 +421,7 @@ impl Forms {
 
 impl State for Displayed<'_> {
     fn user_edit(&self, node: NodeId) -> bool {
-        self.forms.typed(node).is_some()
+        self.forms.typed(node).is_some() || self.tree.edited_text(node)
     }
     fn checked(&self, tree: &Tree, node: NodeId) -> Option<bool> {
         self.forms

@@ -411,8 +411,8 @@ and polls for interruption during conversion.
 The page can construct Blob and File objects from an iterable of
 strings, fixed ArrayBuffers, typed arrays, DataViews and other blobs.
 This implements the in-memory subset of the
-[File API](https://www.w3.org/TR/FileAPI/). There is no file chooser,
-file input access, filesystem lookup, object URL, stream or synchronous
+[File API](https://www.w3.org/TR/FileAPI/). There is no chooser access,
+filesystem lookup, object URL, stream or synchronous
 reader. A File's name and last modification time are metadata only.
 The default time comes from the host wall clock.
 
@@ -1370,8 +1370,8 @@ checkbox state. It starts from markup defaults and includes inputs
 created by script. Text strips CR and LF. Assignments to value or
 checked do not fire events. A checkbox's value reflects its value
 attribute and defaults to on. An oversized script value raises
-RangeError. Input type changes, other input modes, selections,
-validation and form submission are outside this binding.
+RangeError. Input type changes, other input modes and text selections
+are outside this binding.
 For a native reset the browser supplies a form owner predicate to
 `reset_controls`. This restores the selected public values from their
 attributes without events, checking cancellation during the scan.
@@ -1380,8 +1380,52 @@ A successful control edit marks the page dirty even without a tree
 mutation. Read `control` on Page or Session alongside a completed
 snapshot. The HTML copy retains default attributes, and a separate
 borrow gives the current edit state. A suspended or terminated page
-returns no control state. The unified tree state for painting and
-submission remains planned (td-js/DESIGN.md, "Form state").
+returns no control state. The browser supplies these views to its
+paint and submission code (td-js/DESIGN.md, "Form state").
+
+## Form validation and requests
+
+An HTML form's live elements collection covers inputs, buttons,
+textareas and selects in tree order, including controls associated by
+the form attribute. Named lookup returns the first match. An input
+or button exposes its form and a live ValidityState. The JS checks
+cover required public fields, lengths in UTF-16 units on nonempty
+user-edited public text and search values, and custom errors on
+eligible public controls and submit buttons. A script write or reset
+clears the user-edit flag. Disabled controls, including disabled
+fieldset descendants outside the first legend, controls under
+datalist and read-only text inputs are barred. Other validity flags
+are false. Private fields contribute no information to these checks.
+
+checkValidity and reportValidity dispatch cancelable non-bubbling
+invalid events. Neither displays a native dialog. requestSubmit
+checks submitter type and ownership, validates unless the form or
+submitter opts out, then dispatches a bubbling, cancelable SubmitEvent
+with the submitter or null. A host click reaching an uncanceled
+submit button runs the same checks before returning its default
+action to the browser. The window supplies the default action target
+separately from the event hit. Require it on the composed path and
+check only that target for submission. Without window hit testing,
+stop at the first actionable element. Reentry on that form is ignored. Keyboard
+submission stays with the window. No submit method bypasses checks.
+
+Only during host click dispatch may a successful explicit request
+leave a pending navigation intent. A failed explicit request leaves
+the click's normal default action alone. An ordinary submit click can
+ask for feedback on the first public control or submit button whose
+invalid event was not canceled. A Session's take_submission
+returns this single untrusted intent. The browser drains stale
+intents, requires the originating click and checks its own live copy
+of the form before acting (td-web/DESIGN.md, "Page scripts").
+
+FileList and the file subset of DataTransfer hold script-created
+Files only. Up to 256 files can be added per transfer. Reading its
+files yields a snapshot that may be assigned to a file input. Its
+script value is empty or C:\fakepath\ followed by the first synthetic
+name. An empty assignment clears this synthetic selection. Neither
+the selection nor any File data crosses into the browser's file
+chooser, painted selection or submission. Files selected by the
+person remain entirely private. There is no drag event bridge.
 
 ## HTML canvas
 

@@ -184,7 +184,7 @@ fn snapshot(
         document,
         page,
         previous,
-        |id| session.control(id),
+        |id| Some((public(session.control(id)?), session.edited_text(id))),
         |id| surface(session, id),
     )
 }
@@ -201,11 +201,10 @@ fn project<'a>(
     document: Document,
     page: &Budget,
     previous: Option<&Tree>,
-    mut control: impl FnMut(NodeId) -> Option<td_js_web::Control<'a>>,
+    control: impl FnMut(NodeId) -> Option<(td_page::controls::Public<'a>, bool)>,
     surface: impl FnMut(NodeId) -> Option<td_page::canvas::Canvas<'a>>,
 ) -> Option<BudgetShared<Tree>> {
-    let tree =
-        Tree::from_snapshot_with_controls(document, page, |id| control(id).map(public)).ok()?;
+    let tree = Tree::from_snapshot_with_edits(document, page, control).ok()?;
     let tree = tree
         .with_canvases(page, previous, crate::pictures::FIT_WORK, surface)
         .ok()?;
@@ -432,7 +431,7 @@ impl Key {
 }
 
 pub enum Event {
-    Click(NodeId),
+    Click(NodeId, Option<NodeId>),
     Key(NodeId, Key),
     Text(NodeId, BudgetString, Option<char>),
     Check(NodeId, bool),
@@ -450,6 +449,8 @@ pub enum Event {
 /// A task updates the window's copy of the next deadline even if
 /// nothing in the document changed.
 pub struct Update {
+    pub controls_only: bool,
+    pub submission: Option<td_js_web::FormRequest>,
     pub watch: Watch,
     pub history: Option<Position>,
     pub sockets: Sockets,
@@ -707,8 +708,12 @@ impl Task {
         }
         host.cookie = Some(cookies.access(&grant.cookies));
         host.disk = grant.disk();
+        // Discard anything offered outside this click, including setup.
+        let _ = session.take_submission();
         let prevented = grant.with(|storage, _| match &self.event {
-            Event::Click(target) => session.click(storage, &mut host, *target).ok(),
+            Event::Click(target, activation) => session
+                .click_with_activation(storage, &mut host, *target, *activation)
+                .ok(),
             Event::Key(target, key) => session
                 .keyboard(storage, &mut host, *target, key.down(&mut [0; 4]))
                 .ok(),
@@ -777,12 +782,19 @@ impl Task {
             }
         })?;
         let layout = host.layout.take();
+        let submission = session
+            .take_submission()
+            .filter(|_| matches!(self.event, Event::Click(..)));
         drop(host);
         if stopped.load(Ordering::SeqCst) {
             return None;
         }
         // Release a stale private layout before budgeting other replies.
         let dirty = session.dirty();
+        let controls_only = session
+            .layout_version()
+            .zip(clean)
+            .is_some_and(|(now, old)| now.only_controls_changed(old));
         let measured = layout.filter(|_| dirty).and_then(|layout| {
             let version = session.layout_version()?;
             let page = layout.measured_page(version, &self.markup, stopped)?;
@@ -816,6 +828,8 @@ impl Task {
         };
         if !dirty {
             return Some(Update {
+                controls_only,
+                submission,
                 watch,
                 history,
                 sockets,
@@ -844,8 +858,8 @@ impl Task {
                 .transpose()
                 .ok()?;
             let page = if controls {
-                pipeline::control_page(old, markup, sheets, stopped, |id| {
-                    session.control(id).map(public)
+                pipeline::control_page_with_edits(old, markup, sheets, stopped, |id| {
+                    Some((public(session.control(id)?), session.edited_text(id)))
                 })
             } else {
                 pipeline::canvas_page(old, markup, sheets, stopped, *work, |id| {
@@ -860,6 +874,8 @@ impl Task {
         {
             *published = session.layout_version();
             return Some(Update {
+                controls_only,
+                submission,
                 watch,
                 history,
                 sockets,
@@ -954,6 +970,8 @@ impl Task {
             page.sheets = sheets;
         }
         (page.tree.source() == Source::Markup).then_some(Update {
+            controls_only,
+            submission,
             watch,
             history,
             sockets,

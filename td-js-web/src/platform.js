@@ -1,5 +1,5 @@
 // Closed over the binding, before any page code runs.
-((installBlobs,installGeometry) => (native, root, codec, installFetch, indexed, installSocket) => {
+((installBlobs,installGeometry,installForms) => (native, root, codec, installFetch, indexed, installSocket) => {
     "use strict";
     const window = globalThis, create = Object.create, stringify = String;
     const apply = Reflect.apply, BadReceiver = TypeError, Invalid = SyntaxError;
@@ -29,6 +29,7 @@
         return s.id;
     }
     const svgURI="http://www.w3.org/2000/svg", htmlURI="http://www.w3.org/1999/xhtml";
+    let forms=null;
     function wrap(id) {
         if (id === null) return null;
         let node=apply(get,wrappers,[id]);
@@ -43,8 +44,12 @@
                 const ns=native("namespaceURI",id);
                 if(ns===svgURI)
                     proto=native("localName",id)==="svg"?SVGSVGElement.prototype:SVGElement.prototype;
-                else if(ns===htmlURI)
-                    proto=native("localName",id)==="iframe"?HTMLIFrameElement.prototype:HTMLElement.prototype;
+                else if(ns===htmlURI){
+                    const name=native("localName",id);
+                    proto=name==="iframe"?HTMLIFrameElement.prototype:HTMLElement.prototype;
+                    if(forms && name==="form")proto=forms.form;
+                    if(forms && name==="button")proto=forms.button;
+                }
             }
             node=create(proto);
             register(node, id, kind, input);
@@ -2091,7 +2096,7 @@
             }
         });
     }
-    for(const kind of ["click","keydown","keyup","input","change","load","error"]) {
+    for(const kind of ["click","keydown","keyup","input","change","load","error","submit","invalid"]) {
         handlerProperty(window,EventTarget,kind);
         handlerProperty(Document.prototype,Document,kind);
         handlerProperty(Element.prototype,Element,kind);
@@ -2320,6 +2325,13 @@
         Event,dispatch
     };
     const blobs=installBlobs(native,eventAPI);
+    forms=installForms(native,root,wrap,receiver,inputId,select,lengthOf,contains,constant,
+        Event,dispatch,HTMLElement,HTMLInputElement,blobs.lookup,id=>{
+            const parent=native("parent",id);
+            if(parent!==null)return parent;
+            const host=shadowHost(id);
+            return host?receiver(host):null;
+        });
     const reply=installFetch && installFetch(eventAPI,installSocket,blobs);
     return (type,id,payload,code,flags)=>{
         if(typeof type==="number") return reply.fetch(type,id,payload,code,flags);
@@ -2347,6 +2359,7 @@
             constant(event,"repeat",!!(flags&16));
         }
         if(type==="input") constant(event,"data",typeof payload==="string"?payload:null);
+        if(type==="click")return forms.click(id,event,payload);
         return dispatch(wrap(id),event,true);
     };
 })

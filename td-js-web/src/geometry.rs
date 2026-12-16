@@ -160,6 +160,10 @@ impl<'a> LayoutSource<'a> {
     pub fn control(&self, node: NodeId) -> Option<Control<'a>> {
         self.0.controls.read(node)
     }
+
+    pub fn edited_text(&self, node: NodeId) -> bool {
+        self.0.controls.edited_text(node)
+    }
 }
 
 /// Optional used dimensions in CSS pixels. Sides use TRBL order.

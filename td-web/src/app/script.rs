@@ -48,6 +48,7 @@ pub(super) fn cancel_request(doc: &super::Document) {
     }
 }
 
+mod forms;
 mod history;
 mod keys;
 use keys::Keys;
@@ -250,7 +251,13 @@ impl App {
             (self.current.pictures.as_ref(), self.current.fonts.as_ref()),
             self.want(),
             self.current.view.frame(&self.pane()).scroll(),
-            Event::Click(click.target),
+            Event::Click(
+                click.target,
+                match &click.action {
+                    Action::Link(id, _) => Some(*id),
+                    Action::Plain => None,
+                },
+            ),
         ) else {
             self.redraw = true;
             self.message = Some(Cow::Borrowed("script busy or out of memory"));
@@ -529,6 +536,8 @@ impl App {
             return;
         };
         let Ok(Update {
+            controls_only,
+            submission,
             watch,
             history,
             sockets,
@@ -567,6 +576,14 @@ impl App {
                         || !self.same_display(updated)
                 });
         }
+        let submission = submission.filter(|_| history.is_none());
+        // Public writes cannot remove the editor. Keep it during a
+        // direct request so a synthetic blur cannot consume the click.
+        let keep_editor = controls_only
+            && submission.is_some()
+            && self.current.field.as_ref().is_some_and(
+                |field| matches!(&origin, Origin::Click(Some(hit)) if field.node == hit.target),
+            );
         let (mut click, keys, commit) = match origin {
             Origin::Reset(form) => {
                 self.finish_reset(form);
@@ -575,15 +592,20 @@ impl App {
             Origin::Click(c) => {
                 // A click that replaces the layout also drops the editor.
                 // Commit its edit without dispatching that click again.
-                let blur = self.current.field.as_ref().and_then(|f| {
-                    let start = f.before_edit.as_ref()?;
-                    let td_page::controls::Public::Text(value) =
-                        page.as_ref()?.tree.public(f.node)?
-                    else {
-                        return None;
-                    };
-                    (start.as_str() != value).then_some(f.node)
-                });
+                let blur = self
+                    .current
+                    .field
+                    .as_ref()
+                    .filter(|_| !keep_editor)
+                    .and_then(|f| {
+                        let start = f.before_edit.as_ref()?;
+                        let td_page::controls::Public::Text(value) =
+                            page.as_ref()?.tree.public(f.node)?
+                        else {
+                            return None;
+                        };
+                        (start.as_str() != value).then_some(f.node)
+                    });
                 (c.filter(|_| blur.is_none()), None, blur)
             }
             Origin::Background(queued) => (queued.click, Some(queued.keys), queued.commit),
@@ -604,10 +626,25 @@ impl App {
                 self.let_go_fonts();
                 self.current.fonts_asked = false;
             }
+            let action = click.as_ref().map_or(&Action::Plain, |c| &c.action);
+            // A public value write leaves ownership and destination
+            // unchanged. Preserve the live hit check for form clicks.
+            let form_click = controls_only
+                && match action {
+                    Action::Link(node, _) => {
+                        submission.is_some()
+                            || td_page::controls::submits(page.tree.document(), *node)
+                            || matches!(
+                                page.tree.public(*node),
+                                Some(td_page::controls::Public::Checkbox(_))
+                            )
+                    }
+                    Action::Plain => false,
+                };
             let safe = self.publish(
                 page,
-                click.as_ref().map_or(&Action::Plain, |c| &c.action),
-                background,
+                if form_click { &Action::Plain } else { action },
+                background || keep_editor,
             );
             if images_changed {
                 self.start_pictures();
@@ -664,6 +701,10 @@ impl App {
             if background {
                 if self.script_hit(click.x, click.y) == Some(click.target) {
                     self.post_click(click);
+                }
+            } else if let Some(request) = submission {
+                if safe && self.script_hit(click.x, click.y) == Some(click.target) {
+                    self.request_submit(request, &click.action);
                 }
             } else if safe && !prevented {
                 self.script_default(click.action, click.x, click.y)
@@ -792,7 +833,6 @@ impl App {
             .script
             .as_ref()
             .is_some_and(|s| s.running())
-            || value == old && self.current.task.is_none()
         {
             return;
         }

@@ -1771,9 +1771,13 @@ and edits to plain text, search and checkbox inputs. Its budgeted
 control table supplies the live value and checked state for script
 and live selectors. On scripted pages td-web forwards these events
 and uses immutable copies of the public values for paint, validation
-and user-initiated submission. Private controls and the editor stay
-with the browser. td-js-web/DESIGN.md, "Page keys and public edits",
-and td-web/DESIGN.md, "Page scripts", define this API and its limits.
+and user-initiated submission. Public fields support required,
+length and custom validity checks. A click may initiate a checked
+same-origin public GET through requestSubmit. Script-created files
+stay in the realm. Private controls, chosen files and the editor stay
+with the browser. td-js-web/DESIGN.md, "Page keys and public edits"
+and "Form validation and requests", and td-web/DESIGN.md, "Page
+scripts", define this API and its limits.
 The full integration below includes replacing td-web's form state.
 
 A control's state (a field's value and its dirty flag, a box checked,
@@ -1939,8 +1943,9 @@ already have, but what this section grants it.
   and no script element on them is run.
 - `:visited` stays unmatchable, so no style or geometry reveals the
   history.
-- A file input's `value` reads `C:\fakepath\` and the first file's
-  name, as HTML has it; a script reads a chosen file's bytes only
+- A file input's `value` currently exposes only the first synthetic
+  file's name with `C:\fakepath\` before it, or the empty string.
+  A script would read a chosen file's bytes only
   through the File API, when that breadth lands, and only of the files
   the person chose in td-portal's chooser for that input.
 - The clipboard is read only from a paste the person made, through that

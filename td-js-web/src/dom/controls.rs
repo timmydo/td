@@ -52,7 +52,7 @@ pub enum Control<'a> {
 }
 
 enum Value {
-    Text(BudgetString),
+    Text(BudgetString, bool),
     Checkbox(bool),
 }
 pub(crate) struct Controls {
@@ -101,17 +101,17 @@ impl Controls {
         let value = if ty.eq_ignore_ascii_case("checkbox") {
             Value::Checkbox(e.attribute("checked").is_some())
         } else if ty.eq_ignore_ascii_case("text") || ty.eq_ignore_ascii_case("search") {
-            Value::Text(single_line(
-                self.fields.budget(),
-                e.attribute("value").unwrap_or(""),
-            )?)
+            Value::Text(
+                single_line(self.fields.budget(), e.attribute("value").unwrap_or(""))?,
+                false,
+            )
         } else {
             return Ok(());
         };
-        if let Value::Text(s) = &value {
+        if let Value::Text(s, _) = &value {
             self.bytes = self.bytes.saturating_add(s.len());
         }
-        if let Some((_, Value::Text(old))) = self.fields.try_insert(id.index(), (id, value))? {
+        if let Some((_, Value::Text(old, _))) = self.fields.try_insert(id.index(), (id, value))? {
             self.bytes = self.bytes.saturating_sub(old.len());
         }
         Ok(())
@@ -119,11 +119,19 @@ impl Controls {
     pub fn read(&self, id: NodeId) -> Option<Control<'_>> {
         let (slot, value) = self.fields.get(&id.index())?;
         (*slot == id).then_some(match value {
-            Value::Text(s) => Control::Text(s.as_str()),
+            Value::Text(s, _) => Control::Text(s.as_str()),
             Value::Checkbox(b) => Control::Checkbox(*b),
         })
     }
-    pub fn write(&mut self, id: NodeId, change: Control<'_>) -> Result<bool, Termination> {
+    pub fn edited_text(&self, id: NodeId) -> bool {
+        matches!(self.fields.get(&id.index()), Some((slot, Value::Text(_, true))) if *slot == id)
+    }
+    pub fn write(
+        &mut self,
+        id: NodeId,
+        change: Control<'_>,
+        user_edit: bool,
+    ) -> Result<bool, Termination> {
         let Some((slot, value)) = self.fields.get_mut(&id.index()) else {
             return Ok(false);
         };
@@ -131,11 +139,12 @@ impl Controls {
             return Ok(false);
         }
         match (value, change) {
-            (Value::Text(s), Control::Text(text)) if text.len() <= MAX_ATTRIBUTE_BYTES => {
+            (Value::Text(s, edited), Control::Text(text)) if text.len() <= MAX_ATTRIBUTE_BYTES => {
                 // A failed allocation stops the page. Drop the old buffer first.
                 self.bytes = self.bytes.saturating_sub(s.len());
                 *s = BudgetString::new(s.budget())?;
                 *s = single_line(s.budget(), text)?;
+                *edited = user_edit;
                 self.bytes = self.bytes.saturating_add(s.len());
             }
             (Value::Checkbox(b), Control::Checkbox(checked)) => *b = checked,
@@ -155,7 +164,7 @@ impl Controls {
             super::check(host)?;
             if doc.node(id).is_some() {
                 self.fields.try_insert(index, (id, value))?;
-            } else if let Value::Text(s) = value {
+            } else if let Value::Text(s, _) = value {
                 self.bytes = self.bytes.saturating_sub(s.len());
             }
         }
@@ -222,7 +231,7 @@ impl super::Dom {
             }
             Field::SetChecked => {
                 self.controls
-                    .write(id, Control::Checkbox(call.number(2)? != 0.0))?;
+                    .write(id, Control::Checkbox(call.number(2)? != 0.0), false)?;
             }
             Field::SetValue => {
                 if let Some(control) = self.controls.read(id) {
@@ -258,7 +267,7 @@ impl super::Dom {
             result.map_err(super::edit)?;
         } else {
             self.controls
-                .write(id, Control::Text(self.scratch.as_str()))?;
+                .write(id, Control::Text(self.scratch.as_str()), false)?;
         }
         Ok(())
     }

@@ -404,6 +404,109 @@ fn removed_control_discards_default_and_queued_keys() {
 }
 
 #[test]
+fn replacing_selected_default_text_with_itself_keeps_user_provenance() {
+    let mut app = page(
+        r#"<input id=q value=x minlength=5><input id=r>
+        <script>const q=document.getElementById('q');
+        q.oninput=()=>{document.getElementById('r').value=q.validity.tooShort?'short':'wrong'};
+        </script>"#,
+    );
+    for chord in ["Tab", "C-a"] {
+        key(&mut app, chord);
+    }
+    drain(&mut app);
+    app.input(Input::Paste("x"), &mut Board::default());
+    drain(&mut app);
+    let q = by_id(&app, "q");
+    let tree = laid(&app).tree();
+    assert!(tree.edited_text(q));
+    assert_eq!(
+        tree.public(by_id(&app, "r")),
+        Some(td_page::controls::Public::Text("short"))
+    );
+    let state = app.current.forms.displayed(tree);
+    assert!(td_page::validity::public_error(tree, q, &state).is_some());
+}
+
+#[test]
+fn explicit_submission_from_the_current_editor_keeps_the_click() {
+    let start = "https://example.org/";
+    let end = "https://example.org/result?q=a&r=z";
+    let table = Arc::new(
+        Table::default()
+            .page(
+                start,
+                "text/html",
+                r#"
+        <form action=/result><input name=q id=q><input name=r id=r></form>
+        <script>const q=document.getElementById('q');
+        q.onclick=()=>{document.getElementById('r').value="z";q.form.requestSubmit()};
+        </script>"#,
+            )
+            .page(end, "text/html", "sent"),
+    );
+    let mut app = app_over(table.clone());
+    app.script = true;
+    app.open(start);
+    settle(&mut app);
+    relaid(&mut app);
+    for chord in ["Tab", "a"] {
+        key(&mut app, chord);
+    }
+    drain(&mut app);
+    app.click_at(on_control(&app, by_id(&app, "q")), 5000);
+    wait(&mut app, |app| app.current.task.is_none());
+    settle(&mut app);
+    assert_eq!(table.urls(), [start, end]);
+}
+
+#[test]
+fn invalid_request_with_public_writes_leaves_checkbox_toggle_alone() {
+    let mut app = page(
+        r#"<input type=checkbox id=c><form><input required id=q></form>
+        <script>const q=document.getElementById('q');
+        q.oninvalid=()=>{q.value='fixed'};
+        document.getElementById('c').onclick=()=>q.form.requestSubmit();
+        </script>"#,
+    );
+    let c = by_id(&app, "c");
+    app.click_at(on_control(&app, c), 5000);
+    drain(&mut app);
+    let tree = laid(&app).tree();
+    assert_eq!(
+        tree.public(c),
+        Some(td_page::controls::Public::Checkbox(true))
+    );
+    assert_eq!(
+        tree.public(by_id(&app, "q")),
+        Some(td_page::controls::Public::Text("fixed"))
+    );
+}
+
+#[test]
+fn assigning_the_same_text_marks_a_value_as_script_written() {
+    for measure in ["", "q.getBoundingClientRect();"] {
+        let mut app = page(&format!(
+            r#"<form><input id=q minlength=5></form>
+            <script>const q=document.getElementById('q');q.oninput=()=>{{
+                q.value=q.value;
+                {measure}
+                if(!q.validity.valid)throw 1;
+            }};</script>"#
+        ));
+        let q = by_id(&app, "q");
+        key(&mut app, "Tab");
+        key(&mut app, "a");
+        drain(&mut app);
+        let tree = laid(&app).tree();
+        assert!(!tree.edited_text(q));
+        assert_eq!(tree.public(q), Some(td_page::controls::Public::Text("a")));
+        let state = app.current.forms.displayed(tree);
+        assert_eq!(td_page::validity::public_error(tree, q, &state), None);
+    }
+}
+
+#[test]
 fn public_length_constraints_distinguish_default_script_and_user_input() {
     let start = "https://example.org/";
     let end = "https://example.org/search?q=x&b=y";

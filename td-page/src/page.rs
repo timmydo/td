@@ -1249,7 +1249,7 @@ impl Laid {
     pub(crate) fn refresh_controls<'a>(
         &self,
         page: &Budget,
-        read: impl FnMut(NodeId) -> Option<crate::controls::Public<'a>>,
+        read: impl FnMut(NodeId) -> Option<(crate::controls::Public<'a>, bool)>,
     ) -> Result<Self, Error> {
         if !self.can_refresh_controls() {
             return Err(Error::Invalid);

@@ -73,7 +73,7 @@ struct Tables {
 type Inputs = BudgetVec<(u32, NodeId, Display)>;
 
 enum Display {
-    Text(BudgetString),
+    Text(BudgetString, bool),
     Checkbox(bool),
 }
 
@@ -81,7 +81,7 @@ impl Display {
     fn copy<'a>(
         element: &td_html::document::Element,
         page: &Budget,
-        value: impl FnOnce() -> Option<Public<'a>>,
+        value: impl FnOnce() -> Option<(Public<'a>, bool)>,
     ) -> Result<Option<Self>, BudgetError> {
         if element
             .attribute("autocomplete")
@@ -91,20 +91,20 @@ impl Display {
         }
         let kind = element.attribute("type").unwrap_or("text");
         if kind.eq_ignore_ascii_case("checkbox") {
-            if let Some(Public::Checkbox(b)) = value() {
+            if let Some((Public::Checkbox(b), _)) = value() {
                 return Ok(Some(Self::Checkbox(b)));
             }
         } else if kind.eq_ignore_ascii_case("text") || kind.eq_ignore_ascii_case("search") {
-            if let Some(Public::Text(text)) = value() {
+            if let Some((Public::Text(text), edited)) = value() {
                 let bytes = controls::field_scalars(text).map(char::len_utf8).sum();
                 if bytes == text.len() {
-                    return Ok(Some(Self::Text(BudgetString::copy(page, text)?)));
+                    return Ok(Some(Self::Text(BudgetString::copy(page, text)?, edited)));
                 }
                 let mut out = td_alloc::BudgetString::with_capacity(page, bytes)?;
                 for c in controls::field_scalars(text) {
                     out.try_push(c)?;
                 }
-                return Ok(Some(Self::Text(out)));
+                return Ok(Some(Self::Text(out, edited)));
             }
         }
         Ok(None)
@@ -489,7 +489,16 @@ impl Tree {
     pub fn from_snapshot_with_controls<'a>(
         document: Document,
         page: &Budget,
-        values: impl FnMut(NodeId) -> Option<Public<'a>>,
+        mut values: impl FnMut(NodeId) -> Option<Public<'a>>,
+    ) -> Result<Self, Refusal> {
+        Self::from_snapshot_with_edits(document, page, |id| values(id).map(|v| (v, false)))
+    }
+
+    /// Also preserve whether the last text assignment was a user edit.
+    pub fn from_snapshot_with_edits<'a>(
+        document: Document,
+        page: &Budget,
+        values: impl FnMut(NodeId) -> Option<(Public<'a>, bool)>,
     ) -> Result<Self, Refusal> {
         Self::over(
             BudgetShared::new(page, document)?,
@@ -505,7 +514,7 @@ impl Tree {
         source: Source,
         page: &Budget,
         scripting: bool,
-        mut values: impl FnMut(NodeId) -> Option<Public<'a>>,
+        mut values: impl FnMut(NodeId) -> Option<(Public<'a>, bool)>,
     ) -> Result<Self, Refusal> {
         let count = document.len();
         let mut rank = BudgetVec::filled(page, count, NONE)?;
@@ -682,7 +691,7 @@ impl Tree {
     pub(crate) fn refresh_controls<'a>(
         &self,
         page: &Budget,
-        mut read: impl FnMut(NodeId) -> Option<Public<'a>>,
+        mut read: impl FnMut(NodeId) -> Option<(Public<'a>, bool)>,
     ) -> Result<Self, BudgetError> {
         let old = self.public.as_deref().ok_or(BudgetError::Limit)?;
         let mut public = td_alloc::BudgetVec::with_capacity(page, old.len())?;
@@ -704,13 +713,20 @@ impl Tree {
         })
     }
 
-    /// The projected input value, if supplied for this connected node.
-    pub fn public(&self, id: NodeId) -> Option<Public<'_>> {
+    fn display(&self, id: NodeId) -> Option<&Display> {
         let rank = self.rank(id);
         let inputs = self.public.as_ref()?;
         let at = inputs.binary_search_by_key(&rank, |(r, _, _)| *r).ok()?;
-        Some(match &inputs.get(at)?.2 {
-            Display::Text(s) => Public::Text(s.as_str()),
+        Some(&inputs.get(at)?.2)
+    }
+    /// Whether the projected public text was last edited by the user.
+    pub fn edited_text(&self, id: NodeId) -> bool {
+        matches!(self.display(id), Some(Display::Text(_, true)))
+    }
+    /// The projected input value, if supplied for this connected node.
+    pub fn public(&self, id: NodeId) -> Option<Public<'_>> {
+        Some(match self.display(id)? {
+            Display::Text(s, _) => Public::Text(s.as_str()),
             Display::Checkbox(b) => Public::Checkbox(*b),
         })
     }

@@ -108,7 +108,7 @@ impl<'a> Layout<'a> {
             document,
             self.page,
             self.previous,
-            |id| view.control(id),
+            |id| Some((super::public(view.control(id)?), view.edited_text(id))),
             |id| {
                 if stopped.load(Ordering::SeqCst) {
                     return None;
