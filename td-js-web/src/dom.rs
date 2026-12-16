@@ -488,6 +488,9 @@ impl Host for Environment<'_> {
         dom.trim();
         let op = call.text(0)?;
         let is = |name: &[u8]| op.same(StrView::Latin1(name));
+        if is(b"dataKind") {
+            return Ok(call.data_kind(1)?.map_or(Reply::Null, Reply::Text));
+        }
         if is(b"hasGeometry") {
             return Ok(Reply::Bool(self.host.has_geometry()));
         }

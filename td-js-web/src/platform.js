@@ -1037,8 +1037,9 @@
             return s.tokens;
         }
     }
+    const boxes=new WeakTable();
     if(native("hasGeometry")) {
-        const boxes=new WeakTable(), round=Math.round, min=Math.min, max=Math.max;
+        const round=Math.round, min=Math.min, max=Math.max;
         function box(target,mutable=false) {
             const b=apply(weakGet,boxes,[target]);
             if(!b || (mutable && !b.mutable)) throw new BadReceiver("Illegal invocation");
@@ -1170,6 +1171,116 @@
         constant(object,"AT_TARGET",2);
         constant(object,"BUBBLING_PHASE",3);
     }
+
+    // An independent graph for structuredClone and same-document history.
+    const cloneData=(()=>{
+        const keys=Object.keys, prototype=Object.getPrototypeOf, plain=Object.prototype;
+        const date=Date, time=date.prototype.getTime, add=Set.prototype.add;
+        const view=DataView, bytes=Uint8Array, copy=bytes.prototype.set;
+        const typed=prototype(bytes.prototype), dv=view.prototype;
+        const tag=readOwn(typed,Symbol.toStringTag).get;
+        const backing=readOwn(typed,"buffer").get, offset=readOwn(typed,"byteOffset").get;
+        const length=readOwn(typed,"length").get;
+        const data=readOwn(dv,"buffer").get, start=readOwn(dv,"byteOffset").get;
+        const size=readOwn(dv,"byteLength").get;
+        const constructors={__proto__:null,Int8Array,Uint8Array,Uint8ClampedArray,Int16Array,
+            Uint16Array,Int32Array,Uint32Array,Float16Array,Float32Array,Float64Array,
+            BigInt64Array,BigUint64Array};
+        function refuse() {
+            const e=new Failure("Value cannot be cloned");
+            define(e,"name",{__proto__:null,value:"DataCloneError",configurable:true});
+            throw e;
+        }
+        function clone(value) {
+            const seen=new Table(), stack=nullArray([],null);
+            let work=0;
+            function charge() {
+                if(++work>65536) refuse();
+            }
+            function buffer(getter,x) {
+                const source=apply(getter,x,[]);
+                // A getter may detach an already copied backing store.
+                if(native("dataKind",source)!=="buffer") refuse();
+                return take(source);
+            }
+            function take(x) {
+                charge();
+                if(typeof x==="function" || typeof x==="symbol") refuse();
+                if(x===null || typeof x!=="object") return x;
+                const known=apply(get,seen,[x]);
+                if(known!==undefined) return known;
+                const kind=native("dataKind",x);
+                let out;
+                if(kind==="date") out=new date(apply(time,x,[]));
+                else if(kind==="buffer") {
+                    const src=new bytes(x);
+                    out=(new bytes(apply(length,src,[])));
+                    apply(copy,out,[src]);
+                    out=apply(backing,out,[]);
+                } else if(kind==="view") {
+                    out=new view(buffer(data,x),apply(start,x,[]),apply(size,x,[]));
+                } else if(kind==="typed") {
+                    const ctor=constructors[apply(tag,x,[])];
+                    if(!ctor) refuse();
+                    out=new ctor(buffer(backing,x),apply(offset,x,[]),apply(length,x,[]));
+                } else {
+                    let list;
+                    if(kind==="map" || kind==="set") {
+                        out=kind==="map"?new Table():new KeySet();
+                        list=nullArray([],null);
+                        apply(kind==="map"?each:forKeys,x,[(v,k)=>{
+                            charge();
+                            list[list.length]=k;
+                            if(kind==="map") list[list.length]=v;
+                        }]);
+                    } else {
+                        if(kind==="array") {
+                            out=[];
+                            out.length=x.length;
+                        } else if(kind==="record" && x!==performance &&
+                                  !apply(weakGet,states,[x]) && !apply(weakGet,events,[x]) &&
+                                  !apply(weakGet,observerStates,[x]) && !apply(weakGet,boxes,[x]) &&
+                                  apply(weakGet,listLengths,[x])===undefined &&
+                                  (prototype(x)===plain || prototype(x)===null)) out={};
+                        else refuse();
+                        list=keys(x);
+                    }
+                    stack[stack.length]={__proto__:null,kind,x,out,list,i:0,key:null};
+                }
+                apply(put,seen,[x,out]);
+                return out;
+            }
+            const result=take(value);
+            while(stack.length) {
+                const f=stack[stack.length-1];
+                if(f.i===f.list.length) {stack.length--;continue;}
+                const k=f.list[f.i++];
+                if(f.kind==="map") {
+                    // Finish the key before reading the value.
+                    if(f.i%2) f.key=take(k);
+                    else apply(put,f.out,[f.key,take(k)]);
+                } else if(f.kind==="set") apply(add,f.out,[take(k)]);
+                else if(readOwn(f.x,k)) {
+                    define(f.out,k,{__proto__:null,value:take(f.x[k]),enumerable:true,
+                                    writable:true,configurable:true});
+                }
+            }
+            return result;
+        }
+        const api={
+            structuredClone(value,options=undefined) {
+                if(!arguments.length) throw new BadReceiver("Expected value");
+                if(options!=null && typeof options!=="object" && typeof options!=="function")
+                    throw new BadReceiver("Expected clone options");
+                const list=options==null?undefined:options.transfer;
+                if(list!==undefined) for(const entry of list) refuse();
+                return clone(value);
+            }
+        };
+        define(window,"structuredClone",{value:api.structuredClone,enumerable:true,
+                                        writable:true,configurable:true});
+        return clone;
+    })();
 
     // Keep an IDL handler in its original slot until deactivation.
     // Its listener is distinct from one added with the same callback.

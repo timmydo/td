@@ -1487,6 +1487,12 @@ scratch space with the same collection retry.
 
 An idle host can release the last task's result or uncaught exception
 with `Engine::clear_result` before running another task.
+For copying data graphs, `Binding::data_kind` reads a non-proxy
+argument's internal class. Its fixed names distinguish ordinary
+objects, arrays, dates, strong maps and sets, mutable fixed attached
+buffers and views. Other classes give no name. A view's underlying
+buffer must be checked separately. The host never obtains a handle.
+
 For a private wrapper cache, `Binding::collect_weak_keys` takes
 indices of a private WeakMap and an empty private Set in the call.
 It runs a full collection and copies the surviving keys to the Set

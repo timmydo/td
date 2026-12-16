@@ -78,6 +78,28 @@ impl Binding<'_> {
             .ok_or(BindingError::Type("Expected a number"))
     }
 
+    /// Internal data brand for a binding that copies object graphs.
+    /// Inspect the argument itself without traps or prototype walks.
+    pub fn data_kind(&self, index: u32) -> Result<Option<&'static str>, BindingError> {
+        let Some(o) = self.value(index)?.object() else {
+            return Ok(None);
+        };
+        Ok(match self.heap.class(o)? {
+            Class::Ordinary => Some("record"),
+            Class::Array { .. } => Some("array"),
+            Class::Date(_) => Some("date"),
+            Class::Collection(c) if !c.kind.weak() => {
+                Some(if c.kind.map() { "map" } else { "set" })
+            }
+            Class::ArrayBuffer(b) if b.bytes.is_some() && b.max.is_none() && !b.immutable => {
+                Some("buffer")
+            }
+            Class::DataView(_) => Some("view"),
+            Class::TypedArray(_) => Some("typed"),
+            _ => None,
+        })
+    }
+
     /// Borrow the visible bytes of a fixed ArrayBuffer or view. Web
     /// IDL copies a detached source as an empty sequence. A non-source
     /// returns None. No property reads or JavaScript conversions.

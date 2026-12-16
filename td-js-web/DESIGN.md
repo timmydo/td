@@ -509,6 +509,26 @@ replacement before it changes the old value or quota. A refused
 write throws an error named QuotaExceededError. Host cancellation
 and script allocation failure still terminate execution.
 
+## Cloning data
+
+`structuredClone` copies primitive values other than symbols, plain
+records with Object.prototype or null prototype, arrays, dates,
+strong maps and sets, mutable fixed ArrayBuffers and their views.
+The copy preserves holes, cycles, shared buffers and repeated
+references. Record fields use own enumerable string keys and fresh
+data descriptors. A getter can throw. A map or set snapshots its
+members before walking them. An explicit work list bounds traversal
+to 65,536 value visits and collection entries together, under the
+ordinary script budget. The native brand check never invokes a proxy.
+
+Functions, proxies, registered DOM nodes, other unsupported classes,
+nonempty transfer lists and excess visits raise an Error named
+DataCloneError. The binding implements neither DOMException nor
+transfers. An ordinary wrapper from another installer whose prototype
+was replaced with Object.prototype or null may copy as a record.
+Only enumerable fields copy, never its private state. Dropping
+the last copy releases its graph to ordinary GC.
+
 ## The binding
 
 Only fixed setup programs, compiled before page code, receive the
