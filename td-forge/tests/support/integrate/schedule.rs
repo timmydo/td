@@ -80,8 +80,8 @@ fn preserve_selection_and_continue_after_prefix() {
     assert_eq!(f.run(PREPARE), "");
 }
 
-const LATER: &str = "refs/heads/work/z";
-fn also_submit(f: &Fixture, base: &str) {
+pub(super) const LATER: &str = "refs/heads/work/z";
+pub(super) fn also_submit(f: &Fixture, base: &str) {
     f.run(&["fork-ref", "repo", MAIN, base, LATER]);
     let root = f.scratch.path();
     let receive = format!(r#"--receive-pack="$TD_FORGE_TEST" receive-pack {LATER}"#);
@@ -593,7 +593,7 @@ fn split_job_cannot_retry_against_a_new_ticket() {
     f.run(&["complete-check", "repo", &current, "pass", EVIDENCE]);
 }
 
-fn bridge(dir: &Path) -> String {
+pub(super) fn bridge(dir: &Path) -> String {
     let bin = dir.join("check-bridge");
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/check_bridge.rs");
     assert!(Command::new("rustc")

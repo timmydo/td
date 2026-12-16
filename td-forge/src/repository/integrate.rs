@@ -8,7 +8,9 @@ mod mirror;
 pub(super) use mirror::check_name;
 mod pool;
 mod queue;
+mod reports;
 mod review;
+pub(crate) use review::advisory::worker as work_advisor;
 mod schedule;
 
 #[derive(Clone, Copy)]
@@ -149,6 +151,9 @@ pub(crate) fn run(
             return Err(Failure::Usage);
         }
         return review::control(path, code.as_deref().map(arg).transpose()?, out);
+    }
+    if matches!(command, "advisor" | "set-advisor" | "serve-advisor") {
+        return review::advisory::run(admission, command, path, args, out);
     }
     if command == "review-cgi" {
         let (Some(host), Some(actor), None) = (args.next(), args.next(), args.next()) else {

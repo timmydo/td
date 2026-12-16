@@ -4,6 +4,9 @@ use std::{
     io::{self, Read},
 };
 fn main() {
+    if env::args().nth(1).as_deref() == Some("review") {
+        return advisory();
+    }
     if env::args().nth(1).as_deref() == Some("peer") {
         return peer(&env::args().nth(2).unwrap());
     }
@@ -63,6 +66,45 @@ fn main() {
         "long" => println!("{id} pass {}", proof.repeat(100)),
         _ => println!("{id} {mode} {proof}"),
     }
+}
+
+fn advisory() {
+    assert_eq!(env::current_dir().unwrap(), std::path::Path::new("/"));
+    assert!(env::args().skip(1).eq([
+        "review",
+        "--model",
+        "vendor/reviewer-1",
+        "--effort",
+        "high",
+        "--max-cost",
+        "1.03",
+    ]));
+    let exe = env::current_exe().unwrap();
+    let root = exe.parent().unwrap();
+    let data = io::read_to_string(io::stdin()).unwrap();
+    fs::write(root.join("advisory.input"), data).unwrap();
+    eprintln!("worker-only diagnostics");
+    match fs::read_to_string(root.join("mode"))
+        .unwrap_or_default()
+        .as_str()
+    {
+        "fail" => {
+            println!("partial");
+            std::process::exit(1);
+        }
+        "oversize" => return println!("{}", "x".repeat(256 << 10)),
+        "empty" => return println!(),
+        "wait" => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !root.join("release").exists() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+        }
+        "" => (),
+        _ => panic!("unexpected mode"),
+    }
+    println!("<script>review</script>\u{202e}");
 }
 
 fn peer(mode: &str) {

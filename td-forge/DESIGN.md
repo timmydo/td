@@ -1975,13 +1975,89 @@ as `DECISION DISPOSITION`, including for a superseded or deleted topic.
 Use it after a lost reply. For the actor on a browser decision, also consult
 `review-audit` on its ticket. CLI decisions carry no actor.
 
+### Optional advisory review
+
+[Operator setup](OPERATOR.md#ask-for-a-second-opinion) is per repository
+and disabled by default. `advisor REPO` prints `VERSION NAME MODEL CENTS`
+or `0 - - 0`. `set-advisor REPO PREVIOUS NAME MODEL CENTS` requires
+protected main and the current version. Every edit advances the version,
+including disabling with zero cents. NAME follows mirror name syntax.
+MODEL is a concrete `vendor/model` identifier, each component following
+the same syntax, at most 128 bytes altogether. CENTS is a u32 number of
+US cents per invocation.
+
+On a current, unapproved ticket show the configured worker, model and
+budget. Private GET `brief=TICKET` previews the input and its SHA-256.
+Only a private review POST of `brief=TICKET.VERSION.SHA256` can enqueue
+one request. The server rebuilds the preview to check the binding.
+Record the authenticated requester, policy, input digest and state in
+td-db. A POST of `brief=cancel.TICKET.VERSION.SHA256` cancels and
+records the actor only if the request remains queued. A ticket can
+never request twice, even after cancellation or failure.
+
+Use the native combined replay through the selected commit. Verify the
+proposed result, then include the main and result IDs, proposed commit
+IDs and messages, changed paths, modes, object IDs and numbered changed
+lines. Omit commit headers and unchanged lines. No file or object
+selector comes from the request or worker. Require UTF-8 text without
+NUL, the browser line and comparison limits, at most 64 changed paths
+and at most 256 KiB total. Count each carriage return twice in this
+limit and the report limit to allow for visible control characters
+in the HTML preview. Refuse requests requiring a large-region
+fallback or truncation. The worker receives no checkout or bundle.
+
+`serve-advisor REPO NAME` handles one authenticated stream.
+`work-advisor MODEL CENTS AGENT once|SECONDS -- TRANSPORT [ARG ...]`
+connects out with a local positive limit and model. Only a matching
+worker can claim. The trusted transport and agent are absolute local
+executables. The server selects the first eligible queued request in
+branch order. It regenerates and verifies the input, then commits the
+claim before sending any private bytes. A deterministic replay failure
+consumes the claim and records failure so the queue can advance.
+A transient database, read or allocation failure before the claim leaves
+the request queued. No database snapshot spans the model call.
+
+The worker sends `td-forge advisory 1\n` followed by SHA-256 of that
+magic, the big-endian u64 cents and the model bytes. The server replies
+with the magic and a big-endian u32 length followed by the input.
+Zero length ends an idle poll. Otherwise append the 32-byte ticket and
+32-byte input digest. The worker checks the digest, invokes tool-free
+`td-agent review` once, and returns the same ticket and digest, a
+big-endian u32 length, the report and EOF. Zero length signals failure.
+Full success requires a 32-byte report digest receipt, EOF and successful
+transport exit. Trust the worker to run the named model under its budget.
+Keep service diagnostics and traces local.
+
+Guard enqueue, cancellation, claim and successful completion against
+the exact active policy, store epoch, preparation, decision, main,
+protection and absence of approval. The claim is the point of release.
+After it, cancellation is unavailable and external charges are possible
+even if the ticket changes. A lost connection or failed invocation
+normally records failure. An interrupted service may leave a claim
+without a result. Never record failure over a completion with an unknown
+transaction outcome. No automatic redispatch is allowed.
+
+A report must be nonempty UTF-8 without NUL up to 256 KiB. Store its
+immutable bytes by SHA-256 and register the object and completion in
+one transaction. Check eligibility before staging the report and again
+at commit. A late result stays discarded. A change between the checks
+can leave an unregistered object, excluded from logical backup.
+Only complete rows can reference an external object, enforced by a
+nullable foreign key and state constraint. The same private GET shows status and, when complete,
+checks the digest before rendering the untrusted text with control
+characters escaped. Retain the original attribution and budget across
+policy edits. A displaced ticket cannot display an advisory. Approval
+and landing are independent of this state, including when a report is
+missing or corrupt. A briefing can inform a decision, but cannot serve
+as check evidence or as a review record for a commit.
+
 ### Backing up a repository
 
 A complete logical backup consists of the export and the object directory
 selected by that export. The server can stay online during the copy.
 Keep the entire pair together and discard an unfinished backup.
-Agent grants, push attribution, builder policy, changes, assignments
-and report bindings are part of the export. Reauthorize restored
+Agent grants, push attribution, builder policy, changes, assignments,
+advisory requests and report bindings are part of the export. Reauthorize restored
 agents and replace SSH bindings after auditing keys. The selected objects include both packs and reports.
 Empty builder lock files are local to the running endpoints and can
 be omitted from backup.
@@ -2149,7 +2225,8 @@ appliance service roles and the SSH login shell use td's fixed paths.
   Builders use either the ready protocol or the generic check protocol.
   A ready retry binds the ticket, job and observed state in the
   operator-installed role. The connecting worker cannot select them.
-  A reader can fetch main. Every delegated session has one channel.
+  An advisor can only poll for the assigned private review and return
+  its report. A reader can fetch main. Every delegated session has one channel.
 * `/var/home/td-git` holds the database, repository and delegated keys.
   The database uses the packaged schema, a 64 MiB initial store, a
   256 MiB growth limit and a private run directory at `/run/td-forge`.
@@ -2312,9 +2389,9 @@ has no dependency on the builder.
   under the repository's rebase rules. Display its original revision.
   Substantive changes need new checks and review. Main's KVM integration
   remains separate and runs after landing.
-- An optional read-only td-agent briefing flags design tradeoffs, scope
-  drift, missing evidence and conflicts with pending submissions. It
-  cites the pinned code and stays advisory. The human approves each
+- An optional [td-agent review](#optional-advisory-review) can flag
+  questionable changes in the selected submission. Check conflicts
+  with other submissions separately. The human approves each
   landing. GitHub main remains a source for trusted td updates. Its
   publication status must be visible independently of backup mirrors.
 

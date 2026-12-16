@@ -31,7 +31,7 @@ fn load(
     job: &[u8; 32],
     digest: &[u8; 32],
 ) -> Result<Vec<u8>, Failure> {
-    let data = record::load(admission, store.external(), digest)?;
+    let data = reports::load(admission, store.external(), digest, record::LIMIT)?;
     if Record::parse(&data)?.request.id != Id::Sha256(*job) {
         return Err(invalid().into());
     }
@@ -161,7 +161,7 @@ impl Transfer {
         crate::require_eof(input)?;
         let verdict = self.verify(header, &data)?;
         let store = Objects::open(path, &job.queue.ready.store_id, false)?;
-        let evidence = record::retain(admission, store.external(), &data)?;
+        let evidence = reports::retain(admission, store.external(), &data)?;
         Ok((bridge::Report { verdict, evidence }, data.len() as u64))
     }
 }
@@ -188,7 +188,7 @@ impl Config {
             Some(size as u64),
             Some(&prior),
         )?;
-        let data = record::load(admission, &self.reports, &result.evidence)?;
+        let data = reports::load(admission, &self.reports, &result.evidence, record::LIMIT)?;
         send(&mut output, &data)?;
         output.flush()?;
         Ok(result)

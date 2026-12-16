@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "advisory.rs"]
+mod advisory;
+
 const HOST: &str = "review.example.org";
 const USER: &str = "alex";
 

@@ -1,6 +1,5 @@
 //! A retained ready report binds the exact claim and the trusted builder.
 use super::*;
-use std::os::fd::AsRawFd;
 
 const MAGIC: &str = "td-forge ready 1\n";
 pub(super) const LOG: usize = 256 * 1024;
@@ -187,61 +186,6 @@ pub(super) fn encode(
             .map_err(|_| refs::Error::Allocation)?;
     }
     Ok(bytes)
-}
-
-pub(super) fn load(
-    admission: &impl Reservations,
-    dir: &File,
-    digest: &[u8; 32],
-) -> Result<Vec<u8>, Failure> {
-    let mut buf = [0; 128];
-    let path = format_into(
-        &mut buf,
-        format_args!("/proc/self/fd/{}/{}", dir.as_raw_fd(), Id::Sha256(*digest)),
-    )
-    .map_err(|_| invalid())?;
-    let (mut file, meta) = td_fs::open_real_file(Path::new(path), "report")?;
-    if meta.len() > LIMIT as u64 {
-        return Err(invalid().into());
-    }
-    let mut data = td_alloc::filled_vec(admission, meta.len() as usize, 0)
-        .map_err(|_| refs::Error::Allocation)?;
-    file.read_exact(&mut data)?;
-    crate::require_eof(file)?;
-    if Sha256::digest(&data) != *digest {
-        return Err(invalid().into());
-    }
-    Ok(data)
-}
-
-pub(super) fn retain(
-    admission: &impl Reservations,
-    dir: &File,
-    data: &[u8],
-) -> Result<[u8; 32], Failure> {
-    let digest = Sha256::digest(data);
-    let mut buf = [0; 64];
-    let name = schedule::hex(&mut buf, Id::Sha256(digest))?;
-    let result = td_fs::replace_stream(
-        dir,
-        name.as_ref(),
-        0o600,
-        |file| file.write_all(data),
-        |stage, dest| {
-            std::fs::hard_link(stage, dest)?;
-            std::fs::remove_file(stage)
-        },
-    );
-    match result {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            load(admission, dir, &digest)?;
-        }
-        other => other?,
-    }
-    // replace_stream tolerates unsupported directory sync. Reports
-    // require durable publication, including on the existing-file path.
-    dir.sync_all()?;
-    Ok(digest)
 }
 
 #[cfg(test)]

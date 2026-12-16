@@ -275,14 +275,14 @@ fn execute(
             }
             bytes
         } else {
-            local = record::load(admission, &config.reports, &digest)?;
+            local = reports::load(admission, &config.reports, &digest, record::LIMIT)?;
             &local
         };
         if !Record::parse(data)?.covers(job, &builder, attempt) {
             return Err(refs::Error::Stale.into());
         }
         if prior.is_some() {
-            record::retain(admission, &config.reports, data)?;
+            reports::retain(admission, &config.reports, data)?;
         }
     }
     let scratch = td_fs::TempDir::new_in(Path::new(&config.scratch), "forge-ready")?;
@@ -293,7 +293,7 @@ fn execute(
     let run = sandbox::check(admission, config, scratch.path(), job)?;
     scratch.cleanup()?;
     let report = record::encode(admission, job, builder, bundle, &run)?;
-    let evidence = record::retain(admission, &config.reports, &report)?;
+    let evidence = reports::retain(admission, &config.reports, &report)?;
     Ok(bridge::Report {
         verdict: run.verdict,
         evidence,

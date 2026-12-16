@@ -374,7 +374,7 @@ fn log(path: &Path, pin: Pin<'_>, key: &[u8; 32], mut out: impl Write) -> Result
     Ok(out.flush()?)
 }
 
-fn program(
+pub(super) fn program(
     admission: &impl Reservations,
     args: impl Iterator<Item = OsString>,
 ) -> Result<Vec<OsString>, Failure> {

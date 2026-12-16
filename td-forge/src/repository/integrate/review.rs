@@ -1,6 +1,7 @@
 //! Private review under a fixed integrator identity.
 use super::*;
 mod actions;
+pub(crate) mod advisory;
 mod capacity;
 pub(super) use actions::{audit, commit};
 mod diff;
@@ -145,6 +146,10 @@ fn dispatch(
             }
         } else if query == "builders" {
             capacity::show(&mut page, path,paired)?;
+        } else if let Some(id) = query.strip_prefix("brief=") {
+            let token = checks::digest(id)?;
+            requested = Target::Ticket(Id::Sha256(token));
+            advisory::show(&mut page, path, &token)?;
         } else if let Some(id) = query.strip_prefix("report=") {
             let job = checks::digest(id)?;
             let data = match ready::read_report(admission, path, &job) {
@@ -426,6 +431,7 @@ fn detail(
     token: &[u8; 32],
     choice: Option<diff::FileChoice>,
 ) -> Result<(), Failure> {
+    let mut advice = None;
     let (ticket, selected, (revision, context, checks, state, policy, full_origin, record_origin)) =
         Ticket::load(
             page.admission,
@@ -441,6 +447,7 @@ fn detail(
                 if choice.is_some() {
                     return Ok((revision, context, checks, state, policy, None, None));
                 }
+                advice = advisory::lookup(db, token, state)?;
                 let full = origin::read(
                     page.admission,
                     db,
@@ -500,6 +507,9 @@ fn detail(
     )?;
     if let Some(record) = &checks.record {
         check_info(page, "Result check", record, token, token, record_origin)?;
+    }
+    if let Some(advice) = advice {
+        advice.link(page, token)?;
     }
     diff::render(page, &ticket, selected, Id::Sha256(*token), None)?;
     actions::buttons(page, token, ticket.result, state, &checks)?;

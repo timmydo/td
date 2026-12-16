@@ -232,6 +232,9 @@ pub(super) fn submit(
         *requested = Target::Builders;
         return capacity::edit(page, path, actor, value);
     }
+    if let Some(value) = body.strip_prefix("brief=") {
+        return advisory::request(page, path, actor, requested, value);
+    }
     let (action, value) = body.split_once('=').ok_or(Failure::Usage)?;
     if !matches!(
         action,

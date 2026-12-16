@@ -47,7 +47,54 @@ fn score(table: &[u16], pos: usize) -> Result<u16, Error> {
     table.get(pos).copied().ok_or(Error::Limit)
 }
 
-fn compare(page: &mut Page<'_, impl Reservations>, old: &[&str], new: &[&str]) -> Render {
+trait Rows {
+    fn begin(&mut self, exact: bool) -> Render;
+    fn line(&mut self, sign: char, old: usize, new: usize, line: &str) -> Render;
+}
+
+impl<A: Reservations> Rows for Page<'_, A> {
+    fn begin(&mut self, exact: bool) -> Render {
+        if !exact {
+            self.text("<p>Large change. Showing the changed region as one replacement.</p>")?;
+        }
+        self.text("<pre class=\"patch\">")
+    }
+
+    fn line(&mut self, sign: char, old: usize, new: usize, line: &str) -> Render {
+        row(self, sign, old, new, line)
+    }
+}
+
+// A provider receives only exact changed lines. Never fall back to
+// transmitting possibly unchanged material as one large replacement.
+impl Rows for &mut [u8] {
+    fn begin(&mut self, exact: bool) -> Render {
+        if exact {
+            Ok(())
+        } else {
+            Err(Error::Limit)
+        }
+    }
+
+    fn line(&mut self, sign: char, old: usize, new: usize, line: &str) -> Render {
+        if sign == ' ' {
+            return Ok(());
+        }
+        let marker = if line.ends_with('\n') {
+            ""
+        } else {
+            "\n\\ No final LF\n"
+        };
+        write!(self, "{sign}{} {line}{marker}", old.max(new)).map_err(|_| Error::Limit)
+    }
+}
+
+fn compare(
+    admission: &impl Reservations,
+    rows: &mut impl Rows,
+    old: &[&str],
+    new: &[&str],
+) -> Render {
     let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let suffix = old
         .iter()
@@ -66,7 +113,7 @@ fn compare(page: &mut Page<'_, impl Reservations>, old: &[&str], new: &[&str]) -
     let exact = cells <= 1 << 20 && bytes <= 32 << 20;
     let mut table = Vec::new();
     if exact {
-        td_alloc::resize_in(page.admission, &mut table, cells, 0u16)?;
+        td_alloc::resize_in(admission, &mut table, cells, 0u16)?;
         for (i, x) in a.iter().enumerate().rev() {
             for (j, y) in b.iter().enumerate().rev() {
                 let pos = i * width + j;
@@ -78,12 +125,10 @@ fn compare(page: &mut Page<'_, impl Reservations>, old: &[&str], new: &[&str]) -
                 *table.get_mut(pos).ok_or(Error::Limit)? = value;
             }
         }
-    } else {
-        page.text("<p>Large change. Showing the changed region as one replacement.</p>")?;
     }
-    page.text("<pre class=\"patch\">")?;
+    rows.begin(exact)?;
     for (i, s) in old.iter().take(prefix).enumerate() {
-        row(page, ' ', i + 1, i + 1, s)?;
+        rows.line(' ', i + 1, i + 1, s)?;
     }
     let (mut i, mut j) = (0, 0);
     while i < a.len() || j < b.len() {
@@ -91,7 +136,7 @@ fn compare(page: &mut Page<'_, impl Reservations>, old: &[&str], new: &[&str]) -
         let pos = i * width + j;
         match (a.get(i), b.get(j)) {
             (Some(l), Some(r)) if exact && l == r => {
-                row(page, ' ', x, y, l)?;
+                rows.line(' ', x, y, l)?;
                 i += 1;
                 j += 1;
             }
@@ -100,11 +145,11 @@ fn compare(page: &mut Page<'_, impl Reservations>, old: &[&str], new: &[&str]) -
                     || !exact
                     || score(&table, pos + width)? >= score(&table, pos + 1)? =>
             {
-                row(page, '-', x, 0, l)?;
+                rows.line('-', x, 0, l)?;
                 i += 1;
             }
             (_, Some(r)) => {
-                row(page, '+', 0, y, r)?;
+                rows.line('+', 0, y, r)?;
                 j += 1;
             }
             _ => return Err(Error::Index),
@@ -112,15 +157,32 @@ fn compare(page: &mut Page<'_, impl Reservations>, old: &[&str], new: &[&str]) -
     }
     for n in 0..suffix {
         let i = old.len() - suffix + n;
-        row(
-            page,
+        rows.line(
             ' ',
             i + 1,
             new.len() - suffix + n + 1,
             old.get(i).ok_or(Error::Limit)?,
         )?;
     }
-    page.text("</pre>")
+    Ok(())
+}
+
+pub(super) fn changed(
+    admission: &impl Reservations,
+    out: &mut &mut [u8],
+    old: &[u8],
+    new: &[u8],
+) -> Render {
+    fn content(data: &[u8]) -> Result<&str, Error> {
+        if data.len() > MAX_BYTES || data.contains(&0) {
+            return Err(Error::Limit);
+        }
+        std::str::from_utf8(data).map_err(|_| Error::Limit)
+    }
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    split(admission, content(old)?, &mut a)?;
+    split(admission, content(new)?, &mut b)?;
+    compare(admission, out, &a, &b)
 }
 
 pub(super) fn show(page: &mut Page<'_, impl Reservations>, old: &[u8], new: &[u8]) -> Render {
@@ -146,7 +208,8 @@ pub(super) fn show(page: &mut Page<'_, impl Reservations>, old: &[u8], new: &[u8
     let (mut a, mut b) = (Vec::new(), Vec::new());
     split(page.admission, old, &mut a)?;
     split(page.admission, new, &mut b)?;
-    compare(page, &a, &b)
+    compare(page.admission, page, &a, &b)?;
+    page.text("</pre>")
 }
 
 #[cfg(test)]
@@ -162,6 +225,34 @@ mod tests {
         };
         show(&mut page, old, new)?;
         Ok(String::from_utf8(page.body).unwrap())
+    }
+    #[test]
+    fn changed_rows_omit_context_and_refuse_partial_inputs() {
+        let admission = Alloc::UNLIMITED;
+        let mut buf = [0; 128];
+        let mut dst = buf.as_mut_slice();
+        changed(
+            &admission,
+            &mut dst,
+            b"secret\nold\nkeep\n",
+            b"secret\nnew\nkeep\n",
+        )
+        .unwrap();
+        let n = 128 - dst.len();
+        assert_eq!(buf.get(..n), Some(b"-2 old\n+2 new\n".as_slice()));
+        let mut dst = buf.as_mut_slice();
+        let old = b"a\n".repeat(1024);
+        let new = b"b\n".repeat(1024);
+        assert_eq!(changed(&admission, &mut dst, &old, &new), Err(Error::Limit));
+        assert_eq!(dst.len(), 128);
+        assert_eq!(
+            changed(&Alloc::new(0), &mut dst, b"old", b"new"),
+            Err(Error::Allocation)
+        );
+        assert_eq!(
+            changed(&admission, &mut &mut [0; 2][..], b"old", b"new"),
+            Err(Error::Limit)
+        );
     }
     #[test]
     fn line_endings_controls_and_memory() {

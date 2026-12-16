@@ -80,7 +80,7 @@ impl Mode {
     }
 }
 
-pub(super) fn executable(path: &Path) -> io::Result<()> {
+pub(in crate::repository::integrate) fn executable(path: &Path) -> io::Result<()> {
     let meta = path.metadata()?;
     if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
         return Err(io::ErrorKind::PermissionDenied.into());

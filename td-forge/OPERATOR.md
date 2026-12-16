@@ -739,6 +739,74 @@ follows the full check until it passes. Then `await-record`
 means the ticket check is outstanding. Inspect the later fields for
 its individual state.
 
+## Ask for a second opinion
+
+Leave this off unless the reviewer can share private changes and spend
+API credits. Use a separate trusted account on a review worker. Install
+`td-forge` and a compatible `td-agent` there and configure the latter's
+fetch service, key and private trace directory for that account. See
+[td-agent review](../td-agent/DESIGN.md). Keep it separate from build
+jobs, agent workspaces and publishing credentials.
+
+For a td forge disk, add the following line with the worker's own key
+to the complete delegation file and install it with `ssh operator keys`.
+Use a verified SSH host alias `forge-advice` for this key.
+
+```text
+restrict,command="advisor critic" ssh-ed25519 BASE64
+```
+
+The key can only request `brief`. On a portable host bind the key to
+a fixed `td-forge serve-advisor REPO critic` command under the trusted
+forge account with the correct socket directory. Supply absolute paths.
+
+Choose an explicit priced model ID in place of `vendor/model` on both
+hosts. This example configures a USD 1.03 limit on a new repository
+with protected main. Read the current version before any later edit.
+On a portable host use `"$forge" advisor "$repo"` and
+`"$forge" set-advisor "$repo" ...` instead of the operator SSH commands.
+
+```sh
+ssh operator advisor
+ssh operator set-advisor 0 critic vendor/model 103
+ssh operator advisor
+```
+
+Run the worker under a supervisor with time, memory, process and disk
+limits. Use absolute executable paths for the host. This example polls
+every 30 seconds. Use `once` in place of `30` for a single poll.
+
+```sh
+td-forge work-advisor vendor/model 103 /bin/td-agent 30 -- /bin/ssh -T forge-advice brief
+```
+
+The worker accepts the configured model and exact positive budget. It
+uses the tool-free stdin mode of `td-agent review` with high effort,
+the agent's default completion limit and `--max-cost 1.03` here.
+Allow for reasoning tokens when setting the budget. The agent checks
+a reservation based on model pricing and its local limit before sending,
+and can refuse the review if the limit is too low. Keep a separate
+provider spending limit for total costs. The worker retains diagnostics,
+the actual provider identity and trace locally. The forge records the
+requested model and cap.
+
+1. Open a prepared ticket on the private review site. Check the worker,
+   model and price under **Optional td-agent review**.
+2. Choose **Preview before sending**. Inspect the private messages and
+   numbered changes. The provider receives this material only after
+   you choose **Send once** and the worker claims the request.
+3. Reopen that link to see status. You can cancel until claim. The
+   report is advisory and may contain incorrect or misleading text.
+   Check its suggestions against the diff. You can approve and land
+   independently at any time the normal checks permit.
+
+After a lost reply, reload the ticket. A claim can entail charges even
+if the connection fails. Check the worker trace before deciding to
+prepare a fresh ticket. Every new preparation needs new consent.
+To disable requests, repeat `set-advisor` with the current version
+and zero cents. This invalidates queued requests and late replies.
+Revoke the worker key separately if retiring the machine.
+
 ## Approve and land
 
 After reviewing the changes and both passing reports, the integrator

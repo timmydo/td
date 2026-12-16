@@ -281,6 +281,112 @@ table decisions {
     check (disposition in ('pending', 'changes', 'deferred', 'rejected')),
 }
 
+table advisor {
+    singleton u8,
+    version u64,
+    name text(64),
+    model text(128),
+    cents u64,
+    primary key (singleton),
+    check (singleton = 1 and version > 0 and name != '' and model != ''),
+}
+
+table briefings {
+    ticket bytes(32),
+    actor text(64),
+    canceled_by text(64),
+    version u64,
+    name text(64),
+    model text(128),
+    cents u64,
+    input bytes(32),
+    state text(8),
+    digest bytes(32)?,
+    primary key (ticket),
+    index by_digest (digest),
+    foreign key (digest) references external_objects,
+    check ((state = 'complete' and digest is not null) or (state != 'complete' and digest is null)),
+    check (actor != '' and name != '' and model != '' and cents > 0 and version > 0),
+    check (state in ('queued', 'running', 'failed', 'complete', 'canceled')),
+    check ((state = 'canceled' and canceled_by != '') or (state != 'canceled' and canceled_by = '')),
+}
+
+query advisor() for forge {
+    select version, name, model, cents from advisor where singleton = 1
+}
+
+command configure_advisor(previous u64, name text(64), model text(128), cents u64) for forge {
+    require one protection where singleton = 1 and
+        ($previous = 0 or exists(select version from advisor
+            where singleton = 1 and version = $previous)) else stale;
+    require none advisor where singleton = 1 and version != $previous else stale;
+    insert advisor (singleton, version, name, model, cents)
+        values (1, $previous + 1, $name, $model, $cents)
+        on conflict update set version = $previous + 1, name = $name, model = $model, cents = $cents;
+}
+
+query briefing(ticket bytes(32)) for forge {
+    select version, name, model, cents, actor, input, state, digest, canceled_by
+    from briefings where ticket = $ticket
+}
+
+query queued_briefings(version u64, epoch bytes(16)) for forge {
+    select c.ticket, j.input
+    from branches as b
+        join candidates as c on c.revision = b.submission and c.sequence = b.prepared
+        join briefings as j on j.ticket = c.ticket
+    where b.submission > 0 and b.disposition = 'pending' and b.decision = c.decision
+        and c.epoch = $epoch and j.state = 'queued' and j.version = $version
+        and exists(select m.name from branches as m where m.name = 'refs/heads/main' and m.tip = c.against)
+        and exists(select p.version from protection as p where p.singleton = 1 and p.version = c.policy)
+        and not exists(select a.ticket from approvals as a where a.ticket = c.ticket)
+    order by key limit 1025 scan 128
+}
+
+command guard_briefing(ticket bytes(32), epoch bytes(16), version u64) for forge {
+    require one advisor where singleton = 1 and version = $version and cents > 0 else stale;
+    require one candidates using by_ticket where ticket = $ticket and epoch = $epoch else stale;
+    let c = select revision, topic, tip, against, policy, sequence, decision
+        from candidates using by_ticket where ticket = $ticket;
+    require one branches where name = c.topic and submission = c.revision and tip = c.tip
+        and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
+    require one branches where name = 'refs/heads/main' and tip = c.against else stale;
+    require one protection where singleton = 1 and version = c.policy else stale;
+    require none approvals where ticket = $ticket else stale;
+}
+
+command request_briefing(ticket bytes(32), actor text(64), input bytes(32)) for forge {
+    require none briefings where ticket = $ticket else stale;
+    let p = select version, name, model, cents from advisor where singleton = 1;
+    insert briefings (ticket, actor, canceled_by, version, name, model, cents, input, state)
+        values ($ticket, $actor, '', p.version, p.name, p.model, p.cents, $input, 'queued');
+}
+
+command cancel_briefing(ticket bytes(32), actor text(64), input bytes(32)) for forge {
+    let p = select version from advisor where singleton = 1;
+    require one briefings where ticket = $ticket and version = p.version
+        and input = $input and state = 'queued' else stale;
+    update briefings set state = 'canceled', canceled_by = $actor where ticket = $ticket;
+}
+
+command claim_briefing(ticket bytes(32), version u64, input bytes(32)) for forge {
+    require one briefings where ticket = $ticket and version = $version
+        and input = $input and state = 'queued' else stale;
+    update briefings set state = 'running' where ticket = $ticket;
+}
+
+command fail_briefing(ticket bytes(32)) for forge {
+    require one briefings where ticket = $ticket and state = 'running' else stale;
+    update briefings set state = 'failed' where ticket = $ticket;
+}
+
+command keep_briefing(ticket bytes(32), digest bytes(32), size u64) for forge {
+    require one briefings where ticket = $ticket and state = 'running' else stale;
+    insert external_objects (digest, size) values ($digest, $size) on conflict ignore;
+    require one external_objects where digest = $digest and size = $size else wrong_size;
+    update briefings set state = 'complete', digest = $digest where ticket = $ticket;
+}
+
 query builders() for forge {
     select name, ordinal, version, priority, capacity, last_turn, actor from builders order by key limit 64
 }

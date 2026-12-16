@@ -93,6 +93,9 @@ pub(super) fn session(role: &str) -> io::Result<()> {
                 .args([name, IDENTITY, suite(&mut [0; 128])?])
                 .exec())
         }
+        (Some("advisor"), Some(name), None, None) if request == "brief" => {
+            Err(forge("serve-advisor").arg(name).exec())
+        }
         (Some("worker"), Some(name), None, None) if request == "checks" => {
             Err(forge("serve-builder")
                 .args([name, IDENTITY, suite(&mut [0; 128])?])
@@ -128,7 +131,7 @@ fn bindings(text: &str) -> bool {
                 .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
             && match (words.next(), words.next(), words.next(), words.next()) {
                 (Some("agent"), Some(name), Some(grant), None) => atom(name) && atom(grant),
-                (Some("builder" | "worker"), Some(name), None, None) => atom(name),
+                (Some("builder" | "worker" | "advisor"), Some(name), None, None) => atom(name),
                 (Some("reader"), None, None, None) => true,
                 (Some("retry"), ..) => retry(role).is_some(),
                 _ => false,
@@ -213,6 +216,8 @@ fn operator(request: &str) -> io::Result<()> {
         | "agents"
         | "agent-pushes"
         | "set-agent"
+        | "advisor"
+        | "set-advisor"
         | "builders"
         | "set-builder"
         | "builder-status"
@@ -318,6 +323,9 @@ mod tests {
     fn only_delegated_forced_keys() {
         assert!(bindings("restrict,command=\"agent alpha 1.abc\" ssh-ed25519 ab+/=\nrestrict,command=\"builder b1\" ssh-ed25519 ab\n"));
         assert!(bindings(""));
+        assert!(bindings(
+            "restrict,command=\"advisor critic\" ssh-ed25519 ab"
+        ));
         let digest = "a".repeat(64);
         let grant = format!("retry laptop {digest} {digest} fail");
         assert!(bindings(&format!(
@@ -328,6 +336,8 @@ mod tests {
         for bad in [
             "operator",
             "builder",
+            "advisor critic extra",
+            "advisor ../x",
             "retry b t j fail",
             "agent x y z",
             "builder x\",command=\"operator",
