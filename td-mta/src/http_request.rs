@@ -289,6 +289,8 @@ fn request_target(value: &str) -> Result<(&str, Option<&str>), Error> {
 pub(crate) struct GatewayFields<'a> {
     pub encoding: Option<&'a str>,
     pub protocol: Option<&'a str>,
+    pub cookies: Option<&'a str>,
+    pub site: Option<&'a str>,
 }
 fn parse(bytes: &[u8], gateway: bool) -> Result<(Head<'_>, GatewayFields<'_>), Error> {
     let mut fields = GatewayFields::default();
@@ -352,6 +354,10 @@ fn parse(bytes: &[u8], gateway: bool) -> Result<(Head<'_>, GatewayFields<'_>), E
             once(&mut fields.encoding, value)?;
         } else if gateway && name.eq_ignore_ascii_case("git-protocol") {
             once(&mut fields.protocol, value)?;
+        } else if gateway && name.eq_ignore_ascii_case("cookie") {
+            once(&mut fields.cookies, value)?;
+        } else if gateway && name.eq_ignore_ascii_case("sec-fetch-site") {
+            once(&mut fields.site, value)?;
         } else if ["content-encoding", "upgrade", "trailer"]
             .iter()
             .any(|n| name.eq_ignore_ascii_case(n))

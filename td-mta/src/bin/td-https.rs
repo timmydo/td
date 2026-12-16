@@ -1,4 +1,4 @@
-//! Reusable public HTTPS to SCGI gateway. No mail or database configuration.
+//! Single-origin HTTPS to SCGI gateway. No mail or database configuration.
 #![forbid(unsafe_code)]
 use std::{
     net::{SocketAddr, TcpListener},
@@ -7,7 +7,7 @@ use std::{
 };
 use td_mta::{acme::order::Settings, https_gateway};
 
-const USAGE:&str="usage: td-https HOST EMAIL DIRECTORY_URL CHECKPOINT SOCKET HTTP_BIND HTTPS_BIND --accept-terms";
+const USAGE:&str="usage: td-https HOST EMAIL DIRECTORY_URL CHECKPOINT SOCKET HTTP_BIND HTTPS_BIND --accept-terms [--review]";
 
 fn run() -> Result<(), &'static str> {
     let mut args = std::env::args_os().skip(1);
@@ -32,13 +32,20 @@ fn run() -> Result<(), &'static str> {
     let https = bind()?;
     let state = Path::new(&state);
     let socket = Path::new(&socket);
-    if !args.eq(["--accept-terms"])
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--accept-terms"))
         || !state.is_absolute()
         || !socket.is_absolute()
         || state == socket
     {
         return Err(USAGE);
     }
+    let app = match args.next() {
+        None => https_gateway::Application::Public(socket),
+        Some(mode) if mode == "--review" && args.next().is_none() => {
+            https_gateway::Application::Review(socket)
+        }
+        _ => return Err(USAGE),
+    };
     let mut names = Vec::new();
     let alloc = td_alloc::Alloc::UNLIMITED;
     td_alloc::push_in(&alloc, &mut names, host.into_string().map_err(|_| USAGE)?)
@@ -57,7 +64,7 @@ fn run() -> Result<(), &'static str> {
     https_gateway::run(
         &settings,
         state,
-        socket,
+        app,
         http,
         https,
         &td_mta::acme::challenge::Control::default(),

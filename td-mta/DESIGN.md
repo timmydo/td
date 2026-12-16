@@ -7,7 +7,8 @@ and response scratch. PostgreSQL is the sole mail and configuration store.
 ## 1. Status and scope
 
 The separate [td-https executable](HTTPS.md) reuses the service
-library for a single-host public SCGI gateway. It has its own private
+library for one SCGI origin per process. The public and paired review
+profiles use separate listeners, sockets and accounts. Each has a private
 ACME checkpoint and no access to the mail configuration or database.
 
 The foreground service receives SMTP and serves the implemented td-mail JMAP
@@ -2198,8 +2199,11 @@ targets and unambiguous framing. Duplicate security/framing fields,
 obs-fold, Content-Length with Transfer-Encoding, request content coding,
 upgrades and declared trailers refuse. Only chunked transfer coding is
 supported. Host is passive syntax, never configured-origin authority.
-The separate SCGI gateway opts into single Content-Encoding and
-Git-Protocol fields for its handler. Mail listeners retain the default
+The separate SCGI gateway parses single Content-Encoding, Git-Protocol,
+Cookie and Sec-Fetch-Site fields. Only the public profile forwards
+coding and Git protocol. Only the review profile passes Origin, Fetch
+Metadata and the dedicated host cookie to its handler.
+Mail listeners retain the default
 parser and continue to refuse request content coding.
 Authorization, optional Origin and Last-Event-ID are borrowed without Debug
 output; duplicate security/event fields refuse. Other unrecognized fields

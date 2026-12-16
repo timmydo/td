@@ -1,12 +1,22 @@
 //! One HTTP/1.1 request per TLS connection. The trusted local handler
-//! receives a single SCGI frame, without credentials or forwarding headers.
-use crate::http_request::{BodyReader, HeadReader, HEAD_BYTES, QUANTUM};
+//! receives only the fields defined by its configured SCGI profile.
+use super::Application;
+use crate::http_request::{BodyReader, Framing, HeadReader, HEAD_BYTES, QUANTUM};
 use std::{
     io::{self, Read, Write},
     os::unix::net::UnixStream,
-    path::Path,
     time::{Duration, Instant},
 };
+
+struct Scratch<T: AsMut<[u8]>>(T);
+
+impl<T: AsMut<[u8]>> Drop for Scratch<T> {
+    fn drop(&mut self) {
+        let bytes = self.0.as_mut();
+        bytes.fill(0);
+        std::hint::black_box(bytes);
+    }
+}
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
@@ -16,13 +26,14 @@ fn forward(
     mut stream: impl Read + Write,
     host: &str,
     port: u16,
-    socket: &Path,
+    socket: Application<'_>,
     alloc: &impl td_alloc::Reservations,
 ) -> io::Result<UnixStream> {
-    let mut input = [0; QUANTUM];
+    let mut source = Scratch([0; QUANTUM]);
+    let input = &mut source.0;
     let mut reader = HeadReader::gateway([0; HEAD_BYTES]);
     let mut rest = loop {
-        let n = stream.read(&mut input)?;
+        let n = stream.read(input)?;
         if n == 0 {
             return Err(invalid());
         }
@@ -48,43 +59,84 @@ fn forward(
         return Err(invalid());
     }
     let (path, query) = head.target.split_once('?').unwrap_or((head.target, ""));
-    let mut decoder = BodyReader::new(head.framing, 16 << 20, 17 << 20).map_err(|_| invalid())?;
+    let mut token = None;
+    let mut decoder = match socket {
+        Application::Public(_) => BodyReader::new(head.framing, 16 << 20, 17 << 20),
+        Application::Review(_) => {
+            if path != "/"
+                || !matches!(head.framing, Framing::Length(0..=1024))
+                || (head.method == "GET" && !matches!(head.framing, Framing::Length(0)))
+                || head.host.strip_suffix(":443").unwrap_or(head.host) != host
+                || extra.encoding.is_some()
+                || extra.protocol.is_some()
+                || extra.site == Some("")
+                || head.origin == Some("")
+            {
+                return Err(invalid());
+            }
+            for pair in extra.cookies.unwrap_or("").split(';').map(str::trim) {
+                let name = pair.split_once('=').map_or(pair, |(key, _)| key.trim());
+                if name == "__Host-td-review" {
+                    if token.is_some() || !pair.starts_with("__Host-td-review=") {
+                        return Err(invalid());
+                    }
+                    token = Some(pair);
+                }
+            }
+            BodyReader::new(head.framing, 1024, 1024)
+        }
+    }
+    .map_err(|_| invalid())?;
     if head.expect_continue {
         stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         stream.flush()?;
     }
-    let mut body = Vec::new();
-    let mut decoded = [0; QUANTUM];
+    let mut body = Scratch(Vec::new());
+    let mut decoded = Scratch([0; QUANTUM]);
     loop {
-        let progress = decoder.feed(rest, &mut decoded).map_err(|_| invalid())?;
+        let progress = decoder.feed(rest, &mut decoded.0).map_err(|_| invalid())?;
         if progress.consumed != rest.len() {
             return Err(invalid());
         }
         td_alloc::extend_from_slice_in(
             alloc,
-            &mut body,
-            decoded.get(..progress.written).ok_or_else(invalid)?,
+            &mut body.0,
+            decoded.0.get(..progress.written).ok_or_else(invalid)?,
         )
         .map_err(|_| io::ErrorKind::OutOfMemory)?;
         if progress.complete {
             break;
         }
-        let n = stream.read(&mut input)?;
+        let n = stream.read(input)?;
         if n == 0 {
             return Err(invalid());
         }
         rest = input.get(..n).ok_or_else(invalid)?;
     }
-    let mut buf = [0; HEAD_BYTES];
-    let header = td_alloc::format_into(&mut buf,format_args!(
-        "CONTENT_LENGTH\0{}\0SCGI\x001\0REQUEST_METHOD\0{}\0PATH_INFO\0{path}\0QUERY_STRING\0{query}\0CONTENT_TYPE\0{}\0HTTP_CONTENT_ENCODING\0{}\0HTTP_GIT_PROTOCOL\0{}\0",
-        body.len(),head.method,head.content_type.unwrap_or(""),extra.encoding.unwrap_or(""),extra.protocol.unwrap_or(""))).map_err(|_|invalid())?;
+    let mut scratch = Scratch([0; HEAD_BYTES]);
+    let buf = &mut scratch.0;
+    let content = head.content_type.unwrap_or("");
+    let method = head.method;
+    let n = body.0.len();
+    let (socket,header)=match socket {
+        Application::Public(pathname)=>(pathname,td_alloc::format_into(buf,format_args!(
+            "CONTENT_LENGTH\0{n}\0SCGI\x001\0REQUEST_METHOD\0{method}\0PATH_INFO\0{path}\0QUERY_STRING\0{query}\0CONTENT_TYPE\0{content}\0HTTP_CONTENT_ENCODING\0{}\0HTTP_GIT_PROTOCOL\0{}\0",
+            extra.encoding.unwrap_or(""),extra.protocol.unwrap_or("")))),
+        Application::Review(pathname)=>{
+            let site_name=if extra.site.is_some(){"HTTP_SEC_FETCH_SITE\0"}else{""};
+            let end=if extra.site.is_some(){"\0"}else{""};
+            (pathname,td_alloc::format_into(buf,format_args!(
+                "CONTENT_LENGTH\0{n}\0SCGI\x001\0REQUEST_METHOD\0{method}\0PATH_INFO\0{path}\0QUERY_STRING\0{query}\0CONTENT_TYPE\0{content}\0HTTPS\0on\0HTTP_HOST\0{host}\0HTTP_COOKIE\0{}\0HTTP_ORIGIN\0{}\0{site_name}{}{end}",
+                token.unwrap_or(""),head.origin.unwrap_or(""),extra.site.unwrap_or(""))))
+        }
+    };
+    let header = header.map_err(|_| invalid())?;
     let mut app = UnixStream::connect(socket)?;
     let timeout = Some(Duration::from_secs(30));
     app.set_write_timeout(timeout)?;
     app.set_read_timeout(timeout)?;
     write!(app, "{}:{header},", header.len())?;
-    app.write_all(&body)?;
+    app.write_all(&body.0)?;
     app.shutdown(std::net::Shutdown::Write)?;
     Ok(app)
 }
@@ -172,10 +224,11 @@ pub(super) fn relay(
     stream: &mut (impl Read + Write),
     host: &str,
     port: u16,
-    socket: &Path,
+    socket: Application<'_>,
     alloc: &impl td_alloc::Reservations,
 ) -> io::Result<()> {
-    let mut buf = [0; HEAD_BYTES];
+    let mut scratch = Scratch([0; HEAD_BYTES]);
+    let buf = &mut scratch.0;
     let mut app = match forward(&mut *stream, host, port, socket, alloc) {
         Ok(app) => app,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
@@ -193,7 +246,7 @@ pub(super) fn relay(
         ),
         Err(_) => return unavailable(stream),
     };
-    let Ok(n) = response(&mut app, &mut buf) else {
+    let Ok(n) = response(&mut app, buf) else {
         return unavailable(stream);
     };
     let first = buf
@@ -210,7 +263,7 @@ pub(super) fn relay(
     stream.write_all(b"\r\nConnection: close")?;
     stream.write_all(rest)?;
     loop {
-        let n = receive(&mut app, &mut buf)?;
+        let n = receive(&mut app, buf)?;
         if n == 0 {
             return Ok(());
         }
@@ -223,6 +276,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use std::os::{fd::AsRawFd, unix::net::UnixListener};
+    use std::path::Path;
 
     #[test]
     fn framed_git_request_has_no_ambient_credentials() {
@@ -231,12 +285,19 @@ mod tests {
         let path = std::path::PathBuf::from(format!("/proc/self/fd/{}/test", dir.as_raw_fd()));
         let listener = UnixListener::bind(&path).unwrap();
         let (mut peer, mut tls) = UnixStream::pair().unwrap();
-        let head=b"POST /git-upload-pack HTTP/1.1\r\nHost: forge.test\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Encoding: gzip\r\nGit-Protocol: version=2\r\nCookie: private\r\nAuthorization: Basic private\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let head=b"POST /git-upload-pack HTTP/1.1\r\nHost: forge.test\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Encoding: gzip\r\nGit-Protocol: version=2\r\nCookie: private\r\nOrigin: private\r\nSec-Fetch-Site: private\r\nAuthorization: Basic private\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert!(HeadReader::new([0; HEAD_BYTES]).feed(head).is_err());
         peer.write_all(head).unwrap();
         peer.write_all(b"2\r\nab\r\n1\r\nc\r\n0\r\n\r\n").unwrap();
         let alloc = td_alloc::Alloc::UNLIMITED;
-        let _app = forward(&mut tls, "forge.test", 443, &path, &alloc).unwrap();
+        let _app = forward(
+            &mut tls,
+            "forge.test",
+            443,
+            Application::Public(&path),
+            &alloc,
+        )
+        .unwrap();
         let (mut server, _) = listener.accept().unwrap();
         let mut text = String::new();
         server.read_to_string(&mut text).unwrap();
@@ -250,6 +311,100 @@ mod tests {
     }
 
     #[test]
+    fn review_profile_is_explicit_and_preserves_browser_origin() {
+        let dir = td_fs::TempDir::new("review-proxy").unwrap();
+        let fd = std::fs::File::open(dir.path()).unwrap();
+        let path = std::path::PathBuf::from(format!("/proc/self/fd/{}/review", fd.as_raw_fd()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        let send = |headers: &str| {
+            let (mut peer, mut tls) = UnixStream::pair().unwrap();
+            write!(
+                peer,
+                "POST / HTTP/1.1\r\nHost: review.test\r\n{headers}\r\n\r\nx"
+            )
+            .unwrap();
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            forward(
+                &mut tls,
+                "review.test",
+                8444,
+                Application::Review(&path),
+                &alloc,
+            )
+        };
+        for headers in [
+            "Transfer-Encoding: chunked",
+            "Content-Length: 1025",
+            "Content-Encoding: gzip",
+            "Cookie: a\r\nCookie: b",
+            "Cookie: __Host-td-review",
+            "Cookie: __Host-td-review =x",
+            "Origin:",
+            "Sec-Fetch-Site:",
+            "Cookie: __Host-td-review=a; __Host-td-review=b",
+            "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site",
+            "Git-Protocol: version=2",
+        ] {
+            assert_eq!(
+                send(headers).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        for site in ["", "\r\nSec-Fetch-Site: cross-site"] {
+            let _app=send(&format!("Content-Length: 1\r\nContent-Type: application/x-www-form-urlencoded\r\nAuthorization: private\r\nCookie: private=1; __Host-td-review=test; more=private\r\nOrigin: https://other.test\r\nX-Forwarded-User: private{site}")).unwrap();
+            let (mut client, _) = listener.accept().unwrap();
+            let mut data = String::new();
+            client.read_to_string(&mut data).unwrap();
+            assert!(data.contains("HTTPS\0on\0HTTP_HOST\0review.test\0HTTP_COOKIE\0__Host-td-review=test\0HTTP_ORIGIN\0https://other.test\0"));
+            assert!(!data.contains("private"));
+            let (len, frame) = data.split_once(':').unwrap();
+            assert_eq!(
+                frame.split_once(',').unwrap().0.len(),
+                len.parse::<usize>().unwrap()
+            );
+            assert_eq!(!site.is_empty(), data.contains("HTTP_SEC_FETCH_SITE"));
+            assert_eq!(
+                !site.is_empty(),
+                data.contains("HTTP_SEC_FETCH_SITE\0cross-site\0")
+            );
+            assert!(data.ends_with("\0,x"));
+        }
+    }
+
+    #[test]
+    fn review_authority_and_early_rejection() {
+        let dir = td_fs::TempDir::new("review-host").unwrap();
+        let fd = std::fs::File::open(dir.path()).unwrap();
+        let path = std::path::PathBuf::from(format!("/proc/self/fd/{}/review", fd.as_raw_fd()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        for (target,host,extra) in [
+            ("GET /git","review.test",""),
+            ("GET /","review.test:8444",""),
+            ("GET /","REVIEW.TEST",""),
+            ("GET /","review.test","Content-Length: 1\r\n"),
+            ("POST /","review.test","Content-Length: 1\r\nExpect: 100-continue\r\nCookie: __Host-td-review=x; __Host-td-review=y\r\n"),
+            ("GET /?ticket=abc","review.test:443",""),
+        ]{
+            let (mut peer,mut tls)=UnixStream::pair().unwrap();
+            write!(peer,"{target} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n").unwrap();
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            let result=forward(&mut tls,"review.test",8444,Application::Review(&path),&alloc);
+            drop(tls);
+            let mut reply = String::new();
+            peer.read_to_string(&mut reply).unwrap();
+            assert!(reply.is_empty());
+            if host.ends_with(":443"){
+                let _app=result.unwrap();
+                let mut data=String::new();
+                listener.accept().unwrap().0.read_to_string(&mut data).unwrap();
+                assert!(data.contains("HTTP_HOST\0review.test\0"));
+                assert!(data.contains("QUERY_STRING\0ticket=abc\0"));
+            }else{assert_eq!(result.unwrap_err().kind(),io::ErrorKind::InvalidData);}
+        }
+    }
+    #[test]
     fn status_and_streaming() {
         let tmp = td_fs::TempDir::new("gateway-errors").unwrap();
         let dir = std::fs::File::open(tmp.path()).unwrap();
@@ -259,7 +414,7 @@ mod tests {
             let (mut peer, mut tls) = UnixStream::pair().unwrap();
             peer.write_all(data).unwrap();
             peer.shutdown(std::net::Shutdown::Write).unwrap();
-            relay(&mut tls, "test", 443, &path, alloc).unwrap();
+            relay(&mut tls, "test", 443, Application::Public(&path), alloc).unwrap();
             drop(tls);
             let mut reply = String::new();
             peer.read_to_string(&mut reply).unwrap();
@@ -297,7 +452,14 @@ mod tests {
             write!(peer, "GET / HTTP/1.1\r\n{headers}\r\n\r\n").unwrap();
             peer.shutdown(std::net::Shutdown::Write).unwrap();
             let alloc = td_alloc::Alloc::UNLIMITED;
-            let err = forward(&mut tls, "forge.test", 443, Path::new(""), &alloc).unwrap_err();
+            let err = forward(
+                &mut tls,
+                "forge.test",
+                443,
+                Application::Public(Path::new("")),
+                &alloc,
+            )
+            .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
         for bad in [

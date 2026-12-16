@@ -1,6 +1,6 @@
 # td-https
 
-Run one public HTTP/1.1 application per hostname. The foreground
+Run one HTTP/1.1 application per hostname. The foreground
 executable shares the td-mta library's HTTP parser, TLS transport,
 resolver, ACME protocol and HTTP-01 responder. It has no mail roles,
 database, Git dependency, login, static file service or CGI child process.
@@ -73,6 +73,44 @@ git -c protocol.version=2 ls-remote https://forge.example.org/
 git -c protocol.version=2 clone --bare https://forge.example.org/ check.git
 git -C check.git fsck --strict
 ```
+
+## Private review deployment
+
+Use another hostname such as `review.example.org` on a separate address.
+Forward that address's ports 80 and 443 to private gateway ports 8081
+and 8444. Give it a separate service identity, checkpoint directory and
+listener pair. Authenticate the browser in the [review handler](../td-forge/DESIGN.md#paired-private-review).
+It needs the operator database role. The private gateway sees private
+traffic including the session cookie and is trusted for the integrity of
+the browser session. Keep it separate from the public service, repository,
+SSH identities and pairing control socket.
+
+Create `/run/td-review` owned by the handler with mode 2710 and group
+restricted to its private gateway. The setgid bit assigns that group to
+the handler socket. Recreate the directory at boot. Start the handler
+with the correct private TD_FORGE_RUN. Accept each issuer's terms before
+starting its gateway.
+
+```sh
+td-forge review-scgi /srv/forge/private review.example.org alex /run/td-review
+td-https review.example.org operator@example.org "$directory" \
+    /var/lib/td-review-https/account /run/td-review/review.sock \
+    0.0.0.0:8081 0.0.0.0:8444 --accept-terms --review
+```
+
+Open the private HTTPS origin on the standard port and follow the
+[pairing instructions](../td-forge/OPERATOR.md#pair-a-browser-over-ssh).
+Both gateways can run on one machine with distinct port mappings. The
+gateways do not select an application from the request. Never reuse
+the private hostname or route its traffic to a public service.
+
+The explicit `--review` profile accepts only the root path, the exact
+configured authority with optional :443 and bodies of at most 1024
+bytes with no chunking, content coding or Git protocol field. GET
+takes no body. Pass through the browser's Origin and Sec-Fetch-Site
+when present. Forward only the __Host-td-review cookie. Reject ambiguous
+cookie or metadata fields. Never synthesize an identity. The handler
+enforces pairing and validates form requests before acting.
 
 ## Certificate lifecycle
 

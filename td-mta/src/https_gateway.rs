@@ -1,4 +1,4 @@
-//! Single-host HTTPS with ACME HTTP-01 and a local public SCGI application.
+//! Single-host HTTPS with ACME HTTP-01 and a local SCGI application.
 mod certificates;
 pub use certificates::Account;
 mod proxy;
@@ -22,6 +22,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use td_crypto::TrustStore;
+
+/// Each process serves a single fixed application on its own TLS origin.
+#[derive(Clone, Copy)]
+pub enum Application<'a> {
+    Public(&'a Path),
+    Review(&'a Path),
+}
 
 fn now() -> Result<i64, Error> {
     i64::try_from(
@@ -97,7 +104,7 @@ fn worker(
     listener: &TcpListener,
     keys: &tls::Keys,
     name: &str,
-    socket: &Path,
+    socket: Application<'_>,
     control: &Control,
 ) -> io::Result<()> {
     let _stop = Stop(control);
@@ -126,7 +133,7 @@ fn worker(
 pub fn run(
     settings: &Settings,
     state: &Path,
-    socket: &Path,
+    socket: Application<'_>,
     http: TcpListener,
     https: TcpListener,
     control: &Control,

@@ -9,7 +9,6 @@ use crate::{
 use std::{
     io::{self, Read, Write},
     net::TcpStream,
-    path::Path,
     sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
@@ -80,7 +79,7 @@ impl Keys {
         &self,
         client: TcpStream,
         name: &str,
-        socket: &Path,
+        socket: super::Application<'_>,
         control: &Control,
     ) -> io::Result<()> {
         let port = client.local_addr()?.port();

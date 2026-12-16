@@ -832,7 +832,14 @@ fn verify_https(settings: &Settings, path: &std::path::Path, trust: &td_crypto::
     std::thread::scope(|scope| {
         let _stop = Stop(&stop);
         scope.spawn(|| {
-            let result = td_mta::https_gateway::run(settings, path, &socket, http, https, &stop);
+            let result = td_mta::https_gateway::run(
+                settings,
+                path,
+                td_mta::https_gateway::Application::Public(&socket),
+                http,
+                https,
+                &stop,
+            );
             assert!(stop.stopped(), "{result:?}");
         });
         scope.spawn(|| {
@@ -897,18 +904,27 @@ fn verify_https(settings: &Settings, path: &std::path::Path, trust: &td_crypto::
 
 #[test]
 fn gateway_requires_terms_and_exact_resolver_invocation() {
-    for args in [
+    let base = &[
+        "localhost",
+        "operator@example.test",
+        "https://localhost/directory",
+        "/missing/state",
+        "/missing/socket",
+        "127.0.0.1:1027",
+        "127.0.0.1:1028",
+    ];
+    for extra in [
         &["--internal-resolve", "extra"][..],
-        &[
-            "localhost",
-            "operator@example.test",
-            "https://localhost/directory",
-            "/missing/state",
-            "/missing/socket",
-            "127.0.0.1:1027",
-            "127.0.0.1:1028",
-        ],
+        &[],
+        &["--review"],
+        &["--accept-terms", "--unknown"],
+        &["--accept-terms", "--review", "extra"],
     ] {
+        let args = if extra.first() == Some(&"--internal-resolve") {
+            extra.to_vec()
+        } else {
+            [&base[..], extra].concat()
+        };
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_td-https"))
             .args(args)
             .output()
