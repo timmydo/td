@@ -1044,3 +1044,31 @@ fn async_elements_delay_window_load_and_imports_do_not() {
 }
 
 mod policy;
+
+#[test]
+fn worker_waits_for_an_import_and_uses_the_remaining_attempts() {
+    let mut queue = module_queue(
+        r#"<p id=x></p><script>
+            const output=document.getElementById('x');
+            import('./direct');
+            new Worker('first.js');
+            const second=new Worker('last.js');
+            second.onerror=()=>output.textContent+='!';
+        </script>"#,
+    );
+    queue.enable_dynamic_import(2);
+    assert!(queue.enable_worker_requests().unwrap());
+    let mut session = start_graph(queue).unwrap();
+    let mut source = Modules::default();
+    let mut host = Clock::default();
+    let mut import = session.take_import().unwrap().unwrap();
+    assert!(session.take_worker().is_none());
+    import.gather(&mut source).unwrap();
+    assert_eq!(source.requests, ["direct"]);
+    assert!(session.deliver_import(&mut host, import).unwrap());
+    let first = session.take_worker().unwrap();
+    assert_eq!(first.url(), "https://app.test/first.js");
+    assert!(session.take_worker().is_none());
+    assert!(session.run_worker_slice(&mut host).unwrap());
+    assert_timer_text(&mut session, "x!");
+}

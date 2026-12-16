@@ -27,7 +27,7 @@ fn resolve(base: &Url, reference: &str) -> Option<Url> {
     }
 }
 
-fn source(reply: &fetch::Reply, page: Encoding) -> Option<&str> {
+pub(super) fn source(reply: &fetch::Reply, page: Encoding) -> Option<&str> {
     check_strict_response(
         reply.status,
         reply.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),

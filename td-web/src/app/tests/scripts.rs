@@ -4,6 +4,7 @@ mod computed;
 mod geometry;
 mod resources;
 mod sheets;
+mod workers;
 
 const HERE: &str = "https://example.org/script";
 const MARKUP: &str =

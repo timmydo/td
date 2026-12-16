@@ -387,6 +387,18 @@ impl StoredSession {
         self.inner.change(&mut access, target)
     }
 
+    pub fn take_worker(&mut self) -> Option<super::WorkerRequest> {
+        self.inner.take_worker()
+    }
+
+    pub fn deliver_worker(
+        &mut self,
+        request: &super::WorkerRequest,
+        source: Option<&str>,
+    ) -> Result<bool, Termination> {
+        self.inner.deliver_worker(request, source)
+    }
+
     pub fn worker_pending(&self) -> bool {
         self.inner.worker_pending()
     }

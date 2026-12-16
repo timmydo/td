@@ -69,6 +69,21 @@ impl Prepared {
         self.sockets = super::socket::Queue::new(self.doc.budget(), address)?;
         Ok(self.sockets.is_some())
     }
+    /// Opt into host admission of individual worker requests. Requires
+    /// an active module loader so all script sources share one quota.
+    pub fn enable_worker_requests(&mut self) -> Result<bool, Termination> {
+        let Some(address) = self.address.as_deref() else {
+            return Ok(false);
+        };
+        if self.has_policy
+            || self.workers.is_some()
+            || !self.graph.as_ref().is_some_and(Graph::dynamic)
+        {
+            return Ok(false);
+        }
+        self.workers = workers::Pool::loader(self.doc.budget(), address)?;
+        Ok(self.workers.is_some())
+    }
 
     /// Grant a fixed catalog of host-admitted classic worker scripts.
     /// Requires a matching HTTPS document and no CSP. No network
@@ -912,6 +927,34 @@ impl Session {
             return Err(self.stop(Fault::Corrupt.into()));
         }
         Ok(self.page.default_prevented())
+    }
+
+    /// A module load holds the source allowance until it returns.
+    pub fn take_worker(&mut self) -> Option<workers::WorkerRequest> {
+        if self.importing.is_some() {
+            return None;
+        }
+        self.page
+            .dom
+            .workers
+            .as_mut()?
+            .take(|| self.graph.as_mut().is_some_and(Graph::allow_worker))
+    }
+
+    /// Supply a verified source or a refusal. Execution always waits
+    /// for a separate worker slice.
+    pub fn deliver_worker(
+        &mut self,
+        request: &workers::WorkerRequest,
+        source: Option<&str>,
+    ) -> Result<bool, Termination> {
+        if let Some(t) = self.page.stopped {
+            return Err(t);
+        }
+        let Some(pool) = &mut self.page.dom.workers else {
+            return Ok(false);
+        };
+        pool.supply(request, source).map_err(|t| self.stop(t))
     }
 
     /// Whether a worker or one of its replies can make progress.

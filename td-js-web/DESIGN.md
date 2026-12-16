@@ -670,11 +670,11 @@ embedding admits the bytes, origin, script type, encoding and policy
 before granting the catalog. Each address must be canonical HTTPS
 on the document origin. A document without an address, any supplied
 CSP or a meta policy, ambiguous duplicate addresses and a second
-grant are refused. Worker policy directives are unsupported. No
-browser grant or network loader is implied.
+grant are refused. Worker policy directives are unsupported.
 
 With the grant, `new Worker(url)` resolves against the live base and
-requires an exact catalog match. A refused address throws SecurityError.
+requires an exact catalog match. A refused address throws SecurityError. A
+module worker or invalid options dictionary throws TypeError.
 Only the classic type is accepted. The page may start four workers
 over its lifetime. Each runs in a fresh td-js engine with an 8 MiB
 child budget of the script budget, and its own hash key, globals,
@@ -717,6 +717,28 @@ worker with a generic error event after earlier replies. No source,
 stack or exception value crosses the boundary. Close or error delivery
 releases the page's strong reference to the Worker object. A page
 allocation failure retains the ordinary session termination rules.
+
+### On-demand worker sources
+
+An embedding with an active external module loader can call
+`Prepared::enable_worker_requests` instead of supplying a fixed
+catalog. It has the same HTTPS and policy restrictions. Each new
+worker now requires a canonical same-origin address without a
+fragment and queues one request for a verified classic source. A
+pending worker accepts messages but is unscheduled until its source
+arrives. An unsupported address still throws SecurityError.
+
+`Session` and `StoredSession` lend a `WorkerRequest` through
+`take_worker` only after charging the page's remaining external
+source allowance. If an import holds this allowance, wait for the
+graph to return. Recheck runnable workers after taking a request
+because quota refusal queues an error. The caller checks
+`cancelled()` before sending and on return. It must verify the
+response, origin, policy, MIME and decoding and return at most
+`MAX_WORKER_SOURCE` (128 KiB) of UTF-8 via `deliver_worker`.
+Refusal takes None. Delivery accepts the owning session's pending
+request once and never runs script. Oversize responses or refusals
+queue a generic error. Termination invalidates outstanding requests.
 
 ## The binding
 

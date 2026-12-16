@@ -39,7 +39,7 @@ mod workers;
 pub use session::{ImportRequest, Prepared, Session};
 pub use storage::{Storage, StoredSession};
 pub use url::escaped_fragment;
-pub use workers::WorkerScript;
+pub use workers::{WorkerRequest, WorkerScript, MAX_WORKER_SOURCE};
 #[cfg(test)]
 mod tests;
 

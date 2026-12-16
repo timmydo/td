@@ -1,7 +1,8 @@
 //! Host-admitted, cooperative dedicated workers. The content thread
 //! runs exactly one realm at a time. Queues carry private wire text.
 use super::{bootstrap, dom, url, PageHost, TaskPhase};
-use td_alloc::{Budget, BudgetString, BudgetVec};
+use core::sync::atomic::{AtomicBool, Ordering};
+use td_alloc::{Budget, BudgetShared, BudgetString, BudgetVec};
 use td_js::{
     Argument, Binding, BindingError, Callback, Engine, EngineOptions, Fault, Host, Outcome, Reply,
     StrView, Termination,
@@ -20,6 +21,41 @@ const SETUP: &[u8] = concat!(
 const SCRIPTS: usize = 8;
 const SOURCE_BYTES: usize = 512 << 10;
 const WORKERS: usize = 4;
+/// Four on-demand sources together fit the same catalog as fixed scripts.
+pub const MAX_WORKER_SOURCE: usize = SOURCE_BYTES / WORKERS;
+
+pub struct WorkerRequest {
+    url: BudgetString,
+    ticket: BudgetShared<AtomicBool>,
+}
+
+impl WorkerRequest {
+    /// Canonical same-origin HTTPS URL. Recheck admission before sending.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn budget(&self) -> &Budget {
+        self.url.budget()
+    }
+
+    /// Also true after termination, page destruction or delivery.
+    pub fn cancelled(&self) -> bool {
+        self.ticket.load(Ordering::Acquire)
+    }
+}
+
+struct Pending {
+    ticket: BudgetShared<AtomicBool>,
+    request: Option<WorkerRequest>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.ticket.store(true, Ordering::Release);
+    }
+}
+
 const REALM_BYTES: usize = 8 << 20;
 const MESSAGE_BYTES: usize = 256 << 10;
 const QUEUE_BYTES: usize = 1 << 20;
@@ -33,12 +69,13 @@ pub struct WorkerScript<'a> {
 }
 
 struct Source {
-    url: BudgetString,
+    url: Option<BudgetString>,
     body: BudgetString,
 }
 
 pub(super) struct Pool {
     scripts: BudgetVec<Source>,
+    origin: Option<BudgetString>,
     slots: BudgetVec<Slot>,
     cursor: usize,
     stress: bool,
@@ -49,6 +86,7 @@ type Queue = BudgetVec<BudgetString>;
 
 struct Slot {
     source: Option<usize>,
+    loading: Option<Pending>,
     realm: Option<Realm>,
     inbound: Queue,
     outbound: Queue,
@@ -103,6 +141,62 @@ fn post(
 }
 
 impl Pool {
+    pub fn loader(b: &Budget, address: &str) -> Result<Option<Self>, Termination> {
+        let Ok(doc) = Url::parse(address) else {
+            return Ok(None);
+        };
+        if !doc.https {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            origin: Some(BudgetString::copy(b, doc.origin())?),
+            scripts: BudgetVec::new(b)?,
+            slots: BudgetVec::new(b)?,
+            cursor: 0,
+            stress: false,
+            verify: false,
+        }))
+    }
+
+    pub fn take(&mut self, mut allow: impl FnMut() -> bool) -> Option<WorkerRequest> {
+        for slot in self.slots.iter_mut() {
+            if let Some(request) = slot.loading.as_mut().and_then(|p| p.request.take()) {
+                if allow() {
+                    return Some(request);
+                }
+                slot.fail();
+            }
+        }
+        None
+    }
+
+    pub fn supply(
+        &mut self,
+        request: &WorkerRequest,
+        body: Option<&str>,
+    ) -> Result<bool, Termination> {
+        let Some(slot) = self.slots.iter_mut().find(|slot| {
+            slot.loading.as_ref().is_some_and(|p| {
+                p.request.is_none() && BudgetShared::ptr_eq(&p.ticket, &request.ticket)
+            })
+        }) else {
+            return Ok(false);
+        };
+        if let Some(text) = body.filter(|s| s.len() <= MAX_WORKER_SOURCE) {
+            let b = self.scripts.budget();
+            let index = self.scripts.len();
+            self.scripts.try_push(Source {
+                url: None,
+                body: BudgetString::copy(b, text)?,
+            })?;
+            slot.source = Some(index);
+            slot.loading = None;
+        } else {
+            slot.fail();
+        }
+        Ok(true)
+    }
+
     pub fn grant(
         b: &Budget,
         address: &str,
@@ -117,21 +211,21 @@ impl Pool {
         let mut left = SOURCE_BYTES;
         let mut scripts = BudgetVec::<Source>::new(b)?;
         for script in catalog {
-            if !url::document_address(script.url)
-                || !Url::parse(script.url).is_ok_and(|url| url.origin() == doc.origin())
-                || scripts.iter().any(|s| s.url.as_str() == script.url)
+            if !url::canonical_document(script.url).is_some_and(|url| url.origin() == doc.origin())
+                || scripts.iter().any(|s| s.url.as_deref() == Some(script.url))
                 || script.source.len() > left
             {
                 return Ok(None);
             }
             left -= script.source.len();
             scripts.try_push(Source {
-                url: BudgetString::copy(b, script.url)?,
+                url: Some(BudgetString::copy(b, script.url)?),
                 body: BudgetString::copy(b, script.source)?,
             })?;
         }
         Ok(Some(Self {
             scripts,
+            origin: None,
             slots: BudgetVec::new(b)?,
             cursor: 0,
             stress: false,
@@ -160,11 +254,35 @@ impl Pool {
             if !dom::bounded_string(host, &mut address, call.text(2)?, MAX_URL)? {
                 return Ok(Reply::Null);
             }
-            let Some(source) = self.scripts.iter().position(|s| s.url == address) else {
+            let (source, loading) = if let Some(origin) = self.origin.as_deref() {
+                if !url::canonical_document(&address).is_some_and(|u| u.origin() == origin) {
+                    return Ok(Reply::Null);
+                }
+                let ticket =
+                    BudgetShared::new(b, AtomicBool::new(false)).map_err(Termination::from)?;
+                let request = WorkerRequest {
+                    url: address,
+                    ticket: ticket.try_clone().map_err(Termination::from)?,
+                };
+                (
+                    None,
+                    Some(Pending {
+                        ticket,
+                        request: Some(request),
+                    }),
+                )
+            } else if let Some(index) = self
+                .scripts
+                .iter()
+                .position(|s| s.url.as_ref() == Some(&address))
+            {
+                (Some(index), None)
+            } else {
                 return Ok(Reply::Null);
             };
             let slot = Slot {
-                source: Some(source),
+                source,
+                loading,
                 realm: None,
                 inbound: Queue::new(b).map_err(Termination::from)?,
                 outbound: Queue::new(b).map_err(Termination::from)?,
@@ -232,10 +350,13 @@ impl Pool {
 
 impl Slot {
     fn live(&self) -> bool {
-        self.source.is_some() || self.realm.is_some()
+        self.loading.is_some() || self.source.is_some() || self.realm.is_some()
     }
 
     fn pending(&self) -> bool {
+        if self.loading.is_some() {
+            return false;
+        }
         self.source.is_some()
             || self.ending.is_some()
             || !self.outbound.is_empty()
@@ -246,7 +367,13 @@ impl Slot {
                 .is_some_and(|r| r.engine.suspended() || r.engine.cleanup_pending())
     }
 
+    fn fail(&mut self) {
+        self.stop();
+        self.ending = Some(Delivery::Error);
+    }
+
     fn stop(&mut self) {
+        self.loading = None;
         self.source = None;
         self.realm = None;
         self.inbound.clear();
@@ -317,8 +444,7 @@ impl Slot {
                 self.ending = Some(Delivery::Close);
             }
             Ok(Outcome::Threw) | Err(Termination::OutOfMemory) => {
-                self.stop();
-                self.ending = Some(Delivery::Error);
+                self.fail();
             }
             Err(reason) => return Err(reason),
             Ok(_) => {}

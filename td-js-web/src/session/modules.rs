@@ -382,6 +382,14 @@ impl Prepared {
 }
 
 impl Graph {
+    pub(super) fn allow_worker(&mut self) -> bool {
+        if let Some(left) = self.attempts.as_mut().filter(|n| **n > 0) {
+            *left -= 1;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn retained(&self, id: usize) -> bool {
         self.active() && self.units.get(id).is_some_and(|u| u.request.is_some())
     }

@@ -1,4 +1,4 @@
-//! One Fetch or import handoff per displayed script session. Only the window
+//! One script request handoff per displayed script session. Only the window
 //! starts a worker. Only the render lane can deliver its answer.
 use super::{
     blocking, cookies, fetch, fetch_thread, scripts, Ask, Blocking, BudgetShared, BudgetString,
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use td_charset::Encoding;
 use td_js_web::{
     FetchCredentials, FetchMethod, FetchReply, FetchRequest, ImportRequest, PageHost, Storage,
-    StoredSession,
+    StoredSession, WorkerRequest, MAX_WORKER_SOURCE,
 };
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -37,6 +37,7 @@ pub(crate) struct Exchange {
 #[allow(clippy::large_enum_variant)]
 enum Job {
     Fetch(FetchRequest),
+    Worker(WorkerRequest),
     // The worker borrows the module map. The render lane takes it back
     // only after the worker has answered, including on cancellation.
     Import(Mutex<Option<ImportRequest>>, Encoding),
@@ -44,6 +45,7 @@ enum Job {
 
 enum Response {
     Import,
+    Worker(BudgetString),
     Fetch(Fetched),
 }
 
@@ -76,6 +78,7 @@ impl Exchange {
     fn gone(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
             || matches!(&self.request, Job::Fetch(r) if r.ticket.cancelled())
+            || matches!(&self.request, Job::Worker(r) if r.cancelled())
             || Instant::now() >= self.deadline
     }
 
@@ -89,6 +92,48 @@ impl Exchange {
     ) -> Option<Response> {
         let doc = Url::parse(page).ok()?;
         let req = match &self.request {
+            Job::Worker(request) => {
+                let url = Url::parse(request.url()).ok()?;
+                if !doc.https || url.origin() != doc.origin() {
+                    return None;
+                }
+                let budget = request.budget();
+                let site = Site::of(&doc, budget).ok()?;
+                let screen =
+                    Screen::subresource(blocking, Some(tally), Kind::Script, page, site.host());
+                let ask = Ask {
+                    public: true,
+                    accept: "*/*",
+                    limit: MAX_WORKER_SOURCE as u64,
+                    deadline: Some(self.deadline),
+                };
+                let (loaded, redirected) = fetch::subresource_get(
+                    &screen,
+                    fetcher.as_ref(),
+                    cookies,
+                    &site,
+                    true,
+                    url,
+                    ask,
+                    &|| self.gone(),
+                    Some(doc.origin()),
+                    true,
+                )
+                .ok()?;
+                if self.gone()
+                    || redirected
+                    || loaded.reply.body.len() > MAX_WORKER_SOURCE
+                    || loaded
+                        .reply
+                        .headers
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("content-security-policy"))
+                {
+                    return None;
+                }
+                let source = scripts::source(&loaded.reply, Encoding::Utf8)?;
+                return Some(Response::Worker(BudgetString::copy(budget, source).ok()?));
+            }
             Job::Import(request, encoding) => {
                 let mut request = request.try_lock().ok()?;
                 scripts::import(
@@ -171,9 +216,17 @@ impl Request {
         import_first: bool,
         encoding: Encoding,
     ) -> Option<Option<Self>> {
-        let mut request = None;
+        // At most four worker starts can precede the other queues.
+        let mut request = if let Some(job) = session.take_worker() {
+            Some((job.budget().try_clone().ok()?, Job::Worker(job)))
+        } else {
+            None
+        };
         let mut refused = false;
         for import in [import_first, !import_first] {
+            if request.is_some() {
+                break;
+            }
             if import {
                 if let Some(r) = session.take_import().ok()? {
                     refused = r.is_rejected();
@@ -233,7 +286,7 @@ impl Request {
             return true;
         }
         if self.exchange.gone() {
-            return self.was_fetch() || !self.started;
+            return !matches!(self.exchange.request, Job::Import(..)) || !self.started;
         }
         if !self.started {
             if self.refused {
@@ -275,16 +328,16 @@ impl Request {
         let cookies = cookies.try_clone().ok()?;
         let work = Work {
             exchange: Some(self.exchange.try_clone().ok()?),
-            renderer: if self.was_fetch() {
+            renderer: if !matches!(self.exchange.request, Job::Import(..)) {
                 None
             } else {
                 Some(renderer.try_clone().ok()?)
             },
         };
-        let name = if self.was_fetch() {
-            "td-web script fetch"
-        } else {
-            "td-web import"
+        let name = match self.exchange.request {
+            Job::Fetch(_) => "td-web script fetch",
+            Job::Import(..) => "td-web import",
+            Job::Worker(..) => "td-web worker source",
         };
         fetch_thread(budget, name)
             .spawn(move || {
@@ -309,6 +362,13 @@ impl Request {
         let stopped = self.exchange.stopped.load(Ordering::SeqCst);
         let answer = self.exchange.answer.get();
         let req = match &self.exchange.request {
+            Job::Worker(request) => {
+                let source = match answer {
+                    Some(Some(Response::Worker(body))) if !stopped => Some(body.as_str()),
+                    _ => None,
+                };
+                return session.deliver_worker(request, source).ok().map(|_| false);
+            }
             Job::Import(request, _) => {
                 let mut request = request.try_lock().ok()?.take()?;
                 if stopped || !matches!(answer, Some(Some(Response::Import))) {

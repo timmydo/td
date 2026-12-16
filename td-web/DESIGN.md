@@ -22,7 +22,7 @@ td-web shows documents: HTML, plain text and images reached by
 `http` and `https`. Script is off by default. The developer switch
 `td-web --script` enables inline classic and module JavaScript and
 same-origin HTTPS sources, including static and dynamic imports
-and parser-inserted async scripts,
+and parser-inserted async scripts and dedicated worker sources,
 in this window (§10, "Page scripts"). It also
 grants in-memory Web Storage, IndexedDB and a same-origin HTTPS
 subset of Fetch.
@@ -2179,8 +2179,20 @@ every byte. HTTP error statuses resolve normally. Denied,
 late or malformed responses reject with a network error. See
 td-js-web/DESIGN.md, "Asynchronous Fetch", for the JS surface.
 
-The renderer hands the window one request at a time, alternating
-between Fetch and the import worker when both queues have work.
+A scripted HTTPS page without an enforcing header or meta policy
+can start up to four dedicated workers (td-js-web/DESIGN.md,
+“Dedicated workers”). The live base resolves each URL. Worker
+sources require a same-origin HTTPS GET with public reach,
+script blocking checks and no credentials, referrer or redirect.
+Ignore response cookies. Apply the classic source checks above with
+UTF-8 decoding independent of the page encoding. Refuse any worker
+response with an enforcing policy. Each source is bounded to 128 KiB.
+A refused load sends a generic error. The worker itself has no network
+grant.
+
+The renderer hands the window one request at a time. Worker source
+requests go first, then Fetch and imports alternate when both
+queues have work.
 The window starts a subresource worker when a slot is free. An
 import lends the worker the module map. One slot covers the new
 subgraph, including all static dependencies. Only the renderer
@@ -2297,6 +2309,13 @@ that is still in the ring. A changed text area's editor follows its
 markup until the person edits it. A pointer release during a timer queues one
 click behind it. The window rechecks that node under the pointer
 before dispatching the click.
+
+Worker slices and page-side message deliveries run as timer turns,
+round-robin among runnable workers and alternating with other due
+timers. The slow-task warning measures each worker slice separately. Browser stop
+and handoff cancellation apply to worker tasks and sources too.
+Terminating a worker cancels its source request. No worker creates a
+thread. An idle worker schedules no timer.
 
 Only the shown page runs timers. Posting waits while the pointer is
 down, a navigation or relayout is out, or a prompt or file chooser
@@ -3137,12 +3156,12 @@ Script sources count with pictures and fonts toward `PICTURE_SLOTS`.
 Each navigation worker asks for one at a time, at most four across
 the window. Each request has at most 4 MiB of response body. The
 window attempts at most 32 same-origin sources on a page, counting
-classics, module entries and all imports, including async sources.
-The initial queue has one 30-second deadline and each later import
-or async entry has its own 30-second deadline, including slot waits
-and redirects. The graph also has td-js-web's own bounds on external
-text and edges. Stopping
-a navigation discards outstanding work and prevents execution.
+classics, module entries, all imports, async and worker sources.
+The initial queue has one 30-second deadline. Each later import,
+async entry or worker source has its own 30-second deadline, including
+slot waits and any allowed redirects. The graph also has td-js-web's
+own bounds on external text and edges. Stopping a navigation discards
+outstanding work and prevents execution.
 Script Fetch requests share those four slots with sources
 (`SCRIPT_SLOTS`). Each takes one of the six non-sheet slots too,
 with the same 4 MiB body limit (td-js/DESIGN.md, "Fetch").

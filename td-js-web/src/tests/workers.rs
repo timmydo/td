@@ -299,3 +299,60 @@ fn wire_rejects_at_the_first_unsupported_value() {
     drain(&mut s);
     result(&mut s, "ok");
 }
+
+#[test]
+fn source_grants_are_single_use_and_bound_to_a_session() {
+    fn setup() -> Session {
+        let mut h = Clock::default();
+        let body = r#"<p id=out>waiting</p><script>
+            const w=new Worker('work.js');
+            w.onmessage=e=>document.getElementById('out').textContent=e.data;
+            w.onerror=()=>document.getElementById('out').textContent='error';
+            w.postMessage('ok');
+            setTimeout(()=>w.terminate(),0);
+        </script>"#;
+        let mut p = Session::prepare_async_scripts(
+            body,
+            &Budget::new(32 << 20).unwrap(),
+            &mut h,
+            true,
+            URL,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!p.enable_worker_requests().unwrap());
+        p.enable_dynamic_import(1);
+        assert!(p.enable_worker_requests().unwrap());
+        p.start(options(), &mut h).unwrap()
+    }
+    let mut s = setup();
+    let mut other = setup();
+    let request = s.take_worker().unwrap();
+    assert_eq!(request.url(), "https://a.example/site/work.js");
+    assert!(!request.cancelled());
+    assert!(s.take_worker().is_none());
+    assert!(!s.worker_pending());
+    assert!(!other.deliver_worker(&request, Some("throw 1")).unwrap());
+    assert!(s
+        .deliver_worker(&request, Some("onmessage=e=>postMessage(e.data)"))
+        .unwrap());
+    assert!(request.cancelled());
+    assert!(!s.deliver_worker(&request, None).unwrap());
+    drain(&mut s);
+    result(&mut s, "ok");
+    let pending = other.take_worker().unwrap();
+    assert!(other.run_due_timer(&mut Clock::default()).unwrap());
+    assert!(pending.cancelled());
+    assert!(!other.deliver_worker(&pending, None).unwrap());
+    let mut stale = setup();
+    let pending = stale.take_worker().unwrap();
+    drop(stale);
+    assert!(pending.cancelled());
+    let mut refused = setup();
+    let pending = refused.take_worker().unwrap();
+    assert!(refused
+        .deliver_worker(&pending, Some(&"x".repeat(MAX_WORKER_SOURCE + 1)))
+        .unwrap());
+    drain(&mut refused);
+    result(&mut refused, "error");
+}

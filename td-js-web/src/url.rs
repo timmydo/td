@@ -10,9 +10,16 @@ const COMPONENT: usize = 64 << 10;
 // The final fetch address is host-supplied. Reject ambiguous spellings,
 // credentials and fragments before copying anything into the page.
 pub(super) fn document_address(value: &str) -> bool {
-    value.len() <= MAX_URL
-        && Url::parse(value)
-            .is_ok_and(|url| value.strip_prefix(url.origin()) == Some(url.path_and_query()))
+    canonical_document(value).is_some()
+}
+
+pub(super) fn canonical_document(value: &str) -> Option<Url> {
+    if value.len() > MAX_URL {
+        return None;
+    }
+    Url::parse(value)
+        .ok()
+        .filter(|url| value.strip_prefix(url.origin()) == Some(url.path_and_query()))
 }
 
 // Match td-web's link base. A bad first base falls back to the document

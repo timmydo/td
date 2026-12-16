@@ -134,10 +134,19 @@ pub type Live = BudgetShared<Mutex<Running>>;
 pub struct Running {
     // The window must not free a module graph when it drops a request.
     transfer: Option<BudgetShared<Exchange>>,
+    worker_turn: bool,
     encoding: Encoding,
     grant: Grant,
     session: StoredSession,
     cookies: cookie::Document,
+}
+
+fn next_task(session: &StoredSession) -> Option<u64> {
+    if session.worker_pending() {
+        Some(0)
+    } else {
+        session.next_timer_ms()
+    }
 }
 
 fn snapshot(
@@ -268,6 +277,9 @@ pub(super) fn start(
     host.history = grant.history;
     host.fragment = grant.fragment.as_deref();
     host.cookie = Some(cookies.access(&grant.cookies));
+    if url.https {
+        prepared.enable_worker_requests().ok()?;
+    }
     prepared.enable_document_cookie();
     let origin = url.origin();
     let mut session = grant.with(|storage, tab| {
@@ -281,16 +293,17 @@ pub(super) fn start(
     drop(host);
     grant.fragment = None;
     let tree = snapshot(&mut session, page, None)?;
-    let next = session.next_timer_ms();
     let history = match session.history() {
         Some(state) => Some(History::new(Position::capture(state, origin, page)?, page)?),
         None => None,
     };
     let request = Request::take(&mut session, false, encoding)?;
     let activity = grant.activity.try_clone().ok()?;
+    let next = next_task(&session);
     let live = BudgetShared::new(
         &budget,
         Mutex::new(Running {
+            worker_turn: true,
             transfer: request.as_ref().map(Request::retain).transpose().ok()?,
             encoding,
             grant,
@@ -522,6 +535,7 @@ impl Task {
         let mut live = self.live.lock().ok()?;
         let Running {
             transfer,
+            worker_turn,
             encoding,
             grant,
             session,
@@ -583,13 +597,21 @@ impl Task {
                 .fragment(storage, &mut host, fragment)
                 .ok()
                 .map(|_| false),
-            Event::Timer => session
-                .run_due_timer(storage, &mut host)
-                .ok()
-                .map(|_| false),
+            Event::Timer => {
+                let timer_due = session
+                    .next_timer_ms()
+                    .is_some_and(|t| t <= elapsed(self.epoch));
+                if session.worker_pending() && (*worker_turn || !timer_due) {
+                    *worker_turn = false;
+                    session.run_worker_slice(storage, &mut host).ok()?;
+                } else {
+                    *worker_turn = true;
+                    session.run_due_timer(storage, &mut host).ok()?;
+                }
+                Some(false)
+            }
         })?;
         drop(host);
-        let next = session.next_timer_ms();
         let history = Position::changed(self.history.as_deref(), session.history(), &self.page)?;
         let request = if self.take_request {
             let import_first = matches!(&self.event, Event::Request(r) if r.was_fetch());
@@ -599,6 +621,7 @@ impl Task {
         } else {
             None
         };
+        let next = next_task(session);
         if !session.dirty() {
             return Some(Update {
                 history,
