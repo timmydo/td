@@ -1054,9 +1054,9 @@ the service before any error surfaces. A service that stops making progress
 because its LOG is slow is a worse failure than losing the log. Drains feed a
 bounded per-service queue emptied by one writer thread; when the queue is
 full, lines are **dropped and counted**, with a `... N lines dropped` marker
-written where the gap actually is. `CAPACITY` is 1024 lines: unbounded would
-move the failure from "the log lost lines" to "td-svc grew until the machine
-died", and td-svc is the one child PID 1 has that must not do that.
+written where the gap actually is. `td-svc-model/src/logs.rs` limits the
+queue to 1024 lines and 1 MiB after UTF-8 conversion. It also selects line
+boundaries and when to rotate. The writer owns the files and queue.
 
 **One writer per SERVICE, not per instance.** A restarting daemon would
 otherwise acquire a second writer with its own handle on the same path, and
@@ -1088,8 +1088,10 @@ ceiling for the life of the boot.
 unusable on both counts: it fails on output that is not UTF-8, so a service
 printing a binary blob would end its own capture, and it has no length bound,
 so a service printing without newlines would allocate until the machine died.
-Invalid bytes are replaced and lines longer than 8 KiB are split. The file is
-opened 0600 and a directory `log=` names is created 0700, for the reason the
+Invalid bytes are replaced. A read without a newline ends a line if the
+accumulated bytes reach or exceed 8 KiB. A read with a newline ends it at
+that newline even if the line crosses the threshold. The file is opened
+0600 and a directory `log=` names is created 0700, for the reason the
 control socket and the eviction record already state: td-svc inherits PID 1's
 umask, which PID 1 never sets, so `create_dir_all`'s `0777 & ~umask` would
 leave anyone able to replace the file td-svc then appends to. The one

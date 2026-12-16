@@ -3838,7 +3838,7 @@ td-svc/src/logs.rs	allocating-constructor	3
 td-svc/src/logs.rs	allocating-conversion	5
 td-svc/src/logs.rs	allocation-macro	10
 td-svc/src/logs.rs	heap-owner	1
-td-svc/src/logs.rs	unchecked-growth-or-clone	10
+td-svc/src/logs.rs	unchecked-growth-or-clone	9
 td-svc/src/main.rs	allocating-conversion	3
 td-svc/src/main.rs	allocation-macro	22
 td-svc/src/main.rs	unchecked-growth-or-clone	5

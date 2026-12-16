@@ -54,6 +54,10 @@ const MODEL: &[(&str, &str)] = &[
         include_str!("../../../td-svc-model/src/launch.rs"),
     ),
     (
+        "td-svc-model/src/logs",
+        include_str!("../../../td-svc-model/src/logs.rs"),
+    ),
+    (
         "td-svc-model/src/ordering",
         include_str!("../../../td-svc-model/src/ordering.rs"),
     ),

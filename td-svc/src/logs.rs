@@ -55,32 +55,9 @@ use std::time::{Duration, Instant};
 
 static ADMISSION: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
-/// Rotate at this size, keeping this many older generations beside the live
-/// file — a ceiling of `MAX_BYTES * (GENERATIONS + 1)` per service.
-pub const MAX_BYTES: u64 = 256 * 1024;
-pub const GENERATIONS: u32 = 4;
-
-/// How many lines may be waiting before new ones are dropped.
-///
-/// Bounded because the queue is the whole point: an unbounded one moves the
-/// failure from "the log lost lines" to "td-svc grew until the machine died",
-/// and td-svc is PID 1's only child that must not do that.
-pub const CAPACITY: usize = 1024;
-
-/// …and how many BYTES, which is the bound that actually holds.
-///
-/// A line count is not a memory bound: `next_line` returns up to `MAX_LINE`
-/// plus whatever the reader had buffered, and a lossy conversion of non-UTF-8
-/// input can treble that, so 1024 lines is tens of megabytes per service in
-/// the worst case — reachable by any service printing binary faster than a
-/// slow `/var` drains. The claim this module makes is that td-svc does not
-/// grow until the machine dies, and only a byte budget makes it true.
-pub const CAPACITY_BYTES: usize = 1024 * 1024;
-
-/// Longest line written as one line. A service that emits megabytes with no
-/// newline is split rather than buffered — the alternative is a drain that
-/// allocates without bound on output nobody framed.
-const MAX_LINE: usize = 8 * 1024;
+#[cfg(test)]
+use td_svc_model::logs::CAPACITY_BYTES;
+use td_svc_model::logs::{self, CAPACITY, GENERATIONS, MAX_BYTES, MAX_LINE};
 
 /// Log files can carry anything a service prints, including material that was
 /// only ever meant for root. td-svc inherits PID 1's umask, which PID 1 never
@@ -279,11 +256,10 @@ impl Capture {
             return;
         }
         let accepted = line.is_some_and(|line| {
-            let bytes = queue.bytes.saturating_add(line.len());
-            if queue.lines.len() >= CAPACITY
-                || bytes > CAPACITY_BYTES
-                || td_alloc::push_back(&ADMISSION, &mut queue.lines, line).is_err()
-            {
+            let Some(bytes) = logs::queued_bytes(queue.lines.len(), queue.bytes, line.len()) else {
+                return false;
+            };
+            if td_alloc::push_back(&ADMISSION, &mut queue.lines, line).is_err() {
                 return false;
             }
             queue.bytes = bytes;
@@ -498,10 +474,7 @@ impl Sink {
             self.complain();
             return;
         }
-        // `self.size > 0` so a single line longer than the whole budget is
-        // written to an empty file instead of rotating forever without ever
-        // recording it.
-        if self.size.saturating_add(wanted) > self.max_bytes && self.size > 0 {
+        if logs::rotate_before(self.size, wanted, self.max_bytes) {
             self.rotate();
         }
         let Ok(file) = self.ensure_open() else {
@@ -637,20 +610,12 @@ fn next_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<bool> {
         if available.is_empty() {
             return Ok(!buf.is_empty());
         }
-        match available.iter().position(|byte| *byte == b'\n') {
-            Some(at) => {
-                buf.extend_from_slice(available.get(..at).unwrap_or(&[]));
-                reader.consume(at.saturating_add(1));
-                return Ok(true);
-            }
-            None => {
-                let taken = available.len();
-                buf.extend_from_slice(available);
-                reader.consume(taken);
-                if buf.len() >= MAX_LINE {
-                    return Ok(true);
-                }
-            }
+        let chunk = logs::chunk(buf.len(), available);
+        buf.extend_from_slice(chunk.data);
+        let (consumed, complete) = (chunk.consumed, chunk.complete);
+        reader.consume(consumed);
+        if complete {
+            return Ok(true);
         }
     }
 }

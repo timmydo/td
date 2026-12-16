@@ -4,6 +4,8 @@
 
 pub mod backoff;
 
+pub mod logs;
+
 pub mod pressure;
 
 pub mod process;
