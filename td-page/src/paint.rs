@@ -27,6 +27,7 @@ mod gradient;
 pub(crate) use gradient::any as lists_gradient;
 mod rounded;
 mod shadow;
+pub mod stream;
 
 /// The most fills and glyphs one paint draws, and boxes, lines and
 /// markers meeting the damage it visits; the rest is skipped and the

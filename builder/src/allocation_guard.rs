@@ -786,6 +786,7 @@ const UI_STORAGE_SOURCES: &[&str] = &[
     "td-page/src/paint/gradient.rs",
     "td-page/src/paint/rounded.rs",
     "td-page/src/paint/shadow.rs",
+    "td-page/src/paint/stream.rs",
     "td-page/src/pipeline.rs",
     "td-page/src/search.rs",
     "td-layout/src/search.rs",

@@ -139,6 +139,35 @@ The caller supplies a work check for each box, line, fragment and tree step
 and can abandon a query without allocating.
 The caller handles any special root or viewport rules.
 
+### Paint replies
+
+`paint::stream` encodes one paint into caller storage for a future
+content process. It defines neither a channel nor a resource transfer.
+The window owns each outstanding request and must retire its ticket
+on receipt or cancellation. The receiver keeps the complete bytes
+immutable and the resource table stable until replay returns.
+It discards any refused reply. It must cap input at MAX_BYTES before
+buffering. No drawing is dispatched before validation succeeds.
+
+All integers use little-endian order. The 16-byte header holds TDP1,
+a u64 ticket and u32 draw count. Each command gives a clip (four u16
+values in surface pixels) and a byte tag. Fill (0) carries a u32 colour. Its clip is
+its entire visible rectangle, including for deeply scrolled fills. Image (2) carries a rectangle and u64 picture id.
+Rectangles have i32 origins and u32 dimensions. Glyph (1) gives an
+i32 pen pair, u32 scalar and two u32 colours followed by three bytes
+for flags (bold, italic and medium in bits 0 through 2), text family
+and size (zero for default). Page faces start at family 4. A failed
+encoder never returns a shorter valid stream from finish.
+
+Validation checks the ticket, frame, clip containment, ink sources,
+exact length, MAX_PAINT and the pane pixel budget. The caller
+confirms page face slots and both the picture id and destination
+rectangle. Count every picture as blended and each glyph as a full
+em square even for spaces and partial damage. Use at least the
+scaled default em for bitmap fallback. Cap runs of family and
+device size at 256 for a reply to limit atlas rebuilds. This can decline a paint that fits the
+local renderer. The stream has no window marks.
+
 ## 2. The boundary
 
 The production library and its dependencies build without std.

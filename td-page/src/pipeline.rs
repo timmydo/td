@@ -1708,6 +1708,33 @@ pub(crate) mod tests {
                 &mut |_| draws += 1,
             );
             let paint = started.elapsed();
+            use crate::paint::stream::{self, Encoder, Request};
+            let mut output = td_alloc::BudgetVec::filled(&memory, 16 + 33 * draws, 0u8).unwrap();
+            let mut encoder = Encoder::new(&mut output, 1).unwrap();
+            crate::paint::paint(
+                &laid,
+                &mut measure(WANT),
+                &frame,
+                pane,
+                &crate::paint::Marks::default(),
+                &mut scratch,
+                &mut |draw| encoder.draw(draw),
+            );
+            let bytes = encoder.finish().unwrap();
+            let req = Request {
+                ticket: 1,
+                surface: td_draw::Surface::new(1920, 1200, td_font::prose::Scale::default())
+                    .unwrap(),
+                pane,
+                damage: pane,
+            };
+            let mut count = 0;
+            assert_eq!(
+                stream::replay(bytes, req, |_| false, |_| count += 1),
+                Ok(draws)
+            );
+            assert_eq!(count, draws);
+            println!("{name} stream {} bytes", bytes.len());
             println!(
                 "{name}: rung {:?}, {} lines, made {first:?}, relaid {relaid:?} ({}), \
                  painted {paint:?} ({draws} draws, cut {}), page peak {:.1} MiB, \

@@ -1892,19 +1892,21 @@ release mode with `TD_WEB_CORPUS` set to `td-web/tests/fixtures`.
 This measures static markup with cell metrics. It counts calls to
 the paint sink on a 1920 by 1200 pane. It does not run the scripts.
 
-| Input | Draws | In-memory draw bytes |
-| --- | ---: | ---: |
-| Reading queue | 101 | 6,464 |
-| Study cards | 84 | 5,376 |
-| 2 MiB of paragraphs | 593 | 37,952 |
-| 5,000 universal rules and 5,000 paragraphs | 149 | 9,536 |
+| Input | Draws | In-memory draw bytes | Encoded bytes |
+| --- | ---: | ---: | ---: |
+| Reading queue | 101 | 6,464 | 3,115 |
+| Study cards | 84 | 5,376 | 2,571 |
+| 2 MiB of paragraphs | 593 | 37,952 | 18,973 |
+| 5,000 universal rules and 5,000 paragraphs | 149 | 9,536 | 4,765 |
 
 The last case fell back to the user-agent sheet. The paragraph case
 held 79.1 MiB in its page budget when first laid. At 64 bytes per
 `td_draw::Draw` on x86-64, retaining a maximum paint of 262,144
 draws would cost 16 MiB. A full four-byte pixel surface for that
-pane takes 9,216,000 bytes. Neither figure measures wire traffic.
-The paint sink streams commands today. A process comparison also
+pane takes 9,216,000 bytes. The last column measures a second paint
+encoded and validated in memory with td-page's paint::stream. A reply
+uses 16 header bytes and 13 to 33 bytes per draw. The browser still
+paints directly in one process. A process comparison also
 needs font and image transfers, partial damage, scrolling, hit tests
 and the cost of validating what the window accepts.
 
