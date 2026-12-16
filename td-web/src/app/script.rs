@@ -455,6 +455,29 @@ impl App {
         }
     }
 
+    fn same_display(&self, page: &Page) -> bool {
+        let current = &self.current;
+        let view = &current.view;
+        let Some(old) = current.doc.page() else {
+            return false;
+        };
+        let (Some(before), Some(after)) = (&old.laid, &page.laid) else {
+            return false;
+        };
+        old.rung == page.rung
+            && old.notes == page.notes
+            && page.tree.title().is_empty()
+            && current.doc.title.is_none()
+            && current.field.is_none()
+            && !current.find_refused
+            && view.focus.is_none()
+            && view.selection.is_none()
+            && view.hits.is_none()
+            && self.hover.is_none()
+            && self.hover_image.is_none()
+            && td_page::paint::same_text_in_frame(before, after, &view.frame(&self.pane()))
+    }
+
     pub(super) fn settle_task(&mut self) {
         if self.current.task.is_some() && self.blocked_by_prompt() {
             self.stop_task();
@@ -497,7 +520,14 @@ impl App {
             }
         }
         let background = !matches!(origin, Origin::Click(_));
-        self.redraw |= page.is_some() || !background;
+        if !self.redraw {
+            self.redraw = !background
+                || page.as_ref().is_some_and(|updated| {
+                    history.is_some()
+                        || !matches!(origin, Origin::Background(_))
+                        || !self.same_display(updated)
+                });
+        }
         let (mut click, keys, commit) = match origin {
             Origin::Reset(form) => {
                 self.finish_reset(form);
@@ -663,6 +693,7 @@ impl App {
         self.current.find_refused = false;
         self.gesture.cancel();
         let view = &mut self.current.view;
+        let old_scroll = (view.x, view.y);
         view.focus = None;
         view.selection = None;
         view.hits = None;
@@ -670,6 +701,7 @@ impl App {
         if let Some(laid) = self.current.doc.page().and_then(|page| page.laid.as_ref()) {
             view.focus = focused.and_then(|node| view.index_of(laid, node));
             view.clamp(laid, &pane);
+            self.redraw |= old_scroll != (view.x, view.y);
         }
         if refreshed {
             self.sync_field(false);

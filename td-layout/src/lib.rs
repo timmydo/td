@@ -1166,6 +1166,7 @@ impl StyledDocument<'static> {
     pub fn with_text_changes(
         &self,
         document: BudgetShared<Document>,
+        bytes: Option<usize>,
         cancel: &AtomicBool,
         mut changed: impl FnMut(NodeId, &str, &str),
     ) -> Result<Option<Self>, Error> {
@@ -1186,7 +1187,7 @@ impl StyledDocument<'static> {
             tree: document.charged_bytes(),
             ..self.charges()
         };
-        if charges.construction() > self.data.limits.bytes {
+        if charges.construction() > bytes.unwrap_or(self.data.limits.bytes).min(MAX_PAGE_BYTES) {
             return Ok(None);
         }
         {
@@ -1412,6 +1413,7 @@ mod tests {
             let second = first
                 .with_text_changes(
                     changed.try_clone().unwrap(),
+                    None,
                     &stopped,
                     |id, before, after| {
                         assert_eq!((id, before, after), (node, "one", "different"));
@@ -1430,16 +1432,16 @@ mod tests {
             assert_eq!(second.charges().tree, changed.charged_bytes());
             assert_eq!(first.charges().styled, second.charges().styled);
             assert!(second
-                .with_text_changes(changed.try_clone().unwrap(), &stopped, |_, _, _| {})
+                .with_text_changes(changed.try_clone().unwrap(), None, &stopped, |_, _, _| {})
                 .unwrap()
                 .is_none());
             assert!(matches!(
-                first.with_text_changes(changed, &AtomicBool::new(true), |_, _, _| {}),
+                first.with_text_changes(changed, None, &AtomicBool::new(true), |_, _, _| {}),
                 Err(Error::Cancelled)
             ));
             tree.set_data(node, "", &mut fuel).unwrap();
             assert!(first
-                .with_text_changes(snap(&tree), &stopped, |_, _, _| {})
+                .with_text_changes(snap(&tree), None, &stopped, |_, _, _| {})
                 .unwrap()
                 .is_none());
             let other = parse_with_budget(
@@ -1451,6 +1453,7 @@ mod tests {
             assert!(first
                 .with_text_changes(
                     BudgetShared::new(&memory, other).unwrap(),
+                    None,
                     &stopped,
                     |_, _, _| {}
                 )

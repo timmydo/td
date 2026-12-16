@@ -74,6 +74,42 @@ fn wrapping_rebuilds_lines_and_selector_changes_rebuild_boxes() {
 }
 
 #[test]
+fn wrapping_text_admits_both_outputs_and_matches_forced_measurement() {
+    let html = counter(
+        8,
+        "q.textContent='one two three four five';q.getBoundingClientRect()",
+    )
+    .replace("font-family:monospace", "font-family:monospace;width:55px");
+    let (mut fast, _) = visit(true, 200, HTML, &html);
+    let (mut full, _) = visit(true, 200, HTML, &html);
+    full.current.doc.script.as_mut().unwrap().refit_work = None;
+    let old = fast.current.laid().unwrap().try_clone().unwrap();
+    dispatch(&mut fast);
+    dispatch(&mut full);
+    let fresh = laid(&fast);
+    assert!(shared_boxes(&old, &fast));
+    assert!(fresh.lines().len() > old.lines().len());
+    assert_eq!(fresh.lines().len(), laid(&full).lines().len());
+    for (a, b) in fresh.lines().iter().zip(laid(&full).lines()) {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        assert!(a
+            .fragments
+            .iter()
+            .map(|f| &f.range)
+            .eq(b.fragments.iter().map(|f| &f.range)));
+    }
+    assert_eq!(
+        fresh.layout.page_bytes,
+        fresh.snapshot_bytes() + old.layout.output_bytes + old.styled().styled().charges().tree
+    );
+    assert_eq!(
+        laid(&full).layout.page_bytes,
+        laid(&full).snapshot_bytes() + old.snapshot_bytes()
+    );
+    assert!(window_pixels(&mut fast) == window_pixels(&mut full));
+}
+
+#[test]
 fn changed_advances_keep_only_the_cascade() {
     let html = r#"<p id=q>0000</p>
         <script>document.addEventListener("click",()=>{
@@ -118,6 +154,37 @@ fn height_only_relayout_does_not_authorize_stale_media_queries() {
     dispatch(&mut full);
     assert!(!shared_boxes(&old, &fast));
     assert!(window_pixels(&mut fast) == window_pixels(&mut full));
+}
+
+#[test]
+fn offscreen_timers_publish_without_invalidating_the_unchanged_frame() {
+    for (position, redraw) in [
+        ("", false),
+        ("position:fixed;top:30px", true),
+        ("position:relative;top:-1000px", true),
+    ] {
+        let html = format!(
+            r#"<p>click</p><div style="height:1000px"></div>
+            <p id=q style="{position}">1000</p>
+            <script>document.addEventListener("click",()=>{{
+                setTimeout(()=>document.getElementById("q").textContent="1001",0)
+            }})</script>"#
+        );
+        let (mut app, _) = visit(true, 200, HTML, &html);
+        app.click_at(point(&app, 0, 1), 5000);
+        drained(&app.renderer);
+        app.settle_task();
+        let first = app.current.laid().unwrap().try_clone().unwrap();
+        let pixels = window_pixels(&mut app);
+        assert!(!app.redraw);
+        app.schedule_timer();
+        drained(&app.renderer);
+        app.settle_task();
+        assert!(page_text(&app).contains("1001"));
+        assert!(std::ptr::eq(&first.layout, &laid(&app).layout));
+        assert_eq!(app.redraw, redraw, "{position}");
+        assert_eq!(pixels != window_pixels(&mut app), redraw, "{position}");
+    }
 }
 
 #[test]

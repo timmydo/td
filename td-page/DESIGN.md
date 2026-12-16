@@ -273,6 +273,23 @@ the layout's page charge accurate. Other text changes rebuild layout
 over the shared cascade. Selector, structure or sheet changes take
 the usual pipeline.
 
+During live measurement and display, count the displayed snapshot's
+own tree, style and output charges beside a fresh cascade and layout.
+After surrendering geometry, the old tree is still retained. Each
+layout starts with a fresh ceiling, charging only the current overlap
+independently of the preceding cascade's construction limit. Reusing the
+cascade counts its charge once, and retaining geometry counts the
+output once as well. A predecessor's own admission may have included
+earlier layouts, so read its output charge directly. A live update
+refused on both markup rungs stops before extraction.
+
+`paint::same_text_in_frame` can rule out damage for a text-only
+change sharing geometry with no public controls or focusable items.
+It compares source slices for every fragment reached by paint's
+vertical ink spans, including pinned layers. Fall back to repaint
+above 64 layers, 65,536 lines, 4,096 visits or 65,536 bytes compared.
+The caller checks marks and window state.
+
 Positioned boxes retain their clipping ancestor index. Paint reads
 the ancestor's cached f32 clip. For viewport observations
 `Laid::outer_edges` instead intersects the original f64 edges along

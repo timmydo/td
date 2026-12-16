@@ -287,6 +287,34 @@ pub fn measure_layout(
     expired: impl Fn() -> bool,
     pictures: Option<&Set>,
 ) -> Result<BudgetShared<Laid>, Refusal> {
+    measure_beside(
+        tree,
+        input_bytes,
+        0,
+        sheets,
+        want,
+        measure,
+        cancel,
+        page,
+        expired,
+        pictures,
+    )
+}
+
+/// A private measurement with a previous snapshot still displayed.
+#[allow(clippy::too_many_arguments)]
+pub fn measure_beside(
+    tree: &BudgetShared<Tree>,
+    input_bytes: usize,
+    retained: usize,
+    sheets: Option<&Sheets>,
+    want: Want,
+    measure: &mut Measure,
+    cancel: &AtomicBool,
+    page: &Budget,
+    expired: impl Fn() -> bool,
+    pictures: Option<&Set>,
+) -> Result<BudgetShared<Laid>, Refusal> {
     if cancel.load(Ordering::SeqCst) || expired() {
         return Err(Refusal::Cancelled);
     }
@@ -296,14 +324,16 @@ pub fn measure_layout(
         want.styles,
         want,
         input_bytes,
-        0,
+        retained,
         cancel,
         page,
     )?;
     if expired() {
         return Err(Refusal::Cancelled);
     }
-    lay(styled, measure, want, 0, cancel, page, pictures, None)
+    lay(
+        styled, measure, want, retained, cancel, page, pictures, None,
+    )
 }
 
 /// Try a text-only update. The caller supplies the same session,
@@ -414,7 +444,9 @@ pub fn styled_page(
     cancel: &AtomicBool,
     page: &Budget,
 ) -> Result<Page, Refusal> {
-    styled_with_pictures(tree, markup, sheets, want, measure, cancel, page, None)
+    styled_with_pictures(
+        tree, markup, sheets, want, measure, cancel, page, None, None,
+    )
 }
 
 /// A live snapshot can reuse the preceding snapshot's settled images.
@@ -428,15 +460,30 @@ pub fn styled_with_pictures(
     cancel: &AtomicBool,
     page: &Budget,
     pictures: Option<&Set>,
+    displayed: Option<usize>,
 ) -> Result<Page, Refusal> {
+    let retained = displayed.unwrap_or(0);
     let input = markup.as_ref().map_or(0, |markup| markup.len());
     let mut notes = Notes {
         late: sheets.as_ref().map_or(0, |sheets| sheets.tally().late),
         ..Notes::default()
     };
     if want.styles {
-        let own = style(&tree, sheets.as_deref(), true, want, input, 0, cancel, page)
-            .and_then(|styled| lay(styled, measure, want, 0, cancel, page, pictures, None));
+        let own = style(
+            &tree,
+            sheets.as_deref(),
+            true,
+            want,
+            input,
+            retained,
+            cancel,
+            page,
+        )
+        .and_then(|styled| {
+            lay(
+                styled, measure, want, retained, cancel, page, pictures, None,
+            )
+        });
         match own {
             Ok(laid) => return measured_page(tree, laid, markup, sheets, cancel),
             Err(Refusal::Cancelled) => return Err(Refusal::Cancelled),
@@ -448,7 +495,9 @@ pub fn styled_with_pictures(
     }
     drop(sheets);
     measure.set_fonts(None);
-    user_agent(tree, markup, notes, want, measure, cancel, page, pictures)
+    user_agent_beside(
+        tree, markup, notes, want, measure, cancel, page, pictures, displayed,
+    )
 }
 
 /// The child a cascade's set is compiled in: the sheets term, less what
@@ -474,9 +523,30 @@ pub fn user_agent(
     page: &Budget,
     pictures: Option<&Set>,
 ) -> Result<Page, Refusal> {
+    user_agent_beside(
+        tree, markup, notes, want, measure, cancel, page, pictures, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn user_agent_beside(
+    tree: BudgetShared<Tree>,
+    markup: Option<BudgetShared<BudgetString>>,
+    notes: Notes,
+    want: Want,
+    measure: &mut Measure,
+    cancel: &AtomicBool,
+    page: &Budget,
+    pictures: Option<&Set>,
+    displayed: Option<usize>,
+) -> Result<Page, Refusal> {
+    let retained = displayed.unwrap_or(0);
     let input = markup.as_ref().map_or(0, |markup| markup.len());
-    let laid = style(&tree, None, false, want, input, 0, cancel, page)
-        .and_then(|styled| lay(styled, measure, want, 0, cancel, page, pictures, None));
+    let laid = style(&tree, None, false, want, input, retained, cancel, page).and_then(|styled| {
+        lay(
+            styled, measure, want, retained, cancel, page, pictures, None,
+        )
+    });
     match laid {
         Ok(laid) => Ok(Page {
             tree,
@@ -492,6 +562,10 @@ pub fn user_agent(
         Err(refusal) => {
             drop(tree);
             stopped(cancel, Step::Down)?;
+            // A live scripted update cannot publish extracted markup.
+            if displayed.is_some() {
+                return Err(refusal);
+            }
             match markup {
                 Some(markup) => extracted(markup, refusal, want, measure, cancel, page),
                 None => Err(refusal),
@@ -837,6 +911,11 @@ pub fn again(again: Again, measure: &mut Measure, cancel: &AtomicBool) -> Result
             .filter(|old| redo(old.want, want) != Redo::Cascade && shown == notes.shown)
             .map(|old| old.styled_ref().try_clone())
             .transpose()?;
+        let retained = if reuse.is_some() {
+            retained
+        } else {
+            retained.saturating_add(kept)
+        };
         let styled = match reuse {
             Some(styled) => styled,
             None => {
@@ -847,7 +926,7 @@ pub fn again(again: Again, measure: &mut Measure, cancel: &AtomicBool) -> Result
                     own,
                     want,
                     input,
-                    kept,
+                    retained,
                     cancel,
                     page,
                 )?
@@ -996,6 +1075,39 @@ pub(crate) mod tests {
         let scale = Scale::new(want.scale).unwrap();
         let mut metrics = Measure::from_data(None, scale, want.body, page);
         markup_page(markup(page, text), want, &mut metrics, &cancel, page)
+    }
+
+    #[test]
+    fn live_updates_cannot_drop_the_displayed_snapshot_charge_on_fallback() {
+        let page = Budget::new(64 << 20).unwrap();
+        let text = "<p>measurement";
+        let old = made(text, WANT, &page).unwrap();
+        let cancel = AtomicBool::new(false);
+        let measured = measure_beside(
+            &old.tree,
+            text.len(),
+            MAX_PAGE_BYTES,
+            None,
+            WANT,
+            &mut measure(WANT),
+            &cancel,
+            &page,
+            || false,
+            None,
+        );
+        assert!(matches!(measured, Err(Refusal::Limit("MAX_PAGE_BYTES"))));
+        let displayed = styled_with_pictures(
+            old.tree,
+            old.markup,
+            None,
+            WANT,
+            &mut measure(WANT),
+            &cancel,
+            &page,
+            None,
+            Some(MAX_PAGE_BYTES),
+        );
+        assert!(matches!(displayed, Err(Refusal::Limit("MAX_PAGE_BYTES"))));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use td_ui::prose::FontData;
 pub(in crate::document) struct Layout<'a> {
     pub(super) page: &'a Budget,
     input_bytes: usize,
+    retained: usize,
     fonts: Option<&'a FontData>,
     want: Want,
     scroll: (f64, f64),
@@ -33,6 +34,7 @@ impl<'a> Layout<'a> {
         Self {
             page,
             input_bytes,
+            retained: 0,
             fonts,
             want,
             scroll: (0.0, 0.0),
@@ -50,6 +52,7 @@ impl<'a> Layout<'a> {
     pub(super) fn for_task(task: &'a Task) -> Self {
         Self {
             previous: Some(&task.previous),
+            retained: task.retained,
             refit: task.refit.as_ref().map(|(old, _)| old),
             pictures: task.pictures.as_ref(),
             page_fonts: task.page_fonts.as_ref(),
@@ -161,9 +164,10 @@ impl<'a> Layout<'a> {
         let laid = if let Some(laid) = refreshed {
             laid
         } else {
-            pipeline::measure_layout(
+            pipeline::measure_beside(
                 &tree,
                 self.input_bytes,
+                self.retained,
                 sheets,
                 self.want,
                 &mut measure,

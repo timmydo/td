@@ -488,6 +488,7 @@ impl Pending {
 }
 
 pub struct Task {
+    retained: usize,
     watch: Watch,
     refit: Option<(BudgetShared<td_page::page::Laid>, u64)>,
     live: Live,
@@ -598,6 +599,10 @@ impl Script {
         let cancel = BudgetShared::new(&page.budget, AtomicBool::new(false)).ok()?;
         let answer = BudgetShared::new(&page.budget, Mutex::new(None)).ok()?;
         let task = Task {
+            retained: page.laid.as_ref().map_or_else(
+                || page.tree.document().charged_bytes(),
+                |old| old.snapshot_bytes(),
+            ),
             watch: self.watch,
             refit: if images.is_none() {
                 self.refit_source(page, want, fonts.and_then(crate::fonts::Fonts::fonts))
@@ -916,6 +921,7 @@ impl Task {
                 stopped,
                 &self.page,
                 self.pictures.as_ref().filter(|_| !images_changed),
+                Some(self.retained),
             )
         }
         .ok()?;

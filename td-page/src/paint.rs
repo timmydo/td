@@ -2451,6 +2451,61 @@ fn paint_control(
     }
 }
 
+/// Can a text-only publication retain the pane's pixels? The caller
+/// checks window state and marks. Inspect the same ink spans as paint,
+/// with a smaller work bound since falling back only requests a frame.
+pub fn same_text_in_frame(old: &Laid, new: &Laid, frame: &Frame) -> bool {
+    if !core::ptr::eq(&old.layout, &new.layout)
+        || core::ptr::eq(old.tree().document(), new.tree().document())
+        || !new.can_refresh_text()
+        || new.can_refresh_controls()
+        || !new.focusables().is_empty()
+        || new.layer_count() > 64
+        || new.lines().len() > 65536
+    {
+        return false;
+    }
+    let mut remaining = 65536usize;
+    let mut visits = 4096usize;
+    for layer in 0..new.layer_count() {
+        let pinned = new.layer_pinned(layer).then(|| frame.pinned());
+        let frame = pinned.as_ref().unwrap_or(frame);
+        let scale = frame.scale.max(1) as f64;
+        let start = i128::from(frame.pane.y) - i128::from(frame.y);
+        let top = start as f64 / scale;
+        let bottom = (start + i128::from(frame.pane.height)) as f64 / scale;
+        let run = new.layer_lines(layer);
+        for (chunk, span) in run.meeting(top, bottom) {
+            for index in run.entries(chunk) {
+                let Some(line) = new.lines().get(index) else {
+                    return false;
+                };
+                if visits == 0 {
+                    return false;
+                }
+                visits -= 1;
+                if !span.reaches(line.y, line.y + line.height, top, bottom) {
+                    continue;
+                }
+                for f in line.fragments.iter() {
+                    if visits == 0 || f.range.len() > remaining {
+                        return false;
+                    }
+                    visits -= 1;
+                    remaining -= f.range.len();
+                    let Some(before) = old.styled().styled().fragment_text(f) else {
+                        return false;
+                    };
+                    if new.styled().styled().fragment_text(f) != Some(before) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Paints `laid` into `frame`'s pane within `damage`.
 pub fn paint(
     laid: &Laid,

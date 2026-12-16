@@ -1388,17 +1388,24 @@ impl Laid {
             return Ok(None);
         }
         measure.forget();
+        // Only the immutable cascade is common to both snapshots. The
+        // previous layout's admission may itself include a predecessor.
+        let retained = self
+            .layout
+            .output_bytes
+            .saturating_add(self.styled.styled.charges().tree);
         let mut keep = tree.document().charged_bytes() == self.tree().document().charged_bytes();
         let mut left = 4096usize;
-        let Some(updated) =
-            self.styled
-                .styled
-                .with_text_changes(tree.shared()?, cancel, |id, before, after| {
-                    keep = keep
-                        && before.len() <= left
-                        && self.same_metrics(measure, id, before, after);
-                    left = left.saturating_sub(before.len());
-                })?
+        let Some(updated) = self.styled.styled.with_text_changes(
+            tree.shared()?,
+            Some(td_layout::MAX_PAGE_BYTES.saturating_sub(retained)),
+            cancel,
+            |id, before, after| {
+                keep =
+                    keep && before.len() <= left && self.same_metrics(measure, id, before, after);
+                left = left.saturating_sub(before.len());
+            },
+        )?
         else {
             return Ok(None);
         };
@@ -1407,8 +1414,19 @@ impl Laid {
             self.reuse_layout(page, styled, BudgetVec::new(page)?)
                 .map(Some)
         } else {
-            Self::new(styled, measure, self.want, 0, cancel, page, None, None).map(Some)
+            Self::new(
+                styled, measure, self.want, retained, cancel, page, None, None,
+            )
+            .map(Some)
         }
+    }
+
+    /// The displayed snapshot's own declared charge beside a fresh
+    /// projection. Exclude predecessors it no longer owns.
+    pub fn snapshot_bytes(&self) -> usize {
+        self.layout
+            .output_bytes
+            .saturating_add(self.styled.styled.charges().held())
     }
 
     pub(crate) fn tree_ref(&self) -> &BudgetShared<Tree> {
@@ -1434,6 +1452,9 @@ impl Laid {
         let sizes = alt_sizes(&styled, measure, pictures, memory)?;
         let intrinsic = Sizes(&sizes);
         let request = Request {
+            // A previous cascade's construction headroom belonged to
+            // that overlap only. Charge this admission from scratch.
+            bytes: styled.cascade_for.map(|_| td_layout::MAX_PAGE_BYTES),
             intrinsic: Some(&intrinsic),
             retained_output_bytes: retained,
             cancel: Some(cancel),

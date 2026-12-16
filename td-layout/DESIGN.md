@@ -78,7 +78,10 @@ must ignore these observations on refusal. Geometry still needs to
 be laid out unless the caller proves that source ranges, transformations,
 line breaking and measurements all remain equivalent.
 Each snapshot keeps its own document charge. Admission checks the
-original construction bounds against the replacement document too.
+construction bounds against the replacement document too. The caller
+may supply the current byte ceiling up to `MAX_PAGE_BYTES` if an
+earlier overlap no longer holds. As with layout's `Request::bytes`,
+omitting it keeps the original construction limit.
 The common box tree takes one td-alloc shared owner and retains none
 of the previous snapshot's document nodes.
 

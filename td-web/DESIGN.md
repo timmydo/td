@@ -2229,6 +2229,18 @@ compares 20 alternating pairs of click-to-publication times with and
 without reuse at 32 and 1024 rows. Pixel tests include forced layout
 and fallback to full style or layout.
 
+The window always accepts the updated tree and marks. It may skip
+requesting a new frame for a background change when no marks,
+editor, hover, title, history or status notes change and td-page's
+paint spans prove identical visible text on shared geometry. Any
+pending redraw survives. Scroll clamping during publication also
+requests a frame if it moves the view. Scrolling reveals the new text.
+
+Forced and final layouts admit the displayed snapshot's declared
+charge beside their own, counting shared style and geometry once
+(td-page/DESIGN.md, `pipeline::text_layout`). The same bound applies
+through a full style or user-agent fallback.
+
 `getComputedStyle` reads that same private layout. The host lends
 the first box's computed declaration when td-page retains one.
 For a node with block geometry it also gives the used padding and
