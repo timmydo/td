@@ -6658,6 +6658,7 @@ const MAIL_EDGES: &[&str] = &[
     "td-fs",
     "td-header",
     "td-html",
+    "td-inflate",
     "td-json",
     "td-mail",
     "td-mime",
@@ -12946,6 +12947,7 @@ mod tests {
             "td-fs",
             "td-header",
             "td-html",
+            "td-inflate",
             "td-json",
             "td-mail",
             "td-mime",
@@ -12967,6 +12969,12 @@ mod tests {
         std::fs::write(
             root.join("td-mta/src/schema_test.rs"),
             "const SCHEMA: &str = include_str!(\"../../td-mta-schema/mail.tdb\");\n",
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("td-mta/tests")).unwrap();
+        std::fs::write(
+            root.join("td-mta/tests/acme_protocol.rs"),
+            "#[path = \"../../td-inflate/src/gzip.rs\"]\nmod gzip;\n",
         )
         .unwrap();
         std::fs::write(

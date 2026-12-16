@@ -300,10 +300,13 @@ fn qualify_forge_https() {
         return;
     }
     for format in ["sha1", "sha256"] {
-        exercise(format);
+        exercise(format, None);
     }
 }
-fn exercise(format: &str) {
+#[path = "forge_speed.rs"]
+mod speed;
+
+fn exercise(format: &str, source: Option<&str>) {
     let input = |name: &str| {
         let path =
             PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("missing {name}")));
@@ -366,15 +369,34 @@ fn exercise(format: &str) {
         || dir.join("run/forge/socket").exists(),
     );
     git(&["init", "-b", "main", &format!("--object-format={format}")]);
-    git(&["commit", "--allow-empty", "-m", "base"]);
+    if let Some(source) = source {
+        // Keep the checkout empty even when the history is large.
+        git(&["fetch", "--no-tags", "--", source, "HEAD"]);
+        git(&["reset", "--quiet", "--mixed", "FETCH_HEAD"]);
+        println!(
+            "input {} commits {}",
+            git(&["rev-parse", "HEAD"]),
+            git(&["rev-list", "--count", "HEAD"])
+        );
+        speed::extend(dir, git);
+    } else {
+        git(&["commit", "--allow-empty", "-m", "base"]);
+    }
     let base = git(&["rev-parse", "HEAD"]);
     git(&["bundle", "create", "base.bundle", MAIN]);
+    if source.is_some() {
+        println!(
+            "base_bundle_bytes={}",
+            fs::metadata(dir.join("base.bundle")).unwrap().len()
+        );
+    }
     f(&["init", "repo", format]);
     f(&["init-public", "site"]);
     f(&["update-refs", "repo", MAIN, "-", "base.bundle"]);
     f(&["protect-main", "repo", &base, "0", "candidate", SUITE]);
     f(&["fork-ref", "repo", MAIN, &base, TOPIC]);
-    git(&["checkout", "-b", "work"]);
+    git(&["branch", "work"]);
+    git(&["symbolic-ref", "HEAD", "refs/heads/work"]);
     let mut review = Host::new(dir, REVIEW);
     let mut public = Host::new(dir, "localhost");
     let _router = (std::env::var("TD_FORGE_HTTPS_SHARED").as_deref() == Ok("1"))
@@ -417,8 +439,9 @@ fn exercise(format: &str) {
     let mut prior = "-".to_owned();
     for (i, revision) in [3, 5].into_iter().enumerate() {
         let name = format!("revision-{i}");
+        assert!(git(&["ls-tree", "HEAD", "--", &name]).is_empty());
         fs::write(dir.join(&name), "content").unwrap();
-        git(&["add", &name]);
+        git(&["add", "--force", "--", &name]);
         git(&["commit", "-m", &name]);
         let topic = git(&["rev-parse", "HEAD"]);
         let reference = format!("{revision}:{topic}");
@@ -480,6 +503,9 @@ fn exercise(format: &str) {
         assert!(public.page("/", "", "", 200).contains(&name));
         if i == 0 {
             git(&["-c", &ca, "clone", "--bare", &url, "buyer"]);
+            if source.is_some() {
+                git(&["clone", "--bare", "--local", "buyer", "seed"]);
+            }
             drop(gateway);
             let old = fs::read(&public.ca).unwrap();
             public.rotate();
@@ -499,6 +525,9 @@ fn exercise(format: &str) {
         assert_eq!(git(&["-C", "buyer", "rev-parse", MAIN]), result);
         git(&["-C", "buyer", "fsck", "--strict"]);
         prior = result.to_owned();
+    }
+    if source.is_some() {
+        speed::compare(dir, &public, &prior);
     }
     drop(gateway);
     f(&["revoke-review", "private"]);

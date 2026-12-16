@@ -2669,6 +2669,50 @@ Use these measurements to
 separate indexing cost from client packing, ref updates and storage
 of a newly received pack.
 
+### Concurrent HTTPS reads
+
+For concurrent protocol v2 HTTPS, build the release binaries from
+[forge qualification](../INTEGRATION.md#forge-qualification) and
+td-builder. Use HTTPS-capable Git with a stable, complete local
+repository. Run from the checkout root.
+
+```sh
+TD_TEST_FORGE="$PWD/td-forge/target/release/td-forge" \
+TD_TEST_DB_SERVER="$PWD/td-db-server/target/release/td-db-server" \
+TD_TEST_FORGE_SCHEMA="$PWD/td-forge/forge.tdb" \
+TD_TEST_TRUSTED_ROOT=private TD_FORGE_BENCH_REPO="$PWD" \
+TD_FORGE_BENCH_CLIENTS=2 TD_FORGE_BENCH_ROUNDS=3 \
+    cargo test --release --locked --offline --manifest-path td-mta/Cargo.toml \
+    --test acme_protocol -- --ignored compare_https --nocapture
+```
+
+Fetch HEAD into a private repository without checking out its files.
+Reserve the root names `revision-0` and `revision-1` for two synthetic
+landings. To enlarge the input, set `TD_FORGE_BENCH_EXTRA_MIB` to add
+up to 192 distinct, poorly compressible 1 MiB blobs under the reserved
+`forge-benchmark-data` directory before the landings. Stay within
+the verifier limits. Record the input commit, base bundle size,
+client count and competing load alongside results.
+
+Use identical direct loopback td-https gateways with fixture
+certificates. Compare public SCGI with a test adapter running stock
+`git upload-pack --stateless-rpc` per request against the verified
+bare copy of the second landing. The adapter accepts identity and
+gzip bodies with the same 16 MiB bounds as the forge. No external
+issuer or live origin is involved. Each batch releases one or two
+Git clients together. This
+leaves room in the four-connection per-address limit for a client's
+previous connection to finish closing. Alternate endpoint order between
+rounds. Set an odd count from 1 to 31, default 3. Without an input
+repository the test skips the comparison. Time complete bare
+clones and one-commit fetches separately.
+Create independent fetch destinations from the first landing and
+verify absence of the new tip before timing. Check each resulting
+main, symbolic HEAD and object connectivity afterwards. Report wall
+time and the ratio of median batch times including process startup,
+TLS and client indexing. This measures throughput on one host, with
+shared caches and no Internet latency.
+
 ## Qualification
 
 Exercise both Git hash formats against stock clients. Test malformed

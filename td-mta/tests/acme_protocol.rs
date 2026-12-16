@@ -1,5 +1,11 @@
 #![deny(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+extern crate alloc as td_std;
+use td_alloc as allocation;
+#[path = "../../engine/src/crc32.rs"]
+pub mod crc32;
+#[path = "../../td-inflate/src/gzip.rs"]
+pub mod gzip;
 use std::sync::{Arc, Mutex};
 use td_crypto::{Crypto, Provider};
 use td_json::{Json, ObjectBuilder};
