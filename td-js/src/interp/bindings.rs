@@ -24,6 +24,9 @@ pub enum Reply<'a> {
     Bool(bool),
     Number(f64),
     Text(&'a str),
+    /// Move a fresh byte vector charged to this engine's budget into
+    /// a fixed ArrayBuffer. No backing bytes remain with the host.
+    ArrayBuffer(td_alloc::BudgetVec<u8>),
     /// Raw code units, including unpaired surrogates.
     Utf16(&'a [u16]),
 }
@@ -66,6 +69,61 @@ impl Binding<'_> {
         self.value(index)?
             .as_number()
             .ok_or(BindingError::Type("Expected a number"))
+    }
+
+    /// Borrow the visible bytes of a fixed ArrayBuffer or view. Web
+    /// IDL copies a detached source as an empty sequence. A non-source
+    /// returns None. No property reads or JavaScript conversions.
+    pub fn buffer_source(&self, index: u32) -> Result<Option<&[u8]>, BindingError> {
+        let Some(o) = self.value(index)?.object() else {
+            return Ok(None);
+        };
+        let (buffer, range) = match self.heap.class(o)? {
+            Class::ArrayBuffer(b) => (b, None),
+            Class::DataView(v) => (self.heap.buffer(v.buffer)?, Some(*v)),
+            Class::TypedArray(t) => (self.heap.buffer(t.view.buffer)?, Some(t.view)),
+            _ => return Ok(None),
+        };
+        if buffer.max.is_some() {
+            return Err(BindingError::Type("Expected a fixed length buffer"));
+        }
+        let Some(bytes) = &buffer.bytes else {
+            return Ok(Some(&[]));
+        };
+        let Some(view) = range else {
+            return Ok(Some(bytes));
+        };
+        let len = view
+            .length(buffer)
+            .ok_or(Termination::Fault(Fault::Corrupt))?;
+        let slice = bytes
+            .get(view.offset..)
+            .and_then(|s| s.get(..len))
+            .ok_or(Termination::Fault(Fault::Corrupt))?;
+        Ok(Some(slice))
+    }
+
+    /// Reserve byte storage for Reply::ArrayBuffer, retrying after
+    /// collection. Fill only with bounded host work and poll the host.
+    pub fn byte_storage(&mut self, size: usize) -> Result<td_alloc::BudgetVec<u8>, BindingError> {
+        if size > crate::heap::binary::MAX_BUFFER {
+            return Err(BindingError::Range("Invalid buffer length"));
+        }
+        self.heap.safepoint()?;
+        Ok(self
+            .heap
+            .retry(|heap| Ok(td_alloc::BudgetVec::with_capacity(heap.budget(), size)?))?)
+    }
+
+    /// Allocate UTF-8 scratch for Reply::Text, retrying after collection.
+    pub fn text_storage(&mut self, size: usize) -> Result<td_alloc::BudgetString, BindingError> {
+        if size > 3 * crate::MAX_STRING {
+            return Err(BindingError::Range("Invalid string length"));
+        }
+        self.heap.safepoint()?;
+        Ok(self
+            .heap
+            .retry(|heap| Ok(td_alloc::BudgetString::with_capacity(heap.budget(), size)?))?)
     }
 
     fn flat(&mut self, index: u32) -> Result<crate::value::StrRef, BindingError> {
@@ -173,6 +231,20 @@ impl Engine {
             Ok(Reply::Text(text)) => {
                 work = work.saturating_add(u32::try_from(text.len()).unwrap_or(u32::MAX));
                 self.host_text(text)
+            }
+            Ok(Reply::ArrayBuffer(bytes)) => {
+                use crate::heap::binary::{Buffer, MAX_BUFFER};
+                if !bytes.budget().ptr_eq(self.heap.budget()) || bytes.capacity() > MAX_BUFFER {
+                    return Err(Termination::Fault(Fault::Bound).into());
+                }
+                work = work.saturating_add(bytes.len() as u32);
+                let proto = self.intr_obj(super::I::ArrayBufferProto)?;
+                let class = Class::ArrayBuffer(Buffer {
+                    bytes: Some(bytes),
+                    max: None,
+                    immutable: false,
+                });
+                Ok(self.heap.alloc_class(Some(proto), class)?.into())
             }
             Ok(Reply::Utf16(units)) => {
                 work = work.saturating_add(u32::try_from(units.len()).unwrap_or(u32::MAX));

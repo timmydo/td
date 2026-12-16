@@ -1448,10 +1448,20 @@ termination and promise job machinery as scripts. The host passes
 numbers and strings directly, without building source. Only trusted
 setup code receives the optional native function that calls
 `Host::binding`. No global name publishes it. The binding reads
-numbers and UTF-16 text without calling script, reports bounded work
-against the slice and returns primitive data or an error. Long host
-operations check cancellation themselves. The host used to resume a
-realm must implement the same bindings for that realm.
+numbers, UTF-16 text and fixed buffer sources without calling script,
+reports bounded work against the slice and returns data or an error.
+Long host operations check cancellation themselves. The host used
+to resume a realm must implement the same bindings for that realm.
+
+`Binding::buffer_source` lends only the visible bytes of an ArrayBuffer,
+typed array or DataView, empty when detached. It refuses resizable
+backings. No borrow spans an allocation safepoint. The host may
+reserve output bytes with `Binding::byte_storage`, which can collect,
+and return a fresh fixed ArrayBuffer with `Reply::ArrayBuffer`.
+The vector moves into the heap. A reply backing charged to another
+budget or past the engine's ArrayBuffer capacity bound is a host
+contract fault. For UTF-8 replies, `Binding::text_storage` reserves
+scratch space with the same collection retry.
 
 An idle host can release the last task's result or uncaught exception
 with `Engine::clear_result` before running another task.

@@ -64,6 +64,37 @@ impl Host for Page {
                 call.collect_weak_keys(1, 2, || Err(Termination::Cancelled))?;
                 Ok(Reply::Undefined)
             }
+            12.0 => {
+                let Some(input) = call.buffer_source(1)? else {
+                    return Ok(Reply::Null);
+                };
+                let mut bytes = call.byte_storage(input.len())?;
+                bytes
+                    .try_extend_from_slice(call.buffer_source(1)?.unwrap())
+                    .unwrap();
+                Ok(Reply::ArrayBuffer(bytes))
+            }
+            13.0 => {
+                let other = td_alloc::Budget::new(1024).unwrap();
+                Ok(Reply::ArrayBuffer(
+                    td_alloc::BudgetVec::new(&other).unwrap(),
+                ))
+            }
+            14.0 => {
+                call.byte_storage(usize::MAX)?;
+                Ok(Reply::Undefined)
+            }
+            15.0 => {
+                let mut bytes = call.byte_storage(0)?;
+                bytes
+                    .try_reserve_exact(crate::heap::binary::MAX_BUFFER + 1)
+                    .unwrap();
+                Ok(Reply::ArrayBuffer(bytes))
+            }
+            16.0 => {
+                call.text_storage(usize::MAX)?;
+                Ok(Reply::Undefined)
+            }
             _ => Err(BindingError::Type("Unknown operation")),
         }
     }
@@ -294,6 +325,65 @@ fn binding_costs_and_abrupt_completion() {
     assert_eq!(
         e.run_callback(&mut p, &cb, &[Argument::Text(&oversize)], 1000),
         Ok(Outcome::Threw)
+    );
+    e.release_callback(cb).unwrap();
+}
+
+#[test]
+fn fixed_buffer_binding_rechecks_after_collection_and_checks_ownership() {
+    let (_, mut e) = engine(Opts {
+        stress: true,
+        verify: true,
+        ..Opts::default()
+    });
+    let mut page = Page::default();
+    let init = br#"((host,op)=>{
+        if(op===13) return host(op);
+        const b=new ArrayBuffer(5);
+        new Uint8Array(b).set([1,2,3,4,5]);
+        const a=new Uint16Array(b,2,1), d=new DataView(b,0,2);
+        const c=host(op,a);
+        if(!(c instanceof ArrayBuffer) || c.resizable || c.immutable) throw 1;
+        new Uint8Array(b).fill(0);
+        if(new Uint8Array(c).join()!=='3,4' || host(op,d).byteLength!==2 ||
+           host(op,new Proxy(b,{}))!==null || host(op,42)!==null) throw 2;
+        b.transfer();
+        if(host(op,b).byteLength || host(op,a).byteLength || host(op,d).byteLength) throw 3;
+        const fixed=c.transferToImmutable();
+        if(new Uint8Array(host(op,fixed)).join()!=='3,4') throw 6;
+        const r=new ArrayBuffer(1,{maxByteLength:2});
+        for(const v of [r,new Uint8Array(r),new DataView(r)]) {
+            try{host(op,v);throw 4}catch(e){if(!(e instanceof TypeError))throw e}
+        }
+        for(const key of [14,16]){
+            try{host(key);throw 5}catch(e){if(!(e instanceof RangeError)) throw e}
+        }
+    })"#;
+    assert_eq!(e.run_script(&mut page, init, u64::MAX), Ok(Outcome::Normal));
+    let cb = e.retain_callback().unwrap().unwrap();
+    let invoke = |e: &mut Engine, p: &mut Page, op| {
+        e.run_callback(p, &cb, &[Argument::Binding, Argument::Number(op)], u64::MAX)
+    };
+    assert_eq!(invoke(&mut e, &mut page, 12.0), Ok(Outcome::Normal));
+    assert_eq!(
+        invoke(&mut e, &mut page, 13.0),
+        Err(Termination::Fault(Fault::Bound))
+    );
+    e.release_callback(cb).unwrap();
+}
+
+#[test]
+fn buffer_reply_rejects_unused_excess_capacity() {
+    let (_, mut e) = engine(Opts::default());
+    let mut page = Page::default();
+    assert_eq!(
+        e.run_script(&mut page, b"host=>host(15)", u64::MAX),
+        Ok(Outcome::Normal)
+    );
+    let cb = e.retain_callback().unwrap().unwrap();
+    assert_eq!(
+        e.run_callback(&mut page, &cb, &[Argument::Binding], u64::MAX),
+        Err(Termination::Fault(Fault::Bound))
     );
     e.release_callback(cb).unwrap();
 }

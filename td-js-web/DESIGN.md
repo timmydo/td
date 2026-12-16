@@ -265,6 +265,40 @@ from timer handles. The current scheduler drains microtasks after
 the batch and has no display refresh signal. Ordinary timer and
 event tasks can still publish independently between frames.
 
+## In-memory Blob and File
+
+The page can construct Blob and File objects from an iterable of
+strings, fixed ArrayBuffers, typed arrays, DataViews and other blobs.
+This implements the in-memory subset of the
+[File API](https://www.w3.org/TR/FileAPI/). There is no file chooser,
+file input access, filesystem lookup, object URL, stream or reader
+binding. A File's name and last modification time are metadata only.
+The default time comes from the host wall clock.
+
+The constructor converts its arguments before snapshotting buffer
+contents. A view contributes only its visible bytes. Detached sources
+supply no bytes and resizable sources throw TypeError. Text uses
+UTF-8 with replacement for lone surrogates. Native line endings
+convert CRLF and CR to LF within each text part. Byte strings stay
+unchanged. Type labels fold to ASCII lowercase. A label containing a
+character outside printable ASCII becomes empty. A byte slice
+returns a Blob with a separate type label.
+
+A private WeakMap keeps the bytes in fixed ArrayBuffers on the script
+heap. Two blobs may share a private snapshot. The binding never gives
+that buffer to page code. The promise methods text(), arrayBuffer()
+and bytes() return a UTF-8 decoding with one leading BOM removed, a
+fresh buffer and a fresh Uint8Array respectively. Work runs in the
+calling task and promise reactions use the engine's job queue.
+
+Each Blob and File holds at most 4 MiB. Each text part, name or
+option string is limited to 4,194,304 UTF-16 units before flattening.
+Exceeding a limit throws RangeError. Temporary copies, joins and reads
+also spend the script budget and an allocation refusal terminates the
+page. UTF-8 decoding first measures the output, including replacement
+characters, and retries the scratch reservation after a collection.
+Host copy and conversion loops check cancellation and deadlines.
+
 ## Document address and link base
 
 `Session::prepare_scripts` and `Session::prepare_module_graph` accept

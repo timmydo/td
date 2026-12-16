@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+mod blob;
 mod dom;
 mod fetch;
 mod geometry;
@@ -114,6 +115,7 @@ impl Page {
             None
         };
         install(&mut engine, &mut env, include_bytes!("url.js"))?;
+        install(&mut engine, &mut env, include_bytes!("blob.js"))?;
         install(&mut engine, &mut env, SETUP)?;
         let dispatch = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
         Ok(Self {

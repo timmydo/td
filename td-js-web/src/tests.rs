@@ -1244,6 +1244,7 @@ fn character_data_and_element_names() {
 
 mod address;
 mod attributes;
+mod blob;
 mod events;
 mod markup;
 mod observers;

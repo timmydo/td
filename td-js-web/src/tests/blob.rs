@@ -1,0 +1,164 @@
+use super::*;
+
+fn reads(js: &str, stress: bool) {
+    let mut p = page("", stress);
+    run(
+        &mut p,
+        &format!("let done=false; (async()=>{{{js}\n;done=true}})()"),
+    );
+    run(&mut p, "if(!done) throw 'blob read failed'");
+}
+
+#[test]
+fn parts_take_byte_snapshots_and_each_read_is_fresh() {
+    reads(
+        r#"
+      const bytes=new Uint8Array([0,65,66,67,68,0]);
+      const b=new Blob([new Uint16Array(bytes.buffer,2,1),
+        new DataView(bytes.buffer,1,2),bytes.subarray(3,5),new Blob(['!'])],
+        {type:'TexT/PLAIN;Charset=UTF-8'});
+      bytes.fill(90);
+      if(b.size!==7 || b.type!=='text/plain;charset=utf-8' || await b.text()!=='BCABCD!') throw 1;
+      const copy=await b.arrayBuffer(), a=new Uint8Array(copy);
+      if(!(copy instanceof ArrayBuffer) || a.join()!=='66,67,65,66,67,68,33') throw 2;
+      a.fill(0);
+      const more=await b.bytes();
+      if(!(more instanceof Uint8Array) || more[0]!==66 || copy===await b.arrayBuffer()) throw 3;
+      if(await new Blob([more.buffer]).text()!=='BCABCD!') throw 4;
+      if(await b.slice(-4,-1,'X/Y').text()!=='BCD' || b.slice(2,1).size ||
+         b.slice().type || b.slice(1,3,'X/Y').type!=='x/y' ||
+         b.slice(0.5,1.5).size!==2 || b.slice(-Infinity,Infinity).size!==b.size) throw 5;
+    "#,
+        false,
+    );
+}
+
+#[test]
+fn utf8_endings_and_file_metadata() {
+    reads(
+        r#"
+      const f=new File(['π\r\nx\ry',new Blob(['\r']),'\ud800'], 'p/\ud801',
+                       {type:'A\nB',lastModified:12.7,endings:'native'});
+      if(!(f instanceof Blob) || !(f instanceof File) || f.name!=='p/�' ||
+         f.lastModified!==12 || f.size!==10 || f.type!=='' || f.slice() instanceof File) throw 1;
+      if(await f.text()!=='π\nx\ny\r�' || await f.slice(1,3).text()!=='�\n') throw 2;
+      if(await new Blob(['\ufeff\ufeffx']).text()!=='\ufeffx') throw 3;
+      if(await new Blob([new Uint8Array([0xe2,0x82,65,0xff])]).text()!=='�A�') throw 4;
+      if(new File([], 'name').lastModified!==0 || new File([], 'f',{lastModified:-3}).lastModified!==-3 ||
+         Object.prototype.toString.call(f)!=='[object File]' ||
+         Object.prototype.toString.call(new Blob())!=='[object Blob]') throw 5;
+      if(await new Blob(['\r\n',3,null,undefined]).text()!=='\r\n3nullundefined') throw 6;
+      for(const value of [NaN,Infinity,-Infinity,-0,2**64]){
+        if(!Object.is(new File([],'f',{lastModified:value}).lastModified,0)) throw 7;
+      }
+      if(new File([],'f',{lastModified:2**63}).lastModified!==-(2**63)) throw 8;
+    "#,
+        false,
+    );
+}
+
+#[test]
+fn conversion_order_receiver_checks_and_bounds() {
+    reads(
+        r#"
+      const source=new Uint8Array([65]), order=[];
+      function *parts(){
+        yield source;
+        yield {toString(){order.push('part');return 'b'}};
+      }
+      const f=new File(parts(), {toString(){order.push('name');return 'file'}},{
+        get endings(){order.push('endings');return 'transparent'},
+        get type(){order.push('type');source[0]=67;return 'X'},
+        get lastModified(){order.push('time');return 4}
+      });
+      if(order.join()!=='part,name,endings,type,time' || await f.text()!=='Cb') throw 1;
+      const detached=new Uint8Array([1]);
+      detached.buffer.transfer();
+      if(new Blob([detached,detached.buffer]).size) throw 2;
+      let count=0;
+      for(const fail of [()=>new Blob(null),()=>new Blob('abc'),()=>new Blob([Symbol()]),
+           ()=>new Blob([],{endings:'bad'}),()=>new File([]),()=>new File(undefined,'name'),
+           ()=>new Blob([new ArrayBuffer(4,{maxByteLength:8})]),
+           ()=>Blob.prototype.slice.call({}),()=>File.prototype.name]) {
+        try{fail()}catch(e){if(e instanceof TypeError)count++}
+      }
+      if(count!==9) throw 3;
+      let failure=Blob.prototype.text.call({});
+      if(!(failure instanceof Promise)) throw 4;
+      try{await failure;throw 5}catch(e){if(!(e instanceof TypeError))throw e}
+      const large=new ArrayBuffer(4*1024*1024);
+      try{new Blob([large,'x']);throw 6}catch(e){if(!(e instanceof RangeError))throw e}
+    "#,
+        false,
+    );
+}
+
+#[test]
+fn snapshots_ignore_shadowed_view_fields_and_changed_prototypes() {
+    reads(
+        r#"
+      const u=new Uint8Array([0,65,0]).subarray(1,2);
+      const trap=()=>{throw 1};
+      for(const key of ['byteLength','byteOffset','buffer','length'])
+        Object.defineProperty(u,key,{get:trap});
+      ArrayBuffer.prototype.slice=Uint8Array.prototype.set=WeakMap.prototype.get=trap;
+      Reflect.apply=String.prototype.toLowerCase=Date.now=trap;
+      const b=new Blob([u,'b'],{type:'TEXT'});
+      if(b.type!=='text' || await b.text()!=='Ab' || await b.slice(1).text()!=='b') throw 2;
+      Array.prototype[Symbol.iterator]=trap;
+      if(new Blob().size || new Blob(undefined).size) throw 3;
+    "#,
+        true,
+    );
+}
+
+#[test]
+fn decode_across_parts_and_polling_windows() {
+    reads(
+        r#"
+        const prefix='a'.repeat(4095), lead=new Uint8Array([240,159]);
+        const b=new Blob([prefix,lead,new Uint8Array([154,128])]);
+        if(await b.text()!==prefix+'🚀' || b.size!==4099) throw 1;
+        const bad=new Uint8Array(8192).fill(128);
+        if(await new Blob([bad]).text()!=='�'.repeat(8192)) throw 2;
+        if(await new Blob([prefix,lead,'a']).text()!==prefix+'�a') throw 3;
+        "#,
+        false,
+    );
+}
+
+#[test]
+fn text_limits_and_expansion() {
+    reads(
+        r#"
+        for(const value of ['x'.repeat((4<<20)+1),'π'.repeat((2<<20)+1)]) {
+            try{new Blob([value]);throw 1}catch(e){if(!(e instanceof RangeError)) throw e}
+        }
+        "#,
+        false,
+    );
+    reads(
+        r#"
+        function blob(){return new Blob([new Uint8Array(4<<20).fill(128)])}
+        const b=blob();
+        function discard(){new ArrayBuffer(11<<20)}
+        discard();
+        const text=await b.text();
+        if(text.length!==(4<<20) || text[0]!=='�' || text.at(-1)!=='�') throw 1;
+        "#,
+        false,
+    );
+}
+
+#[test]
+fn retained_buffers_share_the_page_budget() {
+    let mut p = page("", false);
+    let src = br#"
+      const input = new Uint8Array(1<<20), held=[];
+      for(let i=0;i<40;i++) held.push(new Blob([input]));
+    "#;
+    assert_eq!(
+        p.run_script(&mut Clock::default(), src, u64::MAX),
+        Err(Termination::OutOfMemory)
+    );
+}

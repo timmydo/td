@@ -528,6 +528,9 @@ impl Host for Environment<'_> {
             }
             return Ok(Reply::Text(address));
         }
+        if is(b"blob") {
+            return super::blob::call(self.host, call, &mut dom.scratch);
+        }
         if is(b"url") {
             return super::url::call(self.host, call, &mut dom.scratch);
         }
