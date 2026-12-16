@@ -1124,8 +1124,9 @@ started a redirect determines it. `localStorage` lasts the run and
 is shared across the window's tabs by origin. `sessionStorage` is per
 tab and origin, retained on reload, navigation and parking even when
 the page gives way. Closing a tab revokes its grants. Opening a closed
-tab again starts with empty session storage. IndexedDB shares that origin. In ordinary browsing it
-persists between runs when the cookie jar has a profile. The
+tab again starts with empty session storage. IndexedDB shares that
+origin. In ordinary browsing it persists between runs when the
+cookie jar has a profile. The
 `indexed` table holds at most 128 origin rows in 1 MiB including
 framing. The key is the exact serialized origin. A full table
 refuses the write without evicting another origin. The renderer
@@ -2047,7 +2048,8 @@ or ASCII under the Windows-1252 fallback. A missing or refused source
 or dependency queues an error on the affected script element and its
 inline text never runs. If discovery terminates, the renderer uses
 the ordinary markup fallback before any execution. The script
-budget holds admitted text until the queue runs on the render thread.
+budget holds admitted text until the renderer dispatches the queue
+to the document's site process.
 
 The browser side of a scripting session, including its live
 document, has a 32 MiB child of the page budget inside `PAGES`.

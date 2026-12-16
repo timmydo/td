@@ -15,9 +15,8 @@ limits. "Stages" describes the longer plan.
 
 td-js is an interpreter for the scripted web, written by td in safe
 Rust, so that td-web (td-web/DESIGN.md) can run a page's script without
-any engine td did not write. It complements Firefox, which stays td's
-browser for the scripted web at least until td-web's script is on by
-default ("Process model").
+any engine td did not write. Firefox remains the default desktop browser
+(td-web/DESIGN.md §7).
 
 ## Scope
 
@@ -507,9 +506,9 @@ reference to the buffer, a byte
 offset and either a fixed byte length or a length tracked to the end
 of the buffer. It computes bounds afresh after any coercion.
 
-A page's heap is held to a script child of the page's td-alloc budget
-(td-web/DESIGN.md §10, "Memory"; below, "Memory"): every arena, string,
-overflow vector, table and the mark stack are charged to it.
+Each realm has a child budget under its site process's td-alloc root
+("Memory"). It covers the arenas, strings, overflow vectors, tables
+and mark stack.
 
 ## Collection
 
@@ -1982,10 +1981,9 @@ changes per script queue or task (td-web/DESIGN.md §6).
 ### Storage
 
 `sessionStorage` is per tab and origin, in memory, gone with the tab.
-`localStorage` is per origin and, at first, session-only: kept in
-memory for the run, never written. A later amendment keeps it in the
-profile under a share of its own, as the profile's tables are shared
-(td-web/DESIGN.md §6, "The profile"). Each origin's storage is bounded
+`localStorage` is shared by origin in memory for the run. Only
+committed IndexedDB data persists in the profile under the storage
+grant (td-web/DESIGN.md §6). Each origin's storage is bounded
 (5 MiB of keys and values in UTF-16, as browsers bound it), and all of
 it by a term of the jail's sum ("Memory"). `Ctrl+Shift+Delete` forgets
 every origin's storage with the cookies. While the window is private
@@ -2024,9 +2022,9 @@ connections when the page leaves the foreground or its script stops
 
 ### Fetch
 
-`fetch` and `XMLHttpRequest` go through td-web's fetch threads and its
-fetch service as every request does (td-web/DESIGN.md §4), td-web
-enforcing:
+The following describes the target Fetch and XMLHttpRequest policy
+for td-web's fetch threads and service (td-web/DESIGN.md §4). See
+the end of this section for the implemented subset.
 
 - CORS: a request to another origin sends an `origin`, a non-simple one
   is preceded by its `OPTIONS` preflight, and a response another origin
@@ -2086,7 +2084,7 @@ enforcing:
   `MAX_SUBRESOURCE` (4 MiB). The body a request sends (a string,
   `FormData`, `URLSearchParams` or bytes) is at most `MAX_FORM_BODY`
   (1 MiB), as a form's is (td-web/DESIGN.md §10, "Form controls"),
-  charged until sent to its slot's share of the subresources' bodies
+  charged together with its reply to its slot's share of the bodies
   (`MAX_SUBRESOURCE`, td-web/DESIGN.md §10, "Memory"), so a script's
   uploads add no term to the jail's sum; a longer one fails as a
   network error before anything is sent. A synchronous
@@ -2184,14 +2182,6 @@ landing that builds its part:
 - CSP hash sources name SHA-256 alone; `'sha384-…'` and `'sha512-…'`
   are to count too, so that a hash beside `'unsafe-inline'` makes it
   ignored, as CSP3 has it, rather than failing open.
-- The `web` seccomp list as applications/jail.md and "Process model"
-  describe it differs from td-jail's (`prctl`, `seccomp`, `socketpair`,
-  `prlimit64`, `pidfd_open`, `pidfd_send_signal`); the text and the
-  list are to be made one.
-- A script request's body, held until its reply is read and for a 307
-  or 308 replay, overlaps the reply, so `SCRIPT_SLOTS` uploads can pass
-  the subresources' term; a body-bearing request's reply limit is to
-  take the body's length off.
 
 ## Testing
 
@@ -2272,7 +2262,7 @@ of Rust with their tests; the mutable tree runs beside the first three:
   pages expect (canvas, the File API, workers, media, WebSocket,
   `IndexedDB` and the like), each its own amendment.
 - **Per-site processes**, 10 to 20 thousand ("Process model"),
-  required before script is on by default.
+  in use for both ordinary and private browsing.
 
 ## Departures
 
