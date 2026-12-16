@@ -554,28 +554,28 @@ fn check_mirrors(volume: &Volume, path: &Path, report: &mut Report) -> io::Resul
 }
 
 fn check_devices(volume: &Volume, items: &[ReadItem], report: &mut Report) {
-    let mut extents: Vec<(u64, u64, u64)> = Vec::new();
-    for item in items {
-        match item.key.kind {
-            DEV_EXTENT => {
-                let fields = (get64(&item.data, 16), get64(&item.data, 24));
-                match fields {
-                    (Ok(chunk), Ok(len)) if item.key.objectid == 1 => {
-                        extents.push((item.key.offset, len, chunk))
-                    }
-                    _ => report.error(format!("bad device extent {:?}", item.key)),
-                }
-            }
-            PERSISTENT_ITEM => {}
-            _ => report.error(format!("unexpected device tree item {:?}", item.key)),
+    use td_btrfs_format::ranges::{self, DeviceIssue};
+    let mut issue = |e| match e {
+        DeviceIssue::Invalid(key) => report.error(format!("bad device extent {key:?}")),
+        DeviceIssue::Unexpected(key) => {
+            report.error(format!("unexpected device tree item {key:?}"))
         }
-    }
-    extents.sort();
-    for pair in extents.windows(2) {
-        if let [a, b] = pair {
-            if a.0.saturating_add(a.1) > b.0 {
-                report.error(format!("device extents at {} and {} overlap", a.0, b.0));
-            }
+        DeviceIssue::Overlap(a, b) => {
+            report.error(format!("device extents at {a} and {b} overlap"))
+        }
+        DeviceIssue::Stripes => report.error("device extents do not match the chunks' stripes"),
+        DeviceIssue::Used { recorded, actual } => report.error(format!(
+            "the device records {recorded} bytes used, its extents hold {actual}"
+        )),
+        DeviceIssue::PastEnd => report.error("a device extent ends past the device"),
+        DeviceIssue::Reserved => report.error("a device extent is in the first megabyte"),
+    };
+    let mut extents = Vec::new();
+    for item in items {
+        match ranges::device_extent(item.key, &item.data) {
+            Ok(Some(extent)) => extents.push(extent),
+            Ok(None) => {}
+            Err(e) => issue(e),
         }
     }
     let mut stripes: Vec<(u64, u64, u64)> = volume
@@ -588,31 +588,13 @@ fn check_devices(volume: &Volume, items: &[ReadItem], report: &mut Report) {
                 .map(move |s| (s.offset, chunk.length, chunk.logical))
         })
         .collect();
-    stripes.sort();
-    if stripes != extents {
-        report.error("device extents do not match the chunks' stripes");
-    }
-    let used = extents
-        .iter()
-        .fold(0u64, |a, (_, len, _)| a.saturating_add(*len));
-    if used != volume.sb.dev_bytes_used {
-        report.error(format!(
-            "the device records {} bytes used, its extents hold {used}",
-            volume.sb.dev_bytes_used
-        ));
-    }
-    if extents
-        .iter()
-        .any(|(start, len, _)| start.saturating_add(*len) > volume.sb.dev_total_bytes)
-    {
-        report.error("a device extent ends past the device");
-    }
-    if extents
-        .iter()
-        .any(|(start, _, _)| *start < crate::layout::RESERVED)
-    {
-        report.error("a device extent is in the first megabyte");
-    }
+    ranges::check_device(
+        &mut extents,
+        &mut stripes,
+        volume.sb.dev_bytes_used,
+        volume.sb.dev_total_bytes,
+        issue,
+    );
 }
 
 fn check_free_space(

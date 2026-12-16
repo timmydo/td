@@ -1,5 +1,71 @@
 //! Canonical half-open byte ranges for checking allocation and free space.
+use crate::format::{get64, Key, DEV_EXTENT, PERSISTENT_ITEM};
 use td_std::prelude::*;
+
+/// Physical start, length and the logical chunk owning the stripe.
+pub type DeviceExtent = (u64, u64, u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceIssue {
+    Invalid(Key),
+    Unexpected(Key),
+    Overlap(u64, u64),
+    Stripes,
+    Used { recorded: u64, actual: u64 },
+    PastEnd,
+    Reserved,
+}
+
+pub fn device_extent(key: Key, data: &[u8]) -> Result<Option<DeviceExtent>, DeviceIssue> {
+    match key.kind {
+        DEV_EXTENT => match (get64(data, 16), get64(data, 24)) {
+            (Ok(chunk), Ok(len)) if key.objectid == 1 => Ok(Some((key.offset, len, chunk))),
+            _ => Err(DeviceIssue::Invalid(key)),
+        },
+        PERSISTENT_ITEM => Ok(None),
+        _ => Err(DeviceIssue::Unexpected(key)),
+    }
+}
+
+/// Match the two multisets in place and report all independent inconsistencies.
+pub fn check_device(
+    extents: &mut [DeviceExtent],
+    stripes: &mut [DeviceExtent],
+    recorded: u64,
+    total: u64,
+    mut issue: impl FnMut(DeviceIssue),
+) {
+    extents.sort_unstable();
+    stripes.sort_unstable();
+    for pair in extents.windows(2) {
+        if let [a, b] = pair {
+            if a.0.saturating_add(a.1) > b.0 {
+                issue(DeviceIssue::Overlap(a.0, b.0));
+            }
+        }
+    }
+    if stripes != extents {
+        issue(DeviceIssue::Stripes);
+    }
+    let actual = extents
+        .iter()
+        .fold(0u64, |n, (_, len, _)| n.saturating_add(*len));
+    if recorded != actual {
+        issue(DeviceIssue::Used { recorded, actual });
+    }
+    if extents
+        .iter()
+        .any(|(start, len, _)| start.checked_add(*len).is_none_or(|end| end > total))
+    {
+        issue(DeviceIssue::PastEnd);
+    }
+    if extents
+        .iter()
+        .any(|(start, _, _)| *start < crate::layout::RESERVED)
+    {
+        issue(DeviceIssue::Reserved);
+    }
+}
 
 type Span = (u64, u64);
 
@@ -85,6 +151,57 @@ fn minus(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn device_extents_preserve_multiplicity_and_report_independent_failures() {
+        use DeviceIssue::*;
+        let s = crate::layout::RESERVED;
+        let key = Key::new(1, DEV_EXTENT, s);
+        let data = crate::format::dev_extent(99, 4, &[0; 16]);
+        assert_eq!(device_extent(key, &data), Ok(Some((s, 4, 99))));
+        assert_eq!(device_extent(key, &[]), Err(Invalid(key)));
+        assert_eq!(
+            device_extent(Key::new(1, PERSISTENT_ITEM, 1), &[]),
+            Ok(None)
+        );
+        let mut found = Vec::new();
+        check_device(
+            &mut [(s + 4, 4, 99), (s, 4, 99)],
+            &mut [(s, 4, 99), (s + 4, 4, 99)],
+            8,
+            s + 8,
+            |e| found.push(e),
+        );
+        assert!(found.is_empty());
+        check_device(
+            &mut [(s, 4, 99)],
+            &mut [(s, 4, 99), (s, 4, 99)],
+            4,
+            s + 4,
+            |e| found.push(e),
+        );
+        assert_eq!(found, [Stripes]);
+        found.clear();
+        check_device(
+            &mut [(s, 4, 99), (0, s + 1, 42), (u64::MAX, 1, 99)],
+            &mut [],
+            4,
+            u64::MAX,
+            |e| found.push(e),
+        );
+        assert_eq!(
+            found,
+            [
+                Overlap(0, s),
+                Stripes,
+                Used {
+                    recorded: 4,
+                    actual: s + 6
+                },
+                PastEnd,
+                Reserved
+            ]
+        );
+    }
     fn ranges(mask: u64) -> Ranges {
         let bits: Vec<_> = (0..6)
             .rev()

@@ -14,6 +14,8 @@ It validates the parent generation and item bounds, visits borrowed
 leaf data and streams child pointers with their upper key bounds.
 It checks inline reference lengths,
 including the shared references the checker reports as unsupported.
+Device checks compare the caller's stripe and extent lists in place,
+including duplicate entries, device bounds and used bytes.
 Free space checks merge the caller's ranges in place and stream
 differences to the first missing and extra ranges. The library takes
 heap types from `td-std` and returns typed errors.
