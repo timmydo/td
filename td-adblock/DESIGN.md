@@ -38,12 +38,14 @@ skipped. Otherwise:
 The options read:
 
 - Types: `document`, `subdocument`, `stylesheet`, `image`, `script`,
-  `xmlhttprequest`, `font`, `media` and `other`, each negated with `~`.
+  `xmlhttprequest`, `websocket`, `font`, `media` and `other`, each
+  negated with `~`. Check a WebSocket against the socket URL itself
+  (`wss:`), with the initiating document's URL as its page.
   With none named, a rule applies to every type but `document`, as
   Adblock Plus has it: a navigation is blocked only by a rule naming
   `$document`. Named, it applies to those named less those negated;
   negated alone, to the default less those. `object`,
-  `object-subrequest`, `ping`, `popup`, `websocket` and `webrtc` are
+  `object-subrequest`, `ping`, `popup` and `webrtc` are
   requests td makes none of: named, they add nothing, so a rule naming
   only them is inapplicable and skipped; negated, they change nothing.
 - `third-party` and `~third-party` (below, "Party").
@@ -149,14 +151,14 @@ either file fails it; a pin moves only by the reviewed bump
 `UPDATING.md` gives ("Filter lists"). `pinned::LISTS` is EasyList then
 EasyPrivacy, 3.5 MiB of text in a consumer's binary, and
 `pinned::INDEX_BYTES` (3 MiB) the budget their index is built in:
-111,209 network rules at `RULE_BYTES`, 1.78 MB, measured; the test
+111,214 network rules at `RULE_BYTES`, 1.78 MB, measured; the test
 holds the index within it.
 
 Measured on the development host (`tests/pinned.rs`'s
 `measure_pinned`, release build, under the load of other builds): of
-the 140,030 lines, 109,811 blocking rules and 1,398 exceptions are read,
-12 of them keyed 0, 24,609 element-hiding rules counted, and 30 regular
-expressions, 306 unsupported and 2,819 inapplicable rules (nearly all
+the 140,030 lines, 109,815 blocking rules and 1,399 exceptions are read,
+13 of them keyed 0, 24,609 element-hiding rules counted, and 30 regular
+expressions, 306 unsupported and 2,814 inapplicable rules (nearly all
 `$popup`) skipped. The index is built in 17 to 44 ms. A check of a
 tracker or page URL takes 1.7 to 47 µs. A URL of 4,000 bytes written of
 the lists' most frequent words, joined by `/`, `-`, `.`, `_` or `^`,

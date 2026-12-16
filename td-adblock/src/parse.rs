@@ -21,6 +21,7 @@ pub enum Kind {
     Font,
     Media,
     Other,
+    WebSocket,
 }
 
 impl Kind {
@@ -38,7 +39,8 @@ pub(crate) const DEFAULT: u16 = Kind::Subdocument.bit()
     | Kind::XmlHttpRequest.bit()
     | Kind::Font.bit()
     | Kind::Media.bit()
-    | Kind::Other.bit();
+    | Kind::Other.bit()
+    | Kind::WebSocket.bit();
 
 /// What a line is.
 #[derive(Debug, Eq, PartialEq)]
@@ -52,7 +54,7 @@ pub(crate) enum Line {
     /// Syntax or an option this crate does not read; the rule is skipped.
     Unsupported,
     /// A rule whose type options name only requests td makes none of
-    /// (`$popup`, `$websocket`, ...); the rule is skipped.
+    /// (`$popup`, `$webrtc`, ...); the rule is skipped.
     Inapplicable,
     Network(Rule),
 }
@@ -228,6 +230,7 @@ fn options_of(text: &[u8], at: usize, start: usize, rule: &mut Rule) -> Result<(
             b"image" => Some(Kind::Image),
             b"script" => Some(Kind::Script),
             b"xmlhttprequest" => Some(Kind::XmlHttpRequest),
+            b"websocket" => Some(Kind::WebSocket),
             b"font" => Some(Kind::Font),
             b"media" => Some(Kind::Media),
             b"other" => Some(Kind::Other),
@@ -238,11 +241,9 @@ fn options_of(text: &[u8], at: usize, start: usize, rule: &mut Rule) -> Result<(
             (_, None, Some(kind)) => named |= kind.bit(),
             // Requests td makes none of: named, the rule may apply to
             // nothing td asks; refused, they change nothing.
-            (
-                b"object" | b"object-subrequest" | b"ping" | b"popup" | b"websocket" | b"webrtc",
-                None,
-                None,
-            ) => foreign |= !negated,
+            (b"object" | b"object-subrequest" | b"ping" | b"popup" | b"webrtc", None, None) => {
+                foreign |= !negated
+            }
             (b"third-party", None, None) => rule.third_party = Some(!negated),
             (b"match-case", None, None) if !negated => rule.match_case = true,
             (b"domain", Some(value), None) if !negated && domains(value) => {
@@ -366,6 +367,12 @@ mod tests {
             Kind::Script.bit() | Kind::Stylesheet.bit()
         );
         assert_eq!(rule("/ad.$~image").kinds, DEFAULT & !Kind::Image.bit());
+        assert_eq!(rule("/ad.$websocket").kinds, Kind::WebSocket.bit());
+        assert_eq!(
+            rule("/ad.$~websocket").kinds,
+            DEFAULT & !Kind::WebSocket.bit()
+        );
+        assert_eq!(line(b"/ad.$websocket,~websocket"), Line::Inapplicable);
         assert_eq!(rule("||x.org^$document").kinds, Kind::Document.bit());
         // A request td never makes beside one it does.
         assert_eq!(rule("/ad.$image,object").kinds, Kind::Image.bit());

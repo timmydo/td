@@ -63,6 +63,11 @@ fn the_pinned_lists_block_trackers_and_not_a_page() {
     let page = "https://news.example.org/story";
     for (url, kind, list) in [
         (
+            "wss://news.example.org/ws_client?zone=gen",
+            Kind::WebSocket,
+            "EasyPrivacy",
+        ),
+        (
             "https://www.googletagmanager.com/gtag/js?id=G-1",
             Kind::Script,
             "EasyPrivacy",

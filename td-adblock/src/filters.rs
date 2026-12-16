@@ -591,6 +591,38 @@ mod tests {
     const PAGE: &str = "https://news.example.org/story";
 
     #[test]
+    fn a_socket_uses_its_own_type_and_url() {
+        let f = index(
+            "||example.org^$websocket,~third-party\n@@|wss://news.example.org/live|$websocket\n",
+        );
+        let url = "wss://news.example.org/track";
+        assert!(blocked(&f, url, PAGE, Kind::WebSocket));
+        assert!(!blocked(
+            &f,
+            "wss://news.example.org/live",
+            PAGE,
+            Kind::WebSocket
+        ));
+        assert!(!blocked(
+            &f,
+            "https://news.example.org/track",
+            PAGE,
+            Kind::XmlHttpRequest
+        ));
+        assert!(!blocked(&f, url, "https://other.net/", Kind::WebSocket));
+        assert!(blocked(&index("/track"), url, PAGE, Kind::WebSocket));
+        let all = index("$websocket,domain=example.org");
+        assert!(blocked(&all, url, PAGE, Kind::WebSocket));
+        assert!(!blocked(&all, url, "https://other.net/", Kind::WebSocket));
+        assert!(!blocked(
+            &index("/track$~websocket"),
+            url,
+            PAGE,
+            Kind::WebSocket
+        ));
+    }
+
+    #[test]
     fn a_host_rule_blocks_its_host_and_hosts_under_it() {
         let f = index("||ads.example.com^\n");
         assert!(blocked(
