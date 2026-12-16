@@ -870,7 +870,7 @@ supplies the picture, model, key, provider policy and spending account.
 
 On td, Super+A starts recording on the physical seat. Focus td-desktop
 to direct the prompt to the remote machine. Speak for up to 11.5 seconds.
-Enter submits the recording. Typing or Ctrl+P switches to text and drops
+Enter submits the recording. Typing switches to text and drops
 the clip. Escape cancels. Recording failures leave text available.
 
 The viewer's td-agent sends cumulative audio to its configured provider
@@ -890,8 +890,8 @@ The same compositor render works across native and foreign clients.
 For example, tile td-mail beside td-news and ask which claims in the
 message the article supports. Include Firefox to compare the visible
 page. To turn the discussion into a Codex prompt, press Tab, bring
-Codex CLI into view in td-term and resume. Ctrl+P fills an empty
-question. Add any constraints and press Enter to ask for a draft.
+Codex CLI into view in td-term and resume. Ask for a draft of the next Codex
+prompt, include any constraints and press Enter.
 Ctrl+T after the answer opens a local editor over the desktop.
 Use Left, Right, Backspace and Delete to revise the text. Tab cycles
 the outline among visible windows identifying themselves as td-term.

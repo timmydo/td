@@ -90,8 +90,8 @@ if they share the current one with other windows. Backspace or a mouse
 press cancels pending work. Tab cancels and pauses. Apps already started can still
 open. See td-agent/DESIGN.md for the supported layouts.
 
-For Codex CLI in a visible remote td-term, Ctrl+P fills an empty
-question with a request for the next prompt. Enter sends the question.
+For Codex CLI in a visible remote td-term, ask for the next prompt
+in your own words and press Enter.
 Ctrl+T opens the completed answer for editing. Tab cycles the outlined
 terminals. Check the window and draft, then use Ctrl+C to copy the
 draft on the host, focus the selected tile and pause. Release Ctrl

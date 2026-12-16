@@ -3645,7 +3645,6 @@ pub(crate) fn prompt_action(code: u16, shift: bool, control: bool) -> Option<Scr
     if control {
         return match code {
             KEY_C => Some(ScreenshotAction::CopyAnswer),
-            KEY_P => Some(ScreenshotAction::CodexPrompt),
             KEY_T => Some(ScreenshotAction::Review),
             _ => None,
         };
@@ -9804,8 +9803,10 @@ mod tests {
             ..KeyBindings::default()
         };
         press(&mut bindings, KEY_LEFTCTRL);
+        let ignored = bindings.feed(key(KEY_P, KEY_PRESS));
+        assert!(ignored.screenshot.is_none() && ignored.forward.is_none());
+        assert!(bindings.feed(key(KEY_P, KEY_RELEASE)).forward.is_none());
         for (code, action) in [
-            (KEY_P, ScreenshotAction::CodexPrompt),
             (KEY_T, ScreenshotAction::Review),
             (KEY_C, ScreenshotAction::CopyAnswer),
         ] {

@@ -7437,10 +7437,9 @@ impl Runtime {
                     p.finish(b"Recording discarded.");
                     return Ok(());
                 }
-                ScreenshotAction::Tab
-                | ScreenshotAction::Pause
-                | ScreenshotAction::CodexPrompt
-                | ScreenshotAction::Type(_) => p.finish(&[]),
+                ScreenshotAction::Tab | ScreenshotAction::Pause | ScreenshotAction::Type(_) => {
+                    p.finish(&[])
+                }
                 _ => return Ok(()),
             }
         }
@@ -7881,7 +7880,6 @@ impl Runtime {
             | ScreenshotAction::PointerPress
             | ScreenshotAction::Tab
             | ScreenshotAction::Review
-            | ScreenshotAction::CodexPrompt
             | ScreenshotAction::Left
             | ScreenshotAction::Right
             | ScreenshotAction::Delete
@@ -12127,7 +12125,7 @@ mod tests {
         let (mut rt, _) = recorded(false);
         let queue = app_launcher(&mut rt);
         app_window(&mut rt, 1, "td-desktop");
-        for action in [Ask, Type(b'x'), CodexPrompt, Submit] {
+        for action in [Ask, Type(b'x'), Submit] {
             rt.screenshot(action).unwrap();
         }
         let p = rt.prompt_mut().unwrap();
@@ -13573,7 +13571,9 @@ mod tests {
             rt.scene.set_app_id(key, app);
         }
         rt.control_focus(mail).unwrap();
-        for action in [Ask, CodexPrompt, Type(b'X'), CodexPrompt] {
+        let request = b"Suggest the next prompt for Codex CLI.";
+        assert!(rt.screenshot(Ask).unwrap());
+        for action in request.iter().copied().map(Type) {
             assert!(rt.screenshot(action).unwrap());
         }
         assert!(queue.program().is_none());
@@ -13584,7 +13584,7 @@ mod tests {
         let text = std::str::from_utf8(&question)
             .unwrap()
             .trim_end_matches('\0');
-        assert!(text.contains("Codex CLI") && text.ends_with('X'));
+        assert_eq!(text.as_bytes(), request);
         assert!(context.contains("td-mail") && context.contains("td-term"));
         rt.preview_agent(id, b"partial").unwrap();
         rt.screenshot(Review).unwrap();
@@ -13861,7 +13861,9 @@ mod tests {
         };
         chord(&mut rt, &[65]);
         chord(&mut rt, &[29, 25]);
-        assert_ne!(rt.prompt_mut().unwrap().question[0], 0);
+        assert_eq!(rt.prompt_mut().unwrap().question[0], 0);
+        chord(&mut rt, &[25]);
+        assert_eq!(rt.prompt_mut().unwrap().question[0], b'p');
         rt.prompt_mut().unwrap().complete(b"test");
         chord(&mut rt, &[29, 20]);
         chord(&mut rt, &[31]);

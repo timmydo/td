@@ -39,7 +39,6 @@ pub enum ScreenshotAction {
     Ask,
     Pause,
     Tab,
-    CodexPrompt,
     Review,
     Left,
     Right,
@@ -123,9 +122,6 @@ pub(crate) struct Job {
     /// if it is still the selection when the picture is ready.
     pub replaces: Option<crate::runtime::DataSourceIdentity>,
 }
-
-const CODEX: &[u8] = b"Use our discussion and visible windows, including Codex output. \
-    Write only the next prompt for Codex CLI as one plain line for review. ";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PromptTile {
@@ -771,11 +767,6 @@ impl Prompt {
         }
         let n = self.question.iter().take_while(|b| **b != 0).count();
         match action {
-            ScreenshotAction::CodexPrompt if n == 0 => {
-                if let Some(dest) = self.question.get_mut(..CODEX.len()) {
-                    dest.copy_from_slice(CODEX);
-                }
-            }
             ScreenshotAction::Type(byte) if (32..127).contains(&byte) => {
                 if let Some(next) = self.question.get_mut(n) {
                     *next = byte;
@@ -978,11 +969,7 @@ impl Prompt {
                 "Provider captions on   Enter sends audio   Type for text",
                 accent,
             );
-            line(
-                2,
-                "Ctrl+P suggest a Codex prompt   Esc discard   Desktop tools enabled",
-                accent,
-            );
+            line(2, "Esc discard   Desktop tools enabled", accent);
             for (row, chunk) in words.chunks(columns).enumerate() {
                 line(
                     row + 3,
@@ -1072,8 +1059,8 @@ impl Prompt {
                 None if changed == Some(true) => "Window pixels changed   Tab pause   Esc end",
                 None if changed == Some(false) => "No visual change detected   Tab pause   Esc end",
                 None if !question.is_empty() => "Enter send   Tab pause   Esc end",
-                None if self.success => "Ctrl+T review   Ctrl+C copy   Ctrl+P suggest Codex prompt",
-                None => "Ctrl+P suggest next Codex prompt   Tab pause   Esc",
+                None if self.success => "Ctrl+T review   Ctrl+C copy   Tab pause   Esc end",
+                None => "Tab pause   Esc end",
             },
             [0x98, 0xa8, 0xb8, 0],
         );

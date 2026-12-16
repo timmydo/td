@@ -743,7 +743,7 @@ exchanges. A viewer attaching clears a paused local session.
 
 Super+A starts a microphone clip on opening an empty local prompt.
 The card identifies the destination. Enter submits the original audio.
-Typing or Ctrl+P cancels it and switches to text. Escape, a pointer
+Typing cancels it and switches to text. Escape, a pointer
 press, Backspace or pausing discards it. The worker stops just before
 12 seconds and holds the clip for Enter for up to another minute.
 Closing cancels the worker. Every two seconds an audible block can
@@ -772,9 +772,7 @@ and receive requests directed there. The remote seat accepts
 the bounded request on its ordinary desktop connection and never opens a
 microphone (REMOTE-DESKTOP.md).
 
-Ctrl+P fills an empty question with a request for the next Codex
-prompt. It takes the same Enter and allows the same tools as a typed
-question. Ctrl+T after a successful answer opens
+Ctrl+T after a successful answer opens
 a separate editable copy of its displayed bytes. Left, Right,
 Backspace, Delete and printable input edit that copy within 512 bytes.
 Enter does nothing in review. Ctrl+T discards the edits and returns
