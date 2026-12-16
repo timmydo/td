@@ -158,8 +158,10 @@ Only the callback for a timely signalled job may draw trusted content
 on the slot and queue it. A refused flip leaves the front unchanged.
 A definite refusal before submission also permits retry. A queued
 flip holds both slots until completion or a blocking recovery modeset.
-Even CPU fallback must respect KMS serialization. Call `cpu_modeset`
-only after confirmed displacement onto independent CPU storage.
+Even CPU fallback must respect KMS serialization. Call `cpu_presented`
+only after confirmed displacement onto independent CPU storage by
+a blocking modeset or a matching primary flip. A cursor-only commit
+never displaces the primary.
 
 Reset status takes precedence over a fence signal. Any reset requires
 a whole repaint. After an innocent reset, retain even a submission

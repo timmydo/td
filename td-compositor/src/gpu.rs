@@ -277,8 +277,8 @@ impl<const N: usize> Composition<N> {
     pub fn flipped(&mut self, job: Job) -> bool {
         self.frames.flipped(job)
     }
-    pub fn cpu_modeset(&mut self) {
-        self.frames.cpu_modeset();
+    pub fn cpu_presented(&mut self) {
+        self.frames.cpu_presented();
     }
     pub fn reset(&mut self, cause: Reset) -> Action {
         self.repairs.invalidate_all();
@@ -352,8 +352,8 @@ impl<const N: usize> Output<N> {
     pub fn flipped(&mut self, job: Job) -> bool {
         self.composition.flipped(job)
     }
-    pub fn cpu_modeset(&mut self) {
-        self.composition.cpu_modeset();
+    pub fn cpu_presented(&mut self) {
+        self.composition.cpu_presented();
     }
     pub fn reset(&mut self, cause: Reset) -> Action {
         self.composition.reset(cause)
@@ -650,7 +650,7 @@ mod tests {
         );
         drop(s);
         assert_eq!(Arc::strong_count(&token), 2);
-        c.cpu_modeset();
+        c.cpu_presented();
         assert_eq!(c.reset(Reset::Innocent), Action::Disabled);
         assert_eq!(c.disable(), Action::Disabled);
         assert_eq!(Arc::strong_count(&token), 2);
@@ -929,7 +929,7 @@ mod tests {
                 },
             )
             .unwrap();
-        output.cpu_modeset();
+        output.cpu_presented();
         let Action::Recover(token) = output.reset(Reset::Innocent) else {
             panic!()
         };

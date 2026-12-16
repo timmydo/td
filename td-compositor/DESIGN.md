@@ -6716,6 +6716,29 @@ device mappings and private staging storage for the same duration.
 Polling cannot prevent a subsequent client write or implicit wait.
 Live imports still require a bounded submission path.
 
+The host display test routes signalled compute jobs through the same
+single KMS queue, cursor handling and frame cookies as CPU commits.
+Its recording CRTC uses two private framebuffer IDs. Only the owning
+compute output can retire a matching flip. The CPU shadows are invalid
+while a compute frame is on glass. A fallback paints the entire CPU
+frame and supersedes any outstanding compute result, even if that
+result signals after the CPU flip retires.
+
+On a compute commit error the test disables compute and returns
+the reserved cookie, even with a staged cursor. It never retries that
+commit without the image. A blocking modeset onto a fresh dumb buffer with the
+cursor hidden displaces an uncertain or stalled compute flip. A failed
+modeset can have changed scanout before readback failed. Keep the
+replacement immutable across retries and reject stale completions.
+If a reset invalidates the replacement, finish the displacement with
+the cursor hidden and force a full repaint before exposing a shadow.
+Reset retirement and resource recreation remain separate requirements.
+Cursor changes travel with primary commits while a compute frame is
+on glass in this test. Independent cursor flips over a compute primary
+still need a way to restore that primary on watchdog recovery.
+Compute framebuffer registration and submission stay out of the live
+display path.
+
 ### Offscreen GPU diagnostic
 
 `td-compositor gpu-selftest` is an alias for `td-ctl gpu-selftest`.

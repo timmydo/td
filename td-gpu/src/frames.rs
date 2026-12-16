@@ -207,8 +207,8 @@ impl Frames {
         true
     }
 
-    /// Only after a blocking modeset onto independent CPU storage.
-    pub fn cpu_modeset(&mut self) {
+    /// Only after a blocking modeset or confirmed primary flip onto independent CPU storage.
+    pub fn cpu_presented(&mut self) {
         self.front = None;
         match self.state {
             State::Flipping(_) => self.state = State::Idle,
@@ -315,7 +315,7 @@ mod tests {
         queue(&mut f, third);
         assert!(!f.flipped(first));
         blocked(&mut f);
-        f.cpu_modeset();
+        f.cpu_presented();
         assert!(!f.flipped(third));
         assert_eq!(start(&mut f).slot(), Slot::First);
     }
@@ -334,7 +334,7 @@ mod tests {
         let job = start(&mut f);
         assert_eq!(f.poll(job, Poll::Signalled, true, no_queue), Action::Cpu);
         let job = start(&mut f);
-        f.cpu_modeset();
+        f.cpu_presented();
         blocked(&mut f);
         assert_eq!(
             f.poll(job, Poll::Signalled, false, no_queue),
@@ -421,7 +421,7 @@ mod tests {
         ] {
             let mut f = Frames::default();
             assert_eq!(f.submit(|_| result), Err(Action::Disabled));
-            f.cpu_modeset();
+            f.cpu_presented();
             assert_eq!(f.reset(Reset::Innocent), Action::Disabled);
             blocked(&mut f);
         }

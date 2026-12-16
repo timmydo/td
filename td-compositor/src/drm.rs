@@ -2014,8 +2014,29 @@ pub struct SwapChain<C, M> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Queued {
     frame: FrameId,
-    buffer: usize,
+    buffer: Primary,
     cursor: CursorState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Primary {
+    Cpu(usize),
+    #[cfg(test)]
+    Compute(td_gpu::frames::Job),
+    #[cfg(test)]
+    Replacing(usize),
+}
+
+impl Primary {
+    fn cpu(self) -> Result<usize, String> {
+        match self {
+            Self::Cpu(index) => Ok(index),
+            #[cfg(test)]
+            Self::Compute(_) | Self::Replacing(_) => {
+                Err("compute flip requires its owning output".into())
+            }
+        }
+    }
 }
 
 /// The KMS backend as `run --card` builds it.
@@ -2210,14 +2231,19 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
     /// `frame`. Answers what the cursor plane will show once it lands, or
     /// `None` when nothing was queued.
     ///
-    /// A refused commit that carried an image or a move is retried once as
+    /// A CPU commit refused with an image or a move is retried once as
     /// the frame alone, so the plane never holds a frame back. A refused
     /// clear is not: a frame never goes out without the clear staged before
     /// it, which is what keeps a private screen's frame from reaching the
     /// glass under a client's cursor image. The paint stays owed instead,
     /// and once an abandoned plane's last clear has been refused too, frames
     /// go without it.
-    fn queue(&mut self, fb_id: Option<u32>, frame: FrameId) -> Result<Option<CursorState>, String> {
+    fn queue(
+        &mut self,
+        fb_id: Option<u32>,
+        frame: FrameId,
+        retry_image: bool,
+    ) -> Result<Option<CursorState>, String> {
         let glass = self.cursor_glass();
         let change = self.cursor_change();
         match self.crtc.flip(fb_id, change, frame.cookie()) {
@@ -2236,6 +2262,9 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
                     Err(refused("clear the cursor plane", failure))
                 }
                 Some(CursorState::Shown { .. }) => {
+                    if !retry_image {
+                        return Err(refused("queue compute with cursor", failure));
+                    }
                     self.cursor_refused(failure);
                     if fb_id.is_none() {
                         return Ok(None);
@@ -2247,6 +2276,28 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
                 }
             },
         }
+    }
+
+    /// One cookie space for every primary and cursor-only commit.
+    fn enqueue(
+        &mut self,
+        primary: Option<u32>,
+        buffer: Primary,
+    ) -> Result<Option<FrameId>, String> {
+        if self.queued.is_some() || self.dark {
+            return Err("cannot flip a busy or sleeping display".into());
+        }
+        let frame = self.next;
+        let Some(cursor) = self.queue(primary, frame, matches!(buffer, Primary::Cpu(_)))? else {
+            return Ok(None);
+        };
+        self.next = frame.next();
+        self.queued = Some(Queued {
+            frame,
+            buffer,
+            cursor,
+        });
+        Ok(Some(frame))
     }
 
     /// Modeset onto `fb_id` with `cursor` on the cursor plane, answering
@@ -2431,20 +2482,13 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
             self.shown = true;
             return Ok(Submission::Presented);
         }
-        let frame = self.next;
         // A frame identical to the one on glass names no primary
         // framebuffer: only its cursor change is committed.
         let primary = (!settled).then_some(fb_id);
-        let Some(cursor) = self.queue(primary, frame)? else {
+        let Some(frame) = self.enqueue(primary, Primary::Cpu(target))? else {
             return Ok(Submission::Presented);
         };
         self.force = false;
-        self.next = frame.next();
-        self.queued = Some(Queued {
-            frame,
-            buffer: target,
-            cursor,
-        });
         Ok(Submission::Queued(frame))
     }
 
@@ -2471,8 +2515,8 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
 
     fn frame_presented(&mut self, frame: FrameId) -> Result<(), String> {
         let queued = self.queued_for(frame)?;
+        self.front = queued.buffer.cpu()?;
         self.queued = None;
-        self.front = queued.buffer;
         self.shown = self.buffers.get(self.front).is_some_and(|slot| !slot.stale);
         if let Some(images) = self.cursor.as_mut() {
             images.glass = queued.cursor;
@@ -2486,12 +2530,10 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
     /// the caller to try again or give up on.
     fn recover_stalled_frame(&mut self, frame: FrameId) -> Result<(), String> {
         let queued = self.queued_for(frame)?;
-        let fb_id = self.fb_id(queued.buffer)?;
+        let buffer = queued.buffer.cpu()?;
+        let fb_id = self.fb_id(buffer)?;
         self.shown = false;
-        let valid = self
-            .buffers
-            .get(queued.buffer)
-            .is_some_and(|slot| !slot.stale);
+        let valid = self.buffers.get(buffer).is_some_and(|slot| !slot.stale);
         let cursor = self.set_with_cursor(
             fb_id,
             if valid {
@@ -2501,7 +2543,7 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
             },
         )?;
         self.queued = None;
-        self.front = queued.buffer;
+        self.front = buffer;
         self.shown = valid;
         if let Some(images) = self.cursor.as_mut() {
             images.glass = cursor;
@@ -2588,15 +2630,7 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
             return None;
         }
         self.cursor_change()?;
-        let frame = self.next;
-        let cursor = self.queue(None, frame).ok()??;
-        self.next = frame.next();
-        self.queued = Some(Queued {
-            frame,
-            buffer: self.front,
-            cursor,
-        });
-        Some(frame)
+        self.enqueue(None, Primary::Cpu(self.front)).ok()?
     }
 
     fn take_cursor_fault(&mut self) -> Option<CursorFault> {
@@ -3401,6 +3435,442 @@ pub(crate) mod testing {
         /// The frame last rendered, before any copy.
         pub fn frame(&self) -> &[u8] {
             &self.frame
+        }
+    }
+}
+
+/// Host integration only. The owner keeps both framebuffer registrations
+/// and the corresponding compute mappings alive for the whole session.
+#[cfg(test)]
+mod compute {
+    use super::*;
+    use crate::gpu::{Client, Output as ComputeOutput, Scratch};
+    use td_gpu::frames::{Action, Failure, Flip, Job, Poll, Slot as ComputeSlot};
+
+    struct Display<C, M, const N: usize> {
+        chain: SwapChain<C, M>,
+        compute: ComputeOutput<N>,
+        eligible: Option<Job>,
+        first: u32,
+        second: u32,
+    }
+
+    impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static, const N: usize> Display<C, M, N> {
+        fn render(
+            &mut self,
+            clients: &[Client<'_>],
+            scratch: Scratch<'_>,
+            send: impl FnOnce(ComputeSlot, &[u32]) -> Result<u64, Failure>,
+        ) -> Result<Job, Action> {
+            if self.chain.dark || self.chain.unfolded || self.chain.queued.is_some() {
+                return Err(Action::Ignore);
+            }
+            let job = self.compute.render(clients, scratch, send)?;
+            self.eligible = Some(job);
+            Ok(job)
+        }
+
+        fn fallback(&mut self, paint: impl FnOnce(FrameTarget<'_>)) -> Result<Submission, String> {
+            if self.chain.queued.is_some() {
+                return Err("a display commit is pending".into());
+            }
+            // An older completion cannot replace this paint even if it
+            // arrives after the CPU flip has already retired.
+            self.eligible = None;
+            self.compute.record(Damage::Whole);
+            paint(self.chain.begin_frame(Damage::Whole)?);
+            let submission = self.chain.present()?;
+            // Damage::Whole cannot settle without changing the primary.
+            if submission == Submission::Presented {
+                self.compute.cpu_presented();
+            }
+            Ok(submission)
+        }
+
+        fn poll(
+            &mut self,
+            job: Job,
+            poll: Poll,
+            late: bool,
+            draw: impl FnOnce(ComputeSlot) -> Result<DamageRegion, Failure>,
+        ) -> (Action, Option<FrameId>) {
+            let chain = &mut self.chain;
+            let missed = late || self.eligible != Some(job);
+            let mut pending = None;
+            let action = self.compute.poll(job, poll, missed, |slot| {
+                if chain.queued.is_some() || chain.dark || chain.unfolded {
+                    return Err(Failure::Refused);
+                }
+                let fb = match slot {
+                    ComputeSlot::First => self.first,
+                    ComputeSlot::Second => self.second,
+                };
+                let touched = draw(slot)?;
+                let primary = Primary::Compute(job);
+                let cursor = chain
+                    .cursor_change()
+                    .unwrap_or_else(|| chain.cursor_glass());
+                match chain.enqueue(Some(fb), primary) {
+                    Ok(Some(frame)) => {
+                        pending = Some(frame);
+                        Ok((Flip::Queued, touched))
+                    }
+                    Ok(None) => Err(Failure::Refused),
+                    Err(_) => {
+                        // The queue error has lost its errno. Reserve the cookie
+                        // and require blocking displacement before CPU reuse.
+                        let frame = chain.next;
+                        chain.next = frame.next();
+                        pending = Some(frame);
+                        chain.queued = Some(Queued {
+                            frame,
+                            buffer: primary,
+                            cursor,
+                        });
+                        Err(Failure::Uncertain)
+                    }
+                }
+            });
+            (action, pending)
+        }
+
+        fn complete(&mut self, frame: FrameId) -> Result<(), String> {
+            let chain = &mut self.chain;
+            let queued = chain.queued_for(frame)?;
+            match queued.buffer {
+                Primary::Cpu(index) => {
+                    let changed_primary = index != chain.front;
+                    chain.frame_presented(frame)?;
+                    if changed_primary {
+                        self.compute.cpu_presented();
+                    }
+                    return Ok(());
+                }
+                Primary::Compute(job) if self.compute.flipped(job) => {}
+                _ => return Err("compute flip is no longer eligible".into()),
+            }
+            chain.queued = None;
+            if let Some(images) = chain.cursor.as_mut() {
+                images.glass = queued.cursor;
+            }
+            // Neither dumb shadow describes this frame. Do not let an
+            // identical CPU frame skip the next primary commit.
+            chain.shown = false;
+            chain.force = true;
+            for buffer in &mut chain.buffers {
+                buffer.stale = true;
+            }
+            Ok(())
+        }
+
+        /// Replace a stalled or reset compute flip with a fresh CPU frame.
+        /// A failed readback can mean the modeset took. Freeze the replacement
+        /// before issuing it and retry just the modeset, never the paint.
+        fn displace(
+            &mut self,
+            frame: FrameId,
+            paint: impl FnOnce(FrameTarget<'_>),
+        ) -> Result<(), String> {
+            let chain = &mut self.chain;
+            let queued = chain.queued_for(frame)?;
+            let back = match queued.buffer {
+                Primary::Cpu(_) => return Err("CPU flip has its own recovery".into()),
+                Primary::Replacing(index) => index,
+                Primary::Compute(_) => {
+                    self.compute.record(Damage::Whole);
+                    chain.hide_cursor();
+                    paint(chain.begin_frame(Damage::Whole)?);
+                    let back = chain.copy_to_back()?;
+                    chain.queued = Some(Queued {
+                        buffer: Primary::Replacing(back),
+                        ..queued
+                    });
+                    back
+                }
+            };
+            let fb = chain.fb_id(back)?;
+            chain.set_with_cursor(fb, CursorState::Hidden)?;
+            self.compute.cpu_presented();
+            chain.queued = None;
+            chain.front = back;
+            chain.shown = chain.buffers.get(back).is_some_and(|slot| !slot.stale);
+            chain.force = !chain.shown;
+            chain.unfolded = false;
+            if let Some(images) = chain.cursor.as_mut() {
+                images.glass = CursorState::Hidden;
+            }
+            Ok(())
+        }
+    }
+
+    mod tests {
+        use super::super::testing::{
+            chain_with_cursor, CrtcCall, CrtcLog, RecordingCrtc, TestMemory,
+        };
+        use super::*;
+        use std::sync::{Arc, Mutex};
+        use td_gpu::{
+            frames::Reset,
+            scene::{Scene, Step},
+            Chip, Target,
+        };
+
+        type Screen = Display<RecordingCrtc, TestMemory, 0>;
+        fn screen() -> (Screen, Arc<Mutex<CrtcLog>>) {
+            let (chain, log) = chain_with_cursor(64, 32, 4);
+            let output = Target {
+                base: 65536,
+                bytes: 8192,
+                pitch: 256,
+                width: 64,
+                height: 32,
+            };
+            let compute = ComputeOutput::new(
+                Scene {
+                    chip: Chip::Gfx1103,
+                    programs: 4096,
+                    output,
+                    background: [1, 2, 3],
+                },
+                Target {
+                    base: 131072,
+                    ..output
+                },
+            )
+            .unwrap();
+            (
+                Display {
+                    chain,
+                    compute,
+                    eligible: None,
+                    first: 61,
+                    second: 62,
+                },
+                log,
+            )
+        }
+
+        fn send(display: &mut Screen) -> Result<Job, Action> {
+            display.compute.record(Damage::Whole);
+            display.render(
+                &[],
+                Scratch {
+                    layers: &mut [],
+                    steps: &mut [Step::Unused],
+                    commands: &mut [0; 64],
+                },
+                |_, words| {
+                    assert_eq!(words.len(), 64);
+                    Ok(9)
+                },
+            )
+        }
+
+        fn no_draw(_: ComputeSlot) -> Result<DamageRegion, Failure> {
+            panic!()
+        }
+
+        fn queue(display: &mut Screen, job: Job) -> FrameId {
+            let (action, id) =
+                display.poll(job, Poll::Signalled, false, |_| Ok(DamageRegion::default()));
+            assert_eq!(action, Action::Display(Flip::Queued));
+            id.unwrap()
+        }
+
+        fn stage_cursor(display: &mut Screen) {
+            let cursor = CursorImage {
+                pixels: &[255; 4],
+                width: 1,
+                height: 1,
+                opaque: true,
+                hotspot: (0, 0),
+            };
+            display.chain.show_cursor(cursor, (2, 3)).unwrap();
+        }
+
+        #[test]
+        fn flip_cookie_and_slot_retire_together_before_cpu_fallback() {
+            let (mut display, log) = screen();
+            stage_cursor(&mut display);
+            let job = send(&mut display).unwrap();
+            assert_eq!(
+                display.poll(job, Poll::Busy, false, no_draw),
+                (Action::Wait, None)
+            );
+            let (action, id) = display.poll(job, Poll::Signalled, false, |slot| {
+                assert_eq!(slot, ComputeSlot::First);
+                assert!(log.lock().unwrap().calls.is_empty());
+                Ok(DamageRegion::default())
+            });
+            assert_eq!(action, Action::Display(Flip::Queued));
+            let first = id.unwrap();
+            assert_eq!(first, FIRST_FLIP);
+            assert!(matches!(log.lock().unwrap().calls.as_slice(),
+                [CrtcCall::Flip{fb_id:Some(61),cursor:Some(CursorState::Shown{..}),cookie}] if *cookie==first.cookie()));
+            assert!(display.chain.sleep_display().is_err());
+            assert!(display.chain.present().is_err());
+            assert!(display.chain.frame_presented(first).is_err());
+            assert!(display.chain.recover_stalled_frame(first).is_err());
+            assert!(display.complete(first.next()).is_err());
+            assert_eq!(send(&mut display), Err(Action::Ignore));
+            display.complete(first).unwrap();
+            assert!(display.chain.cursor_settled());
+            assert!(display.chain.completed().is_none());
+            let next = send(&mut display).unwrap();
+            assert_eq!(next.slot(), ComputeSlot::Second);
+            let second = queue(&mut display, next);
+            assert_eq!(second, first.next());
+            assert!(display.complete(first).is_err());
+            display.complete(second).unwrap();
+            let job = send(&mut display).unwrap();
+            // Even identical CPU bytes need a primary commit after compute.
+            let Submission::Queued(fallback) =
+                display.fallback(|frame| frame.pixels.fill(0)).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(fallback, second.next());
+            assert_eq!(send(&mut display), Err(Action::Ignore));
+            display.complete(fallback).unwrap();
+            assert_eq!(
+                display.poll(job, Poll::Signalled, false, no_draw),
+                (Action::Retired, None)
+            );
+            assert!(display.chain.completed().is_some());
+            assert!(matches!(log.lock().unwrap().calls.as_slice(),[
+                _,CrtcCall::Flip{fb_id:Some(62),..},CrtcCall::Flip{fb_id:Some(42),cookie,..}
+            ] if *cookie==fallback.cookie()));
+            assert_eq!(send(&mut display).unwrap().slot(), ComputeSlot::First);
+        }
+
+        #[test]
+        fn reset_and_failed_displacement_keep_the_replacement_immutable() {
+            for again in [false, true] {
+                let (mut display, log) = screen();
+                let job = send(&mut display).unwrap();
+                let id = queue(&mut display, job);
+                let Action::Recover(mut token) = display.compute.reset(Reset::Innocent) else {
+                    panic!()
+                };
+                assert!(display.complete(id).is_err());
+                log.lock().unwrap().fail_next_set = true;
+                assert!(display.displace(id, |frame| frame.pixels.fill(7)).is_err());
+                assert!(display.chain.completed().is_none());
+                assert!(display.complete(id).is_err());
+                assert_eq!(send(&mut display), Err(Action::Ignore));
+                if again {
+                    log.lock().unwrap().reset = ResetState::Repaint;
+                    assert_eq!(display.chain.poll_reset(true).unwrap(), ResetState::Repaint);
+                    let Action::Recover(new) = display.compute.reset(Reset::Innocent) else {
+                        panic!()
+                    };
+                    token = new;
+                }
+                display.displace(id, |_| panic!()).unwrap();
+                assert!(display.complete(id).is_err());
+                assert!(display.chain.buffer(1).iter().all(|&p| p == 7));
+                assert!(matches!(
+                    log.lock().unwrap().calls.last(),
+                    Some(CrtcCall::Set {
+                        fb_id: 42,
+                        cursor: CursorState::Hidden
+                    })
+                ));
+                if again {
+                    assert!(display.chain.completed().is_none());
+                    let Submission::Queued(fresh) =
+                        display.fallback(|frame| frame.pixels.fill(8)).unwrap()
+                    else {
+                        panic!()
+                    };
+                    display.complete(fresh).unwrap();
+                }
+                assert!(display
+                    .chain
+                    .completed()
+                    .unwrap()
+                    .pixels
+                    .iter()
+                    .all(|&p| p == if again { 8 } else { 7 }));
+                assert!(display.compute.retired_onto_cpu(token));
+                assert!(display.compute.rebuilt(token));
+                assert_eq!(send(&mut display).unwrap().slot(), ComputeSlot::First);
+            }
+        }
+
+        #[test]
+        fn stalled_flip_and_wake_release_only_the_displaced_primary() {
+            let (mut display, _) = screen();
+            let job = send(&mut display).unwrap();
+            let id = queue(&mut display, job);
+            display.displace(id, |frame| frame.pixels.fill(8)).unwrap();
+            assert!(display.complete(id).is_err());
+            let job = send(&mut display).unwrap();
+            let id = queue(&mut display, job);
+            display.complete(id).unwrap();
+            let job = send(&mut display).unwrap();
+            assert!(display.chain.sleep_display().unwrap());
+            assert_eq!(
+                display.fallback(|frame| frame.pixels.fill(1)).unwrap(),
+                Submission::Presented
+            );
+            assert_eq!(
+                display.poll(job, Poll::Signalled, false, no_draw),
+                (Action::Retired, None)
+            );
+            assert_eq!(send(&mut display).unwrap().slot(), ComputeSlot::First);
+        }
+
+        #[test]
+        fn dark_late_and_uncertain_results_never_publish_a_compute_frame() {
+            for cursor in [false, true] {
+                let (mut display, log) = screen();
+                let job = send(&mut display).unwrap();
+                assert_eq!(
+                    display.poll(job, Poll::Busy, true, no_draw),
+                    (Action::Late, None)
+                );
+                assert_eq!(
+                    display.poll(job, Poll::Signalled, false, no_draw),
+                    (Action::Retired, None)
+                );
+                let job = send(&mut display).unwrap();
+                assert!(display.chain.sleep_display().unwrap());
+                assert_eq!(
+                    display.poll(job, Poll::Signalled, false, no_draw),
+                    (Action::Cpu, None)
+                );
+                assert_eq!(
+                    display.fallback(|frame| frame.pixels.fill(1)).unwrap(),
+                    Submission::Presented
+                );
+                if cursor {
+                    stage_cursor(&mut display);
+                }
+                let job = send(&mut display).unwrap();
+                log.lock().unwrap().fail_next_flip = true;
+                let (action, id) =
+                    display.poll(job, Poll::Signalled, false, |_| Ok(DamageRegion::default()));
+                assert_eq!(action, Action::Disabled);
+                let id = id.unwrap();
+                assert!(display.complete(id).is_err());
+                assert!(display.chain.present().is_err());
+                display.displace(id, |frame| frame.pixels.fill(3)).unwrap();
+                assert!(display.complete(id).is_err());
+                assert_eq!(send(&mut display), Err(Action::Disabled));
+                assert!(log
+                    .lock()
+                    .unwrap()
+                    .calls
+                    .iter()
+                    .all(|c| !matches!(c, CrtcCall::Flip { .. })));
+            }
+            let (mut display, _) = screen();
+            let job = send(&mut display).unwrap();
+            assert_eq!(
+                display.poll(job, Poll::Failed, false, no_draw),
+                (Action::Disabled, None)
+            );
         }
     }
 }
