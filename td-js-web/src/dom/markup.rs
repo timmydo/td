@@ -126,7 +126,21 @@ impl Dom {
         call: &mut Binding<'_>,
         id: NodeId,
     ) -> Result<Reply<'static>, BindingError> {
-        let Some(place) = placement(&self.tree, id, call.text(2)?)? else {
+        let location = call.text(2)?;
+        let place =
+            if let Some((owner, _)) = self.shadows.iter().find(|(_, fragment)| *fragment == id) {
+                if !location.same(StrView::Latin1(b"innerHTML")) {
+                    return Err(READ_ONLY);
+                }
+                Some(Placement {
+                    parent: id,
+                    context: Some(*owner),
+                    change: Change::Children,
+                })
+            } else {
+                placement(&self.tree, id, location)?
+            };
+        let Some(place) = place else {
             return Ok(Reply::Undefined);
         };
         if !bounded_string(
@@ -398,6 +412,11 @@ impl Writer<'_> {
                     let parent = e.template_contents.unwrap_or(id);
                     if let Some(child) = doc.node(parent).ok_or(BAD)?.first_child() {
                         stack.try_push((child, false)).map_err(Termination::from)?;
+                    }
+                }
+                NodeKind::DocumentFragment if id == root && !outer => {
+                    if let Some(first) = node.first_child() {
+                        stack.try_push((first, false)).map_err(Termination::from)?;
                     }
                 }
                 NodeKind::Text(s) => {

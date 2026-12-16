@@ -26,6 +26,7 @@ pub(super) enum Action {
     CreateText,
     CreateComment,
     CreateFragment,
+    CreateShadow,
     Insert,
     Remove,
     Contents(Position),
@@ -64,6 +65,7 @@ impl Action {
             (b"newText", CreateText),
             (b"newComment", CreateComment),
             (b"newFragment", CreateFragment),
+            (b"newShadow", CreateShadow),
             (b"insert", Insert),
             (b"remove", Remove),
             (b"prepend", Contents(Position::Start)),
@@ -255,6 +257,7 @@ impl Dom {
                 | CreateText
                 | CreateComment
                 | CreateFragment
+                | CreateShadow
                 | Insert
                 | Remove
                 | Contents(_)
@@ -406,6 +409,24 @@ impl Dom {
             string(host, &mut self.scratch, call.text(2)?)?;
         }
         match action {
+            CreateShadow => {
+                call.charge(self.shadows.len() as u32);
+                if self.shadows.iter().any(|&(host, _)| host == id) {
+                    return Err(BindingError::Type("Shadow root already attached"));
+                }
+                if self.shadows.len() >= 64 {
+                    self.collect_shadows = 64;
+                    return Err(BindingError::Range("Shadow root limit"));
+                }
+                BudgetVec::try_reserve(&mut self.shadows, 1).map_err(Termination::from)?;
+                let fresh = self.tree.create_hosted_fragment(id, fuel).map_err(edit)?;
+                self.shadows
+                    .try_push((id, fresh))
+                    .map_err(Termination::from)?;
+                self.shadow_dirty = true;
+                self.epoch = self.epoch.saturating_add(1);
+                return self.expose(fresh);
+            }
             CreateFragment => {
                 let fresh = self.tree.create_fragment(fuel).map_err(edit)?;
                 return self.expose(fresh);

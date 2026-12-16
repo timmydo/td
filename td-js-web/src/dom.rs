@@ -20,9 +20,12 @@ use td_js::{Binding, BindingError, Fault, Host, Reply, StrView, Termination};
 pub(super) struct Dom {
     pub tree: MutableDocument,
     pub epoch: u64,
+    shadows: BudgetVec<(NodeId, NodeId)>,
+    pub shadow_dirty: bool,
     geometry: crate::Geometry,
     collect_at: usize,
     collect_bytes: usize,
+    collect_shadows: usize,
     pub(crate) sweeping: bool,
     pub(crate) swept: bool,
     sweep: Option<sweep::Sweep>,
@@ -160,8 +163,11 @@ impl Dom {
         let tree = MutableDocument::new(doc, limits).map_err(refusal)?;
         Ok(Self {
             epoch: 0,
+            shadows: BudgetVec::new(tree.budget())?,
+            shadow_dirty: false,
             geometry: crate::Geometry::default(),
             collect_at: sweep::threshold(&tree),
+            collect_shadows: 48,
             collect_bytes: sweep::byte_threshold(&tree, &controls, 0),
             sweeping: false,
             swept: false,
@@ -214,6 +220,37 @@ impl Dom {
         Err(BindingError::Type("Invalid DOM receiver"))
     }
 
+    pub fn project(
+        &self,
+        memory: &td_alloc::Budget,
+        previous: Option<&Document>,
+        shared: bool,
+    ) -> Result<Document, MutationError> {
+        if !self.shadows.is_empty() {
+            let base = walk(self.tree.document(), self.tree.root(), true).find_map(|(id, node)| {
+                let e = node.element()?;
+                (e.namespace == Namespace::Html
+                    && e.name.as_str() == "base"
+                    && e.attribute("href").is_some())
+                .then_some(id)
+            });
+            self.tree
+                .snapshot_with_fragments(memory, &self.shadows, base, &mut Fuel::new(MAX_WORK))
+        } else if shared {
+            self.tree.snapshot_over(memory, previous)
+        } else {
+            self.tree.snapshot(memory)
+        }
+    }
+
+    pub fn composed_parent(&self, id: NodeId) -> Option<NodeId> {
+        self.tree.node(id)?.parent().or_else(|| {
+            self.shadows
+                .iter()
+                .find_map(|&(host, fragment)| (fragment == id).then_some(host))
+        })
+    }
+
     pub fn event_target(&self, mut id: NodeId) -> NodeId {
         let root = self.tree.root();
         let mut element = None;
@@ -224,7 +261,9 @@ impl Dom {
             if element.is_none() && node.element().is_some() {
                 element = Some(id)
             }
-            let Some(parent) = node.parent() else { break };
+            let Some(parent) = self.composed_parent(id) else {
+                break;
+            };
             id = parent;
         }
         root

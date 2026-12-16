@@ -451,6 +451,7 @@ impl Page {
 
     pub fn dirty(&self) -> bool {
         self.dom.canvases.as_ref().is_some_and(|c| c.dirty)
+            || self.dom.shadow_dirty
             || self.dom.controls.dirty
             || self.dom.tree.dropped_records() != 0
             || self.dom.tree.records().next().is_some()
@@ -459,7 +460,7 @@ impl Page {
     /// Publish only a complete task. A refused snapshot leaves the
     /// change records intact for a later attempt.
     pub fn snapshot(&mut self, memory: &Budget) -> Result<Document, MutationError> {
-        self.publish(|tree| tree.snapshot(memory))
+        self.publish(|dom| dom.project(memory, None, false))
     }
 
     /// Reuse unchanged blocks from a previous publication on this budget.
@@ -468,25 +469,24 @@ impl Page {
         memory: &Budget,
         previous: Option<&Document>,
     ) -> Result<Document, MutationError> {
-        self.publish(|tree| tree.snapshot_over(memory, previous))
+        self.publish(|dom| dom.project(memory, previous, true))
     }
 
     fn publish(
         &mut self,
-        copy: impl FnOnce(
-            &td_html::document::mutable::MutableDocument,
-        ) -> Result<Document, MutationError>,
+        copy: impl FnOnce(&Dom) -> Result<Document, MutationError>,
     ) -> Result<Document, MutationError> {
         if self.stopped.is_some() || self.engine.suspended() {
             return Err(MutationError::State);
         }
-        let doc = copy(&self.dom.tree)?;
+        let doc = copy(&self.dom)?;
         self.acknowledge();
         Ok(doc)
     }
 
     fn acknowledge(&mut self) {
         self.dom.clear_records();
+        self.dom.shadow_dirty = false;
         self.dom.controls.dirty = false;
         if let Some(maps) = &mut self.dom.canvases {
             maps.dirty = false

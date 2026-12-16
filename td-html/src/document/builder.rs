@@ -71,6 +71,7 @@ impl<'a> Builder<'a> {
             tok,
             doc: Document {
                 blocks: None,
+                projection: None,
                 nodes: BudgetVec::new(memory)?,
                 generations: BudgetVec::new(memory)?,
                 root,

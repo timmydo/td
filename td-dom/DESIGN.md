@@ -41,6 +41,9 @@ the arena once for a template hosting that fragment, at most
 MAX_INDEX_NODES slots in addition to traversal, polling cancellation
 every 1,024 live nodes. Template contents remain excluded. The index records the contiguous range of
 the receiver's strict descendants in tree order for `candidates()`.
+A fragment receiver selects all eligible descendants in its tree
+without an element scope. This includes an open shadow root queried
+by script. A template contents fragment is still excluded.
 An excluded receiver has none. The element receiver remains `:scope`
 for every candidate. For a document query and during styling, `:scope`
 is the document element, also the only element matching `:root`.

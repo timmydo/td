@@ -99,6 +99,7 @@ impl MutableDocument {
         let snapshot = Document {
             nodes: BudgetVec::new(memory)?,
             blocks: None,
+            projection: None,
             generations,
             root: doc.root,
             quirks: doc.quirks,

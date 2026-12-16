@@ -451,6 +451,9 @@ fn ordinary_fragment_siblings_and_cancellation() {
         HtmlTree::for_query(&live, i, &mut || true),
         Err(Error::Work)
     ));
+    let whole = HtmlTree::for_query(&live, f, &mut || false).unwrap();
+    assert_eq!(whole.candidates().count(), 3);
+    assert!(!whole.element(i).unwrap().is_scope());
     let query = HtmlTree::for_query(&live, i, &mut || false).unwrap();
     let first = query.element(b).unwrap();
     let second = query.element(i).unwrap();

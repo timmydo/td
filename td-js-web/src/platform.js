@@ -490,6 +490,27 @@
         }
         return false;
     }
+    const shadowHosts=new WeakTable(), shadowRoots=new WeakTable();
+    function shadowHost(id) {
+        const wrapper=apply(get,wrappers,[id]);
+        return wrapper && apply(weakGet,shadowHosts,[wrapper]);
+    }
+    function treeRoot(id,composed) {
+        for(;;) {
+            let parent=native("parent",id);
+            if(parent===null) {
+                const host=composed && shadowHost(id);
+                if(!host)return id;
+                parent=receiver(host);
+            }
+            id=parent;
+        }
+    }
+    function connectedNode(id) {return treeRoot(id,true)===root;}
+    function childId(node) {
+        if(apply(weakGet,shadowHosts,[node])) throw new BadReceiver("Cannot insert a shadow root");
+        return nodeId(node);
+    }
     function detach(id) {
         const parent=native("parent",id);
         if(parent!==null) edit("remove",parent,id);
@@ -499,14 +520,14 @@
         get ownerDocument() {return nodeId(this)===root?null:document;}
         get nodeType() {return native("kind",nodeId(this));}
         getRootNode(options=undefined) {
-            let id=nodeId(this), parent;
+            const id=nodeId(this);
+            let composed=false;
             if(options!=null) {
                 if(typeof options!=="object" && typeof options!=="function")
                     throw new BadReceiver("Expected root options");
-                void options.composed;
+                composed=!!options.composed;
             }
-            while((parent=native("parent",id))!==null) id=parent;
-            return wrap(id);
+            return wrap(treeRoot(id,composed));
         }
         get nodeName() {return native("name",nodeId(this));}
         get nodeValue() {
@@ -525,20 +546,20 @@
         get lastChild() {return wrap(native("lastChild",nodeId(this),0));}
         get previousSibling() {return wrap(native("previous",nodeId(this),0));}
         get nextSibling() {return wrap(native("next",nodeId(this),0));}
-        get isConnected() {return contains(root,nodeId(this));}
+        get isConnected() {return connectedNode(nodeId(this));}
         contains(node) {
             const id=nodeId(this);
             if(!arguments.length) throw new BadReceiver("Expected a node");
             return node!=null && contains(id,nodeId(node));
         }
         appendChild(node) {
-            edit("insert",nodeId(this),nodeId(node),-1);
+            edit("insert",nodeId(this),childId(node),-1);
             return node;
         }
         insertBefore(node,reference) {
             const id=nodeId(this);
             if(arguments.length<2) throw new BadReceiver("Expected a reference node");
-            edit("insert",id,nodeId(node),reference==null?-1:nodeId(reference));
+            edit("insert",id,childId(node),reference==null?-1:nodeId(reference));
             return node;
         }
         removeChild(node) {
@@ -568,7 +589,7 @@
         args.length=items.length+3;
         for(let i=0; i<items.length; i++) {
             const s=apply(weakGet,states,[items[i]]);
-            args[i+3]=isNode(s) ? s.id : string(items[i]);
+            args[i+3]=isNode(s) ? childId(items[i]) : string(items[i]);
         }
         apply(edit,undefined,args);
     }
@@ -584,7 +605,26 @@
         prepend(...items) {insertItems("prepend",this,items);}
         replaceChildren(...items) {insertItems("replace",this,items);}
     }
-    class DocumentFragment extends ParentNode {}
+    class DocumentFragment extends ParentNode {
+        querySelector(selector) {return select("first",state(this,DocumentFragment).id,arguments);}
+        querySelectorAll(selector) {return select("all",state(this,DocumentFragment).id,arguments);}
+    }
+    function shadowOwner(object) {
+        const host=apply(weakGet,shadowHosts,[object]);
+        if(!host) throw new BadReceiver("Expected a shadow root");
+        return host;
+    }
+    class ShadowRoot extends DocumentFragment {
+        get host(){return shadowOwner(this);}
+        get mode(){shadowOwner(this);return "open";}
+        get innerHTML(){shadowOwner(this);return native("html",nodeId(this),0);}
+        set innerHTML(v){
+            shadowOwner(this);
+            edit("setHTML",nodeId(this),"innerHTML",v===null?"":string(v));
+        }
+    }
+    const hostTags={__proto__:null,article:1,aside:1,blockquote:1,body:1,div:1,footer:1,
+        h1:1,h2:1,h3:1,h4:1,h5:1,h6:1,header:1,main:1,nav:1,p:1,section:1,span:1};
     function elementId(object,count,required) {
         const id=receiver(object);
         if(count<required) throw new BadReceiver("Missing element argument");
@@ -1005,6 +1045,19 @@
         define(window,"getComputedStyle",{value:methods.getComputedStyle,enumerable:true,writable:true,configurable:true});
     }
     class Element extends ParentNode {
+        get shadowRoot(){receiver(this);return apply(weakGet,shadowRoots,[this])??null;}
+        attachShadow(options) {
+            const id=receiver(this), mode=string(options?.mode);
+            const name=native("localName",id);
+            if(mode!=="open" || native("namespaceURI",id)!==htmlURI ||
+               (!hostTags[name] && !validName(name)) || apply(weakGet,shadowRoots,[this]))
+                throw new BadReceiver("Unsupported shadow root");
+            const shadow=wrap(native("newShadow",id));
+            setPrototype(shadow,ShadowRoot.prototype);
+            apply(weakSet,shadowHosts,[shadow,this]);
+            apply(weakSet,shadowRoots,[this,shadow]);
+            return shadow;
+        }
         get namespaceURI() {return native("namespaceURI",receiver(this));}
         get style() {return style(this);}
         set style(value) {edit("style",receiver(this),"replace",cssString(value));}
@@ -1177,7 +1230,7 @@
             const name=names[i];
             if(def.observed[name]) initial[initial.length]=[name,null,native("getAttribute",id,name),null];
         }
-        const initiallyConnected=contains(root,id);
+        const initiallyConnected=connectedNode(id);
         apply(weakSet,instances,[node,frame]);
         building=frame;
         try {
@@ -1196,7 +1249,7 @@
             return;
         } finally {building=previous;}
         apply(weakSet,instances,[node,def]);
-        const connected=contains(root,id);
+        const connected=connectedNode(id);
         apply(weakSet,attached,[node,connected]);
         const callbacks=nullArray([],null);
         for(let i=0;i<initial.length;i++)
@@ -1229,6 +1282,9 @@
             if(type===1 || type===9 || type===11)
                 for(let child=native("lastChild",at,1);child!==null;child=native("previous",child,1))
                     stack[stack.length]=child;
+            const wrapper=apply(get,wrappers,[at]);
+            const shadow=wrapper && apply(weakGet,shadowRoots,[wrapper]);
+            if(shadow) stack[stack.length]=nodeId(shadow);
         }
     }
     function flushCustom(list) {
@@ -1273,7 +1329,7 @@
                     list[list.length]={__proto__:null,node,fn:def.attribute,
                         args:[name,native("record",i,"old"),native("getAttribute",id,name),null]};
             } else if(type==="childList") {
-                const connected=contains(root,id);
+                const connected=connectedNode(id);
                 for(let pass=0;pass<2;pass++) {
                     const key=pass?"addedElement":"removedElement";
                     for(let j=0;;j++) {
@@ -1862,7 +1918,7 @@
     window.self=window;
     window.window=window;
     for(const type of [Node,Element,HTMLElement,HTMLIFrameElement,HTMLInputElement,
-                       Document,DocumentFragment,CharacterData,Text,Comment,DocumentType,NodeList])
+                       Document,DocumentFragment,ShadowRoot,CharacterData,Text,Comment,DocumentType,NodeList])
         define(window,type.name,{value:type,configurable:true,writable:true});
     for(const target of [Node,Node.prototype]) {
         constant(target,"ELEMENT_NODE",1);
@@ -2129,19 +2185,32 @@
         }
         // Capture the path before any listener runs. Detached subtrees
         // and standalone targets never propagate to the window.
-        const path=create(null);
+        const path=create(null), targets=create(null), boundaries=create(null);
         path[0]=target;
-        let length=1, id=t.id;
+        targets[0]=override;
+        let length=1, id=t.id, adjusted=override;
         while(id!==null) {
-            id=native("parent",id);
-            if(id!==null) path[length++]=wrap(id);
+            const parent=native("parent",id);
+            if(parent===null) {
+                const host=e.composed && shadowHost(id);
+                if(!host) break;
+                adjusted=host;
+                boundaries[length]=true;
+                id=receiver(host);
+            } else id=parent;
+            targets[length]=adjusted;
+            path[length++]=wrap(id);
         }
-        if(path[length-1]===document && e.type!=="load") path[length++]=window;
+        if(path[length-1]===document && e.type!=="load") {
+            targets[length]=adjusted;
+            path[length++]=window;
+        }
         path.length=length;
         function invoke(index,capture) {
             const current=path[index];
             e.current=current;
-            e.phase=index===0?2:capture?1:3;
+            e.target=targets[index];
+            e.phase=index===0 || boundaries[index]?2:capture?1:3;
             const s=state(current);
             // Snapshot this invocation, but notice removal during a listener.
             const list=create(null);
@@ -2171,8 +2240,9 @@
         e.trusted=trusted;
         try {
             for(let i=length-1;i>=0&&!e.stop;i--) invoke(i,true);
-            for(let i=0;i<(e.bubbles?length:1)&&!e.stop;i++) invoke(i,false);
+            for(let i=0;i<length&&!e.stop;i++) if(!i || e.bubbles || boundaries[i]) invoke(i,false);
         } finally {
+            e.target=adjusted;
             e.current=null;
             e.phase=0;
             e.path=null;

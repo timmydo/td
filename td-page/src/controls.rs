@@ -1334,7 +1334,11 @@ pub fn disabled(tree: &Tree, node: NodeId) -> bool {
 pub fn same_group(tree: &Tree, a: NodeId, b: NodeId) -> bool {
     let document = tree.document();
     match (radio_name(document, a), radio_name(document, b)) {
-        (Some(x), Some(y)) => x == y && form_owner(tree, a) == form_owner(tree, b),
+        (Some(x), Some(y)) => {
+            x == y
+                && document.shadow_scope(a) == document.shadow_scope(b)
+                && form_owner(tree, a) == form_owner(tree, b)
+        }
         _ => false,
     }
 }

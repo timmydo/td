@@ -514,6 +514,20 @@ compares all node data, including the last block's length, independent
 of mutation records. No block references a prior
 document. Sharing cannot keep an old chain of documents alive.
 
+A mutable document can create a hosted fragment for an element.
+It has no ordinary parent. Host-including ancestor checks still
+reject inserting the host or its ancestors into that fragment.
+The caller keeps these ownership pairs through collection. For
+rendering, snapshot_with_fragments projects the selected pairs onto
+a new dense copy, replacing each host's children with its fragment
+contents. Ordinary replacement rules, depth, fuel and allocation
+limits apply. Clear the light children of all hosts before attaching
+any fragments. Keep the caller's light-tree base and mark projected
+slots with a nonzero scope per root (at most 255 per projection) so
+page-level routing can enforce tree boundaries. The result
+is read-only and cannot be reopened for editing. A refusal discards
+only the private copy.
+
 An ordinary parse and a mutable document always use dense slots.
 Taking a shared publication for editing or calling `hide_nonces` on
 one first copies its blocks to dense slots on its own budget. A

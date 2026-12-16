@@ -1263,6 +1263,26 @@ fields are constant own properties. This leaves differences from
 DOM §4.3 for moves within a single compound edit and edits in one
 observer's callback to a subtree another is about to observe.
 
+## Open shadow roots
+
+An eligible HTML element can attach one open ShadowRoot. A page may
+hold 64 live roots. A root has its own fragment children, selectors,
+innerHTML, host and mode. Ordinary selectors, contains and parent
+links stop at the root. Connectivity and getRootNode with composed
+set follow the host. A shadow root itself cannot be inserted.
+A host and its root share a collection group and the native ancestry
+check prevents cycles even in a compound insertion.
+
+Only layout snapshots replace a host's light children with its shadow
+children. Page script always sees the two trees. A page with roots
+takes a private dense projection within the layout budget, preserving
+identities for hit testing. No slot distribution, scoped CSS, closed
+roots or declarative roots are implemented. Page styling operates
+on the projected tree. The document base comes from the light tree.
+Controls inside shadow trees cannot submit forms. The collection
+check also runs at 48 roots, then on further growth or refusal at
+the root limit. A shadow root provides no privacy boundary.
+
 ## Script events
 
 Window, nodes and standalone EventTarget objects accept listeners.
@@ -1281,7 +1301,9 @@ if bubbles is set, bubbles up the same path. The path of a detached
 node ends at its own root. A document propagates to the window except
 for load events. An error event on a failed external classic script
 is neither bubbling, cancelable nor composed. It follows the element
-even after detachment. There is no shadow tree. During dispatch,
+even after detachment. Only composed events cross a shadow root.
+At each host the event is retargeted, including for capture, and
+both host listener groups run at target phase. During dispatch,
 composedPath returns a fresh copy of the path. Afterwards it returns
 an empty list, currentTarget is null and eventPhase is NONE.
 Redispatch of an active event throws an error named InvalidStateError.

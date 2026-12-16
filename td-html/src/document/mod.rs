@@ -190,6 +190,7 @@ pub enum QuirksMode {
 }
 #[derive(Debug)]
 pub struct Document {
+    projection: Option<Projection>,
     // A parsed or editable document has dense slots. A published
     // document can instead hold immutable blocks and a generation per slot.
     nodes: BudgetVec<Node>,
@@ -203,7 +204,34 @@ pub struct Document {
     work: usize,
     charged_bytes: usize,
 }
+#[derive(Debug)]
+struct Projection {
+    shadow: BudgetVec<u8>,
+    base: Option<NodeId>,
+}
+
 impl Document {
+    /// A projected node from a hosted fragment must not acquire a
+    /// document-level association by virtue of its rendered parent.
+    pub fn in_shadow_tree(&self, id: NodeId) -> bool {
+        self.shadow_scope(id) != 0
+    }
+
+    /// Within one publication, zero denotes the light tree.
+    pub fn shadow_scope(&self, id: NodeId) -> u8 {
+        self.projection
+            .as_ref()
+            .and_then(|p| {
+                self.node(id)?;
+                p.shadow.get(id.index()).copied()
+            })
+            .unwrap_or(0)
+    }
+
+    /// The base selected before replacing the host's light children.
+    pub fn projected_base(&self) -> Option<Option<NodeId>> {
+        self.projection.as_ref().map(|p| p.base)
+    }
     /// Blank HTML and SVG nonce values before giving the tree to page
     /// code. Walk the arena so detached template contents are covered.
     pub fn hide_nonces(&mut self) -> Result<(), td_alloc::BudgetError> {

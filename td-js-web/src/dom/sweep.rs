@@ -36,6 +36,7 @@ impl Sweep {
         tree: &MutableDocument,
         ids: &[Option<NodeId>],
         pending: &[NodeId],
+        shadows: &[(NodeId, NodeId)],
         host: &mut dyn Host,
         call: &mut Binding<'_>,
     ) -> Result<Self, Termination> {
@@ -56,6 +57,13 @@ impl Sweep {
                     .ok_or(Fault::Corrupt)?
                     .parent = Some(id);
             }
+        }
+        for &(host, fragment) in shadows {
+            call.charge(1);
+            slots
+                .get_mut(fragment.index())
+                .ok_or(Fault::Corrupt)?
+                .parent = Some(host);
         }
         slots
             .get_mut(tree.root().index())
@@ -154,8 +162,16 @@ impl Sweep {
         if freed {
             call.charge((dom.controls.len() as u32).saturating_mul(20));
             dom.controls.retain_live(dom.tree.document(), host)?;
+            for i in (0..dom.shadows.len()).rev() {
+                let &(owner, fragment) = dom.shadows.get(i).ok_or(Fault::Corrupt)?;
+                if dom.tree.node(owner).is_none() || dom.tree.node(fragment).is_none() {
+                    call.charge(dom.shadows.len() as u32);
+                    let _ = dom.shadows.remove(i);
+                }
+            }
         }
         dom.collect_at = threshold(&dom.tree);
+        dom.collect_shadows = 48.max(dom.shadows.len() + 1);
         dom.collect_bytes = byte_threshold(&dom.tree, &dom.controls, dom.bitmap_bytes());
         Ok(())
     }
@@ -173,7 +189,8 @@ impl Dom {
     }
 
     pub(crate) fn due(&self) -> bool {
-        self.tree.live_nodes() >= self.collect_at
+        self.shadows.len() >= self.collect_shadows
+            || self.tree.live_nodes() >= self.collect_at
             || self
                 .tree
                 .live_bytes()
@@ -192,7 +209,14 @@ impl Dom {
             if self.sweep.is_some() {
                 return Err(bad.into());
             }
-            let plan = Sweep::plan(&self.tree, &self.ids, &self.pending_scripts, host, call)?;
+            let plan = Sweep::plan(
+                &self.tree,
+                &self.ids,
+                &self.pending_scripts,
+                &self.shadows,
+                host,
+                call,
+            )?;
             self.sweep = Some(plan);
             return Ok(Reply::Utf16(
                 self.sweep

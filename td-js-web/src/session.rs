@@ -811,7 +811,7 @@ impl Session {
                     return;
                 }
                 remaining -= 1;
-                at = dom.tree.node(id).and_then(|node| node.parent());
+                at = dom.composed_parent(id);
             }
         }
         dom.clear_records();

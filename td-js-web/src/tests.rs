@@ -1814,6 +1814,7 @@ mod geometry;
 
 mod clone_data;
 mod custom_elements;
+mod shadow;
 
 mod history;
 

@@ -31,6 +31,13 @@ enum Changed {
     Chosen(NodeId),
 }
 
+fn group_name(tree: &Tree, node: NodeId) -> Option<&str> {
+    if tree.rank(node) == td_page::tree::NONE {
+        return None;
+    }
+    controls::radio_name(tree.document(), node)
+}
+
 /// A radio button checked, its group's others cleared: the radio and
 /// its form owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,7 +172,7 @@ impl Forms {
     pub fn pick(&mut self, budget: &Budget, tree: &Tree, node: NodeId) -> Result<(), BudgetError> {
         let full = self.count() >= MAX_CHANGED;
         let document = tree.document();
-        let name = controls::radio_name(document, node);
+        let name = group_name(tree, node);
         let owner = controls::form_owner(tree, node);
         if self.picked.is_none() {
             self.picked = Some(BudgetVec::new(budget)?);
@@ -178,7 +185,8 @@ impl Forms {
             p.node == node
                 || name.is_some()
                     && p.owner == owner
-                    && controls::radio_name(document, p.node) == name
+                    && document.shadow_scope(p.node) == document.shadow_scope(node)
+                    && group_name(tree, p.node) == name
         };
         if let Some(slot) = list.iter_mut().find(|p| group(p)) {
             *slot = picked;
@@ -372,6 +380,29 @@ impl Forms {
     /// A public input task reports its final value including any writes
     /// by handlers. Its snapshot now owns the value for those controls.
     pub fn published(&mut self, tree: &Tree) {
+        if let Some(list) = self.picked.as_mut() {
+            // Projection can hide picks or move them into one group.
+            // Keep the last pick in tree order.
+            let doc = tree.document();
+            keep(list, |p| {
+                matches!(
+                    controls::control(doc, p.node),
+                    Some(controls::Control::Check { radio: true, .. })
+                )
+            });
+            for p in list.iter_mut() {
+                p.owner = controls::form_owner(tree, p.node);
+            }
+            let group = |p: &Picked| (doc.shadow_scope(p.node), p.owner, group_name(tree, p.node));
+            list.sort_unstable_by_key(|p| (group(p), core::cmp::Reverse(tree.rank(p.node))));
+            let mut previous = None;
+            keep(list, |p| {
+                let key = group(p);
+                let distinct = key.2.is_none() || previous != Some(key);
+                previous = Some(key);
+                distinct
+            });
+        }
         if let Some(list) = self.changed.as_mut() {
             keep(list, |&(node, _)| tree.public(node).is_none());
         }
@@ -424,11 +455,15 @@ impl State for Forms {
         if picks.iter().any(|p| p.node == node) {
             return Some(true);
         }
-        let name = controls::radio_name(document, node)?;
+        let name = group_name(tree, node)?;
         let owner = controls::form_owner(tree, node);
         picks
             .iter()
-            .any(|p| p.owner == owner && controls::radio_name(document, p.node) == Some(name))
+            .any(|p| {
+                p.owner == owner
+                    && document.shadow_scope(p.node) == document.shadow_scope(node)
+                    && group_name(tree, p.node) == Some(name)
+            })
             .then_some(false)
     }
 
@@ -506,6 +541,83 @@ mod tests {
         assert_eq!(format!("{forms:?}"), "Forms(2 changed)");
         forms.clear();
         assert_eq!(forms.checked(&tree, a), None);
+    }
+
+    #[test]
+    fn radio_picks_are_scoped_to_their_own_tree() {
+        use td_html::document::mutable::{Fuel, MutableDocument};
+        let budget = Budget::new(8 << 20).unwrap();
+        let doc = td_html::document::parse(
+            "<input type=radio name=r id=l><div id=a></div><div id=b></div>\
+             <div id=c><input type=radio name=r id=x></div><input type=radio name=r id=y>",
+        )
+        .unwrap();
+        let c = by_id(&doc, "c");
+        let (a, b, l, x, y) = (
+            by_id(&doc, "a"),
+            by_id(&doc, "b"),
+            by_id(&doc, "l"),
+            by_id(&doc, "x"),
+            by_id(&doc, "y"),
+        );
+        let mut live = MutableDocument::new(doc, Default::default()).unwrap();
+        let mut fuel = Fuel::new(100000);
+        let first = live.create_hosted_fragment(a, &mut fuel).unwrap();
+        let second = live.create_hosted_fragment(b, &mut fuel).unwrap();
+        live.append_child(first, c, &mut fuel).unwrap();
+        live.append_child(second, y, &mut fuel).unwrap();
+        let doc = live
+            .snapshot_with_fragments(&budget, &[(a, first), (b, second)], None, &mut fuel)
+            .unwrap();
+        let tree = Tree::from_snapshot(doc, &budget).unwrap();
+        let mut forms = Forms::default();
+        forms.pick(&budget, &tree, x).unwrap();
+        for other in [l, y] {
+            assert!(!controls::same_group(&tree, x, other));
+            assert_eq!(forms.checked(&tree, other), None);
+            forms.pick(&budget, &tree, other).unwrap();
+            assert_eq!(forms.checked(&tree, x), Some(true));
+        }
+        live.append_child(first, y, &mut fuel).unwrap();
+        let doc = live
+            .snapshot_with_fragments(&budget, &[(a, first), (b, second)], None, &mut fuel)
+            .unwrap();
+        let tree = Tree::from_snapshot(doc, &budget).unwrap();
+        forms.published(&tree);
+        assert_eq!(forms.checked(&tree, x), Some(false));
+        assert_eq!(forms.checked(&tree, y), Some(true));
+        forms.pick(&budget, &tree, x).unwrap();
+        assert_eq!(forms.checked(&tree, y), Some(false));
+
+        forms.clear();
+        forms.pick(&budget, &tree, x).unwrap();
+        let nested = live.create_hosted_fragment(c, &mut fuel).unwrap();
+        let doc = live
+            .snapshot_with_fragments(
+                &budget,
+                &[(a, first), (b, second), (c, nested)],
+                None,
+                &mut fuel,
+            )
+            .unwrap();
+        let tree = Tree::from_snapshot(doc, &budget).unwrap();
+        forms.published(&tree);
+        assert_eq!(forms.checked(&tree, l), None);
+        forms.pick(&budget, &tree, l).unwrap();
+        assert_eq!(forms.count(), 2);
+        live.append_child(second, x, &mut fuel).unwrap();
+        let doc = live
+            .snapshot_with_fragments(
+                &budget,
+                &[(a, first), (b, second), (c, nested)],
+                None,
+                &mut fuel,
+            )
+            .unwrap();
+        let tree = Tree::from_snapshot(doc, &budget).unwrap();
+        forms.published(&tree);
+        assert_eq!(forms.checked(&tree, l), Some(true));
+        assert_eq!(forms.checked(&tree, x), Some(true));
     }
 
     /// A pick is one change for its group, whatever its size: the picked

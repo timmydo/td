@@ -122,10 +122,11 @@ impl<'d> HtmlTree<'d> {
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Self, Error> {
         let document = live.document();
-        let scope = (receiver != document.root()).then_some(receiver);
-        if scope.is_some() && document.node(receiver).and_then(|n| n.element()).is_none() {
-            return Err(Error::InvalidTree);
-        }
+        let scope = match document.node(receiver).ok_or(Error::InvalidTree)?.kind() {
+            NodeKind::Document | NodeKind::DocumentFragment => None,
+            NodeKind::Element(_) => Some(receiver),
+            _ => return Err(Error::InvalidTree),
+        };
         let mut root = receiver;
         let mut left = td_html::html5::MAX_DEPTH;
         while let Some(parent) = document.node(root).ok_or(Error::InvalidTree)?.parent() {

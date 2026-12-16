@@ -123,7 +123,7 @@ struct Record {
 #[derive(Clone, Copy, Debug)]
 struct Slot {
     next_free: u32,
-    // A fragment's host: the template element whose contents it is.
+    // A template or a host of an explicitly attached fragment.
     host: Option<NodeId>,
 }
 
@@ -290,6 +290,9 @@ impl MutableDocument {
     pub fn new(document: Document, limits: ParseLimits) -> Result<Self, MutationError> {
         let limits = limits.clamped();
         let mut doc = document;
+        if doc.projection.is_some() {
+            return Err(MutationError::State);
+        }
         doc.materialize()?;
         let len = doc.nodes.len();
         if doc.generations.is_empty() {
@@ -502,6 +505,74 @@ impl MutableDocument {
         self.reserve_slots(1)?;
         self.allocate(NodeKind::DocumentFragment)
     }
+    /// A detached fragment whose host participates in cycle checks.
+    /// Ordinary tree traversal never follows this edge.
+    pub fn create_hosted_fragment(
+        &mut self,
+        host: NodeId,
+        fuel: &mut Fuel,
+    ) -> Result<NodeId, MutationError> {
+        if self.live(host)?.element().is_none() {
+            return Err(MutationError::Kind);
+        }
+        let id = self.create_fragment(fuel)?;
+        self.slot_mut(id.index())?.host = Some(host);
+        Ok(id)
+    }
+
+    /// Project hosted fragments onto a private publication, preserving
+    /// the identities and parent links of the live tree.
+    pub fn snapshot_with_fragments(
+        &self,
+        memory: &Budget,
+        roots: &[(NodeId, NodeId)],
+        base: Option<NodeId>,
+        fuel: &mut Fuel,
+    ) -> Result<Document, MutationError> {
+        let mut view = Self::new(self.snapshot(memory)?, self.limits)?;
+        let mut shadow = BudgetVec::filled(memory, self.doc.len(), 0u8)?;
+        // Discard all light children first so transient depth never
+        // depends on the order in which nested roots were attached.
+        for &(host, fragment) in roots {
+            fuel.spend(1)?;
+            if self.slots.get(fragment.index()).and_then(|s| s.host) != Some(host)
+                || !matches!(self.live(fragment)?.kind, NodeKind::DocumentFragment)
+                || self
+                    .live(host)?
+                    .element()
+                    .is_none_or(|e| e.template_contents.is_some())
+            {
+                return Err(MutationError::Kind);
+            }
+            view.replace_children(host, None, fuel)?;
+            view.clear_records();
+        }
+        // The remaining fragments are disjoint. Mark them before any
+        // reparenting so controls cannot acquire a light-tree owner.
+        for (i, &(_, fragment)) in roots.iter().enumerate() {
+            let scope = u8::try_from(i.saturating_add(1)).map_err(|_| MutationError::Nodes)?;
+            let mut next = view.live(fragment)?.first;
+            while let Some(id) = next {
+                fuel.spend(1)?;
+                *shadow.get_mut(id.index()).ok_or(MutationError::State)? = scope;
+                next = view.live(id)?.first;
+                let mut at = id;
+                while next.is_none() && at != fragment {
+                    fuel.spend(1)?;
+                    let n = view.live(at)?;
+                    next = n.next;
+                    at = n.parent.ok_or(MutationError::State)?;
+                }
+            }
+        }
+        for &(host, fragment) in roots {
+            view.replace_children(host, Some(fragment), fuel)?;
+            view.clear_records();
+        }
+        view.doc.projection = Some(super::Projection { shadow, base });
+        Ok(view.doc)
+    }
+
     fn create_data(
         &mut self,
         data: &str,

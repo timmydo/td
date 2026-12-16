@@ -145,7 +145,7 @@ impl<'a> LayoutSource<'a> {
         memory: &Budget,
         previous: Option<&Document>,
     ) -> Result<Document, MutationError> {
-        self.0.tree.snapshot_over(memory, previous)
+        self.0.project(memory, previous, true)
     }
 
     pub fn canvas(&self, node: NodeId) -> Option<crate::Canvas<'a>> {

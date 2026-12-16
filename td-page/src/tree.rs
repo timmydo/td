@@ -162,6 +162,9 @@ fn resolve_owners(
         let Some(element) = document.node(id).and_then(|n| n.element()) else {
             continue;
         };
+        if document.in_shadow_tree(id) {
+            continue;
+        }
         // An ID is never empty, so `form=""` names nothing.
         let Some(key) = element.attribute("id").filter(|key| !key.is_empty()) else {
             continue;
@@ -512,7 +515,7 @@ impl Tree {
         let mut joined = BudgetVec::new(page)?;
         let mut pictures = BudgetVec::new(page)?;
         let mut past = 0usize;
-        let mut base = None;
+        let mut base = document.projected_base().flatten();
         let mut title = None;
         // The preferred style sheet set's name: the first titled sheet's
         // (CSSOM, "create a CSS style sheet").
@@ -548,7 +551,8 @@ impl Tree {
             if let Some(element) = element.filter(|e| e.namespace == Namespace::Html) {
                 let name = element.name.as_str();
                 let href = element.attribute("href");
-                if NAMING.contains(&name) && element.attribute("form").is_some() {
+                let shadow = document.in_shadow_tree(id);
+                if !shadow && NAMING.contains(&name) && element.attribute("form").is_some() {
                     named.try_push(Named {
                         rank: order.saturating_sub(1),
                         node: id,
@@ -566,9 +570,15 @@ impl Tree {
                         }
                     }
                     "a" | "area" if href.is_some() => own = Some(id),
-                    "base" if href.is_some() && base.is_none() => base = Some(id),
-                    "title" if title.is_none() => title = Some(id),
-                    "style" if css(element) && in_set(element, &mut preferred) => {
+                    "base"
+                        if document.projected_base().is_none()
+                            && href.is_some()
+                            && base.is_none() =>
+                    {
+                        base = Some(id)
+                    }
+                    "title" if !shadow && title.is_none() => title = Some(id),
+                    "style" if !shadow && css(element) && in_set(element, &mut preferred) => {
                         sheets.try_push(id)?;
                         let mut parts = document.children(id).filter_map(|(_, child)| child.text());
                         if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
@@ -580,7 +590,7 @@ impl Tree {
                             joined.try_push((order.saturating_sub(1), text))?;
                         }
                     }
-                    "link" if linked(element) && in_set(element, &mut preferred) => {
+                    "link" if !shadow && linked(element) && in_set(element, &mut preferred) => {
                         sheets.try_push(id)?
                     }
                     "img" if picture(&mut walk, id, element) => {
@@ -753,6 +763,9 @@ impl Tree {
     /// The form control `id`'s `form` attribute places it in, if it has
     /// one: `Some(None)` when that names no form.
     pub fn named_owner(&self, id: NodeId) -> Option<Option<NodeId>> {
+        if self.document.in_shadow_tree(id) {
+            return Some(None);
+        }
         let rank = self.rank(id);
         let at = self
             .tables
@@ -1384,6 +1397,42 @@ pub(crate) mod tests {
             .node(id)
             .and_then(|node| node.element())
             .map_or("#text", |element| element.name.as_str())
+    }
+
+    #[test]
+    fn projection_keeps_base_and_form_associations_in_the_light_tree() {
+        use td_html::document::mutable::{Fuel, MutableDocument};
+        let memory = Budget::new(8 << 20).unwrap();
+        let doc=td_html::document::parse("<form id=f><div id=h><base id=real href=/real/></div><input id=outside></form><section id=source><input id=a><button id=b form=f>send</button><base href=/fake/></section>").unwrap();
+        let id = |key: &str| {
+            doc.nodes()
+                .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some(key))
+                .unwrap()
+                .0
+        };
+        let (form, host, base, source, a, b, outside) = (
+            id("f"),
+            id("h"),
+            id("real"),
+            id("source"),
+            id("a"),
+            id("b"),
+            id("outside"),
+        );
+        let mut tree = MutableDocument::new(doc, Default::default()).unwrap();
+        let mut fuel = Fuel::new(100000);
+        let root = tree.create_hosted_fragment(host, &mut fuel).unwrap();
+        tree.append_child(root, source, &mut fuel).unwrap();
+        let projection = tree
+            .snapshot_with_fragments(&memory, &[(host, root)], Some(base), &mut fuel)
+            .unwrap();
+        let page = Tree::from_snapshot(projection, &memory).unwrap();
+        assert_eq!(page.base(), Some("/real/"));
+        assert_eq!(crate::controls::form_owner(&page, a), None);
+        assert_eq!(crate::controls::form_owner(&page, b), None);
+        let mut controls = crate::controls::owned(&page, form);
+        assert_eq!(controls.next().map(|(id, _)| id), Some(outside));
+        assert!(controls.next().is_none());
     }
 
     #[test]

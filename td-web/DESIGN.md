@@ -5293,7 +5293,8 @@ attributes sorted (`Tree::named`). A form's controls
 form's passed by, and those anywhere that name it, in tree order:
 they are its entries, its default button, the fields that block its
 implicit submission and what its reset restores, and a radio's group
-is its form's. The focus ring keeps the page's tree order, a form's
+is its form's within one tree. Radios in distinct shadow roots or
+the light tree cannot clear each other. The focus ring keeps the page's tree order, a form's
 controls where they lie in it.
 
 A focused text field is edited in place, as browsers do: td-ui's

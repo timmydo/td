@@ -227,6 +227,10 @@ with the page's own styles disabled. The ordinary parse keeps
 `noscript` as fallback content. Node identities
 and generations carry across. Tree order, links, sheets, pictures and
 form ownership are rebuilt from the connected tree on each copy.
+A projected shadow tree retains the document base chosen before
+projection. Shadow descendants cannot supply page titles, page
+sheets, form IDs or submission controls. Until scoped forms are
+supported their controls have no browser form owner.
 
 `Tree::with_canvases` takes the sizes and straight RGBA pixels of
 attached HTML canvases outside foreign subtrees and other canvases.
