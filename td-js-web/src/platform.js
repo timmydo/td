@@ -560,9 +560,9 @@
         replaceChildren(...items) {insertItems("replace",this,items);}
     }
     class DocumentFragment extends ParentNode {}
-    function attributeId(object,count,required) {
+    function elementId(object,count,required) {
         const id=receiver(object);
-        if(count<required) throw new BadReceiver("Missing attribute argument");
+        if(count<required) throw new BadReceiver("Missing element argument");
         return id;
     }
     const nullArray=Object.setPrototypeOf, proto=Array.prototype;
@@ -863,23 +863,36 @@
             for(let i=start;i<end;i++) queueRecord(i);
         }
     }
+    const lower = String.prototype.toLowerCase;
     class Element extends ParentNode {
+        get innerHTML() {return native("html",receiver(this),0);}
+        set innerHTML(v) {edit("setHTML",receiver(this),"innerHTML",v===null?"":string(v));}
+        get outerHTML() {return native("html",receiver(this),1);}
+        set outerHTML(v) {edit("setHTML",receiver(this),"outerHTML",v===null?"":string(v));}
+        insertAdjacentHTML(position,markup) {
+            const id=elementId(this,arguments.length,2);
+            const key=string(position), text=string(markup);
+            const where=key.length<=11 ? apply(lower,key,[]) : "";
+            if(where!=="beforebegin" && where!=="afterbegin" &&
+               where!=="beforeend" && where!=="afterend") throw new Invalid("Invalid position");
+            edit("setHTML",id,where,text);
+        }
         get dataset() {return dataset(this);}
         getAttributeNames() {return nullArray(attributeNames(receiver(this),false),proto);}
         getAttribute(name) {
-            return native("getAttribute",attributeId(this,arguments.length,1),string(name));
+            return native("getAttribute",elementId(this,arguments.length,1),string(name));
         }
         hasAttribute(name) {
-            return native("getAttribute",attributeId(this,arguments.length,1),string(name))!==null;
+            return native("getAttribute",elementId(this,arguments.length,1),string(name))!==null;
         }
         setAttribute(name,value) {
-            edit("setAttribute",attributeId(this,arguments.length,2),string(name),string(value));
+            edit("setAttribute",elementId(this,arguments.length,2),string(name),string(value));
         }
         removeAttribute(name) {
-            edit("removeAttribute",attributeId(this,arguments.length,1),string(name));
+            edit("removeAttribute",elementId(this,arguments.length,1),string(name));
         }
         toggleAttribute(name,force=undefined) {
-            return edit("toggleAttribute",attributeId(this,arguments.length,1),
+            return edit("toggleAttribute",elementId(this,arguments.length,1),
                 string(name),force===undefined ? -1 : force ? 1 : 0);
         }
         constructor() {throw new BadReceiver("Illegal constructor");}

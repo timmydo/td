@@ -366,6 +366,53 @@ all candidates. A native query checks for cancellation during input
 conversion, after parsing, during indexing and between matches.
 Suspension happens at the engine boundary.
 
+## HTML fragments
+
+Element has innerHTML, outerHTML and insertAdjacentHTML. Following
+[HTML §8.5](https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-element-innerhtml),
+conversions run before choosing the destination. The parser uses
+td-html's scripting flag, context element and document limits.
+innerHTML replaces the contents fragment of a template. An outer
+replacement needs a parent and otherwise does nothing. Adjacent
+insertion accepts beforebegin, afterbegin, beforeend and afterend.
+The two outside positions require a parent. A document cannot be
+the destination. An invalid position throws SyntaxError and an
+unsupported destination throws TypeError.
+
+The binding inspects the detached result, including all template
+contents, before a single checked tree edit. It rejects the whole
+fragment with TypeError for an HTML form or a resource, navigation
+or form-routing attribute listed in `dom/markup.rs`. This includes
+href, src, srcset, XLink href, http-equiv, action, form and
+formaction. It does not examine CSS for URLs. Style elements and
+style attributes rely on the browser's scripted-page restriction
+to embedded styles, with no sheet, picture or font requests
+(td-web/DESIGN.md, "Page scripts"). Script elements and handler
+attributes are inert, even if moved. Only the original queue runs.
+
+As for other structural edits, removing a node or changing which
+node comes first with an id can affect a form owner or the document
+base. The browser rebuilds these from the snapshot, rechecks the
+hit path and link address, and cancels a pending control activation
+on a changed tree. The binding grants no activation.
+
+Rejected inserts discard every private node without publishing
+records or registering inputs. Temporary slots consume generations
+when freed. A successful edit registers each new element and public
+input before handing mutation records to observers. The old nodes
+keep their identities until unreachable. Tree walks and string copies
+check cancellation and charge the task. The bounded td-html parse
+and tree edit each run synchronously.
+
+Getters follow [HTML §13.3](https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments)
+with a budgeted traversal stack. They omit nonces and excluded input
+values as getAttribute does, and use markup defaults for public
+controls. Text and quoted attributes escape angle brackets. Comments
+and HTML raw text are literal. The result is markup for the caller
+and carries no guarantee of safe reuse in a different context.
+Both directions cap UTF-8 at the document input limit (up to
+4 MiB), with RangeError beyond it.
+
 ## Detached trees
 
 After a task's promise jobs drain, a growing document periodically

@@ -1,6 +1,7 @@
 //! Numeric slots resolve through a checked table. Only the tree creates
 //! node identities, and a published identity survives detachment.
 pub(super) mod controls;
+mod markup;
 mod nodes;
 mod sweep;
 use controls::{Controls, Field};
@@ -50,7 +51,8 @@ fn edit(e: MutationError) -> BindingError {
             BindingError::Type("HierarchyRequestError")
         }
         MutationError::NotFound => BindingError::Type("NotFoundError"),
-        MutationError::NameBytes
+        MutationError::Input
+        | MutationError::NameBytes
         | MutationError::AttributeBytes
         | MutationError::AttributesPerTag
         | MutationError::Nodes
@@ -441,6 +443,15 @@ impl Host for Environment<'_> {
         }
         if is(b"storage") || (dom.document_cookie && is(b"cookie")) {
             return self.host.binding(call);
+        }
+        if is(b"html") || is(b"setHTML") {
+            let read = is(b"html");
+            let id = dom.resolve(call.number(1)?)?;
+            return if read {
+                dom.html(self.host, call, id)
+            } else {
+                dom.set_html(self.host, call, id)
+            };
         }
         if is(b"recordCount") {
             return Ok(Reply::Number(dom.tree.record_count() as f64));

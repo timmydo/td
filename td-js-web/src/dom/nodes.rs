@@ -116,15 +116,18 @@ fn lookup<'a>(
     None
 }
 
-impl Dom {
-    fn visible(&self, id: NodeId, e: &td_html::document::Element, name: &str) -> bool {
+impl Controls {
+    pub(super) fn visible(&self, id: NodeId, e: &td_html::document::Element, name: &str) -> bool {
         name != "nonce"
             && (name != "value"
                 || e.namespace != Namespace::Html
                 || e.name.as_str() != "input"
-                || self.controls.read(id).is_some())
+                || self.read(id).is_some())
     }
-    fn expose(&mut self, id: NodeId) -> Result<Reply<'static>, BindingError> {
+}
+
+impl Dom {
+    pub(super) fn expose(&mut self, id: NodeId) -> Result<Reply<'static>, BindingError> {
         while self.ids.len() <= id.index() {
             self.ids.try_push(None).map_err(Termination::from)?;
         }
@@ -321,7 +324,7 @@ impl Dom {
                     let name = a.name.as_str();
                     return Ok(Reply::Text(
                         if a.namespace == td_html::document::AttributeNamespace::None
-                            && self.visible(id, e, name)
+                            && self.controls.visible(id, e, name)
                         {
                             name
                         } else {
@@ -330,7 +333,7 @@ impl Dom {
                     ));
                 }
                 let name = self.attribute_name.as_str();
-                if !self.visible(id, e, name) {
+                if !self.controls.visible(id, e, name) {
                     return Ok(Reply::Null);
                 }
                 let value = lookup(e, name, call);
