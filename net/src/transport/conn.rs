@@ -420,7 +420,7 @@ fn handshake(
 
 /// One connection, in layers over one armed socket, whose every raw read
 /// and write is held to its bounds.
-pub(super) struct Conn {
+pub(crate) struct Conn {
     io: Box<dyn Io>,
     bounds: Shared,
 }
@@ -484,7 +484,7 @@ impl Conn {
     }
 
     /// Hold every raw operation from here on to `until`.
-    pub(super) fn set_until(&self, until: Option<Instant>) -> Result<(), Error> {
+    pub(crate) fn set_until(&self, until: Option<Instant>) -> Result<(), Error> {
         self.set(|bounds| bounds.until = until)
     }
 

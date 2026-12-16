@@ -2534,7 +2534,7 @@ fn build_desktop_td_svc_conf() -> String {
          [web-fetch]\n\
          type=daemon\n\
          cgroup=session\n\
-         exec=/bin/td-login exec-service-as tda{web_uid} -- /bin/td-fetchd run --socket /run/user/{web_uid}/td-fetch/socket --workers 12\n\
+         exec=/bin/td-login exec-service-as tda{web_uid} -- /bin/td-fetchd run --socket /run/user/{web_uid}/td-fetch/socket --workers 12 --websockets\n\
          after=td-firstboot,netup\n\
          requires=td-firstboot\n\
          ready=/bin/td-login exec-service-as tda{web_uid} -- /bin/td-fetchd probe /run/user/{web_uid}/td-fetch/socket\n\
@@ -9525,12 +9525,12 @@ mod tests {
             unit_after("web-evidence"),
             vec![TD_WEB_NAME, "firefox-tls-setup"]
         );
-        // web's serves its navigations and their subresources, eight out at
-        // once (td-web/DESIGN.md §10, "Slots").
+        // Only web gets the separate WebSocket pool alongside its
+        // navigation and subresource workers.
         for (name, uid, workers) in [
             ("mail", MAIL_UID, ""),
             ("news", NEWS_UID, ""),
-            ("web", WEB_UID, " --workers 12"),
+            ("web", WEB_UID, " --workers 12 --websockets"),
         ] {
             let fetch = format!("{name}-fetch");
             for (key, value) in [

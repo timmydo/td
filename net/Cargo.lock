@@ -207,6 +207,7 @@ version = "0.1.0"
 dependencies = [
  "rustls",
  "sha2",
+ "td-alloc",
  "td-engine",
  "td-fs",
  "td-h1",

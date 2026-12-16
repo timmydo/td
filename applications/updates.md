@@ -861,6 +861,50 @@ td-inflate for content decoding. So:
    (`td-agent/DESIGN.md` §5) is the first that does, streaming each
    turn through `post_stream`.
 
+   **Secure WebSockets.** Only the browser service starts with
+   `--websockets`. On the same private Unix socket this admits a
+   separate request consisting of `td-websocket 1`, a line
+   `url wss://host/path` and a blank line. There are no other fields.
+   The service replies `td-fetch 1`, `websocket` and a blank line
+   after a successful upgrade, or a normal error head. Each direction
+   then carries one whole message at a time. A one-byte kind (1 for
+   UTF-8 text, 2 for binary or 8 for close) and a four-byte big-endian
+   count precede that many bytes. A close is empty or carries a two-byte
+   big-endian status followed by at most 123 bytes of UTF-8 reason.
+   The client can name 1000 or 3000 through 4999. The service returns
+   the peer close only after both close frames. EOF alone means failure,
+   including a failed echo of the peer close. After the handshake the
+   relay drains overlapping client writes for up to two seconds to let
+   the client read its terminal packet. It answers pings until the peer
+   close arrives.
+
+   The browser binds the URL to the page's HTTPS origin. The daemon
+   knows the destination alone and derives the HTTP Origin from that
+   exact authority. It takes only canonical URLs accepted by td-url
+   with the HTTPS spelling within 2048 bytes, without user information
+   or fragment. Every address must pass the public checks below, even
+   under the test loopback flags. Each socket gets a new TLS connection
+   with the public roots, independent of the HTTP pools. The td-h1
+   WebSocket entry points send a fixed GET and require HTTP/1.1 101
+   under 16 KiB and 64 fields, with the expected accept value for a
+   fresh random key. No redirects, cookies, custom fields, extensions
+   or subprotocols. Incoming cookies are ignored. The service validates
+   unmasked RFC 6455 frames and UTF-8 after reassembly, answers pings
+   and masks each outbound frame with fresh random bytes.
+
+   Two connections per daemon have their own slots. Admission returns
+   the counted worker slot before DNS. Each retains one service thread,
+   two fixed message buffers (1 MiB plus the header each, charged to
+   td-alloc), TLS state and sockets. The daemon refuses a third
+   connection. The opening timeout is 15 seconds, subject to the same
+   blocking DNS gap as counted requests. The relay lasts at most 30
+   minutes, limits a message to 4096 fragments and stops on stalled
+   partial messages (30 seconds), writes (2 seconds), an unanswered
+   close (5 seconds) or a disconnected client. It polls between TLS
+   reads and while blocked delivering to the browser. A pending connect
+   or TLS handshake may hold its slot until its deadline after a client
+   disconnects.
+
    A request may carry a `public` line, with no value, for a URL that
    neither the person nor the application chose: td-agent's `web_fetch`
    (`td-agent/DESIGN.md` §12), whose model picks it, and td-web's

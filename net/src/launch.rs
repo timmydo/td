@@ -123,6 +123,7 @@ struct LaunchOptions {
     discover_mail_unix: bool,
     /// Give the program no display but one the session named, not the default.
     display_only_if_named: bool,
+    websockets: bool,
     /// The fetch service's `--workers`, when not its default.
     workers: Option<&'static str>,
 }
@@ -148,6 +149,7 @@ pub fn run(args: &[String]) {
                     allow_private_loopback: false,
                     discover_mail_unix: false,
                     display_only_if_named: false,
+                    websockets: false,
                     workers: None,
                 },
             )),
@@ -169,6 +171,7 @@ pub fn run(args: &[String]) {
                     allow_private_loopback: false,
                     discover_mail_unix: false,
                     display_only_if_named: false,
+                    websockets: false,
                     workers: None,
                 },
             ))
@@ -207,6 +210,7 @@ pub fn run_named(name: &str, args: &[String]) {
                     discover_mail_unix: name == "td-mail",
                     display_only_if_named: display_only_if_named(name, args),
                     workers: fetch_workers(name),
+                    websockets: name == "td-web",
                     ..LaunchOptions::default()
                 },
             )
@@ -494,6 +498,9 @@ fn service_command(
     if applet == FETCHD.applet {
         if let Some(workers) = options.workers {
             command.arg("--workers").arg(workers);
+        }
+        if options.websockets {
+            command.arg("--websockets");
         }
         for path in unix_sockets {
             command.arg("--allow-unix").arg(path.as_path());
@@ -796,6 +803,7 @@ mod tests {
         let args = |name: &str, applet: &str| {
             let options = LaunchOptions {
                 workers: fetch_workers(name),
+                websockets: name == "td-web",
                 ..LaunchOptions::default()
             };
             service_command(applet, at, options, &[])
@@ -812,7 +820,7 @@ mod tests {
             "/run/s",
         ];
         let mut web = base.to_vec();
-        web.extend(["--workers", "12"]);
+        web.extend(["--workers", "12", "--websockets"]);
         assert_eq!(args("td-web", FETCHD.applet), web);
         for name in ["td-mail", "td-news", "td-agent"] {
             assert_eq!(args(name, FETCHD.applet), base, "{name}");

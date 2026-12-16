@@ -30,8 +30,32 @@ use td_h1::response::{Asked, Framing, Parsed};
 mod conn;
 pub(crate) mod h2;
 
-pub(crate) use conn::Family;
-use conn::{Conn, Deadline, Negotiated};
+pub(crate) use conn::{Conn, Family};
+use conn::{Deadline, Negotiated};
+
+/// Open a dedicated HTTP/1.1 TLS connection for an upgrade. There is no
+/// pooling, proxy, Unix socket or fallback to a plaintext connection.
+pub(crate) fn direct_tls(
+    url: &td_url::Url,
+    resolver: &dyn Resolve,
+    tls: Arc<ClientConfig>,
+    until: Instant,
+) -> Result<Conn, Error> {
+    if !url.https {
+        return Err(Error::Refused("HTTPS required".into()));
+    }
+    let peer = &url.destination;
+    let addresses = conn::choose(resolver.resolve(&peer.host, peer.port)?, Family::Any)?;
+    let socket = conn::connect(&addresses, until)?;
+    let plain = Conn::plain(
+        conn::Socket::Tcp(socket),
+        conn::Bounds {
+            until: Some(until),
+            ..conn::Bounds::default()
+        },
+    );
+    plain.tls(tls, &peer.host)
+}
 
 /// The longest response head taken, status line through blank line.
 const MAX_HEAD: usize = 64 * 1024;

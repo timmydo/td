@@ -27,7 +27,10 @@
 // an idle one on every read and write against the origin and a total over
 // the exchange, in place of the whole-exchange five minutes.
 //
-// Not a proxy: the service refuses any scheme but http and https and any host
+// The browser's separate td-websocket 1 request is enabled only by
+// --websockets (websocket.rs). It uses fresh TLS and public addresses.
+//
+// Not a proxy: the HTTP service refuses any scheme but http and https and any host
 // that names or resolves to a loopback, unspecified, link-local, broadcast or
 // multicast address, because td's own loopback listeners live inside the
 // shared stack and the grant must not reach them. It speaks HTTP through
@@ -69,6 +72,7 @@
 mod fetch_pool;
 #[path = "fetchd/unix.rs"]
 mod unix;
+mod websocket;
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
@@ -239,7 +243,7 @@ pub fn run(args: &[String]) {
         },
         _ => {
             eprintln!(
-                "usage: td-fetchd run --socket PATH [--workers N] [--allow-loopback | --allow-private-loopback] [--allow-unix PATH]... [--exit-with-parent PID]\n       td-fetchd probe PATH"
+                "usage: td-fetchd run --socket PATH [--workers N] [--websockets] [--allow-loopback | --allow-private-loopback] [--allow-unix PATH]... [--exit-with-parent PID]\n       td-fetchd probe PATH"
             );
             2
         }
@@ -279,6 +283,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
                         .clone(),
                 );
             }
+            "--websockets" => limits.websockets = true,
             "--workers" => {
                 workers = it
                     .next()
@@ -405,6 +410,8 @@ impl Policy {
 /// tests can shorten them together.
 #[derive(Clone, Copy, Debug)]
 struct Limits {
+    /// Enable a separate public WSS pool for the browser.
+    websockets: bool,
     /// The client's head and body, and then each reply (or each frame).
     client: Duration,
     /// A counted exchange with the origin, whole.
@@ -418,6 +425,7 @@ struct Limits {
 }
 
 const LIMITS: Limits = Limits {
+    websockets: false,
     client: CLIENT_IO_TIMEOUT,
     origin: ORIGIN_TIMEOUT,
     idle: STREAM_IDLE,
@@ -749,7 +757,12 @@ fn handle(
         return;
     };
     let mut reader = BufReader::new(Bounded::new(stream, limits.client));
-    let outcome = match read_request(&mut reader) {
+    let lead = read_line(&mut reader);
+    if matches!(&lead, Ok(Some(line)) if line == "td-websocket 1") {
+        websocket::serve(reader, writer, origins, slot, limits);
+        return;
+    }
+    let outcome = match lead.and_then(|line| http_request(line, &mut reader)) {
         Ok(request) if request.stream => {
             let mut writer = Bounded::new(writer, limits.client);
             match serve_stream(request, policy, limits, origins, slot, &mut writer) {
@@ -806,7 +819,11 @@ fn read_line(reader: &mut impl BufRead) -> Result<Option<String>, Fault> {
 }
 
 fn read_request(reader: &mut impl BufRead) -> Result<Request, Fault> {
-    match read_line(reader)? {
+    http_request(read_line(reader)?, reader)
+}
+
+fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Request, Fault> {
+    match first {
         Some(line) if line == PROTOCOL => {}
         None => return Err(Fault::Closed),
         Some(_) => return Err(Fault::Malformed(format!("first line is not {PROTOCOL:?}"))),
@@ -1467,9 +1484,9 @@ const MEMORY_PACE: Duration = Duration::from_millis(10);
 /// say why, before it takes the end as a failure.
 const EXIT_PATIENCE: Duration = Duration::from_secs(1);
 
-/// The streamed requests being served, each a relay here and an origin
-/// process of its own.
+/// Distinct admissions for streams and WebSockets beside the HTTP pool.
 struct Origins {
+    sockets: Mutex<usize>,
     open: Mutex<usize>,
     most: usize,
     pool: fetch_pool::Pool,
@@ -1478,6 +1495,7 @@ struct Origins {
 impl Origins {
     fn new(most: usize) -> Arc<Origins> {
         Arc::new(Origins {
+            sockets: Mutex::new(0),
             open: Mutex::new(0),
             most,
             pool: fetch_pool::Pool::default(),
@@ -1485,23 +1503,27 @@ impl Origins {
     }
 
     /// A place for one more, or `None` when all are taken.
-    fn take(self: &Arc<Self>) -> Option<OriginPlace> {
-        let mut open = self.open.lock().ok()?;
-        if *open >= self.most {
-            return None;
-        }
-        *open += 1;
-        Some(OriginPlace(Arc::clone(self)))
+    fn take(&self) -> Option<OriginPlace<'_>> {
+        OriginPlace::take(&self.open, self.most)
     }
 }
 
-/// A stream's place, given back however its relay ends, after its origin
-/// process is gone.
-struct OriginPlace(Arc<Origins>);
+struct OriginPlace<'a>(&'a Mutex<usize>);
 
-impl Drop for OriginPlace {
+impl<'a> OriginPlace<'a> {
+    fn take(count: &'a Mutex<usize>, most: usize) -> Option<Self> {
+        let mut open = count.lock().ok()?;
+        if *open >= most {
+            return None;
+        }
+        *open += 1;
+        Some(Self(count))
+    }
+}
+
+impl Drop for OriginPlace<'_> {
     fn drop(&mut self) {
-        if let Ok(mut open) = self.0.open.lock() {
+        if let Ok(mut open) = self.0.lock() {
             *open = open.saturating_sub(1);
         }
     }

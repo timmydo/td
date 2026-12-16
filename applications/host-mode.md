@@ -358,7 +358,8 @@ its `XDG_RUNTIME_DIR` and the session's display made absolute. The
 application keeps the launch's pid, terminal and exit status, so a
 shell's Ctrl-C and wait reach it as they reach any program. td-net's
 `fetchd` applet is started at `td-fetch/socket` there with
-`--exit-with-parent PID`, the launch's pid, td-web's with `--workers 12`
+`--exit-with-parent PID`, the launch's pid, td-web's with
+`--workers 12 --websockets`
 as its `[web-fetch]` unit is
 (`applications/updates.md#td-mail-and-td-news`), in a process group of
 its own, so a terminal's signals pass it by: once its parent is no
