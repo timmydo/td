@@ -38,6 +38,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-h1"
+version = "0.1.0"
+
+[[package]]
 name = "td-html"
 version = "0.1.0"
 dependencies = [
@@ -64,6 +68,7 @@ dependencies = [
  "td-alloc",
  "td-css",
  "td-dom",
+ "td-h1",
  "td-html",
  "td-js",
 ]

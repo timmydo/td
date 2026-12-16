@@ -1,9 +1,13 @@
 //! The content thread's inline script queue. Capture source before the
 //! first task so DOM changes cannot add code to this queue.
-use super::{dom, Page, Task};
+use super::{
+    dom,
+    script::{classify, trim, Kind},
+    Page, Task,
+};
 use td_alloc::{Budget, BudgetString, BudgetVec};
 use td_html::{
-    document::{parse_with_options, Document, Element, Namespace, NodeId, ParseOptions},
+    document::{parse_with_options, Document, Namespace, NodeId, ParseOptions},
     html5::{ParseError, ParseLimits},
 };
 use td_js::{EngineOptions, Fault, Host, Outcome, Termination};
@@ -20,46 +24,6 @@ pub struct Session {
 }
 
 const SLICE: u64 = 50_000;
-
-fn trim(s: &str) -> &str {
-    s.trim_matches(|c| matches!(c, ' ' | '\r' | '\n' | '\t' | '\x0c'))
-}
-
-fn inline(e: &Element) -> bool {
-    const TYPES: &[&str] = &[
-        "application/ecmascript",
-        "application/javascript",
-        "application/x-ecmascript",
-        "application/x-javascript",
-        "text/ecmascript",
-        "text/javascript",
-        "text/javascript1.0",
-        "text/javascript1.1",
-        "text/javascript1.2",
-        "text/javascript1.3",
-        "text/javascript1.4",
-        "text/javascript1.5",
-        "text/jscript",
-        "text/livescript",
-        "text/x-ecmascript",
-        "text/x-javascript",
-    ];
-    if e.name.as_str() != "script"
-        || e.attribute("src").is_some()
-        || e.attribute("nomodule").is_some()
-    {
-        return false;
-    }
-    if let Some(kind) = e.attribute("type") {
-        return kind.is_empty() || TYPES.iter().any(|k| trim(kind).eq_ignore_ascii_case(k));
-    }
-    let language = e.attribute("language").unwrap_or("");
-    language.is_empty()
-        || TYPES
-            .iter()
-            .filter_map(|s| s.strip_prefix("text/"))
-            .any(|k| language.eq_ignore_ascii_case(k))
-}
 
 impl Session {
     /// The browser admits only eligible HTML replies without header CSP.
@@ -148,7 +112,7 @@ impl Session {
             {
                 return Ok(None);
             }
-            if !inline(e) {
+            if !classify(e).is_some_and(|s| s.kind == Kind::Classic && s.src.is_none()) {
                 continue;
             }
             let mut body = BudgetString::new(script)?;

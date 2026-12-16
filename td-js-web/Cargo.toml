@@ -29,5 +29,6 @@ indexing_slicing = "deny"
 td-alloc = { path = "../td-alloc" }
 td-css = { path = "../td-css" }
 td-dom = { path = "../td-dom" }
+td-h1 = { path = "../td-h1" }
 td-html = { path = "../td-html" }
 td-js = { path = "../td-js" }

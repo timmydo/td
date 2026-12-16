@@ -32,6 +32,39 @@ The browser drops the session and keeps the last published page.
 The lower-level `Page` interface accepts already
 admitted source and lets the caller choose when to resume.
 
+## Script elements and response types
+
+`script::classify` takes an HTML element and returns a borrowed
+description of a classic or module script candidate. It checks the
+type, legacy language and paired for/event attributes under HTML's
+[script preparation rules](https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element).
+It skips nomodule classics and distinguishes a missing src from an
+empty one after URL trimming (C0 and space). It records async and the
+requested CORS mode. Modules always use CORS. The returned source
+reference is unresolved and untrusted. The caller chooses connected
+elements in document order and tracks whether each has already
+started. Session admits only its existing inline classic subset.
+
+`script::check_response` checks a final status and the complete
+sequence of response header fields, including repeats. It reuses
+td-h1 token and whitespace rules. It refuses statuses other than
+200, any Content-Range, malformed field lines, multiple Content-Type
+fields, a comma anywhere in that value and an invalid or wildcard
+type or subtype. The MIME essence precedes the first semicolon.
+The host owns parameter handling and body decoding.
+
+As in td-js/DESIGN.md, "Script execution", image, audio, video and
+text/csv never qualify. A classic may have an absent or non-JavaScript
+type. Modules and nosniff require a JavaScript MIME essence. As a
+conservative restriction, any X-Content-Type-Options field imposes
+that requirement, including unknown or conflicting values.
+
+These checks neither fetch nor execute. An embedding that loads
+external sources must separately check policy including CSP,
+integrity, origin and every redirect, apply the byte limits, check
+completeness and decode the body. td-web grants no external script
+or module loading.
+
 ## Timers and microtasks
 
 `Host::now` for a web session is monotonic milliseconds on one

@@ -6,6 +6,7 @@
 mod dom;
 mod fetch;
 pub use fetch::{FetchCredentials, FetchMethod, FetchReply, FetchRequest, FetchTicket};
+pub mod script;
 mod session;
 mod storage;
 pub use session::Session;
