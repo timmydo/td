@@ -34,6 +34,26 @@ pub fn replace_stream(
     )
 }
 
+/// Atomically replace a private, disposable cache entry in a pinned directory.
+/// No sync calls. After a crash the name or data can be absent, stale or torn.
+/// Readers must validate the entire entry and be able to reconstruct it.
+#[cfg(target_os = "linux")]
+pub fn replace_cache(
+    directory: &std::fs::File,
+    name: &std::ffi::OsStr,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut buffer = [0; 4096];
+    let path = destination(directory, name, &mut buffer)?;
+    staging::stage_and_publish(
+        path,
+        0o600,
+        |file| file.write_all(bytes),
+        |stage| std::fs::rename(stage, path),
+    )
+}
+
 /// Durations inside the two sync calls, excluding writes and publication.
 #[cfg(target_os = "linux")]
 #[derive(Default, Debug)]

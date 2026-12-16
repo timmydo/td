@@ -649,8 +649,12 @@ the retained check reports with them.
   per extended branch name, covering the combined pack. A fork of an
   extended branch normally starts cold.
 
-Write by atomic rename. Replace a branch index only after a confirmed
-database commit. Propagate allocation failures before committing.
+Write the private cache by atomic rename without a durability barrier.
+Concurrent readers keep their open inode. A crash may lose or tear
+the cache, so check the binding and checksum before trusting its data.
+Use this path only for derived indexes. Packs, reports and database
+commits retain their required syncs. Replace a branch index only after
+a confirmed database commit. Propagate allocation failures before committing.
 A failed or racing cache write, a restore,
 a missing file or a stale or damaged index can cost a full rebuild on
 the next advance. None can authorize a ref update. These files may be

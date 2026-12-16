@@ -1450,9 +1450,12 @@ fn push_new_topic_then_advance_and_clone_it() {
             forge(&["submission-log", "repo", "refs/heads/work/topic"]),
             ""
         );
+        let before_topic = packs(root);
         git_run(root, &["push", RECEIVE, &url, topic], db.run());
         let initial = packs(root);
-        let root_index = repo_entry(root, "verified-root-");
+        let topic_pack = initial.iter().find(|p| !before_topic.contains(p)).unwrap();
+        let digest = topic_pack.file_name().unwrap().to_str().unwrap();
+        let root_index = root.join("repo").join(format!("verified-root-{digest}"));
         let original_index = fs::read(&root_index).unwrap();
         let first = git(root, &["rev-parse", "HEAD"]);
         let first = first.trim();
@@ -1483,6 +1486,9 @@ fn push_new_topic_then_advance_and_clone_it() {
         changed.extend_from_slice(b"follow-up");
         fs::write(root.join("data"), &changed).unwrap();
         git(root, &["commit", "-am", "second"]);
+        // A crash may leave a correctly named but torn disposable index.
+        let prefix = original_index.get(..32).unwrap();
+        fs::write(&root_index, prefix).unwrap();
         git_run(root, &["push", "--thin", RECEIVE, &url, topic], db.run());
         let middle = packs(root)
             .into_iter()

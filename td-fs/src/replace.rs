@@ -96,6 +96,26 @@ pub(crate) fn stream_with_sync(
     publish: impl FnOnce(&Path) -> io::Result<()>,
     mut sync: impl FnMut(&File, SyncPoint) -> io::Result<()>,
 ) -> io::Result<()> {
+    stage_and_publish(
+        path,
+        mode,
+        |file| {
+            write(file)?;
+            sync(file, SyncPoint::File)
+        },
+        publish,
+    )?;
+    sync(directory, SyncPoint::Directory)
+        .map_err(|e| named(path, " published, directory sync failed", e))
+}
+
+/// Publish the staged inode after the caller's write and persistence policy.
+pub(crate) fn stage_and_publish(
+    path: &Path,
+    mode: u32,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    publish: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let fail = |e| named(path, "", e);
     let name = path
@@ -136,7 +156,6 @@ pub(crate) fn stream_with_sync(
         Ok(())
     };
     let placed = write(&mut file)
-        .and_then(|()| sync(&file, SyncPoint::File))
         .and_then(|()| same_file(&file))
         .and_then(|()| publish(&temporary));
     if let Err(error) = placed {
@@ -145,8 +164,7 @@ pub(crate) fn stream_with_sync(
         }
         return Err(fail(error));
     }
-    sync(directory, SyncPoint::Directory)
-        .map_err(|e| named(path, " published, directory sync failed", e))
+    Ok(())
 }
 
 #[cfg(test)]

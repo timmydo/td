@@ -18,7 +18,7 @@ mod publication;
 pub use publication::{has_attributes, rename_entry};
 pub use publication::{replace, replace_with};
 #[cfg(target_os = "linux")]
-pub use publication::{replace_stream, replace_stream_strict, SyncTimes};
+pub use publication::{replace_cache, replace_stream, replace_stream_strict, SyncTimes};
 
 mod bounded;
 mod on_path;
@@ -209,6 +209,37 @@ mod write_tests {
             );
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disposable_cache_replaces_one_private_inode_under_the_pinned_directory() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("replace-cache").unwrap();
+        let slot = dir.join("slot");
+        let moved = dir.join("moved");
+        std::fs::create_dir(&slot).unwrap();
+        let parent = std::fs::File::open(&slot).unwrap();
+        let publish = |name: &str, bytes: &[u8]| replace_cache(&parent, name.as_ref(), bytes);
+        publish("index", b"old").unwrap();
+        let mut pinned = std::fs::File::open(slot.join("index")).unwrap();
+        std::fs::rename(&slot, &moved).unwrap();
+        std::fs::create_dir(&slot).unwrap();
+        assert!(publish("../escape", b"no").is_err());
+        publish("index", b"new").unwrap();
+        let mut old = String::new();
+        pinned.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "old");
+        assert!(!slot.join("index").exists());
+        assert!(!dir.join("escape").exists());
+        let path = moved.join("index");
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        assert_eq!(std::fs::read_dir(moved).unwrap().count(), 1);
     }
 
     #[test]

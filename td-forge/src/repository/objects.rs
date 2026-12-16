@@ -316,13 +316,7 @@ impl Objects {
     fn save_index(&self, slot: Slot<'_>, bytes: &[u8]) -> io::Result<()> {
         let mut buf = [0; 96];
         let leaf = format_into(&mut buf, format_args!("{slot}")).map_err(|_| invalid())?;
-        td_fs::replace_stream(
-            &self.root,
-            leaf.as_ref(),
-            0o600,
-            |f| f.write_all(bytes),
-            |stage, dest| fs::rename(stage, dest),
-        )
+        td_fs::replace_cache(&self.root, leaf.as_ref(), bytes)
     }
 
     pub fn cache_branch(&self, name: &str, bytes: &[u8]) {
