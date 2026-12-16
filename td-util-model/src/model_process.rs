@@ -18,6 +18,107 @@ pub fn accept_flags(arg: &str) -> bool {
     }
 }
 
+use crate::allocation::{self, Reservations};
+use td_std::vec::Vec;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Column<'a> {
+    pub name: &'a str,
+    pub header: &'a str,
+}
+
+#[derive(Default)]
+pub struct Options<'a> {
+    pub pids: Vec<u64>,
+    pub all: bool,
+    pub columns: Vec<Column<'a>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum OptionError<'a> {
+    Missing(&'a str),
+    Pid(&'a str),
+    Empty,
+    Field(&'a str),
+    Flag(&'a str),
+    Memory,
+}
+impl<'a> Options<'a> {
+    pub fn selects(&self, pid: u64) -> bool {
+        self.all || self.pids.is_empty() || self.pids.contains(&pid)
+    }
+    /// Append one invocation, restoring the previous selection on error.
+    pub fn parse(
+        &mut self,
+        admission: &impl Reservations,
+        args: impl Iterator<Item = &'a str>,
+    ) -> Result<(), OptionError<'a>> {
+        let before = (self.pids.len(), self.columns.len(), self.all);
+        let result = parse(admission, self, args);
+        if result.is_err() {
+            self.pids.truncate(before.0);
+            self.columns.truncate(before.1);
+            self.all = before.2;
+        }
+        result
+    }
+}
+fn parse<'a>(
+    admission: &impl Reservations,
+    options: &mut Options<'a>,
+    mut args: impl Iterator<Item = &'a str>,
+) -> Result<(), OptionError<'a>> {
+    while let Some(arg) = args.next() {
+        if arg == "-p" || arg == "-o" {
+            let value = args.next().ok_or(OptionError::Missing(arg))?;
+            if arg == "-p" {
+                for part in value.split(',').flat_map(str::split_whitespace) {
+                    let pid = part
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|p| *p > 0 && *p <= i32::MAX as u32)
+                        .ok_or(OptionError::Pid(part))?;
+                    allocation::push_in(admission, &mut options.pids, u64::from(pid))
+                        .map_err(|_| OptionError::Memory)?;
+                }
+                if value.trim().is_empty() || value.split(',').any(|v| v.trim().is_empty()) {
+                    return Err(OptionError::Empty);
+                }
+            } else {
+                for part in value.split(',') {
+                    let (name, custom) = match part.split_once('=') {
+                        Some((name, header)) => (name, Some(header)),
+                        None => (part, None),
+                    };
+                    let header = match name {
+                        "pid" => "PID",
+                        "tty" => "TTY",
+                        "stat" => "STAT",
+                        "time" => "TIME",
+                        "cmd" => "CMD",
+                        "lstart" => "STARTED",
+                        _ => return Err(OptionError::Field(name)),
+                    };
+                    allocation::push_in(
+                        admission,
+                        &mut options.columns,
+                        Column {
+                            name,
+                            header: custom.unwrap_or(header),
+                        },
+                    )
+                    .map_err(|_| OptionError::Memory)?;
+                }
+            }
+        } else if accept_flags(arg) {
+            options.all |= arg.chars().any(|c| "eAax".contains(c));
+        } else {
+            return Err(OptionError::Flag(arg));
+        }
+    }
+    Ok(())
+}
+
 pub fn boot_time(stat: &str) -> Option<u64> {
     for line in stat.lines() {
         let mut fields = line.split_whitespace();
@@ -112,6 +213,35 @@ impl fmt::Display for CpuTime {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selections_restore_both_destinations_on_failure() {
+        let run = |a: &allocation::Alloc| {
+            let mut out = Options::default();
+            let r = out.parse(a, ["-A", "-p", "7,8", "-o", "pid=,stat"].into_iter());
+            if r.is_err() {
+                assert!(out.pids.is_empty() && out.columns.is_empty() && !out.all);
+            } else {
+                assert!(out.selects(9));
+                assert_eq!(out.pids, [7, 8]);
+                assert_eq!(out.columns.first().map(|c| c.header), Some(""));
+            }
+            r
+        };
+        assert_eq!(run(&allocation::Alloc::new(0)), Err(OptionError::Memory));
+        assert_eq!(run(&allocation::Alloc::new(1)), Err(OptionError::Memory));
+        assert_eq!(run(&allocation::Alloc::new(2)), Ok(()));
+        let a = allocation::Alloc::UNLIMITED;
+        assert_eq!(run(&a), Ok(()));
+        let mut out = Options::default();
+        assert_eq!(out.parse(&a, ["-p", "1"].into_iter()), Ok(()));
+        assert_eq!(
+            out.parse(&a, ["-A", "-o", "pid", "-p", "2,"].into_iter()),
+            Err(OptionError::Empty)
+        );
+        assert_eq!(out.pids, [1]);
+        assert!(out.columns.is_empty() && !out.selects(2));
+    }
+
     use super::*;
     #[test]
     fn broken_fields_do_not_shift_selection_or_wrap_ticks() {

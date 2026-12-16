@@ -6,7 +6,7 @@
 //! the system/TZ zone (UTC fallback), independent of locale.
 
 use crate::model_process::{
-    accept_flags, boot_time, comm, parse_stat, CommandLine, CpuTime, Terminal, USER_HZ,
+    boot_time, comm, parse_stat, CommandLine, CpuTime, OptionError, Options, Terminal, USER_HZ,
 };
 
 pub struct Proc {
@@ -26,75 +26,43 @@ fn row(pid: &str, tty: &str, state: &str, time: &str, cmd: &str) -> String {
 
 const USAGE: &str = "usage: ps [-eAf] [aux] [-p PID[,PID...]] [-o FIELD[=HEADER][,FIELD...]]\nfields: pid, tty, stat (state letter), time, cmd, lstart (English local start time)\nlstart uses absolute TZ file paths or /etc/localtime, falling back to UTC.";
 
-struct Column {
-    name: String,
-    header: String,
-}
-
-#[derive(Default)]
-struct Options {
-    pids: Vec<u64>,
-    all: bool,
-    columns: Vec<Column>,
-}
-
-fn options(args: &[String]) -> Result<Options, String> {
-    let mut options = Options::default();
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if arg == "-p" || arg == "-o" {
-            let value = args
-                .next()
-                .ok_or_else(|| format!("{arg} requires a value\n{USAGE}"))?;
-            if arg == "-p" {
-                for part in value.split(',').flat_map(str::split_whitespace) {
-                    let pid = part
-                        .parse::<u32>()
-                        .ok()
-                        .filter(|p| *p > 0 && *p <= i32::MAX as u32)
-                        .ok_or_else(|| format!("invalid PID '{part}'"))?;
-                    options.pids.push(u64::from(pid));
-                }
-                if value.trim().is_empty() || value.split(',').any(|v| v.trim().is_empty()) {
-                    return Err("empty PID list element".into());
-                }
-            } else {
-                for part in value.split(',') {
-                    let (name, custom) = match part.split_once('=') {
-                        Some((name, header)) => (name, Some(header)),
-                        None => (part, None),
-                    };
-                    let header = match name {
-                        "pid" => "PID",
-                        "tty" => "TTY",
-                        "stat" => "STAT",
-                        "time" => "TIME",
-                        "cmd" => "CMD",
-                        "lstart" => "STARTED",
-                        _ => return Err(format!("unknown output field '{name}'\n{USAGE}")),
-                    };
-                    options.columns.push(Column {
-                        name: name.into(),
-                        header: custom.unwrap_or(header).into(),
-                    });
-                }
-            }
-        } else if accept_flags(arg) {
-            options.all |= arg.chars().any(|c| "eAax".contains(c));
-        } else {
-            return Err(format!("unrecognised option '{arg}'\n{USAGE}"));
-        }
-    }
-    Ok(options)
-}
-
 pub fn run(args: &[String]) -> Result<u8, String> {
     if args.len() == 1 && args.first().is_some_and(|a| a == "--help") {
         crate::emit(&format!("{USAGE}\n"))?;
         return Ok(0);
     }
-    let options = options(args)?;
     let admission = crate::allocation::Alloc::UNLIMITED;
+    let mut options = Options::default();
+    if let Err(e) = options.parse(&admission, args.iter().map(String::as_str)) {
+        let message = match e {
+            OptionError::Missing(arg) => {
+                allocation::format_in(&admission, format_args!("{arg} requires a value\n{USAGE}"))
+            }
+            OptionError::Pid(part) => {
+                allocation::format_in(&admission, format_args!("invalid PID '{part}'"))
+            }
+            OptionError::Empty => {
+                allocation::format_in(&admission, format_args!("empty PID list element"))
+            }
+            OptionError::Field(name) => allocation::format_in(
+                &admission,
+                format_args!("unknown output field '{name}'\n{USAGE}"),
+            ),
+            OptionError::Flag(arg) => allocation::format_in(
+                &admission,
+                format_args!("unrecognised option '{arg}'\n{USAGE}"),
+            ),
+            OptionError::Memory => {
+                crate::emit_err("ps: out of memory\n");
+                return Ok(1);
+            }
+        };
+        if let Ok(msg) = message {
+            return Err(msg);
+        }
+        crate::emit_err("ps: out of memory\n");
+        return Ok(1);
+    }
     let zone = td_civil_std::local_zone(
         &mut crate::allocation::filled_vec(&admission, td_civil::tzif::MAX_BYTES, 0)
             .unwrap_or_default(),
@@ -135,7 +103,7 @@ fn render(
     zone: &td_civil::Zone,
 ) -> Result<(String, u8), RenderError> {
     let mut rows = collect(admission, proc_root)?;
-    rows.retain(|p| options.all || options.pids.is_empty() || options.pids.contains(&p.pid));
+    rows.retain(|p| options.selects(p.pid));
     rows.sort_by_key(|p| p.pid);
     let boot = if options.columns.iter().any(|c| c.name == "lstart") && !rows.is_empty() {
         Some(
@@ -156,7 +124,7 @@ fn render(
             &options
                 .columns
                 .iter()
-                .map(|c| c.header.as_str())
+                .map(|c| c.header)
                 .collect::<Vec<_>>()
                 .join(" "),
         );
@@ -176,7 +144,7 @@ fn render(
                 .columns
                 .iter()
                 .map(|column| {
-                    Ok(match column.name.as_str() {
+                    Ok(match column.name {
                         "pid" => p.pid.to_string(),
                         "tty" => p.tty.clone(),
                         "stat" => p.state.to_string(),
@@ -268,6 +236,7 @@ mod tests {
     // clean for local runs too.
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+    use crate::model_process::accept_flags;
 
     #[test]
     fn start_dates_and_bad_identity_fields() {
@@ -330,8 +299,10 @@ mod tests {
             "lstart=",
         ]
         .map(String::from);
-        let opts = options(&args).unwrap();
         let unlimited = Alloc::UNLIMITED;
+        let mut opts = Options::default();
+        opts.parse(&unlimited, args.iter().map(String::as_str))
+            .unwrap();
         assert!(matches!(
             render(
                 &Alloc::new(0),
