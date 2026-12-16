@@ -544,10 +544,11 @@ rope may be, a symbol's description with it; objects, shapes and
 environments go through the stack. Every object,
 shape or environment slot is made with room reserved for it on the
 mark stack, so marking never needs the stack to grow, even in the
-collection a refusal forces; the room is counted by live slots, which
-marking pushes at most once each, not by the arenas' lengths, so a slot
-a collection freed is reused with no more room. The rescan stays as the
-fallback for a stack held short. Shape transitions, which are weak, are pruned between
+collection a refusal forces. Each live slot needs room for at most
+one outstanding entry. Returning a partially traced referent to the
+stack reuses its room after it was popped. A slot a collection frees
+can be reused with no more room. The rescan stays as the fallback
+for a stack held short. Weak shape transitions are pruned between
 marking and sweeping; the atom table, weak too, is rebuilt after the
 sweep. A reference found stale while marking, or a failed verification
 after a collection, is an engine fault, after which the heap refuses
@@ -611,22 +612,33 @@ saying why. A limit the language itself names (an array's length past
 (2²⁰, initial), an `ArrayBuffer` past `MAX_BUFFER` (64 MiB, initial))
 is the language's `RangeError`, which script may catch.
 
-Automatic collection advances the mark stack by up to 64 referents
-at each allocation safepoint. A referent is traced whole, so this
-limits the number of pops and gives no time bound. A backward
-write barrier keeps a marked object or environment gray on mutable
-access. A slot bit coalesces repeated writes until the final pause.
-Shape transitions are weak. The strong links of a shape, string or
-symbol cannot acquire new targets after creation.
+Each automatic mark step pops at most 64 referents and scans at
+most 1,024 slots across their variable-length strong payloads. Each
+array element, environment binding, held value, saved register,
+constant, child code reference or other vector entry costs one slot.
+Strong table keys and values count separately. An object property
+includes its dictionary key if present. Fixed fields are traced
+on each visit. Only the top of the stack may be partial. A single
+offset records how many slots the step finished in that referent.
+No pointer into movable storage survives a pause.
 
-The final pause scans the roots again and traces changed parents.
+A backward write barrier keeps a marked object or environment gray
+on mutable access, including moving a registry cell during cleanup.
+A slot bit coalesces repeated writes until the final pause. A changed
+parent's partial offset is discarded before resuming. Shape transitions
+are weak. The strong links of a shape, string or symbol cannot acquire
+new targets after creation.
+
+These limits give no time bound. Root scans and marking the pieces
+of a rope remain synchronous. The final pause scans the roots again
+and traces changed parents in full.
 Weak tables first link their ephemerons there, so entries can move
 freely between pauses. The collector finishes the resulting work,
 including any overflow rescans, and sweeps before returning. An
 object that became unreachable during marking can survive that
 cycle. Explicit collection, allocation retry and stress mode start
-a fresh full mark, dropping any partial marks so the retry can use
-all reclaimable space.
+a fresh full mark, dropping any partial marks and offset so the retry
+can use all reclaimable space.
 
 The DOM and the heap are traced together: a node script holds keeps its
 tree reachable as the tree requires, and an event listener, an expando

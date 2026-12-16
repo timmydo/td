@@ -1572,3 +1572,187 @@ fn incremental_retry_and_overflow() {
         heap.unroot(chain).unwrap();
     }
 }
+
+fn wide_array(h: &mut Heap, len: usize) -> ObjRef {
+    let elements = BudgetVec::filled(h.budget(), len, Value::NULL).unwrap();
+    h.alloc_class(
+        None,
+        Class::Array {
+            elements,
+            length: len as u32,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn incremental_mark_yields_inside_an_array() {
+    let mut h = heap_with(&budget(), false);
+    h.next_gc_at = usize::MAX;
+    let a = wide_array(&mut h, 4097);
+    let root = h.root(a.into()).unwrap();
+    let first = h.alloc_str("first").unwrap();
+    let next = h.alloc_str("next").unwrap();
+    let last = h.alloc_str("last").unwrap();
+    if let Class::Array { elements, .. } = h.class_mut(a).unwrap() {
+        elements[1023] = first.into();
+        elements[1024] = next.into();
+        elements[4096] = last.into();
+    }
+    h.next_gc_at = 0;
+    h.safepoint().unwrap();
+    assert!(h.marking);
+    assert!(h.strings.is_marked(first.0.index));
+    assert!(!h.strings.is_marked(next.0.index));
+    h.verify().unwrap();
+    h.safepoint().unwrap();
+    assert!(h.strings.is_marked(next.0.index));
+    for _ in 0..2 {
+        h.safepoint().unwrap();
+    }
+    assert!(h.marking);
+    assert!(!h.strings.is_marked(last.0.index));
+    h.safepoint().unwrap();
+    assert!(!h.marking);
+    assert!(h.check(last.into()).is_ok());
+    h.unroot(root).unwrap();
+    assert_exact(&mut h);
+}
+
+#[test]
+fn incremental_mark_shares_one_limit_across_tables_arrays_and_properties() {
+    use crate::heap::collection::{Collection, Kind};
+    let b = budget();
+    let mut h = heap_with(&b, false);
+    h.next_gc_at = usize::MAX;
+    let a = wide_array(&mut h, 511);
+    h.push_register(a.into()).unwrap();
+    let first = h.alloc_str("first").unwrap();
+    let next = h.alloc_str("next").unwrap();
+    for (name, value) in [("a", first), ("b", next)] {
+        let k = key(&mut h, name);
+        h.define_own(a, k, value.into(), Attrs::DEFAULT).unwrap();
+    }
+    let mut table = Collection::new(&b, Kind::Map).unwrap();
+    for n in 0..256 {
+        table
+            .put(KEY, Value::number(f64::from(n)), Value::NULL)
+            .unwrap();
+    }
+    let map = h.alloc_class(None, Class::Collection(table)).unwrap();
+    h.push_register(map.into()).unwrap();
+    // LIFO. 512 map slots and 511 elements leave one property.
+    h.next_gc_at = 0;
+    h.safepoint().unwrap();
+    assert!(h.marking);
+    assert!(h.strings.is_marked(first.0.index));
+    assert!(!h.strings.is_marked(next.0.index));
+    h.safepoint().unwrap();
+    assert!(!h.marking);
+    assert!(h.check(next.into()).is_ok());
+}
+
+#[test]
+fn incremental_mark_revisits_changed_partial_parents() {
+    let mut h = heap_with(&budget(), false);
+    h.next_gc_at = usize::MAX;
+    let env = h.alloc_env(None, 2049).unwrap();
+    let function = h.alloc_closure(None, env).unwrap();
+    h.push_register(function.into()).unwrap();
+    let a = wide_array(&mut h, 4096);
+    h.push_register(a.into()).unwrap();
+    let fresh = h.alloc_object(None).unwrap();
+    let captured = h.alloc_object(None).unwrap();
+    let late = h.alloc_object(None).unwrap();
+    h.env_set(env, 2048, late.into()).unwrap();
+    h.next_gc_at = 0;
+    h.safepoint().unwrap();
+    assert!(h.marking);
+    assert!(!h.envs.is_marked(env.0.index));
+    if let Class::Array { elements, length } = h.class_mut(a).unwrap() {
+        elements.truncate(1);
+        elements[0] = fresh.into();
+        *length = 1;
+    }
+    h.verify().unwrap();
+    h.safepoint().unwrap();
+    assert!(h.marking);
+    assert!(h.envs.is_marked(env.0.index));
+    assert!(!h.objects.is_marked(late.0.index));
+    h.env_set(env, 0, captured.into()).unwrap();
+    h.safepoint().unwrap();
+    assert!(!h.marking);
+    for o in [fresh, captured, late] {
+        assert_eq!(h.proto(o), Ok(None));
+    }
+}
+
+#[test]
+fn incremental_mark_discards_cursor_on_retry_and_overflow() {
+    for overflow in [true, false] {
+        let b = budget();
+        let mut h = heap_with(&b, false);
+        h.next_gc_at = usize::MAX;
+        let a = wide_array(&mut h, 4096);
+        let root = h.root(a.into()).unwrap();
+        let tail = h.alloc_object(None).unwrap();
+        if let Class::Array { elements, .. } = h.class_mut(a).unwrap() {
+            elements[4095] = tail.into();
+        }
+        h.next_gc_at = 0;
+        h.safepoint().unwrap();
+        assert!(h.marking);
+        assert!(!h.objects.is_marked(tail.0.index));
+        if overflow {
+            // Fail the next push of the partially traced array.
+            h.mark_stack_limit = Some(0);
+            h.safepoint().unwrap();
+            assert!(h.stats().rescans > 0);
+            assert_eq!(h.proto(tail), Ok(None));
+            h.unroot(root).unwrap();
+        } else {
+            h.unroot(root).unwrap();
+            let _pressure = b.charge(b.limit() - b.used()).unwrap();
+            let _recovered = h.retry(|_| Ok(b.charge(4096)?)).unwrap();
+            assert_eq!(h.stats().refusals, 1);
+            assert_eq!(h.counts().objects, 0);
+        }
+        assert!(!h.marking);
+        h.verify().unwrap();
+    }
+}
+
+/// In release with --ignored --nocapture, time the longest safepoint
+/// in each collection. The arena sweep is tiny and verification off.
+#[test]
+#[ignore]
+fn measure_wide_mark() {
+    use std::time::{Duration, Instant};
+    let mut h = heap_with(&budget(), false);
+    h.verify_each = false;
+    h.next_gc_at = usize::MAX;
+    let array = wide_array(&mut h, 1 << 20);
+    let root = h.root(array.into()).unwrap();
+    let mut peaks = [Duration::ZERO; 9];
+    let mut steps = 0;
+    for peak in &mut peaks {
+        h.next_gc_at = 0;
+        steps = 0;
+        loop {
+            let start = Instant::now();
+            h.safepoint().unwrap();
+            *peak = (*peak).max(start.elapsed());
+            steps += 1;
+            assert!(steps <= 1 << 20);
+            if !h.marking {
+                break;
+            }
+        }
+    }
+    peaks.sort_unstable();
+    eprintln!(
+        "1,048,576 elements in {steps} steps, median longest safepoint {:?}, worst {:?}",
+        peaks[4], peaks[8]
+    );
+    h.unroot(root).unwrap();
+}

@@ -228,6 +228,8 @@ pub struct Heap {
     pub(crate) root_shape: ShapeRef,
     pub(crate) marking: bool,
     pub(crate) mark_stack: BudgetVec<Edge>,
+    /// Variable slots already scanned in the top mark stack entry.
+    mark_offset: usize,
     cleanup: Option<u32>,
     ready: ephemeron::Link,
     pub(crate) overflowed: bool,
@@ -275,6 +277,7 @@ impl Heap {
             root_shape,
             marking: false,
             mark_stack: BudgetVec::new(&budget)?,
+            mark_offset: 0,
             cleanup: None,
             ready: Default::default(),
             overflowed: false,
@@ -364,10 +367,9 @@ impl Heap {
     }
 
     /// Makes sure the mark stack can hold every live object, shape and
-    /// environment, and one more: called with every such slot's
-    /// reservation, so marking, which pushes each live one at most once,
-    /// never needs the stack to grow. Counted by live slots, not arena
-    /// lengths, so a collection that frees slots frees their room too.
+    /// environment, and one more. A partially traced referent goes
+    /// back only after being popped, so each live slot needs room for
+    /// at most one entry. Freeing a slot frees its room too.
     pub(crate) fn reserve_gray(&mut self) -> Result<(), Termination> {
         let need = self.gray_room().saturating_add(1);
         let have = self.mark_stack.capacity();

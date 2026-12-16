@@ -149,12 +149,14 @@ impl Heap {
     /// Consume one cleared cell. Pin both returned values before any safepoint.
     pub(crate) fn take_cleanup(&mut self) -> Result<Option<(Value, Value)>, Termination> {
         while let Some(index) = self.cleanup {
+            // Removing a pending cell can move a held value behind
+            // a partial mark's cursor.
             let Class::Registry {
                 pending,
                 next,
                 callback,
                 cells,
-            } = &mut self.objects.live_at_mut(index).ok_or(Fault::Corrupt)?.class
+            } = &mut self.objects.write_at(index).ok_or(Fault::Corrupt)?.class
             else {
                 return Err(Fault::Corrupt.into());
             };

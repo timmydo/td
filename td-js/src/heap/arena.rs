@@ -124,6 +124,13 @@ impl<T> Arena<T> {
         Some(value)
     }
 
+    /// A mutator following an internal queue link between pauses
+    /// needs the same write barrier as an ordinary handle.
+    pub(super) fn write_at(&mut self, index: u32) -> Option<&mut T> {
+        let gen = self.slots.get(index as usize)?.gen;
+        self.get_mut(Ref { index, gen })
+    }
+
     pub(super) fn clear_marks(&mut self) {
         for slot in self.slots.iter_mut() {
             slot.mark = false;

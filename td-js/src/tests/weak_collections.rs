@@ -372,3 +372,58 @@ fn incremental_registry_write_and_cleanup_links() {
     assert_eq!(cells.capacity(), 0);
     h.verify().unwrap();
 }
+
+#[test]
+fn cleanup_moves_an_unscanned_cell_before_the_resume_offset() {
+    use super::heap::{budget, heap_with};
+    use crate::heap::object::{Cell, Class};
+    use crate::Value;
+    let b = budget();
+    let mut h = heap_with(&b, false);
+    h.next_gc_at = usize::MAX;
+    let callback = h.alloc_object(None).unwrap();
+    let dead = h.alloc_object(None).unwrap();
+    let held = h.alloc_object(None).unwrap();
+    let mut cells = td_alloc::BudgetVec::filled(
+        &b,
+        1025,
+        Cell {
+            target: callback.into(),
+            held: Value::NULL,
+            token: Value::UNDEFINED,
+        },
+    )
+    .unwrap();
+    cells[0].target = dead.into();
+    cells[1024].held = held.into();
+    let registry = h
+        .alloc_class(
+            None,
+            Class::Registry {
+                callback: callback.into(),
+                cells,
+                pending: 0,
+                next: None,
+            },
+        )
+        .unwrap();
+    h.push_register(registry.into()).unwrap();
+    h.collect().unwrap();
+    h.next_gc_at = 0;
+    h.safepoint().unwrap();
+    assert!(h.marking);
+    assert!(!h.objects.is_marked(held.0.index));
+    assert_eq!(
+        h.take_cleanup().unwrap(),
+        Some((callback.into(), Value::NULL))
+    );
+    for _ in 0..4 {
+        if !h.marking {
+            break;
+        }
+        h.safepoint().unwrap();
+    }
+    assert!(!h.marking);
+    h.verify().unwrap();
+    assert_eq!(h.proto(held), Ok(None));
+}

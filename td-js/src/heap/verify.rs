@@ -136,6 +136,11 @@ impl Heap {
         if self.marking == self.mark_stack.is_empty() || self.overflowed {
             return fail("invalid collection phase", 0);
         }
+        if self.mark_offset != 0
+            && !matches!(self.mark_stack.last(), Some(Edge::Value(_) | Edge::Env(_)))
+        {
+            return fail("invalid partial mark", 0);
+        }
         for &edge in self.mark_stack.iter() {
             self.live_edge(edge, "mark stack", 0)?;
             let marked = match edge {

@@ -9,6 +9,36 @@ use super::string::{Units, MAX_ROPE_DEPTH};
 use super::{Edge, Fault, Heap, Termination};
 use crate::value::{EnvRef, Ref, ShapeRef, StrRef, Value, ValueKind};
 
+// Variable-length payloads in one referent share a cursor. Only the
+// top stack entry can be partial. Its first unscanned slot is an
+// offset across class data, code children, then object properties.
+const MARK_SLOTS: usize = 1024;
+
+struct Scan {
+    skip: usize,
+    left: usize,
+    partial: bool,
+}
+
+impl Scan {
+    fn full() -> Self {
+        Self {
+            skip: 0,
+            left: usize::MAX,
+            partial: false,
+        }
+    }
+
+    fn range(&mut self, len: usize) -> core::ops::Range<usize> {
+        let start = self.skip.min(len);
+        self.skip -= start;
+        let count = self.left.min(len - start);
+        self.left -= count;
+        self.partial |= start + count < len;
+        start..start + count
+    }
+}
+
 impl Heap {
     pub(crate) fn collect_inner(&mut self, whole: bool) -> Result<(), Termination> {
         if whole && self.marking {
@@ -23,17 +53,13 @@ impl Heap {
         }
         if !self.marking {
             self.mark_stack.clear();
+            self.mark_offset = 0;
             self.overflowed = false;
             self.mark_roots()?;
         }
         if !whole {
             self.marking = true;
-            for _ in 0..64 {
-                let Some(edge) = self.mark_stack.pop() else {
-                    break;
-                };
-                self.trace(edge)?;
-            }
+            self.mark_step()?;
             if !self.mark_stack.is_empty() && !self.overflowed {
                 return Ok(());
             }
@@ -41,7 +67,7 @@ impl Heap {
             self.mark_roots()?;
             for i in 0..self.objects.len() {
                 if self.objects.revisit(i) {
-                    self.trace_object(i)?;
+                    self.trace_object(i, &mut Scan::full())?;
                 } else if self.objects.is_marked(i)
                     && matches!(self.objects.live_at(i).map(|o| &o.class), Some(Class::Collection(t)) if t.kind == super::collection::Kind::WeakMap)
                 {
@@ -50,7 +76,7 @@ impl Heap {
             }
             for i in 0..self.envs.len() {
                 if self.envs.revisit(i) {
-                    self.trace_env(i)?;
+                    self.trace_env(i, &mut Scan::full())?;
                 }
             }
         }
@@ -72,6 +98,53 @@ impl Heap {
         self.strings.sweep(|s| atoms_freed |= s.atom);
         if atoms_freed {
             self.rebuild_atoms()?;
+        }
+        Ok(())
+    }
+
+    fn mark_step(&mut self) -> Result<(), Termination> {
+        let mut left = MARK_SLOTS;
+        for _ in 0..64 {
+            if left == 0 || self.overflowed {
+                break;
+            }
+            let Some(edge) = self.mark_stack.pop() else {
+                break;
+            };
+            let skip = core::mem::take(&mut self.mark_offset);
+            if skip != 0 {
+                // Entries may have moved or disappeared. A changed
+                // parent will be traced from scratch at the final pause.
+                let changed = match edge {
+                    Edge::Env(e) => self.envs.revisit(e.0.index),
+                    Edge::Value(v) => self
+                        .objects
+                        .revisit(v.object().ok_or(Fault::Corrupt)?.0.index),
+                    Edge::Shape(_) => return Err(Fault::Corrupt.into()),
+                };
+                if changed {
+                    continue;
+                }
+            }
+            let mut scan = Scan {
+                skip,
+                left,
+                partial: false,
+            };
+            self.trace(edge, &mut scan)?;
+            if scan.skip != 0 {
+                return Err(Fault::Corrupt.into());
+            }
+            if scan.partial {
+                // The popped parent still owns its reserved stack slot.
+                // On overflow the fallback rescans the whole referent.
+                self.gray(edge);
+                if !self.overflowed {
+                    self.mark_offset = skip.checked_add(left).ok_or(Fault::Corrupt)?;
+                }
+                break;
+            }
+            left = scan.left;
         }
         Ok(())
     }
@@ -113,8 +186,8 @@ impl Heap {
         Ok(())
     }
 
-    /// Queues a referent marked for the first time; when the stack can
-    /// neither take it nor grow, the rescan will find it marked.
+    /// Queues a newly marked or partially traced referent. If the
+    /// stack cannot hold it, the rescan will find it marked.
     fn gray(&mut self, edge: Edge) {
         #[cfg(test)]
         if self
@@ -225,7 +298,7 @@ impl Heap {
             if let Some(value) = self.ready_value()? {
                 self.mark_value(value)?;
             } else if let Some(edge) = self.mark_stack.pop() {
-                self.trace(edge)?;
+                self.trace(edge, &mut Scan::full())?;
             } else {
                 return Ok(());
             }
@@ -233,18 +306,18 @@ impl Heap {
     }
 
     /// Marks what a marked referent refers to.
-    fn trace(&mut self, edge: Edge) -> Result<(), Termination> {
+    fn trace(&mut self, edge: Edge, scan: &mut Scan) -> Result<(), Termination> {
         match edge {
             Edge::Value(value) => {
                 let r = value.object().ok_or(Fault::Corrupt)?;
-                self.trace_object(r.0.index)
+                self.trace_object(r.0.index, scan)
             }
             Edge::Shape(r) => self.trace_shape(r.0.index),
-            Edge::Env(r) => self.trace_env(r.0.index),
+            Edge::Env(r) => self.trace_env(r.0.index, scan),
         }
     }
 
-    fn trace_object(&mut self, index: u32) -> Result<(), Termination> {
+    fn trace_object(&mut self, index: u32, scan: &mut Scan) -> Result<(), Termination> {
         let object = self.objects.live_at(index).ok_or(Fault::Corrupt)?;
         let len = object.len;
         let proto = object.proto;
@@ -262,8 +335,9 @@ impl Heap {
         if let Some(p) = private {
             self.mark_value(p.into())?;
         }
-        self.trace_class(index)?;
-        for slot in 0..len {
+        self.trace_class(index, scan)?;
+        for slot in scan.range(len as usize) {
+            let slot = slot as u32;
             let object = self.objects.live_at(index).ok_or(Fault::Corrupt)?;
             let value = object.slot(slot).ok_or(Fault::Corrupt)?;
             let key = match &object.props {
@@ -281,7 +355,7 @@ impl Heap {
     /// Marks what an object's class holds: a closure's environment and
     /// code, a code's constants, inner functions and name, an array's
     /// elements, an accessor's pair, an enumeration's object and keys.
-    fn trace_class(&mut self, index: u32) -> Result<(), Termination> {
+    fn trace_class(&mut self, index: u32, scan: &mut Scan) -> Result<(), Termination> {
         let class = &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class;
         let (pair, len) = match class {
             Class::ModuleRecord | Class::ModuleNamespace => return Ok(()),
@@ -414,7 +488,7 @@ impl Heap {
         for value in pair {
             self.mark_value(value)?;
         }
-        for i in 0..len {
+        for i in scan.range(len) {
             let value = match &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class {
                 Class::Continuation(crate::interp::Continuation::Suspended(f), _) => {
                     f.registers.get(i).copied()
@@ -434,7 +508,7 @@ impl Heap {
             Class::Code(code) => code.children.len(),
             _ => 0,
         };
-        for i in 0..children {
+        for i in scan.range(children) {
             let child = match &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class {
                 Class::Code(code) => code.children.get(i).copied(),
                 _ => None,
@@ -457,7 +531,7 @@ impl Heap {
         Ok(())
     }
 
-    fn trace_env(&mut self, index: u32) -> Result<(), Termination> {
+    fn trace_env(&mut self, index: u32, scan: &mut Scan) -> Result<(), Termination> {
         let env = self.envs.live_at(index).ok_or(Fault::Corrupt)?;
         let parent = env.parent;
         let len = env.slots.len();
@@ -470,7 +544,7 @@ impl Heap {
         if let Some(p) = parent {
             self.mark_env(p)?;
         }
-        for slot in 0..len {
+        for slot in scan.range(len) {
             let value = self
                 .envs
                 .live_at(index)
@@ -485,7 +559,7 @@ impl Heap {
     fn rescan(&mut self) -> Result<(), Termination> {
         for index in 0..self.objects.len() {
             if self.objects.is_marked(index) {
-                self.trace_object(index)?;
+                self.trace_object(index, &mut Scan::full())?;
                 self.drain()?;
             }
         }
@@ -497,7 +571,7 @@ impl Heap {
         }
         for index in 0..self.envs.len() {
             if self.envs.is_marked(index) {
-                self.trace_env(index)?;
+                self.trace_env(index, &mut Scan::full())?;
                 self.drain()?;
             }
         }
