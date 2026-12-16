@@ -1,5 +1,6 @@
 // Closed over the binding, before any page code runs.
-((native, root, codec) => {
+// The fourth installer slot is reserved for the Fetch extension.
+((native, root, codec, installFetch, indexed) => {
     "use strict";
     const window = globalThis, create = Object.create, stringify = String;
     const apply = Reflect.apply, BadReceiver = TypeError, Invalid = SyntaxError;
@@ -1451,13 +1452,14 @@
 
     // Keep an IDL handler in its original slot until deactivation.
     // Its listener is distinct from one added with the same callback.
-    function handlerProperty(object,kind,type) {
+    function handlerProperty(object,kind,type,subclass=undefined) {
         function target(receiver) {
             if(object===window) {
                 receiver=receiver??window;
                 if(receiver!==window) throw new BadReceiver("Illegal invocation");
             }
-            const s=state(receiver,kind);
+            const s=state(receiver);
+            if(s.kind!==kind && s.kind!==subclass) throw new BadReceiver("Illegal invocation");
             if(kind===Element && (type==="load" || type==="error")) {
                 const tag=native("name",s.id);
                 if(tag==="BODY" || tag==="FRAMESET") return state(window);
@@ -1569,7 +1571,7 @@
         };
     }
 
-    function dispatch(target,event,trusted,override=target) {
+    function dispatch(target,event,trusted,override=target,failed=undefined) {
         const t=state(target);
         if(t.kind===TokenList) throw new BadReceiver("Expected an event target");
         const e=eventState(event);
@@ -1610,7 +1612,10 @@
                         if(typeof f==="function" && apply(f,current,[event])===false && e.cancelable) e.cancelled=true;
                     } else if(typeof f==="function") apply(f,current,[event]);
                     else apply(f.handleEvent,f,[event]);
-                } catch(error) {native("error");}
+                } catch(error) {
+                    if(failed) failed();
+                    native("error");
+                }
                 e.passive=false;
             }
         }
@@ -1629,8 +1634,14 @@
         return e.cancelled;
     }
 
+    if(indexed) {
+        const post=handler=>repair(heap.length,{
+            handler,args:[],id:0,level:0,repeat:false,due:native("timerNow"),order:++order,index:-1
+        });
+        indexed(native,codec,dataRecord,post,fn=>apply(then,tick,[fn]),EventTarget,Event,register,handlerProperty,dispatch,constant);
+    }
     let workerReply;
-    if(codec) {
+    if(codec && native("hasWorkers")) {
         const ids=new WeakMap(), targets=new Table();
         function workerId(object) {
             const id=apply(weakGet,ids,[object]);

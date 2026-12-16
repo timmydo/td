@@ -602,3 +602,5 @@ fn cookie_grant_forwards_only_checked_reads_and_writes() {
         assert_eq!((errors, h.reads, h.writes), (0, 1, 1));
     }
 }
+
+mod indexed;

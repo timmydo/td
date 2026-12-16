@@ -538,7 +538,7 @@ insertion order through value replacement. Storage events and full
 Web IDL descriptor semantics remain to come.
 
 Keys and values are budgeted UTF-16 arrays, preserving lone
-surrogates. Local and all session data of a single origin together
+surrogates. Local, session and IndexedDB data of one origin together
 have 5 MiB of code units counted in bytes. Metadata and temporary
 copies count against the host budget too. Empty tables release their
 buffers. At one-quarter occupancy after removal a table tries to
@@ -547,6 +547,49 @@ cannot fit both during the move. The backend prepares a
 replacement before it changes the old value or quota. A refused
 write throws an error named QuotaExceededError. Host cancellation
 and script allocation failure still terminate execution.
+
+## IndexedDB
+
+The same grant gives the page an in-memory `indexedDB` factory.
+A third area holds a database snapshot per name. It follows the
+local area's origin and lifetime rules and shares its quota.
+Calls on localStorage or sessionStorage cannot see or clear it.
+The host's clear operation forgets all three areas. Each upgrade
+or creation takes a fresh generation number from that origin.
+The number survives clear for the lifetime of outstanding grants.
+A stale connection's next transaction aborts with InvalidStateError,
+even after deletion and recreation at the same version.
+
+Each open, deletion or ordinary transaction runs as a private timer
+task in creation order. The storage grant is exclusive for this
+whole task. A transaction reads the latest snapshot, applies its
+requests in order and replaces the snapshot only on commit.
+An upgrade transaction belongs to its open task. Requests can be
+queued when creating the transaction and by synchronous listeners
+until the request queue drains. Completion or abort precedes the
+next microtask checkpoint. An explicit abort, an uncaught listener
+exception while processing requests, an uncancelled request error
+or refusal of the replacement discards all changes. A stopped task
+leaves only commits already made. A live connection keeps its
+schema and generation. A later transaction must read its data anew.
+
+Support covers open, deleteDatabase, cmp, object store creation
+and deletion during upgradeneeded, readonly and readwrite
+transactions, commit, abort, close, get, getKey, getAll, getAllKeys,
+count, add, put, delete and clear. Requests, transactions and
+connections are EventTargets. Error events are cancelable at the
+request. Version events expose oldVersion and newVersion. Keys are
+numbers other than NaN or strings. A store can use separate keys
+or a single named field and optional auto-increment. Values use the
+worker graph codec described below. Reads return fresh copies.
+
+A database holds up to 64 stores with up to 512 rows each.
+One transaction accepts 256 requests. Each value and the complete
+snapshot, including encoded values, must fit both the codec limits
+and 262,144 UTF-16 units of serialized text. Script memory bounds
+temporary copies. Indexes, cursors, ranges, compound keys, blocking
+other connections on upgrade, error bubbling, a separate task for
+each request and persistent storage are outside this subset.
 
 ## Cloning data
 

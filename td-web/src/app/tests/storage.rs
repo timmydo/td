@@ -167,3 +167,54 @@ fn clear_status_counts_cookies_with_storage() {
     key(&mut app, "C-S-Delete");
     assert_eq!(app.status_text(), "forgot 2 cookies and Web Storage");
 }
+
+#[test]
+fn database_grants_follow_the_document_and_forget_both_scopes() {
+    let counter = r#"<p id=x>off</p><script>
+    const r=indexedDB.open('counter');
+    r.onupgradeneeded=()=>r.result.createObjectStore("s");
+    r.onsuccess=()=>{
+        const t=r.result.transaction("s","readwrite"),s=t.objectStore("s");
+        let n;
+        s.get("count").onsuccess=e=>{
+            n=1+(e.target.result||0);
+            s.put(n,"count");
+        };
+        t.oncomplete=()=>document.getElementById('x').textContent=n;
+    };
+    </script>"#;
+    let mut app = app_over(Arc::new(
+        site()
+            .page(FIRST, "text/html", counter)
+            .page(SECOND, "text/html", counter)
+            .redirect(REDIRECT, FIRST),
+    ));
+    visit(&mut app, FIRST, "off");
+    app.script = true;
+    let check = |app: &mut App, url: &str, expected: &str| {
+        app.open(url);
+        settle(app);
+        let until = std::time::Instant::now() + WAIT;
+        loop {
+            app.poll(0);
+            if app.current.task.is_none()
+                && app.current.relayout.is_none()
+                && app.timer_wait().is_none()
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < until);
+            std::thread::yield_now();
+        }
+        assert_eq!(page_text(app).trim(), expected);
+    };
+    check(&mut app, FIRST, "1");
+    check(&mut app, SECOND, "1");
+    check(&mut app, REDIRECT, "2");
+    key(&mut app, "C-S-p");
+    check(&mut app, FIRST, "1");
+    key(&mut app, "C-S-Delete");
+    check(&mut app, FIRST, "1");
+    key(&mut app, "C-S-p");
+    check(&mut app, FIRST, "1");
+}

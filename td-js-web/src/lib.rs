@@ -95,6 +95,16 @@ enum Task<'a> {
 }
 
 const SETUP: &[u8] = include_bytes!("platform.js");
+const WITH_DATABASE: &[u8] = concat!(
+    "((native,root)=>(",
+    include_str!("platform.js"),
+    ")(native,root,(",
+    include_str!("codec.js"),
+    ")(native),undefined,(",
+    include_str!("indexed.js"),
+    ")))"
+)
+.as_bytes();
 const WITH_WORKERS: &[u8] = concat!(
     "((native,root)=>(",
     include_str!("platform.js"),
@@ -167,7 +177,9 @@ impl Page {
         dom.document_cookie = grants.document_cookie;
         dom.address = grants.address;
         dom.workers = grants.workers;
-        let setup = if dom.workers.is_some() {
+        let setup = if grants.storage {
+            WITH_DATABASE
+        } else if dom.workers.is_some() {
             WITH_WORKERS
         } else {
             SETUP

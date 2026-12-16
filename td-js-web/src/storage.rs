@@ -14,6 +14,8 @@ struct Origin {
     name: BudgetString,
     units: usize,
     local: Area,
+    databases: Area,
+    generation: u64,
     tabs: BudgetVec<Tab>,
 }
 
@@ -43,6 +45,8 @@ pub struct StoredSession {
 struct Access<'a> {
     host: &'a mut dyn PageHost,
     local: &'a mut Area,
+    databases: &'a mut Area,
+    generation: &'a mut u64,
     session: &'a mut Area,
     units: &'a mut usize,
 }
@@ -157,6 +161,8 @@ impl Storage {
                 name: BudgetString::copy(b, origin)?,
                 units: 0,
                 local: Area::new(b)?,
+                databases: Area::new(b)?,
+                generation: 0,
                 tabs: BudgetVec::new(b)?,
             })?;
         }
@@ -171,7 +177,11 @@ impl Storage {
                 o.tabs.pop();
                 compact(&mut o.tabs);
             }
-            if new_origin && o.tabs.is_empty() && o.local.entries.is_empty() {
+            if new_origin
+                && o.tabs.is_empty()
+                && o.local.entries.is_empty()
+                && o.databases.entries.is_empty()
+            {
                 self.origins.pop();
                 compact(&mut self.origins);
             }
@@ -191,7 +201,7 @@ impl Storage {
                     compact(&mut o.tabs);
                 }
             }
-            if o.tabs.is_empty() && o.local.entries.is_empty() {
+            if o.tabs.is_empty() && o.local.entries.is_empty() && o.databases.entries.is_empty() {
                 self.origins.remove(i);
             }
         }
@@ -209,6 +219,7 @@ impl Storage {
                 continue;
             }
             o.local.clear(&mut o.units);
+            o.databases.clear(&mut o.units);
             for t in o.tabs.iter_mut() {
                 t.session.clear(&mut o.units);
             }
@@ -229,6 +240,8 @@ impl Storage {
                     return Ok(Access {
                         host,
                         local: &mut o.local,
+                        databases: &mut o.databases,
+                        generation: &mut o.generation,
                         session: &mut t.session,
                         units: &mut o.units,
                     });
@@ -269,6 +282,8 @@ impl Origin {
         let mut access = Access {
             host,
             local: &mut self.local,
+            databases: &mut self.databases,
+            generation: &mut self.generation,
             session: &mut t.session,
             units: &mut self.units,
         };
@@ -527,10 +542,22 @@ impl Host for Access<'_> {
         if call.text(0)?.same(StrView::Latin1(b"cookie")) {
             return self.host.binding(call);
         }
-        let area = if call.number(1)? == 0.0 {
-            &mut *self.local
-        } else {
-            &mut *self.session
+        let area = match call.number(1)? {
+            0.0 => &mut *self.local,
+            1.0 => &mut *self.session,
+            2.0 => {
+                // Never reuse a token after deletion or clearing while
+                // old connections to this origin might still be live.
+                if call.text(2)?.same(StrView::Latin1(b"generation")) {
+                    if *self.generation >= (1 << 53) - 1 {
+                        return Err(BindingError::Range("Too many databases"));
+                    }
+                    *self.generation += 1;
+                    return Ok(Reply::Number(*self.generation as f64));
+                }
+                &mut *self.databases
+            }
+            _ => return Err(BindingError::Type("Unknown storage area")),
         };
         area.call(self.host, self.units, call)
     }

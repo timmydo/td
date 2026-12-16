@@ -495,6 +495,9 @@ impl Host for Environment<'_> {
         dom.trim();
         let op = call.text(0)?;
         let is = |name: &[u8]| op.same(StrView::Latin1(name));
+        if is(b"hasWorkers") {
+            return Ok(Reply::Bool(dom.workers.is_some()));
+        }
         if is(b"worker") {
             return dom
                 .workers

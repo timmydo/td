@@ -24,7 +24,8 @@ td-web shows documents: HTML, plain text and images reached by
 same-origin HTTPS sources, including static and dynamic imports
 and parser-inserted async scripts,
 in this window (§10, "Page scripts"). It also
-grants in-memory Web Storage and a same-origin HTTPS subset of Fetch.
+grants in-memory Web Storage, IndexedDB and a same-origin HTTPS
+subset of Fetch.
 The application entry never passes it. Script runs
 in td-web's process through td-js, td's own interpreter. Enabling it
 by default requires a content process per site (td-js/DESIGN.md,
@@ -1107,14 +1108,16 @@ written, behind `black_box` so the stores stand; td-kv's own copies are
 not.
 
 **Storage.** With `--script` the window grants admitted documents
-Web Storage (td-js-web/DESIGN.md, "Web Storage"). The origin is the
+Web Storage and the IndexedDB subset (td-js-web/DESIGN.md,
+"Web Storage" and "IndexedDB"). The origin is the
 final reply URL's origin. Neither the document base nor the URL that
 started a redirect determines it. `localStorage` lasts the run and
 is shared across the window's tabs by origin. `sessionStorage` is per
 tab and origin, retained on reload, navigation and parking even when
 the page gives way. Closing a tab revokes its grants. Opening a closed
-tab again starts with empty session storage. Nothing reaches the
-profile.
+tab again starts with empty session storage. IndexedDB follows
+localStorage's lifetime and origin, using the existing render
+tasks and cleared with the same backend. Nothing reaches the profile.
 
 Changing mode closes every tab for storage too. Entering private mode
 sets aside the ordinary backend and starts a fresh one. Leaving drops
@@ -1125,7 +1128,7 @@ including the ordinary backend set aside while private.
 Each backend is created on demand under a 16 MiB child of `PAGES`
 (§10, "Memory"), including its table capacity and the window's tab
 tokens. Each origin has at most 5 MiB of UTF-16 keys and values across
-its local and session areas together. The budget also holds the old
+its local, session and database areas together. The budget holds old
 and new values during replacement. A storage refusal at script startup
 takes the ordinary script-off fallback.
 

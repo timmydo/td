@@ -2038,6 +2038,11 @@ the binding, independent of the DOM's UTF-8 conversion. The browser
 grants storage only under `--script`, using the final document
 origin (td-web/DESIGN.md §6, "Storage").
 
+The same grant includes the in-memory IndexedDB subset
+(td-js-web/DESIGN.md, "IndexedDB"). It shares the local area's
+lifetime and the origin's existing quota. One content-thread
+task runs one transaction, with changes staged until commit.
+
 ### Fetch
 
 `fetch` and `XMLHttpRequest` go through td-web's fetch threads and its
