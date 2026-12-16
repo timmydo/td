@@ -230,8 +230,46 @@ pub(super) fn special(e: &Element) -> bool {
     }
 }
 fn breakout(t: &Tag) -> bool {
+    breakout_name(t.name.as_str())
+        || (t.name == "font"
+            && t.attributes
+                .iter()
+                .any(|a| matches!(a.name.as_str(), "color" | "face" | "size")))
+}
+
+/// Whether this local name and its attributes keep the parser in SVG
+/// foreign content and reproduce the same element name.
+pub fn svg_tag_round_trips(e: &Element) -> bool {
+    let name = e.name.as_str();
+    if e.namespace != Namespace::Svg
+        || !name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        || breakout_name(name)
+        || (name == "font"
+            && e.attributes.iter().any(|a| {
+                a.prefix.is_none()
+                    && ["color", "face", "size"]
+                        .iter()
+                        .any(|name| a.name.as_str().eq_ignore_ascii_case(name))
+            }))
+    {
+        return false;
+    }
+    if let Some((_, canonical)) = SVG_ELEMENTS
+        .iter()
+        .find(|(from, _)| name.eq_ignore_ascii_case(from))
+    {
+        return name == *canonical;
+    }
+    // The tokenizer lowercases ASCII only. Keep parsed non-ASCII
+    // names, including unknown wrappers around styles.
+    !name
+        .bytes()
+        .any(|c| c.is_ascii_uppercase() || c.is_ascii_whitespace() || matches!(c, 0 | b'/' | b'>'))
+}
+
+fn breakout_name(name: &str) -> bool {
     matches!(
-        t.name.as_str(),
+        name,
         "b" | "big"
             | "blockquote"
             | "body"
@@ -275,10 +313,7 @@ fn breakout(t: &Tag) -> bool {
             | "u"
             | "ul"
             | "var"
-    ) || (t.name == "font"
-        && t.attributes
-            .iter()
-            .any(|a| matches!(a.name.as_str(), "color" | "face" | "size")))
+    )
 }
 pub(super) fn element_name(name: &str, ns: Namespace) -> &str {
     if ns == Namespace::Svg {

@@ -258,13 +258,57 @@ fn a_stopped_script_suppresses_a_delayed_picture_redirect() {
 }
 
 #[test]
-fn scripts_cannot_enable_drawings_or_data_images_by_resizing() {
+fn a_script_can_reveal_a_skipped_drawing_without_changing_its_subtree() {
+    let html = r#"<p>click</p><div id=h style="display:none"><svg width="36" height="40"><rect width="10" height="10"/></svg></div>
+        <script>document.addEventListener("click",()=>document.getElementById("h").removeAttribute("style"))</script>"#;
+    let (mut app, _) = load(site().page(HERE, "text/html", html));
+    assert!(fits(&app).is_empty());
+    dispatch(&mut app);
+    pictured(&mut app);
+    assert_eq!(fits(&app), vec![(picture_nodes(&app)[0], 36, 40)]);
+}
+
+#[test]
+fn scripted_drawings_share_the_page_grant_and_revision_limit() {
+    let html = r#"<p>click</p><svg width="36" height="40"><rect id=r width="10" height="10"/></svg>
+        <script>let i=0;document.addEventListener("click",()=>document.getElementById("r").setAttribute("width",String(++i)))</script>"#;
+    let (blocked, _) = load(site().reply(
+        HERE,
+        200,
+        &[HTML[0], ("content-security-policy", "img-src 'none'")],
+        html.as_bytes(),
+    ));
+    assert!(fits(&blocked).is_empty());
+    let (mut app, _) = load(site().page(HERE, "text/html", html));
+    for _ in 0..8 {
+        assert_eq!(fits(&app).len(), 1);
+        dispatch(&mut app);
+        pictured(&mut app);
+    }
+    assert!(fits(&app).is_empty());
+}
+
+#[test]
+fn a_stopped_script_cannot_wake_a_skipped_drawing() {
+    let html = r#"<style>@media(min-width:600px){svg{display:none}}</style><svg width="36" height="40"><rect width="10" height="10"/></svg><script>1</script>"#;
+    let (mut app, _) = load(site().page(HERE, "text/html", html));
+    assert!(fits(&app).is_empty());
+    app.stop_script();
+    resize(&mut app, 536);
+    relaid(&mut app);
+    pictured(&mut app);
+    assert!(fits(&app).is_empty());
+}
+
+#[test]
+fn scripted_drawings_resize_without_enabling_data_images() {
     let html = r#"<p>here</p><svg width="36" height="40"><rect width="10" height="10"/></svg>
         <img src="data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA="><script>1</script>"#;
     let (mut app, table) = load(site().page(HERE, "text/html", html));
     resize(&mut app, 536);
     pictured(&mut app);
-    assert!(fits(&app).is_empty());
+    let nodes = picture_nodes(&app);
+    assert_eq!(fits(&app), vec![(nodes[0], 36, 40)]);
     assert_eq!(table.urls(), [HERE]);
 }
 
@@ -310,7 +354,7 @@ fn linked_css_backgrounds_and_inline_style_urls_never_request() {
 #[test]
 fn http_admission_does_not_enable_assets() {
     let here = "http://example.org/welcome";
-    let html = format!("{ICONS}<img src=/one.png><script>1</script>");
+    let html = format!("{ICONS}<svg width=36 height=40><rect width=10 height=10 /></svg><img src=/one.png><script>1</script>");
     let table = Arc::new(site().page(here, "text/html", &html));
     let mut app = app_over(table.clone());
     app.script = true;
@@ -319,6 +363,7 @@ fn http_admission_does_not_enable_assets() {
     pictured(&mut app);
     fonted_ticking(&mut app);
     assert!(app.current.doc.script.is_some());
+    assert!(fits(&app).is_empty());
     assert_eq!(table.urls(), [here]);
 }
 

@@ -2102,8 +2102,10 @@ effective stylesheet directive. Each hop stays on the HTTPS origin
 under the same public reach, list blocking and cookie rules as sheets.
 The usual picture and font waits, slots, byte budgets, decoding and
 settlement rules apply. Require status 200, no Content-Range, and
-one explicit supported raster or font type. Skip data URLs, inline
-drawings and CSS backgrounds. Stop new attempts and redirect hops
+one explicit supported raster or font type. Skip data URLs and
+CSS backgrounds. Inline SVG in the connected tree uses the same
+image permission and revision allowance. Paint these drawings
+from their snapshot without external resources. Stop new attempts and redirect hops
 when the script stops.
 
 Settled images with unchanged inputs and fonts with unchanged sheet
@@ -2152,7 +2154,7 @@ with `pipeline::canvas_page`. The task must start at the session's
 clean published version. Only the canvas revision may differ at the
 end. The displayed author layout must match the tree, page budget,
 viewport, scale, body face and page fonts. A picture set or any
-picture candidate, even a skipped inline SVG, rules out refresh.
+picture candidate, including an inline SVG, rules out refresh.
 An intervening detached draw that changed the version also requires
 one regular snapshot before refresh can resume.
 The worker checks each canvas's identity and dimensions, shares

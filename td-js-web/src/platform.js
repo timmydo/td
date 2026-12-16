@@ -28,6 +28,7 @@
         if(!s.input) throw new BadReceiver("Expected an input");
         return s.id;
     }
+    const svgURI="http://www.w3.org/2000/svg";
     function wrap(id) {
         if (id === null) return null;
         let node=apply(get,wrappers,[id]);
@@ -37,7 +38,10 @@
                 : type===10 ? DocumentType : DocumentFragment;
             const input=kind===Element && native("isInput",id);
             const canvas=canvasEnabled && type===1 && native("canvas",id,"is");
-            node = create(canvas ? CanvasElement.prototype : input ? HTMLInputElement.prototype : kind.prototype);
+            let proto=canvas ? CanvasElement.prototype : input ? HTMLInputElement.prototype : kind.prototype;
+            if(type===1 && !canvas && !input && native("namespaceURI",id)===svgURI)
+                proto=native("localName",id)==="svg"?SVGSVGElement.prototype:SVGElement.prototype;
+            node=create(proto);
             register(node, id, kind, input);
             apply(put,wrappers,[id,node]);
         }
@@ -983,6 +987,7 @@
         define(window,"getComputedStyle",{value:methods.getComputedStyle,enumerable:true,writable:true,configurable:true});
     }
     class Element extends ParentNode {
+        get namespaceURI() {return native("namespaceURI",receiver(this));}
         get style() {return style(this);}
         set style(value) {edit("style",receiver(this),"replace",cssString(value));}
         get innerHTML() {return native("html",receiver(this),0);}
@@ -1104,6 +1109,22 @@
                 return round(field(index))+0;
             }});
         }
+    }
+    class SVGElement extends Element {
+        get ownerSVGElement() {
+            let id=receiver(this);
+            if(native("namespaceURI",id)!==svgURI) throw new BadReceiver("Expected SVG");
+            while((id=native("parentElement",id))!==null) {
+                if(native("namespaceURI",id)!==svgURI) break;
+                if(native("localName",id)==="svg") return wrap(id);
+            }
+            return null;
+        }
+    }
+    class SVGSVGElement extends SVGElement {}
+    for(const type of [SVGElement,SVGSVGElement]){
+        define(type.prototype,Symbol.toStringTag,{value:type.name,configurable:true});
+        define(window,type.name,{value:type,configurable:true,writable:true});
     }
     class HTMLInputElement extends Element {
         get value() {return native("value",inputId(this));}
@@ -1503,6 +1524,13 @@
             if(!arguments.length) throw new BadReceiver("Expected an element name");
             return wrap(native("element",id,string(name)));
         }
+        createElementNS(namespace,name) {
+            const id=state(this,Document).id;
+            if(arguments.length<2) throw new BadReceiver("Expected namespace and name");
+            const uri=string(namespace),local=string(name);
+            if(uri!==svgURI) throw new BadReceiver("Unsupported namespace");
+            return wrap(native("svgElement",id,local));
+        }
         createTextNode(data) {
             const id=state(this,Document).id;
             if(!arguments.length) throw new BadReceiver("Expected text");
@@ -1528,7 +1556,7 @@
             } else if(id===false) {
                 const svg=native("firstChild",root,1);
                 const first=native("firstChild",svg,0);
-                id=native("svgTitle",root);
+                id=native("svgElement",root,"title");
                 edit("insert",svg,id,first===null?-1:first);
             }
             edit("setText",id,text);

@@ -7,6 +7,7 @@ pub(super) enum Action {
     Kind,
     Name,
     LocalName,
+    NamespaceUri,
     Parent,
     ParentElement,
     First,
@@ -21,7 +22,7 @@ pub(super) enum Action {
     Text,
     SetText,
     CreateElement,
-    SvgTitle,
+    CreateSvg,
     CreateText,
     Insert,
     Remove,
@@ -42,6 +43,7 @@ impl Action {
             (b"kind", Kind),
             (b"name", Name),
             (b"localName", LocalName),
+            (b"namespaceURI", NamespaceUri),
             (b"parent", Parent),
             (b"parentElement", ParentElement),
             (b"firstChild", First),
@@ -56,7 +58,7 @@ impl Action {
             (b"text", Text),
             (b"setText", SetText),
             (b"element", CreateElement),
-            (b"svgTitle", SvgTitle),
+            (b"svgElement", CreateSvg),
             (b"newText", CreateText),
             (b"insert", Insert),
             (b"remove", Remove),
@@ -231,7 +233,7 @@ impl Dom {
                 | RemoveAttribute
                 | SetText
                 | CreateElement
-                | SvgTitle
+                | CreateSvg
                 | CreateText
                 | Insert
                 | Remove
@@ -297,6 +299,12 @@ impl Dom {
                 NodeKind::Doctype(_) => 10.0,
                 NodeKind::DocumentFragment => 11.0,
             })),
+            NamespaceUri => Ok(match node.element().map(|e| e.namespace) {
+                Some(Namespace::Html) => Reply::Text("http://www.w3.org/1999/xhtml"),
+                Some(Namespace::Svg) => Reply::Text("http://www.w3.org/2000/svg"),
+                Some(Namespace::MathMl) => Reply::Text("http://www.w3.org/1998/Math/MathML"),
+                None => Reply::Null,
+            }),
             Name | LocalName => Ok(Reply::Text(match node.kind() {
                 NodeKind::Element(e)
                     if matches!(action, Name) && e.namespace == Namespace::Html =>
@@ -371,19 +379,26 @@ impl Dom {
         fuel: &mut Fuel,
     ) -> Result<Reply<'static>, BindingError> {
         use Action::*;
-        if matches!(action, SetText | CreateElement | CreateText) {
+        if matches!(action, SetText | CreateElement | CreateSvg | CreateText) {
             string(host, &mut self.scratch, call.text(2)?)?;
         }
         match action {
-            SvgTitle => {
-                let title = self
-                    .tree
-                    .create_element("title", Namespace::Svg, fuel)
-                    .map_err(edit)?;
-                return self.expose(title);
-            }
-            CreateElement | CreateText => {
-                let fresh = if matches!(action, CreateElement) {
+            CreateSvg | CreateElement | CreateText => {
+                let fresh = if matches!(action, CreateSvg) {
+                    let name = self.scratch.as_str();
+                    call.charge(name.len() as u32);
+                    let mut bytes = name.bytes();
+                    if !bytes
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+                        || bytes.any(|c| {
+                            !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+                        })
+                    {
+                        return Err(BindingError::Type("InvalidCharacterError"));
+                    }
+                    self.tree.create_element(name, Namespace::Svg, fuel)
+                } else if matches!(action, CreateElement) {
                     // Binding::text already charged decoding. Charge validation too.
                     call.charge(self.scratch.len() as u32);
                     if !valid_name(self.scratch.as_str()) {
@@ -400,7 +415,7 @@ impl Dom {
                     .tree
                     .node(fresh)
                     .and_then(Node::element)
-                    .filter(|e| e.name.as_str() == "input")
+                    .filter(|e| e.namespace == Namespace::Html && e.name.as_str() == "input")
                 {
                     call.charge(self.controls.len() as u32);
                     self.controls.register(fresh, e)?;
@@ -415,7 +430,47 @@ impl Dom {
                 let canvas_size = matches!(name, "width" | "height")
                     && self.canvases.is_some()
                     && super::canvas::dimensions(self.tree.document(), id).is_some();
-                if !writable(name) && !canvas_size {
+                let drawing = self
+                    .tree
+                    .node(id)
+                    .and_then(Node::element)
+                    .is_some_and(|e| e.namespace == Namespace::Svg)
+                    && matches!(
+                        name,
+                        "width"
+                            | "height"
+                            | "viewBox"
+                            | "preserveAspectRatio"
+                            | "x"
+                            | "y"
+                            | "x1"
+                            | "x2"
+                            | "y1"
+                            | "y2"
+                            | "rx"
+                            | "ry"
+                            | "r"
+                            | "cx"
+                            | "cy"
+                            | "d"
+                            | "points"
+                            | "transform"
+                            | "fill"
+                            | "fill-rule"
+                            | "fill-opacity"
+                            | "opacity"
+                            | "stroke"
+                            | "stroke-width"
+                            | "stroke-linecap"
+                            | "stroke-linejoin"
+                            | "stroke-opacity"
+                            | "stroke-dasharray"
+                            | "stroke-dashoffset"
+                            | "offset"
+                            | "stop-color"
+                            | "stop-opacity"
+                    );
+                if !writable(name) && !canvas_size && !drawing {
                     return Err(BindingError::Type("Unsupported attribute mutation"));
                 }
                 if matches!(action, RemoveAttribute) {

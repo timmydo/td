@@ -986,6 +986,16 @@ Document creates HTML elements and text nodes with createElement and
 createTextNode. Element names follow the DOM Standard's
 [valid element local name](https://dom.spec.whatwg.org/#valid-element-local-name)
 check and ASCII lowercasing. There is no custom element registry.
+The SVG subset of createElementNS accepts the SVG namespace URI
+and unprefixed ASCII names beginning with a letter or underscore,
+then letters, digits, underscores, dots and hyphens. Names retain
+case. Parsed and constructed elements expose namespaceURI. SVGElement
+and SVGSVGElement share the ordinary element bindings and report
+ownerSVGElement within consecutive SVG ancestors. The inline painter
+skips subtrees whose names would change when parsed as SVG in HTML. Geometry, transform,
+viewBox, paint and gradient stop attributes on SVG elements are
+writable within the normal mutation budgets. This grants no URL
+attributes or event handlers.
 Node navigation exposes parentNode, parentElement, firstChild,
 lastChild, previousSibling and nextSibling, with element-only siblings
 and first and last element children. Script can inspect nodeType,

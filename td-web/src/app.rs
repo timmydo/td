@@ -2967,7 +2967,7 @@ impl App {
             td_page::sheets::environment(want.width, want.height, u32::from(want.scale));
         // Background pictures only where the page's styles name a URL.
         let access = if let Some(script) = &self.current.doc.script {
-            if page.tree.pictures().iter().all(|&id| page.tree.drawing(id)) {
+            if page.tree.pictures().is_empty() {
                 return;
             }
             let Some(access) = script

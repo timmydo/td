@@ -815,8 +815,52 @@ impl Tree {
         self.tables.pictures.as_slice()
     }
 
-    /// Image choices retained by a script host that does not paint
-    /// inline drawings. Compare source identities too, as candidates
+    // Compare disjoint drawing subtrees once, iteratively. Node
+    // equality includes all links, attributes and character data.
+    fn same_drawing(&self, other: &Self, root: NodeId) -> bool {
+        let mut at = root;
+        loop {
+            let Some(node) = self.document.node(at) else {
+                return false;
+            };
+            let Some(peer) = other.document.node(at) else {
+                return false;
+            };
+            // A root's outside links do not enter its markup.
+            if at == root {
+                if node.kind() != peer.kind()
+                    || node.first_child() != peer.first_child()
+                    || node.last_child() != peer.last_child()
+                {
+                    return false;
+                }
+            } else if peer != node {
+                return false;
+            }
+            if let Some(child) = node.first_child() {
+                at = child;
+                continue;
+            }
+            loop {
+                if at == root {
+                    return true;
+                }
+                let Some(node) = self.document.node(at) else {
+                    return false;
+                };
+                if let Some(next) = node.next_sibling() {
+                    at = next;
+                    break;
+                }
+                let Some(parent) = node.parent() else {
+                    return false;
+                };
+                at = parent;
+            }
+        }
+    }
+
+    /// Compare drawing contents and source identities. Candidates
     /// borrow spans of their original holders.
     pub fn same_images(&self, other: &Self) -> bool {
         let source = |id| {
@@ -828,6 +872,9 @@ impl Tree {
             && self.past() == other.past()
             && self.pictures() == other.pictures()
             && self.pictures().iter().all(|&id| {
+                if self.drawing(id) || other.drawing(id) {
+                    return self.drawing(id) && other.drawing(id) && self.same_drawing(other, id);
+                }
                 let before = PictureSources::new(&self.document, id);
                 let after = PictureSources::new(&other.document, id);
                 self.src(id) == other.src(id)
@@ -1123,7 +1170,16 @@ fn write_drawing(
         // Only an SVG element's children are walked, but for a
         // `foreignObject`'s, of which td-svg draws nothing.
         let child = match node.kind() {
-            NodeKind::Element(e) if e.namespace == Namespace::Svg => {
+            NodeKind::Element(e)
+                if td_html::document::svg_tag_round_trips(e)
+                    && !node
+                        .parent()
+                        .and_then(|p| document.node(p)?.element())
+                        .is_some_and(|parent| {
+                            parent.namespace == Namespace::Svg
+                                && matches!(parent.name.as_str(), "title" | "desc")
+                        }) =>
+            {
                 let child = node
                     .first_child()
                     .filter(|_| e.name.as_str() != "foreignObject");
@@ -1666,7 +1722,7 @@ pub(crate) mod tests {
              <path d='M0 0' data-t='x\"y&amp;z&lt;&amp;gt;&#13;w' /><!-- note -->\
              <foreignObject>loose<p>html</p><svg><rect id=inner /></svg></foreignObject>\
              <title><b>t</b>u</title><desc>v<b id=bold>w</b></desc>\
-             <text>one &amp; two&#13;three</text></svg>b",
+             <g-é><style>rect{fill:red}</style></g-é><text>one &amp; two&#13;three</text></svg>b",
         );
         let page = Budget::new(1 << 20).unwrap();
         let mut out = BudgetString::new(&page).unwrap();
@@ -1779,6 +1835,23 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_inline_picture_tracks_only_its_own_subtree() {
+        let markup = "<svg><g><text fill=red>hello</text></g></svg>";
+        let first = tree(markup);
+        assert!(first.same_images(&tree(markup)));
+        assert!(first.same_images(&tree(&format!("{markup}<p>next"))));
+        for (from, to) in [("hello", "new"), ("red", "blue"), ("</g>", "<rect/></g>")] {
+            assert!(!first.same_images(&tree(&markup.replace(from, to))));
+        }
+        let deep = format!(
+            "<svg>{}hello{}</svg>",
+            "<g>".repeat(240),
+            "</g>".repeat(240)
+        );
+        assert!(!tree(&deep).same_images(&tree(&deep.replace("hello", "new"))));
     }
 
     #[test]

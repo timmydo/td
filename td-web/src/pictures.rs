@@ -237,6 +237,11 @@ pub struct Inbox {
 }
 
 impl Inbox {
+    fn stopped(&self) -> bool {
+        self.gone.load(Ordering::SeqCst)
+            || self.access.as_ref().is_some_and(|access| access.stopped())
+    }
+
     /// An empty inbox, its pictures' bodies kept in `bodies`.
     fn new(bodies: Budget) -> Self {
         Self {
@@ -893,11 +898,7 @@ impl Pictures {
             entries.try_push(Entry {
                 node,
                 drawing: tree.drawing(node),
-                state: if access.is_some() && tree.drawing(node) {
-                    State::Refused(Why::Skipped)
-                } else {
-                    State::Wanted
-                },
+                state: State::Wanted,
                 look: None,
             })?;
         }
@@ -1099,7 +1100,16 @@ impl Pictures {
         // taking no slot, once a layout gives its box and color, with
         // every other drawing wanted, so they come together. Neither a
         // slot nor the `data:` lane an image waits on holds them back.
-        let gone = self.inbox.gone.load(Ordering::SeqCst);
+        let gone = self.inbox.stopped();
+        if gone {
+            for entry in self
+                .entries
+                .iter_mut()
+                .filter(|entry| entry.drawing_wanted())
+            {
+                entry.state = State::Refused(Why::Stopped);
+            }
+        }
         if let Some(laid) = asker.laid.filter(|_| !gone && !self.drawings_out()) {
             let first = self.entries.iter().position(Entry::drawing_wanted);
             if let Some(first) = first {
@@ -1919,7 +1929,7 @@ impl Pictures {
     /// kept for `busy`, so the window polls until it is posted.
     pub fn repaint(&mut self, with: &Repainter<'_>, now: u64) {
         self.repaint_wanted = false;
-        if self.repaint_at.is_some() || self.inbox.gone.load(Ordering::SeqCst) {
+        if self.repaint_at.is_some() || self.inbox.stopped() {
             return;
         }
         // Run with no relayout running or owed: with all come laid, the
@@ -2223,14 +2233,10 @@ impl Pictures {
         // A drawing skipped for want of a box, as a media rule hid it, is
         // wanted again once this layout gives it one; stopped, if Escape
         // stopped the pictures meanwhile, its inbox closed to it.
-        let gone = self.inbox.gone.load(Ordering::SeqCst);
+        let gone = self.inbox.stopped();
         for entry in self.entries.iter_mut() {
             let skipped = matches!(entry.state, State::Refused(Why::Skipped));
-            if self.inbox.access.is_none()
-                && entry.drawing
-                && skipped
-                && laid.color(entry.node).is_some()
-            {
+            if entry.drawing && skipped && laid.color(entry.node).is_some() {
                 entry.state = match gone {
                     true => State::Refused(Why::Stopped),
                     false => State::Wanted,
@@ -2247,9 +2253,8 @@ impl Pictures {
             .sized
             .is_none_or(|(was, _)| was != (want.width, want.height, want.scale));
         let refused = resized && self.agains.iter().any(|again| again.for_work);
-        self.repaint_wanted = self.repaint_at.is_none()
-            && !self.inbox.gone.load(Ordering::SeqCst)
-            && (refused || self.repaint_next(laid).is_some());
+        self.repaint_wanted =
+            self.repaint_at.is_none() && !gone && (refused || self.repaint_next(laid).is_some());
     }
 
     /// How many have come by the last settle: what a layout is made for.
@@ -2391,9 +2396,7 @@ impl Pictures {
                 State::Shown { .. } | State::Wanted | State::Asked => count.out = true,
                 // A drawing with no box, as a sprite sheet is, shows
                 // nothing to miss: shown, as a picture with none is.
-                State::Refused(Why::Skipped) if entry.drawing && self.inbox.access.is_none() => {
-                    count.shown += 1
-                }
+                State::Refused(Why::Skipped) if entry.drawing => count.shown += 1,
                 State::Refused(why) => {
                     count.not += 1;
                     count.stopped |= *why == Why::Stopped;
@@ -2618,7 +2621,7 @@ impl Owed {
     }
 
     fn gone(&self) -> bool {
-        self.inbox.gone.load(Ordering::SeqCst)
+        self.inbox.stopped()
     }
 
     /// `outcome` put, and owed no more: each picture asked is put once,
@@ -3201,7 +3204,7 @@ pub(crate) fn repaint(job: Repaint) {
         density,
         term,
     } = job;
-    if owed.inbox.gone.load(Ordering::SeqCst) {
+    if owed.inbox.stopped() {
         return;
     }
     let read;

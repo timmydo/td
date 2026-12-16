@@ -512,6 +512,13 @@ impl App {
             if images_changed {
                 self.start_pictures();
             } else {
+                // A style edit can reveal a previously skipped drawing.
+                if let (Some(pictures), Some(laid)) = (
+                    self.current.pictures.as_mut(),
+                    self.current.doc.page().and_then(|page| page.laid.as_ref()),
+                ) {
+                    pictures.looked(laid);
+                }
                 // A task can supersede a resize before its layout arrives.
                 self.rechoose();
             }

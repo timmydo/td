@@ -1,5 +1,57 @@
 use super::*;
 mod canvas;
+
+#[test]
+fn script_builds_an_inline_svg_without_fetching_foreign_content() {
+    let (mut app, table) = visit(
+        true,
+        200,
+        HTML,
+        r#"
+    <body style="margin:0"><script>
+    const ns="http://www.w3.org/2000/svg";
+    const e=(name,attrs)=>{
+        const el=document.createElementNS(ns,name);
+        for(const k of Object.keys(attrs))el.setAttribute(k,attrs[k]);
+        return el;
+    };
+    const svg=e("svg",{width:24,height:12,viewBox:"0 0 2 1"});
+    svg.appendChild(e("div",{}));
+    for(const name of ["title","desc"]){
+        const label=e(name,{});
+        label.appendChild(e("style",{}));
+        svg.appendChild(label);
+    }
+    const shape=e("rect",{width:2,height:1,fill:"blue"});
+    svg.appendChild(shape);
+    const group=e("_group",{});
+    group.appendChild(e("rect",{width:2,height:1,fill:"yellow"}));
+    svg.appendChild(group);
+    svg.appendChild(e("RECT",{width:2,height:1,fill:"green"}));
+    svg.appendChild(e("rect",{width:2,height:1,fill:"url(https://example.org/g.svg#g)"}));
+    document.body.appendChild(svg);
+    document.addEventListener("click",()=>shape.setAttribute("fill","red"));
+    </script>"#,
+    );
+    pictured(&mut app);
+    let nodes = picture_nodes(&app);
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(fits(&app), vec![(nodes[0], 24, 12)]);
+    let pixels = window_pixels(&mut app);
+    assert_eq!(
+        pixel(&app, &pixels, picture_point(&app, nodes[0])),
+        [255, 0, 0, 255]
+    );
+    dispatch(&mut app);
+    pictured(&mut app);
+    let pixels = window_pixels(&mut app);
+    assert_eq!(
+        pixel(&app, &pixels, picture_point(&app, nodes[0])),
+        [0, 0, 255, 255]
+    );
+    assert_eq!(table.urls(), [HERE]);
+}
+
 mod computed;
 mod controls;
 mod geometry;

@@ -9,6 +9,7 @@ mod snapshot;
 mod tables;
 use modes::ws;
 mod foreign;
+pub use foreign::svg_tag_round_trips;
 mod formatting;
 pub mod mutable;
 

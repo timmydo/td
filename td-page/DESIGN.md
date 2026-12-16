@@ -135,10 +135,12 @@ projected everything needed for painting. This path computes the
 same omitted and late sheet counts as a fresh author layout.
 
 `pipeline::styled_with_pictures` also accepts a settled set of inline
-images for display. A host omitting drawings and background images can
+images for display. A host omitting background images can
 carry this set across a DOM edit if `Tree::same_images` holds. It
 checks the base, ordered node identities and all image candidate
-inputs, including each picture's preceding sources.
+inputs, including each picture's preceding sources. Inline SVG
+requires equal node contents and links throughout the drawing.
+The equality walk is iterative and the drawing roots are disjoint.
 
 `Laid::client_box` reads an immutable layout in CSS pixels at a supplied
 scroll position. Block geometry gives the border rectangle and padding
@@ -762,7 +764,10 @@ appends a drawing to the caller's `out` (td-alloc/DESIGN.md's growable
 caller storage) as markup td-svg reads back as the same tree, td-svg's
 reader being td-html's:
 
-- each SVG element by its name as stored, which td-html's foreign
+- skip script-created subtrees whose element name cannot be written
+  back in SVG foreign content with its original spelling, including
+  names that switch the parser to HTML (`svg_tag_round_trips`).
+  Write each remaining SVG element by its name as stored, which td-html's foreign
   content case-fixes again on reading (`viewBox`, `clipPath`), and each
   attribute with its prefix (`xlink:href`, `xml:space`,
   `xmlns:xlink`), which it adjusts again into the same namespace;
@@ -774,8 +779,8 @@ reader being td-html's:
   foreign content acknowledges; one whose children are all left out
   is written open and closed;
 - no comment, nothing of a `foreignObject` but itself, and none of an
-  integration point's HTML (a `title`'s or `desc`'s `<b>`), all of
-  which td-svg draws nothing of.
+  integration point's child elements. Keep only direct text under
+  `title` and `desc` because td-html parses elements there as HTML.
 
 The walk is iterative, entering and leaving each node once by its
 links, so a drawing as deep as td-html's tree is written without

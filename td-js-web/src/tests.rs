@@ -1226,6 +1226,40 @@ fn failed_conversion_and_fragment_queries() {
 }
 
 #[test]
+fn scripted_svg_preserves_namespace_case_and_wrapper_identity() {
+    let mut p = page("<svg id=s></svg><math id=m></math>", false);
+    run(
+        &mut p,
+        r#"
+    const ns="http://www.w3.org/2000/svg";
+    const svg=document.getElementById("s");
+    const g=document.createElementNS(ns,"linearGradient");
+    if(!(g instanceof SVGElement) || g.ownerSVGElement!==null)throw 1;
+    if(!(svg instanceof SVGSVGElement) || svg.ownerSVGElement!==null)throw 2;
+    svg.appendChild(g);
+    if(g.namespaceURI!==ns||g.tagName!=="linearGradient"||g.ownerSVGElement!==svg)throw 3;
+    const nested=document.createElementNS(ns,"svg");
+    nested.appendChild(g);
+    if(g.ownerSVGElement!==nested||!(nested instanceof SVGSVGElement))throw 4;
+    if(document.body.namespaceURI!=="http://www.w3.org/1999/xhtml" ||
+       document.getElementById("m").namespaceURI!=="http://www.w3.org/1998/Math/MathML" ||
+       document.createTextNode("a").namespaceURI!==undefined)throw 5;
+    const parent=document.createElement("div");
+    svg.appendChild(parent);
+    parent.appendChild(nested);
+    if(nested.ownerSVGElement!==null)throw 8;
+    const field=document.createElementNS(ns,"input");
+    if("value" in field)throw 6;
+    for(const name of ["","a:b","i j","<i>","1"]){
+        let refused=false;
+        try{document.createElementNS(ns,name)}catch(e){refused=e instanceof TypeError}
+        if(!refused)throw 7;
+    }
+    "#,
+    );
+}
+
+#[test]
 fn character_data_and_element_names() {
     let mut p = page("<!doctype html><svg></svg>", false);
     run(
