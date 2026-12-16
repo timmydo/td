@@ -48,6 +48,26 @@ admitted source and lets the caller choose when to resume.
 during linking. A suspended task needs only the page to resume.
 A bare page refuses dynamic imports.
 
+`PageHost::task_phase` lets the embedding publish task state to its
+window or control thread. A task reports `Started` before its first
+host stop check in `Page::step`, then `Suspended` at the end of each
+unfinished slice. Its start remains in effect through resumes, promise
+jobs and the detached-tree pass. `Finished` closes the interval on
+normal completion, uncaught exception or termination. The embedding
+can service controls between slices and use its cancellation flag to
+stop the next one. Notifications grant no access to the live page.
+Setup of the private binding, admission, resource gathering and idle
+polls without a task are outside the interval. Session and storage
+preflight checks can stop a page before a task starts with no
+notifications. A caller dropping a suspended Page must also discard
+its recorded start.
+
+The host can time an active task from the published start even while
+a native callback holds the content thread. `SLOW_TASK_MS` (10 s) is
+the suggested warning interval from td-js/DESIGN.md, “Suspension”.
+The host chooses its deadline and when to request a stop. The binding
+reads no extra clock values to issue notifications.
+
 A host can opt into modules with `Session::prepare_scripts`
 and supply the document URL for `import.meta.url`. The fixed queue
 interleaves these modules and classics in tree order, using the

@@ -416,6 +416,9 @@ impl StoredSession {
 }
 
 impl crate::PageHost for Access<'_> {
+    fn task_phase(&mut self, phase: crate::TaskPhase) {
+        self.host.task_phase(phase);
+    }
     fn has_computed_style(&self) -> bool {
         self.host.has_computed_style()
     }

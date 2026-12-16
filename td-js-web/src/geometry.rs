@@ -86,6 +86,10 @@ impl ResolvedStyle<'_> {
 }
 
 pub trait PageHost: Host {
+    /// Publish a start before page code runs. Suspension leaves the
+    /// same task active. Finish includes exceptions and termination.
+    fn task_phase(&mut self, _phase: crate::TaskPhase) {}
+
     /// A stable decision made when the realm is created.
     fn has_computed_style(&self) -> bool {
         false

@@ -25,6 +25,18 @@ use td_html::document::{mutable::MutationError, Document, NodeId};
 use td_html::html5::ParseLimits;
 use td_js::{Argument, Callback, Engine, EngineOptions, Fault, Outcome, Termination};
 
+/// The host's suggested slow-script warning interval. It is not a
+/// deadline. A stop arrives through the host's cancellation check.
+pub const SLOW_TASK_MS: u64 = 10_000;
+
+/// Notifications for one task, including its jobs and collection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskPhase {
+    Started,
+    Suspended,
+    Finished,
+}
+
 #[derive(Default)]
 struct Grants<'a> {
     storage: bool,
@@ -190,6 +202,11 @@ impl Page {
         if let Some(t) = self.stopped {
             return Err(t);
         }
+        let active = self.engine.suspended();
+        let starting = !matches!(task, Task::Resume) && !active;
+        if starting {
+            host.task_phase(TaskPhase::Started);
+        }
         let result = dom::check(host).and_then(|()| {
             let mut env = Environment {
                 dom: &mut self.dom,
@@ -283,6 +300,13 @@ impl Page {
         if self.stopped.is_some() {
             self.dom.fetch = None;
             self.dom.discard_sweep();
+        }
+        if starting || active {
+            host.task_phase(if result == Ok(Outcome::Suspended) {
+                TaskPhase::Suspended
+            } else {
+                TaskPhase::Finished
+            });
         }
         result
     }

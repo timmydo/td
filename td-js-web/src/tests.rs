@@ -1251,6 +1251,7 @@ mod observers;
 mod storage;
 mod style;
 mod sweep;
+mod tasks;
 mod url;
 
 mod fetch;
