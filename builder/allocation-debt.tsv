@@ -1348,9 +1348,9 @@ td-btrfs/src/main.rs	allocating-conversion	4
 td-btrfs/src/main.rs	allocation-macro	7
 td-btrfs/src/main.rs	unchecked-growth-or-clone	1
 td-btrfs/src/mkfs.rs	allocating-constructor	2
-td-btrfs/src/mkfs.rs	allocating-conversion	14
+td-btrfs/src/mkfs.rs	allocating-conversion	13
 td-btrfs/src/mkfs.rs	allocation-macro	19
-td-btrfs/src/mkfs.rs	unchecked-growth-or-clone	59
+td-btrfs/src/mkfs.rs	unchecked-growth-or-clone	58
 td-btrfs/src/read.rs	allocating-constructor	1
 td-btrfs/src/read.rs	allocating-conversion	2
 td-btrfs/src/read.rs	allocation-macro	18

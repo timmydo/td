@@ -534,46 +534,21 @@ impl Image {
         items
     }
 
-    /// One EXTENT_CSUM item per run of adjacent extents in one chunk, split
-    /// where an item would hold more than `MAX_CSUMS`.
     fn csum_items(&self, csums: &[u32]) -> io::Result<Vec<Item>> {
-        let sector = u64::from(SECTORSIZE);
-        let starts: Vec<u64> = self.layout.data.iter().map(|chunk| chunk.logical).collect();
-        let mut runs: Vec<(u64, u64)> = Vec::new();
-        for extent in &self.extents {
-            match runs.last_mut() {
-                Some((start, len))
-                    if *start + *len == extent.logical && !starts.contains(&extent.logical) =>
-                {
-                    *len += extent.len;
-                }
-                _ => runs.push((extent.logical, extent.len)),
-            }
-        }
         let mut items = Vec::new();
-        let mut values = csums.iter();
-        for (start, len) in runs {
-            let sectors = (len / sector) as usize;
-            let mut done = 0;
-            while done < sectors {
-                let count = (sectors - done).min(MAX_CSUMS);
-                let mut data = Vec::with_capacity(count * CSUM_SIZE);
-                for _ in 0..count {
-                    let value = values
-                        .next()
-                        .ok_or_else(|| invalid("fewer checksums than data sectors"))?;
+        crate::layout::checksum_items(
+            self.extents.iter().map(|e| (e.logical, e.len)),
+            |at| self.layout.data.iter().any(|c| c.logical == at),
+            csums,
+            |key, part| {
+                let mut data = Vec::with_capacity(part.len() * CSUM_SIZE);
+                for value in part {
                     data.extend_from_slice(&value.to_le_bytes());
                 }
-                items.push(Item::new(
-                    Key::new(EXTENT_CSUM, EXTENT_CSUM_KEY, start + done as u64 * sector),
-                    data,
-                ));
-                done += count;
-            }
-        }
-        if values.next().is_some() {
-            return Err(invalid("more checksums than data sectors"));
-        }
+                items.push(Item::new(key, data));
+            },
+        )
+        .map_err(format_error)?;
         Ok(items)
     }
 

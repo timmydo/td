@@ -116,10 +116,94 @@ impl Layout {
     }
 }
 
+/// Group adjacent sector-aligned extents without crossing chunk boundaries.
+/// The caller stages the emitted items until the checksum count is verified.
+pub fn checksum_items(
+    extents: impl Iterator<Item = (u64, u64)>,
+    starts_chunk: impl Fn(u64) -> bool,
+    mut values: &[u32],
+    mut emit: impl FnMut(crate::format::Key, &[u32]),
+) -> Result<()> {
+    use crate::format::{Key, EXTENT_CSUM, EXTENT_CSUM_KEY, MAX_CSUMS, SECTORSIZE};
+    let sector = u64::from(SECTORSIZE);
+    let mut input = extents.peekable();
+    while let Some((start, len)) = input.next() {
+        let mut at = start;
+        let mut length = len;
+        loop {
+            if !at.is_multiple_of(sector) || !length.is_multiple_of(sector) {
+                return Err(Error::Invalid("unaligned checksum extent"));
+            }
+            at = at
+                .checked_add(length)
+                .ok_or(Error::Invalid("checksum extent overflows"))?;
+            let Some((_, next)) = input.next_if(|&(s, _)| s == at && !starts_chunk(s)) else {
+                break;
+            };
+            length = next;
+        }
+        let count = usize::try_from((at - start) / sector)
+            .map_err(|_| Error::Invalid("too many data sectors"))?;
+        let (run, remaining) = values
+            .split_at_checked(count)
+            .ok_or(Error::Invalid("fewer checksums than data sectors"))?;
+        values = remaining;
+        let mut logical = start;
+        for part in run.chunks(MAX_CSUMS) {
+            emit(Key::new(EXTENT_CSUM, EXTENT_CSUM_KEY, logical), part);
+            logical += part.len() as u64 * sector;
+        }
+    }
+    if !values.is_empty() {
+        return Err(Error::Invalid("more checksums than data sectors"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    #[test]
+    fn checksum_runs_end_at_gaps_chunk_starts_and_item_limits() {
+        use crate::format::{MAX_CSUMS, SECTORSIZE};
+        let s = u64::from(SECTORSIZE);
+        let chunk = (MAX_CSUMS as u64 + 1) * s;
+        let extents = [(0, s), (s, chunk - s), (chunk, s), (chunk + 2 * s, s)];
+        let values: Vec<_> = (0..MAX_CSUMS as u32 + 3).collect();
+        let mut out = Vec::new();
+        checksum_items(
+            extents.into_iter(),
+            |at| at == chunk,
+            &values,
+            |key, part| out.push((key.offset, part.len(), part[0])),
+        )
+        .unwrap();
+        let n = MAX_CSUMS as u32;
+        assert_eq!(
+            out,
+            [
+                (0, MAX_CSUMS, 0),
+                (chunk - s, 1, n),
+                (chunk, 1, n + 1),
+                (chunk + 2 * s, 1, n + 2)
+            ]
+        );
+        for (extent, csums) in [
+            ((0, s), &[][..]),
+            ((0, 0), &[0]),
+            ((0, 1), &[]),
+            ((u64::MAX - s + 1, s), &[0]),
+        ] {
+            assert!(checksum_items(
+                [extent].into_iter(),
+                |_| false,
+                csums,
+                |_, _| panic!("invalid run")
+            )
+            .is_err());
+        }
+    }
 
     fn ranges(layout: &Layout) -> Vec<(u64, u64)> {
         let mut out: Vec<(u64, u64)> = layout

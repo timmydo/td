@@ -10,6 +10,8 @@ dump-tree`.
 The `no_std` library `td-btrfs-format` owns disk fields and items,
 superblock parsing, CRC32C, chunk and stripe bounds, inode grouping,
 tree encoding, block copy and identity checks and extent coverage.
+For new filesystems it streams checksum items over adjacent data
+extents, splitting at chunk boundaries and the leaf item size limit.
 It validates the parent generation and item bounds, visits borrowed
 leaf data and streams child pointers with their upper key bounds.
 It checks inline reference lengths,
