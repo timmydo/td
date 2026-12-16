@@ -1,0 +1,350 @@
+use super::*;
+
+const A: &str = "https://a.example";
+
+fn open(store: &mut Storage, origin: &str, tab: u64, markup: &str) -> StoredSession {
+    store
+        .load(
+            origin,
+            tab,
+            markup,
+            &Budget::new(64 << 20).unwrap(),
+            EngineOptions {
+                hash_key: [3, 4],
+                stress: false,
+                verify: false,
+                print: false,
+            },
+            &mut Clock::default(),
+        )
+        .unwrap()
+        .unwrap()
+}
+
+fn storage() -> Storage {
+    Storage::new(&Budget::new(16 << 20).unwrap()).unwrap()
+}
+
+#[test]
+fn methods_and_names() {
+    let markup = r#"<script>
+        const s = localStorage;
+        if (s !== window.localStorage || !(s instanceof Storage) || s === sessionStorage ||
+            s.length || s.key(0) !== null || s.getItem('missing') !== null) throw 1;
+        s.setItem('\ud800', '\udc00');
+        s.setItem(123, null);
+        s.setItem('\ud800', '\u0000\udc00');
+        if (s.key(0) !== '\ud800' || s.key(-1) !== null ||
+            s.getItem('\ud800') !== '\u0000\udc00' || s[123] !== 'null') throw 2;
+        s.x = 57;
+        if (!('x' in s) || s.getItem('x') !== '57' ||
+            Object.keys(s).join(',') !== '\ud800,123,x') throw 3;
+        delete s.x;
+        s.removeItem(123);
+        s.setItem('clear', 'hidden');
+        if (s.length !== 2 || s.getItem('clear') !== 'hidden') throw 4;
+        s.clear();
+        if (s.length || 'x' in s || s.x !== undefined) throw 5;
+        for (const f of [()=>new Storage(), ()=>s.key(), ()=>s.getItem(Symbol()),
+            ()=>s.setItem('x'), ()=>s.removeItem(), ()=>s.clear.call({})]) {
+            try { f(); throw 6; } catch (e) { if (!(e instanceof TypeError)) throw e; }
+        }
+    </script>"#;
+    let session = open(&mut storage(), A, 0, markup);
+    assert_eq!(session.errors(), 0);
+}
+
+#[test]
+fn no_ambient_grant() {
+    let session = load(
+        r#"<script>
+        if ("Storage" in window || "sessionStorage" in window || "localStorage" in window) throw 1;
+    </script>"#,
+        &mut Clock::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(session.errors(), 0);
+    for origin in [
+        "",
+        "null",
+        "data:text/plain,data",
+        "https://",
+        "http://a/b",
+        "https://x@y",
+    ] {
+        assert!(storage()
+            .load(
+                origin,
+                0,
+                "<script>throw 1</script>",
+                &Budget::new(8 << 20).unwrap(),
+                EngineOptions {
+                    hash_key: [3, 4],
+                    stress: false,
+                    verify: false,
+                    print: false,
+                },
+                &mut Clock::default()
+            )
+            .unwrap()
+            .is_none());
+    }
+}
+
+fn check_page(store: &mut Storage, origin: &str, tab: u64, markup: &str) {
+    let page = open(store, origin, tab, markup);
+    assert_eq!(page.errors(), 0, "{markup}");
+}
+
+#[test]
+fn tabs_origins_windows_and_revocation() {
+    fn send<T: Send>() {}
+    send::<Storage>();
+    send::<StoredSession>();
+    let mut normal = storage();
+    let mut private = storage();
+    let mut h = Clock::default();
+    const EMPTY: &str = "<script>if(localStorage.length||sessionStorage.length) throw 1</script>";
+    const SAME: &str = "<script>if(localStorage.a!=='x'||sessionStorage.a!=='y') throw 2</script>";
+    const OTHER: &str = "<script>if(localStorage.a!=='x'||sessionStorage.length) throw 3</script>";
+    let mut page = open(
+        &mut normal,
+        A,
+        6,
+        r#"<p id=x></p><script>
+        localStorage.a='x';
+        document.addEventListener("click",()=>sessionStorage.a='y');
+        setTimeout(()=>document.getElementById("x").textContent=localStorage.a+sessionStorage.a);
+    </script>"#,
+    );
+    let tree = Budget::new(2 << 20).unwrap();
+    let doc = page.snapshot(&tree).unwrap();
+    let x = by_id(&doc, "x");
+    assert!(!page.click(&mut normal, &mut h, x).unwrap());
+    assert_eq!(page.next_timer_ms(), Some(0));
+    assert!(page.run_due_timer(&mut normal, &mut h).unwrap());
+    assert!(page.dirty());
+    assert_eq!(first(&page.snapshot(&tree).unwrap(), x), "xy");
+    check_page(&mut normal, A, 6, SAME);
+    check_page(&mut normal, A, 7, OTHER);
+    check_page(&mut normal, "http://a.example", 6, EMPTY);
+    check_page(&mut normal, "https://a.example:9000", 6, EMPTY);
+    check_page(&mut normal, "https://b.example", 6, EMPTY);
+    check_page(&mut private, A, 6, EMPTY);
+    check_page(
+        &mut private,
+        A,
+        6,
+        "<script>localStorage.a='p';sessionStorage.a='q';</script>",
+    );
+    check_page(
+        &mut private,
+        A,
+        7,
+        "<script>if(localStorage.a!=='p'||sessionStorage.length) throw 1</script>",
+    );
+    check_page(&mut normal, A, 6, SAME);
+    assert_eq!(
+        page.click(&mut private, &mut h, x),
+        Err(Termination::Cancelled)
+    );
+    assert!(page.snapshot(&tree).is_err());
+    drop(private);
+    check_page(&mut storage(), A, 6, EMPTY);
+    let mut page = open(
+        &mut normal,
+        A,
+        6,
+        "<script>setTimeout(()=>localStorage.a='stale')</script>",
+    );
+    normal.close_tab(6);
+    check_page(&mut normal, A, 6, OTHER);
+    assert_eq!(
+        page.run_due_timer(&mut normal, &mut h),
+        Err(Termination::Cancelled)
+    );
+    assert_eq!(page.next_timer_ms(), None);
+    let mut live = open(
+        &mut normal,
+        A,
+        6,
+        "<script>setTimeout(()=>{if(localStorage.a)throw 1;sessionStorage.a='new'})</script>",
+    );
+    normal.clear();
+    check_page(&mut normal, A, 6, EMPTY);
+    assert!(live.run_due_timer(&mut normal, &mut h).unwrap());
+    assert_eq!(live.errors(), 0);
+    check_page(
+        &mut normal,
+        A,
+        6,
+        "<script>if(sessionStorage.a!=='new') throw 1</script>",
+    );
+}
+
+#[test]
+fn utf16_quota_is_shared_per_origin() {
+    let mut s = storage();
+    check_page(
+        &mut s,
+        A,
+        1,
+        r#"<script>
+        const full='\udc00'.repeat(2621438);
+        localStorage['😀']=full;
+        try { sessionStorage.a=''; throw 1; }
+        catch(e) { if(e.name!=='QuotaExceededError') throw e; }
+        try { localStorage['😀']=full+'x'; throw 2; }
+        catch(e) { if(e.name!=='QuotaExceededError') throw e; }
+        if (sessionStorage.length || localStorage['😀']!==full) throw 3;
+        localStorage['😀']='';
+        sessionStorage.a=full.slice(1);
+    </script>"#,
+    );
+    check_page(
+        &mut s,
+        A,
+        2,
+        r#"<script>
+        try { sessionStorage.a=''; throw 1; }
+        catch(e) { if(e.name!=='QuotaExceededError') throw e; }
+    </script>"#,
+    );
+    check_page(
+        &mut s,
+        "https://b.example",
+        2,
+        "<script>localStorage.a='x'</script>",
+    );
+    s.close_tab(1);
+    check_page(
+        &mut s,
+        A,
+        2,
+        "<script>sessionStorage.a='';localStorage.removeItem('😀');sessionStorage.clear()</script>",
+    );
+}
+
+#[test]
+fn storage_budget_refusal_preserves_previous_value() {
+    let mut s = Storage::new(&Budget::new(8192).unwrap()).unwrap();
+    check_page(
+        &mut s,
+        A,
+        1,
+        r#"<script>
+        localStorage.a='x';
+        try { localStorage.a='z'.repeat(8192); throw 1; }
+        catch(e) { if(e.name!=='QuotaExceededError') throw e; }
+        if (localStorage.a!=='x') throw 2;
+    </script>"#,
+    );
+}
+
+fn options(stress: bool) -> EngineOptions {
+    EngineOptions {
+        hash_key: [3, 4],
+        stress,
+        verify: stress,
+        print: false,
+    }
+}
+
+#[test]
+fn storage_descriptors_and_inherited_receivers() {
+    let page = storage()
+        .load(
+            A,
+            1,
+            r#"<script>
+        let s=localStorage, other=Object.create(s);
+        other.a='x';
+        if(s.length || other.a!=='x') throw 1;
+        Reflect.set(s,'b',1,other);
+        if(s.length || other.b!==1) throw 2;
+        Object.prototype.configurable=false;
+        Object.defineProperty(s,'x',{__proto__:null,value:9});
+        delete Object.prototype.configurable;
+        Object.prototype.value='spoof';
+        if(Reflect.defineProperty(s,'y',{__proto__:null,enumerable:true})) throw 3;
+        delete Object.prototype.value;
+        const d=Object.getOwnPropertyDescriptor(s,'x');
+        if (d.value!=='9'||!d.enumerable||!d.configurable||!d.writable||s.length!==1) throw 4;
+    </script>"#,
+            &Budget::new(32 << 20).unwrap(),
+            options(true),
+            &mut Clock::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.errors(), 0);
+}
+
+#[test]
+fn decline_before_grant_and_release_unused_capacity() {
+    let mut empty = Storage::new(&Budget::new(Budget::metadata_bytes()).unwrap()).unwrap();
+    for markup in [
+        "<body>",
+        "<meta http-equiv='Content-Security-Policy'><script>throw 1</script>",
+    ] {
+        assert!(empty
+            .load(
+                A,
+                1,
+                markup,
+                &Budget::new(8 << 20).unwrap(),
+                options(false),
+                &mut Clock::default()
+            )
+            .unwrap()
+            .is_none());
+    }
+    let b = Budget::new(128 << 10).unwrap();
+    let mut s = Storage::new(&b).unwrap();
+    check_page(
+        &mut s,
+        A,
+        1,
+        r#"<script>
+        for(let i=0;i<128;i++)localStorage[i]='';
+        for(let i=0;i<127;i++)localStorage.removeItem(i);
+        if(localStorage.key(0)!=='127') throw 1;
+    </script>"#,
+    );
+    assert!(b.used() < 4096);
+    s.close_tab(1);
+    s.clear();
+    assert_eq!(b.used(), Budget::metadata_bytes());
+}
+
+#[test]
+fn termination_is_not_a_quota_error() {
+    let mut s = storage();
+    let mut h = Clock::default();
+    let mut p = open(
+        &mut s,
+        A,
+        1,
+        "<script>setTimeout(()=>localStorage.x='x')</script>",
+    );
+    h.stop = true;
+    assert_eq!(p.run_due_timer(&mut s, &mut h), Err(Termination::Cancelled));
+    assert!(p.next_timer_ms().is_none());
+    h.stop = false;
+    let result = s.load(
+        A,
+        1,
+        "<script>try{localStorage.x='x'.repeat(16<<20)}catch{}</script>",
+        &Budget::new(8 << 20).unwrap(),
+        options(false),
+        &mut h,
+    );
+    assert!(matches!(result, Err(Termination::OutOfMemory)));
+    check_page(
+        &mut s,
+        A,
+        1,
+        "<script>if(localStorage.length)throw 1</script>",
+    );
+}

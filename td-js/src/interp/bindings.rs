@@ -24,6 +24,8 @@ pub enum Reply<'a> {
     Bool(bool),
     Number(f64),
     Text(&'a str),
+    /// Raw code units, including unpaired surrogates.
+    Utf16(&'a [u16]),
 }
 
 #[derive(Debug)]
@@ -66,14 +68,25 @@ impl Binding<'_> {
             .ok_or(BindingError::Type("Expected a number"))
     }
 
-    pub fn text(&mut self, index: u32) -> Result<StrView<'_>, BindingError> {
+    fn flat(&mut self, index: u32) -> Result<crate::value::StrRef, BindingError> {
         let s = self
             .value(index)?
             .string()
             .ok_or(BindingError::Type("Expected a string"))?;
         self.charge(self.heap.string_len(s)? as u32);
         self.heap.flatten(s)?;
+        Ok(s)
+    }
+
+    pub fn text(&mut self, index: u32) -> Result<StrView<'_>, BindingError> {
+        let s = self.flat(index)?;
         Ok(self.heap.string(s)?)
+    }
+
+    pub fn texts(&mut self, a: u32, b: u32) -> Result<(StrView<'_>, StrView<'_>), BindingError> {
+        let a = self.flat(a)?;
+        let b = self.flat(b)?;
+        Ok((self.heap.string(a)?, self.heap.string(b)?))
     }
 
     /// Debit bounded host work before returning to script. The host
@@ -109,6 +122,14 @@ impl Engine {
             Ok(Reply::Text(text)) => {
                 work = work.saturating_add(u32::try_from(text.len()).unwrap_or(u32::MAX));
                 self.host_text(text)
+            }
+            Ok(Reply::Utf16(units)) => {
+                work = work.saturating_add(u32::try_from(units.len()).unwrap_or(u32::MAX));
+                if units.len() > crate::MAX_STRING {
+                    Err(self.throw(ErrorKind::Range, &[Piece::S("Invalid string length")]))
+                } else {
+                    Ok(self.heap.alloc_string(StrView::Utf16(units))?.into())
+                }
             }
             Err(BindingError::Terminate(t)) => return Err(t.into()),
             Err(BindingError::Type(message)) => Err(self.type_error(message)),

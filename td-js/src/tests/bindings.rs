@@ -50,6 +50,12 @@ impl Host for Page {
             6.0 => Ok(Reply::Undefined),
             7.0 => Ok(Reply::Null),
             8.0 => Ok(Reply::Text(&self.value)),
+            9.0 => {
+                let (a, b) = call.texts(1, 2)?;
+                assert!(a.units().eq([97; 128].into_iter().chain([0xd800])));
+                assert!(b.units().eq([0xdc00].into_iter().chain([98; 128])));
+                Ok(Reply::Utf16(&[0xdc00, 0, 0xd800]))
+            }
             _ => Err(BindingError::Type("Unknown operation")),
         }
     }
@@ -112,6 +118,26 @@ fn private_binding_and_resumable_callbacks() {
         Err(Termination::Fault(Fault::ForeignHandle))
     );
     e.release_callback(listener).unwrap();
+}
+
+#[test]
+fn raw_utf16_with_two_ropes() {
+    let (_, mut e) = engine(Opts {
+        stress: true,
+        verify: true,
+        ..Opts::default()
+    });
+    let mut p = Page::default();
+    let setup =
+        br#"(host=>host(9,'a'.repeat(128)+'\ud800','\udc00'+'b'.repeat(128))==='\udc00\0\ud800')"#;
+    assert_eq!(e.run_script(&mut p, setup, 1000), Ok(Outcome::Normal));
+    let init = e.retain_callback().unwrap().unwrap();
+    let out = e
+        .run_callback(&mut p, &init, &[Argument::Binding], 1)
+        .unwrap();
+    assert_eq!(complete(&mut e, &mut p, out), Outcome::Normal);
+    assert_eq!(e.result().unwrap().as_bool(), Some(true));
+    e.release_callback(init).unwrap();
 }
 
 #[test]

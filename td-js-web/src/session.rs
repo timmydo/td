@@ -8,6 +8,12 @@ use td_html::{
 };
 use td_js::{EngineOptions, Fault, Host, Outcome, Termination};
 
+pub(super) struct Prepared {
+    doc: Document,
+    limits: ParseLimits,
+    sources: BudgetVec<BudgetString>,
+}
+
 pub struct Session {
     page: Page,
     exceptions: u32,
@@ -64,6 +70,16 @@ impl Session {
         options: EngineOptions,
         host: &mut dyn Host,
     ) -> Result<Option<Self>, Termination> {
+        Self::prepare(markup, script, host)?
+            .map(|page| Self::start(page, options, host, false))
+            .transpose()
+    }
+
+    pub(super) fn prepare(
+        markup: &str,
+        script: &Budget,
+        host: &mut dyn Host,
+    ) -> Result<Option<Prepared>, Termination> {
         dom::check(host)?;
         let limits = ParseLimits::default();
         let (parsed, _) =
@@ -103,8 +119,26 @@ impl Session {
         if sources.is_empty() {
             return Ok(None);
         }
+        Ok(Some(Prepared {
+            doc,
+            limits,
+            sources,
+        }))
+    }
+
+    pub(super) fn start(
+        page: Prepared,
+        options: EngineOptions,
+        host: &mut dyn Host,
+        storage: bool,
+    ) -> Result<Self, Termination> {
+        let Prepared {
+            doc,
+            limits,
+            sources,
+        } = page;
         let mut session = Session {
-            page: Page::new(doc, limits, options, host)?,
+            page: Page::new_inner(doc, limits, options, host, storage)?,
             exceptions: 0,
         };
         for src in sources.iter() {
@@ -118,7 +152,11 @@ impl Session {
         let root = page.document().root();
         let out = page.step(host, Task::Dispatch("DOMContentLoaded", root), SLICE)?;
         session.dispatched(host, out)?;
-        Ok(Some(session))
+        Ok(session)
+    }
+
+    pub(super) fn stop(&mut self, reason: Termination) -> Termination {
+        *self.page.stopped.get_or_insert(reason)
     }
 
     fn finish(&mut self, host: &mut dyn Host, mut result: Outcome) -> Result<Outcome, Termination> {
@@ -139,8 +177,7 @@ impl Session {
 
     fn dispatched(&mut self, host: &mut dyn Host, out: Outcome) -> Result<bool, Termination> {
         if self.finish(host, out)? != Outcome::Normal {
-            self.page.stopped = Some(Fault::Corrupt.into());
-            return Err(Fault::Corrupt.into());
+            return Err(self.stop(Fault::Corrupt.into()));
         }
         Ok(self.page.default_prevented())
     }

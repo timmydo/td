@@ -5,7 +5,9 @@
 
 mod dom;
 mod session;
+mod storage;
 pub use session::Session;
+pub use storage::{Storage, StoredSession};
 #[cfg(test)]
 mod tests;
 
@@ -31,6 +33,22 @@ enum Task<'a> {
 
 const SETUP: &[u8] = include_bytes!("platform.js");
 
+fn install(
+    engine: &mut Engine,
+    env: &mut Environment<'_>,
+    program: &[u8],
+) -> Result<(), Termination> {
+    if engine.run_script(env, program, u64::MAX)? != Outcome::Normal {
+        return Err(Fault::Corrupt.into());
+    }
+    let init = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
+    let root = Argument::Number(env.dom.tree.root().index() as f64);
+    if engine.run_callback(env, &init, &[Argument::Binding, root], u64::MAX)? != Outcome::Normal {
+        return Err(Fault::Corrupt.into());
+    }
+    engine.release_callback(init)
+}
+
 impl Page {
     /// The document, its heap and all binding storage share the
     /// document's caller-supplied script budget.
@@ -40,6 +58,16 @@ impl Page {
         options: EngineOptions,
         host: &mut dyn Host,
     ) -> Result<Self, Termination> {
+        Self::new_inner(doc, limits, options, host, false)
+    }
+
+    fn new_inner(
+        doc: Document,
+        limits: ParseLimits,
+        options: EngineOptions,
+        host: &mut dyn Host,
+        storage: bool,
+    ) -> Result<Self, Termination> {
         dom::check(host)?;
         let mut engine = Engine::new(doc.budget(), options)?;
         let mut dom = Dom::new(doc, limits)?;
@@ -47,18 +75,11 @@ impl Page {
             dom: &mut dom,
             host,
         };
-        // Only the fixed setup program receives the native binding.
-        if engine.run_script(&mut env, SETUP, u64::MAX)? != Outcome::Normal {
-            return Err(Fault::Corrupt.into());
+        // Only the fixed setup programs receive the native binding.
+        if storage {
+            install(&mut engine, &mut env, include_bytes!("storage.js"))?;
         }
-        let init = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
-        let root = Argument::Number(env.dom.tree.root().index() as f64);
-        if engine.run_callback(&mut env, &init, &[Argument::Binding, root], u64::MAX)?
-            != Outcome::Normal
-        {
-            return Err(Fault::Corrupt.into());
-        }
-        engine.release_callback(init)?;
+        install(&mut engine, &mut env, SETUP)?;
         let dispatch = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
         Ok(Self {
             engine,

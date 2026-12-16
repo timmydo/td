@@ -61,10 +61,48 @@ the original reaction method and a private fulfilled promise with
 an own undefined constructor to bypass page species hooks. Callback
 errors count with listener errors and leave subsequent tasks runnable.
 
+## Web Storage
+
+Ordinary pages and sessions have no storage globals. For a storage
+grant the host creates a `Storage` backend on a separate bounded
+budget for the run. Each private window gets a fresh backend which
+the host drops when the window leaves private mode. The host calls
+`Storage::load` with the canonical HTTP(S) origin from the admitted
+URL and a unique live tab id. The caller owns URL normalization,
+origin policy and the distinction between windows. A document
+without this grant uses the ordinary load path. Document admission
+precedes allocation of any grant or origin entry.
+
+A `StoredSession` retains a token for its origin and tab. Each task
+borrows the original backend exclusively, matching the token by
+identity. `close_tab` revokes the tab's tokens across origins and
+forgets its session data before the id can be reused. Local data
+survives. A revoked grant or substituted backend stops the session.
+`clear` forgets all data and keeps grants valid for live pages. The
+browser's clear-data operation must clear each backend with its cookies
+when it enables these grants.
+
+A private setup closure gives each area a stable Storage object. It
+supports length, key, getItem, setItem, removeItem, clear and named
+property access. Prototype members mask named getters. Keys keep
+insertion order through value replacement. Storage events and full
+Web IDL descriptor semantics remain to come.
+
+Keys and values are budgeted UTF-16 arrays, preserving lone
+surrogates. Local and all session data of a single origin together
+have 5 MiB of code units counted in bytes. Metadata and temporary
+copies count against the host budget too. Empty tables release their
+buffers. At one-quarter occupancy after removal a table tries to
+shrink to its live size, keeping its current buffer if the budget
+cannot fit both during the move. The backend prepares a
+replacement before it changes the old value or quota. A refused
+write throws an error named QuotaExceededError. Host cancellation
+and script allocation failure still terminate execution.
+
 ## The binding
 
-A fixed setup program, compiled before page code, is the only code
-given the private host binding. Its closure retains the dispatcher,
+Only fixed setup programs, compiled before page code, receive the
+private host binding. Their closures retain the dispatcher,
 wrapper cache, listener lists, receiver checks and the built-ins it
 uses. The engine roots the dispatcher across tasks. Native operations
 take primitives and perform no script conversions. Strings entering

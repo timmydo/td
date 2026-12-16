@@ -372,6 +372,9 @@ impl Host for Environment<'_> {
         dom.trim();
         let op = call.text(0)?;
         let is = |name: &[u8]| op.same(StrView::Latin1(name));
+        if is(b"storage") {
+            return self.host.binding(call);
+        }
         if is(b"timerLevel") {
             return Ok(Reply::Number(f64::from(dom.timer_level)));
         }

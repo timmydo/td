@@ -1,0 +1,463 @@
+//! Host-owned Web Storage. One backend per ordinary run or private window.
+use super::{dom::check, session::Prepared, Session};
+use td_alloc::{Budget, BudgetShared, BudgetString, BudgetVec};
+use td_html::document::{Document, NodeId};
+use td_js::{Binding, BindingError, EngineOptions, Fault, Host, Reply, StrView, Termination};
+
+const MAX_UNITS: usize = (5 << 20) / 2;
+
+pub struct Storage {
+    origins: BudgetVec<Origin>,
+}
+
+struct Origin {
+    name: BudgetString,
+    units: usize,
+    local: Area,
+    tabs: BudgetVec<Tab>,
+}
+
+struct Tab {
+    id: u64,
+    grant: BudgetShared<()>,
+    session: Area,
+}
+
+struct Area {
+    entries: BudgetVec<Entry>,
+    units: usize,
+}
+
+struct Entry {
+    key: BudgetVec<u16>,
+    value: BudgetVec<u16>,
+}
+
+/// Only this session may exercise its tab's grant. Neither identity
+/// nor the backing tables enter the script heap.
+pub struct StoredSession {
+    inner: Session,
+    grant: BudgetShared<()>,
+}
+
+struct Access<'a> {
+    host: &'a mut dyn Host,
+    local: &'a mut Area,
+    session: &'a mut Area,
+    units: &'a mut usize,
+}
+
+// Failure to admit a smaller buffer leaves the original intact.
+fn compact<T>(v: &mut BudgetVec<T>) {
+    if v.capacity() == 0 || v.len() > v.capacity() / 4 {
+        return;
+    }
+    if let Ok(smaller) = td_alloc::BudgetVec::with_capacity(v.budget(), v.len()) {
+        for item in core::mem::replace(v, smaller) {
+            // Exactly the old length was reserved above.
+            let _ = v.push_within_capacity(item);
+        }
+    }
+}
+
+impl Storage {
+    /// Supply a dedicated budget independent of any individual page.
+    pub fn new(memory: &Budget) -> Result<Self, Termination> {
+        Ok(Self {
+            origins: BudgetVec::new(memory)?,
+        })
+    }
+
+    /// The caller grants the document's canonical HTTP(S) URL origin
+    /// and tab identity. Never derive either from page contents.
+    pub fn load(
+        &mut self,
+        origin: &str,
+        tab: u64,
+        markup: &str,
+        script: &Budget,
+        options: EngineOptions,
+        host: &mut dyn Host,
+    ) -> Result<Option<StoredSession>, Termination> {
+        check(host)?;
+        let authority = origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"));
+        if origin.len() > 2048
+            || authority.is_none_or(|s| {
+                s.is_empty()
+                    || !s.bytes().all(|b| b.is_ascii_graphic())
+                    || s.contains(['/', '?', '#', '@', '\\'])
+            })
+        {
+            return Ok(None);
+        }
+        let Some(page) = Session::prepare(markup, script, host)? else {
+            return Ok(None);
+        };
+        let mut index = None;
+        for (i, o) in self.origins.iter().enumerate() {
+            check(host)?;
+            if o.name.as_str() == origin {
+                index = Some(i);
+                break;
+            }
+        }
+        let new_origin = index.is_none();
+        let i = index.unwrap_or(self.origins.len());
+        if new_origin {
+            let b = self.origins.budget();
+            self.origins.try_push(Origin {
+                name: BudgetString::copy(b, origin)?,
+                units: 0,
+                local: Area::new(b)?,
+                tabs: BudgetVec::new(b)?,
+            })?;
+        }
+        let o = self.origins.get_mut(i).ok_or(Fault::Corrupt)?;
+        let previous = o.tabs.len();
+        let result = o.load(tab, page, options, host);
+        // A stopped task may have written data that a later page should see.
+        if result.is_err() {
+            if o.tabs.len() > previous
+                && o.tabs.last().is_some_and(|t| t.session.entries.is_empty())
+            {
+                o.tabs.pop();
+                compact(&mut o.tabs);
+            }
+            if new_origin && o.tabs.is_empty() && o.local.entries.is_empty() {
+                self.origins.pop();
+                compact(&mut self.origins);
+            }
+        }
+        result.map(Some)
+    }
+
+    /// Invalidate all grants for this tab before its id is reused.
+    pub fn close_tab(&mut self, tab: u64) {
+        for i in (0..self.origins.len()).rev() {
+            let Some(o) = self.origins.get_mut(i) else {
+                continue;
+            };
+            if let Some(j) = o.tabs.iter().position(|t| t.id == tab) {
+                if let Some(t) = o.tabs.remove(j) {
+                    o.units -= t.session.units;
+                    compact(&mut o.tabs);
+                }
+            }
+            if o.tabs.is_empty() && o.local.entries.is_empty() {
+                self.origins.remove(i);
+            }
+        }
+        compact(&mut self.origins);
+    }
+
+    /// Forget all data while keeping the current pages' grants valid.
+    pub fn clear(&mut self) {
+        for i in (0..self.origins.len()).rev() {
+            let Some(o) = self.origins.get_mut(i) else {
+                continue;
+            };
+            if o.tabs.is_empty() {
+                self.origins.remove(i);
+                continue;
+            }
+            o.local.clear(&mut o.units);
+            for t in o.tabs.iter_mut() {
+                t.session.clear(&mut o.units);
+            }
+        }
+        compact(&mut self.origins);
+    }
+
+    fn access<'a>(
+        &'a mut self,
+        grant: &BudgetShared<()>,
+        host: &'a mut dyn Host,
+    ) -> Result<Access<'a>, Termination> {
+        for o in self.origins.iter_mut() {
+            check(host)?;
+            for t in o.tabs.iter_mut() {
+                check(host)?;
+                if BudgetShared::ptr_eq(&t.grant, grant) {
+                    return Ok(Access {
+                        host,
+                        local: &mut o.local,
+                        session: &mut t.session,
+                        units: &mut o.units,
+                    });
+                }
+            }
+        }
+        Err(Termination::Cancelled)
+    }
+}
+
+impl Origin {
+    fn load(
+        &mut self,
+        tab: u64,
+        page: Prepared,
+        options: EngineOptions,
+        host: &mut dyn Host,
+    ) -> Result<StoredSession, Termination> {
+        let mut index = self.tabs.len();
+        for (i, t) in self.tabs.iter().enumerate() {
+            check(host)?;
+            if t.id == tab {
+                index = i;
+                break;
+            }
+        }
+        if index == self.tabs.len() {
+            let b = self.tabs.budget();
+            self.tabs.try_push(Tab {
+                id: tab,
+                grant: BudgetShared::new(b, ())?,
+                session: Area::new(b)?,
+            })?;
+        }
+        let t = self.tabs.get_mut(index).ok_or(Fault::Corrupt)?;
+        let grant = t.grant.try_clone()?;
+        let mut access = Access {
+            host,
+            local: &mut self.local,
+            session: &mut t.session,
+            units: &mut self.units,
+        };
+        let inner = Session::start(page, options, &mut access, true)?;
+        Ok(StoredSession { inner, grant })
+    }
+}
+
+impl StoredSession {
+    fn access<'a>(
+        &mut self,
+        storage: &'a mut Storage,
+        host: &'a mut dyn Host,
+    ) -> Result<Access<'a>, Termination> {
+        storage
+            .access(&self.grant, host)
+            .map_err(|t| self.inner.stop(t))
+    }
+
+    pub fn click(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn Host,
+        target: NodeId,
+    ) -> Result<bool, Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.click(&mut access, target)
+    }
+
+    pub fn run_due_timer(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn Host,
+    ) -> Result<bool, Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.run_due_timer(&mut access)
+    }
+
+    pub fn next_timer_ms(&self) -> Option<u64> {
+        self.inner.next_timer_ms()
+    }
+    pub fn errors(&self) -> u32 {
+        self.inner.errors()
+    }
+    pub fn dirty(&self) -> bool {
+        self.inner.dirty()
+    }
+    pub fn snapshot(&mut self, tree: &Budget) -> Result<Document, Termination> {
+        self.inner.snapshot(tree)
+    }
+}
+
+impl Host for Access<'_> {
+    fn wall_time_ms(&mut self) -> i64 {
+        self.host.wall_time_ms()
+    }
+    fn utc_offset_seconds(&self, seconds: i64) -> i32 {
+        self.host.utc_offset_seconds(seconds)
+    }
+    fn time_zone_offsets(&self) -> &[i32] {
+        self.host.time_zone_offsets()
+    }
+    fn now(&mut self) -> u64 {
+        self.host.now()
+    }
+    fn deadline(&self) -> Option<u64> {
+        self.host.deadline()
+    }
+    fn cancelled(&self) -> bool {
+        self.host.cancelled()
+    }
+    fn random_u64(&mut self) -> u64 {
+        self.host.random_u64()
+    }
+    fn print(&mut self, s: StrView<'_>) {
+        self.host.print(s)
+    }
+    fn allow_compile_strings(&self) -> bool {
+        self.host.allow_compile_strings()
+    }
+    fn binding(&mut self, call: &mut Binding<'_>) -> Result<Reply<'_>, BindingError> {
+        let area = if call.number(1)? == 0.0 {
+            &mut *self.local
+        } else {
+            &mut *self.session
+        };
+        area.call(self.host, self.units, call)
+    }
+}
+
+fn copy(host: &mut dyn Host, b: &Budget, s: StrView<'_>) -> Result<BudgetVec<u16>, Termination> {
+    let mut out = td_alloc::BudgetVec::with_capacity(b, s.len())?;
+    for (i, unit) in s.units().enumerate() {
+        if i % 1024 == 0 {
+            check(host)?;
+        }
+        out.try_push(unit)?;
+    }
+    Ok(out)
+}
+
+impl Area {
+    fn new(b: &Budget) -> Result<Self, Termination> {
+        Ok(Self {
+            entries: BudgetVec::new(b)?,
+            units: 0,
+        })
+    }
+
+    fn clear(&mut self, total: &mut usize) {
+        *total -= self.units;
+        self.units = 0;
+        self.entries.clear();
+        compact(&mut self.entries);
+    }
+
+    fn find(
+        &self,
+        host: &mut dyn Host,
+        key: StrView<'_>,
+        work: &mut u32,
+    ) -> Result<Option<usize>, Termination> {
+        'keys: for (i, e) in self.entries.iter().enumerate() {
+            if i % 1024 == 0 {
+                check(host)?;
+            }
+            *work += 1;
+            if key.len() != e.key.len() {
+                continue;
+            }
+            for (j, (a, b)) in key.units().zip(e.key.iter()).enumerate() {
+                if j % 1024 == 0 {
+                    check(host)?;
+                }
+                *work += 1;
+                if a != *b {
+                    continue 'keys;
+                }
+            }
+            return Ok(Some(i));
+        }
+        Ok(None)
+    }
+
+    fn set(
+        &mut self,
+        host: &mut dyn Host,
+        total: &mut usize,
+        key: StrView<'_>,
+        value: StrView<'_>,
+        index: Option<usize>,
+    ) -> Result<bool, Termination> {
+        let old = index
+            .and_then(|i| self.entries.get(i))
+            .map_or(0, |e| key.len() + e.value.len());
+        let new = key.len() + value.len();
+        if *total - old + new > MAX_UNITS {
+            return Ok(false);
+        }
+        let b = self.entries.budget();
+        let value = copy(host, b, value)?;
+        if let Some(i) = index {
+            self.entries.get_mut(i).ok_or(Fault::Corrupt)?.value = value;
+        } else {
+            let key = copy(host, b, key)?;
+            self.entries.try_push(Entry { key, value })?;
+        }
+        self.units = self.units - old + new;
+        *total = *total - old + new;
+        Ok(true)
+    }
+
+    fn call(
+        &mut self,
+        host: &mut dyn Host,
+        total: &mut usize,
+        call: &mut Binding<'_>,
+    ) -> Result<Reply<'_>, BindingError> {
+        let op = call.text(2)?;
+        let is = |name: &[u8]| op.same(StrView::Latin1(name));
+        if is(b"length") {
+            return Ok(Reply::Number(self.entries.len() as f64));
+        }
+        if is(b"key") {
+            let n = call.number(3)?;
+            if f64::from(n as u32) != n {
+                return Ok(Reply::Null);
+            }
+            return Ok(self
+                .entries
+                .get(n as usize)
+                .map_or(Reply::Null, |e| Reply::Utf16(&e.key)));
+        }
+        if is(b"clear") {
+            call.charge(self.entries.len() as u32);
+            self.clear(total);
+            return Ok(Reply::Undefined);
+        }
+        let mut work = 0;
+        if is(b"set") {
+            let (key, value) = call.texts(3, 4)?;
+            let index = self.find(host, key, &mut work)?;
+            let result = self.set(host, total, key, value, index);
+            call.charge(work);
+            return match result {
+                Ok(ok) => Ok(Reply::Bool(ok)),
+                Err(Termination::OutOfMemory) => Ok(Reply::Bool(false)),
+                Err(t) => Err(t.into()),
+            };
+        }
+        let remove = is(b"remove");
+        if !remove && !is(b"get") {
+            return Err(BindingError::Type("Unknown storage operation"));
+        }
+        let index = self.find(host, call.text(3)?, &mut work)?;
+        call.charge(work);
+        if remove {
+            if let Some(i) = index {
+                call.charge((self.entries.len() - i) as u32);
+                let e = self
+                    .entries
+                    .remove(i)
+                    .ok_or(Termination::Fault(Fault::Corrupt))?;
+                let old = e.key.len() + e.value.len();
+                *total -= old;
+                self.units -= old;
+                drop(e);
+                if self.entries.len() <= self.entries.capacity() / 4 {
+                    call.charge(self.entries.len() as u32);
+                    compact(&mut self.entries);
+                }
+            }
+            return Ok(Reply::Undefined);
+        }
+        Ok(index
+            .and_then(|i| self.entries.get(i))
+            .map_or(Reply::Null, |e| Reply::Utf16(&e.value)))
+    }
+}

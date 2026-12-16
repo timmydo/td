@@ -1831,6 +1831,12 @@ its storage is its own, empty when the window is made private and gone
 when it is made so no longer, as its private cookie jar is
 (td-web/DESIGN.md §6, "Private windows").
 
+The in-memory backend and bindings are available to a host granting
+the document its origin, tab and ordinary or private backend
+(td-js-web/DESIGN.md, "Web Storage"). They copy raw UTF-16 through
+the binding, independent of the DOM's UTF-8 conversion. The current
+browser host grants no storage.
+
 ### Fetch
 
 `fetch` and `XMLHttpRequest` go through td-web's fetch threads and its

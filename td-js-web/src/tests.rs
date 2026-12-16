@@ -1048,3 +1048,5 @@ fn character_data_and_element_names() {
     "#,
     );
 }
+
+mod storage;
