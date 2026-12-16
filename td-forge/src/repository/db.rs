@@ -106,7 +106,7 @@ impl Db<'_> {
             deadline_ms: 5000,
         };
         let guarded = calls.first().map(|c| c.statement) == Some(self.statement("advance")?);
-        match self.client.txn(&head, calls) {
+        match timed("transaction", || self.client.txn(&head, calls)) {
             Outcome::Committed { .. } => Ok(true),
             Outcome::Aborted {
                 reason: AbortReason::Constraint(1),

@@ -25,11 +25,16 @@ fn timed<T>(stage: &'static str, run: impl FnOnce() -> T) -> T {
     }
     let start = std::time::Instant::now();
     let result = run();
-    let _ = writeln!(
-        io::stderr().lock(),
-        "td-forge-stage {stage} {} us",
-        start.elapsed().as_micros()
-    );
+    // The Git client shares this pipe. Emit one complete timing record.
+    if let Ok(line) = td_alloc::format_into(
+        &mut [0; 128],
+        format_args!(
+            "td-forge-stage {stage} {} us\n",
+            start.elapsed().as_micros()
+        ),
+    ) {
+        let _ = io::stderr().lock().write_all(line.as_bytes());
+    }
     result
 }
 

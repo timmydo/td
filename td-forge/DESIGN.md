@@ -2622,6 +2622,17 @@ verifying it, storing the pack, committing the ref and publishing
 the derived index. The `command` measurement includes these stages
 and waiting for the client. Timings never gate a build.
 
+For a focused comparison use `perf::compare_push` in place of
+`perf::compare_git`. It measures the same pushes, fork and listing.
+It skips cloning, fetching and integration. Check both final refs and
+scrub the resulting topic after timing, with `git fsck --strict` on
+the stock repository. With `TD_FORGE_TIMINGS=1` both comparisons
+also summarize per-push stage medians. Stages overlap. Store time
+includes the raw pack digest, publication includes the database
+transaction round trip, and command time covers the receiver. Sum
+repeated stages within a push. Only stages present every round
+have medians.
+
 For pack indexing alone, substitute `perf::compare_index` for
 `perf::compare_git` in the same command. Build one self-contained
 pack at `HEAD~2` outside the timed section. Rotate the order of

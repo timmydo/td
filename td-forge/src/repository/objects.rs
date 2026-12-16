@@ -551,8 +551,12 @@ impl Objects {
         let (id, pack) = timed("store-root", || self.store_verified(tip, bytes))?;
         // Index publication is optional. The next advance can rebuild it.
         let binding = bind_pack(&[0; 32], &pack, bytes, tip.format().width())?;
-        let bytes = index.encode(admission, &binding, Sha256::digest)?;
-        let _ = self.save_index(Slot::Root(&pack.digest), &bytes);
+        let bytes = timed("encode-index", || {
+            index.encode(admission, &binding, Sha256::digest)
+        })?;
+        let _ = timed("cache-root", || {
+            self.save_index(Slot::Root(&pack.digest), &bytes)
+        });
         Ok((id, pack))
     }
 
@@ -670,7 +674,7 @@ impl Objects {
 
     fn store_verified(&self, tip: td_git::Tip<'_>, bytes: &[u8]) -> Result<(Id, Pack), Failure> {
         let id = Id::from_hex(tip.format(), tip.id()).ok_or(pack::Error::Tip)?;
-        let digest = Sha256::digest(bytes);
+        let digest = timed("pack-digest", || Sha256::digest(bytes));
         let pack = Pack {
             digest,
             size: bytes.len() as u64,

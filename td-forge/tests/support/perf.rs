@@ -56,14 +56,43 @@ pub(super) fn compare_threaded_index(tip: td_git::Tip<'_>, input: &[u8]) {
 }
 
 #[derive(Default)]
-struct Samples(BTreeMap<&'static str, Vec<Duration>>);
+struct Samples {
+    wall: BTreeMap<&'static str, Vec<Duration>>,
+    stages: BTreeMap<(&'static str, String), Vec<Duration>>,
+}
+
+fn check_push(op: &str, output: &std::process::Output) {
+    super::print_timings(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{op}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
 
 impl Samples {
+    fn push(&mut self, op: &'static str, send: impl FnOnce() -> std::process::Output) {
+        let output = self.measure(op, send);
+        check_push(op, &output);
+        let mut stages = BTreeMap::new();
+        for line in String::from_utf8_lossy(&output.stderr).lines() {
+            let Some(rest) = line.strip_prefix("td-forge-stage ") else {
+                continue;
+            };
+            let (name, time) = rest.strip_suffix(" us").unwrap().split_once(' ').unwrap();
+            *stages.entry(name.to_owned()).or_insert(Duration::ZERO) +=
+                Duration::from_micros(time.parse().unwrap());
+        }
+        for (name, elapsed) in stages {
+            self.stages.entry((op, name)).or_default().push(elapsed);
+        }
+    }
+
     fn measure<T>(&mut self, op: &'static str, run: impl FnOnce() -> T) -> T {
         let start = Instant::now();
         let value = run();
         let elapsed = start.elapsed();
-        self.0.entry(op).or_default().push(elapsed);
+        self.wall.entry(op).or_default().push(elapsed);
         println!("  {op} {:.3} ms", elapsed.as_secs_f64() * 1000.0);
         value
     }
@@ -90,7 +119,7 @@ fn fork(repo: &Path, base: &str) {
 
 fn trial(
     source: &Path,
-    baseline: &Path,
+    baseline: Option<&Path>,
     format: &str,
     [base, first, last]: [&str; 3],
     native: bool,
@@ -157,7 +186,7 @@ fn trial(
         } else {
             "--receive-pack=git-receive-pack".to_owned()
         };
-        git_run(
+        super::git_output(
             source,
             &[
                 "-c",
@@ -169,9 +198,9 @@ fn trial(
                 &format!("{id}:{name}"),
             ],
             run,
-        );
+        )
     };
-    times.measure("initial-push", || push(base, BASE));
+    times.push("initial-push", || push(base, BASE));
     let stored = || {
         packs(root)
             .iter()
@@ -179,7 +208,7 @@ fn trial(
             .sum::<u64>()
     };
     let initial = native.then(stored);
-    if native {
+    if native && baseline.is_some() {
         let parts = packs(root);
         assert_eq!(parts.len(), 1);
         let mut bundle = File::create(root.join("main.bundle")).unwrap();
@@ -204,8 +233,23 @@ fn trial(
     if let Some(n) = initial {
         assert_eq!(stored(), n);
     }
-    times.measure("first-push", || push(first, TOPIC));
+    times.push("first-push", || push(first, TOPIC));
     let after_first = native.then(stored);
+    let report_storage = || {
+        if let (Some(n), Some(m)) = (initial, after_first) {
+            println!(
+                "  received pack bytes: initial {n}, first {}, next {}",
+                m - n,
+                stored() - m
+            );
+            let cache = |prefix| super::repo_entry(root, prefix).metadata().unwrap().len();
+            println!(
+                "  retained index bytes: root {}, topic {}",
+                cache("verified-root-"),
+                cache("verified-ref-")
+            );
+        }
+    };
     let refs = times.measure("show-ref", || {
         if native {
             forge(&["show-ref", "repo"])
@@ -214,6 +258,20 @@ fn trial(
         }
     });
     assert_eq!(refs, format!("{base} {BASE}\n{first} {TOPIC}\n").as_bytes());
+    let Some(baseline) = baseline else {
+        times.push("next-push", || push(last, TOPIC));
+        report_storage();
+        times.push("up-to-date-push", || push(last, TOPIC));
+        let refs = if native {
+            forge(&["fsck", "repo", TOPIC, last]);
+            forge(&["show-ref", "repo"])
+        } else {
+            git(&repo, &["fsck", "--strict"]);
+            git(&repo, &["show-ref", "--heads"]).into_bytes()
+        };
+        assert_eq!(refs, format!("{base} {BASE}\n{last} {TOPIC}\n").as_bytes());
+        return;
+    };
     let upload = if native {
         super::UPLOAD_TOPIC
     } else {
@@ -249,21 +307,9 @@ fn trial(
     });
     let clone = root.join("clone");
     assert_eq!(git(&clone, &["rev-parse", "HEAD"]).trim(), first);
-    times.measure("next-push", || push(last, TOPIC));
-    if let (Some(n), Some(m)) = (initial, after_first) {
-        println!(
-            "  received pack bytes: initial {n}, first {}, next {}",
-            m - n,
-            stored() - m
-        );
-        let cache = |prefix| super::repo_entry(root, prefix).metadata().unwrap().len();
-        println!(
-            "  retained index bytes: root {}, topic {}",
-            cache("verified-root-"),
-            cache("verified-ref-")
-        );
-    }
-    times.measure("up-to-date-push", || push(last, TOPIC));
+    times.push("next-push", || push(last, TOPIC));
+    report_storage();
+    times.push("up-to-date-push", || push(last, TOPIC));
     times.measure("fetch", || {
         git_run(
             &clone,
@@ -538,7 +584,7 @@ fn trial(
             ],
         );
         let target = target.trim();
-        push(target, BASE);
+        check_push("advance target", &push(target, BASE));
         let common = times.measure("review-overlap", || {
             if native {
                 forge(&["review-overlap", "repo", TOPIC, last, BASE, target])
@@ -848,7 +894,7 @@ fn parallel_reads(
             })
         });
         let slowest = latency.iter().max().unwrap();
-        let elapsed = times.0.get(op).unwrap().last().unwrap().as_secs_f64();
+        let elapsed = times.wall.get(op).unwrap().last().unwrap().as_secs_f64();
         println!(
             "    {:.1} ops/s, slowest client {:.3} ms",
             clients as f64 / elapsed,
@@ -1144,9 +1190,9 @@ fn compare_ssh() {
             }
         }
         println!("operation git_ms forge_ms forge/git (median of {rounds})");
-        for (op, samples) in &mut stock.0 {
+        for (op, samples) in &mut stock.wall {
             let git = median(samples, rounds);
-            let td = median(forge.0.get_mut(op).unwrap(), rounds);
+            let td = median(forge.wall.get_mut(op).unwrap(), rounds);
             println!("{op} {git:.3} {td:.3} {:.2}x", td / git);
         }
     })
@@ -1161,28 +1207,40 @@ fn median(v: &mut [Duration], rounds: usize) -> f64 {
 #[test]
 #[ignore = "set TD_FORGE_BENCH_REPO to compare release binaries"]
 fn compare_git() {
+    compare(true);
+}
+
+#[test]
+#[ignore = "set TD_FORGE_BENCH_REPO to compare topic pushes"]
+fn compare_push() {
+    compare(false);
+}
+
+fn compare(full: bool) {
     with_source(|source, format, tips, rounds| {
-        let seed = TempDir::new("forge-baseline").unwrap();
-        let baseline = seed.path();
+        let seed = full.then(|| TempDir::new("forge-baseline").unwrap());
+        let baseline = seed.as_ref().map(TempDir::path);
         let [base, _, _] = tips;
-        git(
-            baseline,
-            &[
-                "init",
-                "--bare",
-                "-b",
-                "base",
-                &format!("--object-format={format}"),
-            ],
-        );
-        git(
-            source,
-            &[
-                "push",
-                baseline.to_str().unwrap(),
-                &format!("{base}:{BASE}"),
-            ],
-        );
+        if let Some(baseline) = baseline {
+            git(
+                baseline,
+                &[
+                    "init",
+                    "--bare",
+                    "-b",
+                    "base",
+                    &format!("--object-format={format}"),
+                ],
+            );
+            git(
+                source,
+                &[
+                    "push",
+                    baseline.to_str().unwrap(),
+                    &format!("{base}:{BASE}"),
+                ],
+            );
+        }
         let mut stock = Samples::default();
         let mut forge = Samples::default();
         for round in 0..rounds {
@@ -1203,12 +1261,17 @@ fn compare_git() {
             }
         }
         println!("operation git_ms forge_ms forge/git (median of {rounds})");
-        for (op, samples) in &mut stock.0 {
+        for (op, samples) in &mut stock.wall {
             let git = median(samples, rounds);
-            let td = median(forge.0.get_mut(op).unwrap(), rounds);
+            let td = median(forge.wall.get_mut(op).unwrap(), rounds);
             println!("{op} {git:.3} {td:.3} {:.2}x", td / git);
         }
-        if let Some(samples) = forge.0.get_mut("public-install") {
+        for ((op, name), samples) in &mut forge.stages {
+            if samples.len() == rounds {
+                println!("stage {op} {name} {:.3} ms", median(samples, rounds));
+            }
+        }
+        if let Some(samples) = forge.wall.get_mut("public-install") {
             let install = median(samples, rounds);
             println!("public installation median {install:.3} ms");
         }
@@ -1341,9 +1404,9 @@ fn index_trials(root: &Path, format: &str, base: &str, rounds: usize) {
         ("4", "git-4", "td-git-4"),
         ("8", "git-8", "td-git-8"),
     ] {
-        if let Some(samples) = times.0.get_mut(op) {
+        if let Some(samples) = times.wall.get_mut(op) {
             let git = median(samples, rounds);
-            let td = median(times.0.get_mut(native).unwrap(), rounds);
+            let td = median(times.wall.get_mut(native).unwrap(), rounds);
             let (low, high) = jobs.get(native).unwrap();
             println!("{mode} {git:.3} {td:.3} {:.2} {low}-{high}", td / git);
         }
