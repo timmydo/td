@@ -146,8 +146,42 @@ pub(super) fn start(
     ))
 }
 
+#[derive(Clone, Copy)]
+pub enum KeyName {
+    Named(&'static str),
+    Character(char),
+}
+
+#[derive(Clone, Copy)]
+pub struct Key {
+    pub name: KeyName,
+    pub shift: bool,
+    pub repeat: bool,
+}
+
+impl Key {
+    fn down(self, text: &mut [u8; 4]) -> td_js_web::KeyEvent<'_> {
+        let key = match self.name {
+            KeyName::Named(s) => s,
+            KeyName::Character(c) => c.encode_utf8(text),
+        };
+        td_js_web::KeyEvent {
+            kind: td_js_web::KeyKind::Down,
+            key,
+            // The semantic key stream has no physical scan code.
+            code: "",
+            shift: self.shift,
+            repeat: self.repeat,
+            ctrl: false,
+            alt: false,
+            meta: false,
+        }
+    }
+}
+
 pub enum Event {
     Click(NodeId),
+    Key(NodeId, Key),
     Timer,
     Fetch(Request),
 }
@@ -268,6 +302,9 @@ impl Task {
         }
         let prevented = grant.with(|storage, _| match &self.event {
             Event::Click(target) => session.click(storage, &mut host, *target).ok(),
+            Event::Key(target, key) => session
+                .keyboard(storage, &mut host, *target, key.down(&mut [0; 4]))
+                .ok(),
             Event::Fetch(request) => request.deliver(session, storage, &mut host),
             Event::Timer => session
                 .run_due_timer(storage, &mut host)

@@ -6588,6 +6588,17 @@ impl Handler for App {
         ) && self.focus == Focus::Page
             && !self.prompted()
             && self.current.picking.is_none();
+        if self.pending_field_input(&input) {
+            self.message = Some(Cow::Borrowed("wait for the field to take focus"));
+            self.redraw = true;
+            return self.flow();
+        }
+        if let Input::Key { chord, repeat } = input {
+            if self.script_key(chord, repeat) {
+                self.redraw = true;
+                return self.flow();
+            }
+        }
         if acts || !page_escape && matches!(input, Input::Key { .. } | Input::CancelPointer) {
             self.supersede_click();
         }
@@ -6654,6 +6665,7 @@ impl Handler for App {
                 self.paste(text);
             }
             Input::Close => self.quit = true,
+            Input::Focus(false) => self.discard_page_keys(),
             _ => return self.flow(),
         }
         if unsent {
@@ -7164,6 +7176,7 @@ fn run_window(
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+    mod keys;
     mod modules;
     mod requests;
     mod script_sites;

@@ -1991,7 +1991,7 @@ the render lane is busy. The worker checks cancellation and script abort
 before each hop and on return. An outstanding service call keeps its
 slot until it returns. A cancelled handoff on a resumed page fails.
 
-The script queue, each click, timer and Fetch task have a two-second
+The script queue, each click, keydown, timer and Fetch task have a two-second
 deadline apiece. A pointer click posts the hit node's identity
 and generation to the render thread on the same lane
 as relayout. Only one task runs on a page at once. The window polls
@@ -2002,12 +2002,33 @@ path at both dispatch and activation. A changed link target or base,
 a changed tree for a control, or `preventDefault` cancels the action. There is no
 image activation or image preview on this path. A link under an
 overlay has no hover preview and its unprevented click blurs focus
-as a click on plain text does. Keyboard actions stay with the window.
+as a click on plain text does.
 A superseding key or press, wheel, paste, context action, cancelled
 gesture, navigation or tab switch cancels an outstanding click.
 Cancellation, termination or refusal to publish leaves the last
 layout in place and stops that session. The person can stop the
-load, click, timers or Fetch with Escape.
+load, click, keydown, timers or Fetch with Escape.
+
+On a scripted page, the document or a focused link can receive
+`keydown` for printable characters, arrows, PageUp, PageDown, Home,
+End, Space and Shift+Space. Browser commands (including find and help),
+selection, form and editor keys, paste and prompt answers stay with
+the window. The semantic key stream supplies a press and its repeat
+flag. It has no physical key code or release, so `code` is empty and
+there is no `keyup`. Only an explicit Shift chord sets `shiftKey`.
+The keyboard can send either Space chord as a literal space, which
+has the ordinary Space default.
+
+Up to 32 presses can wait on a running key, timer or Fetch reply,
+charged to the window. Overflow drops the newest key with a notice.
+The window checks the original target and focus before dispatching
+each waiting press or doing the default scroll. A cancelled key
+does not scroll. A new browser action discards queued keys and any
+pending default scroll.
+A page key supersedes a click waiting behind a task. While a click
+on a form control is pending, the window drops text, editing keys,
+clipboard commands and pastes with a notice to avoid sending private
+input to the previous focus. This includes printable browser commands.
 
 The window keeps the next timer deadline returned with each completed
 task, on the session's monotonic millisecond clock. It waits at most

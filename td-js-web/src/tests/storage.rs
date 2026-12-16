@@ -428,3 +428,59 @@ fn combined_grant_is_checked_again_on_fetch_delivery() {
         .is_err());
     assert!(request.ticket.cancelled());
 }
+
+#[test]
+fn public_edits_follow_the_session_grant() {
+    let mut store = storage();
+    let mut host = Clock::default();
+    let mut page = open(
+        &mut store,
+        A,
+        1,
+        r#"
+        <input id=q value=first>
+        <script>
+            const q=document.getElementById("q");
+            q.addEventListener("keydown",e=>{sessionStorage.log=e.key; e.preventDefault()});
+            q.addEventListener("input",e=>sessionStorage.log+=e.data);
+            q.addEventListener("change",()=>sessionStorage.log+=q.value);
+        </script>"#,
+    );
+    let doc = page.snapshot(&Budget::new(4 << 20).unwrap()).unwrap();
+    let q = by_id(&doc, "q");
+    assert_eq!(page.control(q), Some(Control::Text("first")));
+    let mut edit = open(&mut store, A, 1, "<input id=q><script>0</script>");
+    let mut change = open(&mut store, A, 1, "<input id=q><script>0</script>");
+    let e = by_id(&edit.snapshot(&Budget::new(4 << 20).unwrap()).unwrap(), "q");
+    let c = by_id(
+        &change.snapshot(&Budget::new(4 << 20).unwrap()).unwrap(),
+        "q",
+    );
+    let key = public_key(KeyKind::Down);
+    assert!(page.keyboard(&mut store, &mut host, q, key).unwrap());
+    assert!(!page
+        .input(&mut store, &mut host, q, Control::Text("next"), Some("x"))
+        .unwrap());
+    assert!(!page.change(&mut store, &mut host, q).unwrap());
+    assert_eq!(page.control(q), Some(Control::Text("next")));
+    check_page(
+        &mut store,
+        A,
+        1,
+        "<script>if(sessionStorage.log!=='Kxnext')throw 1</script>",
+    );
+    store.close_tab(1);
+    assert_eq!(
+        page.keyboard(&mut store, &mut host, q, key),
+        Err(Termination::Cancelled)
+    );
+    assert!(page.control(q).is_none());
+    assert_eq!(
+        edit.input(&mut store, &mut host, e, Control::Text("no"), None),
+        Err(Termination::Cancelled)
+    );
+    assert_eq!(
+        change.change(&mut store, &mut host, c),
+        Err(Termination::Cancelled)
+    );
+}

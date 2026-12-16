@@ -298,6 +298,45 @@ impl StoredSession {
         self.inner.click(&mut access, target)
     }
 
+    /// Public values from a completed task, as for Session::control.
+    pub fn control(&self, target: NodeId) -> Option<super::Control<'_>> {
+        self.inner.control(target)
+    }
+
+    /// The host filters private or reserved input before dispatch.
+    pub fn keyboard(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn Host,
+        target: NodeId,
+        key: super::KeyEvent<'_>,
+    ) -> Result<bool, Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.keyboard(&mut access, target, key)
+    }
+
+    pub fn input(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn Host,
+        target: NodeId,
+        value: super::Control<'_>,
+        data: Option<&str>,
+    ) -> Result<bool, Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.input(&mut access, target, value, data)
+    }
+
+    pub fn change(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn Host,
+        target: NodeId,
+    ) -> Result<bool, Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.change(&mut access, target)
+    }
+
     pub fn run_due_timer(
         &mut self,
         storage: &mut Storage,

@@ -13,6 +13,9 @@ pub(super) fn cancel_request(doc: &super::Document) {
     }
 }
 
+mod keys;
+use keys::Keys;
+
 pub(super) fn admit(reply: &Reply) -> bool {
     let mut html = false;
     for (name, value) in &reply.headers {
@@ -44,8 +47,14 @@ pub(super) struct PageTask {
 
 enum Origin {
     Click(Hit),
-    // One pointer release can arrive during a timer or Fetch task.
-    Background(Option<Hit>),
+    // A timer, Fetch reply or keydown can finish after more input.
+    Background(Follow),
+}
+
+#[derive(Default)]
+struct Follow {
+    click: Option<Hit>,
+    keys: Keys,
 }
 
 struct Hit {
@@ -135,7 +144,7 @@ impl App {
         };
         if let Some(running) = self.current.task.as_mut() {
             if let Origin::Background(queued) = &mut running.origin {
-                *queued = Some(click);
+                queued.click = Some(click);
             }
             return;
         }
@@ -201,15 +210,25 @@ impl App {
         self.activate(click, x, y);
     }
 
-    // Ordinary input overtakes an old click. Let a background task
-    // finish, discarding only any obsolete action queued behind it.
+    // Ordinary input overtakes an old click. Finish background tasks
+    // without replaying obsolete input or default actions.
+    pub(super) fn discard_page_keys(&mut self) {
+        if let Some(PageTask {
+            origin: Origin::Background(follow),
+            ..
+        }) = self.current.task.as_mut()
+        {
+            follow.keys = Keys::default();
+        }
+    }
+
     pub(super) fn supersede_click(&mut self) {
         if let Some(PageTask {
             origin: Origin::Background(queued),
             ..
         }) = self.current.task.as_mut()
         {
-            *queued = None;
+            *queued = Follow::default();
         } else {
             self.stop_task();
         }
@@ -282,6 +301,10 @@ impl App {
         let Some(event) = event else {
             return;
         };
+        self.post_background(event, Follow::default())
+    }
+
+    fn post_background(&mut self, event: Event, follow: Follow) {
         let Some(script) = self.current.doc.script.as_ref() else {
             return;
         };
@@ -289,9 +312,13 @@ impl App {
             return;
         };
         if let Some(task) = script.dispatch(&self.renderer, page, self.want(), event) {
+            if let Some(relayout) = self.current.relayout.take() {
+                self.cancel_relayout(relayout);
+                self.current.again = true;
+            }
             self.current.task = Some(PageTask {
                 task,
-                origin: Origin::Background(None),
+                origin: Origin::Background(follow),
             });
         } else {
             self.stop_script();
@@ -336,9 +363,9 @@ impl App {
         }
         let background = matches!(origin, Origin::Background(_));
         self.redraw |= page.is_some() || !background;
-        let click = match origin {
-            Origin::Click(c) => Some(c),
-            Origin::Background(queued) => queued,
+        let (click, keys) = match origin {
+            Origin::Click(c) => (Some(c), None),
+            Origin::Background(queued) => (queued.click, Some(queued.keys)),
         };
         let safe = page.is_none_or(|page| {
             self.publish(
@@ -358,6 +385,8 @@ impl App {
             } else if safe && !prevented {
                 self.script_default(click.action, click.x, click.y)
             }
+        } else if let Some(keys) = keys {
+            self.finish_key(keys, prevented);
         }
     }
 

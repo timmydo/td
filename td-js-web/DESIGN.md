@@ -368,8 +368,10 @@ handler attributes and legacy event initialization remain to come.
 
 ## Page keys and public edits
 
-Session exposes an opt-in event API for the embedding host.
-td-web does not yet feed keyboard or form edits into it. The host
+Session and StoredSession expose an opt-in event API for the
+embedding host. StoredSession rechecks its grant on every dispatch.
+td-web delivers a subset of keydown events to a scripted document
+or focused link (td-web/DESIGN.md, "Page scripts"). The host
 admits only page keys, excluding its own shortcuts, prompts, private
 editor input and any credential or file data, regardless of transport.
 It owns focus, enabled state and default actions.
