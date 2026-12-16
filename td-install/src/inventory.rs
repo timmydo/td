@@ -1,7 +1,6 @@
 //! Read-only inventory and advisory candidates; neither grants write authority.
 
 use crate::{installation_plan, invalid, paths};
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -227,42 +226,44 @@ fn collect(root: &Path) -> io::Result<Vec<Device>> {
 }
 
 fn validate(devices: &mut [Device]) -> io::Result<()> {
-    let mut numbers = BTreeSet::new();
-    let mut paths = BTreeMap::new();
-    let mut names = BTreeMap::new();
-    for (index, device) in devices.iter().enumerate() {
-        if !numbers.insert(device.number.clone())
-            || paths
-                .insert(
-                    device.sysfs.clone(),
-                    (device.name.clone(), device.partition),
-                )
-                .is_some()
-            || names.insert(device.name.clone(), index).is_some()
-        {
-            return Err(invalid(format!(
-                "{}: duplicate block identity in inventory",
-                device.name
-            )));
+    use installation_plan::{Identity, InventoryError};
+    let mut parents = [None; MAX_DEVICES];
+    installation_plan::inventory(
+        devices,
+        |d| Identity {
+            name: &d.name,
+            number: &d.number,
+            path: d.sysfs.as_path(),
+            partition: d.partition.is_some(),
+            parent_path: d.sysfs.parent(),
+        },
+        &mut [0; MAX_DEVICES],
+        &mut parents,
+    )
+    .map_err(|e| match e {
+        InventoryError::Duplicate(name) => {
+            invalid(format!("{name}: duplicate block identity in inventory"))
         }
-    }
-    for device in devices.iter_mut() {
-        if device.partition.is_some() {
-            let parent = device
-                .sysfs
-                .parent()
-                .and_then(|path| paths.get(path))
-                .filter(|(_, partition)| partition.is_none())
-                .ok_or_else(|| invalid(format!("{}: unresolved whole-disk parent", device.name)))?;
-            device.parent = Some(parent.0.clone());
+        InventoryError::Parent(name) => invalid(format!("{name}: unresolved whole-disk parent")),
+        InventoryError::Storage => io::ErrorKind::InvalidData.into(),
+    })?;
+    for (i, parent) in parents.iter().take(devices.len()).enumerate() {
+        if let Some(index) = parent {
+            let name = devices
+                .get(usize::from(*index))
+                .ok_or(io::ErrorKind::InvalidData)?
+                .name
+                .clone();
+            devices.get_mut(i).ok_or(io::ErrorKind::InvalidData)?.parent = Some(name);
         }
     }
     for device in devices.iter() {
         for (links, holders) in [(&device.holders, true), (&device.slaves, false)] {
             for link in links {
-                let peer = names
-                    .get(link)
-                    .and_then(|index| devices.get(*index))
+                let peer = devices
+                    .binary_search_by(|d| d.name.cmp(link))
+                    .ok()
+                    .and_then(|index| devices.get(index))
                     .ok_or_else(|| {
                         invalid(format!(
                             "{}: unresolved block relationship {link}",

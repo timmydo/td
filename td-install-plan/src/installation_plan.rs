@@ -735,6 +735,85 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The host supplies canonical paths and their parents. Keep their native
+/// ordering even when a directory component is not valid UTF-8.
+pub struct Identity<'a, P: ?Sized> {
+    pub name: &'a str,
+    pub number: &'a str,
+    pub path: &'a P,
+    pub partition: bool,
+    pub parent_path: Option<&'a P>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InventoryError<'a> {
+    Storage,
+    Duplicate(&'a str),
+    Parent(&'a str),
+}
+
+/// Devices arrive in name order. Sort indices by device number, then by
+/// path for parent lookup. Use the parent indices only after success.
+pub fn inventory<'a, T, P: Ord + ?Sized + 'a>(
+    devices: &'a [T],
+    view: impl Fn(&'a T) -> Identity<'a, P>,
+    order: &mut [u16],
+    parents: &mut [Option<u16>],
+) -> Result<(), InventoryError<'a>> {
+    use InventoryError::*;
+    let order = order.get_mut(..devices.len()).ok_or(Storage)?;
+    let parents = parents.get_mut(..devices.len()).ok_or(Storage)?;
+    let at = |i: u16| devices.get(usize::from(i)).map(&view);
+    let mut duplicate = None;
+    let mut previous = None;
+    for (i, (slot, device)) in order.iter_mut().zip(devices).enumerate() {
+        *slot = u16::try_from(i).map_err(|_| Storage)?;
+        let name = view(device).name;
+        if previous.is_some_and(|prior| prior >= name) {
+            duplicate.get_or_insert(*slot);
+        }
+        previous = Some(name);
+    }
+    // Ties are in observation order so the first duplicate is reported
+    // consistently across all three keys.
+    fn repeated<'a, K: Ord + ?Sized + 'a>(
+        order: &mut [u16],
+        key: impl Fn(u16) -> Option<&'a K>,
+        duplicate: &mut Option<u16>,
+    ) {
+        order.sort_unstable_by_key(|&i| (key(i), i));
+        for pair in order.windows(2) {
+            if let [a, b] = pair {
+                if key(*a) == key(*b) && duplicate.is_none_or(|d| *b < d) {
+                    *duplicate = Some(*b);
+                }
+            }
+        }
+    }
+    repeated(order, |i| at(i).map(|d| d.number), &mut duplicate);
+    repeated(order, |i| at(i).map(|d| d.path), &mut duplicate);
+    if let Some(i) = duplicate {
+        return Err(Duplicate(at(i).ok_or(Storage)?.name));
+    }
+    for (dest, device) in parents.iter_mut().zip(devices) {
+        let d = view(device);
+        *dest = if d.partition {
+            let path = d.parent_path.ok_or(Parent(d.name))?;
+            let index = order
+                .binary_search_by(|&i| at(i).map(|v| v.path).cmp(&Some(path)))
+                .ok()
+                .and_then(|n| order.get(n))
+                .copied()
+                .filter(|i| at(*i).is_some_and(|v| !v.partition))
+                .ok_or(Parent(d.name))?;
+            Some(index)
+        } else {
+            None
+        };
+    }
+    Ok(())
+}
+
 /// Borrowed sysfs observations. Eligibility alone never authorizes a write.
 #[derive(Clone, Copy)]
 pub struct Block<'a> {
@@ -984,6 +1063,47 @@ impl Bounds {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+    #[test]
+    fn inventory_requires_unique_observations_and_a_whole_disk_parent() {
+        let mut devices = [
+            ("a", "3", "/disk/1", Some("/disk")),
+            ("b", "2", "/disk", None),
+            ("c", "1", "/other", None),
+        ];
+        let mut order = [0; 3];
+        let mut parents = [None; 3];
+        fn view<'a>(d: &'a (&str, &str, &str, Option<&str>)) -> Identity<'a, str> {
+            Identity {
+                name: d.0,
+                number: d.1,
+                path: d.2,
+                partition: d.3.is_some(),
+                parent_path: d.3,
+            }
+        }
+        assert_eq!(
+            inventory(&devices, view, &mut [], &mut parents),
+            Err(InventoryError::Storage)
+        );
+        assert_eq!(inventory(&devices, view, &mut order, &mut parents), Ok(()));
+        assert_eq!(parents, [Some(1), None, None]);
+        devices[2].3 = Some("/disk/1");
+        assert_eq!(
+            inventory(&devices, view, &mut order, &mut parents),
+            Err(InventoryError::Parent("c"))
+        );
+        devices[2].1 = "2";
+        assert_eq!(
+            inventory(&devices, view, &mut order, &mut parents),
+            Err(InventoryError::Duplicate("c"))
+        );
+        devices[1].2 = "/disk/1";
+        assert_eq!(
+            inventory(&devices, view, &mut order, &mut parents),
+            Err(InventoryError::Duplicate("b"))
+        );
+    }
+
     fn disk() -> Bounds {
         Bounds {
             sector_size: 512,

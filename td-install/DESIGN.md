@@ -308,7 +308,11 @@ as a path, so an entry for it would warn once and refuse nothing. A
 directory on each entry's error rather than hand a bare `ReadDir` back.
 `paths::read_dir_bounded` consumes that iterator for block inventory, names
 opening and per-entry errors, and refuses an excess entry instead of
-truncating the observation. `paths::read_bounded` similarly names read
+truncating the observation. The plan library checks the name-ordered
+inventory for duplicate names, numbers and canonical paths. It resolves
+partitions to whole disks using bounded index arrays. The installer
+checks the actual relationship links against the observed paths.
+`paths::read_bounded` similarly names read
 errors and rejects attributes exceeding their byte limit. The
 keyboard-console probe (ENCRYPTION.md "Activation") reads sysfs through
 the same two wrappers: its listings of `/sys/class/vtconsole` and
