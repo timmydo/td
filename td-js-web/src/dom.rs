@@ -13,6 +13,9 @@ pub(super) struct Dom {
     ids: BudgetVec<Option<NodeId>>,
     scratch: BudgetString,
     pub errors: u32,
+    timer_origin: Option<u64>,
+    pub next_timer: Option<u64>,
+    pub timer_level: u32,
 }
 
 pub(super) struct Environment<'a> {
@@ -79,6 +82,9 @@ impl Dom {
             ids,
             scratch,
             errors: 0,
+            timer_origin: None,
+            next_timer: None,
+            timer_level: 0,
         })
     }
 
@@ -259,6 +265,24 @@ impl Host for Environment<'_> {
         dom.trim();
         let op = call.text(0)?;
         let is = |name: &[u8]| op.same(StrView::Latin1(name));
+        if is(b"timerLevel") {
+            return Ok(Reply::Number(f64::from(dom.timer_level)));
+        }
+        if is(b"timerEnter") {
+            dom.timer_level = call.number(1)? as u32;
+            return Ok(Reply::Undefined);
+        }
+        if is(b"timerNow") {
+            let now = self.host.now();
+            let origin = *dom.timer_origin.get_or_insert(now);
+            return Ok(Reply::Number(now.saturating_sub(origin) as f64));
+        }
+        if is(b"timerNext") {
+            let due = call.number(1)?;
+            let origin = dom.timer_origin.ok_or(Termination::Fault(Fault::Corrupt))?;
+            dom.next_timer = (due >= 0.0).then(|| origin.saturating_add(due as u64));
+            return Ok(Reply::Undefined);
+        }
         if is(b"error") {
             dom.errors = dom.errors.saturating_add(1);
             return Ok(Reply::Undefined);

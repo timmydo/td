@@ -31,6 +31,107 @@
         return elements[id];
     }
 
+    // A private, already fulfilled promise puts callbacks on the same FIFO
+    // as promise reactions. Avoid page-installed species constructors.
+    const tick=Promise.resolve(), then=Promise.prototype.then, evaluate=eval;
+    Object.defineProperty(tick,"constructor",{value:undefined});
+    window.queueMicrotask=callback=>{
+        if(typeof callback!=="function") throw new BadReceiver("Expected a callback");
+        apply(then,tick,[()=>{
+            try { callback(); }
+            catch(e) { native("error"); }
+        }]);
+    };
+
+    // A deadline heap with indexed removal. Keep closures and argument
+    // lists inside the realm. Only the next wakeup crosses to the host.
+    const heap=Object.setPrototypeOf([],null), jobs=new Map();
+    const get=Map.prototype.get, put=Map.prototype.set, erase=Map.prototype.delete;
+    let lastId=0, order=0;
+    function earlier(a,b) {
+        return a.due<b.due || (a.due===b.due && a.order<b.order);
+    }
+    function place(i,job) {
+        heap[i]=job;
+        job.index=i;
+    }
+    function repair(i,job) {
+        while(i>0) {
+            const parent=(i-1)>>>1;
+            if(!earlier(job,heap[parent])) break;
+            place(i,heap[parent]);
+            i=parent;
+        }
+        while(2*i+1<heap.length) {
+            let child=2*i+1;
+            if(child+1<heap.length && earlier(heap[child+1],heap[child])) child++;
+            if(!earlier(heap[child],job)) break;
+            place(i,heap[child]);
+            i=child;
+        }
+        place(i,job);
+        native("timerNext",heap[0].due);
+    }
+    function unlink(job) {
+        const i=job.index;
+        if(i<0) return;
+        job.index=-1;
+        const last=heap[heap.length-1];
+        heap.length--;
+        if(i<heap.length) repair(i,last);
+        else native("timerNext",heap.length ? heap[0].due : -1);
+    }
+    function enqueue(job) {
+        const nesting=native("timerLevel");
+        const delay=nesting>5 && job.delay<4 ? 4 : job.delay;
+        job.level=nesting+1;
+        job.due=native("timerNow")+delay;
+        job.order=++order;
+        repair(heap.length,job);
+    }
+    function schedule(handler,delay,args,repeat) {
+        if(typeof handler!=="function") handler=string(handler);
+        delay=delay|0;
+        if(delay<0) delay=0;
+        do { lastId=lastId===2147483647 ? 1 : lastId+1; } while(apply(get,jobs,[lastId]));
+        const job={handler,delay,args,repeat,id:lastId,level:0,due:0,order:0,index:-1};
+        apply(put,jobs,[job.id,job]);
+        enqueue(job);
+        return job.id;
+    }
+    function clear(id) {
+        id=id|0;
+        const job=apply(get,jobs,[id]);
+        if(!job) return;
+        apply(erase,jobs,[id]);
+        unlink(job);
+    }
+    function fireTimer() {
+        const job=heap[0];
+        unlink(job);
+        if(!job.repeat) apply(erase,jobs,[job.id]);
+        native("timerEnter",job.level);
+        try {
+            if(typeof job.handler==="function") apply(job.handler,window,job.args);
+            else evaluate(job.handler);
+        } catch(e) { native("error"); }
+        if(job.repeat && apply(get,jobs,[job.id])===job) enqueue(job);
+    }
+    const methods={
+        setTimeout(handler,delay=0,...args) {
+            if(!arguments.length) throw new BadReceiver("Missing timer handler");
+            return schedule(handler,delay,args,false);
+        },
+        setInterval(handler,delay=0,...args) {
+            if(!arguments.length) throw new BadReceiver("Missing timer handler");
+            return schedule(handler,delay,args,true);
+        }
+    };
+    window.setTimeout=methods.setTimeout;
+    window.setInterval=methods.setInterval;
+    window.clearTimeout=id=>clear(id);
+    window.clearInterval=id=>clear(id);
+
     function remove(s, entry) {
         if (entry.previous) entry.previous.next = entry.next;
         else s.head = entry.next;
@@ -153,6 +254,7 @@
     window.removeEventListener=(type,callback,options)=>listen(window,type,callback,options,false);
 
     return (type,id)=>{
+        if(type==="timer") return fireTimer();
         const path=create(null);
         let length=0, current=null, phase=0, cancelled=false, stop=false, immediate=false, passive=false;
         while (id!==null) {

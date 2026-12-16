@@ -6,10 +6,12 @@ use td_js::{StrView, Termination};
 #[derive(Default)]
 struct Clock {
     stop: bool,
+    ms: u64,
+    strings: bool,
 }
 impl Host for Clock {
     fn allow_compile_strings(&self) -> bool {
-        false
+        self.strings
     }
     fn random_u64(&mut self) -> u64 {
         4
@@ -19,7 +21,7 @@ impl Host for Clock {
         0
     }
     fn now(&mut self) -> u64 {
-        0
+        self.ms
     }
     fn deadline(&self) -> Option<u64> {
         None
@@ -446,4 +448,216 @@ fn body_in_a_frameset_document() {
         &mut p,
         "if(document.body!==document.getElementById('frames')) throw 1",
     );
+}
+
+#[test]
+fn microtask_order_and_errors() {
+    let mut h = Clock::default();
+    let mut s = load(
+        r#"<p id=x>start</p><script>
+      const node=document.getElementById("x");
+      Promise.resolve().then(()=>node.textContent+="A");
+      queueMicrotask(function(){ "use strict";
+        if(this!==undefined || arguments.length) throw "args";
+        node.textContent+="B";queueMicrotask(()=>node.textContent+="D");
+        throw "ignored";
+      });
+      Promise.resolve().then(()=>node.textContent+="C");
+      try{queueMicrotask(3)}catch(e){node.textContent+="!"}
+    </script><script>node.textContent+="E"</script>"#,
+        &mut h,
+    )
+    .unwrap()
+    .unwrap();
+    let doc = &s.snapshot(&Budget::new(2 << 20).unwrap()).unwrap();
+    assert_eq!(first(doc, by_id(doc, "x")), "start!ABCDE");
+    assert_eq!(s.errors(), 1);
+}
+
+#[test]
+fn timer_registration() {
+    let mut p = page("<p id=x>start</p>", true);
+    run(
+        &mut p,
+        "const id=setInterval(()=>{},7);clearTimeout(id);clearInterval(setTimeout(()=>{}));
+         setTimeout(()=>document.getElementById('x').textContent='done');",
+    );
+    let mut h = Clock::default();
+    let out = p.step(&mut h, Task::Timer, 1).unwrap();
+    assert_eq!(out, Outcome::Suspended);
+    assert_eq!(finish(&mut p, &mut h, out), Outcome::Normal);
+    assert_eq!(first(p.document(), by_id(p.document(), "x")), "done");
+}
+
+fn assert_timer_text(s: &mut Session, want: &str) {
+    let snapshot = s.snapshot(&Budget::new(2 << 20).unwrap()).unwrap();
+    assert_eq!(first(&snapshot, by_id(&snapshot, "x")), want);
+}
+
+#[test]
+fn timer_tasks_and_rearming() {
+    let mut h = Clock {
+        ms: 500,
+        ..Clock::default()
+    };
+    let mut s = load(
+        r#"<p id=x>.</p><script>
+      const n=document.getElementById('x');
+      function record(a,b){if(this!==window)throw 1;n.textContent+=a+b}
+      document.addEventListener("DOMContentLoaded",()=>n.textContent+="D");
+      setTimeout(record,20,"L","!");
+      const id=setTimeout(()=>n.textContent+="bad",7);
+      const timer=setInterval(function(arg){n.textContent+=arg;
+         if(n.textContent.endsWith("II"))clearTimeout(timer);
+      },3,"I");
+      setTimeout(()=>{n.textContent+="A";queueMicrotask(()=>n.textContent+="a");throw 1},-1);
+      setTimeout(()=>n.textContent+="B",0);
+      clearInterval(id);
+      clearInterval(id);
+    </script>"#,
+        &mut h,
+    )
+    .unwrap()
+    .unwrap();
+    assert_timer_text(&mut s, ".D");
+    assert_eq!(s.next_timer_ms(), Some(500));
+    assert!(s.run_due_timer(&mut h).unwrap());
+    assert_timer_text(&mut s, ".DAa");
+    assert_eq!(s.errors(), 1);
+    assert!(s.run_due_timer(&mut h).unwrap());
+    assert_timer_text(&mut s, ".DAaB");
+    assert_eq!(s.next_timer_ms(), Some(503));
+    assert!(!s.run_due_timer(&mut h).unwrap());
+    h.ms = 510;
+    assert!(s.run_due_timer(&mut h).unwrap());
+    assert_eq!(s.next_timer_ms(), Some(513));
+    h.ms = 520;
+    assert!(s.run_due_timer(&mut h).unwrap());
+    assert_eq!(s.next_timer_ms(), Some(520));
+    assert!(s.run_due_timer(&mut h).unwrap());
+    assert_timer_text(&mut s, ".DAaBIIL!");
+    assert_eq!(s.next_timer_ms(), None);
+    assert!(!s.run_due_timer(&mut h).unwrap());
+}
+
+#[test]
+fn timer_nesting_and_cancellation() {
+    let mut h = Clock::default();
+    let mut s = load(
+        r#"<script>
+      const schedule=()=>setTimeout(schedule,0);
+      schedule();
+    </script>"#,
+        &mut h,
+    )
+    .unwrap()
+    .unwrap();
+    for _ in 0..6 {
+        assert!(s.run_due_timer(&mut h).unwrap());
+    }
+    assert_eq!(s.next_timer_ms(), Some(4));
+    assert!(!s.run_due_timer(&mut h).unwrap());
+    h.ms = 4;
+    h.stop = true;
+    assert_eq!(s.run_due_timer(&mut h), Err(Termination::Cancelled));
+    h.stop = false;
+    assert_eq!(s.run_due_timer(&mut h), Err(Termination::Cancelled));
+    assert_eq!(s.next_timer_ms(), None);
+    assert!(s.snapshot(&Budget::new(2 << 20).unwrap()).is_err());
+}
+
+#[test]
+fn timer_string_policy_and_intrinsics() {
+    for strings in [false, true] {
+        let mut h = Clock {
+            strings,
+            ms: u64::MAX - 10,
+            ..Clock::default()
+        };
+        let mut s = load(
+            r#"<p id=x>.</p><script>
+          const n=document.getElementById('x');
+          Promise.prototype.then=Promise.prototype.constructor=eval=()=>{throw 42};
+          Map.prototype.get=Map.prototype.set=Map.prototype.delete=()=>{throw 42};
+          Object.defineProperty(Array.prototype,'0',{set(){throw 42}});
+          setTimeout("document.getElementById('x').textContent+='S'",2);
+          setTimeout(()=>queueMicrotask(()=>n.textContent+='M'),2);
+        </script>"#,
+            &mut h,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(s.next_timer_ms(), Some(h.ms + 2));
+        h.ms += 2;
+        assert!(s.run_due_timer(&mut h).unwrap());
+        assert!(s.run_due_timer(&mut h).unwrap());
+        assert_timer_text(&mut s, if strings { ".SM" } else { ".M" });
+        assert_eq!(s.errors(), u32::from(!strings));
+    }
+}
+
+#[test]
+fn timer_nesting_across_microtasks() {
+    let mut p = page("<p id=x></p>", false);
+    run(
+        &mut p,
+        "
+        function loop(){queueMicrotask(()=>setTimeout(loop,0))}
+        setTimeout(loop,0);
+        document.addEventListener('click',()=>setTimeout(()=>{},0));
+    ",
+    );
+    let mut h = Clock::default();
+    for _ in 0..6 {
+        let out = p.step(&mut h, Task::Timer, 1).unwrap();
+        assert_eq!(out, Outcome::Suspended);
+        assert_eq!(finish(&mut p, &mut h, out), Outcome::Normal);
+    }
+    assert_eq!(p.dom.next_timer, Some(4));
+    assert_eq!(
+        p.click(&mut h, by_id(p.document(), "x"), 50_000),
+        Ok(Outcome::Normal)
+    );
+    assert_eq!(p.dom.next_timer, Some(0));
+}
+
+#[test]
+fn timer_heap_and_slices() {
+    let mut h = Clock::default();
+    let mut s = load(
+        r#"<p id=x>.</p><script>
+      const n=document.getElementById('x'), ids=[];
+      for(let i=0;i<64;i++) ids[i]=setTimeout(()=>{
+        if(i===13) for(let j=0;j<5000;j++) {}
+        n.textContent+=i+',';
+      }, (i*41)%13);
+      for(let i=0;i<64;i+=3) clearTimeout(ids[i]);
+    </script>"#,
+        &mut h,
+    )
+    .unwrap()
+    .unwrap();
+    let mut expected = [0u64; 42];
+    let mut count = 0;
+    for ms in 0..13 {
+        h.ms = ms;
+        for i in 0..64 {
+            if i % 3 != 0 && (i * 41) % 13 == ms {
+                assert_eq!(s.next_timer_ms(), Some(ms));
+                assert!(s.run_due_timer(&mut h).unwrap());
+                *expected.get_mut(count).unwrap() = i;
+                count += 1;
+            }
+        }
+        assert!(!s.run_due_timer(&mut h).unwrap());
+    }
+    let snapshot = s.snapshot(&Budget::new(2 << 20).unwrap()).unwrap();
+    let text = first(&snapshot, by_id(&snapshot, "x"));
+    let seen = text
+        .strip_prefix('.')
+        .unwrap()
+        .split_terminator(',')
+        .map(|i| i.parse::<u64>().unwrap());
+    assert!(seen.eq(expected));
+    assert_eq!(s.errors(), 0);
 }

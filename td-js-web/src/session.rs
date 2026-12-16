@@ -145,6 +145,28 @@ impl Session {
         Ok(self.page.default_prevented())
     }
 
+    /// Earliest absolute deadline on the session's monotonic millisecond clock.
+    pub fn next_timer_ms(&self) -> Option<u64> {
+        if self.page.stopped.is_some() {
+            None
+        } else {
+            self.page.dom.next_timer
+        }
+    }
+
+    /// Run at most one due callback and drain its microtasks.
+    pub fn run_due_timer(&mut self, host: &mut dyn Host) -> Result<bool, Termination> {
+        if let Some(stop) = self.page.stopped {
+            return Err(stop);
+        }
+        if self.next_timer_ms().is_none_or(|due| host.now() < due) {
+            return Ok(false);
+        }
+        let out = self.page.step(host, Task::Timer, SLICE)?;
+        self.dispatched(host, out)?;
+        Ok(true)
+    }
+
     pub fn errors(&self) -> u32 {
         self.exceptions.saturating_add(self.page.listener_errors())
     }

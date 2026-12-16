@@ -25,6 +25,7 @@ pub struct Page {
 enum Task<'a> {
     Script(&'a [u8]),
     Dispatch(&'static str, NodeId),
+    Timer,
     Resume,
 }
 
@@ -119,9 +120,19 @@ impl Page {
                     &[Argument::Text(name), Argument::Number(id.index() as f64)],
                     fuel,
                 ),
+                Task::Timer => self.engine.run_callback(
+                    &mut env,
+                    &self.dispatch,
+                    &[Argument::Text("timer")],
+                    fuel,
+                ),
                 Task::Resume => self.engine.resume(&mut env, fuel),
             }
         });
+        // The task includes its entire microtask checkpoint.
+        if result != Ok(Outcome::Suspended) {
+            self.dom.timer_level = 0;
+        }
         self.dom.trim();
         self.stopped = result.err();
         result

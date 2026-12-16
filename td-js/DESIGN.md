@@ -477,9 +477,9 @@ callbacks queued as host jobs, after a collection.
 As built, the roots are the root table (the realm's intrinsics among
 its entries), the open handle scopes, the register stack, the frame
 stack, the exception in flight, the current operation's pins and the
-root shape. The realm roots its promise job queue. The timer queues
-and the DOM join with the stages that make them, as do WeakRef and
-FinalizationRegistry. A string or a symbol is
+root shape. The realm roots its promise job queue. The web binding's
+rooted dispatcher retains timers and DOM wrappers. WeakRef and
+FinalizationRegistry remain to come. A string or a symbol is
 marked where it is reached, a rope's pieces over a stack as deep as a
 rope may be, a symbol's description with it; objects, shapes and
 environments go through the stack. Every object,

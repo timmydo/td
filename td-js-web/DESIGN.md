@@ -32,6 +32,35 @@ The browser drops the session and keeps the last published page.
 The lower-level `Page` interface accepts already
 admitted source and lets the caller choose when to resume.
 
+## Timers and microtasks
+
+`Host::now` for a web session is monotonic milliseconds on one
+timeline across tasks. `Session::next_timer_ms` returns an absolute
+deadline on that timeline. The caller chooses when to wake the page.
+`run_due_timer` runs at most one due timer, with the same slicing,
+cancellation and publication rules as a click. A late interval fires
+once and rearms from the new time. The caller controls background
+throttling and freezing.
+
+The private dispatcher owns a binary heap ordered by deadline and
+insertion order, and a map from positive timer ids to heap entries.
+They live in the traced script heap. A cleared timer releases its
+callback and arguments. Both clear functions share the same id space.
+The native binding remembers a clock origin and the next deadline.
+The queue computes times relative to that origin to retain integer
+precision. Timeout and interval delays use signed 32-bit milliseconds
+clamped at zero. After five levels of timer nesting, a new delay is at
+least four milliseconds. The nesting level stays active across
+slices and through the task's microtasks, then resets when the task
+ends. Function handlers run with the window as
+receiver and the supplied extra arguments. String handlers use the
+realm's indirect eval under the host's compile-strings policy.
+
+`queueMicrotask` uses the engine's promise FIFO. The dispatcher holds
+the original reaction method and a private fulfilled promise with
+an own undefined constructor to bypass page species hooks. Callback
+errors count with listener errors and leave subsequent tasks runnable.
+
 ## The binding
 
 A fixed setup program, compiled before page code, is the only code
