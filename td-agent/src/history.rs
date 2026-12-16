@@ -415,7 +415,7 @@ fn searchable(event: &Event) -> Vec<(Searchable, String)> {
         } => {
             let kind = match role {
                 Role::Orchestrator => Searchable::Orchestrator,
-                Role::Conversation => Searchable::Conversation,
+                Role::Conversation | Role::Desktop => Searchable::Conversation,
             };
             vec![(
                 kind,

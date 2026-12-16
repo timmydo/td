@@ -562,6 +562,18 @@ impl Port {
         self.say(View::Replay(of, prefix, events, pictures));
     }
 
+    /// A desktop refusal goes back to the window without a diagnostic copy.
+    pub fn return_desktop(&mut self, text: String, pictures: Vec<Attached>, why: String) {
+        self.say(View::GiveBack(text, pictures, why));
+    }
+
+    pub fn desktop(&self, id: &Id) -> bool {
+        self.book
+            .rows()
+            .iter()
+            .any(|row| row.id == *id && row.desktop)
+    }
+
     /// Said whole to the log too: it may never reach a window, one that takes it
     /// and goes before showing it among them.
     pub fn give_back(&mut self, text: &str, pictures: Vec<Attached>, why: String) {
@@ -898,6 +910,7 @@ mod tests {
             paused: false,
             workspace: None,
             unconfined: false,
+            desktop: false,
             archived: false,
         }
     }

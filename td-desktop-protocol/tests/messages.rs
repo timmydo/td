@@ -165,7 +165,16 @@ fn reply_status_text_and_unknown_discriminants() {
 
 #[test]
 fn desktop_prompts_accept_printable_text_or_one_bounded_clip() {
-    let pcm = vec![0; MAX_REQUEST - 2];
+    let pcm = vec![0; td_desktop_protocol::MAX_VOICE];
+    let mut words = [b'x'; 512];
+    let spoken = Request::Spoken(&words, &pcm);
+    let mut message = spoken.with_bytes(|f| f.concat()).unwrap();
+    assert_eq!(message.len(), MAX_REQUEST);
+    assert_eq!(Request::decode(&message), Ok(spoken));
+    *message.get_mut(3).unwrap() = 0;
+    assert!(Request::decode(&message).is_err());
+    words.fill(b' ');
+    assert!(Request::Spoken(&words, &pcm).with_bytes(|_| ()).is_err());
     let request = Request::Prompt(b"Open news");
     assert_eq!(
         Request::decode(&request.with_bytes(|f| f.concat()).unwrap()),

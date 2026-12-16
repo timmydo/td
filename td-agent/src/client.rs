@@ -213,10 +213,10 @@ pub const MCP_NOTIFICATION: &str =
 pub fn label(from: &crate::store::Id, role: Role, status: Option<&str>) -> String {
     match (role, status) {
         (Role::Orchestrator, _) => "[a message from the orchestrator, not from the person]".into(),
-        (Role::Conversation, Some(status)) => {
+        (Role::Conversation | Role::Desktop, Some(status)) => {
             format!("[a report from conversation {from}, status {status}, not from the person]")
         }
-        (Role::Conversation, None) => {
+        (Role::Conversation | Role::Desktop, None) => {
             format!("[a message from conversation {from}, not from the person]")
         }
     }

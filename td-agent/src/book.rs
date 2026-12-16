@@ -79,6 +79,7 @@ pub struct Row {
     /// The human archived it: the list hides it unless archived ones
     /// show, and it opens only once unarchived.
     pub archived: bool,
+    pub desktop: bool,
 }
 
 impl Row {
@@ -105,6 +106,7 @@ impl Row {
             ),
             ("unconfined".into(), Json::Bool(self.unconfined)),
             ("archived".into(), Json::Bool(self.archived)),
+            ("desktop".into(), Json::Bool(self.desktop)),
         ])
     }
 
@@ -123,6 +125,7 @@ impl Row {
             },
             unconfined: flag(value, "unconfined")?,
             archived: flag(value, "archived")?,
+            desktop: value.get("desktop").is_some() && flag(value, "desktop")?,
         })
     }
 }
@@ -241,6 +244,7 @@ impl Book {
     pub fn directory(&self) -> Vec<Entry> {
         self.rows
             .iter()
+            .filter(|row| !row.desktop)
             .map(|row| Entry {
                 id: row.id.clone(),
                 state: match row.word() {

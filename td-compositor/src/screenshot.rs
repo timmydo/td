@@ -794,6 +794,9 @@ impl Recording {
 
 /// The prompt owns one submission. The pixels leave it at most once.
 pub(crate) struct Prompt {
+    pub session: Option<[u8; 32]>,
+    pub receipt: Option<([u8; 32], UnixStream)>,
+    pub spoken: [u8; 512],
     pub local_mic: bool,
     pub recording: Option<Recording>,
     pub viewer: Result<Option<crate::commit::Target>, ()>,
@@ -821,6 +824,9 @@ impl Prompt {
             question: [0; 256],
             recording: None,
             local_mic: false,
+            session: None,
+            receipt: None,
+            spoken: [0; 512],
             viewer: Ok(None),
             audio: Vec::new(),
             pending: None,
@@ -899,8 +905,8 @@ impl Prompt {
     }
 
     pub fn complete(&mut self, answer: &[u8]) {
-        let question = self.question;
-        self.finish(answer);
+        let question = self.log_question();
+        self.end_turn(answer, true);
         if !self.answer().is_empty() {
             self.success = true;
             self.history.rotate_left(1);
@@ -922,7 +928,49 @@ impl Prompt {
         }
     }
 
+    fn log_question(&self) -> [u8; 256] {
+        if self.audio.is_empty() {
+            return self.question;
+        }
+        if let Some((words, rest)) = self.spoken.split_first_chunk::<256>() {
+            if self.spoken.first() != Some(&0) && rest.iter().all(|b| *b == 0) {
+                return *words;
+            }
+        }
+        let mut marker = [0; 256];
+        let _ = marker.as_mut_slice().write_all(b"[Voice request]");
+        marker
+    }
+
     pub fn finish(&mut self, answer: &[u8]) {
+        self.end_turn(answer, false);
+    }
+
+    fn end_turn(&mut self, answer: &[u8], success: bool) {
+        self.preview(answer);
+        if let Some((proposed, mut stream)) =
+            self.receipt.take().filter(|_| !self.answer().is_empty())
+        {
+            let session = self.session.unwrap_or(proposed);
+            let flags = u8::from(self.session.is_none()) | (u8::from(success) << 1);
+            let mut record = [0; 1 + 32 + 512 + 512];
+            let mut label = self.spoken;
+            if label.first() == Some(&0) {
+                let _ = label.as_mut_slice().write_all(&self.log_question());
+            }
+            let mut fields = record.as_mut_slice();
+            if fields
+                .write_all(&[flags])
+                .and_then(|()| fields.write_all(&session))
+                .and_then(|()| fields.write_all(&label))
+                .and_then(|()| fields.write_all(&self.answer))
+                .is_ok()
+                && stream.write_all(&record).is_ok()
+            {
+                self.session = Some(session);
+            }
+        }
+        self.spoken.fill(0);
         self.submitted = if answer.first().is_none_or(|&b| b == 0) || !self.audio.is_empty() {
             [0; 256]
         } else {
@@ -941,7 +989,6 @@ impl Prompt {
         self.pending = None;
         self.context = String::new();
         self.question.fill(0);
-        self.preview(answer);
     }
 
     fn idle_heading(&self) -> &'static str {
@@ -1403,7 +1450,7 @@ pub(crate) fn home_folder(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
     (path.is_absolute() && path.is_dir()).then_some(path)
 }
 
-/// A connection can only collect a picture the person already took.
+/// The human session can also resume a saved td-agent desktop task.
 /// Keep this separate from the viewer seat and the shared clipboard.
 pub(crate) fn start_sharing(path: &Path, runtime: Arc<Mutex<Runtime>>) -> Result<(), String> {
     let policy = crate::session::SocketPolicy::HumanSession;
@@ -1452,6 +1499,49 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             return crate::control::write_answer(&mut stream, &[launch], deadline);
         }
         [9] => {}
+        [12] | [13] => {
+            let mut session = [0; 32];
+            let mut receive = |mut rest: &mut [u8]| -> Result<(), String> {
+                while !rest.is_empty() {
+                    if Instant::now() >= deadline {
+                        return Err(String::new());
+                    }
+                    let n = match stream.read(rest) {
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        other => other.map_err(|_| String::new())?,
+                    };
+                    if n == 0 {
+                        return Err(String::new());
+                    }
+                    rest = rest.get_mut(n..).ok_or_else(String::new)?;
+                }
+                Ok(())
+            };
+            receive(&mut session)?;
+            if !session
+                .iter()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return Ok(());
+            }
+            if request == [12] {
+                stream.set_nonblocking(true).map_err(|_| String::new())?;
+                runtime
+                    .lock()
+                    .map_err(|_| String::new())?
+                    .watch_desktop(session, stream);
+                return Ok(());
+            }
+            let mut question = [0; 256];
+            let mut turns = [[0; 768]; 3];
+            receive(&mut question)?;
+            receive(turns.as_flattened_mut())?;
+            let accepted = runtime
+                .lock()
+                .map_err(|_| String::new())?
+                .resume_desktop(session, question, turns)?;
+            return crate::control::write_answer(&mut stream, &[u8::from(accepted)], deadline);
+        }
         [10] => {
             if let Some(owner) = crate::quit_target::Target::capture(&stream) {
                 runtime

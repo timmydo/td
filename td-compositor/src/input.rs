@@ -1272,6 +1272,17 @@ impl KeyBindings {
         }
     }
 
+    fn sync_prompt(&mut self, asking: Option<bool>) {
+        match asking {
+            Some(true) => {
+                self.asking = true;
+                self.screenshot_open = true;
+            }
+            Some(false) if self.asking => self.settle_screenshot(Some(false)),
+            _ => {}
+        }
+    }
+
     fn settle_screenshot(&mut self, visible: Option<bool>) {
         if let Some(visible) = visible {
             self.screenshot_open = visible;
@@ -2042,8 +2053,9 @@ trait InputTarget {
     fn screenshot(&mut self, _action: ScreenshotAction) -> Result<bool, String> {
         Ok(false)
     }
-    fn asking(&self) -> bool {
-        true
+    /// None for targets that only change cards through key bindings.
+    fn asking(&self) -> Option<bool> {
+        None
     }
     /// Spawn a registry entry WITHOUT opening the overlay — `Super+t`'s whole
     /// point. Separate from `launcher` because that one is about the overlay's
@@ -3223,8 +3235,8 @@ impl InputTarget for LiveInputTarget {
             .screenshot(action)
     }
 
-    fn asking(&self) -> bool {
-        self.runtime.lock().is_ok_and(|rt| rt.asking())
+    fn asking(&self) -> Option<bool> {
+        Some(self.runtime.lock().is_ok_and(|rt| rt.asking()))
     }
 
     fn launcher(&mut self, action: LauncherAction) -> Result<bool, String> {
@@ -4708,9 +4720,8 @@ fn apply_locked<T: InputTarget>(
         {
             return Ok(());
         }
-        if bindings.asking && !locked.asking() {
-            bindings.settle_screenshot(Some(false));
-        }
+        // A send from the td-agent window can open the card between events.
+        bindings.sync_prompt(locked.asking());
         target = Some(locked);
     }
     let mut decision = bindings.feed_device(device, event);
@@ -4769,9 +4780,7 @@ fn deliver_pointer_frame<T: InputTarget>(
         bindings.commit_pointer_device(device, pressed, &[]);
         return finish_attention(runtime, bindings);
     }
-    if bindings.asking && !runtime.asking() {
-        bindings.settle_screenshot(Some(false));
-    }
+    bindings.sync_prompt(runtime.asking());
     let mut buttons = bindings.pointer_device_changes(device, &frame.buttons, frame.time);
     // The launcher is asked only about THIS device's own presses. The seat's
     // changes are no guide while an overlay withholds presses: those never
@@ -8174,6 +8183,7 @@ mod tests {
         /// The next card action fails after closing it, as a failed paint
         /// does.
         screenshot_error: Option<String>,
+        prompt_visible: Option<bool>,
         /// The attempt's own PIN field model, which the tests open.
         field: crate::secret_client::PinField,
         /// The masked length shown after each key that changed the field.
@@ -8341,6 +8351,10 @@ mod tests {
             // longer behaves this way.
             self.help.set(action.target(self.help.visible()));
             Ok(self.help.visible())
+        }
+
+        fn asking(&self) -> Option<bool> {
+            self.prompt_visible
         }
 
         fn screenshot(&mut self, action: ScreenshotAction) -> Result<bool, String> {
@@ -9745,6 +9759,29 @@ mod tests {
         assert_eq!(
             bindings.feed(key(KEY_ENTER, KEY_PRESS)).screenshot,
             Some(ScreenshotAction::Submit)
+        );
+    }
+
+    #[test]
+    fn desktop_window_send_captures_the_next_key_before_routing() {
+        let target = Mutex::new(RecordingTarget {
+            prompt_visible: Some(true),
+            ..RecordingTarget::default()
+        });
+        let bindings = Mutex::new(KeyBindings::default());
+        let mut pointer = PointerMotion::default();
+        apply(
+            &target,
+            key(KEY_ESC, KEY_PRESS),
+            0,
+            &bindings,
+            &mut pointer,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            target.lock().unwrap().screenshots,
+            [ScreenshotAction::Cancel]
         );
     }
 

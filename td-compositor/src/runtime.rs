@@ -7132,7 +7132,14 @@ impl Runtime {
         );
         let workspace = self.scene.layout().active_workspace();
         if let Some(p) = self.prompt_mut() {
-            p.performed(workspace, &[]);
+            p.performed(
+                workspace,
+                if aim.click {
+                    b"Clicked."
+                } else {
+                    b"Pointer moved."
+                },
+            );
             p.paused = p.task.is_none();
         }
         let focused = aim.click && self.scene.focus_key(key);
@@ -7423,10 +7430,14 @@ impl Runtime {
             }
             return true;
         }
-        p.recording = None;
+        let spoken = p
+            .recording
+            .take()
+            .map(|r| r.words)
+            .filter(crate::desktop_wire::valid_caption);
         if let Some(target) = viewer {
-            self.forward_prompt(target, 1, pcm);
-        } else if self.submit_voice(pcm).is_err() {
+            self.forward_prompt(target, 1, pcm, spoken);
+        } else if self.submit_voice(pcm, spoken).is_err() {
             if let Some(p) = self.prompt_mut() {
                 p.finish(b"Voice submission failed.");
             }
@@ -7434,7 +7445,13 @@ impl Runtime {
         true
     }
 
-    fn forward_prompt(&mut self, target: crate::commit::Target, mode: u8, pcm: Vec<u8>) {
+    fn forward_prompt(
+        &mut self,
+        target: crate::commit::Target,
+        mode: u8,
+        pcm: Vec<u8>,
+        spoken: Option<[u8; 512]>,
+    ) {
         let (delivered, result) = std::sync::mpsc::sync_channel(1);
         let sent = self
             .client_resources
@@ -7447,8 +7464,15 @@ impl Runtime {
                         stream
                             .set_write_timeout(Some(Duration::from_secs(3)))
                             .ok()?;
+                        let label = spoken
+                            .as_ref()
+                            .map_or(&[] as &[u8], |words| words.as_slice());
+                        let mode = if spoken.is_some() { 3 } else { mode };
                         stream.write_all(&[mode]).ok()?;
-                        stream.write_all(&(pcm.len() as u32).to_be_bytes()).ok()?;
+                        stream
+                            .write_all(&((pcm.len() + label.len()) as u32).to_be_bytes())
+                            .ok()?;
+                        stream.write_all(label).ok()?;
                         stream.write_all(&pcm).ok()?;
                         delivered.send(()).ok()
                     })
@@ -7463,10 +7487,11 @@ impl Runtime {
         }
     }
 
-    fn submit_voice(&mut self, pcm: Vec<u8>) -> Result<(), String> {
+    fn submit_voice(&mut self, pcm: Vec<u8>, spoken: Option<[u8; 512]>) -> Result<(), String> {
         let p = self.prompt_mut().ok_or_else(String::new)?;
         p.finish(&[]);
         p.audio = pcm;
+        p.spoken = spoken.unwrap_or([0; 512]);
         let instruction = b"Use my attached spoken request. If unclear, ask for clarification.";
         if let Some(start) = p.question.get_mut(..instruction.len()) {
             start.copy_from_slice(instruction);
@@ -7627,7 +7652,7 @@ impl Runtime {
                 let text = question.split(|b| *b == 0).next().unwrap_or_default();
                 let bytes = crate::allocation::copy_vec(&self.admission, text)
                     .map_err(|_| String::new())?;
-                self.forward_prompt(target, 2, bytes);
+                self.forward_prompt(target, 2, bytes, None);
                 return Ok(());
             }
         }
@@ -7777,6 +7802,99 @@ impl Runtime {
                 .prompt_mut()
                 .and_then(|p| p.pending.as_ref())
                 .is_some_and(|(_, until, pixels)| Instant::now() < *until && pixels.is_some())
+    }
+
+    pub(crate) fn watch_desktop(
+        &mut self,
+        proposed: [u8; 32],
+        mut stream: std::os::unix::net::UnixStream,
+    ) {
+        use std::io::Write;
+        let available = self.agent_scene_available();
+        let Some(p) = self.prompt_mut().filter(|p| {
+            available && p.task.is_some() && p.pending.is_some() && p.receipt.is_none()
+        }) else {
+            let _ = stream.write_all(&[0]);
+            return;
+        };
+        if stream.write_all(&[1]).is_ok() {
+            p.receipt = Some((proposed, stream));
+        }
+    }
+
+    pub(crate) fn resume_desktop(
+        &mut self,
+        session: [u8; 32],
+        question: [u8; 256],
+        history: [[u8; 768]; 3],
+    ) -> Result<bool, String> {
+        fn valid(field: &[u8]) -> bool {
+            let text = field.split(|b| *b == 0).next().unwrap_or_default();
+            text.iter().all(|b| (32..=126).contains(b))
+                && text.iter().any(u8::is_ascii_graphic)
+                && field.iter().skip(text.len()).all(|b| *b == 0)
+        }
+        if !valid(&question)
+            || history.iter().any(|turn| {
+                let (q, a) = turn.split_at(256);
+                turn.iter().any(|b| *b != 0) && !(valid(q) && valid(a))
+            })
+            || !self.agent_capture_enabled
+            || self.dragging.is_some()
+            || self.scene.portal_modal().is_some()
+            || self.prompt_mut().is_some_and(|p| {
+                !p.paused
+                    || p.session != Some(session)
+                    || p.recording.is_some()
+                    || p.task.is_some()
+                    || p.pending.is_some()
+                    || p.apps.is_some()
+                    || p.draft.is_some()
+                    || p.question != [0; 256]
+            })
+        {
+            return Ok(false);
+        }
+        let remote = self.desktop.attached;
+        let mut prompt = crate::screenshot::Prompt::new();
+        prompt.session = Some(session);
+        prompt.local_mic = !remote;
+        prompt.history = history;
+        prompt.question = question;
+        let prior = if remote {
+            if !self.desktop_available()
+                || self.desktop.launcher.is_some()
+                || self.desktop.draining_handoff
+            {
+                return Ok(false);
+            }
+            core::mem::replace(&mut self.desktop.prompt, Some(prompt))
+        } else {
+            if !self.agent_scene_available() || self.scene.modal() {
+                return Ok(false);
+            }
+            core::mem::replace(&mut self.scene.screenshot.prompt, Some(prompt))
+        };
+        let result = self.submit_prompt(false).and_then(|()| {
+            if !self.prompt_mut().is_some_and(|p| p.pending.is_some()) {
+                return Ok(false);
+            }
+            if remote {
+                self.claim_viewer_prompt()?;
+            } else {
+                self.repaint()?;
+                self.refresh_focus()?;
+            }
+            Ok(true)
+        });
+        if !matches!(result, Ok(true)) {
+            if remote {
+                self.desktop.prompt = prior;
+            } else {
+                self.scene.screenshot.prompt = prior;
+            }
+        }
+        result
     }
 
     pub(crate) fn take_agent_capture(
@@ -9316,6 +9434,22 @@ impl Runtime {
         Ok(())
     }
 
+    // The key that submitted a window follow-up can still be down.
+    fn claim_viewer_prompt(&mut self) -> Result<(), String> {
+        let buttons = self.desktop.buttons | self.desktop.menu_buttons;
+        let mut held = self.desktop.remote_keys;
+        for (word, menu) in held.iter_mut().zip(self.desktop.menu_keys) {
+            *word |= menu;
+        }
+        let prompt = self.desktop.prompt.take();
+        let released = self.release_desktop_input();
+        self.desktop.prompt = prompt;
+        released?;
+        self.desktop.menu_buttons = buttons;
+        self.desktop.menu_keys = held;
+        self.bump_vm_revision()
+    }
+
     fn desktop_menu_key(
         &mut self,
         admission: &impl crate::allocation::Reservations,
@@ -9336,14 +9470,7 @@ impl Runtime {
             || (down && code == 65 && self.desktop.launcher.is_none() && self.agent_capture_enabled)
         {
             if !self.viewer_asking() {
-                let buttons = self.desktop.buttons | self.desktop.menu_buttons;
-                let held = self.desktop.remote_keys;
-                let prompt = self.desktop.prompt.take();
-                self.release_desktop_input()?;
-                self.desktop.menu_buttons = buttons;
-                self.desktop.menu_keys = held;
-                self.bump_vm_revision()?;
-                self.desktop.prompt = prompt;
+                self.claim_viewer_prompt()?;
                 self.desktop
                     .prompt
                     .get_or_insert_with(crate::screenshot::Prompt::new)
@@ -9565,8 +9692,15 @@ impl Runtime {
             }
         }
         match req {
-            Request::Voice(pcm) | Request::Prompt(pcm) => {
-                let voice = matches!(req, Request::Voice(_));
+            Request::Voice(pcm) | Request::Spoken(_, pcm) | Request::Prompt(pcm) => {
+                let voice = !matches!(req, Request::Prompt(_));
+                let words = match req {
+                    Request::Spoken(words, _) if crate::desktop_wire::valid_caption(words) => {
+                        Some(*words)
+                    }
+                    Request::Spoken(..) => return Ok(Reply::Unavailable),
+                    _ => None,
+                };
                 if (voice && !crate::desktop_wire::valid_voice(pcm.len()))
                     || (!voice && !crate::desktop_wire::valid_prompt(pcm))
                     || !self.agent_capture_enabled
@@ -9592,7 +9726,7 @@ impl Runtime {
                     return Ok(Reply::Unavailable);
                 }
                 if voice {
-                    self.submit_voice(clip)?;
+                    self.submit_voice(clip, words)?;
                 } else {
                     let p = self.prompt_mut().ok_or_else(String::new)?;
                     p.finish(&[]);
@@ -12048,6 +12182,148 @@ mod tests {
     }
 
     #[test]
+    fn desktop_history_handles_enter_release_and_rolls_back_refusal() {
+        use crate::desktop_wire::{Reply, Request};
+        let (mut rt, _) = recorded(false);
+        rt.enable_agent_capture();
+        let mut q = [0; 256];
+        q[0] = b'x';
+        let id = [b'a'; 32];
+        let empty = [[0; 768]; 3];
+        assert!(!rt.resume_desktop(id, q, empty).unwrap());
+        assert!(rt.prompt_mut().is_none());
+        let (mut rt, _) = recorded(true);
+        let enrolled = login(&[1, 1, 7, 7, 7, 7]).current().unwrap();
+        rt.first_paint(Some(&enrolled), None).unwrap();
+        let queue = app_launcher(&mut rt);
+        assert!(!rt.resume_desktop(id, q, empty).unwrap());
+        assert!(rt.attach_desktop());
+        app_window(&mut rt, 1, "td-agent");
+        let mut malformed = empty;
+        malformed[2][2] = b'x';
+        malformed[2][256] = b'y';
+        assert!(!rt.resume_desktop(id, q, malformed).unwrap());
+        let before = rt.vm_revision;
+        rt.desktop_key(28, true).unwrap();
+        crate::desktop::Seat::set(&mut rt.desktop.menu_keys, 15, true);
+        let launcher = rt.desktop.authority.take();
+        assert!(!rt.resume_desktop(id, q, empty).unwrap());
+        assert_eq!(rt.vm_revision, before);
+        assert!(crate::desktop::Seat::held(&rt.desktop.remote_keys, 28));
+        assert!(rt.desktop.prompt.is_none());
+        rt.desktop.authority = launcher;
+        assert!(rt.resume_desktop(id, q, empty).unwrap());
+        assert!(crate::desktop::Seat::held(&rt.desktop.menu_keys, 15));
+        assert_eq!(
+            rt.desktop_input(
+                &DESKTOP_ALLOWANCE,
+                Request::Key {
+                    code: 15,
+                    down: false
+                }
+            )
+            .unwrap(),
+            Reply::Applied
+        );
+        assert!(queue.program().is_some());
+        assert!(rt.vm_revision > before);
+        assert!(crate::desktop::Seat::held(&rt.desktop.menu_keys, 28));
+        assert_eq!(
+            rt.desktop_input(
+                &DESKTOP_ALLOWANCE,
+                Request::Key {
+                    code: 28,
+                    down: false
+                }
+            )
+            .unwrap(),
+            Reply::Applied
+        );
+        assert!(rt.desktop_action_idle());
+        let (serial, ..) = rt.take_agent_capture().unwrap();
+        rt.answer_agent(serial, b"Done", true).unwrap();
+        assert!(!rt.resume_desktop(id, q, empty).unwrap());
+    }
+
+    #[test]
+    fn desktop_history_resumes_the_same_session_only_on_an_available_seat() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use ScreenshotAction::*;
+        let (mut rt, _) = recorded(false);
+        let queue = app_launcher(&mut rt);
+        app_window(&mut rt, 1, "td-news");
+        rt.screenshot(Ask).unwrap();
+        rt.screenshot(Type(b'a')).unwrap();
+        rt.screenshot(Submit).unwrap();
+        assert!(queue.program().is_some());
+        let runtime = Mutex::new(rt);
+        let request = |op, name, extra: &[u8]| {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            client.write_all(&[op]).unwrap();
+            client.write_all(&[name; 32]).unwrap();
+            client.write_all(extra).unwrap();
+            crate::screenshot::deliver(server, &runtime).unwrap();
+            if op == 12 {
+                let mut ack = [0];
+                client.read_exact(&mut ack).unwrap();
+                assert_eq!(ack, [1]);
+            }
+            client
+        };
+        let mut receipt = request(12, b'a', &[]);
+        let mut record = [0; 1057];
+        {
+            let mut rt = runtime.lock().unwrap();
+            assert_eq!(rt.agent_launch(), 1);
+            let (id, ..) = rt.take_agent_capture().unwrap();
+            rt.answer_agent(id, b"first", true).unwrap();
+            rt.screenshot(Tab).unwrap();
+        }
+        receipt.read_exact(&mut record).unwrap();
+        assert_eq!(record[0], 3);
+        assert_eq!(record[33], b'a');
+        let mut body = [0; 256 + 3 * 768];
+        body[0] = b'b';
+        body[1792] = b'a';
+        body[2048..2053].copy_from_slice(b"first");
+        let resume = |name| {
+            let mut status = [0];
+            request(13, name, &body).read_exact(&mut status).unwrap();
+            status[0]
+        };
+        assert_eq!(resume(b'b'), 0);
+        assert_eq!(resume(b'a'), 1);
+        assert_eq!(resume(b'a'), 0);
+        assert!(queue.program().is_some());
+        let mut receipt = request(12, b'b', &[]);
+        {
+            let mut rt = runtime.lock().unwrap();
+            assert!(rt.asking());
+            assert_eq!(rt.agent_launch(), 1);
+            let (id, q, image, history, _) = rt.take_agent_capture().unwrap();
+            assert_eq!(q[0], b'b');
+            assert!(image.pixels.is_empty());
+            assert_eq!(&history[2][256..261], b"first");
+            rt.answer_agent(id, b"second", true).unwrap();
+            rt.screenshot(Cancel).unwrap();
+        }
+        receipt.read_exact(&mut record).unwrap();
+        assert_eq!(record[0], 2);
+        assert_eq!(&record[1..33], &[b'a'; 32]);
+        assert_eq!(&record[545..551], b"second");
+        assert_eq!(resume(b'a'), 1);
+        let mut canceled = request(12, b'b', &[]);
+        runtime.lock().unwrap().screenshot(Cancel).unwrap();
+        assert_eq!(canceled.read(&mut [0]).unwrap(), 0);
+        runtime.lock().unwrap().desktop.protected = 1;
+        assert_eq!(resume(b'a'), 0);
+    }
+
+    #[test]
     fn desktop_question_needs_enter_and_drops_on_escape() {
         use std::io::Read;
         use std::os::unix::net::UnixStream;
@@ -12526,8 +12802,14 @@ mod tests {
                 let queue = app_launcher(&mut rt);
                 app_window(&mut rt, 1, "td-news");
                 let pcm = [42; 3200];
+                let mut words = [0; 512];
+                words[..5].copy_from_slice(b"Hello");
                 if remote {
-                    let req = Request::Voice(&pcm);
+                    let req = if look {
+                        Request::Spoken(&words, &pcm)
+                    } else {
+                        Request::Voice(&pcm)
+                    };
                     assert_eq!(
                         rt.desktop_input(&DESKTOP_ALLOWANCE, req).unwrap(),
                         Reply::Applied
@@ -12541,6 +12823,9 @@ mod tests {
                     rt.screenshot(ScreenshotAction::Ask).unwrap();
                     let mut mic = test_microphone(&mut rt, None);
                     rt.screenshot(ScreenshotAction::VoiceMode).unwrap();
+                    if look {
+                        rt.prompt_mut().unwrap().recording.as_mut().unwrap().words = words;
+                    }
                     rt.screenshot(ScreenshotAction::Submit).unwrap();
                     let mut control = [0];
                     mic.read_exact(&mut control).unwrap();
@@ -12557,7 +12842,22 @@ mod tests {
                 let (id, _, image, _, _) = rt.take_agent_capture().unwrap();
                 assert_eq!(!image.pixels.is_empty(), look);
                 assert_eq!(rt.agent_audio().unwrap(), pcm);
+                let (server, mut receiver) = std::os::unix::net::UnixStream::pair().unwrap();
+                rt.watch_desktop([b'a'; 32], server);
+                let mut ack = [0];
+                receiver.read_exact(&mut ack).unwrap();
+                assert_eq!(ack, [1]);
                 rt.answer_agent(id, b"Heard", true).unwrap();
+                let mut record = [0; 1057];
+                receiver.read_exact(&mut record).unwrap();
+                assert_eq!(record[0], 3);
+                let label = if look {
+                    b"Hello".as_slice()
+                } else {
+                    b"[Voice request]"
+                };
+                assert_eq!(&record[33..33 + label.len()], label);
+                assert_eq!(&record[545..550], b"Heard");
                 let p = rt.prompt_mut().unwrap();
                 assert_eq!(p.answer(), b"Heard");
                 assert!(p.audio.is_empty() && p.recording.is_none());

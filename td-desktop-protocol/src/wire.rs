@@ -2,7 +2,8 @@ pub const PROGRAM: &str = "td-desktop";
 pub const NATIVE_VERSION: u32 = 2;
 pub const SIZED_VERSION: u32 = 3;
 pub const VOICE_VERSION: u32 = 4;
-pub const VERSION: u32 = 5;
+pub const PROMPT_VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 pub fn valid_prompt(text: &[u8]) -> bool {
     (1..=256).contains(&text.len())
@@ -13,7 +14,15 @@ pub const MAX_TEXT: usize = 64 * 1024;
 pub const MAX_PIXELS: usize = 4096 * 2160;
 pub const MAX_REPLY: usize = 1 + 8 + 4 + MAX_PIXELS * 4;
 pub const MAX_VOICE: usize = 12 * 16000 * 2;
-pub const MAX_REQUEST: usize = 2 + MAX_VOICE;
+pub const MAX_REQUEST: usize = 1 + 512 + MAX_VOICE;
+
+pub fn valid_caption(words: &[u8; 512]) -> bool {
+    let len = words.iter().position(|b| *b == 0).unwrap_or(words.len());
+    let (text, pad) = words.split_at(len);
+    text.iter().all(|b| (32..=126).contains(b))
+        && text.iter().any(u8::is_ascii_graphic)
+        && pad.iter().all(|b| *b == 0)
+}
 
 pub fn valid_voice(size: usize) -> bool {
     (3200..=MAX_VOICE).contains(&size) && size.is_multiple_of(2)
@@ -45,6 +54,8 @@ pub struct Position {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request<'a> {
     Voice(&'a [u8]),
+    /// Displayed caption for the log, followed by the actual voice input.
+    Spoken(&'a [u8; 512], &'a [u8]),
     Prompt(&'a [u8]),
     Frame,
     /// Linux evdev keycode, as sent by wl_keyboard.key, and its transition.
@@ -152,6 +163,13 @@ impl<'a> Request<'a> {
                 }
                 return Ok(Self::Voice(bytes));
             }
+            [12] => {
+                let (words, pcm) = bytes.split_first_chunk::<512>().ok_or(Invalid)?;
+                if valid_caption(words) && valid_voice(pcm.len()) {
+                    return Ok(Self::Spoken(words, pcm));
+                }
+                return Err(Invalid);
+            }
             [11] if valid_prompt(bytes) => {
                 return Ok(Self::Prompt(bytes));
             }
@@ -209,6 +227,9 @@ impl<'a> Request<'a> {
             }
             Self::Frame => emit(&[&[1]]),
             Self::Voice(pcm) if valid_voice(pcm.len()) => emit(&[&[10, 1], pcm]),
+            Self::Spoken(words, pcm) if valid_caption(words) && valid_voice(pcm.len()) => {
+                emit(&[&[12], words, pcm])
+            }
             Self::Prompt(text) if valid_prompt(text) => emit(&[&[11], text]),
             Self::Key { code, down } => {
                 let [hi, lo] = code.to_be_bytes();

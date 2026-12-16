@@ -99,7 +99,7 @@ and check Codex before pasting with Ctrl+Shift+V. Ctrl+T in review cancels the
 draft. This workflow needs no clipboard transfer to the viewer machine.
 
 F7 uses ordinary viewer key events and the answer
-appears only in viewer frames. The local machine supplies no model
+appears in viewer frames and in the host's td-agent history. The local machine supplies no model
 credentials. A physical lock stays in place. The person can use the
 viewer to act on the answer. The host enforces action limits.
 See td-agent/DESIGN.md, "Desktop questions", for scope and retention.
@@ -113,7 +113,9 @@ captions before Enter. Type to discard the recording and use text.
 Ctrl+M toggles direct audio and speech to text. In speech-to-text
 mode, the viewer transcribes the full clip at Enter and forwards only
 the resulting text. For another recording use Super+A on the viewer.
-Enter sends only the chosen request over SSH. Escape discards the
+In direct audio mode, Enter sends the clip and any displayed caption
+to a version 6 host. The host saves the caption in the desktop
+conversation and passes the audio to its model. Escape discards the
 prompt. Already sent caption audio cannot be recalled. The host's
 td-agent handles the request and can ask for the host screen.
 F7 also works from a foreign Wayland viewer for typed prompts.
@@ -134,9 +136,11 @@ transport in wire order. The transport owns framing, allocation and I/O.
 Version 5 uses request 10 with mode byte 1 preceding 3200 to 384000
 bytes of 16 kHz mono signed 16-bit little-endian PCM, always whole
 samples. Request 11 carries 1 to 256 printable ASCII bytes including
-a non-space. No reply requests audio. Only version 5 hosts get the
-local Super+A handoff. The viewer also accepts versions 2 through 4
-for ordinary use.
+a non-space. Version 6 adds request 12 with 512 zero-padded printable
+ASCII caption bytes followed by the same bounded PCM. No reply requests
+audio. The local Super+A handoff needs version 5 or newer. With a
+version 5 host the viewer omits captions from direct audio. Upgrade
+the viewer first. It also accepts versions 2 through 4 for ordinary use.
 Version 3 supports sized frames. With a version 2 helper the viewer fits
 the native image automatically, using the same SSH connection. Update the
 viewer first when upgrading from a version 2 installation. Window matching

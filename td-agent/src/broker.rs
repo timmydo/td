@@ -473,6 +473,7 @@ impl Session {
                     // it expands to.
                     match expanded {
                         Ok(text) => self.send_message(text.unwrap_or(typed), pictures),
+                        Err(why) if self.view.active().is_some_and(|id|self.view.desktop(id)) => self.view.return_desktop(typed,pictures,why),
                         Err(why) => self.view.give_back(&typed, pictures, why),
                     }
                 }
@@ -546,18 +547,7 @@ impl Session {
                 }
                 // The open conversation's log read again and replayed, as
                 // opening an adopted one does.
-                Request::Redraw => {
-                    if let Some(id) = self.view.active().cloned() {
-                        match store::read_log(&self.state, &id) {
-                            Ok(events) => {
-                                let prefix = store::read_prefix(&self.state, &id);
-                                self.view
-                                    .replay(prefix.as_deref().map_err(String::as_str), events);
-                            }
-                            Err(e) => self.view.note(format!("the conversation's log: {e}")),
-                        }
-                    }
-                }
+                Request::Redraw => self.redraw(),
                 Request::SaveShare(first, total) => {
                     match self.state.save_share(first, total) {
                         Ok(()) => self.view.saved_share(Some((first, total))),
@@ -934,9 +924,27 @@ impl Session {
             && !self.schedule_can_fire()
     }
 
+    fn redraw(&mut self) {
+        if let Some(id) = self.view.active() {
+            match store::read_log(&self.state, id) {
+                Ok(events) => {
+                    let prefix = store::read_prefix(&self.state, id);
+                    self.view
+                        .replay(prefix.as_deref().map_err(String::as_str), events);
+                }
+                Err(e) => self.view.note(format!("the conversation's log: {e}")),
+            }
+        }
+    }
+
     /// Opens conversation `id`: a process of its own replays its log; one
     /// already running its turn is adopted, and the log is read here.
     fn open(&mut self, id: Id, create: Option<Role>) {
+        if create.is_none() && self.view.desktop(&id) {
+            self.supervisor.leave();
+            self.redraw();
+            return;
+        }
         let opened = self.supervisor.open(id.clone(), create);
         self.opened(opened);
     }
@@ -1211,6 +1219,7 @@ impl Session {
             paused: false,
             workspace: workspace.clone(),
             unconfined,
+            desktop: false,
             archived: false,
         });
         self.view.set_active(id.clone());
@@ -2031,6 +2040,24 @@ impl Session {
         text: String,
         pictures: Vec<(crate::picture::Reference, std::sync::Arc<[u8]>)>,
     ) {
+        if let Some(id) = self.view.active().filter(|id| self.view.desktop(id)) {
+            let result = if pictures.is_empty() {
+                crate::screen::log::resume(&self.state, id, &text)
+            } else {
+                Err("Desktop questions do not take pasted attachments.")
+            };
+            if let Err(why) = result {
+                let admission = td_alloc::Alloc::UNLIMITED;
+                self.view.return_desktop(
+                    text,
+                    pictures,
+                    td_alloc::string_in(&admission, why).unwrap_or_default(),
+                );
+            } else {
+                self.view.note("Sent to the desktop prompt.");
+            }
+            return;
+        }
         let references: Vec<_> = pictures.iter().map(|(r, _)| r.clone()).collect();
         // Each picture staged before the message goes, so its process
         // finds them (DESIGN.md §6, Pictures).
@@ -2072,6 +2099,11 @@ impl Session {
                     self.view.note("no conversation is open");
                     return;
                 };
+                if self.view.desktop(&to) {
+                    self.view
+                        .note("Desktop conversations do not run scheduled messages.");
+                    return;
+                }
                 match self
                     .schedules
                     .add(&when, to, text.clone(), catch_up, None, now)
@@ -2868,6 +2900,7 @@ impl Session {
         let mut last_needed = Instant::now();
         let mut next_look_at_log = Instant::now();
         let mut screen_requested = false;
+        let mut receipt = None;
         // Allow a replacement question while a canceled POST finishes.
         let mut workers = [None, None];
         let mut instructions = None;
@@ -2884,7 +2917,25 @@ impl Session {
                 }
                 wake = true;
             }
+            if let Some(result) = crate::screen::log::Receipt::poll(&mut receipt, &self.state) {
+                match result {
+                    Ok(row) => {
+                        let refresh = self.view.active() == Some(&row.id);
+                        self.view.add_row(row);
+                        if refresh {
+                            self.redraw();
+                        }
+                    }
+                    Err(error) => {
+                        logged!("td-agent: saving desktop history: {error}");
+                        self.view.note("Could not save desktop history. Close the prompt and start a new session.");
+                    }
+                }
+            }
             if wake {
+                if receipt.is_none() {
+                    receipt = crate::screen::log::Receipt::watch();
+                }
                 screen_requested = true;
                 if !self.models_loading && self.screen_models.find(self.screen_id()).is_none() {
                     self.models_loading = self
@@ -2996,6 +3047,7 @@ impl Session {
                 }
             }
             if workers.iter().any(Option::is_some)
+                || receipt.is_some()
                 || instructions
                     .as_ref()
                     .is_some_and(|i| i.waiting(Instant::now()))
@@ -3070,6 +3122,12 @@ impl Session {
         if moved && of_the_shown(&request) {
             const WHY: &str = "the open conversation changed before this reached it";
             return match request.as_typed() {
+                Some((text, pictures)) if matches!(&showing,Showing::Conversation(id) if self.view.desktop(id)) =>
+                {
+                    let admission = td_alloc::Alloc::UNLIMITED;
+                    let why = td_alloc::string_in(&admission, WHY).unwrap_or_default();
+                    self.view.return_desktop(text, pictures, why)
+                }
                 Some((text, pictures)) => self.view.give_back(&text, pictures, WHY.to_string()),
                 None => self.view.note(format!("{WHY}, so it was not done")),
             };
@@ -3154,6 +3212,7 @@ fn rows(state: &StateDir) -> Result<(Vec<Row>, Vec<String>), String> {
                 paused: meta.paused,
                 workspace: meta.workspace,
                 unconfined: meta.unconfined,
+                desktop: meta.role == Role::Desktop,
                 archived: meta.archived,
             }
         })

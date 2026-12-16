@@ -746,7 +746,8 @@ The split buys two things:
 It is not a security boundary. Both personalities run unconfined as the
 human and both hold the key; the jail is the boundary, as before. A
 conversation with nothing running that is not open has no process, and
-opening it starts one from its log.
+opening it starts one from its log. Desktop conversations use the broker
+and compositor directly as described under Desktop questions.
 
 **The window and the broker are two processes.** Sections below that say the
 window reserves, grants, routes or answers something a conversation asks mean
@@ -862,7 +863,7 @@ hints are untrusted and can include text too small to read in the JPEG.
 Arrange or hide sensitive content before opening the prompt. Every additional picture needs another tool call. The local prompt owns input while visible.
 Tab cancels pending work and releases input. A badge shows the status
 of the paused session. Super+A resumes. Ctrl+C
-copies the current answer explicitly. Escape discards the session.
+copies the current answer explicitly. Escape closes the prompt and clears its working memory.
 The remote equivalent is F7 in
 `td-desktop HOST` over SSH (REMOTE-DESKTOP.md). The remote machine
 supplies the picture, model, key, provider policy and spending account.
@@ -884,7 +885,7 @@ blocks. Transcribe new speech in up to eight requests, preferring
 breaks between words. Provider latency and segment boundaries can
 delay updates or cut words. An all-zero question on collection marks a caption. Its
 only payload is a length-prefixed clip. No tools, desktop context or
-history accompany it. Live captions stay on the viewer. In speech-to-text mode, Enter sends
+history accompany it. Live updates stay on the viewer. In speech-to-text mode, Enter sends
 the whole clip for a final transcription on the viewer, which can cost
 another request. Send the final transcript as a normal text question
 (up to 256 printable ASCII bytes). A failed transcription stops the turn.
@@ -894,7 +895,28 @@ In td-agent, use **Conversation → Desktop model…** on each machine.
 A text-only default cannot handle even a typed desktop question because
 the model must be able to read an image if it requests the screen.
 Both typed questions and recordings receive text replies on the card.
-These exchanges stay out of the saved conversation list.
+Look in the conversation list on the answering machine for **▣ Desktop**
+followed by your first question. Each completed exchange appends the
+question and final displayed answer or status to that conversation.
+Press Tab to pause the overlay or Escape to close it. In the window,
+open its row and send a follow-up to bring up the prompt again.
+The window accepts up to 256 printable ASCII characters without
+attachments. Opening history never starts a request. Sending uses the
+desktop model and tools, with the last three successful text exchanges.
+A different open prompt, an unavailable seat or protected input can
+prevent resuming. The composer gets the message back on refusal.
+
+The broker subscribes to the compositor's final result on wake.
+The compositor keeps a single conversation ID across submissions and
+tool rounds until the session ends. On the first result the broker
+creates a desktop log and lists it without switching the active window.
+Closing or canceling before the result drops the subscription.
+Save no partial streams, images, audio, window context or tool arguments.
+The saved text can itself reveal screen contents. A crash, storage
+failure or lost connection can leave a turn missing. If the first save
+fails, close the card and start another session. A continuation cannot
+create a missing log, even after a deletion. Never retry a
+desktop action to recover history.
 
 Use **File → Prompts… → Desktop instructions** to set preferences on
 the machine that answers. Save with Ctrl+S. For example, enter
@@ -926,7 +948,9 @@ can leave the broker idle for the remainder of that interval.
 In direct mode the submitted audio travels
 directly as base64 WAV in an `input_audio` part. Each follow-up model
 call receives the same clip. Audio stays in memory for the task and
-only a generic voice marker takes its place in the text history.
+the displayed caption at submission takes its place in the log. This
+caption can be incomplete. Use `[Voice request]` when unavailable or,
+in the shorter model history, when it exceeds 256 bytes.
 
 The same compositor render works across native and foreign clients.
 For example, tile td-mail beside td-news and ask which claims in the
@@ -993,8 +1017,8 @@ Ordinary text is always an answer, including text resembling a command. The comp
 the command and the live desktop locally (td-compositor/DESIGN.md,
 “Desktop questions”). There is no mailbox API, browser DOM, terminal
 scrollback, PTY input or automatic Codex submission. The model gets
-a separate instruction and the request, with no general agent tools, saved chat
-history, workspace, classifier or automatic retry.
+a separate instruction and the request, with no general agent tools,
+other chats, workspace, classifier or automatic retry.
 
 The compositor queues the existing fixed Agent launch on submission,
 reusing any outstanding launch that has yet to check in.
@@ -1020,8 +1044,8 @@ content, at most ten updates per second. A revoked preview stops
 the reader. A JSON reply still works.
 A picture over the provider byte bound gets
 two lower quality attempts before refusal. It settles against usage as in §5.
-Only an explicit copy changes the clipboard. No desktop exchange enters the transcript, picture store or
-diagnostic log. Provider handling follows the configured collection
+Only an explicit copy changes the clipboard. Desktop exchanges stay out
+of the picture store and diagnostic log. Provider handling follows the configured collection
 policy. Closing after dispatch cannot recall a request or undo charges.
 The broker stays alive for outstanding desktop work.
 
@@ -1049,7 +1073,8 @@ asked for takes over from no other window (§2). The broker tells the new one, b
 last of each setting, what is still asked of the person, what each
 conversation's log has said of its processes and sub-agents, what was said while
 no window was there (the last 256 notes, and every message given back, each of
-which also goes whole to `serve.log`, since one may never reach a window), and
+which also goes whole to `serve.log` except desktop refusals, since
+one may never reach a window), and
 the open conversation's log; and it reads the
 person's rules again. So there is one answer to any card, and no window has to
 be told it lost. A connection that has stopped being read is let go past 512 MiB
@@ -1251,7 +1276,13 @@ nothing but the socketpairs.
 
 ## 3. Conversations
 
-Every conversation is a peer. Each has the same log and model client,
+Desktop conversations (§2) are text records of compositor sessions. The
+broker alone appends completed turns under the conversation lock. Their
+`desktop` role excludes them from the post office and scheduled work.
+They have no conversation process. The window supports list, replay,
+archive, delete and typed follow-ups.
+
+Every ordinary conversation is a peer. Each has the same log and model client,
 the same system prompt and the same conversation tools; what tells one
 from another is its workspace, chosen from a template when the human
 creates it (§7), and the human's choices for it: its model and effort
@@ -2946,7 +2977,7 @@ removed; a listing skips it, and the window at its start finishes a
 removal whose lock nobody holds), holding:
 
 - `meta`: title, workspace, model, creation time, whether it is archived,
-  a `role` kept only as data (§3), and `mode` and `parent`, written null:
+  a `role` identifying desktop logs (§3), and `mode` and `parent`, written null:
   a workspace's mode is in the human's rules (§2), and forking is not
   built (§18).
 - `pictures/`: the person's pictures its messages carry, each named by
@@ -2983,7 +3014,12 @@ removal whose lock nobody holds), holding:
     checkout and tree after, so the log still opens and otherwise
     nothing (§12); any other kind td-agent does not know refuses the log.
 
-Every request ever sent is a pure function of `prefix` and `log`, so
+Desktop logs preserve the built-in desktop instruction as the prefix
+and record a user message, turn start, assistant text and turn finish
+after a result. Only a `stop` answer goes into future model context.
+These records cannot reproduce a multimodal request or replay its effects.
+
+Each ordinary request is a pure function of `prefix` and `log`, so
 replaying the log reproduces the exact bytes previously sent, which is
 what keeps provider caches warm across restarts. Appends are written whole
 and fsynced at turn boundaries, and before any effect runs its started

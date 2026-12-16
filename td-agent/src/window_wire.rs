@@ -1918,6 +1918,7 @@ mod tests {
             paused: n.is_multiple_of(2),
             workspace,
             unconfined: n % 2 == 1,
+            desktop: n == 1,
             archived: n.is_multiple_of(3),
         }
     }

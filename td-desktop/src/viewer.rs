@@ -29,7 +29,7 @@ struct Command {
 }
 enum Update {
     Connected(Link),
-    Prompt(bool, Vec<u8>),
+    Prompt(u8, Vec<u8>),
     Reply(u32, Option<u32>, bool, Vec<u8>),
     End(String),
 }
@@ -48,7 +48,8 @@ fn listen_voice(updates: td_alloc::BudgetShared<SyncSender<Update>>) -> Option<(
         stream.read_exact(&mut header).ok()?;
         let [mode, a, b, c, d] = header;
         let len = u32::from_be_bytes([a, b, c, d]) as usize;
-        if !matches!(mode, 1 | 2)
+        if !matches!(mode, 1..=3)
+            || (mode == 3 && !td_desktop_protocol::valid_voice(len.saturating_sub(512)))
             || (mode == 1 && !td_desktop_protocol::valid_voice(len))
             || (mode == 2 && !(1..=256).contains(&len))
         {
@@ -57,7 +58,7 @@ fn listen_voice(updates: td_alloc::BudgetShared<SyncSender<Update>>) -> Option<(
         let mut pcm = td_alloc::filled_vec(updates.budget(), len, 0u8).ok()?;
         stream.set_read_timeout(Some(Duration::from_secs(4))).ok()?;
         stream.read_exact(&mut pcm).ok()?;
-        updates.send(Update::Prompt(mode == 1, pcm)).ok()?;
+        updates.send(Update::Prompt(mode, pcm)).ok()?;
     }
 }
 
@@ -76,6 +77,7 @@ fn connect(
             td_desktop_protocol::NATIVE_VERSION,
             td_desktop_protocol::SIZED_VERSION,
             td_desktop_protocol::VOICE_VERSION,
+            td_desktop_protocol::PROMPT_VERSION,
         ],
     )
     .map_err(diagnostic)?;
@@ -367,7 +369,10 @@ impl Viewer {
         };
         sender
             .try_send(Command {
-                voice: matches!(request, Request::Voice(_) | Request::Prompt(_)),
+                voice: matches!(
+                    request,
+                    Request::Voice(_) | Request::Spoken(..) | Request::Prompt(_)
+                ),
                 bytes: transport::encode(&self.budget, request)?,
                 copy,
             })
@@ -501,7 +506,7 @@ impl Viewer {
             && self
                 .link
                 .as_ref()
-                .is_some_and(|link| link.version() == td_desktop_protocol::VERSION)
+                .is_some_and(|link| link.version() >= td_desktop_protocol::PROMPT_VERSION)
         {
             if let Some(sender) = self.voice.take() {
                 if let Err(error) = std::thread::Builder::new().spawn(move || listen_voice(sender))
@@ -514,13 +519,26 @@ impl Viewer {
 
     fn update(&mut self, update: Update) -> Result<()> {
         match update {
-            Update::Prompt(audio, data) => {
+            Update::Prompt(mode, data) => {
                 // The local prompt owns keyboard focus until it hands us
                 // the request. The compositor has checked the selected tile.
                 if self.shown.is_some() && !self.paused {
                     self.client.set_title(&self.title)?;
                     self.submit(
-                        if audio {
+                        if mode == 3 {
+                            let Some((words, clip)) = data.split_first_chunk::<512>() else {
+                                return Ok(());
+                            };
+                            if self
+                                .link
+                                .as_ref()
+                                .is_some_and(|l| l.version() == td_desktop_protocol::VERSION)
+                            {
+                                Request::Spoken(words, clip)
+                            } else {
+                                Request::Voice(clip)
+                            }
+                        } else if mode == 1 {
                             Request::Voice(&data)
                         } else {
                             Request::Prompt(&data)
@@ -533,7 +551,7 @@ impl Viewer {
                 }
             }
             Update::Connected(link) => {
-                if link.version() != td_desktop_protocol::VERSION {
+                if link.version() < td_desktop_protocol::PROMPT_VERSION {
                     self.voice = None;
                 }
                 if self.match_size && link.version() == td_desktop_protocol::NATIVE_VERSION {

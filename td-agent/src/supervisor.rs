@@ -520,7 +520,7 @@ impl Supervisor {
 
     /// Leaves the open conversation: its process goes, unless it is
     /// working (`Running::working`), which goes on in the background.
-    fn leave(&mut self) {
+    pub(crate) fn leave(&mut self) {
         let Some(id) = self.open.take() else {
             return;
         };

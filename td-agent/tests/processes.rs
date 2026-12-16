@@ -40,26 +40,15 @@ const PROGRAM: &str = env!("CARGO_BIN_EXE_td-agent");
 // a passing run nothing; it is wide for a host loaded by parallel checks.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-struct Scratch(PathBuf);
+struct Scratch(td_fs::TempDir);
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "td-agent-process-{tag}-{}-{}",
-            std::process::id(),
-            td_agent::store::random_hex(4).unwrap()
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(td_fs::TempDir::new(tag).unwrap())
     }
     fn state(&self) -> StateDir {
         let state = StateDir::at(self.0.join("td-agent"));
         state.ensure().unwrap();
         state
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -976,6 +965,39 @@ fn ask(peer: &td_agent::peer::Peer, request: &Request) {
     let shown = SHOWN.with(|shown| shown.borrow().clone());
     let showing = shown.map_or(Showing::Nothing, Showing::Conversation);
     assert!(peer.send(td_agent::window_wire::encode_asked(&showing, request)));
+}
+
+#[test]
+fn desktop_history_reopens_in_a_window_and_rejects_an_oversized_question() {
+    let scratch = Scratch::new("desktop-log");
+    let state = scratch.state();
+    let id = Id::random().unwrap();
+    let (mut log, _) =
+        Conversation::open(&state, &id, Some(Role::Desktop), Duration::ZERO).unwrap();
+    log.append(Kind::User {
+        delivery: "one".into(),
+        text: "hello".into(),
+        pictures: Vec::new(),
+    })
+    .unwrap();
+    log.sync().unwrap();
+    drop(log);
+    let (_child, window) = attach(&scratch);
+    let told = told_until(&window, |v| matches!(v, View::Replay(..)));
+    assert!(
+        matches!(told.first(), Some(View::Opened(book)) if book.active()==Some(&id) && book.rows()[0].desktop && book.directory().is_empty())
+    );
+    assert!(
+        matches!(told.last(),Some(View::Replay(Some(of),_,events,_)) if of == &id && matches!(&events[0].kind,Kind::User{text,..} if text=="hello"))
+    );
+    SHOWN.with(|shown| *shown.borrow_mut() = Some(id));
+    ask(&window, &Request::Send("a".repeat(257), Vec::new()));
+    let told = told_until(&window, |v| matches!(v, View::GiveBack(..)));
+    assert!(
+        matches!(told.last(),Some(View::GiveBack(text,_,reason)) if text.len()==257 && reason.contains("256"))
+    );
+    let log = std::fs::read_to_string(state.root().join("serve.log")).unwrap();
+    assert!(!log.contains(&"a".repeat(257)));
 }
 
 /// A window at the far end of `td-agent attach` is told all there is, starts a

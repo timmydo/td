@@ -1521,6 +1521,18 @@ impl App {
                 8,
             ))?,
         }
+        if row.is_some_and(|r| r.desktop) {
+            let model = if self.desktop_model.is_empty() {
+                &self.default_model
+            } else {
+                &self.desktop_model
+            };
+            emit(StatusPart::plain(
+                format_args!("Desktop · Enter sends to the desktop prompt"),
+                1,
+            ))?;
+            return emit(StatusPart::plain(format_args!("{model}"), 3));
+        }
         if !card.is_empty() {
             emit(StatusPart::plain(format_args!("{card}"), 9))?;
         }
@@ -3013,8 +3025,8 @@ impl App {
             } => {
                 let header = match (role, &status) {
                     (Role::Orchestrator, _) => "the orchestrator".to_string(),
-                    (Role::Conversation, None) => format!("conversation {}", self.named(&from)),
-                    (Role::Conversation, Some(status)) => {
+                    (Role::Conversation | Role::Desktop, None) => format!("conversation {}", self.named(&from)),
+                    (Role::Conversation | Role::Desktop, Some(status)) => {
                         format!("report ({status}) from {}", self.named(&from))
                     }
                 };
@@ -7808,6 +7820,7 @@ pub mod tests {
             paused: false,
             workspace: None,
             unconfined: false,
+            desktop: false,
             archived: false,
         }
     }
@@ -13606,6 +13619,7 @@ pub mod tests {
             paused: false,
             workspace: Some(Workspace::Scratch),
             unconfined: true,
+            desktop: false,
             archived: false,
         });
         app.set_active(id(7));

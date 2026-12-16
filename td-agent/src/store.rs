@@ -57,13 +57,14 @@ pub const LOCK_WAIT: Duration = Duration::from_secs(3);
 pub const MAX_TITLE: usize = 80;
 
 /// What a conversation was created as. Every conversation td-agent makes
-/// now is a `Conversation`; an `Orchestrator`, which td-agent once made at
+/// now is a `Conversation` or a compositor-backed `Desktop`; an `Orchestrator`, which td-agent once made at
 /// startup, is read from an older state directory and is an ordinary
 /// conversation like any other (DESIGN.md §3).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
     Orchestrator,
     Conversation,
+    Desktop,
 }
 
 impl Role {
@@ -71,12 +72,14 @@ impl Role {
         match self {
             Self::Orchestrator => "orchestrator",
             Self::Conversation => "conversation",
+            Self::Desktop => "desktop",
         }
     }
     pub fn parse(word: &str) -> Option<Self> {
         match word {
             "orchestrator" => Some(Self::Orchestrator),
             "conversation" => Some(Self::Conversation),
+            "desktop" => Some(Self::Desktop),
             _ => None,
         }
     }
@@ -85,6 +88,7 @@ impl Role {
         match self {
             Self::Orchestrator => "Orchestrator",
             Self::Conversation => "New conversation",
+            Self::Desktop => "▣ Desktop",
         }
     }
 }
@@ -101,7 +105,10 @@ impl Id {
     fn valid(text: &str) -> bool {
         text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }
-    fn parse_in(admission: &td_alloc::Alloc, text: &str) -> Result<Option<Self>, td_alloc::Error> {
+    pub(crate) fn parse_in(
+        admission: &td_alloc::Alloc,
+        text: &str,
+    ) -> Result<Option<Self>, td_alloc::Error> {
         Self::valid(text)
             .then(|| td_alloc::string_in(admission, text).map(Self))
             .transpose()
@@ -617,6 +624,10 @@ impl StateDir {
             id => Some(crate::config::model_id("model", id.strip_prefix(' ')?).ok()?),
         };
         Some((model, over))
+    }
+
+    pub(crate) fn desktop(&self, id: &Id) -> Result<bool, String> {
+        read_meta(&self.conversation(id)).map(|meta| meta.id == *id && meta.role == Role::Desktop)
     }
 
     pub fn desktop_model(&self) -> Option<String> {
@@ -2730,7 +2741,12 @@ impl Conversation {
                 // rewritten; a later prefix is a log event.
                 create_file(
                     &dir.join("prefix"),
-                    crate::prompt::prefix(meta.created).as_bytes(),
+                    if role == Role::Desktop {
+                        std::borrow::Cow::Borrowed(crate::screen::INSTRUCTION)
+                    } else {
+                        std::borrow::Cow::Owned(crate::prompt::prefix(meta.created))
+                    }
+                    .as_bytes(),
                 )?;
                 create_file(&dir.join("log"), b"")?;
                 replace(&dir, "meta", meta.to_json().to_string().as_bytes())?;

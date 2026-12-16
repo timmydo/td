@@ -741,8 +741,8 @@ Distinguish a prompt waiting for collection from work in progress.
 Report an unclaimed timeout separately unless the task itself expired.
 Tab or the opening shortcut pauses input capture and shrinks the prompt
 to a status badge. The same shortcut resumes. Pausing cancels pending work. Ctrl+C copies the answer into the host's text selection.
-Escape ends the session, including its last three successful text
-exchanges. A viewer attaching clears a paused local session.
+Escape ends the session and clears the three exchanges in memory.
+The td-agent conversation survives. A viewer attaching clears a paused local session.
 
 Super+A starts a microphone clip on opening an empty local prompt.
 Label a remote destination and center the TD-AGENT heading. Show the
@@ -765,7 +765,7 @@ eight caption requests. Append each confirmed segment and replace only
 its unfinished suffix during streaming. A request expires in ten seconds. A provider failure stops
 further caption requests for the clip. Use the normal wake,
 claim and liveness protocol. An empty 256-byte question precedes only
-the length and PCM. Keep captions in the recording card alone. Dropping
+the length and PCM. Show live updates on the recording card. Dropping
 the recording or submitting revokes the caption serial. Check the result on status ticks.
 The worker uses the separate
 compositor connection in applications/audio.md, “Desktop voice prompts”.
@@ -774,7 +774,9 @@ with its own serial and a 45 second deadline. Only a successful final
 transcript that fits a typed question can start a task. Recheck the
 destination. Send text through the usual local or viewer path.
 In direct mode the model receives the original audio at each step. A spoken
-question leaves only a generic voice marker and answer in history.
+question uses the displayed caption in saved history, falling back to
+`[Voice request]` if absent. The rolling three-turn context also uses
+the marker if the caption exceeds 256 bytes.
 
 When the focused tile identifies as td-desktop, require a viewer
 connection registered through agent-picture opcode 10. If unavailable,
@@ -782,8 +784,9 @@ show a notice with no editor. Escape, Tab or Super+A closes it so the
 next prompt can check the destination afresh. Match the connection's kernel
 peer to the human Wayland client by process ID and pinned proc directory
 inode. Check the same focus, surface generation and app ID at delivery.
-Write one mode byte (1 for audio, 2 for text), a big-endian u32 byte
-length and that many bytes to the viewer. It registers again for the
+Write one mode byte (1 for audio, 2 for text, 3 for audio with a
+caption), a big-endian u32 byte length and that many bytes to the viewer.
+Mode 3 prepends the 512 zero-padded caption bytes to the PCM. It registers again for the
 next prompt. The app ID is a claim. A human process can present its own viewer
 and receive requests directed there. The remote seat accepts
 the bounded request on its ordinary desktop connection and never opens a
@@ -832,7 +835,8 @@ single listed digit, a key gesture below or an application request.
 Discard any other reply. Consume the request before dispatch so
 duplicate or late completions cannot repeat it. Streamed updates,
 errors and ordinary answers never trigger actions. Action replies
-stay out of the clipboard and conversation history.
+stay out of the clipboard and model history. Keep the final status
+in the td-agent window.
 
 An action alone ends the task. A `MORE ` prefix on an action
 requests another decision after successful dispatch, including
@@ -948,12 +952,31 @@ named app plans are eligible. LOOK counts against the round limit.
 Opcode 4 with that number checks
 that the collected request is still active before dispatch, returning
 one byte, 1 or 0. Opcode 3 takes the number and 512 zero-padded answer
-bytes. Opcode 6 carries a failure in that format and leaves history
-unchanged. Only a matching live prompt accepts a reply. Processing the model
+bytes. Opcode 6 carries a failure in that format and leaves the model
+history unchanged. Only a matching live prompt accepts a reply. Processing the model
 request belongs to td-agent (its DESIGN.md, "Desktop questions").
 Opcode 7 takes the same fields as a reply. It previews text
 without committing history, acting or enabling copy. It returns the same liveness
 byte as opcode 4. Closing the session rejects later previews.
+
+Opcodes 12 and 13 take a 32-byte lowercase hexadecimal conversation ID.
+With 12 the broker proposes a fresh ID and waits on the socket for the
+current task's final answer or status. Reply immediately with 1 to
+accept a subscriber or 0 to decline. Keep one subscriber for all
+rounds. On completion write a flags byte (bit 0 creates a log, bit 1
+marks a successful answer), the established or proposed ID and two
+512-byte zero-padded fields for question and answer. Drop the socket on
+cancellation. Captions alone have no subscriber.
+
+Opcode 13 resumes a saved conversation from the full td-agent window.
+Any process with the primary human's authority can submit a desktop
+task this way. After the ID send a 256-byte question and three prior
+pairs in opcode 9 format. Return 1 on submission, 0 on refusal.
+Check the ordinary seat and avoid replacing a different prompt or
+pending input. The local input adapter notices an open card before
+routing the next event. On the remote seat use F7's input handoff
+including any held Enter. A refused send restores the previous card.
+Each turn begins without a picture.
 
 The viewer uses F7 and a separate prompt on the remote seat. A local
 prompt and viewer attachment exclude each other. The viewer prompt

@@ -660,6 +660,9 @@ pub fn serve_in(
         (None, None, false) => Conversation::open(state, id, None, LOCK_WAIT)?,
         (None, Some(_), _) => return Err("a workspace is given only to a new conversation".into()),
     };
+    if conversation.meta().role == Role::Desktop {
+        return Err(String::new());
+    }
     if conversation.meta().workspace.is_some() {
         if let Err(e) = crate::workspace::clear_specs(state, id) {
             logged!("td-agent: conversation {id}: {e}");
