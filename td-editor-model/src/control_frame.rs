@@ -1,11 +1,11 @@
 //! Native input/redraw generations and immutable submitted/callback snapshots.
 
 use crate::{Error, Result};
-use td_ui::editor::Controller;
-use td_ui::editor_render::Geometry;
+use td_widgets::editor::Controller;
+use td_widgets::editor_render::Geometry;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Stamp {
+pub struct Stamp {
     generation: u64,
     controller: u64,
     tab: u64,
@@ -14,13 +14,25 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
-    pub(crate) fn generation(self) -> u64 {
+    pub fn generation(self) -> u64 {
         self.generation
     }
 }
 
-impl std::fmt::Display for Stamp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+/// An absent wire value is a single dash.
+pub struct Optional<T>(pub Option<T>);
+
+impl<T: core::fmt::Display> core::fmt::Display for Optional<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match &self.0 {
+            Some(value) => value.fmt(f),
+            None => f.write_str("-"),
+        }
+    }
+}
+
+impl core::fmt::Display for Stamp {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let (width, height) = self.geometry.dimensions();
         write!(
             f,
@@ -34,7 +46,7 @@ impl std::fmt::Display for Stamp {
     }
 }
 
-pub(crate) struct Frames {
+pub struct Frames {
     requested: Option<u64>,
     input: Option<u64>,
     submitted: Option<Stamp>,
@@ -44,23 +56,28 @@ pub(crate) struct Frames {
 
 impl Default for Frames {
     fn default() -> Self {
+        Self::new(core::num::NonZeroU64::MIN)
+    }
+}
+
+impl Frames {
+    /// Start both fences at the same nonzero generation before the first draw.
+    pub fn new(initial: core::num::NonZeroU64) -> Self {
         Self {
-            requested: Some(1),
-            input: Some(1),
+            requested: Some(initial.get()),
+            input: Some(initial.get()),
             submitted: None,
             completed: None,
             dirty: true,
         }
     }
-}
 
-impl Frames {
-    pub(crate) fn is_dirty(&self) -> bool {
+    pub fn is_dirty(&self) -> bool {
         self.dirty
     }
 
     /// Overflow poisons the window; the adapter must exit, never wrap a fence.
-    pub(crate) fn invalidate(&mut self, changed: bool) {
+    pub fn invalidate(&mut self, changed: bool) {
         if changed {
             self.input = self.input.and_then(|n| n.checked_add(1));
         }
@@ -68,7 +85,7 @@ impl Frames {
     }
 
     /// Only the controller's clock-only caret transition may skip input fencing.
-    pub(crate) fn invalidate_caret(&mut self, changed: bool) {
+    pub fn invalidate_caret(&mut self, changed: bool) {
         if changed {
             self.requested = self.requested.and_then(|n| n.checked_add(1));
             self.dirty = true;
@@ -76,17 +93,17 @@ impl Frames {
     }
 
     /// Either counter's exhaustion stops input and presentation progress.
-    pub(crate) fn generation(&self) -> Result<u64> {
+    pub fn generation(&self) -> Result<u64> {
         self.input.ok_or(Error::Exhausted)?;
         self.requested.ok_or(Error::Exhausted)
     }
 
-    pub(crate) fn input_generation(&self) -> Result<u64> {
+    pub fn input_generation(&self) -> Result<u64> {
         self.requested.ok_or(Error::Exhausted)?;
         self.input.ok_or(Error::Exhausted)
     }
 
-    pub(crate) fn capture(&self, ui: &Controller) -> Result<Stamp> {
+    pub fn capture(&self, ui: &Controller) -> Result<Stamp> {
         let generation = self.generation()?;
         let tab = ui.editor().active().unwrap_or(0);
         let revision = if tab == 0 {
@@ -103,7 +120,7 @@ impl Frames {
         })
     }
 
-    pub(crate) fn submit(&mut self, stamp: Stamp) -> Result<()> {
+    pub fn submit(&mut self, stamp: Stamp) -> Result<()> {
         if stamp.generation() != self.generation()? {
             return Err(Error::StaleRevision);
         }
@@ -113,21 +130,20 @@ impl Frames {
     }
 
     /// Called only for the outstanding main-surface callback, not a release.
-    pub(crate) fn complete(&mut self) -> Result<()> {
+    pub fn complete(&mut self) -> Result<()> {
         self.generation()?;
         self.completed = Some(self.submitted.ok_or(Error::Protocol)?);
         Ok(())
     }
 
-    pub(crate) fn wait(&self, target: u64) -> Result<Option<Stamp>> {
+    pub fn wait(&self, target: u64) -> Result<Option<Stamp>> {
         if target == 0 || target > self.generation()? {
             return Err(Error::InvalidArgument);
         }
         Ok(self.completed.filter(|stamp| stamp.generation >= target))
     }
 
-    pub(crate) fn write_fields(&self, fields: &mut crate::control::Reply<'_>) -> Result<()> {
-        use crate::control::Optional;
+    pub fn write_fields(&self, fields: &mut td_widgets::control::Reply<'_>) -> Result<()> {
         write!(
             fields,
             "input-generation={}\twindow-generation={}\tframe-submitted={}\tframe-completed={}",
@@ -140,22 +156,10 @@ impl Frames {
     }
 
     #[cfg(test)]
-    pub(crate) fn fields(&self) -> Result<String> {
+    pub fn fields(&self) -> Result<String> {
         let mut out = String::new();
-        self.write_fields(&mut crate::control::Reply::new(&mut out))?;
+        self.write_fields(&mut td_widgets::control::Reply::new(&mut out))?;
         Ok(out)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clear_damage_for_test(&mut self) {
-        // Arrange a clean flag without inventing a Wayland commit.
-        self.dirty = false;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn exhaust_for_test(&mut self) {
-        self.requested = Some(u64::MAX);
-        self.invalidate(true);
     }
 }
 
@@ -163,8 +167,8 @@ impl Frames {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use td_ui::editor::Event;
-    use td_ui::editor_model::Command;
+    use td_widgets::editor::Event;
+    use td_widgets::editor_model::Command;
 
     #[test]
     fn callbacks_retain_rendered_revision_not_the_newer_controller() {

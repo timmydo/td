@@ -40,7 +40,6 @@ fn source_inventory_and_allowances_are_closed() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let expected: BTreeSet<_> = [
         "control.rs",
-        "control_frame.rs",
         "control_jobs.rs",
         "directory.rs",
         "files.rs",
@@ -65,6 +64,7 @@ fn source_inventory_and_allowances_are_closed() {
         &root.join("../td-editor-model"),
         [
             "command.rs",
+            "control_frame.rs",
             "lib.rs",
             "menu.rs",
             "number.rs",
@@ -153,6 +153,9 @@ fn check_inventory(root: &Path, expected: BTreeSet<String>, model: bool) {
         }
         assert!(
             toolkit == 0
+                || (model
+                    && name == "control_frame.rs"
+                    && toolkit == text.matches("td_widgets::control::").count())
                 || matches!(
                     name.as_str(),
                     "wayland.rs"

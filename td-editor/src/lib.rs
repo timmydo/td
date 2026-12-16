@@ -8,7 +8,7 @@
 pub use td_ui::editor_error::{Error, Result};
 
 pub mod control;
-mod control_frame;
+use td_editor_model::control_frame;
 mod control_jobs;
 mod directory;
 pub mod files;

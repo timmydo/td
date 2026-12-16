@@ -5261,6 +5261,11 @@ pub fn file_window(options: FileWindowOptions) -> io::Result<()> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
+    fn frames_fields(value: &crate::control_frame::Frames) -> crate::Result<String> {
+        let mut out = String::new();
+        value.write_fields(&mut crate::control::Reply::new(&mut out))?;
+        Ok(out)
+    }
     trait SelectMenuRow {
         fn select(&mut self, index: usize);
     }
@@ -7895,7 +7900,7 @@ mod tests {
                 _ => w.control_input_error = Some("transport".into()),
             }
             let request = prompt_answer_request(&w, K::FindForward, A::Cancel);
-            let before = w.frames.fields().unwrap();
+            let before = frames_fields(&w.frames).unwrap();
             let response = w.control_response(&request);
             let code = if blocker == "counter" {
                 "exhausted"
@@ -7906,7 +7911,7 @@ mod tests {
                 response.contains(&format!("\terror\t{code}\t")),
                 "{blocker}: {response}"
             );
-            assert_eq!(w.frames.fields().unwrap(), before);
+            assert_eq!(frames_fields(&w.frames).unwrap(), before);
             assert!(w.search.is_some());
         }
     }
@@ -7947,12 +7952,12 @@ mod tests {
     fn prompt_snapshot(w: &mut Window) -> String {
         let query = crate::control::Request::parse(b"1\t33\tprompt-state").unwrap();
         let before = crate::control::state(&w.ui).unwrap();
-        let frames = w.frames.fields().unwrap();
+        let frames = frames_fields(&w.frames).unwrap();
         let notice = w.notice.clone();
         let answer = w.control_response(&query);
         assert!(answer.starts_with("1\t33\tok\t"), "{answer}");
         assert_eq!(crate::control::state(&w.ui).unwrap(), before);
-        assert_eq!(w.frames.fields().unwrap(), frames);
+        assert_eq!(frames_fields(&w.frames).unwrap(), frames);
         assert_eq!(w.notice, notice);
         answer
     }
@@ -7960,13 +7965,13 @@ mod tests {
     fn clipboard_snapshot(w: &mut Window) -> String {
         let query = crate::control::Request::parse(b"1\t33\tclipboard-state").unwrap();
         let before = crate::control::state(&w.ui).unwrap();
-        let frames = w.frames.fields().unwrap();
+        let frames = frames_fields(&w.frames).unwrap();
         let notice = w.notice.clone();
         let clock = w.clock;
         let answer = w.control_response(&query);
         assert!(answer.starts_with("1\t33\tok\t"), "{answer}");
         assert_eq!(crate::control::state(&w.ui).unwrap(), before);
-        assert_eq!(w.frames.fields().unwrap(), frames);
+        assert_eq!(frames_fields(&w.frames).unwrap(), frames);
         assert_eq!(w.notice, notice);
         assert_eq!(w.clock, clock);
         answer
@@ -8060,7 +8065,7 @@ mod tests {
         w.client.input_mut().key(106, true).unwrap();
         w.client.arm(106, w.clock);
         w.clock = 5000;
-        w.frames.clear_damage_for_test();
+        w.frames.submit(w.frames.capture(&w.ui).unwrap()).unwrap();
         assert!(clipboard_snapshot(&mut w).ends_with("\tincoming=1\toutgoing=0"));
         assert!(w.client.repeat(w.clock).unwrap().is_some());
         assert!(!w.frames.is_dirty());
@@ -8076,7 +8081,8 @@ mod tests {
             let (mut w, _peer) = file_dialog_fixture();
             let query = crate::control::Request::parse(b"1\t33\tclipboard-state").unwrap();
             if exhausted {
-                w.frames.exhaust_for_test();
+                w.frames = crate::control_frame::Frames::new(core::num::NonZeroU64::MAX);
+                w.frames.invalidate(true);
             } else {
                 w.control_input_error = Some("transport".into());
             }
@@ -8312,9 +8318,9 @@ mod tests {
         assert!(w.client.repeat(w.clock + 1000).unwrap().is_some());
         let query = crate::control::Request::parse(b"1\t33\tprompt-state").unwrap();
         w.notice = Some("x".repeat(crate::control::PROMPT_BYTES + 1).into());
-        let frames = w.frames.fields().unwrap();
+        let frames = frames_fields(&w.frames).unwrap();
         assert!(w.control_response(&query).contains("\terror\tlimit\t"));
-        assert_eq!(w.frames.fields().unwrap(), frames);
+        assert_eq!(frames_fields(&w.frames).unwrap(), frames);
         assert!(w.clipboard.incoming.is_some());
         assert_eq!(
             w.notice.as_ref().unwrap().len(),
@@ -9579,7 +9585,8 @@ mod tests {
         w.chord("Escape", false).unwrap();
         assert!(w.search.is_none());
         // Poison the last group after the controller and native fields fit.
-        w.frames.exhaust_for_test();
+        w.frames = crate::control_frame::Frames::new(core::num::NonZeroU64::MAX);
+        w.frames.invalidate(true);
         let storage = String::with_capacity(response.len() + 1024);
         let ptr = storage.as_ptr();
         let refused = query.answer(storage, |out| w.native_state(out));
@@ -13190,7 +13197,8 @@ mod tests {
         let _client = control_client(&path, format!("1\t1\twait-frame\t{target}").as_bytes());
         hold_frame_waits(&mut w, &peer, 1);
         let before = crate::control::state(&w.ui).unwrap();
-        w.frames.exhaust_for_test(); // Exercise window wiring at the counter boundary.
+        w.frames = crate::control_frame::Frames::new(core::num::NonZeroU64::MAX);
+        w.frames.invalidate(true); // Exercise window wiring at the counter boundary.
         assert_eq!(w.draw(), Err("exhausted".into())); // Unconfigured: no capture fallback.
         let edit = crate::control::Request::parse(b"1\t2\tinsert\t1\t0\t0\t0\t61").unwrap();
         assert!(w.control_response(&edit).contains("\terror\texhausted\t"));
@@ -13676,7 +13684,7 @@ mod tests {
         std::fs::write(&path, b"disk").unwrap();
         w.files.as_mut().unwrap().open(path).unwrap();
         w.open_menu(Group::Format).unwrap();
-        w.frames.clear_damage_for_test();
+        w.frames.submit(w.frames.capture(&w.ui).unwrap()).unwrap();
         finish_file(&mut w);
         assert!(w.menu.is_none());
         assert!(w.frames.is_dirty());
@@ -13712,7 +13720,7 @@ mod tests {
     fn keymap_replacement_dismisses_menus_and_repaints() {
         let (mut w, peer) = file_dialog_fixture();
         w.open_menu(crate::menu::Group::Edit).unwrap();
-        w.frames.clear_damage_for_test();
+        w.frames.submit(w.frames.capture(&w.ui).unwrap()).unwrap();
         let device = w.client.keyboard().unwrap();
         send_map(&mut w, &peer, device, &map_file());
         assert!(w.menu.is_none());
@@ -13771,10 +13779,10 @@ mod tests {
         assert!(w.menu.is_some());
         assert_eq!(w.ui.tab_view(tab).unwrap(), before);
         assert!(w.pointer.wheel_target.is_none());
-        w.frames.clear_damage_for_test();
+        w.frames.submit(w.frames.capture(&w.ui).unwrap()).unwrap();
         w.event(message(pointer, 1, &[20, SURFACE])).unwrap();
         assert!(w.menu.is_none() && w.frames.is_dirty());
-        w.frames.clear_damage_for_test();
+        w.frames.submit(w.frames.capture(&w.ui).unwrap()).unwrap();
         w.event(message(pointer, 1, &[21, SURFACE])).unwrap();
         assert!(!w.frames.is_dirty());
     }

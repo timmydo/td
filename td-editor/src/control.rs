@@ -1121,17 +1121,7 @@ impl std::fmt::Display for EntryPath<'_> {
     }
 }
 
-/// An absent wire value is a single dash.
-pub(crate) struct Optional<T>(pub Option<T>);
-
-impl<T: std::fmt::Display> std::fmt::Display for Optional<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.0 {
-            Some(value) => value.fmt(f),
-            None => f.write_str("-"),
-        }
-    }
-}
+pub(crate) use td_editor_model::control_frame::Optional;
 
 pub(crate) fn write_state(ui: &Controller, out: &mut Reply<'_>) -> Result<()> {
     write!(
