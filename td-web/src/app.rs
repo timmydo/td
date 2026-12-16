@@ -2856,9 +2856,6 @@ impl App {
     /// laid for now, and again by `rechoose` for another (DESIGN.md §10,
     /// "Subresources").
     fn start_pictures(&mut self) {
-        if self.current.doc.script.is_some() {
-            return;
-        }
         let Some(url) = self.current.doc.url.as_ref() else {
             return;
         };
@@ -2872,7 +2869,23 @@ impl App {
         let environment =
             td_page::sheets::environment(want.width, want.height, u32::from(want.scale));
         // Background pictures only where the page's styles name a URL.
-        let backgrounds = td_page::sheets::names_url(&page.tree, page.sheets.as_deref());
+        let access = if let Some(script) = &self.current.doc.script {
+            if page.tree.pictures().iter().all(|&id| page.tree.drawing(id)) {
+                return;
+            }
+            let Some(access) = script
+                .images
+                .as_ref()
+                .and_then(crate::subresource::assets::Limit::revision)
+            else {
+                return;
+            };
+            Some(access)
+        } else {
+            None
+        };
+        let backgrounds =
+            access.is_none() && td_page::sheets::names_url(&page.tree, page.sheets.as_deref());
         // Refused for memory, the pictures keep their placeholders.
         if let Ok(pictures) = Pictures::new_with(
             &page.tree,
@@ -2882,6 +2895,7 @@ impl App {
             self.fit_work,
             &environment,
             backgrounds,
+            access,
         ) {
             self.current.pictures = pictures;
         }
@@ -2895,6 +2909,9 @@ impl App {
     /// The background pictures the layout shown names, wanted (DESIGN.md
     /// §10, "Background pictures").
     fn gather_backgrounds(&mut self) {
+        if self.current.doc.script.is_some() {
+            return;
+        }
         let base = self.base();
         let (Some(pictures), Some(page), Some(base)) = (
             self.current.pictures.as_mut(),
@@ -2930,6 +2947,9 @@ impl App {
     /// laid at most once every `PICTURE_SETTLE`, never while a relayout
     /// runs, so a long relayout is not cancelled by each settle.
     fn pictures(&mut self) {
+        if self.current.task.is_some() {
+            return;
+        }
         let now = self.clock.now();
         let Some(pictures) = self.current.pictures.as_mut() else {
             return;
@@ -2995,7 +3015,7 @@ impl App {
     /// navigation is out; and those come laid by one relayout once
     /// `FONT_SETTLE` has passed, never while a relayout runs.
     fn fonts(&mut self) {
-        if self.current.doc.script.is_some() {
+        if self.current.task.is_some() {
             return;
         }
         let now = self.clock.now();
@@ -3036,14 +3056,18 @@ impl App {
     /// once a layout is shown: a page laid without them, a text page or
     /// one wanting none has none.
     fn start_fonts(&mut self) {
-        let base = self.base();
         let Some(page) = self.current.doc.page() else {
             return;
         };
         let Some(laid) = page.laid.as_ref() else {
             return;
         };
+        if self.current.doc.script.is_some() && !laid.styled().own && page.rung == Rung::Own {
+            // F9 can restore author styles after a sheet edit.
+            return;
+        }
         self.current.fonts_asked = true;
+        let base = self.base();
         let (Some(url), Some(base)) = (self.current.doc.url.as_ref(), base) else {
             return;
         };
@@ -3051,6 +3075,18 @@ impl App {
             return;
         }
         // Refused for memory, the page keeps td's faces.
+        let access = if let Some(script) = &self.current.doc.script {
+            let Some(access) = script
+                .fonts
+                .as_ref()
+                .and_then(crate::subresource::assets::Limit::revision)
+            else {
+                return;
+            };
+            Some(access)
+        } else {
+            None
+        };
         if let Ok(Some(fonts)) = Fonts::new(
             laid.styled(),
             page.sheets.as_deref(),
@@ -3058,6 +3094,7 @@ impl App {
             &base,
             &page.budget,
             td_page::memory::FONTS,
+            access,
         ) {
             self.current.fonts = Some(fonts);
         }
@@ -4005,6 +4042,9 @@ impl App {
                     pictures.looked(laid);
                 }
                 self.gather_backgrounds();
+                if self.current.doc.script.is_some() && !self.current.fonts_asked {
+                    self.fonts();
+                }
                 if same && self.current.view.hits.is_some() && !self.current.find_refused {
                     self.remark();
                 }

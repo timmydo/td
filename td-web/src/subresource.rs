@@ -21,6 +21,7 @@ use td_page::gather::{self, Refused, Sheets};
 use td_page::sheets::SheetBase;
 use td_url::{Reference, Url};
 
+pub mod assets;
 pub mod request;
 mod scripts;
 pub(crate) use scripts::MAX_SOURCES;
@@ -276,29 +277,34 @@ pub(crate) fn acceptable(loaded: &Loaded) -> bool {
 }
 
 fn complete_css(loaded: &Loaded) -> bool {
+    complete(loaded, &["text/css"])
+}
+
+pub fn complete(loaded: &Loaded, accepted: &[&str]) -> bool {
     let reply = &loaded.reply;
     if reply.status != 200 {
         return false;
     }
-    let mut css = false;
+    let mut found = false;
     for (name, value) in &reply.headers {
         if name.eq_ignore_ascii_case("content-range") {
             return false;
         }
         if name.eq_ignore_ascii_case("content-type") {
-            if css
+            if found
                 || value.contains(',')
-                || !value
-                    .split(';')
-                    .next()
-                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/css"))
+                || !value.split(';').next().is_some_and(|s| {
+                    accepted
+                        .iter()
+                        .any(|kind| s.trim_matches([' ', '\t']).eq_ignore_ascii_case(kind))
+                })
             {
                 return false;
             }
-            css = true;
+            found = true;
         }
     }
-    css
+    found
 }
 
 /// What a sheet's fetch thread is given: where it is fetched from, its

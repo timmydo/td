@@ -364,6 +364,7 @@ pub enum Failure {
 /// sheet another site's sheet imports, or a picture a foreign sheet
 /// names), nor once `stopped` says so. A hop `screen` blocks is not
 /// asked (DESIGN.md, "Blocking").
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn subresource(
     screen: &Screen<'_>,

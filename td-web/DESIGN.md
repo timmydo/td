@@ -2050,8 +2050,30 @@ sheet inputs remain unchanged (`Sheets::same_sources`). A change
 to the list or those inputs drops the collected set for the rest
 of the document's lifetime. Suppressing author styles with F9 keeps
 an unchanged set across edits. Embedded styles still update. There are
-no further sheet requests and no font or picture requests, even after
-the script stops.
+no further sheet requests.
+
+The first displayed snapshot may load raster img elements including
+srcset and picture candidates, and page fonts. Every request must
+pass the connection and resource checks in td-js-web/DESIGN.md,
+"Policy-aware admission". Fonts declared in inline CSS require no
+effective stylesheet directive. Each hop stays on the HTTPS origin
+under the same public reach, list blocking and cookie rules as sheets.
+The usual picture and font waits, slots, byte budgets, decoding and
+settlement rules apply. Require status 200, no Content-Range, and
+one explicit supported raster or font type. Skip data URLs, inline
+drawings and CSS backgrounds. Stop new attempts and redirect hops
+when the script stops.
+
+Settled images with unchanged inputs and fonts with unchanged sheet
+sources remain available across tasks. A task uses these resources
+for both private measurements and publication. The window waits for
+the task before consuming new answers. On publication, changed image
+inputs (`Tree::same_images`) or changed sheet sources retire their
+respective sets before collecting new ones. This cancels outstanding
+requests and isolates their late answers. A new base affects both.
+Each document may collect up to eight sets per kind, with at most
+64 image and 16 font fetch attempts in total across the sets,
+including retries. A refused set leaves placeholders or system fonts.
 
 Element geometry reads (td-js-web/DESIGN.md, "Synchronous
 measurements") run on the render thread. The host lays out a private
@@ -3746,18 +3768,15 @@ sent and kept; one whose sheet is foreign, as §6 "Cookies" has it
 (had from another site at any redirect hop, or imported at any depth
 by a sheet that was, a `data:` one included), sends and keeps none, as
 that sheet's own imports do; a `style` element's fonts are the page's
-own. CSS Fonts 4 fetches a font in CORS mode, so a browser draws
-another origin's font only when it answers with
-`Access-Control-Allow-Origin`; td-web asks no CORS and draws such a
-font all the same. CORS keeps a page's script from reading another
-origin's bytes. Only unscripted pages fetch fonts, and nothing of a
-font reaches a page but the glyphs drawn on the window, so a page
-learns nothing it could not by naming the font's URL in an `img`. Its
-cost is that a site's fonts withheld from other origins by CORS are
-drawn for them here, where browsers draw a fallback. To come with
-script: a page script is on for fetches its fonts in CORS mode,
-credentials its own origin's alone, as CSS Fonts 4 has it
-(td-js/DESIGN.md, "Fetch"). Fonts take the slots
+own. Unscripted pages can draw another origin's font without CORS.
+Only the glyphs reach the window. This may display a face where
+browsers enforcing CORS draw a fallback. Scripted pages can measure
+glyphs and load fonts only from the document's HTTPS origin under
+the stricter response and request rules in "Page scripts". This
+implements the same-origin part of CSS Fonts 4's CORS mode with
+same-origin credentials (td-js/DESIGN.md, "Fetch"). A different
+origin's source is skipped even if it could grant access.
+Fonts take the slots
 pictures take, within `PICTURE_SLOTS` ("Slots"), and are asked only
 while no navigation is out. A font's thread hands a
 `2xx` body to the render thread (`Renderer::font`), which decodes it
@@ -5292,7 +5311,8 @@ fetches as a picture ("Background pictures"), and from an
 sheet index (td-css/DESIGN.md, "Font faces") and td-web fetches as
 "Web fonts" says: with no CORS while no script runs, since no font's
 bytes are readable by a page and only its glyphs are drawn, and in
-CORS mode when scripted pages gain fonts (td-js/DESIGN.md, "Fetch"). td-css skips the
+same-origin HTTPS requests alone on scripted pages
+(td-js/DESIGN.md, "Fetch"). td-css skips the
 other properties that would hold one (a cursor, a list-style image);
 a custom property keeps a `url()` among its tokens, and nothing
 fetches it but a background image it is substituted into. While no

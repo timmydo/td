@@ -211,6 +211,7 @@ impl App {
         let Some(task) = script.dispatch(
             &self.renderer,
             page,
+            (self.current.pictures.as_ref(), self.current.fonts.as_ref()),
             self.want(),
             self.current.view.frame(&self.pane()).scroll(),
             Event::Click(click.target),
@@ -359,7 +360,14 @@ impl App {
             _ => Origin::Background(follow),
         };
         let scroll = self.current.view.frame(&self.pane()).scroll();
-        if let Some(task) = script.dispatch(&self.renderer, page, self.want(), scroll, event) {
+        if let Some(task) = script.dispatch(
+            &self.renderer,
+            page,
+            (self.current.pictures.as_ref(), self.current.fonts.as_ref()),
+            self.want(),
+            scroll,
+            event,
+        ) {
             if let Some(relayout) = self.current.relayout.take() {
                 self.cancel_relayout(relayout);
                 self.current.again = true;
@@ -387,6 +395,8 @@ impl App {
         };
         let Ok(Update {
             page,
+            images_changed,
+            sheets_changed,
             prevented,
             next,
             request,
@@ -430,11 +440,25 @@ impl App {
             Origin::Background(queued) => (queued.click, Some(queued.keys), queued.commit),
         };
         let safe = page.is_none_or(|page| {
-            self.publish(
+            if images_changed {
+                self.let_go_pictures();
+            }
+            if sheets_changed {
+                self.let_go_fonts();
+                self.current.fonts_asked = false;
+            }
+            let safe = self.publish(
                 page,
                 click.as_ref().map_or(&Action::Plain, |c| &c.action),
                 background,
-            )
+            );
+            if images_changed {
+                self.start_pictures();
+            } else {
+                // A task can supersede a resize before its layout arrives.
+                self.rechoose();
+            }
+            safe
         });
         if !safe && background {
             if let Some(c) = click.as_mut() {

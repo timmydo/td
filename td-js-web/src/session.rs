@@ -48,6 +48,8 @@ pub struct Prepared {
     strings: bool,
     connect: bool,
     styles: bool,
+    images: bool,
+    fonts: bool,
     inline_imports: bool,
 }
 
@@ -56,6 +58,16 @@ impl Prepared {
     /// document's HTTPS origin. The host must check every hop.
     pub fn stylesheet_requests(&self) -> bool {
         self.connect && self.styles
+    }
+
+    /// Whether the host may load images on the document's HTTPS origin.
+    pub fn image_requests(&self) -> bool {
+        self.connect && self.images
+    }
+
+    /// Same-origin HTTPS font requests from admitted stylesheets.
+    pub fn font_requests(&self) -> bool {
+        self.stylesheet_requests() && self.fonts
     }
 
     /// Whether inline style elements may initiate such requests too.
@@ -474,6 +486,8 @@ impl Session {
             strings: policies.iter().flatten().all(|p| p.strings()),
             connect: policies.iter().flatten().all(|p| p.connect()),
             styles: digest.is_some() && external && policies.iter().flatten().all(|p| p.styles()),
+            images: digest.is_some() && external && policies.iter().flatten().all(|p| p.images()),
+            fonts: policies.iter().flatten().all(|p| p.fonts()),
             inline_imports: policies.iter().flatten().all(|p| p.inline_imports()),
             doc,
             limits,

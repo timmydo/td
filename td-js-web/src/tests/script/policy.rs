@@ -30,6 +30,31 @@ fn prepare(html: &str, fields: &[&str]) -> Option<Prepared> {
 }
 
 #[test]
+fn separate_image_and_font_grants_still_require_a_connection() {
+    let source = "<script>1</script>";
+    for (policy, images, fonts) in [
+        ("img-src 'none'; img-src *", false, true),
+        ("font-src *; style-src 'none'", true, false),
+        (
+            "connect-src 'none'; img-src https:; font-src 'self'",
+            false,
+            false,
+        ),
+        (
+            "default-src 'none'; script-src 'unsafe-inline'; connect-src *; img-src https:",
+            true,
+            false,
+        ),
+    ] {
+        let page = prepare(source, &[policy]).unwrap();
+        assert_eq!(
+            (page.image_requests(), page.font_requests()),
+            (images, fonts)
+        );
+    }
+}
+
+#[test]
 fn sheet_requests_need_the_style_and_connection_grants() {
     let source = "<script>1</script>";
     let page = prepare(source, &[]).unwrap();

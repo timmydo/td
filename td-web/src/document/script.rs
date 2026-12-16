@@ -5,6 +5,7 @@ use super::{
     Want,
 };
 use crate::cookies::script as cookie;
+use crate::subresource::assets::{Access, Limit};
 use crate::subresource::request::{Exchange, Request};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{
@@ -148,6 +149,8 @@ pub struct Script {
     epoch: Instant,
     next: Option<u64>,
     pub request: Option<Request>,
+    pub images: Option<Access>,
+    pub fonts: Option<Access>,
 }
 
 fn sha256(source: &[u8], out: &mut [u8; 44]) -> bool {
@@ -200,6 +203,14 @@ pub(super) fn start(
     let mut cookies = cookie::Document::new(url, &budget).ok()?;
     let mut host = Clock::new(epoch, stopped);
     let page = layout.page;
+    let images = prepared
+        .image_requests()
+        .then(|| Limit::new(url, page, 64, false))
+        .flatten();
+    let fonts = prepared
+        .font_requests()
+        .then(|| Limit::new(url, page, 16, prepared.inline_style_imports()))
+        .flatten();
     host.layout = Some(layout);
     host.cookie = Some(cookies.access(&grant.cookies));
     prepared.enable_document_cookie();
@@ -229,6 +240,8 @@ pub(super) fn start(
     .ok()?;
     Some((
         Script {
+            images,
+            fonts,
             live: Some(live),
             epoch,
             next,
@@ -286,6 +299,8 @@ pub enum Event {
 /// nothing in the document changed.
 pub struct Update {
     pub page: Option<Page>,
+    pub images_changed: bool,
+    pub sheets_changed: bool,
     pub prevented: bool,
     pub next: Option<u64>,
     pub request: Option<Request>,
@@ -323,6 +338,8 @@ impl Pending {
 
 pub struct Task {
     live: Live,
+    pictures: Option<td_page::inline::Set>,
+    page_fonts: Option<BudgetShared<td_page::faces::PageFonts>>,
     previous: BudgetShared<Tree>,
     sheets: Option<BudgetShared<Sheets>>,
     event: Event,
@@ -335,6 +352,7 @@ pub struct Task {
     fonts: SharedFonts,
     pending: Pending,
     rung: pipeline::Rung,
+    omitted: usize,
     done: bool,
 }
 
@@ -353,6 +371,9 @@ impl Script {
     }
 
     pub fn stop(&mut self, renderer: &Renderer) {
+        for limit in [&self.images, &self.fonts].into_iter().flatten() {
+            limit.stop();
+        }
         self.next = None;
         self.request = None;
         if let Some(live) = self.live.take() {
@@ -364,6 +385,10 @@ impl Script {
         &self,
         renderer: &Renderer,
         page: &Page,
+        (images, fonts): (
+            Option<&crate::pictures::Pictures>,
+            Option<&crate::fonts::Fonts>,
+        ),
         want: Want,
         scroll: (f64, f64),
         event: Event,
@@ -372,6 +397,25 @@ impl Script {
         let answer = BudgetShared::new(&page.budget, Mutex::new(None)).ok()?;
         let task = Task {
             live: self.live.as_ref()?.try_clone().ok()?,
+            page_fonts: fonts
+                .and_then(crate::fonts::Fonts::fonts)
+                .map(BudgetShared::try_clone)
+                .transpose()
+                .ok()?,
+            pictures: images
+                .map(|p| {
+                    p.set(
+                        &page.tree,
+                        &td_page::sheets::environment(
+                            want.width,
+                            want.height,
+                            u32::from(want.scale),
+                        ),
+                        &page.budget,
+                    )
+                })
+                .transpose()
+                .ok()?,
             previous: page.tree.try_clone().ok()?,
             sheets: page
                 .sheets
@@ -388,6 +432,7 @@ impl Script {
             page: page.budget.try_clone().ok()?,
             fonts: renderer.0.fonts.try_clone().ok()?,
             rung: page.rung,
+            omitted: page.notes.omitted,
             done: false,
             pending: Pending {
                 answer: answer.try_clone().ok()?,
@@ -475,6 +520,8 @@ impl Task {
         if !session.dirty() {
             return Some(Update {
                 page: None,
+                images_changed: false,
+                sheets_changed: false,
                 prevented,
                 next,
                 request,
@@ -482,15 +529,31 @@ impl Task {
         }
         let tree = snapshot(session, &self.page, Some(self.previous.document()))?;
         drop(live);
+        let images_changed = !self.previous.same_images(&tree);
+        let sheets_changed = !Sheets::same_sources(&self.previous, &tree);
         let mut sheets = self
             .sheets
             .as_ref()
-            .filter(|_| Sheets::same_sources(&self.previous, &tree))
+            .filter(|_| !sheets_changed)
             .map(BudgetShared::try_clone)
             .transpose()
             .ok()?;
         let mut measure = measure_for(self.fonts.as_ref().as_ref(), self.want, &self.page);
-        let mut page = pipeline::styled_page(
+        if self.want.styles && !sheets_changed {
+            measure.set_fonts(
+                self.page_fonts
+                    .as_ref()
+                    .map(BudgetShared::try_clone)
+                    .transpose()
+                    .ok()?,
+            );
+        }
+        let mut want = self.want;
+        if images_changed {
+            // The replacement set starts its own settlement count.
+            want.pictures = 0;
+        }
+        let mut page = pipeline::styled_with_pictures(
             tree,
             Some(self.markup.try_clone().ok()?),
             if self.want.styles {
@@ -498,10 +561,11 @@ impl Task {
             } else {
                 None
             },
-            self.want,
+            want,
             &mut measure,
             stopped,
             &self.page,
+            self.pictures.as_ref().filter(|_| !images_changed),
         )
         .ok()?;
         // F9 temporarily suppresses the author's styles. It must still
@@ -511,11 +575,16 @@ impl Task {
             && page.notes.styles.is_none()
         {
             page.rung = self.rung;
+            if !sheets_changed {
+                page.notes.omitted = self.omitted;
+            }
             page.notes.late = sheets.as_ref().map_or(0, |s| s.tally().late);
             page.sheets = sheets;
         }
         (page.tree.source() == Source::Markup).then_some(Update {
             page: Some(page),
+            images_changed,
+            sheets_changed,
             prevented,
             next,
             request,

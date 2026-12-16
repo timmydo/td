@@ -284,6 +284,7 @@ pub fn measure_layout(
     cancel: &AtomicBool,
     page: &Budget,
     expired: impl Fn() -> bool,
+    pictures: Option<&Set>,
 ) -> Result<BudgetShared<Laid>, Refusal> {
     if cancel.load(Ordering::SeqCst) || expired() {
         return Err(Refusal::Cancelled);
@@ -301,7 +302,7 @@ pub fn measure_layout(
     if expired() {
         return Err(Refusal::Cancelled);
     }
-    lay(styled, measure, want, 0, cancel, page, None, None)
+    lay(styled, measure, want, 0, cancel, page, pictures, None)
 }
 
 /// Rungs 1 and 2 of a parsed tree, with `sheets` gathered (none: its
@@ -316,6 +317,21 @@ pub fn styled_page(
     cancel: &AtomicBool,
     page: &Budget,
 ) -> Result<Page, Refusal> {
+    styled_with_pictures(tree, markup, sheets, want, measure, cancel, page, None)
+}
+
+/// A live snapshot can reuse the preceding snapshot's settled images.
+#[allow(clippy::too_many_arguments)]
+pub fn styled_with_pictures(
+    tree: BudgetShared<Tree>,
+    markup: Option<BudgetShared<BudgetString>>,
+    sheets: Option<BudgetShared<Sheets>>,
+    want: Want,
+    measure: &mut Measure,
+    cancel: &AtomicBool,
+    page: &Budget,
+    pictures: Option<&Set>,
+) -> Result<Page, Refusal> {
     let input = markup.as_ref().map_or(0, |markup| markup.len());
     let mut notes = Notes {
         late: sheets.as_ref().map_or(0, |sheets| sheets.tally().late),
@@ -323,7 +339,7 @@ pub fn styled_page(
     };
     if want.styles {
         let own = style(&tree, sheets.as_deref(), true, want, input, 0, cancel, page)
-            .and_then(|styled| lay(styled, measure, want, 0, cancel, page, None, None));
+            .and_then(|styled| lay(styled, measure, want, 0, cancel, page, pictures, None));
         match own {
             Ok(laid) => {
                 notes.omitted = omitted(&laid, sheets.as_ref());
@@ -346,7 +362,8 @@ pub fn styled_page(
         }
     }
     drop(sheets);
-    user_agent(tree, markup, notes, want, measure, cancel, page, None)
+    measure.set_fonts(None);
+    user_agent(tree, markup, notes, want, measure, cancel, page, pictures)
 }
 
 /// The child a cascade's set is compiled in: the sheets term, less what
@@ -912,6 +929,7 @@ pub(crate) mod tests {
                 &AtomicBool::new(false),
                 &page,
                 || entered.replace(true),
+                None,
             )
         });
         assert!(matches!(result, Err(Refusal::Cancelled)));

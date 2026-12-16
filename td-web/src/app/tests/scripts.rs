@@ -1,6 +1,7 @@
 use super::*;
 mod computed;
 mod geometry;
+mod resources;
 mod sheets;
 
 const HERE: &str = "https://example.org/script";
@@ -89,7 +90,7 @@ fn inline_tasks_update_text_and_style_without_requests() {
     let (mut app, table) = visit(
         true,
         200,
-        HTML,
+        &[HTML[0], ("content-security-policy", "img-src 'none'")],
         r#"
         <link rel=stylesheet href="https://elsewhere.example/theme">
         <style>.hide{display:none} p{background-image:url(/bg)}</style>

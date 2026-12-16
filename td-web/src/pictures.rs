@@ -203,6 +203,7 @@ enum Place {
 /// Where a page's picture fetches and decodings answer, and whether the
 /// page has gone, which each reads before each hop and before it puts.
 pub struct Inbox {
+    access: Option<subresource::assets::Access>,
     places: Mutex<[Place; MAX_PLACES]>,
     gone: AtomicBool,
     /// What is left of `PAGE_PAINT_WORK` for its SVG pictures, spent on
@@ -240,6 +241,7 @@ impl Inbox {
     fn new(bodies: Budget) -> Self {
         Self {
             places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
+            access: None,
             gone: AtomicBool::new(false),
             paint: AtomicU64::new(PAGE_PAINT_WORK),
             repaint: AtomicU64::new(PAGE_REPAINT_WORK),
@@ -862,7 +864,7 @@ impl Pictures {
         work: u64,
         environment: &Environment,
     ) -> Result<Option<Self>, BudgetError> {
-        Self::new_with(tree, url, page, term, work, environment, false)
+        Self::new_with(tree, url, page, term, work, environment, false, None)
     }
 
     /// The pictures `tree` names, a page from `url` made in `page`, its
@@ -870,6 +872,7 @@ impl Pictures {
     /// `environment`; none when it names none and its styles name no
     /// background picture (`backgrounds`, td-page's `sheets::names_url`),
     /// which its layouts' boxes give (`gather`).
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with(
         tree: &Tree,
         url: &Url,
@@ -878,6 +881,7 @@ impl Pictures {
         work: u64,
         environment: &Environment,
         backgrounds: bool,
+        access: Option<subresource::assets::Access>,
     ) -> Result<Option<Self>, BudgetError> {
         let nodes = tree.pictures();
         if nodes.is_empty() && !backgrounds {
@@ -889,7 +893,11 @@ impl Pictures {
             entries.try_push(Entry {
                 node,
                 drawing: tree.drawing(node),
-                state: State::Wanted,
+                state: if access.is_some() && tree.drawing(node) {
+                    State::Refused(Why::Skipped)
+                } else {
+                    State::Wanted
+                },
                 look: None,
             })?;
         }
@@ -923,13 +931,14 @@ impl Pictures {
             agains.try_push(Again::default())?;
         }
         let inbox = Inbox {
+            access,
             #[cfg(test)]
             told: tests::named(url),
             #[cfg(test)]
             witness: tests::witness(url),
             ..Inbox::new(bodies)
         };
-        Ok(Some(Self {
+        let made = Self {
             entries,
             backdrops: BudgetVec::new(&term)?,
             keys: BudgetVec::new(&term)?,
@@ -962,7 +971,11 @@ impl Pictures {
             reread_bytes: PAGE_SVG_READ,
             #[cfg(test)]
             rework: PAGE_SVG_WORK,
-        }))
+        };
+        if made.inbox.access.as_ref().is_some_and(|a| !a.collected()) {
+            return Ok(None);
+        }
+        Ok(Some(made))
     }
 
     /// Picture `at`'s candidate, the one its state is of: its `src` when
@@ -1128,6 +1141,10 @@ impl Pictures {
             // A `data:` picture before it is joined, whatever its length;
             // one on the lane at a time.
             if is_data(src) {
+                if self.inbox.access.is_some() {
+                    self.refuse_ask(at, replacing, Why::Skipped);
+                    continue;
+                }
                 if self.data_out() || !self.data(asker, at, chosen, replacing) {
                     return;
                 }
@@ -1144,11 +1161,29 @@ impl Pictures {
                     continue;
                 }
             };
+            if self
+                .inbox
+                .access
+                .as_ref()
+                .is_some_and(|limit| limit.origin() != url.origin() || limit.stopped())
+            {
+                self.refuse_ask(at, replacing, Why::Skipped);
+                continue;
+            }
             let text = url.text();
             drop(url);
             let Some(slot) = asker.slots.take_within(asker.most) else {
                 return;
             };
+            if self
+                .inbox
+                .access
+                .as_ref()
+                .is_some_and(|limit| !limit.take())
+            {
+                self.refuse_ask(at, replacing, Why::Skipped);
+                continue;
+            }
             let Some(deadline) = Instant::now().checked_add(asker.wait) else {
                 self.refuse_ask(at, replacing, Why::Failed);
                 continue;
@@ -2191,7 +2226,11 @@ impl Pictures {
         let gone = self.inbox.gone.load(Ordering::SeqCst);
         for entry in self.entries.iter_mut() {
             let skipped = matches!(entry.state, State::Refused(Why::Skipped));
-            if entry.drawing && skipped && laid.color(entry.node).is_some() {
+            if self.inbox.access.is_none()
+                && entry.drawing
+                && skipped
+                && laid.color(entry.node).is_some()
+            {
                 entry.state = match gone {
                     true => State::Refused(Why::Stopped),
                     false => State::Wanted,
@@ -2352,7 +2391,9 @@ impl Pictures {
                 State::Shown { .. } | State::Wanted | State::Asked => count.out = true,
                 // A drawing with no box, as a sprite sheet is, shows
                 // nothing to miss: shown, as a picture with none is.
-                State::Refused(Why::Skipped) if entry.drawing => count.shown += 1,
+                State::Refused(Why::Skipped) if entry.drawing && self.inbox.access.is_none() => {
+                    count.shown += 1
+                }
                 State::Refused(why) => {
                     count.not += 1;
                     count.stopped |= *why == Why::Stopped;
@@ -2629,7 +2670,9 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 deadline: Some(deadline),
                 ..PICTURE
             };
-            let gone = || owed.inbox.gone.load(Ordering::SeqCst);
+            let access = owed.inbox.access.as_ref();
+            let gone =
+                || owed.inbox.gone.load(Ordering::SeqCst) || access.is_some_and(|a| a.stopped());
             let screen = Screen::subresource(
                 &blocking,
                 tally.as_ref(),
@@ -2640,7 +2683,17 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
             let fetched = match Url::parse(url.as_str()) {
                 Ok(url) => {
                     let fetcher = fetcher.as_ref();
-                    fetch::subresource(&screen, fetcher, &cookies, &site, foreign, url, ask, &gone)
+                    fetch::subresource_bound(
+                        &screen,
+                        fetcher,
+                        &cookies,
+                        &site,
+                        foreign,
+                        url,
+                        ask,
+                        &gone,
+                        access.map(|a| a.origin()),
+                    )
                 }
                 Err(_) => Err(Failure::Fetch),
             };
@@ -2649,7 +2702,16 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
             // Its page gone, past its wait, or anything but `2xx`: failed,
             // as `owed` drops.
             if let Ok(loaded) = fetched {
-                if (200..300).contains(&loaded.reply.status) {
+                const TYPES: &[&str] = &[
+                    "image/jpeg",
+                    "image/png",
+                    "image/gif",
+                    "image/webp",
+                    "image/avif",
+                ];
+                if (200..300).contains(&loaded.reply.status)
+                    && (access.is_none() || subresource::complete(&loaded, TYPES) && !gone())
+                {
                     renderer.picture(Decode {
                         owed,
                         loaded,
@@ -3740,10 +3802,18 @@ pub(crate) mod tests {
         }
         let laid = crate::made::laid(&markup);
         let env = Environment::default();
-        let mut pictures =
-            Pictures::new_with(laid.tree(), &url, &page, 16 << 20, FIT_WORK, &env, true)
-                .unwrap()
-                .unwrap();
+        let mut pictures = Pictures::new_with(
+            laid.tree(),
+            &url,
+            &page,
+            16 << 20,
+            FIT_WORK,
+            &env,
+            true,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         pictures.gather(&laid, None, &url);
         assert_eq!(pictures.backdrops.len(), MAX_BACKGROUNDS);
         assert_eq!(pictures.keys.len(), 2 * (MAX_BACKGROUNDS + 2));
@@ -3770,10 +3840,18 @@ pub(crate) mod tests {
         let page = Budget::new(64 << 20).unwrap();
         let laid = crate::made::laid("<p>x");
         let env = Environment::default();
-        let mut pictures =
-            Pictures::new_with(laid.tree(), &url, &page, 16 << 20, FIT_WORK, &env, true)
-                .unwrap()
-                .unwrap();
+        let mut pictures = Pictures::new_with(
+            laid.tree(),
+            &url,
+            &page,
+            16 << 20,
+            FIT_WORK,
+            &env,
+            true,
+            None,
+        )
+        .unwrap()
+        .unwrap();
         let long = "z".repeat(16 << 10);
         // Keys sharing its long prefix and length, its own among them.
         for n in 0..MAX_BACKGROUND_KEYS {

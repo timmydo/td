@@ -14,6 +14,8 @@ pub struct Policy {
     keys_left: usize,
     strings: bool,
     connect: bool,
+    images: bool,
+    fonts: bool,
     styles: bool,
     inline_imports: bool,
     hashes: bool,
@@ -61,6 +63,8 @@ impl Policy {
             keys_left: MAX_KEYS,
             strings: true,
             connect: true,
+            images: true,
+            fonts: true,
             styles: true,
             inline_imports: true,
             hashes: false,
@@ -105,6 +109,8 @@ impl Policy {
         let mut script = None;
         let mut element = None;
         let mut connect = None;
+        let mut images = None;
+        let mut fonts = None;
         let mut style = None;
         let mut style_element = None;
         if policy.split(';').all(|s| s.trim().is_empty()) {
@@ -127,6 +133,10 @@ impl Policy {
                 element.get_or_insert(list);
             } else if name.eq_ignore_ascii_case("connect-src") {
                 connect.get_or_insert(list);
+            } else if name.eq_ignore_ascii_case("img-src") {
+                images.get_or_insert(list);
+            } else if name.eq_ignore_ascii_case("font-src") {
+                fonts.get_or_insert(list);
             } else if name.eq_ignore_ascii_case("style-src") {
                 style.get_or_insert(list);
             } else if name.eq_ignore_ascii_case("style-src-elem") {
@@ -151,6 +161,8 @@ impl Policy {
             .or(default)
             .is_none_or(|list| has(list, "'unsafe-eval'"));
         self.connect &= connect.or(default).is_none_or(same_origin);
+        self.images &= images.or(default).is_none_or(same_origin);
+        self.fonts &= fonts.or(default).is_none_or(same_origin);
         if let Some(list) = style_element.or(style).or(default) {
             self.styles &= same_origin(list);
             // Do not authorize imports on behalf of an inline element
@@ -223,6 +235,12 @@ impl Policy {
     }
     pub(crate) fn styles(&self) -> bool {
         self.valid && self.styles
+    }
+    pub(crate) fn images(&self) -> bool {
+        self.valid && self.images
+    }
+    pub(crate) fn fonts(&self) -> bool {
+        self.valid && self.fonts
     }
     pub(crate) fn inline_imports(&self) -> bool {
         self.valid && self.inline_imports

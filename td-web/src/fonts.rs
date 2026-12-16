@@ -83,6 +83,7 @@ enum Place {
 /// its own, and whether the page has gone, read before each hop and
 /// before an answer is put.
 pub struct Inbox {
+    access: Option<subresource::assets::Access>,
     places: Mutex<[Place; MAX_PAGE_FACES]>,
     gone: AtomicBool,
 }
@@ -91,6 +92,7 @@ impl Inbox {
     fn new() -> Self {
         Self {
             places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
+            access: None,
             gone: AtomicBool::new(false),
         }
     }
@@ -231,6 +233,7 @@ impl Fonts {
         base: &Url,
         page: &Budget,
         term: usize,
+        access: Option<subresource::assets::Access>,
     ) -> Result<Option<Self>, BudgetError> {
         let rules = styled.font_rules();
         let wanted = faces::wanted(styled, rules);
@@ -249,6 +252,11 @@ impl Fonts {
                 break;
             }
             let from = styled.sheet_base(rule.sheet());
+            if matches!(from, td_page::sheets::SheetBase::Document)
+                && access.as_ref().is_some_and(|a| !a.inline)
+            {
+                continue;
+            }
             let joined_against = subresource::sheet_url(from, sheets, base);
             let foreign = subresource::sheet_foreign(from, sheets);
             let mut urls = td_alloc::BudgetVec::with_capacity(&term, rule.sources().len())?;
@@ -259,6 +267,9 @@ impl Fonts {
             for source in readable {
                 let joined = subresource::join_in_sheet(joined_against.as_deref(), source.url());
                 if let Some(Reference::Fetch { url, .. }) = joined {
+                    if access.as_ref().is_some_and(|a| url.origin() != a.origin()) {
+                        continue;
+                    }
                     urls.try_push(BudgetString::copy(&term, &url.text())?)?;
                 }
             }
@@ -275,8 +286,17 @@ impl Fonts {
             })?;
             kept.try_push(rule.try_clone().map_err(|_| BudgetError::Limit)?)?;
         }
-        Ok(Some(Self {
-            inbox: BudgetShared::new(&term, Inbox::new())?,
+        if access.is_some() && entries.iter().all(|e| e.state != State::Wanted) {
+            return Ok(None);
+        }
+        let made = Self {
+            inbox: BudgetShared::new(
+                &term,
+                Inbox {
+                    access,
+                    ..Inbox::new()
+                },
+            )?,
             entries,
             rules: kept,
             fonts: None,
@@ -287,7 +307,11 @@ impl Fonts {
             came: 0,
             settled: 0,
             since: None,
-        }))
+        };
+        if made.inbox.access.as_ref().is_some_and(|a| !a.collected()) {
+            return Ok(None);
+        }
+        Ok(Some(made))
     }
 
     /// Asks for each font wanted, in its rules' order, while a slot is
@@ -309,6 +333,10 @@ impl Fonts {
                 entry.state = State::Refused(Why::Failed);
                 continue;
             };
+            if self.inbox.access.as_ref().is_some_and(|a| !a.take()) {
+                entry.state = State::Refused(Why::Skipped);
+                continue;
+            }
             let asked = (|| {
                 let url = entry.urls.get(entry.source).ok_or(BudgetError::Limit)?;
                 Ok::<_, BudgetError>(Asked {
@@ -529,7 +557,9 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 deadline: Some(deadline),
                 ..FONT
             };
-            let gone = || owed.inbox.gone.load(Ordering::SeqCst);
+            let access = owed.inbox.access.as_ref();
+            let gone =
+                || owed.inbox.gone.load(Ordering::SeqCst) || access.is_some_and(|a| a.stopped());
             let screen = Screen::subresource(
                 &blocking,
                 tally.as_ref(),
@@ -540,13 +570,31 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
             let fetched = match Url::parse(url.as_str()) {
                 Ok(url) => {
                     let fetcher = fetcher.as_ref();
-                    fetch::subresource(&screen, fetcher, &cookies, &site, foreign, url, ask, &gone)
+                    fetch::subresource_bound(
+                        &screen,
+                        fetcher,
+                        &cookies,
+                        &site,
+                        foreign,
+                        url,
+                        ask,
+                        &gone,
+                        access.map(|a| a.origin()),
+                    )
                 }
                 Err(_) => Err(Failure::Fetch),
             };
             drop((url, site, page, blocking, tally, cookies));
             if let Ok(loaded) = fetched {
-                if (200..300).contains(&loaded.reply.status) {
+                const TYPES: &[&str] = &[
+                    "font/woff",
+                    "application/font-woff",
+                    "font/ttf",
+                    "application/x-font-ttf",
+                ];
+                if (200..300).contains(&loaded.reply.status)
+                    && (access.is_none() || subresource::complete(&loaded, TYPES) && !gone())
+                {
                     renderer.font(Decode { owed, loaded, term });
                 }
             }

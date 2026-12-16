@@ -748,6 +748,28 @@ impl Tree {
         self.pictures.as_slice()
     }
 
+    /// Image choices retained by a script host that does not paint
+    /// inline drawings. Compare source identities too, as candidates
+    /// borrow spans of their original holders.
+    pub fn same_images(&self, other: &Self) -> bool {
+        let source = |id| {
+            ["srcset", "sizes", "media", "type"]
+                .iter()
+                .all(|name| self.attribute(id, name) == other.attribute(id, name))
+        };
+        self.base() == other.base()
+            && self.past() == other.past()
+            && self.pictures() == other.pictures()
+            && self.pictures().iter().all(|&id| {
+                let before = PictureSources::new(&self.document, id);
+                let after = PictureSources::new(&other.document, id);
+                self.src(id) == other.src(id)
+                    && source(id)
+                    && before.eq(after)
+                    && PictureSources::new(&self.document, id).all(source)
+            })
+    }
+
     /// How many `img` elements that name a picture, and inline drawings,
     /// are past `MAX_PICTURES`.
     pub fn past(&self) -> usize {
@@ -1685,6 +1707,19 @@ pub(crate) mod tests {
                     assert_eq!(out.as_str(), BEFORE, "{limit}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn an_image_set_depends_on_its_sources_and_base() {
+        let source="<base href=/x/><picture><source type=image/png srcset=p.png sizes=33vw><img src=y></picture><p>word";
+        let first = tree(source);
+        assert!(first.same_images(&tree(&source.replace("word", "other"))));
+        for item in ["/x/", "image/png", "p.png", "33vw", "src=y"] {
+            assert!(
+                !first.same_images(&tree(&source.replace(item, "z"))),
+                "{item}"
+            );
         }
     }
 

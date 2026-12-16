@@ -211,6 +211,7 @@ fn scripts_require_a_complete_and_unambiguous_css_response() {
         (200, &[kind, kind][..]),
         (200, &[kind, ("content-range", "bytes 0-8/10")][..]),
         (200, &[("Content-Type", "text/html")][..]),
+        (200, &[("content-type", "\u{a0}text/css")][..]),
         (200, &[kind, ("Content-Range", "bytes 0-8/10")][..]),
         (
             200,

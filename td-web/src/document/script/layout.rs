@@ -14,6 +14,8 @@ pub(in crate::document) struct Layout<'a> {
     want: Want,
     scroll: (f64, f64),
     previous: Option<&'a Tree>,
+    pictures: Option<&'a td_page::inline::Set>,
+    page_fonts: Option<&'a BudgetShared<td_page::faces::PageFonts>>,
     sheets: Option<&'a BudgetShared<Sheets>>,
     version: Option<LayoutVersion>,
     cached: Option<BudgetShared<Laid>>,
@@ -33,6 +35,8 @@ impl<'a> Layout<'a> {
             want,
             scroll: (0.0, 0.0),
             previous: None,
+            pictures: None,
+            page_fonts: None,
             sheets: None,
             version: None,
             cached: None,
@@ -42,6 +46,8 @@ impl<'a> Layout<'a> {
     pub(super) fn for_task(task: &'a Task) -> Self {
         Self {
             previous: Some(&task.previous),
+            pictures: task.pictures.as_ref(),
+            page_fonts: task.page_fonts.as_ref(),
             sheets: task.sheets.as_ref(),
             scroll: task.scroll,
             ..Self::startup(
@@ -76,14 +82,17 @@ impl<'a> Layout<'a> {
         call.charge(u32::try_from(document.len()).unwrap_or(u32::MAX));
         let tree =
             project(document, self.page, |id| view.control(id)).ok_or(Termination::OutOfMemory)?;
-        let sheets = self
-            .sheets
-            .filter(|_| {
-                self.previous
-                    .is_some_and(|old| Sheets::same_sources(old, &tree))
-            })
-            .map(|s| s.as_ref());
+        let same = self
+            .previous
+            .is_some_and(|old| Sheets::same_sources(old, &tree));
+        let sheets = self.sheets.filter(|_| same).map(|s| s.as_ref());
+        let pictures = self
+            .pictures
+            .filter(|_| self.previous.is_some_and(|old| old.same_images(&tree)));
         let mut measure = measure_for(self.fonts, self.want, self.page);
+        if self.want.styles && same {
+            measure.set_fonts(self.page_fonts.map(BudgetShared::try_clone).transpose()?);
+        }
         let laid = pipeline::measure_layout(
             &tree,
             self.input_bytes,
@@ -93,6 +102,7 @@ impl<'a> Layout<'a> {
             stopped,
             self.page,
             &expired,
+            pictures,
         )
         .map_err(|why| match why {
             pipeline::Refusal::Cancelled if expired() => Termination::Deadline,

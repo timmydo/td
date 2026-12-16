@@ -198,6 +198,14 @@ stylesheet directive also disables imports from inline style elements.
 These checks apply to requests. Local styling of the document remains
 independent of policy.
 
+`Prepared::image_requests` and `Prepared::font_requests` require
+the same connection access and agreement by all img-src or font-src
+directives respectively. In each policy the first such directive
+wins, falling back to default-src. Font requests also need stylesheet
+access. For faces from inline style elements the host must additionally
+check `inline_style_imports`. The host restricts every hop to the
+document's HTTPS origin.
+
 The header and meta sets each admit at most 32 policies, 64 KiB of
 ASCII input and 256 nonce or SHA-256 keys. A refusal is sticky and
 prevents the whole scripting parse from being used.
