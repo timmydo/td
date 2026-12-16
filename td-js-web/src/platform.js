@@ -18,7 +18,7 @@
         return s;
     }
     function register(object, id, kind, input=false, owner=null) {
-        apply(weakSet, states, [object, {id, kind, input, owner, head:null, tail:null, tokens:null}]);
+        apply(weakSet, states, [object, {id, kind, input, owner, head:null, tail:null, tokens:null, handlers:null}]);
     }
     function receiver(object) {
         return state(object, Element).id;
@@ -256,16 +256,20 @@
         const capture = dict ? !!options.capture : !!options;
         const once = add && dict && !!options.once, passive = add && dict && !!options.passive;
         for (let p=s.head; p; p=p.next) {
-            if (p.type===type && p.callback===callback && p.capture===capture) {
+            if (!p.handler && p.type===type && p.callback===callback && p.capture===capture) {
                 if (!add) remove(s,p);
                 return;
             }
         }
         if (!add) return;
-        const entry = {type, callback, capture, once, passive, previous:s.tail, next:null, removed:false};
+        appendListener(s,type,callback,capture,once,passive,false);
+    }
+    function appendListener(s,type,callback,capture,once,passive,handler) {
+        const entry = {type, callback, capture, once, passive, handler, previous:s.tail, next:null, removed:false};
         if (s.tail) s.tail.next=entry;
         else s.head=entry;
         s.tail=entry;
+        return entry;
     }
     class EventTarget {
         constructor() {register(this,null,EventTarget);}
@@ -1018,7 +1022,9 @@
         get checked() {return native("checked",inputId(this));}
         set checked(value) {native("setChecked",inputId(this),value?1:0);}
     }
+    let readyState="interactive";
     class Document extends ParentNode {
+        get readyState() {state(this,Document);return readyState;}
         constructor() {throw new BadReceiver("Illegal constructor");}
         createElement(name) {
             const id=state(this,Document).id;
@@ -1077,7 +1083,51 @@
         constant(object,"BUBBLING_PHASE",3);
     }
 
-    function dispatch(target,event,trusted) {
+    // Keep an IDL handler in its original slot until deactivation.
+    // Its listener is distinct from one added with the same callback.
+    function handlerProperty(object,kind,type) {
+        function target(receiver) {
+            if(object===window) {
+                receiver=receiver??window;
+                if(receiver!==window) throw new BadReceiver("Illegal invocation");
+            }
+            const s=state(receiver,kind);
+            if(kind===Element && (type==="load" || type==="error")) {
+                const tag=native("name",s.id);
+                if(tag==="BODY" || tag==="FRAMESET") return state(window);
+            }
+            return s;
+        }
+        define(object,"on"+type,{
+            __proto__:null,enumerable:true,configurable:true,
+            get() {
+                const map=target(this).handlers;
+                return map && map[type] ? map[type].callback : null;
+            },
+            set(value) {
+                const s=target(this), entry=s.handlers && s.handlers[type];
+                if(value===null || (typeof value!=="function" && typeof value!=="object")) {
+                    if(entry) {
+                        remove(s,entry);
+                        s.handlers[type]=null;
+                    }
+                } else if(entry) {
+                    entry.callback=value;
+                } else {
+                    if(!s.handlers) s.handlers=create(null);
+                    s.handlers[type]=appendListener(s,type,value,false,false,false,true);
+                }
+            }
+        });
+    }
+    for(const kind of ["click","keydown","keyup","input","change","load","error"]) {
+        handlerProperty(window,EventTarget,kind);
+        handlerProperty(Document.prototype,Document,kind);
+        handlerProperty(Element.prototype,Element,kind);
+    }
+    handlerProperty(Document.prototype,Document,"readystatechange");
+
+    function dispatch(target,event,trusted,override=target) {
         const t=state(target);
         if(t.kind===TokenList) throw new BadReceiver("Expected an event target");
         const e=eventState(event);
@@ -1114,14 +1164,16 @@
                 e.passive=p.passive;
                 try {
                     const f=p.callback;
-                    if(typeof f==="function") apply(f,current,[event]);
+                    if(p.handler) {
+                        if(typeof f==="function" && apply(f,current,[event])===false && e.cancelable) e.cancelled=true;
+                    } else if(typeof f==="function") apply(f,current,[event]);
                     else apply(f.handleEvent,f,[event]);
                 } catch(error) {native("error");}
                 e.passive=false;
             }
         }
         e.path=path;
-        e.target=target;
+        e.target=override;
         e.trusted=trusted;
         try {
             for(let i=length-1;i>=0&&!e.stop;i--) invoke(i,true);
@@ -1138,6 +1190,11 @@
     return (type,id,payload,code,flags)=>{
         if(type==="timer") return fireTimer();
         if(type==="sweep") return collect();
+        if(type==="readystatechange") {
+            readyState="complete";
+            return dispatch(document,new Event(type),true);
+        }
+        if(type==="windowLoad") return dispatch(window,new Event("load"),true,document);
         const keyboard=type==="keydown" || type==="keyup";
         const cancelable=keyboard || type==="click";
         const event=new Event(type,{bubbles:type!=="error" && type!=="load",cancelable,composed:cancelable || type==="input"});

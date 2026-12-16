@@ -557,7 +557,21 @@ impl Session {
         if let Some(g) = &mut session.graph {
             g.release_inline()?;
         }
+        if !session.graph.as_ref().is_some_and(Graph::waiting) {
+            session.complete_document(host)?;
+        }
         Ok(session)
+    }
+
+    // The parse is complete before the first script. Only admitted
+    // parser-inserted async elements can still delay the load event.
+    fn complete_document(&mut self, host: &mut dyn Host) -> Result<(), Termination> {
+        let root = self.page.document().root();
+        for name in ["readystatechange", "windowLoad"] {
+            let out = self.page.step(host, Task::Dispatch(name, root), SLICE)?;
+            self.dispatched(host, out)?;
+        }
+        Ok(())
     }
 
     pub(super) fn stop(&mut self, reason: Termination) -> Termination {

@@ -22,8 +22,20 @@ modules, nomodule scripts and data blocks. Editing, detaching or
 replacing text never puts another script on the queue or changes code
 already queued. A script runs as one task, its promise jobs drained
 before the next. An uncaught script exception increments the error
-count and the queue continues. After the queue comes DOMContentLoaded.
-The caller delivers clicks separately.
+count and the queue continues. Deferred scripts see document.readyState
+as interactive because parsing has finished. The lower-level Page
+starts in the same state. Session then dispatches DOMContentLoaded
+and runs the [end of parsing](https://html.spec.whatwg.org/multipage/parsing.html#the-end)
+lifecycle for admitted resources.
+
+Once the queue and all parser-inserted async elements have settled,
+the session changes readyState to complete, dispatches readystatechange
+on document and then load on window. Both events are trusted,
+non-bubbling, non-cancelable and non-composed. The legacy target
+override gives this window load event a document target. Its path
+contains only window. Each dispatch runs through a job checkpoint.
+Dynamic imports, Fetch, timers and outstanding top-level await promises
+do not hold up load. The caller delivers clicks separately.
 
 Each task runs in slices of 50,000 fuel. Session resumes on the same
 thread, checking the host between slices as well as at the engine's
@@ -119,7 +131,8 @@ element. A fetched external script dispatches a non-bubbling load
 after its initial job checkpoint, even after a script exception.
 Pending targets root their detached component and its listeners until
 dispatch. A removed element can still receive its resource event.
-No document load event is implied by an element load.
+The last element releases the document's load delay after its own
+resource event and pending promise jobs, also on failure.
 
 ## Policy-aware admission
 
@@ -692,6 +705,20 @@ Cancellation survives redispatch. The setup program keeps dispatch
 state, listener lists and event brands private to the realm. DOM
 exceptions use built-in errors. Dedicated UI event classes, inline
 handler attributes and legacy event initialization remain to come.
+
+Script can assign onclick, oninput, onchange, onkeydown, onkeyup,
+onload and onerror on window, document and elements. Document also
+exposes onreadystatechange. Body and frameset onload and onerror
+reflect the window handlers. Unbound window accessors default to the
+window. These
+[handler properties](https://html.spec.whatwg.org/multipage/webappapis.html#event-handler-idl-attributes)
+use a separate listener at the point of first assignment. Replacement
+keeps that position. Primitives, including strings, deactivate the
+handler. Non-callable objects remain inert. A function returning
+false cancels a cancelable event. These properties do not compile
+attribute text, grant user activation or turn uncaught exceptions
+into error events. The binding supports ordinary Event values only
+for resource errors.
 
 ## Page keys and public edits
 

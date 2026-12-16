@@ -251,3 +251,200 @@ fn global_event_target_and_interface_objects() {
     "#,
     );
 }
+
+#[test]
+fn deferred_document_load_targets_and_checkpoints() {
+    let mut h = Clock::default();
+    let mut page = load(
+        r#"
+        <p id=x></p>
+        <script>
+        const out=document.getElementById("x");
+        if(document.readyState!=="interactive" || document.onreadystatechange!==null ||
+            window.onload!==null || document.body.onload!==null)throw 1;
+        document.addEventListener("DOMContentLoaded",e=>{
+            if(document.readyState!=="interactive" || !e.isTrusted || e.target!==document || !e.bubbles)throw 2;
+            out.textContent+="D";
+            Promise.resolve().then(()=>{if(document.readyState==="interactive")out.textContent+="d"});
+        });
+        document.onreadystatechange=function(e){
+            if(document.readyState!=="complete" || this!==document || e.target!==document ||
+               e.currentTarget!==this || !e.isTrusted || e.bubbles || e.cancelable || e.composed)throw 3;
+            out.textContent+="R";
+            queueMicrotask(()=>out.textContent+="r");
+        };
+        document.addEventListener("load",()=>out.textContent+="!",true);
+        window.addEventListener("load",e=>out.textContent+="W");
+        document.body.onload=function(e){
+            if(document.readyState!=="complete" || this!==window || e.target!==document ||
+               e.currentTarget!==window || e.type!=="load" || !e.isTrusted || e.bubbles ||
+               e.cancelable || e.composed || e.eventPhase!==Event.AT_TARGET ||
+               e.composedPath().length!==1 || e.composedPath()[0]!==window)throw 4;
+            out.textContent+="L";
+            queueMicrotask(()=>out.textContent+="l");
+        };
+        if(window.onload!==document.body.onload)throw 5;
+        </script>
+        <script>out.textContent+=document.readyState;</script>
+    "#,
+        &mut h,
+    ).unwrap().unwrap();
+    assert_eq!(page.errors(), 0);
+    assert_timer_text(&mut page, "interactiveDdRrWLl");
+}
+
+#[test]
+fn handler_properties_track_listener_order_and_cancellation() {
+    let mut p = page("<button onclick='throw 1'></button>", false);
+    run(
+        &mut p,
+        r#"
+        const b=document.querySelector("button");
+        if(b.onclick!==null || b.oninput!==null || window.onclick!==null)throw 1;
+        let log="";
+        function callback(e){if(this!==b || e.target!==b)throw 2;log+="H";return false}
+        b.addEventListener("click",()=>log+="A");
+        b.onclick=()=>log+="!";
+        b.addEventListener("click",()=>log+="B");
+        b.onclick=callback;
+        b.addEventListener("click",callback);
+        const click=()=>b.dispatchEvent(new Event("click",{bubbles:true,cancelable:true}));
+        document.onclick=e=>log+=e.defaultPrevented?"D":"d";
+        window.onclick=()=>log+="W";
+        if(click() || log!=="AHBHDW" || b.onclick!==callback)throw 3;
+        b.removeEventListener("click",callback);
+        log="";
+        if(click() || log!=="AHBDW")throw 4;
+        b.onclick=null;
+        b.onclick=callback;
+        log="";
+        if(click() || log!=="ABHDW")throw 5;
+        b.onclick="throw 1";
+        log="";
+        if(!click() || log!=="ABdW" || b.onclick!==null)throw 6;
+        b.addEventListener("input",()=>b.oninput=callback);
+        b.oninput=()=>log+="!";
+        if(!b.dispatchEvent(new Event("input")) || log!=="ABdWH")throw 7;
+        const obj={handleEvent(){throw 8}};
+        b.onchange=obj;
+        if(b.onchange!==obj || !b.dispatchEvent(new Event("change")))throw 8;
+        const d=Object.getOwnPropertyDescriptor(window,"onclick");
+        try{d.get.call(new EventTarget());throw 8}catch(e){if(!(e instanceof TypeError))throw e}
+    "#,
+    );
+    assert_eq!(p.listener_errors(), 0);
+}
+
+#[test]
+fn property_return_false_cancels_a_host_click() {
+    let mut h = Clock::default();
+    let mut page = load(
+        r#"
+        <button id=x></button><script>
+            const b=document.getElementById("x");
+            b.onclick=e=>{b.textContent+=e.isTrusted?"T":"F";b.onclick=null;return false};
+            document.onclick=e=>{b.textContent+=e.defaultPrevented?"P":"N"};
+        </script>"#,
+        &mut h,
+    )
+    .unwrap()
+    .unwrap();
+    let budget = Budget::new(4 << 20).unwrap();
+    let id = by_id(&page.snapshot(&budget).unwrap(), "x");
+    assert!(page.click(&mut h, id).unwrap());
+    assert!(!page.click(&mut h, id).unwrap());
+    assert_timer_text(&mut page, "TPN");
+    assert_eq!(page.errors(), 0);
+}
+
+#[test]
+fn handler_removal_during_dispatch_and_detached_cycles() {
+    let mut p = page("<section></section>", false);
+    let baseline = p.dom.tree.live_nodes();
+    run(
+        &mut p,
+        r#"
+        const section=document.querySelector("section");
+        let count=0;
+        section.addEventListener("click",()=>{
+            section.onclick=null;
+            section.onclick=()=>count++;
+        },{once:true});
+        section.onclick=()=>count++;
+        section.dispatchEvent(new Event("click"));
+        if(count!==0)throw 1;
+        section.dispatchEvent(new Event("click"));
+        if(count!==1)throw 2;
+        let retained;
+        function build(keep) {
+            for(let i=0;i<128;i++) {
+                const b=document.createElement("button");
+                b.onclick=()=>b;
+                if(keep && i===7)retained=b.onclick;
+            }
+        }
+        build(true);
+    "#,
+    );
+    assert_eq!(p.dom.tree.live_nodes(), baseline + 1);
+    run(
+        &mut p,
+        r#"
+        if(retained().onclick!==retained || retained().isConnected)throw 1;
+        retained=null;
+        build(false);
+    "#,
+    );
+    assert_eq!(p.dom.tree.live_nodes(), baseline);
+    assert_eq!(p.listener_errors(), 0);
+}
+
+#[test]
+fn programmatic_load_has_no_legacy_target_override_or_completion() {
+    let mut p = page("<body></body>", false);
+    run(
+        &mut p,
+        r#"
+        let count=0;
+        onload=function(e) {
+            if(this===window && e.target===window && !e.isTrusted)count++;
+        };
+        window.dispatchEvent(new Event("load"));
+        document.dispatchEvent(new Event("readystatechange"));
+        window.dispatchEvent(new Event("windowLoad"));
+        if(count!==1 || document.readyState!=="interactive")throw 1;
+        document.body.onload=null;
+        if(window.onload!==null)throw 2;
+        document.body.innerHTML="<button onclick='throw 3'>test</button>";
+        if(document.body.firstChild.onclick!==null)throw 4;
+    "#,
+    );
+    assert_eq!(p.listener_errors(), 0);
+}
+
+#[test]
+fn body_frameset_and_unbound_window_handlers() {
+    let mut p = page("<body></body>", false);
+    run(
+        &mut p,
+        r#"
+        const body=document.body, frameset=document.createElement("frameset");
+        body.innerHTML="<svg><frameset></frameset></svg>";
+        const foreign=body.firstChild.firstChild;
+        if(foreign.tagName!=="frameset")throw 1;
+        for(const name of ["onload","onerror"]) {
+            const {get,set}=Object.getOwnPropertyDescriptor(window,name);
+            const first=()=>1, second=()=>2;
+            set(first);
+            if(get.call(null)!==first || body[name]!==first || frameset[name]!==first)throw 2;
+            foreign[name]=second;
+            if(foreign[name]!==second || get()!==first)throw 3;
+            frameset[name]=second;
+            if(window[name]!==second || body[name]!==second)throw 4;
+            body[name]=null;
+            if(get()!==null || frameset[name]!==null)throw 5;
+            try{set.call({},first);throw 6}catch(e){if(!(e instanceof TypeError))throw e}
+        }
+    "#,
+    );
+}

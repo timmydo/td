@@ -919,6 +919,7 @@ fn async_entries_share_static_and_dynamic_module_map() {
       <script async src=classic></script>
       <script type=module async>import {inc} from './main';inc();output.textContent+='i'</script>
       <script>let output=document.getElementById('x');
+         window.onload=()=>output.textContent+=document.readyState;
          import('./main').then(m=>output.textContent+=m.n)</script>
       <script type=module>import './main'</script>
       <script async src=excluded integrity=x></script>"#,
@@ -936,7 +937,7 @@ fn async_entries_share_static_and_dynamic_module_map() {
     }
     assert!(session.take_import().unwrap().is_none());
     assert_eq!(source.requests, ["main", "leaf"]);
-    assert_timer_text(&mut session, "lmi1");
+    assert_timer_text(&mut session, "lmicomplete1");
     assert_eq!(session.errors(), 0);
 }
 
@@ -1002,6 +1003,44 @@ fn async_element_load_does_not_bubble_or_require_normal_completion() {
     assert!(session.take_import().unwrap().is_none());
     assert_eq!(session.errors(), 1);
     assert_timer_text(&mut session, "leic");
+}
+
+#[test]
+fn async_elements_delay_window_load_and_imports_do_not() {
+    let mut queue = async_queue(
+        r#"
+        <p id=x></p>
+        <script async id=a src=classic></script>
+        <script async id=b type=module src=missing></script>
+        <script>
+            const output=document.getElementById("x");
+            document.addEventListener("DOMContentLoaded",()=>output.textContent+="D");
+            document.onreadystatechange=()=>output.textContent+=document.readyState;
+            window.onload=()=>output.textContent+="L";
+            document.getElementById("a").onload=e=>{
+                if(e.target.id!=="a" || e.bubbles || document.readyState!=="interactive")throw 1;
+                output.textContent+="A";
+            };
+            document.getElementById("b").onerror=e=>{
+                if(e.target.id!=="b" || e.bubbles || document.readyState!=="interactive")throw 2;
+                queueMicrotask(()=>output.textContent+="E");
+            };
+            import("./direct").then(()=>output.textContent+="I");
+        </script>
+    "#,
+    );
+    queue.enable_dynamic_import(3);
+    let mut session = start_graph(queue).unwrap();
+    assert_timer_text(&mut session, "D");
+    let mut source = Modules::default();
+    for expected in ["DabA", "DabAEcompleteL", "DabAEcompleteLxI"] {
+        let mut req = session.take_import().unwrap().unwrap();
+        req.gather(&mut source).unwrap();
+        assert!(session.deliver_import(&mut Clock::default(), req).unwrap());
+        assert_eq!(session.errors(), 0);
+        assert_timer_text(&mut session, expected);
+    }
+    assert!(session.take_import().unwrap().is_none());
 }
 
 mod policy;

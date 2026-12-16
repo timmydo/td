@@ -121,6 +121,11 @@ impl Session {
             graph.release_inline()?;
             self.page.engine.retain_modules(|id| graph.retained(id))?;
         }
+        if !graph.waiting() {
+            // This request can have spent the final import slot.
+            self.page.dom.dynamic_import = graph.dynamic();
+            self.complete_document(host)?;
+        }
         Ok(())
     }
 }
