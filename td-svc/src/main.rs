@@ -62,11 +62,13 @@ fn usage() -> String {
         "usage: td-svc check [-f FILE]\n       \
          td-svc run [-f FILE] [--ctrl-alt-del reboot|attention=UNIT]\n       \
          td-svc <status|start|stop|restart> [NAME]\n       \
+         td-svc activate NAME\n       \
          td-svc <reload|reboot|poweroff|halt>\n       \
          td-svc oom-watch\n  \
          check     validate FILE and print the start order (exit 1 on any complaint)\n  \
          run       supervise the services in FILE\n  \
          status    what the running supervisor is doing (all units, or NAME)\n  \
+         activate  request another run of a primary-account daemon\n  \
          start     start NAME, clearing any restart backoff\n  \
          stop      stop NAME and keep it stopped\n  \
          stop-instance NAME MEMBER-PID PROC-INODE    stop the matching instance\n  \
@@ -76,12 +78,13 @@ fn usage() -> String {
          poweroff  the same, then power off\n  \
          halt      the same, then halt\n  \
          oom-watch kill the largest workload when memory runs out or thrashes\n\
-         FILE defaults to {DEFAULT_PATH}; everything but check/run talks to {socket}\n\
+         FILE defaults to {DEFAULT_PATH}; control uses {socket}, activate uses {activate}\n\
          ({sentinel} is internal: `run` spawns it to catch Ctrl-Alt-Del, and it \
          blocks on stdin until its parent lets go)\n\
          (pair-run is internal: `run` uses it to launch pair-exec daemons)\n\
          (leaf-exec is internal: `run` launches stop=leaf units through it)",
         socket = control::PATH,
+        activate = control::ACTIVATE_PATH,
         sentinel = cad::SENTINEL_VERB
     )
 }
@@ -123,6 +126,7 @@ enum Route<'a> {
 /// The verbs that address a running supervisor rather than a file.
 const CTL_VERBS: &[&str] = &[
     "status",
+    "activate",
     "start",
     "stop",
     "stop-instance",
@@ -332,7 +336,9 @@ fn main() -> ExitCode {
                 }
                 // The supervisor reports a refusal in the text, so the exit
                 // status has to reflect it or a script cannot tell.
-                if reply.starts_with("error:") {
+                if reply.starts_with("error:")
+                    || (request.starts_with("activate") && reply != control::ACTIVATED)
+                {
                     ExitCode::FAILURE
                 } else {
                     ExitCode::SUCCESS
@@ -365,6 +371,7 @@ fn main() -> ExitCode {
             for problem in &problems {
                 supervise::log(problem);
             }
+            let activation = units.iter().any(|unit| unit.activate_primary);
             let (mut runtime, complaints) = supervise::Runtime::new(units, &path);
             runtime.set_press(press);
             if let Some(unit) = runtime.attention_unit_undeclared() {
@@ -373,6 +380,9 @@ fn main() -> ExitCode {
                 ));
             }
             control::spawn(runtime.events());
+            if activation {
+                control::spawn_activation(runtime.events());
+            }
             if let Some(gid) = observer {
                 control::spawn_status(runtime.events(), gid);
             }
@@ -496,6 +506,7 @@ mod tests {
         for (argv, expect) in [
             (vec!["status"], "status"),
             (vec!["status", "sshd"], "status sshd"),
+            (vec!["activate", "worker"], "activate worker"),
             (vec!["stop", "sshd"], "stop sshd"),
             (vec!["restart", "greeter"], "restart greeter"),
             (vec!["start", "netup"], "start netup"),

@@ -13,6 +13,8 @@
 //! `/run/td-svc-status/socket`, served the same way on a thread of its own,
 //! which answers `status` and nothing else to that group's members
 //! (DESIGN.md §8, "Observation").
+//! A table with primary activation units also admits `activate NAME` for
+//! the primary group on its own endpoint (DESIGN.md §8).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -27,11 +29,23 @@ pub const DIR: &str = "/run/td-svc";
 pub const PATH: &str = "/run/td-svc/control";
 pub const STATUS_DIR: &str = "/run/td-svc-status";
 pub const STATUS_PATH: &str = "/run/td-svc-status/socket";
+const ACTIVATE_DIR: &str = "/run/td-svc-activate";
+pub const ACTIVATE_PATH: &str = "/run/td-svc-activate/socket";
+// td-login's primary_account::parse requires uid = gid = 1000 for every name.
+const PRIMARY_GROUP: u32 = 1000;
+pub const ACTIVATED: &str = "activation requested\n";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Endpoint {
+    Control,
+    Status,
+    Activate,
+}
+
 /// The group whose members may read service status and logs. An image that
 /// defines none gets neither.
 pub const OBSERVER_GROUP: &str = "svc-log";
-/// Traversable by the observer group, so its members may connect; the socket
-/// itself answers only `status`.
+/// Traversable by this restricted endpoint's group.
 const STATUS_DIR_MODE: u32 = 0o750;
 /// connect(2) needs write permission on the socket inode, which `bind`
 /// creates at `0777 & ~umask` as root's: the group needs it stated.
@@ -276,16 +290,20 @@ pub(crate) fn nix_getuid() -> u32 {
     u32::MAX
 }
 
-/// Serve one connection: read a line, ask the main loop, write the reply.
-/// On the status socket (`status_socket`) any other verb is refused before
-/// it reaches the loop.
+fn activation_only(request: &str) -> bool {
+    use td_svc_model::values::{name_syntax, MAX_LEAF_NAME};
+    request.strip_prefix("activate ").is_some_and(|name| {
+        name_syntax(name) && name.len() <= MAX_LEAF_NAME && !name.starts_with('-')
+    })
+}
+
+/// Read a line, enforce this endpoint's allowlist, ask the loop, reply.
 ///
 /// A read or write error ends this connection and nothing else. The supervisor
 /// must not fail because a client hung up mid-request.
-pub(crate) fn serve(stream: UnixStream, tx: &Sender<Event>, status_socket: bool) {
-    // What a client causes is not logged on the status socket: its clients
-    // are not root, and the console is PID 1's.
-    let quiet = status_socket;
+pub(crate) fn serve(stream: UnixStream, tx: &Sender<Event>, endpoint: Endpoint) {
+    // Only root's requests may cause console diagnostics.
+    let quiet = endpoint != Endpoint::Control;
     let note = |message: &str| {
         if !quiet {
             log(message);
@@ -319,7 +337,11 @@ pub(crate) fn serve(stream: UnixStream, tx: &Sender<Event>, status_socket: bool)
     }
     let (reply_tx, reply_rx): (Sender<String>, Receiver<String>) = std::sync::mpsc::channel();
     let request = line.trim().to_string();
-    if status_socket && !status_only(&request) {
+    if endpoint == Endpoint::Activate && !activation_only(&request) {
+        respond(write_half, "error: expected activate NAME\n", quiet);
+        return;
+    }
+    if endpoint == Endpoint::Status && !status_only(&request) {
         respond(
             write_half,
             "error: this socket answers status only\n",
@@ -381,14 +403,20 @@ fn respond(mut stream: UnixStream, reply: &str, quiet: bool) {
     }
 }
 
-/// The client side: ask the control socket, or, for a `status` the caller
+/// Use only the primary endpoint for activation. Other requests ask
+/// the control socket, or, for a `status` the caller
 /// may not ask there, the status socket, so an observer types the same
 /// `td-svc status`. A failed connect names the supervisor, since the
 /// overwhelmingly likely cause is that none is running, and an operator
 /// reading a bare ENOENT would go looking for a missing file.
 pub fn ask_any(request: &str) -> Result<String, String> {
-    match UnixStream::connect(PATH) {
-        Ok(stream) => exchange(stream, PATH, request),
+    let path = if request.split_whitespace().next() == Some("activate") {
+        ACTIVATE_PATH
+    } else {
+        PATH
+    };
+    match UnixStream::connect(path) {
+        Ok(stream) => exchange(stream, path, request),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && status_only(request) => {
             // One who is no observer either is told about the control socket.
             match UnixStream::connect(STATUS_PATH) {
@@ -404,7 +432,7 @@ pub fn ask_any(request: &str) -> Result<String, String> {
                 Err(status) => Err(format!("{STATUS_PATH}: {status}; is td-svc running?")),
             }
         }
-        Err(e) => Err(format!("{PATH}: {e}; is td-svc running?")),
+        Err(e) => Err(format!("{path}: {e}; is td-svc running?")),
     }
 }
 
@@ -447,10 +475,10 @@ fn exchange(mut stream: UnixStream, path: &str, request: &str) -> Result<String,
 /// drive the real loop on a scratch socket — the shipped path is under `/run`,
 /// which only root can create in, so a `spawn` that binds it internally is a
 /// loop nothing can exercise.
-fn serve_forever(listener: UnixListener, tx: &Sender<Event>, status_socket: bool) {
+fn serve_forever(listener: UnixListener, tx: &Sender<Event>, endpoint: Endpoint) {
     for stream in listener.incoming() {
         match stream {
-            Ok(stream) => serve(stream, tx, status_socket),
+            Ok(stream) => serve(stream, tx, endpoint),
             // One refused connection is not a reason to stop accepting.
             Err(e) => log(&format!("control: accept: {e}")),
         }
@@ -461,23 +489,39 @@ fn serve_forever(listener: UnixListener, tx: &Sender<Event>, status_socket: bool
 /// supervisor with no control socket still supervises, and the console is worth
 /// more than the socket.
 pub fn spawn(tx: Sender<Event>) {
-    start(bind(DIR, PATH), PATH, "td-svc-control", tx, false);
+    start(
+        bind(DIR, PATH),
+        PATH,
+        "td-svc-control",
+        tx,
+        Endpoint::Control,
+    );
 }
 
 /// Start the status socket for `group`'s members, with the same bounds.
 pub fn spawn_status(tx: Sender<Event>, group: u32) {
     start(
-        bind_status(STATUS_DIR, STATUS_PATH, group),
+        bind_group(STATUS_DIR, STATUS_PATH, group),
         STATUS_PATH,
         "td-svc-status",
         tx,
-        true,
+        Endpoint::Status,
     );
 }
 
-/// The status socket's directory, then the socket, each given `group`.
+pub fn spawn_activation(tx: Sender<Event>) {
+    start(
+        bind_group(ACTIVATE_DIR, ACTIVATE_PATH, PRIMARY_GROUP),
+        ACTIVATE_PATH,
+        "td-svc-activate",
+        tx,
+        Endpoint::Activate,
+    );
+}
+
+/// A restricted socket's directory, then the socket, each given `group`.
 /// Until the socket's own `chown` it is root's, which no observer is.
-fn bind_status(dir: &str, path: &str, group: u32) -> std::io::Result<UnixListener> {
+fn bind_group(dir: &str, path: &str, group: u32) -> std::io::Result<UnixListener> {
     ensure_dir_for(dir, STATUS_DIR_MODE, Some(group))?;
     clear_stale(Path::new(path))?;
     let listener = UnixListener::bind(path)?;
@@ -491,7 +535,7 @@ fn start(
     path: &str,
     thread: &str,
     tx: Sender<Event>,
-    status_socket: bool,
+    endpoint: Endpoint,
 ) {
     let listener = match listener {
         Ok(listener) => listener,
@@ -505,7 +549,7 @@ fn start(
     // supervisor down rather than cost it a socket.
     if std::thread::Builder::new()
         .name(thread.into())
-        .spawn(move || serve_forever(listener, &tx, status_socket))
+        .spawn(move || serve_forever(listener, &tx, endpoint))
         .is_err()
     {
         log(&format!(
@@ -548,6 +592,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn activation_socket_admits_one_literal_unit_and_no_other_verbs() {
+        let root = td_fs::TempDir::new("svc-activate").unwrap();
+        let dir = root.path().join("activate");
+        let socket = dir.join("socket");
+        let path = socket.to_str().unwrap();
+        let listener = bind_group(dir.to_str().unwrap(), path, own_gid()).unwrap();
+        let refused = [
+            "start worker",
+            "stop worker",
+            "status",
+            "poweroff",
+            "activate",
+            "activate worker another",
+            "activate /bin/worker",
+            "activate -x",
+            "activate ..",
+            "activate w\0",
+            "activate  worker",
+            "activate\tworker",
+            "activate worker; reboot",
+        ];
+        let (tx, rx) = channel();
+        std::thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                for _ in 0..=refused.len() {
+                    let (stream, _) = listener.accept().unwrap();
+                    serve(stream, &tx, Endpoint::Activate);
+                }
+            });
+            for request in refused {
+                assert!(
+                    ask(path, request).unwrap().starts_with("error:"),
+                    "{request}"
+                );
+            }
+            let client = scope.spawn(|| ask(path, "activate test_worker-1"));
+            let Event::Control { request, reply } =
+                rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected a control request")
+            };
+            assert_eq!(request, "activate test_worker-1");
+            reply.send(ACTIVATED.into()).unwrap();
+            assert_eq!(client.join().unwrap().unwrap(), ACTIVATED);
+            server.join().unwrap();
+        });
+        assert!(rx.try_recv().is_err());
+    }
+
     /// Over a real socket: `status` crosses to the loop, `stop` never does.
     #[test]
     fn the_status_socket_refuses_every_other_verb_before_the_loop() {
@@ -555,7 +649,7 @@ mod tests {
         let path = dir.path().join("socket");
         let listener = UnixListener::bind(&path).unwrap();
         let (tx, rx) = channel();
-        std::thread::spawn(move || serve_forever(listener, &tx, true));
+        std::thread::spawn(move || serve_forever(listener, &tx, Endpoint::Status));
         let socket = path.to_str().unwrap().to_owned();
         let asker = {
             let socket = socket.clone();
@@ -584,7 +678,7 @@ mod tests {
         let dir = root.path().join("status");
         let path = dir.join("socket");
         let gid = own_gid();
-        let _listener = bind_status(dir.to_str().unwrap(), path.to_str().unwrap(), gid).unwrap();
+        let _listener = bind_group(dir.to_str().unwrap(), path.to_str().unwrap(), gid).unwrap();
         let socket = std::fs::symlink_metadata(&path).unwrap();
         assert_eq!((socket.mode() & 0o7777, socket.gid()), (0o660, gid));
         let dir = std::fs::metadata(&dir).unwrap();
@@ -717,7 +811,7 @@ mod tests {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             if let Some(Ok(stream)) = listener.incoming().next() {
-                serve(stream, &tx, false);
+                serve(stream, &tx, Endpoint::Control);
             }
         });
 
@@ -786,7 +880,7 @@ mod tests {
         let (done_tx, done_rx) = channel();
         std::thread::spawn(move || {
             if let Some(Ok(stream)) = listener.incoming().next() {
-                serve(stream, &tx, false);
+                serve(stream, &tx, Endpoint::Control);
             }
             let _ = done_tx.send(());
         });
@@ -816,7 +910,7 @@ mod tests {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             if let Some(Ok(stream)) = listener.incoming().next() {
-                serve(stream, &tx, false);
+                serve(stream, &tx, Endpoint::Control);
             }
         });
 
@@ -869,7 +963,7 @@ mod tests {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             if let Some(Ok(stream)) = listener.incoming().next() {
-                serve(stream, &tx, false);
+                serve(stream, &tx, Endpoint::Control);
             }
         });
 
@@ -903,7 +997,7 @@ mod tests {
         drop(rx);
         std::thread::spawn(move || {
             if let Some(Ok(stream)) = listener.incoming().next() {
-                serve(stream, &tx, false);
+                serve(stream, &tx, Endpoint::Control);
             }
         });
 
@@ -939,7 +1033,7 @@ mod tests {
         assert!(complaints.is_empty(), "{complaints:?}");
 
         let tx = rt.events();
-        std::thread::spawn(move || serve_forever(listener, &tx, false));
+        std::thread::spawn(move || serve_forever(listener, &tx, Endpoint::Control));
 
         let ask = |request: &str| {
             let mut client = UnixStream::connect(&path).unwrap();

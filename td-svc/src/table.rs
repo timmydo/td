@@ -10,6 +10,12 @@ use std::time::Duration;
 pub use td_svc_model::backoff::{Kind, Restart};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Condition {
+    UnlessExists(String),
+    Configuration(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unit {
     pub name: String,
     pub kind: Kind,
@@ -40,9 +46,9 @@ pub struct Unit {
     /// What this unit's own leaf bounds. Refused unless `cgroup=service`, so a
     /// limit is never written where the unit's processes will not be.
     pub limits: Limits,
-    /// `unless-exists=`: a path whose presence, when the unit would first
-    /// start, skips it (DESIGN.md §3).
-    pub unless_exists: Option<String>,
+    pub condition: Option<Condition>,
+    /// The primary account can request another run of this daemon.
+    pub activate_primary: bool,
 }
 
 use td_svc_model::values::{
@@ -91,7 +97,8 @@ impl Default for Unit {
             cgroup: Cgroup::Service,
             stop: Stop::Group,
             limits: Limits::default(),
-            unless_exists: None,
+            condition: None,
+            activate_primary: false,
         }
     }
 }
@@ -432,12 +439,29 @@ fn apply(unit: &mut Unit, key: &str, value: &str, stanza: &mut Stanza) -> Result
         "timeout" => unit.timeout = Some(parse_duration(value).map_err(diagnostic)?),
         "ready-timeout" => unit.ready_timeout = parse_duration(value).map_err(diagnostic)?,
         "stop-timeout" => unit.stop_timeout = parse_duration(value).map_err(diagnostic)?,
-        "unless-exists" => {
+        "unless-exists" | "condition-path" => {
             // Absolute for the reason `log=` is: td-svc's directory is PID 1's.
-            if !value.starts_with('/') {
-                return Err("unless-exists= needs an absolute path".into());
+            if unit.condition.is_some() || !value.starts_with('/') || value.contains('\0') {
+                return Err("use one absolute path for unless-exists= or condition-path=".into());
             }
-            unit.unless_exists = Some(value.to_string());
+            unit.condition = Some(if key == "unless-exists" {
+                Condition::UnlessExists(value.to_string())
+            } else {
+                if !value.split('/').skip(1).all(is_safe_component) {
+                    return Err("condition-path= needs a canonical absolute file path".into());
+                }
+                let admission = td_alloc::Alloc::UNLIMITED;
+                Condition::Configuration(
+                    td_alloc::string_in(&admission, value)
+                        .map_err(|_| "condition-path= too large")?,
+                )
+            });
+        }
+        "activate" => {
+            if value != "primary" || unit.activate_primary {
+                return Err("expected a single activate=primary".into());
+            }
+            unit.activate_primary = true;
         }
         other => return Err(format!("unknown key '{other}'")),
     }
@@ -498,10 +522,27 @@ fn finish(unit: Unit, stanza: Stanza, units: &mut Vec<Unit>, problems: &mut Vec<
         ));
         ok = false;
     }
-    if unit.is_console() && unit.unless_exists.is_some() {
-        problems.push(format!(
-            "{name}: a console unit (tty=) may not declare unless-exists= — the console is never skippable"
-        ));
+    let primary_command = matches!(unit.argv.as_slice(), [login, action, separator, program, ..]
+        if login == "/bin/td-login" && action == "exec-primary" && separator == "--"
+        && program.strip_prefix("/bin/").is_some_and(is_safe_component));
+    let conflict = if unit.is_console() && unit.condition.is_some() {
+        Some("a console unit (tty=) is never skippable")
+    } else if unit.activate_primary
+        && (!primary_command
+            || unit.kind != Kind::Daemon
+            || unit.cgroup != Cgroup::Session
+            || unit.restart != Restart::OnFailure
+            || unit.is_console()
+            || unit.condition.is_some()
+            || !unit.ready.is_empty()
+            || unit.pair_argv.is_some())
+    {
+        Some("activate=primary requires a session daemon using /bin/td-login exec-primary -- /bin/PROGRAM, restart=on-failure and no tty, condition, pair or probe")
+    } else {
+        None
+    };
+    if let Some(why) = conflict {
+        problems.push(format!("{name}: {why}"));
         ok = false;
     }
     // DESIGN.md §3: nothing is accepted-and-ignored. A `cgroup=session` unit's
@@ -797,8 +838,8 @@ mod tests {
             parse("[w]\ntype=daemon\nexec=/x\nrestart=always\nunless-exists=/run/td-media\n");
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(
-            units.first().and_then(|u| u.unless_exists.as_deref()),
-            Some("/run/td-media")
+            units.first().and_then(|u| u.condition.as_ref()),
+            Some(&Condition::UnlessExists("/run/td-media".into()))
         );
         let (units, problems) = parse("[w]\ntype=oneshot\nexec=/x\nunless-exists=run/x\n");
         assert!(
@@ -816,6 +857,63 @@ mod tests {
             problems.iter().any(|p| p.contains("never skippable")),
             "{problems:?}"
         );
+    }
+
+    #[test]
+    fn one_file_condition_per_non_console_unit() {
+        let stanza = "[w]\ntype=daemon\nexec=/bin/w\ncondition-path=";
+        let (units, problems) = parse(&format!("{stanza}/var/lib/root-config\n"));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            units[0].condition,
+            Some(Condition::Configuration("/var/lib/root-config".into()))
+        );
+        for value in [
+            "/var/lib/data\nunless-exists=/another",
+            "/var/lib/data\ncondition-path=/another",
+            "/var/lib/data\ntty=ttyS0",
+            "relative",
+            "/x/../data",
+            "/x/./data",
+            "/x//data",
+            "/",
+            "/x/",
+            "/x\0y",
+        ] {
+            let (units, problems) = parse(&format!("{stanza}{value}\n"));
+            assert!(units.is_empty() && !problems.is_empty(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_session_daemon_dropping_to_the_primary_user_can_offer_activation() {
+        let stanza = "[w]\ntype=daemon\ncgroup=session\nrestart=on-failure\n\
+            exec=/bin/td-login exec-primary -- /bin/worker serve\nactivate=primary\n";
+        let (units, problems) = parse(stanza);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(units[0].activate_primary);
+        for (from, to) in [
+            ("exec-primary", "exec-as root"),
+            ("/bin/td-login", "/bin/other"),
+            ("/bin/worker", "/bin/../worker"),
+            (" -- ", " "),
+            ("on-failure", "always"),
+            ("session", "service"),
+            ("primary\n", "other\n"),
+            ("", "activate=primary"),
+            ("", "ready=/bin/root-probe"),
+            ("", "tty=tty2"),
+            ("", "condition-path=/run/start"),
+            ("", "unless-exists=/run/skip"),
+        ] {
+            let input = if from.is_empty() {
+                format!("{stanza}{to}\n")
+            } else {
+                stanza.replace(from, to)
+            };
+            let (units, problems) = parse(&input);
+            assert!(units.is_empty() && !problems.is_empty(), "{input}");
+        }
     }
 
     /// The limit keys, and the units they produce.

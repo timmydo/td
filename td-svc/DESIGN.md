@@ -105,8 +105,8 @@ place more slowly. Hence four defences, not three: the table refuses
 refuses to skip one, and a console's wait for its dependencies is bounded
 (`CONSOLE_PATIENCE`) after which it starts with its ordering ignored. The
 first three reason about the GRAPH; only the fourth catches a stall. The
-table refuses `unless-exists=` on a `tty=` unit for the same reason it
-refuses `requires=`.
+table also refuses `unless-exists=`, `condition-path=` and `activate=`
+on a `tty=` unit.
 
 I5 has exactly one limit, and it is **I6**: once a shutdown begins, nothing
 starts, a `tty=` unit included. The two invariants want opposite things there
@@ -330,7 +330,26 @@ Keys: `type` (`oneshot` | `daemon`), `exec`, `after`, `requires`, `restart`
 (`always` | `on-failure` | `never`), `tty`, `log`, `console` (`yes` | `no`),
 `timeout`, `ready`, `ready-timeout`, `stop-timeout`, `stop` (`group` |
 `leaf`, §4), `cgroup` (`service` | `session`), `memory-max`, `pids-max`,
-`cpu-weight`, `pair-exec`, `unless-exists`.
+`cpu-weight`, `pair-exec`, `unless-exists`, `condition-path`, `activate`.
+
+At most one of `unless-exists=`, `condition-path=` and `activate=` may
+appear in a stanza, once.
+
+`condition-path` names a required configuration file by canonical
+absolute path. Each time a start becomes eligible, after ordering,
+strict dependencies and any backoff, td-svc checks that a regular file
+exists there. The file and every directory on the path must be owned by
+root with no group or other write bits. Links are refused at every step.
+An absent, untrusted or inaccessible path leaves the unit `skipped`
+without a child, probe, watch or retry. This settles `after=` and fails
+`requires=`. An operator's `start` checks the file again. Changes to a
+file alone never start or stop a process. The program remains responsible
+for validating its own inputs.
+
+`activate=primary` lets the primary account request another run of a
+daemon that checks its own enrollment (§8). It requires `cgroup=session`,
+`restart=on-failure` and a literal `exec=/bin/td-login exec-primary --
+/bin/PROGRAM [ARG…]`. A probe, pair and terminal are all forbidden.
 
 `unless-exists` names an absolute path. When the unit is first eligible to
 start, its ordering satisfied and no strict dependency failed, td-svc asks
@@ -935,9 +954,11 @@ main loop over an mpsc channel.**
   promptly, which **I4** depends on, without polling.
 - One probe thread per daemon that declares `ready=`, for as long as it is
   probing.
-- Two drain threads per captured service, and one control thread in
-  `UnixListener::accept`, when those land, with a second for the status
-  socket on an image with an observer group (§8, "Observation").
+- Two drain threads per running captured service. Its log writer waits
+  on a condition variable across restarts (§7).
+- One control thread in `UnixListener::accept`, one more for status
+  if an observer group exists and one more for activation if the table
+  declares a primary activation unit (§8).
 
 The main loop is the sole owner of all supervision state, so there is no
 state mutex and nothing to hold across a blocking call: threads block, then
@@ -1161,7 +1182,7 @@ immediate EOF, exited, and turned a missing device into a restart spin.
 
 `/run/td-svc/control`, a `UnixListener` inside a `0700` directory created
 *before* bind. Newline-delimited commands: `status [NAME]`, `start|stop|restart
-NAME`, `reload`, and `reboot|poweroff|halt`. `status` answers one line per
+NAME`, `activate NAME`, `reload`, and `reboot|poweroff|halt`. `status` answers one line per
 unit, `NAME STATE pid=PID failures=N`, with ` leaf=unproven` appended only
 while a `stop=leaf` stop cannot prove its leaf empty (§4); the prefix never
 changes shape.
@@ -1246,7 +1267,10 @@ something it does not.
 `reload` is transactional: on any diagnostic the last-known-good table is
 kept rather than applying the valid fragments. A table is a graph, so a
 partial apply is not a partial configuration but a different one — half of
-a renamed dependency edge resolves to an order nobody wrote.
+a renamed dependency edge resolves to an order nobody wrote. Adding,
+dropping or changing an `activate=primary` unit requires a supervisor
+restart, keeping the endpoint and the command behind each accepted
+request fixed for its lifetime.
 
 Shutdown writes `/run/td-svc/shutdown` before stopping anything (**I6**). A
 replacement instance that finds it **resumes to the power applet** — parking
@@ -1258,7 +1282,7 @@ forever is a hung machine. Two constraints make that hold:
   services up against filesystems already released. The exclusion is EXACT,
   so the moved btrfs at `/run/td-volume` is still unmounted; `/run` is tmpfs
   holding nothing that needs releasing.
-- Once the transition begins, `start`/`restart`/`reload` are rejected and a
+- Once the transition begins, `start`/`restart`/`activate`/`reload` are rejected and a
   second shutdown request is a no-op. Two presses, or a greeter and a park
   handshake racing, are the ordinary way it arrives twice — so the second
   reply reports the transition already under way rather than an error.
@@ -1402,7 +1426,7 @@ td-svc reads the gid once, before any service starts.
   PID 1's. `td-svc status` asks the control socket and, refused it for
   want of permission, the status socket, so an observer types the same
   command root does; one who is no observer either is told the control
-  socket's refusal. Every other verb still needs the control socket.
+  socket's refusal. The observer group grants no activation or control.
 - **Logs.** A `log=` directly in `/var/log/svc` is created 0640 and its
   directory 0750, and both are given the observer group. A file or that
   directory an older image left private is brought to those modes when
@@ -1427,6 +1451,35 @@ the stop must be refused at the control socket's permission. The
 health probe that reads the primary's supplementary groups back
 through td-login derives them from the shipped `/etc/group`, so it
 also checks the account holds the group.
+
+### Primary activation
+
+Only a table with an `activate=primary` unit opens
+`/run/td-svc-activate/socket`. It has the status socket's directory and
+socket modes (0750 and 0660), owner checks and connection bounds. The
+group is the primary human's private gid 1000, which td-login requires
+for uid 1000 independently of the provisioned account name. The
+separate listener accepts just `activate NAME`. The loop checks the
+table for an opted-in unit. The caller supplies no arguments, paths or
+environment to the program. These checks leave the supervisor's own
+control socket private.
+
+An activation unit runs once at boot in normal order. A clean exit
+settles it as successful with status `skipped`, no process and no retry.
+A failure uses the usual backoff. `td-svc activate NAME` uses the
+activation endpoint and succeeds only on an explicit acknowledgement.
+The reply confirms the request was accepted. The caller may still be
+holding a lock needed by the daemon to check enrollment. Launch and
+readiness are asynchronous.
+
+An idle unit returns to the normal start order. If a launch or a retry
+is already pending it keeps its place and deadline. Requests during a
+run coalesce into one recheck on clean exit, covering an enable racing
+a daemon that has already observed disable. Running work drains without
+interruption. A requested recheck starts at least one second after the
+previous launch. A request cannot bypass a failed requirement, failed
+plan, terminal failure, operator stop or shutdown. Only a requested
+launch or an existing retry arms a deadline.
 
 ## 9. Ctrl-Alt-Del
 

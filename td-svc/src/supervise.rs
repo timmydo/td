@@ -14,7 +14,7 @@ use crate::backoff;
 use crate::cgroup;
 use crate::order;
 use crate::procfs::{self, Containment};
-use crate::table::{Kind, Stop, Unit};
+use crate::table::{Condition, Kind, Stop, Unit};
 use std::io;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,7 +68,8 @@ const SILENT_TABLE_COMPLAINT: Duration = Duration::from_secs(60);
 const STOP_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What the socket answers an unparseable request with.
-const CONTROL_USAGE: &str = "usage: status [NAME] | start NAME | stop NAME | restart NAME | \
+const CONTROL_USAGE: &str =
+    "usage: status [NAME] | activate NAME | start NAME | stop NAME | restart NAME | \
                              reload | reboot | poweroff | halt\n";
 
 /// Where a shutdown in flight is recorded, so a REPLACEMENT td-svc finds it.
@@ -281,8 +282,12 @@ pub struct Service {
     pair_resume: Option<(Phase, Option<Instant>)>,
     /// `unless-exists=` has been asked; it is asked once.
     skip_decided: bool,
-    /// Settled `Ready` by `unless-exists=` without running.
+    /// Skipped by a path condition.
     skipped: bool,
+    /// A request racing with a running primary daemon's clean exit.
+    recheck: bool,
+    /// Earliest requested recheck. This only arms a timer on a request.
+    activation_floor: Option<Instant>,
 }
 
 impl Service {
@@ -317,6 +322,8 @@ impl Service {
             retired: false,
             skip_decided: false,
             skipped: false,
+            recheck: false,
+            activation_floor: None,
         }
     }
 
@@ -1178,6 +1185,31 @@ pub struct Runtime {
     marker_path: String,
 }
 
+/// The table admits only canonical absolute paths. Check ancestors in order
+/// before descending so a user cannot supply a redirect or a special file.
+fn configured(path: &str, root: &str, owner: u32) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let prefixes = path
+        .match_indices('/')
+        .filter_map(|(end, _)| (end > root.len()).then(|| path.get(..end)).flatten());
+    for part in std::iter::once(root).chain(prefixes).chain([path]) {
+        let meta = match std::fs::symlink_metadata(part) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let valid = if part == path {
+            meta.is_file()
+        } else {
+            meta.is_dir()
+        };
+        if !valid || meta.uid() != owner || meta.mode() & 0o022 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(true)
+}
+
 impl Runtime {
     pub fn new(units: Vec<Unit>, table_path: &str) -> (Runtime, Vec<String>) {
         let plan = order::plan(&units);
@@ -1501,6 +1533,11 @@ impl Runtime {
                     service.killed = false;
                     service.generation = generation;
                     service.started = Some(Instant::now());
+                    if unit.activate_primary {
+                        service.activation_floor = service
+                            .started
+                            .and_then(|at| at.checked_add(Duration::from_secs(1)));
+                    }
                     service.retry_at = None;
                     service.phase = Phase::Starting;
                     service.cancel = Some(Arc::clone(&cancel));
@@ -1673,32 +1710,42 @@ impl Runtime {
         })
     }
 
-    /// Decides `unless-exists=` once, when the unit would first start, its
-    /// ordering and strict dependencies met: a unit whose path exists then
-    /// never starts and settles `Ready`, so it satisfies `after=` and
-    /// `requires=` alike (DESIGN.md §3). Later starts, an operator's
-    /// included, do not ask again.
-    fn skip_once(&mut self, index: usize) -> bool {
+    /// Check a condition only when a start is due. The boot exclusion
+    /// applies once. Required configuration applies to every launch.
+    fn skip_start(&mut self, index: usize) -> bool {
         let Some(service) = self.services.get_mut(index) else {
             return false;
         };
-        if service.skip_decided {
-            return false;
-        }
-        service.skip_decided = true;
         // I5: the table refuses the key on a console; this is the second line.
         if service.unit.is_console() {
             return false;
         }
-        let Some(path) = service.unit.unless_exists.as_deref() else {
-            return false;
-        };
-        if std::fs::symlink_metadata(path).is_err() {
-            return false;
+        let name = &service.unit.name;
+        match &service.unit.condition {
+            Some(Condition::UnlessExists(path)) if !service.skip_decided => {
+                service.skip_decided = true;
+                if std::fs::symlink_metadata(path).is_err() {
+                    return false;
+                }
+                service.phase = Phase::Ready;
+                log(&format!("{name}: skipped, {path} exists"));
+            }
+            Some(Condition::Configuration(path)) => {
+                match configured(path, "/", 0) {
+                    Ok(true) => return false,
+                    Ok(false) => {
+                        crate::logs::log_fmt(format_args!("{name}: skipped, {path} absent"))
+                    }
+                    Err(e) => crate::logs::log_fmt(format_args!(
+                        "{name}: skipped, untrusted or unreadable {path}: {e}"
+                    )),
+                }
+                service.phase = Phase::Failed;
+            }
+            _ => return false,
         }
-        service.phase = Phase::Ready;
+        service.retry_at = None;
         service.skipped = true;
-        log(&format!("{}: skipped, {path} exists", service.unit.name));
         true
     }
 
@@ -1775,7 +1822,7 @@ impl Runtime {
                 log(&format!("{name}: skipped, requires '{dep}' which failed"));
                 continue;
             }
-            if self.skip_once(index) {
+            if self.skip_start(index) {
                 continue;
             }
             self.start(index);
@@ -2300,6 +2347,19 @@ impl Runtime {
         }
         if units.is_empty() {
             return format!("error: reload: {path} declares no units; kept the running table\n");
+        }
+        // The primary endpoint and the meaning of an acknowledged recheck
+        // belong to this supervisor lifetime.
+        if units
+            .iter()
+            .filter(|u| u.activate_primary)
+            .any(|unit| !self.services.iter().any(|s| !s.retired && &s.unit == unit))
+            || self
+                .services
+                .iter()
+                .any(|s| s.unit.activate_primary && !units.contains(&s.unit))
+        {
+            return "error: reload: changing activate=primary units requires a supervisor restart\n".into();
         }
         let plan = order::plan(&units);
         let complaints = plan.complaints();
@@ -3311,13 +3371,17 @@ impl Runtime {
             ("reload" | "reboot" | "poweroff" | "halt", Some(extra)) => {
                 format!("error: {verb}: takes no argument (got {extra:?})\n")
             }
-            ("start" | "stop" | "restart", None) => {
+            ("start" | "stop" | "restart" | "activate", None) => {
                 format!("error: {verb}: needs a service name\n")
             }
-            ("start" | "restart" | "reload", _) if self.shutdown.is_some() => {
+            ("start" | "restart" | "reload" | "activate", _) if self.shutdown.is_some() => {
                 format!("error: {verb}: refused, a shutdown is in progress\n")
             }
             ("start", Some(name)) => self.control_start(name),
+            ("activate", Some(name)) => {
+                let admission = td_alloc::Alloc::UNLIMITED;
+                td_alloc::string_in(&admission, self.activate(name)).unwrap_or_default()
+            }
             ("stop", Some(name)) => self.control_stop(name, false),
             ("restart", Some(name)) => self.control_stop(name, true),
             ("reload", None) => self.control_reload(),
@@ -3364,7 +3428,11 @@ impl Runtime {
         // decide what to do about it, from one that is actually serving.
         let state = if service.stopping {
             "stopping"
-        } else if service.skipped && service.phase == Phase::Ready {
+        } else if service.skipped && matches!(service.phase, Phase::Ready | Phase::Failed)
+            || service.unit.activate_primary
+                && service.phase == Phase::Ready
+                && service.pid.is_none()
+        {
             "skipped"
         } else {
             service.phase.label()
@@ -3380,6 +3448,42 @@ impl Runtime {
             "{} {} pid={} failures={}{unproven}\n",
             service.unit.name, state, pid, service.fast_failures
         )
+    }
+
+    /// Acknowledge intent immediately. The caller can hold the same lock
+    /// the daemon needs to read its newly enabled configuration.
+    fn activate(&mut self, name: &str) -> &'static str {
+        const REFUSED: &str = "error: unit unavailable for activation\n";
+        let Some(index) = self.index_of(name) else {
+            return REFUSED;
+        };
+        let Some(service) = self.services.get(index) else {
+            return REFUSED;
+        };
+        if !service.unit.activate_primary
+            || service.retired
+            || service.stopping
+            || !self.order.contains(&index)
+            || self.requires_failed(&service.unit).is_some()
+        {
+            return REFUSED;
+        }
+        let Some(service) = self.services.get_mut(index) else {
+            return REFUSED;
+        };
+        match service.phase {
+            Phase::Ready if service.pid.is_none() => {
+                service.phase = Phase::Down;
+                service.retry_at = service.activation_floor;
+            }
+            // The daemon may already have observed a disabled configuration.
+            // Never interrupt a running job. Coalesce until this instance exits.
+            Phase::Ready | Phase::Starting => service.recheck = true,
+            Phase::Down => {}
+            Phase::Held | Phase::Failed if service.retry_at.is_some() => {}
+            Phase::Held | Phase::Failed | Phase::Stopped => return REFUSED,
+        }
+        crate::control::ACTIVATED
     }
 
     fn control_start(&mut self, name: &str) -> String {
@@ -3431,9 +3535,8 @@ impl Runtime {
         service.retry_at = None;
         service.stopping = false;
         service.start_after_stop = false;
-        // An operator's start runs the unit, whether or not its table
-        // skipped it or a failed requirement kept the question from being
-        // asked.
+        // An operator overrides the boot exclusion. Required configuration
+        // is checked again when the requested start is due.
         service.skipped = false;
         service.skip_decided = true;
         format!("{name}: starting\n")
@@ -3699,6 +3802,7 @@ impl Runtime {
         let success = code == Some(0);
         let kind = service.unit.kind;
         let restart = service.unit.restart;
+        let recheck = std::mem::take(&mut service.recheck);
         service.pid = None;
         service.process_directory = None;
         service.started = None;
@@ -3745,6 +3849,15 @@ impl Runtime {
         if !restart.retries(kind, success) {
             service.phase = if success { Phase::Ready } else { Phase::Failed };
             service.retry_at = None;
+            // A later activation carries this count across a clean exit.
+            // A brief enrollment check alone does not establish health.
+            if success && !brief {
+                service.fast_failures = 0;
+            }
+            if success && service.unit.activate_primary && recheck && self.shutdown.is_none() {
+                service.phase = Phase::Down;
+                service.retry_at = service.activation_floor;
+            }
             return;
         }
         // The count resets only on a run that lasted AND ended cleanly. Resetting
@@ -6250,7 +6363,16 @@ mod tests {
             let (mut client, stream) = UnixStream::pair().unwrap();
             writeln!(client, "{verb}").unwrap();
             std::thread::spawn(move || {
-                crate::control::serve(stream, &tx, observer);
+                use crate::control::Endpoint;
+                crate::control::serve(
+                    stream,
+                    &tx,
+                    if observer {
+                        Endpoint::Status
+                    } else {
+                        Endpoint::Control
+                    },
+                );
                 let mut reply = String::new();
                 client.read_to_string(&mut reply).unwrap();
                 reply
@@ -8212,6 +8334,209 @@ mod tests {
         );
     }
 
+    #[test]
+    fn configuration_requires_a_protected_plain_file_and_protected_ancestors() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let dir = td_fs::TempDir::new("svc-condition").unwrap();
+        let root = dir.path().to_str().unwrap();
+        let uid = fs::metadata(root).unwrap().uid();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+        let file = sub.join("config");
+        let path = file.to_str().unwrap();
+        assert!(!configured(path, root, uid).unwrap());
+        fs::write(path, "enabled").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(configured(path, root, uid).unwrap());
+        assert!(configured(path, root, !uid).is_err());
+        assert!(configured(sub.to_str().unwrap(), root, uid).is_err());
+        for item in [&file, &sub] {
+            let saved = fs::metadata(item).unwrap().permissions();
+            fs::set_permissions(item, fs::Permissions::from_mode(0o770)).unwrap();
+            assert!(configured(path, root, uid).is_err());
+            fs::set_permissions(item, saved).unwrap();
+        }
+        let link = dir.path().join("link");
+        symlink(&sub, &link).unwrap();
+        assert!(configured(link.join("config").to_str().unwrap(), root, uid).is_err());
+        symlink(&file, sub.join("redirect")).unwrap();
+        assert!(configured(sub.join("redirect").to_str().unwrap(), root, uid).is_err());
+    }
+
+    #[test]
+    fn missing_configuration_after_firstboot_skips_without_a_retry_or_override() {
+        let mut rt = runtime(
+            "[firstboot]\ntype=oneshot\nexec=/x\n\
+            [gateway]\ntype=daemon\nexec=/x\nrestart=always\nrequires=firstboot\n\
+            condition-path=/proc/td-svc-no-such-config\n\
+            [strict]\ntype=oneshot\nexec=/x\nrequires=gateway\n",
+        );
+        rt.lookup_mut("firstboot").unwrap().phase = Phase::Starting;
+        assert!(rt.start_eligible().is_none());
+        assert_eq!(rt.lookup("gateway").unwrap().phase, Phase::Down);
+        rt.lookup_mut("firstboot").unwrap().phase = Phase::Ready;
+        for _ in 0..2 {
+            assert!(rt.start_eligible().is_none());
+            assert!(rt.start_eligible().is_none());
+            assert_eq!(
+                rt.control("status gateway"),
+                "gateway skipped pid=- failures=0\n"
+            );
+            assert_eq!(rt.lookup("strict").unwrap().phase, Phase::Failed);
+            assert!(rt.lookup("gateway").unwrap().retry_at.is_none());
+            assert_eq!(rt.control("start gateway"), "gateway: starting\n");
+        }
+    }
+
+    const PRIMARY: &str = "[worker]\ntype=daemon\nactivate=primary\ncgroup=session\n\
+        exec=/bin/td-login exec-primary -- /bin/worker serve\nrestart=on-failure\n";
+
+    #[test]
+    fn activation_racing_a_clean_exit_rechecks_once_then_sleeps_until_requested() {
+        use crate::control::{Endpoint, ACTIVATED};
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        let dir = td_fs::TempDir::new("svc-activate").unwrap();
+        let mut rt = runtime(PRIMARY);
+        rt.started_path = dir.path().join("started").to_str().unwrap().into();
+        // Exercise real launch, reaping and dispatch without a login as root.
+        rt.lookup_mut("worker").unwrap().unit.argv = vec![
+            std::env::current_exe().unwrap().to_str().unwrap().into(),
+            "--exact".into(),
+            "no-matching-test".into(),
+        ];
+        let activate = |rt: &mut Runtime| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let tx = rt.events();
+            let handle =
+                std::thread::spawn(move || crate::control::serve(server, &tx, Endpoint::Activate));
+            writeln!(client, "activate worker").unwrap();
+            rt.dispatch(rt.next_event(Duration::from_secs(5)).unwrap());
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            handle.join().unwrap();
+            assert_eq!(reply, ACTIVATED);
+        };
+        rt.start_eligible();
+        let exit = rt.next_event(Duration::from_secs(5)).unwrap();
+        let pid = rt.lookup("worker").unwrap().pid.unwrap();
+        for _ in 0..3 {
+            activate(&mut rt);
+            assert!(rt.start_eligible().is_none());
+            assert_eq!(rt.lookup("worker").unwrap().pid, Some(pid));
+        }
+        rt.dispatch(exit);
+        for generation in [2, 3] {
+            if generation == 3 {
+                activate(&mut rt);
+            }
+            let worker = rt.lookup_mut("worker").unwrap();
+            assert_eq!(worker.phase, Phase::Down);
+            assert!(worker.retry_at.is_some());
+            worker.retry_at = Some(Instant::now());
+            rt.start_eligible();
+            let exit = rt.next_event(Duration::from_secs(5)).unwrap();
+            rt.dispatch(exit);
+            assert_eq!(rt.lookup("worker").unwrap().generation, generation);
+            assert!(rt.start_eligible().is_none());
+            assert_eq!(
+                rt.control("status worker"),
+                "worker skipped pid=- failures=0\n"
+            );
+        }
+    }
+
+    #[test]
+    fn activation_preserves_boot_order_backoff_operator_stop_and_shutdown() {
+        let mut rt = runtime(&format!(
+            "{PRIMARY}requires=seat\n[seat]\ntype=oneshot\nexec=/x\n"
+        ));
+        for request in [
+            "activate",
+            "activate unknown",
+            "activate seat",
+            "activate worker extra",
+        ] {
+            assert!(rt.control(request).starts_with("error:"));
+        }
+        rt.lookup_mut("seat").unwrap().phase = Phase::Starting;
+        assert_eq!(rt.control("activate worker"), crate::control::ACTIVATED);
+        rt.start_eligible();
+        assert_eq!(rt.lookup("worker").unwrap().phase, Phase::Down);
+        rt.lookup_mut("seat").unwrap().phase = Phase::Failed;
+        assert!(rt.control("activate worker").starts_with("error:"));
+        rt.lookup_mut("seat").unwrap().phase = Phase::Ready;
+        let worker = rt.lookup_mut("worker").unwrap();
+        worker.phase = Phase::Ready;
+        worker.pid = Some(123);
+        assert_eq!(rt.control("activate worker"), crate::control::ACTIVATED);
+        rt.record_exit("worker", Some(1));
+        let retry = rt.lookup("worker").unwrap().retry_at.unwrap();
+        assert_eq!(rt.control("activate worker"), crate::control::ACTIVATED);
+        assert_eq!(rt.lookup("worker").unwrap().retry_at, Some(retry));
+        assert_eq!(rt.lookup("worker").unwrap().fast_failures, 1);
+        rt.lookup_mut("worker").unwrap().retry_at = None;
+        assert!(rt.control("activate worker").starts_with("error:"));
+        rt.control("stop worker");
+        assert!(rt.control("activate worker").starts_with("error:"));
+        assert_eq!(rt.lookup("worker").unwrap().phase, Phase::Stopped);
+        rt.control("start worker");
+        let dir = td_fs::TempDir::new("svc-shutdown").unwrap();
+        rt.marker_path = dir.path().join("marker").to_str().unwrap().into();
+        assert_eq!(rt.control("reboot"), "reboot requested\n");
+        assert!(rt.control("activate worker").contains("shutdown"));
+        assert!(rt.start_eligible().is_none());
+    }
+
+    #[test]
+    fn only_a_long_clean_exit_resets_failures_across_activations() {
+        let mut rt = runtime(PRIMARY);
+        for (code, uptime, expected) in [
+            (1, Duration::ZERO, 1),
+            (0, Duration::ZERO, 1),
+            (1, backoff::MIN_UPTIME, 2),
+            (0, backoff::MIN_UPTIME, 0),
+            (1, Duration::ZERO, 1),
+        ] {
+            assert_eq!(rt.control("activate worker"), crate::control::ACTIVATED);
+            let worker = rt.lookup_mut("worker").unwrap();
+            worker.phase = Phase::Ready;
+            worker.started = Instant::now().checked_sub(uptime);
+            worker.retry_at = None;
+            rt.record_exit("worker", Some(code));
+            assert_eq!(rt.lookup("worker").unwrap().fast_failures, expected);
+        }
+    }
+
+    #[test]
+    fn reload_keeps_the_activation_contract_until_supervisor_restart() {
+        let dir = td_fs::TempDir::new("svc-reload").unwrap();
+        let table = dir.path().join("table");
+        let ordinary = "[other]\ntype=oneshot\nexec=/x\n";
+        let changed = PRIMARY.replace("/bin/worker", "/bin/other");
+        let removed = PRIMARY.replace("activate=primary\n", "");
+        for (before, after) in [
+            (PRIMARY, ordinary),
+            (ordinary, PRIMARY),
+            (PRIMARY, changed.as_str()),
+            (PRIMARY, removed.as_str()),
+            (removed.as_str(), PRIMARY),
+        ] {
+            let mut rt = runtime(before);
+            rt.table_path = table.to_str().unwrap().into();
+            std::fs::write(&table, after).unwrap();
+            assert!(rt.control("reload").contains("supervisor restart"));
+            assert_eq!(
+                rt.lookup("worker").is_some_and(|s| s.unit.activate_primary),
+                before == PRIMARY
+            );
+            std::fs::write(&table, before).unwrap();
+            assert!(!rt.control("reload").starts_with("error:"));
+        }
+    }
+
     /// `unless-exists=` (DESIGN.md §3): a unit whose path exists when it is
     /// first eligible settles `Ready` without running, satisfies a strict
     /// dependent and reads `skipped`; it is asked once, and an operator's
@@ -8224,18 +8549,18 @@ mod tests {
              [c]\ntype=oneshot\nexec=/bin/true\nunless-exists=/td-svc-no-such-path\n",
         );
         let a = rt.index_of("a").unwrap();
-        assert!(rt.skip_once(a));
+        assert!(rt.skip_start(a));
         assert_eq!(rt.lookup("a").unwrap().phase, Phase::Ready);
         assert!(rt.lookup("a").unwrap().pid.is_none());
         assert_eq!(rt.status_line(a), "a skipped pid=- failures=0\n");
         let b = rt.lookup("b").unwrap().unit.clone();
         assert_eq!(rt.requires_failed(&b), None);
-        assert!(!rt.skip_once(a), "asked twice");
+        assert!(!rt.skip_start(a), "asked twice");
         let c = rt.index_of("c").unwrap();
-        assert!(!rt.skip_once(c));
+        assert!(!rt.skip_start(c));
         assert_eq!(rt.lookup("c").unwrap().phase, Phase::Down);
         assert_eq!(rt.control_start("a"), "a: starting\n");
-        assert!(!rt.skip_once(a), "an operator's start was skipped");
+        assert!(!rt.skip_start(a), "an operator's start was skipped");
         assert_eq!(rt.status_line(a), "a down pid=- failures=0\n");
     }
 
@@ -8253,7 +8578,7 @@ mod tests {
         rt.lookup_mut("a").unwrap().phase = Phase::Ready;
         assert_eq!(rt.control_start("c"), "c: starting\n");
         let c = rt.index_of("c").unwrap();
-        assert!(!rt.skip_once(c), "an operator's start was skipped");
+        assert!(!rt.skip_start(c), "an operator's start was skipped");
     }
 
     /// I5's runtime line: a console is never skipped, even one the table
@@ -8265,12 +8590,12 @@ mod tests {
             kind: crate::table::Kind::Daemon,
             argv: vec!["/x".into()],
             tty: Some("ttyS0".into()),
-            unless_exists: Some("/".into()),
+            condition: Some(Condition::UnlessExists("/".into())),
             ..Unit::default()
         };
         let mut rt = Runtime::new(vec![unit], "<test>").0;
         let greeter = rt.index_of("greeter").unwrap();
-        assert!(!rt.skip_once(greeter));
+        assert!(!rt.skip_start(greeter));
         assert!(!rt.lookup("greeter").unwrap().skipped);
     }
 
