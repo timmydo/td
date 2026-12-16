@@ -68,7 +68,7 @@ fn redirect_json_cookie_and_status() {
 }
 
 #[test]
-fn same_origin_mode_and_preflight_refusals_never_send() {
+fn same_origin_mode_and_preflight_refusals_never_send_an_upload() {
     let (mut app, table) = start(
         site()
             .page(
@@ -89,10 +89,10 @@ fn same_origin_mode_and_preflight_refusals_never_send() {
             .page(OTHER, "text/plain", "no"),
     );
     wait(&mut app, "1121");
-    assert_eq!(
-        table.sent(),
-        [(DOC.into(), "".into()), (API.into(), "".into())]
-    );
+    assert_eq!(table.sent().len(), 4);
+    assert_eq!(table.preflights.lock().unwrap().len(), 2);
+    assert!(table.methods.lock().unwrap().is_empty());
+    assert!(table.posts.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -284,19 +284,18 @@ fn escape_navigation_parking_and_abort_while_a_get_is_out() {
 }
 
 #[test]
-fn no_request_for_userinfo_other_schemes_or_head() {
+fn no_request_for_userinfo_or_other_schemes() {
     let (mut app, table) = start(site().page(
         DOC,
         "text/html",
         r#"<p id=x>before</p><script>
         const failed=p=>p.then(()=>0,e=>e instanceof TypeError?1:0);
         Promise.all([failed(fetch("https://user@example.org/news/api")),
-            failed(fetch("data:text/plain,ok")),failed(fetch("javascript:0")),
-            failed(fetch("api",{method:"HEAD"}))])
+            failed(fetch("data:text/plain,ok")),failed(fetch("javascript:0"))])
           .then(a=>document.getElementById("x").textContent=a.join(""));
     </script>"#,
     ));
-    wait(&mut app, "1111");
+    wait(&mut app, "111");
     assert_eq!(table.sent().len(), 1);
 }
 
@@ -608,10 +607,11 @@ fn post_redirects_recheck_mixed_content_preflight_and_error_mode() {
         .reply("https://example.org/fail",302,&[],b"")
         .page(OTHER,"text/plain","wrong"));
     wait(&mut app, "111");
-    assert_eq!(table.sent().len(), 4);
+    assert_eq!(table.sent().len(), 5);
+    assert_eq!(table.preflights.lock().unwrap().len(), 1);
     assert_eq!(
         table.origins.lock().unwrap().as_slice(),
-        ["https://example.org"; 3]
+        ["https://example.org"; 4]
     );
     assert_eq!(
         table.posted_types.lock().unwrap().as_slice(),
@@ -632,4 +632,149 @@ fn post_refuses_padded_media_labels_even_before_same_origin_requests() {
     </script>"#).page(API,"text/plain","wrong"));
     wait(&mut app, "11");
     assert_eq!(table.urls(), [DOC]);
+}
+
+#[test]
+fn public_patch_checks_a_grant_before_sending_the_upload() {
+    let (mut app, table) = start(site()
+        .page(DOC,"text/html",r#"<p>before</p><script>
+            fetch("https://example.org:444/api", {method:"PATCH",body:new Blob(["{}"],{type:"application/json"})})
+              .then(r=>r.text()).then(v=>document.querySelector("p").textContent=v,()=>document.querySelector("p").textContent="denied");
+        </script>"#)
+        .reply(&format!("OPTIONS {OTHER}"),204,&[
+            ("Access-Control-Allow-Origin","https://example.org"),
+            ("Access-Control-Allow-Methods","PUT, PATCH"),
+            ("Access-Control-Allow-Headers","X-Extra, Content-Type"),
+        ],b"")
+        .reply(OTHER,200,&[("access-control-allow-origin","*")],b"accepted"));
+    wait(&mut app, "accepted");
+    assert_eq!(table.urls(), [DOC, OTHER, OTHER]);
+    let asked = table.asked.lock().unwrap();
+    assert!(asked[1].1.deadline.is_some());
+    assert_eq!(asked[1].1.deadline, asked[2].1.deadline);
+}
+
+#[test]
+fn incomplete_or_ambiguous_grants_never_send_the_upload() {
+    for (status, allow, method, header) in [
+        (307, "*", "PATCH", "*"),
+        (403, "*", "PATCH", "*"),
+        (200, "null", "PATCH", "*"),
+        (204, "*", "patch", "*"),
+        (204, "*", "PUT", "*"),
+        (204, "*", "PATCH, broken method", "*"),
+        (204, "*", "PATCH", "Accept"),
+        (204, "*", "*", "content-type,"),
+    ] {
+        let (mut app,table)=start(site()
+            .page(DOC,"text/html",r#"<p>before</p><script>
+            fetch("https://example.org:444/api",{method:"PATCH",body:new Blob(["x"],{type:"application/json"})})
+                .catch(e=>document.querySelector("p").textContent=e.name);
+            </script>"#)
+            .reply(&format!("OPTIONS {OTHER}"),status,&[
+                ("access-control-allow-origin",allow),
+                ("access-control-allow-methods",method),
+                ("access-control-allow-headers",header),
+                ("location",ALT),
+            ],b""));
+        wait(&mut app, "TypeError");
+        assert_eq!(table.urls(), [DOC, OTHER]);
+        assert!(table.methods.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn cross_origin_redirect_reauthorizes_the_preserved_method() {
+    use td_js_web::FetchMethod::Put;
+    let (mut app, table) = start(
+        site()
+            .page(
+                DOC,
+                "text/html",
+                r#"<p>before</p><script>
+            fetch("https://example.org:444/api",{method:"PUT",body:"one"})
+            .then(r=>r.text()).then(v=>document.querySelector("p").textContent=v);
+        </script>"#,
+            )
+            .reply(
+                &format!("OPTIONS {OTHER}"),
+                204,
+                &[
+                    ("access-control-allow-origin", "*"),
+                    ("access-control-allow-methods", "*"),
+                ],
+                b"",
+            )
+            .reply(
+                OTHER,
+                307,
+                &[("access-control-allow-origin", "*"), ("location", API)],
+                b"",
+            )
+            .reply(
+                &format!("OPTIONS {API}"),
+                200,
+                &[
+                    ("access-control-allow-origin", "null"),
+                    ("access-control-allow-methods", "PUT"),
+                ],
+                b"",
+            )
+            .reply(
+                API,
+                200,
+                &[("access-control-allow-origin", "null")],
+                b"accepted",
+            ),
+    );
+    wait(&mut app, "accepted");
+    assert_eq!(table.urls(), [DOC, OTHER, OTHER, API, API]);
+    assert_eq!(table.methods.lock().unwrap().as_slice(), [Put, Put]);
+    assert_eq!(
+        table.preflights.lock().unwrap().as_slice(),
+        [(OTHER.into(), Put, false), (API.into(), Put, false)]
+    );
+    assert_eq!(
+        table.origins.lock().unwrap().as_slice(),
+        ["https://example.org", "https://example.org", "null", "null"]
+    );
+}
+
+#[test]
+fn see_other_drops_the_upload_and_head_stays_head() {
+    use td_js_web::FetchMethod::{Delete, Head, Options};
+    let (mut app, table) = start(
+        site()
+            .page(
+                DOC,
+                "text/html",
+                r#"<p>before</p><script>
+        fetch("api",{method:"DELETE",body:"x"}).then(async r=>{
+            const value=await r.text();
+            const h=await fetch("/head",{method:"HEAD"});
+            const opt=await fetch("/head",{method:"OPTIONS"});
+            document.querySelector("p").textContent=value+h.status+opt.status;
+        });
+        </script>"#,
+            )
+            .reply(API, 303, &[("location", ALT)], b"")
+            .reply(ALT, 200, &[], b"answer")
+            .reply(
+                "https://example.org/head",
+                303,
+                &[("location", "/status2")],
+                b"",
+            )
+            .reply("https://example.org/status2", 204, &[], b""),
+    );
+    wait(&mut app, "answer204204");
+    assert_eq!(
+        table.methods.lock().unwrap().as_slice(),
+        [Delete, Head, Head, Options]
+    );
+    assert_eq!(
+        table.posts.lock().unwrap().as_slice(),
+        [(API.into(), b"x".to_vec())]
+    );
+    assert!(table.preflights.lock().unwrap().is_empty());
 }

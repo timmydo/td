@@ -1832,8 +1832,8 @@ pages run inline classics and modules. On HTTPS the navigation thread
 also gathers same-origin external scripts and static module dependencies
 before code runs for the initial queue. Dynamic imports and parser
 async scripts use later worker tasks with the same page-wide limit
-and module map. Browser Fetch admits public HTTPS GET and POST with
-simple CORS.
+and module map. Browser Fetch admits all seven methods over public
+HTTPS with CORS and per-hop preflight.
 Kept pages freeze immediately while parked, pending the measured
 background throttle. The browser enforces the script policy subset
 in td-js-web/DESIGN.md before gathering any source or running code.
@@ -2127,9 +2127,9 @@ the end of this section for the implemented subset.
 td-js-web's opt-in fetch queue implements the asynchronous handoff
 and response task (td-js-web/DESIGN.md, "Asynchronous Fetch"). The
 host applies policy, deadlines and the shared slot limits. td-web
-currently grants public HTTPS GET and POST under the simple CORS
-subset in td-web/DESIGN.md §10. Requests requiring a preflight,
-other methods and local reach remain to come. The bridge subtracts
+currently grants public HTTPS under the CORS and preflight rules
+in td-web/DESIGN.md §10. Local reach remains to come. The bridge
+subtracts
 the request upload from the maximum reply size.
 
 ### Timing

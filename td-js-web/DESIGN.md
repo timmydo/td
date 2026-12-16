@@ -610,8 +610,8 @@ cookie restrictions, no referrer, request blocking, the window-wide
 slot limit and the 30-second hop deadline. A same-origin-only request
 must fail on leaving the origin. A request with redirect mode error
 must fail before following any redirect. The host returns network
-error for denial or timeout. td-web grants public HTTPS GET and
-POST with simple CORS (§10 of td-web/DESIGN.md). Any enforced
+error for denial or timeout. td-web grants all seven methods over public HTTPS
+with CORS and preflight (§10 of td-web/DESIGN.md). Any enforced
 policy pins the queue to same-origin mode, including for XHR.
 
 Request inputs support a URL string, the seven script methods,
@@ -629,7 +629,7 @@ and resizable rules as Blob. Strings carry text/plain;charset=UTF-8,
 buffers have no type and a Blob supplies its nonempty type label
 up to 2048 bytes. A longer label rejects. File names and times stay
 private. The host treats this label as untrusted input and must
-apply its request policy before using it. The browser refuses a
+apply its request policy before using it. The browser requires a preflight grant for a
 cross-origin upload with a type outside its simple request subset.
 
 The host checks `ticket.cancelled()` to stop work on abort, page

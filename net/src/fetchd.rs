@@ -1464,8 +1464,8 @@ fn send_origin(
     let response = response.map_err(|error| origin_fault(&url, error))?;
     let status = response.status;
     // Each distinct name once, in the order first sent, its values in
-    // order. A value that is not UTF-8 is dropped, but a content coding
-    // that is not is refused.
+    // order. Never discard a malformed grant or redirect, which could
+    // make an ambiguous response look authorized.
     let mut relayed = Vec::new();
     let mut named: Vec<&str> = Vec::new();
     for (name, _) in response.fields() {
@@ -1473,12 +1473,23 @@ fn send_origin(
             continue;
         }
         named.push(name);
-        if name == "content-encoding"
-            && response
-                .header_values(name)
-                .any(|value| std::str::from_utf8(value).is_err())
+        if matches!(
+            name,
+            "content-encoding"
+                | "location"
+                | "access-control-allow-origin"
+                | "access-control-allow-methods"
+                | "access-control-allow-headers"
+        ) && response
+            .header_values(name)
+            .any(|value| std::str::from_utf8(value).is_err())
         {
-            return Err(Fault::Refused("invalid content encoding".into()));
+            let reason = if name == "content-encoding" {
+                "invalid content encoding"
+            } else {
+                "invalid redirect or access-control header"
+            };
+            return Err(Fault::Refused(reason.into()));
         }
         for value in response
             .header_values(name)
@@ -3603,6 +3614,25 @@ mod tests {
                 .headers
                 .iter()
                 .any(|(n, v)| n == "content-encoding" && v == "gzip"));
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn invalid_duplicate_grants_do_not_disappear_from_the_relay() {
+        for name in [
+            "Access-Control-Allow-Origin",
+            "Access-Control-Allow-Methods",
+            "Access-Control-Allow-Headers",
+            "Location",
+        ] {
+            let mut answer=format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n{name}: *\r\n{name}: ").into_bytes();
+            answer.extend_from_slice(b"\xff\r\n\r\n");
+            let (port, server) = origin_bytes(1, vec![("/", answer)]).unwrap();
+            let head = format!("method GET\nurl http://127.0.0.1:{port}/\n");
+            let request = parse(&request_bytes(&head, b"")).unwrap();
+            let result = perform(request, LENIENT, Duration::from_secs(5));
+            assert!(matches!(result, Err(Fault::Refused(_))), "{name}");
             assert_eq!(server.join().unwrap().len(), 1);
         }
     }

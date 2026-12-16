@@ -26,7 +26,7 @@ pub type Page = (&'static str, &'static str, Vec<u8>);
 pub type Header = (&'static str, &'static str);
 
 /// Each request: its URL and the `name: value` of each header it sent.
-type Asked = Mutex<Vec<(String, Vec<String>)>>;
+type Asked = Mutex<Vec<(String, String, Vec<String>)>>;
 
 pub struct MockFetch {
     stop: Arc<AtomicBool>,
@@ -77,7 +77,16 @@ impl MockFetch {
     /// The URLs asked so far, in the order they came.
     pub fn asked(&self) -> Vec<String> {
         let asked = self.asked.lock().unwrap();
-        asked.iter().map(|(url, _)| url.clone()).collect()
+        asked.iter().map(|(url, _, _)| url.clone()).collect()
+    }
+
+    pub fn methods(&self) -> Vec<String> {
+        self.asked
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, method, _)| method.clone())
+            .collect()
     }
 
     /// The `cookie` header each request of `url` sent, in the order they
@@ -86,8 +95,8 @@ impl MockFetch {
         let asked = self.asked.lock().unwrap();
         asked
             .iter()
-            .filter(|(asked, _)| asked == url)
-            .map(|(_, headers)| {
+            .filter(|(asked, _, _)| asked == url)
+            .map(|(_, _, headers)| {
                 headers
                     .iter()
                     .find_map(|header| header.strip_prefix("cookie:"))
@@ -124,11 +133,17 @@ fn serve(stream: UnixStream, pages: &[Page], headers: &[Header], asked: &Asked) 
         return;
     }
     let reply = match request_of(&mut reader) {
-        Ok((url, sent)) => {
-            asked.lock().unwrap().push((url.clone(), sent));
+        Ok((url, method, sent)) => {
+            let preflight = method == "OPTIONS";
+            asked.lock().unwrap().push((url.clone(), method, sent));
             let (status, kind, body) = match pages.iter().find(|(at, _, _)| *at == url) {
                 Some((_, kind, body)) => (200, *kind, body.as_slice()),
                 None => (404, "text/plain", &b"not here"[..]),
+            };
+            let (status, body) = if preflight {
+                (204, &[][..])
+            } else {
+                (status, body)
             };
             let mut head = format!("{PROTOCOL}\nstatus {status}\nheader content-type: {kind}\n");
             for (_, header) in headers.iter().filter(|(at, _)| *at == url) {
@@ -156,7 +171,7 @@ fn echo(reader: &mut impl Read, writer: &mut impl Write, asked: &Asked) -> std::
     asked
         .lock()
         .unwrap()
-        .push(("wss://example.org/events".into(), Vec::new()));
+        .push(("wss://example.org/events".into(), "WSS".into(), Vec::new()));
     writer.write_all(b"td-fetch 1\nwebsocket\n\n")?;
     let frames: &[&[u8]] = &[
         b"\x01\0\0\0\x02go",
@@ -178,7 +193,7 @@ fn echo(reader: &mut impl Read, writer: &mut impl Write, asked: &Asked) -> std::
 /// The request's URL and the `name: value` of each header it sent, its
 /// head and body read whole. The script submission fixture additionally
 /// requires a public, deadline-bound POST without service redirects.
-fn request_of(reader: &mut impl BufRead) -> Result<(String, Vec<String>), String> {
+fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>), String> {
     let mut line = String::new();
     let mut next = |line: &mut String| -> Result<(), String> {
         line.clear();
@@ -191,6 +206,8 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, Vec<String>), String
             Err(error) => Err(format!("read: {error}")),
         }
     };
+    let mut method = String::new();
+    let mut cap = 0;
     let (mut url, mut get, mut body, mut sent) = (None, false, 0usize, Vec::new());
     let (mut post, mut public, mut deadline, mut direct, mut bounded) =
         (false, false, false, false, false);
@@ -202,13 +219,17 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, Vec<String>), String
         let (key, value) = line.split_once(' ').unwrap_or((line.as_str(), ""));
         match key {
             "method" => {
+                method = value.to_string();
                 get = value == "GET";
                 post = value == "POST"
             }
             "url" => url = Some(value.to_string()),
             "body" => body = value.parse().map_err(|_| format!("body {value:?}"))?,
             "header" => sent.push(value.to_string()),
-            "limit" => bounded = value == "4194300",
+            "limit" => {
+                cap = value.parse::<u64>().unwrap_or_default();
+                bounded = value == "4194300";
+            }
             "redirects" => direct = value == "0",
             "public" => public = true,
             "deadline" => deadline = matches!(value.parse::<u64>(), Ok(1..=30000)),
@@ -237,8 +258,35 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, Vec<String>), String
         {
             return Err("unexpected script submission".into());
         }
+    } else if url == "https://example.org:444/edit" {
+        let has = |s: &str| sent.iter().any(|h| h == s);
+        let valid = match method.as_str() {
+            "OPTIONS" => {
+                rest.is_empty()
+                    && cap == 65536
+                    && has("access-control-request-method: PATCH")
+                    && has("access-control-request-headers: content-type")
+                    && !sent.iter().any(|h| h.starts_with("content-type:"))
+            }
+            "PATCH" => {
+                rest == b"edit"
+                    && bounded
+                    && has("content-type: application/json")
+                    && !sent
+                        .iter()
+                        .any(|h| h.starts_with("access-control-request-"))
+            }
+            _ => false,
+        };
+        if !(valid && public && direct && deadline && has("origin: https://example.org"))
+            || sent
+                .iter()
+                .any(|h| h.starts_with("cookie:") || h.starts_with("referer:"))
+        {
+            return Err("unexpected preflight or edit".into());
+        }
     } else if !get {
         return Err("only GET is served".into());
     }
-    Ok((url, sent))
+    Ok((url, method, sent))
 }

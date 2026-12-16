@@ -631,8 +631,10 @@ td-inflate for content decoding. So:
    This is the same in-tree inflater used for source archives and PNG,
    with no new external dependency. The reply relays each response
    header name once, in the order first sent, with its values in order;
-   a value that is not UTF-8 is dropped, and a `content-encoding` that
-   is not refuses the response. The service gives the whole
+   a non-UTF-8 value on `content-encoding`, `location` or a CORS
+   grant (`access-control-allow-origin`, `access-control-allow-methods`
+   or `access-control-allow-headers`) refuses the response. Other
+   non-UTF-8 values are dropped. The service gives the whole
    exchange with the origin, redirects included, five minutes over
    `http.rs`'s connect deadline (30 s for the connect and TLS handshake
    together, within it): the transport's whole-exchange deadline, which

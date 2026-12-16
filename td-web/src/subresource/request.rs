@@ -12,8 +12,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use td_charset::Encoding;
 use td_js_web::{
-    FetchCredentials, FetchMethod, FetchReply, FetchRequest, ImportRequest, PageHost, Storage,
-    StoredSession, WorkerRequest, MAX_WORKER_SOURCE,
+    FetchCredentials, FetchReply, FetchRequest, ImportRequest, PageHost, Storage, StoredSession,
+    WorkerRequest, MAX_WORKER_SOURCE,
 };
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -235,7 +235,6 @@ impl Request {
                     break;
                 }
             } else if let Some(r) = session.take_fetch() {
-                refused = !matches!(r.method, FetchMethod::Get | FetchMethod::Post);
                 request = Some((r.reference.budget().try_clone().ok()?, Job::Fetch(r)));
                 break;
             }

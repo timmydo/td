@@ -26,7 +26,7 @@ portal. A site can be disabled separately with `Ctrl+Shift+J`.
 The browser admits inline classics and modules and same-origin
 HTTPS sources, including imports, async scripts and dedicated
 workers (§10, "Page scripts"). It grants Web Storage, IndexedDB,
-public HTTPS Fetch with simple CORS and same-origin secure WebSockets.
+public HTTPS Fetch with CORS and same-origin secure WebSockets.
 Page scripts and workers run
 in separate site processes through td-js, td's own interpreter
 (td-js/DESIGN.md, "Process model").
@@ -419,12 +419,11 @@ service (`td-fetch-client`), which holds TLS, name resolution, the
 timeouts and the body ceilings. td-web holds a Unix socket. Secure
 WebSockets for admitted scripts (§10, "Page scripts") require the
 service's `td-websocket 1` protocol. For `http` and `https` td-web
-asks for GET or POST. Form submissions use the body and content type
+uses GET or POST for navigation. Form submissions use the body and content type
 of their form encoding ("Form controls") through the client's `post`,
-or `post_public` for a hop asked `public`. Script POST uses
-`post_public_within` with the remaining exchange deadline. Support for
-`HEAD`, `PUT`, `DELETE`, `PATCH` and `OPTIONS` with CORS preflight
-remains to come (td-js/DESIGN.md, "Fetch").
+or `post_public` for a hop asked `public`. Script requests use
+`request_public_within` for origin-bearing requests including
+preflights, with the remaining exchange deadline.
 
 **Redirects are td-web's.** Every request asks the service to follow
 none (`redirects 0`), and td-web follows a `3xx` with a `location`
@@ -463,7 +462,7 @@ by who chose them:
   document at every hop. It always
   uses `public` reach, even on a local page.
 - A **script's request** uses HTTPS and `public` reach at every hop.
-  GET and POST can use CORS as described in §10. The broader reach
+  All seven script methods can use CORS as described in §10. The broader reach
   below requires service support that is still to come. A
   `fetch` or `XMLHttpRequest` and a navigation a
   script starts are sent `public`, but a page the fetch service reports
@@ -2263,21 +2262,31 @@ use the original fetched document. A local traversal makes no visit.
 Only an admitted HTTPS page whose policy permits same-origin
 connections gets `fetch`. Its references resolve
 against the final document URL, independently of the element base.
-Fetch and asynchronous XMLHttpRequest admit GET and POST. Every hop
+Fetch and asynchronous XMLHttpRequest admit GET, HEAD, POST, PUT,
+PATCH, DELETE and OPTIONS. Every hop
 requires public HTTPS reach and passes the blocking check (§4).
 Userinfo and unsupported schemes fail. The host supplies Origin on
-POST and cross-origin requests. A UTF-8 text, byte or Blob upload
+all but same-origin GET. A UTF-8 text, byte or Blob upload
 of up to 1 MiB reduces the 4 MiB reply limit by its length.
 The browser checks media labels for printable ASCII and refuses
 leading or trailing spaces. A 301, 302 or 303 converts POST to GET
-without a body or media type. A 307 or 308 preserves both.
+without a body or media type. A 303 also converts PUT, PATCH, DELETE
+and OPTIONS. Other redirects preserve the method, body and type.
 
 Same-origin mode and any enforced CSP require the document's exact
-origin at every hop. Otherwise a simple request may cross origins.
-A cross-origin POST must have no media type or exactly text/plain,
-text/plain;charset=UTF-8 or application/x-www-form-urlencoded,
-compared case-insensitively. Requests needing preflight fail before
-transmission. Every cross-origin response, including a redirect,
+origin at every hop. Cross-origin GET, HEAD and POST are simple with
+no media type or exactly text/plain, text/plain;charset=UTF-8 or
+application/x-www-form-urlencoded, compared case-insensitively.
+For each other cross-origin hop, first send an OPTIONS preflight
+without cookies or upload. Keep the same slot and deadline and cap
+its body at 64 KiB. Refuse redirects and non-2xx statuses. Require
+the requested non-simple method in Access-Control-Allow-Methods
+and permission for Content-Type in Access-Control-Allow-Headers if
+the media type was non-simple. A wildcard grants either. Compare
+methods exactly and header names ignoring ASCII case. In lists
+accept nonempty comma-separated tokens of ASCII letters, digits,
+hyphen, underscore, period and asterisk. Cache no grants.
+Every cross-origin response, including a preflight or redirect,
 must have one Access-Control-Allow-Origin field matching the sent
 origin exactly or a wildcard. After a cross-origin hop the remaining
 requests send Origin null and continue to require a CORS grant.

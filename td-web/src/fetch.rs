@@ -1,4 +1,4 @@
-//! The network, as td-web uses it (DESIGN.md §4): one GET or POST at a time
+//! The network, as td-web uses it (DESIGN.md §4): one hop at a time
 //! through the fetch service, which follows no redirect, and the
 //! redirects td-web follows itself, so it knows the URL a document came
 //! from and keeps a navigation's reach to the local network only on its
@@ -9,6 +9,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use td_js_web::FetchMethod;
 use td_url::{Reference, Url};
 
 use crate::blocking::{self, Screen};
@@ -34,6 +35,20 @@ pub struct Reply {
     /// Names in lower case, in the order the origin sent them.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl td_fetch_client::ReplySink for Reply {
+    fn header(&mut self, name: &str, value: &str) -> Option<()> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let name = td_alloc::string_in(&admission, name).ok()?;
+        let value = td_alloc::string_in(&admission, value).ok()?;
+        td_alloc::push_in(&admission, &mut self.headers, (name, value)).ok()
+    }
+    fn body(&mut self, len: usize) -> Option<&mut [u8]> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        td_alloc::resize_in(&admission, &mut self.body, len, 0).ok()?;
+        Some(&mut self.body)
+    }
 }
 
 impl Reply {
@@ -98,6 +113,42 @@ pub struct Resent {
     pub public: bool,
 }
 
+/// Method and body for one origin-bearing hop. Preflight has neither
+/// credentials nor an upload. The requested method is a field value.
+#[derive(Clone, Copy)]
+pub enum ScriptHop<'a> {
+    Preflight {
+        method: FetchMethod,
+        media: bool,
+    },
+    Request {
+        method: FetchMethod,
+        body: Option<Body<'a>>,
+    },
+}
+
+fn verb(method: FetchMethod) -> &'static str {
+    match method {
+        FetchMethod::Get => "GET",
+        FetchMethod::Head => "HEAD",
+        FetchMethod::Post => "POST",
+        FetchMethod::Put => "PUT",
+        FetchMethod::Delete => "DELETE",
+        FetchMethod::Patch => "PATCH",
+        FetchMethod::Options => "OPTIONS",
+    }
+}
+
+fn preflight_headers(origin: &str, method: FetchMethod) -> [(&str, &str); 5] {
+    [
+        ("accept", "*/*"),
+        ("user-agent", USER_AGENT),
+        ("origin", origin),
+        ("access-control-request-method", verb(method)),
+        ("access-control-request-headers", "content-type"),
+    ]
+}
+
 /// One GET, following no redirect, `cookie` sent as its `cookie` header
 /// unless it is empty; and one POST of a form's body (DESIGN.md §11,
 /// "Forms"), which a fetcher that sends none refuses.
@@ -114,9 +165,10 @@ pub trait Fetcher: Send + Sync {
         _ask: Ask,
         _cookie: &str,
         _origin: &str,
-        _post: Option<Body<'_>>,
-    ) -> Result<Reply, String> {
-        Err("script request unavailable".into())
+        _hop: ScriptHop<'_>,
+        _storage: &mut Reply,
+    ) -> Result<(), Failure> {
+        Err(Failure::Fetch)
     }
 
     /// `body` POSTed as `media`, its content type, following no
@@ -169,30 +221,36 @@ impl Fetcher for Service {
         ask: Ask,
         cookie: &str,
         origin: &str,
-        post: Option<Body<'_>>,
-    ) -> Result<Reply, String> {
-        let media = post.map_or("", |p| p.media);
-        let (headers, count) = script_headers(ask.accept, origin, media, cookie);
+        hop: ScriptHop<'_>,
+        storage: &mut Reply,
+    ) -> Result<(), Failure> {
+        let (method, bytes, (headers, count)) = match hop {
+            ScriptHop::Preflight { method, media } => (
+                "OPTIONS",
+                &[][..],
+                (preflight_headers(origin, method), 4 + usize::from(media)),
+            ),
+            ScriptHop::Request { method, body } => (
+                verb(method),
+                body.map_or(&[][..], |b| b.bytes),
+                script_headers(ask.accept, origin, body.map_or("", |b| b.media), cookie),
+            ),
+        };
         let Some(headers) = headers.get(..count) else {
-            return Err("script request headers".into());
+            return Err(Failure::Fetch);
         };
         let Some(left) = ask
             .deadline
             .and_then(|d| d.checked_duration_since(Instant::now()))
             .filter(|t| !t.is_zero())
         else {
-            return Err(LATE.into());
+            return Err(Failure::Stopped);
         };
-        reply_of(match post {
-            Some(body) => td_fetch_client::post_public_within(
-                url,
-                headers,
-                body.bytes,
-                Some(ask.limit),
-                Some(left),
-            ),
-            None => td_fetch_client::get_public_within(url, headers, Some(ask.limit), Some(left)),
-        })
+        storage.status = td_fetch_client::request_public_within(
+            method, url, headers, bytes, ask.limit, left, storage,
+        )
+        .map_err(|_| Failure::Fetch)?;
+        Ok(())
     }
 
     fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
@@ -498,7 +556,8 @@ pub struct RequestPolicy<'a> {
     origin: &'a str,
     cors: bool,
     reject_redirects: bool,
-    post: Option<Body<'a>>,
+    method: FetchMethod,
+    body: Option<Body<'a>>,
 }
 
 impl<'a> RequestPolicy<'a> {
@@ -507,21 +566,19 @@ impl<'a> RequestPolicy<'a> {
             origin,
             cors: false,
             reject_redirects,
-            post: None,
+            method: FetchMethod::Get,
+            body: None,
         }
     }
 
     pub fn script(origin: &'a str, request: &'a td_js_web::FetchRequest) -> Option<Self> {
-        use td_js_web::FetchMethod;
-        let post = match request.method {
-            FetchMethod::Get if request.body.is_none() => None,
-            FetchMethod::Post => {
-                let bytes = request.body.as_ref().map_or(&[][..], |b| b.as_bytes());
-                let media = request
-                    .body
-                    .as_ref()
-                    .and_then(|b| b.content_type())
-                    .unwrap_or("");
+        let body = match &request.body {
+            Some(_) if matches!(request.method, FetchMethod::Get | FetchMethod::Head) => {
+                return None
+            }
+            Some(body) => {
+                let bytes = body.as_bytes();
+                let media = body.content_type().unwrap_or("");
                 if bytes.len() > crate::submit::MAX_FORM_BODY
                     || media.len() > 2048
                     || !media.bytes().all(|b| (0x20..=0x7e).contains(&b))
@@ -531,26 +588,115 @@ impl<'a> RequestPolicy<'a> {
                 }
                 Some(Body { bytes, media })
             }
-            _ => return None,
+            None => None,
         };
         Some(Self {
             origin,
             cors: !request.same_origin_only,
             reject_redirects: request.reject_redirects,
-            post,
+            method: request.method,
+            body,
         })
     }
 
-    fn simple(&self) -> bool {
-        // Only fixed safelisted types. Never synthesize a preflight.
-        self.post.is_none_or(|p| {
-            p.media.is_empty()
+    fn simple_method(&self) -> bool {
+        matches!(
+            self.method,
+            FetchMethod::Get | FetchMethod::Head | FetchMethod::Post
+        )
+    }
+    fn unsafe_media(&self) -> bool {
+        self.body.is_some_and(|p| {
+            !(p.media.is_empty()
                 || p.media.eq_ignore_ascii_case("text/plain")
                 || p.media.eq_ignore_ascii_case("text/plain;charset=UTF-8")
                 || p.media
-                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded"))
         })
     }
+
+    fn redirect(&mut self, status: u16) {
+        if (matches!(status, 301 | 302) && self.method == FetchMethod::Post)
+            || (status == 303 && !matches!(self.method, FetchMethod::Get | FetchMethod::Head))
+        {
+            self.method = FetchMethod::Get;
+            self.body = None;
+        }
+    }
+
+    fn preflight(
+        &self,
+        fetcher: &dyn Fetcher,
+        url: &str,
+        ask: Ask,
+        origin: &str,
+        stopped: &dyn Fn() -> bool,
+        reply: &mut Reply,
+    ) -> Result<(), Failure> {
+        let media = self.unsafe_media();
+        if self.simple_method() && !media {
+            return Ok(());
+        }
+        fetcher.script(
+            url,
+            Ask {
+                limit: ask.limit.min(64 << 10),
+                ..ask
+            },
+            "",
+            origin,
+            ScriptHop::Preflight {
+                method: self.method,
+                media,
+            },
+            reply,
+        )?;
+        if stopped() || ask.deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(Failure::Stopped);
+        }
+        if !(200..=299).contains(&reply.status)
+            || !grants_origin(reply, origin)
+            || !grant_list(
+                reply,
+                "access-control-allow-methods",
+                !self.simple_method(),
+                |s| s == verb(self.method),
+            )
+            || !grant_list(reply, "access-control-allow-headers", media, |s| {
+                s.eq_ignore_ascii_case("content-type")
+            })
+        {
+            return Err(Failure::Fetch);
+        }
+        reply.headers.clear();
+        reply.body.clear();
+        reply.status = 0;
+        Ok(())
+    }
+}
+
+// Parse every occurrence, including list members after a match. The
+// browser caps credentials at same-origin, so wildcard grants apply.
+fn grant_list(reply: &Reply, name: &str, required: bool, matches: impl Fn(&str) -> bool) -> bool {
+    let mut found = !required;
+    for (_, value) in reply
+        .headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+    {
+        for token in value.split(',') {
+            let token = token.trim_matches([' ', '\t']);
+            if token.is_empty()
+                || !token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.*".contains(&b))
+            {
+                return false;
+            }
+            found |= token == "*" || matches(token);
+        }
+    }
+    found
 }
 
 fn grants_origin(reply: &Reply, origin: &str) -> bool {
@@ -597,7 +743,7 @@ pub fn subresource_request(
             return Err(Failure::Stopped);
         }
         let cross = crossed || bound.is_some_and(|b| url.origin() != b.origin);
-        if cross && bound.is_none_or(|b| !b.cors || !b.simple()) {
+        if cross && bound.is_none_or(|b| !b.cors) {
             return Err(Failure::Redirect);
         }
         if site.https() && !url.https {
@@ -622,12 +768,32 @@ pub fn subresource_request(
         } else {
             bound.map_or("", |b| b.origin)
         };
-        let reply = if let Some(b) = bound.filter(|b| cross || b.post.is_some()) {
-            fetcher.script(&url.text(), ask, cookie, origin, b.post)
+        let target = url.text();
+        let reply = if let Some(b) = bound.filter(|b| cross || b.method != FetchMethod::Get) {
+            let mut reply = Reply::default();
+            if cross {
+                b.preflight(fetcher, &target, ask, origin, stopped, &mut reply)?;
+            }
+            fetcher.script(
+                &target,
+                ask,
+                cookie,
+                origin,
+                ScriptHop::Request {
+                    method: b.method,
+                    body: b.body,
+                },
+                &mut reply,
+            )?;
+            reply
         } else {
-            fetcher.get(&url.text(), ask, cookie)
+            fetcher
+                .get(&target, ask, cookie)
+                .map_err(|_| Failure::Fetch)?
+        };
+        if bound.is_some_and(|b| b.method == FetchMethod::Head) && !reply.body.is_empty() {
+            return Err(Failure::Fetch);
         }
-        .map_err(|_| Failure::Fetch)?;
         if bound.is_some() && (stopped() || ask.deadline.is_some_and(|end| Instant::now() >= end)) {
             return Err(Failure::Stopped);
         }
@@ -671,9 +837,7 @@ pub fn subresource_request(
         };
         crossed = cross;
         if let Some(b) = &mut bound {
-            if matches!(reply.status, 301..=303) {
-                b.post = None
-            }
+            b.redirect(reply.status);
         }
         url = match td_url::resolve(&url, location) {
             Ok(Reference::Fetch { url, .. }) => url,
@@ -703,6 +867,8 @@ pub mod tests {
         /// Each POST's content type, in order.
         pub posted_types: Mutex<Vec<String>>,
         pub origins: Mutex<Vec<String>>,
+        pub preflights: Mutex<Vec<(String, FetchMethod, bool)>>,
+        pub methods: Mutex<Vec<FetchMethod>>,
     }
 
     #[test]
@@ -908,13 +1074,40 @@ pub mod tests {
             ask: Ask,
             cookie: &str,
             origin: &str,
-            post: Option<Body<'_>>,
-        ) -> Result<Reply, String> {
+            hop: ScriptHop<'_>,
+            storage: &mut Reply,
+        ) -> Result<(), Failure> {
             self.origins.lock().unwrap().push(origin.into());
-            match post {
-                Some(body) => self.post(url, ask, cookie, body),
-                None => self.get(url, ask, cookie),
+            *storage = match hop {
+                ScriptHop::Preflight { method, media } => {
+                    assert!(cookie.is_empty());
+                    assert!(ask.public && ask.deadline.is_some() && ask.limit <= 64 << 10);
+                    self.preflights
+                        .lock()
+                        .unwrap()
+                        .push((url.into(), method, media));
+                    self.asked.lock().unwrap().push((url.into(), ask));
+                    self.cookies
+                        .lock()
+                        .unwrap()
+                        .push((url.into(), cookie.into()));
+                    let key = format!("OPTIONS {url}");
+                    self.answers
+                        .iter()
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, r)| r.clone())
+                        .ok_or_else(|| format!("no preflight for {url}"))
+                }
+                ScriptHop::Request { method, body } => {
+                    self.methods.lock().unwrap().push(method);
+                    match body {
+                        Some(body) => self.post(url, ask, cookie, body),
+                        None => self.get(url, ask, cookie),
+                    }
+                }
             }
+            .map_err(|_| Failure::Fetch)?;
+            Ok(())
         }
         fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String> {
             self.asked.lock().unwrap().push((url.into(), ask));
@@ -1888,6 +2081,51 @@ pub mod tests {
             }
             self.table.get(url, ask, cookie)
         }
+    }
+
+    #[test]
+    fn abort_after_options_prevents_even_a_granted_upload() {
+        let origin = "https://example.org";
+        let endpoint = "https://other.org/path";
+        let table = Table::default().reply(
+            &format!("OPTIONS {endpoint}"),
+            204,
+            &[
+                ("access-control-allow-origin", "*"),
+                ("access-control-allow-methods", "PUT"),
+            ],
+            b"",
+        );
+        let policy = RequestPolicy {
+            method: FetchMethod::Put,
+            body: Some(Body {
+                bytes: b"x",
+                media: "text/plain",
+            }),
+            cors: true,
+            ..RequestPolicy::local(origin, false)
+        };
+        let stopped = || !table.preflights.lock().unwrap().is_empty();
+        let ask = Ask {
+            deadline: Some(Instant::now() + std::time::Duration::from_secs(1)),
+            public: true,
+            ..SHEET
+        };
+        assert_eq!(
+            subresource_request(
+                &Screen::NONE,
+                &table,
+                &jar(),
+                &site_of("https://example.org/"),
+                false,
+                url(endpoint),
+                ask,
+                &stopped,
+                Some(policy)
+            ),
+            Err(Failure::Stopped)
+        );
+        assert_eq!(table.urls(), [endpoint]);
     }
 
     #[test]

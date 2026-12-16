@@ -919,6 +919,7 @@ fn a_public_script_post_uses_cors_without_cookies() {
     use td_fs::TempDir;
     const HOME: &str = "https://example.org/editor";
     const SAVE: &str = "https://example.org:444/submit";
+    const EDIT: &str = "https://example.org:444/edit";
     const PAGE: &[u8] = br#"<title>Draft</title><p>Editor</p>
     <script>
     fetch("https://example.org:444/submit",{method:"POST",credentials:"include",body:"save"})
@@ -926,7 +927,8 @@ fn a_public_script_post_uses_cors_without_cookies() {
         const decoder=new TextDecoder("utf-8",{fatal:true});
         let text="";
         for await(const chunk of r.body) text+=decoder.decode(chunk,{stream:true});
-        document.title=text+decoder.decode();
+        const edit = await fetch("https://example.org:444/edit",{method:"PATCH",body:new Blob(["edit"],{type:"application/json"})});
+        document.title=text+decoder.decode()+await edit.text();
       }).catch(()=>document.title="Failed");
     </script>"#;
     let server = TempDir::new_in(Path::new("/dev/shm"), "td-post-seat").unwrap();
@@ -937,16 +939,21 @@ fn a_public_script_post_uses_cors_without_cookies() {
         vec![
             (HOME, "text/html", PAGE.to_vec()),
             (SAVE, "text/plain", b"Saved".to_vec()),
+            (EDIT, "text/plain", b" edit".to_vec()),
         ],
         vec![
             (HOME, "set-cookie: private=1; Path=/; Secure"),
             (SAVE, "access-control-allow-origin: https://example.org"),
+            (EDIT, "access-control-allow-origin: *"),
+            (EDIT, "access-control-allow-methods: PATCH"),
+            (EDIT, "access-control-allow-headers: Content-Type"),
         ],
     );
     let web = Web::launch(runtime.path(), &compositor.display(), HOME, true);
     web.placement(&compositor);
-    web.until(&[("loading", "none"), ("title", "Saved - td-web")]);
-    assert_eq!(service.asked(), [HOME, SAVE]);
+    web.until(&[("loading", "none"), ("title", "Saved edit - td-web")]);
+    assert_eq!(service.asked(), [HOME, SAVE, EDIT, EDIT]);
+    assert_eq!(service.methods(), ["GET", "POST", "OPTIONS", "PATCH"]);
     web.request(&["action", "close"]);
     assert!(web.finish(), "td-web did not close well");
     compositor.stop();
