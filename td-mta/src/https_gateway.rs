@@ -1,6 +1,7 @@
 //! Single-host HTTPS with ACME HTTP-01 and a local SCGI application.
 mod certificates;
 pub use certificates::Account;
+mod limits;
 mod proxy;
 mod tls;
 use crate::{
@@ -101,6 +102,7 @@ impl Drop for Stop<'_> {
 }
 
 fn worker(
+    limits: &limits::Limits,
     listener: &TcpListener,
     keys: &tls::Keys,
     name: &str,
@@ -111,7 +113,10 @@ fn worker(
     let (wake, _owner) = UnixStream::pair()?;
     while !control.stopped() {
         match listener.accept() {
-            Ok((client, _)) => {
+            Ok((client, addr)) => {
+                let Some(_permit) = limits.admit(addr.ip()) else {
+                    continue;
+                };
                 let _ = keys.serve(client, name, socket, control);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -157,6 +162,7 @@ pub fn run(
     });
     let mut account = Account::open(state, settings, &current, &alloc)?;
     let keys = tls::Keys::new();
+    let limits = limits::Limits::default();
     https.set_nonblocking(true).map_err(|_| Error::Transport)?;
     thread::scope(|scope| {
         let _stop = Stop(control);
@@ -166,9 +172,11 @@ pub fn run(
                 challenge::run(http, &current, control)
             })
             .map_err(|_| Error::Capacity)?;
-        for _ in 0..8 {
+        for _ in 0..limits::WORKERS {
             thread::Builder::new()
-                .spawn_scoped(scope, || worker(&https, &keys, name, socket, control))
+                .spawn_scoped(scope, || {
+                    worker(&limits, &https, &keys, name, socket, control)
+                })
                 .map_err(|_| Error::Capacity)?;
         }
         orders(settings, &mut account, &keys, control)

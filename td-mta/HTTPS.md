@@ -140,7 +140,10 @@ interval, with exact name selection. No private CA switch is exposed.
 
 The listener has eight workers with a ten-second handshake deadline,
 a thirty-second request read limit, thirty seconds per TLS write or
-flush and a ten-minute TLS session limit.
+flush and a ten-minute TLS session limit. Each gateway caps simultaneous
+connections at four per IPv4 address or IPv6 /64, counting mapped IPv4
+addresses in the IPv4 bucket. Excess connections close before the TLS
+handshake. Clients behind a shared address share that limit.
 Each connection handles one request. Require HTTP/1.1, matching SNI
 and Host, origin-form GET or POST and unambiguous framing. The Host
 can include port 443 or the bound port. Bound headers to 32 KiB, bodies
@@ -153,6 +156,6 @@ headers stay out of the application. Use only a trusted handler that
 returns a CGI Status line first, ordinary CRLF headers and a raw body.
 The gateway supplies connection closure and streams the body. Handler
 socket reads and writes have 30-second inactivity limits. Monitor the
-listener and bound resource use under the supervisor. This first
-version has fixed capacity and no per-client fairness or HTTP keepalive.
+listener and bound resource use under the supervisor. Several sources can
+still occupy the entire pool. There is no HTTP keepalive.
 Keep private review on its separate authenticated origin.

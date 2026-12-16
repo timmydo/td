@@ -229,6 +229,31 @@ successfully.
 
 ## Forge qualification
 
+To exercise both HTTPS origins on loopback, use a Linux host with
+HTTPS-capable Git and standard Cargo target directories.
+
+```sh
+cargo build --release --locked --offline --manifest-path td-db-server/Cargo.toml
+cargo build --release --locked --offline --manifest-path td-forge/Cargo.toml
+TD_TEST_FORGE="$PWD/td-forge/target/release/td-forge" \
+TD_TEST_DB_SERVER="$PWD/td-db-server/target/release/td-db-server" \
+TD_TEST_FORGE_SCHEMA="$PWD/td-forge/forge.tdb" \
+TD_TEST_TRUSTED_ROOT=private TD_FORGE_HTTPS_QUALIFY=1 \
+    cargo test --locked --offline --manifest-path td-mta/Cargo.toml \
+    --test acme_protocol -- --ignored qualify_forge_https
+```
+
+The test starts two gateways, two SCGI handlers and a database.
+It seeds local certificate checkpoints, stalls connections to check
+admission and recovery, pairs a browser by local operator command,
+then approves and lands two submissions with fixture evidence. It
+verifies both hash formats, explicit snapshot release, clone and fetch
+across certificate replacement and restart, strict fsck and session
+revocation. The other `acme_protocol` tests cover HTTP-01 issuance
+and renewal with a disposable issuer. No live CA or DNS is required.
+
+### SSH and recovery
+
 Run from a committed td checkout with a built release td-builder,
 host Git, Linux user namespaces and the td SSH binaries. Set
 `TD_FORGE_SSH_BIN` to their absolute directory. This opt-in exercise

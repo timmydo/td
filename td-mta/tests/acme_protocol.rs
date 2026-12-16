@@ -11,6 +11,8 @@ use td_mta::acme::{
 };
 #[path = "support/tls_certificate_fixture.rs"]
 mod certificate;
+#[path = "support/forge_https.rs"]
+mod forge_https;
 const NOW: i64 = 1792483200000;
 fn response(status: u16, value: Json) -> Response {
     Response {
@@ -244,6 +246,9 @@ impl Exchange for Ca {
     }
 }
 fn issue(state: &State) -> Vec<u8> {
+    issue_for(state, "localhost")
+}
+fn issue_for(state: &State, name: &str) -> Vec<u8> {
     let key = Provider
         .load_p256_pem(state.certificate_key.as_bytes())
         .unwrap();
@@ -252,7 +257,7 @@ fn issue(state: &State) -> Vec<u8> {
     let root = Provider.load_p256(&raw[..n]).unwrap();
     let mut issued = certificate::pem(
         "CERTIFICATE",
-        &certificate::certificate_names(&key, &root, false, 2, &["localhost"], false),
+        &certificate::certificate_names(&key, &root, false, 2, &[name], false),
     );
     issued.extend(certificate::pem(
         "CERTIFICATE",
