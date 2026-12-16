@@ -5,6 +5,28 @@ the checkout's own trees is identified. `DEVELOPMENT.md`, "Seed tables",
 gives the regeneration commands a change runs; read this for disk space,
 cache collection, or before changing local-source staging.
 
+# Concurrent recipe builds
+
+On a persistent cache miss the builder takes a file lock, then checks the
+cache again. A builder that still misses holds the lock through the build
+and publication. A waiter checks the receipt, registrations and outputs
+against its own inputs. On a hit it releases the lock before copying
+the outputs into its own scratch tree, so waiters can stage in parallel.
+If the first builder exits without publishing, the next can build. Warm
+hits skip the lock.
+
+The first three hex digits of the derivation's SHA-256 select one of up
+to 4096 reusable files in `build-cache.realize-locks/` beside the shared
+cache. Unrelated misses with the same prefix can wait for each other.
+Collection leaves these files in place. The separate store commit lock
+still covers publication alone.
+
+The builder names the recipe and lock on stderr when it starts waiting
+and reports elapsed waits of at least one second. With
+`TD_TIMING=1` it logs every acquisition as `[timing] realization` with
+the recipe, digest and wait in milliseconds. The recipe's `persist` time
+includes this wait.
+
 # Reclaiming the shared build cache
 
 The shared work dir under `~/.td/build-daemon/ladder-shared-v1` keeps

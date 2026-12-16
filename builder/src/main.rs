@@ -863,7 +863,7 @@ fn remove_store_path(path: &Path) -> Result<(), String> {
 /// registered-path snapshot, the tree commits, the db merge, and the receipt write form one
 /// critical section per store/db.
 ///
-/// This lock is now the WHOLE of the mutual exclusion, not a backstop to the caller's. The
+/// This lock alone protects publication, including from direct committers. The
 /// client-side ladder lock used to serialize recipe-check builds; it is held SHARED since
 /// checks stopped queueing on it, so concurrent committers are the ordinary case rather
 /// than the exception this was written for. Those exceptions still hold too — a
@@ -873,6 +873,10 @@ fn remove_store_path(path: &Path) -> Result<(), String> {
 /// different lock files, so unrelated builds never contend. Blocks until free; the guard
 /// releases on drop / process exit.
 fn lock_store_commit(db: &Path) -> Result<std::fs::File, String> {
+    lock_store_file(db, ".commit.lock", None)
+}
+
+fn lock_store_file(db: &Path, suffix: &str, recipe: Option<&str>) -> Result<std::fs::File, String> {
     // Site the lock as a SIBLING of the store directory (db's parent), never inside it: the
     // shared build-cache's whole dir is renamed aside and recreated by over-cap eviction, so a
     // lock kept inside would get a fresh inode across an evict/recreate and stop excluding a
@@ -882,7 +886,7 @@ fn lock_store_commit(db: &Path) -> Result<std::fs::File, String> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(db);
     let mut os = anchor.as_os_str().to_owned();
-    os.push(".commit.lock");
+    os.push(suffix);
     let lock_path = std::path::PathBuf::from(os);
     if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
@@ -893,9 +897,20 @@ fn lock_store_commit(db: &Path) -> Result<std::fs::File, String> {
         .read(true)
         .write(true)
         .open(&lock_path)
-        .map_err(|e| format!("open commit lock {}: {e}", lock_path.display()))?;
-    file.lock()
-        .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+        .map_err(|e| format!("open store lock {}: {e}", lock_path.display()))?;
+    let acquire = || {
+        if let Some(name) = recipe {
+            match file.try_lock() {
+                Ok(()) => return Ok(()),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    eprintln!("td-builder: {name} waiting for {}", lock_path.display());
+                }
+            }
+        }
+        file.lock()
+    };
+    acquire().map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
     Ok(file)
 }
 
@@ -2670,6 +2685,52 @@ fn persist_index(persist_db: &Path) -> Result<Option<std::sync::Arc<PersistIndex
     Ok(Some(idx))
 }
 
+enum Realization<T> {
+    Hit(T),
+    Build(std::fs::File),
+}
+
+fn lookup_or_claim<T>(
+    db: &Path,
+    recipe: &str,
+    drv_sha256: &str,
+    lookup: impl Fn() -> Result<Option<T>, String>,
+) -> Result<Realization<T>, String> {
+    if let Some(hit) = lookup()? {
+        return Ok(Realization::Hit(hit));
+    }
+    // Bound lock inodes even as recipes change. A collision only queues
+    // unrelated misses. The full receipt still decides every hit.
+    let stripe = drv_sha256
+        .get(..3)
+        .filter(|s| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or("invalid derivation digest")?;
+    let mut buf = [0; 32];
+    let suffix =
+        td_engine::allocation::format_into(&mut buf, format_args!(".realize-locks/{stripe}"))
+            .map_err(|_| "realization lock suffix overflow")?;
+    let started = std::time::Instant::now();
+    let guard = lock_store_file(db, suffix, Some(recipe))?;
+    let waited = started.elapsed();
+    if timing_on() || waited.as_secs() > 0 {
+        eprintln!(
+            "[timing] realization {recipe} {drv_sha256} wait={}ms",
+            waited.as_millis()
+        );
+    }
+    // A peer may have published between our first read and acquisition,
+    // even if we never blocked on the lock.
+    match lookup()? {
+        Some(hit) => Ok(Realization::Hit(hit)),
+        None => Ok(Realization::Build(guard)),
+    }
+}
+
+struct PersistentHit {
+    regs: Vec<OutputReg>,
+    copies: Vec<(PathBuf, PathBuf)>,
+}
+
 /// Persistent-store build cache — like `cached_realization`, but keyed on a PERSISTENT
 /// store (dir + accumulating DB) that survives ACROSS invocations (the incremental
 /// /td/store), and RECEIPT-GATED the same way (re #469 round-7): the reuse requires
@@ -2679,13 +2740,8 @@ fn persist_index(persist_db: &Path) -> Result<Option<std::sync::Arc<PersistIndex
 /// vouches nothing here), and the row hash to equal the receipt's. The reuse then TRUSTS
 /// the store: it does NOT re-serialize the tree to re-verify its bytes — that on-disk
 /// integrity check is the explicit `store-verify` fsck (`td-recipe-eval verify-store`),
-/// run out of band, never inline on the build/run hot path. So a warm hit skips the re-hash:
-/// each output tree is COPIED into SCRATCH/newstore (the durable cache must never share an
-/// inode with a scratch tree — build_plan hardlinks scratch into the operator-exposed tdstore)
-/// and the read-back regs returned (the caller writes SCRATCH/registration +
-/// td.db from them), so the build is SKIPPED. Any missing/identity-mismatched leg ⇒ None
-/// (rebuild), and any tree staged so far is unwound. The daemon's valid-path skip, sourced
-/// across process boundaries from an on-disk store.
+/// run out of band, never inline on the build/run hot path. Validate every output before
+/// staging any, so waiters can release the claim before copying into private scratch.
 fn persistent_realization(
     parsed: &drv::Derivation,
     persist_store: &str,
@@ -2693,7 +2749,7 @@ fn persistent_realization(
     scratch: &Path,
     expect: &ReceiptExpect,
     expected_deriver: &str,
-) -> Result<Option<Vec<OutputReg>>, String> {
+) -> Result<Option<PersistentHit>, String> {
     // The receipt gate: the sidecar for THIS derivation must exist and match the
     // CURRENT plan's identity, or the persistent entry is a miss (rebuild).
     let receipt_path = match persist_receipt_path(persist_db, expected_deriver) {
@@ -2716,65 +2772,30 @@ fn persistent_realization(
     };
     let newstore = scratch.join("newstore");
     std::fs::create_dir_all(&newstore).map_err(|e| e.to_string())?;
+    let mut copies = Vec::new();
     let mut out: Vec<OutputReg> = Vec::with_capacity(parsed.outputs.len());
-    let mut staged: Vec<std::path::PathBuf> = Vec::new();
-    // A partial hit (some outputs found, then a miss) must not leave half the outputs
-    // staged in newstore (the rebuild would build ON them) — unwind before returning None.
-    fn unwind(staged: &[std::path::PathBuf]) {
-        for d in staged {
-            let _ = std::fs::remove_dir_all(d);
-        }
-    }
     for o in &parsed.outputs {
         let (hash, size, deriver) = match idx.full.get(&o.path) {
             Some(x) => x.clone(),
-            None => {
-                unwind(&staged);
-                return Ok(None);
-            }
+            None => return Ok(None),
         };
         // Deriver binding (re #469 round-7): the row must have been registered FOR
         // this derivation — a row carrying another drv's deriver (or none) cannot
         // vouch this drv's output, however plausible its path looks. And the row's
         // hash must be the one the engine's receipt recorded at build time.
         if deriver != expected_deriver || receipt_hashes.get(&o.path) != Some(&hash) {
-            unwind(&staged);
             return Ok(None);
         }
         let base = match o.path.rsplit('/').next() {
             Some(b) => b,
-            None => {
-                unwind(&staged);
-                return Ok(None);
-            }
+            None => return Ok(None),
         };
         let src = Path::new(persist_store).join(base);
         if !src.exists() {
-            unwind(&staged);
             return Ok(None);
         }
+        copies.push((src, newstore.join(base)));
         let refs: Vec<String> = idx.refs.get(&o.path).cloned().unwrap_or_default();
-        // Reuse TRUSTS the store — the receipt + ValidPaths row + deriver already gate this
-        // tree to THIS drv, so a warm hit skips the NAR re-serialization. On-disk rot of an
-        // already-committed tree is caught out of band by the explicit `store-verify` fsck
-        // (`td-recipe-eval verify-store`), never inline on this hot path.
-        let dest = newstore.join(base);
-        if dest.exists() {
-            let _ = std::fs::remove_dir_all(&dest);
-        }
-        // COPY (never hardlink) the durable cache tree into scratch: the durable persist store
-        // must never share an INODE with a scratch tree, because build_plan hardlinks scratch
-        // into the OPERATOR-EXPOSED tdstore output. An inode shared cache->scratch->tdstore
-        // would let a modified exposed output poison the durable cache — which reuse now TRUSTS.
-        // copy_canonical reflinks (CoW) when the fs supports it: still an independent inode, so
-        // a modified exposed output copies-on-write and never reaches the cache, but near-free.
-        // The cheap hardlink stays on the ephemeral newstore->tdstore leg only (build_plan).
-        if let Err(e) = copy_canonical(&src, &dest) {
-            let _ = std::fs::remove_dir_all(&dest);
-            unwind(&staged);
-            return Err(e);
-        }
-        staged.push(dest);
         out.push(OutputReg {
             store_path: o.path.clone(),
             nar_hash: hash,
@@ -2783,7 +2804,31 @@ fn persistent_realization(
             deriver,
         });
     }
-    Ok(Some(out))
+    Ok(Some(PersistentHit { regs: out, copies }))
+}
+
+impl PersistentHit {
+    fn stage(self) -> Result<Vec<OutputReg>, String> {
+        for (i, (src, dest)) in self.copies.iter().enumerate() {
+            if dest.exists() {
+                let _ = std::fs::remove_dir_all(dest);
+            }
+            // COPY (never hardlink) the durable cache tree into scratch: the durable persist store
+            // must never share an INODE with a scratch tree, because build_plan hardlinks scratch
+            // into the OPERATOR-EXPOSED tdstore output. An inode shared cache->scratch->tdstore
+            // would let a modified exposed output poison the durable cache — which reuse now TRUSTS.
+            // copy_canonical reflinks (CoW) when the fs supports it: still an independent inode, so
+            // a modified exposed output copies-on-write and never reaches the cache, but near-free.
+            // The cheap hardlink stays on the ephemeral newstore->tdstore leg only (build_plan).
+            if let Err(e) = copy_canonical(src, dest) {
+                for (_, d) in self.copies.iter().take(i + 1) {
+                    let _ = std::fs::remove_dir_all(d);
+                }
+                return Err(e);
+            }
+        }
+        Ok(self.regs)
+    }
 }
 
 /// Parse a SCRATCH/registration blob into per-output records. The blob is the
@@ -5130,33 +5175,45 @@ fn build_recipe(
     // `store-verify` fsck). The daemon's valid-path skip, backed by an on-disk store across
     // process boundaries.
     let mut t_persist = std::time::Duration::ZERO;
-    if let Some((ps, pd)) = persist {
+    // Hold only this stripe across realize and publication. The global
+    // store commit lock nests inside it, never in the opposite order.
+    let build_claim = if let Some((ps, pd)) = persist {
         let tp = std::time::Instant::now();
-        let persist_hit =
-            persistent_realization(&parsed, ps, Path::new(pd), scratch, &expect, &drv_path)?;
-        t_persist = tp.elapsed();
-        if let Some(regs) = persist_hit {
-            emit("hit=persist", t_mem, t_persist);
-            eprintln!(
-                "td-builder: build-recipe PERSISTENT-STORE HIT for {drv_path} — {} output(s) already valid under {ps}; skipping the build",
-                regs.len()
-            );
-            for (o, r) in parsed.outputs.iter().zip(&regs) {
-                println!("OUT={} {}", o.name, r.store_path);
+        let result = lookup_or_claim(Path::new(pd), &rname, &expect.drv_sha256, || {
+            persistent_realization(&parsed, ps, Path::new(pd), scratch, &expect, &drv_path)
+        })?;
+        match result {
+            Realization::Build(guard) => {
+                t_persist = tp.elapsed();
+                Some(guard)
             }
-            // A fresh scratch reusing a prior build's output still needs the registration
-            // + td.db a real build writes (downstream staging / a later store-commit).
-            std::fs::write(scratch.join("registration"), registration_text(&regs))
-                .map_err(|e| e.to_string())?;
-            write_output_db(&regs, &scratch.join("td.db"))?;
-            // Same rule on the persist path, and this is the one that mattered in
-            // practice: a warm ladder resolves nearly every rung here, so without
-            // it the sidecar was absent for almost every step of a real climb.
-            write_step_receipt_sidecar(scratch, &expect, &regs);
-            println!("CACHE=persist");
-            return Ok(regs);
+            Realization::Hit(hit) => {
+                let regs = hit.stage()?;
+                emit("hit=persist", t_mem, tp.elapsed());
+                eprintln!(
+                    "td-builder: build-recipe PERSISTENT-STORE HIT for {drv_path} — \
+                     {} output(s) already valid under {ps}; skipping the build",
+                    regs.len()
+                );
+                for (o, r) in parsed.outputs.iter().zip(&regs) {
+                    println!("OUT={} {}", o.name, r.store_path);
+                }
+                // A fresh scratch reusing a prior build's output still needs the registration
+                // + td.db a real build writes (downstream staging / a later store-commit).
+                std::fs::write(scratch.join("registration"), registration_text(&regs))
+                    .map_err(|e| e.to_string())?;
+                write_output_db(&regs, &scratch.join("td.db"))?;
+                // Same rule on the persist path, and this is the one that mattered in
+                // practice: a warm ladder resolves nearly every rung here, so without
+                // it the sidecar was absent for almost every step of a real climb.
+                write_step_receipt_sidecar(scratch, &expect, &regs);
+                println!("CACHE=persist");
+                return Ok(regs);
+            }
         }
-    }
+    } else {
+        None
+    };
     emit("miss", t_mem, t_persist);
     // SUBSTITUTE-OR-BUILD is DELETED (re #469): the engine refuses the channel
     // outright rather than ignoring it. Substituted bytes come vouched by a remote
@@ -5207,6 +5264,7 @@ fn build_recipe(
             regs.len()
         );
     }
+    drop(build_claim);
     println!("CACHE=miss");
     Ok(regs)
 }
@@ -13002,6 +13060,72 @@ daemon build START (2/2 active)
     }
 
     #[test]
+    fn concurrent_persistent_misses_build_once() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Barrier,
+        };
+        let dir = crate::test_temp::TempDir::new("td-realize-once").unwrap();
+        let db = dir.join("build-cache/db");
+        let digest = "abc1".repeat(16);
+        let missed = Barrier::new(2);
+        let builds = AtomicUsize::new(0);
+        let published = dir.join("published");
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let first = std::cell::Cell::new(true);
+                    let result = lookup_or_claim(&db, "test", &digest, || {
+                        if first.replace(false) {
+                            missed.wait();
+                            return Ok(None);
+                        }
+                        Ok(std::fs::read(&published).ok())
+                    })
+                    .unwrap();
+                    match result {
+                        Realization::Hit(bytes) => assert_eq!(bytes, b"built"),
+                        Realization::Build(_guard) => {
+                            builds.fetch_add(1, Ordering::Relaxed);
+                            std::fs::write(&published, b"built").unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn realization_claim_retries_unpublished_work_and_bypasses_warm_hits() {
+        let dir = crate::test_temp::TempDir::new("td-realize-retry").unwrap();
+        let db = dir.join("build-cache/db");
+        let digest = "abc1".repeat(16);
+        let miss = || Ok(None::<u8>);
+        let claim = lookup_or_claim(&db, "test", &digest, miss).unwrap();
+        assert!(matches!(&claim, Realization::Build(_)));
+        let probe = std::fs::File::open(dir.join("build-cache.realize-locks/abc")).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        // Publishing under the claim must still be able to take the commit lock.
+        drop(lock_store_commit(&db).unwrap());
+        drop(claim);
+        assert!(matches!(
+            lookup_or_claim(&db, "test", &digest, miss).unwrap(),
+            Realization::Build(_)
+        ));
+        // A hit must work even if no lock directory can be created.
+        std::fs::write(dir.join("warm.realize-locks"), b"file").unwrap();
+        let warm = lookup_or_claim(&dir.join("warm/db"), "test", &digest, || Ok(Some(1))).unwrap();
+        assert!(matches!(warm, Realization::Hit(1)));
+        for invalid in ["ab", "ab/", "ABC"] {
+            assert!(lookup_or_claim(&db, "test", invalid, miss).is_err());
+        }
+    }
+
+    #[test]
     fn persistent_realization_hits_stages_and_rejects_identity_misses() {
         // The cross-invocation SKIP is RECEIPT-GATED (re #469 round-7): reuse needs
         // (a) the engine receipt sidecar for THIS drv matching the CURRENT plan
@@ -13063,6 +13187,8 @@ daemon build START (2/2 active)
         let regs = persistent_realization(&one_output_drv(&path), sd, &db, &s1, &expect, &deriver)
             .unwrap()
             .expect("expected a persistent-store HIT");
+        assert!(!s1.join("newstore").join(base).exists());
+        let regs = regs.stage().unwrap();
         assert_eq!(regs[0].store_path, path);
         assert!(
             s1.join("newstore").join(base).join("bin/run").exists(),
@@ -13084,6 +13210,22 @@ daemon build START (2/2 active)
             wrong_id.is_none(),
             "a receipt issued for another plan identity must MISS"
         );
+
+        // Same stripe, different derivation. The second lookup must still
+        // reject the published receipt and hand back the same lock.
+        let mut collision = expect.clone();
+        collision.drv_sha256.replace_range(3..4, "2");
+        let claim = lookup_or_claim(&db, "other", &collision.drv_sha256, || {
+            persistent_realization(&one_output_drv(&path), sd, &db, &s_id, &collision, &deriver)
+        })
+        .unwrap();
+        assert!(matches!(&claim, Realization::Build(_)));
+        let probe = std::fs::File::open(_tmp_cleanup.join("fixture.realize-locks/111")).unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(claim);
 
         // Rows minted for a DIFFERENT deriver → MISS even with a matching sidecar:
         // the ValidPaths row must itself record THIS drv as its producer.
@@ -13124,6 +13266,7 @@ daemon build START (2/2 active)
             persistent_realization(&one_output_drv(&path), sd, &db, &s3, &expect, &deriver)
                 .unwrap()
                 .expect("reuse trusts the store: a tampered-but-registered tree still HITS");
+        let tampered = tampered.stage().unwrap();
         assert_eq!(tampered[0].store_path, path);
         assert_eq!(
             tampered[0].nar_hash, reg.nar_hash,
@@ -14365,6 +14508,12 @@ daemon build START (2/2 active)
             next_realize < 1024,
             "newstore must be cleared just before build_recipe's realization"
         );
+        let (_, claim) = body.split_once("let build_claim = if let Some").unwrap();
+        let (held, _) = claim.split_once("drop(build_claim);").unwrap();
+        let (lookup, build) = held.split_once("let regs = realize_drv(").unwrap();
+        assert!(lookup.contains("lookup_or_claim("));
+        assert!(lookup.contains("Some(guard)"));
+        assert!(build.contains("commit_scratch_to_store(scratch, ps, Path::new(pd))?"));
     }
 
     /// Every scratch `td.db` writer is PAIRED with a sidecar writer.
