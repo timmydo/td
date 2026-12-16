@@ -5,6 +5,7 @@ use crate::html5::{self, ParseError, ParseLimits, Token, Tokenizer};
 use core::num::NonZeroU32;
 mod builder;
 mod modes;
+mod snapshot;
 mod tables;
 use modes::ws;
 mod foreign;
@@ -82,7 +83,7 @@ pub struct Attribute {
     pub namespace: AttributeNamespace,
     pub value: BudgetString,
 }
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Element {
     pub name: BudgetShared<BudgetString>,
     pub namespace: Namespace,
@@ -128,7 +129,7 @@ impl Element {
             .map(|a| a.value.as_str())
     }
 }
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum NodeKind {
     Document,
     DocumentFragment,
@@ -137,7 +138,7 @@ pub enum NodeKind {
     Comment(BudgetString),
     Doctype(BudgetShared<html5::Doctype>),
 }
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Node {
     kind: NodeKind,
     parent: Option<NodeId>,
@@ -188,7 +189,10 @@ pub enum QuirksMode {
 }
 #[derive(Debug)]
 pub struct Document {
+    // A parsed or editable document has dense slots. A published
+    // document can instead hold immutable blocks and a generation per slot.
     nodes: BudgetVec<Node>,
+    blocks: Option<BudgetVec<BudgetShared<BudgetVec<Node>>>>,
     // Each slot's generation word, or empty for a parse's, whose slots all
     // hold generation 0.
     generations: BudgetVec<u16>,
@@ -201,7 +205,8 @@ pub struct Document {
 impl Document {
     /// Blank HTML and SVG nonce values before giving the tree to page
     /// code. Walk the arena so detached template contents are covered.
-    pub fn hide_nonces(&mut self) {
+    pub fn hide_nonces(&mut self) -> Result<(), td_alloc::BudgetError> {
+        self.materialize()?;
         for node in &mut self.nodes {
             let NodeKind::Element(e) = &mut node.kind else {
                 continue;
@@ -214,6 +219,7 @@ impl Document {
                 }
             }
         }
+        Ok(())
     }
 
     pub fn budget(&self) -> &td_alloc::Budget {
@@ -230,6 +236,11 @@ impl Document {
         if self.generation_word(index) != id.generation() {
             return None;
         }
+        if let Some(blocks) = &self.blocks {
+            return blocks
+                .get(index / snapshot::BLOCK)?
+                .get(index % snapshot::BLOCK);
+        }
         self.nodes.get(index)
     }
     fn generation_word(&self, index: usize) -> u16 {
@@ -237,10 +248,14 @@ impl Document {
     }
     /// The arena's slots, a vacant one a mutable document left included.
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        if self.blocks.is_some() {
+            self.generations.len()
+        } else {
+            self.nodes.len()
+        }
     }
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.len() == 0
     }
     pub fn quirks_mode(&self) -> QuirksMode {
         self.quirks
@@ -265,13 +280,21 @@ impl Document {
     }
     /// Every node in allocation order, vacant slots skipped.
     pub fn nodes(&self) -> impl Iterator<Item = (NodeId, &Node)> {
-        self.nodes.iter().enumerate().filter_map(|(i, n)| {
-            let word = self.generation_word(i);
-            if word & VACANT != 0 {
-                return None;
-            }
-            NodeId::from_parts(i, word).map(|id| (id, n))
-        })
+        self.nodes
+            .iter()
+            .chain(
+                self.blocks
+                    .iter()
+                    .flat_map(|list| list.iter().flat_map(|block| block.iter())),
+            )
+            .enumerate()
+            .filter_map(|(i, n)| {
+                let word = self.generation_word(i);
+                if word & VACANT != 0 {
+                    return None;
+                }
+                NodeId::from_parts(i, word).map(|id| (id, n))
+            })
     }
 }
 pub struct Children<'a> {

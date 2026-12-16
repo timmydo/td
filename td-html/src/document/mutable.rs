@@ -255,7 +255,7 @@ fn qualified_eq(a: &Attribute, name: &str) -> bool {
 fn encoding_integration(value: &str) -> bool {
     value.eq_ignore_ascii_case("text/html") || value.eq_ignore_ascii_case("application/xhtml+xml")
 }
-fn copy_kind(kind: &NodeKind, memory: &Budget) -> Result<NodeKind, BudgetError> {
+pub(super) fn copy_kind(kind: &NodeKind, memory: &Budget) -> Result<NodeKind, BudgetError> {
     Ok(match kind {
         NodeKind::Document => NodeKind::Document,
         NodeKind::DocumentFragment => NodeKind::DocumentFragment,
@@ -290,6 +290,7 @@ impl MutableDocument {
     pub fn new(document: Document, limits: ParseLimits) -> Result<Self, MutationError> {
         let limits = limits.clamped();
         let mut doc = document;
+        doc.materialize()?;
         let len = doc.nodes.len();
         if doc.generations.is_empty() {
             doc.generations = BudgetVec::filled(doc.budget(), len, 0)?;
@@ -397,36 +398,6 @@ impl MutableDocument {
     /// Slots retired at the last generation, never to be reused.
     pub fn retired_slots(&self) -> usize {
         self.retired
-    }
-
-    /// An immutable copy holding the same ids, its strings copied into
-    /// `memory`; names and doctypes, which no edit changes, are shared.
-    pub fn snapshot(&self, memory: &Budget) -> Result<Document, MutationError> {
-        let mut nodes = td_alloc::BudgetVec::with_capacity(memory, self.doc.nodes.len())?;
-        for n in self.doc.nodes.iter() {
-            nodes
-                .push_within_capacity(Node {
-                    kind: copy_kind(&n.kind, memory)?,
-                    parent: n.parent,
-                    first: n.first,
-                    last: n.last,
-                    previous: n.previous,
-                    next: n.next,
-                })
-                .map_err(|_| MutationError::State)?;
-        }
-        let mut generations =
-            td_alloc::BudgetVec::with_capacity(memory, self.doc.generations.len())?;
-        generations.try_extend_from_slice(&self.doc.generations)?;
-        Ok(Document {
-            nodes,
-            generations,
-            root: self.doc.root,
-            quirks: self.doc.quirks,
-            errors: self.doc.errors,
-            work: 0,
-            charged_bytes: self.live_bytes,
-        })
     }
 
     pub fn records(&self) -> impl Iterator<Item = MutationRecord<'_>> {

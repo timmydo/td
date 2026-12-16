@@ -455,7 +455,7 @@ impl Session {
             graph.dependencies = policies.iter().flatten().all(|p| p.external(None));
         }
         if digest.is_some() {
-            doc.hide_nonces();
+            doc.hide_nonces()?;
         }
         Ok(Some(Prepared {
             strings: policies.iter().flatten().all(|p| p.strings()),
@@ -766,5 +766,15 @@ impl Session {
 
     pub fn snapshot(&mut self, tree: &Budget) -> Result<Document, Termination> {
         self.page.snapshot(tree).map_err(dom::refusal)
+    }
+
+    pub fn snapshot_over(
+        &mut self,
+        tree: &Budget,
+        previous: Option<&Document>,
+    ) -> Result<Document, Termination> {
+        self.page
+            .snapshot_over(tree, previous)
+            .map_err(dom::refusal)
     }
 }

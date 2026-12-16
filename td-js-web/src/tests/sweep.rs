@@ -268,3 +268,36 @@ fn resource_errors_pin_detached_targets_through_startup() {
         .element()
         .is_some_and(|e| e.attribute("id") == Some("gone"))));
 }
+
+#[test]
+fn refused_publication_preserves_control_only_changes() {
+    let mut p = page("<input id=x>", false);
+    let b = Budget::new(2 << 20).unwrap();
+    let old = p.snapshot_over(&b, None).unwrap();
+    run(&mut p, "document.getElementById('x').value='after'");
+    assert!(p.dirty());
+    assert_eq!(p.dom.tree.record_count(), 0);
+    let spare = b.charge(b.limit() - b.used()).unwrap();
+    assert!(p.snapshot_over(&b, Some(&old)).is_err());
+    assert!(p.dirty());
+    drop(spare);
+    p.snapshot_over(&b, Some(&old)).unwrap();
+    assert!(!p.dirty());
+}
+
+#[test]
+fn snapshot_over_is_atomic_and_keeps_the_old_tree_independent() {
+    let mut p = page("<p id=x>before</p>", false);
+    let b = Budget::new(2 << 20).unwrap();
+    let old = p.snapshot_over(&b, None).unwrap();
+    let id = by_id(&old, "x");
+    run(&mut p, "document.getElementById('x').textContent='after'");
+    let spare = b.charge(b.limit() - b.used()).unwrap();
+    assert!(p.snapshot_over(&b, Some(&old)).is_err());
+    assert!(p.dirty());
+    drop(spare);
+    let new = p.snapshot_over(&b, Some(&old)).unwrap();
+    assert!(!p.dirty());
+    assert_eq!(first(&old, id), "before");
+    assert_eq!(first(&new, id), "after");
+}

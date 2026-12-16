@@ -70,6 +70,7 @@ impl<'a> Builder<'a> {
         let mut b = Self {
             tok,
             doc: Document {
+                blocks: None,
                 nodes: BudgetVec::new(memory)?,
                 generations: BudgetVec::new(memory)?,
                 root,

@@ -390,8 +390,8 @@ After these checks and before exposing a tree to page code, the caller
 can use `Document::hide_nonces`. It clears unqualified nonce attribute
 values on every HTML and SVG element, including in detached template
 contents. The attribute stays present. The pass visits each arena
-slot and attribute at most once, allocates nothing and keeps existing
-string capacities and charges. Neither operation runs during parsing.
+slot and attribute at most once. On a dense document it allocates
+nothing and keeps existing string capacities and charges. Neither operation runs during parsing.
 
 `html5::Tokenizer` is an incremental token iterator over a bounded `&str`,
 with explicit text-mode and foreign-CDATA controls for the tree builder.
@@ -503,6 +503,21 @@ vacant one `node` and `nodes` skip and `len` counts, and its
 `charged_bytes` is the live charge and its `work` 0. `document()`
 borrows the live tree as a `Document` until the next edit. An id is
 local to a mutable document and the snapshots copied from it.
+
+`snapshot_over(memory, previous)` starts or updates a sequence of
+immutable snapshots. It copies the generation words on every update.
+Each 64-slot block with identical nodes and links can share storage
+with the corresponding block of the previous snapshot on that same
+budget. Interned names and doctypes must have the very same handles,
+so no other document's charges survive by matching text. The test
+compares all node data, including the last block's length, independent
+of mutation records. No block references a prior
+document. Sharing cannot keep an old chain of documents alive.
+
+An ordinary parse and a mutable document always use dense slots.
+Taking a shared publication for editing or calling `hide_nonces` on
+one first copies its blocks to dense slots on its own budget. A
+refused copy leaves all published blocks unchanged.
 
 To come: form controls' state (a value and its dirty flag,
 checkedness, selectedness, the files chosen) becomes the document's

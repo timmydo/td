@@ -401,6 +401,14 @@ impl StoredSession {
     pub fn snapshot(&mut self, tree: &Budget) -> Result<Document, Termination> {
         self.inner.snapshot(tree)
     }
+
+    pub fn snapshot_over(
+        &mut self,
+        tree: &Budget,
+        previous: Option<&Document>,
+    ) -> Result<Document, Termination> {
+        self.inner.snapshot_over(tree, previous)
+    }
 }
 
 impl Host for Access<'_> {

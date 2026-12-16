@@ -915,8 +915,8 @@ fn hide_nonce_values_across_html_svg_and_detached_contents() {
     let charged = doc.charged_bytes();
     let work = doc.work();
     let retained = doc.budget().used();
-    doc.hide_nonces();
-    doc.hide_nonces();
+    doc.hide_nonces().unwrap();
+    doc.hide_nonces().unwrap();
     assert_eq!(doc.charged_bytes(), charged);
     assert_eq!(doc.work(), work);
     assert_eq!(doc.budget().used(), retained);

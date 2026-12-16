@@ -125,7 +125,10 @@ fn tabs_origins_windows_and_revocation() {
     assert_eq!(page.next_timer_ms(), Some(0));
     assert!(page.run_due_timer(&mut normal, &mut h).unwrap());
     assert!(page.dirty());
-    assert_eq!(first(&page.snapshot(&tree).unwrap(), x), "xy");
+    assert_eq!(
+        first(&page.snapshot_over(&tree, Some(&doc)).unwrap(), x),
+        "xy"
+    );
     check_page(&mut normal, A, 6, SAME);
     check_page(&mut normal, A, 7, OTHER);
     check_page(&mut normal, "http://a.example", 6, EMPTY);

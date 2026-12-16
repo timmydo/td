@@ -299,10 +299,28 @@ impl Page {
     /// Publish only a complete task. A refused snapshot leaves the
     /// change records intact for a later attempt.
     pub fn snapshot(&mut self, memory: &Budget) -> Result<Document, MutationError> {
+        self.publish(|tree| tree.snapshot(memory))
+    }
+
+    /// Reuse unchanged blocks from a previous publication on this budget.
+    pub fn snapshot_over(
+        &mut self,
+        memory: &Budget,
+        previous: Option<&Document>,
+    ) -> Result<Document, MutationError> {
+        self.publish(|tree| tree.snapshot_over(memory, previous))
+    }
+
+    fn publish(
+        &mut self,
+        copy: impl FnOnce(
+            &td_html::document::mutable::MutableDocument,
+        ) -> Result<Document, MutationError>,
+    ) -> Result<Document, MutationError> {
         if self.stopped.is_some() || self.engine.suspended() {
             return Err(MutationError::State);
         }
-        let doc = self.dom.tree.snapshot(memory)?;
+        let doc = copy(&self.dom.tree)?;
         self.dom.tree.clear_records();
         self.dom.controls.dirty = false;
         Ok(doc)

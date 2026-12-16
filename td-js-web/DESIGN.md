@@ -725,8 +725,13 @@ submission remains planned (td-js/DESIGN.md, "Form state").
 
 Only a completed task can supply a snapshot. The caller gives a
 separate tree budget. Node ids and their generations survive the
-copy. A successful snapshot consumes mutation records, a refused
-copy leaves them pending. After a session task and its observer
+copy. With `snapshot_over` the caller can supply a previous immutable
+document and the same tree budget for block sharing as defined in
+td-html/DESIGN.md. The session keeps no previous document. Both
+snapshot methods consume mutation records and control changes only
+on success.
+
+After a session task and its observer
 callbacks, a batch wholly outside the document needs no publication.
 Walk from each record target to its root, ignoring freed identities.
 Removing a visible subtree records its former parent. Even after

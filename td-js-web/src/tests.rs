@@ -193,6 +193,10 @@ fn snapshot_refusals_and_task_cancellation() {
     let out = p.run_script(&mut h, src, 1).unwrap();
     assert_eq!(out, Outcome::Suspended);
     assert!(matches!(p.snapshot(&budget), Err(MutationError::State)));
+    assert_eq!(
+        p.snapshot_over(&budget, None).err(),
+        Some(MutationError::State)
+    );
     assert_eq!(finish(&mut p, &mut h, out), Outcome::Normal);
     let tiny = Budget::new(128).unwrap();
     assert!(p.snapshot(&tiny).is_err());
@@ -206,6 +210,10 @@ fn snapshot_refusals_and_task_cancellation() {
     h.stop = false;
     assert_eq!(p.click(&mut h, a, 100000), Err(Termination::Cancelled));
     assert!(matches!(p.snapshot(&budget), Err(MutationError::State)));
+    assert_eq!(
+        p.snapshot_over(&budget, None).err(),
+        Some(MutationError::State)
+    );
 }
 
 #[test]
