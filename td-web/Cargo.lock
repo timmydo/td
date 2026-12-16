@@ -280,6 +280,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-primitives"
+version = "0.1.0"
+
+[[package]]
 name = "td-std"
 version = "0.1.0"
 
@@ -342,6 +346,7 @@ dependencies = [
  "td-charset",
  "td-civil",
  "td-css",
+ "td-encoding",
  "td-fetch-client",
  "td-fs",
  "td-html",
@@ -353,6 +358,7 @@ dependencies = [
  "td-page",
  "td-picture",
  "td-png",
+ "td-primitives",
  "td-test-compositor",
  "td-ui",
  "td-url",

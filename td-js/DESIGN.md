@@ -1836,7 +1836,8 @@ before code runs for the initial queue. Dynamic imports and parser
 async scripts use later worker tasks with the same page-wide limit
 and module map. Browser Fetch admits same-origin public HTTPS GET.
 Kept pages freeze immediately while parked, pending the measured
-background throttle. The browser declines CSP before running code.
+background throttle. The browser enforces the script policy subset
+in td-js-web/DESIGN.md before gathering any source or running code.
 
 After a task and its microtasks, a session can skip publication for
 edits confined to detached nodes (td-js-web/DESIGN.md, "Publication").

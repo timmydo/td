@@ -2,7 +2,7 @@
 //! script. Held markup, reader pages and pages of our own bypass this path.
 use super::{measure_of, App, Click, Cow, Dropped, NodeId, Renderer, Target};
 use crate::{
-    document::script::{Event, Pending, Update},
+    document::script::{Event, Grant, Pending, Update},
     fetch::Reply,
 };
 use td_page::{page::Laid, pipeline::Page};
@@ -16,14 +16,14 @@ pub(super) fn cancel_request(doc: &super::Document) {
 mod keys;
 use keys::Keys;
 
-pub(super) fn admit(reply: &Reply) -> bool {
+pub(super) fn admit(reply: &Reply, budget: &td_alloc::Budget, mut grant: Grant) -> Option<Grant> {
+    if reply.status != 200 {
+        return None;
+    }
     let mut html = false;
     for (name, value) in &reply.headers {
-        if name.eq_ignore_ascii_case("content-security-policy")
-            || name.eq_ignore_ascii_case("content-security-policy-report-only")
-            || name.eq_ignore_ascii_case("content-range")
-        {
-            return false;
+        if name.eq_ignore_ascii_case("content-range") {
+            return None;
         }
         if name.eq_ignore_ascii_case("content-type") {
             if html
@@ -32,12 +32,25 @@ pub(super) fn admit(reply: &Reply) -> bool {
                     .next()
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/html"))
             {
-                return false;
+                return None;
             }
             html = true;
         }
     }
-    html
+    if !html {
+        return None;
+    }
+    for (name, value) in &reply.headers {
+        if name.eq_ignore_ascii_case("content-security-policy") {
+            if grant.policy.is_none() {
+                grant.policy = Some(td_js_web::script::Policy::new(budget).ok()?);
+            }
+            if !grant.policy.as_mut()?.header(value) {
+                return None;
+            }
+        }
+    }
+    Some(grant)
 }
 
 pub(super) struct PageTask {

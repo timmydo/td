@@ -1942,9 +1942,25 @@ and discards them on leaving private mode. Nothing reaches disk.
 Only a fetched 200 reply with one explicit `text/html` type, no
 Content-Range, no encoding override and a complete decode fits this
 path. Source, reader markup and td-web's own pages stay script-free.
-Any Content-Security-Policy or Content-Security-Policy-Report-Only
-header disables it, even empty. td-js-web declines meta CSP before
-running any code. See td-js-web/DESIGN.md for the script queue,
+The navigation thread parses each enforcing Content-Security-Policy
+field on the final response, in order. Only a response with such a
+field needs header policy storage. It uses the renderer's page pool,
+under the policy limits in td-js-web/DESIGN.md. The renderer intersects
+these fields with all meta policies, even ones after an eligible script,
+before gathering any source or running code. A refused field or failed
+allocation disables script. Report-only fields have no effect. The
+browser sends no reports.
+
+The supported CSP subset is defined in td-js-web/DESIGN.md,
+"Policy-aware admission". For an inline hash check the browser takes
+SHA-256 of the exact UTF-8 source with td-primitives and writes its
+standard padded base64 with td-encoding into a 44-byte stack buffer.
+The ordinary origin, redirect, blocking, MIME and decoding checks
+still apply. A policy cannot enable string compilation or override
+the site switch. An unsupported directive such as form-action can
+disable script. This subset does not enforce CSP on ordinary browsing.
+
+See td-js-web/DESIGN.md for the script queue,
 exceptions, DOMContentLoaded and promise checkpoints. If admission,
 execution or the first snapshot fails, the ordinary parse still has
 the original source. A failure after admission uses embedded styles.
@@ -2019,7 +2035,8 @@ The referrer is empty. Location is read-only and cannot navigate.
 Node.baseURI follows the live link base below. See td-js-web/DESIGN.md,
 "Document address and link base".
 
-Only an admitted HTTPS page gets `fetch`. Its references resolve
+Only an admitted HTTPS page whose policy permits same-origin
+connections gets `fetch`. Its references resolve
 against the final document URL, independently of the element base.
 Each GET stays on that scheme, host and port, uses public reach and
 passes the blocking check (§4). Userinfo and unsupported schemes fail.

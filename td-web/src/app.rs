@@ -1159,7 +1159,7 @@ fn arrive(
             let script = sheets
                 .script
                 .take()
-                .and_then(|permit| permit.admit(&loaded.url, &loaded.reply));
+                .and_then(|permit| permit.admit(&loaded.url, &loaded.reply, renderer.budget()));
             let content_type = loaded.reply.header("content-type").map(str::to_string);
             // Moved out, not copied: it names a saved file.
             let disposition = loaded
@@ -7213,6 +7213,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
     mod address;
     mod async_scripts;
+    mod csp;
     mod document_cookie;
     mod imports;
     mod keys;

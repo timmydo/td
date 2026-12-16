@@ -123,6 +123,11 @@ pub struct Script {
     pub request: Option<Request>,
 }
 
+fn sha256(source: &[u8], out: &mut [u8; 44]) -> bool {
+    use td_primitives::sha::{Digest, Sha256};
+    td_encoding::base64_into(&Sha256::digest(source), out) == Some(out.len())
+}
+
 pub(super) fn prepare(
     markup: &str,
     page: &Budget,
@@ -133,12 +138,20 @@ pub(super) fn prepare(
     let budget = page.child(SCRIPT).ok()?;
     let mut host = Clock::new(Instant::now(), stopped);
     let document = crate::blocking::page_text(url, &budget).ok()?;
-    let mut prepared =
-        Session::prepare_async_scripts(markup, &budget, &mut host, url.https, &document).ok()??;
+    let mut prepared = Session::prepare_with_policy(
+        markup,
+        &budget,
+        &mut host,
+        url.https,
+        &document,
+        grant.policy.as_ref(),
+        sha256,
+    )
+    .ok()??;
     if url.https && !prepared.has_external() {
         prepared.enable_dynamic_import(crate::subresource::MAX_SOURCES);
     }
-    Some((prepared, grant.try_clone()?))
+    Some((prepared, grant.for_session()?))
 }
 
 pub(super) fn start(

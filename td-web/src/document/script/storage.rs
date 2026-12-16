@@ -22,6 +22,7 @@ impl Drop for Tab {
 }
 
 pub struct Grant {
+    pub(crate) policy: Option<td_js_web::script::Policy>,
     pub(super) cookies: crate::cookies::Shared,
     tab: BudgetShared<AtomicBool>,
     backend: BudgetShared<Backend>,
@@ -70,6 +71,7 @@ impl Window {
             .ok()?));
         }
         Some(Grant {
+            policy: None,
             cookies: cookies.try_clone().ok()?,
             backend: backend.try_clone().ok()?,
             tab: tab.as_ref()?.0.try_clone().ok()?,
@@ -130,8 +132,11 @@ impl Backend {
 }
 
 impl Grant {
-    pub(super) fn try_clone(&self) -> Option<Self> {
+    // Preparation has applied every policy. The live session keeps
+    // only its resulting permissions and the storage handles.
+    pub(super) fn for_session(&self) -> Option<Self> {
         Some(Self {
+            policy: None,
             cookies: self.cookies.try_clone().ok()?,
             tab: self.tab.try_clone().ok()?,
             backend: self.backend.try_clone().ok()?,

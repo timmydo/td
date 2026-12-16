@@ -26,8 +26,11 @@ pub(super) struct Permit {
 }
 
 impl Permit {
-    pub(super) fn admit(self, url: &Url, reply: &Reply) -> Option<Grant> {
-        (script::admit(reply) && !disabled(self.off.as_ref(), url)).then_some(self.grant)
+    pub(super) fn admit(self, url: &Url, reply: &Reply, budget: &Budget) -> Option<Grant> {
+        if disabled(self.off.as_ref(), url) {
+            return None;
+        }
+        script::admit(reply, budget, self.grant)
     }
 }
 
