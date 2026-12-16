@@ -872,7 +872,6 @@ impl Engine {
             "toSorted",
             "toSpliced",
             "values",
-            "with",
         ] {
             let key = self.key(K::Str(name))?;
             self.heap

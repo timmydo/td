@@ -139,6 +139,7 @@ struct FinJump {
 enum W {
     Stmt(NodeId),
     Expr(NodeId, u32),
+    Callee(NodeId, u32),
     /// An expression whose value is dropped.
     Discard(NodeId),
     Op(Op, [u32; 4]),

@@ -84,7 +84,7 @@ test/built-ins/Array/length PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP P
 test/built-ins/Array/of PP PP PP PP PP PP PP PP FF PP PP PP PP PP PP PP
 test/built-ins/Array/prototype PP PP PP PP PP PP PP
 test/built-ins/Array/prototype/Symbol.iterator PP
-test/built-ins/Array/prototype/Symbol.unscopables PP PP FF PP PP
+test/built-ins/Array/prototype/Symbol.unscopables PP PP PP PP PP
 test/built-ins/Array/prototype/at PP PP PP PP PP PP PP PP PP PP PP PP PP
 test/built-ins/Array/prototype/concat PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP P PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP FF FF PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
 test/built-ins/Array/prototype/copyWithin PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
@@ -272,7 +272,7 @@ test/built-ins/FinalizationRegistry/prototype/register PP PP PP PP PP PP PP PP P
 test/built-ins/FinalizationRegistry/prototype/unregister PP PP PP PP PP PP PP PP PP PP
 test/built-ins/Function P P PP P P PP P P PP P P P PP P P P P F P F P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P P F F F F F P F F F F F F F F F F P F F F F P P P P P PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP P FF FF PP PP PP PP PP FF FF
 test/built-ins/Function/internals/Call FF PP
-test/built-ins/Function/internals/Construct FF FF FF PP FF PP
+test/built-ins/Function/internals/Construct FF PP FF PP FF PP
 test/built-ins/Function/length PP PP PP PP PP PP PP PP PP PP PP PP PP
 test/built-ins/Function/prototype PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
 test/built-ins/Function/prototype/Symbol.hasInstance PP PP PP PP PP PP PP PP PP PP PP
@@ -283,7 +283,7 @@ test/built-ins/Function/prototype/call P P P PP PP PP PP PP PP PP PP PP PP PP PP
 test/built-ins/Function/prototype/caller PP
 test/built-ins/Function/prototype/caller-arguments PP
 test/built-ins/Function/prototype/constructor PP
-test/built-ins/Function/prototype/toString PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP LL PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP FF PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
+test/built-ins/Function/prototype/toString PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP LL PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
 test/built-ins/GeneratorFunction PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP FF FF
 test/built-ins/GeneratorFunction/prototype PP PP PP PP PP PP
 test/built-ins/GeneratorPrototype PP PP
@@ -983,7 +983,7 @@ test/language/expressions/object/dstr PP PP PP PP PP PP PP PP PP PP PP PP PP PP 
 test/language/expressions/object/method-definition PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP P PP PP PP PP PP PP PP PP PP PP PP PP PP PP P P P P PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP P PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP P PP PP P PP PP PP PP PP P PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP P PP PP PP PP PP PP PP PP PP PP PP PP PP PP P P P P PP PP PP PP P P PP PP PP PP PP P P PP PP PP PP P P PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP P PP PP PP PP PP PP PP PP PP P P PP PP PP PP P P PP PP PP P P PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP P PP P PP PP PP PP PP PP PP PP PP PP PP
 test/language/expressions/object/method-definition/forbidden-ext/b1 P P P P P P P P
 test/language/expressions/object/method-definition/forbidden-ext/b2 P P P P P P P P P P P P
-test/language/expressions/optional-chaining PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP FF PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
+test/language/expressions/optional-chaining PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
 test/language/expressions/postfix-decrement PP PP PP PP PP PP PP PP PP PP PP PP PP PP P P P PP PP PP P P PP P P PP PP PP PP P P PP PP PP PP PP PP
 test/language/expressions/postfix-increment P PP PP PP PP PP PP PP PP PP PP PP PP PP PP P P P PP PP PP P P PP P P PP PP PP PP P P PP PP PP PP PP PP
 test/language/expressions/prefix-decrement P PP PP PP PP PP PP PP PP PP PP PP PP PP PP P P P PP PP PP P P PP P P P P PP PP PP PP PP PP

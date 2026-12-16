@@ -60,7 +60,7 @@ impl<'a> Meta<'a> {
         let mut meta = Self::default();
         let mut field = "";
         let mut negative = false;
-        for line in block.lines() {
+        for line in block.split(['\r', '\n']) {
             let mut value = line.trim();
             if value.is_empty() || value.starts_with('#') {
                 continue;
@@ -519,6 +519,10 @@ fn host_and_modes() {
         "PP"
     );
     assert_eq!(case("/*---\n---*/\n/re/"), "PP");
+    assert_eq!(
+        case("/*---\rincludes: [inc.js]\r---*/\rif(!ok)throw 1"),
+        "PP"
+    );
     assert_eq!(
         case("/*---\nnegative: {phase: runtime, type: SyntaxError}\n---*/\n1n"),
         "FF"

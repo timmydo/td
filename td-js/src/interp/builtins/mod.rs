@@ -98,6 +98,23 @@ impl Engine {
             if let Some(p) = self.get(host, new_target, key)?.object() {
                 return Ok(p);
             }
+            // GetFunctionRealm still observes a revocation by the getter.
+            let mut target = new_target;
+            for _ in 0..=self.heap.counts().objects {
+                self.charge(host, 1)?;
+                let o = target.object().ok_or_else(fault)?;
+                target = match self.heap.class(o)? {
+                    Class::Proxy { target: None, .. } => {
+                        return Err(self.type_error("Cannot get the realm of a revoked proxy"))
+                    }
+                    Class::Proxy {
+                        target: Some(t), ..
+                    } => (*t).into(),
+                    Class::Bound { target, .. } => *target,
+                    _ => return self.intr_obj(default),
+                };
+            }
+            return Err(fault());
         }
         self.intr_obj(default)
     }

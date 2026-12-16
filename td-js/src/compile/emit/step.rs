@@ -155,6 +155,11 @@ impl Emitter<'_> {
         match item {
             W::Stmt(n) => self.stmt(n, (0, 0))?,
             W::Expr(n, dst) => self.expr(n, dst)?,
+            W::Callee(n, reg) => {
+                let base = self.next_reg;
+                self.callee(n, reg)?;
+                self.add(W::FreeTo(base))?;
+            }
             W::Discard(n) => {
                 let base = self.next_reg;
                 let t = self.temp()?;
@@ -1257,6 +1262,69 @@ impl Emitter<'_> {
         Ok(())
     }
 
+    // Parentheses end short circuiting but preserve a member reference.
+    fn callee(&mut self, c: NodeId, call: u32) -> R<()> {
+        let ast = self.ast;
+        match kind(ast, c)? {
+            Kind::Chain(inner) => {
+                let (short, end) = (self.label()?, self.label()?);
+                self.add(W::PushChain(short))?;
+                self.add(W::Callee(inner, call))?;
+                self.add(W::PopChain)?;
+                self.add_op(Op::Jump, &[end])?;
+                self.add(W::Bind(short))?;
+                self.add_op(Op::LoadUndef, &[call])?;
+                self.add_op(Op::LoadUndef, &[call + 1])?;
+                self.add(W::Bind(end))?;
+            }
+            Kind::Super => self.add_op(Op::SuperCtor, &[call])?,
+            Kind::Identifier(atom)
+                if self.an.dynamic
+                    || matches!(
+                        self.binding_kind(self.node_ref(c)?)?,
+                        None | Some(BindKind::Global)
+                    ) =>
+            {
+                let k = self.atom(atom.0)?;
+                self.add_op(Op::GetCallee, &[call, k, call + 1])?;
+            }
+            _ if self.special_get(c, call, Some(call + 1))? => {}
+            Kind::Member {
+                object,
+                property,
+                optional: o,
+            } => {
+                self.add(W::Expr(object, call + 1))?;
+                if o {
+                    let short = self.short()?;
+                    self.add_op(Op::JumpIfNullish, &[call + 1, short])?;
+                }
+                let k = self.atom(property.0)?;
+                self.add_op(Op::GetProp, &[call, call + 1, k])?;
+            }
+            Kind::Index {
+                object,
+                index,
+                optional: o,
+            } => {
+                self.add(W::Expr(object, call + 1))?;
+                if o {
+                    let short = self.short()?;
+                    self.add_op(Op::JumpIfNullish, &[call + 1, short])?;
+                }
+                let k = self.temp()?;
+                self.add(W::Expr(index, k))?;
+                self.add_op(Op::GetElem, &[call, call + 1, k])?;
+            }
+            _ => {
+                self.add(W::Expr(c, call))?;
+                self.add_op(Op::LoadUndef, &[call + 1])?;
+            }
+        }
+
+        Ok(())
+    }
+
     // Expressions.
 
     #[allow(clippy::too_many_lines)]
@@ -1545,51 +1613,7 @@ impl Emitter<'_> {
                 let first = u32::from(site.is_some());
                 let (call, argc) = self.call_space(args, first)?;
                 let c = bare(ast, callee)?;
-                match kind(ast, c)? {
-                    Kind::Super => self.add_op(Op::SuperCtor, &[call])?,
-                    Kind::Identifier(atom)
-                        if self.an.dynamic
-                            || matches!(
-                                self.binding_kind(self.node_ref(c)?)?,
-                                None | Some(BindKind::Global)
-                            ) =>
-                    {
-                        let k = self.atom(atom.0)?;
-                        self.add_op(Op::GetCallee, &[call, k, call + 1])?;
-                    }
-                    _ if self.special_get(c, call, Some(call + 1))? => {}
-                    Kind::Member {
-                        object,
-                        property,
-                        optional: o,
-                    } => {
-                        self.add(W::Expr(object, call + 1))?;
-                        if o {
-                            let short = self.short()?;
-                            self.add_op(Op::JumpIfNullish, &[call + 1, short])?;
-                        }
-                        let k = self.atom(property.0)?;
-                        self.add_op(Op::GetProp, &[call, call + 1, k])?;
-                    }
-                    Kind::Index {
-                        object,
-                        index,
-                        optional: o,
-                    } => {
-                        self.add(W::Expr(object, call + 1))?;
-                        if o {
-                            let short = self.short()?;
-                            self.add_op(Op::JumpIfNullish, &[call + 1, short])?;
-                        }
-                        let k = self.temp()?;
-                        self.add(W::Expr(index, k))?;
-                        self.add_op(Op::GetElem, &[call, call + 1, k])?;
-                    }
-                    _ => {
-                        self.add(W::Expr(callee, call))?;
-                        self.add_op(Op::LoadUndef, &[call + 1])?;
-                    }
-                }
+                self.callee(c, call)?;
                 if optional {
                     let short = self.short()?;
                     self.add_op(Op::JumpIfNullish, &[call, short])?;

@@ -1612,3 +1612,47 @@ fn weak_registry_cleanup_tasks() {
         assert!(h.out.ends_with("job\n5\n"));
     }
 }
+
+#[test]
+fn chained_references() {
+    cases(&[
+        (
+            "let o={n:2,f(){return this.n}};print((o?.f)(),(o?.['f'])?.(), (o?.f)``)",
+            "2 2 2\n",
+        ),
+        (
+            "let x=null,n=0;print((x?.[n++])?.(n++),n);try{(x?.a.b)(n++)}catch(e){print(e.name,n)}",
+            "undefined 0\nTypeError 1\n",
+        ),
+        (
+            "class C{#f(){return this.n} n=4; test(o){return (o?.#f)?.()}} let c=new C;print(c.test(c),c.test(null))",
+            "4 undefined\n",
+        ),
+        (
+            "let o={n:3, f(){return this.n}};print((o?.f.bind(o))(),((o?.f))?.(), (o?.f)?.call(o))",
+            "3 3 3\n",
+        ),
+        (
+            "let o={n:1,a:{n:2,f(){return this.n}}};print((o?.a.f)(),(o?.a?.f)())",
+            "2 2\n",
+        ),
+        (
+            "let p=Proxy.revocable(function(){},{get(){p.revoke()}});try{new p.proxy()}catch(e){print(e.name)}",
+            "TypeError\n",
+        ),
+        (
+            "let p=Proxy.revocable(function(){},{get(){p.revoke();return {x:3}}}); print(new p.proxy().x)",
+            "3\n",
+        ),
+        (
+            r#"let p=Proxy.revocable(function(){},{}), b=p.proxy.bind(null);
+              let outer=new Proxy(b,{get(){p.revoke()}});
+              try {Reflect.construct(function(){},[],outer)} catch(e){print(e.name)}"#,
+            "TypeError\n",
+        ),
+        (
+            "let x=Array.prototype[Symbol.unscopables];print(x.toSorted, x.with)",
+            "true undefined\n",
+        ),
+    ]);
+}
