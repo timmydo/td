@@ -52,6 +52,51 @@ pub const PINS: &[Pin] = &[
         sha256: "efc25faf19de21b92c1194c111c932e03d2a5eaf18194e33f1156e96de4c9588",
     },
     Pin {
+        name: "Scripts.txt",
+        bytes: 192460,
+        sha256: "9f5e50d3abaee7d6ce09480f325c706f485ae3240912527e651954d2d6b035bf",
+    },
+    Pin {
+        name: "ScriptExtensions.txt",
+        bytes: 20707,
+        sha256: "ec2107e58825a1586acee8e0911ce18260394ac8b87e535ca325f1ccbeb06bc6",
+    },
+    Pin {
+        name: "PropertyValueAliases.txt",
+        bytes: 81858,
+        sha256: "64e9a5f76f7a1e8b5a47d6a1f9a26522a251208f5276bdfa1559dac7cf2e827a",
+    },
+    Pin {
+        name: "PropertyAliases.txt",
+        bytes: 9619,
+        sha256: "4441f573caf952ffece1d7c892e7715bd7136dfc26f96eb6f268bf1e474715fb",
+    },
+    Pin {
+        name: "DerivedGeneralCategory.txt",
+        bytes: 277514,
+        sha256: "d62e5bab70ca74f099343f71224fa051cb1fdd61a1ab45c0488c44cfc0b6102e",
+    },
+    Pin {
+        name: "DerivedBinaryProperties.txt",
+        bytes: 17476,
+        sha256: "13dd09d35a9377e33eb388a01e6581d4bfec6b2685316078c341982fa444071a",
+    },
+    Pin {
+        name: "emoji-data.txt",
+        bytes: 107324,
+        sha256: "2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b",
+    },
+    Pin {
+        name: "emoji-sequences.txt",
+        bytes: 194868,
+        sha256: "12cc8267dc33cbd11ed32bcf6fc5dc2ad9c7a77bae1bdfba2f41b1b9b3ead8dd",
+    },
+    Pin {
+        name: "emoji-zwj-sequences.txt",
+        bytes: 277215,
+        sha256: "5b25441daed2322b068c5e70cda522946a4f0274df864445a1965a92e5fc5cad",
+    },
+    Pin {
         name: "license.txt",
         bytes: 1995,
         sha256: "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96",

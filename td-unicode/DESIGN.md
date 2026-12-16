@@ -30,3 +30,14 @@ mapping to it. The inverse indices are sorted by the canonical value
 then source. Unicode modes invert simple folding. Legacy matching
 inverts single UTF-16 unit uppercase after excluding non-ASCII sources
 with ASCII results.
+
+`RegExpProperty::parse` searches exact ECMA-262 aliases. Intervals
+are closed and ordered, with duplicate sets sharing storage. General
+categories include surrogate code points. A script defaults to Unknown
+and its extensions default to the Script value except where explicitly
+overridden. The emoji properties share a sorted pool of multi-code-point
+strings. Each property carries the mask and possible lengths for its
+sequences, with a maximum of ten code points. Single-code-point emoji
+use the interval representation. The pool is strictly ordered under
+simple folding too, checked pairwise in the corpus test, so both
+comparisons can binary-search the same sequence index.

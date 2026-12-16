@@ -55,8 +55,11 @@ of the input's canonical value. Membership tests therefore have bounded
 cost even for large ranges. For negated properties u complements before
 case closure and v complements after case closure.
 
-Unicode property support is limited to Any,
-ASCII, ASCII_Hex_Digit, White_Space, ID_Start, ID_Continue, Cased,
-Case_Ignorable and space separators. The remaining properties, their
-aliases and Unicode properties of strings await the
-shared property tables in td-unicode.
+Unicode property escapes match exact ECMAScript property names and
+aliases in td-unicode. Both Unicode modes support general categories,
+scripts, script extensions and binary properties of code points. Only
+v admits properties of strings. Multi-code-point emoji contribute
+their lengths alongside class string alternatives and are matched in
+forward order even during lookbehind. A string property cannot be
+complemented directly. A negated class is valid only when its set
+expression cannot contain strings.

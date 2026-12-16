@@ -176,13 +176,13 @@ pub fn regexp_equivalents(canonical: u32, unicode: bool) -> impl Iterator<Item =
 }
 
 fn simple_map(value: char, rows: &[(u32, u32)]) -> Result<char, InvalidTable> {
-    match rows.binary_search_by_key(&u32::from(value), |row| row.0) {
-        Err(_) => Ok(value),
-        Ok(index) => {
-            let row = rows.get(index).ok_or(InvalidTable)?;
-            char::from_u32(row.1).ok_or(InvalidTable)
-        }
-    }
+    char::from_u32(map_code(value.into(), rows)).ok_or(InvalidTable)
+}
+fn map_code(value: u32, rows: &[(u32, u32)]) -> u32 {
+    rows.binary_search_by_key(&value, |row| row.0)
+        .ok()
+        .and_then(|i| rows.get(i))
+        .map_or(value, |row| row.1)
 }
 
 /// Default unconditional mapping. The caller handles Final_Sigma.
@@ -203,7 +203,9 @@ pub fn full_uppercase(value: char) -> Result<Decomposition<3>, InvalidTable> {
 }
 
 fn contains(value: char, ranges: &[(u32, u32)]) -> bool {
-    let code = u32::from(value);
+    contains_code(value.into(), ranges)
+}
+fn contains_code(code: u32, ranges: &[(u32, u32)]) -> bool {
     ranges
         .binary_search_by(|&(start, end)| {
             if code < start {
@@ -215,6 +217,74 @@ fn contains(value: char, ranges: &[(u32, u32)]) -> bool {
             }
         })
         .is_ok()
+}
+
+/// The longest Unicode 17 emoji property sequence in code points.
+pub const MAX_EMOJI: usize = 10;
+
+/// One exact ECMA-262 Unicode property escape, without braces.
+/// The caller enforces mode restrictions for properties of strings.
+#[derive(Clone, Copy, Debug)]
+pub struct RegExpProperty {
+    start: u16,
+    end: u16,
+    mask: u8,
+    lengths: u16,
+}
+impl RegExpProperty {
+    pub fn parse(name: &[u8]) -> Option<Self> {
+        let rows = tables::PROPERTY_NAMES;
+        let index = rows
+            .binary_search_by(|row| row.0.as_bytes().cmp(name))
+            .ok()?;
+        let &(_, start, end, mask, lengths) = rows.get(index)?;
+        Some(Self {
+            start,
+            end,
+            mask,
+            lengths,
+        })
+    }
+    pub fn has_strings(self) -> bool {
+        self.mask != 0
+    }
+    /// Single code points, including lone surrogates.
+    pub fn accepts(self, code: u32) -> bool {
+        tables::PROPERTY_RANGES
+            .get(usize::from(self.start)..usize::from(self.end))
+            .is_some_and(|rows| contains_code(code, rows))
+    }
+    /// All candidate lengths in descending order.
+    pub fn lengths(self) -> impl Iterator<Item = usize> {
+        (2..=MAX_EMOJI)
+            .rev()
+            .filter(move |&n| self.lengths & (1 << n) != 0)
+            .chain((self.start != self.end).then_some(1))
+    }
+    /// The pinned pool remains strictly ordered under simple folding.
+    pub fn accepts_sequence(self, values: &[u32], ignore_case: bool) -> bool {
+        if !self.has_strings() || !(2..=MAX_EMOJI).contains(&values.len()) {
+            return false;
+        }
+        let rows = tables::EMOJI_SEQUENCES;
+        let Ok(i) = rows.binary_search_by(|&(offset, len, _)| {
+            let first = usize::from(offset);
+            let end = first + usize::from(len);
+            tables::EMOJI_VALUES
+                .get(first..end)
+                .map_or(Ordering::Less, |candidate| {
+                    if ignore_case {
+                        let fold = |&code: &u32| map_code(code, tables::FOLDING);
+                        candidate.iter().map(fold).cmp(values.iter().map(fold))
+                    } else {
+                        candidate.cmp(values)
+                    }
+                })
+        }) else {
+            return false;
+        };
+        rows.get(i).is_some_and(|row| row.2 & self.mask != 0)
+    }
 }
 
 pub fn is_id_start(value: char) -> bool {

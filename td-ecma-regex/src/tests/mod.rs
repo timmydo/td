@@ -80,6 +80,15 @@ fn patterns_and_early_errors() {
         (r"[^\q{ab}]", "v"),
         (r"[\q{a|b}]", "u"),
         (r"\p{unknown}", "u"),
+        (r"\p{RGI_Emoji}", "u"),
+        (r"\P{Basic_Emoji}", "v"),
+        (r"[^\p{RGI_Emoji_Flag_Sequence}]", "v"),
+        (r"\p{script=Grek}", "u"),
+        (r"\p{Greek}", "u"),
+        (r"\p{sc=grek}", "v"),
+        (r"\p{Hyphen}", "u"),
+        (r"[^\p{RGI_Emoji}--\p{ASCII}]", "v"),
+        (r"[^\p{Basic_Emoji}&&\q{ab}]", "v"),
     ] {
         assert_eq!(compile(p, m).err(), Some(Error::Syntax), "{p:?} {m}");
     }
@@ -144,6 +153,41 @@ fn sets_and_case() {
         (r"\P{ASCII}", "iu", "k", Some("k")),
         (r"\P{ASCII}", "iv", "k", None),
         (r"\p{space}", "u", " ", Some(" ")),
+        (
+            r"\p{L}\p{gc=Mark}+\p{Decimal_Number}",
+            "u",
+            "Γ́1",
+            Some("Γ́1"),
+        ),
+        (
+            r"\p{sc=Grek}+\p{Script_Extensions=Katakana}",
+            "u",
+            "αβー",
+            Some("αβー"),
+        ),
+        (r"\p{Script=Katakana}", "u", "ー", None),
+        (r"\p{Script=Unknown}", "u", "A\u{378}", Some("\u{378}")),
+        (r"\p{sc=Hrkt}", "u", "あア", None),
+        (r"\p{Assigned}", "u", "\u{378}A", Some("A")),
+        (r"\p{Cn}", "u", "A\u{378}", Some("\u{378}")),
+        (r"\p{Basic_Emoji}", "iv", "ⓜ️", Some("ⓜ️")),
+        (r"\p{Basic_Emoji}", "v", "ⓜ️", None),
+        (r"(?i:\p{RGI_Emoji})", "v", "ⓜ️", Some("ⓜ️")),
+        (r"[\p{Basic_Emoji}&&\q{ⓜ️}]", "iv", "ⓜ️", Some("ⓜ️")),
+        (r"[\q{ⓜ️}--\p{Basic_Emoji}]", "iv", "ⓜ️", None),
+        (r"[^\p{Basic_Emoji}&&\p{ASCII}]", "v", "a", Some("a")),
+        (r"[^\p{ASCII}--\p{Basic_Emoji}]", "v", "abπ", Some("π")),
+        (r"\p{Emoji_Presentation}", "u", "😀", Some("😀")),
+        (r"\p{RGI_Emoji}", "v", "a👨‍👩‍👧‍👧", Some("👨‍👩‍👧‍👧")),
+        (r"\p{RGI_Emoji}🏻", "v", "👍🏻", Some("👍🏻")),
+        (r"(?<=\p{RGI_Emoji_Flag_Sequence})x", "v", "🇩🇪x", Some("x")),
+        (
+            r"[\p{RGI_Emoji}--\p{RGI_Emoji_Flag_Sequence}]",
+            "v",
+            "🇩🇪😀",
+            Some("😀"),
+        ),
+        (r"[\p{Basic_Emoji}&&\q{😀|a}]", "v", "a😀", Some("😀")),
         (r"[\D]+", "", "23aa4", Some("aa")),
         (r"^[^]*$", "", "a\nb", Some("a\nb")),
         (r"\babc\b", "i", "abcé", Some("abc")),
@@ -197,6 +241,12 @@ fn code_units_offsets_and_reused_scratch() {
         .find(input, 2, true, &mut s, &mut fuel)
         .unwrap());
     assert_eq!(s.captures(), &[Some(Span { start: 2, end: 3 })]);
+    for name in [r"\p{Cs}", r"\p{Assigned}"] {
+        assert!(compile(name, "u")
+            .unwrap()
+            .find(input, 2, true, &mut s, &mut fuel)
+            .unwrap());
+    }
     let re = compile("(.)", "").unwrap();
     assert!(re
         .find(Text::Latin1(&[0xff]), 0, true, &mut s, &mut fuel)

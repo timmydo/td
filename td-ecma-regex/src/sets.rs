@@ -17,56 +17,7 @@ pub(super) enum Test {
     Subtract,
     Empty,
 }
-#[derive(Clone, Copy)]
-pub(super) enum Property {
-    Any,
-    Ascii,
-    Hex,
-    WhiteSpace,
-    IdStart,
-    IdContinue,
-    Cased,
-    Ignorable,
-    Separator,
-}
-impl Property {
-    fn parse(name: &[u8]) -> R<Self> {
-        Ok(match name {
-            b"Any" => Self::Any,
-            b"ASCII" => Self::Ascii,
-            b"ASCII_Hex_Digit" | b"AHex" => Self::Hex,
-            b"White_Space" | b"WSpace" | b"space" => Self::WhiteSpace,
-            b"ID_Start" | b"IDS" => Self::IdStart,
-            b"ID_Continue" | b"IDC" => Self::IdContinue,
-            b"Cased" => Self::Cased,
-            b"Case_Ignorable" | b"CI" => Self::Ignorable,
-            b"Zs" | b"Space_Separator" | b"gc=Zs" | b"General_Category=Space_Separator" => {
-                Self::Separator
-            }
-            _ => return Err(Error::Syntax),
-        })
-    }
-    fn accepts(self, c: u32) -> bool {
-        if matches!(self, Self::Any) {
-            return true;
-        }
-        let Some(c) = char::from_u32(c) else {
-            return false;
-        };
-        match self {
-            Self::Any => true,
-            Self::Ascii => c.is_ascii(),
-            Self::Hex => c.is_ascii_hexdigit(),
-            Self::WhiteSpace => td_unicode::is_white_space(c),
-            Self::IdStart => td_unicode::is_id_start(c),
-            Self::IdContinue => td_unicode::is_id_continue(c),
-            Self::Cased => td_unicode::is_cased(c),
-            Self::Ignorable => td_unicode::is_case_ignorable(c),
-            Self::Separator => td_unicode::is_space_separator(c),
-        }
-    }
-}
-
+use td_unicode::RegExpProperty as Property;
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Join {
     Union,
@@ -123,7 +74,16 @@ impl Parser<'_> {
                     n += 1;
                     self.i += 1;
                 }
-                let p = Property::parse(name.get(..n).ok_or(Error::Syntax)?)?;
+                let p =
+                    Property::parse(name.get(..n).ok_or(Error::Syntax)?).ok_or(Error::Syntax)?;
+                if p.has_strings() {
+                    if c == b'P' || !self.flags.has(Flags::UNICODE_SETS) {
+                        return Err(Error::Syntax);
+                    }
+                    for len in p.lengths() {
+                        self.p.lengths.try_push(len)?;
+                    }
+                }
                 // In u mode complement before closing over case equivalence.
                 if c == b'P' && !self.flags.has(Flags::UNICODE_SETS) {
                     self.i += 1;
@@ -284,7 +244,8 @@ impl Parser<'_> {
                     }
                 }
             }
-            frame.finish_operand(false, &mut self.p)?;
+            let strings = matches!(left, Test::Property(p, _) if p.has_strings());
+            frame.finish_operand(strings, &mut self.p)?;
         }
         if self.p.lengths.len() > lengths {
             self.p.lengths.try_push(1)?;
@@ -384,6 +345,23 @@ impl Candidate<'_> {
                         }
                     }
                     ok
+                }
+                Test::Property(p, _)
+                    if self.len > 1 && p.has_strings() && self.len <= td_unicode::MAX_EMOJI =>
+                {
+                    let mut seq = [0u32; td_unicode::MAX_EMOJI];
+                    let values = seq.get_mut(..self.len).ok_or(Error::InvalidState)?;
+                    let mut pos = if self.rev { end } else { self.at };
+                    for value in values.iter_mut() {
+                        step(fuel)?;
+                        let (unit, next) = self
+                            .text
+                            .read(pos, false, true)
+                            .ok_or(Error::InvalidState)?;
+                        *value = unit;
+                        pos = next;
+                    }
+                    p.accepts_sequence(values, self.flags.has(Flags::IGNORE_CASE))
                 }
                 _ if self.len != 1 => false,
                 Test::Range(a, b) => equivalence(self.flags, c, |d| (a..=b).contains(&d))?,

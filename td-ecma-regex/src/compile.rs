@@ -420,6 +420,7 @@ impl Parser<'_> {
                 self.i = start;
             }
             let start = self.p.tests.len();
+            let lengths = self.p.lengths.len();
             if let Some(test) = self.class_escape()? {
                 self.p.tests.try_push(test)?;
                 return Ok(Op::Set(
@@ -427,7 +428,10 @@ impl Parser<'_> {
                         start,
                         end: self.p.tests.len(),
                     },
-                    Span::default(),
+                    Span {
+                        start: lengths,
+                        end: self.p.lengths.len(),
+                    },
                 ));
             }
             return Ok(Op::Char(self.escape(false)?));

@@ -193,3 +193,79 @@ fn property_and_default_case_examples() {
         .iter()
         .eq("SS".chars()));
 }
+
+#[test]
+fn property_aliases_ranges_and_sequences() {
+    use td_unicode::RegExpProperty;
+    let mut last = None;
+    let mut groups = BTreeSet::new();
+    for &(name, first, end, mask, lengths) in tables::PROPERTY_NAMES {
+        assert!(last.is_none_or(|s| s < name));
+        last = Some(name);
+        let p = RegExpProperty::parse(name.as_bytes()).unwrap();
+        assert_eq!(mask != 0, p.has_strings());
+        let mut bits = 0;
+        for n in p.lengths() {
+            bits |= 1 << n;
+        }
+        assert_eq!(bits, lengths | if first != end { 2 } else { 0 });
+        if !groups.insert((first, end)) {
+            continue;
+        }
+        let ranges = tables::PROPERTY_RANGES
+            .get(usize::from(first)..usize::from(end))
+            .unwrap();
+        let mut previous = None;
+        for &(lo, hi) in ranges {
+            assert!(previous.is_none_or(|x: u32| x + 1 < lo));
+            previous = Some(hi);
+            assert!(lo <= hi && hi <= 0x10ffff);
+            assert!(p.accepts(lo) && p.accepts(hi));
+            assert!(!p.accepts(hi + 1));
+            if lo != 0 {
+                assert!(!p.accepts(lo - 1));
+            }
+        }
+    }
+    let all = RegExpProperty::parse(b"RGI_Emoji").unwrap();
+    let mut previous = None;
+    let mut next = 0;
+    let mut previous_fold = None;
+    for &(at, n, mask) in tables::EMOJI_SEQUENCES {
+        assert_eq!(next, usize::from(at));
+        next += usize::from(n);
+        let sequence = tables::EMOJI_VALUES.get(usize::from(at)..next).unwrap();
+        assert!(previous.is_none_or(|s| s < sequence));
+        previous = Some(sequence);
+        let folded = sequence
+            .iter()
+            .map(|&c| u32::from(td_unicode::simple_fold(char::from_u32(c).unwrap()).unwrap()))
+            .collect::<Vec<_>>();
+        assert!(previous_fold.is_none_or(|s| s < folded));
+        assert!(all.accepts_sequence(&folded, true));
+        previous_fold = Some(folded);
+        assert!(all.accepts_sequence(sequence, false));
+        for &(name, _, _, group, _) in tables::PROPERTY_NAMES.iter().filter(|row| row.3 != 0) {
+            let p = RegExpProperty::parse(name.as_bytes()).unwrap();
+            assert_eq!(p.accepts_sequence(sequence, false), group & mask != 0);
+            if group & mask != 0 {
+                assert!(p.lengths().any(|length| length == sequence.len()));
+            }
+        }
+    }
+    assert_eq!(next, tables::EMOJI_VALUES.len());
+    assert!(RegExpProperty::parse(b"Cs").unwrap().accepts(0xdfff));
+    assert!(RegExpProperty::parse(b"space").unwrap().accepts(0x2029));
+    assert!(RegExpProperty::parse(b"WSpace").is_none());
+    assert!(RegExpProperty::parse(b"Script_Extensions=Hira")
+        .unwrap()
+        .accepts(0x30fc));
+    assert!(!RegExpProperty::parse(b"Script=Hiragana")
+        .unwrap()
+        .accepts(0x30fc));
+    let bytes = size_of_val(tables::PROPERTY_NAMES)
+        + size_of_val(tables::PROPERTY_RANGES)
+        + size_of_val(tables::EMOJI_SEQUENCES)
+        + size_of_val(tables::EMOJI_VALUES);
+    assert_eq!(bytes, 274_976);
+}

@@ -11,7 +11,7 @@ and protocol integration remain open.
 
 ## Inputs
 
-Use Unicode 17.0.0. Each data URL is the exact filename below appended to
+Use Unicode 17.0.0. Each relative path below is appended to
 `https://www.unicode.org/Public/17.0.0/ucd/`. Fetch only during explicit
 source provisioning, verify size and SHA-256 before use, then build/test
 offline. The license URL is `https://www.unicode.org/license.txt`; its digest
@@ -27,13 +27,22 @@ notice.
 | DerivedCoreProperties.txt | 1134783 | `24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08` |
 | PropList.txt | 145465 | `130dcddcaadaf071008bdfce1e7743e04fdfbc910886f017d9f9ac931d8c64dd` |
 | SpecialCasing.txt | 17049 | `efc25faf19de21b92c1194c111c932e03d2a5eaf18194e33f1156e96de4c9588` |
+| Scripts.txt | 192460 | `9f5e50d3abaee7d6ce09480f325c706f485ae3240912527e651954d2d6b035bf` |
+| ScriptExtensions.txt | 20707 | `ec2107e58825a1586acee8e0911ce18260394ac8b87e535ca325f1ccbeb06bc6` |
+| PropertyValueAliases.txt | 81858 | `64e9a5f76f7a1e8b5a47d6a1f9a26522a251208f5276bdfa1559dac7cf2e827a` |
+| PropertyAliases.txt | 9619 | `4441f573caf952ffece1d7c892e7715bd7136dfc26f96eb6f268bf1e474715fb` |
+| extracted/DerivedGeneralCategory.txt | 277514 | `d62e5bab70ca74f099343f71224fa051cb1fdd61a1ab45c0488c44cfc0b6102e` |
+| extracted/DerivedBinaryProperties.txt | 17476 | `13dd09d35a9377e33eb388a01e6581d4bfec6b2685316078c341982fa444071a` |
+| emoji/emoji-data.txt | 107324 | `2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b` |
+| https://www.unicode.org/Public/17.0.0/emoji/emoji-sequences.txt | 194868 | `12cc8267dc33cbd11ed32bcf6fc5dc2ad9c7a77bae1bdfba2f41b1b9b3ead8dd` |
+| https://www.unicode.org/Public/17.0.0/emoji/emoji-zwj-sequences.txt | 277215 | `5b25441daed2322b068c5e70cda522946a4f0274df864445a1965a92e5fc5cad` |
 | license.txt | 1995 | `e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96` |
 
 Retain the complete Unicode License V3 notice with generated tables and test
 material, including in distributed documentation. Its copyright line is
 `Copyright © 1991-2026 Unicode, Inc.`; this is separate from td's MIT
 license. The reviewed checkout provisions exact copies under
-`td-unicode/unicode/17.0.0`. The ordinary td-unicode test suite checks every file's regular type, exact size,
+`td-unicode/unicode/17.0.0` under each final filename. The ordinary td-unicode test suite checks every file's regular type, exact size,
 complete SHA-256 and UTF-8 before returning any corpus. The license is
 verified against its full approved digest. Tests do not consume Markdown;
 review checks this pin table against the compiled declarations. Final input
@@ -151,12 +160,16 @@ before storing differences from the mail tables. The expansion limit
 is 18 scalars. The same verified NormalizationTest corpus exercises
 all four forms in td-js.
 
-For td-ecma-regex add the remaining binary properties, Scripts.txt,
-ScriptExtensions.txt, property and value aliases and the emoji data
-and sequences ECMAScript names. Each addition needs a size, SHA-256
-and source here, including the whole URL outside the ucd/ directory.
-The same offline verification and generation rules apply. These files
-belong to the existing pin class (TRUST.md, "Pinned upstream data").
+For td-ecma-regex the generator adds 274,976 bytes of array payload
+plus alias strings. It reads General_Category from
+DerivedGeneralCategory and binary property ranges from the UCD source
+files and emoji-data. Script defaults to Unknown. Explicit ScriptExtensions
+replace the Script fallback, including Common and Inherited. Only the
+ECMA-262 property names and their permitted aliases are indexed.
+The emoji sequences and ZWJ sequences are indexed by code point order
+with a group mask for the individual properties and RGI_Emoji.
+These files belong to the existing pin class (TRUST.md, "Pinned
+upstream data").
 
 ## Normalization
 

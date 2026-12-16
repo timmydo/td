@@ -2,6 +2,8 @@
 //! Deterministic cold generation from the approved corpus; no build script.
 #[path = "unicode_inputs.rs"]
 mod inputs;
+#[path = "regexp.rs"]
+mod regexp;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
@@ -362,12 +364,15 @@ fn render_sequences(
     }
     u16::try_from(values.len()).map_err(io::Error::other)?;
     writeln!(out, "];\npub static {pool}: &[u32] = &[").map_err(io::Error::other)?;
+    render_values(out, values).map_err(io::Error::other)
+}
+fn render_values(out: &mut String, values: Vec<u32>) -> std::fmt::Result {
     // Fixed numeric tokens packed to the repository's default 100 columns.
     let mut line = String::from("    ");
     for code in values {
         let token = format!("0x{code:06X},");
         if line.len() > 4 && line.len() + 1 + token.len() > 100 {
-            writeln!(out, "{line}").map_err(io::Error::other)?;
+            writeln!(out, "{line}")?;
             line.clear();
             line.push_str("    ");
         }
@@ -377,10 +382,10 @@ fn render_sequences(
         line.push_str(&token);
     }
     if line.len() > 4 {
-        writeln!(out, "{line}").map_err(io::Error::other)?;
+        writeln!(out, "{line}")?;
     }
 
-    writeln!(out, "];").map_err(io::Error::other)
+    writeln!(out, "];")
 }
 
 fn records(text: &str) -> impl Iterator<Item = Vec<&str>> {
@@ -510,11 +515,13 @@ pub fn generate(directory: &Path) -> io::Result<String> {
         ));
     }
     tables.casing(source("SpecialCasing.txt")?, source("CaseFolding.txt")?)?;
-    tables.render(
+    let mut out = tables.render(
         source("license.txt")?,
         source("DerivedCoreProperties.txt")?,
         source("PropList.txt")?,
-    )
+    )?;
+    regexp::generate(&mut out, source)?;
+    Ok(out)
 }
 
 #[cfg(test)]

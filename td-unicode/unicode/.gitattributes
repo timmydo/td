@@ -7,4 +7,13 @@
 17.0.0/DerivedCoreProperties.txt -text -diff
 17.0.0/PropList.txt -text -diff
 17.0.0/SpecialCasing.txt -text -diff
+17.0.0/Scripts.txt -text -diff
+17.0.0/ScriptExtensions.txt -text -diff
+17.0.0/PropertyValueAliases.txt -text -diff
+17.0.0/PropertyAliases.txt -text -diff
+17.0.0/DerivedGeneralCategory.txt -text -diff
+17.0.0/DerivedBinaryProperties.txt -text -diff
+17.0.0/emoji-data.txt -text -diff
+17.0.0/emoji-sequences.txt -text -diff
+17.0.0/emoji-zwj-sequences.txt -text -diff
 17.0.0/license.txt -text

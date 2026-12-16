@@ -78,8 +78,8 @@ input:
   Security Policy's hashes are compared with.
 - **`td-unicode`**: shared Unicode 17.0.0 tables. It supplies td-mime’s
   normalization and simple lowercase tables and td-js’s identifier,
-  whitespace, case and normalization tables. Regular expression
-  properties follow with td-ecma-regex (td-mime/UNICODE.md,
+  whitespace, case and normalization tables. It also supplies the
+  regular expression properties for td-ecma-regex (td-mime/UNICODE.md,
   "Shared tables").
 
 None reaches the system: they are computation in td-web's process, so
@@ -1315,8 +1315,8 @@ realm must implement the same bindings for that realm.
 td-ecma-regex compiles and matches ECMAScript patterns with the `d`,
 `g`, `i`, `m`, `s`, `u`, `v` and `y` flags, named groups, lookbehind,
 the `v` flag's set notation and string alternatives, and legacy
-syntax outside `u` and `v`. The shared compiler's Unicode property
-subset and remaining tables are in td-ecma-regex/DESIGN.md.
+syntax outside `u` and `v`. The shared compiler uses td-unicode for property
+escapes and emoji strings (td-ecma-regex/DESIGN.md).
 Case-insensitive matching canonicalizes as
 the specification says, by simple case folding under `u` and `v` and by
 upper-casing otherwise. A pattern is compiled into a program bounded by
@@ -1346,7 +1346,7 @@ controls").
 td-unicode supplies Unicode 17.0.0 ID_Start, ID_Continue, White_Space,
 space separators, default case mappings and simple case folding, and
 canonical and compatibility decomposition and composition. For
-td-ecma-regex it will also supply General_Category, Script,
+td-ecma-regex it also supplies General_Category, Script,
 Script_Extensions, the binary properties ECMAScript names and the
 emoji properties of strings. The inputs, pins and generator are
 td-mime/UNICODE.md's ("Shared tables"). They are reviewed pins within
