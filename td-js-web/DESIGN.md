@@ -1,8 +1,9 @@
 # td-js-web
 
 This crate implements the first page bindings of td-js/DESIGN.md,
-"Web bindings". It uses td-js, td-html, td-dom and td-css on the
-caller's content thread. It has no system, network, profile or window access.
+"Web bindings". It uses td-js, td-html, td-dom, td-css and td-url
+on the caller's content thread. It has no system, network, profile
+or window access.
 
 ## Admission and tasks
 
@@ -163,6 +164,37 @@ inside one always goes to the next batch. Frame handles are separate
 from timer handles. The current scheduler drains microtasks after
 the batch and has no display refresh signal. Ordinary timer and
 event tasks can still publish independently between frames.
+
+## URLs and query parameters
+
+Each page has URL and URLSearchParams. Parsing grants no access to
+the document address, storage or network. Callers supply an explicit
+base to resolve relative references. URL construction, href assignment,
+URL.parse and URL.canParse use td-url's browser rules with an explicit
+HTTP(S) scheme and two slashes for absolute addresses. The host is
+ASCII, with the final dot removed. Credentials, other schemes and
+empty ports are refused. Each input and the complete serialization,
+including any fragment, fit td-url's 2048-byte limit. URL.parse
+returns null on refusal, URL.canParse returns false and construction
+or href assignment throws TypeError. Invalid component writes and
+credential setters leave the URL alone.
+
+A URL and its stable searchParams object share one private state.
+Query pairs stay ordered with duplicates. Iteration follows the live
+list through edits to either object. A pair mutation publishes a
+fresh form-encoded query and list together, throwing RangeError on
+overflow. A standalone URLSearchParams also accepts a string, a
+sequence of pairs or a record. Form decoding treats plus as space,
+keeps malformed percent escapes and replaces invalid UTF-8. Form
+encoding uses td-url's UTF-8 form serializer. Before flattening an
+input string, the constructor caps its length at 1,048,576 UTF-16
+units. Individual names and values are capped at 65,536 UTF-16 units.
+Each form encoder or decoder call accepts up to 64 KiB of UTF-8
+input. Exceeding any of these limits throws RangeError.
+
+The script budget covers pair lists, wrappers, string conversions
+and output buffers. Only the bounded call into td-url uses its
+existing temporary parser storage. No parser object survives a call.
 
 ## Asynchronous Fetch
 

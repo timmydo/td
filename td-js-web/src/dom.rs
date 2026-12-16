@@ -62,7 +62,7 @@ fn edit(e: MutationError) -> BindingError {
 }
 
 // Refuse a conversion over the field limit before reserving its bytes.
-fn bounded_string(
+pub(super) fn bounded_string(
     host: &mut dyn Host,
     out: &mut BudgetString,
     input: StrView<'_>,
@@ -430,6 +430,9 @@ impl Host for Environment<'_> {
         let is = |name: &[u8]| op.same(StrView::Latin1(name));
         if is(b"sweep") {
             return dom.sweep_call(self.host, call);
+        }
+        if is(b"url") {
+            return super::url::call(self.host, call, &mut dom.scratch);
         }
         if is(b"fetch") {
             let queue = dom

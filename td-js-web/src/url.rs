@@ -1,0 +1,176 @@
+//! Bounded browser URL parsing and form coding. The page keeps only
+//! strings and pairs, never a native URL or a network capability.
+use super::dom::{bounded_string, check};
+use td_alloc::BudgetString;
+use td_js::{Binding, BindingError, Host, Reply, StrView, Termination};
+use td_url::{Reference, Url, MAX_URL};
+
+const COMPONENT: usize = 64 << 10;
+
+pub(super) fn call<'a>(
+    host: &mut dyn Host,
+    call: &mut Binding<'_>,
+    out: &'a mut BudgetString,
+) -> Result<Reply<'a>, BindingError> {
+    let op = call.text(1)?;
+    let is = |name: &[u8]| op.same(StrView::Latin1(name));
+    let join = is(b"join");
+    let parse = join || is(b"parse");
+    let encode = is(b"encode");
+    let decode = is(b"decode");
+    let form = encode || decode;
+    let part = if is(b"path") {
+        Some(Part::Path)
+    } else if is(b"query") {
+        Some(Part::Query)
+    } else if is(b"hash") {
+        Some(Part::Fragment)
+    } else {
+        None
+    };
+    let mut input = BudgetString::new(out.budget()).map_err(Termination::from)?;
+    let limit = if form { COMPONENT } else { MAX_URL };
+    if !bounded_string(host, &mut input, call.text(2)?, limit)? {
+        return if form {
+            Err(BindingError::Range("Form component too long"))
+        } else {
+            Ok(Reply::Null)
+        };
+    }
+    out.clear();
+    if parse {
+        let reference = if join {
+            // The closure passes an already canonical absolute base.
+            if !bounded_string(host, out, call.text(3)?, MAX_URL)? {
+                return Ok(Reply::Null);
+            }
+            // A fragment can contain a literal backslash, forbidden
+            // in a fetch URL and irrelevant to reference resolution.
+            let base = out.split_once('#').map_or(out.as_str(), |(base, _)| base);
+            Url::parse(base).and_then(|base| td_url::resolve(&base, &input))
+        } else if absolute(&input) {
+            td_url::address(&input)
+        } else {
+            return Ok(Reply::Null);
+        };
+        let Ok(Reference::Fetch { url, fragment }) = reference else {
+            return Ok(Reply::Null);
+        };
+        out.clear();
+        out.try_push_str(url.origin()).map_err(Termination::from)?;
+        out.try_push_str(url.path_and_query())
+            .map_err(Termination::from)?;
+        if let Some(fragment) = fragment {
+            out.try_push('#').map_err(Termination::from)?;
+            escape(host, out, &fragment, Part::Fragment)?;
+        }
+    } else if decode {
+        form_decode(host, out, &input)?;
+    } else if encode {
+        let mut at = 0;
+        td_url::form_component(&input, &mut |piece| {
+            if at % 1024 == 0 {
+                check(host)?;
+            }
+            at += 1;
+            out.try_push_str(piece).map_err(Termination::from)
+        })?;
+    } else if let Some(part) = part {
+        escape(host, out, &input, part)?;
+    } else {
+        return Err(BindingError::Type("Invalid URL operation"));
+    }
+    call.charge(out.len() as u32);
+    if !form && out.len() > MAX_URL {
+        return Ok(Reply::Null);
+    }
+    Ok(Reply::Text(out))
+}
+
+// address() can infer a missing scheme or missing slashes for the
+// address bar. Require both here, after the same whitespace cleaning.
+fn absolute(text: &str) -> bool {
+    let mut input = text
+        .trim_start_matches(|c: char| c <= ' ')
+        .bytes()
+        .filter(|b| !matches!(b, b'\t' | b'\r' | b'\n'))
+        .map(|b| b.to_ascii_lowercase())
+        .peekable();
+    input.by_ref().take(4).eq(b"http".iter().copied()) && {
+        input.next_if_eq(&b's');
+        input.next() == Some(b':')
+            && matches!(input.next(), Some(b'/' | b'\\'))
+            && matches!(input.next(), Some(b'/' | b'\\'))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Path,
+    Query,
+    Fragment,
+}
+
+// Protect delimiters and trailing spaces in component setters before
+// resolving the whole URL. The fragment bypasses td-url's encoder.
+fn escape(
+    host: &mut dyn Host,
+    out: &mut BudgetString,
+    text: &str,
+    part: Part,
+) -> Result<(), Termination> {
+    for (i, byte) in text.bytes().enumerate() {
+        if i % 1024 == 0 {
+            check(host)?;
+        }
+        if matches!(byte, b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        if !byte.is_ascii_graphic()
+            || matches!(byte, b'"' | b'<' | b'>')
+            || (part != Part::Query && byte == b'`')
+            || (part != Part::Fragment && byte == b'#')
+            || (part == Part::Path && byte == b'?')
+        {
+            let hex = |n: u8| char::from(if n < 10 { b'0' + n } else { b'A' + n - 10 });
+            out.try_push('%')?;
+            out.try_push(hex(byte >> 4))?;
+            out.try_push(hex(byte & 15))?;
+        } else {
+            out.try_push(char::from(byte))?;
+        }
+    }
+    Ok(())
+}
+
+fn form_decode(host: &mut dyn Host, out: &mut BudgetString, text: &str) -> Result<(), Termination> {
+    let mut bytes = td_alloc::BudgetVec::with_capacity(out.budget(), text.len())?;
+    let mut input = text.as_bytes();
+    while let Some((&b, rest)) = input.split_first() {
+        input = rest;
+        if bytes.len() % 1024 == 0 {
+            check(host)?;
+        }
+        let mut byte = if b == b'+' { b' ' } else { b };
+        if b == b'%' {
+            if let [hi, lo, tail @ ..] = rest {
+                let digit = |b| char::from(b).to_digit(16);
+                if let (Some(hi), Some(lo)) = (digit(*hi), digit(*lo)) {
+                    byte = (hi * 16 + lo) as u8;
+                    input = tail;
+                }
+            }
+        }
+        bytes.try_push(byte)?;
+    }
+    for (i, chunk) in bytes.utf8_chunks().enumerate() {
+        if i % 1024 == 0 {
+            check(host)?;
+        }
+        out.try_push_str(chunk.valid())?;
+        if !chunk.invalid().is_empty() {
+            out.try_push(char::REPLACEMENT_CHARACTER)?;
+        }
+    }
+    Ok(())
+}

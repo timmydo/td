@@ -10,6 +10,7 @@ pub use fetch::{FetchCredentials, FetchMethod, FetchReply, FetchRequest, FetchTi
 pub mod script;
 mod session;
 mod storage;
+mod url;
 pub use session::{Prepared, Session};
 pub use storage::{Storage, StoredSession};
 #[cfg(test)]
@@ -102,6 +103,7 @@ impl Page {
         } else {
             None
         };
+        install(&mut engine, &mut env, include_bytes!("url.js"))?;
         install(&mut engine, &mut env, SETUP)?;
         let dispatch = engine.retain_callback()?.ok_or(Fault::Corrupt)?;
         Ok(Self {

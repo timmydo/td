@@ -71,6 +71,7 @@ dependencies = [
  "td-h1",
  "td-html",
  "td-js",
+ "td-url",
 ]
 
 [[package]]
@@ -88,3 +89,10 @@ version = "0.1.0"
 [[package]]
 name = "td-unicode"
 version = "0.1.0"
+
+[[package]]
+name = "td-url"
+version = "0.1.0"
+dependencies = [
+ "td-std",
+]

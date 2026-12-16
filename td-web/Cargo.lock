@@ -179,6 +179,7 @@ dependencies = [
  "td-h1",
  "td-html",
  "td-js",
+ "td-url",
 ]
 
 [[package]]

@@ -32,3 +32,4 @@ td-dom = { path = "../td-dom" }
 td-h1 = { path = "../td-h1" }
 td-html = { path = "../td-html" }
 td-js = { path = "../td-js" }
+td-url = { path = "../td-url" }
