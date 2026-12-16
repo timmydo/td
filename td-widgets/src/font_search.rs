@@ -108,25 +108,61 @@ impl Roots<'_> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReadError<E> {
+    NotRegular,
     Limit,
     Storage,
     InvalidCount,
     Input(E),
 }
 
-/// The file may shrink or grow after inspection. Read at most one
-/// byte past the limit, and never return a prefix on failure.
-pub fn read_in<E>(
+#[derive(Clone, Copy)]
+pub struct FileInfo {
+    pub regular: bool,
+    pub length: u64,
+}
+
+impl FileInfo {
+    fn checked<E>(self, limit: usize) -> Result<usize, ReadError<E>> {
+        if !self.regular {
+            return Err(ReadError::NotRegular);
+        }
+        usize::try_from(self.length)
+            .ok()
+            .filter(|&n| n <= limit)
+            .ok_or(ReadError::Limit)
+    }
+}
+
+/// Check the path before opening and the descriptor before reading.
+/// Append the complete file, preserving the original prefix on failure.
+pub fn load_in<F, E>(
     admission: &dyn Reservations,
-    hint: usize,
+    bytes: &mut Vec<u8>,
+    limit: usize,
+    named: FileInfo,
+    open: impl FnOnce() -> Result<(F, FileInfo), E>,
+    mut read: impl FnMut(&mut F, &mut [u8]) -> Result<usize, E>,
+) -> Result<(), ReadError<E>> {
+    let start = bytes.len();
+    let end = start.saturating_add(limit);
+    named.checked(limit)?;
+    let (mut file, opened) = open().map_err(ReadError::Input)?;
+    let hint = opened.checked(limit)?;
+    allocation::reserve_vec_exact(admission, bytes, hint).map_err(|_| ReadError::Storage)?;
+    let result = fill(admission, bytes, end, |out| read(&mut file, out));
+    if result.is_err() {
+        bytes.truncate(start);
+    }
+    result
+}
+
+/// Read at most one byte past the limit even if the size changes.
+fn fill<E>(
+    admission: &dyn Reservations,
+    bytes: &mut Vec<u8>,
     limit: usize,
     mut read: impl FnMut(&mut [u8]) -> Result<usize, E>,
-) -> Result<Vec<u8>, ReadError<E>> {
-    if hint > limit {
-        return Err(ReadError::Limit);
-    }
-    let mut bytes =
-        allocation::with_capacity_in(admission, hint).map_err(|_| ReadError::Storage)?;
+) -> Result<(), ReadError<E>> {
     let mut chunk = [0; 8192];
     loop {
         let left = limit - bytes.len();
@@ -134,21 +170,20 @@ pub fn read_in<E>(
         let buf = chunk.get_mut(..ask).ok_or(ReadError::InvalidCount)?;
         let count = read(buf).map_err(ReadError::Input)?;
         if count == 0 {
-            return Ok(bytes);
+            return Ok(());
         }
         let data = buf.get(..count).ok_or(ReadError::InvalidCount)?;
         if count > left {
             return Err(ReadError::Limit);
         }
-        let end = bytes.len() + count;
+        let end = bytes.len().checked_add(count).ok_or(ReadError::Storage)?;
         if end > bytes.capacity() {
             let size = bytes.capacity().saturating_mul(2).max(end).min(limit);
             let growth = size - bytes.len();
-            allocation::reserve_vec_exact(admission, &mut bytes, growth)
+            allocation::reserve_vec_exact(admission, bytes, growth)
                 .map_err(|_| ReadError::Storage)?;
         }
-        allocation::extend_from_slice_in(admission, &mut bytes, data)
-            .map_err(|_| ReadError::Storage)?;
+        allocation::extend_from_slice_in(admission, bytes, data).map_err(|_| ReadError::Storage)?;
     }
 }
 
@@ -231,6 +266,140 @@ impl<P: Ord> Search<P> {
 mod tests {
     use super::*;
     use allocation::{Alloc, Error};
+    fn read_in<E>(
+        a: &dyn Reservations,
+        hint: usize,
+        limit: usize,
+        mut read: impl FnMut(&mut [u8]) -> Result<usize, E>,
+    ) -> Result<Vec<u8>, ReadError<E>> {
+        let info = FileInfo {
+            regular: true,
+            length: hint as u64,
+        };
+        let mut bytes = Vec::new();
+        load_in(
+            a,
+            &mut bytes,
+            limit,
+            info,
+            || Ok(((), info)),
+            |_, out| read(out),
+        )?;
+        Ok(bytes)
+    }
+
+    #[test]
+    fn both_checks_precede_reading_and_failure_preserves_the_prefix() {
+        let good = FileInfo {
+            regular: true,
+            length: 2,
+        };
+        let mut scratch = Vec::with_capacity(4);
+        scratch.extend_from_slice(&[1, 2]);
+        let a = Alloc::new(0);
+        for (bad, error) in [
+            (
+                FileInfo {
+                    regular: false,
+                    ..good
+                },
+                ReadError::NotRegular,
+            ),
+            (
+                FileInfo {
+                    length: u64::MAX,
+                    ..good
+                },
+                ReadError::Limit,
+            ),
+        ] {
+            let mut opened = false;
+            let result = load_in(
+                &a,
+                &mut scratch,
+                2,
+                bad,
+                || {
+                    opened = true;
+                    Ok(((), good))
+                },
+                |_, _| Err(()),
+            );
+            assert_eq!(result.as_ref(), Err(&error));
+            assert!(!opened);
+            assert_eq!(
+                load_in(&a, &mut scratch, 2, good, || Ok(((), bad)), |_, _| Err(())),
+                Err(error)
+            );
+            assert_eq!(scratch, [1, 2]);
+        }
+        let mut first = true;
+        let result = load_in(
+            &a,
+            &mut scratch,
+            2,
+            good,
+            || Ok(((), good)),
+            |_, _| {
+                if core::mem::take(&mut first) {
+                    Ok(2)
+                } else {
+                    Err(())
+                }
+            },
+        );
+        assert_eq!(result, Err(ReadError::Input(())));
+        assert_eq!(scratch, [1, 2]);
+    }
+
+    #[test]
+    fn read_limits_exclude_the_prefix() {
+        let info = FileInfo {
+            regular: true,
+            length: 0,
+        };
+        let run = |a: &Alloc| {
+            let mut out = vec![8];
+            let mut part = 0;
+            let result = load_in(
+                a,
+                &mut out,
+                4,
+                info,
+                || Ok(((), info)),
+                |_, buf| {
+                    if part == 4 {
+                        return Ok::<_, ()>(0);
+                    }
+                    part += 1;
+                    if let Some(first) = buf.first_mut() {
+                        *first = part;
+                    }
+                    Ok(1)
+                },
+            );
+            if result.is_err() {
+                assert_eq!(out, [8]);
+            } else {
+                assert_eq!(out, [8, 1, 2, 3, 4]);
+            }
+            result
+        };
+        let mut succeeded = false;
+        for n in 0..16 {
+            match run(&Alloc::new(n)) {
+                Err(ReadError::Storage) => continue,
+                result => {
+                    assert_eq!(result, Ok(()));
+                    succeeded = n > 0;
+                    break;
+                }
+            }
+        }
+        assert!(succeeded);
+        let unlimited = Alloc::UNLIMITED;
+        assert_eq!(run(&unlimited), Ok(()));
+    }
 
     #[test]
     fn reads_enforce_the_limit_even_when_the_hint_is_stale() {

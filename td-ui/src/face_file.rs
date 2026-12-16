@@ -12,7 +12,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::allocation;
-use crate::font_search::{path_in, path_into, read_in, ReadError, Roots, Search};
+use crate::font_search::{load_in, path_in, path_into, FileInfo, ReadError, Roots, Search};
 use crate::sfnt::MAX_FONT_BYTES;
 
 pub const SEARCH_DEPTH: usize = crate::font_search::SEARCH_DEPTH;
@@ -254,34 +254,37 @@ pub fn read(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
         Some(code) => named(&format_args!("os error {code}")),
         None => named(&format_args!("{:?}", why.kind())),
     };
-    let large = || named(&format_args!("larger than {MAX_FONT_BYTES} bytes"));
-    let check = |metadata: fs::Metadata| {
-        if !metadata.is_file() {
-            return Err(named(&"not a regular file"));
-        }
-        if metadata.len() > MAX_FONT_BYTES as u64 {
-            return Err(large());
-        }
-        Ok(metadata.len() as usize)
+    let info = |metadata: fs::Metadata| FileInfo {
+        regular: metadata.is_file(),
+        length: metadata.len(),
     };
-    check(fs::metadata(&path).map_err(io)?)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NONBLOCK)
-        .open(&path)
-        .map_err(io)?;
-    let hint = check(file.metadata().map_err(io)?)?;
-    let mut source = file.take(MAX_FONT_BYTES as u64 + 1);
-    read_in(&STORAGE, hint, MAX_FONT_BYTES, |out| loop {
-        match source.read(out) {
-            Err(why) if why.kind() == std::io::ErrorKind::Interrupted => continue,
-            result => break result,
-        }
-    })
+    let mut bytes = Vec::new();
+    load_in(
+        &STORAGE,
+        &mut bytes,
+        MAX_FONT_BYTES,
+        info(fs::metadata(&path).map_err(io)?),
+        || {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NONBLOCK)
+                .open(&path)?;
+            let opened = info(file.metadata()?);
+            Ok((file.take(MAX_FONT_BYTES as u64 + 1), opened))
+        },
+        |source, out| loop {
+            match source.read(out) {
+                Err(why) if why.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => break result,
+            }
+        },
+    )
     .map_err(|error| match error {
+        ReadError::NotRegular => named(&"not a regular file"),
         ReadError::Input(why) => io(why),
-        ReadError::Limit => large(),
+        ReadError::Limit => named(&format_args!("larger than {MAX_FONT_BYTES} bytes")),
         ReadError::Storage => String::new(),
         ReadError::InvalidCount => named(&"invalid font read count"),
-    })
+    })?;
+    Ok(bytes)
 }

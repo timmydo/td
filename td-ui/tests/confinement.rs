@@ -162,7 +162,9 @@ fn source_inventory_and_shared_mounts_are_closed() {
             );
             assert_eq!(compact.matches("fs::read_dir(").count(), 1);
             assert!(compact.contains(".take(MAX_FONT_BYTESasu64+1)"));
-            assert!(compact.contains("read_in(&STORAGE,hint,MAX_FONT_BYTES,"));
+            assert!(compact.contains("load_in(&STORAGE,&mutbytes,MAX_FONT_BYTES,info(fs::metadata(&path).map_err(io)?),||{"));
+            assert!(compact.contains("letopened=info(file.metadata()?);"));
+            assert!(compact.contains("FileInfo{regular:metadata.is_file(),length:metadata.len()"));
             assert!(!compact.contains("read_to_end("));
             assert!(!compact.contains(".join("));
             assert_eq!(compact.matches("path_into(").count(), 1);
