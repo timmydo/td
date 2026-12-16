@@ -126,6 +126,79 @@ impl Field {
     }
 }
 
+pub fn join_fields(
+    a: &impl Reservations,
+    fields: &[Field],
+    separator: impl FnOnce() -> Option<char>,
+    out: &mut Vec<QChar>,
+) -> Result<(), Error> {
+    // The fields a `$@` made are rejoined on IFS's first character, as `$*`'s
+    // are, and on nothing when IFS is empty: ash's `s="$@"` at `IFS=:` is
+    // `x:y z` (`word-split::IFS and joining arrays by assignments`), where
+    // bash would use a space. That reaches `[[ "$@" == ... ]]` too, which ash
+    // does not have and bash joins on a space. Asked only when there is
+    // something to join, which spares the lookup for the common one field.
+    //
+    // Only a NON-splitting expansion reaches here, so no field carries a
+    // `Break`, which this would otherwise close up on nothing.
+    let sep = match fields.len() {
+        0 | 1 => None,
+        _ => separator(),
+    };
+    let separators = if sep.is_some() {
+        fields.len().saturating_sub(1)
+    } else {
+        0
+    };
+    let extra = fields
+        .iter()
+        .try_fold(separators, |size, f| size.checked_add(f.chars.len()))
+        .ok_or(Error)?;
+    allocation::reserve_vec(a, out, extra)?;
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            if let Some(c) = sep {
+                allocation::push_in(
+                    a,
+                    out,
+                    QChar {
+                        c,
+                        quoted: true,
+                        expanded: false,
+                    },
+                )?;
+            }
+        }
+        allocation::extend_from_slice_in(a, out, f.chars())?;
+    }
+    Ok(())
+}
+
+/// Append all fields of a splitting default or alternative expansion.
+pub fn push_nested(
+    a: &impl Reservations,
+    fields: Vec<Field>,
+    quoted: bool,
+    done: &mut Vec<Field>,
+    cur: &mut Field,
+) -> Result<(), Error> {
+    let mut rest = fields.into_iter();
+    let Some(first) = rest.next() else {
+        return Ok(());
+    };
+    append_fields(done, cur, |done, cur| {
+        allocation::reserve_vec(a, done, rest.len())?;
+        cur.append(a, &first, quoted)?;
+        drop(first);
+        for field in rest {
+            let mut next = Field::opened(a, quoted)?;
+            next.append(a, &field, quoted)?;
+            allocation::push_in(a, done, core::mem::replace(cur, next))?;
+        }
+        Ok(())
+    })
+}
+
 fn is_ifs_ws(c: char) -> bool {
     c == ' ' || c == '\t' || c == '\n'
 }
@@ -258,8 +331,17 @@ pub fn push_list(
     done: &mut Vec<Field>,
     cur: &mut Field,
 ) -> Result<(), Error> {
+    append_fields(done, cur, |done, cur| append_list(a, mode, list, done, cur))
+}
+
+/// The first completed field owns the original prefix after a split.
+fn append_fields(
+    done: &mut Vec<Field>,
+    cur: &mut Field,
+    append: impl FnOnce(&mut Vec<Field>, &mut Field) -> Result<(), Error>,
+) -> Result<(), Error> {
     let (fields, chars, cuts) = (done.len(), cur.chars.len(), cur.cuts.len());
-    let result = append_list(a, mode, list, done, cur);
+    let result = append(done, cur);
     if result.is_err() {
         if let Some(prefix) = done.get_mut(fields) {
             core::mem::swap(cur, prefix);
@@ -325,6 +407,55 @@ fn append_list(
 mod tests {
     use super::*;
     use crate::allocation::Alloc;
+
+    #[test]
+    fn nested_fields_restore_the_prefix_on_refusal() -> Result<(), Error> {
+        let a = Alloc::UNLIMITED;
+        let expand = |allowance: &Alloc| {
+            let fields = ["a", "b", "c"].map(|s| {
+                let mut f = Field::opened(&a, true)?;
+                f.push_text(&a, s, true, false)?;
+                Ok::<_, Error>(f)
+            });
+            let fields = fields.into_iter().collect::<Result<Vec<_>, _>>()?;
+            let mut done = Vec::new();
+            let mut cur = Field::opened(&a, true)?;
+            cur.push_text(&a, "prefix", false, false)?;
+            if let Err(e) = push_nested(allowance, fields, true, &mut done, &mut cur) {
+                assert!(done.is_empty());
+                assert_eq!(cur.cuts, [(0, Cut::Quote)]);
+                assert_eq!(
+                    cur.chars().iter().map(|q| q.c).collect::<String>(),
+                    "prefix"
+                );
+                return Err(e);
+            }
+            done.push(cur);
+            let prefix = QChar {
+                c: '!',
+                quoted: false,
+                expanded: false,
+            };
+            let mut out = vec![prefix];
+            if let Err(e) = join_fields(allowance, &done, || Some(':'), &mut out) {
+                assert_eq!(out, [prefix]);
+                return Err(e);
+            }
+            Ok(out)
+        };
+        let first = (0..32).position(|n| expand(&Alloc::new(n)).is_ok());
+        assert!(matches!(first, Some(1..)));
+        let joined = expand(&a)?;
+        assert_eq!(
+            joined.iter().map(|q| q.c).collect::<String>(),
+            "!prefixa:b:c"
+        );
+        assert!(joined
+            .iter()
+            .filter(|q| q.c == ':')
+            .all(|q| q.quoted && !q.expanded));
+        Ok(())
+    }
 
     #[test]
     fn list_growth_propagates_refusal_until_the_whole_list_fits() {

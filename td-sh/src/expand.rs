@@ -197,38 +197,14 @@ fn expand_chars(sh: &mut Shell, w: &Word, force_quoted: bool, splitting: bool) -
 }
 
 fn join_fields(sh: &Shell, fields: Vec<Field>) -> R<Vec<QChar>> {
-    // The fields a `$@` made are rejoined on IFS's first character, as `$*`'s
-    // are, and on nothing when IFS is empty: ash's `s="$@"` at `IFS=:` is
-    // `x:y z` (`word-split::IFS and joining arrays by assignments`), where
-    // bash would use a space. That reaches `[[ "$@" == ... ]]` too, which ash
-    // does not have and bash joins on a space. Asked only when there is
-    // something to join, which spares the lookup for the common one field.
-    //
-    // Only a NON-splitting expansion reaches here, so no field carries a
-    // `Break`, which this would otherwise close up on nothing.
-    let sep = match fields.len() {
-        0 | 1 => None,
-        _ => ifs_text(sh).chars().next(),
-    };
-    let mut out: Vec<QChar> = Vec::new();
-    for (i, f) in fields.iter().enumerate() {
-        if i > 0 {
-            if let Some(c) = sep {
-                crate::allocation::push_in(
-                    &sh.allowance,
-                    &mut out,
-                    QChar {
-                        c,
-                        quoted: true,
-                        expanded: false,
-                    },
-                )
-                .map_err(exec::oom)?;
-            }
-        }
-        crate::allocation::extend_from_slice_in(&sh.allowance, &mut out, f.chars())
-            .map_err(exec::oom)?;
-    }
+    let mut out = Vec::new();
+    crate::fields::join_fields(
+        &sh.allowance,
+        &fields,
+        || ifs_text(sh).chars().next(),
+        &mut out,
+    )
+    .map_err(exec::oom)?;
     Ok(out)
 }
 
@@ -914,19 +890,8 @@ fn push_word(
             .map_err(exec::oom)?;
         return Ok(());
     }
-    let mut fields = expand_raw(sh, &word.0, quoted, splitting)?.into_iter();
-    if let Some(first) = fields.next() {
-        cur.append(&sh.allowance, &first, quoted)
-            .map_err(exec::oom)?;
-    }
-    for field in fields {
-        let mut next = Field::opened(&sh.allowance, quoted).map_err(exec::oom)?;
-        next.append(&sh.allowance, &field, quoted)
-            .map_err(exec::oom)?;
-        crate::allocation::push_in(&sh.allowance, done, std::mem::replace(cur, next))
-            .map_err(exec::oom)?;
-    }
-    Ok(())
+    let fields = expand_raw(sh, &word.0, quoted, splitting)?;
+    crate::fields::push_nested(&sh.allowance, fields, quoted, done, cur).map_err(exec::oom)
 }
 
 /// `set -u` for the operators that READ the value: a bare `${v}`, `${#v}`, both
