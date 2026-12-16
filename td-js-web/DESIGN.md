@@ -211,8 +211,9 @@ and script allocation failure still terminate execution.
 Only fixed setup programs, compiled before page code, receive the
 private host binding. Their closures retain the dispatcher,
 wrapper cache, listener lists, receiver checks and the built-ins it
-uses. The engine roots the dispatcher across tasks. Native operations
-take primitives and perform no script conversions. Strings entering
+uses. The engine roots the dispatcher across tasks. The DOM operations
+take primitives and perform no script conversions. Only the private
+collection pass takes its own WeakMap and Set. Strings entering
 td-html replace each unpaired surrogate with U+FFFD. Work on strings,
 tree walks and mutable document operations is charged to the engine.
 Storage for the live tree, script sources, heap and binding tables
@@ -222,12 +223,10 @@ Node wrappers are cached by slot in the setup closure. Document and
 element identities are registered from the parse. Newly created nodes
 and nodes reached through navigation also enter the binding table.
 A host operation resolves a slot through that table and checks the
-stored generation against the live tree. Every exposed node keeps its
-slot until the page is dropped, even after detachment. Replacing a
-sole text child through textContent can reuse or free it only while
-no wrapper has exposed its identity. There is no joint DOM and script
-collection yet. Repeated creation and removal can exhaust the page's
-node or byte limits.
+stored generation against the live tree. An exposed node keeps its
+slot while reachable, even after detachment. Replacing a sole text
+child through textContent can reuse or free it immediately only
+while no wrapper has exposed its identity.
 
 The caller targets a click with the snapshot's full NodeId.
 A text hit goes to its nearest element, a stale or detached hit to
@@ -284,6 +283,47 @@ actually used from one td-css MAX_MATCH_STEPS allowance shared by
 all candidates. A native query checks for cancellation during input
 conversion, after parsing, during indexing and between matches.
 Suspension happens at the engine boundary.
+
+## Detached trees
+
+After a task's promise jobs drain, a growing document periodically
+visits its detached trees. The binding releases the task's
+return value or uncaught exception before this pass. The startup queue
+defers collection while a pending resource error still needs its
+original script element. A pass can suspend and is resumed like
+the rest of the task. It preserves the dispatch cancellation flag
+and the task's normal or exceptional outcome. No snapshot can observe
+collection in progress.
+
+At setup and after each pass, schedule the next one for growth of
+one sixteenth of the live node count, clamped to 64 through 1,024
+nodes and capped at half the remaining slots (at least one).
+Growth of 256 KiB in the tree and public input strings together also
+triggers a pass. A single large task, temporary collection storage
+or reachable data can still exhaust the page's budget.
+
+The binding builds a slot table of tree roots, including template
+contents with their host. It compresses parent paths iteratively.
+For each detached component, a private WeakMap associates each
+existing wrapper with the whole group of its wrappers. A classList
+keeps its owning wrapper through the private listener and node table.
+The setup code clears detached cache entries and returns from the
+function that built the groups before asking for a heap collection.
+
+The engine traces the WeakMap as ordinary ephemerons. Reachable
+wrappers retain all wrappers in their tree, along with their listeners,
+expando properties and edges into other trees. A cycle alone retains
+nothing. The setup code restores the surviving keys from a private
+Set and marks their groups live. The binding frees the remaining
+detached nodes, clears their registered ids and drops corresponding
+input records. A saved snapshot retains its own copy, and a recycled
+slot has a new generation. Current mutation records serve publication
+only and grant no script access to detached nodes.
+
+The temporary slot and group tables use the page budget. Tree scans
+and key transfers charge fuel and check cancellation. The heap's
+full mark and sweep runs synchronously as for allocation retries.
+Any stop during this process closes the page.
 
 ## Script events
 

@@ -89,6 +89,57 @@ impl Binding<'_> {
         Ok((self.heap.string(a)?, self.heap.string(b)?))
     }
 
+    /// A private binding's collection checkpoint. Supply a private WeakMap
+    /// whose values trace related wrappers, plus an empty private Set.
+    /// Copy surviving keys to the set without exposing a raw object handle
+    /// or calling script. Never pass page-controlled collections here.
+    pub fn collect_weak_keys(
+        &mut self,
+        map: u32,
+        set: u32,
+        mut check: impl FnMut() -> Result<(), Termination>,
+    ) -> Result<(), BindingError> {
+        use crate::heap::{collection::Kind, Edge};
+        let bad = Termination::Fault(Fault::Corrupt);
+        let source = self.value(map)?.object().ok_or(bad)?;
+        let target = self.value(set)?.object().ok_or(bad)?;
+        if !matches!(self.heap.class(source)?, Class::Collection(t) if t.kind == Kind::WeakMap)
+            || !matches!(self.heap.class(target)?, Class::Collection(t) if t.kind == Kind::Set && t.len() == 0)
+        {
+            return Err(bad.into());
+        }
+        check()?;
+        self.heap.collect()?;
+        check()?;
+        let hash = self.heap.hash_key;
+        let mut i = 0;
+        loop {
+            let Class::Collection(t) = self.heap.class(source)? else {
+                return Err(bad.into());
+            };
+            let Some((_, key, _)) = t.at(i) else { break };
+            if i % 1024 == 0 {
+                check()?;
+            }
+            i = i.checked_add(1).ok_or(bad)?;
+            self.charge(1);
+            if key == Value::HOLE {
+                continue;
+            }
+            // Both collections are rooted arguments. The only new edges
+            // go into the set, so a retry cannot lose a surviving key.
+            self.heap.pinned(&[Edge::Value(key)], |heap| {
+                heap.retry(|heap| {
+                    let Class::Collection(t) = heap.class_mut(target)? else {
+                        return Err(bad);
+                    };
+                    t.put(hash, key, Value::UNDEFINED)
+                })
+            })?;
+        }
+        Ok(())
+    }
+
     /// Debit bounded host work before returning to script. The host
     /// checks cancellation itself during long operations.
     pub fn charge(&mut self, units: u32) {
@@ -151,6 +202,13 @@ impl Engine {
             return Err(Fault::Corrupt.into());
         }
         Ok(())
+    }
+
+    /// Let go of a task's return value or uncaught exception before a
+    /// private binding runs its own collection checkpoint.
+    pub fn clear_result(&mut self) -> Result<(), Termination> {
+        self.idle()?;
+        self.heap.set_rooted(&self.result, Value::UNDEFINED)
     }
 
     /// Retains a plain function or arrow returned by a completed task.

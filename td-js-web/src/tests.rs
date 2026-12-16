@@ -1054,6 +1054,7 @@ fn character_data_and_element_names() {
 
 mod events;
 mod storage;
+mod sweep;
 
 mod fetch;
 

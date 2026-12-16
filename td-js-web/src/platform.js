@@ -6,7 +6,8 @@
     const define = Object.defineProperty;
     const weakGet = WeakMap.prototype.get, weakSet = WeakMap.prototype.set;
     const slice = String.prototype.slice, states = new WeakMap();
-    const wrappers = create(null);
+    const Table=Map, wrappers=new Table(), setPrototype=Object.setPrototypeOf;
+    const get=Map.prototype.get, put=Map.prototype.set, erase=Map.prototype.delete;
     function string(value) {
         if (typeof value === "symbol") throw new BadReceiver("Expected a string");
         return stringify(value);
@@ -16,8 +17,8 @@
         if (!s || (kind && s.kind !== kind)) throw new BadReceiver("Illegal invocation");
         return s;
     }
-    function register(object, id, kind, input=false) {
-        apply(weakSet, states, [object, {id, kind, input, head:null, tail:null, tokens:null}]);
+    function register(object, id, kind, input=false, owner=null) {
+        apply(weakSet, states, [object, {id, kind, input, owner, head:null, tail:null, tokens:null}]);
     }
     function receiver(object) {
         return state(object, Element).id;
@@ -29,16 +30,56 @@
     }
     function wrap(id) {
         if (id === null) return null;
-        if (!wrappers[id]) {
+        let node=apply(get,wrappers,[id]);
+        if (!node) {
             const type=native("kind",id);
             const kind=type===1 ? Element : type===3 ? Text : type===8 ? Comment
                 : type===10 ? DocumentType : DocumentFragment;
             const input=kind===Element && native("isInput",id);
-            const node = create(input ? HTMLInputElement.prototype : kind.prototype);
+            node = create(input ? HTMLInputElement.prototype : kind.prototype);
             register(node, id, kind, input);
-            wrappers[id] = node;
+            apply(put,wrappers,[id,node]);
         }
-        return wrappers[id];
+        return node;
+    }
+
+    const WeakTable=WeakMap, KeySet=Set, forKeys=Set.prototype.forEach;
+    // Give the collector a private ephemeron per detached wrapper.
+    // This frame must return before tracing so its temporary references
+    // do not retain any of the groups.
+    function weaken(pairs) {
+        if(!pairs.length) return null;
+        const groups=new Table(), weak=new WeakTable();
+        let used=false;
+        for(let i=0;i<pairs.length;i+=4) {
+            const id=apply(charCode,pairs,[i])*512+apply(charCode,pairs,[i+1]);
+            const node=apply(get,wrappers,[id]);
+            if(!node) continue;
+            const root=apply(charCode,pairs,[i+2])*512+apply(charCode,pairs,[i+3]);
+            let group=apply(get,groups,[root]);
+            if(!group) {
+                group=setPrototype([],null);
+                apply(put,groups,[root,group]);
+            }
+            group[group.length]=node;
+            apply(weakSet,weak,[node,group]);
+            apply(erase,wrappers,[id]);
+            used=true;
+        }
+        return used ? weak : null;
+    }
+    function collect() {
+        const weak=weaken(native("sweep",0));
+        if(weak) {
+            const live=new KeySet();
+            native("sweep",1,weak,live);
+            apply(forKeys,live,[node=>{
+                const id=nodeId(node);
+                apply(put,wrappers,[id,node]);
+                native("sweep",2,id);
+            }]);
+        }
+        native("sweep",3);
     }
 
     // A private, already fulfilled promise puts callbacks on the same FIFO
@@ -56,7 +97,6 @@
     // A deadline heap with indexed removal. Keep closures and argument
     // lists inside the realm. Only the next wakeup crosses to the host.
     const heap=Object.setPrototypeOf([],null), jobs=new Map();
-    const get=Map.prototype.get, put=Map.prototype.set, erase=Map.prototype.delete;
     let lastId=0, order=0;
     function earlier(a,b) {
         return a.due<b.due || (a.due===b.due && a.order<b.order);
@@ -483,7 +523,7 @@
             const s=state(this,Element);
             if(!s.tokens) {
                 s.tokens=create(TokenList.prototype);
-                register(s.tokens,s.id,TokenList);
+                register(s.tokens,s.id,TokenList,false,this);
             }
             return s.tokens;
         }
@@ -514,7 +554,7 @@
     const document=create(Document.prototype);
     register(document,root,Document);
     register(window,null,EventTarget);
-    wrappers[root]=document;
+    apply(put,wrappers,[root,document]);
     window.window=window;
     window.document=document;
     Object.setPrototypeOf(window,EventTarget.prototype);
@@ -588,6 +628,7 @@
 
     return (type,id,payload,code,flags)=>{
         if(type==="timer") return fireTimer();
+        if(type==="sweep") return collect();
         const keyboard=type==="keydown" || type==="keyup";
         const cancelable=keyboard || type==="click";
         const event=new Event(type,{bubbles:type!=="error",cancelable,composed:cancelable || type==="input"});

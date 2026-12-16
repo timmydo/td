@@ -2,6 +2,7 @@
 //! node identities, and a published identity survives detachment.
 pub(super) mod controls;
 mod nodes;
+mod sweep;
 use controls::{Controls, Field};
 use td_alloc::{BudgetString, BudgetVec};
 use td_css::selectors::{Element, MatchBudget, SelectorList};
@@ -15,6 +16,9 @@ use td_js::{Binding, BindingError, Fault, Host, Reply, StrView, Termination};
 
 pub(super) struct Dom {
     pub tree: MutableDocument,
+    collect_at: usize,
+    collect_bytes: usize,
+    sweep: Option<sweep::Sweep>,
     ids: BudgetVec<Option<NodeId>>,
     scratch: BudgetString,
     pub controls: Controls,
@@ -106,6 +110,9 @@ impl Dom {
         let scratch = BudgetString::new(doc.budget())?;
         let tree = MutableDocument::new(doc, limits).map_err(refusal)?;
         Ok(Self {
+            collect_at: sweep::threshold(&tree),
+            collect_bytes: sweep::byte_threshold(&tree, &controls),
+            sweep: None,
             tree,
             controls,
             ids,
@@ -386,6 +393,9 @@ impl Host for Environment<'_> {
         dom.trim();
         let op = call.text(0)?;
         let is = |name: &[u8]| op.same(StrView::Latin1(name));
+        if is(b"sweep") {
+            return dom.sweep_call(self.host, call);
+        }
         if is(b"fetch") {
             let queue = dom
                 .fetch

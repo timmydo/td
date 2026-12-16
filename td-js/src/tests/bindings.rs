@@ -56,6 +56,14 @@ impl Host for Page {
                 assert!(b.units().eq([0xdc00].into_iter().chain([98; 128])));
                 Ok(Reply::Utf16(&[0xdc00, 0, 0xd800]))
             }
+            10.0 => {
+                call.collect_weak_keys(1, 2, || Ok(()))?;
+                Ok(Reply::Undefined)
+            }
+            11.0 => {
+                call.collect_weak_keys(1, 2, || Err(Termination::Cancelled))?;
+                Ok(Reply::Undefined)
+            }
             _ => Err(BindingError::Type("Unknown operation")),
         }
     }
@@ -118,6 +126,64 @@ fn private_binding_and_resumable_callbacks() {
         Err(Termination::Fault(Fault::ForeignHandle))
     );
     e.release_callback(listener).unwrap();
+}
+
+#[test]
+fn a_private_collection_checkpoint_retains_only_reachable_groups() {
+    let (_, mut e) = engine(Opts {
+        stress: true,
+        verify: true,
+        ..Opts::default()
+    });
+    let mut p = Page::default();
+    let setup = br#"(host=>{
+        const weak=new WeakMap(), live=new Set(), first={};
+        function prepare(){
+            const second={},dead={};
+            weak.set(first,[second]);
+            weak.set(second,[first]);
+            weak.set(dead,[dead]);
+        }
+        prepare();
+        host(10,weak,live);
+        return live.size===2 && live.has(first) && live.has(weak.get(first)[0]);
+    })"#;
+    assert_eq!(e.run_script(&mut p, setup, 1000), Ok(Outcome::Normal));
+    let init = e.retain_callback().unwrap().unwrap();
+    let out = e
+        .run_callback(&mut p, &init, &[Argument::Binding], 1)
+        .unwrap();
+    assert_eq!(complete(&mut e, &mut p, out), Outcome::Normal);
+    assert_eq!(e.result().unwrap().as_bool(), Some(true));
+    e.release_callback(init).unwrap();
+}
+
+#[test]
+fn a_private_collection_checkpoint_validates_both_arguments_and_checks_cancellation() {
+    let corrupt = Termination::Fault(Fault::Corrupt);
+    for (src, expected) in [
+        ("host=>host(10,new Map(),new Set())", corrupt),
+        ("host=>host(10,new WeakMap(),new WeakSet())", corrupt),
+        ("host=>host(10,new WeakMap(),new Set([1]))", corrupt),
+        (
+            "host=>host(11,new WeakMap(),new Set())",
+            Termination::Cancelled,
+        ),
+    ] {
+        let (_, mut e) = engine(Opts::default());
+        let mut page = Page::default();
+        assert_eq!(
+            e.run_script(&mut page, src.as_bytes(), 1000),
+            Ok(Outcome::Normal)
+        );
+        let cb = e.retain_callback().unwrap().unwrap();
+        e.clear_result().unwrap();
+        assert!(e.result().unwrap().is_undefined());
+        assert_eq!(
+            e.run_callback(&mut page, &cb, &[Argument::Binding], 1000),
+            Err(expected)
+        );
+    }
 }
 
 #[test]

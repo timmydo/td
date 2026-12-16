@@ -27,6 +27,9 @@ pub struct Page {
     reply: Option<Callback>,
     dom: Dom,
     stopped: Option<Termination>,
+    collecting: Option<Outcome>,
+    defer_collection: bool,
+    prevented: bool,
 }
 
 enum Task<'a> {
@@ -104,6 +107,9 @@ impl Page {
             reply,
             dom,
             stopped: None,
+            collecting: None,
+            defer_collection: false,
+            prevented: false,
         })
     }
 
@@ -162,7 +168,7 @@ impl Page {
                 dom: &mut self.dom,
                 host,
             };
-            match task {
+            let mut outcome = match task {
                 Task::Module(loader, entry) => {
                     self.engine.run_module(&mut env, loader, entry, fuel)
                 }
@@ -208,7 +214,33 @@ impl Page {
                     fuel,
                 ),
                 Task::Resume => self.engine.resume(&mut env, fuel),
+            }?;
+            if outcome == Outcome::Suspended {
+                return Ok(outcome);
             }
+            if self.collecting.is_none() {
+                self.prevented = self.engine.result().ok().and_then(|v| v.as_bool()) == Some(true);
+                self.engine.clear_result()?;
+                if self.defer_collection || !env.dom.due() {
+                    return Ok(outcome);
+                }
+                // The page's jobs have drained. Preserve its outcome while
+                // the private wrapper pass runs in the same sliced task.
+                self.collecting = Some(outcome);
+                outcome = self.engine.run_callback(
+                    &mut env,
+                    &self.dispatch,
+                    &[Argument::Text("sweep")],
+                    0,
+                )?;
+                if outcome == Outcome::Suspended {
+                    return Ok(outcome);
+                }
+            }
+            if outcome != Outcome::Normal {
+                return Err(Fault::Corrupt.into());
+            }
+            self.collecting.take().ok_or(Fault::Corrupt.into())
         });
         // The task includes its entire microtask checkpoint.
         if result != Ok(Outcome::Suspended) {
@@ -218,13 +250,14 @@ impl Page {
         self.stopped = result.err();
         if self.stopped.is_some() {
             self.dom.fetch = None;
+            self.dom.discard_sweep();
         }
         result
     }
 
     /// Read immediately after a normal dispatch, before another task.
     pub fn default_prevented(&self) -> bool {
-        self.engine.result().ok().and_then(|v| v.as_bool()) == Some(true)
+        self.stopped.is_none() && !self.engine.suspended() && self.prevented
     }
 
     /// Read after a completed task along with the HTML snapshot.

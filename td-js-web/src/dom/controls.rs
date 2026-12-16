@@ -58,6 +58,7 @@ enum Value {
 pub(crate) struct Controls {
     fields: BudgetMap<usize, (NodeId, Value)>,
     pub dirty: bool,
+    pub(super) bytes: usize,
 }
 
 fn input(e: &Element) -> bool {
@@ -81,6 +82,7 @@ impl Controls {
         Ok(Self {
             fields: BudgetMap::new(memory)?,
             dirty: false,
+            bytes: 0,
         })
     }
     pub fn len(&self) -> usize {
@@ -104,7 +106,12 @@ impl Controls {
         } else {
             return Ok(());
         };
-        self.fields.try_insert(id.index(), (id, value))?;
+        if let Value::Text(s) = &value {
+            self.bytes = self.bytes.saturating_add(s.len());
+        }
+        if let Some((_, Value::Text(old))) = self.fields.try_insert(id.index(), (id, value))? {
+            self.bytes = self.bytes.saturating_sub(old.len());
+        }
         Ok(())
     }
     pub fn read(&self, id: NodeId) -> Option<Control<'_>> {
@@ -124,14 +131,32 @@ impl Controls {
         match (value, change) {
             (Value::Text(s), Control::Text(text)) if text.len() <= MAX_ATTRIBUTE_BYTES => {
                 // A failed allocation stops the page. Drop the old buffer first.
+                self.bytes = self.bytes.saturating_sub(s.len());
                 *s = BudgetString::new(s.budget())?;
                 *s = single_line(s.budget(), text)?;
+                self.bytes = self.bytes.saturating_add(s.len());
             }
             (Value::Checkbox(b), Control::Checkbox(checked)) => *b = checked,
             _ => return Ok(false),
         }
         self.dirty = true;
         Ok(true)
+    }
+    pub(super) fn retain_live(
+        &mut self,
+        doc: &Document,
+        host: &mut dyn Host,
+    ) -> Result<(), Termination> {
+        let new = BudgetMap::new(self.fields.budget())?;
+        for (index, (id, value)) in core::mem::replace(&mut self.fields, new) {
+            super::check(host)?;
+            if doc.node(id).is_some() {
+                self.fields.try_insert(index, (id, value))?;
+            } else if let Value::Text(s) = value {
+                self.bytes = self.bytes.saturating_sub(s.len());
+            }
+        }
+        Ok(())
     }
     pub fn accepts_key(&self, doc: &Document, id: NodeId) -> bool {
         if id == doc.root() {

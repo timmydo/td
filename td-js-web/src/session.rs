@@ -305,7 +305,13 @@ impl Session {
             page: Page::new_inner(doc, limits, options, host, storage, fetch)?,
             exceptions: 0,
         };
-        for src in sources {
+        // Pending resource errors still target the original script
+        // elements, including any detached by an earlier script.
+        let last_error = sources
+            .iter()
+            .rposition(|s| matches!(s, Source::Missing(_)));
+        for (i, src) in sources.into_iter().enumerate() {
+            session.page.defer_collection = last_error.is_some_and(|last| i < last);
             match src {
                 Source::Ready(body) => {
                     let out = session

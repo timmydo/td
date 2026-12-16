@@ -616,7 +616,9 @@ The DOM and the heap are traced together: a node script holds keeps its
 tree reachable as the tree requires, and an event listener, an expando
 property or a callback a node holds is traced from that node, so a cycle
 through the DOM and script is collected by the one tracer when nothing
-else reaches it ("The mutable tree").
+else reaches it ("The mutable tree"). The current web binding traces
+detached trees at selected task boundaries using a private WeakMap
+of wrapper groups (td-js-web/DESIGN.md, "Detached trees").
 
 ## Strings
 
@@ -1414,6 +1416,15 @@ numbers and UTF-16 text without calling script, reports bounded work
 against the slice and returns primitive data or an error. Long host
 operations check cancellation themselves. The host used to resume a
 realm must implement the same bindings for that realm.
+
+An idle host can release the last task's result or uncaught exception
+with `Engine::clear_result` before running another task.
+For a private wrapper cache, `Binding::collect_weak_keys` takes
+indices of a private WeakMap and an empty private Set in the call.
+It runs a full collection and copies the surviving keys to the Set
+while both arguments are rooted. No raw script handles cross the
+boundary. The caller owns these collections exclusively and must
+never expose this operation or accept a page-supplied collection.
 
 ## Regular expressions
 
