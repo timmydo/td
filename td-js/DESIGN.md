@@ -1870,9 +1870,13 @@ is read as, and recorded as the person's:
 
 The host-only [td-web-content prototype](../td-web-content/DESIGN.md)
 exercises a restricted child, a hard address-space limit and
-descriptor-based teardown. Its launch harness runs outside the
-browser. Browser site ownership and the measured jail changes
-remain separate work.
+descriptor-based teardown. The [site runtime](../td-web-site/DESIGN.md)
+runs separate scripted documents in one child for a given scheme
+and host. A second thread accepts cancellation while a callback is
+running. The window-side test checks the peer, request and drawing
+bounds and can reload after losing a child. This is a host exercise
+with a fixed viewport and inline scripts. The browser still needs
+the resource and input protocols and measured jail changes.
 
 **Staging.** Until the per-site processes land, script runs in td-web's
 own process, on the content thread, and only behind a developer flag
@@ -1882,10 +1886,11 @@ per-site processes' landing, and requires it.
 
 The developer-only integration (td-web/DESIGN.md, "Page scripts")
 runs the script queue, pointer clicks, public key presses and edits,
-timer tasks, Fetch and import replies with a provisional two-second deadline
-each. Sessions use 50,000 fuel per slice. Until the slow-task UI and
-full scheduler land, the host stops the whole session on deadline or
-cancellation. It uses UTC and disables string compilation. Scripted
+timers, dedicated workers, Fetch, WebSocket and import replies.
+Page tasks use 50,000 fuel per slice. After ten seconds in a task
+the window offers Escape to stop the session. The warning alone
+leaves script running. Network operations have separate timeouts.
+The browser uses UTC and disables string compilation. Scripted
 pages run inline classics and modules. On HTTPS the navigation thread
 also gathers same-origin external scripts and static module dependencies
 before code runs for the initial queue. Dynamic imports and parser
@@ -1897,9 +1902,12 @@ in td-js-web/DESIGN.md before gathering any source or running code.
 
 After a task and its microtasks, a session can skip publication for
 edits confined to detached nodes (td-js-web/DESIGN.md, "Publication").
-Published changes still copy the tree and run a full style and layout
-pass. Synchronous geometry queries, incremental layout and site
-isolation remain ahead.
+Published trees share unchanged blocks with the previous snapshot.
+Geometry and computed style queries can measure the live tree
+synchronously. A task can publish its final measurement when the
+tree, controls, canvas and renderer inputs still match. Other visible
+changes still run a full style and layout pass. Incremental subtree
+layout and production site isolation remain ahead.
 
 ### Measuring the process boundary
 
@@ -1925,6 +1933,33 @@ uses 16 header bytes and 13 to 33 bytes per draw. The browser still
 paints directly in one process. A process comparison also
 needs font and image transfers, partial damage, scrolling, hit tests
 and the cost of validating what the window accepts.
+
+The separate td-web-site retained test measures a scripted page
+at 400 by 300 with cell metrics. In a host release run the site
+reserved 4.7 MB before the first load, including reusable paint
+scratch. The reading queue held 7.8 MB after load and 7.9 MB after
+a click. The synthetic 4,096-paragraph page held 12.8 MB and
+12.7 MB respectively. These are site budget charges at rest.
+They exclude the caller's wire buffers and process overhead.
+
+A second release exercise ran the control thread and loaded two
+documents in a single child with a 128 MiB root and a 56 MiB limit
+per document. The table gives the largest kernel-reported resident
+high water mark in KiB at each load reply across ten launches per
+case. Both tabs loaded the same fixture in separate sessions.
+
+| Document | First tab | Both tabs |
+| --- | ---: | ---: |
+| Reading queue | 9,408 | 11,676 |
+| 1,024 paragraphs | 10,204 | 13,424 |
+| 4,096 paragraphs | 13,236 | 19,672 |
+| 8,192 paragraphs | 17,680 | 27,716 |
+| 16,384 paragraphs | 26,628 | 44,232 |
+| 32,768 paragraphs | 44,536 | 77,176 |
+
+These figures exclude the window and any real fonts or images.
+The child can consume more on later edits or under other workloads.
+Neither measurement establishes a shipping ceiling.
 
 ## Security contract
 
