@@ -211,7 +211,7 @@ impl Document {
         match Self::from_reply(
             url,
             status,
-            (content_type, None, false, false),
+            (content_type, None, false, None),
             body,
             want,
             fonts,
@@ -259,7 +259,7 @@ impl Document {
     fn from_reply(
         url: Url,
         status: u16,
-        reading: (Option<&str>, Option<Encoding>, bool, bool),
+        reading: (Option<&str>, Option<Encoding>, bool, Option<&script::Grant>),
         body: Vec<u8>,
         want: Want,
         fonts: Option<&FontData>,
@@ -286,7 +286,12 @@ impl Document {
     fn read_reply(
         url: Url,
         status: u16,
-        (content_type, chosen, source, script): (Option<&str>, Option<Encoding>, bool, bool),
+        (content_type, chosen, source, script): (
+            Option<&str>,
+            Option<Encoding>,
+            bool,
+            Option<&script::Grant>,
+        ),
         body: Vec<u8>,
         want: Want,
         fonts: Option<&FontData>,
@@ -357,17 +362,17 @@ impl Document {
                 } else {
                     let markup = BudgetString::copy(&memory, &decoded.text)
                         .and_then(|markup| BudgetShared::new(&memory, markup));
-                    let run = script
-                        && status == 200
+                    let run = status == 200
                         && media == "text/html"
                         && chosen.is_none()
                         && decoded.read == size;
                     drop(decoded);
                     let parsed = match markup {
                         Ok(markup) => {
-                            if let Some(prepared) = run
-                                .then(|| script::prepare(&markup, &memory, stopped, url.https))
-                                .flatten()
+                            if let Some((prepared, grant)) =
+                                script.filter(|_| run).and_then(|grant| {
+                                    script::prepare(&markup, &memory, stopped, url.https, grant)
+                                })
                             {
                                 let wait = prepared.has_external();
                                 let gathered = Gathered {
@@ -377,7 +382,7 @@ impl Document {
                                     status,
                                     note,
                                     want,
-                                    draft: Draft::Scripts(prepared, encoding),
+                                    draft: Draft::Scripts(prepared, encoding, grant),
                                     markup,
                                     sheets: None,
                                     budget: memory,
@@ -569,7 +574,7 @@ struct Reply {
     chosen: Option<Encoding>,
     /// Its source shown, not its page.
     source: bool,
-    script: bool,
+    script: Option<script::Grant>,
     body: Vec<u8>,
     want: Want,
     fonts: SharedFonts,
@@ -604,7 +609,7 @@ impl Retry {
 #[allow(clippy::large_enum_variant)]
 enum Draft {
     Tree(BudgetShared<td_page::tree::Tree>),
-    Scripts(td_js_web::Prepared, Encoding),
+    Scripts(td_js_web::Prepared, Encoding, script::Grant),
 }
 
 /// A markup page parsed whose sheets or scripts are to be fetched (DESIGN.md §10,
@@ -646,11 +651,13 @@ impl Gathered {
         let mut measure = measure_for(fonts, want, &budget);
         let tree = match draft {
             Draft::Tree(tree) => tree,
-            Draft::Scripts(prepared, _) => {
+            Draft::Scripts(prepared, _, grant) => {
                 if stopped.load(Ordering::SeqCst) {
                     return None;
                 }
-                let Some((script, tree)) = script::start(prepared, &budget, stopped) else {
+                let Some((script, tree)) =
+                    script::start(prepared, &budget, stopped, grant, url.origin())
+                else {
                     if stopped.load(Ordering::SeqCst) {
                         return None;
                     }
@@ -735,7 +742,9 @@ impl Styling {
     pub fn scripts(&mut self) -> Option<(&Url, &mut td_js_web::Prepared, Encoding)> {
         match &mut self.gathered.draft {
             Draft::Tree(_) => None,
-            Draft::Scripts(prepared, encoding) => Some((&self.gathered.url, prepared, *encoding)),
+            Draft::Scripts(prepared, encoding, _) => {
+                Some((&self.gathered.url, prepared, *encoding))
+            }
         }
     }
 
@@ -914,7 +923,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
             kind.as_ref().map(ContentType::as_str),
             chosen,
             source,
-            script,
+            script.as_ref(),
         ),
         body,
         want,
@@ -988,7 +997,8 @@ pub enum Lane {
 #[allow(clippy::large_enum_variant)]
 pub enum Dropped {
     Document(Document),
-    Session(BudgetShared<Mutex<td_js_web::Session>>),
+    Session(script::Live),
+    Storage(BudgetShared<script::storage::Backend>),
     Page(Page),
     /// A navigation's answer, with whatever it holds or is yet sent it.
     Arrival(Receiver<Option<(Document, Option<String>)>>),
@@ -1021,6 +1031,7 @@ fn lane(item: Lane, _: &Budget) {
     match item {
         Lane::Script(task) => task.run(),
         Lane::Drop(Dropped::Session(session)) => drop(session),
+        Lane::Drop(Dropped::Storage(backend)) => backend.sweep(),
         Lane::Drop(Dropped::Document(document)) => drop(document),
         Lane::Drop(Dropped::Page(page)) => drop(page),
         Lane::Drop(Dropped::Arrival(answer)) => drop(answer),
@@ -1326,7 +1337,7 @@ impl Renderer {
         name: Option<String>,
         stopped: &Arc<AtomicBool>,
     ) -> Option<Result<Made, Retry>> {
-        let reply = (content_type, None, false, false);
+        let reply = (content_type, None, false, None);
         self.navigated_as(handoff, url, status, reply, body, want, name, stopped)
     }
 
@@ -1344,7 +1355,12 @@ impl Renderer {
         handoff: &Budget,
         url: Url,
         status: u16,
-        (content_type, chosen, source, script): (Option<&str>, Option<Encoding>, bool, bool),
+        (content_type, chosen, source, script): (
+            Option<&str>,
+            Option<Encoding>,
+            bool,
+            Option<script::Grant>,
+        ),
         body: Vec<u8>,
         want: Want,
         name: Option<String>,
@@ -1739,7 +1755,7 @@ pub(crate) mod tests {
         let made = Document::from_reply(
             base(),
             200,
-            (Some(content_type), None, false, false),
+            (Some(content_type), None, false, None),
             body.to_vec(),
             WANT,
             None,

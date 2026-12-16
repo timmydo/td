@@ -39,6 +39,7 @@ use td_url::{Reference, Url};
 use crate::blocking::{self, Blocking, Lists, Screen, Tally};
 use crate::bookmarks;
 use crate::cookies::{self, Context, Cookies};
+use crate::document::script::storage;
 use crate::document::{self, Answer, Body, Document, Dropped, Lane, Made, Renderer, MAX_MARKUP};
 use crate::fetch;
 use crate::fonts::{self, Fonts};
@@ -214,6 +215,7 @@ fn list_bytes(list: &[Entry], capacity: usize) -> usize {
 /// the page it showed or was going to, and the page itself while it is
 /// kept; shown again, that page, else the entry loaded as a reload does.
 struct Parked {
+    tab: Option<storage::Tab>,
     back: Vec<Entry>,
     forward: Vec<Entry>,
     /// None for a tab that never had a page. It is fetched, when the tab
@@ -516,7 +518,7 @@ enum Chooser {
 /// What a navigation's fetch thread fetches its page and its sheets with,
 /// and how its first hop stands to the site that led to it.
 struct Sheets {
-    script: bool,
+    script: Option<document::script::Grant>,
     fetcher: fetch::Shared,
     cookies: cookies::Shared,
     /// The window's blocking, and what the navigation's page had blocked.
@@ -947,6 +949,8 @@ struct Viewers {
 
 pub struct App {
     script: bool,
+    storage: storage::Window,
+    tab: Option<storage::Tab>,
     fetcher: fetch::Shared,
     /// The session's cookies (DESIGN.md §6, "Cookies"), which its
     /// navigations, saves and own-site subresources send and keep.
@@ -1116,7 +1120,7 @@ fn arrive(
     // made into its page with no fetch, in UTF-8, as its label says,
     // under the status its page was answered with.
     if let Some((body, status)) = sheets.held.take() {
-        let reading = (Some("text/html; charset=utf-8"), None, sheets.source, false);
+        let reading = (Some("text/html; charset=utf-8"), None, sheets.source, None);
         let budget = renderer.budget();
         return match renderer
             .navigated_as(budget, url, status, reading, body, want, None, stopped)?
@@ -1148,7 +1152,10 @@ fn arrive(
     ) {
         Ok(mut loaded) => {
             let came = Instant::now();
-            let script = sheets.script && script::admit(&loaded.reply);
+            let script = sheets
+                .script
+                .take()
+                .filter(|_| script::admit(&loaded.reply));
             let content_type = loaded.reply.header("content-type").map(str::to_string);
             // Moved out, not copied: it names a saved file.
             let disposition = loaded
@@ -1457,6 +1464,8 @@ impl App {
             profile: Err(Unkept::Absent),
             private: false,
             script: false,
+            storage: storage::Window::default(),
+            tab: None,
             cookies_aside: None,
             private_terms,
             suggestions: None,
@@ -1884,6 +1893,7 @@ impl App {
             left: self.left,
         });
         Some(Parked {
+            tab: self.tab.take(),
             back,
             forward,
             here,
@@ -1937,12 +1947,14 @@ impl App {
     /// back.
     fn restore(&mut self, parked: Parked) -> Option<Entry> {
         let Parked {
+            tab,
             back,
             forward,
             here,
             label,
             ..
         } = parked;
+        self.tab = tab;
         self.back = back;
         self.forward = forward;
         let suffix = self.suffix();
@@ -2096,6 +2108,7 @@ impl App {
         };
         let before = self.tabs.len();
         let parked = Parked {
+            tab: None,
             back: Vec::new(),
             forward: Vec::new(),
             here: Some(entry),
@@ -2130,10 +2143,13 @@ impl App {
     /// The tab shown closed, kept to open again where the budget keeps
     /// it, and the next shown; the window with its last tab.
     fn close_tab(&mut self) {
+        self.tab = None;
         if self.tabs.len() <= 1 {
+            self.storage.clear(&self.renderer);
             self.quit = true;
             return;
         }
+        self.storage.sweep(&self.renderer);
         let kept = self.park(false);
         if kept.is_none() {
             drop(self.leave_tab(false));
@@ -2152,7 +2168,12 @@ impl App {
             return self.close_tab();
         }
         let before = self.tabs.len();
-        self.tabs.close_behind(at);
+        if self.tabs.close_behind(at) {
+            for closed in self.tabs.closed_mut() {
+                closed.tab = None;
+            }
+            self.storage.sweep(&self.renderer);
+        }
         // A closed tab keeps no page.
         self.let_go_closed();
         self.tabs_counted(before);
@@ -2490,7 +2511,7 @@ impl App {
             let renderer = self.renderer.try_clone().ok()?;
             let tally = Tally::new(budget).ok()?;
             let sheets = Sheets {
-                script: self.script,
+                script: None,
                 fetcher: Arc::clone(&self.fetcher),
                 cookies: self.cookies.try_clone().ok()?,
                 blocking: self.blocking.try_clone().ok()?,
@@ -2521,6 +2542,9 @@ impl App {
             refused(self, url, fragment, top, posted);
             return;
         };
+        if self.script && sheets.held.is_none() && !source && encoding.is_none() {
+            sheets.script = self.storage.grant(self.renderer.budget(), &mut self.tab);
+        }
         let (send, answer) = mpsc::channel();
         let (asked, room) = mpsc::channel();
         let (released, given) = mpsc::channel();
@@ -5855,6 +5879,8 @@ impl App {
         self.evict_kept(usize::MAX);
         let before = self.tabs.len();
         self.tabs.close_others(drop);
+        self.tab = None;
+        self.storage.change_mode(self.private, &self.renderer);
         self.tabs_counted(before);
         self.let_suggestions_go();
         self.show_title();
@@ -5863,9 +5889,9 @@ impl App {
         self.redraw = true;
     }
 
-    /// Forgets every cookie the session keeps (DESIGN.md §6, "Cookies"),
-    /// and says how many went.
+    /// Forget cookies and Web Storage in both modes (DESIGN.md §6).
     fn forget_cookies(&mut self, admission: td_alloc::Alloc) {
+        self.storage.clear(&self.renderer);
         let mut forgot = self.cookies.forget();
         // In a private window, the window's own jar and its profile too.
         if let Some(own) = &self.cookies_aside {
@@ -5876,6 +5902,13 @@ impl App {
         self.message = match forgot.cookies {
             _ if forgot.profile == Forgetting::Refused => Some(Cow::Borrowed(FORGOT_IN_MEMORY)),
             _ if forgot.profile == Forgetting::Owed => Some(Cow::Borrowed(FORGOT_NOT_REWRITTEN)),
+            0 if self.script => Some(Cow::Borrowed("forgot Web Storage")),
+            1 if self.script => Some(Cow::Borrowed("forgot 1 cookie and Web Storage")),
+            many if self.script => Some(status_message(
+                &admission,
+                format_args!("forgot {many} cookies and Web Storage"),
+                "forgot every cookie and Web Storage",
+            )),
             0 => Some(Cow::Borrowed("no cookies to forget")),
             1 => Some(Cow::Borrowed("forgot 1 cookie")),
             many => Some(status_message(
@@ -6465,7 +6498,7 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
         "the page's main text alone, or the page again",
     ),
     ("Ctrl+Shift+E", "the encoding the page is decoded in"),
-    ("Ctrl+Shift+Delete", "forget every cookie"),
+    ("Ctrl+Shift+Delete", "forget every cookie and Web Storage"),
     ("Ctrl+H", "the history"),
     ("Ctrl+D", "bookmark the page, or let its bookmark go"),
     ("Ctrl+Shift+D", "file the page's bookmark in a folder"),
@@ -7110,6 +7143,7 @@ fn run_window(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
     mod scripts;
+    mod storage;
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
 
@@ -10177,7 +10211,7 @@ mod tests {
         });
         let app = app_over(fetcher.clone());
         let mut sheets = Sheets {
-            script: false,
+            script: None,
             fetcher,
             cookies: app.cookies.try_clone().unwrap(),
             blocking: app.blocking.try_clone().unwrap(),

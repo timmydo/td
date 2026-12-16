@@ -175,7 +175,7 @@ pub const BINDINGS: &[Binding] = &[
         name: "forget-cookies",
         chord: Some("C-S-Delete"),
         arguments: "",
-        help: "Forget every cookie the session keeps; the status row says how many.",
+        help: "Forget cookies and Web Storage. The status row shows how many cookies were forgotten.",
     },
     Binding {
         name: "history",

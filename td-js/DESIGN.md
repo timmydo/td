@@ -1903,8 +1903,9 @@ when it is made so no longer, as its private cookie jar is
 The in-memory backend and bindings are available to a host granting
 the document its origin, tab and ordinary or private backend
 (td-js-web/DESIGN.md, "Web Storage"). They copy raw UTF-16 through
-the binding, independent of the DOM's UTF-8 conversion. The current
-browser host grants no storage.
+the binding, independent of the DOM's UTF-8 conversion. The browser
+grants storage only under `--script`, using the final document
+origin (td-web/DESIGN.md §6, "Storage").
 
 ### Fetch
 

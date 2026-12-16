@@ -12,11 +12,14 @@ use std::sync::{
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use td_html::{document::NodeId, html5::MAX_TREE_BYTES};
 use td_js::{EngineOptions, Host, StrView};
-use td_js_web::Session;
+use td_js_web::{Session, StoredSession};
 use td_page::{
     pipeline,
     tree::{Source, Tree},
 };
+
+pub mod storage;
+pub use storage::Grant;
 
 const SCRIPT: usize = 32 << 20;
 const DEADLINE_MS: u64 = 2_000;
@@ -64,9 +67,14 @@ impl Host for Clock<'_> {
     }
 }
 
-type Live = BudgetShared<Mutex<Session>>;
+pub type Live = BudgetShared<Mutex<Running>>;
 
-fn snapshot(session: &mut Session, page: &Budget) -> Option<BudgetShared<Tree>> {
+pub struct Running {
+    grant: Grant,
+    session: StoredSession,
+}
+
+fn snapshot(session: &mut StoredSession, page: &Budget) -> Option<BudgetShared<Tree>> {
     let budget = page
         .child(MAX_TREE_BYTES.saturating_add(Budget::metadata_bytes()))
         .ok()?;
@@ -87,16 +95,20 @@ pub(super) fn prepare(
     page: &Budget,
     stopped: &AtomicBool,
     external: bool,
-) -> Option<td_js_web::Prepared> {
+    grant: &Grant,
+) -> Option<(td_js_web::Prepared, Grant)> {
     let budget = page.child(SCRIPT).ok()?;
     let mut host = Clock::new(Instant::now(), stopped);
-    Session::prepare_classics(markup, &budget, &mut host, external).ok()?
+    let prepared = Session::prepare_classics(markup, &budget, &mut host, external).ok()??;
+    Some((prepared, grant.try_clone()?))
 }
 
 pub(super) fn start(
     prepared: td_js_web::Prepared,
     page: &Budget,
     stopped: &AtomicBool,
+    grant: Grant,
+    origin: &str,
 ) -> Option<(Script, BudgetShared<Tree>)> {
     let budget = prepared.budget().try_clone().ok()?;
     let options = EngineOptions {
@@ -107,10 +119,14 @@ pub(super) fn start(
     };
     let epoch = Instant::now();
     let mut host = Clock::new(epoch, stopped);
-    let mut session = prepared.start(options, &mut host).ok()?;
+    let mut session = grant.with(|storage, tab| {
+        storage
+            .start(origin, tab, prepared, options, &mut host)
+            .ok()?
+    })?;
     let tree = snapshot(&mut session, page)?;
     let next = session.next_timer_ms();
-    let live = BudgetShared::new(&budget, Mutex::new(session)).ok()?;
+    let live = BudgetShared::new(&budget, Mutex::new(Running { grant, session })).ok()?;
     Some((
         Script {
             live: Some(live),
@@ -229,19 +245,20 @@ impl Script {
 
 impl Task {
     fn execute(&self) -> Option<Update> {
-        let mut session = self.live.lock().ok()?;
+        let mut live = self.live.lock().ok()?;
+        let Running { grant, session } = &mut *live;
         let stopped = &self.pending.cancel;
         let mut host = Clock::new(self.epoch, stopped);
         if host.cancelled() {
             return None;
         }
-        let prevented = match self.event {
-            Event::Click(target) => session.click(&mut host, target).ok()?,
-            Event::Timer => {
-                session.run_due_timer(&mut host).ok()?;
-                false
-            }
-        };
+        let prevented = grant.with(|storage, _| match self.event {
+            Event::Click(target) => session.click(storage, &mut host, target).ok(),
+            Event::Timer => session
+                .run_due_timer(storage, &mut host)
+                .ok()
+                .map(|_| false),
+        })?;
         let next = session.next_timer_ms();
         if !session.dirty() {
             return Some(Update {
@@ -250,8 +267,8 @@ impl Task {
                 next,
             });
         }
-        let tree = snapshot(&mut session, &self.page)?;
-        drop(session);
+        let tree = snapshot(session, &self.page)?;
+        drop(live);
         let mut measure = measure_for(self.fonts.as_ref().as_ref(), self.want, &self.page);
         let mut page = pipeline::styled_page(
             tree,

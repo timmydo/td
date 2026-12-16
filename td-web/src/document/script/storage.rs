@@ -1,0 +1,197 @@
+//! Only the renderer takes the backend lock. The window revokes a tab
+//! or requests a clear even while a page's task is running.
+use super::{AtomicBool, Budget, BudgetShared, Mutex, Ordering, Renderer};
+use crate::{document::Dropped, tabs::MAX_TABS};
+use td_js_web::Storage;
+
+const STORAGE: usize = 16 << 20;
+
+#[derive(Default)]
+pub struct Window {
+    active: Option<BudgetShared<Backend>>,
+    aside: Option<BudgetShared<Backend>>,
+}
+
+/// A tab's lifetime spans all of its pages, including time parked.
+/// Closing a tab revokes all its grants even if a render job still runs.
+pub struct Tab(BudgetShared<AtomicBool>);
+impl Drop for Tab {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub struct Grant {
+    tab: BudgetShared<AtomicBool>,
+    backend: BudgetShared<Backend>,
+}
+
+pub struct Backend {
+    clear: AtomicBool,
+    data: Mutex<Data>,
+}
+
+struct Data {
+    storage: Storage,
+    tabs: [Option<BudgetShared<AtomicBool>>; MAX_TABS],
+}
+
+impl Window {
+    pub fn grant(&mut self, root: &Budget, tab: &mut Option<Tab>) -> Option<Grant> {
+        if self.active.is_none() {
+            let b = root.child(STORAGE).ok()?;
+            let storage = Storage::new(&b).ok()?;
+            self.active = Some(
+                BudgetShared::new(
+                    &b,
+                    Backend {
+                        clear: AtomicBool::new(false),
+                        data: Mutex::new(Data {
+                            storage,
+                            tabs: std::array::from_fn(|_| None),
+                        }),
+                    },
+                )
+                .ok()?,
+            );
+        }
+        let backend = self.active.as_ref()?;
+        if tab.is_none() {
+            *tab = Some(Tab(BudgetShared::new(
+                backend.budget(),
+                AtomicBool::new(true),
+            )
+            .ok()?));
+        }
+        Some(Grant {
+            backend: backend.try_clone().ok()?,
+            tab: tab.as_ref()?.0.try_clone().ok()?,
+        })
+    }
+
+    /// A queued cleanup is an optimization. The next access always
+    /// applies the flags first, even if the renderer lane was full.
+    pub fn sweep(&self, renderer: &Renderer) {
+        if let Some(backend) = self.active.as_ref().and_then(|b| b.try_clone().ok()) {
+            renderer.let_go(Dropped::Storage(backend));
+        }
+    }
+
+    pub fn clear(&self, renderer: &Renderer) {
+        for backend in self.active.iter().chain(self.aside.iter()) {
+            backend.clear.store(true, Ordering::Release);
+            if let Ok(handle) = backend.try_clone() {
+                renderer.let_go(Dropped::Storage(handle));
+            }
+        }
+    }
+
+    /// All the window's tabs have been closed before changing mode.
+    pub fn change_mode(&mut self, private: bool, renderer: &Renderer) {
+        if private {
+            self.sweep(renderer);
+            self.aside = self.active.take();
+        } else {
+            if let Some(backend) = self.active.take() {
+                backend.clear.store(true, Ordering::Release);
+                renderer.let_go(Dropped::Storage(backend));
+            }
+            self.active = self.aside.take();
+        }
+    }
+}
+
+impl Backend {
+    fn lock(&self) -> Option<std::sync::MutexGuard<'_, Data>> {
+        let mut data = self.data.lock().ok()?;
+        for i in 0..MAX_TABS {
+            let slot = data.tabs.get_mut(i)?;
+            if slot.as_ref().is_some_and(|t| !t.load(Ordering::Acquire)) {
+                *slot = None;
+                data.storage.close_tab(i as u64);
+            }
+        }
+        if self.clear.swap(false, Ordering::AcqRel) {
+            data.storage.clear();
+        }
+        Some(data)
+    }
+
+    pub fn sweep(&self) {
+        drop(self.lock());
+    }
+}
+
+impl Grant {
+    pub(super) fn try_clone(&self) -> Option<Self> {
+        Some(Self {
+            tab: self.tab.try_clone().ok()?,
+            backend: self.backend.try_clone().ok()?,
+        })
+    }
+
+    pub(super) fn with<T>(&self, run: impl FnOnce(&mut Storage, u64) -> Option<T>) -> Option<T> {
+        let mut data = self.backend.lock()?;
+        if !self.tab.load(Ordering::Acquire) {
+            return None;
+        }
+        let index = match data.tabs.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|t| BudgetShared::ptr_eq(t, &self.tab))
+        }) {
+            Some(i) => i,
+            None => {
+                let i = data.tabs.iter().position(Option::is_none)?;
+                *data.tabs.get_mut(i)? = Some(self.tab.try_clone().ok()?);
+                i
+            }
+        };
+        run(&mut data.storage, index as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn full_backend_falls_back_to_the_original_document() {
+        let root = Budget::new(64 << 20).unwrap();
+        let mut window = Window::default();
+        let mut tab = None;
+        let grant = window.grant(&root, &mut tab).unwrap();
+        let b = grant.backend.budget();
+        let _held = b.charge(b.limit() - b.used()).unwrap();
+        let doc = crate::document::Document::from_reply(
+            td_url::Url::parse("https://example.org/page").unwrap(),
+            200,
+            (Some("text/html"), None, false, Some(&grant)),
+            b"<title>before</title><script>localStorage.x='new'</script>".to_vec(),
+            crate::made::WANT,
+            None,
+            &AtomicBool::new(false),
+            &root,
+            None,
+            None,
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+        assert!(doc.script.is_none());
+        assert_eq!(doc.title.as_deref(), Some("before"));
+    }
+
+    #[test]
+    fn a_stale_navigation_cannot_reclaim_a_reused_slot() {
+        let root = Budget::new(32 << 20).unwrap();
+        let mut window = Window::default();
+        let mut tab = None;
+        let stale = window.grant(&root, &mut tab).unwrap();
+        assert_eq!(stale.with(|_, id| Some(id)), Some(0));
+        tab = None;
+        let live = window.grant(&root, &mut tab).unwrap();
+        assert_eq!(live.with(|_, id| Some(id)), Some(0));
+        assert_eq!(stale.with(|_, id| Some(id)), None);
+    }
+}

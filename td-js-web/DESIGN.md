@@ -171,8 +171,8 @@ identity. `close_tab` revokes the tab's tokens across origins and
 forgets its session data before the id can be reused. Local data
 survives. A revoked grant or substituted backend stops the session.
 `clear` forgets all data and keeps grants valid for live pages. The
-browser's clear-data operation must clear each backend with its cookies
-when it enables these grants.
+browser's clear-data operation clears each backend with its cookies
+under `--script` (td-web/DESIGN.md §6, "Storage").
 
 A private setup closure gives each area a stable Storage object. It
 supports length, key, getItem, setItem, removeItem, clear and named

@@ -1081,13 +1081,36 @@ bytes td-web writes are zeroed on its stack once
 written, behind `black_box` so the stores stand; td-kv's own copies are
 not.
 
-**Storage.** To come with script (td-js/DESIGN.md, "Storage"): a
-page's `sessionStorage`, per tab and origin in memory, and its
-`localStorage`, per origin and kept for the run alone at first, later
-in the profile under a share of its own. `Ctrl+Shift+Delete` forgets
-every origin's storage with the cookies, and a private window's storage
-is its own, empty when it begins and let go when it ends, as its jar
-is.
+**Storage.** With `--script` the window grants admitted documents
+Web Storage (td-js-web/DESIGN.md, "Web Storage"). The origin is the
+final reply URL's origin. Neither the document base nor the URL that
+started a redirect determines it. `localStorage` lasts the run and
+is shared across the window's tabs by origin. `sessionStorage` is per
+tab and origin, retained on reload, navigation and parking even when
+the page gives way. Closing a tab revokes its grants. Opening a closed
+tab again starts with empty session storage. Nothing reaches the
+profile.
+
+Changing mode closes every tab for storage too. Entering private mode
+sets aside the ordinary backend and starts a fresh one. Leaving drops
+the private one and restores the ordinary local data.
+`Ctrl+Shift+Delete` forgets every origin's storage with the cookies,
+including the ordinary backend set aside while private.
+
+Each backend is created on demand under a 16 MiB child of `PAGES`
+(§10, "Memory"), including its table capacity and the window's tab
+tokens. Each origin has at most 5 MiB of UTF-16 keys and values across
+its local and session areas together. The budget also holds the old
+and new values during replacement. A storage refusal at script startup
+takes the ordinary script-off fallback.
+
+Only the render thread takes the backend lock. The window marks the
+tab closed or the backend due for clearing atomically and posts a
+cleanup on the render lane. The renderer also checks for both before
+every new grant or task. A task already running can finish before the
+clear. A closed tab cannot start another task. Old jobs keep their
+tab's identity alive, so reuse of a renderer slot or a position on the
+strip cannot give them a new tab's data.
 
 **History.** The profile's `history` table (`history.rs`) keeps each
 page visited: its URL (origin, path and query, no fragment, at most
@@ -1133,7 +1156,8 @@ has none to open again, so nothing of one mode is shown, stepped back
 to, sent again or recorded in the other, and every tab's fetches take
 the jar of the mode it was opened in. `Ctrl+Shift+Delete` in a private window forgets both jars, the
 private one and the window's own kept aside, and the profile's cookies
-with them. The window's title ends ` - td-web (private)` while it is. A
+with them. It also clears both Web Storage backends. The window's
+title ends ` - td-web (private)` while it is. A
 window started private opens no profile at all, reads nothing of it and
 takes none of its lock, and stays private: `Ctrl+Shift+P` there says
 so. A save into Downloads (§5, "Saving") is the person's own file and
@@ -1338,7 +1362,7 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Ctrl+U` | the page's source as text in a new tab, as the page holds it ("Source") |
 | `Ctrl+Alt+R` | the page's main text alone in its place, or the page again as it was left ("Reader view") |
 | `Ctrl+Shift+E` | the encoding row: a label typed and `Enter` decode the page in that encoding, an empty one in its own (§5, "Encodings") |
-| `Ctrl+Shift+Delete` | forget every cookie, the profile's and, in a private window, both jars' (§6, "Cookies", "Private windows") |
+| `Ctrl+Shift+Delete` | forget cookies and Web Storage, including both sets in a private window (§6, "Cookies", "Storage", "Private windows") |
 | `Ctrl+H` | the history page (§6, "Pages of td-web's own") |
 | `Ctrl+D` | bookmark the page shown, or let its bookmark go (§6, "Bookmarks") |
 | `Ctrl+Shift+D` | the folder row: file the page's bookmark in a folder, `Enter` to file, `Escape` to leave it |
@@ -1905,9 +1929,9 @@ A scripting session, including its live document, has a 32 MiB
 child of the page budget inside `PAGES`. Each snapshot has a fresh
 tree term. The host uses UTC, millisecond clocks and separate keyed
 hashes for engine keys and random words. It disables compilation of
-strings, printing and every host binding beyond td-js-web's DOM and
-events. There is no script access to cookies, form edits, files,
-storage, network, navigation, windows or clipboard. On a scripted
+strings and printing. The window grants storage (§6) alongside DOM
+and events. There is no script access to cookies, form edits, files,
+network, navigation, windows or clipboard. On a scripted
 page only embedded styles apply. Even after stopping script, the page
 requests no sheets, fonts or pictures.
 
@@ -2138,7 +2162,8 @@ shared font data handle, each relayout's cancel flag and answer slot,
 the paint order's scratch (4.5 MiB taken at the first paint, grown to
 at most 18 MiB by a paint that fills it, "Painting" below) and the
 window's measure caches, a few MiB in all and about 20 once that
-scratch is grown, the history's POST bodies, at most 1 MiB each for
+scratch is grown, Web Storage under `--script` (§6), the history's
+POST bodies, at most 1 MiB each for
 101 entries a tab (State), every tab's together held within the
 window's budget they are charged to, the page's chosen files, at most
 24 MiB (the table's row, outside the four terms), a multipart body's
