@@ -89,3 +89,19 @@ fn adapter_protocol() {
     );
     assert_eq!(host.out, "0 0 0\ntrue [Symbol.asyncIterator]\nnext 1\n1\nnext 0\nfalse\n7\nclose 0\nTypeError\nthrow 1\nclose 0\n9\n3\n");
 }
+
+#[test]
+fn from_async_builds_in_sequence() {
+    super::run::cases(&[
+        ("let a=[1,Promise.resolve(3)]; Array.fromAsync(a,async function(v,k){print(v,k,this.n);return v+this.n},{n:1}).then(print);print('sync')",
+         "sync\n1 0 1\n3 1 1\n2,4\n"),
+        ("let input={get 0(){print('first');return Promise.resolve(7)},get 1(){print('second');return 9},length:2};function C(n){print(n)};Array.fromAsync.call(C,input,x=>{print(x);return x*2}).then(a=>print(a instanceof C,a[0],a[1],a.length));print('sync')",
+         "2\nfirst\nsync\n7\nsecond\n9\ntrue 14 18 2\n"),
+        ("let p=Promise.resolve(5);let it={[Symbol.asyncIterator](){return this},i:0,next(){return {value:p,done:this.i++>0}}};Array.fromAsync(it).then(a=>print(a[0]===p))",
+         "true\n"),
+        ("let it={[Symbol.asyncIterator](){return this},next(){return {value:1}},async return(){await 1;print('close');throw 99}};Array.fromAsync(it,async ()=>{throw 42}).catch(print)",
+         "close\n42\n"),
+        ("let it={[Symbol.iterator](){return this},next(){return {value:Promise.reject(23)}},return(){print('closed');return {}}};Array.fromAsync(it).catch(print)",
+         "closed\n23\n"),
+    ]);
+}

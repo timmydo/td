@@ -433,6 +433,12 @@ impl Heap {
                 }
                 return Ok(());
             }
+            Class::AsyncArray(state) => {
+                for value in state.edges() {
+                    self.mark_value(value)?;
+                }
+                return Ok(());
+            }
             Class::IteratorHelper(helper) => {
                 if let Some(helper) = *helper {
                     for value in helper.edges() {

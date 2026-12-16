@@ -510,6 +510,7 @@ const STATIC_METHODS: &[(&str, &str, Native)] = &[
     ("String", "fromCodePoint", Native::StringFromCodePoint),
     ("String", "raw", Native::StringRaw),
     ("Array", "from", Native::ArrayFrom),
+    ("Array", "fromAsync", Native::ArrayFromAsync),
     ("Array", "isArray", Native::ArrayIsArray),
     ("Array", "of", Native::ArrayOf),
     ("Object", "assign", Native::ObjectAssign),

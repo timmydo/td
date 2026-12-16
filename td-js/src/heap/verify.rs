@@ -356,6 +356,10 @@ impl Heap {
                 next,
             } => {
                 let valid_owner = match reaction {
+                    Reaction::RejectAfterClose { target, .. } => promise(target),
+                    Reaction::ArrayFromAsync { target, state, .. } => {
+                        promise(target) && matches!(class(state), Some(Class::AsyncArray(_)))
+                    }
                     Reaction::AsyncFromSync {
                         target,
                         done,
@@ -625,6 +629,16 @@ impl Heap {
             Class::Accessor { get, set } => {
                 self.live_value(*get, "getter", index)?;
                 self.live_value(*set, "setter", index)?;
+            }
+            Class::AsyncArray(state) => {
+                if state.index > state.length.unwrap_or((1 << 53) - 1)
+                    || state.output.object().is_none()
+                {
+                    return fail("invalid async array state", index);
+                }
+                for v in state.edges() {
+                    self.live_value(v, "async array", index)?;
+                }
             }
             Class::IteratorHelper(helper) => {
                 if let Some(helper) = helper {

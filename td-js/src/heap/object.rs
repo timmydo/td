@@ -200,6 +200,7 @@ pub enum Class {
     IteratorWrapper(super::iterator::Record),
     /// Completion releases every edge retained by the helper.
     IteratorHelper(Option<super::iterator::Helper>),
+    AsyncArray(super::iterator::AsyncArray),
     /// Iterator closure (§23.1.5.1, §22.1.5). A completed iterator
     /// releases its source by resetting it to undefined.
     Iterator {
@@ -603,6 +604,14 @@ impl Heap {
                 }
             }
             Class::Arguments { env: Some(e), .. } => *first = Edge::Env(*e),
+            Class::AsyncArray(state) => {
+                let [source, next, out, mapper, receiver] = state.edges();
+                *first = Edge::Value(source);
+                *second = Edge::Value(next);
+                *home_pin = Edge::Value(out);
+                *fields_pin = Edge::Value(mapper);
+                *key_pin = Edge::Value(receiver);
+            }
             Class::IteratorHelper(Some(helper)) => {
                 let [source, next, f, inner, inner_next] = helper.edges();
                 *first = Edge::Value(source);

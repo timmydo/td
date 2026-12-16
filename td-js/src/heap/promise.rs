@@ -5,7 +5,23 @@ use crate::interp::Native;
 use crate::value::{ObjRef, Value};
 
 #[derive(Clone, Copy)]
+pub(crate) enum ArrayStep {
+    Next,
+    Item,
+    Mapped,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum Reaction {
+    RejectAfterClose {
+        target: ObjRef,
+        reason: Value,
+    },
+    ArrayFromAsync {
+        target: ObjRef,
+        state: ObjRef,
+        step: ArrayStep,
+    },
     Await(ObjRef),
     Module(ObjRef),
     Imported {
@@ -97,6 +113,10 @@ impl Record {
                 next,
             } => {
                 let [a, b, c, d] = match reaction {
+                    Reaction::ArrayFromAsync { target, state, .. } => {
+                        [target.into(), state.into(), u, u]
+                    }
+                    Reaction::RejectAfterClose { target, reason } => [target.into(), reason, u, u],
                     Reaction::Imported { target, namespace } => {
                         [target.into(), namespace.into(), u, u]
                     }

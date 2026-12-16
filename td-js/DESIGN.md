@@ -1107,12 +1107,17 @@ As built:
   `asUintN`, `asIntN`, `valueOf`, radix `toString` and en-US
   `toLocaleString`. JSON serialization consults `toJSON` even on a
   primitive BigInt and rejects any BigInt remaining after replacement.
-- **Array** (§23.1): the constructor, `isArray`, `of`, `from`, the
+- **Array** (§23.1): the constructor, `isArray`, `of`, `from`, `fromAsync`, the
   species accessor, unscopables and all
   prototype methods. Generic operations take lengths up to 2⁵³ − 1.
   Sorting collects into rooted registers before a stable bottom-up
   merge. Flattening uses an explicit stack bounded by `MAX_FRAMES`.
   A recursive join of an active receiver contributes an empty string.
+  `fromAsync` awaits one step or array-like item at a time, using
+  the async-from-sync adapter for synchronous iterators. A traced
+  builder retains the output, mapper, receiver and input across jobs.
+  A mapper or write failure awaits iterator closure before rejecting
+  with the original reason. Abandoning a job abandons its output.
 - **Synchronous iteration** (§7.4, §22.1.5, §23.1.5, §27.1): array
   `keys`, `values` and `entries`, with `values` the iterator method on
   arrays and arguments objects. String iterators yield one code point

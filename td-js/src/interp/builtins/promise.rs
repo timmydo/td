@@ -89,9 +89,10 @@ impl Engine {
     fn abandon_output(&mut self, reaction: Reaction) -> X<()> {
         match reaction {
             Reaction::Module(wait) => self.abort_module(wait)?,
-            Reaction::Imported { target, .. } | Reaction::AsyncFromSync { target, .. } => {
-                self.abandon_promise(target)?
-            }
+            Reaction::Imported { target, .. }
+            | Reaction::AsyncFromSync { target, .. }
+            | Reaction::RejectAfterClose { target, .. }
+            | Reaction::ArrayFromAsync { target, .. } => self.abandon_promise(target)?,
             Reaction::Then {
                 intrinsic,
                 yes,
@@ -160,6 +161,21 @@ impl Engine {
             self.charge(h, super::super::FUEL_CALL as u32)?;
             let (promise, reaction) = self.pop_job(job)?;
             let r = match reaction {
+                Reaction::RejectAfterClose { target, reason } => self.rooted(|e| {
+                    e.tpush(job.into())?;
+                    e.reject_promise(h, target, reason)
+                }),
+                Reaction::ArrayFromAsync {
+                    target,
+                    state,
+                    step,
+                } => self.rooted(|e| {
+                    e.tpush(job.into())?;
+                    let Record::Settled { value, rejected } = e.promise_record(promise)? else {
+                        return Err(fault());
+                    };
+                    e.resume_array(h, target, state, step, value, rejected)
+                }),
                 Reaction::AsyncFromSync {
                     target,
                     done,

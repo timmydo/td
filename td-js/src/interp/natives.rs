@@ -158,6 +158,7 @@ natives! {
     ArrayUnshift = "unshift", 1, false;
     ArrayWith = "with", 2, false;
     ArrayFrom = "from", 1, false;
+    ArrayFromAsync = "fromAsync", 1, false;
     ArrayIsArray = "isArray", 1, false;
     ArrayOf = "of", 0, false;
     WeakRefCtor = "WeakRef", 1, true;
@@ -852,6 +853,7 @@ impl Engine {
             | N::ArrayUnshift
             | N::ArrayWith
             | N::ArrayFrom
+            | N::ArrayFromAsync
             | N::ArrayIsArray
             | N::ArrayOf
             | N::ArrayCtor

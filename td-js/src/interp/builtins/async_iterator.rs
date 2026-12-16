@@ -14,6 +14,15 @@ impl Engine {
             return self.iterator_record(h, src, f);
         }
         let f = self.iterator_method(h, src)?;
+        self.adapt_iterator(h, src, f)
+    }
+
+    pub(super) fn adapt_iterator(
+        &mut self,
+        h: &mut dyn Host,
+        src: Value,
+        f: Value,
+    ) -> X<(Value, Value)> {
         let (it, next) = self.iterator_record(h, src, f)?;
         let adapter = self.heap.alloc_class(
             Some(self.intr_obj(I::AsyncFromSyncIteratorProto)?),

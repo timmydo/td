@@ -7,6 +7,30 @@ pub(crate) struct Record {
     pub next: Value,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AsyncArray {
+    pub source: ObjRef,
+    pub next: Value,
+    pub output: Value,
+    pub mapper: Value,
+    pub receiver: Value,
+    pub index: u64,
+    /// Array-likes have a fixed length. Iterators run until done.
+    pub length: Option<u64>,
+}
+
+impl AsyncArray {
+    pub(crate) fn edges(self) -> [Value; 5] {
+        [
+            self.source.into(),
+            self.next,
+            self.output,
+            self.mapper,
+            self.receiver,
+        ]
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum State {
     Start,

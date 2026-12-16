@@ -1,4 +1,5 @@
 //! Array exotic objects and generic array-like methods (§23.1).
+mod from_async;
 use super::super::natives::{Args, Native as N};
 use super::super::props::Key;
 use super::super::{fault, Engine, ErrorKind, Host, Piece, I, X};
@@ -186,6 +187,9 @@ impl Engine {
         use N::*;
         let x = self.arg(a, 0)?;
         let y = self.arg(a, 1)?;
+        if n == ArrayFromAsync {
+            return self.array_from_async(h, a);
+        }
         if n == ArraySpecies {
             return Ok(a.this);
         }
