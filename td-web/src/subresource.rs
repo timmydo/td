@@ -698,6 +698,7 @@ mod tests {
         Loaded {
             url: Url::parse("https://example.org/a.css").unwrap(),
             fragment: None,
+            inherit_fragment: false,
             reply: Reply {
                 status,
                 headers: kind

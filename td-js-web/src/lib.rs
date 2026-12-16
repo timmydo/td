@@ -27,6 +27,7 @@ mod storage;
 mod url;
 pub use session::{ImportRequest, Prepared, Session};
 pub use storage::{Storage, StoredSession};
+pub use url::escaped_fragment;
 #[cfg(test)]
 mod tests;
 

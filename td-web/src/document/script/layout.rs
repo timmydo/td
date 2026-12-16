@@ -179,6 +179,13 @@ fn viewport(
 }
 
 impl PageHost for Clock<'_> {
+    fn has_history(&self) -> bool {
+        self.history
+    }
+    fn initial_fragment(&self) -> Option<&str> {
+        self.fragment
+    }
+
     fn has_computed_style(&self) -> bool {
         self.has_geometry()
     }

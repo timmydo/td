@@ -2114,12 +2114,44 @@ at 32 and 1024 rows. The times include polling the browser worker
 with a thread yield between polls and no artificial sleep.
 They exclude window construction, real network service and painting.
 
-Scripts can read the final fetched address after redirects through
-document.URL, document.documentURI and the shared window and document
-location. The address includes the query and omits the fragment.
-The referrer is empty. Location is read-only and cannot navigate.
-Node.baseURI follows the live link base below. See td-js-web/DESIGN.md,
-"Document address and link base".
+**Same-document history.** A scripted GET document starts with the
+address after redirects and its final fragment, within td-url's
+2,048-byte limit. Even with scripting off, a redirect to a different
+origin drops any inherited fragment before it can enter the new
+origin's history. A fragment named by that redirect belongs to the
+destination. The live session owns up to 64 entries and their
+state objects. Script can change the address within this origin
+with pushState or replaceState, follow a fragment via location.hash
+and traverse this list. It cannot traverse the tab's other pages.
+Any navigation begun as a POST stays outside this grant. It retains
+its original address and the usual rules for sending a form again.
+
+The renderer passes the current address, entry number, revisions and
+step counts to the window after each task, even without a DOM edit.
+The window checks the original origin. Back and Forward step here
+first, leaving reader view or cancelling a pending navigation when
+needed. A task already running may finish before the step. One slot
+holds the latest step or fragment and supersedes an old default
+action. The window drops a queued fragment if its base URL changed.
+It uses td-js-web's escaped_fragment to compare names and enforce
+the byte limit on the complete address. A render task delivers
+the resulting events. A
+new push clears forward history. A followed same-document fragment
+scrolls to its target. Address changes via state alone do not scroll.
+The window remembers the last 64 scroll positions by entry number and
+restores an anchor where it survives. Positions and current address
+use the page budget. Leaving a document retains only the current
+entry as an ordinary GET. A parked tab keeping its page also keeps
+its live list.
+
+The address row, link resolution, copying and bookmarking use the
+current entry. An address edit in progress stays in the row until
+the person finishes it. A change of address cannot redirect the
+default action of a pending link click. document.URL,
+document.documentURI, location and Node.baseURI follow the live
+address (td-js-web/DESIGN.md). The referrer is empty. The profile
+visit, form submission, cookie grant and resource requests still
+use the original fetched document. A local traversal makes no visit.
 
 Only an admitted HTTPS page whose policy permits same-origin
 connections gets `fetch`. Its references resolve
@@ -4112,8 +4144,10 @@ being its first. td-web draws the focused link itself (below,
 nothing and neither the pointer nor the focus costs a cascade; a page
 that shows a menu or a focus ring by them shows neither. A URL's
 `#fragment` scrolls to the element whose `id` it names, else to an `a`
-whose `name` it names, td-html's tree keeping both, or, when that lays
-nothing, to the next fragment after it in tree order; else to the top.
+whose `name` it names, td-html's tree keeping both. If neither matches,
+try again after percent-decoding a valid UTF-8 name. If the target lays
+nothing, scroll to the next fragment in tree order. If none applies,
+scroll to the top.
 The title is the first `title` element's text, its spaces collapsed,
 at most `MAX_TITLE` characters.
 

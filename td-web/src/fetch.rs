@@ -181,11 +181,13 @@ fn reply_of(
 
 /// A document as it arrived: the URL that answered, after redirects, and
 /// the fragment the last redirect named, which wins over the one the
-/// navigation named (WHATWG's fetch).
+/// navigation named unless a cross-origin hop has since dropped it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Loaded {
     pub url: Url,
     pub fragment: Option<String>,
+    /// Whether the initial fragment can be kept if no hop named one.
+    pub inherit_fragment: bool,
     pub reply: Reply,
     /// A subresource asked as foreign, or with a hop off its page's site:
     /// what it imports is foreign too. Never a navigation.
@@ -223,6 +225,7 @@ pub fn navigate(
 ) -> Result<Loaded, String> {
     let mut url = url;
     let mut fragment = None;
+    let mut inherit_fragment = true;
     let mut public = post.is_some_and(|p| p.public);
     let mut context = context;
     let mut post = post.map(|p| Body {
@@ -271,6 +274,7 @@ pub fn navigate(
                 return Ok(Loaded {
                     url,
                     fragment,
+                    inherit_fragment,
                     reply,
                     off_site: false,
                     posted: post.map(|_| Resent { context, public }),
@@ -295,6 +299,12 @@ pub fn navigate(
                 url: next,
                 fragment: named,
             }) => {
+                // A later reload may expose this address to a script even
+                // when scripting is disabled on the first visit.
+                if next.origin() != url.origin() {
+                    inherit_fragment = false;
+                    fragment = None;
+                }
                 if named.is_some() {
                     fragment = named;
                 }
@@ -483,6 +493,7 @@ pub fn subresource_get(
                     Loaded {
                         url,
                         fragment: None,
+                        inherit_fragment: false,
                         reply,
                         off_site: !on_site,
                         posted: None,

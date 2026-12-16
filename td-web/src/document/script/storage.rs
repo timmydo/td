@@ -22,6 +22,8 @@ impl Drop for Tab {
 }
 
 pub struct Grant {
+    pub(crate) history: bool,
+    pub(crate) fragment: Option<td_alloc::BudgetString>,
     pub(crate) policy: Option<td_js_web::script::Policy>,
     pub(super) cookies: crate::cookies::Shared,
     tab: BudgetShared<AtomicBool>,
@@ -71,6 +73,8 @@ impl Window {
             .ok()?));
         }
         Some(Grant {
+            history: false,
+            fragment: None,
             policy: None,
             cookies: cookies.try_clone().ok()?,
             backend: backend.try_clone().ok()?,
@@ -132,10 +136,30 @@ impl Backend {
 }
 
 impl Grant {
+    pub(crate) fn enable_history(&mut self, budget: &Budget, fragment: Option<&str>) {
+        if let Some(name) = fragment {
+            if name.len() > td_url::MAX_URL {
+                return;
+            }
+            let Ok(initial) = td_alloc::BudgetString::copy(budget, name) else {
+                return;
+            };
+            self.fragment = Some(initial);
+        }
+        self.history = true;
+    }
+
     // Preparation has applied every policy. The live session keeps
     // only its resulting permissions and the storage handles.
     pub(super) fn for_session(&self) -> Option<Self> {
         Some(Self {
+            history: self.history,
+            fragment: self
+                .fragment
+                .as_ref()
+                .map(td_alloc::BudgetString::try_clone)
+                .transpose()
+                .ok()?,
             policy: None,
             cookies: self.cookies.try_clone().ok()?,
             tab: self.tab.try_clone().ok()?,

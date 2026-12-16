@@ -770,7 +770,22 @@ struct Current {
 }
 
 impl Current {
-    fn new(doc: Document, fragment: Option<String>) -> Self {
+    fn visible_url(&self) -> Option<&Url> {
+        let fetched = self.doc.url.as_ref()?;
+        Some(
+            self.doc
+                .script
+                .as_ref()
+                .and_then(|s| s.history.as_ref())
+                .map_or(fetched, |h| &h.position.current.url),
+        )
+    }
+
+    fn new(mut doc: Document, fragment: Option<String>) -> Self {
+        let fragment = match doc.script.as_mut().and_then(|s| s.history.as_mut()) {
+            Some(history) => history.position.fragment.take(),
+            None => fragment,
+        };
         Self {
             doc,
             task: None,
@@ -1156,10 +1171,23 @@ fn arrive(
     ) {
         Ok(mut loaded) => {
             let came = Instant::now();
+            let fragment = loaded.fragment.or(if loaded.inherit_fragment {
+                fragment
+            } else {
+                None
+            });
             let script = sheets
                 .script
                 .take()
-                .and_then(|permit| permit.admit(&loaded.url, &loaded.reply, renderer.budget()));
+                .and_then(|permit| permit.admit(&loaded.url, &loaded.reply, renderer.budget()))
+                .map(|mut grant| {
+                    // Keep resubmission tied to the original entry, including
+                    // the case of a redirect after a POST.
+                    if sheets.post.is_none() && loaded.posted.is_none() {
+                        grant.enable_history(renderer.budget(), fragment.as_deref());
+                    }
+                    grant
+                });
             let content_type = loaded.reply.header("content-type").map(str::to_string);
             // Moved out, not copied: it names a saved file.
             let disposition = loaded
@@ -1223,7 +1251,7 @@ fn arrive(
             // A document with no URL, made of a failure, has no entry to
             // send again.
             doc.posted = loaded.posted.filter(|_| doc.url.is_some());
-            Some((doc, loaded.fragment.or(fragment)))
+            Some((doc, fragment))
         }
         // Stopped or overtaken: nothing is made, as for a page.
         Err(_) if gone() => None,
@@ -1669,13 +1697,19 @@ impl App {
     fn follow(&mut self, reference: Reference, by: Chooser) {
         match reference {
             Reference::Fetch { url, fragment } => {
-                let shown = self.current.doc.url.as_ref();
+                let shown = self.current.visible_url();
                 let same = shown == Some(&url);
                 if same && fragment.is_some() && self.loading.is_none() {
-                    self.stop_task();
                     // A navigation too, if within the page: what waited
                     // on the person goes.
                     self.let_pending_go();
+                    if let Some(name) = fragment.as_deref() {
+                        if self.script_fragment(name) {
+                            self.focus = Focus::Page;
+                            return;
+                        }
+                    }
+                    self.stop_task();
                     self.current.fragment = fragment;
                     self.show_fragment();
                     self.show_address();
@@ -1866,7 +1900,7 @@ impl App {
         let shown = match &self.current.held {
             Some(held) => held.held_bytes(),
             None => {
-                self.current.doc.url.as_ref().map_or(0, |url| {
+                self.current.visible_url().map_or(0, |url| {
                     url.origin().len() + url.path_and_query().len() + url.destination.host.len()
                 }) + self.current.fragment.as_ref().map_or(0, String::len)
             }
@@ -2354,9 +2388,7 @@ impl App {
                 .map_err(|_| "no reader view: no memory for it")?;
             let url = self
                 .current
-                .doc
-                .url
-                .as_ref()
+                .visible_url()
                 .and_then(|url| copy_url(budget, url));
             let body = td_alloc::copy_vec(budget, reader.as_bytes()).ok();
             url.zip(body).ok_or("no reader view: no memory for it")
@@ -2411,7 +2443,16 @@ impl App {
         };
         let target = fragment
             .as_deref()
-            .and_then(|name| laid.tree().target(name))
+            .and_then(|name| {
+                laid.tree().target(name).or_else(|| {
+                    if name.len() > td_url::MAX_URL || !name.contains('%') {
+                        return None;
+                    }
+                    let bytes =
+                        save::fragment_bytes(&self.window_budget, name.as_bytes()).ok()??;
+                    laid.tree().target(std::str::from_utf8(&bytes).ok()?)
+                })
+            })
             .and_then(|node| view::target_place(laid, node));
         match target {
             Some(place) => {
@@ -2780,7 +2821,7 @@ impl App {
     fn show_title(&mut self) {
         let private = if self.private { " (private)" } else { "" };
         let doc = &self.current.doc;
-        self.title = match (&doc.title, &doc.url) {
+        self.title = match (&doc.title, self.current.visible_url()) {
             (_, Some(url)) if doc.source => td_alloc::format_in(
                 &self.window_budget,
                 format_args!(
@@ -2811,6 +2852,27 @@ impl App {
         self.hover = None;
         self.hover_image = None;
         self.let_pending_go();
+        let start = doc
+            .script
+            .as_ref()
+            .and_then(|s| s.history.as_ref())
+            .map(|h| &h.position);
+        let state_edit = start.is_some_and(|p| {
+            p.current.revision != 0
+                && !p.current.fragment_entry
+                && p.fragment.as_deref()
+                    != fragment
+                        .as_deref()
+                        .and_then(|name| {
+                            td_js_web::escaped_fragment(name, self.renderer.budget())
+                                .ok()
+                                .flatten()
+                        })
+                        .as_deref()
+        });
+        if start.is_some_and(|p| p.current.pushes > 0) {
+            self.forward.clear();
+        }
         let old = std::mem::replace(&mut self.current, Current::new(doc, fragment));
         if beside {
             if let Some((page, _)) = self.reading.take() {
@@ -2839,6 +2901,7 @@ impl App {
                     }
                 }
             }
+            None if state_edit => {}
             None => {
                 self.show_fragment();
             }
@@ -2962,7 +3025,11 @@ impl App {
         if self.loading.is_some() {
             return;
         }
-        let base = if pictures.wanted() { self.base() } else { None };
+        let base = if pictures.wanted() {
+            self.fetched_base()
+        } else {
+            None
+        };
         let Some(pictures) = self.current.pictures.as_mut() else {
             return;
         };
@@ -3067,7 +3134,7 @@ impl App {
             return;
         }
         self.current.fonts_asked = true;
-        let base = self.base();
+        let base = self.fetched_base();
         let (Some(url), Some(base)) = (self.current.doc.url.as_ref(), base) else {
             return;
         };
@@ -3122,7 +3189,7 @@ impl App {
     /// encoding the person chose for it.
     fn entry(&self) -> Option<Entry> {
         Some(Entry {
-            url: self.current.doc.url.clone()?,
+            url: self.current.visible_url()?.clone(),
             fragment: self.current.fragment.clone(),
             top: self
                 .anchor()
@@ -3206,6 +3273,9 @@ impl App {
     /// A history step: to a POST's answer, its form sent again only once
     /// the person says so.
     fn step(&mut self, motion: Motion) {
+        if self.script_step(motion) {
+            return;
+        }
         let posted = self.stepped(motion).and_then(|entry| entry.posted.as_ref());
         if posted.is_some_and(|posted| posted.body.is_none()) {
             return self.step_to_unsent(motion);
@@ -3758,7 +3828,7 @@ impl App {
             (None, Some(held)) if self.current.doc.url.is_none() => {
                 (Some(&held.url), &held.fragment)
             }
-            (None, _) => (self.current.doc.url.as_ref(), &self.current.fragment),
+            (None, _) => (self.current.visible_url(), &self.current.fragment),
         };
         let text = match (url, fragment) {
             (Some(url), Some(fragment)) => {
@@ -4179,14 +4249,21 @@ impl App {
     /// The base links are joined against: the first `<base href>` joined
     /// against the page's URL, else that URL.
     fn base(&self) -> Option<Url> {
-        let url = self.current.doc.url.as_ref()?;
+        Some(self.join_base(self.current.visible_url()?))
+    }
+
+    fn fetched_base(&self) -> Option<Url> {
+        Some(self.join_base(self.current.doc.url.as_ref()?))
+    }
+
+    fn join_base(&self, url: &Url) -> Url {
         let base = self
             .current
             .doc
             .page()
             .and_then(|page| page.tree.base())
             .and_then(|href| url.join(href).ok());
-        Some(base.unwrap_or_else(|| url.clone()))
+        base.unwrap_or_else(|| url.clone())
     }
 
     /// Whether laid link `link` names a new browsing context: its
@@ -4905,7 +4982,7 @@ impl App {
         }
         let (Some(page), Some(base), Some(url)) = (
             self.current.doc.page(),
-            self.base(),
+            self.fetched_base(),
             self.current.doc.url.as_ref(),
         ) else {
             return;
@@ -5323,7 +5400,7 @@ impl App {
             .and_then(|link| self.link_shown(link))
         {
             OwnedText::from_pieces(memory, link.pieces(), MAX_COPY)
-        } else if let Some(url) = &self.current.doc.url {
+        } else if let Some(url) = self.current.visible_url() {
             OwnedText::from_pieces(
                 memory,
                 [url.origin(), url.path_and_query()].into_iter(),
@@ -5575,7 +5652,7 @@ impl App {
 
     /// The page shown's URL as a bookmark keeps it, into `out`.
     fn page_address<'o>(&self, out: &'o mut [u8; td_url::MAX_URL]) -> Option<&'o str> {
-        let url = self.current.doc.url.as_ref()?;
+        let url = self.current.visible_url()?;
         td_alloc::format_into(
             out,
             format_args!("{}{}", url.origin(), url.path_and_query()),
@@ -6665,7 +6742,7 @@ impl Handler for App {
             return self.flow();
         }
         if let Input::Key { chord, repeat } = input {
-            if self.script_key(chord, repeat) {
+            if self.script_key(chord, repeat) || self.queue_history_key(chord) {
                 self.redraw = true;
                 return self.flow();
             }
@@ -7257,6 +7334,7 @@ mod tests {
     mod requests;
     mod script_sites;
     mod scripts;
+    mod session_history;
     mod storage;
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;

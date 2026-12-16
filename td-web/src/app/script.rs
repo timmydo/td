@@ -13,6 +13,7 @@ pub(super) fn cancel_request(doc: &super::Document) {
     }
 }
 
+mod history;
 mod keys;
 use keys::Keys;
 
@@ -308,6 +309,9 @@ impl App {
         {
             return None;
         }
+        if script.running() && script.history.as_ref().is_some_and(|h| h.queued.is_some()) {
+            return Some(0);
+        }
         let next = script.timer_wait();
         if script.request.is_some() {
             Some(next.unwrap_or(u64::MAX).min(super::LOADING_WAIT_MS))
@@ -324,6 +328,10 @@ impl App {
         let Some(script) = doc.script.as_mut() else {
             return;
         };
+        if let Some(step) = script.history.as_mut().and_then(|h| h.queued.take()) {
+            self.run_step(step);
+            return;
+        }
         let event = if script.request.as_mut().is_some_and(|request| {
             request.ready(
                 &self.renderer,
@@ -394,6 +402,7 @@ impl App {
             return;
         };
         let Ok(Update {
+            history,
             page,
             images_changed,
             sheets_changed,
@@ -439,7 +448,15 @@ impl App {
             }
             Origin::Background(queued) => (queued.click, Some(queued.keys), queued.commit),
         };
-        let safe = page.is_none_or(|page| {
+        let move_to = history.map(|p| {
+            let top = crate::document::script::history::Scroll {
+                anchor: self.anchor(),
+                x: self.current.view.x,
+                y: self.current.view.y,
+            };
+            (p, top)
+        });
+        let mut safe = page.is_none_or(|page| {
             if images_changed {
                 self.let_go_pictures();
             }
@@ -460,6 +477,28 @@ impl App {
             }
             safe
         });
+        if let Some((position, top)) = move_to {
+            // A changed fallback base cannot redirect a pending link.
+            if click
+                .as_ref()
+                .is_some_and(|c| matches!(c.action, Action::Link(..)))
+                && self.current.visible_url() != Some(&position.current.url)
+            {
+                safe = false;
+            }
+            self.publish_history(position, top);
+        }
+        if self
+            .current
+            .doc
+            .script
+            .as_ref()
+            .and_then(|s| s.history.as_ref())
+            .is_some_and(|h| h.queued.is_some())
+        {
+            // A browser traversal supersedes queued keys and default clicks.
+            return;
+        }
         if !safe && background {
             if let Some(c) = click.as_mut() {
                 c.action = Action::Plain;

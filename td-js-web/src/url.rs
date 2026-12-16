@@ -159,22 +159,45 @@ pub(super) fn escape(
         if i % 1024 == 0 {
             check(host)?;
         }
-        if matches!(byte, b'\t' | b'\r' | b'\n') {
-            continue;
+        escape_byte(out, byte, part)?;
+    }
+    Ok(())
+}
+
+/// Escape one bounded navigation fragment the same way as location.hash.
+pub fn escaped_fragment(
+    fragment: &str,
+    budget: &td_alloc::Budget,
+) -> Result<Option<BudgetString>, td_alloc::BudgetError> {
+    if fragment.len() > td_url::MAX_URL {
+        return Ok(None);
+    }
+    let mut out = BudgetString::new(budget)?;
+    for byte in fragment.bytes() {
+        escape_byte(&mut out, byte, Part::Fragment)?;
+        if out.len() > td_url::MAX_URL {
+            return Ok(None);
         }
-        if !byte.is_ascii_graphic()
-            || matches!(byte, b'"' | b'<' | b'>')
-            || (part != Part::Query && byte == b'`')
-            || (part != Part::Fragment && byte == b'#')
-            || (part == Part::Path && byte == b'?')
-        {
-            let hex = |n: u8| char::from(if n < 10 { b'0' + n } else { b'A' + n - 10 });
-            out.try_push('%')?;
-            out.try_push(hex(byte >> 4))?;
-            out.try_push(hex(byte & 15))?;
-        } else {
-            out.try_push(char::from(byte))?;
-        }
+    }
+    Ok(Some(out))
+}
+
+fn escape_byte(out: &mut BudgetString, byte: u8, part: Part) -> Result<(), td_alloc::BudgetError> {
+    if matches!(byte, b'\t' | b'\r' | b'\n') {
+        return Ok(());
+    }
+    if !byte.is_ascii_graphic()
+        || matches!(byte, b'"' | b'<' | b'>')
+        || (part != Part::Query && byte == b'`')
+        || (part != Part::Fragment && byte == b'#')
+        || (part == Part::Path && byte == b'?')
+    {
+        let hex = |n: u8| char::from(if n < 10 { b'0' + n } else { b'A' + n - 10 });
+        out.try_push('%')?;
+        out.try_push(hex(byte >> 4))?;
+        out.try_push(hex(byte & 15))?;
+    } else {
+        out.try_push(char::from(byte))?;
     }
     Ok(())
 }

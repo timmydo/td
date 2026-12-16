@@ -28,6 +28,8 @@ use td_page::{
 
 mod layout;
 pub(super) use layout::Layout;
+pub mod history;
+use history::{History, Position};
 pub mod storage;
 pub use storage::Grant;
 
@@ -44,6 +46,8 @@ struct Clock<'a> {
     stopped: &'a AtomicBool,
     cookie: Option<cookie::Access<'a>>,
     layout: Option<Layout<'a>>,
+    history: bool,
+    fragment: Option<&'a str>,
 }
 impl<'a> Clock<'a> {
     fn new(epoch: Instant, stopped: &'a AtomicBool) -> Self {
@@ -53,6 +57,8 @@ impl<'a> Clock<'a> {
             stopped,
             cookie: None,
             layout: None,
+            history: false,
+            fragment: None,
         }
     }
 }
@@ -149,6 +155,7 @@ pub struct Script {
     epoch: Instant,
     next: Option<u64>,
     pub request: Option<Request>,
+    pub history: Option<History>,
     pub images: Option<Access>,
     pub fonts: Option<Access>,
 }
@@ -188,7 +195,7 @@ pub(super) fn start(
     mut prepared: td_js_web::Prepared,
     layout: Layout<'_>,
     stopped: &AtomicBool,
-    grant: Grant,
+    mut grant: Grant,
     url: &td_url::Url,
     encoding: Encoding,
 ) -> Option<(Script, BudgetShared<Tree>)> {
@@ -212,6 +219,8 @@ pub(super) fn start(
         .then(|| Limit::new(url, page, 16, prepared.inline_style_imports()))
         .flatten();
     host.layout = Some(layout);
+    host.history = grant.history;
+    host.fragment = grant.fragment.as_deref();
     host.cookie = Some(cookies.access(&grant.cookies));
     prepared.enable_document_cookie();
     let origin = url.origin();
@@ -224,8 +233,13 @@ pub(super) fn start(
         .ok()?
     })?;
     drop(host);
+    grant.fragment = None;
     let tree = snapshot(&mut session, page, None)?;
     let next = session.next_timer_ms();
+    let history = match session.history() {
+        Some(state) => Some(History::new(Position::capture(state, origin, page)?, page)?),
+        None => None,
+    };
     let request = Request::take(&mut session, false, encoding)?;
     let live = BudgetShared::new(
         &budget,
@@ -240,6 +254,7 @@ pub(super) fn start(
     .ok()?;
     Some((
         Script {
+            history,
             images,
             fonts,
             live: Some(live),
@@ -292,12 +307,15 @@ pub enum Event {
     Change(NodeId),
     Reset(NodeId, BudgetShared<Tree>),
     Timer,
+    Traverse(i32),
+    Fragment(BudgetString),
     Request(Request),
 }
 
 /// A task updates the window's copy of the next deadline even if
 /// nothing in the document changed.
 pub struct Update {
+    pub history: Option<Position>,
     pub page: Option<Page>,
     pub images_changed: bool,
     pub sheets_changed: bool,
@@ -338,6 +356,7 @@ impl Pending {
 
 pub struct Task {
     live: Live,
+    history: Option<BudgetShared<history::Cursor>>,
     pictures: Option<td_page::inline::Set>,
     page_fonts: Option<BudgetShared<td_page::faces::PageFonts>>,
     previous: BudgetShared<Tree>,
@@ -396,6 +415,12 @@ impl Script {
         let cancel = BudgetShared::new(&page.budget, AtomicBool::new(false)).ok()?;
         let answer = BudgetShared::new(&page.budget, Mutex::new(None)).ok()?;
         let task = Task {
+            history: self
+                .history
+                .as_ref()
+                .map(|h| h.position.current.try_clone())
+                .transpose()
+                .ok()?,
             live: self.live.as_ref()?.try_clone().ok()?,
             page_fonts: fonts
                 .and_then(crate::fonts::Fonts::fonts)
@@ -502,6 +527,14 @@ impl Task {
                 Some(false)
             }
             Event::Request(request) => request.deliver(session, storage, &mut host),
+            Event::Traverse(delta) => session
+                .traverse(storage, &mut host, *delta)
+                .ok()
+                .map(|_| false),
+            Event::Fragment(fragment) => session
+                .fragment(storage, &mut host, fragment)
+                .ok()
+                .map(|_| false),
             Event::Timer => session
                 .run_due_timer(storage, &mut host)
                 .ok()
@@ -509,6 +542,7 @@ impl Task {
         })?;
         drop(host);
         let next = session.next_timer_ms();
+        let history = Position::changed(self.history.as_deref(), session.history(), &self.page)?;
         let request = if self.take_request {
             let import_first = matches!(&self.event, Event::Request(r) if r.was_fetch());
             let request = Request::take(session, import_first, *encoding)?;
@@ -519,6 +553,7 @@ impl Task {
         };
         if !session.dirty() {
             return Some(Update {
+                history,
                 page: None,
                 images_changed: false,
                 sheets_changed: false,
@@ -582,6 +617,7 @@ impl Task {
             page.sheets = sheets;
         }
         (page.tree.source() == Source::Markup).then_some(Update {
+            history,
             page: Some(page),
             images_changed,
             sheets_changed,

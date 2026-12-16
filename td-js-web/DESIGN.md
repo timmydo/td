@@ -339,6 +339,10 @@ Host copy and conversion loops check cancellation and deadlines.
 
 ## Document address and link base
 
+The host can call `escaped_fragment` to encode a fragment with
+location.hash's byte rules. It returns no name past td-url's byte
+limit on input or output. The host checks the complete address too.
+
 `Session::prepare_scripts` and `Session::prepare_module_graph` accept
 the host's final fetched URL as the document address. Supply td-url's
 canonical HTTP(S) origin, path and query, at most 2048 bytes. An

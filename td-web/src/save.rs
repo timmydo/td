@@ -489,6 +489,22 @@ fn percent_decoded(
     admission: &impl Reservations,
     encoded: &[u8],
 ) -> Result<Option<Vec<u8>>, td_alloc::Error> {
+    decode(admission, encoded, true)
+}
+
+/// A fragment permits literal percent signs beside escapes.
+pub(crate) fn fragment_bytes(
+    admission: &impl Reservations,
+    encoded: &[u8],
+) -> Result<Option<Vec<u8>>, td_alloc::Error> {
+    decode(admission, encoded, false)
+}
+
+fn decode(
+    admission: &impl Reservations,
+    encoded: &[u8],
+    strict: bool,
+) -> Result<Option<Vec<u8>>, td_alloc::Error> {
     let mut out = Vec::new();
     td_alloc::reserve_vec_exact(admission, &mut out, encoded.len())?;
     let mut at = 0;
@@ -500,7 +516,12 @@ fn percent_decoded(
                     .and_then(|&digit| char::from(digit).to_digit(16))
             };
             let (Some(high), Some(low)) = (digit(1), digit(2)) else {
-                return Ok(None);
+                if strict {
+                    return Ok(None);
+                }
+                td_alloc::push_in(admission, &mut out, byte)?;
+                at += 1;
+                continue;
             };
             td_alloc::push_in(admission, &mut out, (high * 16 + low) as u8)?;
             at += 3;
