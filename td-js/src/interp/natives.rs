@@ -152,6 +152,11 @@ natives! {
     ArrayFrom = "from", 1, false;
     ArrayIsArray = "isArray", 1, false;
     ArrayOf = "of", 0, false;
+    WeakRefCtor = "WeakRef", 1, true;
+    Deref = "deref", 0, false;
+    RegistryCtor = "FinalizationRegistry", 1, true;
+    Register = "register", 2, false;
+    Unregister = "unregister", 1, false;
     WeakMapCtor = "WeakMap", 0, true;
     WeakMapDelete = "delete", 1, false;
     WeakMapGet = "get", 1, false;
@@ -706,6 +711,7 @@ impl Engine {
             | N::SetSymmetricDifference
             | N::SetUnion => self.set_method(host, n, &a),
             N::ProxyCtor | N::ProxyRevocable | N::ProxyRevoke => self.proxy_builtin(host, n, &a),
+            N::WeakRefCtor | N::Deref | N::RegistryCtor | N::Register | N::Unregister => self.weak_builtin(host, n, &a),
             N::WeakMapCtor
             | N::WeakMapDelete
             | N::WeakMapGet

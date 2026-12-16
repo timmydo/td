@@ -521,8 +521,19 @@ As built, the roots are the root table (the realm's intrinsics among
 its entries), the open handle scopes, the register stack, the frame
 stack, the exception in flight, the current operation's pins and the
 root shape. The realm roots its promise job queue. The web binding's
-rooted dispatcher retains timers and DOM wrappers. WeakRef and
-FinalizationRegistry remain to come. A string or a symbol is
+rooted dispatcher retains timers and DOM wrappers. A private set
+keeps targets of successful WeakRef construction and dereference
+through the task, including suspensions and its final microtask
+checkpoint. Cancellation also drops the set. A registry marks its
+callback and held values, but keeps weak targets and unregister
+tokens. Once the ephemeron fixed point is reached, dead weak slots
+are cleared. Registries with cleared cells form an intrusive queue
+rebuilt before each sweep. The queue adds no roots. Unregister can
+still remove pending cells, and an unreachable registry can die.
+The host may run one cleared cell as a later resumable task through
+`Engine::run_cleanup`. No callback runs during collection.
+
+A string or a symbol is
 marked where it is reached, a rope's pieces over a stack as deep as a
 rope may be, a symbol's description with it; objects, shapes and
 environments go through the stack. Every object,

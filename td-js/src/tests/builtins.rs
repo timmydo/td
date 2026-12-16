@@ -1492,3 +1492,123 @@ fn with_statements() {
         ),
     ]);
 }
+
+#[test]
+fn weak_reference_turns() {
+    for stress in [false, true] {
+        let (_, mut e) = engine(Opts {
+            stress,
+            verify: true,
+            ..Opts::default()
+        });
+        let mut h = TestHost::default();
+        let mut out = e
+            .run_script(
+                &mut h,
+                br#"
+            let w=new WeakRef({n:4}), s=new WeakRef(Symbol('s'));
+            Promise.resolve().then(()=>print(w.deref().n, s.deref().description));
+        "#,
+                1,
+            )
+            .unwrap();
+        let mut paused = false;
+        while out == Outcome::Suspended {
+            paused = true;
+            e.heap.collect().unwrap();
+            out = e.resume(&mut h, 7).unwrap();
+        }
+        assert!(paused);
+        assert_eq!(out, Outcome::Normal);
+        assert_eq!(h.out, "4 s\n");
+        e.heap.collect().unwrap();
+        assert_eq!(
+            e.run_script(&mut h, b"print(w.deref(),s.deref())", 5000)
+                .unwrap(),
+            Outcome::Normal
+        );
+        assert_eq!(h.out, "4 s\nundefined undefined\n");
+    }
+}
+
+#[test]
+fn weak_registry_cleanup_tasks() {
+    for stress in [false, true] {
+        let (_, mut e) = engine(Opts {
+            stress,
+            verify: true,
+            ..Opts::default()
+        });
+        let mut h = TestHost::default();
+        let out = e
+            .run_script(
+                &mut h,
+                br#"
+            let t=Symbol(), live={}, calls=0;
+            let registry=new FinalizationRegistry(v=>{
+                calls+=v.n;
+                Promise.resolve().then(()=>print('job'));
+                if(v.fail)throw 'error';
+            });
+            registry.register(live,{n:2});
+            registry.register({},{n:3,fail:true});
+            registry.register(Symbol(),{n:7},t);
+            registry.register({},{n:11},t);
+            let native=new FinalizationRegistry(print);
+            native.register({},'native');
+        "#,
+                50000,
+            )
+            .unwrap();
+        assert_eq!(out, Outcome::Normal);
+        e.heap.collect().unwrap();
+        assert!(h.out.is_empty());
+        assert_eq!(
+            e.run_script(
+                &mut h,
+                b"print(registry.unregister(t),registry.unregister(t))",
+                10000
+            )
+            .unwrap(),
+            Outcome::Normal
+        );
+        assert_eq!(h.out, "true false\n");
+        h.cancel = true;
+        assert_eq!(
+            e.run_cleanup(&mut h, 1000),
+            Err(crate::Termination::Cancelled)
+        );
+        h.cancel = false;
+        let mut thrown = 0;
+        let mut normal = 0;
+        while let Some(mut result) = e.run_cleanup(&mut h, 1).unwrap() {
+            while result == Outcome::Suspended {
+                e.heap.collect().unwrap();
+                result = e.resume(&mut h, 5).unwrap();
+            }
+            if result == Outcome::Threw {
+                thrown += 1
+            } else {
+                normal += 1
+            }
+        }
+        assert_eq!((thrown, normal), (1, 1));
+        assert!(
+            h.out.contains("native\n") && h.out.contains("job\n"),
+            "{}",
+            h.out
+        );
+        assert_eq!(
+            e.run_script(&mut h, b"live=null", 5000).unwrap(),
+            Outcome::Normal
+        );
+        e.heap.collect().unwrap();
+        assert_eq!(e.run_cleanup(&mut h, 5000).unwrap(), Some(Outcome::Normal));
+        assert_eq!(e.run_cleanup(&mut h, 5000).unwrap(), None);
+        assert_eq!(
+            e.run_script(&mut h, b"print(calls)", 5000).unwrap(),
+            Outcome::Normal
+        );
+        assert!(h.out.ends_with("job\n5\n"));
+    }
+}

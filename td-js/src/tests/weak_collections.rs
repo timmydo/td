@@ -233,3 +233,142 @@ fn incremental_weak_table_edits() {
     assert_eq!(heap.proto(linked), Ok(None));
     assert!(heap.proto(dead).is_err());
 }
+
+#[test]
+fn dereference_keeps_until_checkpoint_or_cancellation() {
+    let (_, mut e) = engine(Opts {
+        verify: true,
+        ..Opts::default()
+    });
+    let mut h = TestHost::default();
+    assert_eq!(
+        e.run_script(&mut h, b"let strong={}, ref=new WeakRef(strong)", 10000)
+            .unwrap(),
+        Outcome::Normal
+    );
+    e.heap.collect().unwrap();
+    let mut out = e
+        .run_script(
+            &mut h,
+            b"ref.deref();strong=null; Promise.resolve().then(()=>print(typeof ref.deref()))",
+            1,
+        )
+        .unwrap();
+    while out == Outcome::Suspended {
+        e.heap.collect().unwrap();
+        out = e.resume(&mut h, 3).unwrap();
+    }
+    assert_eq!(h.out, "object\n");
+    e.heap.collect().unwrap();
+    assert_eq!(
+        e.run_script(
+            &mut h,
+            b"print(ref.deref());ref=new WeakRef({});for(;;){}",
+            5000
+        )
+        .unwrap(),
+        Outcome::Suspended
+    );
+    h.cancel = true;
+    assert_eq!(e.resume(&mut h, 50000), Err(crate::Termination::Cancelled));
+    h.cancel = false;
+    e.heap.collect().unwrap();
+    assert_eq!(
+        e.run_script(&mut h, b"print(ref.deref())", 5000).unwrap(),
+        Outcome::Normal
+    );
+    assert_eq!(h.out, "object\nundefined\nundefined\n");
+}
+
+#[test]
+fn pending_registry_does_not_root_its_owner() {
+    let (_, mut e) = engine(Opts::default());
+    let mut h = TestHost::default();
+    assert_eq!(
+        e.run_script(
+            &mut h,
+            b"let r=new FinalizationRegistry(print); r.register({},'gone')",
+            10000
+        )
+        .unwrap(),
+        Outcome::Normal
+    );
+    e.heap.collect().unwrap();
+    assert_eq!(
+        e.run_script(&mut h, b"r=null", 1000).unwrap(),
+        Outcome::Normal
+    );
+    e.heap.collect().unwrap();
+    e.heap.verify().unwrap();
+    assert_eq!(e.run_cleanup(&mut h, 1).unwrap(), None);
+}
+
+#[test]
+fn incremental_registry_write_and_cleanup_links() {
+    use super::heap::{budget, heap_with};
+    use crate::heap::object::{Cell, Class};
+    use crate::Value;
+    let b = budget();
+    let mut h = heap_with(&b, false);
+    h.next_gc_at = usize::MAX;
+    let mut chain = None;
+    for _ in 0..2048 {
+        chain = Some(h.alloc_object(chain).unwrap());
+    }
+    h.push_register(chain.unwrap().into()).unwrap();
+    let callback = h.alloc_object(None).unwrap();
+    let reg = h
+        .alloc_class(
+            None,
+            Class::Registry {
+                callback: callback.into(),
+                cells: td_alloc::BudgetVec::new(&b).unwrap(),
+                pending: 0,
+                next: None,
+            },
+        )
+        .unwrap();
+    h.push_register(reg.into()).unwrap();
+    let held = h.alloc_object(None).unwrap();
+    let key = h.alloc_symbol(None).unwrap();
+    h.next_gc_at = 0;
+    h.safepoint().unwrap();
+    assert!(h.marking);
+    let Class::Registry { cells, .. } = h.class_mut(reg).unwrap() else {
+        panic!()
+    };
+    cells
+        .try_push(Cell {
+            target: key.into(),
+            held: held.into(),
+            token: key.into(),
+        })
+        .unwrap();
+    for _ in 0..4096 {
+        if !h.marking {
+            break;
+        }
+        h.safepoint().unwrap();
+    }
+    assert!(!h.marking);
+    h.verify().unwrap();
+    let Class::Registry { cells, next, .. } = h.class_mut(reg).unwrap() else {
+        panic!()
+    };
+    assert_eq!(cells[0].token, Value::UNDEFINED);
+    *next = Some(reg.0.index);
+    assert!(h.verify().is_err());
+    let Class::Registry { next, .. } = h.class_mut(reg).unwrap() else {
+        panic!()
+    };
+    *next = None;
+    assert_eq!(
+        h.take_cleanup().unwrap(),
+        Some((callback.into(), held.into()))
+    );
+    let Class::Registry { cells, .. } = h.class(reg).unwrap() else {
+        panic!()
+    };
+    assert_eq!(cells.capacity(), 0);
+    h.verify().unwrap();
+}

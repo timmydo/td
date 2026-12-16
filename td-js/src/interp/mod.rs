@@ -254,6 +254,9 @@ pub(crate) enum I {
     StringIteratorProto,
     MapProto,
     SetProto,
+    WeakRefProto,
+    RegistryProto,
+    Kept,
     WeakMapProto,
     WeakSetProto,
     MapIteratorProto,
@@ -772,6 +775,7 @@ impl Engine {
                     .take()
                     .ok_or(Termination::Fault(Fault::Corrupt))?;
                 self.release_gates(usize::MAX)?;
+                self.clear_kept()?;
                 self.imports.commit_requests();
                 self.module_outcome(outcome)
             }
@@ -816,6 +820,7 @@ impl Engine {
 
     /// Discard work from a cancelled or expired task before reusing the engine.
     fn abort_task(&mut self) -> Result<(), Termination> {
+        self.clear_kept()?;
         self.release_gates(0)?;
         self.abort_imports()?;
         if let Some(root) = self.module_result.take() {

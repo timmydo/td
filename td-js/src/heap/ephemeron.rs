@@ -97,14 +97,106 @@ impl Heap {
         Ok(Some(value))
     }
 
+    fn clear_key(&self, key: Value) -> Result<Value, Termination> {
+        if key.is_undefined() || self.marked_key(key)? {
+            Ok(key)
+        } else {
+            Ok(Value::UNDEFINED)
+        }
+    }
+
+    fn clear_registry(&mut self, index: u32, len: usize) -> Result<(), Termination> {
+        let mut count = 0usize;
+        for i in 0..len {
+            let Class::Registry { cells, .. } =
+                &self.objects.live_at(index).ok_or(Fault::Corrupt)?.class
+            else {
+                return Err(Fault::Corrupt.into());
+            };
+            let mut cell = *cells.get(i).ok_or(Fault::Corrupt)?;
+            cell.target = self.clear_key(cell.target)?;
+            cell.token = self.clear_key(cell.token)?;
+            let Class::Registry { cells, .. } =
+                &mut self.objects.live_at_mut(index).ok_or(Fault::Corrupt)?.class
+            else {
+                return Err(Fault::Corrupt.into());
+            };
+            if cell.target.is_undefined() {
+                if i != count {
+                    cell = core::mem::replace(cells.get_mut(count).ok_or(Fault::Corrupt)?, cell);
+                }
+                count += 1;
+            }
+            *cells.get_mut(i).ok_or(Fault::Corrupt)? = cell;
+        }
+        let Class::Registry { pending, next, .. } =
+            &mut self.objects.live_at_mut(index).ok_or(Fault::Corrupt)?.class
+        else {
+            return Err(Fault::Corrupt.into());
+        };
+        *pending = count;
+        *next = None;
+        if count != 0 {
+            *next = self.cleanup.replace(index);
+        }
+        Ok(())
+    }
+
+    /// Consume one cleared cell. Pin both returned values before any safepoint.
+    pub(crate) fn take_cleanup(&mut self) -> Result<Option<(Value, Value)>, Termination> {
+        while let Some(index) = self.cleanup {
+            let Class::Registry {
+                pending,
+                next,
+                callback,
+                cells,
+            } = &mut self.objects.live_at_mut(index).ok_or(Fault::Corrupt)?.class
+            else {
+                return Err(Fault::Corrupt.into());
+            };
+            if next.is_some_and(|n| n >= index) {
+                return Err(Fault::Corrupt.into());
+            }
+            if *pending == 0 {
+                self.cleanup = next.take();
+                continue;
+            }
+            *pending -= 1;
+            let tail = cells.pop().ok_or(Fault::Corrupt)?;
+            let cell = if *pending == cells.len() {
+                tail
+            } else {
+                core::mem::replace(cells.get_mut(*pending).ok_or(Fault::Corrupt)?, tail)
+            };
+            if *pending == 0 {
+                self.cleanup = next.take();
+            }
+            super::object::Cell::trim(cells);
+            return Ok(Some((*callback, cell.held)));
+        }
+        Ok(None)
+    }
+
     pub(super) fn prune_weak(&mut self) -> Result<(), Termination> {
+        self.cleanup = None;
         let hash = self.hash_key;
         for table in 0..self.objects.len() {
             if !self.objects.is_marked(table) {
                 continue;
             }
-            let Some(Class::Collection(t)) = self.objects.live_at(table).map(|o| &o.class) else {
-                continue;
+            let t = match &self.objects.live_at(table).ok_or(Fault::Corrupt)?.class {
+                Class::Collection(t) => t,
+                Class::WeakRef(key) => {
+                    let key = self.clear_key(*key)?;
+                    self.objects.live_at_mut(table).ok_or(Fault::Corrupt)?.class =
+                        Class::WeakRef(key);
+                    continue;
+                }
+                Class::Registry { cells, .. } => {
+                    self.clear_registry(table, cells.len())?;
+                    continue;
+                }
+                _ => continue,
             };
             if !t.kind.weak() {
                 continue;

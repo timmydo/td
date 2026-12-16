@@ -27,6 +27,7 @@ mod text;
 mod typed;
 mod unicode;
 mod uri;
+mod weak;
 
 use super::props::{Desc, Key, Own};
 use super::{fault, Abrupt, Engine, ErrorKind, Host, Piece, CHECK_EVERY, I, X};

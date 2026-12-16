@@ -48,7 +48,7 @@ impl Engine {
         Ok(self.collection(o)?.len())
     }
 
-    fn charge_collection(&mut self, h: &mut dyn Host, mut remaining: usize) -> X<()> {
+    pub(super) fn charge_collection(&mut self, h: &mut dyn Host, mut remaining: usize) -> X<()> {
         while remaining > 0 {
             let n = remaining.min(self.countdown.max(1) as usize);
             self.charge(h, n as u32)?;
@@ -148,7 +148,7 @@ impl Engine {
     }
 
     /// CanBeHeldWeakly (§7.2.4). Well-known symbols have no registry key.
-    fn can_be_held_weakly(&self, value: Value) -> X<bool> {
+    pub(super) fn can_be_held_weakly(&self, value: Value) -> X<bool> {
         if let Some(s) = value.symbol() {
             let keys = self.intr_obj(I::SymbolKeys)?;
             Ok(self.heap.get_own(keys, PropertyKey::Symbol(s))?.is_none())

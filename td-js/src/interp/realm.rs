@@ -39,6 +39,12 @@ const CONSTRUCTORS: &[(Native, I, &str)] = &[
     ),
     (Native::MapCtor, I::MapProto, "Map"),
     (Native::SetCtor, I::SetProto, "Set"),
+    (Native::WeakRefCtor, I::WeakRefProto, "WeakRef"),
+    (
+        Native::RegistryCtor,
+        I::RegistryProto,
+        "FinalizationRegistry",
+    ),
     (Native::WeakMapCtor, I::WeakMapProto, "WeakMap"),
     (Native::WeakSetCtor, I::WeakSetProto, "WeakSet"),
     (Native::ArrayBufferCtor, I::ArrayBufferProto, "ArrayBuffer"),
@@ -194,6 +200,9 @@ const PROTO_METHODS: &[(I, K, Native)] = &[
         K::Str("toWellFormed"),
         Native::StringToWellFormed,
     ),
+    (I::WeakRefProto, K::Str("deref"), Native::Deref),
+    (I::RegistryProto, K::Str("register"), Native::Register),
+    (I::RegistryProto, K::Str("unregister"), Native::Unregister),
     (I::WeakMapProto, K::Str("delete"), Native::WeakMapDelete),
     (I::WeakMapProto, K::Atom(I::Get), Native::WeakMapGet),
     (
@@ -592,6 +601,8 @@ impl Engine {
             (I::StringProto, Class::Primitive(empty)),
             (I::MapProto, Class::Ordinary),
             (I::SetProto, Class::Ordinary),
+            (I::WeakRefProto, Class::Ordinary),
+            (I::RegistryProto, Class::Ordinary),
             (I::WeakMapProto, Class::Ordinary),
             (I::WeakSetProto, Class::Ordinary),
             (I::BigIntProto, Class::Ordinary),
@@ -1151,6 +1162,8 @@ impl Engine {
         for (slot, name) in [
             (I::MapProto, "Map"),
             (I::SetProto, "Set"),
+            (I::WeakRefProto, "WeakRef"),
+            (I::RegistryProto, "FinalizationRegistry"),
             (I::WeakMapProto, "WeakMap"),
             (I::WeakSetProto, "WeakSet"),
         ] {

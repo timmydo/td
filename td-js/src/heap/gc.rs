@@ -369,6 +369,10 @@ impl Heap {
             Class::IteratorWrapper(super::iterator::Record { iterator, next })
             | Class::AsyncFromSync { iterator, next } => ([(*iterator).into(), *next], 0),
             Class::Primitive(v) | Class::Iterator { target: v, .. } => ([*v, Value::UNDEFINED], 0),
+            Class::WeakRef(_) => return Ok(()),
+            Class::Registry {
+                callback, cells, ..
+            } => ([*callback, Value::UNDEFINED], cells.len()),
             Class::CollectionIterator { target, .. } => ([*target, Value::UNDEFINED], 0),
             Class::Collection(table) if table.kind.weak() => {
                 // Mutating a table can move its entries. Do not link
@@ -418,6 +422,7 @@ impl Heap {
                 Class::ForIn { keys, .. } => keys.get(i).copied(),
                 Class::Array { elements, .. } => elements.get(i).copied(),
                 Class::Code(code) => code.consts.get(i).copied(),
+                Class::Registry { cells, .. } => cells.get(i).map(|c| c.held),
                 Class::Collection(table) => table.edge(i),
                 Class::ModuleWait { prior, .. } => prior.get(i).copied().map(Value::from),
                 Class::Bound { args, .. } => args.get(i).copied(),

@@ -228,6 +228,7 @@ pub struct Heap {
     pub(crate) root_shape: ShapeRef,
     pub(crate) marking: bool,
     pub(crate) mark_stack: BudgetVec<Edge>,
+    cleanup: Option<u32>,
     ready: ephemeron::Link,
     pub(crate) overflowed: bool,
     /// Set by a collection that faulted part way or failed its
@@ -274,6 +275,7 @@ impl Heap {
             root_shape,
             marking: false,
             mark_stack: BudgetVec::new(&budget)?,
+            cleanup: None,
             ready: Default::default(),
             overflowed: false,
             faulted: false,

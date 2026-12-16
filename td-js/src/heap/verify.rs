@@ -90,6 +90,7 @@ impl Heap {
         check_arena(&self.roots, "root table", false)?;
         self.verify_roots()?;
         self.verify_objects()?;
+        self.verify_cleanup()?;
         self.verify_shapes()?;
         self.verify_strings()?;
         for index in 0..self.symbols.len() {
@@ -202,6 +203,31 @@ impl Heap {
             }
         }
         self.live_value(self.thrown, "thrown value", 0)?;
+        Ok(())
+    }
+
+    // Pruning links nonempty queues in descending slot order. Unregister
+    // can empty one before the host asks for the next callback.
+    fn verify_cleanup(&self) -> Result<(), Corrupt> {
+        let mut head = self.cleanup;
+        for index in (0..self.objects.len()).rev() {
+            let Some(Class::Registry { pending, next, .. }) =
+                self.objects.live_at(index).map(|o| &o.class)
+            else {
+                continue;
+            };
+            if head == Some(index) {
+                if next.is_some_and(|i| i >= index) {
+                    return fail("cleanup order", index);
+                }
+                head = *next;
+            } else if *pending != 0 || next.is_some() {
+                return fail("unlinked registry", index);
+            }
+        }
+        if let Some(index) = head {
+            return fail("cleanup link", index);
+        }
         Ok(())
     }
 
@@ -628,6 +654,36 @@ impl Heap {
                         })
                 {
                     return fail("invalid iterator", index);
+                }
+            }
+            Class::WeakRef(v) => {
+                self.live_value(*v, "weak reference", index)?;
+                if !v.is_undefined() && v.object().is_none() && v.symbol().is_none() {
+                    return fail("weak target type", index);
+                }
+            }
+            Class::Registry {
+                callback,
+                cells,
+                pending,
+                ..
+            } => {
+                self.live_value(*callback, "registry callback", index)?;
+                if callback.object().is_none() || *pending > cells.len() {
+                    return fail("invalid registry", index);
+                }
+                for (i, c) in cells.iter().enumerate() {
+                    self.live_value(c.target, "registry target", index)?;
+                    self.live_value(c.token, "unregister token", index)?;
+                    self.live_value(c.held, "held value", index)?;
+                    for key in [c.target, c.token] {
+                        if !key.is_undefined() && key.symbol().is_none() && key.object().is_none() {
+                            return fail("registry key type", index);
+                        }
+                    }
+                    if c.target.is_undefined() != (i < *pending) {
+                        return fail("cleared registry cell", index);
+                    }
                 }
             }
             Class::Collection(t) => {

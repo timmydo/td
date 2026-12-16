@@ -85,7 +85,32 @@ pub(crate) struct Request {
     pub(crate) next: Option<ObjRef>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Cell {
+    pub target: Value,
+    pub held: Value,
+    pub token: Value,
+}
+
+impl Cell {
+    pub(crate) fn trim(cells: &mut BudgetVec<Cell>) {
+        if cells.is_empty() && cells.capacity() > 0 {
+            if let Ok(empty) = BudgetVec::new(cells.budget()) {
+                *cells = empty
+            }
+        }
+    }
+}
+
 pub enum Class {
+    WeakRef(Value),
+    Registry {
+        callback: Value,
+        cells: BudgetVec<Cell>,
+        // Cleared cells occupy the prefix. The list is rebuilt each sweep.
+        pending: usize,
+        next: Option<u32>,
+    },
     Ordinary,
     ModuleNamespace,
     ModuleRecord,
@@ -637,7 +662,9 @@ impl Heap {
                 *key_pin = Edge::Value(e);
                 *next_pin = Edge::Value(f);
             }
-            Class::Primitive(v) => *first = Edge::Value(*v),
+            Class::WeakRef(v) | Class::Registry { callback: v, .. } | Class::Primitive(v) => {
+                *first = Edge::Value(*v)
+            }
             _ => {}
         }
         self.pinned(&pins, |h| {
