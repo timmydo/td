@@ -55,7 +55,11 @@ pub struct Want {
 /// td-web's tables over its boxes.
 pub struct Styled {
     tree: BudgetShared<Tree>,
+    styled: BudgetShared<StyledDocument<'static>>,
     cascade: BudgetShared<Cascade>,
+    /// The viewport used at cascade time. A height-only relayout
+    /// can have a newer viewport than its shared style set.
+    pub(crate) cascade_for: Option<Want>,
     /// Laid with the page's own sheets and attributes.
     pub own: bool,
     pub omitted: Omitted,
@@ -67,7 +71,6 @@ pub struct Styled {
 }
 
 struct Cascade {
-    styled: StyledDocument<'static>,
     /// Each node's first box, by node index; `NONE` for none.
     node_box: BudgetVec<u32>,
     /// Each box's text decorations, its own and its ancestors'.
@@ -217,10 +220,11 @@ impl Styled {
         }
         Ok(Self {
             tree,
+            cascade_for: None,
+            styled: BudgetShared::new(page, styled)?,
             cascade: BudgetShared::new(
                 page,
                 Cascade {
-                    styled,
                     node_box,
                     decorations,
                     bases,
@@ -244,16 +248,16 @@ impl Styled {
     }
 
     pub fn styled(&self) -> &StyledDocument<'static> {
-        &self.cascade.styled
+        &self.styled
     }
 
     pub fn style(&self, id: StyleId) -> Option<&ComputedStyle> {
-        self.cascade.styled.style(id)
+        self.styled.style(id)
     }
 
     /// A box by its index.
     pub fn node_of(&self, index: usize) -> Option<&BoxNode> {
-        self.cascade.styled.boxes().get(index)
+        self.styled.boxes().get(index)
     }
 
     /// `node`'s first box's index.
@@ -282,7 +286,7 @@ impl Styled {
 
     /// The declared styled charge and td-web's own tables beside it.
     pub fn bytes(&self) -> usize {
-        self.cascade.styled.charges().styled.saturating_add(
+        self.styled.charges().styled.saturating_add(
             (self.cascade.node_box.capacity() * 4)
                 .saturating_add(self.cascade.decorations.capacity())
                 .saturating_add(self.cascade.bases.capacity() * core::mem::size_of::<SheetBase>()),
@@ -1232,6 +1236,12 @@ impl Laid {
         self.can_refresh() && self.tree().canvases.is_some()
     }
 
+    pub fn can_refresh_text(&self) -> bool {
+        self.can_refresh()
+            && self.tree().canvases.is_none()
+            && self.styled.cascade_for == Some(self.want)
+    }
+
     pub fn can_refresh_controls(&self) -> bool {
         self.can_refresh() && self.tree().canvases.is_none() && self.tree().has_public_inputs()
     }
@@ -1279,16 +1289,41 @@ impl Laid {
         tree: Tree,
         fits: BudgetVec<Fit>,
     ) -> Result<Self, Error> {
+        let styled = self.with_tree(
+            page,
+            BudgetShared::new(page, tree)?,
+            self.styled.styled.try_clone()?,
+        )?;
+        self.reuse_layout(page, styled, fits)
+    }
+
+    fn with_tree(
+        &self,
+        page: &Budget,
+        tree: BudgetShared<Tree>,
+        styled: BudgetShared<StyledDocument<'static>>,
+    ) -> Result<BudgetShared<Styled>, Error> {
         let styled = Styled {
-            tree: BudgetShared::new(page, tree)?,
+            tree,
+            styled,
             cascade: self.styled.cascade.try_clone()?,
+            cascade_for: self.styled.cascade_for,
             own: self.styled.own,
             omitted: self.styled.omitted,
             coloured: self.styled.coloured,
             translucent: self.styled.translucent,
         };
+        Ok(BudgetShared::new(page, styled)?)
+    }
+
+    fn reuse_layout(
+        &self,
+        page: &Budget,
+        styled: BudgetShared<Styled>,
+        fits: BudgetVec<Fit>,
+    ) -> Result<Self, Error> {
         Ok(Self {
-            styled: BudgetShared::new(page, styled)?,
+            styled,
             geometry: self.geometry.try_clone()?,
             nesting: self
                 .nesting
@@ -1305,6 +1340,75 @@ impl Laid {
             tiles: BudgetVec::new(page)?,
             made: BudgetVec::new(page)?,
         })
+    }
+
+    /// A narrow proof that all original line breaks and source ranges
+    /// still apply. Text is measured one scalar at a time, with ink
+    /// bounds taken from the style. Never compare cached widths alone.
+    fn same_metrics(&self, measure: &mut Measure, id: NodeId, before: &str, after: &str) -> bool {
+        let Some(text) = self
+            .styled
+            .box_of(id)
+            .and_then(|index| self.styled.node_of(index))
+        else {
+            return false;
+        };
+        if text.kind != BoxKind::Text
+            || text.pseudo.is_some()
+            || text.node != id
+            || before.len() != after.len()
+        {
+            return false;
+        }
+        let Some(style) = self.styled.style(text.style) else {
+            return false;
+        };
+        before.bytes().zip(after.bytes()).all(|(a, b)| {
+            a == b
+                || (a.is_ascii_alphanumeric()
+                    && b.is_ascii_alphanumeric()
+                    && measure.advance(style, char::from(a))
+                        == measure.advance(style, char::from(b)))
+        })
+    }
+
+    pub(crate) fn refresh_text(
+        &self,
+        page: &Budget,
+        tree: &BudgetShared<Tree>,
+        measure: &mut Measure,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Self>, Error> {
+        if !self.can_refresh_text()
+            || !tree.scripting
+            || tree.canvases.is_some()
+            || !tree.pictures().is_empty()
+            || !crate::gather::Sheets::same_sources(self.tree(), tree)
+        {
+            return Ok(None);
+        }
+        measure.forget();
+        let mut keep = tree.document().charged_bytes() == self.tree().document().charged_bytes();
+        let mut left = 4096usize;
+        let Some(updated) =
+            self.styled
+                .styled
+                .with_text_changes(tree.shared()?, cancel, |id, before, after| {
+                    keep = keep
+                        && before.len() <= left
+                        && self.same_metrics(measure, id, before, after);
+                    left = left.saturating_sub(before.len());
+                })?
+        else {
+            return Ok(None);
+        };
+        let styled = self.with_tree(page, tree.try_clone()?, BudgetShared::new(page, updated)?)?;
+        if keep {
+            self.reuse_layout(page, styled, BudgetVec::new(page)?)
+                .map(Some)
+        } else {
+            Self::new(styled, measure, self.want, 0, cancel, page, None, None).map(Some)
+        }
     }
 
     pub(crate) fn tree_ref(&self) -> &BudgetShared<Tree> {

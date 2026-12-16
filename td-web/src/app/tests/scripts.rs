@@ -57,6 +57,7 @@ mod controls;
 mod geometry;
 mod resources;
 mod sheets;
+mod text;
 mod workers;
 
 const HERE: &str = "https://example.org/script";

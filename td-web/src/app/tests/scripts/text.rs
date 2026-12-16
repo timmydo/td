@@ -1,0 +1,156 @@
+use super::*;
+
+fn counter(rows: usize, after: &str) -> String {
+    let rows = "<div class='row'>item</div>".repeat(rows);
+    format!(
+        r#"<style>.row{{padding:3px}} #q{{position:relative;font-family:monospace}}</style>
+        <p id=q>1000</p>{rows}
+        <script>
+        const q=document.getElementById('q');
+        document.addEventListener('click',()=>{{
+            q.textContent=q.textContent==='1000'?'1001':'1000';
+            {after}
+        }})</script>"#
+    )
+}
+
+fn shared_boxes(before: &td_page::page::Laid, app: &App) -> bool {
+    std::ptr::eq(
+        before.styled().styled().boxes(),
+        laid(app).styled().styled().boxes(),
+    )
+}
+
+#[test]
+fn counters_keep_geometry_and_paint_new_bytes() {
+    for read in ["", "q.getBoundingClientRect()"] {
+        let html = counter(32, read);
+        let (mut fast, _) = visit(true, 200, HTML, &html);
+        let (mut full, _) = visit(true, 200, HTML, &html);
+        full.current.doc.script.as_mut().unwrap().refit_work = None;
+        let first = fast.current.laid().unwrap().try_clone().unwrap();
+        let original = window_pixels(&mut fast);
+        for expected in ["1001", "1000"] {
+            dispatch(&mut fast);
+            dispatch(&mut full);
+            assert!(page_text(&fast).contains(expected));
+            assert!(shared_boxes(&first, &fast), "{read}");
+            assert!(std::ptr::eq(&first.layout, &laid(&fast).layout), "{read}");
+            let pixels = window_pixels(&mut fast);
+            assert_eq!(pixels == original, expected == "1000");
+            assert!(pixels == window_pixels(&mut full));
+        }
+    }
+}
+
+#[test]
+fn wrapping_rebuilds_lines_and_selector_changes_rebuild_boxes() {
+    for (edit, reuse) in [
+        ("q.textContent='longer string'", true),
+        ("q.textContent='1 01'", true),
+        ("q.textContent='éé'", true),
+        ("q.textContent=''", false),
+        ("q.className='row'", false),
+        (
+            "document.querySelector('style').textContent='p{color:red}'",
+            false,
+        ),
+    ] {
+        let html = counter(8, edit);
+        let (mut fast, _) = visit(true, 200, HTML, &html);
+        let (mut full, _) = visit(true, 200, HTML, &html);
+        full.current.doc.script.as_mut().unwrap().refit_work = None;
+        let old = fast.current.laid().unwrap().try_clone().unwrap();
+        dispatch(&mut fast);
+        dispatch(&mut full);
+        assert_eq!(shared_boxes(&old, &fast), reuse, "{edit}");
+        assert!(!std::ptr::eq(&old.layout, &laid(&fast).layout), "{edit}");
+        assert_eq!(page_text(&fast), page_text(&full));
+        assert!(
+            window_pixels(&mut fast) == window_pixels(&mut full),
+            "{edit}"
+        );
+    }
+}
+
+#[test]
+fn changed_advances_keep_only_the_cascade() {
+    let html = r#"<p id=q>0000</p>
+        <script>document.addEventListener("click",()=>{
+            document.getElementById("q").textContent="mmmm"
+        })</script>"#;
+    let load = || {
+        let table = Arc::new(site().page(HERE, "text/html", html));
+        let faces = fonts::tests::prose();
+        let mut app = App::new(table, surface(800), Some(faces.data().clone())).unwrap();
+        app.script = true;
+        app.open(HERE);
+        settle(&mut app);
+        relaid(&mut app);
+        app
+    };
+    let (mut fast, mut full) = (load(), load());
+    full.current.doc.script.as_mut().unwrap().refit_work = None;
+    let old = fast.current.laid().unwrap().try_clone().unwrap();
+    dispatch(&mut fast);
+    dispatch(&mut full);
+    assert!(shared_boxes(&old, &fast));
+    assert!(!std::ptr::eq(&old.layout, &laid(&fast).layout));
+    assert!(window_pixels(&mut fast) == window_pixels(&mut full));
+}
+
+#[test]
+fn height_only_relayout_does_not_authorize_stale_media_queries() {
+    let html = format!(
+        "<style>@media(min-height:650px){{p{{color:red}}}}</style>{}",
+        counter(8, "q.getBoundingClientRect()")
+    );
+    let (mut fast, _) = visit(true, 200, HTML, &html);
+    let (mut full, _) = visit(true, 200, HTML, &html);
+    full.current.doc.script.as_mut().unwrap().refit_work = None;
+    for app in [&mut fast, &mut full] {
+        let larger = Surface::new(800, 900, Scale::new(1).unwrap()).unwrap();
+        app.input(Input::Resize(larger), &mut Board::default());
+        relaid(app);
+    }
+    let old = fast.current.laid().unwrap().try_clone().unwrap();
+    dispatch(&mut fast);
+    dispatch(&mut full);
+    assert!(!shared_boxes(&old, &fast));
+    assert!(window_pixels(&mut fast) == window_pixels(&mut full));
+}
+
+#[test]
+#[ignore = "host measurement: run alone, release build"]
+fn measure_counter_refresh() {
+    for rows in [32, 1024] {
+        let html = counter(rows, "");
+        let mut times = [[Duration::ZERO; 2]; 20];
+        for (i, pair) in times.iter_mut().enumerate() {
+            for order in [i % 2, 1 - i % 2] {
+                let (mut app, _) = visit(true, 200, HTML, &html);
+                let old = app.current.laid().unwrap().try_clone().unwrap();
+                if order == 0 {
+                    app.current.doc.script.as_mut().unwrap().refit_work = None;
+                }
+                let click = point(&app, 0, 1);
+                let before = Instant::now();
+                app.click_at(click, 5000);
+                super::computed::poll_until_idle(&mut app);
+                pair[order] = before.elapsed();
+                assert_eq!(std::ptr::eq(&old.layout, &laid(&app).layout), order == 1);
+                assert!(page_text(&app).contains("1001"));
+            }
+        }
+        for order in [0, 1] {
+            let mut samples = times.map(|pair| pair[order]);
+            samples.sort_unstable();
+            println!(
+                "{rows} rows, refresh {}, 20 clicks, p50 / p95 {:.2?} / {:.2?}",
+                order == 1,
+                samples[9],
+                samples[18]
+            );
+        }
+    }
+}

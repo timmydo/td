@@ -253,6 +253,26 @@ the same limits. A missing surface, size change or refused fit rejects
 the refresh. The previous frame stays immutable. A later relayout
 reads the new pixels from the new tree.
 
+`pipeline::text_layout` may reuse a scripted author layout's cascade
+for a new projected tree without pictures or canvases. The host keeps
+the viewport, markup, sheets and fonts fixed. Both the layout and
+its cascade must match the viewport, as a height-only relayout may
+retain an older cascade. Sheet sources must still match.
+td-layout checks the full document for text-only changes
+and lends its immutable boxes and styles to a new styled document.
+The node index, decorations, sheet bases and font rules stay shared.
+The old layout continues to see the old document.
+
+For up to 4096 bytes across changed text nodes, equal-length changes
+in ordinary text boxes can also keep the geometry, stacking and line
+indexes. Each differing byte must replace one ASCII letter or digit
+with another of equal scalar advance in that style. Thus byte offsets,
+line breaking, space folding and measurement are unchanged. Vertical
+ink bounds are per style. The document charge must match, to keep
+the layout's page charge accurate. Other text changes rebuild layout
+over the shared cascade. Selector, structure or sheet changes take
+the usual pipeline.
+
 `Sheets::for_script` collects same-origin styles and their imports for
 the caller's own network checks. It omits data URLs and links with
 integrity attributes. The caller decides whether an inline element

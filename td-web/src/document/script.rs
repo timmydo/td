@@ -502,7 +502,7 @@ impl Script {
         let work = crate::pictures::FIT_WORK;
         let old = page.laid.as_ref()?;
         if page.rung != pipeline::Rung::Own
-            || !(old.can_refit_canvases() || old.can_refresh_controls())
+            || !(old.can_refit_canvases() || old.can_refresh_controls() || old.can_refresh_text())
             || old.want != want
             || !std::ptr::eq(old.tree(), page.tree.as_ref())
             || !old.budget().ptr_eq(&page.budget)
@@ -818,20 +818,42 @@ impl Task {
             // The replacement set starts its own settlement count.
             want.pictures = 0;
         }
-        let mut page = pipeline::styled_with_pictures(
-            tree,
-            Some(self.markup.try_clone().ok()?),
-            if self.want.styles {
-                sheets.take()
-            } else {
-                None
-            },
-            want,
-            &mut measure,
-            stopped,
-            &self.page,
-            self.pictures.as_ref().filter(|_| !images_changed),
-        )
+        let refreshed = self
+            .refit
+            .as_ref()
+            .filter(|_| !sheets_changed && !images_changed && self.pictures.is_none())
+            .and_then(|(old, _)| {
+                pipeline::text_layout(old, &tree, &mut measure, stopped)
+                    .ok()
+                    .flatten()
+            });
+        if stopped.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut page = if let Some(laid) = refreshed {
+            pipeline::measured_page(
+                tree,
+                laid,
+                Some(self.markup.try_clone().ok()?),
+                sheets.take(),
+                stopped,
+            )
+        } else {
+            pipeline::styled_with_pictures(
+                tree,
+                Some(self.markup.try_clone().ok()?),
+                if self.want.styles {
+                    sheets.take()
+                } else {
+                    None
+                },
+                want,
+                &mut measure,
+                stopped,
+                &self.page,
+                self.pictures.as_ref().filter(|_| !images_changed),
+            )
+        }
         .ok()?;
         // F9 temporarily suppresses the author's styles. It must still
         // be possible to ask for them again after a mutation.

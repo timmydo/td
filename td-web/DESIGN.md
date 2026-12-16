@@ -2198,6 +2198,18 @@ without reuse, on pages of 32 and 1024 rows. As with canvas it
 times through publication. Separate tests compare rendered pixels
 with a full snapshot, including after resize.
 
+For both forced measurements and final publication the worker can
+try `pipeline::text_layout` over a newly projected tree at the same
+viewport, scale, fonts, author style choice and page budget. This
+requires unchanged sheet and image inputs with no picture candidates,
+picture set or canvases. Text-only changes with stable selector inputs
+share the cascade. A small ASCII counter edit with matching scalar
+advances can keep geometry as well (td-page/DESIGN.md). Refusal takes
+the ordinary path. The ignored release test `measure_counter_refresh`
+compares 20 alternating pairs of click-to-publication times with and
+without reuse at 32 and 1024 rows. Pixel tests include forced layout
+and fallback to full style or layout.
+
 `getComputedStyle` reads that same private layout. The host lends
 the first box's computed declaration when td-page retains one.
 For a node with block geometry it also gives the used padding and

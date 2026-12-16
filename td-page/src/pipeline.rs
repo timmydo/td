@@ -184,7 +184,7 @@ fn style(
         cancel: Some(cancel),
         ..Limits::default()
     };
-    let styled = Styled::new(
+    let mut styled = Styled::new(
         tree.try_clone()?,
         &set,
         &bases,
@@ -194,6 +194,7 @@ fn style(
         coloured,
         page,
     )?;
+    styled.cascade_for = Some(want);
     drop(set);
     stopped(cancel, Step::Cascade)?;
     Ok(BudgetShared::new(page, styled)?)
@@ -303,6 +304,21 @@ pub fn measure_layout(
         return Err(Refusal::Cancelled);
     }
     lay(styled, measure, want, 0, cancel, page, pictures, None)
+}
+
+/// Try a text-only update. The caller supplies the same session,
+/// viewport, markup, sheets and fonts, with no picture set.
+pub fn text_layout(
+    old: &BudgetShared<Laid>,
+    tree: &BudgetShared<Tree>,
+    measure: &mut Measure,
+    cancel: &AtomicBool,
+) -> Result<Option<BudgetShared<Laid>>, Refusal> {
+    let laid = old.refresh_text(old.budget(), tree, measure, cancel)?;
+    stopped(cancel, Step::Layout)?;
+    Ok(laid
+        .map(|laid| BudgetShared::new(old.budget(), laid))
+        .transpose()?)
 }
 
 /// Republish live controls from the same session. The caller must

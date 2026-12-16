@@ -14,6 +14,7 @@ pub(in crate::document) struct Layout<'a> {
     want: Want,
     scroll: (f64, f64),
     previous: Option<&'a Tree>,
+    refit: Option<&'a BudgetShared<Laid>>,
     pictures: Option<&'a td_page::inline::Set>,
     page_fonts: Option<&'a BudgetShared<td_page::faces::PageFonts>>,
     sheets: Option<&'a BudgetShared<Sheets>>,
@@ -36,6 +37,7 @@ impl<'a> Layout<'a> {
             want,
             scroll: (0.0, 0.0),
             previous: None,
+            refit: None,
             pictures: None,
             page_fonts: None,
             sheets: None,
@@ -48,6 +50,7 @@ impl<'a> Layout<'a> {
     pub(super) fn for_task(task: &'a Task) -> Self {
         Self {
             previous: Some(&task.previous),
+            refit: task.refit.as_ref().map(|(old, _)| old),
             pictures: task.pictures.as_ref(),
             page_fonts: task.page_fonts.as_ref(),
             sheets: task.sheets.as_ref(),
@@ -132,21 +135,34 @@ impl<'a> Layout<'a> {
         if self.want.styles && same {
             measure.set_fonts(self.page_fonts.map(BudgetShared::try_clone).transpose()?);
         }
-        let laid = pipeline::measure_layout(
-            &tree,
-            self.input_bytes,
-            sheets,
-            self.want,
-            &mut measure,
-            stopped,
-            self.page,
-            || false,
-            pictures,
-        )
-        .map_err(|why| match why {
-            pipeline::Refusal::Cancelled => Termination::Cancelled,
-            pipeline::Refusal::Limit(_) => Termination::OutOfMemory,
-        })?;
+        let refreshed = self
+            .refit
+            .filter(|_| same && same_images && pictures.is_none())
+            .and_then(|old| {
+                pipeline::text_layout(old, &tree, &mut measure, stopped)
+                    .ok()
+                    .flatten()
+            });
+        check(stopped)?;
+        let laid = if let Some(laid) = refreshed {
+            laid
+        } else {
+            pipeline::measure_layout(
+                &tree,
+                self.input_bytes,
+                sheets,
+                self.want,
+                &mut measure,
+                stopped,
+                self.page,
+                || false,
+                pictures,
+            )
+            .map_err(|why| match why {
+                pipeline::Refusal::Cancelled => Termination::Cancelled,
+                pipeline::Refusal::Limit(_) => Termination::OutOfMemory,
+            })?
+        };
         call.charge(u32::try_from(laid.lines().len()).unwrap_or(u32::MAX));
         if display && same && same_images {
             self.publishable = Some(tree);
