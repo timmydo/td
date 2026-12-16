@@ -309,6 +309,25 @@ impl Tables {
             writeln!(out, "    (0x{code:04X}, 0x{fold:04X}),").map_err(io::Error::other)?;
         }
         writeln!(out, "];").map_err(io::Error::other)?;
+        let inverse = self.folding.iter().map(|(&code, &fold)| (fold, code));
+        let legacy = self.uppercase.iter().filter_map(|(&code, upper)| {
+            let [mapped] = upper.as_slice() else {
+                return None;
+            };
+            (code <= 0xffff && *mapped <= 0xffff && (code < 128 || *mapped >= 128))
+                .then_some((*mapped, code))
+        });
+        for (name, mut rows) in [
+            ("UNFOLD", inverse.collect::<Vec<_>>()),
+            ("UNUPPER", legacy.collect::<Vec<_>>()),
+        ] {
+            rows.sort_unstable();
+            writeln!(out, "pub static {name}: &[(u32, u32)] = &[").map_err(io::Error::other)?;
+            for (mapped, code) in rows {
+                writeln!(out, "    (0x{mapped:04X}, 0x{code:04X}),").map_err(io::Error::other)?;
+            }
+            writeln!(out, "];").map_err(io::Error::other)?;
+        }
         for (name, spans) in [
             ("ID_START", ranges(core, "ID_Start")?),
             ("ID_CONTINUE", ranges(core, "ID_Continue")?),

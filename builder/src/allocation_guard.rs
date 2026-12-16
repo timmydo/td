@@ -429,7 +429,14 @@ fn walk(
 /// names are not counted: on td-alloc's owners they are admitted growth.
 /// The guard holds the premise (td-alloc/DESIGN.md, "Adoption and
 /// enforcement").
-const BUDGET_ONLY_CRATES: &[&str] = &["td-calendar", "td-js", "td-math", "td-nfc", "td-unicode"];
+const BUDGET_ONLY_CRATES: &[&str] = &[
+    "td-calendar",
+    "td-ecma-regex",
+    "td-js",
+    "td-math",
+    "td-nfc",
+    "td-unicode",
+];
 /// The operations recognized by a method's name alone, which only a std
 /// collection could make allocate.
 const METHOD_OPERATIONS: &[&str] = &[

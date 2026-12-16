@@ -24,3 +24,9 @@ unconditional. Callers decide Final_Sigma from Cased and Case_Ignorable.
 Simple folding uses statuses C and S in CaseFolding.txt. ID_Start,
 ID_Continue, White_Space and space separators are Unicode properties.
 Consumers apply their own grammar additions and exclusions.
+
+`regexp_equivalents` enumerates one canonical value and all sources
+mapping to it. The inverse indices are sorted by the canonical value
+then source. Unicode modes invert simple folding. Legacy matching
+inverts single UTF-16 unit uppercase after excluding non-ASCII sources
+with ASCII results.

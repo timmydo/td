@@ -157,6 +157,24 @@ pub fn simple_fold(value: char) -> Result<char, InvalidTable> {
     simple_map(value, tables::FOLDING)
 }
 
+/// The equivalence class of an already canonical code point. The
+/// non-Unicode mode in ECMA-262 §22.2 uses single-unit uppercase with
+/// the non-ASCII to ASCII exclusion. Lone surrogates map to themselves.
+pub fn regexp_equivalents(canonical: u32, unicode: bool) -> impl Iterator<Item = u32> {
+    let rows = if unicode {
+        tables::UNFOLD
+    } else {
+        tables::UNUPPER
+    };
+    let first = rows.partition_point(|&(key, _)| key < canonical);
+    core::iter::once(canonical).chain(
+        rows.iter()
+            .skip(first)
+            .take_while(move |row| row.0 == canonical)
+            .map(|row| row.1),
+    )
+}
+
 fn simple_map(value: char, rows: &[(u32, u32)]) -> Result<char, InvalidTable> {
     match rows.binary_search_by_key(&u32::from(value), |row| row.0) {
         Err(_) => Ok(value),

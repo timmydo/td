@@ -150,7 +150,25 @@ fn javascript_tables_are_sorted_bounded_and_reachable() {
             char::from_u32(b).unwrap()
         );
     }
-    assert_eq!(bytes, 102_464);
+    for (rows, unicode) in [(tables::UNFOLD, true), (tables::UNUPPER, false)] {
+        bytes += size_of_val(rows);
+        assert!(rows.windows(2).all(|pair| pair.first() < pair.last()));
+        for &(key, code) in rows {
+            let c = char::from_u32(code).unwrap();
+            if unicode {
+                assert_eq!(u32::from(td_unicode::simple_fold(c).unwrap()), key);
+            } else {
+                assert!(code <= 0xffff && key <= 0xffff && (code < 128 || key >= 128));
+                assert!(td_unicode::full_uppercase(c)
+                    .unwrap()
+                    .iter()
+                    .map(u32::from)
+                    .eq([key]));
+            }
+            assert!(td_unicode::regexp_equivalents(key, unicode).any(|v| v == code));
+        }
+    }
+    assert_eq!(bytes, 123_912);
 }
 
 #[test]

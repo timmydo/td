@@ -1296,14 +1296,14 @@ module loading join with the stages that use them.
 
 ## Regular expressions
 
-td-ecma-regex compiles and matches ECMAScript 2024 patterns: the `d`,
+td-ecma-regex compiles and matches ECMAScript patterns with the `d`,
 `g`, `i`, `m`, `s`, `u`, `v` and `y` flags, named groups, lookbehind,
-Unicode property escapes and the `v` flag's set notation and
-properties of strings from td-unicode's tables, and Annex B's legacy
-syntax outside `u` and `v`. Case-insensitive matching canonicalizes as
+the `v` flag's set notation and string alternatives, and legacy
+syntax outside `u` and `v`. The shared compiler's Unicode property
+subset and remaining tables are in td-ecma-regex/DESIGN.md. Case-insensitive matching canonicalizes as
 the specification says, by simple case folding under `u` and `v` and by
 upper-casing otherwise. A pattern is compiled into a program bounded by
-`MAX_PATTERN` (64 KiB, initial) and its capture count; matching
+`MAX_PATTERN` (65,536 UTF-16 units) and its capture count; matching
 backtracks over an explicit stack, every step charged to the caller's
 fuel, so a pathological pattern costs its caller time it measures,
 never a stack overflow or an unbounded wait.

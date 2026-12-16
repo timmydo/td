@@ -138,12 +138,14 @@ re-exports these lookups under its unicode module and uses them with
 td-nfc. Its mail-specific cursor and admission policy stay in td-mime.
 The 58,720-byte payload above covers the mail tables alone.
 
-For td-js the generator adds 102,464 bytes of array payload plus
+For td-js the generator adds 123,912 bytes of array payload plus
 the single unconditional lowercase expansion as a constant. Derived
 core properties supply ID_Start, ID_Continue, Cased and Case_Ignorable.
 White_Space comes from PropList and space separators from UnicodeData.
 Default case conversion combines UnicodeData with the unconditional
 SpecialCasing records. Simple folding takes C and S from CaseFolding.
+Two inverse indices supply ECMA-262 character equivalence classes
+for simple folds and the eligible single-unit uppercase mappings.
 Compatibility decomposition expands both tagged and canonical mappings
 before storing differences from the mail tables. The expansion limit
 is 18 scalars. The same verified NormalizationTest corpus exercises

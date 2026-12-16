@@ -1587,6 +1587,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         || p.starts_with("td-header/")
         || p.starts_with("td-mime/")
         || p.starts_with("td-nfc/")
+        || p.starts_with("td-ecma-regex/")
         || p.starts_with("td-unicode/"))
         && !p.contains("..")
     {
@@ -12592,6 +12593,26 @@ mod tests {
             return;
         }
         let roster = discover_gate_crates(&root).unwrap();
+        let readers = crate_readers(&root, &roster).unwrap();
+        let consumers = readers
+            .iter()
+            .find(|(name, _)| name == "td-ecma-regex")
+            .unwrap();
+        assert!(
+            consumers.1.is_empty(),
+            "td-ecma-regex gained a reader, revisit its routing"
+        );
+        let regex_path = "td-ecma-regex/src/lib.rs";
+        let commands = cargo_test_cmds(&root, &[regex_path.to_string()]).unwrap();
+        for action in ["test", "clippy"] {
+            assert!(
+                commands.iter().any(|command| command.contains(&format!(
+                    "cargo {action} --frozen --manifest-path td-ecma-regex/Cargo.toml"
+                ))),
+                "{commands:?}"
+            );
+        }
+        assert!(!path_output(&root, regex_path).contains("td-builder check"));
         for name in ["td-nfc", "td-unicode"] {
             assert!(roster.iter().any(|krate| krate.name == name));
             for leaf in ["src/lib.rs", "Cargo.toml", "Cargo.lock"] {
@@ -12975,10 +12996,13 @@ mod tests {
             .collect();
         // These crates share the recipe-free routing arm until packaging gains
         // a consumer. Any such admission must revisit that arm too.
-        for name in names
-            .into_iter()
-            .chain(["td-header", "td-mime", "td-nfc", "td-unicode"])
-        {
+        for name in names.into_iter().chain([
+            "td-header",
+            "td-mime",
+            "td-nfc",
+            "td-unicode",
+            "td-ecma-regex",
+        ]) {
             for (path, text) in &texts {
                 assert!(
                     !text.contains(name),
@@ -13025,7 +13049,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 consumers,
-                ["td-js", "td-mime"],
+                ["td-ecma-regex", "td-js", "td-mime"],
                 "td-unicode gained a reader; revisit its affected-check mapping"
             );
             let consumers = readers
