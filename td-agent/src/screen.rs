@@ -93,23 +93,23 @@ fn prepare(
 ) -> Work {
     let model = models
         .find(desktop_model.unwrap_or(&client.model))
-        .ok_or("Model unavailable. Check the td-agent model list.")?;
+        .ok_or("Model unavailable. Check td-agent's Conversation > Desktop model...")?;
     if desktop_model.is_some() && !model.desktop_capable() {
-        return Err("Choose a compatible desktop model in td-agent.");
+        return Err("Desktop model incompatible. Choose another in td-agent under Conversation > Desktop model...");
     }
     if !model.supports("tools") {
-        return Err("Choose a desktop model with tools in td-agent.");
+        return Err("Model lacks tools. In td-agent, use Conversation > Desktop model...");
     }
     if !model.takes_pictures() {
-        return Err("Choose a model that accepts pictures in td-agent.");
+        return Err("Model cannot read images. In td-agent, use Conversation > Desktop model...");
     }
     let output = model.max_completion_tokens.unwrap_or(OUTPUT).min(OUTPUT);
     if output == 0 || !model.supports("max_tokens") {
-        return Err("Choose a model supporting max_tokens.");
+        return Err("Model lacks max_tokens. In td-agent, use Conversation > Desktop model...");
     }
     let price = model
         .pricing
-        .ok_or("No price available for the selected model.")?;
+        .ok_or("Model price unknown. In td-agent, use Conversation > Desktop model...")?;
     let audio = model.input_modalities.iter().any(|m| m == "audio");
     let reserved = Pricing::reserve(
         &price,
@@ -198,7 +198,7 @@ fn audio_part(
         return Err(invalid);
     }
     if !supported {
-        return Err("Choose a model with audio and image input in td-agent.");
+        return Err("Model cannot hear audio. In td-agent, use Conversation > Desktop model...");
     }
     let mut wav = td_alloc::filled_vec(admission, 44 + n as usize, 0u8).map_err(|_| invalid)?;
     let mut writer = wav.as_mut_slice();
@@ -1285,12 +1285,12 @@ data: [DONE]
         text.models[0].supported_parameters = vec!["max_tokens".into()];
         assert_eq!(
             prepare(&id, &admission, &client, None, &text, &mut ledger).err(),
-            Some("Choose a desktop model with tools in td-agent.")
+            Some("Model lacks tools. In td-agent, use Conversation > Desktop model...")
         );
         text.models[0].supported_parameters = vec!["tools".into()];
         assert_eq!(
             prepare(&id, &admission, &client, None, &text, &mut ledger).err(),
-            Some("Choose a model supporting max_tokens.")
+            Some("Model lacks max_tokens. In td-agent, use Conversation > Desktop model...")
         );
         text.models[0]
             .supported_parameters
@@ -1298,7 +1298,7 @@ data: [DONE]
         text.models[0].input_modalities = vec!["text".into()];
         assert_eq!(
             prepare(&id, &admission, &client, None, &text, &mut ledger).err(),
-            Some("Choose a model that accepts pictures in td-agent.")
+            Some("Model cannot read images. In td-agent, use Conversation > Desktop model...")
         );
     }
 }

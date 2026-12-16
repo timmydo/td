@@ -746,6 +746,7 @@ pub(crate) struct Prompt {
     pub question: [u8; 256],
     pub pending: Option<(u64, Instant, Option<Capture>)>,
     answer: [u8; 512],
+    submitted: [u8; 256],
     pub history: [[u8; 768]; 3],
     pub context: String,
     pub paused: bool,
@@ -768,6 +769,7 @@ impl Prompt {
             audio: Vec::new(),
             pending: None,
             answer: [0; 512],
+            submitted: [0; 256],
             history: [[0; 768]; 3],
             context: String::new(),
             paused: false,
@@ -821,6 +823,7 @@ impl Prompt {
         match action {
             ScreenshotAction::Type(byte) if (32..127).contains(&byte) => {
                 if let Some(next) = self.question.get_mut(n) {
+                    self.submitted.fill(0);
                     *next = byte;
                 }
             }
@@ -864,6 +867,11 @@ impl Prompt {
     }
 
     pub fn finish(&mut self, answer: &[u8]) {
+        self.submitted = if answer.first().is_none_or(|&b| b == 0) || !self.audio.is_empty() {
+            [0; 256]
+        } else {
+            self.question
+        };
         self.recording = None;
         self.audio = Vec::new();
         self.task = None;
@@ -878,6 +886,29 @@ impl Prompt {
         self.context = String::new();
         self.question.fill(0);
         self.preview(answer);
+    }
+
+    fn idle_heading(&self) -> &'static str {
+        if matches!(self.viewer, Ok(Some(_))) {
+            "TD-AGENT   Can view and control the remote desktop"
+        } else if self.question == [0; 256] && !self.answer().is_empty() && self.page.is_none() {
+            if self.success {
+                "TD-AGENT   Answer   This desktop   Type a follow-up"
+            } else {
+                "TD-AGENT   Status   This desktop   Type to ask"
+            }
+        } else {
+            "TD-AGENT   Can view and control this desktop"
+        }
+    }
+
+    fn shown_question(&self) -> &[u8] {
+        let q = if self.question == [0; 256] && !self.answer().is_empty() {
+            &self.submitted
+        } else {
+            &self.question
+        };
+        q.split(|b| *b == 0).next().unwrap_or_default()
     }
 
     pub fn preview(&mut self, answer: &[u8]) {
@@ -923,10 +954,7 @@ impl Prompt {
         let w = width.saturating_sub(16).min(800);
         let columns = columns(width);
         let trim = |bytes: &[u8]| bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-        let question = self
-            .question
-            .get(..trim(&self.question))
-            .unwrap_or_default();
+        let question = self.shown_question();
         let answer = self.answer.get(..trim(&self.answer)).unwrap_or_default();
         let words = self
             .recording
@@ -1080,7 +1108,13 @@ impl Prompt {
             let _ = progress.as_mut_slice().write_fmt(format_args!(
                 "TD-AGENT   Step {} of 8   {}",
                 task.steps + 1,
-                if task.observed {
+                if self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(_, _, capture)| capture.is_some())
+                {
+                    "Waiting for td-agent..."
+                } else if task.observed {
                     "Sharing requested screen"
                 } else {
                     "Working..."
@@ -1097,10 +1131,8 @@ impl Prompt {
                 std::str::from_utf8(&progress)
                     .unwrap_or_default()
                     .trim_end_matches('\0')
-            } else if matches!(self.viewer, Ok(Some(_))) {
-                "TD-AGENT   Can view and control the remote desktop"
             } else {
-                "TD-AGENT   Can view and control this desktop"
+                self.idle_heading()
             },
             accent,
         );
@@ -1114,14 +1146,24 @@ impl Prompt {
                 }
                 None if changed == Some(true) => "Window pixels changed   Tab pause   Esc end",
                 None if changed == Some(false) => "No visual change detected   Tab pause   Esc end",
-                None if !question.is_empty() => "Enter send   Tab pause   Esc end",
+                None if self.question != [0; 256] => "Enter send   Tab pause   Esc end",
                 None if self.success => "Ctrl+T review   Ctrl+C copy   Tab pause   Esc end",
                 None => "Tab pause   Esc end",
             },
             [0x98, 0xa8, 0xb8, 0],
         );
         if question.is_empty() {
-            line(1, "Ask a question or give a task...", [0x98, 0xa8, 0xb8, 0]);
+            line(
+                1,
+                if answer.is_empty() {
+                    "Ask a question or give a task..."
+                } else if self.success {
+                    "Previous answer"
+                } else {
+                    "Desktop prompt"
+                },
+                [0x98, 0xa8, 0xb8, 0],
+            );
         }
         for (i, part) in question.chunks(columns).enumerate() {
             line(
@@ -1482,6 +1524,53 @@ fn save(home: &Path, stamp: &str, png: &[u8]) -> Result<String, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn desktop_prompt_identifies_the_remote_destination_even_without_a_microphone() {
+        let mut p = Prompt::new();
+        p.finish(b"Microphone unavailable.");
+        assert!(p.idle_heading().contains("This desktop"));
+        p.viewer = Ok(Some(crate::commit::Target {
+            key: crate::scene::SurfaceKey {
+                client: 1,
+                object: 10,
+            },
+            generation: 1,
+        }));
+        assert!(p.idle_heading().contains("remote desktop"));
+        p.edit(ScreenshotAction::Type(b'h'));
+        assert!(p.idle_heading().contains("remote desktop"));
+    }
+
+    #[test]
+    fn desktop_prompt_keeps_the_question_beside_its_answer_or_failure() {
+        for ok in [true, false] {
+            let mut p = Prompt::new();
+            for b in b"hello" {
+                p.edit(ScreenshotAction::Type(*b));
+            }
+            assert!(p.edit(ScreenshotAction::Submit));
+            if ok {
+                p.complete(b"Hello!");
+            } else {
+                p.finish(b"Could not start td-agent");
+            }
+            assert_eq!(p.shown_question(), b"hello");
+            assert!(!p.answer().is_empty());
+            assert!(!p.edit(ScreenshotAction::Submit));
+            p.edit(ScreenshotAction::Type(b'x'));
+            assert_eq!(p.shown_question(), b"x");
+            p.edit(ScreenshotAction::Backspace);
+            assert!(p.shown_question().is_empty());
+            p.question[0] = b'x';
+            p.audio = vec![1; 3200];
+            p.complete(b"answer");
+            assert!(p.shown_question().is_empty());
+            p.question[0] = b'y';
+            p.finish(&[0; 512]);
+            assert_eq!(p.submitted, [0; 256]);
+        }
+    }
 
     #[test]
     fn desktop_caption_segments_preserve_confirmed_words_and_do_not_resend_audio() {

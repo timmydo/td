@@ -3600,14 +3600,16 @@ impl Runtime {
     /// again only after another idle period.
     pub(crate) fn display_idle_tick(&mut self, now: Instant) {
         if let Some(prompt) = self.prompt_mut() {
-            if prompt
+            if let Some((_, _, capture)) = prompt
                 .pending
                 .as_ref()
-                .is_some_and(|(_, until, _)| now >= *until)
+                .filter(|(_, until, _)| now >= *until)
             {
                 prompt.finish(
                     if prompt.task.as_ref().is_some_and(|task| now >= task.until) {
                         b"Task timed out."
+                    } else if capture.is_some() {
+                        b"td-agent did not collect the prompt. Check the broker and model list."
                     } else {
                         b"No answer from td-agent. Check the model, key and fetch service."
                     },
@@ -7695,13 +7697,17 @@ impl Runtime {
         }
         let p = self.prompt_mut()?;
         let (id, _, pixels) = p.pending.as_mut()?;
-        Some((
+        let capture = (
             *id,
             p.question,
             pixels.take()?,
             p.history,
             std::mem::take(&mut p.context),
-        ))
+        );
+        if self.asking() {
+            let _ = self.repaint();
+        }
+        Some(capture)
     }
 
     pub(crate) fn agent_live(&mut self, id: u64) -> bool {
@@ -12397,6 +12403,39 @@ mod tests {
         assert_eq!(mic.read(&mut [0]).unwrap(), 0);
         assert!(!rt.advance_voice());
         assert!(queue.program().is_none());
+    }
+
+    #[test]
+    fn desktop_prompt_collection_repaints_and_deadlines_report_the_right_failure() {
+        use ScreenshotAction::*;
+        for (claimed, seconds, reason) in [
+            (false, 91, "td-agent did not collect"),
+            (true, 91, "No answer from td-agent"),
+            (false, 301, "Task timed out."),
+            (true, 301, "Task timed out."),
+        ] {
+            let (mut rt, frames) = recorded(false);
+            let queue = app_launcher(&mut rt);
+            for action in [Ask, Type(b'h'), Submit] {
+                rt.screenshot(action).unwrap();
+            }
+            assert!(queue.program().is_some());
+            assert_eq!(rt.agent_launch(), 1);
+            if claimed {
+                let before = frames.lock().unwrap().last().unwrap().clone();
+                rt.take_agent_capture().unwrap();
+                assert!(*frames.lock().unwrap().last().unwrap() != before);
+            }
+            rt.display_idle_tick(Instant::now() + Duration::from_secs(seconds));
+            let prompt = rt.prompt_mut().unwrap();
+            assert!(
+                prompt.answer().starts_with(reason.as_bytes()),
+                "{:?}",
+                prompt.answer()
+            );
+            assert!(prompt.pending.is_none());
+            assert!(!prompt.success);
+        }
     }
 
     #[test]

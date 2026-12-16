@@ -882,7 +882,13 @@ delay updates or cut words. An all-zero question on collection marks a caption. 
 only payload is a length-prefixed clip. No tools, desktop context or
 history accompany it. The transcript stays on the viewer as display text.
 
-Choose a desktop model on each machine. The submitted audio travels
+In td-agent, use **Conversation → Desktop model…** on each machine.
+A text-only default cannot handle even a typed desktop question because
+the model must be able to read an image if it requests the screen.
+Both typed questions and recordings receive text replies on the card.
+These exchanges stay out of the saved conversation list.
+
+The submitted audio travels
 directly as base64 WAV in an `input_audio` part. Each follow-up model
 call receives the same clip. Audio stays in memory for the task and
 only a generic voice marker takes its place in the text history.

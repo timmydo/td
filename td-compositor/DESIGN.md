@@ -735,7 +735,10 @@ Only the model's get_screen call captures the public scene described below, at t
 4096 × 2160 pixels in area. The prompt and any previous answer are
 excluded. The card shows the scope of sharing. At most one question is
 outstanding. Its pixels expire after 90 seconds or leave on first collection.
-The reply replaces the input, leaving the prompt open for another question.
+The prompt stays open after a reply. Show the submitted text alongside
+the answer or failure until the next edit. Start the next input empty.
+Distinguish a prompt waiting for collection from work in progress.
+Report an unclaimed timeout separately unless the task itself expired.
 Tab or the opening shortcut pauses input capture and shrinks the prompt
 to a status badge. The same shortcut resumes. Pausing cancels pending work. Ctrl+C copies the answer into the host's text selection.
 Escape ends the session, including its last three successful text
