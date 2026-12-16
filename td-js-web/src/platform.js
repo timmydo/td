@@ -1799,6 +1799,22 @@
                 const bytes=call(context(this).id,"read",x,y,w,h);
                 return new ImageData(new clamped(bytes),w,h);
             }
+            drawImage(source,x,y){
+                drawing(this);
+                const id=canvasId(source), n=arguments.length;
+                if(n!==3 && n!==5 && n!==9) throw new BadReceiver("Expected a canvas and rectangles");
+                let valid=true;
+                for(let i=1;i<n;i++){
+                    arguments[i]=+arguments[i];
+                    if(!finite(arguments[i])) valid=false;
+                }
+                if(!valid) return;
+                const s=context(this), p=s.paint;
+                const w=call(id,"width"),h=call(id,"height");
+                const data=nullArray([0,0,w,h,0,0,w,h,p.a,p.b,p.c,p.d,p.e,p.f,p.alpha],null);
+                for(let i=1;i<n;i++) data[(n===9?0:4)+i-1]=arguments[i];
+                call(s.id,"drawImage",id,new Doubles(data));
+            }
             putImageData(value,x,y){
                 drawing(this);
                 if(arguments.length!==3) throw new BadReceiver("Expected image and position");

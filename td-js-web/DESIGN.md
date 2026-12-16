@@ -1483,6 +1483,27 @@ ImageData holds a fixed-buffer Uint8ClampedArray. createImageData, getImageData
 and the three-argument putImageData use straight RGBA and ignore
 the transform. Reads outside the bitmap return transparent black.
 
+`drawImage` accepts another HTML canvas in the same session or the
+destination itself. The three, five and nine argument forms translate,
+scale or crop the source. Negative extents extend in the opposite
+direction without flipping pixels. Transform destination pixel centres
+back into the source, sample the nearest pixel inside the source bitmap
+and blend with globalAlpha. Snap a sample within 2⁻³² source pixels
+of an integer to that boundary, choosing the higher index for ties.
+Apply the same tolerance as a fraction of each destination extent
+when testing the inclusive start and exclusive end. Clamp accepted
+samples to the start before scaling to source pixels. Singular transforms
+and empty rectangles
+paint nothing. An empty or over-limit source raises RangeError. No
+smoothing, cross-document sources or network images are supported.
+
+Distinct canvases borrow their backings in place. A self-copy snapshots
+the backing into caller-budgeted storage just before its first write
+to preserve overlap. A fully clipped or transparent draw needs no copy.
+Snapshot refusal leaves the pixels and revision unchanged. The work
+charge covers any snapshot plus the clipped device bounding box. Poll
+while copying and on each destination row.
+
 A context needs no more than 4096 on either axis and 2,097,152
 pixels. A document admits 128 live contexts and 4,194,304 pixels
 in all on its script budget. Unsupported or excessive contexts

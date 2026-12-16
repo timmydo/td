@@ -346,3 +346,358 @@ fn canvas_receiver_checks_precede_conversion_but_observe_resize() {
     "#,
     );
 }
+
+#[test]
+fn draw_image_transforms_clips_and_composites_a_canvas() {
+    let mut host = Clock {
+        canvas: true,
+        ..Clock::default()
+    };
+    let mut s = load(
+        r#"<canvas id=a width=2 height=1></canvas><canvas id=b width=4 height=3></canvas><script>
+        const a=document.getElementById("a"), b=document.getElementById("b");
+        const src=a.getContext("2d"), dst=b.getContext("2d");
+        src.fillStyle="red";src.fillRect(0,0,1,1);
+        src.fillStyle="blue";src.fillRect(1,0,1,1);
+        dst.drawImage(a,0,0,4,1);
+        dst.save();
+        dst.setTransform(0,1,-1,0,1,1);
+        dst.drawImage(a,0,0);
+        dst.restore();
+        dst.drawImage(a,-1,0,3,1,1,1,3,1);
+        dst.globalAlpha=0.5;
+        dst.drawImage(a,1,0,1,1,0,0,1,1);
+        dst.drawImage(a,4,3,-2,-1);
+    </script>"#,
+        &mut host,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+    let doc = s.snapshot(&Budget::new(3 << 20).unwrap()).unwrap();
+    let out = s.canvas(by_id(&doc, "b")).unwrap();
+    assert_eq!(
+        out.rgba,
+        &[
+            127, 0, 128, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255, 0, 0,
+            0, 0, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 255, 0, 0, 128, 0, 0,
+            255, 128,
+        ]
+    );
+}
+
+#[test]
+fn draw_image_self_copy_uses_original_pixels_and_rechecks_after_coercion() {
+    let mut host = Clock {
+        canvas: true,
+        ..Clock::default()
+    };
+    let mut s=load(r#"<canvas id=c width=4 height=1></canvas><canvas id=a width=1 height=1></canvas><script>
+      const c=document.getElementById("c"),a=document.getElementById("a");
+      const ctx=c.getContext("2d");
+      ctx.fillStyle="red";ctx.fillRect(0,0,1,1);
+      ctx.fillStyle="blue";ctx.fillRect(1,0,1,1);
+      ctx.drawImage(c,1,0);
+      a.getContext("2d").fillRect(0,0,1,1);
+      ctx.drawImage(a,{valueOf(){a.width=1;return 0;}},0);
+      ctx.drawImage(c,Infinity,0);
+      ctx.save();ctx.scale(0,1);ctx.drawImage(c,2,0);ctx.restore();
+      for(const draw of [()=>ctx.drawImage({},0,0),()=>ctx.drawImage(c,0),()=>ctx.drawImage(c,1e15,0)]) {
+        let failed=false;try{draw()}catch(e){failed=e instanceof RangeError || e instanceof TypeError;}
+        if(!failed)throw 1;
+      }
+      c.onclick=()=>ctx.drawImage(c,1,0,1,1,3,0,1,1);
+    </script>"#,&mut host).unwrap().unwrap();
+    assert_eq!(s.errors(), 0);
+    let doc = s.snapshot(&Budget::new(3 << 20).unwrap()).unwrap();
+    let id = by_id(&doc, "c");
+    let out = s.canvas(id).unwrap();
+    assert_eq!(
+        out.rgba,
+        &[255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0]
+    );
+    let version = s.layout_version().unwrap();
+    s.click(&mut host, id).unwrap();
+    assert_eq!(s.errors(), 0);
+    assert!(s.dirty());
+    assert_ne!(s.layout_version(), Some(version));
+    assert!(s.canvas(id).unwrap().rgba.ends_with(&[255, 0, 0, 255]));
+}
+
+#[test]
+fn only_a_self_draw_needs_another_budgeted_bitmap() {
+    let mut host = Clock {
+        canvas: true,
+        ..Clock::default()
+    };
+    let budget = Budget::new(48 << 20).unwrap();
+    let mut s = Session::load(
+        r#"<canvas id=a width=1024 height=1024></canvas>
+      <canvas id=b width=1024 height=1024></canvas><script>
+        const a=document.getElementById("a"), b=document.getElementById("b");
+        const from=a.getContext("2d"), to=b.getContext("2d");
+        from.fillRect(0,0,1,1);
+        b.onclick=()=>{
+             from.drawImage(a,-2048,0);
+             from.drawImage(a,2048,0,1,1,0,0,1,1);
+             from.drawImage(a,1023,0,2,1,-1,0,2,1);
+             from.drawImage(a,1,1,2,2,0,0,2,2);
+             to.drawImage(a,0,0,1,1,0,0,1,1);
+        };
+        a.onclick=()=>from.drawImage(a,1,0);
+      </script>"#,
+        &budget,
+        EngineOptions {
+            hash_key: [21, 22],
+            stress: false,
+            verify: false,
+            print: false,
+        },
+        &mut host,
+    )
+    .unwrap()
+    .unwrap();
+    let doc = s.snapshot(&Budget::new(3 << 20).unwrap()).unwrap();
+    let a = by_id(&doc, "a");
+    let b = by_id(&doc, "b");
+    let _hold = budget
+        .charge(budget.limit() - budget.used() - (1 << 20))
+        .unwrap();
+    s.click(&mut host, b).unwrap();
+    assert_eq!(s.errors(), 0);
+    assert!(s.canvas(b).unwrap().rgba.starts_with(&[0, 0, 0, 255]));
+    assert!(s
+        .canvas(a)
+        .unwrap()
+        .rgba
+        .starts_with(&[0, 0, 0, 255, 0, 0, 0, 0]));
+    assert_eq!(s.click(&mut host, a), Err(Termination::OutOfMemory));
+    assert!(
+        s.canvas(a).is_none(),
+        "a terminated page cannot publish a bitmap"
+    );
+}
+
+#[test]
+fn draw_image_reads_a_detached_source_and_skips_transparent_updates() {
+    let mut host = Clock {
+        canvas: true,
+        ..Clock::default()
+    };
+    let mut s = load(
+        r#"<canvas id=c width=2 height=1></canvas><script>
+        const c=document.getElementById("c"), dest=c.getContext("2d");
+        const src=document.createElement("canvas");
+        src.width=2;src.height=1;
+        const pen=src.getContext("2d");
+        pen.fillStyle="blue";pen.fillRect(0,0,1,1);
+        dest.drawImage(src,2,1,-2,-1,0,0,2,1);
+        for(const size of [0,5000]) {
+            src.width=size;
+            let caught=false;
+            try{dest.drawImage(src,0,0);}catch(e){caught=e instanceof RangeError;}
+            if(!caught)throw 1;
+        }
+        src.width=2;
+        c.onclick=()=>{
+            dest.drawImage(src,0,0);
+            dest.drawImage(c,0,0,0,1);
+            dest.drawImage(c,-9,0);
+        };
+    </script>"#,
+        &mut host,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+    let doc = s.snapshot(&Budget::new(3 << 20).unwrap()).unwrap();
+    let id = by_id(&doc, "c");
+    let revision = s.canvas(id).unwrap().revision;
+    s.click(&mut host, id).unwrap();
+    assert_eq!(s.errors(), 0);
+    assert!(!s.dirty());
+    let out = s.canvas(id).unwrap();
+    assert_eq!(out.revision, revision);
+    assert_eq!(out.rgba, &[0, 0, 255, 255, 0, 0, 0, 0]);
+}
+
+#[test]
+fn draw_image_downsamples_stripes_consistently_at_exact_boundaries() {
+    let mut host = Clock {
+        canvas: true,
+        ..Clock::default()
+    };
+    let mut s = load(
+        r#"<canvas id=c width=11 height=2></canvas><script>
+        const src=document.createElement("canvas");src.width=22;src.height=1;
+        const pen=src.getContext("2d");
+        pen.fillStyle="red";pen.fillRect(0,0,22,1);
+        pen.fillStyle="blue";
+        for(let i=1;i<22;i+=2)pen.fillRect(i,0,1,1);
+        const dst=document.getElementById("c").getContext("2d");
+        dst.drawImage(src,0,0,11,1);
+        dst.drawImage(src,-15,0,22,1,0,1,11,1);
+    </script>"#,
+        &mut host,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+    let doc = s.snapshot(&Budget::new(3 << 20).unwrap()).unwrap();
+    let pixels = s.canvas(by_id(&doc, "c")).unwrap().rgba;
+    for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        let expected = match index {
+            0..11 => [0, 0, 255, 255],
+            11..18 => [0; 4],
+            _ => [255, 0, 0, 255],
+        };
+        assert_eq!(*pixel, expected, "pixel {index}");
+    }
+}
+
+#[test]
+fn draw_image_maps_a_transformed_source_boundary_to_the_first_pixel() {
+    let mut host = Clock {
+        canvas: true,
+        ..Clock::default()
+    };
+    let mut s = load(
+        r#"<canvas id=c width=27 height=2></canvas><script>
+        const src=document.createElement("canvas");src.width=54;src.height=1;
+        src.getContext("2d").fillRect(0,0,1,1);
+        const dst=document.getElementById("c").getContext("2d");
+        dst.scale(3,1);
+        dst.drawImage(src,-13,0,54,1,0,0,9,1);
+        dst.setTransform(-3,0,0,1,27,1);
+        dst.drawImage(src,-13,0,54,1,0,0,9,1);
+    </script>"#,
+        &mut host,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+    let doc = s.snapshot(&Budget::new(3 << 20).unwrap()).unwrap();
+    let pixels = s.canvas(by_id(&doc, "c")).unwrap().rgba;
+    for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        let alpha = if index == 6 || index == 47 { 255 } else { 0 };
+        assert_eq!(*pixel, [0, 0, 0, alpha], "pixel {index}");
+    }
+}
+
+#[test]
+fn draw_image_fractional_scale_keeps_ties_and_clipped_samples() {
+    let mut host = Clock {
+        canvas: true,
+        ..Clock::default()
+    };
+    let mut s = load(
+        r#"<canvas id=c width=3 height=3></canvas><script>
+        const src=document.createElement("canvas");src.width=6;src.height=1;
+        const pen=src.getContext("2d");
+        pen.fillRect(0,0,1,1);pen.fillRect(5,0,1,1);
+        const dst=document.getElementById("c").getContext("2d");
+        dst.scale(1,0.8);
+        dst.drawImage(src,0,0,3,1);
+        dst.setTransform(1,0,0,0.8,0,1);
+        dst.drawImage(src,-5,0,6,1,0,0,3,1);
+        dst.setTransform(1,0,0,0.8,0,2);
+        dst.drawImage(src,-5.000001,0,6,1,0,0,3,1);
+    </script>"#,
+        &mut host,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+    let doc = s.snapshot(&Budget::new(3 << 20).unwrap()).unwrap();
+    let pixels = s.canvas(by_id(&doc, "c")).unwrap().rgba;
+    for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        let alpha = if index == 2 || index == 5 { 255 } else { 0 };
+        assert_eq!(*pixel, [0, 0, 0, alpha], "pixel {index}");
+    }
+}
+
+#[test]
+fn draw_image_fractional_crop_never_paints_the_adjacent_pixel() {
+    let mut host = Clock {
+        canvas: true,
+        ..Clock::default()
+    };
+    let mut s = load(
+        r#"<canvas id=c width=3 height=2></canvas><script>
+        const src=document.createElement("canvas");src.width=2;src.height=1;
+        const pen=src.getContext("2d");
+        pen.fillStyle="red";pen.fillRect(0,0,1,1);
+        pen.fillStyle="blue";pen.fillRect(1,0,1,1);
+        const dst=document.getElementById("c").getContext("2d");
+        dst.scale(0.5,0.8);
+        dst.drawImage(src,0,0,1,1,3,0,2,1);
+        dst.setTransform(1,0,0,1,0,1);
+        dst.drawImage(src,1,0,4,1,0.5000000001,0,1,1);
+    </script>"#,
+        &mut host,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+    let doc = s.snapshot(&Budget::new(3 << 20).unwrap()).unwrap();
+    assert_eq!(
+        s.canvas(by_id(&doc, "c")).unwrap().rgba,
+        &[0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+}
+
+#[test]
+fn draw_image_translated_boundary_includes_the_first_sample() {
+    let mut host = Clock {
+        canvas: true,
+        ..Clock::default()
+    };
+    let mut s = load(
+        r#"<canvas id=c width=42 height=1></canvas><script>
+        const src=document.createElement("canvas");src.width=1;src.height=1;
+        src.getContext("2d").fillRect(0,0,1,1);
+        const dst=document.getElementById("c").getContext("2d");
+        dst.scale(0.75,0.8);
+        dst.drawImage(src,54,0);
+    </script>"#,
+        &mut host,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+    let doc = s.snapshot(&Budget::new(3 << 20).unwrap()).unwrap();
+    assert!(s
+        .canvas(by_id(&doc, "c"))
+        .unwrap()
+        .rgba
+        .ends_with(&[0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0]));
+}
+
+#[test]
+fn draw_image_wide_crop_clamps_the_inclusive_edge_before_scaling() {
+    let mut host = Clock {
+        canvas: true,
+        ..Clock::default()
+    };
+    let mut s = load(
+        r#"<canvas id=c width=710 height=1></canvas><script>
+        const src=document.createElement("canvas");src.width=2;src.height=1;
+        const pen=src.getContext("2d");
+        pen.fillStyle="red";pen.fillRect(0,0,1,1);
+        pen.fillStyle="blue";pen.fillRect(1,0,1,1);
+        const dst=document.getElementById("c").getContext("2d");
+        dst.scale(0.55,1);
+        dst.drawImage(src,1,0,2048,1,1290,0,1,1);
+    </script>"#,
+        &mut host,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+    let doc = s.snapshot(&Budget::new(3 << 20).unwrap()).unwrap();
+    assert!(s
+        .canvas(by_id(&doc, "c"))
+        .unwrap()
+        .rgba
+        .ends_with(&[0, 0, 255, 255]));
+}

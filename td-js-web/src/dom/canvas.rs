@@ -1,4 +1,5 @@
 //! Straight RGBA backing for opted-in HTML canvas elements.
+mod image;
 mod path;
 use super::*;
 use td_alloc::Budget;
@@ -220,6 +221,30 @@ impl Dom {
             return Ok(Reply::Bool(self.canvases.is_some() && dims.is_some()));
         }
         let (width, height) = dims.ok_or(BindingError::Type("Expected a canvas"))?;
+        if is(b"drawImage") {
+            let source = self.resolve(call.number(3)?)?;
+            let (sw, sh) =
+                dimensions(doc, source).ok_or(BindingError::Type("Expected a canvas"))?;
+            if let Some(element) = doc.node(source).and_then(|n| n.element()) {
+                call.charge(element.attributes.len() as u32);
+            }
+            let maps = self.canvases.as_mut().ok_or(BAD)?;
+            call.charge((maps.items.len() * 2) as u32);
+            if image::draw(
+                host,
+                call,
+                maps,
+                image::Surface {
+                    id: source,
+                    width: sw,
+                    height: sh,
+                },
+                image::Surface { id, width, height },
+            )? {
+                self.canvas_changed(id)?;
+            }
+            return Ok(Reply::Undefined);
+        }
         let maps = self.canvases.as_mut().ok_or(BAD)?;
         if is(b"width") {
             return Ok(Reply::Number(width.min(AXIS) as f64));
@@ -321,12 +346,20 @@ impl Dom {
                 }
             }
         }
+        call.charge(maps.items.len() as u32);
+        self.canvas_changed(id)?;
+        Ok(Reply::Undefined)
+    }
+
+    fn canvas_changed(&mut self, id: NodeId) -> Result<(), Termination> {
+        let maps = self.canvases.as_mut().ok_or(BAD)?;
+        let dst = maps.items.iter_mut().find(|b| b.id == id).ok_or(BAD)?;
         maps.revision = maps.revision.checked_add(1).ok_or(BAD)?;
         dst.revision = maps.revision;
         let attached = self.event_target(id) == id;
         if attached {
             self.canvases.as_mut().ok_or(BAD)?.dirty = true
         }
-        Ok(Reply::Undefined)
+        Ok(())
     }
 }

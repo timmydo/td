@@ -9,10 +9,10 @@ const DASHES: usize = 64;
 const EDGES: usize = 16384;
 const WORK: u64 = 1 << 24;
 
-struct Input<'a>(&'a [u8]);
+pub(super) struct Input<'a>(pub(super) &'a [u8]);
 
 impl Input<'_> {
-    fn number(&mut self) -> Result<f64, BindingError> {
+    pub(super) fn number(&mut self) -> Result<f64, BindingError> {
         let (n, rest) = self.0.split_first_chunk::<8>().ok_or(LIMIT)?;
         self.0 = rest;
         let n = f64::from_le_bytes(*n);
