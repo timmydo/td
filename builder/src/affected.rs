@@ -1728,9 +1728,9 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
-    // The terminal the same way: td-term-test runs the static binary's
-    // selftest and requires the terminfo entry td-term-terminfo writes.
-    if p.starts_with("td-term/") && !p.contains("..") {
+    // Both terminals execute target-side selftests. td-term also writes
+    // the terminfo entry used by the shells in td-mux.
+    if pattern_matches("td-term/*|td-mux/*|td-mux-core/*", p) && !p.contains("..") {
         sel.add_preflight("cargo-test");
         sel.add_target("check");
         sel.add_target("recipe-checks");
@@ -3380,6 +3380,11 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_target!("td-term/src/app.rs", "recipe-checks");
     assert_preflight!("td-term/src/ready.rs", "cargo-test");
     assert_target!("td-term/Cargo.lock", "recipe-checks");
+    for path in ["td-mux/src/server.rs", "td-mux-core/src/redraw.rs"] {
+        assert_target!(path, "check");
+        assert_target!(path, "recipe-checks");
+        assert_preflight!(path, "cargo-test");
+    }
     // The notebook as well: td-pass-test runs its static entry.
     assert_target!("td-pass/src/window.rs", "check");
     assert_target!("td-pass/src/app/mod.rs", "recipe-checks");

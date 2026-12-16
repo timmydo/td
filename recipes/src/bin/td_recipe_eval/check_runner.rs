@@ -8160,6 +8160,7 @@ mod tests {
                 "td-luks",
                 "td-mail",
                 "td-mixer",
+                "td-mux",
                 "td-net",
                 "td-netd",
                 "td-news",
@@ -10481,6 +10482,9 @@ chmod 755 '{}'
         assert!(toolkit.contains_key("td-term-test"));
         let pty = checks_reaching(&["td-pty"]).expect("sibling reach");
         assert!(pty.contains_key("td-term-test"));
+        assert!(pty.contains_key("td-mux-test"));
+        let mux = checks_reaching(&["td-mux-core"]).expect("terminal model sibling");
+        assert!(mux.contains_key("td-mux-test"));
         assert!(pty.contains_key("td-sandbox-test"));
         assert!(reached.contains_key("td-term-test"));
         // Both directions: every selected owner reads the crate somewhere in

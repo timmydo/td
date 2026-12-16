@@ -127,6 +127,7 @@ pub const RUST_PROFILED_RECIPES: &[&str] = &[
     "td-luks",
     "td-mail",
     "td-mixer",
+    "td-mux",
     "td-net",
     "td-netd",
     "td-news",

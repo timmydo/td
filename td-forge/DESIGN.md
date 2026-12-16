@@ -2434,12 +2434,18 @@ has no dependency on the builder.
 ## Task workers
 
 A task binds an operator's instructions, repository and starting revision
-to a worker, isolated workspace, branch and resumable session. The
-operator can start an interactive CLI and attach over SSH to the same
-persistent terminal, for example with tmux on a development host.
-A review comment can be sent back to that session by an explicit action.
-Show the worker and attachment command without exposing secrets. A
-lost worker leaves its submitted revisions reviewable.
+to a worker, isolated workspace, branch and resumable session. Record
+those details privately. The [td-mux workflow](../td-mux/DESIGN.md)
+uses a prepared workspace on a reachable builder. The desktop image
+includes td-mux beside td-sandbox. On another Linux host build it with
+`cargo build --release --locked --manifest-path td-mux/Cargo.toml` and
+use the documented `--here` option only inside an isolated environment.
+On a td desktop builder run
+`ssh -t builder td-mux new TASK SANDBOX`, start the interactive CLI
+yourself and reconnect with `ssh -t builder td-mux attach TASK`.
+Give review feedback directly in that terminal. These logins are
+independent of the outbound check pool. The forge has no access to
+the session, and submitted revisions remain reviewable after its loss.
 
 Use the provider's unmodified client and its own login flow on the
 worker. The forge never collects subscription tokens. Unattended jobs

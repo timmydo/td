@@ -6088,6 +6088,14 @@ fn collect_root_steps(
             link: "{root}/real-root/bin/td-term".into(),
         })?;
         add(Step::CopyTree {
+            from: "{in:td-mux}".into(),
+            dest: "{root}/real-root{in:td-mux}".into(),
+        })?;
+        add(Step::Symlink {
+            target: "{in:td-mux}/bin/td-mux".into(),
+            link: "{root}/real-root/bin/td-mux".into(),
+        })?;
+        add(Step::CopyTree {
             from: "{in:td-sandbox}".into(),
             dest: "{root}/real-root{in:td-sandbox}".into(),
         })?;
@@ -7381,6 +7389,7 @@ const DESKTOP_INPUTS: &[&str] = &[
     "td-agent",
     "td-sandbox",
     "td-term",
+    "td-mux",
     "td-photo",
     "td-editor",
     "td-pass",
@@ -7766,6 +7775,7 @@ fn try_system_recipe(admission: &allocation::Alloc, sys: &SystemDef) -> Result<R
                 "td-agent",
                 "td-sandbox",
                 "td-term",
+                "td-mux",
                 "td-term-terminfo",
                 "td-photo",
                 "td-editor",
@@ -10050,6 +10060,7 @@ mod tests {
         for (name, package) in [
             ("td-authd", "td-authd"),
             ("td-term", "td-term"),
+            ("td-mux", "td-mux"),
             ("td-taskmgr", "td-taskmgr"),
             ("td-review", "td-review"),
             ("td-agent", "td-agent"),
@@ -14233,13 +14244,12 @@ mod tests {
         }
     }
 
-    /// The terminal is its own static package, packed rather than merely
-    /// symlinked, beside its terminfo data package, and both are declared
-    /// inputs so their `{in:...}` names resolve.
+    /// Both terminal packages and their shared terminfo data are declared
+    /// inputs and copied into the deployment.
     #[test]
     fn the_terminal_is_packaged_as_bin_td_term() {
         let steps = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
-        for package in ["td-term", "td-term-terminfo"] {
+        for package in ["td-term", "td-term-terminfo", "td-mux"] {
             assert!(
                 steps.iter().any(|step| matches!(
                     step,
@@ -14267,7 +14277,7 @@ mod tests {
             "the compositor no longer carries a td-term name"
         );
         let native_inputs = recipe().native_inputs.expect("system native inputs");
-        for package in ["td-term", "td-term-terminfo"] {
+        for package in ["td-term", "td-term-terminfo", "td-mux"] {
             assert!(
                 native_inputs.iter().any(|input| input == package),
                 "{package} must be a declared native input"
@@ -19763,6 +19773,7 @@ mod server_tests {
             "td-portal",
             "td-vm-guest",
             "td-term",
+            "td-mux",
             "td-taskmgr",
             "td-time",
             "td-disks",
