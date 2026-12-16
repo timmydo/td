@@ -119,9 +119,11 @@ That client imports main, clones and pushes with stock Git, offers two
 outbound slots and verifies the higher priority slot checks the candidate
 bundle. It tests refusal before approval, approval and landing, then
 waits for readback from two real local Git receivers. After a power cut
-it checks the host key, main and both acknowledgements. The small
-fixture exercises the generic check protocol. The td-ready sandbox and
-report checks run in the forge host crate tests.
+it copies the cold disk to a backup, removes the original, restores a
+fresh disk and boots it with pristine firmware variables. It checks
+the same host key, main and both acknowledgements. The guest fixture
+uses the generic check protocol. See [forge qualification](#forge-qualification)
+for td-ready over SSH and recovery of independent Git destinations.
 
 The `native-deploy-rollback` step boots a private two-deployment desktop
 disk three times with td-vmm. It uses the AT keyboard, captured display
@@ -224,6 +226,34 @@ single-UID namespace. Firmware boots use the recipe-pinned OVMF. A
 missing KVM device or permission is a host gap (exit 69). A failed check
 exits 1. The tier records a pass only after all required checks run
 successfully.
+
+## Forge qualification
+
+Run from a committed td checkout with a built release td-builder,
+host Git, Linux user namespaces and the td SSH binaries. Set
+`TD_FORGE_SSH_BIN` to their absolute directory. This opt-in exercise
+needs loopback and enough space for several copies of the td tree.
+
+```sh
+TD_TEST_TRUSTED_ROOT=private TD_FORGE_QUALIFY=1 TD_FORGE_SSH_BIN=/bin \
+    cargo test --release --offline --locked \
+    --manifest-path td-forge/Cargo.toml --test client -- --ignored qualify_td
+```
+
+The test imports the tree at HEAD into a disposable history. An agent
+clones over SSH and submits a change to `tests/start.sh` with a fixture
+review record. A separate worker process fetches trusted main with a
+reader key and runs the real bootstrap preflight in the ready sandbox.
+The test compares retained full and record reports, checks refusal
+before approval, then approves and lands. One external Git receiver
+is unavailable while the other advances. A logical backup and import
+restore the reports and require separate mirror reconciliation. Both
+receivers must end at the approved tip and pass stock Git's strict fsck.
+The roles use distinct keys on one disposable loopback sshd.
+
+Run `native-boot-forge` separately for the appliance and whole-disk
+recovery path. Neither exercise needs production credentials or
+network access to a publisher.
 
 # Main integration runner
 

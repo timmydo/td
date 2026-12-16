@@ -68,21 +68,40 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
         runner.admission,
         format_args!("TD-BOOT-VOLUME {} /dev/vda2", identity.uuid),
     )?;
-    let machine = Machine {
-        runner,
-        vmm,
-        source: Source::Ovmf {
-            code: &code,
-            vars: &vars,
-            optical: false,
-        },
-        volume: &disk,
-        seed: None,
-        metadata: None,
-        peer: Some(&peer),
+    let replacement = child(runner.admission, root, "replacement.img")?;
+    let fresh = child(runner.admission, root, "replacement.fd")?;
+    let copy = |from: &Path, to: &Path| {
+        crate::checks::vm_template::copy_sparse_new(from, to)
+            .and_then(|()| std::fs::File::open(to)?.sync_all())
+            .map_err(|e| error(runner.admission, "copy forge recovery image", e))
     };
+    copy(&vars, &fresh)?;
     let mut fingerprint = None;
     for marker in [TD_FIRSTBOOT_NEW_MARKER, TD_FIRSTBOOT_STABLE_MARKER] {
+        let (volume, vars) = if marker == TD_FIRSTBOOT_NEW_MARKER {
+            (&disk, &vars)
+        } else {
+            // Fence the old disk before giving its identity to a fresh VM.
+            let backup = child(runner.admission, root, "backup.img")?;
+            copy(&disk, &backup)?;
+            std::fs::remove_file(&disk)
+                .map_err(|e| error(runner.admission, "retire original forge disk", e))?;
+            copy(&backup, &replacement)?;
+            (&replacement, &fresh)
+        };
+        let machine = Machine {
+            runner,
+            vmm,
+            source: Source::Ovmf {
+                code: &code,
+                vars,
+                optical: false,
+            },
+            volume,
+            seed: None,
+            metadata: None,
+            peer: Some(&peer),
+        };
         let key = machine.boot(
             "",
             &[

@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "qualify.rs"]
+mod qualify;
+
 fn inputs(f: &Fixture) -> (TempDir, [String; 6]) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let builder = root.join("target/release/td-builder");

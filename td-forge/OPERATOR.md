@@ -109,14 +109,62 @@ The supervisor restarts preparation and publication on boot. Inspect
 `mirror-status` and `mirror-log` before intervening in a stalled send.
 For an interrupted send or a resolved divergence, use
 `ssh operator publish NAME TICKET RESULT ATTEMPT` with the next ticket
-and latest attempt. After a restore, check the remote against the log
+and latest attempt. After a logical import, check the remote against the log
 before running `ssh operator resume-mirror NAME TOKEN`. The watcher
 waits for recovery. These commands use the same fixed receiver as
 automatic publication.
 Keep the image's public configuration fixed across reboots. Retain
-both service homes and use the [backup procedure](DESIGN.md) before
+both service homes and use the backup procedure below before
 replacing a disk. The image provides SSH access. Deploy the optional
 public site and authenticated review CGI separately.
+
+## Deploy and replace a cloud VM
+
+1. Build a new persistent disk with the public profile above. Use
+   `--size` to budget for main, private branches, retained reports,
+   backups and updates. Use `--vhd` for fixed VHD imports. Follow
+   the [server disk instructions](../td-svc/DESIGN.md#cloud-images)
+   for your provider. Keep a clean unbooted image for new instances.
+2. Import the disk as a private UEFI image with Secure Boot off.
+   Give the VM persistent storage, DHCP, DNS and a serial console.
+   Start with SSH restricted to the operator. Check the first-boot
+   host fingerprint over the console before pinning it. Keep public
+   HTTP service separate. Permit outgoing SSH to the two configured
+   Git hosts when ready to publish.
+3. Initialize the repository, grant the two publisher keys, enroll
+   builders and test one submission. Check `ssh operator builder-status`,
+   `queue`, `check-report JOB`, `landing-log` and both `mirror-status NAME`
+   responses. Compare each acknowledged result with
+   `git ls-remote URL refs/heads/main` using independent read access.
+   Builders dial out. No inbound SSH to a laptop is needed.
+
+For a whole-disk backup, pause submissions and approvals, set builder
+capacity to zero and let active jobs finish. Wait for both mirrors to
+report current. Save their tips, the queue, landing log, builder and
+agent policy, SSH fingerprints and intended grants outside the VM.
+Stop the VM, snapshot the complete disk and retain a private off-host
+copy. Protect it like the host and publisher private keys it contains.
+Keep the previous verified backup until the new copy boots and passes
+readback. A Git mirror alone omits pending branches and review state.
+
+Before replacement, fence the old VM and its publishers, including
+automatic restarts. Restore to a **new disk** with client access blocked
+except for the operator, and block outbound publication at the network
+boundary. Boot with fresh UEFI variables. Verify the same host key,
+operator access, main, outstanding attempts, grants and each remote
+tip against the saved records. Audit keys changed since the snapshot
+before reopening access. If any destination is ahead or divergent,
+keep it isolated and reconcile with a newer consistent backup. Never
+force it back to the snapshot. Restore egress, verify mirror readback,
+then re-enable clients and restore the intended capacities.
+
+A disk snapshot retains the original database identity and running
+policy. Its watchers can publish immediately. A [logical td-db
+restore](DESIGN.md#backing-up-a-repository) on a host with database
+access creates a new epoch and requires per-mirror reconciliation.
+Only use `resume-mirror` for a destination displaying `restore`.
+Use the [local qualification runs](../INTEGRATION.md#forge-qualification)
+before changing a deployment.
 
 ## Portable setup
 
