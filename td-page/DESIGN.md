@@ -119,6 +119,20 @@ fetching is the caller's), "Places, find, selection and links", "Cuts"
 and "Painting", and §5's "Encodings" for `charset`. A rule stated there
 is not restated here.
 
+### Element measurements
+
+`Laid::client_box` reads an immutable layout in CSS pixels at a supplied
+scroll position. Block geometry gives the border rectangle and padding
+box dimensions. Fixed layers retain their coordinates. Inline bounds
+combine the advances of text over their full line heights and replaced
+fragments in the subtree. An inline-block or an in-flow block interrupting
+an inline contributes its border box. This approximation omits inline padding and decoration around
+text. A replaced inline uses its border widths to give its client
+dimensions. Other inline client dimensions and absent boxes give zero.
+The caller supplies a work check for each box, line, fragment and tree step
+and can abandon a query without allocating.
+The caller handles any special root or viewport rules.
+
 ## 2. The boundary
 
 The production library and its dependencies build without std.

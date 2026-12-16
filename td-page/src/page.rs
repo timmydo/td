@@ -409,6 +409,52 @@ pub fn meeting(spans: &[Span], top: f64, bottom: f64) -> impl Iterator<Item = us
         .map(|(at, _)| at)
 }
 
+/// Element geometry in CSS pixels relative to the viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClientBox {
+    pub border: Rect,
+    pub client_width: f64,
+    pub client_height: f64,
+}
+
+#[derive(Default)]
+struct Bounds {
+    first: Option<((u32, u32), Rect)>,
+    span: Option<Rect>,
+    area: bool,
+}
+
+impl Bounds {
+    fn include(&mut self, rank: (u32, u32), rect: Rect) {
+        if self.first.is_none_or(|(old, _)| rank < old) {
+            self.first = Some((rank, rect));
+        }
+        if rect.width == 0.0 && rect.height == 0.0 {
+            return;
+        }
+        self.area |= rect.width != 0.0 && rect.height != 0.0;
+        let Some(old) = &mut self.span else {
+            self.span = Some(rect);
+            return;
+        };
+        let right = (old.x + old.width).max(rect.x + rect.width);
+        let bottom = (old.y + old.height).max(rect.y + rect.height);
+        old.x = old.x.min(rect.x);
+        old.y = old.y.min(rect.y);
+        old.width = right - old.x;
+        old.height = bottom - old.y;
+    }
+
+    fn rect(self) -> Rect {
+        if self.area {
+            self.span
+        } else {
+            self.first.map(|(_, r)| r)
+        }
+        .unwrap_or_default()
+    }
+}
+
 /// A layout and what td-web indexes over it.
 pub struct Laid {
     styled: BudgetShared<Styled>,
@@ -2099,6 +2145,160 @@ impl Laid {
         }
     }
 
+    /// Border bounds and padding size at the caller's scroll position.
+    /// Inline text has the height of its line. Charge each box, line,
+    /// fragment and tree step and abandon the result on interruption.
+    pub fn client_box<E>(
+        &self,
+        node: NodeId,
+        scroll: (f64, f64),
+        mut visit: impl FnMut() -> Result<(), E>,
+    ) -> Result<ClientBox, E> {
+        visit()?;
+        if let Some(at) = self.geometry_of(node) {
+            if let Some(g) = self.geometry(at) {
+                let mut border = g.border;
+                if !self.pinned(at) {
+                    border.x -= scroll.0;
+                    border.y -= scroll.1;
+                }
+                return Ok(ClientBox {
+                    border,
+                    client_width: g.content.width + g.padding.left + g.padding.right,
+                    client_height: g.content.height + g.padding.top + g.padding.bottom,
+                });
+            }
+        }
+        let tree = self.tree();
+        let first = tree.rank(node);
+        if first == NONE || self.styled.box_of(node).is_none() {
+            return Ok(ClientBox::default());
+        }
+        let last_rank = |mut last, charge: &mut dyn FnMut() -> Result<(), E>| -> Result<u32, E> {
+            while let Some(child) = tree.document().node(last).and_then(|n| n.last_child()) {
+                charge()?;
+                last = child;
+            }
+            Ok(tree.rank(last))
+        };
+        let range = first..=last_rank(node, &mut visit)?;
+        // An ::after lies beyond the last descendant, innermost first.
+        let order = |id,
+                     pseudo,
+                     area: bool,
+                     charge: &mut dyn FnMut() -> Result<(), E>|
+         -> Result<(u32, u32), E> {
+            let rank = tree.rank(id);
+            if !area && pseudo == Some(PseudoElement::After) {
+                let end = if id == node {
+                    *range.end()
+                } else {
+                    last_rank(id, charge)?
+                };
+                Ok((end, u32::MAX - rank))
+            } else {
+                Ok((rank, 0))
+            }
+        };
+        let inside = |id| range.contains(&tree.rank(id));
+        let mut bounds = Bounds::default();
+        let mut client = ClientBox::default();
+        // A block interrupting an inline contributes its own box.
+        // Skip nested geometry and out-of-flow children.
+        let styled = self.styled.styled();
+        for (index, g) in self.layout.boxes.iter().enumerate() {
+            visit()?;
+            if !inside(g.node) || styled.is_float(g) {
+                continue;
+            }
+            let Ok(at) = u32::try_from(index) else {
+                continue;
+            };
+            if self
+                .parent(at)
+                .and_then(|p| self.geometry(p))
+                .is_some_and(|parent| inside(parent.node))
+                || self
+                    .styled
+                    .style(g.style)
+                    .is_some_and(|s| matches!(keyword(s, Property::Position), "absolute" | "fixed"))
+            {
+                continue;
+            }
+            let mut rect = g.border;
+            if !self.pinned(at) {
+                rect.x -= scroll.0;
+                rect.y -= scroll.1;
+            }
+            bounds.include(order(g.node, g.pseudo, bounds.area, &mut visit)?, rect);
+        }
+        for line in self.lines() {
+            visit()?;
+            let at = self.line_geometry(line);
+            // An inline-block already contributed its border. Its own
+            // lines can overflow that border.
+            if at
+                .and_then(|a| self.geometry(a))
+                .is_some_and(|g| inside(g.node))
+            {
+                continue;
+            }
+            let (dx, dy) = if at.is_some_and(|a| self.pinned(a)) {
+                (0.0, 0.0)
+            } else {
+                scroll
+            };
+            for text in line.fragments.iter() {
+                visit()?;
+                if inside(text.node) {
+                    let pseudo = styled
+                        .generated_box(text)
+                        .and_then(|id| styled.box_node(id))
+                        .and_then(|b| b.pseudo);
+                    bounds.include(
+                        order(text.node, pseudo, bounds.area, &mut visit)?,
+                        Rect {
+                            x: text.x - dx,
+                            y: line.y - dy,
+                            width: text.width,
+                            height: line.height,
+                        },
+                    );
+                }
+            }
+            for item in line.replaced.iter() {
+                visit()?;
+                if item.node == node && !item.atomic {
+                    let border = |p| match self.styled.style(item.style).and_then(|s| s.get(p)) {
+                        Some(ComputedValue::Length(td_css::values::Length::Px(n))) => *n,
+                        _ => 0.0,
+                    };
+                    client.client_width = (item.width
+                        - border(Property::BorderLeftWidth)
+                        - border(Property::BorderRightWidth))
+                    .max(0.0);
+                    client.client_height = (item.height
+                        - border(Property::BorderTopWidth)
+                        - border(Property::BorderBottomWidth))
+                    .max(0.0);
+                }
+                if !item.atomic && inside(item.node) {
+                    bounds.include(
+                        (tree.rank(item.node), 0),
+                        Rect {
+                            x: item.x - dx,
+                            y: item.y - dy,
+                            width: item.width,
+                            height: item.height,
+                        },
+                    );
+                }
+            }
+        }
+        client.border = bounds.rect();
+        Ok(client)
+    }
+
     /// The border box of block-level control or `button` element `node`,
     /// in the layout's pixels.
     pub fn control_box(&self, node: NodeId) -> Option<Rect> {
@@ -2340,6 +2540,163 @@ pub(crate) mod tests {
 
     pub(crate) fn laid(markup: &str) -> Laid {
         laid_for(markup, Source::Markup, WANT)
+    }
+
+    #[test]
+    fn client_boxes_include_padding_and_leave_fixed_boxes_in_place() {
+        let page = laid("<body style='margin:0'><div id=b style='width:30px;height:20px;padding:4px;border:2px solid'></div>\
+                        <div style='position:fixed;left:12px;top:14px'><div id=f style='height:8px;width:9px'></div></div>\
+                        <i id=h style='display:none'>absent</i>");
+        let query = |id| {
+            let node = page.tree().target(id).unwrap();
+            page.client_box(node, (5.0, 9.0), || Ok::<_, ()>(()))
+                .unwrap()
+        };
+        let b = query("b");
+        assert_eq!(
+            b.border,
+            Rect {
+                x: -5.0,
+                y: -9.0,
+                width: 42.0,
+                height: 32.0
+            }
+        );
+        assert_eq!((b.client_width, b.client_height), (38.0, 28.0));
+        assert_eq!(
+            query("f").border,
+            Rect {
+                x: 12.0,
+                y: 14.0,
+                width: 9.0,
+                height: 8.0
+            }
+        );
+        assert_eq!(query("h"), ClientBox::default());
+    }
+
+    #[test]
+    fn client_boxes_union_inline_runs_and_charge_visits() {
+        let page = laid(
+            "<body style='margin:0'><p style='margin:0'><span id=s>one<br>two</span> outside</p>",
+        );
+        let node = page.tree().target("s").unwrap();
+        let mut count = 0;
+        let b = page
+            .client_box(node, (0.0, 4.0), || {
+                count += 1;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(count >= 4);
+        let [first, second] = page.lines() else {
+            panic!()
+        };
+        assert_eq!(b.border.y, first.y - 4.0);
+        assert_eq!(b.border.height, second.y + second.height - first.y);
+        assert!(b.border.width >= first.width && b.border.width < second.width);
+        assert_eq!(b.client_width, 0.0);
+        assert_eq!(page.client_box(node, (0.0, 0.0), || Err(42)), Err(42));
+    }
+
+    #[test]
+    fn a_degenerate_fragment_extends_a_box_with_area() {
+        let mut bounds = Bounds::default();
+        let first = Rect {
+            x: 2.0,
+            y: 5.0,
+            width: 12.0,
+            height: 0.0,
+        };
+        bounds.include((10, 0), Rect::default());
+        bounds.include((1, 0), first);
+        bounds.include(
+            (2, 0),
+            Rect {
+                x: 18.0,
+                y: 4.0,
+                width: 0.0,
+                height: 7.0,
+            },
+        );
+        assert_eq!(bounds.rect(), first);
+        let mut bounds = Bounds::default();
+        bounds.include((0, 0), Rect::default());
+        bounds.include((1, 0), first);
+        bounds.include(
+            (2, 0),
+            Rect {
+                x: 18.0,
+                y: 4.0,
+                width: 2.0,
+                height: 7.0,
+            },
+        );
+        assert_eq!(
+            bounds.rect(),
+            Rect {
+                x: 2.0,
+                y: 4.0,
+                width: 18.0,
+                height: 7.0
+            }
+        );
+    }
+
+    #[test]
+    fn a_zero_area_after_block_follows_ordinary_children() {
+        for markup in [
+            "<style>a::after {display:block;content:'';width:29px;height:0}</style>\
+             <a id=a href='/x'><div style='width:17px;height:0'></div></a>",
+            "<style>a::after {display:inline-block;content:'';width:29px;height:0}</style>\
+             <a id=a href='/x'><div style='width:17px;height:0'></div></a>",
+        ] {
+            let page = laid(markup);
+            let a = page.tree().target("a").unwrap();
+            let rect = page
+                .client_box(a, (0.0, 0.0), || Ok::<_, ()>(()))
+                .unwrap()
+                .border;
+            assert_eq!((rect.width, rect.height), (17.0, 0.0), "{markup}");
+        }
+    }
+
+    #[test]
+    fn client_boxes_cover_block_children_and_inline_replacements() {
+        let page = laid("<body style='margin:0'><a id=a href='/p'><div style='width:140px;height:31px'><div style='width:500px'>Title</div></div>\
+          <span style='position:absolute;width:400px'>abs</span>\
+          <span style='position:fixed;width:400px'>fixed</span>\
+          <span style='float:left;width:230px'>float</span></a>\
+          <span id=b><span style='display:inline-block;width:8px;height:6px;white-space:nowrap'>overflowing text</span></span>\
+          <img id=i style='width:45px;height:7px;border:2px solid' src='i'>\
+          <div style='position:fixed;left:9px;top:17px'><span id=f>fixed</span></div>");
+        let query = |id, scroll| {
+            let node = page.tree().target(id).unwrap();
+            page.client_box(node, scroll, || Ok::<_, ()>(())).unwrap()
+        };
+        let block = query("a", (0.0, 0.0)).border;
+        assert_eq!((block.width, block.height), (140.0, 31.0));
+        let atomic = query("b", (0.0, 0.0)).border;
+        assert_eq!((atomic.width, atomic.height), (8.0, 6.0));
+        let image = query("i", (0.0, 0.0));
+        assert_eq!((image.client_width, image.client_height), (45.0, 7.0));
+        assert_eq!(image.border.width, 49.0);
+        let placed = query("f", (12.0, 40.0));
+        assert!(placed.border.width > 0.0);
+        assert_eq!(placed, query("f", (0.0, 0.0)));
+        let mut count = 0;
+        let node = page.tree().target("i").unwrap();
+        assert_eq!(
+            page.client_box(node, (0.0, 0.0), || {
+                count += 1;
+                if count == 5 {
+                    Err(42)
+                } else {
+                    Ok(())
+                }
+            }),
+            Err(42)
+        );
     }
 
     /// Viewport units size a box by the viewport the page is styled for.
