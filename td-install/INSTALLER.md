@@ -2256,6 +2256,11 @@ are observations under a disposable topology, not destination eligibility.
 
 ## Advisory destination discovery
 
+The no_std installation plan module checks reciprocal links, resolves
+source disks and filters destinations from borrowed block observations.
+The adapter verifies sysfs paths, probes availability and checks the
+opened descriptor against the selected destination.
+
 `td-install destinations` prints the inventory's version-1 device schema
 with `scope: "candidate-only"` and only currently available candidates.
 It takes no operands, writes no disk bytes and uses no child processes.

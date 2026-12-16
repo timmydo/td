@@ -734,3 +734,127 @@ impl<'a> Reader<'a> {
         }
     }
 }
+
+/// Borrowed sysfs observations. Eligibility alone never authorizes a write.
+#[derive(Clone, Copy)]
+pub struct Block<'a> {
+    pub name: &'a str,
+    pub number: &'a str,
+    pub parent: Option<&'a str>,
+    pub sector: Option<u64>,
+    pub bytes: u64,
+    pub read_only: bool,
+    pub holders: &'a [String],
+    pub slaves: &'a [String],
+}
+
+fn supported_disk_name(name: &str) -> bool {
+    if let Some(suffix) = name.strip_prefix("vd").or_else(|| name.strip_prefix("sd")) {
+        return !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_lowercase());
+    }
+    let Some((controller, namespace)) = name.strip_prefix("nvme").and_then(|s| s.split_once('n'))
+    else {
+        return false;
+    };
+    [controller, namespace]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+impl<'a> Block<'a> {
+    pub fn candidate(
+        self,
+        peers: impl Iterator<Item = Self>,
+        fits: impl FnOnce(u64, u64) -> bool,
+    ) -> bool {
+        let Some(sector @ (512 | 4096)) = self.sector else {
+            return false;
+        };
+        supported_disk_name(self.name)
+            && !self.read_only
+            && fits(sector, self.bytes)
+            && self.holders.is_empty()
+            && self.slaves.is_empty()
+            && peers
+                .filter(|peer| peer.name == self.name || peer.parent == Some(self.name))
+                .all(|peer| peer.holders.is_empty() && peer.slaves.is_empty())
+    }
+    /// Links in the bounded inventory have already been sorted by name.
+    pub fn reciprocates(self, other: Self, holder: bool) -> bool {
+        let reverse = if holder { other.slaves } else { other.holders };
+        self.name != other.name
+            && reverse
+                .binary_search_by(|s| s.as_str().cmp(self.name))
+                .is_ok()
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum BackingError<'a> {
+    Missing,
+    Parent(&'a str),
+    Unsupported(&'a str),
+}
+pub fn backing_disk<'a, I: Iterator<Item = Block<'a>>>(
+    devices: impl Fn() -> I,
+    number: &str,
+) -> Result<&'a str, BackingError<'a>> {
+    let device = devices()
+        .find(|d| d.number == number)
+        .ok_or(BackingError::Missing)?;
+    let disk = match device.parent {
+        Some(parent) => devices()
+            .find(|d| d.name == parent)
+            .ok_or(BackingError::Parent(device.name))?,
+        None => device,
+    };
+    let optical = disk
+        .name
+        .strip_prefix("sr")
+        .is_some_and(|unit| !unit.is_empty() && unit.bytes().all(|b| b.is_ascii_digit()));
+    if !(supported_disk_name(disk.name) || optical) || !disk.slaves.is_empty() {
+        return Err(BackingError::Unsupported(disk.name));
+    }
+    Ok(disk.name)
+}
+
+#[cfg(test)]
+mod topology_tests {
+    use super::*;
+    #[test]
+    fn a_held_partition_excludes_the_disk_and_optical_is_source_only() {
+        let disk = Block {
+            name: "sda",
+            number: "8:0",
+            parent: None,
+            sector: Some(512),
+            bytes: 1 << 32,
+            read_only: false,
+            holders: &[],
+            slaves: &[],
+        };
+        let holders = [String::from("dm-0")];
+        let child = Block {
+            name: "sda1",
+            number: "8:1",
+            parent: Some("sda"),
+            sector: None,
+            holders: &holders,
+            ..disk
+        };
+        let sr = Block {
+            name: "sr0",
+            number: "11:0",
+            ..disk
+        };
+        let devices = [disk, child, sr];
+        assert!(!disk.candidate(devices.into_iter(), |_, _| true));
+        assert!(!sr.candidate(devices.into_iter(), |_, _| true));
+        assert_eq!(backing_disk(|| devices.into_iter(), "11:0"), Ok("sr0"));
+        assert_eq!(backing_disk(|| devices.into_iter(), "8:1"), Ok("sda"));
+        assert_eq!(
+            backing_disk(|| [child].into_iter(), "8:1"),
+            Err(BackingError::Parent("sda1"))
+        );
+    }
+}

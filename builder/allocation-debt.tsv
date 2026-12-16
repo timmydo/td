@@ -2002,7 +2002,7 @@ td-install/src/installation_service.rs	unchecked-growth-or-clone	17
 td-install/src/inventory.rs	allocating-constructor	1
 td-install/src/inventory.rs	allocating-conversion	23
 td-install/src/inventory.rs	allocation-macro	28
-td-install/src/inventory.rs	unchecked-growth-or-clone	11
+td-install/src/inventory.rs	unchecked-growth-or-clone	10
 td-install/src/loop_device.rs	allocating-conversion	4
 td-install/src/loop_device.rs	allocation-macro	12
 td-install/src/main.rs	allocating-constructor	2

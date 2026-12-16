@@ -269,11 +269,9 @@ fn validate(devices: &mut [Device]) -> io::Result<()> {
                             device.name
                         ))
                     })?;
-                let reverse = if holders { &peer.slaves } else { &peer.holders };
                 let directory = if holders { "holders" } else { "slaves" };
                 if paths::canonicalize(&device.sysfs.join(directory).join(link))? != peer.sysfs
-                    || link == &device.name
-                    || reverse.binary_search(&device.name).is_err()
+                    || !block(device).reciprocates(block(peer), holders)
                 {
                     return Err(invalid(format!(
                         "{}: inconsistent block relationship {link}",
@@ -329,38 +327,22 @@ fn observe_twice(
     Ok(devices)
 }
 
-fn supported_disk_name(name: &str) -> bool {
-    if let Some(suffix) = name.strip_prefix("vd").or_else(|| name.strip_prefix("sd")) {
-        return !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_lowercase());
+fn block(device: &Device) -> installation_plan::Block<'_> {
+    installation_plan::Block {
+        name: &device.name,
+        number: &device.number,
+        parent: device.parent.as_deref(),
+        sector: device.disk.as_ref().map(|disk| disk.logical_sector_bytes),
+        bytes: device.bytes,
+        read_only: device.read_only,
+        holders: &device.holders,
+        slaves: &device.slaves,
     }
-    let Some((controller, namespace)) = name.strip_prefix("nvme").and_then(|s| s.split_once('n'))
-    else {
-        return false;
-    };
-    [controller, namespace]
-        .iter()
-        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
-
 fn candidate(device: &Device, devices: &[Device]) -> bool {
-    let Some(disk) = &device.disk else {
-        return false;
-    };
-    supported_disk_name(&device.name)
-        && !device.read_only
-        && matches!(disk.logical_sector_bytes, 512 | 4096)
-        && crate::plan(
-            disk.logical_sector_bytes,
-            device.bytes,
-            crate::VolumeEnd::LastUsable,
-        )
-        .is_ok()
-        && devices
-            .iter()
-            .filter(|peer| {
-                peer.name == device.name || peer.parent.as_deref() == Some(device.name.as_str())
-            })
-            .all(|peer| peer.holders.is_empty() && peer.slaves.is_empty())
+    block(device).candidate(devices.iter().map(block), |sector, bytes| {
+        crate::plan(sector, bytes, crate::VolumeEnd::LastUsable).is_ok()
+    })
 }
 
 fn destination_value(device: &Device) -> io::Result<installation_plan::Destination> {
@@ -580,28 +562,18 @@ pub fn candidate_record(output: &mut impl Write) -> io::Result<()> {
 /// stands on no other device is admitted; anything else keeps its storage
 /// somewhere this does not follow.
 fn disk_of(devices: &[Device], number: &str) -> io::Result<String> {
-    let device = devices
-        .iter()
-        .find(|device| device.number == number)
-        .ok_or_else(|| invalid(format!("no block device is {number}")))?;
-    let disk = match &device.parent {
-        Some(parent) => devices
-            .iter()
-            .find(|peer| &peer.name == parent)
-            .ok_or_else(|| invalid(format!("{}: unresolved whole-disk parent", device.name)))?,
-        None => device,
-    };
-    let optical = disk
-        .name
-        .strip_prefix("sr")
-        .is_some_and(|unit| !unit.is_empty() && unit.bytes().all(|byte| byte.is_ascii_digit()));
-    if !(supported_disk_name(&disk.name) || optical) || !disk.slaves.is_empty() {
-        return Err(invalid(format!(
-            "block device {number} is on {}, not a whole disk a medium is mounted from",
-            disk.name
-        )));
-    }
-    Ok(disk.name.clone())
+    use installation_plan::BackingError;
+    installation_plan::backing_disk(|| devices.iter().map(block), number)
+        .map(str::to_owned)
+        .map_err(|error| {
+            invalid(match error {
+                BackingError::Missing => format!("no block device is {number}"),
+                BackingError::Parent(name) => format!("{name}: unresolved whole-disk parent"),
+                BackingError::Unsupported(name) => format!(
+                    "block device {number} is on {name}, not a whole disk a medium is mounted from"
+                ),
+            })
+        })
 }
 
 /// The whole disk backing the filesystem with device id `dev`, from the
