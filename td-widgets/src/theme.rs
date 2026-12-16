@@ -191,10 +191,150 @@ pub fn parse(bytes: &[u8]) -> Option<&'static Theme> {
     named(core::str::from_utf8(bytes).ok()?.trim_ascii())
 }
 
+fn notice_in(admission: &dyn td_alloc::Reservations, context: &str, why: String) -> String {
+    if why.is_empty() {
+        return why;
+    }
+    let mut message = String::new();
+    let size = context.len().saturating_add(2).saturating_add(why.len());
+    if td_alloc::reserve_string_in(admission, &mut message, size).is_err() {
+        return String::new();
+    }
+    td_alloc::write_fmt_in(admission, &mut message, format_args!("{context}: {why}"))
+        .map(|()| message)
+        .unwrap_or_default()
+}
+
+/// Keep the user's current choice even if it cannot be persisted.
+/// A failed initial load still keeps the destination for the next change.
+#[derive(Clone, Debug, Default)]
+pub struct Choice<P> {
+    theme: Option<&'static Theme>,
+    path: Option<P>,
+}
+impl<P> Choice<P> {
+    pub fn load_in(
+        admission: &dyn td_alloc::Reservations,
+        path: P,
+        result: Result<Option<&'static Theme>, String>,
+    ) -> (Self, Option<String>) {
+        let (theme, notice) = match result {
+            Ok(theme) => (theme, None),
+            Err(why) => (None, Some(notice_in(admission, "theme", why))),
+        };
+        (
+            Self {
+                theme,
+                path: Some(path),
+            },
+            notice,
+        )
+    }
+    pub fn current(&self) -> &'static Theme {
+        self.theme.unwrap_or(&SAND)
+    }
+    pub fn advance_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        save: impl FnOnce(&P, &'static Theme) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let next = self.current().next();
+        self.theme = Some(next);
+        if let Some(path) = &self.path {
+            save(path, next).map_err(|why| notice_in(admission, "theme not kept", why))?;
+        }
+        Ok(())
+    }
+}
+
+/// The host supplies the directory and basename as Unix bytes.
+pub fn sibling_in(
+    admission: &dyn td_alloc::Reservations,
+    root: &[u8],
+    name: &[u8],
+) -> Result<Vec<u8>, td_alloc::Error> {
+    let separator = if root.is_empty() || root.ends_with(b"/") {
+        b"".as_slice()
+    } else {
+        b"/".as_slice()
+    };
+    let parts = [root, separator, name, b".new"];
+    let size = parts
+        .iter()
+        .fold(0usize, |len, part| len.saturating_add(part.len()));
+    let mut bytes = td_alloc::with_capacity_in(admission, size)?;
+    for part in parts {
+        td_alloc::extend_from_slice_in(admission, &mut bytes, part)?;
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use td_alloc::Alloc;
+
+    #[test]
+    fn refused_storage_does_not_fund_another_diagnostic() -> Result<(), td_alloc::Error> {
+        let one = Alloc::new(1);
+        assert!(notice_in(&one, "theme not kept", String::new()).is_empty());
+        td_alloc::Reservations::admit_allocation(&one)
+    }
+
+    #[test]
+    fn failed_storage_keeps_the_selected_theme_and_destination() -> Result<(), String> {
+        for (attempts, policy) in [
+            Alloc::new(0),
+            Alloc::new(1),
+            Alloc::new(2),
+            Alloc::UNLIMITED,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut choice, notice) = Choice::load_in(&policy, 7, Err("bad".into()));
+            assert_eq!(choice.current(), &SAND);
+            assert_eq!(
+                notice.as_deref(),
+                Some(if attempts < 1 { "" } else { "theme: bad" })
+            );
+            let mut called = false;
+            let result = choice.advance_in(&policy, |path, next| {
+                called = true;
+                assert_eq!(*path, 7);
+                assert_eq!(next, SAND.next());
+                Err("full".into())
+            });
+            assert!(called);
+            assert_eq!(
+                result.as_ref().map_err(String::as_str),
+                Err(if attempts < 2 {
+                    ""
+                } else {
+                    "theme not kept: full"
+                })
+            );
+            assert_eq!(choice.current(), SAND.next());
+            choice.advance_in(&policy, |path, next| {
+                assert_eq!((*path, next), (7, SAND.next().next()));
+                Ok(())
+            })?;
+        }
+        let mut local = Choice::<u32>::default();
+        local.advance_in(&Alloc::new(0), |_, _| Err("unexpected save".into()))?;
+        assert_eq!(local.current(), SAND.next());
+        Ok(())
+    }
+
+    #[test]
+    fn sibling_preserves_raw_bytes_and_admits_before_copy() -> Result<(), td_alloc::Error> {
+        assert!(sibling_in(&Alloc::new(0), b"/home/", b"\xff").is_err());
+        for policy in [Alloc::new(1), Alloc::UNLIMITED] {
+            let path = sibling_in(&policy, b"/home/", b"\xff");
+            assert_eq!(path?, b"/home/\xff.new");
+        }
+        Ok(())
+    }
 
     #[test]
     fn theme_paths_validate_before_admission_and_preserve_bytes() -> Result<(), td_alloc::Error> {

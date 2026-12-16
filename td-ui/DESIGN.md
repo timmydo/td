@@ -3476,8 +3476,9 @@ theme's name and a newline; a reader takes at most `MAX_FILE_BYTES` of a
 regular file, checked before the nonblocking open and again once open,
 and ignores surrounding ASCII whitespace, so a hand-edited name is read.
 The host reads into fixed storage with one extra byte to reject growth
-past the limit. It reserves the replacement path before changing the
-directory. Error messages use fallible storage and include the OS code
+past the limit. The no_std theme model reserves the replacement
+path before directory changes. It remembers the destination after
+a failed load and advances the palette even when saving fails. Error messages use fallible storage and include the OS code
 or error kind for I/O failures.
 A write makes the directory (0700, as the base directory specification
 asks of a directory it makes) when missing, locks it, and renames a

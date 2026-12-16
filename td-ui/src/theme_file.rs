@@ -22,19 +22,11 @@ fn message(args: std::fmt::Arguments<'_>) -> String {
     td_alloc::format_in(&STORAGE, args).unwrap_or_default()
 }
 
-fn notice_in(admission: &dyn td_alloc::Reservations, context: &str, why: String) -> String {
-    if why.is_empty() {
-        return why;
-    }
-    td_alloc::format_in(admission, format_args!("{context}: {why}")).unwrap_or_default()
-}
-
 /// A window's theme and the file it is kept in. `default` is `SAND`
 /// with no file, which keeps nothing.
 #[derive(Clone, Debug, Default)]
 pub struct Kept {
-    theme: Option<&'static Theme>,
-    path: Option<PathBuf>,
+    choice: td_widgets::theme::Choice<PathBuf>,
 }
 
 impl Kept {
@@ -43,17 +35,9 @@ impl Kept {
     /// `SAND` too, with the reason to report, and the next choice
     /// replaces it.
     pub fn load(path: PathBuf) -> (Self, Option<String>) {
-        let (theme, notice) = match read(&path) {
-            Ok(theme) => (theme, None),
-            Err(why) => (None, Some(notice_in(&STORAGE, "theme", why))),
-        };
-        (
-            Self {
-                theme,
-                path: Some(path),
-            },
-            notice,
-        )
+        let result = read(&path);
+        let (choice, notice) = td_widgets::theme::Choice::load_in(&STORAGE, path, result);
+        (Self { choice }, notice)
     }
 
     /// `load` from program `app_id`'s file under this process's
@@ -67,21 +51,15 @@ impl Kept {
 
     /// The theme to paint in: `SAND` until a file or a press names another.
     pub fn theme(&self) -> &'static Theme {
-        self.theme.unwrap_or(&theme::SAND)
+        self.choice.current()
     }
 
     /// Moves to the next theme and writes it to the file, if any. The
     /// theme moves even when the write fails, whose reason is returned
     /// to report.
     pub fn advance(&mut self) -> Result<(), String> {
-        let next = self.theme().next();
-        self.theme = Some(next);
-        match &self.path {
-            Some(path) => {
-                write(path, next).map_err(|why| notice_in(&STORAGE, "theme not kept", why))
-            }
-            None => Ok(()),
-        }
+        self.choice
+            .advance_in(&STORAGE, |path, next| write(path, next))
     }
 }
 
@@ -151,20 +129,8 @@ fn sibling_in(
     dir: &Path,
     name: &std::ffi::OsStr,
 ) -> Result<PathBuf, td_alloc::Error> {
-    let root = dir.as_os_str().as_bytes();
-    let separator = if root.is_empty() || root.ends_with(b"/") {
-        b"".as_slice()
-    } else {
-        b"/".as_slice()
-    };
-    let parts = [root, separator, name.as_bytes(), b".new"];
-    let size = parts
-        .iter()
-        .fold(0usize, |len, part| len.saturating_add(part.len()));
-    let mut bytes = td_alloc::with_capacity_in(admission, size)?;
-    for part in parts {
-        td_alloc::extend_from_slice_in(admission, &mut bytes, part)?;
-    }
+    let bytes =
+        td_widgets::theme::sibling_in(admission, dir.as_os_str().as_bytes(), name.as_bytes())?;
     Ok(crate::xdg::path_buf(bytes))
 }
 
@@ -217,13 +183,6 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
     use td_alloc::Alloc;
-
-    #[test]
-    fn refused_storage_does_not_fund_another_diagnostic() -> Result<(), td_alloc::Error> {
-        let one = Alloc::new(1);
-        assert!(notice_in(&one, "theme not kept", String::new()).is_empty());
-        td_alloc::Reservations::admit_allocation(&one)
-    }
 
     #[test]
     #[allow(clippy::indexing_slicing)]
