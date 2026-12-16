@@ -1905,9 +1905,12 @@ edits confined to detached nodes (td-js-web/DESIGN.md, "Publication").
 Published trees share unchanged blocks with the previous snapshot.
 Geometry and computed style queries can measure the live tree
 synchronously. A task can publish its final measurement when the
-tree, controls, canvas and renderer inputs still match. Other visible
-changes still run a full style and layout pass. Incremental subtree
-layout and production site isolation remain ahead.
+tree, controls, canvas and renderer inputs still match. A canvas-only
+update can fit new pixels to the displayed layout when the published
+version and host inputs match and there are no other pictures or
+picture candidates. Other visible changes still run a full style and
+layout pass. Incremental subtree layout and production site isolation
+remain ahead.
 
 ### Measuring the process boundary
 
