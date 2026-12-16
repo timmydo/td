@@ -1,0 +1,142 @@
+# td-mux
+
+td-mux keeps a named terminal running on a builder when the operator
+disconnects. One human owns the session. The `td-mux-core` library handles
+task names, grid sizes, keyboard controls and display updates in safe
+`no_std` Rust. The `td-mux` executable uses std for local Unix sockets,
+files, processes and the existing [td-pty](../td-pty/DESIGN.md) adapter.
+Neither adds a network listener, starts a provider CLI or talks to the
+forge scheduler.
+
+## Working on a task
+
+Prepare a [td-sandbox](../td-sandbox/DESIGN.md) workspace first. In this
+example `tools` already has its own private account and home, a writable
+disposable clone, the selected development tools and only the network
+access and submission permissions the task needs. Check its grants with
+`td-sandbox inspect tools`. Keep worker state, trusted checkouts, build
+caches, forge state and the operator home outside its grants.
+
+Use a regular operator login on the builder, separate from a check worker
+or forced forge command. From a machine that can already reach the builder
+over SSH, request a PTY.
+
+```text
+ssh -t builder td-mux new issue-42 tools
+```
+
+Or run `td-mux new issue-42 tools` locally. This attaches to an interactive
+`/bin/td-sandbox shell tools`. A missing profile, launcher or permission
+fails the task. td-mux never creates the profile or changes a grant.
+
+Inside the workspace select the clone and verify the starting revision.
+For example, after entering a disposable clone with a populated
+`origin/main` ref, run the following commands.
+
+```text
+git rev-parse --verify origin/main
+git switch -c work/issue-42 origin/main
+```
+
+Record the starting revision, repository, branch, task name, builder and
+instructions in your own task notes. Start the installed client yourself,
+using its interactive login, and give it the instructions. Use the same
+terminal to discuss review feedback and push the branch with the assigned
+submission key. No API or subscription token goes to td-mux or the
+forge as part of task setup. Inputs and displayed output remain sensitive,
+including anything the client echoes during login.
+
+Press **Ctrl-]**, release, then **d** to detach. For example, from a
+different device using the same builder account, run the following.
+
+```text
+ssh builder td-mux list
+ssh -t builder td-mux attach issue-42
+```
+
+The listing shows names and attachment state. A peer that missed the
+status request appears as `unavailable`. Only one terminal can be
+attached at once. Use `td-mux detach issue-42` from another login to release
+a stale attachment. After the prefix, **u** and **n** page through primary
+scrollback, **r** redraws, and a second **Ctrl-]** sends one literal prefix.
+Other keyboard input returns to the live view and goes to the child.
+These controls also apply to pasted bytes.
+
+Exit the shell to finish. `td-mux stop issue-42` forcibly ends the shell
+or sandbox relay and closes the PTY. The sandbox owns its process tree.
+The terminal covers a dropped connection, including SSH connection loss.
+It requires the builder, shell, PTY owner and workspace to stay alive.
+A reboot, a session manager configured to kill the user's processes on
+logout, or loss of an ephemeral workspace can end the task. Keep work
+in Git and submit it independently of the terminal.
+
+### Already isolated Linux hosts
+
+`td-mux new issue-42 --here` explicitly starts `/bin/sh -i` in the current
+directory with the caller's full authority. Use this only inside an
+operator-prepared isolated environment, with a trusted account and private
+home. A directory or Git worktree alone provides **no isolation**.
+Same-account programs can use any of that account's sessions and files.
+Arrange containment and cleanup separately, including any processes that
+could ignore a terminal hangup. Run all controls inside that same environment.
+Provide Linux devpts, procfs, a local Unix-socket capable filesystem and
+the td-term terminfo entry for full-screen programs. The launch environment
+contains only HOME, PATH (`/bin:/usr/bin`), TERM (`td-term`), TERMINFO
+(`/etc/terminfo`), COLORTERM and LANG. Configure other tools interactively.
+
+## Ownership and transport
+
+A task name starts with an ASCII letter or digit and contains at most 32
+ASCII letters, digits, dots, dashes or underscores. Up to 16 sessions
+can run under a home. The canonical absolute UTF-8 home must belong to
+the caller. Require the home and all its ancestors to belong to the
+caller or root with no group or other write permission, even with the
+sticky bit set. The socket path `$HOME/.td-mux/TASK` must fit Linux's
+107-byte pathname limit. [td-fs](../td-fs/src/private_socket.rs) requires
+the private directory to be mode 0700 and sockets mode 0600, and checks
+ownership and ancestor permissions. Same-UID writers and root are trusted.
+A directory lock serializes admission and stale socket removal. Only a
+refused connection to a checked socket permits reclamation. Normal shutdown
+unlinks the matching device and inode. The runtime writes no transcript
+or command log.
+
+Each task has one separate process group with its own PTY owner. A private
+socket pair carries the initial attachment. The owner launches only the
+selected shell or sandbox relay in its own controlling-terminal session.
+A new attachment uses the named socket. The six-byte opening request
+contains version 1, the operation and two big-endian u16 dimensions for
+attach (both zero for controls). The one-byte reply precedes any display
+updates. A launch refusal instead returns `!` and a 96-byte space-padded
+ASCII diagnostic. A keyboard or display control event has an opcode and big-endian
+u16 byte count, capped at 4096. Incomplete events stay private to one
+attachment. The bounded td-pty input queue accepts a complete payload or
+leaves it pending. Three seconds of continuous keyboard backpressure
+release that attachment. Terminal replies share that queue and can ring
+the bell on refusal. A full output channel backpressures the child.
+
+The owner continuously drains output into the bounded
+[td-widgets VT model](../td-widgets/src/vt.rs), including when detached.
+Grid sizes default to 24 by 80 for missing dimensions and cap at 160 rows
+and 400 columns. Resize applies only to the inner PTY. Reattachment draws
+the current screen from cells, then only changed rows, at most one pending
+frame per task. The model answers terminal queries. Only generated
+cursor, mode and style operations, the bell and printable characters reach
+the viewer. Clipboard writes, hyperlink targets, window titles and raw
+escape streams stay out of the redraw. The model's single-scalar cells
+can differ from a viewer's treatment of wide or combining characters.
+The viewer drains the display independently of keyboard reads and resize
+polling. It uses the alternate screen and restores terminal attributes and
+normal display modes on ordinary exit. At shutdown allow up to 750 ms to
+finish pending rows and send a final redraw, then up to 200 ms to deliver
+the one-byte status. NUL and SOH mark success and failure on the display
+stream. A missing status is an error unless the viewer itself detached.
+
+## Local qualification
+
+Run the actual shell and disconnect fixtures with
+`TD_TEST_TRUSTED_ROOT=private cargo test --manifest-path td-mux/Cargo.toml`.
+To exercise direct SSH as well, set `TD_MUX_SSH_BIN` to the absolute
+directory containing td-ssh, td-sshd and td-ssh-keygen and append
+`-- --include-ignored`. That fixture uses loopback, a private disposable
+home and temporary keys. It kills the SSH client and reconnects to the
+original shell. No provider CLI or deployed worker is needed.

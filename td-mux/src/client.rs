@@ -1,0 +1,156 @@
+use crate::{wire, Result};
+use std::{
+    env,
+    fs::File,
+    io::{self, IsTerminal, Read, Write},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::{net::UnixStream, process::CommandExt},
+    },
+    process::{Command, Stdio},
+    time::Duration,
+};
+use td_mux_core::{Action, Grid, Keys};
+use td_pty::{RelayTerminal, WindowSize};
+
+fn terminal() -> Result<File> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err("a terminal is required (ssh -t)".into());
+    }
+    Ok(File::from(io::stdin().as_fd().try_clone_to_owned()?))
+}
+
+pub fn start(name: &str, target: &str) -> Result<()> {
+    let tty = terminal()?;
+    let (stream, peer) = UnixStream::pair()?;
+    // No inherited SSH pipes, foreground group, or blocked relay signals.
+    let mut child = Command::new("/proc/self/exe")
+        .args(["--serve", name, target])
+        .env_clear()
+        .current_dir(if target == "--here" { "." } else { "/" })
+        .env("HOME", env::var_os("HOME").ok_or("HOME is unset")?)
+        .process_group(0)
+        .stdin(Stdio::from(OwnedFd::from(peer)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let outcome = relay(tty, stream);
+    let _ = child.try_wait();
+    outcome
+}
+
+pub fn attach(stream: UnixStream) -> Result<()> {
+    relay(terminal()?, stream)
+}
+
+fn grid(size: WindowSize) -> Grid {
+    Grid::new(size.rows, size.columns)
+}
+
+fn relay(tty: File, mut stream: UnixStream) -> Result<()> {
+    use std::{net::Shutdown, thread, time::Instant};
+    let mut raw = RelayTerminal::enter(tty)?;
+    let initial = grid(raw.window()?);
+    match wire::request(&mut stream, b'A', Some(initial))? {
+        b'+' => (),
+        b'B' => return Err("already attached (use detach TASK to release it)".into()),
+        _ => return Err("cannot start terminal (check workspace and shell)".into()),
+    }
+    stream.set_read_timeout(None)?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let reader = stream.try_clone()?;
+    // The relay guards this thread's signal mask. The independent display
+    // inherits it and can echo immediately even while a key read sleeps.
+    let viewer = thread::Builder::new().spawn(move || display(reader))?;
+    let keyboard = input(&mut raw, &mut stream, initial, || viewer.is_finished());
+    // Allow pending status to arrive, then wake the viewer locally even
+    // when the owner is waiting for space in the PTY keyboard queue.
+    for (how, millis) in [(Shutdown::Write, 150), (Shutdown::Both, 1000)] {
+        let _ = stream.shutdown(how);
+        let deadline = Instant::now() + Duration::from_millis(millis);
+        while !viewer.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if viewer.is_finished() {
+            break;
+        }
+    }
+    if !viewer.is_finished() {
+        raw.restore()?;
+        return Err("display stalled, use attach to reconnect".into());
+    }
+    let status = thread::JoinHandle::join(viewer).map_err(|_| "display failed")?;
+    raw.restore()?;
+    match status? {
+        Some(wire::DONE) => Ok(()),
+        Some(wire::FAILED) => Err(
+            "shell or workspace exited unsuccessfully (check the profile with td-sandbox inspect)"
+                .into(),
+        ),
+        _ if keyboard? => Ok(()),
+        _ => Err("lost terminal connection".into()),
+    }
+}
+
+fn display(mut stream: UnixStream) -> Result<Option<u8>> {
+    let mut out = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    let result = draw_stream(&mut stream, &mut out);
+    out.write_all(td_mux_core::LEAVE.as_bytes())?;
+    result
+}
+
+fn draw_stream(stream: &mut UnixStream, out: &mut File) -> Result<Option<u8>> {
+    out.write_all(td_mux_core::ENTER.as_bytes())?;
+    let mut frame = [0; 16384];
+    loop {
+        let n = match stream.read(&mut frame) {
+            Ok(0) => return Ok(None),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let bytes = frame.get(..n).ok_or("bad frame length")?;
+        if let Some((&status @ (wire::DONE | wire::FAILED), last)) = bytes.split_last() {
+            out.write_all(last)?;
+            return Ok(Some(status));
+        }
+        out.write_all(bytes)?;
+    }
+}
+
+/// True denotes an explicit local detach. Otherwise expect a remote status.
+fn input(
+    raw: &mut RelayTerminal,
+    stream: &mut UnixStream,
+    mut size: Grid,
+    finished: impl Fn() -> bool,
+) -> Result<bool> {
+    let mut keys = Keys::default();
+    let mut input = [0; wire::CAP];
+    while !finished() {
+        if raw.signal()?.is_some() {
+            return Ok(true);
+        }
+        let current = grid(raw.window()?);
+        if current != size {
+            wire::send(stream, b'G', &current.encode())?;
+            size = current;
+        }
+        let count = match raw.read(&mut input) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if !keys.handle(
+            input.get(..count).ok_or("bad terminal read")?,
+            |event| match event {
+                Action::Send(data) => wire::send(stream, b'K', data),
+                Action::Redraw => wire::send(stream, b'R', &[]),
+                Action::Older => wire::send(stream, b'U', &[]),
+                Action::Newer => wire::send(stream, b'N', &[]),
+            },
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}

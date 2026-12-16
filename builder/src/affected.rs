@@ -8211,10 +8211,17 @@ mod tests {
             readers_of("td-boot"),
             ["td-authd", "td-install", "td-kexec", "td-update"]
         );
-        // Both interactive terminals and the viewer use the PTY crate.
+        // The interactive terminals and the viewer use the PTY crate.
         assert_eq!(
             readers_of("td-pty"),
-            ["td-init", "td-sandbox", "td-sh", "td-term", "td-vmm-viewer"]
+            [
+                "td-init",
+                "td-mux",
+                "td-sandbox",
+                "td-sh",
+                "td-term",
+                "td-vmm-viewer"
+            ]
         );
         // Dev-dependency edges count: a td-source-scan change runs every
         // consumer's confinement tests.
@@ -11480,6 +11487,8 @@ mod tests {
                 "td-mta",
                 "td-mta-pg2db",
                 "td-mta-schema",
+                "td-mux",
+                "td-mux-core",
                 "td-news",
                 "td-open",
                 "td-pass",
@@ -11509,7 +11518,7 @@ mod tests {
         // td-agent's, td-photo's, td-mail's, td-pass's, td-pinentry's and
         // td-web's native cases make their commands three, as do those for
         // td-setup and td-vmm-viewer.
-        // td-dua, td-news, td-review, td-software and td-term, toolkit
+        // td-dua, td-mux, td-mux-core, td-news, td-review, td-software and td-term, toolkit
         // consumers with no native case, add two each.
         // td-crypto's test-only P-256 oracle is td-fido's, which reads no
         // compositor source, so td-crypto is not a reader here. The native mail read
@@ -11536,7 +11545,7 @@ mod tests {
         for name in binary_suites {
             assert!(crate_tests(&comp, name).any(|cmd| cmd.ends_with(" --bins")));
         }
-        assert_eq!(comp.len(), 97 + binary_suites.len() + declared, "{comp:?}");
+        assert_eq!(comp.len(), 101 + binary_suites.len() + declared, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(
@@ -11561,6 +11570,8 @@ mod tests {
                 "td-mta",
                 "td-mta-pg2db",
                 "td-mta-schema",
+                "td-mux",
+                "td-mux-core",
                 "td-news",
                 "td-open",
                 "td-pass",

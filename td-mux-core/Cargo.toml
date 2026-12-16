@@ -1,0 +1,23 @@
+[package]
+name = "td-mux-core"
+version = "0.1.0"
+edition = "2021"
+description = "Display and keyboard protocol of td-mux"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+td-widgets = { path = "../td-widgets" }
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
