@@ -724,6 +724,7 @@ pub enum Request<'a> {
     Words(u32, u16, &'a [u32]),
     Title(&'a str),
     AppId(&'a str),
+    Description(u32, &'a str),
 }
 
 impl Request<'_> {
@@ -754,6 +755,11 @@ impl Request<'_> {
             Self::Title(value) => {
                 body.string(value)?;
                 (TOPLEVEL, 2)
+            }
+            Self::Description(id, value) => {
+                body.u32(SURFACE);
+                body.string(value)?;
+                (id, 0)
             }
             Self::AppId(value) => {
                 body.string(value)?;
@@ -2518,6 +2524,28 @@ mod tests {
             .is_err());
     }
 
+    #[test]
+    fn description_uses_one_admitted_request_with_the_main_surface() {
+        let mut success = false;
+        for attempts in 0..8 {
+            let policy = Alloc::new(attempts);
+            let encoded = Request::Description(27, "text").encode_in(&policy);
+            let Ok(mut bytes) = encoded else { continue };
+            assert!(attempts > 0);
+            let message = crate::wire::take(&mut bytes).unwrap().unwrap();
+            assert!(bytes.is_empty());
+            assert_eq!((message.object, message.opcode), (27, 0));
+            let mut cursor = Cursor::new(&message.payload);
+            assert_eq!(cursor.u32(), Ok(SURFACE));
+            assert_eq!(cursor.string_ref(), Ok("text"));
+            assert_eq!(cursor.finish(), Ok(()));
+            success = true;
+            break;
+        }
+        assert!(success);
+        let storage = Alloc::UNLIMITED;
+        assert!(Request::Description(27, "text").encode_in(&storage).is_ok());
+    }
     #[test]
     fn descriptions_follow_the_bound_optional_global() {
         let storage = Alloc::UNLIMITED;

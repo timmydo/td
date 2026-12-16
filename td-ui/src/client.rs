@@ -14,7 +14,6 @@ use crate::repeat::Input;
 use crate::wayland::{try_backing_file, Connection, PoolError, Result, IDLE_WAIT, WRITE_DEADLINE};
 use crate::window::FrameText;
 use crate::wire::{Builder, Message};
-use std::cell::Cell;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::OwnedFd;
@@ -112,7 +111,6 @@ pub type DescribedPaint<'a> =
 pub struct Client<T: Tag> {
     connection: Connection,
     protocol: Protocol<T, Buffer>,
-    frame_text: FrameText,
     temporary: PathBuf,
     pool_diagnostics: td_alloc::Alloc,
     frame_retry: PoolRetry,
@@ -138,13 +136,15 @@ impl EventStream for Stream<'_> {
 struct PoolOutput<'a> {
     diagnostics: &'a td_alloc::Alloc,
     operation: &'static str,
-    description: Option<(u32, &'a Cell<Option<&'a mut FrameText>>)>,
     connection: &'a mut Connection,
     retry: &'a mut PoolRetry,
     directory: &'a std::path::Path,
 }
 
 impl frames::FrameOutput<File> for PoolOutput<'_> {
+    fn describe(&mut self, id: u32, text: &str) -> Result<()> {
+        Stream(self.connection).request(Request::Description(id, text))
+    }
     fn submitted(&mut self) {
         self.connection.set_startup_deadline(None);
     }
@@ -178,16 +178,6 @@ impl frames::Output<File> for PoolOutput<'_> {
         self.retry.timer.clear();
     }
     fn send(&mut self, id: u32, opcode: u16, words: &[u32], file: Option<&File>) -> Result<()> {
-        if id == SURFACE && opcode == 6 {
-            if let Some((object, description)) = self.description.take() {
-                if let Some(text) = description.take().filter(|t| !t.as_str().is_empty()) {
-                    let mut body = Builder::new();
-                    body.u32(SURFACE);
-                    body.string(text.as_str())?;
-                    self.connection.send(object, 0, body, None)?;
-                }
-            }
-        }
         self.connection
             .words_with(&EVENT_STORAGE, id, opcode, words, file)
     }
@@ -297,7 +287,6 @@ impl<T: Tag> Client<T> {
         Ok(Self {
             connection: Connection::new(stream)?,
             protocol: Protocol::new_in(&EVENT_STORAGE)?,
-            frame_text: FrameText::default(),
             pool_diagnostics,
             frame_retry: PoolRetry::default(),
             cursor_retry: PoolRetry::default(),
@@ -746,7 +735,6 @@ impl<T: Tag> Client<T> {
             &mut PoolOutput {
                 diagnostics: &self.pool_diagnostics,
                 operation: "write Wayland cursor",
-                description: None,
                 connection: &mut self.connection,
                 retry: &mut self.cursor_retry,
                 directory: &self.temporary,
@@ -839,7 +827,6 @@ impl<T: Tag> Client<T> {
         object: Option<u32>,
         paint: &mut DescribedPaint<'_>,
     ) -> Result<bool> {
-        let description = Cell::new(object.map(|_| &mut self.frame_text));
         self.protocol.frames.present_in(
             &EVENT_STORAGE,
             &mut self.protocol.objects,
@@ -847,20 +834,12 @@ impl<T: Tag> Client<T> {
                 extent: (width, height),
                 geometry,
                 xrgb: self.protocol.surface.xrgb,
+                description: object,
             },
-            &mut |pixels: &mut [u8], held: bool| {
-                let mut text = description.take();
-                if let Some(out) = text.as_deref_mut() {
-                    out.clear();
-                }
-                let changed = paint(pixels, held, text.as_deref_mut())?;
-                description.set(text);
-                Ok(changed)
-            },
+            paint,
             &mut PoolOutput {
                 diagnostics: &self.pool_diagnostics,
                 operation: "write Wayland frame",
-                description: object.map(|id| (id, &description)),
                 connection: &mut self.connection,
                 retry: &mut self.frame_retry,
                 directory: &self.temporary,

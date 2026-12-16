@@ -1,6 +1,7 @@
 //! Frame lifecycle over host-owned Wayland backing files.
 use crate::client::{frame_slot, FrameSlot, Objects, Tag};
 use crate::present::{BufferState, Geometry, Layout, Presentation};
+use crate::window::FrameText;
 use td_std::{string::String, vec::Vec};
 
 /// Overwrite the exact file extent in bounded positional writes.
@@ -50,6 +51,7 @@ pub trait Output<F> {
 }
 
 pub trait FrameOutput<F>: Output<F> {
+    fn describe(&mut self, id: u32, text: &str) -> Result<(), String>;
     fn submitted(&mut self);
     fn invalid(&self, reason: &'static str) -> String;
 }
@@ -60,12 +62,14 @@ pub struct FrameRequest {
     pub extent: (usize, usize),
     pub geometry: (usize, usize),
     pub xrgb: bool,
+    pub description: Option<u32>,
 }
 
 pub struct Frames<B> {
     pub presentation: Presentation,
     buffers: Vec<B>,
     repaint: td_draw::Repaint,
+    text: FrameText,
 }
 
 impl<B: FrameBuffer> Frames<B> {
@@ -75,6 +79,7 @@ impl<B: FrameBuffer> Frames<B> {
             buffers: td_alloc::with_capacity_in(admission, crate::client::BUFFERS)
                 .map_err(|_| String::new())?,
             repaint: td_draw::Repaint::default(),
+            text: FrameText::default(),
         })
     }
 
@@ -123,7 +128,7 @@ impl<B: FrameBuffer> Frames<B> {
         admission: &dyn td_alloc::Reservations,
         objects: &mut Objects<T>,
         request: FrameRequest,
-        paint: impl FnOnce(&mut [u8], bool) -> Result<td_draw::Changed, String>,
+        paint: impl FnOnce(&mut [u8], bool, Option<&mut FrameText>) -> Result<td_draw::Changed, String>,
         output: &mut O,
     ) -> Result<bool, String> {
         match self.try_present_in(admission, objects, request, paint, output) {
@@ -148,12 +153,12 @@ impl<B: FrameBuffer> Frames<B> {
 
     /// An eligible turn can still be blocked on all three buffers. Never
     /// start painting until the matching backing file is available.
-    fn try_present_in<T: Tag, O: Output<B::File>>(
+    fn try_present_in<T: Tag, O: FrameOutput<B::File>>(
         &mut self,
         admission: &dyn td_alloc::Reservations,
         objects: &mut Objects<T>,
         request: FrameRequest,
-        paint: impl FnOnce(&mut [u8], bool) -> Result<td_draw::Changed, String>,
+        paint: impl FnOnce(&mut [u8], bool, Option<&mut FrameText>) -> Result<td_draw::Changed, String>,
         output: &mut O,
     ) -> Result<bool, FrameError<O::Error>> {
         let geometry = Geometry::new(request.geometry.0, request.geometry.1).map_err(|why| {
@@ -184,7 +189,13 @@ impl<B: FrameBuffer> Frames<B> {
             &mut self.repaint,
             &mut self.buffers,
             fresh,
-            paint,
+            |pixels, held| {
+                let text = request.description.map(|_| {
+                    self.text.clear();
+                    &mut self.text
+                });
+                paint(pixels, held, text)
+            },
             |file, offset, rows| output.write(file, offset, rows),
         )?;
         output.written();
@@ -194,7 +205,17 @@ impl<B: FrameBuffer> Frames<B> {
                 objects,
                 &mut self.presentation,
                 geometry,
-                |id, op, words, file| output.send(id, op, words, file),
+                |id, op, words, file| {
+                    if id == crate::client::SURFACE && op == 6 {
+                        if let Some(object) = request
+                            .description
+                            .filter(|_| !self.text.as_str().is_empty())
+                        {
+                            output.describe(object, self.text.as_str())?;
+                        }
+                    }
+                    output.send(id, op, words, file)
+                },
             )
             .map_err(FrameError::Message)?;
         Ok(true)
@@ -689,6 +710,10 @@ mod tests {
             sent: u32,
         }
         impl FrameOutput<u32> for Sink {
+            fn describe(&mut self, id: u32, text: &str) -> Result<(), String> {
+                assert_eq!((id, text), (52, "frame"));
+                Err("description".into())
+            }
             fn submitted(&mut self) {
                 self.submitted += 1;
             }
@@ -738,6 +763,7 @@ mod tests {
             extent: (2, 2),
             geometry: (2, 2),
             xrgb: true,
+            description: None,
         };
         let mut try_blocked =
             |frames: &mut Frames<Memory>, sink: &mut Sink, request: FrameRequest| {
@@ -745,7 +771,7 @@ mod tests {
                     &storage,
                     &mut objects,
                     request,
-                    |_, _| Err("unexpected paint".into()),
+                    |_, _, _| Err("unexpected paint".into()),
                     sink,
                 )
             };
@@ -788,7 +814,7 @@ mod tests {
                         &storage,
                         &mut objects,
                         request,
-                        |_, _| Err(String::new()),
+                        |_, _, _| Err(String::new()),
                         &mut sink
                     ),
                     Ok(false)
@@ -804,7 +830,8 @@ mod tests {
                     &storage,
                     &mut objects,
                     request,
-                    |_, _| {
+                    |_, _, text| {
+                        assert!(text.is_none());
                         painted += 1;
                         Ok(td_draw::Changed::All)
                     },
@@ -823,6 +850,25 @@ mod tests {
         );
         assert_eq!((sink.submitted, sink.recovered), (4, 2));
         assert_eq!(frames.presentation.presented, Some(11));
+        frames.release(11, |_, _| Ok::<_, ()>(())).unwrap();
+        let result = frames.present_in(
+            &storage,
+            &mut objects,
+            FrameRequest {
+                description: Some(52),
+                ..request
+            },
+            |_, _, text| {
+                use core::fmt::Write;
+                text.unwrap().write_str("frame").unwrap();
+                Ok(td_draw::Changed::All)
+            },
+            &mut sink,
+        );
+        assert_eq!(result, Err("description".into()));
+        assert_eq!(sink.submitted, 4);
+        assert!(frames.presentation.callback.is_none());
+        assert!(!frames.buffers().first().unwrap().state().busy());
     }
 
     #[test]

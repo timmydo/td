@@ -2939,7 +2939,9 @@ using the client directly may call `present_described`. A successful
 paint can provide up to 4096 bytes of UTF-8 for the new surface buffer.
 The no_std registry binds the optional interface once on demand. A
 withdrawn binding stays disabled even if the server reuses its name.
-The client sends the description immediately before wl_surface.commit.
+The no_std frame owner clears its reusable text before painting,
+then sends a nonempty description immediately before wl_surface.commit.
+A description error prevents that commit and callback publication.
 A failed or deferred paint publishes nothing. The compositor keeps this
 text alongside the buffer even outside a question session. Reuse the
 readback storage and skip invisible glyphs and formatting controls.
