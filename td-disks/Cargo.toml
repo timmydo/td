@@ -11,6 +11,7 @@ description = "Consented per-machine extra volumes for td, mounted at boot"
 clippy-all-targets = true
 
 [dependencies]
+td-alloc = { path = "../td-alloc" }
 td-disks-model = { path = "../td-disks-model" }
 td-fs = { path = "../td-fs" }
 

@@ -114,9 +114,78 @@ impl Table {
     }
 }
 
+/// Source and target fields decoded in the mount table's original storage.
+/// Linux pathnames cannot contain NUL, so it can delimit unescaped fields.
+pub struct Mounts(String);
+impl Mounts {
+    pub fn parse(text: String) -> Option<Self> {
+        let mut bytes = text.into_bytes();
+        if bytes.contains(&0) {
+            return None;
+        }
+        let (mut at, mut written) = (0usize, 0usize);
+        while at < bytes.len() {
+            let tail = bytes.get(at..)?;
+            let end = at + tail.iter().position(|&b| b == b'\n').unwrap_or(tail.len());
+            let limit = if end < bytes.len() && end > at && bytes.get(end - 1) == Some(&b'\r') {
+                end - 1
+            } else {
+                end
+            };
+            let line = bytes.get(at..limit)?;
+            if let Some(space) = line.iter().position(|&b| b == b' ') {
+                let second = at + space + 1;
+                let rest = bytes.get(second..limit)?;
+                let last = second + rest.iter().position(|&b| b == b' ').unwrap_or(rest.len());
+                for (mut i, stop) in [(at, at + space), (second, last)] {
+                    while i < stop {
+                        let field = bytes.get(i..stop)?;
+                        let (byte, step) = match field.get(..4) {
+                            Some(br"\040") => (b' ', 4),
+                            Some(br"\011") => (b'\t', 4),
+                            Some(br"\012") => (b'\n', 4),
+                            Some(br"\134") => (b'\\', 4),
+                            _ => (*field.first()?, 1),
+                        };
+                        *bytes.get_mut(written)? = byte;
+                        written += 1;
+                        i += step;
+                    }
+                    // The last unterminated line may need a delimiter beyond its end.
+                    if written < bytes.len() {
+                        *bytes.get_mut(written)? = 0;
+                        written += 1;
+                    }
+                }
+            }
+            at = end + 1;
+        }
+        bytes.truncate(written);
+        Some(Self(String::from_utf8(bytes).ok()?))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        let mut fields = self.0.split('\0');
+        core::iter::from_fn(move || Some((fields.next()?, fields.next()?)))
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
+    #[test]
+    fn mount_fields_decode_once_and_preserve_final_lines() {
+        let raw = "one /a\\040b type rw\r\nskip\ntwo \\134040\\011\\012 z\nthree /ö";
+        let mounts = super::Mounts::parse(raw.into()).unwrap();
+        assert!(mounts
+            .iter()
+            .eq([("one", "/a b"), ("two", "\\040\t\n"), ("three", "/ö")]));
+        assert!(super::Mounts::parse("a b\0".into()).is_none());
+        assert!(super::Mounts::parse("a b".into())
+            .unwrap()
+            .iter()
+            .eq([("a", "b")]));
+    }
     use super::*;
 
     const A: &str = "3f1c2a4e-9b7d-4c21-8e55-0d6a7b8c9e10";

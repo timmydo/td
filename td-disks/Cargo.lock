@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "td-alloc"
+version = "0.1.0"
+dependencies = [
+ "td-std",
+]
+
+[[package]]
 name = "td-btrfs"
 version = "0.1.0"
 dependencies = [
@@ -20,6 +27,7 @@ dependencies = [
 name = "td-disks"
 version = "0.1.0"
 dependencies = [
+ "td-alloc",
  "td-btrfs",
  "td-disks-model",
  "td-fs",

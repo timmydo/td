@@ -4,6 +4,7 @@ pub fn recipe() -> Recipe {
     Recipe::rust("td-disks", "0.1.0")
         .local_source("td-disks")
         .local_source_trees(&[
+            "td-alloc",
             "td-btrfs",
             "td-btrfs-format",
             "td-disks-model",

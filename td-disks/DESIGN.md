@@ -12,7 +12,9 @@ media" below).
 The `no_std` crate `td-disks-model` parses volume settings and
 validates and formats the table. It compiles the same
 `td-disks/src/setting.rs` as the consent description. The service
-owns device access, table replacement and mounting.
+owns device access, table replacement and mounting. Both mounting paths
+use the model to decode source and target fields in the bounded kernel
+mount table buffer. Each escape is decoded once.
 
 The same model identifies ext4 and Btrfs from bytes, filters devices
 and checks membership using caller scratch for up to 4096 IDs. Only

@@ -31,7 +31,6 @@ use td_disks_model::media::{printable, trimmed};
 const NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
 const MAX_REQUEST: u64 = 256;
 const MAX_REPLY: u64 = 64 << 10;
-const MAX_MOUNTS: u64 = 1 << 20;
 const MAX_ENTRIES: usize = 4096;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// A whole request, however it trickles in.
@@ -281,42 +280,17 @@ impl Serve {
         })
     }
 
-    fn mounts(&self) -> Result<Vec<(String, String)>, String> {
-        let mut text = String::new();
-        File::open(&self.mounts)
-            .and_then(|file| file.take(MAX_MOUNTS + 1).read_to_string(&mut text))
-            .map_err(|e| format!("{}: {e}", self.mounts.display()))?;
-        if text.len() as u64 > MAX_MOUNTS {
-            return Err("the mount table is too large to read whole".into());
-        }
-        let unescape = |field: &str| {
-            field
-                .replace("\\040", " ")
-                .replace("\\011", "\t")
-                .replace("\\012", "\n")
-                .replace("\\134", "\\")
-        };
-        Ok(text
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.split(' ');
-                Some((unescape(fields.next()?), unescape(fields.next()?)))
-            })
-            .collect())
-    }
-
     /// `(device name, mount-point name)` of each mount this owns.
     fn owned(&self) -> Result<Vec<(String, String)>, String> {
-        Ok(self
-            .mounts()?
-            .into_iter()
+        Ok(crate::mounts(&self.mounts, Vec::new())?
+            .iter()
             .filter_map(|(source, target)| {
-                let leaf = Path::new(&target).strip_prefix(&self.root).ok()?;
+                let leaf = Path::new(target).strip_prefix(&self.root).ok()?;
                 let leaf = leaf.to_str()?;
                 if leaf.is_empty() || leaf.contains('/') {
                     return None;
                 }
-                let device = Path::new(&source).strip_prefix(&self.dev).ok()?.to_str()?;
+                let device = Path::new(source).strip_prefix(&self.dev).ok()?.to_str()?;
                 if device.contains('/') {
                     return None;
                 }
@@ -487,7 +461,7 @@ impl Serve {
                 members.push(name);
             }
         }
-        let mounts = self.mounts()?;
+        let mounts = crate::mounts(&self.mounts, Vec::new())?;
         for member in &members {
             let held = fs::read_dir(entry.join(member).join("holders"))
                 .or_else(|_| fs::read_dir(self.sys.join(member).join("holders")))
@@ -524,8 +498,7 @@ impl Serve {
         if !probe::same(&before, expected) {
             return Err(format!("{} disagrees with sysfs", node.display()));
         }
-        if self
-            .mounts()?
+        if crate::mounts(&self.mounts, Vec::new())?
             .iter()
             .any(|(source, _)| Path::new(source) == node)
         {

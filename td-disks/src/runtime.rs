@@ -16,7 +16,7 @@ const STATE: &str = "/var/lib/td/volumes";
 const RUN: &str = "/run/td-disks";
 const MNT: &str = "/mnt";
 const MOUNTS: &str = "/proc/self/mounts";
-const MAX_MOUNTS: u64 = 1 << 20;
+use td_disks_model::table::Mounts;
 const MAX_STATUS: u64 = 64 << 10;
 
 /// Where the root side reads and writes; tests point it at a tree.
@@ -133,49 +133,18 @@ fn write_table(places: &Places, _locked: &Locked, table: &Table) -> Result<(), S
     .map_err(|e| format!("save the volume table: {e}"))
 }
 
-/// `(source, target)` of every mount, unescaped as the kernel writes them.
-fn mounts(places: &Places) -> Result<Vec<(String, String)>, String> {
-    let mut text = String::new();
-    File::open(&places.mounts)
-        .and_then(|file| file.take(MAX_MOUNTS + 1).read_to_string(&mut text))
-        .map_err(|e| format!("{}: {e}", places.mounts.display()))?;
-    if text.len() as u64 > MAX_MOUNTS {
-        return Err(format!(
-            "{} is too large to read whole",
-            places.mounts.display()
-        ));
-    }
-    let unescape = |field: &str| {
-        field
-            .replace("\\040", " ")
-            .replace("\\011", "\t")
-            .replace("\\012", "\n")
-            .replace("\\134", "\\")
-    };
-    Ok(text
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split(' ');
-            Some((unescape(fields.next()?), unescape(fields.next()?)))
-        })
-        .collect())
-}
-
-fn mounted_at(mounts: &[(String, String)], target: &Path) -> bool {
+fn mounted_at(mounts: &Mounts, target: &Path) -> bool {
     mounts.iter().any(|(_, at)| Path::new(at) == target)
 }
 
 /// Filesystems a mount already uses through any of their members, so a
 /// second mount of the td volume or of an attached disk is never made.
-fn in_use<'a>(found: &'a [Found], mounts: &[(String, String)]) -> Vec<&'a Found> {
-    found
-        .iter()
-        .filter(|member| {
-            mounts
-                .iter()
-                .any(|(source, _)| Path::new(source) == member.device)
-        })
-        .collect()
+fn in_use<'a>(found: &'a [Found], mounts: &'a Mounts) -> impl Iterator<Item = &'a Found> + 'a {
+    found.iter().filter(move |member| {
+        mounts
+            .iter()
+            .any(|(source, _)| Path::new(source) == member.device)
+    })
 }
 
 fn run(program: &Path, args: &[&str]) -> Result<(), String> {
@@ -196,7 +165,7 @@ fn run(program: &Path, args: &[&str]) -> Result<(), String> {
 }
 
 /// A private tmpfs over the image's empty, read-only `/mnt`, once.
-fn mount_root(places: &Places, mounts: &[(String, String)]) -> Result<(), String> {
+fn mount_root(places: &Places, mounts: &Mounts) -> Result<(), String> {
     if mounted_at(mounts, &places.mnt) {
         return Ok(());
     }
@@ -242,7 +211,7 @@ fn mount_row(
     places: &Places,
     row: &Row,
     found: &[Found],
-    mounts: &[(String, String)],
+    mounts: &Mounts,
 ) -> Result<&'static str, String> {
     let at = target(places, row);
     if mounted_at(mounts, &at) {
@@ -258,7 +227,7 @@ fn mount_row(
     if !complete {
         return Err("incomplete: not every member device is attached".into());
     }
-    if in_use(found, mounts).iter().any(|m| m.uuid == row.uuid) {
+    if in_use(found, mounts).any(|m| m.uuid == row.uuid) {
         return Err("already mounted elsewhere".into());
     }
     mount_root(places, mounts)?;
@@ -326,7 +295,7 @@ fn settle(places: &Places, table: &Table) -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
     let mut failed = false;
     for row in &table.rows {
-        let mounts = mounts(places)?;
+        let mounts = crate::mounts(&places.mounts, Vec::new())?;
         let line = match mount_row(places, row, &found, &mounts) {
             Ok(state) => state.to_string(),
             Err(why) => {
@@ -388,7 +357,7 @@ fn apply_found(
     match change {
         Change::Add { name, .. } => {
             let row = next.get(name).ok_or("added volume vanished")?.clone();
-            let mounts = mounts(places)?;
+            let mounts = crate::mounts(&places.mounts, Vec::new())?;
             mount_row(places, &row, found, &mounts)?;
             if let Err(error) = write_table(places, &locked, &next) {
                 let at = target(places, &row);
@@ -400,7 +369,7 @@ fn apply_found(
         Change::Remove { name } => {
             let row = table.get(name).ok_or("no such volume")?.clone();
             let at = target(places, &row);
-            if mounted_at(&mounts(places)?, &at) {
+            if mounted_at(&crate::mounts(&places.mounts, Vec::new())?, &at) {
                 run(&places.umount, &[&at.to_string_lossy()])
                     .map_err(|e| format!("{name} is in use and stays: {e}"))?;
             }
@@ -410,7 +379,7 @@ fn apply_found(
     }
     // The change is applied: a mount table that cannot be read now only
     // leaves the status less precise.
-    let mounts = mounts(places);
+    let mounts = crate::mounts(&places.mounts, Vec::new());
     let lines: Vec<String> = next
         .rows
         .iter()
@@ -615,7 +584,7 @@ mod tests {
             "/dev/nvme0n1p3 / btrfs rw 0 0\ntdvolumes /mnt\\040x tmpfs rw 0 0\n",
         )
         .unwrap();
-        let table = mounts(&places).unwrap();
+        let table = crate::mounts(&places.mounts, Vec::new()).unwrap();
         assert!(mounted_at(&table, Path::new("/mnt x")));
         let root = Found {
             device: "/dev/nvme0n1p3".into(),
@@ -629,6 +598,6 @@ mod tests {
             ..root.clone()
         };
         let found = [root.clone(), other];
-        assert_eq!(in_use(&found, &table), [&root]);
+        assert!(in_use(&found, &table).eq([&root]));
     }
 }

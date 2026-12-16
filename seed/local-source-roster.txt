@@ -16,7 +16,7 @@ td-cloud-fixture-source td-cloud-fixture
 td-db-server-source td-db-server td-alloc,td-db,td-db-client,td-db-plan,td-db-types,td-fs,td-primitives,td-std
 td-desktop-peer-source td-desktop-peer td-alloc,td-std,td-fs
 td-desktop-source td-desktop td-alloc,td-desktop-protocol,td-fs,td-remote,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-compositor
-td-disks-source td-disks td-btrfs,td-btrfs-format,td-disks-model,td-fs,td-std
+td-disks-source td-disks td-alloc,td-btrfs,td-btrfs-format,td-disks-model,td-fs,td-std
 td-dmabuf-probe-source td-dmabuf-probe
 td-dua-source td-dua td-calendar,td-civil,td-json,td-std,td-alloc,td-dua-model,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-compositor
 td-editor-source td-editor td-calendar,td-civil,td-editor-model,td-remote,td-alloc,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-compositor,td-fs,td-test-compositor
