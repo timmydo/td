@@ -6,7 +6,9 @@
 //! table (`process::write_fd`), never straight to `println!`, so a builtin obeys
 //! the redirections in force.
 
-use crate::arithmetic::printf::{as_u64, parse_int_arg, range_ok, strtod};
+use crate::arithmetic::printf::{
+    as_u64, echo_escape, parse_int_arg, process_escapes, range_ok, strtod,
+};
 use crate::exec::{Local, Shell, Sig, R};
 use crate::process::{self, write_fd};
 use crate::{ast, exec};
@@ -301,52 +303,8 @@ fn err_raw(sh: &mut Shell, msg: &str) {
 }
 
 fn echo(sh: &mut Shell, argv: &[String]) -> R<()> {
-    let mut i = 1usize;
-    let mut newline = true;
-    let mut escapes = false;
-    // busybox's option loop (coreutils/echo.c): a `-` word is options only if
-    // EVERY letter is `n`, `e` or `E`; one bad letter -- or a bare `-`, or `--`
-    // -- makes that word and everything after it an operand. Flags accumulate
-    // across words. `E` is accepted and does NOTHING: it never clears the flag,
-    // so `echo -e -E` still interprets. That is busybox, not bash.
-    while let Some(arg) = argv.get(i) {
-        let Some(letters) = arg.strip_prefix('-') else {
-            break;
-        };
-        if letters.is_empty() || !letters.chars().all(|c| matches!(c, 'n' | 'e' | 'E')) {
-            break;
-        }
-        for c in letters.chars() {
-            match c {
-                'n' => newline = false,
-                'e' => escapes = true,
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    // Bytes, not a String: an octal escape can name a byte that is not UTF-8.
-    let mut line: Vec<u8> = Vec::new();
-    let mut first = true;
-    let mut stopped = false;
-    for arg in argv.iter().skip(i) {
-        if !first {
-            line.push(b' ');
-        }
-        first = false;
-        if !escapes {
-            line.extend_from_slice(arg.as_bytes());
-            continue;
-        }
-        if process_escapes(arg, &mut line) {
-            // `\c` ends the output where it stands, newline included.
-            stopped = true;
-            break;
-        }
-    }
-    if newline && !stopped {
-        line.push(b'\n');
-    }
+    let mut line = Vec::new();
+    crate::arithmetic::printf::echo(&sh.allowance, argv, &mut line).map_err(|_| Sig::Allocation)?;
     // Nothing to write is not a write: busybox's `full_write` returns before the
     // syscall on a zero count, so a closed stdout cannot fail `echo -e '\c'` or
     // `echo -n ''`. printf, which goes through stdio, still reports on flush.
@@ -381,6 +339,8 @@ fn printf(sh: &mut Shell, argv: &[String]) -> R<()> {
     let args: Vec<&str> = argv.iter().skip(idx + 1).map(String::as_str).collect();
     let mut out_buf: Vec<u8> = Vec::new();
     let mut st = Pf {
+        admission: &sh.allowance,
+        memory: false,
         ai: 0,
         error: false,
         stop: false,
@@ -389,15 +349,19 @@ fn printf(sh: &mut Shell, argv: &[String]) -> R<()> {
     loop {
         let before = st.ai;
         format_once(format, &args, &mut out_buf, &mut st);
+        if st.memory {
+            return Err(Sig::Allocation);
+        }
         if st.stop || st.ai >= args.len() || st.ai == before {
             break;
         }
     }
+    let error = st.error;
     for e in &st.errors {
         err_applet(sh, e);
     }
     match write_fd(sh, 1, &out_buf) {
-        Ok(()) => sh.set_status(if st.error { 1 } else { 0 }),
+        Ok(()) => sh.set_status(if error { 1 } else { 0 }),
         Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return Err(Sig::Allocation),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Err(sigpipe()),
         Err(_) => sh.set_status(1),
@@ -406,7 +370,9 @@ fn printf(sh: &mut Shell, argv: &[String]) -> R<()> {
 }
 
 // printf run state threaded through the format walk.
-struct Pf {
+struct Pf<'a> {
+    admission: &'a dyn crate::allocation::Reservations,
+    memory: bool,
     ai: usize,   // next argument index
     error: bool, // a conversion/parse error occurred => exit status 1
     stop: bool,  // `\c`, from `%b` or the format string: stop ALL
@@ -588,7 +554,11 @@ fn emit_char(out: &mut Vec<u8>, args: &[&str], st: &mut Pf, spec: &Spec) {
 fn emit_b(out: &mut Vec<u8>, args: &[&str], st: &mut Pf, spec: &Spec) {
     let raw = take_arg(args, &mut st.ai).unwrap_or("");
     let mut body: Vec<u8> = Vec::new();
-    let hit_c = process_escapes(raw, &mut body);
+    let Ok(hit_c) = process_escapes(st.admission, raw, &mut body) else {
+        st.stop = true;
+        st.memory = true;
+        return;
+    };
     let shown: &[u8] = match spec.prec {
         Some(p) if p >= 0 => body.get(0..p as usize).unwrap_or(&body),
         _ => &body,
@@ -906,83 +876,6 @@ fn read_dec(chars: &[char], start: usize) -> (i64, usize) {
         }
     }
     (v, j)
-}
-
-/// One escape after a backslash, as `echo -e`, `printf %b` and printf's
-/// format string all decode it; `i` is just past the backslash. `\x` takes
-/// one or two hex digits; otherwise up to three octal digits are taken,
-/// with no leading `0` needed, while the value still fits a byte, so the
-/// digit that would overflow stays text (`\400` is a space, then `0`).
-/// With no digit, one of the letters below names a byte, `\e` included.
-/// Anything else, and `\x` with no hex digit after it, is a literal
-/// backslash, and the next character is read again as text. Returns the
-/// byte and the index to resume at.
-fn echo_escape(chars: &[char], i: usize) -> (u8, usize) {
-    let (radix, most, first) = if chars.get(i) == Some(&'x') {
-        (16, 2, i + 1)
-    } else {
-        (8, 3, i)
-    };
-    let mut value = 0u32;
-    let mut taken = 0usize;
-    while taken < most {
-        let Some(digit) = chars.get(first + taken).and_then(|c| c.to_digit(radix)) else {
-            break;
-        };
-        let next = value * radix + digit;
-        if next > u32::from(u8::MAX) {
-            break;
-        }
-        value = next;
-        taken += 1;
-    }
-    if taken > 0 {
-        return (u8::try_from(value).unwrap_or(u8::MAX), first + taken);
-    }
-    if radix == 16 {
-        return (b'\\', i);
-    }
-    let byte = match chars.get(i) {
-        Some('a') => 0x07,
-        Some('b') => 0x08,
-        Some('e') => 0x1b,
-        Some('f') => 0x0c,
-        Some('n') => b'\n',
-        Some('r') => b'\r',
-        Some('t') => b'\t',
-        Some('v') => 0x0b,
-        Some('\\') => b'\\',
-        _ => return (b'\\', i),
-    };
-    (byte, i + 1)
-}
-
-/// Run one `echo -e` operand or `printf %b` argument into `out`. One function
-/// because busybox has one: echo.c's loop and printf.c's `print_esc_string` are
-/// the same code down to the `\0` marker. True when `\c` cut the output short.
-fn process_escapes(raw: &str, out: &mut Vec<u8>) -> bool {
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0usize;
-    while let Some(&c) = chars.get(i) {
-        if c != '\\' {
-            push_char(out, c);
-            i += 1;
-            continue;
-        }
-        i += 1;
-        if chars.get(i) == Some(&'c') {
-            return true;
-        }
-        // `\0` before an octal digit is a marker, not a digit: echo.c drops it so
-        // `\0101` reaches the converter as `101`.
-        if chars.get(i) == Some(&'0') && chars.get(i + 1).is_some_and(|c| ('0'..='7').contains(c)) {
-            i += 1;
-        }
-        let (byte, next) = echo_escape(&chars, i);
-        out.push(byte);
-        i = next;
-    }
-    false
 }
 
 // Apply a field width to `sign + prefix + body`: space- or zero-pad on the left,

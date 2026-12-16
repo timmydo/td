@@ -992,8 +992,181 @@ fn shift_count(b: i64) -> u32 {
     (b & 63) as u32
 }
 
-/// Numeric operands of the shell printf builtin.
+/// Shell echo and printf conversion rules.
 pub mod printf {
+    use crate::allocation::{self, Reservations};
+    use td_std::prelude::*;
+    pub fn echo(
+        admission: &dyn Reservations,
+        argv: &[String],
+        line: &mut Vec<u8>,
+    ) -> Result<(), allocation::Error> {
+        let start = line.len();
+        let result = (|| {
+            let mut i = 1usize;
+            let mut newline = true;
+            let mut escapes = false;
+            // busybox's option loop (coreutils/echo.c): a `-` word is options only if
+            // EVERY letter is `n`, `e` or `E`; one bad letter -- or a bare `-`, or `--`
+            // -- makes that word and everything after it an operand. Flags accumulate
+            // across words. `E` is accepted and does NOTHING: it never clears the flag,
+            // so `echo -e -E` still interprets. That is busybox, not bash.
+            while let Some(arg) = argv.get(i) {
+                let Some(letters) = arg.strip_prefix('-') else {
+                    break;
+                };
+                if letters.is_empty() || !letters.chars().all(|c| matches!(c, 'n' | 'e' | 'E')) {
+                    break;
+                }
+                for c in letters.chars() {
+                    match c {
+                        'n' => newline = false,
+                        'e' => escapes = true,
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            // Bytes, not a String: an octal escape can name a byte that is not UTF-8.
+
+            let mut first = true;
+            let mut stopped = false;
+            for arg in argv.iter().skip(i) {
+                if !first {
+                    allocation::push_in(admission, line, b' ')?;
+                }
+                first = false;
+                if !escapes {
+                    allocation::extend_from_slice_in(admission, line, arg.as_bytes())?;
+                    continue;
+                }
+                if process_escapes(admission, arg, line)? {
+                    // `\c` ends the output where it stands, newline included.
+                    stopped = true;
+                    break;
+                }
+            }
+            if newline && !stopped {
+                allocation::push_in(admission, line, b'\n')?;
+            }
+
+            Ok(())
+        })();
+        if result.is_err() {
+            line.truncate(start);
+        }
+        result
+    }
+
+    /// One escape after a backslash, as `echo -e`, `printf %b` and printf's
+    /// format string all decode it; `i` is just past the backslash. `\x` takes
+    /// one or two hex digits; otherwise up to three octal digits are taken,
+    /// with no leading `0` needed, while the value still fits a byte, so the
+    /// digit that would overflow stays text (`\400` is a space, then `0`).
+    /// With no digit, one of the letters below names a byte, `\e` included.
+    /// Anything else, and `\x` with no hex digit after it, is a literal
+    /// backslash, and the next character is read again as text. Returns the
+    /// byte and the index to resume at.
+    pub fn echo_escape(chars: &[char], i: usize) -> (u8, usize) {
+        let (radix, most, first) = if chars.get(i) == Some(&'x') {
+            (16, 2, i + 1)
+        } else {
+            (8, 3, i)
+        };
+        let mut value = 0u32;
+        let mut taken = 0usize;
+        while taken < most {
+            let Some(digit) = chars.get(first + taken).and_then(|c| c.to_digit(radix)) else {
+                break;
+            };
+            let next = value * radix + digit;
+            if next > u32::from(u8::MAX) {
+                break;
+            }
+            value = next;
+            taken += 1;
+        }
+        if taken > 0 {
+            return (u8::try_from(value).unwrap_or(u8::MAX), first + taken);
+        }
+        if radix == 16 {
+            return (b'\\', i);
+        }
+        let byte = match chars.get(i) {
+            Some('a') => 0x07,
+            Some('b') => 0x08,
+            Some('e') => 0x1b,
+            Some('f') => 0x0c,
+            Some('n') => b'\n',
+            Some('r') => b'\r',
+            Some('t') => b'\t',
+            Some('v') => 0x0b,
+            Some('\\') => b'\\',
+            _ => return (b'\\', i),
+        };
+        (byte, i + 1)
+    }
+
+    /// Run one `echo -e` operand or `printf %b` argument into `out`. One function
+    /// because busybox has one: echo.c's loop and printf.c's `print_esc_string` are
+    /// the same code down to the `\0` marker. True when `\c` cut the output short.
+    pub fn process_escapes(
+        admission: &dyn Reservations,
+        raw: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, allocation::Error> {
+        // Each escape consumes at least as many bytes as it writes.
+        allocation::reserve_vec(admission, out, raw.len())?;
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while let Some(&b) = bytes.get(i) {
+            i += 1;
+            if b != b'\\' {
+                allocation::push_in(admission, out, b)?;
+                continue;
+            }
+            if bytes.get(i) == Some(&b'c') {
+                return Ok(true);
+            }
+            if bytes.get(i) == Some(&b'0') && matches!(bytes.get(i + 1), Some(b'0'..=b'7')) {
+                i += 1;
+            }
+            let mut digits = ['\0'; 3];
+            for (slot, &byte) in digits.iter_mut().zip(bytes.iter().skip(i)) {
+                *slot = char::from(byte);
+            }
+            let (byte, n) = echo_escape(&digits, 0);
+            allocation::push_in(admission, out, byte)?;
+            i += n;
+        }
+        Ok(false)
+    }
+
+    #[cfg(test)]
+    mod echo_tests {
+        use super::*;
+        #[test]
+        fn refuses_and_retries_raw_echo() {
+            let args = ["echo", "-e", "-E", "é\\0377", "a\\c", "ignored"].map(String::from);
+            let run = |a: &allocation::Alloc| {
+                let mut line = vec![b'!'];
+                let r = echo(a, &args, &mut line);
+                if r.is_err() {
+                    assert_eq!(line, b"!");
+                } else {
+                    assert_eq!(line, b"!\xc3\xa9\xff a");
+                }
+                r
+            };
+            assert!(matches!(
+                (0..16).position(|n| run(&allocation::Alloc::new(n)).is_ok()),
+                Some(1..)
+            ));
+            let a = allocation::Alloc::UNLIMITED;
+            assert_eq!(run(&a), Ok(()));
+        }
+    }
+
     // The result of C's `strtod` — the conversion dash's `getdouble` and busybox-ash's
     // float path both delegate to: the value, how many bytes it consumed (0 == no
     // conversion at all), and whether it over/underflowed (C's ERANGE).
