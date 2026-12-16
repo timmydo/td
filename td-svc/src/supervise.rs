@@ -236,6 +236,16 @@ pub struct Service {
 }
 
 impl Service {
+    fn apply_restart(&mut self, plan: backoff::Plan) {
+        self.fast_failures = plan.failures;
+        self.phase = plan.phase;
+        self.retry_at = match plan.schedule {
+            backoff::Schedule::Idle => None,
+            backoff::Schedule::Activation => self.activation_floor,
+            backoff::Schedule::Retry(delay) => Instant::now().checked_add(delay),
+        };
+    }
+
     fn new(unit: Unit) -> Service {
         Service {
             unit,
@@ -1556,27 +1566,20 @@ impl Runtime {
         service.started = None;
         service.deadline = None;
         service.kill_at = None;
-        service.fast_failures = backoff::after_failure(service.fast_failures);
-        let restarts = service.unit.restart.retries(service.unit.kind, false);
-        if !restarts {
-            // Nothing will retry it, so say so once and stop.
-            service.phase = Phase::Failed;
-            service.retry_at = None;
-            log(&format!("{message}; not retried"));
-            return;
-        }
-        let delay = backoff::delay(service.fast_failures);
-        let report = backoff::should_report(service.fast_failures);
-        service.retry_at = Instant::now().checked_add(delay);
-        // Same escalation as an exit: a binary that never appears must reach
-        // the capped hold rather than retrying at the base delay forever.
-        service.phase = if delay >= backoff::CAP {
-            Phase::Held
-        } else {
-            Phase::Failed
-        };
-        if report {
-            log(&format!("{message}; retrying in {delay:?}"));
+        let plan = backoff::plan(
+            service.unit.kind,
+            service.unit.restart,
+            service.fast_failures,
+            backoff::Outcome::SpawnFailed,
+        );
+        service.apply_restart(plan);
+        match plan.schedule {
+            backoff::Schedule::Retry(delay) => {
+                if backoff::should_report(plan.failures) {
+                    log(&format!("{message}; retrying in {delay:?}"));
+                }
+            }
+            _ => log(&format!("{message}; not retried")),
         }
     }
 
@@ -3745,44 +3748,22 @@ impl Runtime {
             return;
         }
 
-        if kind == Kind::Oneshot {
-            service.phase = if success { Phase::Ready } else { Phase::Failed };
-            if !success {
-                let shown = code.map_or_else(|| "a signal".into(), |c| format!("status {c}"));
-                log(&format!("{name}: exited with {shown}"));
-            }
-            return;
-        }
-
-        if !restart.retries(kind, success) {
-            service.phase = if success { Phase::Ready } else { Phase::Failed };
-            service.retry_at = None;
-            // A later activation carries this count across a clean exit.
-            // A brief enrollment check alone does not establish health.
-            if success && !brief {
-                service.fast_failures = 0;
-            }
-            if success && service.unit.activate_primary && recheck && self.shutdown.is_none() {
-                service.phase = Phase::Down;
-                service.retry_at = service.activation_floor;
-            }
-            return;
-        }
-        // The count resets only on a run that lasted AND ended cleanly. Resetting
-        // on any long run let a daemon that crashes just over MIN_UPTIME restart
-        // at the base delay forever, escalating never and logging never.
-        service.fast_failures = backoff::next_count(service.fast_failures, brief, success);
-        let delay = backoff::delay(service.fast_failures);
-        let report = backoff::should_report(service.fast_failures);
-        service.retry_at = Instant::now().checked_add(delay);
-        service.phase = if delay >= backoff::CAP {
-            Phase::Held
-        } else {
-            Phase::Failed
+        let outcome = backoff::Outcome::Exited {
+            brief,
+            success,
+            reactivate: service.unit.activate_primary && recheck && self.shutdown.is_none(),
         };
-        if report {
-            let how = if brief { "too quickly" } else { "unexpectedly" };
-            log(&format!("{name}: exited {how}; restarting in {delay:?}"));
+        let plan = backoff::plan(kind, restart, service.fast_failures, outcome);
+        service.apply_restart(plan);
+        if kind == Kind::Oneshot && !success {
+            let shown = code.map_or_else(|| "a signal".into(), |c| format!("status {c}"));
+            log(&format!("{name}: exited with {shown}"));
+        }
+        if let backoff::Schedule::Retry(delay) = plan.schedule {
+            if backoff::should_report(plan.failures) {
+                let how = if brief { "too quickly" } else { "unexpectedly" };
+                log(&format!("{name}: exited {how}; restarting in {delay:?}"));
+            }
         }
     }
 

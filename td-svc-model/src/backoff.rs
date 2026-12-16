@@ -76,9 +76,141 @@ pub fn should_report(fast_failures: u32) -> bool {
     fast_failures <= 1 || (delay(fast_failures) == CAP && delay(fast_failures - 1) != CAP)
 }
 
+use crate::ordering::Phase;
+
+/// Explicit stops and pending cleanup are handled before ordinary exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    SpawnFailed,
+    Exited {
+        brief: bool,
+        success: bool,
+        reactivate: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Schedule {
+    Idle,
+    Activation,
+    Retry(Duration),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plan {
+    pub phase: Phase,
+    pub failures: u32,
+    pub schedule: Schedule,
+}
+
+/// A failed spawn and a failed run settle dependents immediately. Only a
+/// successful long-running daemon can clear the count across activations.
+pub fn plan(kind: Kind, restart: Restart, previous: u32, outcome: Outcome) -> Plan {
+    let failures = match outcome {
+        Outcome::SpawnFailed => {
+            let failures = after_failure(previous);
+            if !restart.retries(kind, false) {
+                return Plan {
+                    phase: Phase::Failed,
+                    failures,
+                    schedule: Schedule::Idle,
+                };
+            }
+            failures
+        }
+        Outcome::Exited {
+            brief,
+            success,
+            reactivate,
+        } => {
+            if !restart.retries(kind, success) {
+                let daemon = kind == Kind::Daemon;
+                let failures = if daemon && success && !brief {
+                    0
+                } else {
+                    previous
+                };
+                if daemon && success && reactivate {
+                    return Plan {
+                        phase: Phase::Down,
+                        failures,
+                        schedule: Schedule::Activation,
+                    };
+                }
+                return Plan {
+                    phase: if success { Phase::Ready } else { Phase::Failed },
+                    failures,
+                    schedule: Schedule::Idle,
+                };
+            }
+            next_count(previous, brief, success)
+        }
+    };
+    let wait = delay(failures);
+    Plan {
+        phase: if wait >= CAP {
+            Phase::Held
+        } else {
+            Phase::Failed
+        },
+        failures,
+        schedule: Schedule::Retry(wait),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_retries_and_clean_reactivation_share_one_plan() {
+        use Kind::*;
+        use Outcome::*;
+        use Restart::*;
+        let fail = Exited {
+            brief: false,
+            success: false,
+            reactivate: true,
+        };
+        for outcome in [SpawnFailed, fail] {
+            assert_eq!(
+                plan(Daemon, OnFailure, u32::MAX, outcome),
+                Plan {
+                    phase: Phase::Held,
+                    failures: u32::MAX,
+                    schedule: Schedule::Retry(CAP)
+                }
+            );
+        }
+        assert_eq!(plan(Daemon, Never, 6, SpawnFailed).failures, 7);
+        assert_eq!(plan(Daemon, Never, 6, fail).failures, 6);
+        for brief in [true, false] {
+            let exit = Exited {
+                brief,
+                success: true,
+                reactivate: true,
+            };
+            assert_eq!(
+                plan(Daemon, OnFailure, 6, exit),
+                Plan {
+                    phase: Phase::Down,
+                    failures: if brief { 6 } else { 0 },
+                    schedule: Schedule::Activation
+                }
+            );
+            assert_eq!(
+                plan(Oneshot, Always, 6, exit),
+                Plan {
+                    phase: Phase::Ready,
+                    failures: 6,
+                    schedule: Schedule::Idle
+                }
+            );
+            let retry = plan(Daemon, Always, 6, exit);
+            assert_eq!(retry.failures, if brief { 7 } else { 0 });
+            assert_eq!(retry.schedule, Schedule::Retry(delay(retry.failures)));
+        }
+    }
 
     #[test]
     fn only_long_clean_runs_reset_and_only_daemons_retry() {

@@ -979,7 +979,8 @@ ready — the failure is silent and looks exactly like success.
 
 `td-svc-model` owns the runtime phase, start eligibility, ordering and
 strict dependency decisions, console patience, failure counts, delays and the
-reporting threshold. It uses `core` and forbids unsafe code. The supervisor
+reporting threshold. It returns the phase and retry or activation schedule
+for each spawn failure and ordinary exit. The supervisor
 samples uptime, schedules retries and writes the diagnostics.
 
 ```
