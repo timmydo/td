@@ -19,11 +19,21 @@ pub fn accept_flags(arg: &str) -> bool {
 }
 
 use crate::allocation::{self, Reservations};
+use td_std::string::String;
 use td_std::vec::Vec;
 
 #[derive(Debug, PartialEq, Eq)]
+pub enum Field {
+    Pid,
+    Tty,
+    Stat,
+    Time,
+    Cmd,
+    Start,
+}
+#[derive(Debug, PartialEq, Eq)]
 pub struct Column<'a> {
-    pub name: &'a str,
+    pub field: Field,
     pub header: &'a str,
 }
 
@@ -90,20 +100,20 @@ fn parse<'a>(
                         Some((name, header)) => (name, Some(header)),
                         None => (part, None),
                     };
-                    let header = match name {
-                        "pid" => "PID",
-                        "tty" => "TTY",
-                        "stat" => "STAT",
-                        "time" => "TIME",
-                        "cmd" => "CMD",
-                        "lstart" => "STARTED",
+                    let (field, header) = match name {
+                        "pid" => (Field::Pid, "PID"),
+                        "tty" => (Field::Tty, "TTY"),
+                        "stat" => (Field::Stat, "STAT"),
+                        "time" => (Field::Time, "TIME"),
+                        "cmd" => (Field::Cmd, "CMD"),
+                        "lstart" => (Field::Start, "STARTED"),
                         _ => return Err(OptionError::Field(name)),
                     };
                     allocation::push_in(
                         admission,
                         &mut options.columns,
                         Column {
-                            name,
+                            field,
                             header: custom.unwrap_or(header),
                         },
                     )
@@ -211,8 +221,119 @@ impl fmt::Display for CpuTime {
     }
 }
 
+pub struct Proc {
+    pub pid: u64,
+    pub tty: String,
+    pub state: char,
+    pub ticks: u64,
+    pub start_ticks: Option<u64>,
+    pub cmd: String,
+}
+
+/// A missing process selects the heading. The host resolves local time.
+pub struct Line<'a> {
+    pub columns: &'a [Column<'a>],
+    pub process: Option<&'a Proc>,
+    pub started: &'a str,
+}
+fn row(
+    f: &mut fmt::Formatter<'_>,
+    pid: impl fmt::Display,
+    tty: &str,
+    state: impl fmt::Display,
+    time: &str,
+    cmd: &str,
+) -> fmt::Result {
+    writeln!(f, "{pid:>5} {tty:<8} {state:<4} {time:>8} {cmd}")
+}
+impl fmt::Display for Line<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.columns.is_empty() {
+            let Some(p) = self.process else {
+                return row(f, "PID", "TTY", "STAT", "TIME", "CMD");
+            };
+            let mut buf = [0; 32];
+            let time = allocation::format_into(&mut buf, format_args!("{}", CpuTime(p.ticks)))?;
+            return row(f, p.pid, &p.tty, p.state, time, &p.cmd);
+        }
+        if self.process.is_none() && self.columns.iter().all(|c| c.header.is_empty()) {
+            return Ok(());
+        }
+        for (i, col) in self.columns.iter().enumerate() {
+            if i != 0 {
+                f.write_str(" ")?;
+            }
+            let Some(p) = self.process else {
+                f.write_str(col.header)?;
+                continue;
+            };
+            match col.field {
+                Field::Pid => write!(f, "{}", p.pid)?,
+                Field::Tty => f.write_str(&p.tty)?,
+                Field::Stat => write!(f, "{}", p.state)?,
+                Field::Time => write!(f, "{}", CpuTime(p.ticks))?,
+                Field::Cmd => f.write_str(&p.cmd)?,
+                Field::Start => f.write_str(self.started)?,
+            }
+        }
+        f.write_str("\n")
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn header_and_rows_share_column_widths() {
+        let p = Proc {
+            pid: 1,
+            tty: "?".into(),
+            state: 'S',
+            ticks: 100,
+            start_ticks: None,
+            cmd: "[init]".into(),
+        };
+        let render = |process| {
+            Line {
+                columns: &[],
+                process,
+                started: "",
+            }
+            .to_string()
+        };
+        let header = render(None);
+        let line = render(Some(&p));
+        assert_eq!(header.len() - "CMD\n".len(), line.len() - "[init]\n".len());
+        assert!(header.starts_with("  PID TTY      STAT"));
+        assert_eq!(line, "    1 ?        S        0:01 [init]\n");
+        let columns = [
+            Column {
+                field: Field::Cmd,
+                header: "",
+            },
+            Column {
+                field: Field::Time,
+                header: "",
+            },
+        ];
+        assert_eq!(
+            Line {
+                columns: &columns,
+                process: None,
+                started: ""
+            }
+            .to_string(),
+            ""
+        );
+        assert_eq!(
+            Line {
+                columns: &columns,
+                process: Some(&p),
+                started: ""
+            }
+            .to_string(),
+            "[init] 0:01\n"
+        );
+    }
     #[test]
     fn selections_restore_both_destinations_on_failure() {
         let run = |a: &allocation::Alloc| {

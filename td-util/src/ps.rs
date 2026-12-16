@@ -6,23 +6,8 @@
 //! the system/TZ zone (UTC fallback), independent of locale.
 
 use crate::model_process::{
-    boot_time, comm, parse_stat, CommandLine, CpuTime, OptionError, Options, Terminal, USER_HZ,
+    boot_time, comm, parse_stat, CommandLine, Line, OptionError, Options, Proc, Terminal, USER_HZ,
 };
-
-pub struct Proc {
-    pub pid: u64,
-    pub tty: String,
-    pub state: char,
-    pub ticks: u64,
-    pub start_ticks: Option<u64>,
-    pub cmd: String,
-}
-
-/// Header and row share one format so the columns cannot drift apart. STAT is
-/// busybox `ps`'s column; the other four are procps'.
-fn row(pid: &str, tty: &str, state: &str, time: &str, cmd: &str) -> String {
-    format!("{pid:>5} {tty:<8} {state:<4} {time:>8} {cmd}\n")
-}
 
 const USAGE: &str = "usage: ps [-eAf] [aux] [-p PID[,PID...]] [-o FIELD[=HEADER][,FIELD...]]\nfields: pid, tty, stat (state letter), time, cmd, lstart (English local start time)\nlstart uses absolute TZ file paths or /etc/localtime, falling back to UTC.";
 
@@ -105,7 +90,12 @@ fn render(
     let mut rows = collect(admission, proc_root)?;
     rows.retain(|p| options.selects(p.pid));
     rows.sort_by_key(|p| p.pid);
-    let boot = if options.columns.iter().any(|c| c.name == "lstart") && !rows.is_empty() {
+    let boot = if options
+        .columns
+        .iter()
+        .any(|c| c.field == crate::model_process::Field::Start)
+        && !rows.is_empty()
+    {
         Some(
             boot_time(
                 &std::fs::read_to_string(format!("{proc_root}/stat"))
@@ -117,57 +107,59 @@ fn render(
         None
     };
     let mut out = String::new();
-    if options.columns.is_empty() {
-        out.push_str(&row("PID", "TTY", "STAT", "TIME", "CMD"));
-    } else if options.columns.iter().any(|c| !c.header.is_empty()) {
-        out.push_str(
-            &options
-                .columns
-                .iter()
-                .map(|c| c.header)
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
-        out.push('\n');
-    }
+    let mut scratch = [0; 64];
+    let columns = &options.columns;
+    allocation::write_fmt_in(
+        admission,
+        &mut out,
+        format_args!(
+            "{}",
+            Line {
+                columns,
+                process: None,
+                started: ""
+            }
+        ),
+    )?;
     for p in &rows {
-        if options.columns.is_empty() {
-            out.push_str(&row(
-                &p.pid.to_string(),
-                &p.tty,
-                &p.state.to_string(),
-                &allocation::format_in(admission, format_args!("{}", CpuTime(p.ticks)))?,
-                &p.cmd,
-            ));
+        let started = if let Some(boot) = boot {
+            match p
+                .start_ticks
+                .and_then(|ticks| start_time(boot, ticks, zone, &mut scratch))
+            {
+                Some(time) => time,
+                None => {
+                    return Err(RenderError::Message(allocation::format_in(
+                        admission,
+                        format_args!("cannot read start time for PID {}", p.pid),
+                    )?))
+                }
+            }
         } else {
-            let values = options
-                .columns
-                .iter()
-                .map(|column| {
-                    Ok(match column.name {
-                        "pid" => p.pid.to_string(),
-                        "tty" => p.tty.clone(),
-                        "stat" => p.state.to_string(),
-                        "time" => {
-                            allocation::format_in(admission, format_args!("{}", CpuTime(p.ticks)))?
-                        }
-                        "cmd" => p.cmd.clone(),
-                        "lstart" => boot
-                            .zip(p.start_ticks)
-                            .and_then(|(b, t)| start_time(b, t, zone))
-                            .ok_or_else(|| format!("cannot read start time for PID {}", p.pid))?,
-                        _ => return Err(RenderError::Message("unknown output field".into())),
-                    })
-                })
-                .collect::<Result<Vec<_>, RenderError>>()?;
-            out.push_str(&values.join(" "));
-            out.push('\n');
-        }
+            ""
+        };
+        allocation::write_fmt_in(
+            admission,
+            &mut out,
+            format_args!(
+                "{}",
+                Line {
+                    columns,
+                    process: Some(p),
+                    started
+                }
+            ),
+        )?;
     }
     Ok((out, u8::from(rows.is_empty())))
 }
 
-fn start_time(boot: u64, ticks: u64, zone: &td_civil::Zone) -> Option<String> {
+fn start_time<'a>(
+    boot: u64,
+    ticks: u64,
+    zone: &td_civil::Zone,
+    scratch: &'a mut [u8; 64],
+) -> Option<&'a str> {
     let unix = i64::try_from(boot.checked_add(ticks / USER_HZ)?).ok()?;
     let local = unix.checked_add(i64::from(zone.offset_at(unix)))?;
     let c = td_civil::unix_to_civil_utc_checked(local)?;
@@ -177,10 +169,14 @@ fn start_time(boot: u64, ticks: u64, zone: &td_civil::Zone) -> Option<String> {
     ];
     let day = DAYS.get(usize::try_from(local.div_euclid(86400).rem_euclid(7)).ok()?)?;
     let month = MONTHS.get(usize::from(c.month.checked_sub(1)?))?;
-    Some(format!(
-        "{day} {month} {:2} {:02}:{:02}:{:02} {:04}",
-        c.day, c.hour, c.minute, c.second, c.year
-    ))
+    allocation::format_into(
+        scratch,
+        format_args!(
+            "{day} {month} {:2} {:02}:{:02}:{:02} {:04}",
+            c.day, c.hour, c.minute, c.second, c.year
+        ),
+    )
+    .ok()
 }
 
 /// A process that exits mid-scan makes its /proc entry vanish between readdir
@@ -236,21 +232,21 @@ mod tests {
     // clean for local runs too.
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
-    use crate::model_process::accept_flags;
+    use crate::model_process::{accept_flags, CpuTime};
 
     #[test]
     fn start_dates_and_bad_identity_fields() {
         let utc = td_civil::Zone::utc();
         assert_eq!(
-            start_time(0, 0, &utc).as_deref(),
+            start_time(0, 0, &utc, &mut [0; 64]),
             Some("Thu Jan  1 00:00:00 1970")
         );
         assert_eq!(
-            start_time(1709164800, 12345, &utc).as_deref(),
+            start_time(1709164800, 12345, &utc, &mut [0; 64]),
             Some("Thu Feb 29 00:02:03 2024")
         );
-        assert!(start_time(u64::MAX, 100, &utc).is_none());
-        assert!(start_time(i64::MAX as u64, 0, &utc).is_none());
+        assert!(start_time(u64::MAX, 100, &utc, &mut [0; 64]).is_none());
+        assert!(start_time(i64::MAX as u64, 0, &utc, &mut [0; 64]).is_none());
         assert_eq!(parse_stat(SPACED).unwrap().start_ticks, Some(5));
         assert_eq!(parse_stat(PARENS).unwrap().start_ticks, Some(5));
         assert_eq!(parse_stat("1 (init) S").unwrap().start_ticks, None);
@@ -277,7 +273,7 @@ mod tests {
         data.extend_from_slice(b"\n<FIX>-5:30\n");
         let zone = td_civil::Zone::from_tzif(&data).unwrap();
         assert_eq!(
-            start_time(1704047400, 0, &zone).as_deref(),
+            start_time(1704047400, 0, &zone, &mut [0; 64]),
             Some("Mon Jan  1 00:00:00 2024")
         );
     }
@@ -303,15 +299,23 @@ mod tests {
         let mut opts = Options::default();
         opts.parse(&unlimited, args.iter().map(String::as_str))
             .unwrap();
-        assert!(matches!(
-            render(
-                &Alloc::new(0),
+        let first = (0..64).find(|&n| {
+            match render(
+                &Alloc::new(n),
                 root.to_str().unwrap(),
                 &opts,
-                &td_civil::Zone::utc()
-            ),
-            Err(RenderError::Memory)
-        ));
+                &td_civil::Zone::utc(),
+            ) {
+                Err(RenderError::Memory) => false,
+                other => {
+                    let (text, code) = other.unwrap();
+                    assert_eq!(code, 0);
+                    assert_eq!(text, "Process  \n42 R Thu Jan  1 00:00:00 1970\n");
+                    true
+                }
+            }
+        });
+        assert!(matches!(first, Some(1..)));
         let (text, code) = render(
             &unlimited,
             root.to_str().unwrap(),
@@ -487,14 +491,6 @@ mod tests {
                 p.state
             );
         }
-    }
-
-    #[test]
-    fn header_and_rows_share_column_widths() {
-        let header = row("PID", "TTY", "STAT", "TIME", "CMD");
-        let line = row("1", "?", "S", "0:01", "[init]");
-        assert_eq!(header.len() - "CMD\n".len(), line.len() - "[init]\n".len());
-        assert!(header.starts_with("  PID TTY      STAT"));
     }
 
     #[test]
