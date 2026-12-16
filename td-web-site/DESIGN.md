@@ -51,3 +51,34 @@ TD_WEB_CORPUS set to td-web/tests/fixtures, measures the site budget
 in process on the reading queue and synthetic pages. It excludes
 the transport, command buffer and executable. Its charges after load
 and click do not measure peak memory.
+
+## Interrupting a busy child
+
+The controller owns a queue under the transport's byte budget with
+room for 1 through 128 commands. The reader validates the direction
+and lengths before reserving body storage. Submit only a complete
+command. A truncated frame, protocol error or queue refusal ends
+the connection. On EOF close the queue, wake the renderer and end
+the child. The window still owns the termination deadline.
+
+Use one Activity per controller. Under one lock, the reader submits
+commands and the renderer takes one at a time. Stop and Release set
+the cancellation flag for an active command with matching document
+and request, and mark a matching queued command. The renderer calls
+Site::handle outside the lock with the flag wired to the host. A
+cancelled command still enters the site in order with its flag set.
+Suppress its reply. Take resets the flag for the next command.
+
+The host reports each task phase on the same monotonic clock the
+reader uses. Suspension keeps the current start time. A fresh task
+starts its own interval. The reader checks for a warning during
+partial reads and on timeouts. Use a polling interval of at most
+one second. Emit at most one warning per request.
+Serialize each warning and the final reply with their respective
+controller transitions under the same lock. The window must keep
+draining the channel, even for cancelled requests.
+
+The interrupt integration test shortens the warning interval and
+holds a native callback in script. The control thread warns the
+parent, receives another tab's load, then stops the busy tab. The
+same child completes the queued load and exits cleanly on EOF.

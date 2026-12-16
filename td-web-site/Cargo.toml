@@ -36,3 +36,7 @@ td-url = { path = "../td-url" }
 
 [dev-dependencies]
 td-web-content = { path = "../td-web-content" }
+
+[[test]]
+name = "interrupt"
+harness = false
