@@ -133,6 +133,15 @@ fn copy_units(
 }
 
 impl Heap {
+    /// Take an encoded result built in the heap's budget.
+    pub(crate) fn alloc_latin1(&mut self, bytes: BudgetVec<u8>) -> Result<StrRef, Termination> {
+        if bytes.len() > MAX_STRING {
+            return Err(Fault::Bound.into());
+        }
+        self.safepoint()?;
+        self.insert_string(Units::Latin1(bytes))
+    }
+
     /// A new string holding `view`'s units.
     pub fn alloc_string(&mut self, view: StrView<'_>) -> Result<StrRef, Termination> {
         self.alloc_units(view.len(), view.units())
@@ -178,19 +187,28 @@ impl Heap {
     }
 
     /// A nonempty flat run starting at a valid index, without copying the rope.
-    pub(crate) fn string_chunk(
+    pub(crate) fn string_chunk(&self, r: StrRef, i: usize) -> Result<StrView<'_>, Termination> {
+        let (r, i) = self.string_leaf(r, i)?;
+        match self.string(r)? {
+            StrView::Latin1(b) => Ok(StrView::Latin1(b.get(i..).ok_or(Fault::Corrupt)?)),
+            StrView::Utf16(u) => Ok(StrView::Utf16(u.get(i..).ok_or(Fault::Corrupt)?)),
+        }
+    }
+
+    /// The leaf and its local offset. A caller caching the leaf keeps
+    /// the source rooted and must not flatten it while reading.
+    pub(crate) fn string_leaf(
         &self,
         mut r: StrRef,
         mut i: usize,
-    ) -> Result<StrView<'_>, Termination> {
+    ) -> Result<(StrRef, usize), Termination> {
         for _ in 0..=MAX_ROPE_DEPTH {
             let s = self.str_ref(r)?;
             if i >= s.len() {
                 break;
             }
             match &s.units {
-                Units::Latin1(b) => return Ok(StrView::Latin1(b.get(i..).ok_or(Fault::Corrupt)?)),
-                Units::Utf16(u) => return Ok(StrView::Utf16(u.get(i..).ok_or(Fault::Corrupt)?)),
+                Units::Latin1(_) | Units::Utf16(_) => return Ok((r, i)),
                 Units::Rope(rope) => {
                     let left = self.string_len(rope.left)?;
                     if i < left {

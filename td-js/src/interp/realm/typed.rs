@@ -35,6 +35,17 @@ impl Engine {
             }
         }
         let species = self.key(K::Sym(I::SymSpecies))?;
+        for (target, name, method) in [
+            (I::Uint8ArrayCtor, "fromHex", N::Uint8FromHex),
+            (I::Uint8ArrayCtor, "fromBase64", N::Uint8FromBase64),
+            (I::Uint8ArrayProto, "setFromHex", N::Uint8SetFromHex),
+            (I::Uint8ArrayProto, "setFromBase64", N::Uint8SetFromBase64),
+            (I::Uint8ArrayProto, "toHex", N::Uint8ToHex),
+            (I::Uint8ArrayProto, "toBase64", N::Uint8ToBase64),
+        ] {
+            let key = self.key(K::Str(name))?;
+            self.put_native(self.intr_obj(target)?, key, method, METHOD)?;
+        }
         self.put_accessor(ctor, species, Some(N::ArraySpecies), None)?;
         for (name, method) in [("from", N::TypedFrom), ("of", N::TypedOf)] {
             let key = self.key(K::Str(name))?;

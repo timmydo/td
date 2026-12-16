@@ -198,6 +198,12 @@ natives! {
     Float64ArrayCtor = "Float64Array", 3, true;
     Uint8ClampedArrayCtor = "Uint8ClampedArray", 3, true;
     TypedFrom = "from", 1, false;
+    Uint8FromHex = "fromHex", 1, false;
+    Uint8FromBase64 = "fromBase64", 1, false;
+    Uint8SetFromHex = "setFromHex", 1, false;
+    Uint8SetFromBase64 = "setFromBase64", 1, false;
+    Uint8ToHex = "toHex", 0, false;
+    Uint8ToBase64 = "toBase64", 0, false;
     TypedOf = "of", 0, false;
     TypedTag = "get [Symbol.toStringTag]", 0, false;
     TypedBuffer = "get buffer", 0, false;
@@ -616,6 +622,12 @@ impl Engine {
             | N::Float64ArrayCtor
             | N::Uint8ClampedArrayCtor
             | N::TypedFrom
+            | N::Uint8FromHex
+            | N::Uint8FromBase64
+            | N::Uint8SetFromHex
+            | N::Uint8SetFromBase64
+            | N::Uint8ToHex
+            | N::Uint8ToBase64
             | N::TypedOf
             | N::TypedTag
             | N::TypedBuffer

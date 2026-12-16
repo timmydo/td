@@ -44,3 +44,23 @@ fn typed_join_reentry() {
 fn typed_immutable_precedence() {
     cases(&[("let a=new Uint8Array(new ArrayBuffer(2).transferToImmutable());let receiver=Object.create(a);print(Reflect.set(a,'-0',5,receiver),Reflect.set(a,9,5,receiver));function C(){return a}for(let f of [()=>a.set([],-1),()=>Uint8Array.of.call(C),()=>Uint8Array.from.call(C,[0],()=>print('mapper'))])try{f()}catch(e){print(e.name)}","false false\nTypeError\nTypeError\nTypeError\n")]);
 }
+
+#[test]
+/// ECMA-262 sec-uint8array.frombase64 and sec-uint8array.fromhex,
+/// with the associated setFrom and encoding methods.
+fn byte_text_roundtrips_and_prefix_writes() {
+    super::run::cases(&[
+        ("for(let n of [1,2]){let t=new Uint8Array(n).fill(255);try{t.setFromBase64('A'.repeat(n+1)+'#')}catch(e){print(e.name,t.toHex())}}",
+         "SyntaxError ff\nSyntaxError ffff\n"),
+        ("let part='a'.repeat(37);print(Uint8Array.fromHex(part+'b').toHex()===part+'b',Uint8Array.fromBase64(part+'aaa').toBase64()===part+'aaa')",
+         "true true\n"),
+        ("let u=Uint8Array.fromHex('0061aBFF');print(u.toHex(),u.toBase64(),u.toBase64({alphabet:'base64url',omitPadding:true}));print(Uint8Array.fromBase64(' A G G r / w = = ').toHex())",
+         "0061abff AGGr/w== AGGr_w\n0061abff\n"),
+        ("let b=new Uint8Array(5),u=b.subarray(1,4);print(JSON.stringify(u.setFromBase64('Zm9v#')),b.toHex());try{u.setFromHex('aabbQq')}catch(e){print(e.name,u.toHex())};try{u.setFromHex('a')}catch(e){print(e.name,u.toHex())}",
+         "{\"read\":4,\"written\":3} 00666f6f00\nSyntaxError aabb6f\nSyntaxError aabb6f\n"),
+        ("let u=new Uint8Array(5);try{u.setFromBase64('Zm9vZh==',{lastChunkHandling:'strict'})}catch(e){print(e.name,u.toHex())};print(JSON.stringify(u.setFromBase64(' Zm9v Zg=',{lastChunkHandling:'stop-before-partial'})));print(Uint8Array.fromBase64('Zh').toHex())",
+         "SyntaxError 666f6f0000\n{\"read\":5,\"written\":3}\n66\n"),
+        ("let u=new Uint8Array([0]);print(u.toBase64({get alphabet(){u[0]=255;return 'base64'}}));try{u.setFromBase64('Zm9v',{get alphabet(){u.buffer.transfer();return 'base64'}})}catch(e){print(e.name)}",
+         "/w==\nTypeError\n"),
+    ]);
+}

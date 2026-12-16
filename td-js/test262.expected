@@ -794,12 +794,12 @@ test/built-ins/TypedArrayConstructors/prototype/subarray PP PP
 test/built-ins/TypedArrayConstructors/prototype/toLocaleString PP PP
 test/built-ins/TypedArrayConstructors/prototype/toString PP PP
 test/built-ins/TypedArrayConstructors/prototype/values PP PP
-test/built-ins/Uint8Array/fromBase64 FF FF FF FF FF FF FF FF FF FF FF PP FF
-test/built-ins/Uint8Array/fromHex FF FF FF FF FF FF FF FF PP
-test/built-ins/Uint8Array/prototype/setFromBase64 FF FF FF FF FF FF FF FF FF FF PP FF FF PP FF FF FF FF
-test/built-ins/Uint8Array/prototype/setFromHex FF PP FF FF FF FF FF PP FF FF FF PP FF
-test/built-ins/Uint8Array/prototype/toBase64 FF FF FF FF FF FF FF FF PP FF
-test/built-ins/Uint8Array/prototype/toHex FF PP FF FF FF PP FF
+test/built-ins/Uint8Array/fromBase64 PP PP PP PP PP PP PP PP PP PP PP PP PP
+test/built-ins/Uint8Array/fromHex PP PP PP PP PP PP PP PP PP
+test/built-ins/Uint8Array/prototype/setFromBase64 PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP
+test/built-ins/Uint8Array/prototype/setFromHex PP PP PP PP PP PP PP PP PP PP PP PP PP
+test/built-ins/Uint8Array/prototype/toBase64 PP PP PP PP PP PP PP PP PP PP
+test/built-ins/Uint8Array/prototype/toHex PP PP PP PP PP PP PP
 test/built-ins/WeakMap PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP FF PP PP PP PP
 test/built-ins/WeakMap/prototype PP PP PP
 test/built-ins/WeakMap/prototype/delete PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP PP

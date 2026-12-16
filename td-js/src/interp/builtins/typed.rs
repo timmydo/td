@@ -1,5 +1,6 @@
 //! Typed arrays (§23.2). Use the internal length, including when an own
 //! length getter shadows the inherited accessor.
+mod bytes;
 use super::super::natives::{Args, Native as N};
 use super::super::typed::{type_info, TYPES};
 use super::{fault, Class, Engine, Host, ObjRef, Value, I, X};
@@ -22,6 +23,17 @@ impl Engine {
         use N::*;
         let x = self.arg(a, 0)?;
         let y = self.arg(a, 1)?;
+        if matches!(
+            n,
+            Uint8FromHex
+                | Uint8FromBase64
+                | Uint8SetFromHex
+                | Uint8SetFromBase64
+                | Uint8ToHex
+                | Uint8ToBase64
+        ) {
+            return self.byte_text(h, n, a);
+        }
         if n == TypedArrayCtor {
             return Err(self.type_error("Abstract TypedArray constructor"));
         }

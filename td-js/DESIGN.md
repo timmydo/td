@@ -1172,6 +1172,11 @@ As built:
   without conversion, including inherited and invalid indices. As
   in the pinned suite, methods validate writable species results
   at creation, even with zero elements. This precedes mapping.
+  Uint8Array also supports hex and base64 encoding, decoding and
+  prefix writes. The static factories validate and count before
+  allocating the result. In-place decoding commits only complete
+  chunks and reports both consumed code units and written bytes.
+  Options run before measuring a possibly resized view.
   Construction and `from` consume an iterator before conversion or
   read and convert one array-like element at a time. The prototype
   methods use the internal length. Iterators check it on each step.
