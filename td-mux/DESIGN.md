@@ -39,7 +39,7 @@ git switch -c work/issue-42 origin/main
 ```
 
 Record the starting revision, repository, branch, task name, builder and
-instructions in your own task notes. Start the installed client yourself,
+instructions in your own notes or a [private forge task](../td-forge/OPERATOR.md#track-an-interactive-task). Start the installed client yourself,
 using its interactive login, and give it the instructions. Use the same
 terminal to discuss review feedback and push the branch with the assigned
 submission key. No API or subscription token goes to td-mux or the

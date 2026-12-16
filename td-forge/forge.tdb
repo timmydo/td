@@ -92,9 +92,22 @@ table agent_pushes {
     name text(64),
     version u64,
     primary key (generation),
-    index by_agent (name),
+    index by_agent (name, version),
     foreign key (name) references agents,
     check (generation > 0 and version > 0),
+}
+
+table tasks {
+    name text(64),
+    version u64,
+    start_tip text(64),
+    builder text(64),
+    workspace text(64),
+    session text(32),
+    instructions text(512),
+    primary key (name, version),
+    foreign key (name) references agents,
+    check (version > 0 and instructions != ''),
 }
 
 table events {
@@ -457,6 +470,28 @@ command configure_agent(name text(64), previous u64, topic text(211), access tex
     insert agents (name, version, topic, access, epoch)
         values ($name, $previous + 1, $topic, $access, $epoch)
         on conflict update set version = $previous + 1, access = $access, epoch = $epoch;
+}
+
+command assign_task(name text(64), version u64, epoch bytes(16), start_tip text(64),
+                    builder text(64), workspace text(64), session text(32), instructions text(512)) for forge {
+    require one agents where name = $name and version = $version and epoch = $epoch and access != 'off' else stale;
+    require one branches where name = 'refs/heads/main' and tip = $start_tip else stale;
+    require none agent_pushes using by_agent where name = $name and version = $version else stale;
+    require none tasks where name = $name and version = $version else stale;
+    insert tasks (name, version, start_tip, builder, workspace, session, instructions)
+        values ($name, $version, $start_tip, $builder, $workspace, $session, $instructions);
+}
+
+query task(name text(64), version u64) for forge {
+    select a.topic, t.start_tip, t.builder, t.workspace, t.session, t.instructions
+    from tasks as t join agents as a on a.name = t.name
+    where t.name = $name and t.version = $version
+}
+
+query submission_task(revision u64) for forge {
+    select p.name, p.version, t.start_tip, t.builder, t.workspace, t.session, t.instructions
+    from agent_pushes as p join tasks as t on t.name = p.name and t.version = p.version
+    where p.generation = $revision
 }
 
 command authorize_push(g u64, name text(64), version u64, topic text(211), epoch bytes(16)) for forge {

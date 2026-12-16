@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use td_db_client::wire::Ready;
 
 use integrate::MAIN;
+pub(super) mod task;
 
 #[derive(Clone, Copy)]
 pub(super) struct Seed {
@@ -224,6 +225,35 @@ struct Session {
     seed: Option<Seed>,
 }
 
+fn authorized(
+    db: &mut Db<'_>,
+    admission: &impl Reservations,
+    actor: &str,
+    version: u64,
+    format: Format,
+) -> Result<String, Failure> {
+    let epoch = db.ready.store_epoch;
+    let mut grant = None;
+    db.query("agent", &[Arg::Value(Text(actor))], |row| {
+        if number(&row, 0)? == version
+            && bytes::<16>(&row, 3)? == epoch
+            && matches!(
+                (format, text(&row, 2)?),
+                (Format::Sha1, "trusted-sha1") | (Format::Sha256, "write")
+            )
+        {
+            grant = Some(
+                td_alloc::string_in(admission, text(&row, 1)?)
+                    .map_err(|_| refs::Error::Allocation)?,
+            );
+        }
+        Ok(())
+    })?;
+    grant
+        .filter(|s| valid_topic(s))
+        .ok_or(Failure::AccessDenied)
+}
+
 fn admit(
     admission: &impl Reservations,
     path: &Path,
@@ -241,25 +271,7 @@ fn admit(
         let objects = Objects::open(path, &ready.store_id, false)?;
         db.snapshot(|db| {
             let (format, _) = current(db)?;
-            let mut grant = None;
-            db.query("agent", &[Arg::Value(Text(actor))], |row| {
-                if number(&row, 0)? == version
-                    && bytes::<16>(&row, 3)? == ready.store_epoch
-                    && matches!(
-                        (format, text(&row, 2)?),
-                        (Format::Sha1, "trusted-sha1") | (Format::Sha256, "write")
-                    )
-                {
-                    grant = Some(
-                        td_alloc::string_in(admission, text(&row, 1)?)
-                            .map_err(|_| refs::Error::Allocation)?,
-                    );
-                }
-                Ok(())
-            })?;
-            let topic = grant
-                .filter(|s| valid_topic(s))
-                .ok_or(Failure::AccessDenied)?;
+            let topic = authorized(db, admission, actor, version, format)?;
             let mut head = if matches!(request, Request::Main) {
                 None
             } else {
@@ -311,14 +323,7 @@ fn admit(
     })
 }
 
-fn serve(
-    admission: &(impl Reservations + Sync),
-    path: &Path,
-    project: &str,
-    actor: &str,
-    grant: &str,
-    out: impl Write,
-) -> Result<(), Failure> {
+fn parse_grant(grant: &str) -> Result<(u64, [u8; 16]), Failure> {
     let (version, epoch) = grant.split_once('.').ok_or(Failure::Usage)?;
     let version = revision_number(version)?;
     if epoch.len() != 32
@@ -329,13 +334,42 @@ fn serve(
         return Err(Failure::Usage);
     }
     let epoch = u128::from_str_radix(epoch, 16).map_err(|_| Failure::Usage)?;
+
+    Ok((version, epoch.to_be_bytes()))
+}
+
+fn serve(
+    admission: &(impl Reservations + Sync),
+    path: &Path,
+    project: &str,
+    actor: &str,
+    grant: &str,
+    out: impl Write,
+) -> Result<(), Failure> {
+    let (version, epoch) = parse_grant(grant)?;
     let original = std::env::var("SSH_ORIGINAL_COMMAND").map_err(|_| Failure::Usage)?;
-    let request = parse(project, &original)?;
+
     // One process handles one exchange. No database snapshot survives discovery.
     std::thread::Builder::new().spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(600));
         std::process::exit(1)
     })?;
+    if original.strip_prefix("task ") == Some(project) {
+        integrate::check_name(actor)?;
+        integrate::check_name(project)?;
+        return connect(|db| {
+            if epoch != db.ready.store_epoch {
+                return Err(Failure::AccessDenied);
+            }
+            Objects::open(path, &db.ready.store_id, false)?;
+            db.snapshot(|db| {
+                let (format, _) = current(db)?;
+                authorized(db, admission, actor, version, format)?;
+                task::read(db, actor, version, out, Failure::AccessDenied)
+            })
+        });
+    }
+    let request = parse(project, &original)?;
     let Session {
         ready,
         objects,
@@ -344,14 +378,7 @@ fn serve(
         head,
         old,
         seed,
-    } = admit(
-        admission,
-        path,
-        actor,
-        version,
-        epoch.to_be_bytes(),
-        &request,
-    )?;
+    } = admit(admission, path, actor, version, epoch, &request)?;
     let input = io::stdin().lock();
     match request {
         Request::Main | Request::Topic => {
@@ -390,6 +417,9 @@ pub(crate) fn run(
     mut args: impl Iterator<Item = OsString>,
     out: impl Write,
 ) -> Result<(), Failure> {
+    if matches!(op, "assign-task" | "task") {
+        return task::run(op, path, args, out);
+    }
     match (
         op,
         args.next(),

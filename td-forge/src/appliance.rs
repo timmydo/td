@@ -218,6 +218,8 @@ fn operator(request: &str) -> io::Result<()> {
         | "agents"
         | "agent-pushes"
         | "set-agent"
+        | "assign-task"
+        | "task"
         | "advisor"
         | "set-advisor"
         | "builders"

@@ -425,6 +425,36 @@ fn check_info(
     Ok(())
 }
 
+fn task(
+    db: &mut Db<'_>,
+    page: &mut Page<'_, impl Reservations>,
+    revision: u64,
+) -> Result<(), Failure> {
+    db.query("submission_task", &[Arg::Value(Uint(revision))], |row| {
+        page.text("<details><summary>Task &middot; ")?;
+        page.escape(text(&row, 5)?.as_bytes(), false)?;
+        page.text("</summary><dl>")?;
+        for (i, name) in [
+            (0, "Agent"),
+            (3, "Builder"),
+            (4, "Workspace"),
+            (5, "td-mux session"),
+            (2, "Starting main"),
+        ] {
+            page.markup(format_args!("<dt>{name}</dt><dd><code>"))?;
+            page.escape(text(&row, i)?.as_bytes(), false)?;
+            if i == 0 {
+                page.markup(format_args!(" &middot; grant {}", number(&row, 1)?))?;
+            }
+            page.text("</code></dd>")?;
+        }
+        page.text("</dl><p>")?;
+        page.review_text(text(&row, 6)?.as_bytes(), true)?;
+        page.text("</p></details>")?;
+        Ok(())
+    })
+}
+
 fn detail(
     page: &mut Page<'_, impl Reservations>,
     path: &Path,
@@ -432,6 +462,11 @@ fn detail(
     choice: Option<diff::FileChoice>,
 ) -> Result<(), Failure> {
     let mut advice = None;
+    let mut notes = Page {
+        admission: page.admission,
+        body: Vec::new(),
+        tip: "",
+    };
     let (ticket, selected, (revision, context, checks, state, policy, full_origin, record_origin)) =
         Ticket::load(
             page.admission,
@@ -447,6 +482,7 @@ fn detail(
                 if choice.is_some() {
                     return Ok((revision, context, checks, state, policy, None, None));
                 }
+                task(db, &mut notes, revision)?;
                 advice = advisory::lookup(db, token, state)?;
                 let full = origin::read(
                     page.admission,
@@ -491,6 +527,7 @@ fn detail(
     if choice.is_some() {
         return diff::render(page, &ticket, selected, Id::Sha256(*token), choice);
     }
+    page.add(&notes.body)?;
     page.text("<h2>Checks</h2>")?;
     policy_info(page, &policy)?;
     check_info(

@@ -758,9 +758,10 @@ an SSH forced command or give it to sandboxed contributors.
 ### Private Git over SSH
 
 `td-forge ssh REPO PROJECT NAME GRANT` serves one stateful v0 Git
-exchange under an operator-installed forced command. See the
+exchange or one [task read](#task-workers) under an operator-installed
+forced command. See the
 [operator steps](OPERATOR.md#give-an-agent-a-topic). The server supplies
-SSH_ORIGINAL_COMMAND. Accept exactly git-upload-pack or git-receive-pack,
+SSH_ORIGINAL_COMMAND. For Git accept exactly git-upload-pack or git-receive-pack,
 one space and a single-quoted project path with at most one leading slash.
 PROJECT and NAME use builder name syntax. No shell evaluation, client
 filesystem paths or lookup by ref prefix. The project serves main on
@@ -2362,7 +2363,7 @@ Escape untrusted names, messages and file bytes in every rendering.
 Serve repository content as inert data. Bound work and output for
 expensive queries and anonymous transfers.
 
-Private SSH uses a Git-only forced command with a fixed identity and
+Private SSH uses a forced Git and task command with a fixed identity and
 repository lookup. The SSH server authenticates the key. The forge owns
 ref authorization. An agent may update only its assigned branches,
 including leased rebases. It cannot delete them, update protected refs
@@ -2467,9 +2468,34 @@ has no dependency on the builder.
 
 ## Task workers
 
-A task binds an operator's instructions, repository and starting revision
-to a worker, isolated workspace, branch and resumable session. Record
-those details privately. The [td-mux workflow](../td-mux/DESIGN.md)
+A [task](OPERATOR.md#track-an-interactive-task) binds the operator's
+instructions, repository and starting revision to a builder, isolated
+workspace, topic and resumable session. It is optional. Use
+`assign-task REPO NAME GRANT START BUILDER WORKSPACE SESSION` before
+the first push under this grant. Require the exact current enabled
+grant, store epoch and main tip START. Insert a single immutable
+td-db record keyed by agent and grant version. A concurrent push
+either has this assignment or prevents its creation. Reissue the grant
+for a different task. The record captures operator intent. It neither
+constrains the push base nor attests to the actual machine or checkout.
+
+BUILDER and WORKSPACE follow builder name syntax. SESSION has the same
+syntax with a 32-byte limit. These are labels. Do not resolve paths,
+contact a builder, or require it to participate in the check pool.
+Read one nonblank UTF-8 line of instructions on standard input, at most
+512 bytes plus optional LF. Reject control characters, line and paragraph
+separators and bidirectional formatting controls.
+
+`task REPO NAME VERSION` reads even an old assignment. The forced
+agent request `task PROJECT` reads only the current assignment with
+the same authorization as Git, rechecked in the read snapshot.
+Print `NAME VERSION TOPIC START BUILDER WORKSPACE SESSION` followed by
+the instruction line. Fail if unassigned. The private review and
+history join the submission revision to its recorded push and matching
+task. Revocation and restore leave that history intact. A new grant
+never inherits the old assignment. Publish none of this metadata.
+
+The [td-mux workflow](../td-mux/DESIGN.md)
 uses a prepared workspace on a reachable builder. The desktop image
 includes td-mux beside td-sandbox. On another Linux host build it with
 `cargo build --release --locked --manifest-path td-mux/Cargo.toml` and

@@ -276,7 +276,7 @@ uses two checks. A project with one suite can use
 
 ## Give an agent a topic
 
-Use a separate Git-only SSH account. Protect main first. For SHA-256
+Use a separate restricted SSH account. Protect main first. For SHA-256
 repositories reserve one topic per identity as follows.
 
 ```sh
@@ -319,6 +319,46 @@ Check the tip against your own last push. After rebasing, submit with
 `git push "host:td.git/onto/$old" HEAD:refs/heads/work/topic`.
 A moved topic invalidates that lease. See
 [private Git](DESIGN.md#private-git-over-ssh) for audit and recovery.
+
+### Track an interactive task
+
+Reserve the topic and grant above. Assign one new submission key to
+this isolated workspace. Any holder of the same grant can read the
+instructions. Keep secrets out of them. Before its first push, record
+the grant and the exact current main ID from `show-ref`. For example,
+with the forge disk and SSH aliases configured above, put those values
+in `grant` and `base` and write one line of up to 512 UTF-8 bytes.
+
+```sh
+printf '%s\n' 'Add a regression test for duplicate job claims' |
+    ssh operator assign-task alpha "$grant" "$base" desk tools issue-42
+ssh operator task alpha 1
+```
+
+Here `1` is the version before the dot in the grant. On a portable
+host use `"$forge" assign-task "$repo" ...` and `"$forge" task "$repo" ...`.
+Read back the record after a lost reply. Each grant can have one task.
+Rotate the grant and update its key binding for a different task. The
+task itself creates no workspace, changes no access and schedules no work.
+
+On builder `desk`, first [prepare an isolated workspace](../td-mux/DESIGN.md)
+called `tools`. It needs a clone and the restricted submission key.
+Use your own builder login to create a named terminal.
+
+```sh
+ssh -t desk td-mux new issue-42 tools
+```
+
+Inside the workspace run `ssh agent task td.git`. Confirm the branch,
+starting ID and instructions against the checkout. If main moved,
+reconcile the base before starting. Launch the interactive CLI yourself,
+then submit with the assigned key. The private review page and decision
+history show the original **Task** for each submission under that grant.
+The builder, workspace and session names record where to reconnect.
+Use your own operator login and confirm the builder and session before
+attaching. For example, after detaching with Ctrl-] followed by d, use
+`ssh -t desk td-mux attach issue-42` from another device. Losing the
+terminal leaves the submission and its task intact.
 
 ## Prepare and check unattended
 

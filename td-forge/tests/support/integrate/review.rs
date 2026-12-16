@@ -293,7 +293,7 @@ fn submit(f: &Fixture, body: &str) -> Command {
         .env("HTTP_ORIGIN", format!("https://{HOST}"));
     c
 }
-fn send(c: &mut Command, body: &str) -> std::process::Output {
+pub(super) fn send(c: &mut Command, body: &str) -> std::process::Output {
     use std::io::Write;
     use std::process::Stdio;
     let mut child = c

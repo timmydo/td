@@ -384,3 +384,174 @@ pub(super) fn loopback(f: &Fixture, bin: &Path, roles: &[(&str, String)]) -> Loo
         port,
     }
 }
+
+pub(super) fn assign(f: &Fixture, base: &str, note: &str, ok: bool) {
+    let grant = fs::read_to_string(f.scratch.join("grant")).unwrap();
+    let output = review::send(
+        &mut f.command(&[
+            "assign-task",
+            "repo",
+            "alpha",
+            &grant,
+            base,
+            "desk",
+            "tools",
+            "issue-42",
+        ]),
+        note,
+    );
+    assert_eq!(
+        output.status.success(),
+        ok,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+pub(super) fn read(f: &Fixture, request: &str, ok: bool) -> String {
+    let grant = fs::read_to_string(f.scratch.join("grant")).unwrap();
+    let output = f
+        .command(&["ssh", "repo", "td.git", "alpha", &grant])
+        .env("SSH_ORIGINAL_COMMAND", request)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.success(),
+        ok,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !ok {
+        assert!(output.stdout.is_empty());
+    }
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn task_follows_only_its_assigned_grant() {
+    let (mut f, base) = fixture("sha256");
+    read(&f, "task td.git", false);
+    for bad in [
+        "",
+        "  ",
+        "a\nb",
+        "oops\u{1b}",
+        "a\u{202e}",
+        "a\u{2028}",
+        "a\u{2029}",
+        "a\r",
+        &format!("{}\nx", "x".repeat(512)),
+        &"z".repeat(513),
+    ] {
+        assign(&f, &base, bad, false);
+    }
+    assign(&f, &"a".repeat(64), "other base", false);
+    let grant = fs::read_to_string(f.scratch.join("grant")).unwrap();
+    for label in ["/tmp", "-session", "../task", "a b", &"t".repeat(33)] {
+        assert!(!review::send(
+            &mut f.command(&[
+                "assign-task",
+                "repo",
+                "alpha",
+                &grant,
+                &base,
+                "desk",
+                "tools",
+                label
+            ]),
+            "test"
+        )
+        .status
+        .success());
+    }
+    assign(&f, &base, "Review <x> & tests\\regex\n", true);
+    assign(&f, &base, "overwrite", false);
+    f.db.restart();
+    let task = f.run(&["task", "repo", "alpha", "1"]);
+    assert_eq!(
+        task,
+        format!("alpha 1 {TOPIC} {base} desk tools issue-42\nReview <x> & tests\\regex\n")
+    );
+    assert_eq!(read(&f, "task td.git", true), task);
+    for bad in [
+        "task other",
+        "task td.git alpha",
+        "task td.git/topic",
+        "task td.git;",
+        "task  td.git",
+    ] {
+        read(&f, bad, false);
+    }
+    f.git(&["checkout", "-b", "work/topic"]);
+    f.git(&["commit", "--allow-empty", "-m", "first"]);
+    git_ssh(&f, &["push", "host:td.git", "HEAD"], true);
+    let tip = f.git(&["rev-parse", "HEAD"]);
+    let plan = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
+    f.run(&["set-agent", "repo", "alpha", "1", TOPIC, "write"]);
+    read(&f, "task td.git", false);
+    fs::write(
+        f.scratch.join("grant"),
+        f.run(&["agents", "repo"])
+            .split_whitespace()
+            .nth(1)
+            .unwrap(),
+    )
+    .unwrap();
+    read(&f, "task td.git", false);
+    assign(&f, &base, &format!("New owner{}\n", "x".repeat(503)), true);
+    assert!(read(&f, "task td.git", true).contains("New owner"));
+    for field in ["ticket", "history"] {
+        let page = review::get(
+            &mut review::request(&f, &format!("{field}={}", plan.ticket)),
+            200,
+        );
+        for value in [
+            "desk",
+            "issue-42",
+            "tools",
+            "Review &lt;x&gt; &amp; tests\\regex",
+        ] {
+            assert!(page.contains(value), "{page}");
+        }
+        assert!(page.find("<h1>").unwrap() < page.find("<summary>Task").unwrap());
+        assert!(!page.contains("New owner"));
+    }
+    f.db.restore(f.scratch.path());
+    read(&f, "task td.git", false);
+    assert_eq!(f.run(&["task", "repo", "alpha", "1"]), task);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn task_must_precede_first_push() {
+    let (f, base) = fixture("sha1");
+    f.git(&["checkout", "-b", "work/topic"]);
+    f.git(&["commit", "--allow-empty", "-m", "first"]);
+    git_ssh(&f, &["push", "host:td.git", "HEAD"], true);
+    assign(&f, &base, "retroactive", false);
+    read(&f, "task td.git", false);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn inactive_grant_cannot_receive_a_task() {
+    let (mut f, base) = fixture("sha256");
+    let missing = f.command(&["task", "repo", "alpha", "1"]).output().unwrap();
+    assert!(
+        !missing.status.success()
+            && String::from_utf8_lossy(&missing.stderr).contains("task not found")
+    );
+    f.db.restore(f.scratch.path());
+    assign(&f, &base, "restored", false);
+    f.run(&["set-agent", "repo", "alpha", "1", TOPIC, "off"]);
+    fs::write(
+        f.scratch.join("grant"),
+        f.run(&["agents", "repo"])
+            .split_whitespace()
+            .nth(1)
+            .unwrap(),
+    )
+    .unwrap();
+    assign(&f, &base, "off", false);
+}
