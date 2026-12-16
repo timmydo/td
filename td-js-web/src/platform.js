@@ -389,7 +389,7 @@
             if (!found) append(token);
         }
         if (op==="add") for (let i=0; i<args.length; i++) append(args[i]);
-        if (original!==null || result) native("setAttribute",id,"class",result);
+        if (original!==null || result) edit("setAttribute",id,"class",result);
         if (op==="toggle") return !found;
     }
     class TokenList {
@@ -399,7 +399,7 @@
         remove(...words) {tokens(this,"remove",words);}
         toggle(word,force) {return tokens(this,"toggle",[word],force);}
         get value() {return native("getAttribute",state(this,TokenList).id,"class") ?? "";}
-        set value(v) {native("setAttribute",state(this,TokenList).id,"class",string(v));}
+        set value(v) {edit("setAttribute",state(this,TokenList).id,"class",string(v));}
         toString() {return this.value;}
     }
     const listLengths=new WeakMap();
@@ -478,7 +478,7 @@
     }
     function detach(id) {
         const parent=native("parent",id);
-        if(parent!==null) native("remove",parent,id);
+        if(parent!==null) edit("remove",parent,id);
     }
     class Node extends EventTarget {
         constructor() {throw new BadReceiver("Illegal constructor");}
@@ -490,10 +490,10 @@
         }
         set nodeValue(value) {
             const s=nodeState(this), data=value==null?"":string(value);
-            if(character(s)) native("setText",s.id,data);
+            if(character(s)) edit("setText",s.id,data);
         }
         get textContent() {return native("text",nodeId(this));}
-        set textContent(value) {native("setText",nodeId(this),value==null?"":string(value));}
+        set textContent(value) {edit("setText",nodeId(this),value==null?"":string(value));}
         get parentNode() {return wrap(native("parent",nodeId(this)));}
         get parentElement() {return wrap(native("parentElement",nodeId(this)));}
         get firstChild() {return wrap(native("firstChild",nodeId(this),0));}
@@ -507,17 +507,17 @@
             return node!=null && contains(id,nodeId(node));
         }
         appendChild(node) {
-            native("insert",nodeId(this),nodeId(node),-1);
+            edit("insert",nodeId(this),nodeId(node),-1);
             return node;
         }
         insertBefore(node,reference) {
             const id=nodeId(this);
             if(arguments.length<2) throw new BadReceiver("Expected a reference node");
-            native("insert",id,nodeId(node),reference==null?-1:nodeId(reference));
+            edit("insert",id,nodeId(node),reference==null?-1:nodeId(reference));
             return node;
         }
         removeChild(node) {
-            native("remove",nodeId(this),nodeId(node));
+            edit("remove",nodeId(this),nodeId(node));
             return node;
         }
     }
@@ -526,7 +526,7 @@
         get previousElementSibling() {return wrap(native("previous",dataId(this),1));}
         get nextElementSibling() {return wrap(native("next",dataId(this),1));}
         get data() {return native("text",dataId(this));}
-        set data(value) {native("setText",dataId(this),value===null?"":string(value));}
+        set data(value) {edit("setText",dataId(this),value===null?"":string(value));}
     }
     class Text extends CharacterData {}
     class Comment extends CharacterData {}
@@ -545,7 +545,7 @@
             const s=apply(weakGet,states,[items[i]]);
             args[i+3]=isNode(s) ? s.id : string(items[i]);
         }
-        apply(native,undefined,args);
+        apply(edit,undefined,args);
     }
     class ParentNode extends Node {
         get firstElementChild() {return wrap(native("firstChild",parentId(this),1));}
@@ -632,7 +632,7 @@
             value=string(value);
             const name=dataName(key);
             if(name===null) throw new Invalid("Invalid dataset key");
-            native("setAttribute",id,name,value);
+            edit("setAttribute",id,name,value);
             return true;
         }
         const result=new ProxyType(create(DOMStringMap.prototype),{
@@ -646,7 +646,7 @@
             deleteProperty(t,k) {
                 if(typeof k!=="string") return dropProp(t,k);
                 const name=dataName(k);
-                if(name!==null) native("removeAttribute",id,name);
+                if(name!==null) edit("removeAttribute",id,name);
                 return true;
             },
             defineProperty(t,k,d) {
@@ -670,6 +670,199 @@
         apply(weakSet,datasets,[owner,result]);
         return result;
     }
+    // DOM §4.3. Observe the native record suffix of each completed edit.
+    // Registration buckets are weakly keyed by wrapper. The observer
+    // keeps only weak references for disconnect.
+    const observerStates=new WeakMap(), registrations=new WeakMap();
+    const MapType=Map, WeakType=WeakMap, Ref=WeakRef, deref=WeakRef.prototype.deref;
+    const each=Map.prototype.forEach, arrayProto=Array.prototype;
+    const sortObservers=Array.prototype.sort;
+    let sequence=0, watching=0, scheduled=false, pending=new MapType(), transient=new WeakType();
+    function bucket(map,node) {
+        let table=apply(weakGet,map,[node]);
+        if(!table) apply(weakSet,map,[node,table=new MapType()]);
+        return table;
+    }
+    function observer(object) {
+        const s=apply(weakGet,observerStates,[object]);
+        if(!s) throw new BadReceiver("Expected a MutationObserver");
+        return s;
+    }
+    function records(s) {
+        const list=s.records;
+        s.records=nullArray([],null);
+        return nullArray(list,arrayProto);
+    }
+    // A transient registration alone has no delivery slot in the FIFO.
+    let expiring=false;
+    function expire() {
+        expiring=false;
+        if(!scheduled) transient=new WeakType();
+    }
+    function notify() {
+        scheduled=false;
+        transient=new WeakType();
+        const batch=nullArray([],null);
+        apply(each,pending,[s=>{batch[batch.length]=s;}]);
+        pending=new MapType();
+        apply(sortObservers,batch,[(a,b)=>a.index-b.index]);
+        for(let i=0;i<batch.length;i++) {
+            const s=batch[i];
+            if(!s.records.length) continue;
+            const list=records(s);
+            try {apply(s.callback,s.object,[list,s.object]);}
+            catch(e) {native("error");}
+        }
+    }
+    class MutationRecord {
+        constructor(){throw new BadReceiver("Illegal constructor");}
+    }
+    class MutationObserver {
+        constructor(callback) {
+            if(typeof callback!=="function") throw new BadReceiver("Expected a callback");
+            apply(weakSet,observerStates,[this,{
+                object:this, callback, index:sequence++, records:nullArray([],null),
+                refs:nullArray([],null), trim:64
+            }]);
+        }
+        observe(target,options=undefined) {
+            const s=observer(this);
+            nodeId(target);
+            const o=options ?? create(null);
+            if(typeof o!=="object" && typeof o!=="function")
+                throw new BadReceiver("Expected observer options");
+            const names=o.attributeFilter;
+            let filter=null;
+            if(names!==undefined) {
+                if(names===null || (typeof names!=="object" && typeof names!=="function"))
+                    throw new BadReceiver("Expected an attribute filter");
+                filter=create(null);
+                for(const name of names) filter[string(name)]=true;
+            }
+            const attrOld=o.attributeOldValue, attrs=o.attributes, chars=o.characterData,
+                charOld=o.characterDataOldValue, children=!!o.childList, subtree=!!o.subtree;
+            const attributes=attrs===undefined ? (filter!==null || attrOld!==undefined) : !!attrs;
+            const characterData=chars===undefined ? charOld!==undefined : !!chars;
+            if(!(attributes || characterData || children) || (!attributes && (filter || attrOld))
+                || (!characterData && charOld)) throw new BadReceiver("Invalid observer options");
+            const table=bucket(registrations,target), prior=apply(get,table,[s]);
+            if(prior) prior.active=false;
+            else {
+                if(s.refs.length>=s.trim) {
+                    let n=0;
+                    for(let i=0;i<s.refs.length;i++)
+                        if(apply(deref,s.refs[i],[])) s.refs[n++]=s.refs[i];
+                    watching-=s.refs.length-n;
+                    s.refs.length=n;
+                    s.trim=n*2+64;
+                }
+                s.refs[s.refs.length]=new Ref(target);
+                watching++;
+            }
+            apply(put,table,[s,{active:true,s,attributes,characterData,children,subtree,
+                attrOld:!!attrOld,charOld:!!charOld,filter}]);
+        }
+        takeRecords() {return records(observer(this));}
+        disconnect() {
+            const s=observer(this);
+            for(let i=0;i<s.refs.length;i++) {
+                const node=apply(deref,s.refs[i],[]);
+                if(!node) continue;
+                const table=apply(weakGet,registrations,[node]);
+                apply(get,table,[s]).active=false;
+                apply(erase,table,[s]);
+            }
+            watching-=s.refs.length;
+            s.refs.length=0;
+            s.records.length=0;
+        }
+    }
+    function recordNodes(index,key) {
+        const list=create(NodeList.prototype);
+        let length=0;
+        for(;;) {
+            const id=native("record",index,key,length);
+            if(id===null) break;
+            constant(list,length++,wrap(id));
+        }
+        apply(weakSet,listLengths,[list,length]);
+        return list;
+    }
+    function visitRegistrations(id,visit) {
+        for(let at=id;at!==null;at=native("parent",at)) {
+            const node=apply(get,wrappers,[at]);
+            if(!node) continue;
+            function check(r) {
+                if(r.active && (at===id || r.subtree)) visit(r);
+            }
+            const entries=apply(weakGet,registrations,[node]), moved=apply(weakGet,transient,[node]);
+            if(entries) apply(each,entries,[check]);
+            if(moved) apply(each,moved,[check]);
+        }
+    }
+    function queueRecord(i) {
+        const id=native("record",i,"target");
+        if(id===null) return;
+        const type=native("record",i,"type"), name=native("record",i,"name");
+        const interested=new MapType();
+        let removed=null, matched=false;
+        visitRegistrations(id,r=>{
+            if(r.subtree && type==="childList") {
+                removed ??= recordNodes(i,"removed");
+                for(let j=0;j<lengthOf(removed);j++)
+                    apply(put,bucket(transient,removed[j]),[r,r]);
+            }
+            if(type==="childList" ? !r.children : type==="characterData" ? !r.characterData :
+                !r.attributes || (r.filter && !r.filter[name])) return;
+            matched=true;
+            const old=type==="attributes" ? r.attrOld : type==="characterData" && r.charOld;
+            if(!apply(get,interested,[r.s])) apply(put,interested,[r.s,old]);
+        });
+        if(!matched) {
+            if(!scheduled && !expiring && removed && lengthOf(removed)) {
+                expiring=true;
+                apply(then,tick,[expire]);
+            }
+            return;
+        }
+        apply(each,interested,[(old,s)=>{
+            const record=create(MutationRecord.prototype);
+            constant(record,"type",type);
+            constant(record,"target",wrap(id));
+            constant(record,"attributeName",name);
+            constant(record,"attributeNamespace",null);
+            constant(record,"oldValue",old ? native("record",i,"old") : null);
+            constant(record,"addedNodes",recordNodes(i,"added"));
+            constant(record,"removedNodes",recordNodes(i,"removed"));
+            constant(record,"previousSibling",wrap(native("record",i,"previous")));
+            constant(record,"nextSibling",wrap(native("record",i,"next")));
+            s.records[s.records.length]=record;
+            apply(put,pending,[s,s]);
+        }]);
+        if(!scheduled) {
+            scheduled=true;
+            apply(then,tick,[notify]);
+        }
+    }
+    function edit(...args) {
+        if(!watching) return apply(native,undefined,args);
+        // A sole text child becomes observable through removedNodes.
+        if(args[0]==="setText") {
+            let observable=false, replace=false;
+            visitRegistrations(args[1],r=>{
+                if(r.children || r.subtree) replace=true;
+                if(r.characterData) observable=true;
+            });
+            if(replace) native("firstChild",args[1],0);
+            else if(!observable) return apply(native,undefined,args);
+        }
+        const start=native("recordCount");
+        try {return apply(native,undefined,args);}
+        finally {
+            const end=native("recordCount");
+            for(let i=start;i<end;i++) queueRecord(i);
+        }
+    }
     class Element extends ParentNode {
         get dataset() {return dataset(this);}
         getAttributeNames() {return nullArray(attributeNames(receiver(this),false),proto);}
@@ -680,13 +873,13 @@
             return native("getAttribute",attributeId(this,arguments.length,1),string(name))!==null;
         }
         setAttribute(name,value) {
-            native("setAttribute",attributeId(this,arguments.length,2),string(name),string(value));
+            edit("setAttribute",attributeId(this,arguments.length,2),string(name),string(value));
         }
         removeAttribute(name) {
-            native("removeAttribute",attributeId(this,arguments.length,1),string(name));
+            edit("removeAttribute",attributeId(this,arguments.length,1),string(name));
         }
         toggleAttribute(name,force=undefined) {
-            return native("toggleAttribute",attributeId(this,arguments.length,1),
+            return edit("toggleAttribute",attributeId(this,arguments.length,1),
                 string(name),force===undefined ? -1 : force ? 1 : 0);
         }
         constructor() {throw new BadReceiver("Illegal constructor");}
@@ -700,9 +893,9 @@
         get localName() {return native("localName",receiver(this));}
         get tagName() {return native("name",receiver(this));}
         get id() {return native("getAttribute",receiver(this),"id") ?? "";}
-        set id(value) {native("setAttribute",receiver(this),"id",string(value));}
+        set id(value) {edit("setAttribute",receiver(this),"id",string(value));}
         get className() {return native("getAttribute",receiver(this),"class") ?? "";}
-        set className(value) {native("setAttribute",receiver(this),"class",string(value));}
+        set className(value) {edit("setAttribute",receiver(this),"class",string(value));}
         get classList() {
             const s=state(this,Element);
             if(!s.tokens) {
@@ -714,7 +907,7 @@
     }
     class HTMLInputElement extends Element {
         get value() {return native("value",inputId(this));}
-        set value(value) {native("setValue",inputId(this),value===null?"":string(value));}
+        set value(value) {edit("setValue",inputId(this),value===null?"":string(value));}
         get checked() {return native("checked",inputId(this));}
         set checked(value) {native("setChecked",inputId(this),value?1:0);}
     }
@@ -749,7 +942,7 @@
     window.window=window;
     window.document=document;
     Object.setPrototypeOf(window,EventTarget.prototype);
-    for(const [name,value] of [["EventTarget",EventTarget],["Event",Event],["CustomEvent",CustomEvent]]) {
+    for(const [name,value] of [["MutationObserver",MutationObserver],["MutationRecord",MutationRecord],["EventTarget",EventTarget],["Event",Event],["CustomEvent",CustomEvent]]) {
         define(window,name,{value,writable:true,configurable:true});
     }
     for (const object of [Event,Event.prototype]) {

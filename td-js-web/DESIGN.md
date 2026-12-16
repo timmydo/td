@@ -365,13 +365,50 @@ nothing. The setup code restores the surviving keys from a private
 Set and marks their groups live. The binding frees the remaining
 detached nodes, clears their registered ids and drops corresponding
 input records. A saved snapshot retains its own copy, and a recycled
-slot has a new generation. Current mutation records serve publication
-only and grant no script access to detached nodes.
+slot has a new generation. At collection time, prior mutation
+records serve publication only and cannot expose detached nodes.
 
 The temporary slot and group tables use the page budget. Tree scans
 and key transfers charge fuel and check cancellation. The heap's
 full mark and sweep runs synchronously as for allocation retries.
 Any stop during this process closes the page.
+
+## Mutation observation
+
+The dispatcher sequences MutationObserver delivery on the same
+private promise FIFO as queueMicrotask. It reads the suffix of
+td-html's record queue produced by each binding edit, before any
+other script can run. A watched textContent replacement exposes
+the old text child first so its identity can be reported. An
+already discarded private fragment has no observer. The full queue
+remains available to the rendering update and shares td-html's
+record limits. An overflow triggers a full snapshot and drops
+observer records and transient registrations for edits beyond the
+limit until publication clears the queue.
+
+A weak map keyed by wrapper owns registrations. Observers keep
+weak references to their targets for disconnect, pruning dead
+references as their lists grow. A queued record retains its target,
+sibling and node list wrappers through the checkpoint. Subtree
+registrations follow a removed subtree until notification begins.
+A removal with subtree observers but no matching childList observer
+queues a separate cleanup microtask. It gives way to an already
+scheduled notification, so it cannot move callbacks earlier. This
+bounds transient registrations to the checkpoint before a sweep.
+It can discard them before a later job if no notification is due,
+a departure from waiting for the next notification.
+Re-observing replaces options and disconnect cancels delivery,
+while takeRecords drains just the current list. Duplicate matches
+yield one record per observer with the requested old value.
+Callbacks run in observer creation order and can queue another
+batch. Exceptions count as page errors.
+
+The initial binding reads non-namespaced attributes only. It
+resolves ancestors after a composite edit and clears transient
+registrations together at the start of notification. MutationRecord
+fields are constant own properties. This leaves differences from
+DOM §4.3 for moves within a single compound edit and edits in one
+observer's callback to a subtree another is about to observe.
 
 ## Script events
 

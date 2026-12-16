@@ -139,6 +139,55 @@ impl Dom {
         Ok(Reply::Number(id.index() as f64))
     }
 
+    pub(super) fn record_field(
+        &mut self,
+        call: &mut Binding<'_>,
+    ) -> Result<Reply<'_>, BindingError> {
+        use td_html::document::mutable::RecordKind;
+        let index = call.number(1)? as usize;
+        let r = self
+            .tree
+            .record(index)
+            .ok_or(Termination::Fault(Fault::Corrupt))?;
+        let field = call.text(2)?;
+        let is = |s: &[u8]| field.same(StrView::Latin1(s));
+        let node = if is(b"target") {
+            Some(r.target)
+        } else if is(b"previous") {
+            r.previous_sibling
+        } else if is(b"next") {
+            r.next_sibling
+        } else if is(b"added") || is(b"removed") {
+            let nodes = if is(b"added") { r.added } else { r.removed };
+            nodes.get(call.number(3)? as usize).copied()
+        } else {
+            // Return borrowed text only after the last possible mutable use.
+            let r = self
+                .tree
+                .record(index)
+                .ok_or(Termination::Fault(Fault::Corrupt))?;
+            let text = if is(b"type") {
+                Some(match r.kind {
+                    RecordKind::ChildList => "childList",
+                    RecordKind::CharacterData => "characterData",
+                    RecordKind::Attributes => "attributes",
+                })
+            } else if is(b"name") {
+                r.attribute_name
+            } else if is(b"old") {
+                r.old_value
+            } else {
+                return Err(Termination::Fault(Fault::Corrupt).into());
+            };
+            return Ok(text.map_or(Reply::Null, Reply::Text));
+        };
+        // A variadic edit may already have discarded its private fragment.
+        match node.filter(|&n| self.tree.node(n).is_some()) {
+            Some(id) => self.expose(id),
+            None => Ok(Reply::Null),
+        }
+    }
+
     pub(super) fn node_call(
         &mut self,
         host: &mut dyn Host,

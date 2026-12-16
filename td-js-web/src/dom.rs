@@ -442,6 +442,12 @@ impl Host for Environment<'_> {
         if is(b"storage") || (dom.document_cookie && is(b"cookie")) {
             return self.host.binding(call);
         }
+        if is(b"recordCount") {
+            return Ok(Reply::Number(dom.tree.record_count() as f64));
+        }
+        if is(b"record") {
+            return dom.record_field(call);
+        }
         if is(b"timerLevel") {
             return Ok(Reply::Number(f64::from(dom.timer_level)));
         }

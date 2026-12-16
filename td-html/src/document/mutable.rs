@@ -429,23 +429,31 @@ impl MutableDocument {
     }
 
     pub fn records(&self) -> impl Iterator<Item = MutationRecord<'_>> {
-        self.records.iter().filter_map(|r| {
-            let added_end = r.start.checked_add(r.added)?;
-            let removed_end = added_end.checked_add(r.removed)?;
-            Some(MutationRecord {
-                kind: r.kind,
-                target: r.target,
-                added: self.record_nodes.get(r.start..added_end)?,
-                removed: self.record_nodes.get(added_end..removed_end)?,
-                previous_sibling: r.previous,
-                next_sibling: r.next,
-                attribute_name: r.attribute.as_ref().map(|(n, _)| n.as_str()),
-                attribute_namespace: r
-                    .attribute
-                    .as_ref()
-                    .map_or(AttributeNamespace::None, |(_, ns)| *ns),
-                old_value: r.old.as_ref().map(|s| s.as_str()),
-            })
+        (0..self.record_count()).filter_map(|i| self.record(i))
+    }
+
+    /// An observer may need only the suffix produced by one edit.
+    pub fn record_count(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn record(&self, index: usize) -> Option<MutationRecord<'_>> {
+        let r = self.records.get(index)?;
+        let added_end = r.start.checked_add(r.added)?;
+        let removed_end = added_end.checked_add(r.removed)?;
+        Some(MutationRecord {
+            kind: r.kind,
+            target: r.target,
+            added: self.record_nodes.get(r.start..added_end)?,
+            removed: self.record_nodes.get(added_end..removed_end)?,
+            previous_sibling: r.previous,
+            next_sibling: r.next,
+            attribute_name: r.attribute.as_ref().map(|(n, _)| n.as_str()),
+            attribute_namespace: r
+                .attribute
+                .as_ref()
+                .map_or(AttributeNamespace::None, |(_, ns)| *ns),
+            old_value: r.old.as_ref().map(|s| s.as_str()),
         })
     }
     /// Records dropped since the queue was last cleared: once one is,

@@ -862,7 +862,9 @@ fn attribute_bounds_below_at_and_above() {
 }
 
 pub(super) fn record(d: &MutableDocument, index: usize) -> MutationRecord<'_> {
-    d.records().nth(index).unwrap()
+    assert_eq!(d.records().count(), d.record_count());
+    assert!(d.record(d.record_count()).is_none());
+    d.record(index).unwrap()
 }
 pub(super) fn tree(
     r: MutationRecord<'_>,
