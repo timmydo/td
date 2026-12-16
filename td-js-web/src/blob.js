@@ -1,6 +1,6 @@
 // Only this closure holds the backing buffers. Reads give page code
 // a new byte copy. File names and times are plain metadata.
-((native) => {
+((native,events) => {
     "use strict";
     const apply=Reflect.apply, define=Object.defineProperty, create=Object.create;
     const setProto=Object.setPrototypeOf, state=new WeakMap();
@@ -132,7 +132,117 @@
     }
     setProto(File,Blob);
     setProto(File.prototype,Blob.prototype);
-    for(const type of [Blob,File]) {
+    const readers=new WeakMap(), Failure=Error;
+    function reader(object) {
+        const s=apply(get,readers,[object]);
+        if(!s) throw new Bad("Illegal invocation");
+        return s;
+    }
+    function initReader(object,ready,total) {
+        const s={__proto__:null,ready,total,loaded:0,result:null,error:null,job:null};
+        apply(put,readers,[object,s]);
+        return s;
+    }
+    const finite=Number.isFinite;
+    const protoOf=Object.getPrototypeOf, plain=Object.prototype;
+    function amount(value) {
+        const n=value===undefined?0:+value;
+        if(!finite(n)) throw new Bad("Invalid event progress");
+        return n;
+    }
+    class ProgressEvent {
+        constructor(type,options=undefined) {
+            if(!arguments.length) throw new Bad("Missing event type");
+            if(options==null) options=create(null);
+            const e=new events.Event(type,options);
+            // Reuse the prototype already resolved for this receiver.
+            const proto=protoOf(this);
+            setProto(e,proto===plain?ProgressEvent.prototype:proto);
+            events.constant(e,"lengthComputable",!!options.lengthComputable);
+            events.constant(e,"loaded",amount(options.loaded));
+            events.constant(e,"total",amount(options.total));
+            return e;
+        }
+    }
+    setProto(ProgressEvent,events.Event);
+    setProto(ProgressEvent.prototype,events.Event.prototype);
+    function report(object,s,type) {
+        const e=new ProgressEvent(type,{
+            __proto__:null,lengthComputable:s.total>0,loaded:s.loaded,total:s.total
+        });
+        events.dispatch(object,e,true);
+        return reader(object)===s && s.ready===1;
+    }
+    function finish(object,s,type) {
+        s.ready=2;
+        if(type!=="load") s.loaded=s.total=0;
+        report(object,s,type);
+        // A handler can start a new read on the same target.
+        if(reader(object)===s) report(object,s,"loadend");
+    }
+    function complete(object,s,b,mode) {
+        s.job=null;
+        s.loaded=b.size;
+        if(b.size && !report(object,s,"progress")) return;
+        try {
+            if(mode==="url") s.result="data:"+(b.type||"application/octet-stream")+
+                ";base64,"+native("blob","base64",b.bytes);
+            else if(mode==="binary") s.result=native("blob","binary",b.bytes);
+            else s.result=readBytes(b.bytes,mode);
+        } catch(e) {
+            s.error=e;
+            finish(object,s,"error");
+            return;
+        }
+        finish(object,s,"load");
+    }
+    function start(object,blob,mode,label) {
+        reader(object);
+        const b=data(blob);
+        if(label!==undefined) string(label);
+        if(reader(object).ready===1) {
+            const e=new Failure("Read in progress");
+            define(e,"name",{__proto__:null,value:"InvalidStateError",configurable:true});
+            throw e;
+        }
+        const s=initReader(object,1,b.size);
+        s.job=events.post(()=>{
+            s.job=null;
+            if(report(object,s,"loadstart"))
+                s.job=events.post(()=>complete(object,s,b,mode));
+        });
+    }
+    class FileReader {
+        constructor() {
+            events.register(this,null,FileReader);
+            initReader(this,0,0);
+        }
+        get readyState(){return reader(this).ready;}
+        get result(){return reader(this).result;}
+        get error(){return reader(this).error;}
+        readAsText(blob,label=undefined){start(this,blob,"text",label);}
+        readAsArrayBuffer(blob){start(this,blob,"buffer");}
+        readAsDataURL(blob){start(this,blob,"url");}
+        readAsBinaryString(blob){start(this,blob,"binary");}
+        abort() {
+            const s=reader(this);
+            s.result=null;
+            if(s.ready!==1) return;
+            if(s.job) events.unlink(s.job);
+            s.job=null;
+            finish(this,s,"abort");
+        }
+    }
+    setProto(FileReader,events.EventTarget);
+    setProto(FileReader.prototype,events.EventTarget.prototype);
+    for(const type of [FileReader,FileReader.prototype]) {
+        events.constant(type,"EMPTY",0);
+        events.constant(type,"LOADING",1);
+        events.constant(type,"DONE",2);
+    }
+    for(const name of ["loadstart","progress","load","error","abort","loadend"])
+        events.handlerProperty(FileReader.prototype,FileReader,name);
+    for(const type of [Blob,File,ProgressEvent,FileReader]) {
         const proto=type.prototype;
         for(const name of Object.getOwnPropertyNames(proto)) {
             if(name!=="constructor") define(proto,name,{enumerable:true});

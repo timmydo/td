@@ -57,6 +57,27 @@ pub(super) fn call<'a>(
         copy(host, source, &mut bytes)?;
         return Ok(Reply::ArrayBuffer(bytes));
     }
+    let base64 = is(b"base64");
+    if base64 || is(b"binary") {
+        let source = call
+            .buffer_source(2)?
+            .ok_or(BindingError::Type("Expected bytes"))?;
+        let len = source.len();
+        if len > MAX_BLOB {
+            return Err(LIMIT);
+        }
+        let size = reader_size(host, source, base64)?;
+        call.charge((len + size) as u32);
+        out.clear();
+        if out.capacity() < size {
+            *out = call.text_storage(size)?;
+        }
+        let bytes = call
+            .buffer_source(2)?
+            .ok_or(Termination::Fault(td_js::Fault::Corrupt))?;
+        reader_write(host, bytes, base64, out)?;
+        return Ok(Reply::Text(out));
+    }
     if is(b"text") {
         let bytes = call
             .buffer_source(2)?
@@ -87,6 +108,47 @@ pub(super) fn call<'a>(
         return Ok(Reply::Text(out));
     }
     Err(BindingError::Type("Invalid Blob operation"))
+}
+
+fn reader_size(host: &mut dyn Host, source: &[u8], base64: bool) -> Result<usize, Termination> {
+    let len = source.len();
+    let mut size = len.div_ceil(3) * 4;
+    if !base64 {
+        size = len;
+        for part in source.chunks(4096) {
+            check(host)?;
+            size += part.iter().filter(|&&b| b >= 128).count();
+        }
+    }
+    Ok(size)
+}
+
+fn reader_write(
+    host: &mut dyn Host,
+    bytes: &[u8],
+    base64: bool,
+    out: &mut BudgetString,
+) -> Result<(), Termination> {
+    if base64 {
+        // Every non-final window ends on a complete three-byte group.
+        let mut block = [0; 4096];
+        for part in bytes.chunks(3072) {
+            check(host)?;
+            let bad = Termination::Fault(td_js::Fault::Corrupt);
+            let count = td_encoding::base64_into(part, &mut block).ok_or(bad)?;
+            let text = core::str::from_utf8(block.get(..count).ok_or(bad)?).map_err(|_| bad)?;
+            out.push_str_within_capacity(text)?;
+        }
+    } else {
+        let mut buf = [0; 4];
+        for part in bytes.chunks(4096) {
+            check(host)?;
+            for &b in part {
+                out.push_str_within_capacity(char::from(b).encode_utf8(&mut buf))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn copy(
@@ -203,6 +265,15 @@ mod tests {
             assert_eq!(copy(&mut start(), &buf, &mut out), Err(error));
             assert_eq!(out.len(), 4096);
             assert_eq!(decode(&mut start(), &buf, |_| Ok(())), Err(error));
+            assert_eq!(reader_size(&mut start(), &buf, false), Err(error));
+            for base64 in [false, true] {
+                let mut text = td_alloc::BudgetString::with_capacity(&budget, 8192)?;
+                assert_eq!(
+                    reader_write(&mut start(), &buf, base64, &mut text),
+                    Err(error)
+                );
+                assert_eq!(text.len(), 4096);
+            }
             assert!(matches!(
                 encode(&mut start(), StrView::Latin1(&buf), false, |_| Ok(())),
                 Err(BindingError::Terminate(e)) if e == error

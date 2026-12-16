@@ -48,6 +48,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-encoding"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
+
+[[package]]
 name = "td-font"
 version = "0.1.0"
 dependencies = [
@@ -87,6 +95,7 @@ dependencies = [
  "td-coverage",
  "td-css",
  "td-dom",
+ "td-encoding",
  "td-h1",
  "td-html",
  "td-js",

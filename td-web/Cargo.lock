@@ -177,6 +177,7 @@ dependencies = [
  "td-coverage",
  "td-css",
  "td-dom",
+ "td-encoding",
  "td-h1",
  "td-html",
  "td-js",

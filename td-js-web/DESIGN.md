@@ -388,8 +388,8 @@ The page can construct Blob and File objects from an iterable of
 strings, fixed ArrayBuffers, typed arrays, DataViews and other blobs.
 This implements the in-memory subset of the
 [File API](https://www.w3.org/TR/FileAPI/). There is no file chooser,
-file input access, filesystem lookup, object URL, stream or reader
-binding. A File's name and last modification time are metadata only.
+file input access, filesystem lookup, object URL, stream or synchronous
+reader. A File's name and last modification time are metadata only.
 The default time comes from the host wall clock.
 
 The constructor converts its arguments before snapshotting buffer
@@ -415,6 +415,25 @@ also spend the script budget and an allocation refusal terminates the
 page. UTF-8 decoding first measures the output, including replacement
 characters, and retries the scratch reservation after a collection.
 Host copy and conversion loops check cancellation and deadlines.
+
+FileReader reads those same in-memory objects with or without a
+Fetch grant. The platform installs Blob once and shares its private
+accessors with Fetch when enabled. readAsArrayBuffer returns a fresh
+copy, readAsBinaryString one code unit per byte, and readAsText the
+same UTF-8 decoding as Blob.text(). Encoding labels are converted
+but only UTF-8 is supported. readAsDataURL uses the Blob type or
+application/octet-stream and padded base64. Conversion reserves the
+bounded output on the page budget and polls between chunks.
+
+One read may be active on a reader. Starting another throws an
+InvalidStateError. The page task queue delivers loadstart, then a
+second task reports progress for a nonempty source and completes the
+read with load or error. ProgressEvent carries loaded and total
+bytes. abort() removes a queued task, clears the result and fires
+abort synchronously for an active read. A terminal event gets a
+loadend unless a handler already started another read. Empty reads,
+abort, error and their loadend events report zero bytes with
+lengthComputable false.
 
 ## Document address and link base
 

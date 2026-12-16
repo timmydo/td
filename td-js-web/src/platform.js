@@ -1,5 +1,5 @@
 // Closed over the binding, before any page code runs.
-((native, root, codec, installFetch, indexed, installSocket) => {
+(installBlobs => (native, root, codec, installFetch, indexed, installSocket) => {
     "use strict";
     const window = globalThis, create = Object.create, stringify = String;
     const apply = Reflect.apply, BadReceiver = TypeError, Invalid = SyntaxError;
@@ -1873,9 +1873,11 @@
         return e.cancelled;
     }
 
-    const post=handler=>repair(heap.length,{
-        handler,args:[],id:0,level:0,repeat:false,due:native("timerNow"),order:++order,index:-1
-    });
+    const post=handler=>{
+        const job={handler,args:[],id:0,level:0,repeat:false,due:native("timerNow"),order:++order,index:-1};
+        repair(heap.length,job);
+        return job;
+    };
     if(indexed) {
         indexed(native,codec,dataRecord,post,fn=>apply(then,tick,[fn]),EventTarget,Event,register,handlerProperty,dispatch,constant);
     }
@@ -1934,11 +1936,13 @@
             return dispatch(target,event,true);
         };
     }
-    const reply=installFetch && installFetch({
-        __proto__:null,EventTarget,register,handlerProperty,constant,post,
+    const eventAPI={
+        __proto__:null,EventTarget,register,handlerProperty,constant,post,unlink,
         emit(target,type){dispatch(target,new Event(type),true);},
         Event,dispatch
-    },installSocket);
+    };
+    const blobs=installBlobs(native,eventAPI);
+    const reply=installFetch && installFetch(eventAPI,installSocket,blobs);
     return (type,id,payload,code,flags)=>{
         if(typeof type==="number") return reply.fetch(type,id,payload,code,flags);
         if(type==="socket") return reply.socket(id,payload,code,flags);

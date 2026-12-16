@@ -100,14 +100,19 @@ enum Task<'a> {
     Resume,
 }
 
-const SETUP: &[u8] = include_bytes!("platform.js");
+const SETUP: &[u8] = concat!(
+    "(",
+    include_str!("platform.js"),
+    ")(",
+    include_str!("blob.js"),
+    ")"
+)
+.as_bytes();
 const CODEC: &[u8] = concat!("(", include_str!("codec.js"), ")(native)").as_bytes();
 const FETCH: &[u8] = concat!(
-    "(events,socket)=>(",
+    "(events,socket,blobs)=>(",
     include_str!("fetch.js"),
-    ")(native,(",
-    include_str!("blob.js"),
-    ")(native),events,(",
+    ")(native,blobs,events,(",
     include_str!("xhr.js"),
     "),socket)"
 )
@@ -225,8 +230,6 @@ impl Page {
         if let Some(budget) = grants.fetch {
             env.dom.sockets = grants.sockets;
             env.dom.fetch = Some(fetch::Queue::new(budget)?);
-        } else {
-            install(&mut engine, &mut env, include_bytes!("blob.js"))?;
         }
         install(&mut engine, &mut env, include_bytes!("url.js"))?;
         platform(&mut engine, &mut env, grants.storage)?;

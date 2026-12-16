@@ -162,3 +162,204 @@ fn retained_buffers_share_the_page_budget() {
         Err(Termination::OutOfMemory)
     );
 }
+
+fn reader(script: &str, tasks: usize, expected: &str) {
+    let mut host = Clock::default();
+    let mut s = load(
+        &format!(
+            r#"<body><p id=o></p><script>
+        const out=document.getElementById("o"),r=new FileReader();
+        {script}
+    </script>"#
+        ),
+        &mut host,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(s.errors(), 0);
+    for _ in 0..tasks {
+        assert!(s.run_due_timer(&mut host).unwrap());
+        assert_eq!(s.errors(), 0);
+    }
+    assert!(!s.run_due_timer(&mut host).unwrap());
+    let snapshot = s.snapshot(&Budget::new(4 << 20).unwrap()).unwrap();
+    assert_eq!(first(&snapshot, by_id(&snapshot, "o")), expected);
+}
+
+#[test]
+fn file_reader_queues_events_and_validates_receivers() {
+    reader(
+        r#"
+        if(!(r instanceof EventTarget) || r.EMPTY!==0 || FileReader.LOADING!==1 ||
+            FileReader.DONE!==2 || r.readyState || r.result!==null || r.error!==null)throw 1;
+        for(const fn of [()=>r.readAsText({}),()=>r.readAsDataURL(),()=>r.abort.call({})]){
+            try{fn();throw 2}catch(e){if(!(e instanceof TypeError))throw e}
+        }
+        r.onloadstart=e=>{
+            if(r.readyState!==1 || e.loaded!==0 || e.total!==5 || !e.lengthComputable) throw 3;
+            out.textContent+="s";
+            queueMicrotask(()=>out.textContent+="m");
+        };
+        r.addEventListener("progress",e=>{
+            if(!e.isTrusted || e.target!==r || e.loaded!==5 || e.total!==5 ||
+               !(e instanceof ProgressEvent) || r.result!==null)throw 4;
+            out.textContent+="p";
+        });
+        r.onload=e=>{if(r.readyState!==2 || r.error || e.loaded!==5)throw 5;out.textContent+=r.result};
+        r.onloadend=()=>out.textContent+="!";
+        r.readAsText(new File(["\ufeffπ"],"f"),"UTF-8");
+        if(r.result!==null || r.readyState!==1)throw 6;
+        try{r.readAsArrayBuffer(new Blob());throw 7}catch(e){if(e.name!=="InvalidStateError")throw e}
+        out.textContent="i";
+    "#,
+        2,
+        "ismpπ!",
+    );
+}
+
+#[test]
+fn file_reader_copies_sources_and_ignores_replaced_methods() {
+    reader(
+        r#"
+        const b=new Blob([new Uint8Array([0,127,128,255])],{type:"IMAGE/PNG"});
+        let n=0;
+        r.onload=()=>{
+            if(n===0){
+                const data=new Uint8Array(r.result);
+                if(data.join()!=="0,127,128,255")throw 1;
+                data[1]=0;r.readAsBinaryString(b);
+            }else if(n===1){
+                if(r.result!=="\x00\x7f\x80\xff")throw 2;
+                r.readAsDataURL(b);
+            }else if(n===2){
+                out.textContent=r.result;r.readAsDataURL(new Blob());
+            }else out.textContent+="|"+r.result;
+            n++;
+        };
+        r.onloadend=()=>out.textContent+="!";
+        r.readAsArrayBuffer(b);
+        Blob.prototype.arrayBuffer=Blob.prototype.text=()=>{throw 3};
+        WeakMap.prototype.get=()=>{throw 4};
+    "#,
+        8,
+        "data:image/png;base64,AH+A/w==|data:application/octet-stream;base64,!",
+    );
+}
+
+#[test]
+fn file_reader_abort_is_synchronous_and_reentrant() {
+    reader(
+        r#"
+        let n=0;
+        const b=new Blob(["yes"]);
+        r.abort();
+        r.onabort=()=>{
+            if(r.result!==null || r.readyState!==r.DONE || r.error!==null)throw 1;
+            out.textContent+="a";
+            if(n++===0)r.readAsText(b);
+        };
+        r.onloadstart=()=>{out.textContent+="s";if(n===1)r.abort()};
+        r.onloadend=()=>{out.textContent+="!";if(n===2){n++;r.readAsText(b)}};
+        r.onload=()=>{out.textContent+=r.result;r.abort();if(r.result!==null)throw 2};
+        r.readAsText(b);r.abort();
+        if(out.textContent!=="a" || r.readyState!==1)throw 3;
+    "#,
+        3,
+        "asa!syes!",
+    );
+}
+
+#[test]
+fn file_reader_polling_windows_preserve_base64_groups() {
+    reader(
+        r#"
+        const bytes=new Uint8Array(4097);bytes.fill(255);
+        const blob=new Blob([bytes]);
+        let n=0;
+        r.onprogress=e=>{if(n===0)r.abort()};
+        r.onabort=e=>{
+            if(e.lengthComputable || e.loaded || e.total)throw 2;
+            n++;r.readAsDataURL(blob);
+        };
+        r.onload=()=>{
+            if(n===1){
+                if(r.result!=="data:application/octet-stream;base64,"+"/".repeat(5462)+"8=")throw 1;
+                n++;r.readAsBinaryString(blob);
+            }else if(n===2 && r.result==="\xff".repeat(4097))out.textContent="ok";
+        };
+        r.readAsText(blob);
+    "#,
+        6,
+        "ok",
+    );
+}
+
+#[test]
+fn file_reader_progress_constructor_and_conversion_order() {
+    reader(
+        r#"
+        const b=new Blob();
+        const source=new ProgressEvent("load",{loaded:3,total:4,lengthComputable:true});
+        if(!(source instanceof Event) || source.isTrusted || source.loaded!==3 || source.total!==4)throw 1;
+        for(const fn of [()=>new ProgressEvent(),()=>new ProgressEvent("x",1),
+            ()=>new ProgressEvent("x",{loaded:Infinity}),()=>new ProgressEvent("x",{total:1n}),
+            ()=>r.readAsText(b,Symbol()),()=>FileReader.prototype.readyState,()=>FileReader.prototype.onload]){
+            try{fn();throw 2}catch(e){if(!(e instanceof TypeError))throw e}
+        }
+        let reads=0;
+        const ctor=new Proxy(function(){},{get(a,k){if(k==="prototype"){reads++;return null}return a[k]}});
+        const event=Reflect.construct(ProgressEvent,["load"],ctor);
+        if(reads!==1 || !(event instanceof ProgressEvent) || event.total || event.loaded ||
+           event.lengthComputable)throw 3;
+        r.onload=e=>{if(e.lengthComputable || e.loaded || e.total)throw 4;out.textContent="ok"};
+        try{r.readAsText(b,{toString(){r.readAsArrayBuffer(b);return "utf8"}});throw 5}
+        catch(e){if(e.name!=="InvalidStateError")throw e}
+    "#,
+        2,
+        "ok",
+    );
+}
+
+#[test]
+fn file_reader_shares_blob_brand_with_fetch() {
+    let mut host = Clock::default();
+    let mut s = Session::load_with_fetch(
+        r#"<p id=o></p><script>
+        fetch("/test").then(r=>r.blob()).then(b=>{
+            const reader=new FileReader();
+            reader.onload=()=>document.getElementById("o").textContent=reader.result;
+            reader.readAsText(b);
+        });
+    </script>"#,
+        &Budget::new(48 << 20).unwrap(),
+        EngineOptions {
+            hash_key: [8, 9],
+            stress: false,
+            verify: false,
+            print: false,
+        },
+        &mut host,
+        &Budget::new(8 << 20).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let req = s.take_fetch().unwrap();
+    assert!(s
+        .deliver_reply(
+            &mut host,
+            &req.ticket,
+            FetchReply::Response {
+                status: 200,
+                url: "https://t.example/test",
+                redirected: false,
+                body: b"shared",
+            }
+        )
+        .unwrap());
+    for _ in 0..2 {
+        assert!(s.run_due_timer(&mut host).unwrap());
+    }
+    assert_eq!(s.errors(), 0);
+    let doc = s.snapshot(&Budget::new(4 << 20).unwrap()).unwrap();
+    assert_eq!(first(&doc, by_id(&doc, "o")), "shared");
+}
