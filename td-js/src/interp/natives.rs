@@ -258,6 +258,19 @@ natives! {
     Unescape = "unescape", 1, false;
     GlobalIsNaN = "isNaN", 1, false;
     GlobalIsFinite = "isFinite", 1, false;
+    ReflectApply = "apply", 3, false;
+    ReflectConstruct = "construct", 2, false;
+    ReflectDefineProperty = "defineProperty", 3, false;
+    ReflectDeleteProperty = "deleteProperty", 2, false;
+    ReflectGet = "get", 2, false;
+    ReflectGetOwnPropertyDescriptor = "getOwnPropertyDescriptor", 2, false;
+    ReflectGetPrototypeOf = "getPrototypeOf", 1, false;
+    ReflectHas = "has", 2, false;
+    ReflectIsExtensible = "isExtensible", 1, false;
+    ReflectOwnKeys = "ownKeys", 1, false;
+    ReflectPreventExtensions = "preventExtensions", 1, false;
+    ReflectSet = "set", 3, false;
+    ReflectSetPrototypeOf = "setPrototypeOf", 2, false;
     JsonParse = "parse", 2, false;
     JsonStringify = "stringify", 3, false;
     Noop = "", 0, false;
@@ -604,6 +617,19 @@ impl Engine {
             | N::MathTrunc
             | N::GlobalIsNaN
             | N::GlobalIsFinite => self.numeric_builtin(host, n, &a),
+            // Apply and construct enter directly on the frame stack.
+            N::ReflectApply | N::ReflectConstruct => Err(fault()),
+            N::ReflectDefineProperty
+            | N::ReflectDeleteProperty
+            | N::ReflectGet
+            | N::ReflectGetOwnPropertyDescriptor
+            | N::ReflectGetPrototypeOf
+            | N::ReflectHas
+            | N::ReflectIsExtensible
+            | N::ReflectOwnKeys
+            | N::ReflectPreventExtensions
+            | N::ReflectSet
+            | N::ReflectSetPrototypeOf => self.reflect_builtin(host, n, &a),
             N::JsonParse
             | N::JsonStringify => self.json_builtin(host, n, &a),
             #[cfg(test)]

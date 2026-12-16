@@ -161,20 +161,7 @@ impl Engine {
                 } else {
                     Keys::Symbols
                 };
-                self.rooted(|e| {
-                    e.tpush(o.into())?;
-                    let keys = e.own_keys_list(host, o, which)?;
-                    e.tpush(keys.into())?;
-                    for i in 0..e.elements_len(keys)? {
-                        e.charge(host, 1)?;
-                        let k = e.element(keys, i)?;
-                        let v = e.key_for_script(k)?;
-                        if let Class::Array { elements, .. } = e.heap.class_mut(keys)? {
-                            *elements.get_mut(i as usize).ok_or_else(fault)? = v;
-                        }
-                    }
-                    Ok(keys.into())
-                })
+                self.script_keys(host, o, which)
             }
             Native::ObjectGetPrototypeOf => {
                 let o = self.object_of(a0)?;
@@ -334,7 +321,26 @@ impl Engine {
         }
     }
 
-    fn proto_arg(&mut self, v: Value) -> X<Option<ObjRef>> {
+    /// Script-visible property keys always use strings for indices.
+    pub(super) fn script_keys(&mut self, host: &mut dyn Host, o: ObjRef, which: Keys) -> X<Value> {
+        self.rooted(|e| {
+            e.tpush(o.into())?;
+            let keys = e.own_keys_list(host, o, which)?;
+            e.tpush(keys.into())?;
+            for i in 0..e.elements_len(keys)? {
+                e.charge(host, 1)?;
+                let k = e.element(keys, i)?;
+                let v = e.key_for_script(k)?;
+                let Class::Array { elements, .. } = e.heap.class_mut(keys)? else {
+                    return Err(fault());
+                };
+                *elements.get_mut(i as usize).ok_or_else(fault)? = v;
+            }
+            Ok(keys.into())
+        })
+    }
+
+    pub(super) fn proto_arg(&mut self, v: Value) -> X<Option<ObjRef>> {
         match (v.object(), v.is_null()) {
             (Some(p), _) => Ok(Some(p)),
             (None, true) => Ok(None),

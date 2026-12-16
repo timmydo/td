@@ -1190,9 +1190,9 @@ impl Engine {
 
     /// Enters a function whose callee, `this`, new.target slot and
     /// arguments are in registers from `base`. A built-in runs at once and
-    /// gives its value; `Function.prototype.call` and `apply` and a bound
-    /// function are unwrapped here, in place in the registers, so a call
-    /// through them adds no Rust frame.
+    /// gives its value. Bound functions, Function's `call` and `apply`,
+    /// and Reflect's `apply` and `construct` unwrap in registers, so calls
+    /// through them add no Rust frame.
     fn enter(
         &mut self,
         host: &mut dyn Host,
@@ -1214,7 +1214,7 @@ impl Engine {
         base: u32,
         mut argc: u32,
         ret: u32,
-        construct: bool,
+        mut construct: bool,
         mut new_target: Value,
     ) -> X<Entered> {
         let mut steps = 0usize;
@@ -1273,8 +1273,14 @@ impl Engine {
                         argc = argc.saturating_sub(1);
                         continue;
                     }
-                    if !construct && n == Native::FunctionApply {
-                        argc = self.spread_apply(host, base, argc)?;
+                    if !construct
+                        && matches!(
+                            n,
+                            Native::FunctionApply | Native::ReflectApply | Native::ReflectConstruct
+                        )
+                    {
+                        (argc, new_target) = self.spread_apply(host, base, argc, n)?;
+                        construct = !new_target.is_undefined();
                         continue;
                     }
                     if construct && !natives::is_constructor(id) {
@@ -1487,33 +1493,58 @@ impl Engine {
         Ok(len)
     }
 
-    /// `Function.prototype.apply(thisArg, argArray)` (§20.2.3.1) in the
-    /// registers from `base`: the target, `this` and the arguments
-    /// CreateListFromArrayLike (§7.3.18) makes of `argArray`. Gives the
-    /// new argument count.
-    fn spread_apply(&mut self, host: &mut dyn Host, base: u32, argc: u32) -> X<u32> {
-        let args = base.checked_add(REG_PARAMS).ok_or_else(fault)?;
-        let target = self.abs(base.checked_add(REG_THIS).ok_or_else(fault)?)?;
-        let this = if argc > 0 {
-            self.abs(args)?
-        } else {
-            Value::UNDEFINED
+    /// Function.prototype.apply (§20.2.3.1) and Reflect.apply and
+    /// construct (§28.1). Reuse the call window, so chains of calls
+    /// through these built-ins take no additional Rust frames.
+    fn spread_apply(
+        &mut self,
+        host: &mut dyn Host,
+        base: u32,
+        argc: u32,
+        native: Native,
+    ) -> X<(u32, Value)> {
+        let args = off(base, REG_PARAMS)?;
+        let arg = |i| {
+            if i < argc {
+                self.abs(off(args, i)?)
+            } else {
+                Ok(Value::UNDEFINED)
+            }
         };
-        let list = if argc > 1 {
-            self.abs(args.checked_add(1).ok_or_else(fault)?)?
-        } else {
-            Value::UNDEFINED
+        let (target, this, list, new_target) = match native {
+            Native::FunctionApply => (
+                self.abs(off(base, REG_THIS)?)?,
+                arg(0)?,
+                arg(1)?,
+                Value::UNDEFINED,
+            ),
+            Native::ReflectApply => (arg(0)?, arg(1)?, arg(2)?, Value::UNDEFINED),
+            Native::ReflectConstruct => {
+                let target = arg(0)?;
+                let list = arg(1)?;
+                let new_target = if argc > 2 { arg(2)? } else { target };
+                if !self.constructor(host, target)?
+                    || (argc > 2 && !self.constructor(host, new_target)?)
+                {
+                    return Err(self.type_error("Reflect.construct requires constructors"));
+                }
+                (target, Value::UNDEFINED, list, new_target)
+            }
+            _ => return Err(fault()),
         };
-        if !self.callable(target)? {
+        if native != Native::ReflectConstruct && !self.callable(target)? {
             return Err(self.throw(
                 ErrorKind::Type,
                 &[Piece::V(target), Piece::S(" is not a function")],
             ));
         }
         self.set_abs(base, target)?;
-        self.set_abs(base.checked_add(REG_THIS).ok_or_else(fault)?, this)?;
-        if list.is_undefined() || list.is_null() {
-            return Ok(0);
+        self.set_abs(off(base, REG_THIS)?, this)?;
+        // Moving gathered arguments down can overwrite new.target's
+        // original register before the constructor reads its prototype.
+        self.set_abs(off(base, REG_NEW_TARGET)?, new_target)?;
+        if native == Native::FunctionApply && (list.is_undefined() || list.is_null()) {
+            return Ok((0, new_target));
         }
         if list.object().is_none() {
             return Err(self.throw(
@@ -1555,7 +1586,7 @@ impl Engine {
             Err(_) => top,
         };
         self.trunc(end);
-        r
+        r.map(|len| (len, new_target))
     }
 
     /// §10.4.4.6–7. Sloppy simple functions supply their formal count

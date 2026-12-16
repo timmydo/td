@@ -575,6 +575,28 @@ impl Engine {
             self.put_native(target, key, native, METHOD)?;
         }
         self.numeric_globals(global)?;
+        let reflect = self.namespace(global, "Reflect")?;
+        for (name, native) in [
+            ("apply", Native::ReflectApply),
+            ("construct", Native::ReflectConstruct),
+            ("defineProperty", Native::ReflectDefineProperty),
+            ("deleteProperty", Native::ReflectDeleteProperty),
+            ("get", Native::ReflectGet),
+            (
+                "getOwnPropertyDescriptor",
+                Native::ReflectGetOwnPropertyDescriptor,
+            ),
+            ("getPrototypeOf", Native::ReflectGetPrototypeOf),
+            ("has", Native::ReflectHas),
+            ("isExtensible", Native::ReflectIsExtensible),
+            ("ownKeys", Native::ReflectOwnKeys),
+            ("preventExtensions", Native::ReflectPreventExtensions),
+            ("set", Native::ReflectSet),
+            ("setPrototypeOf", Native::ReflectSetPrototypeOf),
+        ] {
+            let key = self.key(K::Str(name))?;
+            self.put_native(reflect, key, native, METHOD)?;
+        }
         let json = self.namespace(global, "JSON")?;
         for (name, native) in [
             ("parse", Native::JsonParse),

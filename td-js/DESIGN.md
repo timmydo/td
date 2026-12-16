@@ -870,6 +870,15 @@ As built:
   (an array's and a string wrapper's `length` first), then symbols, as
   added; the keys are gathered into a new array before any script can
   run, so a getter deleting a property cannot free a key still to come.
+- **Reflect** (§28.1). Its thirteen operations require an object target.
+  `get` and `set` forward an explicit receiver, including `undefined`.
+  Property and prototype updates return the success flag and propagate
+  exceptions. `ownKeys` preserves the order above and converts indices
+  to strings. `apply` and `construct` check the target and any explicit
+  new target before reading the argument list. Like Function's `apply`
+  they gather array-like elements in rooted registers and reuse the
+  call window. A distinct `new.target` survives bound functions and
+  determines the constructed object's prototype.
 - **Function** (§20.2): `Function.prototype` itself (a function giving
   `undefined`), restricted `caller` and `arguments` accessors, `apply`,
   `bind` (bound functions, §10.4.1, their `length` and `bound` name),
