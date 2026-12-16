@@ -329,6 +329,14 @@ impl App {
         }
     }
 
+    fn observation_wait(&self) -> Option<u64> {
+        let script = self.current.doc.script.as_ref()?;
+        if !script.watch.active {
+            return None;
+        }
+        script.observation_wait(self.want(), self.current.view.frame(&self.pane()).scroll())
+    }
+
     pub(super) fn timer_wait(&self) -> Option<u64> {
         let script = self.current.doc.script.as_ref()?;
         if self.current.task.is_some()
@@ -345,7 +353,11 @@ impl App {
         if script.running() && script.history.as_ref().is_some_and(|h| h.queued.is_some()) {
             return Some(0);
         }
-        let next = script.timer_wait();
+        let next = script
+            .timer_wait()
+            .into_iter()
+            .chain(self.observation_wait())
+            .min();
         if script.request.is_some() || script.sockets.active() {
             Some(next.unwrap_or(u64::MAX).min(super::LOADING_WAIT_MS))
         } else {
@@ -354,9 +366,10 @@ impl App {
     }
 
     pub(super) fn schedule_timer(&mut self) {
-        let Some(wait) = self.timer_wait() else {
+        let Some(_) = self.timer_wait() else {
             return;
         };
+        let observe = self.observation_wait() == Some(0);
         let doc = &mut self.current.doc;
         let Some(script) = doc.script.as_mut() else {
             return;
@@ -365,6 +378,11 @@ impl App {
             self.run_step(step);
             return;
         }
+        if observe && !script.watch.last {
+            self.post_background(Event::Observe, Follow::default());
+            return;
+        }
+        let timer = script.timer_wait() == Some(0);
         let socket = script.sockets.poll(
             &self.slots,
             doc.url.as_ref(),
@@ -383,15 +401,17 @@ impl App {
                 &self.cookies,
             )
         });
-        let event = if socket.is_some() && (!script.socket_last || !request_ready && wait != 0) {
+        let event = if socket.is_some() && (!script.socket_last || !request_ready && !timer) {
             socket.map(Event::Socket)
         } else if request_ready {
             script.request.take().map(|request| {
                 self.redraw |= request.tally_changed(self.current.tally.as_ref());
                 Event::Request(request)
             })
+        } else if timer {
+            Some(Event::Timer)
         } else {
-            (wait == 0).then_some(Event::Timer)
+            observe.then_some(Event::Observe)
         };
         let Some(event) = event else {
             return;
@@ -449,6 +469,7 @@ impl App {
             return;
         };
         let Ok(Update {
+            watch,
             history,
             sockets,
             page,
@@ -469,6 +490,7 @@ impl App {
         };
         if let Some(script) = self.current.doc.script.as_mut() {
             script.sockets = sockets;
+            script.watch = watch;
             script.schedule(next);
             if request.is_some() {
                 script.request = request;

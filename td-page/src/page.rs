@@ -509,9 +509,8 @@ pub struct Geometry {
     /// nearest ancestor with one has (`NONE` for the root).
     clips: BudgetVec<Clip>,
     parents: BudgetVec<u32>,
-    /// The clip each absolutely or fixed positioned geometry is drawn in,
-    /// its containing block's, by geometry index.
-    outer_clips: BudgetVec<(u32, Clip)>,
+    /// Each positioned geometry's clipping ancestor (NONE for fixed).
+    outer_clips: BudgetVec<(u32, u32)>,
     /// Each node's geometry, by node index.
     node_geometry: BudgetVec<u32>,
     /// Each block-level pseudo-element's geometry, sorted by its element
@@ -1060,7 +1059,7 @@ struct Ancestry {
     pseudo_geometry: BudgetVec<PseudoGeometry>,
     clips: BudgetVec<Clip>,
     parents: BudgetVec<u32>,
-    outer_clips: BudgetVec<(u32, Clip)>,
+    outer_clips: BudgetVec<(u32, u32)>,
 }
 
 /// A pseudo-element's geometry: its element's node index, 0 for
@@ -1142,8 +1141,8 @@ fn ancestry(
         let position = styled
             .style(geometry.style)
             .map_or("static", |s| keyword(s, Property::Position));
-        let outer = match position {
-            "fixed" => Clip::NONE,
+        let ancestor = match position {
+            "fixed" => NONE,
             "absolute" => {
                 let mut up = if geometry.pseudo.is_some() {
                     Some(geometry.node)
@@ -1151,7 +1150,7 @@ fn ancestry(
                     tree.document().node(geometry.node).and_then(|n| n.parent())
                 };
                 let mut inline = false;
-                let mut found = Clip::NONE;
+                let mut found = NONE;
                 while let Some(node) = up {
                     tick()?;
                     let at = node_geometry.get(node.index()).copied().unwrap_or(NONE);
@@ -1176,7 +1175,7 @@ fn ancestry(
                     let positioned =
                         !part && style.is_some_and(|s| keyword(s, Property::Position) != "static");
                     if at != NONE && (positioned || inline) {
-                        found = clips.get(at as usize).copied().unwrap_or(Clip::NONE);
+                        found = at;
                         break;
                     }
                     inline |= at == NONE && positioned;
@@ -1184,11 +1183,12 @@ fn ancestry(
                 }
                 found
             }
-            _ => clips.get(parent as usize).copied().unwrap_or(Clip::NONE),
+            _ => parent,
         };
         if matches!(position, "absolute" | "fixed") {
-            outer_clips.try_push((at, outer))?;
+            outer_clips.try_push((at, ancestor))?;
         }
+        let outer = clips.get(ancestor as usize).copied().unwrap_or(Clip::NONE);
         let own = styled
             .style(geometry.style)
             .is_some_and(overflow_clips)
@@ -2324,13 +2324,49 @@ impl Laid {
     /// content, but an absolutely or fixed positioned one's, its
     /// containing block's (none for a fixed one).
     pub fn outer_clip(&self, at: u32) -> Clip {
+        self.clip_parent(at)
+            .map_or(Clip::NONE, |parent| self.clip(parent))
+    }
+
+    fn clip_parent(&self, at: u32) -> Option<u32> {
         let found = self.outer_clips.binary_search_by_key(&at, |&(g, _)| g);
         match found.ok().and_then(|i| self.outer_clips.get(i)) {
-            Some(&(_, clip)) => clip,
-            None => self
-                .parent(at)
-                .map_or(Clip::NONE, |parent| self.clip(parent)),
+            Some(&(_, parent)) => (parent != NONE).then_some(parent),
+            None => self.parent(at),
         }
+    }
+
+    /// Unrounded overflow edges for CSS intersection thresholds.
+    /// A cached f32 paint clip cannot distinguish a fractional tie.
+    pub fn outer_edges<E>(
+        &self,
+        mut at: u32,
+        mut visit: impl FnMut() -> Result<(), E>,
+    ) -> Result<[f64; 4], E> {
+        let (mut l, mut t, mut r, mut b) = (
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::INFINITY,
+        );
+        while let Some(parent) = self.clip_parent(at) {
+            if self.clip(parent) == Clip::NONE {
+                break;
+            }
+            visit()?;
+            let Some(g) = self.geometry(parent) else {
+                break;
+            };
+            if self.styled.style(g.style).is_some_and(overflow_clips) {
+                let w = g.border_widths;
+                l = l.max(g.border.x + w.left);
+                t = t.max(g.border.y + w.top);
+                r = r.min(g.border.x + g.border.width - w.right);
+                b = b.min(g.border.y + g.border.height - w.bottom);
+            }
+            at = parent;
+        }
+        Ok([l, t, r, b])
     }
 
     /// The geometry of the nearest ancestor that has one.
@@ -2629,7 +2665,7 @@ impl Laid {
                 (self.painted.capacity() + self.parents.capacity() + self.node_geometry.capacity())
                     * 4
                     + self.clips.capacity() * core::mem::size_of::<Clip>()
-                    + self.outer_clips.capacity() * core::mem::size_of::<(u32, Clip)>()
+                    + self.outer_clips.capacity() * core::mem::size_of::<(u32, u32)>()
                     + self.pseudo_geometry.capacity() * core::mem::size_of::<PseudoGeometry>()
                     + (self.links.capacity() + self.focusables.capacity())
                         * core::mem::size_of::<(NodeId, u32)>()

@@ -999,6 +999,22 @@ impl Session {
         Ok(true)
     }
 
+    /// Some while observing, true for a pending initial sample.
+    pub fn observations(&self) -> Option<bool> {
+        self.page.dom.observations
+    }
+
+    /// Deliver one sample after publication or a viewport change.
+    pub fn run_observers(&mut self, host: &mut dyn PageHost) -> Result<(), Termination> {
+        if self.observations().is_some() {
+            self.page.dom.observations = Some(false);
+            let args = [td_js::Argument::Text("observe")];
+            let out = self.page.step(host, Task::Reply(&args), SLICE)?;
+            self.dispatched(host, out)?;
+        }
+        Ok(())
+    }
+
     /// Earliest absolute deadline on the session's monotonic millisecond clock.
     pub fn next_timer_ms(&self) -> Option<u64> {
         if self.page.stopped.is_some() {

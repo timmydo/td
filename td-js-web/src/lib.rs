@@ -105,6 +105,8 @@ const SETUP: &[u8] = concat!(
     include_str!("platform.js"),
     ")(",
     include_str!("blob.js"),
+    ",",
+    include_str!("geometry.js"),
     ")"
 )
 .as_bytes();

@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Default)]
 struct Layout {
+    fractional: Option<f64>,
     style: Option<td_css::ComputedStyle>,
     versions: Vec<LayoutVersion>,
     fail: bool,
@@ -83,6 +84,17 @@ impl PageHost for Layout {
             return Err(Termination::Deadline);
         }
         self.versions.push(view.version().unwrap());
+        if let Some(x) = self.fractional {
+            return Ok(Geometry {
+                x,
+                width: 30.1,
+                height: 10.,
+                viewport_width: 200.,
+                viewport_height: 100.,
+                visible: Some([x, 0., x + 30.1, 10.]),
+                ..Geometry::default()
+            });
+        }
         let doc = view
             .snapshot_over(&Budget::new(2 << 20).unwrap(), None)
             .unwrap();
@@ -103,26 +115,152 @@ impl PageHost for Layout {
             height,
             client_width: width - 1.0,
             client_height: height - 1.0,
+            content_x: 1.0,
+            content_y: 1.0,
+            content_width: width - 3.0,
+            content_height: height - 3.0,
+            viewport_width: 15.0,
+            viewport_height: 50.0,
+            visible: Some([-2., 3.5, width - 2., height + 3.5]),
         })
     }
 }
 fn start(layout: &mut Layout, script: &str) -> Result<StoredSession, Termination> {
+    Ok(with_storage(layout, script)?.1)
+}
+
+fn with_storage(
+    layout: &mut Layout,
+    script: &str,
+) -> Result<(Storage, StoredSession), Termination> {
     let b = Budget::new(32 << 20).unwrap();
     let mut s = Storage::new(&b).unwrap();
-    Ok(s.load(
-        "https://example.test",
-        3,
-        script,
-        &b,
-        EngineOptions {
-            hash_key: [7, 9],
-            stress: false,
-            print: false,
-            verify: true,
-        },
-        layout,
-    )?
-    .unwrap())
+    let session = s
+        .load(
+            "https://example.test",
+            3,
+            script,
+            &b,
+            EngineOptions {
+                hash_key: [7, 9],
+                stress: false,
+                print: false,
+                verify: true,
+            },
+            layout,
+        )?
+        .unwrap();
+    Ok((s, session))
+}
+
+#[test]
+fn observer_delivery_batches_samples_before_callbacks_and_tracks_crossings() {
+    let mut h = Layout::default();
+    let (mut storage, mut session) = with_storage(
+        &mut h,
+        r#"<input id=x><script>
+        const x=document.getElementById('x');
+        let count=0;
+        const ro=new ResizeObserver(function(entries,o){
+            if(this!==ro||o!==ro||entries.length!==1)throw 1;
+            const e=entries[0];
+            if(e.target!==x || !(e instanceof ResizeObserverEntry) ||
+                !(e.contentRect instanceof DOMRectReadOnly) ||
+                !(e.borderBoxSize[0] instanceof ResizeObserverSize)) throw 2;
+            if(!count++){
+                if(e.contentBoxSize[0].inlineSize!==8.25||e.borderBoxSize[0].blockSize!==9)throw 3;
+                x.className='large';
+            }else{
+                if(e.contentRect.width!==38.75)throw 4;
+                o.unobserve(x);
+            }
+        });
+        ro.observe(x);ro.observe(x);
+        const io=new IntersectionObserver(function([e],o){
+            if(this!==io || o!==io || !(e instanceof IntersectionObserverEntry) ||
+               !e.isIntersecting || e.target!==x || o.takeRecords().length) throw 5;
+            if(count===1){
+                if(e.boundingClientRect.width!==11.25 || e.intersectionRect.width!==9.25 ||
+                    !(e.intersectionRatio>.5))throw 6;
+            }else{
+                if(count!==2 || e.intersectionRect.width!==15 || !(e.intersectionRatio<.5))throw 7;
+                o.disconnect();
+            }
+        },{threshold:[1,.5,0]});
+        io.observe(x);
+        if(io.thresholds[1]!==.5 || io.rootMargin!=="0px 0px 0px 0px") throw 8;
+        Map.prototype.forEach=Object.freeze=()=>{throw 9};
+        </script>"#,
+    )
+    .unwrap();
+    assert_eq!(session.errors(), 0);
+    assert_eq!(session.observations(), Some(true));
+    assert!(h.versions.is_empty());
+    session.run_observers(&mut storage, &mut h).unwrap();
+    assert_eq!(session.errors(), 0);
+    assert_eq!(session.observations(), Some(false));
+    assert_eq!(h.versions.len(), 2);
+    assert_eq!(h.versions.first(), h.versions.last());
+    session.run_observers(&mut storage, &mut h).unwrap();
+    assert_eq!(session.errors(), 0);
+    assert_eq!(session.observations(), None);
+    assert_eq!(session.next_timer_ms(), None);
+}
+
+#[test]
+fn stable_samples_are_quiet_and_failed_geometry_stops_delivery() {
+    let mut h = Layout::default();
+    let (mut storage, mut session) = with_storage(
+        &mut h,
+        r#"<input id=x><script>
+        const x=document.getElementById('x');
+        let count=0;
+        const cb=()=>{if(++count>2)throw 1};
+        for(const test of [
+            ()=>new IntersectionObserver(cb,{threshold:-1}),
+            ()=>new IntersectionObserver(cb,{rootMargin:"5em"}),
+            ()=>new IntersectionObserver(cb,{root:x}),
+            ()=>new ResizeObserver(cb).observe(x,{box:"bogus"}),
+            ()=>new ResizeObserver(cb).observe(document)
+        ]) {
+            let bad=false;try{test()}catch(e){bad=true}
+            if(!bad)throw 2;
+        }
+        new ResizeObserver(cb).observe(x,{box:"border-box"});
+        const io=new IntersectionObserver(cb,{rootMargin:"2px 5% -1px"});
+        if(io.rootMargin!=="2px 5% -1px 5%")throw 3;
+        io.observe(x);
+        </script>"#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        session.run_observers(&mut storage, &mut h).unwrap();
+        assert_eq!(session.errors(), 0);
+        assert_eq!(session.observations(), Some(false));
+    }
+    assert_eq!(h.versions.len(), 4);
+    h.fail = true;
+    assert!(matches!(
+        session.run_observers(&mut storage, &mut h),
+        Err(Termination::Deadline)
+    ));
+}
+
+#[test]
+fn a_fully_visible_fractional_target_stays_at_threshold_one() {
+    let mut h = Layout::default();
+    let (mut storage,mut session)=with_storage(&mut h,r#"<input id=x><script>
+        let deliveries=0;
+        new IntersectionObserver(([e])=>{
+            if(++deliveries!==1 || e.intersectionRatio!==1 || e.intersectionRect.width!==30.1)throw 1;
+        },{rootMargin:"300000px",threshold:1}).observe(document.getElementById('x'));
+        </script>"#).unwrap();
+    for x in [0., 100., 262144.] {
+        h.fractional = Some(x);
+        session.run_observers(&mut storage, &mut h).unwrap();
+        assert_eq!(session.errors(), 0);
+    }
+    assert_eq!(h.versions.len(), 3);
 }
 
 #[test]

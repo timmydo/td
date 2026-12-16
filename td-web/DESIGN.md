@@ -2150,6 +2150,24 @@ pipeline steps and during box scans. A refused measurement terminates the
 task without trying fallbacks. It cannot consume pending edits or
 change the window during the task.
 
+Layout observations (td-js-web/DESIGN.md, "Layout observers") run
+on the render thread after registration and on publication, host
+relayout or a change to the current scroll or viewport. The window
+coalesces these requests with at least 16 ms between successive
+deliveries. When both are ready, observations alternate with other
+script work. The same foreground and input gates apply as for timers.
+An unchanged view needs no wakeup. The worker can sample a matching,
+clean published author layout without pictures or canvases. Otherwise
+the usual private measurement and termination rules apply. A callback
+edit invalidates that measurement before any subsequent forced read.
+
+Block content sizes and offsets come from the content and padding
+boxes. Intersection clips a block's border box by the same outer
+overflow clip used for painting. Fixed boxes keep viewport coordinates.
+Elements represented only by inline fragments have no content size
+and use the union of their borders without per-fragment clipping.
+An absent box is outside the viewport.
+
 After an update task finishes with pending edits, the renderer
 may publish its last private layout. This requires an exact
 present version, the same view and author style choice, unchanged

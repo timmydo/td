@@ -1408,6 +1408,43 @@ Only a matching current version clears the pending publication
 records, including control and bitmap changes. A mismatch leaves
 all changes available for a normal snapshot.
 
+### Layout observers
+
+Geometry hosts supply `ResizeObserver` and `IntersectionObserver`.
+The session holds up to 256 active observer-target pairs. Each pair
+retains the Element and observer while registered. Repeated observation
+of a target by the same observer does not consume another slot.
+`unobserve` and `disconnect` release registrations. When the last one
+goes away the host can forget its sampling state.
+
+`StoredSession::observations` reports whether registrations exist
+and whether a first sample is pending. The host runs
+`run_observers` as a separate task after publication and on changes
+to layout or scroll. It uses the current storage grant and task
+limits. The private dispatcher samples every registration before
+invoking any callback, in order of activation and then registration.
+Each callback receives a batch and its observer. Exceptions count
+as listener errors. A new registration or edit during delivery can
+request another sample in a later task. No interval or frame callback
+runs while the displayed page is unchanged.
+
+Resize observes the content or border box in CSS pixels. Each entry
+has a content rect and single horizontal content and border sizes.
+Zero by zero content starts quiet. Device pixel boxes and fragmented
+sizes are unsupported. Intersection observes the viewport with up to
+four pixel or percentage margins (256 characters) and up to 64
+thresholds. Percentages use viewport width. Observe once initially,
+then on threshold crossings or entering or leaving intersection,
+including edge contact. Intersection rounds target and clipped lengths
+to CSS millipixels for the area calculation and intersection size.
+Positions and the bounding rectangle keep layout precision. For an
+unchanged box presence, length changes below 0.00001 CSS px from the
+last sample accumulate before reclassification. This keeps translation
+roundoff from toggling a threshold at a rounding boundary.
+`takeRecords` drains a pending batch. The
+host supplies the target rectangle clipped by ancestors. Non-viewport
+roots and occlusion tracking are outside this subset.
+
 ### Computed style
 
 An opted-in PageHost can also lend a computed style and its used

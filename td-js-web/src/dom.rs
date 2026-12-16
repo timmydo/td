@@ -34,6 +34,7 @@ pub(super) struct Dom {
     pub errors: u32,
     timer_origin: Option<u64>,
     pub next_timer: Option<u64>,
+    pub observations: Option<bool>,
     pub timer_level: u32,
     pub pending_scripts: BudgetVec<NodeId>,
     pub strings: bool,
@@ -174,6 +175,7 @@ impl Dom {
             errors: 0,
             timer_origin: None,
             next_timer: None,
+            observations: None,
             timer_level: 0,
             pending_scripts,
             strings: true,
@@ -620,6 +622,10 @@ impl Host for Environment<'_> {
         if is(b"hasGeometry") {
             return Ok(Reply::Bool(self.host.has_geometry()));
         }
+        if is(b"observeGeometry") {
+            dom.observations = (call.number(1)? > 0.0).then_some(true);
+            return Ok(Reply::Undefined);
+        }
         if is(b"geometry") {
             if !self.host.has_geometry() {
                 return Err(BindingError::Type("Geometry unavailable"));
@@ -638,6 +644,17 @@ impl Host for Environment<'_> {
                 3.0 => g.height,
                 4.0 => g.client_width,
                 5.0 => g.client_height,
+                6.0 => g.content_x,
+                7.0 => g.content_y,
+                8.0 => g.content_width,
+                9.0 => g.content_height,
+                10.0 => g.viewport_width,
+                11.0 => g.viewport_height,
+                12.0 => return Ok(Reply::Bool(g.visible.is_some())),
+                13.0 => g.visible.map_or(0.0, |[x, _, _, _]| x),
+                14.0 => g.visible.map_or(0.0, |[_, y, _, _]| y),
+                15.0 => g.visible.map_or(0.0, |[_, _, r, _]| r),
+                16.0 => g.visible.map_or(0.0, |[_, _, _, b]| b),
                 _ => return Err(Termination::Fault(Fault::Corrupt).into()),
             }));
         }

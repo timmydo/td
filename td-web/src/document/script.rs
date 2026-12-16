@@ -211,6 +211,14 @@ fn project<'a>(
     BudgetShared::new(page, tree).ok()
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct Watch {
+    pub active: bool,
+    pub last: bool,
+    sampled: Option<(Want, (f64, f64))>,
+    earliest: u64,
+}
+
 pub struct Script {
     pub site: Option<crate::sites::Document>,
     #[cfg(test)]
@@ -221,6 +229,7 @@ pub struct Script {
     live: Option<Live>,
     epoch: Instant,
     next: Option<u64>,
+    pub watch: Watch,
     pub request: Option<Request>,
     pub sockets: Sockets,
     pub socket_last: bool,
@@ -336,6 +345,10 @@ pub(super) fn start(
     sockets.refresh(&mut session)?;
     let activity = grant.activity.try_clone().ok()?;
     let next = next_task(&session);
+    let watch = Watch {
+        active: session.observations().is_some(),
+        ..Watch::default()
+    };
     let live = BudgetShared::new(
         &budget,
         Mutex::new(Running {
@@ -364,6 +377,7 @@ pub(super) fn start(
             live: Some(live),
             epoch,
             next,
+            watch,
             request,
         },
         tree,
@@ -411,6 +425,7 @@ pub enum Event {
     Change(NodeId),
     Reset(NodeId, BudgetShared<Tree>),
     Timer,
+    Observe,
     Traverse(i32),
     Fragment(BudgetString),
     Request(Request),
@@ -420,6 +435,7 @@ pub enum Event {
 /// A task updates the window's copy of the next deadline even if
 /// nothing in the document changed.
 pub struct Update {
+    pub watch: Watch,
     pub history: Option<Position>,
     pub sockets: Sockets,
     pub page: Option<Page>,
@@ -461,6 +477,7 @@ impl Pending {
 }
 
 pub struct Task {
+    watch: Watch,
     refit: Option<(BudgetShared<td_page::page::Laid>, u64)>,
     live: Live,
     sockets: Sockets,
@@ -522,6 +539,16 @@ impl Script {
             .map(|deadline| deadline.saturating_sub(elapsed(self.epoch)))
     }
 
+    pub fn observation_wait(&self, want: Want, scroll: (f64, f64)) -> Option<u64> {
+        let watch = self.watch;
+        (watch.active && watch.sampled != Some((want, scroll)))
+            .then(|| watch.earliest.saturating_sub(elapsed(self.epoch)))
+    }
+
+    pub fn layout_changed(&mut self) {
+        self.watch.sampled = None;
+    }
+
     pub fn schedule(&mut self, next: Option<u64>) {
         self.next = next;
     }
@@ -535,6 +562,7 @@ impl Script {
             limit.stop();
         }
         self.next = None;
+        self.watch = Watch::default();
         self.request = None;
         self.sockets.cancel();
         self.sockets = Sockets::default();
@@ -559,6 +587,7 @@ impl Script {
         let cancel = BudgetShared::new(&page.budget, AtomicBool::new(false)).ok()?;
         let answer = BudgetShared::new(&page.budget, Mutex::new(None)).ok()?;
         let task = Task {
+            watch: self.watch,
             refit: if images.is_none() {
                 self.refit_source(page, want, fonts.and_then(crate::fonts::Fonts::fonts))
             } else {
@@ -641,7 +670,11 @@ impl Task {
             None => return None,
         };
         let mut host = Clock::new(self.epoch, stopped, &grant.activity);
-        host.layout = Some(Layout::for_task(self));
+        let mut layout = Layout::for_task(self);
+        if matches!(self.event, Event::Observe) {
+            layout.use_published(clean);
+        }
+        host.layout = Some(layout);
         if host.cancelled() {
             return None;
         }
@@ -710,6 +743,10 @@ impl Task {
                 }
                 Some(false)
             }
+            Event::Observe => {
+                session.run_observers(storage, &mut host).ok()?;
+                Some(false)
+            }
         })?;
         let layout = host.layout.take();
         drop(host);
@@ -734,8 +771,23 @@ impl Task {
             None
         };
         let next = next_task(session);
+        let watch = {
+            let pending = session.observations();
+            let mut watch = self.watch;
+            watch.active = pending.is_some();
+            watch.last = matches!(self.event, Event::Observe);
+            if watch.last {
+                watch.sampled = Some((self.want, self.scroll));
+                watch.earliest = elapsed(self.epoch).saturating_add(16);
+            }
+            if pending != Some(false) || dirty {
+                watch.sampled = None;
+            }
+            watch
+        };
         if !dirty {
             return Some(Update {
+                watch,
                 history,
                 sockets,
                 page: None,
@@ -778,6 +830,7 @@ impl Task {
         {
             *published = session.layout_version();
             return Some(Update {
+                watch,
                 history,
                 sockets,
                 page: Some(page),
@@ -869,6 +922,7 @@ impl Task {
             page.sheets = sheets;
         }
         (page.tree.source() == Source::Markup).then_some(Update {
+            watch,
             history,
             sockets,
             page: Some(page),

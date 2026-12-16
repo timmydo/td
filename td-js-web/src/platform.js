@@ -1,5 +1,5 @@
 // Closed over the binding, before any page code runs.
-(installBlobs => (native, root, codec, installFetch, indexed, installSocket) => {
+((installBlobs,installGeometry) => (native, root, codec, installFetch, indexed, installSocket) => {
     "use strict";
     const window = globalThis, create = Object.create, stringify = String;
     const apply = Reflect.apply, BadReceiver = TypeError, Invalid = SyntaxError;
@@ -1060,6 +1060,7 @@
         }
     }
     const boxes=new WeakTable();
+    let observe;
     if(native("hasGeometry")) {
         const round=Math.round, min=Math.min, max=Math.max;
         function box(target,mutable=false) {
@@ -1108,6 +1109,7 @@
         }
         define(window,"DOMRectReadOnly",{value:DOMRectReadOnly,writable:true,configurable:true});
         define(window,"DOMRect",{value:DOMRect,writable:true,configurable:true});
+        observe=installGeometry(native,receiver,DOMRectReadOnly,constant);
 
         // Read all primitive fields before any page code can run.
         const field=i=>native("geometryField",i);
@@ -2016,6 +2018,7 @@
         if(type==="worker") return workerReply(id,payload);
         if(type==="fragment" || type==="traverse") return moveHistory(type,id);
         if(type==="timer") return fireTimer();
+        if(type==="observe") return observe();
         if(type==="sweep") return collect();
         if(type==="readystatechange") {
             readyState="complete";

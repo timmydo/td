@@ -3569,7 +3569,10 @@ impl App {
             return true;
         }
         if self.current.doc.script.as_ref().is_some_and(|script| {
-            script.timer_wait().is_some() || script.request.is_some() || script.sockets.active()
+            script.timer_wait().is_some()
+                || script.watch.active
+                || script.request.is_some()
+                || script.sockets.active()
         }) {
             self.stop_script();
             self.message = Some(Cow::Borrowed("script stopped"));
@@ -4083,6 +4086,9 @@ impl App {
         }
         match made {
             Ok(page) => {
+                if let Some(script) = self.current.doc.script.as_mut() {
+                    script.layout_changed();
+                }
                 let focused = self.focused().or(running.focused);
                 // Where the reader is now, the old layout still shown;
                 // where they were when it was asked, it let go.

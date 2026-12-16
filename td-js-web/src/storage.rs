@@ -420,6 +420,21 @@ impl StoredSession {
         self.inner.run_worker_slice(&mut access)
     }
 
+    /// None when idle. While observing, true asks for an initial
+    /// sample even without a change to the host's displayed layout.
+    pub fn observations(&self) -> Option<bool> {
+        self.inner.observations()
+    }
+
+    pub fn run_observers(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn PageHost,
+    ) -> Result<(), Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.run_observers(&mut access)
+    }
+
     pub fn run_due_timer(
         &mut self,
         storage: &mut Storage,

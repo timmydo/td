@@ -13,6 +13,17 @@ pub struct Geometry {
     pub height: f64,
     pub client_width: f64,
     pub client_height: f64,
+    /// Content box relative to the padding edge.
+    pub content_x: f64,
+    pub content_y: f64,
+    pub content_width: f64,
+    pub content_height: f64,
+    pub viewport_width: f64,
+    pub viewport_height: f64,
+    /// Unrounded border edges clipped by ancestors in viewport
+    /// coordinates. A missing box gives None. An inverted pair is
+    /// empty unless the edges coincide at observer precision.
+    pub visible: Option<[f64; 4]>,
 }
 
 /// Comparable only within this session, and only for a fixed set of

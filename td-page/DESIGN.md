@@ -273,6 +273,11 @@ the layout's page charge accurate. Other text changes rebuild layout
 over the shared cascade. Selector, structure or sheet changes take
 the usual pipeline.
 
+Positioned boxes retain their clipping ancestor index. Paint reads
+the ancestor's cached f32 clip. For viewport observations
+`Laid::outer_edges` instead intersects the original f64 edges along
+that same chain, charging the caller for each visit.
+
 `Sheets::for_script` collects same-origin styles and their imports for
 the caller's own network checks. It omits data URLs and links with
 integrity attributes. The caller decides whether an inline element

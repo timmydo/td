@@ -195,3 +195,209 @@ fn measuring_a_click_follows_the_author_style_switch() {
         assert_eq!(page_text(&app).trim(), expected);
     }
 }
+
+fn observed(app: &mut App, expected: &str) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        app.poll(0);
+        if app.current.task.is_none()
+            && app.timer_wait().is_none()
+            && app.current.relayout.is_none()
+            && !app.current.again
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "observation never settled: {}",
+            page_text(app)
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        page_text(app).contains(expected),
+        "{expected} in {}",
+        page_text(app)
+    );
+}
+
+#[test]
+fn resize_observations_follow_layout_and_reentrant_style_changes() {
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"<!doctype html><body style="margin:0">
+    <p id=t>waiting</p>
+    <div id=x style="width:30px;height:20px;padding:4px;border:2px solid"></div>
+    <script>
+    const x=document.getElementById('x'),t=document.getElementById('t');
+    let log='';
+    const obs=new ResizeObserver(([e],o)=>{
+        log+=e.contentRect.width+'/'+e.contentRect.x+'/'+e.borderBoxSize[0].inlineSize+' ';
+        t.textContent=log;
+        if(e.contentRect.width===30)x.style.width='50px';
+    });
+    obs.observe(x);
+    document.addEventListener('click',()=>{x.style.width='60px';x.style.width='70px'});
+    </script>"#,
+    );
+    observed(&mut app, "30/4/42 50/4/62");
+    dispatch(&mut app);
+    observed(&mut app, "30/4/42 50/4/62 70/4/82");
+}
+
+#[test]
+fn observations_yield_to_ready_timers_even_after_slow_polls() {
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"<div id=x style="width:30px;height:20px"></div><p id=t>waiting</p>
+    <script>
+    const x=document.getElementById('x'),t=document.getElementById('t');
+    let count=0;
+    const o=new ResizeObserver(()=>{
+        if(++count===1)setTimeout(()=>{o.disconnect();t.textContent='timer '+count},0);
+        x.style.width=(30+count)+'px';
+    });
+    o.observe(x);
+    </script>"#,
+    );
+    for _ in 0..5 {
+        drained(&app.renderer);
+        std::thread::sleep(Duration::from_millis(20));
+        app.poll(0);
+        if page_text(&app).contains("timer") {
+            break;
+        }
+    }
+    assert_eq!(page_text(&app).trim(), "timer 1");
+}
+
+#[test]
+fn translating_a_half_clipped_target_and_edge_contact_keeps_thresholds() {
+    for (start, end, width, double) in [
+        ("0", "262144", "30.3", "60.6"),
+        ("0.0625", "40.0625", "22.1", "44.2"),
+    ] {
+        let (mut app, _) = visit(
+            true,
+            200,
+            HTML,
+            &r#"<!doctype html><body style="margin:0">
+    <p id=t>waiting</p>
+    <div id=p style="margin-left:STARTpx;width:30.3px;border-right:2px solid;overflow:hidden">
+        <div id=x style="width:60.6px;height:20px"></div>
+        <div id=y style="margin-left:30.3px;width:20px;height:20px"></div>
+    </div>
+    <script>
+    const t=document.getElementById('t');
+    let count=0;
+    new IntersectionObserver(([e])=>{
+        t.textContent+=' x'+Math.round(e.intersectionRatio*100)+' count '+(++count);
+    },{rootMargin:"300000px",threshold:.5}).observe(document.getElementById('x'));
+    new IntersectionObserver(([e])=>{
+        t.textContent+=' y'+e.isIntersecting;
+    },{rootMargin:"300000px"}).observe(document.getElementById('y'));
+    document.addEventListener("click",()=>{
+        document.getElementById('p').style.marginLeft='262144px';
+        t.textContent='moved';
+    });
+    </script>"#
+                .replace("STARTpx", &format!("{start}px"))
+                .replace("262144px", &format!("{end}px"))
+                .replace("30.3px", &format!("{width}px"))
+                .replace("60.6px", &format!("{double}px")),
+        );
+        observed(&mut app, "x50 count 1 ytrue");
+        dispatch(&mut app);
+        observed(&mut app, "moved");
+        assert_eq!(page_text(&app).trim(), "moved");
+    }
+}
+
+#[test]
+fn translating_a_fractional_overflow_clip_preserves_full_intersection() {
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"<!doctype html><body style="margin:0">
+    <p id=t>waiting</p>
+    <div id=p style="width:30.1px;overflow:hidden">
+        <div id=x style="width:30.1px;height:20px"></div>
+    </div>
+    <script>
+    const t=document.getElementById('t');
+    let count=0;
+    new IntersectionObserver(([e])=>{
+        t.textContent='ratio '+e.intersectionRatio+' count '+(++count);
+    },{threshold:1}).observe(document.getElementById('x'));
+    document.addEventListener("click",()=>{
+        document.getElementById('p').style.marginLeft='40px';
+        t.textContent='moved';
+    });
+    </script>"#,
+    );
+    observed(&mut app, "ratio 1 count 1");
+    dispatch(&mut app);
+    observed(&mut app, "moved");
+}
+
+#[test]
+fn intersection_observations_account_for_overflow_and_hidden_targets() {
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"<!doctype html>
+    <div style="height:10px;width:20px;overflow:hidden">
+        <div id=x style="width:40px;height:20px"></div>
+    </div>
+    <div id=y style="display:none">hidden</div>
+    <p id=t>waiting</p>
+    <script>
+    const o=new IntersectionObserver(([x,y],obs)=>{
+        document.getElementById('t').textContent=x.intersectionRatio+'/'+y.isIntersecting;
+        obs.disconnect();
+    });
+    o.observe(document.getElementById('x'));
+    o.observe(document.getElementById('y'));
+    </script>"#,
+    );
+    observed(&mut app, "0.25/false");
+    assert!(!app.current.doc.script.as_ref().unwrap().watch.active);
+}
+
+#[test]
+fn viewport_observations_resume_on_scroll_and_resize_without_idle_timers() {
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"<!doctype html><body style="margin:0">
+    <p id=t>waiting</p><div style="height:850px"></div>
+    <div id=x style="height:50px;width:50%"></div><div style="height:900px"></div>
+    <script>
+    const x=document.getElementById('x'),t=document.getElementById('t');
+    let log='';
+    new IntersectionObserver(([e])=>{
+        log+=e.isIntersecting?'in ':'out ';
+        t.textContent=log;
+    }).observe(x);
+    new ResizeObserver(([e])=>{
+        log+='width'+e.contentRect.width+' ';
+        t.textContent=log;
+    }).observe(x);
+    </script>"#,
+    );
+    observed(&mut app, "out width");
+    app.scroll(40);
+    observed(&mut app, "in");
+    resize(&mut app, 960);
+    observed(&mut app, "in width");
+    app.scroll(-40);
+    observed(&mut app, "out");
+    assert_eq!(page_text(&app).matches("out").count(), 2);
+}

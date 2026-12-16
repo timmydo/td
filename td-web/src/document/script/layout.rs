@@ -64,6 +64,20 @@ impl<'a> Layout<'a> {
         }
     }
 
+    /// The first sample may read the exact clean display. A later edit
+    /// in the same task invalidates the cache before the next read.
+    pub(super) fn use_published(&mut self, clean: Option<LayoutVersion>) {
+        if let Some(old) = self
+            .refit
+            .filter(|old| clean.is_some() && old.can_refresh_text())
+        {
+            if let Ok(laid) = old.try_clone() {
+                self.cached = Some(laid);
+                self.version = clean;
+            }
+        }
+    }
+
     fn build(
         &mut self,
         view: LayoutSource<'_>,
@@ -353,20 +367,49 @@ impl PageHost for Clock<'_> {
             check(stopped)
         };
         let bounds = laid.client_box(node, scroll, &mut visit)?;
-        let (client_width, client_height) =
-            if laid.geometry_of(node).is_some() && viewport(laid.tree().document(), node, visit)? {
-                (laid.want.width, laid.want.height)
-            } else {
-                (bounds.client_width, bounds.client_height)
-            };
-        Ok(Geometry {
+        let (client_width, client_height) = if laid.geometry_of(node).is_some()
+            && viewport(laid.tree().document(), node, &mut visit)?
+        {
+            (laid.want.width, laid.want.height)
+        } else {
+            (bounds.client_width, bounds.client_height)
+        };
+        let mut result = Geometry {
             x: bounds.border.x,
             y: bounds.border.y,
             width: bounds.border.width,
             height: bounds.border.height,
             client_width,
             client_height,
-        })
+            viewport_width: laid.want.width,
+            viewport_height: laid.want.height,
+            ..Geometry::default()
+        };
+        let (mut l, mut t, mut r, mut b) = (
+            result.x,
+            result.y,
+            result.x + result.width,
+            result.y + result.height,
+        );
+        if let Some((at, g)) = laid
+            .geometry_of(node)
+            .and_then(|at| laid.geometry(at).map(|g| (at, g)))
+        {
+            result.content_x = g.padding.left;
+            result.content_y = g.padding.top;
+            result.content_width = g.content.width;
+            result.content_height = g.content.height;
+            let [left, top, right, bottom] = laid.outer_edges(at, visit)?;
+            let (sx, sy) = if laid.pinned(at) { (0., 0.) } else { scroll };
+            l = l.max(left - sx);
+            t = t.max(top - sy);
+            r = r.min(right - sx);
+            b = b.min(bottom - sy);
+        } else if result.width == 0. && result.height == 0. {
+            return Ok(result);
+        }
+        result.visible = Some([l, t, r, b]);
+        Ok(result)
     }
 }
 
