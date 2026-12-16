@@ -1800,12 +1800,15 @@ healthwatch. The desktop's `zram` oneshot, which turns on compressed swap
 in RAM (`unsafe/td-init.md`, `swapon(2)`), is not among them: a server has no
 swap. It shares the kernel, which has zram built in, and `/bin/zram-swap`,
 which nothing there runs, so its `zram0` stays an uninitialized device.
-The optional `forge-server-x86-64` variant adds six daemons after
+The optional `forge-server-x86-64` variant adds ten daemons after
 sysinit. `forge-db` runs as td-git and checks the admin socket with
 `td-db-server stats`. The queue preparer and two independent publication
 loops require the database. Two receive-pack transports run as the
-service-only td-publish user. All six use leaf shutdown and automatic
-restart. Boot health still depends on the server services, so an
+service-only td-publish user. A pair of HTTPS gateways and a pair
+of persistent SCGI handlers wait for explicit enrollment. The review
+handler also requires the database. Public reads use a separate
+snapshot. All ten use leaf shutdown and automatic restart.
+Boot health still depends on the server services, so an
 uninitialized repository or unreachable remote leaves SSH available.
 See [the account and storage contract](../td-forge/DESIGN.md#td-server-profile).
 

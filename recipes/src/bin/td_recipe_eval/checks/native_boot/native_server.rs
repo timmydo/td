@@ -49,6 +49,17 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
         local(),
         message(runner.admission, "local"),
     )?;
+    // The private network contains only the SSH peer. No CA is reachable.
+    account.forge_web(
+        Some(message(
+            runner.admission,
+            "forge.example.invalid ops@example.invalid https://ca.invalid/directory --accept-terms",
+        )),
+        Some(message(
+            runner.admission,
+            "review.example.invalid ops@example.invalid https://ca.invalid/directory --accept-terms",
+        )),
+    )?;
     let disk = child(runner.admission, root, "server.img")?;
     let id = compose(
         runner.admission,

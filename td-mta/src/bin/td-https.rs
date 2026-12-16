@@ -7,7 +7,7 @@ use std::{
 };
 use td_mta::{acme::order::Settings, https_gateway};
 
-const USAGE:&str="usage: td-https HOST EMAIL DIRECTORY_URL CHECKPOINT SOCKET HTTP_BIND HTTPS_BIND --accept-terms [--review]";
+const USAGE: &str = "usage: td-https HOST EMAIL DIRECTORY_URL CHECKPOINT SOCKET HTTP_BIND HTTPS_BIND --accept-terms [--review] | td-https --check HOST EMAIL DIRECTORY_URL";
 
 fn run() -> Result<(), &'static str> {
     let mut args = std::env::args_os().skip(1);
@@ -18,8 +18,33 @@ fn run() -> Result<(), &'static str> {
         }
         td_mta::resolver::run_helper_and_exit();
     }
+    let check = host == "--check";
+    let host = if check {
+        args.next().ok_or(USAGE)?
+    } else {
+        host
+    };
     let contact = args.next().ok_or(USAGE)?;
     let directory = args.next().ok_or(USAGE)?;
+    let mut names = Vec::new();
+    let alloc = td_alloc::Alloc::UNLIMITED;
+    td_alloc::push_in(&alloc, &mut names, host.into_string().map_err(|_| USAGE)?)
+        .map_err(|_| "capacity")?;
+    let settings = Settings {
+        directory: directory.into_string().map_err(|_| USAGE)?,
+        contact: contact.into_string().map_err(|_| USAGE)?,
+        names,
+    };
+    settings
+        .validate()
+        .map_err(|_| "invalid directory, contact or hostname")?;
+    if check {
+        return if args.next().is_none() {
+            Ok(())
+        } else {
+            Err(USAGE)
+        };
+    }
     let state = args.next().ok_or(USAGE)?;
     let socket = args.next().ok_or(USAGE)?;
     let mut bind = || {
@@ -46,18 +71,6 @@ fn run() -> Result<(), &'static str> {
         }
         _ => return Err(USAGE),
     };
-    let mut names = Vec::new();
-    let alloc = td_alloc::Alloc::UNLIMITED;
-    td_alloc::push_in(&alloc, &mut names, host.into_string().map_err(|_| USAGE)?)
-        .map_err(|_| "capacity")?;
-    let settings = Settings {
-        directory: directory.into_string().map_err(|_| USAGE)?,
-        contact: contact.into_string().map_err(|_| USAGE)?,
-        names,
-    };
-    settings
-        .validate()
-        .map_err(|_| "invalid directory, contact or hostname")?;
     td_crypto::SystemEntropy::try_new().map_err(|_| "entropy unavailable")?;
     let http = TcpListener::bind(http).map_err(|_| "cannot bind HTTP-01")?;
     let https = TcpListener::bind(https).map_err(|_| "cannot bind HTTPS")?;

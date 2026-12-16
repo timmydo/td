@@ -1,5 +1,6 @@
 //! Atomic selection of an independently verified, wholly public main.
 use super::*;
+use std::os::unix::fs::MetadataExt;
 use td_git::refs;
 mod increments;
 pub(crate) use increments::MAX_SUFFIX;
@@ -7,7 +8,7 @@ pub(crate) mod web;
 
 const CURRENT: &str = "current";
 
-fn slot(root: &File, name: char, init: bool) -> io::Result<File> {
+fn slot(root: &File, name: char, init: Option<u32>) -> io::Result<File> {
     let mut buf = [0; 64];
     let path = Path::new(
         format_into(
@@ -16,10 +17,9 @@ fn slot(root: &File, name: char, init: bool) -> io::Result<File> {
         )
         .map_err(|_| invalid())?,
     );
-    if init {
-        return create(path);
+    if let Some(mode) = init {
+        return create(path, mode);
     }
-    use std::os::unix::fs::MetadataExt;
     let meta = path.symlink_metadata()?;
     if !meta.is_dir() {
         return Err(invalid());
@@ -33,12 +33,80 @@ fn slot(root: &File, name: char, init: bool) -> io::Result<File> {
 }
 
 pub(crate) fn init(path: &Path) -> Result<(), Failure> {
-    let root = create(path)?;
-    slot(&root, 'a', true)?;
-    slot(&root, 'b', true)?;
-    install(&root, CURRENT, b"-\n", &[])?;
+    let root = create(path, 0o700)?;
+    slot(&root, 'a', Some(0o700))?;
+    slot(&root, 'b', Some(0o700))?;
+    install(&root, 0o600, CURRENT, b"-\n", &[])?;
     root.sync_all()?;
     Ok(())
+}
+
+// Only an explicit group initialization installs a group-readable
+// selector. All subsequent replacements retain its access policy.
+fn shared(file: &File, owner: &fs::Metadata, mode: u32) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if meta.mode() & 0o7777 != mode || meta.uid() != owner.uid() || meta.gid() != owner.gid() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(crate) fn init_group(path: &Path) -> io::Result<()> {
+    let parent = parent(path)?;
+    let owner = parent.metadata()?;
+    if owner.mode() & 0o7777 != 0o2750 || owner.uid() != fs::metadata("/proc/self")?.uid() {
+        return Err(invalid());
+    }
+    // The appliance has no maintenance shell to repair a half-built
+    // store. Only publish a fully initialized tree, even on retry.
+    let name = path.file_name().ok_or_else(invalid)?;
+    let mut base = [0; 64];
+    let scratch = td_fs::TempDir::new_in(
+        Path::new(
+            format_into(
+                &mut base,
+                format_args!("/proc/self/fd/{}", parent.as_raw_fd()),
+            )
+            .map_err(|_| invalid())?,
+        ),
+        "init-public",
+    )?;
+    let staging = directory(scratch.path())?;
+    let mut buf = [0; 64];
+    let dest = Path::new(
+        format_into(
+            &mut buf,
+            format_args!("/proc/self/fd/{}/store", staging.as_raw_fd()),
+        )
+        .map_err(|_| invalid())?,
+    );
+    let root = create(dest, 0o750)?;
+    shared(&root, &owner, 0o2750)?;
+    for name in ['a', 'b'] {
+        shared(&slot(&root, name, Some(0o750))?, &owner, 0o2750)?;
+    }
+    install(&root, 0o640, CURRENT, b"-\n", &[])?;
+    root.sync_all()?;
+    td_fs::rename_entry(&staging, "store".as_ref(), &parent, name)?;
+    drop(staging);
+    drop(scratch);
+    parent.sync_all()
+}
+
+fn file_mode(root: &File, a: &File) -> io::Result<u32> {
+    let (marker, _) = open(root, CURRENT)?;
+    if marker.metadata()?.mode() & 0o040 == 0 {
+        return Ok(0o600);
+    }
+    let owner = root.metadata()?;
+    if owner.uid() != fs::metadata("/proc/self")?.uid() {
+        return Err(invalid());
+    }
+    for file in [root, a, &slot(root, 'b', None)?] {
+        shared(file, &owner, 0o2750)?;
+    }
+    shared(&marker, &owner, 0o640)?;
+    Ok(0o640)
 }
 
 struct Active<'a> {
@@ -65,7 +133,7 @@ fn active<'a>(root: &File, buf: &'a mut [u8; 512]) -> Result<Option<Active<'a>>,
     };
     let text = tail.split(|&c| c == b'\n').next().ok_or_else(invalid)?;
     let name = char::from(*name);
-    let dir = slot(root, name, false)?;
+    let dir = slot(root, name, None)?;
     let data = snapshot(&dir, buf)?;
     if data.tip.reference() != "refs/heads/main" || data.tip.id().as_bytes() != text {
         return Err(invalid().into());
@@ -92,12 +160,13 @@ pub(crate) fn publish(
 ) -> Result<(), Failure> {
     let root = directory(path)?;
     // Slot A is permanent. Serialize publishers without blocking readers.
-    let a = slot(&root, 'a', false)?;
+    let a = slot(&root, 'a', None)?;
     a.lock()?;
     // Make a previous interrupted rename durable before recycling a slot.
     root.sync_all()?;
     let mut buf = [0; 512];
     let before = active(&root, &mut buf)?;
+    let mode = file_mode(&root, &a)?;
     let id = Id::from_hex(tip.format(), tip.id()).ok_or_else(invalid)?;
     if before.as_ref().map(|p| p.id) != old || old == Some(id) {
         return Err(refs::Error::Stale.into());
@@ -120,11 +189,11 @@ pub(crate) fn publish(
     let selector = increments::encode(&mut text, name, id, bytes, verified.objects(), parts)?;
     let index = verified.encode_index(admission)?;
     drop(verified);
-    let target = slot(&root, name, false)?;
-    store(&target, header, bytes, &index, tip.format())?;
+    let target = slot(&root, name, None)?;
+    store(&target, mode, header, bytes, &index, tip.format())?;
     target.sync_all()?;
     root.lock()?;
-    let result = install(&root, CURRENT, selector, &[]);
+    let result = install(&root, mode, CURRENT, selector, &[]);
     drop(root);
     Ok(result?)
 }
@@ -294,4 +363,51 @@ pub(crate) fn browse(
     })?;
     out.write_all(&bytes)?;
     Ok(out.flush()?)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn snapshot_readers_inherit_only_an_explicit_group_grant() {
+        let temp = td_fs::TempDir::new("snapshot-readers").unwrap();
+        let parent = temp.path();
+        let path = parent.join("main");
+        assert!(init_group(&path).is_err());
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o2750)).unwrap();
+        let abandoned = td_fs::TempDir::new_in(parent, "init-public").unwrap();
+        fs::create_dir(abandoned.join("store")).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(
+            init_group(&path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        fs::remove_dir(&path).unwrap();
+        init_group(&path).unwrap();
+        assert!(abandoned.join("store").is_dir());
+        assert_eq!(
+            init_group(&path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let root = directory(&path).unwrap();
+        let a = slot(&root, 'a', None).unwrap();
+        assert_eq!(file_mode(&root, &a).unwrap(), 0o640);
+        install(&a, 0o640, PACK, b"data", &[]).unwrap();
+        assert_eq!(
+            open(&a, PACK).unwrap().0.metadata().unwrap().mode() & 0o7777,
+            0o640
+        );
+        fs::set_permissions(path.join("b"), fs::Permissions::from_mode(0o2770)).unwrap();
+        assert!(file_mode(&root, &a).is_err());
+        let private = parent.join("private");
+        init(&private).ok().unwrap();
+        let root = directory(&private).unwrap();
+        assert_eq!(
+            file_mode(&root, &slot(&root, 'a', None).unwrap()).unwrap(),
+            0o600
+        );
+    }
 }

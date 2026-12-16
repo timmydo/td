@@ -252,6 +252,15 @@ pub(crate) fn account(options: &ServerImageOptions) -> Result<ProvisionedAccount
             read("backup")?,
             read("known_hosts")?,
         )?;
+        let optional = |name| {
+            let path = super::fixture_path(&Alloc::UNLIMITED, dir, name)?;
+            match fs::symlink_metadata(&path) {
+                Ok(_) => read_key_file(&path).map(Some),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err("cannot inspect optional forge origin".into()),
+            }
+        };
+        account.forge_web(optional("public")?, optional("review")?)?;
     }
     Ok(account)
 }
@@ -421,6 +430,7 @@ pub(crate) struct ImageInputs {
     pub(crate) deployment: PathBuf,
     pub(crate) mkfs: PathBuf,
     pub(crate) btrfs: PathBuf,
+    gateway: Option<PathBuf>,
 }
 
 impl ImageInputs {
@@ -430,7 +440,18 @@ impl ImageInputs {
     pub(super) fn build_for(runner: &RecipeCheckRunner, stem: &str) -> Result<Self, String> {
         let (kernel, selector, deployment) = build_system_stem(runner, stem)?;
         let (mkfs, btrfs) = build_btrfs_tools(runner)?;
+        let gateway = if stem == FORGE {
+            let output = super::native_server::output(runner, "td-https")?;
+            Some(super::fixture_path(
+                runner.admission,
+                &output,
+                "bin/td-https",
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
+            gateway,
             kernel,
             selector,
             deployment,
@@ -521,6 +542,7 @@ pub(crate) fn compose(
     if format == Format::Iso {
         return Err("a live medium is composed by compose_iso, not as a disk".into());
     }
+    account.validate_web(inputs.gateway.as_deref())?;
     let plan = DiskPlan::new(disk_bytes)?;
     let volume = scratch.join("server-image-volume.btrfs");
     let partition_bytes = plan.volume_bytes()?;

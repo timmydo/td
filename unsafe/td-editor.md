@@ -39,10 +39,13 @@ attributes before replacing a regular archive. It uses the same size-only
 wrapper.
 
 The editor file adapter, td-util tar writer, td-ssh-keygen signature
-publisher and td-db-server external object copier call `rename_entry`,
-borrowing opened source and destination
-directories and two literal Unix basenames. The wrapper rejects empty,
-dot, dot-dot, slash-containing, NUL-containing and over-4096-byte names,
+publisher, td-db-server external object copier and td-forge public
+store initializer call `rename_entry`, borrowing opened source and
+destination directories and two literal Unix basenames. The forge
+moves the complete `store` directory from private staging to the
+requested name beneath the opened publisher-owned parent.
+The wrapper rejects empty, dot, dot-dot, slash-containing,
+NUL-containing and over-4096-byte names,
 owns both C strings across the call, pins the first and third arguments
 to those borrowed descriptors, and fixes flags to `RENAME_NOREPLACE` (1).
 It cannot overwrite, exchange, follow a final symlink, or adopt a

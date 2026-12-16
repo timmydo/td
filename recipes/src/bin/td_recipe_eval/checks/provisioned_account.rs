@@ -58,6 +58,48 @@ struct Forge {
     primary: String,
     backup: String,
     hosts: String,
+    public: Option<String>,
+    review: Option<String>,
+}
+
+fn web_host(line: &str) -> Result<&str, String> {
+    let mut words = line.strip_suffix('\n').unwrap_or(line).split(' ');
+    let (Some(host), Some(email), Some(directory), Some("--accept-terms"), None) = (
+        words.next(),
+        words.next(),
+        words.next(),
+        words.next(),
+        words.next(),
+    ) else {
+        return Err("expected HOST EMAIL DIRECTORY_URL --accept-terms".into());
+    };
+    if line.len() > 2047
+        || [host, email, directory]
+            .iter()
+            .any(|field| field.is_empty() || !field.bytes().all(|b| b.is_ascii_graphic()))
+        || host.len() > 253
+        || !host.contains('.')
+        || host.split('.').any(|s| {
+            s.is_empty()
+                || s.len() > 63
+                || s.starts_with('-')
+                || s.ends_with('-')
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        || !email.split_once('@').is_some_and(|(user, domain)| {
+            !user.is_empty() && !domain.is_empty() && !domain.contains('@')
+        })
+        || !directory.strip_prefix("https://").is_some_and(|url| {
+            !url.starts_with('/') && !url.is_empty() && !url.contains(['@', '#'])
+        })
+    {
+        return Err(
+            "expected a lowercase hostname, contact email and public HTTPS ACME directory".into(),
+        );
+    }
+    Ok(host)
 }
 
 impl ProvisionedAccount {
@@ -207,7 +249,51 @@ impl ProvisionedAccount {
             primary,
             backup,
             hosts,
+            public: None,
+            review: None,
         });
+        Ok(())
+    }
+
+    pub(crate) fn forge_web(
+        &mut self,
+        public: Option<String>,
+        review: Option<String>,
+    ) -> Result<(), String> {
+        let forge = self
+            .forge
+            .as_mut()
+            .ok_or("enroll the operator before enabling HTTPS")?;
+        let p = public.as_deref().map(web_host).transpose()?;
+        let r = review.as_deref().map(web_host).transpose()?;
+        if p.is_some() && p == r {
+            return Err("public and private forge hosts must differ".into());
+        }
+        forge.public = public;
+        forge.review = review;
+        Ok(())
+    }
+
+    // The static executable from this deployment owns ACME syntax.
+    // Check both origins offline before writing the persistent volume.
+    pub(crate) fn validate_web(&self, gateway: Option<&Path>) -> Result<(), String> {
+        use std::process::{Command, Stdio};
+        let Some(forge) = &self.forge else {
+            return Ok(());
+        };
+        for line in [&forge.public, &forge.review].into_iter().flatten() {
+            let gateway = gateway.ok_or("forge image has no HTTPS gateway")?;
+            let status = Command::new(gateway)
+                .env_clear()
+                .stdin(Stdio::null())
+                .arg("--check")
+                .args(line.split(' ').take(3))
+                .status()
+                .map_err(|_| "could not run td-https for offline profile validation")?;
+            if !status.success() {
+                return Err("td-https rejected the forge profile".into());
+            }
+        }
         Ok(())
     }
 
@@ -269,6 +355,12 @@ impl ProvisionedAccount {
             write_line("@var/lib/td/forge-primary", forge.primary.trim_end())?;
             write_line("@var/lib/td/forge-backup", forge.backup.trim_end())?;
             write_line("@var/lib/td/forge-hosts", forge.hosts.trim_end())?;
+            if let Some(line) = &forge.public {
+                write_line("@var/lib/td/forge-public", line.trim_end())?;
+            }
+            if let Some(line) = &forge.review {
+                write_line("@var/lib/td/forge-review", line.trim_end())?;
+            }
         }
         write_line(USERNAME, &self.name)?;
         write_line(AUTHORIZED_KEYS, &self.keys.join("\n"))?;
@@ -568,7 +660,13 @@ mod tests {
     fn forge_enrollment_separates_authority_and_requires_pinned_destinations() {
         let stem = "forge-server-x86-64";
         let key = |v| format!("{KEY_TYPE} {}", blob(KEY_TYPE, &[v; 32]));
-        for user in ["td-git", "td-publish"] {
+        for user in [
+            "td-git",
+            "td-publish",
+            "td-https",
+            "td-review-https",
+            "td-public",
+        ] {
             assert!(ProvisionedAccount::new(stem, user, &key(1)).is_err());
         }
         let mut account = ProvisionedAccount::new(stem, "ada", &key(1)).unwrap();
@@ -617,6 +715,9 @@ mod tests {
         let seed = crate::test_temp::TempDir::new("forge-seed").unwrap();
         fs::create_dir(seed.path().join("@var")).unwrap();
         account.stage(seed.path()).unwrap();
+        for path in ["@var/lib/td/forge-public", "@var/lib/td/forge-review"] {
+            assert!(!seed.path().join(path).exists());
+        }
         assert_eq!(
             fs::read_to_string(seed.path().join("@var/lib/td/forge-key")).unwrap(),
             format!("restrict,command=\"operator\" {}\n", key(3))
@@ -625,6 +726,100 @@ mod tests {
             fs::read_to_string(seed.path().join(AUTHORIZED_KEYS)).unwrap(),
             format!("{}\n", key(1))
         );
+    }
+
+    #[test]
+    fn forge_web_profiles_are_opt_in_per_origin() {
+        use crate::checks::native_boot::server_image::{account, parse_args};
+        let config = crate::test_temp::TempDir::new("forge-profile").unwrap();
+        let root = config.path();
+        let key = |v| format!("{KEY_TYPE} {}", blob(KEY_TYPE, &[v; 32]));
+        fs::write(root.join("operator.pub"), key(1)).unwrap();
+        fs::write(root.join("primary"), "local sha1").unwrap();
+        fs::write(root.join("backup"), "local sha1").unwrap();
+        fs::write(root.join("known_hosts"), "local").unwrap();
+        let login = root.join("login.pub");
+        fs::write(&login, key(2)).unwrap();
+        let options = parse_args(&[
+            "--user".into(),
+            "ada".into(),
+            "--forge".into(),
+            root.to_str().unwrap().into(),
+            "--authorized-keys".into(),
+            login.to_str().unwrap().into(),
+        ])
+        .unwrap();
+        let public =
+            "forge.example.org ops@example.org https://ca.invalid/directory --accept-terms\n";
+        let review = public.replace("forge.example.org", "review.example.org");
+        for bad in [
+            public.replace("https://", "http://"),
+            public.replace(" --accept-terms", ""),
+            public.repeat(2),
+            public.replace("forge.", "FORGE."),
+            public.replace("ops@", "ops\n@"),
+            public.replace("ca.invalid", "user@ca.invalid"),
+        ] {
+            fs::write(root.join("public"), bad).unwrap();
+            assert!(account(&options).is_err());
+        }
+        fs::write(root.join("public"), public).unwrap();
+        fs::write(root.join("review"), public).unwrap();
+        assert!(account(&options).is_err());
+        for (p, r) in [
+            (None, None),
+            (Some(public), None),
+            (None, Some(review.as_str())),
+            (Some(public), Some(review.as_str())),
+        ] {
+            for (file, content) in [("public", p), ("review", r)] {
+                let path = root.join(file);
+                if let Some(text) = content {
+                    fs::write(path, text).unwrap();
+                } else if path.exists() {
+                    fs::remove_file(path).unwrap();
+                }
+            }
+            let seed = crate::test_temp::TempDir::new("forge-web").unwrap();
+            fs::create_dir(seed.path().join("@var")).unwrap();
+            let profile = account(&options).unwrap();
+            if p.is_none() && r.is_none() {
+                profile.validate_web(None).unwrap();
+            } else {
+                assert_eq!(
+                    profile.validate_web(None).unwrap_err(),
+                    "forge image has no HTTPS gateway"
+                );
+                assert_eq!(
+                    profile
+                        .validate_web(Some(&root.join("missing")))
+                        .unwrap_err(),
+                    "could not run td-https for offline profile validation"
+                );
+                // The test harness rejects the gateway's --check option.
+                let harness = std::env::current_exe().unwrap();
+                assert_eq!(
+                    profile.validate_web(Some(&harness)).unwrap_err(),
+                    "td-https rejected the forge profile"
+                );
+            }
+            profile.stage(seed.path()).unwrap();
+            for (name, expected) in [
+                ("@var/lib/td/forge-public", p),
+                ("@var/lib/td/forge-review", r),
+            ] {
+                let file = seed.path().join(name);
+                if let Some(expected) = expected {
+                    assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+                    assert_eq!(
+                        fs::metadata(file).unwrap().permissions().mode() & 0o7777,
+                        0o644
+                    );
+                } else {
+                    assert!(!file.exists());
+                }
+            }
+        }
     }
 
     #[test]

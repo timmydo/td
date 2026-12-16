@@ -35,14 +35,19 @@ fn open(dir: &File, name: &str) -> io::Result<(File, u64)> {
     Ok((file, meta.len()))
 }
 
-fn install(directory: &File, name: &str, data: &[u8], suffix: &[u8]) -> io::Result<()> {
+fn install(directory: &File, mode: u32, name: &str, data: &[u8], suffix: &[u8]) -> io::Result<()> {
     td_fs::replace_stream(
         directory,
         name.as_ref(),
         0o600,
         |f| {
             f.write_all(data)?;
-            f.write_all(suffix)
+            f.write_all(suffix)?;
+            if mode == 0o640 {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
+            Ok(())
         },
         |stage, dest| fs::rename(stage, dest),
     )
@@ -63,18 +68,30 @@ pub(super) fn import(
     let header = buf
         .get(..meta.len() as usize - pack.len())
         .ok_or_else(invalid)?;
-    let dir = create(dest)?;
-    store(&dir, header, &pack, &index, format)
+    let dir = create(dest, 0o700)?;
+    store(&dir, 0o600, header, &pack, &index, format)
 }
 
-fn create(dest: &Path) -> io::Result<File> {
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let parent = directory(parent)?;
-    fs::DirBuilder::new().mode(0o700).create(dest)?;
+fn parent(dest: &Path) -> io::Result<File> {
+    directory(
+        dest.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )
+}
+
+fn create(dest: &Path, mode: u32) -> io::Result<File> {
+    let parent = parent(dest)?;
+    fs::DirBuilder::new().mode(mode).create(dest)?;
     let dir = directory(dest)?;
+    // A restrictive umask may mask the reader's access on creation.
+    // The caller verifies owner, group and setgid before installing data.
+    if mode == 0o750 {
+        use std::os::unix::fs::PermissionsExt;
+        if dir.metadata()?.permissions().mode() & 0o050 != 0o050 {
+            dir.set_permissions(fs::Permissions::from_mode(0o2750))?;
+        }
+    }
     // Match td-fs on filesystems without directory sync.
     match parent.sync_all() {
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => {}
@@ -85,6 +102,7 @@ fn create(dest: &Path) -> io::Result<File> {
 
 fn store(
     dir: &File,
+    mode: u32,
     header: &[u8],
     pack: &[u8],
     index: &[u8],
@@ -96,9 +114,9 @@ fn store(
         pack.len() as u64,
         pack.get(start..).ok_or_else(invalid)?,
     );
-    install(dir, PACK, pack, &[])?;
-    install(dir, INDEX, index, &[])?;
-    install(dir, HEAD, header, &digest)?;
+    install(dir, mode, PACK, pack, &[])?;
+    install(dir, mode, INDEX, index, &[])?;
+    install(dir, mode, HEAD, header, &digest)?;
     Ok(())
 }
 

@@ -23,15 +23,18 @@ on protected main, publishing to independent Git destinations, and
 switching the public snapshot. The native publisher speaks receive-pack
 over an operator-supplied transport. A persistent SCGI handler or
 one-shot CGI adapter serves the public browser and Git protocol v2.
-The [td-https gateway](../td-mta/HTTPS.md) supports the public handler
-and automatic certificate management. A separate private CGI
-adapter shows the queue, checks and proposed changes. The integrator
+The [td-https gateway](../td-mta/HTTPS.md) supports automatic
+certificate management for public reads and, on a separate origin,
+[paired private review](#paired-private-review). A persistent handler
+or private CGI adapter shows the queue, checks and proposed changes.
+The integrator
 can approve and land a ticket there and see mirror progress. A queue
 command prepares submissions and hands checks to an operator-supplied
 bridge. Builders can also connect outbound to request a job. A separate
-command can publish a page of landings to a bound destination. The
-operator provides supervision, login and the private HTTPS listener. The optional
-td runner uses a trusted td-builder and local Git on the worker.
+command can publish a page of landings to a bound destination.
+The optional [td server image](#td-server-profile) supplies supervised
+services and SSH access. The optional td runner uses a trusted
+td-builder and local Git on the worker.
 A [ready pool](#shared-ready-reports) can retain its check reports
 on the forge, deliver a prior pass to another machine for a clean
 replay and show the log in private review.
@@ -1435,6 +1438,19 @@ Keep the paths stable. The directories are mode 0700 and the files
 with the owner UID mapped into the isolated reader. Each replacement
 creates a new private file. Never serve the directory as static files.
 
+Use `init-public DIR --group-read` under a dedicated mode 2750 setgid
+parent owned by the operator to initialize a store for a local reader
+group. The [td server](#td-server-profile) uses this layout.
+Stage the store beneath the opened parent and publish it with
+`td_fs::rename_entry` so even an empty existing directory survives.
+A group-readable `current` selects group publication. Require mode
+0640 on that selector, mode 2750 on the root and both slots, and
+matching UID and GID on all four. Publish as the owner. Write
+each new file privately, grant 0640 before syncing and renaming,
+and preserve those modes on every switch. The reader can see both
+slots, including a completed write before the switch. Only explicitly
+authorized public history may enter either slot.
+
 `publish-public REPO TICKET RESULT OLD DIR` selects a completed
 landing by ticket and result. It authorizes the entire reachable
 history for public distribution. OLD is the current public commit
@@ -2247,7 +2263,27 @@ appliance service roles and the SSH login shell use td's fixed paths.
   A missing success record fails the attempt. Remote publication uses
   pinned SSH hosts. Local Git receivers provide a rehearsal on one disk
   and offer no protection from disk loss.
-* Preserve the provisioned files, both homes and the server host identity
+* Optional public and review origins have distinct lowercase DNS names.
+  Each has a separate `td-https` account, certificate checkpoint,
+  HTTP-01 and TLS listeners, and persistent SCGI handler. Omit either
+  enrollment to leave that pair sleeping. The image has no default CA,
+  terms acceptance or network listener for these roles. All daemons
+  run unprivileged. The runtime directories are setgid mode 2710.
+  Each handler owns its directory and grants its gateway group 0660
+  on the application socket.
+* Public HTTPS runs as td-https (978). Only td-public (982) serves
+  the selected snapshot through `/run/td-public/public.sock`.
+  The Git account writes the public data under
+  `/var/lib/td/forge-snapshots` with group td-public. Enrolling the
+  site authorizes no data. Only the operator can select a completed
+  landing with its expected prior public tip. The public pair receives
+  no permissions on private stores, handlers or publisher keys.
+* Private HTTPS runs as td-review-https (979). Its gateway can use
+  `/run/td-review-web/review.sock`. The review handler runs as td-git
+  and attributes decisions to `operator`. Keep the gateway trusted
+  with active sessions. Only the operator SSH role can reach the
+  pairing and revocation commands over the owner-only control channel.
+* Preserve the provisioned files, service homes, snapshots and host identity
   together across deployment changes. Keep peer names, configuration and
   object formats fixed for the lifetime of a mirror binding. Stop writers
   before replacing the image or restoring state. There is no migration

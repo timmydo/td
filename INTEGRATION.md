@@ -121,7 +121,12 @@ bundle. It tests refusal before approval, approval and landing, then
 waits for readback from two real local Git receivers. After a power cut
 it copies the cold disk to a backup, removes the original, restores a
 fresh disk and boots it with pristine firmware variables. It checks
-the same host key, main and both acknowledgements. The guest fixture
+the same host key, main and both acknowledgements. Both boots also
+check the public tip, the two HTTP-01 responders and unissued TLS
+listeners, the separate runtime permissions and operator revocation.
+The VM has an isolated network and an unreachable test issuer. This
+exercise covers listener startup and persistence. Certificate issuance
+and valid TLS requests need a separate issuer test. The guest fixture
 uses the generic check protocol. See [forge qualification](#forge-qualification)
 for td-ready over SSH and recovery of independent Git destinations.
 

@@ -17,9 +17,13 @@ cargo build --locked --offline --release --manifest-path td-mta/Cargo.toml --bin
 cargo build --locked --offline --release --manifest-path td-forge/Cargo.toml
 ```
 
+Run `td-https --check HOST EMAIL DIRECTORY_URL` to validate the ACME
+configuration offline. This reads no checkpoint, opens no listeners,
+and neither requests a certificate nor accepts any terms.
+
 Install the binaries under a supervisor. The commands below assume
-they are on the service PATH. The persistent td server image ships
-td-forge. The HTTPS executable is currently built separately. A
+they are on the service PATH. The [td forge server image](../td-forge/OPERATOR.md#enable-https-on-the-forge-disk)
+ships both binaries and can supervise each origin separately. A
 separate Linux front end can run both public processes against a
 read-only copy of the published snapshot. Never expose a private
 repository, the scheduler or the operator's SSH keys to either process.
@@ -30,8 +34,11 @@ Give the gateway its private persistent state directory and access
 to the socket. Use a stable trusted mount namespace with procfs,
 a directory for each purpose owned by the service account with mode
 0700, and an absolute socket path at most 107 bytes long. Keep the
-certificate directory outside the handler's view. Use separate mount
-and process namespaces where the same numeric UID is mapped into both.
+certificate directory outside the handler's view. For separate local
+accounts, make the socket directory mode 2710 with the gateway's
+dedicated group. A [group-readable snapshot](../td-forge/OPERATOR.md#set-up-the-store-once)
+uses the handler's own group. Use separate mount and process
+namespaces where the same numeric UID is mapped into both.
 Restart both processes after boot. The socket directory may be ephemeral.
 
 1. Configure a single lowercase public DNS name pointing to the gateway.

@@ -145,6 +145,17 @@ fn bind(name: &str, public: &str, role: &str, dest: &mut File) -> io::Result<()>
     writeln!(dest, "restrict,command=\"{role}\" ssh-ed25519 {blob}")
 }
 
+fn listening_paths(table: &str) -> impl Iterator<Item = &str> {
+    table.lines().filter_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        // Only listening streams, never accepted connections on the same path.
+        if fields.nth(3)? != "00010000" || fields.next()? != "0001" || fields.next()? != "01" {
+            return None;
+        }
+        fields.nth(1)
+    })
+}
+
 fn integration() -> io::Result<()> {
     git(&["init", "-b", "main", "origin"])?;
     fs::write("origin/README", "base\n")?;
@@ -159,7 +170,19 @@ fn integration() -> io::Result<()> {
         "refs/heads/main",
     ])?;
     let base = git(&["-C", "origin", "rev-parse", "HEAD"])?;
+    // SSH can be usable before the database has bound both sockets.
+    let start = Instant::now();
+    while !listening_paths(&fs::read_to_string("/proc/net/unix")?)
+        .any(|path| path.strip_prefix("/run/td-forge") == Some("/admin/socket"))
+    {
+        if start.elapsed() > Duration::from_secs(20) {
+            return Err(io::Error::other("forge database unavailable"));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
     operator(&["init", "sha1"])?;
+    operator(&["init-public"])?;
+    check(operator(&["public-status"])? == "-\n")?;
     run(ssh("operator", &["import"]).stdin(File::open("base.bundle")?))?;
     operator(&["protect-main", base.trim(), "0", "topic", SUITE])?;
     operator(&[
@@ -237,8 +260,18 @@ fn integration() -> io::Result<()> {
             .success(),
     )?;
     operator(&["candidate-diff", ticket])?;
+    check(
+        !ssh("operator", &["publish-public", ticket, result, "-"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?
+            .success(),
+    )?;
+    check(operator(&["public-status"])? == "-\n")?;
     operator(&["approve", ticket, result, "1", EVIDENCE])?;
     operator(&["land", ticket, result])?;
+    check(operator(&["public-status"])? == "-\n")?;
+    operator(&["publish-public", ticket, result, "-"])?;
     // Persist only the client's independent witness before the power cut.
     fs::write("result", result)?;
     for name in ["result", "agent", "known", "."] {
@@ -251,8 +284,97 @@ fn integration() -> io::Result<()> {
     verify()
 }
 
+fn web() -> io::Result<()> {
+    use std::net::TcpStream;
+    use std::os::unix::{fs::MetadataExt, net::UnixStream};
+    for (path, owner, group, mode) in [
+        ("/run/td-public", 982, 978, 0o2710),
+        ("/run/td-review-web", 980, 979, 0o2710),
+        ("/var/home/td-https", 978, 978, 0o700),
+        ("/var/home/td-review-https", 979, 979, 0o700),
+        ("/var/lib/td/forge-snapshots", 980, 982, 0o2750),
+    ] {
+        let attrs = fs::symlink_metadata(path)?;
+        check(
+            attrs.is_dir()
+                && (attrs.uid(), attrs.gid(), attrs.mode() & 0o7777) == (owner, group, mode),
+        )?;
+        check(matches!(fs::read_dir(path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied))?;
+    }
+    let start = Instant::now();
+    loop {
+        let table = fs::read_to_string("/proc/net/unix")?;
+        // Linux reports the original bind address, even after the
+        // handler renames its private staging socket into place.
+        let listeners = listening_paths(&table)
+            .filter(|path| path.starts_with("/proc/self/fd/") && path.ends_with("/.listener"))
+            .count();
+        if listeners == 3 && operator(&["revoke-review"]).is_ok() {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(20) {
+            writeln!(
+                io::stderr(),
+                "forge-probe: forge SCGI or operator unavailable ({listeners} listeners)"
+            )?;
+            return Err(invalid());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    for path in [
+        "/run/td-public/public.sock",
+        "/run/td-review-web/review.sock",
+        "/run/td-review-web/operator/control.sock",
+    ] {
+        check(
+            matches!(UnixStream::connect(path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied),
+        )?;
+    }
+    for (host, http, https) in [
+        ("forge.example.invalid", 8080, 8443),
+        ("review.example.invalid", 8081, 8444),
+    ] {
+        let connect = |port| {
+            let start = Instant::now();
+            let stream = loop {
+                match TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)) {
+                    Err(e)
+                        if e.kind() == io::ErrorKind::ConnectionRefused
+                            && start.elapsed() < Duration::from_secs(20) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    value => break value?,
+                }
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            io::Result::Ok(stream)
+        };
+        writeln!(
+            io::stdout(),
+            "forge-probe: checking {host} HTTP-01 and TLS ports"
+        )?;
+        let mut listener = connect(http)?;
+        write!(listener, "GET / HTTP/1.1\r\nHost: {host}\r\n\r\n")?;
+        let mut response = [0; 12];
+        listener.read_exact(&mut response)?;
+        check(&response == b"HTTP/1.1 404")?;
+        // ACME has no issuer in the fixture. An unissued gateway accepts
+        // then closes the connection without serving plaintext.
+        check(connect(https)?.read(&mut [0; 1])? == 0)?;
+    }
+    writeln!(io::stdout(), "TD-FORGE-ORIGINS")
+}
+
 fn verify() -> io::Result<()> {
     let result = fs::read_to_string("result")?;
+    web()?;
+    check(
+        operator(&["public-status"])?
+            .trim_end()
+            .strip_prefix("sha1 ")
+            == Some(result.as_str()),
+    )?;
     let queue = operator(&["queue"])?;
     check(queue.split_ascii_whitespace().next() == Some(&result))?;
     let log = operator(&["landing-log"])?;
@@ -277,11 +399,33 @@ fn main() -> io::Result<()> {
     match args.next().as_deref() {
         Some("check") => return verify_bundle(&args.next().ok_or_else(invalid)?),
         Some("gateway") => {
-            let result = Command::new(args.next().ok_or_else(invalid)?)
+            let gateway = args.next().ok_or_else(invalid)?;
+            let host = "forge.example.invalid";
+            let contact = "operator@example.invalid";
+            let directory = "https://ca.example.invalid/directory";
+            for (name, email, url, ok) in [
+                (host, contact, directory, true),
+                ("forge.123", contact, directory, false),
+                ("127.0.0.1", contact, directory, false),
+                (host, "bad..name@example.invalid", directory, false),
+                (host, contact, "https://ca.invalid:0/d", false),
+                (host, contact, "https://ca.invalid/%XX", false),
+            ] {
+                let checked = Command::new(&gateway)
+                    .env_clear()
+                    .args(["--check", name, email, url])
+                    .output()?;
+                check(
+                    checked.status.code() == Some(i32::from(!ok))
+                        && checked.stdout.is_empty()
+                        && checked.stderr.is_empty() == ok,
+                )?;
+            }
+            let result = Command::new(&gateway)
                 .args([
-                    "forge.example.invalid",
-                    "operator@example.invalid",
-                    "https://ca.example.invalid/directory",
+                    host,
+                    contact,
+                    directory,
                     "/account",
                     "/public.sock",
                     "127.0.0.1:8080",

@@ -608,6 +608,9 @@ fn valid_home(uid: u32, home: &str) -> bool {
     if uid == NETD_UID {
         return home == NETD_RUNTIME;
     }
+    if uid == 982 {
+        return home == "/run/td-public";
+    }
     if uid == td_engine::flathub_app::RUNTIME_UID {
         return home == td_engine::flathub_app::RUNTIME_STORE;
     }
@@ -880,6 +883,30 @@ const FORGE: SystemDef = SystemDef {
             gid: 981,
             gecos: "Forge Publisher",
             home: "/home/td-publish",
+            ..ADMIN_BUILD_ACCOUNT
+        },
+        User {
+            name: "td-public",
+            uid: 982,
+            gid: 982,
+            gecos: "Public Forge Handler",
+            home: "/run/td-public",
+            ..ADMIN_BUILD_ACCOUNT
+        },
+        User {
+            name: "td-https",
+            uid: 978,
+            gid: 978,
+            gecos: "Public Forge HTTPS",
+            home: "/home/td-https",
+            ..ADMIN_BUILD_ACCOUNT
+        },
+        User {
+            name: "td-review-https",
+            uid: 979,
+            gid: 979,
+            gecos: "Private Review HTTPS",
+            home: "/home/td-review-https",
             ..ADMIN_BUILD_ACCOUNT
         },
     ],
@@ -1517,10 +1544,11 @@ fn build_group(sys: &SystemDef) -> String {
 }
 
 fn gets_generic_persistent_home_setup(user: &User) -> bool {
-    // The publisher retains its outgoing keys across deployments.
+    // Keep publisher and gateway credentials across deployments.
     user.uid != 0
         && user.uid != ADMIN_ACCOUNT.uid
-        && (!user.service_only || user.name == "td-publish")
+        && (!user.service_only
+            || matches!(user.name, "td-publish" | "td-https" | "td-review-https"))
 }
 
 /// Root's generated record, which the autotest health leg requires whole.
@@ -1803,6 +1831,10 @@ fn td_svc_units(sys: &SystemDef) -> &'static [&'static str] {
             "forge-backup",
             "receive-primary",
             "receive-backup",
+            "public-scgi",
+            "public-https",
+            "review-scgi",
+            "review-https",
             "server-setup",
             "metadata",
             "hostname",
@@ -2002,6 +2034,42 @@ requires=td-firstboot
 restart=always
 stop=leaf
 log=/var/log/svc/receive-backup.log
+
+[public-scgi]
+type=daemon
+exec=/bin/td-login exec-service-as td-public -- /bin/td-forge appliance public-scgi
+after=hostname,td-firstboot,rootcheck,netup
+requires=td-firstboot
+restart=always
+stop=leaf
+log=/var/log/svc/public-scgi.log
+
+[public-https]
+type=daemon
+exec=/bin/td-login exec-service-as td-https -- /bin/td-forge appliance public-https
+after=hostname,td-firstboot,rootcheck,netup
+requires=td-firstboot
+restart=always
+stop=leaf
+log=/var/log/svc/public-https.log
+
+[review-scgi]
+type=daemon
+exec=/bin/td-login exec-as td-git -- /bin/td-forge appliance review-scgi
+after=hostname,td-firstboot,rootcheck,netup,forge-db
+requires=forge-db
+restart=always
+stop=leaf
+log=/var/log/svc/review-scgi.log
+
+[review-https]
+type=daemon
+exec=/bin/td-login exec-service-as td-review-https -- /bin/td-forge appliance review-https
+after=hostname,td-firstboot,rootcheck,netup
+requires=td-firstboot
+restart=always
+stop=leaf
+log=/var/log/svc/review-https.log
 ";
 
 /// `/etc/td-svc.conf` — the boot's ordering contract, as a graph rather than as line
@@ -3583,7 +3651,14 @@ fn build_deployment_init(sys: &SystemDef) -> String {
          /bin/td-util chown 980:980 /sysroot/run/td-forge\n\
          /bin/td-util chmod 0700 /sysroot/run/td-forge\n\
          /bin/td-util chown 981:980 /sysroot/run/td-publish\n\
-         /bin/td-util chmod 2750 /sysroot/run/td-publish\n",
+         /bin/td-util chmod 2750 /sysroot/run/td-publish\n\
+         /bin/td-util mkdir /sysroot/run/td-public /sysroot/run/td-review-web\n\
+         /bin/td-util chown 982:978 /sysroot/run/td-public\n\
+         /bin/td-util chown 980:979 /sysroot/run/td-review-web\n\
+         /bin/td-util chmod 2710 /sysroot/run/td-public /sysroot/run/td-review-web\n\
+         /bin/td-util mkdir -p /sysroot/var/lib/td/forge-snapshots\n\
+         /bin/td-util chown 980:982 /sysroot/var/lib/td/forge-snapshots\n\
+         /bin/td-util chmod 2750 /sysroot/var/lib/td/forge-snapshots\n",
         )
         .is_err()
     {
@@ -6118,6 +6193,14 @@ fn collect_root_steps(
     }
     if sys.forge() {
         add(Step::CopyTree {
+            from: "{in:td-https}".into(),
+            dest: "{root}/real-root{in:td-https}".into(),
+        })?;
+        add(Step::Symlink {
+            target: "{in:td-https}/bin/td-https".into(),
+            link: "{root}/real-root/bin/td-https".into(),
+        })?;
+        add(Step::CopyTree {
             from: "{in:td-db-server}".into(),
             dest: "{root}/real-root{in:td-db-server}".into(),
         })?;
@@ -7321,6 +7404,7 @@ fn profile_inputs(sys: &SystemDef, inputs: &[&'static str]) -> Vec<&'static str>
         .filter(|input| sys.desktop() || !DESKTOP_INPUTS.contains(input))
         .chain((sys.desktop() || sys.forge()).then_some("td-forge"))
         .chain(sys.forge().then_some("td-db-server"))
+        .chain(sys.forge().then_some("td-https"))
         .collect()
 }
 
@@ -19896,6 +19980,12 @@ mod server_tests {
                 }
                 assert_ne!(user.uid, SSHD_PRIVSEP_UID, "{}", user.name);
                 assert_ne!(user.gid, SSHD_PRIVSEP_GID, "{}", user.name);
+                assert_ne!(
+                    user.gid,
+                    td_engine::workload_accounts::RENDER_GID,
+                    "{}",
+                    user.name
+                );
                 assert!(valid_account_name(user.name), "{}", user.name);
                 assert!(valid_home(user.uid, user.home), "{}", user.name);
                 assert!(
@@ -19942,7 +20032,22 @@ mod server_tests {
         let passwd = build_passwd(&FORGE);
         assert!(passwd.contains("td-git:td-git-key-only:980:980:"));
         assert!(passwd.contains("td-publish:!td-service:981:981:"));
+        assert!(passwd.contains("td-public:!td-service:982:982:"));
+        assert!(passwd.contains("td-https:!td-service:978:978:"));
+        assert!(passwd.contains("td-review-https:!td-service:979:979:"));
+        assert!(init.contains("chown 982:978 /sysroot/run/td-public"));
+        assert!(init.contains("chown 980:979 /sysroot/run/td-review-web"));
+        assert!(init.contains("chmod 2710 /sysroot/run/td-public /sysroot/run/td-review-web"));
+        assert!(init.contains("chown 980:982 /sysroot/var/lib/td/forge-snapshots"));
+        assert!(init.contains("chmod 2750 /sysroot/var/lib/td/forge-snapshots"));
+        for (name, owner) in [("td-https", "978:978"), ("td-review-https", "979:979")] {
+            assert!(init.contains(&format!("chown {owner} /sysroot/var/home/{name}")));
+            assert!(init.contains(&format!("chmod 0700 /sysroot/var/home/{name}")));
+        }
+        assert!(profile_inputs(&FORGE, &[]).contains(&"td-https"));
         for sys in [&SERVER, &SYSTEM] {
+            assert!(!profile_inputs(sys, &[]).contains(&"td-https"));
+            assert!(!build_passwd(sys).contains("td-https:"));
             assert!(!build_passwd(sys).contains("td-git:"));
             assert!(!build_td_svc_conf(sys).contains("td-forge appliance"));
             assert!(!build_deployment_init(sys).contains("--forge"));
@@ -19951,7 +20056,17 @@ mod server_tests {
         let table = build_td_svc_conf(&FORGE);
         assert!(table.starts_with(&build_td_svc_conf(&SERVER)));
         assert_eq!(table.matches("exec-service-as td-publish").count(), 2);
-        assert_eq!(table.matches("exec-as td-git -- /bin/td-forge").count(), 4);
+        assert_eq!(table.matches("exec-as td-git -- /bin/td-forge").count(), 5);
+        for (identity, role) in [
+            ("exec-service-as td-public", "public-scgi"),
+            ("exec-service-as td-https", "public-https"),
+            ("exec-as td-git", "review-scgi"),
+            ("exec-service-as td-review-https", "review-https"),
+        ] {
+            assert!(table.contains(&format!(
+                "exec=/bin/td-login {identity} -- /bin/td-forge appliance {role}\n"
+            )));
+        }
         for form in [ssh_policy::Form::Ordinary, ssh_policy::Form::Enforced] {
             let policy = ssh_policy::config("ada", form, ssh_policy::Provisioned::Forge);
             assert!(policy.contains("AllowUsers ada td-admin td-git\n"));

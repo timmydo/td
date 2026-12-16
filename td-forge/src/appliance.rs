@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 mod transport;
+mod web;
 
 const BIN: &str = "/bin/td-forge";
 const DB: &str = "/bin/td-db-server";
@@ -180,10 +181,11 @@ fn operator(request: &str) -> io::Result<()> {
     match op {
         "keys" if words.next().is_none() => keys(),
         "pair-review" | "revoke-review" => Err(Command::new(BIN)
-            .args([op, "/run/td-review"])
+            .args([op, "/run/td-review-web"])
             .args(words)
             .exec()),
         "import" if words.next().is_none() => import(),
+        "init-public" | "public-status" | "publish-public" => web::operator(op, words),
         "publish-key" => match (words.next(), words.next()) {
             (Some(name), None) => transport::public_key(name),
             _ => Err(invalid()),
@@ -308,6 +310,7 @@ pub(super) fn service(role: &str) -> io::Result<()> {
                 .exec())
         }
         "primary" | "backup" => transport::connect(role),
+        "public-https" | "review-https" | "public-scgi" | "review-scgi" => web::service(role),
         "serve-primary" | "serve-backup" => {
             transport::serve(role.strip_prefix("serve-").ok_or_else(invalid)?)
         }

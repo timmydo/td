@@ -19,6 +19,51 @@ fn next(f: &Fixture, base: &str, n: u64, name: &str) -> Plan {
 
 #[test]
 #[ignore = "requires host Git"]
+fn group_read_preserves_the_reader_across_both_public_slots() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (f, base) = start("sha1", "topic");
+    let parent = f.scratch.path().join("release");
+    fs::create_dir(&parent).unwrap();
+    let init = ["init-public", "release/main", "--group-read"];
+    f.reject(&init);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o2750)).unwrap();
+    f.reject(&["init-public", "release/main", "--unknown"]);
+    let root = parent.join("main");
+    fs::create_dir(&root).unwrap();
+    let inode = root.metadata().unwrap().ino();
+    f.reject(&init);
+    assert_eq!(root.metadata().unwrap().ino(), inode);
+    fs::remove_dir(&root).unwrap();
+    f.run(&init);
+    f.reject(&init);
+    let gid = parent.metadata().unwrap().gid();
+    let a = next(&f, &base, 3, "one");
+    let b = next(&f, &a.tip, 5, "two");
+    for (plan, old, slot) in [(&a, "-", "a"), (&b, a.tip.as_str(), "b")] {
+        f.run(&[
+            "publish-public",
+            "repo",
+            &plan.ticket,
+            &plan.tip,
+            old,
+            "release/main",
+        ]);
+        f.run(&["verify-public", "release/main", &plan.tip]);
+        let directory = root.join(slot);
+        for file in [
+            root.join("current"),
+            directory.join("snapshot.head"),
+            directory.join("snapshot.pack"),
+            directory.join("snapshot.idx"),
+        ] {
+            let m = file.metadata().unwrap();
+            assert_eq!((m.gid(), m.mode() & 0o7777), (gid, 0o640));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn publish_only_landed_main_and_pin_old_fetch() {
     use std::io::Read;
     use std::process::Stdio;

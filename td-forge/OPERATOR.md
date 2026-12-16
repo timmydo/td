@@ -13,6 +13,8 @@ of **public** inputs named `profile`.
 | `primary` | One line such as `git@github.com owner/project.git` |
 | `backup` | One line such as `git@claw1 /srv/git/project.git` |
 | `known_hosts` | One verified `host ssh-ed25519 BASE64` line per SSH host |
+| `public` | Optional [public HTTPS enrollment](#enable-https-on-the-forge-disk) |
+| `review` | Optional [private HTTPS enrollment](#enable-https-on-the-forge-disk) |
 
 Use host names resolvable by the VM and port 22. For a local rehearsal
 put `local sha1` or `local sha256` in each destination file, matching the
@@ -114,9 +116,63 @@ before running `ssh operator resume-mirror NAME TOKEN`. The watcher
 waits for recovery. These commands use the same fixed receiver as
 automatic publication.
 Keep the image's public configuration fixed across reboots. Retain
-both service homes and use the backup procedure below before
-replacing a disk. The image provides SSH access. Deploy the optional
-public site and authenticated review CGI separately.
+all service homes and use the backup procedure below before
+replacing a disk.
+
+### Enable HTTPS on the forge disk
+
+By default the appliance serves SSH only. Before building the disk,
+optionally create `profile/public`, `profile/review` or both. Each
+file has one line, with one ASCII space between fields.
+
+```text
+HOST EMAIL DIRECTORY_URL --accept-terms
+```
+
+Use distinct lowercase DNS names such as `forge.example.org` and
+`review.example.org`. Supply an operator contact email and the
+issuer's public HTTPS ACME directory URL. These are public disk
+inputs. Never put secrets in either file. Read the issuer's terms and
+include the final literal only after accepting them for that origin.
+The composer runs the packaged static `td-https --check` offline
+for each origin before creating the volume. This verifies syntax
+only. Rehearse against staging using a separate disposable disk.
+
+| File | Route TCP 80 to | Route TCP 443 to | Persistent checkpoint |
+| --- | --- | --- | --- |
+| `public` | VM port 8080 | VM port 8443 | `/var/home/td-https/account` |
+| `review` | VM port 8081 | VM port 8444 | `/var/home/td-review-https/account` |
+
+Give each enabled name its own public address and forward the two
+ports to the VM over IPv4. Preserve HTTP Host and TLS SNI. Restrict
+direct access to the high ports. Advertise only routed addresses.
+Allow outbound DNS and HTTPS to the CA and check the VM clock.
+Builder machines need only their outbound SSH connection. The
+supervisor starts the enrolled gateways at boot. TLS connections
+close until issuance succeeds. Check `/var/log/svc/public-https.log`
+and `/var/log/svc/review-https.log` for issuance and renewal.
+
+For private review, initialize the repository first. Visit the
+review URL from your device and [pair it over SSH](#pair-a-browser-over-ssh).
+On the image both the handler and the gateway are already supervised.
+After pairing, confirm the ticket and candidate before each action.
+
+For public reads, initialize the independent store once and release
+a completed landing explicitly. All reachable history becomes public.
+Verify the ticket and result from `landing-log` before publication.
+
+```sh
+ssh operator init-public
+ssh operator public-status
+ssh operator publish-public "$ticket" "$result" -
+git -c protocol.version=2 ls-remote https://forge.example.org/ refs/heads/main
+```
+
+Only the first release uses `-`. For each later release, pass the
+current public commit ID from `public-status` as the last argument.
+Confirm the reported tip via HTTPS. Automatic mirror publication
+remains independent. Until initialization the public handler waits
+for the snapshot store. For more details see [td-https](../td-mta/HTTPS.md).
 
 ## Deploy and replace a cloud VM
 
@@ -128,8 +184,9 @@ public site and authenticated review CGI separately.
 2. Import the disk as a private UEFI image with Secure Boot off.
    Give the VM persistent storage, DHCP, DNS and a serial console.
    Start with SSH restricted to the operator. Check the first-boot
-   host fingerprint over the console before pinning it. Keep public
-   HTTP service separate. Permit outgoing SSH to the two configured
+   host fingerprint over the console before pinning it. Forward only
+   the enrolled HTTPS and challenge ports described above.
+   Permit outgoing SSH to the two configured
    Git hosts when ready to publish.
 3. Initialize the repository, grant the two publisher keys, enroll
    builders and test one submission. Check `ssh operator builder-status`,
@@ -143,7 +200,8 @@ capacity to zero and let active jobs finish. Wait for both mirrors to
 report current. Save their tips, the queue, landing log, builder and
 agent policy, SSH fingerprints and intended grants outside the VM.
 Stop the VM, snapshot the complete disk and retain a private off-host
-copy. Protect it like the host and publisher private keys it contains.
+copy. Protect it like the host, publisher and TLS private keys it contains.
+Save the current public tip independently if public reads are enabled.
 Keep the previous verified backup until the new copy boots and passes
 readback. A Git mirror alone omits pending branches and review state.
 
@@ -152,7 +210,9 @@ automatic restarts. Restore to a **new disk** with client access blocked
 except for the operator, and block outbound publication at the network
 boundary. Boot with fresh UEFI variables. Verify the same host key,
 operator access, main, outstanding attempts, grants and each remote
-tip against the saved records. Audit keys changed since the snapshot
+tip against the saved records. Check any public tip and both enabled
+certificates before restoring the corresponding port forwarding.
+Re-pair review browsers after a reboot. Audit keys changed since the snapshot
 before reopening access. If any destination is ahead or divergent,
 keep it isolated and reconcile with a newer consistent backup. Never
 force it back to the snapshot. Restore egress, verify mirror readback,
@@ -1058,6 +1118,27 @@ and any packs still held by downloads in progress.
 "$forge" init-public "$public"
 "$forge" public-status "$public"
 ```
+
+That form creates an owner-only store. For an unprivileged service
+on the same Linux host, you may instead give a dedicated reader
+group read-only access. Prepare a separate parent directory owned by
+the publisher with that group and mode 2750, including setgid. Use a
+umask such as 0027 that preserves group read and directory traversal.
+Give the serving account that group, with no access to private state.
+Use this form **instead of** the first initialization command.
+
+```sh
+"$forge" init-public "$public" --group-read
+```
+
+Initialization stages the complete store in a private sibling
+directory before renaming it into place without replacing an existing
+entry. Use the same publisher UID for every update. If interrupted, first
+check `public-status`. Repeat initialization only for an absent
+store. Every switch preserves mode 2750 on the directories and 0640 on
+the selector, pack, head and index. Keep the group and modes intact
+on restore. Readers can see both slots, including a new snapshot
+before selection. Serve only through the public handler.
 
 ### Advance and verify
 
