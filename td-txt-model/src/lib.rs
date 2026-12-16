@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use td_alloc as allocation;
+use td_regex as regex;
 
 pub mod glob;
 

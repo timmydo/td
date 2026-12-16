@@ -3977,7 +3977,7 @@ td-transport/src/tls_io_tests.rs	unchecked-growth-or-clone	40
 td-transport/src/transport_tests.rs	allocating-conversion	1
 td-transport/src/transport_tests.rs	allocation-macro	1
 td-txt/src/grep.rs	allocating-constructor	3
-td-txt/src/grep.rs	allocating-conversion	21
+td-txt/src/grep.rs	allocating-conversion	19
 td-txt/src/grep.rs	allocation-macro	15
 td-txt/src/grep.rs	direct-reservation	3
 td-txt/src/grep.rs	unchecked-growth-or-clone	27

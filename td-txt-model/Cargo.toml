@@ -12,6 +12,7 @@ clippy-all-targets = true
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }
+td-regex = { path = "../td-regex" }
 td-std = { path = "../td-std" }
 
 [lints.clippy]

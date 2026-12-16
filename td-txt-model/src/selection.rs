@@ -1,4 +1,4 @@
-//! Select grep operands and directory entries.
+//! Select grep operands, lines and output spans.
 use crate::allocation::{self, Error, Reservations};
 use td_std::prelude::*;
 
@@ -197,8 +197,369 @@ pub fn better(cur: Option<(usize, usize)>, cand: (usize, usize)) -> (usize, usiz
     }
 }
 
+use crate::regex::{Error as RegexError, Filter, OnBudget, Regex};
+
+/// A compiled pattern set: literals for `-F`, regexes otherwise. One pattern per
+/// line of every `-e`/`-f` argument, matching any of them selects a line.
+pub enum Patterns {
+    Fixed(Vec<Vec<u8>>),
+    Regex(Vec<Regex>),
+}
+
+impl Patterns {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Patterns::Fixed(v) => v.is_empty(),
+            Patterns::Regex(v) => v.is_empty(),
+        }
+    }
+}
+
+pub struct Matcher<'a> {
+    pub pats: &'a Patterns,
+    pub icase: bool,
+    pub word: bool,
+    pub whole_line: bool,
+    pub invert: bool,
+    pub regex_matcher: bool,
+}
+/// Whether every pattern is a plain string, so the set can go to the
+/// fixed-string matcher, as GNU grep hands it. The patterns are read joined
+/// by newlines, so a pattern ending in `\` meets the next one as `\<newline>`
+/// and refuses. A refusal is any metacharacter of the dialect, or an escape
+/// that is an operator or assertion in it; any other escape just makes its
+/// byte literal.
+pub fn all_literal(ere: bool, pats: &[&Vec<u8>]) -> bool {
+    // Special unescaped in both dialects, and only in an ERE.
+    const META: &[u8] = b"$*.[^";
+    const ERE_META: &[u8] = b"(+?{|";
+    // Escapes that are operators in both: back-references, the word and
+    // space classes, the anchors, and the `\<newline>` of two patterns.
+    const ESCAPED_OPS: &[u8] = b"123456789BSWbsw<>`'\n";
+    // Escapes a BRE reads as operators -- `\)` among them, so the regex
+    // compiler rather than this decides what an unmatched one means.
+    const BRE_ESCAPED_OPS: &[u8] = b"()+?{|";
+    let mut bytes = pats
+        .iter()
+        .enumerate()
+        .flat_map(|(i, pat)| (i > 0).then_some(&b'\n').into_iter().chain(pat.iter()));
+    while let Some(&c) = bytes.next() {
+        let refuses = if c == b'\\' {
+            bytes
+                .next()
+                .is_some_and(|e| ESCAPED_OPS.contains(e) || (!ere && BRE_ESCAPED_OPS.contains(e)))
+        } else {
+            META.contains(&c) || (ere && ERE_META.contains(&c))
+        };
+        if refuses {
+            return false;
+        }
+    }
+    true
+}
+
+/// A shorter end for the span `start..end` under `-w`: the longest
+/// non-empty match anchored at `start` within a window, if it ends before
+/// `end`. The window reaches `end - 1 - from` bytes into the LINE although
+/// `from` is where the SEARCH began -- GNU grep measures it so -- so once
+/// `-o` has consumed part of the line the window can close over the span
+/// and nothing shorter is found: why `word_match` passes over `b` in
+/// `a b c`.
+fn shorter_at(
+    re: &Regex,
+    line: &[u8],
+    start: usize,
+    end: usize,
+    from: usize,
+    steps: &mut u64,
+) -> Result<Option<usize>, RegexError> {
+    if end <= start {
+        return Ok(None);
+    }
+    let window = end.saturating_sub(1).saturating_sub(from);
+    let len = re.match_anchored(line, window, start, steps)?;
+    // Strictly shorter, so the walk at one start always ends.
+    Ok(len
+        .filter(|&len| len > 0 && start + len < end)
+        .map(|len| start + len))
+}
+
+/// GNU's `start_ptr`: whether the caller needs the exact SPAN or only whether the
+/// line matches at all. Under `-w` these are not one question at two costs but two
+/// questions with two ANSWERS, reached through different code in GNU — a line it
+/// selects can have no span it will print, which `grep -o -w '\.*'` over `.a` shows:
+/// status 0, nothing on stdout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    /// Does the line match? GNU asks its dfa, built from the pattern WRAPPED in word
+    /// boundaries — `\(^\|[^[:alnum:]_]\)\(PAT\)\([^[:alnum:]_]\|$\)`
+    /// (grep/src/dfasearch.c:301-325) — and a hit with no backreference IS the answer
+    /// (dfasearch.c:479). So this asks "is there ANY word-bounded span", which is
+    /// what the filtered scan asks.
+    Selection,
+    /// Which span? GNU's retry loop — see `Matcher::word_match`.
+    Span,
+}
+
+impl Matcher<'_> {
+    /// The leftmost-then-longest match in `line` at or after `from`, honoring `-w`/`-x`
+    /// — EXCEPT under `OnBudget::Existence`, where the span is only valid as a boolean:
+    /// that mode stops at the first acceptable end, so `x\|xy` on `xy` reports `(0,1)`.
+    /// Callers that print or edit the span pass `OnBudget::Fail`.
+    ///
+    /// `-w` cannot be a filter over `search`'s answer: GNU retries SHORTER matches at
+    /// the same start before advancing, so a pattern whose greedy span is not
+    /// word-bounded can still select the line on a shorter span. `grep -w '\.*'`
+    /// selects `..a` (on `.`) and `.a` (on the empty span); testing only the greedy
+    /// `..`/`.` would report no match. `search_filtered` carries the test.
+    ///
+    /// For a reported span with both word and whole-line matching, GNU's
+    /// regex matcher includes the record separator. The end can then be
+    /// one past the line length. Clamp it before slicing the line.
+    pub fn match_at(
+        &self,
+        line: &[u8],
+        from: usize,
+        on_budget: OnBudget,
+        want: Want,
+    ) -> Result<Option<(usize, usize)>, String> {
+        // An empty pattern takes no short cut here. It is compiled like any other, and
+        // it still has to clear -x/-w: `grep -x ''` selects only EMPTY lines, and
+        // `grep -w ''` only a word-bounded gap, which may lie well along the line
+        // (`a.` matches on the span after the dot). Short-circuiting on "some pattern
+        // is empty" also DISCARDED the other patterns, so `grep -w -e '' -e ab` missed
+        // the `ab` GNU selects.
+        let mut best: Option<(usize, usize)> = None;
+        match self.pats {
+            Patterns::Fixed(lits) => {
+                for lit in lits {
+                    if settles(on_budget, best) {
+                        return Ok(best);
+                    }
+                    let mut at = from;
+                    while let Some((s, e)) = locate(line, lit, at, self.icase) {
+                        if self.acceptable(line, s, e) {
+                            // `-F` reaches the same `match_lines` arm, so a `-w -x`
+                            // span runs past the record separator here too.
+                            let e = match self.whole_line {
+                                true => e + self.separator_in_span(want),
+                                false => e,
+                            };
+                            best = Some(better(best, (s, e)));
+                            break;
+                        }
+                        at = s + 1;
+                        if at > line.len() {
+                            break;
+                        }
+                    }
+                }
+            }
+            Patterns::Regex(res) => {
+                // A pattern the budget could not settle does not decide the LIST: the
+                // list is an OR, so a later pattern may still match, and only if none
+                // does is the refusal the answer. Held aside rather than propagated.
+                let mut refused: Option<String> = None;
+                for re in res {
+                    // A match already settles an existence question, and running a
+                    // later pathological pattern could only turn that settled YES
+                    // into `too complex`.
+                    if settles(on_budget, best) {
+                        return Ok(best);
+                    }
+                    let found = if self.whole_line {
+                        match from == 0 {
+                            // `-x` consumes the span implicitly (it compares the end to
+                            // the line length), so it never takes the relaxed budget.
+                            true => re.matches_whole(line).map(|hit| match hit {
+                                // `-w` AND `-x` together is where the span reaches
+                                // PAST the line. GNU's `start_ptr` shortcut is guarded
+                                // by `!match_words` (dfasearch.c:512), so with both
+                                // flags it falls through to the `match_lines` arm,
+                                // whose length is `end - ptr` — measured past the
+                                // record separator, which `-o` then prints
+                                // (dfasearch.c:514-519).
+                                true => Some((0, line.len() + self.separator_in_span(want))),
+                                false => None,
+                            }),
+                            false => Ok(None),
+                        }
+                    } else if self.word && want == Want::Span {
+                        self.word_match(re, line, from)
+                    } else if self.word {
+                        // The word test belongs INSIDE the scan: GNU retries a shorter
+                        // match at the same start before advancing, and the acceptable
+                        // span can be shorter than the greedy one (or empty).
+                        let span = |s: usize, e: usize| self.acceptable(line, s, e);
+                        // Whether a start can bear a word-bounded span depends only on
+                        // the byte BEFORE it, so the scan can rule one out without
+                        // matching — see `Filter`.
+                        let start = |s: usize| word_start_ok(line, s);
+                        let filter = Filter {
+                            span: &span,
+                            start: &start,
+                        };
+                        // Searching every end costs more than testing one, so a
+                        // pathological `-w` pattern can exhaust the budget where the
+                        // one-span-per-start algorithm this replaced would have
+                        // answered. That refusal is deliberate: the cheap answer is
+                        // reachable, but it is the WRONG one — testing only the greedy
+                        // span is the bug at the top of this file, and its "no match"
+                        // is a false negative, which is worse than a diagnosed refusal.
+                        re.search_filtered(line, from, &filter, on_budget)
+                            .map(|c| c.map(|c| (c.start(), c.end())))
+                    } else {
+                        match on_budget {
+                            OnBudget::Fail => re.search(line, from),
+                            OnBudget::Existence => re.search_existence(line, from),
+                        }
+                        .map(|c| c.map(|c| (c.start(), c.end())))
+                    };
+                    match found {
+                        Ok(Some(span)) => best = Some(better(best, span)),
+                        Ok(None) => {}
+                        // Spans are compared ACROSS patterns, so a caller that consumes
+                        // one cannot proceed without every pattern's answer.
+                        Err(e) if on_budget == OnBudget::Fail => return Err(e.msg),
+                        Err(e) => refused = refused.or(Some(e.msg)),
+                    }
+                }
+                if best.is_none() {
+                    if let Some(msg) = refused {
+                        return Err(msg);
+                    }
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    /// The span `-w` reports once a line is selected, as GNU grep picks it.
+    /// It is not a search for any word-bounded span -- that is
+    /// `Want::Selection`'s question, and the two disagree: `grep -o -w '..\?'`
+    /// prints `a` and `c` of `a b c`, passing the word-bounded `b` that
+    /// selection would find.
+    ///
+    /// Each start is taken in turn, beginning with the leftmost-longest match
+    /// from `from`. At a start, a span that is not word-bounded gives way to a
+    /// shorter, non-empty match anchored there (see `shorter_at`), until one is
+    /// word-bounded or none is shorter; then the next start is the
+    /// leftmost-longest match from one byte on. An empty match the search
+    /// itself returns is a candidate; an empty shorter one is not.
+    ///
+    /// A pattern LIST is where this is still not GNU: GNU runs this over the
+    /// patterns without a backreference joined as one regex (each with one
+    /// apart), td-txt per pattern, taking the leftmost-longest of the
+    /// answers. A start whose union span cannot be shrunk into a word can
+    /// still be word-bounded for one pattern alone -- see the xfail block in
+    /// spec/grep-cli.test.txt. Selection is unaffected.
+    fn word_match(
+        &self,
+        re: &Regex,
+        line: &[u8],
+        from: usize,
+    ) -> Result<Option<(usize, usize)>, RegexError> {
+        // ONE budget for the whole walk, not one per search -- see
+        // `Regex::search_budgeted`.
+        let steps = &mut 0u64;
+        let mut search_from = from;
+        loop {
+            // Always leftmost-then-LONGEST, even where the caller would settle
+            // for a boolean: shrinking starts from the longest span.
+            let Some(caps) = re.search_budgeted(line, search_from, steps)? else {
+                return Ok(None);
+            };
+            let start = caps.start();
+            let mut end = caps.end();
+            loop {
+                if word_start_ok(line, start) && word_end_ok(line, end) {
+                    return Ok(Some((start, end)));
+                }
+                match shorter_at(re, line, start, end, from, steps)? {
+                    Some(shorter) => end = shorter,
+                    None => break,
+                }
+            }
+            if start == line.len() {
+                return Ok(None);
+            }
+            search_from = start + 1;
+        }
+    }
+
+    /// Whether an `-x` span runs one byte past the line, which is `1` only for the
+    /// `-w`-and-`-x` span above.
+    fn separator_in_span(&self, want: Want) -> usize {
+        usize::from(self.word && want == Want::Span && self.regex_matcher)
+    }
+
+    /// `-w`/`-x` filters on a candidate span.
+    fn acceptable(&self, line: &[u8], s: usize, e: usize) -> bool {
+        if self.whole_line && (s != 0 || e != line.len()) {
+            return false;
+        }
+        if self.word && !(word_start_ok(line, s) && word_end_ok(line, e)) {
+            return false;
+        }
+        true
+    }
+
+    pub fn selects(&self, line: &[u8]) -> Result<bool, String> {
+        // Selection asks only WHETHER the line matches, so a budget exhausted with
+        // a match in hand still answers it. `-o` below consumes the span and cannot.
+        let hit = self
+            .match_at(line, 0, OnBudget::Existence, Want::Selection)?
+            .is_some();
+        Ok(hit != self.invert)
+    }
+}
+
+/// Whether a match in hand ends the search over the pattern LIST. Only when the
+/// caller asked existence: `-o` and sed compare spans ACROSS patterns and need them all.
+fn settles(on_budget: OnBudget, best: Option<(usize, usize)>) -> bool {
+    on_budget == OnBudget::Existence && best.is_some()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pattern_boundaries_and_dialects_determine_literal_dispatch() {
+        let slash = b"a\\".to_vec();
+        let empty = Vec::new();
+        assert!(!all_literal(false, &[&slash, &empty]));
+        assert!(all_literal(false, &[&empty, &slash]));
+        assert!(all_literal(false, &[&b"a+".to_vec()]));
+        assert!(!all_literal(true, &[&b"a+".to_vec()]));
+        assert!(all_literal(true, &[&br"\+".to_vec()]));
+    }
+    #[test]
+    fn span_search_and_line_selection_ask_different_word_questions() {
+        let re = Regex::compile(br"\.*", crate::regex::Options::default()).unwrap();
+        let pats = Patterns::Regex(vec![re]);
+        let m = Matcher {
+            pats: &pats,
+            word: true,
+            icase: false,
+            whole_line: false,
+            invert: false,
+            regex_matcher: true,
+        };
+        assert_eq!(m.selects(b".a"), Ok(true));
+        assert_eq!(m.match_at(b".a", 0, OnBudget::Fail, Want::Span), Ok(None));
+        let pats = Patterns::Fixed(vec![b"ab".to_vec(), b"abc".to_vec()]);
+        let m = Matcher {
+            pats: &pats,
+            word: false,
+            icase: true,
+            invert: true,
+            ..m
+        };
+        assert_eq!(
+            m.match_at(b"ABC", 0, OnBudget::Fail, Want::Span),
+            Ok(Some((0, 3)))
+        );
+        assert_eq!(m.selects(b"ABC"), Ok(false));
+    }
     #[test]
     fn byte_offsets_and_span_precedence_are_bounded() {
         assert_eq!(super::locate(b"aB", b"b", usize::MAX, true), None);
