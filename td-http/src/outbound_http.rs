@@ -242,29 +242,17 @@ fn io_error(error: io::Error) -> Error {
         Error::Transport
     }
 }
-fn line(reader: &mut impl BufRead, maximum: usize) -> Result<Vec<u8>, Error> {
-    let mut line = Vec::new();
+fn line<'a>(reader: &mut impl BufRead, storage: &'a mut [u8]) -> Result<&'a [u8], Error> {
+    let mut used = 0;
     loop {
         let available = reader.fill_buf().map_err(io_error)?;
         if available.is_empty() {
             return Err(Error::Protocol);
         }
-        let end = available
-            .iter()
-            .position(|b| *b == b'\n')
-            .and_then(|n| n.checked_add(1));
-        let n = end.unwrap_or(available.len());
-        if line.len().checked_add(n).is_none_or(|size| size > maximum) {
-            return Err(Error::Capacity);
-        }
-        line.extend_from_slice(available.get(..n).ok_or(Error::Protocol)?);
+        let (n, len) = crate::reply::line_part(storage, &mut used, available)?;
         reader.consume(n);
-        if end.is_some() {
-            if !line.ends_with(b"\r\n") {
-                return Err(Error::Protocol);
-            }
-            line.truncate(line.len().saturating_sub(2));
-            return Ok(line);
+        if let Some(len) = len {
+            return storage.get(..len).ok_or(Error::Protocol);
         }
     }
 }
@@ -323,10 +311,11 @@ fn receive_framed(
     sink: &mut impl FnMut(&[u8]) -> Result<(), Error>,
 ) -> Result<(Response, bool), Error> {
     let mut reader = BufReader::with_capacity(8192, input);
-    let status_line = line(&mut reader, MAX_HEAD)?;
+    let mut storage = [0; MAX_HEAD];
+    let status_line = line(&mut reader, &mut storage)?;
     let mut used = status_line.len() + 2;
     use crate::reply::{Body, Field, Head};
-    let mut parsed = Head::parse(&status_line)?;
+    let mut parsed = Head::parse(status_line)?;
     let mut response = Response {
         status: parsed.status(),
         nonce: None,
@@ -336,10 +325,7 @@ fn receive_framed(
         bytes: 0,
     };
     for index in 0..=100 {
-        let bytes = line(
-            &mut reader,
-            MAX_HEAD.checked_sub(used).ok_or(Error::Capacity)?,
-        )?;
+        let bytes = line(&mut reader, storage.get_mut(used..).ok_or(Error::Capacity)?)?;
         used = used.checked_add(bytes.len() + 2).ok_or(Error::Capacity)?;
         if bytes.is_empty() {
             break;
@@ -347,7 +333,7 @@ fn receive_framed(
         if index == 100 {
             return Err(Error::Capacity);
         }
-        match parsed.field(&bytes)? {
+        match parsed.field(bytes)? {
             Field::Nonce(value) => unique(&mut response.nonce, value)?,
             Field::Location(value) => unique(&mut response.location, value)?,
             Field::RetryAfter(value) => unique(&mut response.retry_after, value)?,
@@ -361,22 +347,14 @@ fn receive_framed(
     }
     if body == Body::Chunked {
         for _ in 0..65536 {
-            let bytes = line(&mut reader, 18)?;
-            if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_hexdigit) {
-                return Err(Error::Protocol);
-            }
-            let n = usize::from_str_radix(
-                std::str::from_utf8(&bytes).map_err(|_| Error::Protocol)?,
-                16,
-            )
-            .map_err(|_| Error::Capacity)?;
+            let n = crate::reply::chunk_length(line(&mut reader, &mut [0; 18])?)?;
             response.bytes = response
                 .bytes
                 .checked_add(n)
                 .filter(|n| *n <= maximum)
                 .ok_or(Error::Capacity)?;
             copy_exact(&mut reader, n, sink)?;
-            if !line(&mut reader, 2)?.is_empty() {
+            if !line(&mut reader, &mut [0; 2])?.is_empty() {
                 return Err(Error::Protocol);
             }
             if n == 0 {

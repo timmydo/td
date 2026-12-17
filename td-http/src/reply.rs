@@ -127,10 +127,75 @@ impl Head {
         }
     }
 }
+/// Consume at most one CRLF line, including its delimiter in the budget.
+pub fn line_part(
+    storage: &mut [u8],
+    used: &mut usize,
+    input: &[u8],
+) -> Result<(usize, Option<usize>), Error> {
+    let end = input
+        .iter()
+        .position(|&b| b == b'\n')
+        .and_then(|n| n.checked_add(1));
+    let n = end.unwrap_or(input.len());
+    let total = used.checked_add(n).ok_or(Error::Capacity)?;
+    storage
+        .get_mut(*used..total)
+        .ok_or(Error::Capacity)?
+        .copy_from_slice(input.get(..n).ok_or(Error::Protocol)?);
+    *used = total;
+    if end.is_none() {
+        return Ok((n, None));
+    }
+    let line = storage
+        .get(..total)
+        .and_then(|s| s.strip_suffix(b"\r\n"))
+        .ok_or(Error::Protocol)?;
+    Ok((n, Some(line.len())))
+}
+
+pub fn chunk_length(bytes: &[u8]) -> Result<usize, Error> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return Err(Error::Protocol);
+    }
+    usize::from_str_radix(
+        core::str::from_utf8(bytes).map_err(|_| Error::Protocol)?,
+        16,
+    )
+    .map_err(|_| Error::Capacity)
+}
+
+pub const MAX_IDLE: core::time::Duration = core::time::Duration::from_secs(4);
+pub fn eligible(requests: u8, before_deadline: bool, idle: core::time::Duration) -> bool {
+    requests < 32 && before_deadline && idle < MAX_IDLE
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounded_lines_leave_the_pipeline_tail() {
+        let mut buf = [0; 4];
+        let mut used = 0;
+        assert_eq!(line_part(&mut buf, &mut used, b"fF\r"), Ok((3, None)));
+        assert_eq!(line_part(&mut buf, &mut used, b"\nnext"), Ok((1, Some(2))));
+        assert_eq!(chunk_length(b"fF"), Ok(255));
+        assert_eq!(chunk_length(b"+1"), Err(Error::Protocol));
+        assert_eq!(
+            line_part(&mut buf, &mut 0, b"fff\r\n"),
+            Err(Error::Capacity)
+        );
+        assert_eq!(line_part(&mut buf, &mut 0, b"f\n"), Err(Error::Protocol));
+    }
+    #[test]
+    fn every_connection_cap_is_exclusive() {
+        use core::time::Duration as D;
+        assert!(eligible(31, true, D::ZERO));
+        assert!(!eligible(32, true, D::ZERO));
+        assert!(!eligible(1, true, MAX_IDLE));
+        assert!(!eligible(1, false, D::ZERO));
+    }
     #[test]
     fn keep_alive_cannot_restore_reuse_or_make_eof_explicit() {
         let mut h = Head::parse(b"HTTP/1.1 200 OK").unwrap();

@@ -4,8 +4,8 @@ use super::*;
 #[path = "../../td-transport/tests/support/tls_test.rs"]
 mod tls_test;
 
-const MAX_REQUESTS: u8 = 32;
-const MAX_IDLE: Duration = Duration::from_secs(4);
+#[cfg(test)]
+use crate::reply::MAX_IDLE;
 
 struct Retained {
     transport: Connection,
@@ -15,9 +15,11 @@ struct Retained {
 }
 impl Retained {
     fn eligible(&self, now: Instant) -> bool {
-        self.requests < MAX_REQUESTS
-            && now < self.deadline
-            && now.saturating_duration_since(self.completed) < MAX_IDLE
+        crate::reply::eligible(
+            self.requests,
+            now < self.deadline,
+            now.saturating_duration_since(self.completed),
+        )
     }
 }
 
@@ -150,11 +152,15 @@ mod tests {
                             transport: &mut tls,
                             deadline,
                         });
-                        assert_eq!(line(&mut reader, MAX_HEAD).unwrap(), b"GET /mail HTTP/1.1");
+                        let mut storage = [0; MAX_HEAD];
+                        assert_eq!(
+                            line(&mut reader, &mut storage).unwrap(),
+                            b"GET /mail HTTP/1.1"
+                        );
                         let mut keep = false;
                         let mut auth = false;
                         loop {
-                            let header = line(&mut reader, MAX_HEAD).unwrap();
+                            let header = line(&mut reader, &mut storage).unwrap();
                             if header.is_empty() {
                                 break;
                             }
