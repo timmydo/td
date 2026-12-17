@@ -126,6 +126,41 @@ impl<T: fmt::Display> fmt::Display for Row<'_, T> {
     }
 }
 
+pub trait DirectoryEntry {
+    fn key(&self) -> Key<'_>;
+    /// Render one allocation-free line within the name's row_bound, allowing for a separator.
+    fn row(&self) -> impl fmt::Display + '_;
+    fn ordinal(&self) -> usize;
+    fn set_ordinal(&mut self, position: usize);
+}
+
+pub fn arrange_in(
+    admission: &dyn td_alloc::Reservations,
+    entries: &mut [impl DirectoryEntry],
+    text: &mut td_std::string::String,
+    sort: Sort,
+    reverse: bool,
+) -> Result<(), td_alloc::Error> {
+    let capacity = entries
+        .iter()
+        .fold(0usize, |n, e| n.saturating_add(row_bound(e.key().name)));
+    td_alloc::reserve_string_in(admission, text, capacity.saturating_sub(text.len()))?;
+    // Keep equal rows in their current order without stable sort's scratch allocation.
+    for (i, entry) in entries.iter_mut().enumerate() {
+        entry.set_ordinal(i);
+    }
+    entries.sort_unstable_by(|a, b| {
+        compare(a.key(), b.key(), sort, reverse).then_with(|| a.ordinal().cmp(&b.ordinal()))
+    });
+    text.clear();
+    for entry in entries {
+        let sep = if text.is_empty() { "" } else { "\n" };
+        td_alloc::write_fmt_in(admission, text, format_args!("{sep}{}", entry.row()))
+            .map_err(|_| td_alloc::Error)?;
+    }
+    Ok(())
+}
+
 /// Upper bound including the newline. The fixed part covers two mark
 /// bytes, permissions, four decimal fields (20+10+10+20), six spaces,
 /// a 17-byte UTC date, a directory slash and the line separator.

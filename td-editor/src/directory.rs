@@ -20,9 +20,27 @@ pub(crate) struct Snapshot {
     parent_identity: (u64, u64),
 }
 
-use td_editor_model::directory::{compare, row_bound, Key, Row};
+use td_editor_model::directory::{arrange_in, DirectoryEntry, Key, Row};
 pub(crate) use td_editor_model::menu::Sort;
-impl Entry {
+impl DirectoryEntry for Entry {
+    fn ordinal(&self) -> usize {
+        self.ordinal
+    }
+    fn set_ordinal(&mut self, position: usize) {
+        self.ordinal = position;
+    }
+    fn row(&self) -> impl std::fmt::Display + '_ {
+        Row {
+            key: self.key(),
+            timestamp: timestamp(self.modified.0),
+            marked: self.delete,
+            mode: self.mode,
+            links: self.links,
+            uid: self.uid,
+            gid: self.gid,
+        }
+    }
+
     fn key(&self) -> Key<'_> {
         Key {
             name: self.name.as_bytes(),
@@ -35,6 +53,7 @@ impl Entry {
 
 #[derive(Clone)]
 struct Entry {
+    ordinal: usize,
     delete: bool,
     name: OsString,
     kind: char,
@@ -88,6 +107,7 @@ impl Snapshot {
             listing.admit(name).map_err(refuse)?;
             let kind = entry_kind(r.u32()?).ok_or_else(|| refuse("entry has an unknown kind"))?;
             entries.push(Entry {
+                ordinal: 0,
                 delete: false,
                 name: std::ffi::OsStr::from_bytes(name).to_os_string(),
                 kind,
@@ -202,30 +222,9 @@ impl Snapshot {
         reverse: bool,
     ) -> Result<(), td_alloc::Error> {
         // Reserve before changing the order that actions index by row.
-        let capacity = self.entries.iter().fold(0usize, |n, e| {
-            n.saturating_add(row_bound(e.name.as_bytes()))
-        });
-        let extra = capacity.saturating_sub(self.text.len());
-        td_alloc::reserve_string_in(admission, &mut self.text, extra)?;
+        arrange_in(admission, &mut self.entries, &mut self.text, sort, reverse)?;
         self.sort = sort;
         self.reverse = reverse;
-        self.entries
-            .sort_by(|a, b| compare(a.key(), b.key(), sort, reverse));
-        self.text.clear();
-        for entry in &self.entries {
-            let row = Row {
-                key: entry.key(),
-                timestamp: timestamp(entry.modified.0),
-                marked: entry.delete,
-                mode: entry.mode,
-                links: entry.links,
-                uid: entry.uid,
-                gid: entry.gid,
-            };
-            let sep = if self.text.is_empty() { "" } else { "\n" };
-            td_alloc::write_fmt_in(admission, &mut self.text, format_args!("{sep}{row}"))
-                .map_err(|_| td_alloc::Error)?;
-        }
         Ok(())
     }
 
@@ -290,6 +289,7 @@ pub(crate) fn read(path: &Path) -> Result<Option<Snapshot>, String> {
             .map_err(|e| format!("Cannot inspect directory entry: {e}"))?;
         let kind = metadata.file_type();
         entries.push(Entry {
+            ordinal: 0,
             delete: false,
             name,
             kind: if kind.is_dir() {
@@ -366,6 +366,7 @@ mod tests {
     fn metadata_rows_sort_without_parsing_names_and_keep_directories_first() {
         let stamp = crate::files::Stamp::read(&std::fs::metadata(file!()).unwrap());
         let entry = |name: &[u8], kind, size, modified| Entry {
+            ordinal: 0,
             delete: false,
             name: std::ffi::OsStr::from_bytes(name).to_owned(),
             kind,
@@ -391,6 +392,18 @@ mod tests {
                 entry(b"same", '-', 99, (0, 1)),
             ],
         };
+        let mut tied = snapshot.clone();
+        tied.entries = (0..256)
+            .map(|i| entry(if i % 3 == 0 { b"abc" } else { b"dup" }, '-', i, (0, 0)))
+            .collect();
+        tied.arrange(Sort::Size, false).unwrap();
+        let mut expected = tied.entries.clone();
+        expected.sort_by(|a, b| b.name.cmp(&a.name));
+        tied.arrange(Sort::Name, true).unwrap();
+        assert!(expected
+            .iter()
+            .map(|e| e.size)
+            .eq(tied.entries.iter().map(|e| e.size)));
         let mut refused = snapshot.clone();
         assert_eq!(
             refused.arrange_in(&td_alloc::Alloc::new(0), Sort::Size, true),
