@@ -420,7 +420,7 @@ mod tests {
             None,
             &AtomicBool::new(false),
             &root,
-            None,
+            &crate::document::Delivery::default(),
             None,
         )
         .unwrap()

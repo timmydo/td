@@ -221,7 +221,7 @@ impl Document {
             fonts,
             stopped,
             root,
-            None,
+            &Delivery::default(),
             None,
         )? {
             Ok(doc) => Some(doc),
@@ -269,12 +269,12 @@ impl Document {
         fonts: Option<&FontData>,
         stopped: &AtomicBool,
         root: &Budget,
-        name: Option<&str>,
+        delivery: &Delivery,
         room: Option<&mut Option<(Url, Vec<u8>)>>,
     ) -> Option<Result<Self, Gathered>> {
         let source = reading.2;
         let made = Self::read_reply(
-            url, status, reading, body, want, fonts, stopped, root, name, room,
+            url, status, reading, body, want, fonts, stopped, root, delivery, room,
         )?;
         match made {
             Ok(mut doc) => {
@@ -301,7 +301,7 @@ impl Document {
         fonts: Option<&FontData>,
         stopped: &AtomicBool,
         root: &Budget,
-        name: Option<&str>,
+        delivery: &Delivery,
         room: Option<&mut Option<(Url, Vec<u8>)>>,
     ) -> Option<Result<Self, Gathered>> {
         if body.is_empty() && !(200..300).contains(&status) {
@@ -316,6 +316,7 @@ impl Document {
             .map(|media| media.trim().to_ascii_lowercase())
             .unwrap_or_default();
         let kind = match media.as_str() {
+            _ if delivery.attachment => Kind::Other,
             "text/html" | "application/xhtml+xml" => Kind::Html,
             "" | "application/octet-stream" => sniff(&body),
             _ if media.starts_with("text/") => Kind::Text,
@@ -333,7 +334,7 @@ impl Document {
         };
         let size = body.len();
         // A picture or a reply td-web does not show has no source it reads.
-        if source && !matches!(kind, Kind::Html | Kind::Text) {
+        if source && !delivery.attachment && !matches!(kind, Kind::Html | Kind::Text) {
             return Some(Ok(Self::own(
                 Some(url),
                 status,
@@ -459,12 +460,18 @@ impl Document {
                 });
                 // Only what the server answered with success is offered
                 // for saving, and kept for it.
-                let held = ((200..300).contains(&status) && !body.is_empty()).then_some(body);
+                let held = ((200..300).contains(&status)
+                    && (delivery.attachment || !body.is_empty()))
+                .then_some(body);
                 // A PDF, by its declared type, the name it would be saved
                 // under and its first bytes (td-ui's `viewer`), is offered
                 // to td-pdf-view where one is beside td-web.
                 let pdf = held.as_ref().is_some_and(|body| {
-                    td_ui::viewer::is_pdf(content_type.unwrap_or(""), name, body)
+                    td_ui::viewer::is_pdf(
+                        content_type.unwrap_or(""),
+                        delivery.name.as_deref(),
+                        body,
+                    )
                 });
                 let viewer = pdf && td_ui::viewer::find().is_some();
                 let offer = match (viewer, held.is_some()) {
@@ -474,8 +481,13 @@ impl Document {
                     (false, true) => "Ctrl+S saves it in Downloads.\n\n",
                     (false, false) => "",
                 };
+                let summary = if delivery.attachment {
+                    "This is an attachment"
+                } else {
+                    "This is"
+                };
                 let said = format!(
-                    "This is {named}, {size} bytes.\n\n{offer}td-web shows HTML, text, PNG, \
+                    "{summary} {named}, {size} bytes.\n\n{offer}td-web shows HTML, text, PNG, \
                      JPEG, GIF, WebP and AVIF; Firefox opens the rest."
                 );
                 let held = match held {
@@ -567,6 +579,13 @@ impl ContentType {
     }
 }
 
+/// Whether to offer a save directly and the candidate name for PDF detection.
+#[derive(Default)]
+pub struct Delivery {
+    pub attachment: bool,
+    pub name: Option<String>,
+}
+
 /// A typed render request; its input body and URL retain their existing
 /// fetch/metadata limits. The content type is a budget-owned handoff copy.
 struct Reply {
@@ -582,9 +601,7 @@ struct Reply {
     want: Want,
     fonts: SharedFonts,
     stopped: Arc<AtomicBool>,
-    /// The name the reply would be saved under (its `content-disposition`,
-    /// else its URL's last segment), for whether it is a PDF.
-    name: Option<String>,
+    delivery: Delivery,
     /// A picture refused for room hands its reply back, once.
     ask: bool,
 }
@@ -957,7 +974,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
         want,
         fonts,
         stopped,
-        name,
+        delivery,
         ask,
     } = reply;
     let mut script = script;
@@ -979,7 +996,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
         fonts.as_ref().as_ref(),
         &stopped,
         memory,
-        name.as_deref(),
+        &delivery,
         ask.then_some(&mut room),
     );
     if stopped.load(Ordering::SeqCst) {
@@ -1003,7 +1020,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
             want,
             fonts,
             stopped,
-            name,
+            delivery,
             ask: false,
         })),
         (None, None) => None,
@@ -1392,7 +1409,19 @@ impl Renderer {
         stopped: &Arc<AtomicBool>,
     ) -> Option<Result<Made, Retry>> {
         let reply = (content_type, None, false, None);
-        self.navigated_as(handoff, url, status, reply, body, want, name, stopped)
+        self.navigated_as(
+            handoff,
+            url,
+            status,
+            reply,
+            body,
+            want,
+            Delivery {
+                attachment: false,
+                name,
+            },
+            stopped,
+        )
     }
 
     /// The reply made into a document for `want` on the render thread,
@@ -1417,7 +1446,7 @@ impl Renderer {
         ),
         body: Vec<u8>,
         want: Want,
-        name: Option<String>,
+        delivery: Delivery,
         stopped: &Arc<AtomicBool>,
     ) -> Option<Result<Made, Retry>> {
         if stopped.load(Ordering::SeqCst) {
@@ -1438,7 +1467,7 @@ impl Renderer {
                 body,
                 want,
                 fonts: self.0.fonts.try_clone()?,
-                name,
+                delivery,
                 stopped: Arc::clone(stopped),
                 ask: true,
             };
@@ -1815,7 +1844,10 @@ pub(crate) mod tests {
             None,
             &AtomicBool::new(false),
             &root,
-            name,
+            &Delivery {
+                attachment: false,
+                name: name.map(str::to_owned),
+            },
             None,
         );
         match made.unwrap() {

@@ -1219,9 +1219,16 @@ fn arrive(
         let want = layout_for(&url);
         let reading = (Some("text/html; charset=utf-8"), None, sheets.source, None);
         let budget = renderer.budget();
-        return match renderer
-            .navigated_as(budget, url, status, reading, body, want, None, stopped)?
-        {
+        return match renderer.navigated_as(
+            budget,
+            url,
+            status,
+            reading,
+            body,
+            want,
+            document::Delivery::default(),
+            stopped,
+        )? {
             Ok(Made::Document(doc)) => Some((doc, fragment)),
             // Not reached: markup td-web wrote or holds, which names no
             // sheet to fetch and is no picture to make room for.
@@ -1263,9 +1270,19 @@ fn arrive(
             } else {
                 None
             });
+            // A later attachment header must not be masked by an earlier
+            // inline one. Decide before granting any code execution.
+            let attachment = loaded.reply.headers.iter().position(|(name, value)| {
+                name == "content-disposition"
+                    && value
+                        .split(';')
+                        .next()
+                        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
+            });
             let script = sheets
                 .script
                 .take()
+                .filter(|_| attachment.is_none())
                 .and_then(|permit| permit.admit(&loaded.url, &loaded.reply, renderer.budget()))
                 .map(|mut grant| {
                     // Keep resubmission tied to the original entry, including
@@ -1277,11 +1294,14 @@ fn arrive(
                 });
             let content_type = loaded.reply.header("content-type").map(str::to_string);
             // Moved out, not copied: it names a saved file.
-            let disposition = loaded
-                .reply
-                .headers
-                .iter()
-                .position(|(name, _)| name == "content-disposition")
+            let disposition = attachment
+                .or_else(|| {
+                    loaded
+                        .reply
+                        .headers
+                        .iter()
+                        .position(|(name, _)| name == "content-disposition")
+                })
                 .map(|at| loaded.reply.headers.swap_remove(at).1);
             // The name it would be saved under, for whether a reply served
             // as `application/octet-stream` is a PDF: no other type needs it.
@@ -1307,7 +1327,10 @@ fn arrive(
                 ),
                 loaded.reply.body,
                 want,
-                name,
+                document::Delivery {
+                    attachment: attachment.is_some(),
+                    name,
+                },
                 stopped,
             )?;
             let mut doc = match made {

@@ -438,7 +438,7 @@ fn a_terminated_module_graph_discards_the_queue_and_falls_back_to_markup() {
             (Some("text/html"), None, false, Some(grant)),
             markup.to_vec(),
             app.want(),
-            None,
+            document::Delivery::default(),
             &stopped,
         )
         .unwrap()

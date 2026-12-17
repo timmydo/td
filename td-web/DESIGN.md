@@ -594,6 +594,10 @@ is text or binary"), text:
   is retried only after a resize or navigation. This covers picture decoding and fitting,
   not all allocations in fetching, navigation, fonts or window management;
   those remain separate migration work.
+- A navigation with a `Content-Disposition` of `attachment` offers
+  the body for saving, including HTML, text and pictures. The browser
+  skips page decoding, scripts and resource loads even if another
+  disposition header said `inline`. Saving still needs a user action.
 - Anything else is not shown: the page names the type and size and
   says that Firefox opens it, and, when the server answered `2xx`, that
   `Ctrl+S` saves it, its body kept for that (below, "Saving"). A reply
@@ -1945,8 +1949,9 @@ person chose for the page if they did, an answer that is neither
 markup nor text, one with nothing to show and a fetch that fails each
 saying so, a source still. `Ctrl+S` in a source's tab saves the page,
 as on the page: fetched again by GET when the server answered it with
-success (Documents, "Saving"), refused under any other status. A
-source is no visit of its page: neither shown from the page held nor
+success (Documents, "Saving"), refused under any other status. An
+attachment on reload instead offers the retained reply for saving
+without a second request. A source is no visit of its page: neither shown from the page held nor
 fetched again is it recorded in the history (State, "History"). `Ctrl+D`
 in a source's tab keeps or lets go the bookmark of its page's URL, as
 on the page, but a source has no title, so a bookmark it makes is
@@ -6335,8 +6340,7 @@ order; each is its own design amendment when it starts:
   save's worker, with progress in the status row and `Escape` or a key
   of its own to stop it, the partial file then removed as a failed
   write's is (§5).
-- **More of saving**: a `content-disposition` of `attachment` on a type
-  td-web shows offered for saving rather than shown; a name and place
+- **More of saving**: a name and place
   chosen through td-portal's FileChooser, which today admits Firefox
   alone; saving the page as shown (its text) beside its source.
 - **Evidence in the image.** A boot oracle that grants `web` a writable

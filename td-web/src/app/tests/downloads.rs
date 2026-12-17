@@ -1,6 +1,96 @@
 use super::*;
 
 #[test]
+fn html_attachments_are_offered_for_saving_without_running_or_refetching_them() {
+    let temp = home();
+    let markup = b"<title>Should not open</title><script src='/script.js'></script>";
+    let table = Arc::new(
+        Table::default()
+            .reply(
+                "https://example.org/file",
+                200,
+                &[
+                    ("content-type", "text/html"),
+                    ("content-disposition", "inline"),
+                    ("content-disposition", "AtTaChMeNt ; filename=test.html"),
+                ],
+                markup,
+            )
+            .reply(
+                "https://example.org/empty",
+                200,
+                &[
+                    ("content-type", "text/plain"),
+                    ("content-disposition", "attachment"),
+                ],
+                b"",
+            )
+            .reply(
+                "https://example.org/inline",
+                200,
+                &[
+                    ("content-type", "text/plain"),
+                    ("content-disposition", "inline; filename=attachment"),
+                ],
+                b"inline",
+            ),
+    );
+    let mut a = app_over(table.clone());
+    a.script = true;
+    a.home = Some(temp.to_path_buf());
+    typed(&mut a, "example.org/file");
+    assert!(a.current.doc.holds());
+    assert!(a.current.doc.script.is_none());
+    assert!(framed_text(&mut a).contains("attachment"));
+    key(&mut a, "C-s");
+    assert!(save_done(&mut a).contains("test.html"));
+    assert_eq!(
+        std::fs::read(temp.join("Downloads/test.html")).unwrap(),
+        markup
+    );
+    assert_eq!(table.urls(), ["https://example.org/file"]);
+    typed(&mut a, "example.org/empty");
+    assert!(a.current.doc.holds());
+    key(&mut a, "C-s");
+    assert!(save_done(&mut a).contains("saved 0 bytes"));
+    typed(&mut a, "example.org/inline");
+    assert!(!a.current.doc.holds());
+    idle(&a);
+}
+
+#[test]
+fn a_source_reload_can_receive_a_one_time_attachment() {
+    let temp = home();
+    let mut a = app(latin_page());
+    a.home = Some(temp.to_path_buf());
+    typed(&mut a, "example.org");
+    key(&mut a, "C-u");
+    settle(&mut a);
+    assert!(a.current.doc.source);
+    let table = Arc::new(Table::default().reply(
+        "https://example.org/",
+        200,
+        &[
+            ("content-type", "text/html"),
+            ("content-disposition", "attachment; filename=once.html"),
+        ],
+        b"single",
+    ));
+    a.fetcher = table.clone();
+    key(&mut a, "C-r");
+    settle(&mut a);
+    assert!(a.current.doc.holds());
+    key(&mut a, "C-s");
+    assert!(save_done(&mut a).contains("once.html"));
+    assert_eq!(
+        std::fs::read(temp.join("Downloads/once.html")).unwrap(),
+        b"single"
+    );
+    assert_eq!(table.urls(), ["https://example.org/"]);
+    idle(&a);
+}
+
+#[test]
 fn downloads_cancel_only_the_fetch_and_keep_results_until_cleared() {
     let temp = home();
     let (gate, release) = gate(downloads_site(), &["https://example.org/notes.txt"]);
