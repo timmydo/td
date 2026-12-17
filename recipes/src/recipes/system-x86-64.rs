@@ -5960,6 +5960,7 @@ fn collect_root_steps(
         "/run",
         "/etc",
         "/bin",
+        "/lib",
         "/mnt",
         "/var",
         "/td",
@@ -5969,6 +5970,9 @@ fn collect_root_steps(
             path: format!("{{root}}/real-root{d}"),
         })?;
     }
+    add(Step::MkDir {
+        path: format!("{{root}}/real-root/{}", selector_template_dir()),
+    })?;
     for (link, target) in [("/home", "var/home"), ("/root", "var/root")] {
         add(Step::Symlink {
             target: target.into(),
@@ -6380,9 +6384,6 @@ fn collect_root_steps(
             from: "{in:device-firmware}".into(),
             dest: "{root}/real-root{in:device-firmware}".into(),
         })?;
-        add(Step::MkDir {
-            path: "{root}/real-root/lib".into(),
-        })?;
         add(Step::Symlink {
             target: format!("{{in:device-firmware}}/{}", super::device_firmware::DIR),
             link: "{root}/real-root/lib/firmware".into(),
@@ -6422,6 +6423,9 @@ fn collect_root_steps(
     add(Step::MkDir {
         path: "{root}/real-root{in:td-btrfs}".into(),
     })?;
+    add(Step::MkDir {
+        path: "{root}/real-root{in:td-btrfs}/lib".into(),
+    })?;
     for child in ["bin", "lib/debug"] {
         add(Step::CopyTree {
             from: format!("{{in:td-btrfs}}/{child}"),
@@ -6443,6 +6447,9 @@ fn collect_root_steps(
     // staying here.
     add(Step::MkDir {
         path: "{root}/real-root{in:td-luks}".into(),
+    })?;
+    add(Step::MkDir {
+        path: "{root}/real-root{in:td-luks}/lib".into(),
     })?;
     for child in ["bin", "lib/debug"] {
         add(Step::CopyTree {
@@ -7558,7 +7565,25 @@ fn try_system_recipe(admission: &allocation::Alloc, sys: &SystemDef) -> Result<R
     } else {
         server_absent_bin_sweep(admission, &steps)?
     };
+    // MkDir inherits the builder's umask. Normalize only the image
+    // skeleton, leaving the modes of package contents and state alone.
+    const ROOT: &str = "{root}/real-root";
+    let mut argv = Vec::new();
+    for arg in ["{in:td-util}/bin/td-util", "chmod", "0755", ROOT]
+        .into_iter()
+        .chain(steps.iter().filter_map(|step| match step {
+            Step::MkDir { path } if path.starts_with(ROOT) => Some(path.as_str()),
+            _ => None,
+        }))
+    {
+        allocation::push_in(admission, &mut argv, allocation::string_in(admission, arg)?)?;
+    }
     let mut add = |step| allocation::push_in(admission, &mut steps, step);
+    add(Step::Run {
+        dir: allocation::string_in(admission, "{out}")?,
+        argv,
+        env: Vec::new(),
+    })?;
     // Both profiles reserve the primary session's principals; the elevation
     // and bus tables are the desktop's alone.
     let mut read_only_tables = format!(" '{{root}}/real-root{PRINCIPALS_PATH}'");
@@ -7572,19 +7597,15 @@ fn try_system_recipe(admission: &allocation::Alloc, sys: &SystemDef) -> Result<R
         )
         .map_err(|_| RootError::Storage)?;
     }
-    add(
-        Step::run(
-            "{out}",
-            &[
-                POST_RUST_SH,
-                "-c",
-                &format!(
-                    "chmod 0755 '{{root}}/real-root' && chmod 0444 '{TERMINFO_ENTRY}'{read_only_tables}"
-                ),
-            ],
-        )
-        .env("PATH", "{tools}"),
-    )?;
+    add(Step::run(
+        "{out}",
+        &[
+            POST_RUST_SH,
+            "-c",
+            &format!("chmod 0444 '{TERMINFO_ENTRY}'{read_only_tables}"),
+        ],
+    )
+    .env("PATH", "{tools}"))?;
 
     // A desktop must declare its applications, each it ships in the image
     // with a carried ledger row (td-authd allocates a Flathub one's at
@@ -7670,9 +7691,6 @@ fn try_system_recipe(admission: &allocation::Alloc, sys: &SystemDef) -> Result<R
     })?;
     // The live installer's selector template, inside the image live-root
     // hashes rather than on the medium's unauthenticated ESP.
-    add(Step::MkDir {
-        path: format!("{{root}}/real-root/{}", selector_template_dir()),
-    })?;
     add(Step::CopyFiles {
         files: vec!["{root}/selector-initramfs.cpio".into()],
         dest: format!("{{root}}/real-root/{}", selector_template_dir()),
@@ -7893,6 +7911,49 @@ mod tests {
     fn the_system_secret_guest_names_the_mail_account() {
         assert!(include_str!("../../../td-secret/src/system_vm.rs")
             .contains(&format!("const MAIL_ACCOUNT: &str = \"tda{MAIL_UID}\";")));
+    }
+
+    #[test]
+    fn root_skeleton_modes_are_independent_of_the_builders_umask() {
+        const ROOT: &str = "{root}/real-root";
+        for sys in [&SYSTEM, &SERVER, &FORGE] {
+            let steps = system_recipe(&TEST_ALLOC, sys).steps.unwrap();
+            let mut expected = vec![ROOT];
+            let mut normalized = false;
+            for step in &steps {
+                match step {
+                    Step::MkDir { path } if path.starts_with(ROOT) => {
+                        assert!(!normalized);
+                        expected.push(path);
+                    }
+                    Step::Run { argv, .. }
+                        if argv.starts_with(&[
+                            "{in:td-util}/bin/td-util".to_owned(),
+                            "chmod".to_owned(),
+                            "0755".to_owned(),
+                        ]) =>
+                    {
+                        assert!(argv.iter().skip(3).eq(expected.iter().copied()));
+                        normalized = true;
+                    }
+                    Step::PackErofs { .. } => assert!(normalized),
+                    _ => {}
+                }
+            }
+            assert!(normalized);
+            for dir in [
+                "/bin",
+                "/etc",
+                "/lib",
+                "/lib/td-boot",
+                "/td",
+                "/td/store",
+                "{in:td-btrfs}/lib",
+                "{in:td-luks}/lib",
+            ] {
+                assert!(expected.contains(&format!("{ROOT}{dir}").as_str()));
+            }
+        }
     }
 
     #[test]
@@ -15712,8 +15773,8 @@ mod tests {
             .iter()
             .position(|step| {
                 matches!(step,
-                    Step::Run { argv, .. } if argv.iter().any(|arg|
-                        arg.contains("chmod 0755 '{root}/real-root'"))
+                    Step::Run { argv, .. } if argv.iter().take(4).map(String::as_str).eq(
+                        ["{in:td-util}/bin/td-util", "chmod", "0755", "{root}/real-root"])
                 )
             })
             .unwrap();
