@@ -24,7 +24,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use crate::ast::{AndOr, Cmd, List, Redir, RedirKind, Sep, Stage, Word};
+use crate::ast::{plan_redirection, AndOr, Cmd, List, Plan, PlanError, Redir, Sep, Stage, STDOUT};
 use crate::exec::{
     self, Shell, Sig, EACCES, EEXIST, ELOOP, ENAMETOOLONG, ENOENT, ENOEXEC, ENOTDIR, R,
 };
@@ -420,16 +420,7 @@ impl OpenKind {
     }
 }
 
-/// The two descriptors `>&word` writes, named because the rule turns on WHICH
-/// one is redirected rather than on the direction. See `classify_dup`.
-const STDOUT: u32 = 1;
 const STDERR: u32 = 2;
-
-/// The largest descriptor number a `>&n` target may name. ash parses the digits
-/// with `bb_strtou` into an `int` and refuses a negative result (ash.c:12017), so
-/// the boundary is `INT_MAX` and not the width of whatever td-sh parses into --
-/// measured: `>&2147483647` is a dup that fails, `>&2147483648` is fatal.
-const MAX_FD: u32 = i32::MAX as u32;
 
 /// ash's `raise_error_syntax("bad fd number")` (ash.c:12026): a digit string that
 /// cannot be a descriptor. Fatal, so it is `Sig::Abort` rather than a status --
@@ -556,16 +547,6 @@ pub fn restore_redirs(sh: &mut Shell, saved: Saved) {
     }
 }
 
-fn default_fd(r: &Redir) -> u32 {
-    if let Some(fd) = r.fd {
-        return fd;
-    }
-    match &r.kind {
-        RedirKind::In | RedirKind::DupIn | RedirKind::Here(_) | RedirKind::ReadWrite => 0,
-        _ => 1,
-    }
-}
-
 /// What a redirection installs on its descriptor.
 enum Opened {
     To(Fd),
@@ -579,34 +560,6 @@ enum Opened {
     ToBoth(Fd),
 }
 
-/// One redirection with everything decided that can be decided before any
-/// descriptor moves — ash's `expredir` product (ash.c:9621), which settles the
-/// WHOLE list and only then lets `redirect` open anything.
-///
-/// A here-document is deliberately not part of it: `expredir`'s switch has no
-/// `NHERE`/`NXHERE` arm, so the body expands at `openhere` time and keeps its
-/// place among the opens.
-enum Plan<'a> {
-    Here(&'a Word),
-    Read(String),
-    /// `>`, which `set -C` protects -- as it does `BothFile`, the other kind
-    /// that truncates.
-    Write(String),
-    /// `>|`, the spelling that overrides it.
-    Clobber(String),
-    Append(String),
-    ReadWrite(String),
-    /// `>&-`
-    Close,
-    /// `n>&n`
-    Same,
-    /// `>&n`. Whether `n` is OPEN is not asked here: a failed dup is
-    /// `redirect`-time in ash, which is why `: >victim 2>&7` truncates there too.
-    From(u32),
-    /// `>&word` on fd 1: the target is a FILE and both streams go to it.
-    BothFile(String),
-}
-
 /// Phase 1. Expands every target that HAS one exactly once, in list order, and
 /// classifies the dup ones — so a fatal error is raised before the first open
 /// rather than after some of them, and its diagnostic goes to the stderr the
@@ -614,45 +567,27 @@ enum Plan<'a> {
 /// already applied. Each plan carries the descriptor it is for, so phase 2 pairs
 /// them structurally rather than by position.
 fn plan_redirs<'a>(sh: &mut Shell, redirs: &'a [Redir]) -> R<Vec<(u32, Plan<'a>)>> {
-    let mut plans = Vec::with_capacity(redirs.len());
+    let mut plans =
+        crate::allocation::with_capacity_in(&sh.allowance, redirs.len()).map_err(exec::oom)?;
     for r in redirs {
-        let dest = default_fd(r);
-        let plan = match &r.kind {
-            RedirKind::Here(body) => Plan::Here(body),
-            RedirKind::DupIn | RedirKind::DupOut => {
-                let target = exec::redir_target(sh, r)?;
-                // `>&-` closes only spelled BARE. ash tests the lone dash in the
-                // PARSER, on the unexpanded word (`LONE_DASH`, ash.c:12012), and
-                // a word needing expansion never reaches that test -- so `>&'-'`
-                // and `>&$dash` are ordinary non-digit targets, a file on fd 1
-                // and an error anywhere else. `plain` is that same "one unquoted
-                // literal".
-                let closes = r.word.plain() == Some("-");
-                classify_dup(sh, dest, target, closes)?
+        let planned = match plan_redirection(r, || exec::redir_target(sh, r)) {
+            Ok(plan) => plan,
+            Err(PlanError::Expansion(error)) => return Err(error),
+            Err(PlanError::BadNumber) => {
+                let _ = exec::diag(sh, "syntax error: bad fd number");
+                return Err(Sig::Abort(BAD_FD_NUMBER));
             }
-            // `&>file` is NOT `>&file`, and the difference is the fd. ash
-            // lexes `&>` straight to NTO2 (ash.c:12815) and reapplies the digit
-            // prefix, so `2&>f` is NTO2 on fd 2; `>&file` is NTOFD promoted to
-            // NTO2 at `expredir`, and it is that promotion that raises for a
-            // prefix other than 1 (ash.c:9663). Whether stderr follows is then
-            // the DESTINATION's question at redirect time (ash.c:5893), so on
-            // any other fd this is an ordinary truncating write -- measured:
-            // `2&>out` puts stderr alone in the file where `2>&out` is fatal.
-            RedirKind::OutBoth => {
-                let target = exec::redir_target(sh, r)?;
-                if dest == STDOUT {
-                    Plan::BothFile(target)
-                } else {
-                    Plan::Write(target)
-                }
+            Err(PlanError::Ambiguous(target)) => {
+                let message = crate::allocation::format_in(
+                    &sh.allowance,
+                    format_args!("{target}: ambiguous redirect"),
+                )
+                .map_err(|_| Sig::Allocation)?;
+                let _ = exec::diag(sh, &message);
+                return Err(Sig::Abort(FATAL_REDIR_ERROR));
             }
-            RedirKind::In => Plan::Read(exec::redir_target(sh, r)?),
-            RedirKind::Out => Plan::Write(exec::redir_target(sh, r)?),
-            RedirKind::Clobber => Plan::Clobber(exec::redir_target(sh, r)?),
-            RedirKind::Append => Plan::Append(exec::redir_target(sh, r)?),
-            RedirKind::ReadWrite => Plan::ReadWrite(exec::redir_target(sh, r)?),
         };
-        plans.push((dest, plan));
+        crate::allocation::push_in(&sh.allowance, &mut plans, planned).map_err(exec::oom)?;
     }
     Ok(plans)
 }
@@ -778,48 +713,6 @@ fn to_both(opened: Opened) -> Opened {
         // through rather than asserted, since the crate does not panic.
         other => other,
     }
-}
-
-/// `>&2`, `<&0`, `>&-` (close), for the redirection whose own descriptor is
-/// `dest`. A numeric target dups that descriptor; a BARE `-` closes, which is
-/// `closes` -- the caller decides it from the unexpanded word. Both fatal
-/// spellings are raised HERE, in phase 1, which is where ash raises them.
-fn classify_dup(sh: &mut Shell, dest: u32, target: String, closes: bool) -> R<Plan<'static>> {
-    if closes {
-        return Ok(Plan::Close);
-    }
-    // ash classifies on ALL-DIGITS FIRST (`isdigit_str`, ash.c:560) and only then
-    // asks what the digits mean, so a digit string is a descriptor spelling
-    // whatever its length: one too large to BE a descriptor is fatal rather than
-    // a filename, and the empty string satisfies that predicate too and takes the
-    // same arm. Digits also exclude the leading `+` that `u32::from_str` accepts,
-    // which the self-dup below would turn from a wrong descriptor into a SILENT
-    // one: `3>&+3` would read as `3>&3` and succeed on a closed fd 3.
-    if target.bytes().all(|b| b.is_ascii_digit()) {
-        let Some(n) = target.parse::<u32>().ok().filter(|n| *n <= MAX_FD) else {
-            let _ = exec::diag(sh, "syntax error: bad fd number");
-            return Err(Sig::Abort(BAD_FD_NUMBER));
-        };
-        return Ok(if n == dest { Plan::Same } else { Plan::From(n) });
-    }
-    // Not a descriptor. On fd 1 that is not an error but busybox ash's
-    // `BASH_REDIR_OUTPUT`, which td's defconfig enables for the same reason
-    // `[[` is available: the word names a FILE, and both stdout and stderr
-    // are pointed at it -- bash's `&>` under another spelling. The gate is
-    // the DESTINATION and not the direction, measured: `1<&f` does exactly
-    // what `1>&f` does, while `0<&f`, `<&f` and `2>&f` are all errors.
-    //
-    // It truncates, so `set -C` guards it as it guards `>` -- in `open_planned`,
-    // since that is an open. There is no `>|` spelling of this operator to
-    // override with, so the check there is unconditional.
-    if dest == STDOUT {
-        return Ok(Plan::BothFile(target));
-    }
-    // Not a descriptor and not on fd 1, so there is nothing it can name: ash
-    // raises this from `expredir`, before `redirectsafe` and before any
-    // redirection is applied, so it is fatal rather than a status.
-    let _ = exec::diag(sh, &format!("{target}: ambiguous redirect"));
-    Err(Sig::Abort(FATAL_REDIR_ERROR))
 }
 
 /// The one place a failed redirection is reported, so the verb and the word are
@@ -2841,6 +2734,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn planning_refusal_never_opens_an_earlier_target() {
+        use crate::ast::{Redir, RedirKind, Seg, Word};
+        let dir = td_fs::TempDir::new("td-sh-plan").unwrap();
+        let path = dir.join("out");
+        for ambiguous in [false, true] {
+            let redirs = [
+                Redir {
+                    fd: None,
+                    kind: RedirKind::Out,
+                    word: Word(vec![Seg::Lit(path.to_str().unwrap().into())]),
+                },
+                Redir {
+                    fd: Some(2),
+                    kind: RedirKind::DupOut,
+                    word: Word(vec![Seg::Lit(if ambiguous { "word" } else { "1" }.into())]),
+                },
+            ];
+            let mut sh = exec::Shell::new_for_test();
+            sh.fds.set(2, super::Fd::Null);
+            let mut run = |allowance| {
+                std::fs::write(&path, b"keep").unwrap();
+                sh.allowance = allowance;
+                match super::apply_redirs(&mut sh, &redirs) {
+                    Err(exec::Sig::Allocation) => {
+                        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+                        false
+                    }
+                    Err(exec::Sig::Abort(super::FATAL_REDIR_ERROR)) if ambiguous => {
+                        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+                        true
+                    }
+                    Ok(super::RedirOutcome::Applied(saved)) if !ambiguous => {
+                        super::restore_redirs(&mut sh, saved);
+                        assert!(std::fs::read(&path).unwrap().is_empty());
+                        true
+                    }
+                    _ => panic!("unexpected redirection result"),
+                }
+            };
+            let success = (0..128).position(|n| {
+                run(exec::ShellAllowance(Some(std::sync::Arc::new(
+                    crate::allocation::Alloc::new(n),
+                ))))
+            });
+            assert!(matches!(success, Some(1..)));
+            assert!(run(exec::ShellAllowance::default()));
+        }
+    }
     #[test]
     fn jobs_substitutions_and_exit_traps_refuse_partial_capture() {
         let tools = externals();

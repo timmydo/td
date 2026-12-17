@@ -863,6 +863,142 @@ pub fn assignment_literal(
     result
 }
 
+pub const STDOUT: u32 = 1;
+/// The largest descriptor number a `>&n` target may name. ash parses the digits
+/// with `bb_strtou` into an `int` and refuses a negative result (ash.c:12017), so
+/// the boundary is `INT_MAX` and not the width of whatever td-sh parses into --
+/// measured: `>&2147483647` is a dup that fails, `>&2147483648` is fatal.
+const MAX_FD: u32 = i32::MAX as u32;
+
+fn default_fd(r: &Redir) -> u32 {
+    if let Some(fd) = r.fd {
+        return fd;
+    }
+    match &r.kind {
+        RedirKind::In | RedirKind::DupIn | RedirKind::Here(_) | RedirKind::ReadWrite => 0,
+        _ => 1,
+    }
+}
+
+/// One redirection with everything decided that can be decided before any
+/// descriptor moves — ash's `expredir` product (ash.c:9621), which settles the
+/// WHOLE list and only then lets `redirect` open anything.
+///
+/// A here-document is deliberately not part of it: `expredir`'s switch has no
+/// `NHERE`/`NXHERE` arm, so the body expands at `openhere` time and keeps its
+/// place among the opens.
+pub enum Plan<'a> {
+    Here(&'a Word),
+    Read(String),
+    /// `>`, which `set -C` protects -- as it does `BothFile`, the other kind
+    /// that truncates.
+    Write(String),
+    /// `>|`, the spelling that overrides it.
+    Clobber(String),
+    Append(String),
+    ReadWrite(String),
+    /// `>&-`
+    Close,
+    /// `n>&n`
+    Same,
+    /// `>&n`. Whether `n` is OPEN is not asked here: a failed dup is
+    /// `redirect`-time in ash, which is why `: >victim 2>&7` truncates there too.
+    From(u32),
+    /// `>&word` on fd 1: the target is a FILE and both streams go to it.
+    BothFile(String),
+}
+
+pub enum PlanError<E> {
+    Expansion(E),
+    BadNumber,
+    Ambiguous(String),
+}
+
+/// Expand targets once, leaving here-document evaluation to the open phase.
+pub fn plan_redirection<E>(
+    r: &Redir,
+    expand: impl FnOnce() -> Result<String, E>,
+) -> Result<(u32, Plan<'_>), PlanError<E>> {
+    let dest = default_fd(r);
+    let plan = match &r.kind {
+        RedirKind::Here(body) => Plan::Here(body),
+        RedirKind::DupIn | RedirKind::DupOut => {
+            let target = expand().map_err(PlanError::Expansion)?;
+            // `>&-` closes only spelled BARE. ash tests the lone dash in the
+            // PARSER, on the unexpanded word (`LONE_DASH`, ash.c:12012), and
+            // a word needing expansion never reaches that test -- so `>&'-'`
+            // and `>&$dash` are ordinary non-digit targets, a file on fd 1
+            // and an error anywhere else. `plain` is that same "one unquoted
+            // literal".
+            let closes = r.word.plain() == Some("-");
+            classify_dup(dest, target, closes)?
+        }
+        // `&>file` is NOT `>&file`, and the difference is the fd. ash
+        // lexes `&>` straight to NTO2 (ash.c:12815) and reapplies the digit
+        // prefix, so `2&>f` is NTO2 on fd 2; `>&file` is NTOFD promoted to
+        // NTO2 at `expredir`, and it is that promotion that raises for a
+        // prefix other than 1 (ash.c:9663). Whether stderr follows is then
+        // the DESTINATION's question at redirect time (ash.c:5893), so on
+        // any other fd this is an ordinary truncating write -- measured:
+        // `2&>out` puts stderr alone in the file where `2>&out` is fatal.
+        RedirKind::OutBoth => {
+            let target = expand().map_err(PlanError::Expansion)?;
+            if dest == STDOUT {
+                Plan::BothFile(target)
+            } else {
+                Plan::Write(target)
+            }
+        }
+        RedirKind::In => Plan::Read(expand().map_err(PlanError::Expansion)?),
+        RedirKind::Out => Plan::Write(expand().map_err(PlanError::Expansion)?),
+        RedirKind::Clobber => Plan::Clobber(expand().map_err(PlanError::Expansion)?),
+        RedirKind::Append => Plan::Append(expand().map_err(PlanError::Expansion)?),
+        RedirKind::ReadWrite => Plan::ReadWrite(expand().map_err(PlanError::Expansion)?),
+    };
+
+    Ok((dest, plan))
+}
+
+/// `>&2`, `<&0`, `>&-` (close), for the redirection whose own descriptor is
+/// `dest`. A numeric target dups that descriptor; a BARE `-` closes, which is
+/// `closes` -- the caller decides it from the unexpanded word. Both fatal
+/// spellings are raised HERE, in phase 1, which is where ash raises them.
+fn classify_dup<E>(dest: u32, target: String, closes: bool) -> Result<Plan<'static>, PlanError<E>> {
+    if closes {
+        return Ok(Plan::Close);
+    }
+    // ash classifies on ALL-DIGITS FIRST (`isdigit_str`, ash.c:560) and only then
+    // asks what the digits mean, so a digit string is a descriptor spelling
+    // whatever its length: one too large to BE a descriptor is fatal rather than
+    // a filename, and the empty string satisfies that predicate too and takes the
+    // same arm. Digits also exclude the leading `+` that `u32::from_str` accepts,
+    // which the self-dup below would turn from a wrong descriptor into a SILENT
+    // one: `3>&+3` would read as `3>&3` and succeed on a closed fd 3.
+    if target.bytes().all(|b| b.is_ascii_digit()) {
+        let Some(n) = target.parse::<u32>().ok().filter(|n| *n <= MAX_FD) else {
+            return Err(PlanError::BadNumber);
+        };
+        return Ok(if n == dest { Plan::Same } else { Plan::From(n) });
+    }
+    // Not a descriptor. On fd 1 that is not an error but busybox ash's
+    // `BASH_REDIR_OUTPUT`, which td's defconfig enables for the same reason
+    // `[[` is available: the word names a FILE, and both stdout and stderr
+    // are pointed at it -- bash's `&>` under another spelling. The gate is
+    // the DESTINATION and not the direction, measured: `1<&f` does exactly
+    // what `1>&f` does, while `0<&f`, `<&f` and `2>&f` are all errors.
+    //
+    // It truncates, so `set -C` guards it as it guards `>` -- in `open_planned`,
+    // since that is an open. There is no `>|` spelling of this operator to
+    // override with, so the check there is unconditional.
+    if dest == STDOUT {
+        return Ok(Plan::BothFile(target));
+    }
+    // Not a descriptor and not on fd 1, so there is nothing it can name: ash
+    // raises this from `expredir`, before `redirectsafe` and before any
+    // redirection is applied, so it is fatal rather than a status.
+    Err(PlanError::Ambiguous(target))
+}
+
 /// Command classification shared by expansion, execution and completion.
 pub mod builtin {
     #[derive(Clone, Copy, Debug)]
@@ -1076,6 +1212,36 @@ mod operand_tests {
             CommandScan::Options.field("-v", || false),
             Some(Operands::default())
         );
+    }
+    #[test]
+    fn redirections_distinguish_literals_and_expanded_targets() {
+        let mut r = Redir {
+            fd: None,
+            kind: RedirKind::DupOut,
+            word: Word(vec![Seg::Quoted("-".into())]),
+        };
+        let plan = |r: &Redir, target: &str| {
+            matches!(
+                plan_redirection(r, || Ok::<_, ()>(target.into())),
+                Ok((1, Plan::BothFile(_)))
+            )
+        };
+        assert!(plan(&r, "-"));
+        assert!(plan(&r, "+1"));
+        assert!(matches!(
+            plan_redirection(&r, || Ok::<_, ()>("2147483648".into())),
+            Err(PlanError::BadNumber)
+        ));
+        r.word = Word(vec![Seg::Lit("-".into())]);
+        assert!(matches!(
+            plan_redirection(&r, || Ok::<_, ()>("-".into())),
+            Ok((1, Plan::Close))
+        ));
+        r.kind = RedirKind::Here(Word(vec![]));
+        assert!(matches!(
+            plan_redirection(&r, || Err(())),
+            Ok((0, Plan::Here(_)))
+        ));
     }
     #[test]
     fn only_bare_names_and_command_path_flags_are_special() {
