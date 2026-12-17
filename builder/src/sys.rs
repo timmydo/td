@@ -72,6 +72,50 @@ const IFF_UP: u16 = 0x1;
 /// `try_reflink` then falls back to a byte copy, so a wrong value degrades, never corrupts.
 const FICLONE: usize = 0x4004_9409;
 
+// _IOWR(0x94, 20, struct btrfs_ioctl_space_args) encodes only the header.
+const BTRFS_IOC_SPACE_INFO: usize = 0xc010_9414;
+const SPACE_SLOTS: usize = 32;
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct BtrfsSpaces {
+    slots: u64,
+    count: u64,
+    rows: [[u64; 3]; SPACE_SLOTS],
+}
+
+impl BtrfsSpaces {
+    pub(crate) fn rows(&self) -> Option<&[[u64; 3]]> {
+        // A full reply may have been truncated to the supplied slots.
+        let n = usize::try_from(self.count).ok()?;
+        (n < SPACE_SLOTS).then_some(())?;
+        self.rows.get(..n)
+    }
+}
+
+pub(crate) fn worktree_spaces() -> Option<BtrfsSpaces> {
+    use std::os::fd::AsRawFd;
+    let dir = std::fs::File::open(".").ok()?;
+    let mut args = BtrfsSpaces {
+        slots: SPACE_SLOTS as u64,
+        ..BtrfsSpaces::default()
+    };
+    // SAFETY: the live directory and writable header plus exactly slots
+    // initialized (flags, total, used) triples outlive the synchronous call.
+    check(unsafe {
+        syscall5(
+            SYS_IOCTL,
+            dir.as_raw_fd() as usize,
+            BTRFS_IOC_SPACE_INFO,
+            &mut args as *mut BtrfsSpaces as usize,
+            0,
+            0,
+        )
+    })
+    .ok()?;
+    Some(args)
+}
+
 pub const CLONE_NEWNS: usize = 0x0002_0000;
 pub const CLONE_NEWUTS: usize = 0x0400_0000;
 pub const CLONE_NEWIPC: usize = 0x0800_0000;
@@ -1265,6 +1309,30 @@ mod tests {
             .unwrap()
             .unwrap();
         child.join().unwrap();
+    }
+
+    #[test]
+    fn worktree_space_query_pins_request_buffer_and_directory() {
+        assert_eq!(SYS_IOCTL, 16);
+        assert_eq!(BTRFS_IOC_SPACE_INFO, 0xc0109414);
+        assert_eq!(std::mem::offset_of!(BtrfsSpaces, slots), 0);
+        assert_eq!(std::mem::offset_of!(BtrfsSpaces, count), 8);
+        assert_eq!(std::mem::offset_of!(BtrfsSpaces, rows), 16);
+        assert_eq!(std::mem::size_of::<BtrfsSpaces>(), 16 + 32 * 24);
+        let mut reply = BtrfsSpaces {
+            count: 31,
+            ..Default::default()
+        };
+        assert_eq!(reply.rows().unwrap().len(), 31);
+        for count in [32, 33, u64::MAX] {
+            reply.count = count;
+            assert!(reply.rows().is_none());
+        }
+        let source = shipped_part(include_str!("sys.rs"));
+        assert_eq!(source.matches("BTRFS_IOC_SPACE_INFO,").count(), 1);
+        assert!(source.contains("let dir = std::fs::File::open(\".\").ok()?;"));
+        assert!(source.contains("slots: SPACE_SLOTS as u64,"));
+        assert!(source.contains("dir.as_raw_fd() as usize,\n            BTRFS_IOC_SPACE_INFO,\n            &mut args as *mut BtrfsSpaces as usize,"));
     }
 
     #[test]

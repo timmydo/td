@@ -74,6 +74,26 @@ on the machine contributes to both. A missing phase, unavailable
 reading or counter reset yields `null` and no stderr fields for that
 interval. These measurements never affect scheduling or verdicts.
 
+The history also records host-wide `disk` deltas from `/proc/diskstats`
+over the whole invocation. Divide `write_ms` by `writes` for mean write
+request time in milliseconds when the count is positive. Use `read_ms`
+and `reads` likewise. Concurrent requests overlap. Compare `write_bytes`
+and `read_bytes` across similar runs, allowing for delayed writeback
+and unrelated activity. Count only whole NVMe namespaces and sd, vd
+and xvd disks, excluding their partitions and stacked mapper devices.
+An unavailable sample, changed device list, reset or overflow gives
+`null`. The sampler accepts up to 16 such disks in under 16 KiB of input.
+
+`btrfs_start` and `btrfs_end` describe the filesystem containing the
+working directory. They report logical data and metadata totals and
+usage across profiles, plus the global reserve size. For an early
+warning compare `metadata_headroom_bytes` (metadata total less used
+and the full reserve, floored at zero) with previous runs. This
+estimate excludes potential new block groups and cannot account for
+all pending reservations or transient lows during a run. It does
+not measure unallocated device space or guarantee a write will fit.
+Unavailable or mixed data/metadata readings give `null` independently.
+
 Standalone `build-with-budget` runs use the same history. On the host,
 `plan_wait_ms` covers compiler grant acquisition after base admission
 and `plan_grant_mib` is the resulting compiler budget. Compare the host

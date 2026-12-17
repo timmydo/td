@@ -282,6 +282,16 @@ target-built builder contain it. The latter is a distribution artifact used to
 build td on td, but the current boot image does not ship builder and no
 application runtime reaches this surface.
 
+The builder's check timing queries space with `ioctl(16)` pinned to
+`BTRFS_IOC_SPACE_INFO` (0xc0109414) on a freshly opened current
+directory. No caller supplies a descriptor, request or buffer length.
+The x86-64 C layout is a pair of u64s (32 slots, count initially zero)
+followed by 32 initialized triples of u64s (flags, total, used).
+The request encodes only the 16-byte header. The directory and writable
+buffer remain live throughout the synchronous call. A failed call or
+count at or above capacity yields no sample. Tests pin the request,
+layout, call site and reply bound.
+
 The shared PID-namespace workload boundary uses `close_range(436)` with
 first descriptor 3 and last `u32::MAX`. Before its final fork, namespace
 PID 1 marks that range `CLOSE_RANGE_CLOEXEC` (4), preserving std's exec-error

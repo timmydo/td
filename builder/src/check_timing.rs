@@ -9,6 +9,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use td_engine::allocation;
 
+mod storage;
+
 pub(crate) const ID_ENV: &str = "TD_LOOP_TIMING_ID";
 
 // PSI totals count host-wide stall time in microseconds. Sample at span
@@ -236,6 +238,7 @@ pub(crate) fn cargo(
 }
 
 pub(crate) fn measure(verb: &str, run: impl FnOnce() -> ExitCode) -> ExitCode {
+    let storage = storage::Snapshot::read();
     let io_start = IoTotals::read();
     let started = Instant::now();
     let at = SystemTime::now()
@@ -255,6 +258,7 @@ pub(crate) fn measure(verb: &str, run: impl FnOnce() -> ExitCode) -> ExitCode {
     let ok = code == ExitCode::SUCCESS;
     let mut t = TIMES.get();
     t.io.finish(io_start);
+    let storage = storage.finish();
     let mut out = std::io::stderr().lock();
     let _ = write!(
         out,
@@ -333,6 +337,7 @@ pub(crate) fn measure(verb: &str, run: impl FnOnce() -> ExitCode) -> ExitCode {
             ok,
             elapsed,
             times: t,
+            storage,
         };
         row.record(&home);
     }
@@ -347,6 +352,7 @@ struct Row<'a> {
     ok: bool,
     elapsed: Duration,
     times: Times,
+    storage: storage::Storage,
 }
 
 impl Row<'_> {
@@ -366,7 +372,7 @@ impl Row<'_> {
         if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             return;
         }
-        let mut buf = [0; 2048];
+        let mut buf = [0; 4096];
         let t = &self.times;
         let m = t.misses;
         let Ok(line) = allocation::format_into(
@@ -375,7 +381,7 @@ impl Row<'_> {
                 "{{\"run\":\"{}\",\"at\":{},\"command\":\"{}\",\"role\":\"{}\",\"ok\":{},\
                  \"wall_ms\":{},\"forward_ms\":{},\"selection_ms\":{},\"preflight_ms\":{},\
                  \"plan_wait_ms\":{},\"plan_grant_mib\":{},\
-                 \"io\":{},\"cargo_workers_io\":{},\"gates_io\":{},\
+                 \"io\":{},\"cargo_workers_io\":{},\"gates_io\":{},{},\
                  \"cargo_setup_ms\":{},\"cargo_workers_ms\":{},\"cargo_selected\":{},\"cargo_reused\":{},\
                 \"cargo_db_wait_ms\":{},\"cargo_db_run_ms\":{},\
                 \"cargo_host\":\"{:016x}\",\"cargo_misses\":{{\"forced\":{},\"unavailable\":{},\
@@ -385,7 +391,7 @@ impl Row<'_> {
                 self.id, self.at, self.verb, self.role, self.ok, self.elapsed.as_millis(),
                 t.forward.as_millis(), t.selection.as_millis(), t.preflight.as_millis(),
                 t.plan_wait.as_millis(), t.plan_grant_mib,
-                t.io, t.cargo_workers_io, t.gates_io,
+                t.io, t.cargo_workers_io, t.gates_io, self.storage,
                 t.cargo_setup.as_millis(), t.cargo_workers.as_millis(), t.cargo_selected, t.cargo_reused,
                 t.db.wait.as_millis(), t.db.run.as_millis(),
                 t.host_key, m.forced, m.unavailable, m.empty, m.blocked, m.no_pass, m.not_compared, m.affected,
@@ -484,6 +490,7 @@ mod tests {
             role: "host",
             ok: false,
             elapsed: Duration::from_millis(60),
+            storage: storage::Storage::default(),
             times: Times {
                 io: IoSpan::Measured(IoTotals {
                     some: 17123,
@@ -534,6 +541,9 @@ mod tests {
             Some(&parse(r#"{"some_ms":0,"full_ms":0}"#).unwrap())
         );
         assert_eq!(rows[0].get("gates_io"), Some(&Json::Null));
+        assert_eq!(rows[0].get("disk"), Some(&Json::Null));
+        assert_eq!(rows[0].get("btrfs_start"), Some(&Json::Null));
+        assert_eq!(rows[0].get("btrfs_end"), Some(&Json::Null));
         assert_eq!(rows[0].get("ok"), Some(&Json::Bool(false)));
         assert_eq!(
             rows[0].get("cargo_host"),
