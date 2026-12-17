@@ -31,7 +31,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Maximum PEM CA bundle carried by one request.
-pub const MAX_TLS_CA: usize = 64 * 1024;
+pub use protocol::MAX_TLS_CA;
+mod protocol;
+use protocol::script_https;
 
 const PROTOCOL: &str = "td-fetch 1";
 const SOCKET_DIRECTORY: &str = "td-fetch";
@@ -841,11 +843,6 @@ struct Shape<'a> {
     deadline: Option<Duration>,
 }
 
-fn script_https(url: &str) -> bool {
-    url.get(.."https://".len())
-        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
-}
-
 /// Connect and write the request whole: the reader for the reply, and how
 /// the write went, which matters only if the reply says nothing.
 fn send(
@@ -856,23 +853,6 @@ fn send(
     limit: u64,
     shape: Shape,
 ) -> Result<(BufReader<UnixStream>, std::io::Result<()>), Error> {
-    let valid = match method {
-        "GET" => body.is_empty(),
-        "POST" => true,
-        "TRANSCRIBE" => shape.stream,
-        "HEAD" | "PUT" | "DELETE" | "PATCH" | "OPTIONS" => {
-            shape.public
-                && !shape.stream
-                && shape.deadline.is_some_and(|t| !t.is_zero())
-                && shape.redirects == Some(0)
-                && script_https(url)
-                && (method != "HEAD" || body.is_empty())
-        }
-        _ => false,
-    };
-    if !valid {
-        return Err(Error::Malformed("invalid method or request scope".into()));
-    }
     let Shape {
         watch,
         connect,
@@ -883,24 +863,16 @@ fn send(
         unix_socket,
         deadline,
     } = shape;
-    if let Some(path) = unix_socket {
-        if !path.starts_with('/')
-            || path.len() > 107
-            || path.bytes().any(|b| b.is_ascii_control())
-            || !url.starts_with("http://localhost/")
-            || tls_ca.is_some()
-            || stream
-            || public
-            || redirects != Some(0)
-        {
-            return Err(Error::Malformed("invalid private Unix request".into()));
-        }
+    protocol::Scope {
+        unix_socket,
+        tls_ca,
+        redirects,
+        public,
+        stream,
+        deadline,
     }
-    if tls_ca.is_some_and(|ca| ca.is_empty() || ca.len() > MAX_TLS_CA) {
-        return Err(Error::Malformed(
-            "TLS CA bundle must contain 1..65536 bytes".into(),
-        ));
-    }
+    .validate(method, url, body)
+    .map_err(|s| Error::Malformed(s.into()))?;
     check_head(url, headers)?;
     let path = socket_path()
         .ok_or_else(|| Error::Io(no_socket(std::env::var_os("XDG_RUNTIME_DIR").as_deref())))?;
@@ -990,27 +962,16 @@ fn settle<T>(reply: Result<T, Error>, written: std::io::Result<()>) -> Result<T,
 /// itself; a name carrying the separators would be read as some other
 /// name with some other value.
 fn check_head(url: &str, headers: &[(&str, &str)]) -> Result<(), Error> {
-    if url.bytes().any(|b| b.is_ascii_control()) {
-        return Err(Error::Malformed("the url carries a control byte".into()));
-    }
-    for (name, value) in headers {
-        if name
-            .bytes()
-            .any(|b| b.is_ascii_control() || b == b':' || b == b' ')
-        {
-            return Err(Error::Malformed(format!(
-                "header name {name:?} carries a separator or a control byte"
-            )));
-        }
-        // A tab is field content (RFC 9110 §5.5); the rest of the control
-        // range is not.
-        if value.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
-            return Err(Error::Malformed(format!(
-                "header {name:?} carries a control byte"
-            )));
-        }
-    }
-    Ok(())
+    use protocol::Invalid;
+    protocol::check_head(url, headers).map_err(|e| {
+        Error::Malformed(match e {
+            Invalid::Url => "the url carries a control byte".into(),
+            Invalid::Name(name) => {
+                format!("header name {name:?} carries a separator or a control byte")
+            }
+            Invalid::Value(name) => format!("header {name:?} carries a control byte"),
+        })
+    })
 }
 
 fn read_line<'a>(
