@@ -4,8 +4,9 @@
 single-origin HTTPS exchanges. Listeners, credentials, routing and
 decisions about which headers to forward belong to callers.
 
-The `td-http-model` library mounts the same endpoint and DNS source files
-as the isolated HTTP build. Its production checks enforce the no_std
+The `td-http-model` library mounts the same endpoint, DNS and request
+framing sources as the isolated HTTP build. The host maps URI component
+errors to the transport vocabulary. Its production checks enforce the no_std
 boundary without pulling sockets or the TLS provider into the model.
 
 ## Inbound messages

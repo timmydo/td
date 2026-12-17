@@ -5,5 +5,19 @@ pub mod config {
     pub mod endpoint;
     pub mod values;
 }
-pub mod http_request;
+#[path = "http_request.rs"]
+mod framing;
+pub mod http_request {
+    pub use crate::framing::*;
+    use td_transport::ports::Error as TransportError;
+    pub fn decode_uri_component<'a>(
+        value: &str,
+        out: &'a mut [u8],
+    ) -> Result<&'a str, TransportError> {
+        decode_component(value, out).map_err(|error| match error {
+            Error::Limit => TransportError::Capacity,
+            _ => TransportError::Invalid,
+        })
+    }
+}
 pub mod outbound_http;

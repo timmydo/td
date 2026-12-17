@@ -1,5 +1,5 @@
 //! Strict bounded HTTP/1.1 request framing, independent of transport and authority.
-use std::fmt;
+use core::fmt;
 
 pub const HEAD_BYTES: usize = 32 * 1024;
 pub const LINE_BYTES: usize = 8192;
@@ -25,7 +25,7 @@ impl fmt::Display for Error {
         })
     }
 }
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Progress {
@@ -161,8 +161,8 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> HeadReader<B> {
         B: Default,
     {
         self.storage.as_mut().fill(0);
-        std::hint::black_box(self.storage.as_mut());
-        std::mem::take(&mut self.storage)
+        core::hint::black_box(self.storage.as_mut());
+        core::mem::take(&mut self.storage)
     }
     /// EOF before the complete head is a terminal failure.
     pub fn eof(&mut self) -> Result<(), Error> {
@@ -179,7 +179,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> HeadReader<B> {
 impl<B: AsRef<[u8]> + AsMut<[u8]>> Drop for HeadReader<B> {
     fn drop(&mut self) {
         self.storage.as_mut().fill(0);
-        std::hint::black_box(self.storage.as_mut());
+        core::hint::black_box(self.storage.as_mut());
     }
 }
 
@@ -228,7 +228,7 @@ fn authority(value: &str) -> bool {
         let Some((host, suffix)) = rest.split_once(']') else {
             return false;
         };
-        if host.parse::<std::net::Ipv6Addr>().is_err() {
+        if host.parse::<core::net::Ipv6Addr>().is_err() {
             return false;
         }
         let port = if suffix.is_empty() {
@@ -294,7 +294,7 @@ pub struct GatewayFields<'a> {
 }
 fn parse(bytes: &[u8], gateway: bool) -> Result<(Head<'_>, GatewayFields<'_>), Error> {
     let mut fields = GatewayFields::default();
-    let text = std::str::from_utf8(bytes).map_err(|_| Error::Syntax)?;
+    let text = core::str::from_utf8(bytes).map_err(|_| Error::Syntax)?;
     let mut lines = text.split("\r\n");
     let mut request = lines.next().ok_or(Error::Syntax)?.split(' ');
     let method = request.next().ok_or(Error::Syntax)?;
@@ -595,25 +595,21 @@ fn trim_ows(bytes: &[u8]) -> &[u8] {
     bytes.get(end..).unwrap_or_default()
 }
 
-pub fn decode_uri_component<'a>(
-    value: &str,
-    out: &'a mut [u8],
-) -> Result<&'a str, td_transport::ports::Error> {
-    use td_transport::ports::Error;
+pub fn decode_component<'a>(value: &str, out: &'a mut [u8]) -> Result<&'a str, Error> {
     let mut input = value.bytes();
     let mut length = 0usize;
     while let Some(byte) = input.next() {
         let byte = if byte == b'%' {
-            let high = input.next().and_then(hex).ok_or(Error::Invalid)?;
-            let low = input.next().and_then(hex).ok_or(Error::Invalid)?;
+            let high = input.next().and_then(hex).ok_or(Error::Syntax)?;
+            let low = input.next().and_then(hex).ok_or(Error::Syntax)?;
             (high << 4) | low
         } else {
             byte
         };
-        *out.get_mut(length).ok_or(Error::Capacity)? = byte;
-        length = length.checked_add(1).ok_or(Error::Capacity)?;
+        *out.get_mut(length).ok_or(Error::Limit)? = byte;
+        length = length.checked_add(1).ok_or(Error::Limit)?;
     }
-    std::str::from_utf8(out.get(..length).ok_or(Error::Invalid)?).map_err(|_| Error::Invalid)
+    core::str::from_utf8(out.get(..length).ok_or(Error::Syntax)?).map_err(|_| Error::Syntax)
 }
 fn hex(byte: u8) -> Option<u8> {
     match byte {
