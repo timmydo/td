@@ -1046,6 +1046,7 @@ pub struct App {
     switcher_paste: bool,
     resume_failed: bool,
     checkpoint_at: u64,
+    checkpoint_failed: bool,
     menu_key: bool,
     typed: Option<td_alloc::BudgetString>,
     /// The folder row's text, and the bookmark it files (DESIGN.md §6,
@@ -1576,6 +1577,7 @@ impl App {
             switcher_paste: false,
             resume_failed: false,
             checkpoint_at: 0,
+            checkpoint_failed: false,
             menu_key: false,
             typed: None,
             folders: entry(bookmarks::MAX_FOLDER)?,
@@ -6126,7 +6128,11 @@ impl App {
             self.message = Some(Cow::Borrowed("no history is kept"));
             return;
         };
-        self.message = match history::forget(profile) {
+        let result = history::forget(profile);
+        if result.1 != Forgetting::Refused {
+            self.checkpoint_failed = false;
+        }
+        self.message = match result {
             (_, Forgetting::Refused) => Some(Cow::Borrowed(
                 "the history could not be forgotten: the profile refused",
             )),
@@ -6282,7 +6288,8 @@ impl App {
                 let _ = self.address.act(Action::SelectAll);
                 return;
             }
-            "C-i" => return self.open_site(false),
+            "C-i" => return self.open_site(None),
+            "C-," => return self.open_settings(),
             "C-j" => return self.open_downloads(),
             "C-k" => return self.start_search(),
             "F10" => return self.open_menu(),
@@ -6644,6 +6651,9 @@ impl App {
                 .map(Cow::Owned)
                 .map_err(|_| Cow::Borrowed(""));
         }
+        if self.checkpoint_failed && !self.private && self.suggestions.is_none() {
+            return Ok(Cow::Borrowed("could not update saved tabs, will retry"));
+        }
         let doc = &self.current.doc;
         let mut out = String::new();
         let mut complete = true;
@@ -6837,7 +6847,8 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("Ctrl+L, F6", "the address"),
     ("Ctrl+K", "search the web"),
     ("Ctrl+J", "downloads"),
-    ("Ctrl+I", "site information and storage"),
+    ("Ctrl+,", "browser settings"),
+    ("Ctrl+I", "site information, storage and cookies"),
     (
         "Ctrl++, Ctrl+-, Ctrl+0",
         "zoom in, out or reset, or Ctrl+wheel to zoom",

@@ -305,7 +305,7 @@ fn site_storage_removes_only_the_selected_modes_database_row() {
         key(&mut a, "C-S-p");
         assert_eq!(a.private, private);
         typed(&mut a, "example.org/");
-        a.open_site(true);
+        a.open_site(Some(menu::Clear::Storage));
         key(&mut a, "Down");
         key(&mut a, "Return");
         let txn = profile.writing();
@@ -320,7 +320,7 @@ fn site_clear_reaches_parked_tabs_of_that_origin() {
     visit(&mut a, FIRST, "1/1");
     key(&mut a, "C-t");
     visit(&mut a, FIRST, "2/1");
-    a.open_site(true);
+    a.open_site(Some(menu::Clear::Storage));
     key(&mut a, "Down");
     key(&mut a, "Return");
     key(&mut a, "C-1");
@@ -356,7 +356,7 @@ fn site_confirmation_fits_and_forgets_deleted_database_bytes() {
         &mut Board::default(),
     );
     relaid(&mut a);
-    a.open_site(true);
+    a.open_site(Some(menu::Clear::Storage));
     let frame = framed_text(&mut a);
     for part in [
         "Web Storage",
@@ -369,4 +369,48 @@ fn site_confirmation_fits_and_forgets_deleted_database_bytes() {
     key(&mut a, "Down");
     key(&mut a, "Return");
     assert!(!on_disk());
+}
+
+#[test]
+fn settings_lead_to_confirmed_exact_host_cookie_removal() {
+    let dir = td_fs::TempDir::new("td-web-cookie-controls").unwrap();
+    let mut a = app_with_profile(Arc::new(site()), &dir);
+    typed(&mut a, "example.org/");
+    let here = Url::parse("https://example.org/").unwrap();
+    let sub = Url::parse("https://sub.example.org/").unwrap();
+    for url in [&here, &sub] {
+        a.cookies.keep(
+            url,
+            &[("set-cookie".into(), "n=1; HttpOnly; Max-Age=3600".into())],
+        );
+    }
+    key(&mut a, "C-,");
+    let text = framed_text(&mut a);
+    assert!(
+        text.contains("Settings") && text.contains("Site information"),
+        "{text}"
+    );
+    key(&mut a, "Return");
+    for chord in ["Up", "Up", "Up", "Return"] {
+        key(&mut a, chord);
+    }
+    assert!(framed_text(&mut a).contains("Clear cookies"));
+    key(&mut a, "Return");
+    let mut header = a.cookies.header_buffer().unwrap();
+    a.cookies.header(&here, Context::SameSite, &mut header);
+    assert_eq!(header.as_str(), "n=1");
+    for chord in ["C-i", "Up", "Up", "Up", "Return", "Down", "Return"] {
+        key(&mut a, chord);
+    }
+    a.cookies.header(&here, Context::SameSite, &mut header);
+    assert!(header.as_str().is_empty());
+    a.cookies.header(&sub, Context::SameSite, &mut header);
+    assert_eq!(header.as_str(), "n=1");
+    assert_eq!(
+        a.profile
+            .as_ref()
+            .unwrap()
+            .scan(&profile::COOKIES, |rows| rows.count()),
+        1
+    );
 }

@@ -1,11 +1,15 @@
 //! Site controls name the exact origin that supplies the storage key.
 use super::*;
 
-fn explanation(confirm: bool) -> &'static [&'static str] {
-    if confirm {
-        &["Clear Web Storage", "and IndexedDB?", "Cookies stay."]
-    } else {
-        &["Site information"]
+fn explanation(confirm: Option<Clear>) -> &'static [&'static str] {
+    match confirm {
+        Some(Clear::Storage) => &["Clear Web Storage", "and IndexedDB?", "Cookies stay."],
+        Some(Clear::Cookies) => &[
+            "Clear cookies for",
+            "this host on all",
+            "ports and schemes?",
+        ],
+        None => &["Site information"],
     }
 }
 
@@ -17,7 +21,7 @@ impl App {
         self.current.doc.url.as_ref()
     }
 
-    pub(in crate::app) fn open_site(&mut self, confirm: bool) {
+    pub(in crate::app) fn open_site(&mut self, confirm: Option<Clear>) {
         let Some(url) = self.site_url() else {
             self.message = Some(Cow::Borrowed("Open a page to see site information"));
             return;
@@ -48,14 +52,29 @@ impl App {
                 !self.blocking.unavailable(),
                 Command::Blocking,
             ),
-            row("Clear site storage", "", true, Command::AskClear),
+            row("Clear cookies", "", true, Command::AskClear(Clear::Cookies)),
+            row(
+                "Clear site storage",
+                "",
+                true,
+                Command::AskClear(Clear::Storage),
+            ),
             row("Close", "Esc", true, Command::Dismiss),
         ];
         let mut question = [
             row("Cancel", "Esc", true, Command::Dismiss),
-            row("Clear site storage", "", true, Command::ClearSite),
+            row(
+                if confirm == Some(Clear::Cookies) {
+                    "Clear cookies"
+                } else {
+                    "Clear site storage"
+                },
+                "",
+                true,
+                Command::ClearSite,
+            ),
         ];
-        let items: &mut [_] = if confirm {
+        let items: &mut [_] = if confirm.is_some() {
             &mut question
         } else {
             &mut controls
@@ -83,7 +102,7 @@ impl App {
         canvas: &mut dyn Canvas,
         header: Rect,
         origin: &str,
-        confirm: bool,
+        confirm: Option<Clear>,
     ) {
         let lines = origin
             .as_bytes()
@@ -94,6 +113,16 @@ impl App {
             header,
             explanation(confirm).iter().copied().chain(lines),
         );
+    }
+
+    pub(super) fn clear_host_cookies(&mut self) {
+        let Some(url) = self.site_url() else { return };
+        let message = match self.cookies.forget_host(&url.destination.host) {
+            Forgetting::Done => "Host cookies cleared, storage kept",
+            Forgetting::Owed => "Host cookies cleared, profile rewrite pending",
+            Forgetting::Refused => "Could not clear host cookies",
+        };
+        self.message = Some(Cow::Borrowed(message));
     }
 
     pub(super) fn clear_site(&mut self, origin: td_alloc::BudgetString) {

@@ -7,11 +7,18 @@ mod context;
 pub(super) mod downloads;
 mod site;
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Clear {
+    Storage,
+    Cookies,
+}
+
 enum Details {
+    Settings,
     Downloads,
     Site {
         origin: td_alloc::BudgetString,
-        confirm: bool,
+        confirm: Option<Clear>,
     },
 }
 
@@ -35,8 +42,12 @@ enum Command {
     Site,
     Scripts,
     Blocking,
-    AskClear,
+    AskClear(Clear),
     ClearSite,
+    Settings,
+    Private,
+    Import,
+    Export,
     Dismiss,
     Pin,
     Duplicate,
@@ -173,6 +184,7 @@ impl App {
                 profile && !self.private,
                 Command::Restore,
             ),
+            row("Settings", "Ctrl+,", true, Command::Settings),
         ];
         self.show_menu(
             &mut items,
@@ -180,6 +192,44 @@ impl App {
             i64::from(self.address_rect().height),
             None,
         );
+    }
+
+    pub(super) fn open_settings(&mut self) {
+        let profile = self.profile.is_ok();
+        let mut rows = [
+            row(
+                "Site information",
+                "Ctrl+I",
+                self.site_url().is_some(),
+                Command::Site,
+            ),
+            row(self.provider.label(), "Change", true, Command::Provider),
+            row(
+                if self.restores_tabs() {
+                    "Disable restore"
+                } else {
+                    "Restore on launch"
+                },
+                "",
+                profile && !self.private,
+                Command::Restore,
+            ),
+            row(
+                if self.private {
+                    "Leave private mode"
+                } else {
+                    "Private browsing"
+                },
+                "Ctrl+Shift+P",
+                !self.private || self.cookies_aside.is_some(),
+                Command::Private,
+            ),
+            row("Import bookmarks", "", profile, Command::Import),
+            row("Export bookmarks", "", profile, Command::Export),
+            row("Downloads", "Ctrl+J", true, Command::Downloads),
+            row("Close", "Esc", true, Command::Dismiss),
+        ];
+        self.details_menu(&mut rows, Details::Settings);
     }
 
     pub(super) fn browser_menu_open(&self) -> bool {
@@ -236,7 +286,12 @@ impl App {
 
     fn details_menu(&mut self, items: &mut [Node<'static, Command>], details: Details) {
         let height = i64::from(self.address_rect().height);
-        if self.surface.height < (items.len() + 3) * height as usize {
+        let lines = if matches!(details, Details::Settings) {
+            2
+        } else {
+            1
+        };
+        if self.surface.height < (items.len() + lines + 2) * height as usize {
             self.message = Some(Cow::Borrowed("enlarge the window to show details"));
             return;
         }
@@ -284,6 +339,23 @@ impl App {
                 .emit(self.surface.bounds(), &mut |draw| canvas.draw(draw));
             if let (Some(details), Some(header)) = (&menu.details, menu.panel.panel(0)) {
                 match details {
+                    Details::Settings => self.paint_details(
+                        canvas,
+                        header,
+                        [
+                            if self.private {
+                                "Settings (private)"
+                            } else {
+                                "Settings"
+                            },
+                            if self.script {
+                                "JavaScript by site"
+                            } else {
+                                "JavaScript off"
+                            },
+                        ]
+                        .into_iter(),
+                    ),
                     Details::Downloads => self.download_details(canvas, header),
                     Details::Site { origin, confirm } => {
                         self.site_details(canvas, header, origin.as_str(), *confirm)
@@ -381,8 +453,12 @@ impl App {
                     match action {
                         Command::Scripts => self.toggle_site_scripts(),
                         Command::Blocking => self.toggle_blocking(),
-                        Command::AskClear => self.open_site(true),
-                        Command::ClearSite if confirm => self.clear_site(origin),
+                        Command::AskClear(kind) => self.open_site(Some(kind)),
+                        Command::ClearSite => match confirm {
+                            Some(Clear::Storage) => self.clear_site(origin),
+                            Some(Clear::Cookies) => self.clear_host_cookies(),
+                            None => {}
+                        },
                         _ => {}
                     }
                 } else {
@@ -434,11 +510,15 @@ impl App {
                 self.downloads = menu::downloads::Downloads::default();
                 self.message = Some(Cow::Borrowed("download list cleared, files kept"));
             }
-            Command::Site => self.open_site(false),
+            Command::Site => self.open_site(None),
+            Command::Settings => self.open_settings(),
+            Command::Private => self.toggle_private(),
+            Command::Import => self.import_bookmarks(),
+            Command::Export => self.export_bookmarks(),
             Command::Dismiss
             | Command::Scripts
             | Command::Blocking
-            | Command::AskClear
+            | Command::AskClear(_)
             | Command::ClearSite => {}
             Command::Search => self.search_tabs(),
             Command::Restore => self.toggle_restore(),

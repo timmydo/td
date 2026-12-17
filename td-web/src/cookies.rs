@@ -806,6 +806,32 @@ impl Cookies {
         self.profile.get().map(|p| (&**p, &self.databases_disabled))
     }
 
+    /// Commit under the jar lock, leaving both copies intact on refusal.
+    pub fn forget_host(&self, host: &str) -> Forgetting {
+        let Ok(mut jar) = self.jar.lock() else {
+            return Forgetting::Refused;
+        };
+        let result = if let Some(profile) = self.profile.get() {
+            let mut write = profile.writing();
+            write.retain(&profile::COOKIES, |key, value| {
+                read_row(key, value).is_none_or(|row| row.domain != host)
+            });
+            write.commit_and_rewrite()
+        } else {
+            Forgetting::Done
+        };
+        if result != Forgetting::Refused {
+            while let Some(at) = jar
+                .cookies
+                .iter()
+                .position(|cookie| cookie.domain() == host)
+            {
+                let _ = jar.cookies.remove(at);
+            }
+        }
+        result
+    }
+
     /// Forgets every cookie the jar keeps (`Ctrl+Shift+Delete`), and the
     /// profile's, its log rewritten so their bytes leave the file: how
     /// many there were, and what the profile did. A jar a fetch left by a

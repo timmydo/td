@@ -1172,6 +1172,11 @@ its local, session and database areas together. The budget holds old
 and new values during replacement. A storage refusal at script startup
 takes the ordinary script-off fallback.
 
+**Settings.** `Ctrl+,` or Settings in the browser menu opens a panel
+for site information, the search provider, tab recovery, private
+browsing, bookmark import and export, and downloads. The panel names
+the current privacy mode and startup script policy.
+
 **Site information.** `Ctrl+I` or Site information in the menu shows
 the final origin, the JavaScript choice for its scheme and host and the
 blocking choice for its host. Both controls use the shortcut paths,
@@ -1180,6 +1185,12 @@ Clearing site storage needs a separate confirmation with Cancel
 selected. It forgets local and session storage and IndexedDB for that
 exact origin across the active mode's tabs. It keeps cookies, other
 origins and the inactive mode. It does not revoke future writes.
+
+A separate Clear cookies confirmation removes the active mode's cookies
+for this exact host across ports, paths and schemes. It leaves subdomains,
+other hosts and storage alone. With the jar locked, remove the matching
+profile rows and request a rewrite before clearing live cookies. A refused
+commit leaves both copies alone. Future responses can set new cookies.
 
 The window takes the profile writer before queuing a single origin on
 the active backend. It releases the queue lock before committing the
@@ -1478,7 +1489,8 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Ctrl+C` | copy the address, find or encoding row's selection while it has focus, else the page's selection, else the focused link's URL, else the page's |
 | `Ctrl+S` | save the document into Downloads (§5, "Saving") |
 | `Ctrl+J` | view downloads and cancel a pending fetch |
-| `Ctrl+I` | show site information, change scripts or blocking, or clear this origin's storage |
+| `Ctrl+I` | show site information, change scripts or blocking, clear storage or host cookies |
+| `Ctrl+,` | open Settings |
 | `Ctrl+O` | open a kept PDF in the td-pdf-view beside td-web (§5, "Opening a PDF") |
 | `Ctrl+U` | the page's source as text in a new tab, as the page holds it ("Source") |
 | `Ctrl+Alt+R` | the page's main text alone in its place, or the page again as it was left ("Reader view") |

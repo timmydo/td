@@ -371,3 +371,26 @@ fn an_interrupted_session_recovers_the_last_checkpoint_only_if_enabled() {
     settle(&mut app);
     assert_eq!(app.address.text(), "https://example.org/b");
 }
+
+#[test]
+fn checkpoint_warnings_yield_to_user_actions_and_end_when_disabled() {
+    let dir = td_fs::TempDir::new("td-web-retry").unwrap();
+    let mut app = app_with_profile(Arc::new(site()), &dir);
+    app.clock.fixed = Some(0);
+    for forget in [false, true] {
+        app.toggle_restore();
+        app.message = None;
+        app.checkpoint_failed = true;
+        assert!(app.status_text().contains("retry"));
+        typed(&mut app, "example.org/");
+        app.hover = Some(0);
+        assert!(!app.status_text().contains("retry"));
+        app.hover = None;
+        if forget {
+            app.forget_history(td_alloc::Alloc::UNLIMITED);
+        } else {
+            app.toggle_restore();
+        }
+        assert!(!app.checkpoint_failed);
+    }
+}

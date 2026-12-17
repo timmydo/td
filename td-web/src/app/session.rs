@@ -4,6 +4,7 @@ use super::*;
 
 const ON: &[u8] = b"on";
 const YES: &[u8] = b"1";
+const ENABLED: &str = "open pages will be saved periodically and restored on launch";
 const PIN: u8 = 1;
 const ACTIVE: u8 = 2;
 const CROSS_SITE: u8 = 4;
@@ -40,7 +41,11 @@ impl App {
         let disable = write.get(&profile::SESSION, ON) == Some(YES);
         write.clear(&profile::SESSION);
         let message = if disable {
-            match write.commit_and_rewrite() {
+            let result = write.commit_and_rewrite();
+            if result != Forgetting::Refused {
+                self.checkpoint_failed = false;
+            }
+            match result {
                 Forgetting::Done => "tab restoration off, saved tabs forgotten",
                 Forgetting::Owed => "tab restoration off, profile rewrite pending",
                 Forgetting::Refused => "could not turn off tab restoration",
@@ -49,7 +54,7 @@ impl App {
             self.resume_failed = false;
             write.put(&profile::SESSION, ON, YES);
             match write.commit() {
-                Ok(()) => "open pages will be saved periodically and restored on launch",
+                Ok(()) => ENABLED,
                 Err(_) => "could not turn on tab restoration",
             }
         };
@@ -129,10 +134,12 @@ impl App {
             return;
         }
         self.checkpoint_at = now;
-        if self.save_tabs().is_err() && !self.prompted() && self.message.is_none() {
-            self.message = Some(Cow::Borrowed("could not update saved tabs, will retry"));
-            self.redraw = true;
+        let failed = self.save_tabs().is_err();
+        if failed && self.message.as_deref() == Some(ENABLED) {
+            self.message = None;
         }
+        self.redraw |= self.checkpoint_failed != failed;
+        self.checkpoint_failed = failed;
     }
 
     pub(super) fn save_tabs(&self) -> Result<(), Unkept> {
