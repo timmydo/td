@@ -94,6 +94,16 @@ same rounded foreground and background mixtures as a CPU renderer.
 Zero coverage writes the background. Overlapping or transparent
 glyphs and partial cells are outside this contract.
 
+The shared terminal renderer (`td_ui::vt_render::glyph_grid`) can
+prepare this input in caller storage. It draws each distinct cell
+once in white on black to recover coverage, including inverse video
+and the cursor. Default ink, cell-local rules and whole cells fit this
+representation. More than 256 distinct cells, other colors, hovered
+links, rules phased across cells and visual bells require the ordinary
+painter. A caller must clear any right and bottom margins separately
+with table entry zero and keep the scratch apart from retained pixels.
+This encoder has no device access or presentation side effects.
+
 Both cell axes must be in 1 through 32 and divide the target exactly.
 The output follows the fill bounds. Require the complete input span,
 output span and program slot to be pairwise disjoint. There are no more

@@ -1,8 +1,8 @@
 //! The terminal's model-to-pixels rendering (td-term/DESIGN.md, "Font,
 //! keyboard, and rendering").
 //!
-//! Pure: it reads a snapshot and writes XRGB8888. It opens nothing, owns
-//! nothing, and allocates nothing in the cell loop but what an outline face
+//! Pure: it reads a snapshot and writes XRGB8888 or a glyph grid. It opens
+//! nothing and allocates nothing in the cell loop but what an outline face
 //! covers into its atlas the first time it draws a glyph, so the exact P6
 //! PPM oracle can drive it without a compositor, a framebuffer, or a child
 //! process.
@@ -819,6 +819,136 @@ pub fn render_with(
     Ok(())
 }
 
+/// Input to td-gpu's opaque glyph kernel, with no addresses or commands.
+/// Draw the whole cells at the top left. Clear any remaining right and
+/// bottom margins with the first color in the coverage table.
+pub struct GlyphGrid<'a> {
+    pub cell: (u8, u8),
+    pub bytes: &'a [u8],
+}
+
+const MASK_SIDE: usize = 32;
+const MASK_SLOT: usize = MASK_SIDE * MASK_SIDE;
+const MASK_BYTES: usize = 256 * MASK_SLOT;
+const TABLE_BYTES: usize = 256 * 4;
+
+/// Exact scratch requirement for an encodable snapshot.
+pub fn glyph_grid_bytes(snapshot: &Snapshot) -> Option<usize> {
+    snapshot
+        .columns()
+        .checked_mul(snapshot.rows())?
+        .checked_mul(4)?
+        .checked_add(MASK_BYTES + TABLE_BYTES)
+}
+
+/// Encode a whole frame in caller scratch. On refusal discard the
+/// scratch prefix and use the ordinary painter. Never alias this scratch
+/// with the previous frame used for an incremental repaint.
+pub fn glyph_grid<'a>(
+    snapshot: &Snapshot,
+    palette: &Palette,
+    font: &Font,
+    mut outline: Option<&mut Face>,
+    scratch: &'a mut [u8],
+    (width, height): (usize, usize),
+) -> Option<GlyphGrid<'a>> {
+    let (w, h) = cell_size(font, outline.as_deref());
+    if !(1..=MASK_SIDE).contains(&w) || !(1..=MASK_SIDE).contains(&h) || snapshot.bell() {
+        return None;
+    }
+    let (cols, rows) = (width / w, height / h);
+    if cols == 0 || rows == 0 || (cols, rows) != (snapshot.columns(), snapshot.rows()) {
+        return None;
+    }
+    let bytes = scratch.get_mut(..glyph_grid_bytes(snapshot)?)?;
+    let (masks, rest) = bytes.split_at_mut_checked(MASK_BYTES)?;
+    let (table, indices) = rest.split_at_mut_checked(TABLE_BYTES)?;
+    masks.fill(0);
+    let ramp = raster::GlyphRamp::new(
+        u32::from_le_bytes(packed(palette.background())),
+        u32::from_le_bytes(packed(palette.foreground())),
+        0,
+    );
+    for (color, alpha) in table.as_chunks_mut::<4>().0.iter_mut().zip(0..=255) {
+        *color = ramp.pixel(alpha);
+    }
+    // Draw each distinct cell once. White over black recovers exactly
+    // the coverage byte, including its complement under inverse video.
+    let coverage = Palette {
+        foreground: [255; 3],
+        background: [0; 3],
+        ..*palette
+    };
+    let mut keys = [None; 256];
+    let mut tile = [0; MASK_SLOT * 4];
+    let cursor = snapshot.cursor();
+    for (i, index) in indices.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let pos = (i / cols, i % cols);
+        let cell = snapshot.cell(pos.0, pos.1);
+        let a = cell.attributes;
+        // Dotted and curly rules have a phase in surface coordinates.
+        if a.foreground != Color::Default
+            || a.background != Color::Default
+            || a.underline_color != Color::Default
+            || a.faint
+            || matches!(a.underline, Underline::Dotted | Underline::Curly)
+            || snapshot.linked(pos.0, pos.1)
+        {
+            return None;
+        }
+        let active = cursor == Some(pos);
+        let key = (cell, active);
+        let start = cell.scalar as u8;
+        let id = (0..=u8::MAX).map(|n| start.wrapping_add(n)).find(|&id| {
+            keys.get(usize::from(id))
+                .is_some_and(|old| old.is_none() || *old == Some(key))
+        })?;
+        *index = u32::from(id).to_le_bytes();
+        let old = keys.get_mut(usize::from(id))?;
+        if old.is_some() {
+            continue;
+        }
+        *old = Some(key);
+        let pixels = tile.get_mut(..w * h * 4)?;
+        paint_cell(
+            pixels,
+            w,
+            h,
+            font,
+            outline.as_deref_mut(),
+            &coverage,
+            &cell,
+            (0, 0),
+        );
+        if active {
+            paint_cursor_cell(
+                pixels,
+                w,
+                h,
+                font,
+                outline.as_deref_mut(),
+                &coverage,
+                snapshot.focused(),
+                cell,
+                (0, 0),
+            );
+        }
+        let mask = masks.chunks_exact_mut(MASK_SLOT).nth(usize::from(id))?;
+        for (src, dst) in pixels
+            .chunks_exact(w * 4)
+            .zip(mask.chunks_exact_mut(MASK_SIDE))
+        {
+            for (&[b, ..], out) in src.as_chunks::<4>().0.iter().zip(dst) {
+                *out = b;
+            }
+        }
+    }
+    Some(GlyphGrid {
+        cell: (w as u8, h as u8),
+        bytes,
+    })
+}
+
 /// Paints the `columns` cells of the view's `row` that reach the surface,
 /// with a hovered link's rule; false when the row's origin overflows.
 #[allow(clippy::too_many_arguments)]
@@ -1432,8 +1562,33 @@ fn paint_cursor(
     else {
         return;
     };
-    let cell = snapshot.cell(row, column);
-    if snapshot.focused() {
+    paint_cursor_cell(
+        pixels,
+        width,
+        height,
+        font,
+        outline,
+        palette,
+        snapshot.focused(),
+        snapshot.cell(row, column),
+        (origin_x, origin_y),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_cursor_cell(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    font: &Font,
+    outline: Option<&mut Face>,
+    palette: &Palette,
+    focused: bool,
+    cell: Cell,
+    (origin_x, origin_y): (usize, usize),
+) {
+    let (cell_width, cell_height) = cell_size(font, outline.as_deref());
+    if focused {
         // A focused cursor is the cell drawn with its ink exchanged, which
         // is inverse's presentation — so a cursor over an already-inverse
         // cell reads as the surrounding text, as on a real terminal.

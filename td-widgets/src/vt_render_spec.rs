@@ -2668,6 +2668,139 @@ fn corpus_faces() -> Vec<Option<Face>> {
 }
 
 #[test]
+fn glyph_grid_matches_reference_including_cursor_and_margins() {
+    let model = terminal(
+        3,
+        13,
+        b"00 X\x1b[1;3m00\x1b[0;7m0 \x1b[0m\r\n\x1b[4;9m00\x1b[0m0",
+    );
+    let mut scratch = td_alloc::filled_vec(
+        &td_alloc::Alloc::UNLIMITED,
+        256 * 1024 + 1024 + 4 * 39 + 1,
+        0xa5,
+    )
+    .unwrap();
+    for mut outline in corpus_faces() {
+        let (w, h) = cell_size(face(), outline.as_ref());
+        let (width, height) = (13 * w + 1, 3 * h + 2);
+        for focused in [false, true] {
+            for column in [0, 4, 6, 7, 11] {
+                let snapshot = Snapshot::new(&model, focused, false).with_cursor(Cursor {
+                    row: 0,
+                    column,
+                    visible: true,
+                });
+                let mut expected =
+                    td_alloc::filled_vec(&td_alloc::Alloc::UNLIMITED, width * height * 4, 0)
+                        .unwrap();
+                reference_render_with(
+                    &snapshot,
+                    palette(),
+                    face(),
+                    outline.as_mut(),
+                    &mut expected,
+                    width,
+                    height,
+                )
+                .unwrap();
+                let grid = glyph_grid(
+                    &snapshot,
+                    palette(),
+                    face(),
+                    outline.as_mut(),
+                    &mut scratch,
+                    (width, height),
+                )
+                .unwrap();
+                assert_eq!(grid.cell, (w as u8, h as u8));
+                let (atlas, rest) = grid.bytes.split_at(256 * 1024);
+                let (colors, indices) = rest.split_at(1024);
+                assert_eq!(indices.len(), 39 * 4);
+                for (i, pixel) in expected.chunks_exact(4).enumerate() {
+                    let (x, y) = (i % width, i / width);
+                    let alpha = if x / w < 13 && y / h < 3 {
+                        let id = indices[4 * (y / h * 13 + x / w)];
+                        atlas[usize::from(id) * 1024 + (y % h) * 32 + x % w]
+                    } else {
+                        0
+                    };
+                    let offset = usize::from(alpha) * 4;
+                    assert_eq!(pixel, &colors[offset..offset + 4], "({x},{y})");
+                }
+                assert_eq!(scratch.last(), Some(&0xa5));
+            }
+        }
+    }
+}
+
+#[test]
+fn glyph_grid_refuses_inexact_frames_and_short_storage() {
+    let mut scratch =
+        td_alloc::filled_vec(&td_alloc::Alloc::UNLIMITED, 256 * 1024 + 1024 + 8, 0).unwrap();
+    let model = terminal(1, 2, b"AB");
+    let snapshot = Snapshot::new(&model, true, false);
+    let extent = surface(1, 2);
+    let encode = |view: &Snapshot, buf: &mut [u8], size| {
+        glyph_grid(view, palette(), face(), None, buf, size).is_some()
+    };
+    assert!(encode(&snapshot, &mut scratch, extent));
+    assert!(!encode(&snapshot, &mut scratch, (extent.0 - 1, extent.1)));
+    assert!(!encode(&snapshot, &mut scratch, (extent.0, extent.1 * 2)));
+    assert!(!encode(
+        &Snapshot::new(&model, true, true),
+        &mut scratch,
+        extent
+    ));
+    for code in [
+        "\x1b[31m0",
+        "\x1b[41m0",
+        "\x1b[58;5;1m0",
+        "\x1b[2m0",
+        "\x1b[4:3m0",
+        "\x1b[4:4m0",
+    ] {
+        let model = terminal(1, 2, code.as_bytes());
+        assert!(
+            !encode(&Snapshot::new(&model, true, false), &mut scratch, extent),
+            "{code}"
+        );
+    }
+    scratch.pop();
+    assert!(!encode(&snapshot, &mut scratch, extent));
+}
+
+#[test]
+fn glyph_grid_distinguishes_slot_collisions_and_refuses_a_257th_key() {
+    let mut scratch =
+        td_alloc::filled_vec(&td_alloc::Alloc::UNLIMITED, 256 * 1024 + 1024 + 4 * 257, 0).unwrap();
+    for count in [256, 257] {
+        let mut model = terminal(1, count, b"");
+        for ch in ('\u{400}'..='\u{500}').take(count) {
+            model.feed(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+        let view = Snapshot::new(&model, true, false);
+        let grid = glyph_grid(
+            &view,
+            palette(),
+            face(),
+            None,
+            &mut scratch,
+            surface(1, count),
+        );
+        if count == 257 {
+            assert!(grid.is_none());
+        } else {
+            let indices = &grid.unwrap().bytes[256 * 1024 + 1024..];
+            let mut ids = [false; 256];
+            for index in indices.chunks_exact(4) {
+                ids[usize::from(index[0])] = true;
+            }
+            assert!(ids.into_iter().all(|seen| seen));
+        }
+    }
+}
+
+#[test]
 fn the_painter_matches_its_per_pixel_reference() {
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
     let mut next = move || {
