@@ -181,6 +181,8 @@ pub(super) struct Progress {
     pub(super) skills: super::skill::Catalog,
     command: String,
     refreshed: bool,
+    observation: Option<[u8; 32]>,
+    repeated: bool,
     log: String,
     evidence: String,
     record_lengths: Vec<usize>,
@@ -193,6 +195,10 @@ pub(super) struct Progress {
 impl Progress {
     pub(super) fn web_action(&self) -> bool {
         self.command.starts_with("WEB ")
+    }
+
+    pub(super) fn stalled(&self, next: &str) -> bool {
+        self.repeated && next.strip_prefix("MORE ") == Some(self.command.as_str())
     }
 
     fn changes_view(&self) -> bool {
@@ -301,7 +307,23 @@ impl Progress {
         } else {
             result
         };
+        let lookup = matches!(
+            self.command.split(' ').next(),
+            Some("LIST" | "APPS" | "READ" | "TERM" | "SEARCH")
+        );
+        let observation = (lookup && matches!(result, "ok" | "replied")).then(|| {
+            let mut hash = crate::sha256::Sha256::new();
+            for part in [self.command.as_str(), new, windows] {
+                hash.update(&part.len().to_be_bytes());
+                hash.update(part.as_bytes());
+            }
+            hash.finalize()
+        });
+        self.repeated = observation.is_some() && observation == self.observation;
+        self.observation = observation;
         let feedback = match result {
+            _ if self.repeated => "Same lookup, unchanged results. Do not repeat it. Take the next requested action or explain what is blocking it.\n",
+            "ok" if self.command == "LIST" => "list_windows completed. Use the list below.\n",
             "ok" | "done" => "",
             "moved" => "Target moved or closed. Inspect again.\n",
             "unchanged" => "Target unchanged. Do not repeat.\n",
@@ -318,6 +340,8 @@ impl Progress {
         if let Some(step) = self.activity.last_mut() {
             step.result = match result {
                 _ if step.error => "Tool failed.",
+                _ if self.repeated => "Lookup repeated with unchanged results.",
+                "ok" if self.command == "LIST" => "Listed visible windows.",
                 "ok" => "Continued with updated context.",
                 "done" => "Dispatched.",
                 "summary" => "Terminal ready for a summary.",
@@ -355,10 +379,18 @@ impl Progress {
         } else {
             "Desktop task"
         };
+        let empty = if windows.strip_prefix("\nWorkspace ").is_some_and(|s| {
+            s.split_once('\n')
+                .is_some_and(|(_, names)| names.is_empty())
+        }) {
+            "No eligible windows listed on this workspace.\n"
+        } else {
+            ""
+        };
         let mut rendered = td_alloc::format_in(
             admission,
             format_args!(
-                "{prefix}{title}\n{}{feedback}{}{}",
+                "{prefix}{title}\n{}{feedback}{empty}{}{}",
                 self.log, self.quotes, self.evidence
             ),
         )
@@ -383,6 +415,37 @@ impl Progress {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn repeated_lookups_stop_only_after_identical_results() {
+        let mut p = Progress::default();
+        let a = td_alloc::Alloc::UNLIMITED;
+        let mut run = |round, cmd: &str, names: &str, repeated| {
+            p.sent(&a, cmd).unwrap();
+            let mut context = format!("Navigation choices\nRound {round}/12\nResult ok 0\n\nWorkspace 1, logical desktop 800x600\n{names}");
+            p.context(&a, round, &mut context).unwrap();
+            assert_eq!(context.contains("No eligible windows"), names.is_empty());
+            assert_eq!(context.contains("Same lookup"), repeated);
+            assert_eq!(p.stalled(cmd), repeated);
+            assert!(!p.stalled("MORE OPEN term"));
+        };
+        run(2, "MORE LIST", "", false);
+        run(3, "MORE LIST", "", true);
+        run(4, "MORE LIST", "1 td-term\n", false);
+        run(5, "MORE WAIT 1", "", false);
+        run(6, "MORE WAIT 1", "", false);
+        run(7, "MORE LIST", "1 td-term\n", false);
+        run(8, "MORE TERM 1", "", false);
+        run(9, "MORE TERM 1", "", true);
+        for n in [10, 11] {
+            p.sent(&a, "MORE SEARCH 1 hello").unwrap();
+            let mut context = format!("Navigation choices\nRound {n}/12\nResult replied 4\nsame");
+            p.context(&a, n, &mut context).unwrap();
+            assert_eq!(context.contains("Same lookup"), n == 11);
+            assert_eq!(p.stalled("MORE SEARCH 1 hello"), n == 11);
+            assert!(!p.stalled("MORE SEARCH 1 world"));
+        }
+    }
 
     #[test]
     fn hands_free_requires_sustained_sound_then_a_pause() {

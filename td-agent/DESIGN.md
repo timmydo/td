@@ -1284,7 +1284,13 @@ Each round is a fresh Chat Completions request. Offer `skill`, `search_td_source
 `list_apps`, `tile_windows`, `switch_workspace`, `save_layout`, `load_layout`,
 `td-term-read-window-text`, `td-term-watch`, `td-term-send-keystrokes`,
 `get_screen`, `move_mouse`, `click`, `browser_action` and `desktop_action` as function tools. Accept
-one complete call per step. A screen call supplies the next round's
+one complete call per step. A blank line and label separate desktop
+context even when a provider joins the text parts. The broker spells out
+an empty workspace list. Two consecutive identical successful window or
+app lists, text reads or searches with unchanged results prompt a change
+of strategy. A third identical request stops the turn before dispatch.
+Intervening tools, including deliberate waits, reset this count.
+A screen call supplies the next round's
 image and numbered windows. Pointer and desktop gestures require that view.
 Opening and arranging apps by name needs no screen. A tool requesting
 more work returns its command in the next round's progress log.
