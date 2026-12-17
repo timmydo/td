@@ -70,6 +70,7 @@ use td_page::{
 use td_ui::prose::PageFaces;
 
 pub mod control;
+mod menu;
 mod navigation;
 mod script;
 mod script_sites;
@@ -1000,6 +1001,8 @@ pub struct App {
     suggested: Option<usize>,
     suggestion_hint: Option<Cow<'static, str>>,
     pressed: Option<navigation::Hit>,
+    menu: Option<menu::Menu>,
+    menu_key: bool,
     typed: Option<td_alloc::BudgetString>,
     /// The folder row's text, and the bookmark it files (DESIGN.md §6,
     /// "Bookmarks").
@@ -1508,6 +1511,8 @@ impl App {
             suggested: None,
             suggestion_hint: None,
             pressed: None,
+            menu: None,
+            menu_key: false,
             typed: None,
             folders: entry(bookmarks::MAX_FOLDER)?,
             filing: None,
@@ -1687,6 +1692,7 @@ impl App {
 
     /// `go`, the address chosen by `by`.
     fn go_by(&mut self, typed: &str, by: Chooser) {
+        self.menu = None;
         match td_url::address(typed) {
             Ok(reference) => self.follow(reference, by),
             Err(why) => self.message = Some(why.into()),
@@ -2874,6 +2880,7 @@ impl App {
         top: Option<Anchor>,
         beside: bool,
     ) {
+        self.menu = None;
         // A press on the page before it is not on this one.
         self.gesture.cancel();
         self.hover = None;
@@ -4407,7 +4414,7 @@ impl App {
         // A control shows nothing hovered: only a link is held, so the
         // focused link keeps its mark and a control's motion redraws
         // nothing.
-        if self.pointed().is_some() {
+        if self.menu.is_some() || self.pointed().is_some() {
             self.hover = None;
             self.hover_image = None;
             return;
@@ -6146,6 +6153,7 @@ impl App {
                 let _ = self.address.act(Action::SelectAll);
                 return;
             }
+            "F10" => return self.open_menu(),
             "C-r" | "F5" => return self.reload(),
             "M-Left" => return self.step(Motion::Back),
             "M-Right" => return self.step(Motion::Forward),
@@ -6716,6 +6724,7 @@ const PAGE_KEYS: &[(&str, &str)] = &[
     ),
 ];
 const BROWSER_KEYS: &[(&str, &str)] = &[
+    ("F10", "the browser menu"),
     ("Ctrl+L, F6", "the address"),
     ("Alt+Left, Alt+Right", "back, forward"),
     ("Ctrl+R, F5", "reload"),
@@ -6777,6 +6786,9 @@ impl Handler for App {
     }
 
     fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow {
+        if self.menu_input(input) {
+            return self.flow();
+        }
         // The editor as the focus stands before this input, whatever moved
         // it since the last.
         self.track_field();
@@ -6850,7 +6862,7 @@ impl Handler for App {
             Input::Key { repeat: true, .. } if self.prompted() => {}
             // A held `Ctrl+O` opens one viewer, not one a repeat.
             Input::Key {
-                chord: "C-o",
+                chord: "C-o" | "F10",
                 repeat: true,
             } => {}
             Input::Key { chord, .. } => {
@@ -7025,6 +7037,11 @@ impl Handler for App {
     /// closes that tab; elsewhere it does nothing, pasting no primary
     /// selection (DESIGN.md, "Tabs").
     fn middle(&mut self, x: i64, y: i64) -> Flow {
+        if self.menu.take().is_some() {
+            self.refresh_hover();
+            self.redraw = true;
+            return self.flow();
+        }
         self.pressed = self.pressed.map(|_| navigation::Hit::Disabled);
         self.track_field();
         self.supersede_click();
@@ -7062,6 +7079,12 @@ impl Handler for App {
     fn motion(&mut self, at: Option<(i64, i64)>) {
         let before = self.pointed();
         self.pointer = at;
+        if self.menu.is_some() {
+            if let Some((x, y)) = at {
+                self.menu_motion(x, y);
+            }
+            return;
+        }
         let hover = (self.hover, self.hover_image);
         self.refresh_hover();
         if before != self.pointed() || hover != (self.hover, self.hover_image) {
@@ -7114,6 +7137,7 @@ impl App {
     /// page and the status row.
     fn frame(&mut self, surface: Surface, canvas: &mut dyn Canvas) {
         if surface != self.surface {
+            self.menu = None;
             self.surface = surface;
             self.current.fitted = PictureFit::Empty;
             self.relayout();
@@ -7264,6 +7288,7 @@ impl App {
                 canvas.draw(draw)
             });
         }
+        self.menu_paint(canvas);
     }
 
     fn flow(&self) -> Flow {

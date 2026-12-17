@@ -120,3 +120,118 @@ fn narrow_and_scaled_windows_keep_room_for_editing() {
         }
     }
 }
+
+#[test]
+fn toolbar_opens_and_reopens_tabs_with_mouse_and_keyboard() {
+    let mut a = app(cookie_sites());
+    let x = a.surface.width as i64;
+    a.click_at((x - 80, 10), 100);
+    assert_eq!(a.tabs.len(), 2);
+    assert_eq!(a.focus, Focus::Address);
+    key(&mut a, "C-w");
+    assert_eq!(a.tabs.len(), 1);
+    a.click_at((x - 24, 10), 200);
+    key(&mut a, "Down");
+    key(&mut a, "Return");
+    assert_eq!(a.tabs.len(), 2);
+    key(&mut a, "F10");
+    key(&mut a, "Return");
+    assert_eq!(a.tabs.len(), 3);
+}
+
+#[test]
+fn menu_captures_input_over_links_and_never_replays_it() {
+    let table = Arc::new(site());
+    let mut a = app_over(table.clone());
+    typed(&mut a, "example.org/");
+    let link = point(&a, 0, 1);
+    key(&mut a, "F10");
+    assert!(a.menu.is_some());
+    a.click_at(link, 100);
+    assert!(a.menu.is_none());
+    assert!(a.loading.is_none());
+    key(&mut a, "F10");
+    a.middle(link.0, link.1);
+    assert!(a.menu.is_none());
+    assert_eq!(a.tabs.len(), 1);
+    key(&mut a, "F10");
+    key(&mut a, "Escape");
+    assert!(a.menu.is_none());
+    key(&mut a, "F10");
+    a.input(Input::Focus(false), &mut Board::default());
+    assert!(a.menu.is_none());
+    assert_eq!(table.urls().len(), 1);
+}
+
+#[test]
+fn menu_controls_scale_with_the_address_and_support_bookmarks() {
+    let dir = td_fs::TempDir::new("td-web-toolbar").unwrap();
+    let mut a = app_with_profile(Arc::new(cookie_sites()), &dir);
+    typed(&mut a, "example.org/");
+    let scaled = Surface::new(1200, 800, Scale::new(2).unwrap()).unwrap();
+    a.input(Input::Resize(scaled), &mut Board::default());
+    relaid(&mut a);
+    let rect = a.address_rect();
+    assert_eq!(rect.x + i64::from(rect.width), 1008);
+    assert_eq!(a.navigation_hit(1008, 12), Some(Hit::NewTab));
+    assert_eq!(a.navigation_hit(1072, 12), Some(Hit::Menu));
+    for expected in ["bookmarked", "the bookmark is let go"] {
+        a.click_at((1130, 12), 100);
+        a.click_at((1130, 3 * ROW as i64 * 2 + 12), 200);
+        assert!(a.menu.is_none());
+        assert!(a.status_text().starts_with(expected), "{}", a.status_text());
+    }
+    a.click_at((1130, 12), 300);
+    a.click_at((1130, 6 * ROW as i64 * 2 + 12), 400);
+    assert_eq!(a.focus, Focus::Find);
+}
+
+#[test]
+fn unavailable_menu_keeps_the_editor_usable() {
+    let mut a = app(cookie_sites());
+    with_window_admission(&mut a, 0, |a| key(a, "F10"));
+    assert!(a.menu.is_none());
+    assert_eq!(a.status_text(), "no memory for the menu");
+    a.surface = surface(132);
+    key(&mut a, "F10");
+    assert!(a.menu.is_none());
+    key(&mut a, "C-l");
+    key(&mut a, "a");
+    assert_eq!(a.address.text(), "a");
+}
+
+#[test]
+fn menu_key_repeats_cannot_escape_into_the_address_field() {
+    let dir = td_fs::TempDir::new("td-web-menu-keys").unwrap();
+    let mut a = app_with_profile(Arc::new(cookie_sites()), &dir);
+    typed(&mut a, "example.org/");
+    key(&mut a, "C-l");
+    for c in "example.org/next".chars() {
+        key(&mut a, &c.to_string());
+    }
+    key(&mut a, "F10");
+    key(&mut a, "Down");
+    key(&mut a, "Return");
+    assert!(
+        a.status_text().starts_with("bookmarked"),
+        "{}",
+        a.status_text()
+    );
+    a.input(
+        Input::Key {
+            chord: "Return",
+            repeat: true,
+        },
+        &mut Board::default(),
+    );
+    assert!(a.loading.is_none());
+    key(&mut a, "Return");
+    settle(&mut a);
+    assert_eq!(a.address.text(), "https://example.org/next");
+    key(&mut a, "F10");
+    key(&mut a, " ");
+    assert_eq!(a.tabs.len(), 2);
+    key(&mut a, "F10");
+    a.go_by("https://example.org/", crate::app::Chooser::Elsewhere);
+    assert!(a.menu.is_none());
+}

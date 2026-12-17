@@ -1,0 +1,243 @@
+//! Browser commands share the desktop's adaptive popup controller.
+use super::*;
+use td_ui::chrome::Row;
+use td_ui::menus::{Controller, Error, Event, Fit, Item, Key, Kind, Model, Node, Outcome};
+
+#[derive(Clone, Copy)]
+enum Command {
+    New,
+    Reopen,
+    Bookmark(Option<u64>),
+    Bookmarks,
+    History,
+    Find,
+    Reader,
+    Source,
+    Save,
+    Close,
+}
+
+pub(super) struct Menu {
+    panel: Controller<'static, Command, ()>,
+    _charge: td_alloc::Charge,
+}
+
+fn row(
+    label: &'static str,
+    shortcut: &'static str,
+    enabled: bool,
+    action: Command,
+) -> Node<'static, Command> {
+    Node {
+        parent: None,
+        row: Row {
+            label,
+            shortcut,
+            enabled,
+            checked: false,
+        },
+        item: Item::Action(action),
+    }
+}
+
+impl App {
+    fn bookmark_id(&self) -> Option<u64> {
+        let mut buf = [0; td_url::MAX_URL];
+        bookmarks::find(self.profile.as_ref().ok()?, self.page_address(&mut buf)?)
+    }
+
+    pub(super) fn open_menu(&mut self) {
+        let profile = self.profile.is_ok();
+        let page = self.current.doc.page().is_some();
+        let url = self.current.visible_url().is_some() && self.loading.is_none();
+        let id = self.bookmark_id();
+        let mut items = [
+            row("New tab", "Ctrl+T", self.tabs.room(), Command::New),
+            row(
+                "Reopen closed tab",
+                "Ctrl+Shift+T",
+                self.tabs.can_reopen(),
+                Command::Reopen,
+            ),
+            row(
+                if id.is_some() {
+                    "Remove bookmark"
+                } else {
+                    "Bookmark page"
+                },
+                "Ctrl+D",
+                profile && url,
+                Command::Bookmark(id),
+            ),
+            row("Bookmarks", "Ctrl+Shift+O", profile, Command::Bookmarks),
+            row("History", "Ctrl+H", profile, Command::History),
+            row("Find in page", "Ctrl+F", page, Command::Find),
+            row(
+                if self.reading.is_some() {
+                    "Exit reader view"
+                } else {
+                    "Reader view"
+                },
+                "Ctrl+Alt+R",
+                page && url && !self.current.doc.source,
+                Command::Reader,
+            ),
+            row(
+                "View source",
+                "Ctrl+U",
+                self.held_source().is_ok() && self.tabs.room(),
+                Command::Source,
+            ),
+            row("Save page", "Ctrl+S", url, Command::Save),
+            row("Close tab", "Ctrl+W", self.tabs.len() > 1, Command::Close),
+        ];
+        self.show_menu(
+            &mut items,
+            self.surface.width as i64,
+            i64::from(self.address_rect().height),
+        );
+    }
+
+    fn show_menu(&mut self, items: &mut [Node<'static, Command>], x: i64, y: i64) {
+        self.let_suggestions_go();
+        self.gesture.cancel();
+        self.pressed = None;
+        self.message = None;
+        let columns = self.surface.width / (CELL_WIDTH * self.scale() as usize);
+        for item in items.iter_mut() {
+            let needed = item.row.label.len() + 5;
+            if needed > columns {
+                self.message = Some(Cow::Borrowed("enlarge the window to show the menu"));
+                return;
+            }
+            if needed + item.row.shortcut.len() > columns {
+                item.row.shortcut = "";
+            }
+        }
+        let build = || {
+            let budget = &self.window_budget;
+            // One fixed allowance for the rows, indices and eight controller levels.
+            let charge = budget.charge(4096).map_err(|_| Error::Allocation)?;
+            let model = Model::new_in(Kind::Context, (), items, budget)?;
+            let mut panel = Controller::new_in(model, self.surface, Fit::Adaptive, budget)?;
+            panel.open_context(x, y)?;
+            Ok::<_, Error>(Menu {
+                panel,
+                _charge: charge,
+            })
+        };
+        match build() {
+            Ok(menu) => self.menu = Some(menu),
+            Err(Error::NoRoom) => {
+                self.message = Some(Cow::Borrowed("enlarge the window to show the menu"))
+            }
+            Err(_) => self.message = Some(Cow::Borrowed("no memory for the menu")),
+        }
+        self.refresh_hover();
+    }
+
+    pub(super) fn menu_paint(&self, canvas: &mut dyn Canvas) {
+        if let Some(menu) = &self.menu {
+            menu.panel
+                .emit(self.surface.bounds(), &mut |draw| canvas.draw(draw));
+        }
+    }
+
+    pub(super) fn menu_motion(&mut self, x: i64, y: i64) {
+        if let Some(menu) = &mut self.menu {
+            if matches!(
+                menu.panel.event(Some(()), Event::Move { x, y }),
+                Ok(Outcome::Changed)
+            ) {
+                self.redraw = true;
+            }
+        }
+    }
+
+    // While open, no input reaches a covered tab, page script or editor.
+    pub(super) fn menu_input(&mut self, input: Input<'_>) -> bool {
+        // The window can repeat a key after it activated or dismissed a row.
+        if let Input::Key { repeat, .. } = input {
+            if !repeat {
+                self.menu_key = self.menu.is_some();
+            } else if self.menu_key && self.menu.is_none() {
+                return true;
+            }
+        }
+        let Some(menu) = self.menu.as_mut() else {
+            return false;
+        };
+        let event = match input {
+            Input::Key { chord, repeat } => Event::Key {
+                key: match chord {
+                    "Up" | "S-Tab" => Key::Up,
+                    "Down" | "Tab" => Key::Down,
+                    "Return" | " " | "space" => Key::Activate,
+                    "Escape" | "F10" => Key::Dismiss,
+                    _ => return true,
+                },
+                repeated: repeat,
+            },
+            Input::Pointer {
+                phase: PointerPhase::Press,
+                x,
+                y,
+                ..
+            } => Event::Press { x, y },
+            Input::Pointer {
+                phase: PointerPhase::Move,
+                x,
+                y,
+                ..
+            } => Event::Move { x, y },
+            Input::Wheel { rows, .. } => match menu.panel.panel(0) {
+                Some(panel) => Event::Wheel {
+                    x: panel.x,
+                    y: panel.y,
+                    rows,
+                },
+                None => Event::Other,
+            },
+            Input::Context { .. } => Event::FocusLost,
+            Input::Focus(false) | Input::Resize(_) | Input::Close => {
+                self.menu = None;
+                self.redraw = true;
+                return false;
+            }
+            _ => return true,
+        };
+        let result = menu.panel.event(Some(()), event);
+        self.redraw = true;
+        if !menu.panel.is_open() || result.is_err() {
+            self.menu = None;
+            self.refresh_hover();
+        }
+        if let Ok(Outcome::Activated(action)) = result {
+            self.message = None;
+            self.track_field();
+            self.run_menu(action);
+            self.track_field();
+        }
+        true
+    }
+
+    fn run_menu(&mut self, action: Command) {
+        match action {
+            Command::New => {
+                self.new_tab(false);
+            }
+            Command::Reopen => self.reopen_tab(),
+            Command::Bookmark(id) if id == self.bookmark_id() => self.toggle_bookmark(),
+            Command::Bookmark(_) => {
+                self.message = Some(Cow::Borrowed("bookmarks changed, open the menu again"))
+            }
+            Command::Bookmarks => self.show_bookmarks(),
+            Command::History => self.show_history(),
+            Command::Find => self.open_find(),
+            Command::Reader => self.toggle_reader(),
+            Command::Source => self.view_source(),
+            Command::Save => self.save(td_alloc::Alloc::UNLIMITED),
+            Command::Close => self.close_tab(),
+        }
+    }
+}

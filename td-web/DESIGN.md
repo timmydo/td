@@ -1386,6 +1386,7 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 
 | Key | Does |
 |---|---|
+| `F10` | open or dismiss the browser menu |
 | `Ctrl+L`, `F6` | focus the address row, its text selected |
 | `Enter` (address) | navigate to it: a text with no scheme is taken as `https://` |
 | `Escape` (address) | restore the current URL and return to the page |
@@ -1468,7 +1469,19 @@ field include the live document's History API entries. The third button
 reloads the page or stops a pending navigation. A release activates only
 the same enabled action pressed. Below 400 logical pixels the controls
 use shorter labels. Below 176 the address field takes the whole row.
-The keyboard commands remain available at all widths.
+At 480 logical pixels and above, a `+` opens a tab and `Menu` opens
+the browser menu on the right. Both leave at least 176 logical
+pixels for the address field. Keyboard commands remain available at
+all widths.
+
+The browser menu offers tab actions, bookmarks and history, find,
+reader view, source and save through the same commands as the keys.
+Close tab is disabled on the last tab. The shared td-ui controller
+places and scrolls the menu. Shortcuts give way to labels in a narrow
+window. The window reserves 4 KiB for the controller and its rows
+while open. Use the arrows or Tab and Shift+Tab, then Enter, or press
+a row. Escape, an outside press, focus loss, a resize or a change of
+document dismisses the menu. Input within it stays out of page scripts.
 
 **Suggestions.** Each edit of the address row's text asks the history
 (§6, "History") for the pages whose URL or title holds what is typed,

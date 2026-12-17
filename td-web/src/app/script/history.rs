@@ -122,6 +122,7 @@ impl App {
     }
 
     pub(super) fn publish_history(&mut self, mut position: Position, top: Scroll) {
+        self.menu = None;
         let Some(history) = self
             .current
             .doc

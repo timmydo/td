@@ -4,6 +4,8 @@ use td_ui::chrome::{Button, Panel, Row};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Hit {
+    NewTab,
+    Menu,
     Back,
     Forward,
     Reload,
@@ -21,6 +23,7 @@ impl App {
         let widths = if wide { [56, 80, 72] } else { [28, 28, 32] };
         let show = surface.width >= 176 * scale && surface.height >= 2 * ROW * scale;
         let mut x = 0;
+        let extra = self.extra_width();
         [
             (Hit::Back, if wide { "Back" } else { "<" }),
             (Hit::Forward, if wide { "Forward" } else { ">" }),
@@ -45,23 +48,51 @@ impl App {
             x += i64::from(rect.width);
             Some((Button::new(surface, rect)?, action, label))
         })
+        .chain(
+            [(Hit::NewTab, "+", 96, 32), (Hit::Menu, "Menu", 64, 64)]
+                .into_iter()
+                .filter_map(move |(hit, label, left, width)| {
+                    if extra == 0 {
+                        return None;
+                    }
+                    let rect = Rect {
+                        x: (surface.width - left * scale) as i64,
+                        y: 0,
+                        width: (width * scale) as u32,
+                        height: (ROW * scale) as u32,
+                    };
+                    Some((Button::new(surface, rect)?, hit, label))
+                }),
+        )
+    }
+
+    fn extra_width(&self) -> u32 {
+        let scale = self.surface.scale.value();
+        if self.surface.width >= 480 * scale && self.surface.height >= 2 * ROW * scale {
+            (96 * scale) as u32
+        } else {
+            0
+        }
     }
 
     pub(super) fn address_rect(&self) -> Rect {
         let width = self
             .controls()
+            .take(3)
             .map(|(button, _, _)| button.rect().width)
             .sum::<u32>();
         Rect {
             x: i64::from(width),
             y: 0,
-            width: (self.surface.width as u32).saturating_sub(width),
+            width: (self.surface.width as u32).saturating_sub(width + self.extra_width()),
             height: (ROW * self.surface.scale.value()) as u32,
         }
     }
 
     fn enabled(&self, action: Hit) -> bool {
         match action {
+            Hit::NewTab => self.tabs.room(),
+            Hit::Menu => true,
             Hit::Back => !self.back.is_empty() || self.script_delta(Motion::Back).is_some(),
             Hit::Forward => {
                 !self.forward.is_empty() || self.script_delta(Motion::Forward).is_some()
@@ -73,7 +104,7 @@ impl App {
         }
     }
 
-    fn menu(&self) -> Option<(Panel, usize)> {
+    fn suggestion_panel(&self) -> Option<(Panel, usize)> {
         if self.private || self.focus != Focus::Address {
             return None;
         }
@@ -120,7 +151,7 @@ impl App {
     }
 
     pub(super) fn navigation_hit(&self, x: i64, y: i64) -> Option<Hit> {
-        if let Some((panel, first)) = self.menu() {
+        if let Some((panel, first)) = self.suggestion_panel() {
             if let Some(at) = panel.hit(x, y) {
                 return Some(Hit::Suggestion(first + at));
             }
@@ -141,13 +172,20 @@ impl App {
             let enabled = self.enabled(action);
             button.emit(
                 label,
-                enabled && self.pressed.or(hovered) == Some(action),
+                enabled
+                    && (if self.menu.is_some() {
+                        action == Hit::Menu
+                    } else {
+                        self.pressed.or(hovered) == Some(action)
+                    }),
                 enabled,
                 damage,
                 &mut |draw| canvas.draw(draw),
             );
         }
-        let (Some((panel, first)), Some(found)) = (self.menu(), self.suggestions.as_ref()) else {
+        let (Some((panel, first)), Some(found)) =
+            (self.suggestion_panel(), self.suggestions.as_ref())
+        else {
             return;
         };
         let selected = match self.pressed {
@@ -197,6 +235,10 @@ impl App {
         if self.navigation_hit(x, y) != Some(hit) || !self.enabled(hit) {
             return;
         }
+        if hit == Hit::Menu {
+            self.open_menu();
+            return;
+        }
         let local = match hit {
             Hit::Back => self.script_delta(Motion::Back).is_some(),
             Hit::Forward => self.script_delta(Motion::Forward).is_some(),
@@ -215,6 +257,10 @@ impl App {
             return;
         }
         self.let_suggestions_go();
+        if hit == Hit::NewTab {
+            self.new_tab(false);
+            return;
+        }
         self.focus = Focus::Page;
         self.show_address();
         match hit {
@@ -224,7 +270,7 @@ impl App {
             Hit::Stop => {
                 self.stop();
             }
-            Hit::Suggestion(_) | Hit::Disabled => {}
+            Hit::NewTab | Hit::Menu | Hit::Suggestion(_) | Hit::Disabled => {}
         }
     }
 }
