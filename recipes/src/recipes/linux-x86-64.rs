@@ -205,6 +205,14 @@ const CONFIG: &[&str] = &[
     "# CONFIG_RT_GROUP_SCHED is not set",
     "CONFIG_MEMCG=y",
     "CONFIG_CGROUP_PIDS=y",
+    // Attribute buffered writes and expose per-device limits and latency
+    // protection. No cgroup target or limit is installed by the kernel.
+    "CONFIG_BLK_CGROUP=y",
+    "CONFIG_BLK_DEV_THROTTLING=y",
+    "CONFIG_BLK_CGROUP_IOLATENCY=y",
+    // Protect reads during background writeback on request-based disks.
+    "CONFIG_BLK_WBT=y",
+    "CONFIG_BLK_WBT_MQ=y",
     // Compressed swap in RAM, td's only swap (td-init's `zram-swap`):
     // no writeback device and no hibernation, so nothing swapped reaches
     // storage (td-secret/DESIGN.md, the memory rule).
@@ -1479,6 +1487,12 @@ mod tests {
         ("CONFIG_CFS_BANDWIDTH=y", "CFS_BANDWIDTH off — cpu.max cannot throttle a jailed application"),
         ("CONFIG_MEMCG=y", "MEMCG off — memory.max/memory.high do not exist, so a multi-process app is bounded only per process"),
         ("CONFIG_CGROUP_PIDS=y", "CGROUP_PIDS off — pids.max does not exist, so nothing bounds a fork bomb inside a jail"),
+        ("CONFIG_BLK_CGROUP=y", "the cgroup v2 io controller needs block cgroups"),
+        ("CONFIG_CGROUP_WRITEBACK=y", "buffered writes need cgroup writeback attribution"),
+        ("CONFIG_BLK_DEV_THROTTLING=y", "io.max needs per-device throttling"),
+        ("CONFIG_BLK_CGROUP_IOLATENCY=y", "io.latency needs the latency controller"),
+        ("CONFIG_BLK_WBT=y", "background writes need block-layer writeback throttling"),
+        ("CONFIG_BLK_WBT_MQ=y", "request-based disks must enable writeback throttling by default"),
         ("CONFIG_SWAP=y", "SWAP off — swapon(2) is ENOSYS, so td-init's zram-swap has nothing to enable, and memory.swap.max does not exist, so every td-jail launch and every td-svc service leaf fails to write its swap bound, on every profile"),
         ("CONFIG_ZRAM=y", "ZRAM off — /sys/block/zram0 does not exist, so the desktop has no compressed swap"),
         ("CONFIG_PSI=y", "PSI off — /proc/pressure/memory does not exist, so td-svc oom-watch acts only at its memory floor, after thrashing has begun"),
