@@ -660,22 +660,13 @@ fn substitute(
     path: &OsStr,
     out: &mut Vec<OsString>,
 ) -> Result<bool, allocation::Error> {
-    let start = out.len();
-    allocation::reserve_vec(admission, out, argv.len())?;
-    let mut uses_path = false;
-    for arg in argv {
-        let mut bytes = Vec::new();
-        let raw = arg.as_bytes();
-        uses_path |= raw.windows(2).any(|pair| pair == b"{}");
-        if let Err(e) =
-            crate::model_bytes::replace_in(admission, raw, b"{}", path.as_bytes(), &mut bytes)
-                .and_then(|()| allocation::push_in(admission, out, OsString::from_vec(bytes)))
-        {
-            out.truncate(start);
-            return Err(e);
-        }
-    }
-    Ok(uses_path)
+    crate::model_bytes::exec_arguments_in(
+        admission,
+        argv.iter().map(|arg| arg.as_bytes()),
+        path.as_bytes(),
+        OsString::from_vec,
+        out,
+    )
 }
 
 fn file_type(m: &Metadata) -> u8 {

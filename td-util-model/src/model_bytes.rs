@@ -209,6 +209,32 @@ pub fn exec_operands<'a>(words: impl Iterator<Item = &'a [u8]>) -> Option<(usize
     None
 }
 
+/// Expand find's single-path command into caller storage. The return
+/// value tells the walker whether it must recheck the displayed path.
+pub fn exec_arguments_in<'a, T>(
+    admission: &impl Reservations,
+    argv: impl ExactSizeIterator<Item = &'a [u8]>,
+    path: &[u8],
+    convert: impl Fn(Vec<u8>) -> T,
+    out: &mut Vec<T>,
+) -> Result<bool, allocation::Error> {
+    let start = out.len();
+    allocation::reserve_vec(admission, out, argv.len())?;
+    let mut uses_path = false;
+    for raw in argv {
+        let mut bytes = Vec::new();
+
+        uses_path |= raw.windows(2).any(|pair| pair == b"{}");
+        if let Err(e) = replace_in(admission, raw, b"{}", path, &mut bytes)
+            .and_then(|()| allocation::push_in(admission, out, convert(bytes)))
+        {
+            out.truncate(start);
+            return Err(e);
+        }
+    }
+    Ok(uses_path)
+}
+
 /// Find charges only paths. An oversized path runs alone.
 #[derive(Default)]
 pub struct PathBatch(usize);
@@ -679,6 +705,37 @@ mod argument_tests {
         assert_eq!(replace_in(&a, b"aaaa", b"aa", b"b", &mut out), Ok(()));
         assert_eq!(replace_in(&a, b"xy", b"", b"q", &mut out), Ok(()));
         assert_eq!(out, b"bbxy");
+    }
+    #[test]
+    fn exec_arguments_preserve_prefix_and_do_not_rescan_paths() {
+        let a = Alloc::UNLIMITED;
+        let mut out = vec![b"prefix".to_vec()];
+        let argv = [b"echo".as_slice(), b"{}{}"];
+        assert_eq!(
+            exec_arguments_in(
+                &Alloc::new(0),
+                argv.into_iter(),
+                b"{}",
+                core::convert::identity,
+                &mut out
+            ),
+            Err(allocation::Error)
+        );
+        assert_eq!(out, [b"prefix".to_vec()]);
+        assert_eq!(
+            exec_arguments_in(
+                &a,
+                argv.into_iter(),
+                b"\xff{}",
+                core::convert::identity,
+                &mut out
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            out.last().map(Vec::as_slice),
+            Some(b"\xff{}\xff{}".as_slice())
+        );
     }
     #[test]
     fn exec_stops_at_a_semicolon_or_placeholder_plus() {
