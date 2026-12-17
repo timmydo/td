@@ -6,6 +6,10 @@ owns the files, standard streams and local VM check. Build from the root
 of a trusted checkout with `cargo build --release --frozen --manifest-path
 td-infra/Cargo.toml`. Use the binary under `td-infra/target/release/`.
 
+Start with the [qualification runbook](QUALIFY.md). Check [enrollment
+and disk layout](PREFLIGHT.md) before packaging. See [logical
+backups](BACKUP.md) and [monitoring](MONITOR.md) for recurring jobs.
+
 ## Plan
 
 ```text
