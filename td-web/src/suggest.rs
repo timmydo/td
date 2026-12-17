@@ -1,11 +1,11 @@
-//! Address-row suggestions (DESIGN.md §8, "Suggestions"): the pages of
-//! the history whose URL or title holds what is typed. Rank address
-//! prefixes first, then visits and recency.
+//! Address-row suggestions from one snapshot of bookmarks and history.
 
 use td_alloc::{Budget, BudgetError, BudgetString, BudgetVec};
 
 use crate::history;
-use crate::profile::{self, Profile};
+#[cfg(test)]
+use crate::profile;
+use crate::profile::Profile;
 
 /// The most suggestions offered at once.
 pub const MAX_SUGGESTIONS: usize = 5;
@@ -29,7 +29,7 @@ fn holds(hay: &str, needle: &str) -> bool {
 }
 
 /// A history row taken: its rank, its URL and its title.
-type Ranked<'a> = ((bool, u32, u64), &'a str, &'a str);
+type Ranked<'a> = ((bool, bool, u32, u64), &'a str, &'a str);
 
 fn prefix(url: &str, typed: &str) -> bool {
     let starts = |text: &str| {
@@ -55,21 +55,50 @@ pub fn suggest(
     if typed.len() < MIN_TYPED {
         return Ok(out);
     }
-    profile.scan(&profile::HISTORY, |rows| {
+    profile.places(|bookmarks, history| {
         let mut best: [Option<Ranked<'_>>; MAX_SUGGESTIONS] = [None; MAX_SUGGESTIONS];
-        for (key, value) in rows {
-            let (Ok(url), Some((visits, title)), Some(last)) = (
-                core::str::from_utf8(key),
-                history::visits_and_title(value),
-                history::last_visit(value),
-            ) else {
-                continue;
-            };
-            if !holds(url, typed) && !holds(title, typed) {
+        let kept = bookmarks
+            .iter()
+            .flat_map(|table| table.iter())
+            .filter_map(|(key, value)| {
+                let mark = crate::bookmarks::read(key, value)?;
+                let visits = history.as_ref().and_then(|t| t.get(mark.url.as_bytes()));
+                let (count, last_title) = visits
+                    .and_then(history::visits_and_title)
+                    .unwrap_or((0, ""));
+                let title = if !holds(mark.title, typed) && holds(last_title, typed) {
+                    last_title
+                } else {
+                    mark.title
+                };
+                Some((
+                    mark.url,
+                    title,
+                    true,
+                    count,
+                    visits.and_then(history::last_visit).unwrap_or(0),
+                ))
+            });
+        let past = history
+            .iter()
+            .flat_map(|table| table.iter())
+            .filter_map(|(key, value)| {
+                let (visits, title) = history::visits_and_title(value)?;
+                Some((
+                    core::str::from_utf8(key).ok()?,
+                    title,
+                    false,
+                    visits,
+                    history::last_visit(value)?,
+                ))
+            });
+        for (url, title, saved, visits, last) in kept.chain(past) {
+            if !holds(url, typed) && !holds(title, typed)
+                || best.iter().flatten().any(|row| row.1 == url)
+            {
                 continue;
             }
-            // Into its place among the best, the least of them let go.
-            let mut moving = Some(((prefix(url, typed), visits, last), url, title));
+            let mut moving = Some(((prefix(url, typed), saved, visits, last), url, title));
             for slot in best.iter_mut() {
                 match (moving, *slot) {
                     (Some(this), None) => {

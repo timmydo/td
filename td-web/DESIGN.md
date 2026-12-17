@@ -1391,7 +1391,8 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 |---|---|
 | `F10` | open or dismiss the browser menu |
 | `Ctrl+L`, `F6` | focus the address row, its text selected |
-| `Enter` (address) | navigate to it: a text with no scheme is taken as `https://` |
+| `Enter` (address) | submit a search or visit the address, defaulting to `https://` |
+| `Ctrl+K` | start an explicit web search with `? ` |
 | `Escape` (address) | restore the current URL and return to the page |
 | `Down`, `Up` (address) | step through the history's suggestions for what is typed ("Suggestions"); with none, `Down` goes to the page, as `Tab` does |
 | `Tab`, `Shift+Tab` | focus the next or previous link or form control, clearing the selection |
@@ -1522,12 +1523,30 @@ Changing the query drops stale marks on kept pages, including the
 original behind a reader view. Opening Find on a page without results
 runs the retained query there. Changing privacy mode clears the query.
 
-**Suggestions.** Each edit of the address row's text asks the history
-(§6, "History") for the pages whose URL or title holds what is typed,
+**Address search.** Only Enter in the address field sends a search.
+A leading `?` explicitly searches, even for one word. Multiple words
+search when the first token contains only letters, numbers or hyphens
+and there are no controls. A single hostname and URL-like input such
+as an address with spaces in its path go through normal navigation.
+An address parse failure never falls back to search. Neither startup
+addresses nor requests from the portal use this heuristic.
+
+The status row names the provider for queries. The Search menu item
+cycles through DuckDuckGo (the default), Google, Bing and off. Searches
+are HTTPS GETs with a single form-encoded `q`, refused if too long.
+The profile's `search` table keeps one provider row within 128 bytes.
+Changes in private mode last only until that mode ends. A window started
+private reads no preferences. Blank tabs offer search, bookmarks, history
+and reopening a closed tab as local controls without generating a page
+or fetching anything.
+
+**Suggestions.** Each edit of the address row's text asks history
+and bookmarks (§6) for the pages whose URL or title holds what is typed,
 its spaces about it trimmed and ASCII letters in either case alike,
 once at least `MIN_TYPED` (2) bytes are typed (`suggest.rs`): at most
 `MAX_SUGGESTIONS` (5). Address prefixes come first, including prefixes
-after the scheme or a leading www. Within each group rank the most
+after the scheme or a leading www. Within each group put saved
+bookmarks first and show a URL only once. Break ties by the most
 visited first, then the most recently
 visited, read in one snapshot of the profile and copied into the
 window's budget. A clickable list under the field shows the URLs,

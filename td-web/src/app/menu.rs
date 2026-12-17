@@ -18,6 +18,7 @@ enum Command {
     Source,
     Save,
     Close,
+    Provider,
 }
 
 pub(super) struct Menu {
@@ -94,6 +95,7 @@ impl App {
             ),
             row("Save page", "Ctrl+S", url, Command::Save),
             row("Close tab", "Ctrl+W", self.tabs.len() > 1, Command::Close),
+            row(self.provider.label(), "", true, Command::Provider),
         ];
         self.show_menu(
             &mut items,
@@ -266,6 +268,7 @@ impl App {
             Command::Source => self.view_source(),
             Command::Save => self.save(td_alloc::Alloc::UNLIMITED),
             Command::Close => self.close_tab(),
+            Command::Provider => self.cycle_search(),
         }
     }
 }

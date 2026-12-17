@@ -76,6 +76,7 @@ mod menu;
 mod navigation;
 mod script;
 mod script_sites;
+mod search;
 
 const MAX_ADDRESS: usize = 4096;
 const MAX_QUERY: usize = td_page::search::MAX_QUERY;
@@ -991,6 +992,8 @@ pub struct App {
     /// it keeps no history, and its cookies are a jar of its own that the
     /// profile never sees.
     private: bool,
+    provider: search::Provider,
+    saved_provider: search::Provider,
     /// The window's own jar while it is private, given back when it
     /// leaves; none for a window started private.
     cookies_aside: Option<cookies::Shared>,
@@ -1506,6 +1509,8 @@ impl App {
             cookies,
             profile: Err(Unkept::Absent),
             private: false,
+            provider: search::Provider::default(),
+            saved_provider: search::Provider::default(),
             // Unit fixtures opt in. The executable sets its policy before navigation.
             script: !cfg!(test),
             slow: false,
@@ -1594,6 +1599,7 @@ impl App {
         self.profile = match shared {
             Ok(profile) => match profile.try_clone() {
                 Ok(mirrored) => {
+                    self.provider = search::Provider::read(&profile);
                     self.cookies.restore(mirrored);
                     Ok(profile)
                 }
@@ -5740,6 +5746,14 @@ impl App {
     /// Keeps the page shown as a bookmark, in no folder, or lets its
     /// bookmark go (`Ctrl+D`, DESIGN.md §6, "Bookmarks").
     fn toggle_bookmark(&mut self) {
+        if self.suggested.is_some() {
+            if let Some(text) = &self.typed {
+                let _ = self.address.set_text(text.as_str());
+            } else {
+                self.show_address();
+            }
+        }
+        self.let_suggestions_go();
         // The folder row files the bookmark this may let go: it closes.
         if self.focus == Focus::Folder {
             self.filing = None;
@@ -6071,6 +6085,7 @@ impl App {
             };
             // The private jar's cookies end here.
             self.cookies = own;
+            self.provider = self.saved_provider;
             self.private = false;
             self.message = Some(Cow::Borrowed(
                 "private browsing ended: its cookies are forgotten",
@@ -6087,6 +6102,7 @@ impl App {
                 return;
             };
             self.cookies_aside = Some(std::mem::replace(&mut self.cookies, fresh));
+            self.saved_provider = self.provider;
             self.private = true;
             self.message = Some(Cow::Borrowed(
                 "private: a jar of its own, and no history or cookie kept",
@@ -6174,6 +6190,7 @@ impl App {
                 let _ = self.address.act(Action::SelectAll);
                 return;
             }
+            "C-k" => return self.start_search(),
             "F10" => return self.open_menu(),
             "C-r" | "F5" => return self.reload(),
             "M-Left" => return self.step(Motion::Back),
@@ -6237,11 +6254,7 @@ impl App {
                 }
             },
             Focus::Address => match chord {
-                "Return" => {
-                    self.let_suggestions_go();
-                    let typed = self.address.text().to_string();
-                    self.go(&typed);
-                }
+                "Return" => self.submit_address(),
                 "Escape" => {
                     self.let_suggestions_go();
                     self.show_address();
@@ -6500,6 +6513,11 @@ impl App {
         if self.slow && self.warn_script() {
             return Ok(Cow::Borrowed("Slow page script. Escape stops it."));
         }
+        if self.message.is_none() {
+            if let Some(hint) = self.search_hint() {
+                return Ok(Cow::Borrowed(hint));
+            }
+        }
         if let Some(message) = self.message.as_ref().or(self.suggestion_hint.as_ref()) {
             return Ok(Cow::Borrowed(message));
         }
@@ -6720,6 +6738,7 @@ const PAGE_KEYS: &[(&str, &str)] = &[
 const BROWSER_KEYS: &[(&str, &str)] = &[
     ("F10", "the browser menu"),
     ("Ctrl+L, F6", "the address"),
+    ("Ctrl+K", "search the web"),
     ("Alt+Left, Alt+Right", "back, forward"),
     ("Ctrl+R, F5", "reload"),
     (
@@ -7158,9 +7177,7 @@ impl App {
         if let Some(entry) = TextEntry::new(surface, address) {
             self.address.reveal(entry);
             let focused = self.focus == Focus::Address;
-            let field = self
-                .address
-                .field("an address, or Ctrl+L", focused, focused);
+            let field = self.address.field("Address or search", focused, focused);
             entry.emit(field, bounds, &mut |draw| canvas.draw(draw));
         }
         if let Some(strip) = self.strip() {
@@ -7477,6 +7494,7 @@ mod tests {
     mod requests;
     mod script_sites;
     mod scripts;
+    mod search;
     mod session_history;
     mod sockets;
     mod storage;

@@ -84,10 +84,16 @@ pub const DATABASES: Table = Table {
     bytes: 1 << 20,
 };
 
+pub const SEARCH: Table = Table {
+    name: "search",
+    rows: 1,
+    bytes: 128,
+};
+
 /// Every table but `meta`, whose shares fit `BUDGET` and `MAX_ROWS` with
 /// `meta`'s two entries beside them.
 #[cfg(test)]
-const TABLES: &[&Table] = &[&COOKIES, &HISTORY, &BOOKMARKS, &DATABASES];
+const TABLES: &[&Table] = &[&COOKIES, &HISTORY, &BOOKMARKS, &DATABASES, &SEARCH];
 
 /// Why the profile is not kept this run: td-web runs on, keeping
 /// nothing between runs.
@@ -327,6 +333,15 @@ impl Profile {
             }
         }
         (rows, bytes)
+    }
+
+    /// Rank bookmarks and visits from the same snapshot.
+    pub fn places<R>(
+        &self,
+        rank: impl FnOnce(Option<td_kv::Table<'_>>, Option<td_kv::Table<'_>>) -> R,
+    ) -> R {
+        let read = self.store.read();
+        rank(read.table(BOOKMARKS.name), read.table(HISTORY.name))
     }
 
     /// Calls `row` with each of `table`'s entries, in key order.

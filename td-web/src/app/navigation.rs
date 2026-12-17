@@ -13,6 +13,7 @@ pub(super) enum Hit {
     Suggestion(usize),
     Address { last_x: i64, select_all: bool },
     Find(find::Part),
+    Start(search::Start),
     Disabled,
 }
 
@@ -96,6 +97,7 @@ impl App {
             Hit::NewTab => self.tabs.room(),
             Hit::Menu => true,
             Hit::Find(part) => self.find_enabled(part),
+            Hit::Start(action) => self.start_enabled(action),
             Hit::Back => !self.back.is_empty() || self.script_delta(Motion::Back).is_some(),
             Hit::Forward => {
                 !self.forward.is_empty() || self.script_delta(Motion::Forward).is_some()
@@ -163,6 +165,7 @@ impl App {
             }
         }
         self.controls()
+            .chain(self.start_buttons())
             .find(|(b, _, _)| b.hit(x, y))
             .map(|(_, hit, _)| hit)
     }
@@ -174,7 +177,7 @@ impl App {
     pub(super) fn navigation_paint(&self, canvas: &mut dyn Canvas) {
         let damage = self.surface.bounds();
         let hovered = self.pointed();
-        for (button, action, label) in self.controls() {
+        for (button, action, label) in self.controls().chain(self.start_buttons()) {
             let enabled = self.enabled(action);
             button.emit(
                 label,
@@ -245,6 +248,9 @@ impl App {
             self.open_menu();
             return;
         }
+        if let Hit::Start(action) = hit {
+            return self.start_action(action);
+        }
         if let Hit::Find(part) = hit {
             return self.find_action(part);
         }
@@ -283,6 +289,7 @@ impl App {
             | Hit::Menu
             | Hit::Suggestion(_)
             | Hit::Address { .. }
+            | Hit::Start(_)
             | Hit::Find(_)
             | Hit::Disabled => {}
         }
