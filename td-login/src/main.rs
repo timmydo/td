@@ -910,12 +910,17 @@ mod confinement {
         for (name, text) in sources() {
             let expected = match name.as_str() {
                 "db.rs" => 1,                // Deny static membership.
-                "exec_as.rs" => 2,           // Import and one service-only grant.
+                "exec_as.rs" => 2,           // Import and Firefox grant.
+                "creds.rs" => 1,             // Graphical session grant.
                 "workload_accounts.rs" => 2, // Definition and group readback.
                 _ => 0,
             };
             assert_eq!(text.matches(group).count(), expected, "{name}");
         }
+        let desktop = concat!("grant_desktop_", "render(");
+        assert_eq!(exec.matches(desktop).count(), 1);
+        assert!(!service.contains(desktop));
+        assert!(!service.contains("desktop_grant("));
         let compact: String = service.split_whitespace().collect();
         assert!(compact.contains(concat!(
             "letgroups=db::supplementary(&opts.user)?;",

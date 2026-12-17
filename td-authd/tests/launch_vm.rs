@@ -15,11 +15,14 @@ mod channel;
 mod sys;
 #[path = "launch_taskmgr_vm.rs"]
 mod taskmgr;
+#[path = "../../td-fs/src/temp_dir.rs"]
+#[allow(dead_code, reason = "the VM fixture uses only the scratch guard")]
+mod temp_dir;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -66,6 +69,15 @@ fn terminal() {
     );
     assert_eq!(fields.split_whitespace().nth(4).unwrap(), "0");
     let status = fs::read_to_string("/proc/self/status").unwrap();
+    assert_eq!(
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Groups:"))
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["983", "1000"]
+    );
     for key in ["Uid:", "Gid:"] {
         assert_eq!(
             status
@@ -525,13 +537,6 @@ fn main() {
     }
 }
 
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 struct Guest(std::process::Child);
 impl Drop for Guest {
     fn drop(&mut self) {
@@ -616,14 +621,7 @@ fn run_vm(arguments: &[String]) -> std::io::Result<()> {
         .write(true)
         .create_new(true)
         .open(log_path)?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(std::io::Error::other)?
-        .as_nanos();
-    let scratch = Scratch(
-        std::env::temp_dir().join(format!("td-terminal-vm-{}-{stamp}", std::process::id())),
-    );
-    fs::create_dir(&scratch.0)?;
+    let scratch = temp_dir::TempDir::new("td-terminal-vm")?;
     let mut archive = Vec::new();
     let mut inode = 1;
     for name in [".", "bin", "dev", "proc", "sys", "run", "etc", "tmp"] {
@@ -702,9 +700,9 @@ fn run_vm(arguments: &[String]) -> std::io::Result<()> {
         inode += 1;
     }
     entry(&mut archive, inode, "TRAILER!!!", 0, &[], 0, 0);
-    let initramfs = scratch.0.join("initramfs.cpio");
+    let initramfs = scratch.path().join("initramfs.cpio");
     fs::write(&initramfs, archive)?;
-    let output_path = scratch.0.join("serial");
+    let output_path = scratch.path().join("serial");
     let output = fs::File::create(&output_path)?;
     let mut guest = Guest(
         Command::new(monitor)

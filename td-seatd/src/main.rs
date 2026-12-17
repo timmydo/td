@@ -1406,7 +1406,7 @@ fn probe_access(assignment: Assignment) -> Result<(), String> {
     for card in card_nodes(Path::new(DRI_DIR))? {
         denied_device_read(&card)?;
     }
-    // The human never gets the launch-only render group.
+    // This boot probe runs outside the graphical session's render grant.
     for render in render_nodes(Path::new(DRI_DIR))? {
         denied_device_read(&render)?;
     }

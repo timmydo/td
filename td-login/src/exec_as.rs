@@ -102,6 +102,17 @@ fn session_for(
     }
 }
 
+fn desktop_grant(session: &mut Session) -> Result<(), &'static str> {
+    // The fixed wrapper validates the generation, handle and program before exec.
+    if session.program == "/bin/td-authd"
+        && matches!(session.args.as_slice(), [verb, owner, _, _, tail @ ..]
+            if verb == "terminal-exec" && owner == "1000" && tail.len() <= 2)
+    {
+        session.creds.grant_desktop_render()?;
+    }
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<u8, String> {
     let opts = parse(args).map_err(|e| format!("{e}\nusage: exec-as USER -- PROGRAM [ARG…]"))?;
     // FORCED, as `login -f` is. What needs root is a switch that CHANGES
@@ -111,11 +122,15 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     // root targeting root stops at root's lock. td-login/THREAT-MODEL.md#authentication-policy.
     let account = login::authorize(&opts.user, true)?;
     let groups = db::supplementary(&opts.user)?;
-    let session = session_for(&account, &groups, opts, &session::inherited());
+    let mut session = session_for(&account, &groups, opts, &session::inherited());
+    if let Err(message) = desktop_grant(&mut session) {
+        crate::emit_err(message);
+        return Ok(1);
+    }
     session::enter(&session)
 }
 
-// Only the private, post-admission wrapper may carry the render group.
+// Among services only the post-admission wrapper may carry the render group.
 // In particular the eligibility probe itself never has it.
 fn render_launch(
     opts: &Options,
@@ -166,6 +181,67 @@ mod tests {
 
     fn argv(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn desktop_grant_preserves_memberships_for_terminal_and_direct_editor() {
+        let human = account();
+        let command = |account: &db::Account, program: &str, args: &[&str]| {
+            let opts = Options {
+                user: account.name.clone(),
+                program: program.into(),
+                args: argv(args),
+            };
+            let mut session = session_for(account, &[10], opts, &[]);
+            desktop_grant(&mut session).unwrap();
+            session.creds
+        };
+        let wrapper = "/bin/td-authd";
+        let generation = "abcdabcdabcdabcdabcdabcdabcdabcd";
+        let terminal = ["terminal-exec", "1000", generation, "1"];
+        let editor = ["terminal-exec", "1000", generation, "2", "editor"];
+        let software = [
+            "terminal-exec",
+            "1000",
+            generation,
+            "3",
+            "software",
+            "firefox",
+        ];
+        let desktop = Credentials::new(1000, 1000, &[10, 983]);
+        for args in [terminal.as_slice(), editor.as_slice(), software.as_slice()] {
+            assert_eq!(command(&human, wrapper, args), desktop);
+        }
+        let ordinary = Credentials::new(1000, 1000, &[10]);
+        assert_eq!(command(&human, "/bin/td-term", &terminal), ordinary);
+        for args in [
+            &["notebook-ui", "1000"][..],
+            &["terminal-exec", "1000"],
+            &["terminal-exec", "1001", generation, "1"],
+            &[
+                "terminal-exec",
+                "1000",
+                generation,
+                "1",
+                "software",
+                "mail",
+                "extra",
+            ],
+            &["application-exec", "1000", generation, "1"],
+        ] {
+            assert_eq!(command(&human, wrapper, args), ordinary);
+        }
+        for (uid, gid) in [(1000, 1001), (1001, 1000), (1001, 1001)] {
+            let other = db::Account {
+                uid,
+                gid,
+                ..account()
+            };
+            assert_eq!(
+                command(&other, wrapper, &terminal),
+                Credentials::new(uid, gid, &[10])
+            );
+        }
     }
 
     #[test]

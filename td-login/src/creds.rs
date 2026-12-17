@@ -24,12 +24,12 @@ pub struct Credentials {
 
 impl Credentials {
     pub fn new(uid: u32, gid: u32, supplementary: &[u32]) -> Credentials {
-        let mut groups = Vec::with_capacity(supplementary.len() + 1);
-        groups.extend_from_slice(supplementary);
+        // Leave one slot for the graphical session's launch grant.
+        let mut groups = Vec::with_capacity(supplementary.len() + 2);
         // The primary gid is always in the set. Linux's own `initgroups(3)` does
         // this, and leaving it out would make the readback disagree with the
         // kernel for reasons that have nothing to do with a failed switch.
-        groups.push(gid);
+        groups.extend(supplementary.iter().copied().chain(std::iter::once(gid)));
         groups.sort_unstable();
         groups.dedup();
         Credentials { uid, gid, groups }
@@ -37,6 +37,19 @@ impl Credentials {
 
     pub(crate) fn target_uid(&self) -> u32 {
         self.uid
+    }
+
+    pub(crate) fn grant_desktop_render(&mut self) -> Result<(), &'static str> {
+        if self.uid != 1000 || self.gid != 1000 {
+            return Ok(());
+        }
+        if self.groups.len() == self.groups.capacity() {
+            return Err("td-login: no space for the desktop render group\n");
+        }
+        self.groups.push(crate::workload_accounts::RENDER_GID);
+        self.groups.sort_unstable();
+        self.groups.dedup();
+        Ok(())
     }
 
     /// Does the kernel's view equal what was asked for? ALL FOUR uid columns and
@@ -184,6 +197,15 @@ mod tests {
             cap_amb: 0,
             cap_inh: 0,
         }
+    }
+
+    #[test]
+    fn a_full_group_list_refuses_the_grant_without_growing() {
+        let mut want = Credentials::new(1000, 1000, &[10]);
+        want.groups.resize(want.groups.capacity(), 1000);
+        let original = want.clone();
+        assert!(want.grant_desktop_render().is_err());
+        assert_eq!(want, original);
     }
 
     #[test]

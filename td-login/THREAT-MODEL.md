@@ -431,7 +431,11 @@ the render group to the ledger account's credentials
 image's paired td-authd terminal launcher uses ordinary `exec-as` after
 a read-only reservation check and private-channel authentication. It
 fixes the human account in root-owned service configuration and replaces
-every standard descriptor before spawning this helper. Its unprivileged
+every standard descriptor before spawning this helper. For its
+UID/GID 1000 `terminal-exec` launches, td-login adds the render group
+to the normal human groups. This includes native desktop programs and
+shell descendants (`td-login/threat-model/account-database.md`).
+Its unprivileged
 terminal-exec wrapper refuses a failed session-cgroup placement before
 terminal code runs, and a new process group keeps the user terminal
 independent of the authority generation. This adds no credential-switch

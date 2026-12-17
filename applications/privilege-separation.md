@@ -286,10 +286,11 @@ This enables ordinary terminal launches, with no consent path.
    (td-compositor/DESIGN.md, "Input hotplug"); a late node is root-owned
    until then. The human identity has no supplementary membership in the
    compositor group. The selected amdgpu render node alone can go to
-   root and group 983, mode 0660, for a qualifying Firefox launch
+   root and group 983, mode 0660, for native graphical launches and
+   their descendants, and for a qualifying Firefox launch
    (`applications/hardware-rendering.md`, "The render-node grant").
-   Neither the human nor the compositor gets that group.
-   A required boot probe runs as UID 1000, verifies the
+   The compositor never gets that group.
+   A required boot probe runs as UID 1000 without it, verifies the
    assigned metadata, and requires `EACCES` when opening each node. Missing
    devices or an unexpectedly successful open fail the probe and deployment
    health. The boot oracle separately requires

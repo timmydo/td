@@ -376,8 +376,8 @@ principal checks reject that primary GID in passwd and any group
 row at that GID. Parsing the registry rejects a service reservation
 that would use it, including a retired one.
 Keeping it out of the account files leaves the spelling available as
-a human name and prevents static membership. Only the conditional
-Firefox launch described below can receive this group.
+a human name and prevents static membership. The graphical session and
+the conditional Firefox launch described below can receive this group.
 
 The current consumer is td-firstboot's explicit `--enroll-principals`
 mode. It requires the default persistent state directory and all four
@@ -1456,8 +1456,13 @@ a new process group. The optional literal selects requests `04`, `07`
 through `0c`, `22`, `27` and `30`; it is not a pathname. `APP` follows `software` alone,
 for a `22` that names one.
 td-login checks
-the human account policy and drops and verifies credentials. Its exact
-environment is `HOME`, `SHELL`, `USER`, `LOGNAME` from the account and
+the human account policy and drops and verifies credentials. For this
+UID/GID 1000 wrapper it includes supplementary GID 983 alongside the
+normal groups. The shell and its children inherit the same render
+access as a directly launched editor. Root starts confined workloads
+under separate credentials. The notebook wrapper and boot probes do
+not receive this grant (`td-login/threat-model/account-database.md`).
+The exact environment is `HOME`, `SHELL`, `USER`, `LOGNAME` from the account and
 `PATH=/bin`, with no inherited `LANG`, `XDG_RUNTIME_DIR` or
 `WAYLAND_DISPLAY`. The unprivileged terminal-exec entry requires all uid/gid
 columns to equal the selected owner and `/proc/self/cgroup` to be exactly
@@ -1684,8 +1689,8 @@ before NEW-LOG. Its primary account is `alice`, exercising `--primary`
 and a nondefault name through the real
 channel-to-validator-to-credential-helper chain. Missing and duplicate UID-1000 records refuse before channel
 admission. It verifies the
-terminal's uid/gid, empty capabilities, independent process
-group, exact session cgroup, six-variable environment and absence of
+terminal's uid/gid, primary and render groups, empty capabilities,
+independent process group, exact session cgroup, six-variable environment and absence of
 inherited authority fds. A wrong sender, missing ledger and failed cgroup
 placement all withhold terminal execution. A missing persistent state
 directory is also refused without recreating it. The fixture's terminal

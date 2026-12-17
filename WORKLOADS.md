@@ -562,7 +562,9 @@ own account.
 
 ### Firefox render group
 
-GID 983 is reserved for a single launch. The installed Firefox
+The human graphical session's render group (GID 983) does not cross
+the workload credential switch. Only Firefox can receive its own
+grant among workloads. The installed Firefox
 permission, a successful offline probe and the ledger assignment must
 agree before the launch can use it. The probe, updater and software
 launch keep only the primary group. If eligibility changes after the

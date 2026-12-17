@@ -100,12 +100,23 @@ followed by digits, is an application account's reserved form, and
   then on, and the alternative, a passwd account that can speak for a
   ledger account, is the class confusion this section refuses.
 
-The one launch grant is GID 983 for the ledger's Firefox application
+The graphical session and a qualifying Firefox launch can receive GID
+983. For the human, ordinary `exec-as` (including `exec-primary`) adds
+it to the existing groups for UID/GID 1000 and the fixed program
+`/bin/td-authd terminal-exec 1000 GENERATION HANDLE [PROGRAM [APP]]`.
+td-login checks the account, path, verb, owner and argument count.
+The wrapper validates the remaining arguments and session placement
+before running a program. A terminal shell inherits the group. This
+does not change the groups assigned by console login, SSH, the notebook
+wrapper or boot probes. Only root can add the group. Repeating this
+command as an unprivileged account cannot acquire it.
+
+The only workload grant is for the ledger's Firefox application
 UID. Only `exec-service-as tdaUID -- /bin/td-authd application-exec UID
 1000 firefox PROBE -- ARG...` adds it, with the same canonical UID,
 no group memberships from the tables and the exact probe format in
 `applications/jail.md`. The probe command itself receives no grant.
-Only root can add the group. The unprivileged wrapper checks the
+The unprivileged wrapper checks the
 result, and td-jail requires the installed permission and rechecks
 the device and the driver under lease.
 

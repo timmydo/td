@@ -477,8 +477,20 @@ row. The 25.08 row gains a GPU profile:
 
 ## The render-node grant
 
-Only the declared Flathub Firefox profile may request `devices=dri`.
-The grant takes effect only when all of these hold at launch:
+The native graphical session receives supplementary group 983 when
+td-login starts the human's fixed `terminal-exec` wrapper. This covers
+both directly launched programs and commands started in a terminal.
+It lets each open the selected amdgpu render node independently. The
+group persists across exec and screen lock for the life of those
+processes. It carries no display or input authority. With no eligible
+node the group gives no GPU access. This policy does not depend on
+Firefox, a driver extension or an environment variable. Other launches
+under the same UID are not an isolation boundary. The credential rules
+are in `td-login/threat-model/account-database.md`.
+
+Confined workloads run under separate identities. Only the declared
+Flathub Firefox profile may request `devices=dri`. Its grant takes
+effect only when all of these hold at launch:
 
 - td-seatd's selected card (`/run/td-seat-card`) is driven by a driver
   on the grant's roster;
@@ -515,9 +527,8 @@ at this point. No process needs to carry leases across the switch.
 The grant gives exactly one device node: that card's render node. It
 never gives `card*`, `/dev/kfd`, `/dev/udmabuf` or another GPU.
 Every client's dmabuf feedback names that node's `dev_t` ("Accepting GPU
-buffers"), grant or not: a number grants nothing, and a launch without
-the grant has no render node in its `/dev`, so its driver's open fails
-and it stays in the software profile.
+buffers"). A number grants nothing. A jail without the grant has no
+render node in its `/dev` and stays in the software profile.
 
 - **Ownership.** td-seatd assigns the render node to `root:td-render`,
   mode 0660, and leaves every other render node root's. An application
@@ -565,8 +576,9 @@ and it stays in the software profile.
   individual DRM requests in classic cBPF would be brittle across driver
   versions. Render-node visibility is the boundary.
 
-**What the grant costs.** It puts amdgpu's render interface within the
-application's reach: command submission, buffer objects and VM mapping.
+**What the grant costs.** Native graphical session programs, including
+arbitrary shell commands, and a qualified Firefox workload can submit
+commands, allocate buffer objects and map GPU memory through amdgpu.
 
 - **Isolation.** Each render-node file has its own GPU address space, so
   one client cannot address another's buffers. A driver bug is still a
@@ -577,8 +589,8 @@ application's reach: command submission, buffer objects and VM mapping.
 - **Memory.** A client can allocate GPU memory outside its memory cap
   ("Device memory").
 
-That is what the grant trades for acceleration, and why it is per
-policy, never default.
+These costs apply to the whole graphical session. Each workload still
+requires an explicit policy.
 
 ## Accepting GPU buffers
 

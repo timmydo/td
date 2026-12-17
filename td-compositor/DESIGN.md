@@ -32,8 +32,9 @@ whose only card is vgem's has none and falls back to the framebuffer,
 and a card whose sysfs identity cannot be read fails selection rather
 than count as drivable. vgem's card and render nodes stay as the kernel
 makes them, `root:root` 0600, and seatd grants them to no one, so only
-root can open them ("A dmabuf is imported"); `probe-access` checks the
-human is refused every card and every render node. It selects once,
+root can open them ("A dmabuf is imported"). The `probe-access` boot
+check runs as the human without the graphical session's render group
+and requires every card and render node to refuse access. Seatd selects once,
 at boot: a display turned on later does not move the choice, and a card
 that registers later stays root's until the next boot. A link whose card
 has gone is an error rather than the framebuffer fallback. It validates
@@ -51,9 +52,11 @@ as assigned: the compositor cannot open it until the next assignment.
 The compositor names the selected card's render node to dmabuf clients
 and never opens it or joins the render group ("A dmabuf is imported").
 Only for the selected amdgpu PCI device, seatd assigns its sole render
-node to root and the launch-only group 983, mode 0660
+node to root and the launch-only group 983, mode 0660. The human's
+graphical programs and their shell descendants get that group, as
+does Firefox when its workload qualifies
 (`applications/hardware-rendering.md`, "The render-node grant").
-It pins the discovered inode with O_PATH and O_NOFOLLOW, checks the
+Seatd pins the discovered inode with O_PATH and O_NOFOLLOW, checks the
 device and ownership, changes group then mode through /proc/self/fd
 and verifies the published node again. It accepts root-owned mode
 0600 with group 0 or 983, or an already complete assignment. A failed
