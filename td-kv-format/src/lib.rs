@@ -92,6 +92,13 @@ pub struct Entry<'a> {
 }
 
 impl Entry<'_> {
+    /// Count only the value visible after applying this change. An empty
+    /// value has a record overhead of its own, unlike a deletion.
+    pub fn live_after(self, live: u64, previous: Option<&[u8]>) -> u64 {
+        let size = |v: &[u8]| entry_size(self.table, self.key, v);
+        live.saturating_sub(previous.map_or(0, size))
+            .saturating_add(self.value.map_or(0, size))
+    }
     /// Check the cumulative payload size before the caller grows its buffer.
     pub fn append_len(&self, body_len: usize) -> Result<usize, EncodeError> {
         let size = entry_size(self.table, self.key, self.value.unwrap_or_default());
@@ -431,9 +438,65 @@ pub fn replay<B: AsMut<[u8]>, E>(
     Ok(Replay { end, repaired })
 }
 
+/// Greatest key after overlaying a transaction on a snapshot. Both inputs
+/// must be strictly descending. A false pending value is a deletion.
+pub fn last_key<'a>(
+    mut base: impl Iterator<Item = &'a [u8]>,
+    pending: impl Iterator<Item = (&'a [u8], bool)>,
+) -> Option<&'a [u8]> {
+    let mut current = base.next();
+    for (key, present) in pending {
+        if current.is_some_and(|b| b > key) {
+            return current;
+        }
+        if present {
+            return Some(key);
+        }
+        if current == Some(key) {
+            current = base.next();
+        }
+    }
+    current
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_bytes_replace_remove_and_distinguish_empty_values() {
+        let mut e = Entry {
+            table: "t",
+            key: b"k",
+            value: Some(b""),
+        };
+        let size = entry_size("t", b"k", b"");
+        assert_eq!(e.live_after(0, None), size);
+        assert_eq!(e.live_after(size + 2, Some(b"xx")), size);
+        e.value = None;
+        assert_eq!(e.live_after(size, Some(b"")), 0);
+        assert_eq!(e.live_after(3, None), 3);
+    }
+    #[test]
+    fn overlay_skips_absent_tombstones_and_masks_equal_keys() {
+        let base = [b"d".as_slice(), b"b", b"a"];
+        let pending = [
+            (b"z".as_slice(), false),
+            (b"d".as_slice(), false),
+            (b"c".as_slice(), true),
+        ];
+        assert_eq!(
+            last_key(base.into_iter(), pending.into_iter()),
+            Some(b"c".as_slice())
+        );
+        assert_eq!(
+            last_key(base.into_iter(), [(b"c".as_slice(), true)].into_iter()),
+            Some(b"d".as_slice())
+        );
+        assert_eq!(
+            last_key(base.into_iter(), base.into_iter().map(|key| (key, false))),
+            None
+        );
+    }
 
     #[test]
     fn snapshot_never_emits_an_empty_or_short_frame() {

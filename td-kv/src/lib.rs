@@ -45,7 +45,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -56,7 +55,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 #[cfg(test)]
 use td_kv_format::HEADER_LEN;
-use td_kv_format::{self as log, entry_size, HeaderError};
+use td_kv_format::{self as log, HeaderError};
 #[cfg(test)]
 use td_kv_format::{crc32, RECORD_MAGIC};
 
@@ -216,24 +215,36 @@ impl<'a> RecordBuilder<'a> {
 }
 
 fn insert_entry(map: &mut TableMap, table: &str, key: Vec<u8>, value: Arc<[u8]>, live: &mut u64) {
-    match map.entry(key) {
-        Entry::Occupied(mut slot) => {
-            let old = entry_size(table, slot.key(), slot.get());
-            let new = entry_size(table, slot.key(), &value);
-            *live = live.saturating_sub(old).saturating_add(new);
-            slot.insert(value);
+    let slot = map.entry(key);
+    let change = log::Entry {
+        table,
+        key: slot.key(),
+        value: Some(&value),
+    };
+    *live = change.live_after(
+        *live,
+        match &slot {
+            Entry::Occupied(e) => Some(e.get()),
+            Entry::Vacant(_) => None,
+        },
+    );
+    match slot {
+        Entry::Occupied(mut e) => {
+            e.insert(value);
         }
-        Entry::Vacant(slot) => {
-            *live = live.saturating_add(entry_size(table, slot.key(), &value));
-            slot.insert(value);
+        Entry::Vacant(e) => {
+            e.insert(value);
         }
     }
 }
 
 fn remove_entry(map: &mut TableMap, table: &str, key: &[u8], live: &mut u64) {
-    if let Some(old) = map.remove(key) {
-        *live = live.saturating_sub(entry_size(table, key, &old));
+    *live = log::Entry {
+        table,
+        key,
+        value: None,
     }
+    .live_after(*live, map.remove(key).as_deref());
 }
 
 fn table_mut<'a>(tables: &'a mut Tables, name: &str) -> &'a mut TableMap {
@@ -733,39 +744,18 @@ impl WriteTxn<'_> {
 
     /// Greatest live key in `table`, accounting for pending writes. Lets a
     /// caller pick `max(key) + 1` and insert it in the same transaction.
-    pub fn last_key(&self, table: &str) -> Option<Vec<u8>> {
-        let mut base_iter = self.base.get(table).map(|map| map.keys());
-        let mut pending_iter = self.pending.get(table).map(|map| map.iter());
-        let mut base = base_iter.as_mut().and_then(|iter| iter.next_back());
-        let mut pending = pending_iter.as_mut().and_then(|iter| iter.next_back());
-        loop {
-            match (base, pending) {
-                (None, None) => return None,
-                (Some(key), None) => return Some(key.clone()),
-                (None, Some((key, value))) => {
-                    if value.is_some() {
-                        return Some(key.clone());
-                    }
-                    pending = pending_iter.as_mut().and_then(|iter| iter.next_back());
-                }
-                (Some(base_key), Some((key, value))) => match base_key.as_slice().cmp(key) {
-                    Ordering::Greater => return Some(base_key.clone()),
-                    Ordering::Equal => {
-                        if value.is_some() {
-                            return Some(key.clone());
-                        }
-                        base = base_iter.as_mut().and_then(|iter| iter.next_back());
-                        pending = pending_iter.as_mut().and_then(|iter| iter.next_back());
-                    }
-                    Ordering::Less => {
-                        if value.is_some() {
-                            return Some(key.clone());
-                        }
-                        pending = pending_iter.as_mut().and_then(|iter| iter.next_back());
-                    }
-                },
-            }
-        }
+    pub fn last_key(&self, table: &str) -> Option<&[u8]> {
+        let base = self
+            .base
+            .get(table)
+            .into_iter()
+            .flat_map(|m| m.keys().rev().map(Vec::as_slice));
+        let pending = self.pending.get(table).into_iter().flat_map(|m| {
+            m.iter()
+                .rev()
+                .map(|(key, value)| (key.as_slice(), value.is_some()))
+        });
+        log::last_key(base, pending)
     }
 
     /// Append the record, fsync it, then publish the new snapshot.
@@ -844,6 +834,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
     use std::thread;
+    use td_kv_format::entry_size;
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1142,12 +1133,12 @@ mod tests {
         assert_eq!(txn.get("q", &Key::from_u64(1)), Some(&b"a"[..]));
         txn.insert("q", &Key::from_u64(3), b"c");
         assert_eq!(txn.get("q", &Key::from_u64(3)), Some(&b"c"[..]));
-        assert_eq!(txn.last_key("q").as_deref().and_then(Key::as_u64), Some(3));
+        assert_eq!(txn.last_key("q").and_then(Key::as_u64), Some(3));
         txn.remove("q", &Key::from_u64(3));
         assert_eq!(txn.get("q", &Key::from_u64(3)), None);
-        assert_eq!(txn.last_key("q").as_deref().and_then(Key::as_u64), Some(2));
+        assert_eq!(txn.last_key("q").and_then(Key::as_u64), Some(2));
         txn.remove("q", &Key::from_u64(2));
-        assert_eq!(txn.last_key("q").as_deref().and_then(Key::as_u64), Some(1));
+        assert_eq!(txn.last_key("q").and_then(Key::as_u64), Some(1));
         assert_eq!(txn.last_key("nope"), None);
         drop(txn);
 

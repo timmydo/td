@@ -584,7 +584,6 @@ impl Cache {
         // writes, so the sequence continues without a scan of the queue.
         let seq = txn
             .last_key(OP_QUEUE)
-            .as_deref()
             .and_then(Key::as_u64)
             .unwrap_or(0)
             .saturating_add(1);
