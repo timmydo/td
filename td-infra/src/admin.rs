@@ -29,10 +29,30 @@ const SSH: &[&str] = &[
     "-oProxyCommand=none",
     "-oRemoteCommand=none",
     "-oConnectTimeout=15",
-    "-l",
-    "td-admin",
-    "--",
 ];
+
+pub(super) fn valid_host(host: &str) -> bool {
+    host.len() <= 253
+        && host.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+pub(super) fn ssh(host: &str, user: Option<&'static str>, words: &[&str]) -> Command {
+    let mut command = Command::new("ssh");
+    command.args(SSH);
+    if let Some(user) = user {
+        command.args(["-l", user]);
+    }
+    command
+        .arg("--")
+        .arg(host)
+        .args(words)
+        .env_remove("SSH_ASKPASS")
+        .env("SSH_ASKPASS_REQUIRE", "never");
+    command
+}
 
 fn job(text: &str) -> bool {
     !text.starts_with('0')
@@ -91,12 +111,7 @@ struct Request<'a> {
 impl<'a> Request<'a> {
     fn parse(args: &'a [&'a str]) -> io::Result<Self> {
         let (&host, words) = args.split_first().ok_or(io::ErrorKind::InvalidInput)?;
-        if host.len() > 253
-            || !host.starts_with(|c: char| c.is_ascii_alphanumeric())
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        {
+        if !valid_host(host) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         match words {
@@ -125,13 +140,7 @@ impl<'a> Request<'a> {
     }
 
     fn ssh(&self) -> Command {
-        let mut ssh = Command::new("ssh");
-        ssh.args(SSH)
-            .arg(self.host)
-            .args(self.words)
-            .env_remove("SSH_ASKPASS")
-            .env("SSH_ASKPASS_REQUIRE", "never");
-        ssh
+        ssh(self.host, Some("td-admin"), self.words)
     }
 
     fn reply(&self, bytes: &[u8]) -> bool {
@@ -219,7 +228,7 @@ fn wait_for_exit(
     }
 }
 
-fn exchange(mut cmd: Command, limit: Duration, buf: &mut [u8]) -> io::Result<usize> {
+pub(super) fn exchange(mut cmd: Command, limit: Duration, buf: &mut [u8]) -> io::Result<usize> {
     let (reader, writer) = UnixStream::pair()?;
     let mut child = cmd
         .stdin(Stdio::null())

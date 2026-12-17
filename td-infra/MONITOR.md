@@ -1,0 +1,66 @@
+# Monitor an enrolled forge
+
+Use a trusted operator machine to sample one dual-origin td forge with
+both mirrors registered. The command runs once. An external scheduler
+can collect its JSON and alert on exit failure. Check its local plan first.
+
+```sh
+td-infra monitor forge-operator forge-observer 8192 1
+td-infra monitor --apply forge-operator forge-observer 8192 1
+```
+
+The aliases must be distinct and reach the same VM. Pin that machine's
+host key independently in known hosts for each alias. Bind a dedicated
+identity to each alias in trusted SSH configuration. The first uses
+`td-git` with the [operator key](../td-forge/OPERATOR.md). Set the
+second alias's User to the provisioned primary login, which has
+[observer access](../td-svc/DESIGN.md) to service status. The operator
+is responsible for both bindings. The CLI cannot prove two aliases
+reach the same machine.
+
+Keep the account, keys, configuration and executable search path out of
+coding workspaces. The two keys carry broader privileges than these
+read-only calls. Run the poller as a trusted task and let other agents
+consume only its status output.
+
+## Interpreting the result
+
+Without `--apply` the command prints a plan and opens no connection.
+With it, each command uses a separate noninteractive SSH process with
+strict host key checking, no forwarding, bounded output and a 25-second
+deadline after spawn. Allow at least 150 seconds for a full sample.
+There is no automatic retry or remediation. The probes are independent.
+A single line of JSON has `type` equal to `monitor` and contains the
+two aliases, thresholds and observations.
+
+- `services` reports each required daemon from `/bin/td-svc status`.
+  It checks sshd, td-admin, the database, preparation and mirror workers,
+  both receivers, both SCGI and HTTPS pairs and the router. Each must be
+  ready with a PID and a zero failure counter. `ready-with-failures`
+  raises an alert even while the process is running. The supervisor
+  retains earlier failures across readiness until a sufficiently long
+  run exits cleanly or the counter is explicitly reset. A skipped unit
+  on a machine without both web origins counts as unhealthy. This is a
+  supervisor check. Test TLS and public fetches independently.
+- `free_mib` comes from `/bin/df -k --output=avail /var`, rounded down.
+  The first threshold sets the minimum. The example requests 8 GiB.
+  A filesystem estimate cannot guarantee enough Btrfs metadata space.
+- `mirrors` uses `mirrors` to read the appliance's primary and backup
+  in one snapshot. Both must be current at the same acknowledged
+  generation and tip. Pending, sending, retry, divergence and restore
+  all need attention. Even a short publication in flight can trip this
+  check. The report contains no binding hashes or recovery tokens. It
+  describes recorded publication and makes no remote Git comparison.
+- `builders` checks `builder-status` between two identical `builders`
+  reads. Configured slots total the policy limits. Online slots count
+  fresh idle sessions plus busy jobs, capped per builder by that limit.
+  Idle reports the slots that could take new work. Busy includes jobs
+  finishing after a drain. The second threshold sets the minimum online
+  slots (0 to 1024). Use zero when running without builders.
+
+On a failed or malformed probe, the corresponding field is null or
+a service state is unknown. No raw remote diagnostics are included.
+An applied sample exits zero only when `healthy` is true. Treat a
+nonzero exit, a missing line or an invalid result as an alert. Samples
+can cross independent state changes. Avoid treating a sample as
+authorization for publication, backups or failover.

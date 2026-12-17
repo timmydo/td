@@ -10,6 +10,7 @@ mod backup;
 mod cloud;
 mod exchange;
 mod image;
+mod monitor;
 mod profile;
 
 const USAGE: &str = "td-infra plan PROFILE
@@ -23,9 +24,10 @@ td-infra cloud PROFILE --apply ABS_TD_NET ABS_GCP_TOKEN ACTION
             status | upload ARCHIVE | provision | publish IP ABS_CF_TOKEN
             recover-daily NAME SNAPSHOT_ID DISK_ID POLICY_ID
             snapshot TAG | recover TAG | schedule DAYS | schedule-status DAYS
+td-infra monitor [--apply] OPERATOR_ALIAS OBSERVER_ALIAS MIN_FREE_MIB MIN_ONLINE_SLOTS
 td-infra rehearse-vm ABSOLUTE_TD_CHECKOUT
 Plan and exchange use JSON lines locally. Cloud --apply uses HTTPS via
-td-net and admin --apply uses SSH.
+td-net. Admin and monitor use SSH with --apply.
 See td-infra/DESIGN.md for the transport and readiness contract.";
 
 fn parse<'a>(bytes: &'a mut [u8], tokens: &'a mut [Token]) -> Result<Value<'a>> {
@@ -100,6 +102,7 @@ fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
                 _ => "admin result unknown, check status before retry",
             })
         }
+        ["monitor", words @ ..] => return monitor::run(words, out),
         ["rehearse-vm", root] => return rehearse(Path::new(root), out),
         [op @ ("plan" | "exchange" | "package" | "cloud"), file, rest @ ..] => (*op, *file, rest),
         _ => return Err("invalid command, see --help"),
