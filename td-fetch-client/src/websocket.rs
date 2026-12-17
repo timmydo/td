@@ -9,15 +9,13 @@ const OK: &[u8] = b"td-fetch 1\nwebsocket\n\n";
 use crate::socket_message::MAX;
 use crate::socket_message::{self, allowed};
 const SEND: Duration = Duration::from_secs(2);
-const PARTIAL: Duration = Duration::from_secs(30);
+use socket_message::{Progress, ReadPart, PARTIAL};
 
 pub use crate::socket_message::SocketMessage;
 /// One writer/reader. Drop to disconnect from the service.
 pub struct WebSocket {
     socket: Option<UnixStream>,
-    header: [u8; 5],
-    head: usize,
-    received: usize,
+    progress: Progress,
     partial: Option<Instant>,
     closing: bool,
 }
@@ -120,9 +118,7 @@ impl WebSocket {
         }
         Ok(Self {
             socket: Some(socket),
-            header: [0; 5],
-            head: 0,
-            received: 0,
+            progress: Progress::default(),
             partial: None,
             closing: false,
         })
@@ -205,33 +201,32 @@ impl WebSocket {
     ) -> io::Result<Option<SocketMessage<'a>>> {
         let socket = self.socket.as_mut().ok_or(ErrorKind::NotConnected)?;
         loop {
-            let header = self.head < self.header.len();
-            let out = if header {
-                self.header
-                    .get_mut(self.head..)
-                    .ok_or(ErrorKind::InvalidData)?
-            } else {
-                let size =
-                    socket_message::length(self.header).map_err(|_| ErrorKind::InvalidData)?;
-                let [kind, ..] = self.header;
-                if size == self.received {
+            let out = match self
+                .progress
+                .next_part()
+                .map_err(|_| ErrorKind::InvalidData)?
+            {
+                ReadPart::Header(out) => out,
+                ReadPart::Body(range) => buffer.get_mut(range).ok_or(ErrorKind::InvalidInput)?,
+                ReadPart::Complete(kind, size) => {
                     let body = buffer.get(..size).ok_or(ErrorKind::InvalidInput)?;
-                    self.head = 0;
-                    self.received = 0;
+                    self.progress = Progress::default();
                     self.partial = None;
                     return socket_message::decode(kind, body)
                         .map(Some)
                         .map_err(|_| ErrorKind::InvalidData.into());
                 }
-                buffer
-                    .get_mut(self.received..size)
-                    .ok_or(ErrorKind::InvalidInput)?
             };
-            let remaining = self.partial.map(left).transpose()?;
-            let Ok(poll) = left(until) else {
+            let now = Instant::now();
+            let partial = self
+                .partial
+                .map(|deadline| deadline.saturating_duration_since(now));
+            let Some(poll) = socket_message::poll(partial, until.saturating_duration_since(now))
+                .map_err(|_| ErrorKind::TimedOut)?
+            else {
                 return Ok(None);
             };
-            socket.set_read_timeout(Some(remaining.map_or(poll, |d| d.min(poll))))?;
+            socket.set_read_timeout(Some(poll))?;
             let n = match socket.read(out) {
                 Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
                 Ok(n) => n,
@@ -239,11 +234,9 @@ impl WebSocket {
                 Err(e) => return Err(e),
             };
             self.partial.get_or_insert_with(|| Instant::now() + PARTIAL);
-            if header {
-                self.head += n
-            } else {
-                self.received += n
-            }
+            self.progress
+                .advance(n)
+                .map_err(|_| ErrorKind::InvalidData)?;
         }
     }
 }

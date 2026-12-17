@@ -95,9 +95,88 @@ pub fn decode(kind: u8, body: &[u8]) -> Result<SocketMessage<'_>, Invalid> {
     }
 }
 
+use core::time::Duration;
+
+pub const PARTIAL: Duration = Duration::from_secs(30);
+
+/// A caller poll may end without retiring the message. A stalled partial
+/// message expires independently, even across many short polls.
+pub fn poll(partial: Option<Duration>, wait: Duration) -> Result<Option<Duration>, Expired> {
+    if partial == Some(Duration::ZERO) {
+        return Err(Expired);
+    }
+    Ok((!wait.is_zero()).then(|| partial.map_or(wait, |d| d.min(wait))))
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Expired;
+
+#[derive(Default)]
+pub struct Progress {
+    header: [u8; 5],
+    head: usize,
+    received: usize,
+}
+
+pub enum ReadPart<'a> {
+    Header(&'a mut [u8]),
+    Body(core::ops::Range<usize>),
+    Complete(u8, usize),
+}
+
+impl Progress {
+    pub fn next_part(&mut self) -> Result<ReadPart<'_>, Invalid> {
+        if self.head < self.header.len() {
+            return Ok(ReadPart::Header(
+                self.header.get_mut(self.head..).ok_or(Invalid)?,
+            ));
+        }
+        let size = length(self.header)?;
+        let [kind, ..] = self.header;
+        if self.received == size {
+            return Ok(ReadPart::Complete(kind, size));
+        }
+        Ok(ReadPart::Body(self.received..size))
+    }
+
+    /// Commit only bytes read into the last part returned.
+    pub fn advance(&mut self, n: usize) -> Result<(), Invalid> {
+        let (cursor, limit) = if self.head < self.header.len() {
+            (&mut self.head, self.header.len())
+        } else {
+            (&mut self.received, length(self.header)?)
+        };
+        *cursor = cursor
+            .checked_add(n)
+            .filter(|&end| end <= limit)
+            .ok_or(Invalid)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn split_envelopes_and_short_polls_preserve_progress() {
+        let mut p = Progress::default();
+        for b in [2, 0, 0, 0, 2] {
+            if let ReadPart::Header([first, ..]) = p.next_part().unwrap() {
+                *first = b;
+            }
+            p.advance(1).unwrap();
+        }
+        assert!(matches!(p.next_part(),Ok(ReadPart::Body(r)) if r==(0..2)));
+        assert_eq!(p.advance(3), Err(Invalid));
+        p.advance(1).unwrap();
+        assert_eq!(poll(Some(PARTIAL), Duration::ZERO), Ok(None));
+        assert!(matches!(p.next_part(),Ok(ReadPart::Body(r)) if r==(1..2)));
+        p.advance(1).unwrap();
+        assert!(matches!(p.next_part(), Ok(ReadPart::Complete(2, 2))));
+        assert_eq!(poll(Some(Duration::ZERO), Duration::ZERO), Err(Expired));
+        assert_eq!(poll(Some(PARTIAL), Duration::MAX), Ok(Some(PARTIAL)));
+    }
     #[test]
     #[allow(clippy::unwrap_used)]
     fn received_and_sent_close_codes_use_distinct_rules() {
