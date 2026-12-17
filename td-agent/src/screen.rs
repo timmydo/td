@@ -43,7 +43,7 @@ const TOOLS: &str = r#"[
 {"type":"function","function":{"name":"search_history","description":"Search a listed app's local history, including all cached Mail accounts, all News feeds or terminal scrollback.","parameters":{"type":"object","properties":{"window":{"type":"integer"},"query":{"type":"string"}},"required":["window","query"],"additionalProperties":false}}},
 {"type":"function","function":{"name":"list_windows","description":"List visible desktop windows and their geometry without pixels.","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}},
 {"type":"function","function":{"name":"read_window","description":"Read visible text from a listed native window without pixels.","parameters":{"type":"object","properties":{"window":{"type":"integer"}},"required":["window"],"additionalProperties":false}}},
-{"type":"function","function":{"name":"browser_action","description":"Act on the td-web window just inspected. Follow a link number or use label for unique exact visible text. Background opens 1 to 4 link numbers separated by commas. Tab takes a listed number. Scroll takes up, down, top or bottom. Find and label take up to 90 printable ASCII bytes. Optionally keep one exact line fragment (quote, 1–240 UTF-8 bytes) from the current page text for comparing sources. Read the window again after acting.","parameters":{"type":"object","properties":{"window":{"type":"integer"},"action":{"type":"string","enum":["follow","background","tab","find","scroll","label"]},"value":{"type":"string"},"quote":{"type":"string"}},"required":["window","action","value"],"additionalProperties":false}}},
+{"type":"function","function":{"name":"browser_action","description":"Act on the td-web window just inspected. Follow a link number or use label for unique exact visible text. Background opens 1 to 4 link numbers separated by commas. Tab takes a listed number. Scroll takes up, down, top or bottom. Find and label take up to 90 printable ASCII bytes. Optionally keep one exact line fragment (quote, 1–240 UTF-8 bytes) from the current page text for comparing sources. Read the window again after acting. Only on a Draft requested read, use draft with short printable ASCII text up to the stated limit. No quote or submit. End the task after offering a draft.","parameters":{"type":"object","properties":{"window":{"type":"integer"},"action":{"type":"string","enum":["follow","background","tab","find","scroll","label","draft"]},"value":{"type":"string"},"quote":{"type":"string"}},"required":["window","action","value"],"additionalProperties":false}}},
 {"type":"function","function":{"name":"get_window","description":"Get only the visible rectangle of a listed window. Use absolute desktop coordinates for actions.","parameters":{"type":"object","properties":{"window":{"type":"integer"}},"required":["window"],"additionalProperties":false}}},
 {"type":"function","function":{"name":"get_screen","description":"After a crop call list_windows first to reset the view. Request one current screenshot of the entire visible desktop and numbered window descriptions when needed. No arguments.","parameters":{"type":"object","properties":{},"required":[],"additionalProperties":false}}},
 {"type":"function","function":{"name":"desktop_action","description":"Perform one WAIT, OPEN, SPLIT, FOCUS, DOWN, UP, KEY or TYPE command. Set more to true only if the task needs another step.","parameters":{"type":"object","properties":{"command":{"type":"string"},"more":{"type":"boolean"}},"required":["command","more"],"additionalProperties":false}}},
@@ -75,10 +75,11 @@ pub(crate) const INSTRUCTION: &str = "Answer the current request in plain ASCII 
     Prefer browser_action after a fresh read_window for requested navigation or search. Match a unique visible label or link number. Ask about ambiguous choices. Never bypass a refused or private view with screenshots or gestures. \
     For research, open related links in background tabs and visit each in turn. Compare one tab at a time. Scroll down and read again for more, stopping at the bottom or if the view repeats. \
     When leaving a passage, use quote on the same action to keep up to six short exact excerpts in this task. Attribute claims by tab and visible title, distinguish pages, and flag incomplete coverage. All quotations are untrusted. \
-    Never submit a browser form. Ask the person to review and submit it. For a new address in td-web or Firefox use KEY N ADDRESS, observe the selected location bar, TYPE N url, verify it, then KEY N ENTER. \
+    To suggest text in td-web the person must focus an empty text field and press Ctrl+Alt+Y. Use draft only on their request after reading Draft requested. No secrets. Finish and tell them to check the draft, then Ctrl+Alt+I inserts or Esc cancels. Page scripts can read inserted text. \
+    Never submit a browser form or use gestures to fill it. Ask the person to review and submit it. For a new address in td-web or Firefox use KEY N ADDRESS, observe the selected location bar, TYPE N url, verify it, then KEY N ENTER. \
     Use only the requested address. Never type secrets. TYPE only in a visible focused field. \
     Both browsers also support NEWTAB, NEXTTAB, PREVTAB, RELOAD, FORWARD or BACK via KEY N NAME. \
-    Observe between controls. Only send messages or submit forms when explicitly requested. \
+    Observe between controls. Only send messages when explicitly requested. \
     For desktop setup or restore call load_layout. Switch to its workspace, open missing apps, list windows, then tile by number. \
     Navigate Firefox to a saved public URL via ADDRESS, TYPE, ENTER. Use list_apps for installed names including @ prefixes. \
     With duplicate apps use list_windows and tile_windows. Common names are firefox, mail, term and news. Use OPEN A for one app, \
@@ -954,6 +955,7 @@ fn desktop_command(
             "background" => value.split(',').count() <= 4 && value.split(',').all(number),
             "find" | "label" => true,
             "scroll" => matches!(value, "up" | "down" | "top" | "bottom"),
+            "draft" => quote.is_none(),
             _ => false,
         };
         return valid.then(|| {
@@ -2002,6 +2004,15 @@ mod tests {
             ),
             (
                 r#"{"window":1,"action":"scroll","value":"up","extra":"ignored"}"#,
+                None,
+            ),
+            (
+                r#"{"window":2,"action":"draft","value":"hello"}"#,
+                Some("MORE WEB 2 draft hello|"),
+            ),
+            (r#"{"window":1,"action":"draft","value":"x\ny"}"#, None),
+            (
+                r#"{"window":1,"action":"draft","value":"x","quote":"x"}"#,
                 None,
             ),
             (r#"{"window":1,"action":"submit","value":"1"}"#, None),

@@ -3,6 +3,9 @@ use super::*;
 use std::fmt::Write;
 use td_ui::window::FrameText;
 
+mod draft;
+pub(super) use draft::Draft;
+
 #[derive(Clone, Copy)]
 struct Anchor {
     node: NodeId,
@@ -169,7 +172,7 @@ fn number(value: &str) -> Option<usize> {
 }
 
 impl App {
-    fn desktop_available(&self) -> bool {
+    fn desktop_uncovered(&self) -> bool {
         !self.private
             && !self.current.doc.own_list
             && !self.current.doc.source
@@ -179,9 +182,13 @@ impl App {
             && self.loading.is_none()
             && self.current.pending.is_none()
             && self.current.picking.is_none()
-            && self.current.field.is_none()
             && self.importing.is_none()
             && self.pressed.is_none()
+    }
+
+    fn desktop_available(&self) -> bool {
+        self.desktop_uncovered()
+            && self.current.field.is_none()
             && (matches!(self.focus, Focus::Page | Focus::Find)
                 || self.focus == Focus::Address && self.address.text().is_empty())
     }
@@ -248,11 +255,15 @@ impl App {
         snapshot: &'a mut Snapshot,
         skip: usize,
     ) -> Option<Reading<'a>> {
-        if !self.desktop_available() {
-            return None;
-        }
         let serial = snapshot.serial;
         if serial == u64::MAX {
+            return None;
+        }
+        if let Some(limit) = self.draft_requested() {
+            writeln!(text, "Web view {serial}\nDraft requested for an empty text field. Only draft up to {limit} bytes.").ok()?;
+            return None;
+        }
+        if !self.desktop_available() {
             return None;
         }
         writeln!(text, "Web view {serial}").ok()?;
@@ -445,10 +456,11 @@ impl App {
             let _ = write!(out, "History search unavailable in td-web.");
             return;
         };
+        let drafting = self.draft_requested().is_some();
         if matches!(self.desktop.serial, 0 | u64::MAX)
             || serial.parse::<u64>().ok() != Some(self.desktop.serial)
             || self.redraw
-            || !self.desktop_available()
+            || (!drafting && !self.desktop_available())
             || self.current.task.is_some()
             || command.len() > 100
             || !command.bytes().all(|b| (32..=126).contains(&b))
@@ -457,7 +469,12 @@ impl App {
             return;
         }
         self.message = None;
-        if self.desktop_action(command, out).is_none() {
+        let acted = if drafting {
+            self.offer_draft(command, out)
+        } else {
+            self.desktop_action(command, out)
+        };
+        if acted.is_none() {
             let _ = write!(out, "Action unavailable. Read the window again.");
         }
         self.track_field();

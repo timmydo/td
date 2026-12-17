@@ -1080,6 +1080,14 @@ and ordinary gestures have their existing scope. Review and submit
 browser forms yourself. A link can have side effects and a page can
 supply misleading text.
 
+For help drafting a short answer, focus an empty text field on a
+page served over HTTPS outside private browsing in td-web and
+press Ctrl+Alt+Y. Then ask Super+A
+to suggest wording, for example “Draft a reply saying Friday works”.
+Check the full suggestion in the browser status row. Press Ctrl+Alt+I
+to insert it or Escape to cancel. Page scripts may react as soon as
+you insert text. Do not use this for sensitive information.
+
 Try “Find articles about Rust in this News feed”, “Search this mailbox
 for tickets”, “Draft a reply saying Friday works” or “Go to example.org
 in Firefox”. The agent can move a selection, open it, search, follow a
@@ -1239,6 +1247,13 @@ Give `label` a unique visible link label in up to 90 printable ASCII
 bytes or `scroll` one of up, down, top or bottom. Record the requested
 action in task progress on a reply or timeout and allow 350 ms for a
 repaint after a receipt. Read again to check the new view.
+
+An invitation read from td-web contains no page or field contents.
+Only `draft` can answer, with one printable ASCII suggestion within
+the stated byte limit. Require the person's request, omit `quote`
+and finish after offering the suggestion. The receipt and operation
+log omit its text. Insertion needs a separate keyboard action in
+td-web. Never use gestures to fill a form.
 
 A browser action can keep an optional `quote` for research across
 pages and tabs. The broker requires a literal single-line substring

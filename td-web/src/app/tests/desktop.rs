@@ -211,6 +211,195 @@ fn a_same_pane_fragment_navigation_restarts_the_visible_excerpt() {
     assert!(!describe(&mut a).contains("Continuing after"));
 }
 
+fn editor(markup: &str, https: bool) -> App {
+    let url = if https {
+        "https://example.org/edit"
+    } else {
+        "http://example.org/edit"
+    };
+    let mut a = app(site().page(url, "text/html", markup));
+    typed(&mut a, url);
+    key(&mut a, "Tab");
+    a
+}
+
+#[test]
+fn an_invitation_shares_no_content_and_only_a_painted_draft_can_be_inserted() {
+    let mut a = editor("<form action=/sent><p>Private memo</p><input name=q><input type=password value=secret></form>", true);
+    assert!(describe(&mut a).is_empty());
+    key(&mut a, "C-M-y");
+    let frame = describe(&mut a);
+    assert!(frame.contains("Draft requested"), "{frame}");
+    assert!(!frame.contains("memo") && !frame.contains("secret"));
+    for bad in [
+        "tab 1",
+        "scroll down",
+        "draft a\nb",
+        "draft    ",
+        "submit now",
+    ] {
+        let response = act(&mut a, bad);
+        assert!(
+            response.contains("unavailable") || response.contains("Read"),
+            "{response}"
+        );
+    }
+    let proposed = act(&mut a, "draft Hello! | yes");
+    assert!(
+        proposed.contains("review") && !proposed.contains("Hello"),
+        "{proposed}"
+    );
+    let text = |a: &App| a.current.field.as_ref().unwrap().entry.text().to_owned();
+    assert!(text(&a).is_empty());
+    key(&mut a, "C-M-i");
+    assert!(text(&a).is_empty(), "insertion raced ahead of painting");
+    assert!(describe(&mut a).is_empty());
+    let status = a.status_text();
+    assert!(
+        status.contains("Hello! | yes") && status.contains("Ctrl+Alt+I"),
+        "{status}"
+    );
+    assert!(send(&mut a, "\u{e000}1 draft replacement").contains("Read"));
+    a.input(
+        Input::Key {
+            chord: "C-M-i",
+            repeat: true,
+        },
+        &mut Board::default(),
+    );
+    assert!(text(&a).is_empty());
+    key(&mut a, "C-M-i");
+    assert_eq!(text(&a), "Hello! | yes");
+    assert!(a.loading.is_none() && a.current.pending.is_none());
+    assert!(describe(&mut a).is_empty());
+    key(&mut a, "C-M-y");
+    assert!(describe(&mut a).is_empty(), "an occupied field was offered");
+}
+
+#[test]
+fn drafts_never_admit_passwords_sensitive_fields_or_a_private_page() {
+    for markup in [
+        "<input type=password>",
+        "<input type=email>",
+        "<input readonly>",
+        "<input autocomplete=one-time-code>",
+        "<input type=number>",
+        "<input value=filled>",
+        "<textarea>draft</textarea>",
+        "<input maxlength=0>",
+        "<input autocomplete=cc-number>",
+    ] {
+        let mut a = editor(markup, true);
+        key(&mut a, "C-M-y");
+        assert!(!describe(&mut a).contains("Draft requested"), "{markup}");
+    }
+    let mut a = editor("<input>", false);
+    key(&mut a, "C-M-y");
+    assert!(!describe(&mut a).contains("Draft requested"));
+    let mut a = editor("<input>", true);
+    a.toggle_private();
+    typed(&mut a, "example.org/edit");
+    key(&mut a, "Tab");
+    key(&mut a, "C-M-y");
+    assert!(describe(&mut a).is_empty());
+}
+
+#[test]
+fn a_draft_does_not_survive_escape_tab_switch_or_an_edit() {
+    for cancel in ["Escape", "Tab", "Return", "x", "C-t"] {
+        let mut a = editor("<form><input type=search maxlength=4><input></form>", true);
+        key(&mut a, "C-M-y");
+        let frame = describe(&mut a);
+        assert!(frame.contains("4 bytes"), "{frame}");
+        assert!(act(&mut a, "draft abcde").contains("unavailable"));
+        assert!(act(&mut a, "draft abcd").contains("review"));
+        assert!(describe(&mut a).is_empty());
+        key(&mut a, cancel);
+        if cancel == "C-t" {
+            key(&mut a, "C-1");
+            relaid(&mut a);
+        }
+        key(&mut a, "C-M-i");
+        assert!(a.loading.is_none() && a.current.pending.is_none());
+        assert!(!a.status_text().contains("abcd"), "{cancel}");
+        assert!(
+            !a.current
+                .field
+                .as_ref()
+                .is_some_and(|f| f.entry.text().contains("abcd")),
+            "{cancel}"
+        );
+    }
+}
+
+#[test]
+fn the_control_socket_cannot_invite_or_accept_a_draft() {
+    fn drive(a: &mut App, key: &str) {
+        let reply = td_ui::driven::request(
+            &mut crate::app::control::Remote::new(a),
+            format!("1\t1\tkey\t{key}").as_bytes(),
+        );
+        assert!(reply.contains("\tok\t"), "{reply}");
+    }
+    let mut a = editor("<input>", true);
+    drive(&mut a, "432d4d2d79"); // C-M-y
+    assert!(describe(&mut a).is_empty());
+    key(&mut a, "C-M-y");
+    assert!(act(&mut a, "draft answer").contains("review"));
+    for _ in 0..2 {
+        drive(&mut a, "432d4d2d69"); // C-M-i
+        assert!(a.current.field.as_ref().unwrap().entry.text().is_empty());
+        assert!(describe(&mut a).is_empty());
+    }
+    key(&mut a, "C-M-i");
+    assert_eq!(a.current.field.as_ref().unwrap().entry.text(), "answer");
+}
+
+#[test]
+fn a_return_dismissing_a_draft_never_submits_on_repeat() {
+    let mut a = editor("<form><input name=q></form>", true);
+    key(&mut a, "C-M-y");
+    assert!(act(&mut a, "draft answer").contains("review"));
+    assert!(describe(&mut a).is_empty());
+    key(&mut a, "Return");
+    assert!(a.loading.is_none());
+    for _ in 0..2 {
+        a.input(
+            Input::Key {
+                chord: "Return",
+                repeat: true,
+            },
+            &mut Board::default(),
+        );
+        assert!(a.loading.is_none());
+    }
+    key(&mut a, "Return");
+    assert!(a.loading.is_some());
+}
+
+#[test]
+fn draft_shortcuts_leave_a_waiting_confirmation_unsent() {
+    for chord in ["C-M-y", "C-M-i"] {
+        let mut a = editor("<form><input name=p type=password></form>", false);
+        key(&mut a, "x");
+        key(&mut a, "Return");
+        assert!(a.prompted());
+        key(&mut a, chord);
+        assert!(a.current.pending.is_none());
+        assert_eq!(a.status_text(), "the form is not sent");
+    }
+}
+
+#[test]
+fn a_text_area_draft_is_not_a_return_key() {
+    let mut a = editor("<textarea></textarea>", true);
+    key(&mut a, "C-M-y");
+    assert!(act(&mut a, "draft one line").contains("review"));
+    assert!(describe(&mut a).is_empty());
+    key(&mut a, "C-M-i");
+    assert_eq!(a.current.field.as_ref().unwrap().entry.text(), "one line");
+}
+
 fn article() -> App {
     let mut app = app(site().page(
         "https://example.org/story",

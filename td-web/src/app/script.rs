@@ -715,6 +715,7 @@ impl App {
     }
 
     fn publish(&mut self, page: Page, action: &Action, background: bool) -> bool {
+        self.discard_draft();
         let focused = self.focused().filter(|_| background);
         let Some(old) = self.current.doc.page_mut() else {
             self.renderer.let_go(Dropped::Page(page));

@@ -122,6 +122,7 @@ impl App {
     }
 
     pub(super) fn publish_history(&mut self, mut position: Position, top: Scroll) {
+        self.discard_draft();
         self.menu = None;
         self.current.excerpt = None;
         let Some(history) = self

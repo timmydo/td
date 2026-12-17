@@ -1537,6 +1537,8 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Ctrl+Alt+B` | search bookmarks by title, URL or folder and manage them |
 | `Ctrl+Alt+P` | pin or unpin the tab shown |
 | `Ctrl+Alt+D` | load another copy of this page in a new tab |
+| `Ctrl+Alt+Y` | invite a Super+A draft for an empty ordinary HTTPS text field or text area |
+| `Ctrl+Alt+I` | insert the reviewed draft without pressing Enter. Escape cancels |
 | `Ctrl+Tab`, `Ctrl+Shift+Tab` | show the next or the previous tab, round |
 | `Ctrl+1` … `Ctrl+8`, `Ctrl+9` | show the tab at that place, or the last |
 | `Ctrl+W` | close the tab shown; on the last tab, the window |
@@ -1672,8 +1674,27 @@ Following one link or opening up to four in background tabs uses
 ordinary page navigation and cookie rules, including opening a new
 tab for a followed `_blank` link. Resolve all choices before
 the first tab changes the layout. Allocation failure can open fewer
-tabs. The response gives the count. The channel admits no form,
-clipboard, file, DOM or script operations.
+tabs. The response gives the count. The channel admits no form edits
+or submissions, clipboard, file, DOM or script operations.
+
+To ask for help writing a short answer, focus an empty text field
+on an HTTPS page outside private browsing and press Ctrl+Alt+Y.
+As in navigation this can include local network pages. A fresh read gives
+only the view number, invitation and length limit. Only `draft`
+can answer, with up to 90 printable ASCII bytes that fit both the
+field limit and the status row. The browser previews the entire
+suggestion there without editing. Press Ctrl+Alt+I to insert the
+reviewed text as a paste. This does not press Enter. A page script
+can see the edit and may act on it, including submitting the form.
+Never request secrets or payment details. Use Escape to cancel.
+
+Require an editable text or search input or a text area. Refuse
+nonordinary input modes and explicit autocomplete hints other than
+`on`. Recheck eligibility at each step. An edit, a change of field,
+navigation, a new layout or script publication discards the offer.
+The agent has no keyboard command for inviting or accepting it.
+The control socket cannot deliver either shortcut. Return dismisses
+the suggestion, consuming all repeats of that press.
 
 **Find in page.** Find replaces the status row while it has focus
 and no message covers it. Opening Find cancels unfinished address

@@ -205,12 +205,15 @@ impl Progress {
         }
         self.read_round = None;
         self.command.clear();
-        td_alloc::push_str_in(
-            admission,
-            &mut self.command,
-            command.strip_prefix("MORE ").unwrap_or(command),
-        )
-        .ok()
+        let command = command.strip_prefix("MORE ").unwrap_or(command);
+        // Keep the operation in progress, never the proposed form text.
+        let command = match command.split_once(" draft ") {
+            Some((window, _)) if window.starts_with("WEB ") && window.len() == 5 => {
+                command.get(..window.len() + " draft".len())?
+            }
+            _ => command,
+        };
+        td_alloc::push_str_in(admission, &mut self.command, command).ok()
     }
 
     // Keep only a verbatim excerpt of this read. Never keep model-authored
@@ -544,6 +547,19 @@ mod tests {
             progress.remember(&admission, &page(n)).unwrap();
         }
         assert_eq!(progress.evidence, format!("{}{}", page(2), page(3)));
+    }
+
+    #[test]
+    fn form_suggestions_are_never_echoed_in_the_progress_log() {
+        let mut progress = Progress::default();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        progress
+            .sent(&admission, "MORE WEB 1 draft proposed text|")
+            .unwrap();
+        let mut wire = String::from("Navigation choices\nRound 2/3\nResult replied 0\n");
+        progress.context(&admission, 2, &mut wire).unwrap();
+        assert!(!wire.contains("proposed text"));
+        assert!(wire.contains("Requested WEB 1 draft"));
     }
 
     #[test]

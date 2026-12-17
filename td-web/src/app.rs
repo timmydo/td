@@ -661,6 +661,7 @@ impl Clock {
 /// change.
 struct Field {
     node: NodeId,
+    draft: Option<desktop::Draft>,
     /// A public field's value before the first user edit.
     before_edit: Option<td_alloc::BudgetString>,
     entry: EntryModel,
@@ -1065,6 +1066,8 @@ pub struct App {
     checkpoint_failed: bool,
     page_cache: Option<fetch::cache::Shared>,
     menu_key: bool,
+    /// A held Return that dismissed an AI suggestion must not submit.
+    draft_return: bool,
     typed: Option<td_alloc::BudgetString>,
     /// The folder row's text, and the bookmark it files (DESIGN.md §6,
     /// "Bookmarks").
@@ -1617,6 +1620,7 @@ impl App {
             checkpoint_failed: false,
             page_cache: None,
             menu_key: false,
+            draft_return: false,
             typed: None,
             folders: entry(bookmarks::MAX_FOLDER)?,
             filing: None,
@@ -3612,6 +3616,7 @@ impl App {
     /// Lets what waited on the person go, and its prompt with it where
     /// the status row still says it: the page it waited on is left.
     fn let_pending_go(&mut self) {
+        self.discard_draft();
         self.redraw |= self.current.excerpt.take().is_some();
         if let Some((_, prompt)) = self.current.pending.take() {
             if matches!(&self.message, Some(Cow::Borrowed(m)) if *m == prompt) {
@@ -4307,6 +4312,7 @@ impl App {
                 if let Some(script) = self.current.doc.script.as_mut() {
                     script.layout_changed();
                 }
+                self.discard_draft();
                 let focused = self.focused().or(running.focused);
                 // Where the reader is now, the old layout still shown;
                 // where they were when it was asked, it let go.
@@ -4931,6 +4937,7 @@ impl App {
         entry.set_masked(masked);
         self.current.field = Some(Field {
             node,
+            draft: None,
             before_edit: None,
             entry,
             area,
@@ -6736,6 +6743,9 @@ impl App {
             return Ok(Cow::Borrowed("Slow page script. Escape stops it."));
         }
         if self.message.is_none() {
+            if let Some(text) = self.draft_status() {
+                return Ok(Cow::Borrowed(text));
+            }
             if let Some(hint) = self.search_hint() {
                 return Ok(Cow::Borrowed(hint));
             }
@@ -7019,6 +7029,14 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("Ctrl+Shift+A", "search open tabs"),
     ("Ctrl+Alt+P", "pin or unpin this tab"),
     ("Ctrl+Alt+D", "duplicate this page in a new tab"),
+    (
+        "Ctrl+Alt+Y",
+        "ask Super+A for a draft in an empty text field",
+    ),
+    (
+        "Ctrl+Alt+I",
+        "insert a reviewed draft without pressing Enter",
+    ),
     ("Ctrl+Tab, Ctrl+Shift+Tab", "next or previous tab"),
     ("Ctrl+1..Ctrl+8, Ctrl+9", "that tab, or the last"),
     (
@@ -7071,6 +7089,9 @@ impl Handler for App {
         // The editor as the focus stands before this input, whatever moved
         // it since the last.
         self.track_field();
+        if self.draft_input(input) {
+            return self.flow();
+        }
         // An act of the person's other than a key lets a waiting
         // submission go unsent: a press, the wheel, a paste, a context
         // click. Its prompt is then replaced at once, whatever the arm
@@ -7353,6 +7374,7 @@ impl Handler for App {
     /// closes that tab; elsewhere it does nothing, pasting no primary
     /// selection (DESIGN.md, "Tabs").
     fn middle(&mut self, x: i64, y: i64) -> Flow {
+        self.discard_draft();
         if self.menu.take().is_some() || self.switcher.take().is_some() {
             self.refresh_hover();
             self.redraw = true;
