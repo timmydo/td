@@ -48,26 +48,22 @@ type DataRefs = BTreeMap<(u64, u64, u64), u64>;
 struct Refs {
     refs: u64,
     generation: u64,
-    flags: u64,
     level: Option<u8>,
     tree: Vec<u64>,
     data: DataRefs,
     shared: bool,
 }
 
-fn parse_inline_refs(data: &[u8], mut at: usize, refs: &mut Refs) -> io::Result<()> {
-    while at < data.len() {
-        let (reference, next) = inline_ref(data, at).map_err(format_error)?;
-        match reference {
-            InlineRef::Tree(id) => refs.tree.push(id),
-            InlineRef::Shared => refs.shared = true,
-            InlineRef::Data(key, n) => {
-                let count = refs.data.entry(key).or_default();
-                *count = count.saturating_add(n);
-            }
+fn parse_inline_refs(data: &[u8], at: usize, refs: &mut Refs) -> io::Result<()> {
+    inline_refs(data, at, |reference| match reference {
+        InlineRef::Tree(id) => refs.tree.push(id),
+        InlineRef::Shared => refs.shared = true,
+        InlineRef::Data(key, n) => {
+            let count = refs.data.entry(key).or_default();
+            *count = count.saturating_add(n);
         }
-        at = next;
-    }
+    })
+    .map_err(format_error)?;
     Ok(())
 }
 
@@ -172,53 +168,48 @@ pub fn check(path: &Path) -> io::Result<Report> {
         let key = item.key;
         match key.kind {
             METADATA_ITEM | EXTENT_ITEM => {
+                let header = extent_header(key, &item.data).map_err(format_error)?;
                 let mut refs = Refs {
-                    refs: get64(&item.data, 0).map_err(format_error)?,
-                    generation: get64(&item.data, 8).map_err(format_error)?,
-                    flags: get64(&item.data, 16).map_err(format_error)?,
+                    refs: header.refs,
+                    generation: header.generation,
                     ..Refs::default()
                 };
-                if refs.flags & EXTENT_FLAG_TREE_BLOCK != 0 {
-                    let at = if key.kind == METADATA_ITEM {
-                        match u8::try_from(key.offset) {
-                            Ok(level) => refs.level = Some(level),
-                            Err(_) => report.error(format!(
+                match header.kind {
+                    ExtentKind::Tree { level, wrong_size } => {
+                        refs.level = level;
+                        if level.is_none() {
+                            report.error(format!(
                                 "tree block extent {} records level {}",
                                 key.objectid, key.offset
-                            )),
+                            ));
                         }
-                        24
-                    } else {
-                        if key.offset != u64::from(NODESIZE) {
+                        if wrong_size {
                             report.error(format!(
                                 "tree block extent {} is {} bytes",
                                 key.objectid, key.offset
                             ));
                         }
-                        refs.level = Some(get8(&item.data, 24 + 17).map_err(format_error)?);
-                        24 + 18
-                    };
-                    parse_inline_refs(&item.data, at, &mut refs)?;
-                    if tree_extents.insert(key.objectid, refs).is_some() {
-                        report.error(format!(
-                            "tree block extent {} is recorded twice",
-                            key.objectid
-                        ));
+                        parse_inline_refs(&item.data, header.inline_start, &mut refs)?;
+                        if tree_extents.insert(key.objectid, refs).is_some() {
+                            report.error(format!(
+                                "tree block extent {} is recorded twice",
+                                key.objectid
+                            ));
+                        }
                     }
-                } else if refs.flags & EXTENT_FLAG_DATA != 0 && key.kind == EXTENT_ITEM {
-                    if key.objectid.checked_add(key.offset).is_none() {
-                        report.error(format!("data extent {key:?} overflows"));
-                        continue;
+                    ExtentKind::Data => {
+                        parse_inline_refs(&item.data, header.inline_start, &mut refs)?;
+                        if data_extents
+                            .insert(key.objectid, (key.offset, refs))
+                            .is_some()
+                        {
+                            report.error(format!("data extent {} is recorded twice", key.objectid));
+                        }
                     }
-                    parse_inline_refs(&item.data, 24, &mut refs)?;
-                    if data_extents
-                        .insert(key.objectid, (key.offset, refs))
-                        .is_some()
-                    {
-                        report.error(format!("data extent {} is recorded twice", key.objectid));
+                    ExtentKind::Overflow => report.error(format!("data extent {key:?} overflows")),
+                    ExtentKind::Unsupported(flags) => {
+                        report.error(format!("extent {key:?} has flags {flags:#x}"))
                     }
-                } else {
-                    report.error(format!("extent {key:?} has flags {:#x}", refs.flags));
                 }
             }
             TREE_BLOCK_REF => match tree_extents.get_mut(&key.objectid) {

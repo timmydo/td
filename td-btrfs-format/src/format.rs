@@ -103,6 +103,66 @@ pub fn inline_ref(data: &[u8], at: usize) -> Result<(InlineRef, usize)> {
     };
     Ok((value, at + size))
 }
+#[derive(Debug, Eq, PartialEq)]
+pub enum ExtentKind {
+    Tree { level: Option<u8>, wrong_size: bool },
+    Data,
+    Overflow,
+    Unsupported(u64),
+}
+
+pub struct ExtentHeader {
+    pub refs: u64,
+    pub generation: u64,
+    pub kind: ExtentKind,
+    pub inline_start: usize,
+}
+
+pub fn extent_header(key: Key, data: &[u8]) -> Result<ExtentHeader> {
+    let refs = get64(data, 0)?;
+    let generation = get64(data, 8)?;
+    let flags = get64(data, 16)?;
+    let mut start = 24;
+    let kind = if flags & EXTENT_FLAG_TREE_BLOCK != 0 {
+        if key.kind == METADATA_ITEM {
+            ExtentKind::Tree {
+                level: u8::try_from(key.offset).ok(),
+                wrong_size: false,
+            }
+        } else {
+            // Non-skinny metadata carries a disk key and a level.
+            start += 18;
+            ExtentKind::Tree {
+                level: Some(get8(data, 24 + 17)?),
+                wrong_size: key.offset != u64::from(NODESIZE),
+            }
+        }
+    } else if flags & EXTENT_FLAG_DATA != 0 && key.kind == EXTENT_ITEM {
+        if key.objectid.checked_add(key.offset).is_some() {
+            ExtentKind::Data
+        } else {
+            ExtentKind::Overflow
+        }
+    } else {
+        ExtentKind::Unsupported(flags)
+    };
+    Ok(ExtentHeader {
+        refs,
+        generation,
+        kind,
+        inline_start: start,
+    })
+}
+
+pub fn inline_refs(data: &[u8], mut at: usize, mut record: impl FnMut(InlineRef)) -> Result<()> {
+    while at < data.len() {
+        let (reference, next) = inline_ref(data, at)?;
+        record(reference);
+        at = next;
+    }
+    Ok(())
+}
+
 pub const BLOCK_GROUP_ITEM: u8 = 192;
 pub const FREE_SPACE_INFO: u8 = 198;
 pub const FREE_SPACE_EXTENT: u8 = 199;
@@ -733,6 +793,42 @@ mod tests {
         assert!(!chunk_holds(&broken, u64::MAX - 1, 1));
         assert_eq!(super_stripes(&[broken]).next(), None);
     }
+    #[test]
+    fn extent_headers_locate_the_reference_stream() {
+        let mut tree = metadata_extent(1, 42);
+        let skinny = extent_header(Key::new(1, METADATA_ITEM, 256), &tree).unwrap();
+        assert_eq!(
+            skinny.kind,
+            ExtentKind::Tree {
+                level: None,
+                wrong_size: false
+            }
+        );
+        let mut seen = None;
+        inline_refs(&tree, skinny.inline_start, |r| seen = Some(r)).unwrap();
+        assert_eq!(seen, Some(InlineRef::Tree(42)));
+        let full = Key::new(1, EXTENT_ITEM, 1);
+        assert!(extent_header(full, &tree).is_err());
+        tree.resize(42, 3);
+        let header = extent_header(full, &tree).unwrap();
+        assert_eq!(
+            header.kind,
+            ExtentKind::Tree {
+                level: Some(3),
+                wrong_size: true
+            }
+        );
+        assert_eq!(header.inline_start, tree.len());
+        let data = data_extent(1, 2, 3, 4);
+        assert_eq!(
+            extent_header(Key::new(u64::MAX, EXTENT_ITEM, 1), &data)
+                .unwrap()
+                .kind,
+            ExtentKind::Overflow
+        );
+        assert!(inline_refs(&[SHARED_BLOCK_REF], 0, |_| panic!()).is_err());
+    }
+
     #[test]
     fn inline_reference_lengths_match_the_encoder() {
         let data = data_extent(1, 2, 3, 4);
