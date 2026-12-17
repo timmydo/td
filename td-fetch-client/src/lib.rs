@@ -47,7 +47,7 @@ const DEFAULT_LIMIT: u64 = 64 * 1024 * 1024;
 pub const MAX_REQUEST_BODY: u64 = 32 * 1024 * 1024;
 /// The service's bound on one streamed frame.
 #[allow(dead_code)]
-const MAX_CHUNK: usize = 64 * 1024;
+use reply::MAX_CHUNK;
 /// The service answers a counted request within its budgets (a minute for
 /// the head, five for the origin); this, the longest any one read or write
 /// here waits, bounds a service that has gone away mid-reply, and a stream
@@ -142,32 +142,16 @@ impl Frames {
             Error::Io(m) if m == NO_REPLY => Error::Io("the service closed mid-stream".into()),
             other => other,
         })?;
-        if line == "end" {
-            return Ok(None);
-        }
-        if let Some(value) = line.strip_prefix("error ") {
-            return Err(fault(value));
-        }
-        let count = line
-            .strip_prefix("chunk ")
-            .ok_or_else(|| Error::Io(format!("stream line {line:?}")))?;
-        // Digits as the service writes them, no sign and no leading zero.
-        let count = Some(count)
-            .filter(|text| text.bytes().all(|b| b.is_ascii_digit()) && !text.starts_with('0'))
-            .and_then(|text| text.parse::<usize>().ok())
-            .filter(|count| (1..=MAX_CHUNK).contains(count))
-            .ok_or_else(|| Error::Io(format!("chunk {count:?}")))?;
-        // The service applies the limit; this is the client not taking its
-        // word for it.
-        let received = self.received.saturating_add(count as u64);
-        if received > self.limit {
-            return Err(Error::Io(format!(
+        use reply::FrameError::*;
+        reply::frame(line, &mut self.received, self.limit).map_err(|e| match e {
+            Fault(value) => fault(value),
+            InvalidLine(line) => Error::Io(format!("stream line {line:?}")),
+            Count(count) => Error::Io(format!("chunk {count:?}")),
+            OverLimit(received) => Error::Io(format!(
                 "the service sent {received} bytes past the {} asked for",
                 self.limit
-            )));
-        }
-        self.received = received;
-        Ok(Some(count))
+            )),
+        })
     }
 
     fn next(&mut self, reader: &mut impl BufRead) -> Result<Option<&[u8]>, Error> {
@@ -503,21 +487,9 @@ impl Download {
         let mut used = self.pull(scratch, stop)?;
         while used > 0 && used < limit {
             let input = self.reader.buffer();
-            let Some(header) = input.iter().position(|b| *b == b'\n') else {
-                break;
-            };
-            let Some(count) = input
-                .get(..header)
-                .and_then(|s| s.strip_prefix(b"chunk "))
-                .and_then(|s| std::str::from_utf8(s).ok())
-                .and_then(|s| s.parse::<usize>().ok())
-            else {
-                break;
-            };
-            if count > limit - used || count > input.len().saturating_sub(header + 1) {
+            if !reply::fits(input, limit - used) {
                 break;
             }
-            // pull still enforces the full framing and cumulative limit.
             let tail = scratch
                 .get_mut(used..limit)
                 .ok_or_else(|| Error::Io(String::new()))?;
@@ -1095,20 +1067,16 @@ fn read_head(reader: &mut impl BufRead) -> Result<Head, Error> {
 }
 
 fn body_size(framing: Framing, limit: u64) -> Result<usize, Error> {
-    let Framing::Body(body_len) = framing else {
-        return Err(Error::Io(
-            "a streamed reply to a request for one body".into(),
-        ));
-    };
-    // The service applies the limit; this is the client not taking its
-    // word for it.
-    if body_len > limit {
-        return Err(Error::Io(format!(
-            "the service announced {body_len} bytes past the {limit} asked for"
-        )));
-    }
-    usize::try_from(body_len)
-        .map_err(|_| Error::Io(format!("a body of {body_len} bytes does not fit")))
+    use reply::BodyError::*;
+    reply::body_size(framing, limit).map_err(|e| {
+        Error::Io(match e {
+            Stream => "a streamed reply to a request for one body".into(),
+            OverLimit(body_len) => {
+                format!("the service announced {body_len} bytes past the {limit} asked for")
+            }
+            TooLarge(body_len) => format!("a body of {body_len} bytes does not fit"),
+        })
+    })
 }
 
 fn receive(

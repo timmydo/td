@@ -73,10 +73,109 @@ impl Reply {
     }
 }
 
+pub const MAX_CHUNK: usize = 64 * 1024;
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum FrameError<'a> {
+    Fault(&'a str),
+    InvalidLine(&'a str),
+    Count(&'a str),
+    OverLimit(u64),
+}
+
+/// The host marks the stream closed before reading a line and only
+/// reopens it after consuming the entire announced payload.
+pub fn frame<'a>(
+    line: &'a str,
+    received: &mut u64,
+    limit: u64,
+) -> Result<Option<usize>, FrameError<'a>> {
+    if line == "end" {
+        return Ok(None);
+    }
+    if let Some(value) = line.strip_prefix("error ") {
+        return Err(FrameError::Fault(value));
+    }
+    let count = line
+        .strip_prefix("chunk ")
+        .ok_or(FrameError::InvalidLine(line))?;
+    let n = Some(count)
+        .filter(|text| text.bytes().all(|b| b.is_ascii_digit()) && !text.starts_with('0'))
+        .and_then(|text| text.parse::<usize>().ok())
+        .filter(|n| (1..=MAX_CHUNK).contains(n))
+        .ok_or(FrameError::Count(count))?;
+    let total = received
+        .checked_add(n as u64)
+        .ok_or(FrameError::Count(count))?;
+    if total > limit {
+        return Err(FrameError::OverLimit(total));
+    }
+    *received = total;
+    Ok(Some(n))
+}
+
+/// Look ahead without consuming. The real read still validates the count.
+pub fn fits(input: &[u8], room: usize) -> bool {
+    let Some(header) = input.iter().position(|b| *b == b'\n') else {
+        return false;
+    };
+    let Some(count) = input
+        .get(..header)
+        .and_then(|s| s.strip_prefix(b"chunk "))
+        .and_then(|s| core::str::from_utf8(s).ok())
+        .and_then(|s| s.parse::<usize>().ok())
+    else {
+        return false;
+    };
+    if count > room || count > input.len().saturating_sub(header + 1) {
+        return false;
+    }
+    // pull still enforces the full framing and cumulative limit.
+
+    true
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum BodyError {
+    Stream,
+    OverLimit(u64),
+    TooLarge(u64),
+}
+
+pub fn body_size(framing: Framing, limit: u64) -> Result<usize, BodyError> {
+    let Framing::Body(n) = framing else {
+        return Err(BodyError::Stream);
+    };
+    if n > limit {
+        return Err(BodyError::OverLimit(n));
+    }
+    usize::try_from(n).map_err(|_| BodyError::TooLarge(n))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    #[test]
+    fn frame_failures_preserve_the_last_accepted_total() {
+        let mut large = u64::MAX - 1;
+        assert_eq!(
+            frame("chunk 2", &mut large, u64::MAX),
+            Err(FrameError::Count("2"))
+        );
+        assert_eq!(large, u64::MAX - 1);
+        let mut n = 2;
+        assert_eq!(frame("chunk 3", &mut n, 5), Ok(Some(3)));
+        assert_eq!(frame("chunk 01", &mut n, 5), Err(FrameError::Count("01")));
+        assert_eq!(frame("chunk 1", &mut n, 5), Err(FrameError::OverLimit(6)));
+        assert_eq!(frame("end", &mut n, 5), Ok(None));
+        assert_eq!(n, 5);
+        assert!(!fits(b"chunk 3\nab", 3));
+        assert!(!fits(b"chunk 3\nabc", 2));
+        assert!(fits(b"chunk 3\nabc", 3));
+        assert_eq!(body_size(Framing::Body(5), 4), Err(BodyError::OverLimit(5)));
+        assert_eq!(body_size(Framing::Stream, 10), Err(BodyError::Stream));
+    }
     #[test]
     fn headers_borrow_one_line_and_unframed_replies_are_empty() {
         let mut r = Reply::begin(PROTOCOL).unwrap();
