@@ -10,6 +10,8 @@
     clippy::indexing_slicing
 )]
 
+mod google;
+
 use crate::{td_fs, transport};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
@@ -215,16 +217,16 @@ fn bearer<'a>(path: &Path, storage: &'a mut [u8]) -> Result<&'a str> {
     stable(&file, &meta, TOKEN)?;
     let token =
         std::str::from_utf8(bytes.strip_suffix(b"\n").unwrap_or(bytes)).map_err(|_| TOKEN)?;
+    token_syntax(token).then_some(token).ok_or(TOKEN)
+}
+
+fn token_syntax(token: &str) -> bool {
     let unpadded = token.trim_end_matches('=');
-    if unpadded.is_empty()
-        || token.len() > MAX_TOKEN
-        || !unpadded
+    !unpadded.is_empty()
+        && token.len() <= MAX_TOKEN
+        && unpadded
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
-    {
-        return Err(TOKEN);
-    }
-    Ok(token)
 }
 
 // Reserve td-infra's envelope (one level, object, two keys, status)
@@ -508,6 +510,11 @@ fn check_certificate(host: &str, days: &str) -> Result<()> {
     .map_err(|_| "certificate report failed")
 }
 
+fn client() -> Result<Client> {
+    let tls = transport::public_tls().map_err(|_| "TLS initialization failed")?;
+    Ok(Client::new(tls, crate::http::CONNECT_TIMEOUT))
+}
+
 pub(super) fn run(args: &[String]) {
     if let [op, host, days] = args {
         if op == "certificate" {
@@ -518,11 +525,12 @@ pub(super) fn run(args: &[String]) {
             return;
         }
     }
-    let result = Call::parse(args).and_then(|call| {
-        let tls = transport::public_tls().map_err(|_| "TLS initialization failed")?;
-        let client = Client::new(tls, crate::http::CONNECT_TIMEOUT);
-        call.execute(&client, io::stdin().lock(), &mut io::stdout().lock())
-    });
+    let result = match args {
+        [provider, action] if provider == "google" => google::run(action),
+        _ => Call::parse(args).and_then(|call| {
+            call.execute(&client()?, io::stdin().lock(), &mut io::stdout().lock())
+        }),
+    };
     if let Err(why) = result {
         // Neither a transport diagnostic nor a provider error is public.
         eprintln!("td-net infra: {why}");
@@ -760,10 +768,33 @@ mod tests {
             args.push(file.to_str().unwrap().into());
         }
         let mut call = Call::parse(&args).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let target = call.url.path_and_query().to_owned();
         assert!(url.ends_with(&target));
-        call.url = Url::parse(&format!(
+        with_provider(
+            call.method,
+            &target,
+            request,
+            status,
+            body,
+            |head| assert!(head.contains("\r\nauthorization: Bearer test-token\r\n")),
+            |client, url, out| {
+                call.url = url;
+                call.execute(client, request, out)
+            },
+        )
+    }
+
+    pub(super) fn with_provider(
+        wire_method: &str,
+        target: &str,
+        request: &[u8],
+        status: u16,
+        body: &str,
+        check_head: impl FnOnce(&str) + Send,
+        send: impl FnOnce(&Client, Url, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!(
             "http://{}{target}",
             listener.local_addr().unwrap()
         ))
@@ -771,7 +802,6 @@ mod tests {
         let client = Client::new(transport::public_tls().unwrap(), Duration::from_secs(5));
         let mut out = Vec::new();
         let result = std::thread::scope(|scope| {
-            let wire_method = call.method;
             let server = scope.spawn(move || {
                 listener.set_nonblocking(true).unwrap();
                 let until = Instant::now() + Duration::from_secs(5);
@@ -798,9 +828,10 @@ mod tests {
                 }
                 let head = String::from_utf8(head).unwrap();
                 assert!(head.starts_with(&format!("{wire_method} {target} HTTP/1.1\r\n")));
-                assert!(head
-                    .to_lowercase()
-                    .contains("\r\nauthorization: bearer test-token\r\n"));
+                if !request.is_empty() {
+                    assert!(head.contains(&format!("\r\ncontent-length: {}\r\n", request.len())));
+                }
+                check_head(&head);
                 let mut payload = vec![0; request.len()];
                 stream.read_exact(&mut payload).unwrap();
                 assert_eq!(payload, request);
@@ -811,7 +842,7 @@ mod tests {
                     body.len()
                 );
             });
-            let result = call.execute(&client, request, &mut out);
+            let result = send(&client, url, &mut out);
             server.join().unwrap();
             result
         });

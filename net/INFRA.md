@@ -70,3 +70,42 @@ It writes a JSON receipt on success, including `valid:false` for a chain
 that fails future verification. It sends no HTTP request. Only check
 operator-selected hosts. This is an outbound connection to the named
 destination, outside the provider endpoint list above.
+
+## Google sign-in
+
+Only the trusted operator should use the following two actions, over
+private pipes. Never log either stream or pass secrets as arguments.
+Both refuse terminal stdin or stdout. Each consumes one compact JSON
+object up to 16384 bytes plus optional LF, followed by EOF. Both use
+the same direct TLS client as the infrastructure driver, with a
+45-second exchange deadline. The remote response must be HTTP 200
+with a delimited JSON object of at most 16384 bytes. A successful
+receipt is one JSON line. Discard it on nonzero exit.
+
+* `td-net infra google exchange` performs the
+  [desktop authorization code exchange](https://developers.google.com/identity/protocols/oauth2/native-app)
+  at `https://oauth2.googleapis.com/token`. Supply only `client_id`,
+  `client_secret`, the URL-decoded `code`, `code_verifier` and numeric
+  loopback `port` (1024–65535). The client ID is up to 256 bytes with
+  an ASCII alphanumeric, hyphen or underscore stem followed by
+  `.apps.googleusercontent.com`. The client secret (1–512 bytes) and
+  PKCE verifier (43–128 bytes) use ASCII unreserved characters. The
+  code accepts 1–4096 printable ASCII bytes except space, double quote
+  and backslash. The helper builds the form and fixes the redirect URI
+  to `http://127.0.0.1:PORT/`. The receipt contains only `access_token`.
+  Keep this user credential transient, even when the provider also
+  returns a refresh token. The helper discards all other fields.
+* `td-net infra google impersonate` accepts only that `access_token`
+  and an operator-selected `service_account` of the form
+  `NAME@PROJECT.iam.gserviceaccount.com`. Both components are lowercase
+  labels of 6–30 characters starting with a letter. The helper calls
+  [generateAccessToken](https://docs.cloud.google.com/iam/docs/reference/credentials/rest/v1/projects.serviceAccounts/generateAccessToken)
+  on `iamcredentials.googleapis.com` for the cloud-platform scope and
+  3600 seconds. The receipt contains a distinct service account
+  `access_token` and the provider's UTC `expire_time`. The helper
+  checks timestamp syntax. Validate its date and remaining lifetime
+  before storing or using this credential.
+
+The operator owns account selection and authorization. Keep both
+tokens out of agents and build environments. Both use the same
+8192-byte bound and syntax as the infrastructure token file.
