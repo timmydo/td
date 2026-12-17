@@ -27,6 +27,7 @@ pub(crate) struct Stats {
     pub late: u64,
     pub busy: u64,
     pub upload_bytes: u64,
+    pub shm_fill_bytes: u64,
     pub dmabuf_layers: u64,
     pub upload_us: u64,
     pub submit_us: u64,
@@ -51,6 +52,7 @@ impl Stats {
             ("late", self.late),
             ("busy", self.busy),
             ("upload_bytes", self.upload_bytes),
+            ("shm_fill_bytes", self.shm_fill_bytes),
             ("dmabuf_layers", self.dmabuf_layers),
             ("upload_us", self.upload_us),
             ("submit_us", self.submit_us),
@@ -499,6 +501,65 @@ impl<const N: usize> Output<N> {
 
 pub const COMPUTE_CODE: u64 = 8 << 30;
 
+struct Solid {
+    start: usize,
+    rows: usize,
+    color: [u8; 4],
+}
+
+/// A blank stretch of a terminal or page can be a single dispatch.
+/// Compare every pixel, including X. A missed opportunity is harmless.
+fn solid_band(layer: &crate::scene::ClientRect<'_>, budget: &mut usize) -> Option<Solid> {
+    const MIN_BYTES: usize = 256 * 1024;
+    let surface = layer.surface;
+    let (w, h) = layer.size;
+    let (sx, sy) = layer.source;
+    let row = w.checked_mul(4)?;
+    let bytes = row.checked_mul(h)?;
+    if bytes < MIN_BYTES
+        || w < 256
+        || surface.is_dmabuf()
+        || surface.opacity() != crate::buffer::Opacity::Opaque
+        || sx.checked_add(w)? > surface.width()
+        || sy.checked_add(h)? > surface.height()
+    {
+        return None;
+    }
+    *budget = budget.checked_sub(bytes)?;
+    let stride = surface.width().checked_mul(4)?;
+    let first = sy.checked_mul(stride)?.checked_add(sx.checked_mul(4)?)?;
+    let pixels = surface.linear_bytes()?.get(first..)?;
+    let line = |i: usize| pixels.get(i.checked_mul(stride)?..)?.get(..row);
+    let mut best = None;
+    let mut start = 0usize;
+    let mut needed = MIN_BYTES.div_ceil(row);
+    while let Some(mut end) = start.checked_add(needed).filter(|&end| end <= h) {
+        let color: [u8; 4] = line(end - 1)?.get(..4)?.try_into().ok()?;
+        let matches = |i| {
+            let line = line(i)?;
+            Some(line.get(..4)? == color && line.get(4..)? == line.get(..row - 4)?)
+        };
+        // A mismatch rules out every start up to and including that row.
+        // Dense text generally costs one row check per minimum band.
+        let mut first = end;
+        while first > start && matches(first - 1)? {
+            first -= 1;
+        }
+        if first != start {
+            start = first;
+            continue;
+        }
+        while end < h && matches(end)? {
+            end += 1;
+        }
+        let rows = end - start;
+        best = Some(Solid { start, rows, color });
+        needed = rows.checked_add(1)?;
+        start = end;
+    }
+    best
+}
+
 /// Pack stable client crops and public text strips after the code and IB.
 pub(crate) struct Batch<'a> {
     arena: &'a mut [u8],
@@ -519,8 +580,7 @@ impl<'a> Batch<'a> {
         }
     }
 
-    /// Try a complete desktop first. If the decorations exhaust staging
-    /// or dispatch space, keep the original capacity for client layers.
+    /// Retry without decorations or split layers on staging exhaustion.
     pub fn compose(
         arena: &mut [u8],
         output: td_gpu::Target,
@@ -536,9 +596,14 @@ impl<'a> Batch<'a> {
             output.pitch as usize,
         );
         for desktop in [true, false] {
+            let mut scan = if desktop {
+                arena.len().saturating_sub(8192)
+            } else {
+                0
+            };
             let mut batch = Batch::new(arena, output);
             let mut clients = false;
-            let mut decorated = false;
+            let mut expanded = false;
             let fg = scene.stage_clients(
                 frame,
                 target,
@@ -548,21 +613,30 @@ impl<'a> Batch<'a> {
                     draw: &mut |part| match part {
                         Paint::Client(layer) => {
                             clients = true;
+                            if scan != 0 && !layer.surface.is_dmabuf() {
+                                let start = std::time::Instant::now();
+                                let band = solid_band(&layer, &mut scan);
+                                add_time(&mut stats.upload_us, start.elapsed());
+                                if let Some(band) = band {
+                                    expanded = true;
+                                    return batch.split(layer, band, stats).is_some();
+                                }
+                            }
                             batch.stage(layer, stats).is_some()
                         }
                         Paint::Fill(rect, color) => {
-                            decorated = true;
+                            expanded = true;
                             batch.fill(rect, color).is_some()
                         }
                         Paint::Title(placement) => {
-                            decorated = true;
+                            expanded = true;
                             batch.title(scene, placement).is_some()
                         }
                     },
                 },
             );
             let Some(mut fg) = fg else {
-                if decorated {
+                if expanded {
                     continue;
                 }
                 return None;
@@ -600,6 +674,43 @@ impl<'a> Batch<'a> {
         self.program(0, job.program)?;
         *self.steps.get_mut(self.count)? = td_gpu::scene::Step::Fill(job);
         self.count += 1;
+        Some(())
+    }
+
+    fn split(
+        &mut self,
+        layer: crate::scene::ClientRect<'_>,
+        band: Solid,
+        stats: &mut Stats,
+    ) -> Option<()> {
+        let (x, y) = layer.destination;
+        let (sx, sy) = layer.source;
+        let (width, height) = layer.size;
+        let crop = |offset: usize, rows| {
+            Some(crate::scene::ClientRect {
+                surface: layer.surface,
+                source: (sx, sy.checked_add(offset)?),
+                destination: (x, y.checked_add(offset)?),
+                size: (width, rows),
+            })
+        };
+        if band.start > 0 {
+            self.stage(crop(0, band.start)?, stats)?;
+        }
+        let rect = crate::layout::Rect {
+            x,
+            y: y.checked_add(band.start)?,
+            width,
+            height: band.rows,
+        };
+        self.fill(rect, band.color)?;
+        stats.shm_fill_bytes = stats
+            .shm_fill_bytes
+            .saturating_add((width * band.rows * 4) as u64);
+        let end = band.start.checked_add(band.rows)?;
+        if end < height {
+            self.stage(crop(end, height - end)?, stats)?;
+        }
         Some(())
     }
 
@@ -739,6 +850,51 @@ mod tests {
     use super::*;
 
     use Slot::{First, Second};
+
+    #[test]
+    fn solid_search_matches_an_exhaustive_walk_on_clipped_rows() {
+        const W: usize = 1024;
+        const H: usize = 257;
+        let mut pixels = [7, 13, 27, 0].repeat((W + 2) * (H + 2));
+        for (y, row) in pixels
+            .as_chunks_mut::<{ (W + 2) * 4 }>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            *row.first_mut().unwrap() = 31;
+            *row.last_mut().unwrap() = 32;
+            if y == 1 || y == 66 || y == 158 {
+                *row.get_mut(W * 4).unwrap() = 8;
+            }
+            if y >= 175 {
+                row.get_mut(4..4 + W * 4).unwrap().fill(99);
+            }
+        }
+        let surface =
+            Surface::from_shm_pixels(W + 2, H + 2, pixels, crate::buffer::SHM_XRGB8888).unwrap();
+        for start in [1, 2, 4, 65, 67, 150, 158, 159, 174, 175, 176] {
+            for end in start..=H {
+                let h = end - start + 1;
+                let layer = crate::scene::ClientRect {
+                    surface: &surface,
+                    source: (1, start),
+                    destination: (0, 0),
+                    size: (W, h),
+                };
+                let mut budget = W * h * 4;
+                let found = solid_band(&layer, &mut budget);
+                let mut short = W * h * 4 - 1;
+                assert!(solid_band(&layer, &mut short).is_none());
+                let expected = [(2, 65), (67, 157), (159, 174), (175, H)]
+                    .into_iter()
+                    .map(|(first, last)| (end.min(last) + 1).saturating_sub(start.max(first)))
+                    .filter(|&rows| rows >= 64)
+                    .max();
+                assert_eq!(found.map(|s| s.rows), expected, "{start}..={end}");
+            }
+        }
+    }
 
     #[test]
     fn live_batch_packs_clipped_pixels_and_encodes_only_private_addresses() {

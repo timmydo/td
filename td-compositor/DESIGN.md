@@ -6919,6 +6919,12 @@ from the compositor's packed, stable client snapshot. The budget is two
 page-rounded frames and 24 dispatches. If decorations prevent the batch
 from fitting, discard the unsubmitted plan and retry once with CPU
 background and decoration painting on the idle slot.
+For opaque shared-memory crops at least 256 pixels wide, the first
+pass can replace one solid horizontal band of at least 256 KiB with
+a GPU fill. Verify every byte of that band in the private snapshot.
+Scan at most two page-rounded frames of crops. Use the unsplit copy
+on retry. This works on ordinary td-term and td-web buffers without
+granting clients device access. Client-side rasterization stays on CPU.
 Clipped subsurfaces and popups participate in the same walk.
 One ordered batch copies opaque layers and blends premultiplied ARGB.
 The public status strip is an opaque final copy. Rasterize it into
@@ -6973,8 +6979,10 @@ no client identifiers, addresses or pixels.
   A display wake bypasses live paint. `late` counts submissions that
   missed the fence deadline, even if already signalled when polled.
   `busy` counts later paints still waiting for one of those submissions.
-- `upload_bytes` and `upload_us` cover packing client pixels into
-  staging, including work discarded before submission. `dmabuf_layers`
+- `upload_bytes` counts client pixels packed into staging in bytes.
+  `shm_fill_bytes` counts bytes replaced by solid fills. `upload_us`
+  includes the search and packing. All include work discarded before
+  submission. `dmabuf_layers`
   counts staged dmabuf crops. `submit_us` measures submission calls,
   `wait_us` the initial wait through the last fence check before
   queuing or falling back.

@@ -10848,6 +10848,49 @@ mod tests {
     }
 
     #[test]
+    fn staged_windows_fill_only_matching_rows_of_opaque_shm() {
+        let (width, height) = (800, 480);
+        let stride = width * 4;
+        for format in [SHM_XRGB8888, SHM_ARGB8888] {
+            let mut scene = Scene::new();
+            let key = SurfaceKey {
+                client: 1,
+                object: 1,
+            };
+            let mut pixels = [11, 23, 7, 128].repeat(width * height);
+            // Include a different pixel at the far end of a row.
+            for row in [12, 33, 370, 399] {
+                let at = row * stride + 4 * (width - 24);
+                *pixels.get_mut(at).unwrap() = 91;
+            }
+            let surface = Surface::from_shm_pixels(width, height, pixels, format).unwrap();
+            scene.commit(key, surface).unwrap();
+            let mut expected = vec![0; stride * height];
+            let mut got = expected.clone();
+            scene.render(&mut expected, width, height, stride);
+            let stats = replay_desktop(
+                &scene,
+                &mut got,
+                (width, height, stride),
+                td_gpu::scene::Rect {
+                    x: 0,
+                    y: 0,
+                    width: width as u16,
+                    height: height as u16,
+                },
+            );
+            assert_eq!(got.iter().zip(&expected).position(|(a, b)| a != b), None);
+            if format == SHM_XRGB8888 {
+                assert_eq!(stats.shm_fill_bytes, 336 * 796 * 4);
+                assert_eq!(stats.upload_bytes, (432 - 336) * 796 * 4);
+            } else {
+                assert_eq!(stats.shm_fill_bytes, 0);
+                assert!(stats.upload_bytes > 1_000_000);
+            }
+        }
+    }
+
+    #[test]
     fn staged_windows_include_titles_and_shared_borders_in_paint_order() {
         let mut scene = Scene::new();
         let (w, h, stride) = (451, 257, 451 * 4 + 12);
