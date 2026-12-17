@@ -570,18 +570,13 @@ impl<D: Device> Esp<D> {
     /// agree on every entry. An empty file's first cluster is 0.
     fn chain(&self, first: u32) -> Result<Vec<u32>> {
         let mut chain = Vec::new();
-        if first == 0 {
-            return Ok(chain);
+        for c in self
+            .geo
+            .chain(self.fats.each_ref().map(Vec::as_slice), first)
+        {
+            chain.push(c?);
         }
-        let mut c = first;
-        loop {
-            let next = self
-                .geo
-                .next(self.fats.each_ref().map(Vec::as_slice), c, chain.len())?;
-            chain.push(c);
-            let Some(next) = next else { return Ok(chain) };
-            c = next;
-        }
+        Ok(chain)
     }
 
     /// Walk every directory from the root, marking each cluster an entry
@@ -709,40 +704,18 @@ impl<D: Device> Esp<D> {
             let skip = if n == 0 { bps } else { 0 };
             directory.check_rest(rest.get(skip..).unwrap_or_default())?;
         }
-        let (Pair { kernel, initrd }, staged) = directory.finish()?;
-        // The walk must have reached BOOT and every boot file, so nothing
-        // this directory names can be taken for unreachable and reclaimed.
-        let named = core::iter::once(boot).chain(
-            [
-                Some(kernel),
-                Some(initrd),
-                staged.map(|p| p.kernel),
-                staged.map(|p| p.initrd),
-            ]
-            .into_iter()
-            .flatten()
-            .map(|f| f.first_cluster),
-        );
-        for first in named {
-            for c in self.chain(first)? {
-                if self.reach.get(c as usize) != Some(&1) {
-                    return Err(Error::Damaged("the walk did not reach EFI/BOOT"));
-                }
-            }
-        }
-        if let Some(pair) = staged {
-            for f in [pair.kernel, pair.initrd] {
-                for c in self.chain(f.first_cluster)? {
-                    if let Some(r) = self.reach.get_mut(c as usize) {
-                        *r = 2;
-                    }
-                }
-            }
-        }
+        let (pair, staged) = directory.finish()?;
+        self.geo.mark_boot(
+            self.fats.each_ref().map(Vec::as_slice),
+            &mut self.reach,
+            boot,
+            pair,
+            staged,
+        )?;
         self.boot = BootDir {
             offset,
             sector,
-            pair: Pair { kernel, initrd },
+            pair,
             staged,
         };
         Ok(())

@@ -8,7 +8,8 @@ commits a pair or deletes a staged one with one write of the `EFI/BOOT`
 directory's first sector. AGENTS.md principle 2 puts code two crates
 need in one sibling crate. The allocation-free `no_std` crate
 `td-fat-format` owns the volume geometry, FSInfo and directory validation,
-FAT entry encoding, chain checks, cluster run planning, allocation
+FAT entry encoding, chain iteration, boot reachability checks, staged
+cluster marking, cluster run planning, allocation
 accounting across both copies, slot selection and complete pair edits.
 It renders each edited directory sector in caller storage, confining
 changes to the first 512 bytes. Both crates forbid

@@ -153,6 +153,64 @@ impl Geometry {
         self.root
     }
 
+    /// Zero denotes an empty chain. Stop on the first invalid link.
+    pub fn chain<'a>(
+        &'a self,
+        fats: [&'a [u8]; 2],
+        first: u32,
+    ) -> impl Iterator<Item = Result<u32>> + 'a {
+        let mut current = (first != 0).then_some(first);
+        let mut visited = 0;
+        core::iter::from_fn(move || {
+            let c = current.take()?;
+            Some(self.next(fats, c, visited).map(|next| {
+                current = next;
+                visited += 1;
+                c
+            }))
+        })
+    }
+
+    /// Verify all named chains against the completed directory walk before
+    /// reclassifying any staged cluster as replaceable.
+    pub fn mark_boot(
+        &self,
+        fats: [&[u8]; 2],
+        reach: &mut [u8],
+        boot: u32,
+        pair: Pair,
+        staged: Option<Pair>,
+    ) -> Result<()> {
+        for first in [
+            Some(boot),
+            Some(pair.kernel.first_cluster),
+            Some(pair.initrd.first_cluster),
+            staged.map(|p| p.kernel.first_cluster),
+            staged.map(|p| p.initrd.first_cluster),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let mut reached = true;
+            for c in self.chain(fats, first) {
+                reached &= reach.get(c? as usize) == Some(&1);
+            }
+            if !reached {
+                return Err(Error::Damaged("the walk did not reach EFI/BOOT"));
+            }
+        }
+        if let Some(pair) = staged {
+            for file in [pair.kernel, pair.initrd] {
+                for c in self.chain(fats, file.first_cluster) {
+                    *reach
+                        .get_mut(c? as usize)
+                        .ok_or(Error::Damaged("the walk did not reach EFI/BOOT"))? = 2;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Both copies must agree at every reachable cluster.
     pub fn next(&self, fats: [&[u8]; 2], c: u32, visited: usize) -> Result<Option<u32>> {
         if c < 2 || c > self.last_cluster() {
@@ -715,6 +773,29 @@ mod tests {
             .unwrap()
             .eq([(base + 2 * cb, cb), (base, 2 * cb)]));
         assert!(geo.runs(&[2, 3, 42]).is_err());
+    }
+    #[test]
+    fn chains_terminate_after_the_first_invalid_link() -> Result<()> {
+        let geo = Geometry {
+            bps: 512,
+            spc: 1,
+            reserved: 32,
+            fat_sectors: 1,
+            clusters: 2,
+            root: 2,
+        };
+        let mut fat = [0; 16];
+        set_entry(&mut fat, 8, 3)?;
+        set_entry(&mut fat, 12, EOC)?;
+        assert!(geo.chain([&fat, &fat], 0).next().is_none());
+        assert!(geo.chain([&fat, &fat], 2).eq([Ok(2), Ok(3)]));
+        set_entry(&mut fat, 12, 2)?;
+        assert!(geo.chain([&fat, &fat], 2).eq([
+            Ok(2),
+            Ok(3),
+            Err(Error::Damaged("a chain loops"))
+        ]));
+        Ok(())
     }
     #[test]
     fn fat_entries_preserve_reserved_bits_and_check_both_copies() {
