@@ -752,6 +752,44 @@ pub fn tilde_split<'a>(home: Option<&'a str>, s: &'a str) -> (&'a str, &'a str) 
     }
 }
 
+/// Borrow untouched segments. Only leading literals and colon-separated
+/// components can expose an assignment tilde.
+pub fn assignment_segments<'a>(
+    a: &impl Reservations,
+    home: Option<&str>,
+    tail: &str,
+    rest: &'a [Seg],
+    segs: &mut Vec<td_std::borrow::Cow<'a, Seg>>,
+) -> Result<(), crate::allocation::Error> {
+    use td_std::borrow::Cow;
+    let literal = |text: &str, start| {
+        let mut out = String::new();
+        assignment_literal(a, home, text, start, &mut out)?;
+        Ok::<_, crate::allocation::Error>(Cow::Owned(Seg::Lit(out)))
+    };
+    let before = segs.len();
+    let result = (|| {
+        if !tail.is_empty() {
+            crate::allocation::push_in(a, segs, literal(tail, true)?)?;
+        }
+        for seg in rest {
+            let item = match seg {
+                Seg::Lit(s) if segs.len() == before || s.contains(':') => {
+                    literal(s, segs.len() == before)?
+                }
+                other => Cow::Borrowed(other),
+            };
+            crate::allocation::push_in(a, segs, item)?;
+        }
+
+        Ok(())
+    })();
+    if result.is_err() {
+        segs.truncate(before);
+    }
+    result
+}
+
 pub fn assignment_literal(
     a: &impl Reservations,
     home: Option<&str>,
@@ -953,6 +991,24 @@ pub mod builtin {
 #[cfg(test)]
 mod operand_tests {
     use super::*;
+    #[test]
+    fn assignment_tildes_respect_segment_boundaries() -> Result<(), crate::allocation::Error> {
+        let rest = [Seg::Quoted("~".into()), Seg::Lit("~:~/bin".into())];
+        let a = Alloc::UNLIMITED;
+        let mut segs = Vec::new();
+        assignment_segments(&a, Some("/home"), "~", &rest, &mut segs)?;
+        assert!(matches!(segs.first().map(|s|s.as_ref()),Some(Seg::Lit(s)) if s=="/home"));
+        assert!(matches!(
+            segs.get(1),
+            Some(td_std::borrow::Cow::Borrowed(Seg::Quoted(_)))
+        ));
+        assert!(matches!(segs.last().map(|s|s.as_ref()),Some(Seg::Lit(s)) if s=="~:/home/bin"));
+        segs.reserve(3);
+        assert!(assignment_segments(&Alloc::new(0), None, "", &rest, &mut segs).is_err());
+        assert_eq!(segs.len(), 3);
+        assert!(matches!(segs.last().map(|s|s.as_ref()),Some(Seg::Lit(s)) if s=="~:/home/bin"));
+        Ok(())
+    }
     #[test]
     fn only_bare_names_and_command_path_flags_are_special() {
         let plain = Word(vec![Seg::Lit("x=y=z".into())]);

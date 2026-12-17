@@ -970,26 +970,10 @@ pub fn expand_assign(sh: &mut Shell, w: &Word) -> R<String> {
 }
 
 fn assignment_value(sh: &mut Shell, tail: &str, rest: &[Seg]) -> R<String> {
-    use std::borrow::Cow;
-    // Resolve every eligible tilde before any substitution can change HOME.
     let home = sh.vars.get("HOME").and_then(|v| v.value.as_deref());
-    let literal = |text: &str, start| {
-        let mut out = String::new();
-        crate::ast::assignment_literal(&sh.allowance, home, text, start, &mut out)
-            .map_err(exec::oom)?;
-        Ok::<_, Sig>(Cow::Owned(Seg::Lit(out)))
-    };
     let mut segs = Vec::new();
-    if !tail.is_empty() {
-        allocation::push_in(&sh.allowance, &mut segs, literal(tail, true)?).map_err(exec::oom)?;
-    }
-    for seg in rest {
-        let item = match seg {
-            Seg::Lit(s) if segs.is_empty() || s.contains(':') => literal(s, segs.is_empty())?,
-            other => Cow::Borrowed(other),
-        };
-        allocation::push_in(&sh.allowance, &mut segs, item).map_err(exec::oom)?;
-    }
+    crate::ast::assignment_segments(&sh.allowance, home, tail, rest, &mut segs)
+        .map_err(exec::oom)?;
     let fields = expand_raw(sh, segs.iter().map(|s| s.as_ref()), false, false)?;
     let chars = join_fields(sh, fields)?;
     QChar::text(&sh.allowance, &chars).map_err(exec::oom)
