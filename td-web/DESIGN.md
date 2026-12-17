@@ -819,6 +819,10 @@ not parsed, and the status row says how much of the reply is shown. A
 status other than `2xx` with a body is shown with its status in the
 status row; one without a body is an error page.
 
+A failed navigation displays its reason as plain text with the address,
+retry and back shortcuts. A failed form POST instead warns that the
+server may have received the form and omits the retry suggestion.
+
 What a page is and how it is shown is §10's: the sheets that style it
 ("Sources"), its faces ("Faces"), its places, find, selection, copying,
 links, title and scrolling ("Places, find, selection and links"), what
@@ -1526,6 +1530,8 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `F9` | the page without its own styles, or with them (§10, "Without the page's styles") |
 | `Ctrl+T` | a new tab with no page, shown, the address row focused ("Tabs") |
 | `Ctrl+Shift+A` | search open tabs by name or URL |
+| `Ctrl+Alt+H` | search history by title or URL outside private mode |
+| `Ctrl+Alt+B` | search bookmarks by title, URL or folder and manage them |
 | `Ctrl+Alt+P` | pin or unpin the tab shown |
 | `Ctrl+Alt+D` | load another copy of this page in a new tab |
 | `Ctrl+Tab`, `Ctrl+Shift+Tab` | show the next or the previous tab, round |
@@ -1674,9 +1680,10 @@ cycles through DuckDuckGo (the default), Google, Bing and off. Searches
 are HTTPS GETs with a single form-encoded `q`, refused if too long.
 The profile's `search` table keeps one provider row within 128 bytes.
 Changes in private mode last only until that mode ends. A window started
-private reads no preferences. Blank tabs offer search, bookmarks, history
-and reopening a closed tab as local controls without generating a page
-or fetching anything.
+private reads no preferences. Blank tabs show one or two columns of
+local controls, without generating a page or fetching anything. They
+offer web search, reopening a closed tab, tab search, the history and
+bookmarks lists and their search controls, downloads, settings and keys.
 
 **Suggestions.** Each edit of the address row's text asks history
 and bookmarks (§6) for the pages whose URL or title holds what is typed,
@@ -1830,6 +1837,16 @@ Use the arrows, Tab or Shift+Tab, or the wheel, then Enter, or
 click a result. Escape, focus loss, resizing or a press outside
 dismisses the list. Input stays out of the page, including a paste
 delivered after dismissal.
+
+History and bookmark search use this same window control with up to
+1000 entries copied under the window budget, newest first. Opening a
+result follows its URL as a person's choice. Search history is disabled
+in private mode. A bookmark's label includes its folder. Ctrl+Shift+D
+opens the selected bookmark's folder editor. Press Ctrl+Delete twice
+to remove the selected bookmark. The first press shows the address in
+the status row, scrollable with Left, Right, Home and End. Auto-repeat
+cannot confirm removal. Recheck the bookmark ID against the URL before
+editing or removing it and cancel any pending folder edit on removal.
 
 The strip is td-ui's `chrome::Strip` (td-ui/DESIGN.md, "Public
 surface"), a row under the address row while more than one tab is

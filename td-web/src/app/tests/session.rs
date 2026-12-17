@@ -232,6 +232,8 @@ fn a_failed_post_never_becomes_a_get_on_restart() {
         app.click_at(button, 100);
         settle(&mut app);
         assert_eq!(app.address.text(), "https://example.org/missing");
+        let notice = page_text(&app);
+        assert!(notice.contains("already have reached") && !notice.contains("F5"));
         key(&mut app, "C-t");
         app.save_tabs().unwrap();
     }

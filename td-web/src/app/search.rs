@@ -139,45 +139,59 @@ impl App {
         let surface = self.surface;
         let scale = self.scale();
         let row = ROW as i64 * scale;
-        let width = (i64::from(page.width) - 16 * scale).min(288 * scale);
-        let x = page.x + (i64::from(page.width) - width) / 2;
-        let start = page.y + (i64::from(page.height) - 6 * row).max(0) / 3;
+        let gap = 8 * scale;
+        let available = i64::from(page.width) - 2 * gap;
+        let minimum = 21 * CELL_WIDTH as i64 * scale;
+        let cols = if available >= 2 * minimum + gap { 2 } else { 1 };
+        let width = ((available + gap) / cols - gap).min(256 * scale);
+        let x = page.x + (i64::from(page.width) - (width + gap) * cols + gap) / 2;
         let show = matches!(self.current.doc.body, Body::Blank)
             && self.current.held.is_none()
             && self.loading.is_none()
             && self.current.visible_url().is_none()
-            && width >= 21 * CELL_WIDTH as i64 * scale;
-        [
+            && width >= minimum;
+        let actions = [
             (Start::Search, self.provider.label()),
+            (Start::Reopen, "Reopen closed tab"),
+            (Start::Manage, "Manage bookmarks"),
+            (Start::Find, "Search history"),
+            (Start::Tabs, "Search tabs"),
+            (Start::Downloads, "Downloads"),
             (Start::Bookmarks, "Bookmarks"),
             (Start::History, "History"),
-            (Start::Reopen, "Reopen closed tab"),
-        ]
-        .into_iter()
-        .enumerate()
-        .filter_map(move |(i, (action, label))| {
-            let y = start + i as i64 * (row + 6 * scale);
-            if !show || y + row > page.y + i64::from(page.height) {
-                return None;
-            }
-            let button = Button::new(
-                surface,
-                Rect {
-                    x,
-                    y,
-                    width: width as u32,
-                    height: row as u32,
-                },
-            )?;
-            Some((button, Hit::Start(action), label))
-        })
+            (Start::Settings, "Settings"),
+            (Start::Keys, "Keyboard shortcuts"),
+        ];
+        let rows = (actions.len() as i64 + cols - 1) / cols;
+        let start = page.y + (i64::from(page.height) - rows * (row + gap) + gap).max(0) / 3;
+        actions
+            .into_iter()
+            .enumerate()
+            .filter_map(move |(i, (action, label))| {
+                let x = x + i as i64 % cols * (width + gap);
+                let y = start + i as i64 / cols * (row + gap);
+                if !show || y + row > page.y + i64::from(page.height) {
+                    return None;
+                }
+                let button = Button::new(
+                    surface,
+                    Rect {
+                        x,
+                        y,
+                        width: width as u32,
+                        height: row as u32,
+                    },
+                )?;
+                Some((button, Hit::Start(action), label))
+            })
     }
 
     pub(super) fn start_enabled(&self, action: Start) -> bool {
         match action {
             Start::Search => self.provider != Provider::Off,
-            Start::Bookmarks => self.profile.is_ok(),
-            Start::History => !self.private && self.profile.is_ok(),
+            Start::Bookmarks | Start::Manage => self.profile.is_ok(),
+            Start::History | Start::Find => !self.private && self.profile.is_ok(),
+            Start::Tabs | Start::Settings | Start::Downloads | Start::Keys => true,
             Start::Reopen => self.tabs.can_reopen(),
         }
     }
@@ -189,6 +203,12 @@ impl App {
             Start::Bookmarks => self.show_bookmarks(),
             Start::History => self.show_history(),
             Start::Reopen => self.reopen_tab(),
+            Start::Tabs => self.search_tabs(),
+            Start::Manage => self.search_library(tab_tools::Collection::Bookmarks),
+            Start::Find => self.search_library(tab_tools::Collection::History),
+            Start::Downloads => self.open_downloads(),
+            Start::Settings => self.open_settings(),
+            Start::Keys => self.show_keys = true,
         }
     }
 }
@@ -199,4 +219,10 @@ pub(super) enum Start {
     Bookmarks,
     History,
     Reopen,
+    Tabs,
+    Find,
+    Manage,
+    Downloads,
+    Settings,
+    Keys,
 }

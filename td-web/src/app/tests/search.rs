@@ -110,3 +110,29 @@ fn a_new_title_still_ranks_as_a_bookmark() {
     let found = suggest::suggest(profile, "new", &a.window_budget).unwrap();
     assert_eq!(found.first().unwrap().url.as_str(), "https://example.org/");
 }
+
+#[test]
+fn the_new_tab_opens_local_tools_without_fetching() {
+    let dir = td_fs::TempDir::new("td-new-tab").unwrap();
+    let table = Arc::new(Table::default());
+    let mut app = app_with_profile(table.clone(), &dir);
+    for label in [
+        "Search history",
+        "Manage bookmarks",
+        "Search tabs",
+        "Downloads",
+        "Settings",
+    ] {
+        let rect = app
+            .start_buttons()
+            .find(|(_, _, name)| *name == label)
+            .unwrap()
+            .0
+            .rect();
+        app.click_at((rect.x + 4, rect.y + 4), 100);
+        assert!(app.switcher.is_some() || app.menu.is_some(), "{label}");
+        key(&mut app, "Escape");
+        assert!(app.menu.is_none() && app.switcher.is_none());
+    }
+    assert!(table.urls().is_empty());
+}

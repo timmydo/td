@@ -52,6 +52,7 @@ enum Command {
     Pin,
     Duplicate,
     Search,
+    Library(tab_tools::Collection),
     Zoom(zoom::Step),
     Restore,
 }
@@ -185,6 +186,18 @@ impl App {
                 Command::Restore,
             ),
             row("Settings", "Ctrl+,", true, Command::Settings),
+            row(
+                "Search history",
+                "Ctrl+Alt+H",
+                profile && !self.private,
+                Command::Library(tab_tools::Collection::History),
+            ),
+            row(
+                "Manage bookmarks",
+                "Ctrl+Alt+B",
+                profile,
+                Command::Library(tab_tools::Collection::Bookmarks),
+            ),
         ];
         self.show_menu(
             &mut items,
@@ -521,6 +534,7 @@ impl App {
             | Command::AskClear(_)
             | Command::ClearSite => {}
             Command::Search => self.search_tabs(),
+            Command::Library(collection) => self.search_library(collection),
             Command::Restore => self.toggle_restore(),
             Command::Pin => self.toggle_pin(),
             Command::Duplicate => self.duplicate_tab(),

@@ -305,8 +305,11 @@ impl Document {
         room: Option<&mut Option<(Url, Vec<u8>)>>,
     ) -> Option<Result<Self, Gathered>> {
         if body.is_empty() && !(200..300).contains(&status) {
-            let why = format!("The server answered {status} and sent nothing to show.");
-            return Some(Ok(Self::own(Some(url), status, &why, want, fonts, root)));
+            let mut message = [0; 320];
+            let why = td_alloc::format_into(&mut message, format_args!(
+                "The server answered {status} and sent nothing to show.\n\nCheck the address with Ctrl+L or go back with Alt+Left.\nIf you sent a form, check whether it arrived before sending it again."
+            )).unwrap_or("The server sent nothing to show.");
+            return Some(Ok(Self::own(Some(url), status, why, want, fonts, root)));
         }
         let media = content_type
             .and_then(|value| value.split(';').next())
@@ -2241,10 +2244,9 @@ pub(crate) mod tests {
     fn an_error_status_with_nothing_to_show_is_an_error_page() {
         let doc = reply(404, Some("text/html"), b"");
         assert_eq!(doc.status, 404);
-        assert_eq!(
-            text_of(&doc),
-            "The server answered 404 and sent nothing to show."
-        );
+        let notice = text_of(&doc);
+        assert!(notice.contains("The server answered 404 and sent nothing to show."));
+        assert!(notice.contains("Alt+Left") && notice.contains("whether it arrived"));
         let doc = reply(404, Some("text/html"), b"<p>gone");
         assert_eq!(text_of(&doc), "gone");
     }

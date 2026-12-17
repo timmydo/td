@@ -92,7 +92,7 @@ pub fn history(profile: &Profile, budget: &Budget) -> Result<BudgetString, Budge
             td_alloc::BudgetVec::with_capacity(budget, profile::HISTORY.rows)?;
         let _ = html.raw(
             "<!doctype html><title>History</title><h1>History</h1>\
-             <p>The pages td-web visited, the latest first. \
+             <p>The pages td-web visited, the latest first. Ctrl+Alt+H searches them. \
              Ctrl+Shift+Backspace forgets them all.</p><ol>",
         );
         let mut beyond = 0usize;
@@ -191,7 +191,8 @@ pub fn bookmarks(profile: &Profile, budget: &Budget) -> Result<BudgetString, Bud
     let mut html = Html::new(budget)?;
     let _ = html.raw(
         "<!doctype html><title>Bookmarks</title><h1>Bookmarks</h1>\
-         <p>Ctrl+D keeps the page shown, or lets it go; Ctrl+Shift+D files it \
+         <p>Ctrl+Alt+B opens the bookmark manager. Ctrl+D keeps the page shown, \
+         or lets it go. Ctrl+Shift+D files it \
          in a folder. Ctrl+Shift+I imports a bookmarks file, Ctrl+Shift+X \
          exports one into Downloads.</p>",
     );

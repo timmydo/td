@@ -6,6 +6,7 @@ const QUERY: usize = 256;
 
 pub(super) struct Switcher {
     query: EntryModel,
+    library: Option<Library>,
     pending: bool,
     // Parked names are stable. Freeze the live row too, so a title
     // or history change cannot move a match under a press.
@@ -28,6 +29,7 @@ impl Switcher {
                 None => None,
             },
             pending: false,
+            library: None,
             query: EntryModel::new_in(QUERY, budget).ok()?,
             selected: 0,
         })
@@ -45,7 +47,131 @@ struct Choice<'a> {
     host: &'a str,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Collection {
+    History,
+    Bookmarks,
+}
+
+struct Place {
+    label: td_alloc::BudgetString,
+    url: td_alloc::BudgetString,
+    rank: u64,
+}
+
+struct Library {
+    collection: Collection,
+    rows: td_alloc::BudgetVec<Place>,
+    removing: Option<usize>,
+}
+
+impl Library {
+    fn new(app: &App, collection: Collection) -> Option<Self> {
+        let budget = &app.window_budget;
+        let profile = app.profile.as_ref().ok()?;
+        let table = match collection {
+            Collection::Bookmarks => &profile::BOOKMARKS,
+            Collection::History => &profile::HISTORY,
+        };
+        let mut rows = td_alloc::BudgetVec::with_capacity(budget, table.rows).ok()?;
+        profile.scan(table, |entries| {
+            for (key, value) in entries {
+                let (url, title, folder, rank) = match collection {
+                    Collection::Bookmarks => {
+                        let Some(b) = bookmarks::read(key, value) else {
+                            continue;
+                        };
+                        (b.url, b.title, b.folder, b.id)
+                    }
+                    Collection::History => {
+                        let (Ok(url), Some((_, title)), Some(time)) = (
+                            std::str::from_utf8(key),
+                            history::visits_and_title(value),
+                            history::last_visit(value),
+                        ) else {
+                            continue;
+                        };
+                        (url, title, "", time)
+                    }
+                };
+                let title = if title.is_empty() { url } else { title };
+                let mut label =
+                    td_alloc::BudgetString::with_capacity(budget, folder.len() + title.len() + 3)
+                        .ok()?;
+                if !folder.is_empty() {
+                    for piece in ["[", folder, "] "] {
+                        label.push_str_within_capacity(piece).ok()?;
+                    }
+                }
+                label.push_str_within_capacity(title).ok()?;
+                rows.push_within_capacity(Place {
+                    label,
+                    url: td_alloc::BudgetString::copy(budget, url).ok()?,
+                    rank,
+                })
+                .ok()?;
+            }
+            Some(())
+        })?;
+        rows.sort_unstable_by_key(|p| std::cmp::Reverse(p.rank));
+        Some(Self {
+            collection,
+            rows,
+            removing: None,
+        })
+    }
+
+    fn choices<'a>(&'a self, needle: &'a str) -> impl Iterator<Item = Choice<'a>> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, row)| {
+                let url = row.url.as_str();
+                let label = row.label.as_str();
+                (needle.is_empty() || suggest::holds(label, needle) || suggest::holds(url, needle))
+                    .then_some(Choice {
+                        index,
+                        label,
+                        host: url,
+                    })
+            })
+    }
+}
+
 impl App {
+    pub(super) fn search_library(&mut self, collection: Collection) {
+        if self.profile.is_err() || (self.private && collection == Collection::History) {
+            self.message = Some(Cow::Borrowed("unavailable in this window"));
+            return;
+        }
+        let Some(library) = Library::new(self, collection) else {
+            self.message = Some(Cow::Borrowed("no memory for the list"));
+            return;
+        };
+        self.open_picker(Some(library));
+    }
+
+    fn edit_selected_bookmark(&mut self, place: &Place, remove: bool) {
+        let Some(profile) = self.bookmark_profile() else {
+            return;
+        };
+        let id = place.rank;
+        if bookmarks::find(&profile, place.url.as_str()) != Some(id) {
+            self.message = Some(Cow::Borrowed("bookmark has changed"));
+        } else if remove {
+            self.filing = None;
+            if self.focus == Focus::Folder {
+                self.focus = Focus::Page;
+            }
+            self.message = Some(Cow::Borrowed(match bookmarks::remove(&profile, id) {
+                Forgetting::Done => "bookmark removed",
+                Forgetting::Owed => "bookmark removed, profile rewrite pending",
+                Forgetting::Refused => "could not remove bookmark",
+            }));
+        } else {
+            self.choose_folder(&profile, id);
+        }
+    }
     pub(super) fn drop_tab(&mut self, from: usize, x: i64, y: i64) {
         let Some(TabHit::Select(to) | TabHit::Close(to)) = self.strip().and_then(|s| s.hit(x, y))
         else {
@@ -111,6 +237,11 @@ impl App {
         self.tabs
             .iter()
             .enumerate()
+            .take(if picker.library.is_none() {
+                self.tabs.len()
+            } else {
+                0
+            })
             .filter_map(move |(index, tab)| {
                 let (label, url) = match tab {
                     Some(t) => (t.label.as_str(), t.here.as_ref().map(|e| &e.url)),
@@ -132,6 +263,7 @@ impl App {
                     host: url.map_or("", |url| url.destination.host.as_str()),
                 })
             })
+            .chain(picker.library.iter().flat_map(move |l| l.choices(needle)))
     }
 
     fn switcher_geometry(&self, count: usize, selected: usize) -> Option<(Panel, usize)> {
@@ -153,20 +285,27 @@ impl App {
     }
 
     pub(super) fn search_tabs(&mut self) {
+        self.open_picker(None);
+    }
+
+    fn open_picker(&mut self, library: Option<Library>) {
         self.gesture.cancel();
         self.pressed = None;
         self.let_suggestions_go();
         if self.switcher_geometry(self.tabs.len(), 0).is_none()
             || TextEntry::new(self.surface, self.status().rect()).is_none()
         {
-            self.message = Some(Cow::Borrowed("enlarge the window to search tabs"));
+            self.message = Some(Cow::Borrowed("enlarge the window to search"));
             return;
         }
         let Some(mut switcher) = Switcher::new(self) else {
-            self.message = Some(Cow::Borrowed("no memory to search tabs"));
+            self.message = Some(Cow::Borrowed("no memory to search"));
             return;
         };
-        switcher.selected = self.tabs.active();
+        if library.is_none() {
+            switcher.selected = self.tabs.active();
+        }
+        switcher.library = library;
         self.switcher = Some(switcher);
         self.refresh_hover();
     }
@@ -205,8 +344,78 @@ impl App {
         let mut keep = true;
         let mut consumed = true;
         let mut activate = None;
+        let bookmarks = picker
+            .library
+            .as_mut()
+            .filter(|l| l.collection == Collection::Bookmarks);
+        let mut edit = None;
+        if let Some(list) = bookmarks {
+            match input {
+                Input::Key {
+                    chord: "C-Delete",
+                    repeat,
+                } if count > 0 => {
+                    if !repeat {
+                        if list.removing.is_some() {
+                            edit = Some(true);
+                        } else {
+                            list.removing = Some(0);
+                        }
+                    }
+                }
+                Input::Key {
+                    chord: "C-S-d",
+                    repeat: false,
+                } if count > 0 => edit = Some(false),
+                Input::Key {
+                    chord: chord @ ("Left" | "Right" | "Home" | "End"),
+                    ..
+                } if list.removing.is_some() => {
+                    let step = (self.status().columns() / 2).max(1);
+                    let extent = list
+                        .choices(picker.query.text().trim())
+                        .nth(picker.selected)
+                        .map(|c| c.host.chars().count());
+                    if let Some(len) = extent {
+                        let end = len.saturating_sub(self.status().columns());
+                        let at = list.removing.unwrap_or_default();
+                        list.removing = Some(match chord {
+                            "Home" => 0,
+                            "End" => end,
+                            "Left" => at.saturating_sub(step),
+                            _ => at.saturating_add(step).min(end),
+                        });
+                    }
+                    self.switcher = Some(picker);
+                    return true;
+                }
+                Input::Key { .. }
+                | Input::Wheel { .. }
+                | Input::Paste(_)
+                | Input::Pointer {
+                    phase: PointerPhase::Press,
+                    ..
+                } => list.removing = None,
+                _ => {}
+            }
+        }
+        if let Some(remove) = edit {
+            if let Some(list) = &picker.library {
+                let index = self.choices(&picker).nth(picker.selected).map(|c| c.index);
+                if let Some(place) = index.and_then(|i| list.rows.get(i)) {
+                    self.edit_selected_bookmark(place, remove);
+                }
+            }
+            self.refresh_hover();
+            return true;
+        }
         match input {
             Input::Key { chord, repeat } => match chord {
+                "C-Delete" | "C-S-d"
+                    if picker
+                        .library
+                        .as_ref()
+                        .is_some_and(|l| l.collection == Collection::Bookmarks) => {}
                 "C-v" => {
                     if clipboard.paste().is_ok() {
                         picker.pending = true;
@@ -268,7 +477,16 @@ impl App {
             let target = self.choices(&picker).nth(at).map(|c| c.index);
             if let Some(index) = target {
                 self.track_field();
-                self.show_tab(index);
+                if let Some(library) = &picker.library {
+                    if let Some(place) = library.rows.get(index) {
+                        match td_url::address(place.url.as_str()) {
+                            Ok(reference) => self.follow(reference, Chooser::Person),
+                            Err(why) => self.message = Some(why.into()),
+                        }
+                    }
+                } else {
+                    self.show_tab(index);
+                }
                 self.track_field();
             }
             keep = false;
@@ -287,10 +505,22 @@ impl App {
             return;
         };
         let bounds = self.surface.bounds();
-        if let Some(entry) = TextEntry::new(self.surface, row) {
+        if let Some(entry) = TextEntry::new(self.surface, row)
+            .filter(|_| picker.library.as_ref().and_then(|l| l.removing).is_none())
+        {
             picker.query.reveal(entry);
             entry.emit(
-                picker.query.field("Search tabs", true, true),
+                picker.query.field(
+                    match picker.library.as_ref().map(|l| l.collection) {
+                        None => "Search tabs",
+                        Some(Collection::Bookmarks) => {
+                            "Bookmarks   Ctrl+Shift+D folder   Ctrl+Delete remove"
+                        }
+                        Some(Collection::History) => "Search history",
+                    },
+                    true,
+                    true,
+                ),
                 bounds,
                 &mut |draw| canvas.draw(draw),
             );
@@ -302,18 +532,39 @@ impl App {
             return;
         };
         let columns = self.surface.width / (CELL_WIDTH * self.surface.scale.value());
-        let rows = self.choices(picker).skip(first).map(|c| Row {
-            label: c.label,
-            shortcut: if c.host.len() < columns / 2 {
-                c.host
-            } else {
-                ""
-            },
-            enabled: true,
-            checked: self.tabs.pinned(c.index),
-        });
+        let removing = picker.library.as_ref().and_then(|l| l.removing);
+        if let Some(offset) = removing {
+            if let Some(choice) = self.choices(picker).nth(selected) {
+                self.status()
+                    .emit(choice.host.chars().skip(offset), bounds, &mut |draw| {
+                        canvas.draw(draw)
+                    });
+            }
+        }
+        let rows = self
+            .choices(picker)
+            .enumerate()
+            .skip(first)
+            .map(|(at, c)| Row {
+                label: if removing.is_some() && at == selected {
+                    "Ctrl+Delete again to remove   Left/Right to inspect URL"
+                } else {
+                    c.label
+                },
+                shortcut: if c.host.len() < columns / 2 {
+                    c.host
+                } else {
+                    ""
+                },
+                enabled: true,
+                checked: picker.library.is_none() && self.tabs.pinned(c.index),
+            });
         let empty = (count == 0).then_some(Row {
-            label: "No matching tabs",
+            label: if picker.library.is_some() {
+                "No matching pages"
+            } else {
+                "No matching tabs"
+            },
             shortcut: "",
             enabled: false,
             checked: false,

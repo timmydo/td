@@ -163,3 +163,102 @@ fn reopening_search_does_not_inherit_a_pending_paste() {
     key(&mut app, "Return");
     assert_eq!(app.tabs.active(), 0);
 }
+
+#[test]
+fn library_search_filters_by_url_title_and_folder_without_navigating_to_edit() {
+    let dir = td_fs::TempDir::new("td-library").unwrap();
+    let mut app = app_with_profile(Arc::new(site()), &dir);
+    typed(&mut app, "example.org/");
+    key(&mut app, "C-d");
+    typed(&mut app, "example.org/b");
+    key(&mut app, "C-M-b");
+    assert!(app.switcher.is_some());
+    app.input(Input::Paste("HoME"), &mut Board::default());
+    key(&mut app, "C-S-d");
+    assert_eq!(app.focus, Focus::Folder);
+    key(&mut app, "x");
+    key(&mut app, "Return");
+    assert_eq!(app.title(), "B - td-web");
+    key(&mut app, "C-M-b");
+    assert!(framed_text(&mut app).contains("[x] Home"));
+    key(&mut app, "C-Delete");
+    assert!(framed_text(&mut app).contains("again"));
+    key(&mut app, "Escape");
+    let bookmarked = |a: &App| bookmarks::find(a.profile.as_ref().unwrap(), "https://example.org/");
+    assert!(bookmarked(&app).is_some());
+    key(&mut app, "C-M-b");
+    key(&mut app, "x");
+    key(&mut app, "C-Delete");
+    key(&mut app, "C-Delete");
+    assert!(bookmarked(&app).is_none());
+    key(&mut app, "C-M-h");
+    assert!(app.switcher.is_some());
+    app.input(Input::Paste("home"), &mut Board::default());
+    key(&mut app, "Return");
+    settle(&mut app);
+    assert_eq!(app.title(), "Home - td-web");
+    key(&mut app, "C-M-h");
+    app.input(Input::Paste("ORG/B"), &mut Board::default());
+    key(&mut app, "Return");
+    settle(&mut app);
+    assert_eq!(app.title(), "B - td-web");
+    key(&mut app, "C-S-p");
+    key(&mut app, "C-M-h");
+    assert!(app.switcher.is_none());
+}
+
+#[test]
+fn confirming_removal_shows_the_whole_address_and_cancels_the_folder_edit() {
+    let dir = td_fs::TempDir::new("td-remove-bookmark").unwrap();
+    let url = format!("https://example.org/{}last-part", "folder/".repeat(36));
+    let table = site().page(&url, "text/html", "<title>Shared title</title><p>test");
+    let mut app = app_with_profile(Arc::new(table), &dir);
+    typed(&mut app, &url);
+    key(&mut app, "C-S-d");
+    assert!(app.filing.is_some());
+    key(&mut app, "C-M-b");
+    key(&mut app, "C-Delete");
+    let status = |app: &mut App| {
+        let rect = app.status().rect();
+        framed(app)
+            .iter()
+            .filter_map(|d| match d.primitive {
+                Primitive::Glyph { x, y, scalar, .. } if rect.contains(x, y) => Some(scalar),
+                _ => None,
+            })
+            .collect::<String>()
+    };
+    let start = status(&mut app);
+    assert!(
+        start.contains("example.org/") && !start.contains("last-part"),
+        "{start}"
+    );
+    key(&mut app, "End");
+    let end = status(&mut app);
+    assert!(end.contains("last-part"), "{end}");
+    key(&mut app, "C-Delete");
+    assert!(app.filing.is_none());
+    assert_ne!(app.focus, Focus::Folder);
+    assert!(bookmarks::find(app.profile.as_ref().unwrap(), &url).is_none());
+}
+
+#[test]
+fn removing_another_bookmark_dismisses_a_covered_folder_editor() {
+    let dir = td_fs::TempDir::new("td-folder-dismiss").unwrap();
+    let mut app = app_with_profile(Arc::new(site()), &dir);
+    typed(&mut app, "example.org/");
+    key(&mut app, "C-d");
+    typed(&mut app, "example.org/b");
+    key(&mut app, "C-S-d");
+    key(&mut app, "x");
+    assert!(app.filing.is_some());
+    key(&mut app, "C-M-b");
+    app.input(Input::Paste("Home"), &mut Board::default());
+    key(&mut app, "C-Delete");
+    key(&mut app, "C-Delete");
+    let profile = app.profile.as_ref().unwrap();
+    assert!(bookmarks::find(profile, "https://example.org/").is_none());
+    assert!(bookmarks::find(profile, "https://example.org/b").is_some());
+    assert!(app.filing.is_none());
+    assert_ne!(app.focus, Focus::Folder);
+}

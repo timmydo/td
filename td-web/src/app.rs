@@ -1341,7 +1341,19 @@ fn arrive(
         Err(why) => {
             // A source's tab whose fetch failed is a source's still.
             let want = layout_for(&url);
-            let mut doc = renderer.error(Some(url), &why, want);
+            let mut buffer = [0; td_page::tree::MAX_OWN_TEXT];
+            let guidance = if post.is_some() {
+                "The form may already have reached the site. Check before sending it again.\nAlt+Left goes back."
+            } else {
+                "Check the address with Ctrl+L or try again with F5.\nAlt+Left goes back."
+            };
+            let reason = why.get(..why.floor_char_boundary(3500)).unwrap_or_default();
+            let message = td_alloc::format_into(
+                &mut buffer,
+                format_args!("Could not load this page\n\n{reason}\n\n{guidance}"),
+            )
+            .unwrap_or(&why);
+            let mut doc = renderer.error(Some(url), message, want);
             doc.source = sheets.source;
             Some((doc, fragment))
         }
@@ -2382,6 +2394,8 @@ impl App {
                 self.new_tab(false);
             }
             "C-S-a" => self.search_tabs(),
+            "C-M-h" => self.search_library(tab_tools::Collection::History),
+            "C-M-b" => self.search_library(tab_tools::Collection::Bookmarks),
             "C-M-d" => self.duplicate_tab(),
             "C-M-p" => self.toggle_pin(),
             "C-w" => self.close_tab(),
@@ -5986,7 +6000,11 @@ impl App {
             self.message = Some(Cow::Borrowed("not bookmarked: the bookmarks are full"));
             return;
         };
-        let folder = bookmarks::folder_of(&profile, id, &self.window_budget);
+        self.choose_folder(&profile, id);
+    }
+
+    fn choose_folder(&mut self, profile: &Profile, id: u64) {
+        let folder = bookmarks::folder_of(profile, id, &self.window_budget);
         let _ = self
             .folders
             .set_text(folder.as_ref().map_or("", |folder| folder.as_str()));
@@ -6965,6 +6983,9 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("Ctrl+Shift+E", "the encoding the page is decoded in"),
     ("Ctrl+Shift+Delete", "forget every cookie and Web Storage"),
     ("Ctrl+H", "the history"),
+    ("Ctrl+Alt+H", "search history"),
+    ("Ctrl+Alt+B", "manage bookmarks"),
+    ("Ctrl+Delete", "twice in bookmarks to remove"),
     ("Ctrl+D", "bookmark the page, or let its bookmark go"),
     ("Ctrl+Shift+D", "file the page's bookmark in a folder"),
     ("Ctrl+Shift+O", "the bookmarks"),
@@ -11254,6 +11275,7 @@ mod tests {
             "{text}"
         );
         assert_eq!(app.address.text(), "https://example.org/missing");
+        assert!(text.contains("Ctrl+L") && text.contains("F5") && text.contains("Alt+Left"));
         assert_eq!(app.back.len(), 0, "the start page is not kept");
     }
 
