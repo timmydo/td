@@ -7071,7 +7071,7 @@ requester.
 
 The supervisor holds no runtime lock while spawning or waiting. After
 fifteen seconds it requests termination and reaps the child. This allows
-time for 246 submissions and seven full readbacks while bounding a slow
+time for 367 submissions and nine full readbacks while bounding a slow
 run independently of the per-fence timeout. A blocked
 kernel operation can delay that reap and retain the card. The fixed
 [diagnostic](../td-gpu/DESIGN.md#offscreen-diagnostic) uses private

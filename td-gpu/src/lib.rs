@@ -16,17 +16,21 @@ pub enum Chip {
 
 // The program determines the user register count and thus the group ID registers.
 macro_rules! dispatch {
-    ($shader:expr, $va:expr, $dst:ident, $($arg:expr),+ ) => {{
+    ($shader:expr, $va:expr, $dst:ident, $($arg:expr),+ ) => {
+        dispatch!(@grid $shader, $va, 0,
+            u32::from($dst.width).div_ceil(32), u32::from($dst.height), 1, $($arg),+)
+    };
+    (@grid $shader:expr, $va:expr, $extra:expr, $nx:expr, $ny:expr, $nz:expr, $($arg:expr),+ ) => {{
         let users = [$(stringify!($arg)),+].len() as u32;
         Dispatch {
             program: $shader,
             commands: [
                 set_sh(2), PGM_LO, ($va >> 8) as u32, ($va >> 40) as u32,
-                set_sh(2), PGM_RSRC1, WGP_MODE | MEM_ORDERED, (users << 1) | TGID_X | TGID_Y,
+                set_sh(2), PGM_RSRC1, WGP_MODE | MEM_ORDERED, (users << 1) | TGID_X | TGID_Y | $extra,
                 set_sh(1), PGM_RSRC3, 0,
                 set_sh(3), NUM_THREAD_X, 32, 1, 1,
                 set_sh(users), USER_DATA_0, $($arg),+,
-                DISPATCH_DIRECT, u32::from($dst.width).div_ceil(32), u32::from($dst.height), 1,
+                DISPATCH_DIRECT, $nx, $ny, $nz,
                 CS_ENABLE | START_AT_ZERO | WAVE32,
             ],
         }
@@ -97,6 +101,67 @@ impl Chip {
             u32::from(target.width)
         ))
     }
+    /// One opaque grid. Each wave covers one scanline of one cell.
+    /// Both spans must be private and stable through fence retirement.
+    pub fn glyph_grid(
+        self,
+        program_va: u64,
+        source: GlyphGrid,
+        target: Target,
+    ) -> Result<Dispatch<35>, Error> {
+        let dst = target.check(program_va)?;
+        let w = u32::from(source.cell_width);
+        let h = u32::from(source.cell_height);
+        let width = u32::from(target.width);
+        let height = u32::from(target.height);
+        if !(1..=32).contains(&w)
+            || !(1..=32).contains(&h)
+            || !width.is_multiple_of(w)
+            || !height.is_multiple_of(h)
+        {
+            return Err(Error::Geometry);
+        }
+        let (cols, rows) = (width / w, height / h);
+        let colors = source
+            .base
+            .checked_add(GlyphGrid::MASK_BYTES)
+            .ok_or(Error::Address)?;
+        let cells = colors.checked_add(256 * 4).ok_or(Error::Address)?;
+        let required = cells - source.base + 4 * u64::from(cols) * u64::from(rows);
+        if required > source.bytes {
+            return Err(Error::Length);
+        }
+        let input = span(source.base, source.bytes, 4)?;
+        for other in [dst, span(program_va, 256, 256)?] {
+            if input.start < other.end && other.start < input.end {
+                return Err(Error::Overlap);
+            }
+        }
+        Ok(
+            dispatch!(@grid wave32::GLYPH_GRID, program_va, TGID_Z, cols, rows, h,
+                target.base as u32, (target.base >> 32) as u32,
+                source.base as u32, (source.base >> 32) as u32,
+                colors as u32, (colors >> 32) as u32,
+                cells as u32, (cells >> 32) as u32,
+                target.pitch, w, cols, h
+            ),
+        )
+    }
+}
+
+/// 256 packed 32 × 32 A8 masks, then a 256-entry XRGB8888 coverage
+/// table, then one little-endian u32 per cell in row order. Only the
+/// low byte selects a mask. Cells sample its top left corner.
+#[derive(Clone, Copy, Debug)]
+pub struct GlyphGrid {
+    pub base: u64,
+    pub bytes: u64,
+    pub cell_width: u8,
+    pub cell_height: u8,
+}
+
+impl GlyphGrid {
+    pub const MASK_BYTES: u64 = 256 * 32 * 32;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +280,7 @@ const WGP_MODE: u32 = 1 << 29;
 const MEM_ORDERED: u32 = 1 << 30;
 const TGID_X: u32 = 1 << 7;
 const TGID_Y: u32 = 1 << 8;
+const TGID_Z: u32 = 1 << 9;
 const DISPATCH_DIRECT: u32 = 0xc003_1502;
 const CS_ENABLE: u32 = 1;
 const START_AT_ZERO: u32 = 1 << 2;

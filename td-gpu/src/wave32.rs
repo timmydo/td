@@ -108,3 +108,70 @@ macro_rules! over {
 }
 
 pub(super) const OVER: &[u32] = over!(16, 8, 0);
+
+// s12:s14 identify the column, cell row and scanline in the mask.
+pub(super) const GLYPH_GRID: &[u32] = &{
+    let [add, cell] = shift_add(12, 0, vgpr(1));
+    let [_, index] = shift_add(vgpr(1), 2, 128);
+    let [_, pixel] = shift_add(18, 0, vgpr(0));
+    let [_, band] = shift_add(vgpr(2), 2, 16);
+    let [_, line] = shift_add(vgpr(2), 0, 17);
+    let [_, mask] = shift_add(14, 5, vgpr(0));
+    let [_, bits] = shift_add(vgpr(4), 3, 128);
+    let [_, glyph] = shift_add(vgpr(5), 10, vgpr(3));
+    let [_, color] = shift_add(vgpr(5), 2, 128);
+    let [read, ids] = load(5, 1, 6);
+    let [_, coverage] = load(5, 3, 2);
+    let [_, table] = load(6, 5, 4);
+    let [write, dst] = store(2, 6, 0);
+    [
+        mul(15, 13, 10),
+        mul(16, 13, 11),
+        mul(16, 16, 8),
+        mul(17, 14, 8),
+        mul(18, 12, 9),
+        cmpx_gt(9, 0),
+        // v1 is the cell offset, v2 the framebuffer offset.
+        mov(1, 15),
+        add | 1,
+        cell,
+        add | 1,
+        index,
+        add | 2,
+        pixel,
+        add | 2,
+        band,
+        add | 2,
+        line,
+        // Align the A8 load down and retain the byte shift in v4.
+        add | 3,
+        mask,
+        0x3608_0083,
+        add | 4,
+        bits,
+        0x3606_06c4,
+        read,
+        ids,
+        WAIT_LOADS,
+        0xd610_0005,
+        extract_args(5, 0),
+        add | 3,
+        glyph,
+        read,
+        coverage,
+        WAIT_LOADS,
+        0xd610_0005,
+        vgpr(5) | (vgpr(4) << 9) | (136 << 18),
+        add | 5,
+        color,
+        read,
+        table,
+        WAIT_LOADS,
+        0x360c_0cff,
+        0x00ff_ffff,
+        write,
+        dst,
+        WAIT_STORES,
+        END,
+    ]
+};

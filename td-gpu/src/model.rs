@@ -17,6 +17,9 @@ mod storage {
     pub(super) fn hits(len: usize) -> Vec<bool> {
         vec![false; len]
     }
+    pub(super) fn snapshot(words: &[u32]) -> Vec<u32> {
+        words.to_vec()
+    }
     pub(super) fn desktop_image(image: &Image) -> Vec<u32> {
         image
             .as_flattened()
@@ -147,10 +150,10 @@ fn lane(memory: &mut [u32], code: &[u32], mut r: Registers) -> Option<usize> {
 }
 
 fn dispatch(memory: &mut [u32], sh: &[Option<u32>], dimensions: &[u32]) -> usize {
-    let &[nx, ny, 1, 0x8005] = dimensions else {
+    let &[nx, ny, nz, 0x8005] = dimensions else {
         panic!("unexpected dispatch")
     };
-    assert!((1..=60).contains(&nx) && (1..=1080).contains(&ny));
+    assert!((1..=1080).contains(&ny));
     let reg = |i: usize| sh[i].unwrap_or_else(|| panic!("missing SH register {i:#x}"));
     let check = |start: usize, expected: &[u32]| {
         for (i, &value) in expected.iter().enumerate() {
@@ -168,8 +171,14 @@ fn dispatch(memory: &mut [u32], sh: &[Option<u32>], dimensions: &[u32]) -> usize
     let start = word(address, FETCH);
     let code: [u32; 64] = memory[start..start + 64].try_into().unwrap();
     let users = ((reg(0x213) >> 1) & 31) as usize;
-    assert!(matches!(users, 5 | 7));
-    check(0x212, &[0x6000_0000, 0x180 | (users as u32) << 1]);
+    let groups = if users == 12 {
+        assert!((1..=191).contains(&nx) && (1..=32).contains(&nz));
+        0x380
+    } else {
+        assert!(matches!(users, 5 | 7) && (1..=60).contains(&nx) && nz == 1);
+        0x180
+    };
+    check(0x212, &[0x6000_0000, groups | (users as u32) << 1]);
     let mut initial: Registers = [None; VECTOR + 8];
     for (i, user) in initial[..users].iter_mut().enumerate() {
         *user = Some(reg(0x240 + i));
@@ -178,16 +187,24 @@ fn dispatch(memory: &mut [u32], sh: &[Option<u32>], dimensions: &[u32]) -> usize
     for (n, field) in initial[128..=192].iter_mut().enumerate() {
         *field = Some(n as u32);
     }
+    for (n, field) in initial[193..=208].iter_mut().enumerate() {
+        *field = Some(u32::MAX - n as u32);
+    }
     let mut hits = storage::hits(memory.len());
-    for y in 0..ny {
-        initial[users + 1] = Some(y);
-        for x in 0..nx {
-            initial[users] = Some(x);
-            for local in 0..reg(0x207) {
-                initial[VECTOR] = Some(local);
-                if let Some(pixel) = lane(memory, &code, initial) {
-                    assert!(!hits[pixel], "duplicate output word {pixel}");
-                    hits[pixel] = true;
+    for z in 0..nz {
+        if users == 12 {
+            initial[users + 2] = Some(z);
+        }
+        for y in 0..ny {
+            initial[users + 1] = Some(y);
+            for x in 0..nx {
+                initial[users] = Some(x);
+                for local in 0..reg(0x207) {
+                    initial[VECTOR] = Some(local);
+                    if let Some(pixel) = lane(memory, &code, initial) {
+                        assert!(!hits[pixel], "duplicate output word {pixel}");
+                        hits[pixel] = true;
+                    }
                 }
             }
         }
@@ -216,7 +233,9 @@ pub(super) fn run(memory: &mut Image, pass: Pass) -> usize {
 
 fn desktop_pass(memory: &Image, all: &mut [u32], pass: Pass) {
     let ib = commands(&memory[1], pass);
-    let count = if pass == Pass::Move {
+    let count = if pass == Pass::Glyphs {
+        1910 * 1071
+    } else if pass == Pass::Move {
         974 * 449 + 671 * 185 + 30 * 440 + 640 * 449
     } else {
         1920 * 1080 + 1280 * 720 + 799 * 440 + 640 * 449
@@ -279,8 +298,64 @@ fn moving_the_popup_and_restoring_the_desktop_matches_every_reference_word() {
         let mut memory = [[0; 1024]; 4];
         prepare(chip, &mut memory).unwrap();
         let mut all = storage::desktop_image(&memory);
-        for pass in [Pass::Desktop, Pass::Move, Pass::Desktop] {
+        for pass in [Pass::Desktop, Pass::Move, Pass::Desktop, Pass::Glyphs] {
             desktop_pass(&memory, &mut all, pass);
+        }
+    }
+}
+
+#[test]
+fn grid_cells_reuse_masks_without_writing_padding_or_inputs() {
+    // The same code and masks survive a change of indices. Vary the high
+    // bits independently of every index and color, including slot 255.
+    let mut image = [[0; 1024]; 4];
+    let chip = Chip::Gfx1103;
+    prepare(chip, &mut image).unwrap();
+    for (w, h) in [(1, 1), (7, 17), (32, 32)] {
+        let source = td_gpu::GlyphGrid {
+            base: OUTPUT + PAGE,
+            bytes: 256 * 1024 + 1024 + 24,
+            cell_width: w,
+            cell_height: h,
+        };
+        let target = Target {
+            base: source.base + desktop::INPUT_WORDS as u64 * 4,
+            bytes: 400 * 64,
+            width: 3 * u16::from(w),
+            height: 2 * u16::from(h),
+            pitch: 400,
+        };
+        let pass = Pass::Glyphs;
+        let job = chip.glyph_grid(BASE + pass.offset(), source, target);
+        store(pass, &mut image, job).unwrap();
+        let ib = commands(&image[1], pass);
+        let mut all = storage::desktop_image(&image);
+        let table = word(source.base, READ) + 65536;
+        let dst = word(target.base, WRITE);
+        let mask =
+            |slot: usize, byte: usize| (slot as u8).wrapping_add((byte as u8).rotate_left(3));
+        let color = |a: u8| u32::from_le_bytes([a, !a, a.rotate_left(3), 0xee]);
+        for slot in 0..256 {
+            for i in 0..256 {
+                all[4096 + slot * 256 + i] =
+                    u32::from_le_bytes(std::array::from_fn(|j| mask(slot, 4 * i + j)));
+            }
+            all[table + slot] = color(slot as u8);
+        }
+        let (w, h) = (usize::from(w), usize::from(h));
+        for ids in [[0, 1, 255, 123, 1, 0], [255, 0, 0, 0, 255, 255]] {
+            for (i, id) in ids.iter().enumerate() {
+                all[table + 256 + i] = 0xffff_ff00 | *id as u32;
+            }
+            let mut expected = storage::snapshot(&all);
+            for y in 0..2 * h {
+                for x in 0..3 * w {
+                    let a = mask(ids[y / h * 3 + x / w], y % h * 32 + x % w);
+                    expected[dst + y * 100 + x] = color(a) & 0xffffff;
+                }
+            }
+            assert_eq!(execute_ib(&mut all, ib), 6 * w * h);
+            assert_eq!(all.iter().zip(&expected).position(|(a, b)| a != b), None);
         }
     }
 }

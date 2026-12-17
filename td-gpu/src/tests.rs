@@ -489,3 +489,102 @@ mod scene_plan {
         );
     }
 }
+
+#[test]
+fn grid_words_match_both_assembly_targets_and_packet_layout() {
+    let input = GlyphGrid {
+        base: 0x2_fffc_0000,
+        bytes: 262144 + 1024 + 4 * 191 * 51,
+        cell_width: 10,
+        cell_height: 21,
+    };
+    let output = Target {
+        base: 0x4_0000_0000,
+        bytes: 1920 * 1080 * 4,
+        pitch: 7680,
+        width: 1910,
+        height: 1071,
+    };
+    for chip in CHIPS {
+        let grid = chip.glyph_grid(PROGRAM, input, output).unwrap();
+        // LLVM 23 AMDGPU assembler, wave32, for gfx1103 and gfx1151.
+        assert_eq!(
+            grid.program,
+            &[
+                0x960f0a0d, // s_mul_i32 s15, s13, s10
+                0x96100b0d, // s_mul_i32 s16, s13, s11
+                0x96100810, // s_mul_i32 s16, s16, s8
+                0x9611080e, // s_mul_i32 s17, s14, s8
+                0x9612090c, // s_mul_i32 s18, s12, s9
+                0x7d980009, // v_cmpx_gt_u32_e32 s9, v0
+                0x7e02020f, // v_mov_b32_e32 v1, s15
+                0xd6460001, 0x0405000c, // v_lshl_add_u32 v1, s12, 0, v1
+                0xd6460001, 0x02010501, // v_lshl_add_u32 v1, v1, 2, 0
+                0xd6460002, 0x04010012, // v_lshl_add_u32 v2, s18, 0, v0
+                0xd6460002, 0x00410502, // v_lshl_add_u32 v2, v2, 2, s16
+                0xd6460002, 0x00450102, // v_lshl_add_u32 v2, v2, 0, s17
+                0xd6460003, 0x04010a0e, // v_lshl_add_u32 v3, s14, 5, v0
+                0x36080083, // v_and_b32_e32 v4, 3, v0
+                0xd6460004, 0x02010704, // v_lshl_add_u32 v4, v4, 3, 0
+                0x360606c4, // v_and_b32_e32 v3, -4, v3
+                0xdc520000, 0x05060001, // global_load_b32 v5, v1, s[6:7]
+                0xbf8903f7, // s_waitcnt vmcnt(0)
+                0xd6100005, 0x02210105, // v_bfe_u32 v5, v5, 0, 8
+                0xd6460003, 0x040d1505, // v_lshl_add_u32 v3, v5, 10, v3
+                0xdc520000, 0x05020003, // global_load_b32 v5, v3, s[2:3]
+                0xbf8903f7, // s_waitcnt vmcnt(0)
+                0xd6100005, 0x02220905, // v_bfe_u32 v5, v5, v4, 8
+                0xd6460005, 0x02010505, // v_lshl_add_u32 v5, v5, 2, 0
+                0xdc520000, 0x06040005, // global_load_b32 v6, v5, s[4:5]
+                0xbf8903f7, // s_waitcnt vmcnt(0)
+                0x360c0cff, 0x00ffffff, // v_and_b32_e32 v6, 0x00ffffff, v6
+                0xdc6a0000, 0x00000602, // global_store_b32 v2, v6, s[0:1]
+                0xbc7c0000, // s_waitcnt_vscnt null, 0
+                0xbfb00000, // s_endpgm
+            ]
+        );
+        assert_eq!(
+            grid.commands.as_slice(),
+            &[
+                0xc0027602, 0x20c, 0x3456789a, 0x12, 0xc0027602, 0x212, 0x60000000, 0x398,
+                0xc0017602, 0x228, 0, 0xc0037602, 0x207, 32, 1, 1, 0xc00c7602, 0x240, 0, 4,
+                0xfffc0000, 2, 0, 3, 1024, 3, 7680, 10, 191, 21, 0xc0031502, 191, 51, 21, 0x8005
+            ]
+        );
+    }
+}
+
+#[test]
+fn glyph_grid_requires_whole_cells_and_disjoint_backing() {
+    let grid = GlyphGrid {
+        base: 0x1_0000_0000,
+        bytes: 262144 + 1024 + 4 * 13 * 3,
+        cell_width: 5,
+        cell_height: 1,
+    };
+    let check = |grid| Chip::Gfx1103.glyph_grid(PROGRAM, grid, SURFACE).map(|_| ());
+    assert_eq!(check(grid), Ok(()));
+    for (cell_width, cell_height) in [(0, 1), (1, 0), (65, 1), (4, 1), (5, 2), (5, 33)] {
+        assert_eq!(
+            check(GlyphGrid {
+                cell_width,
+                cell_height,
+                ..grid
+            }),
+            Err(Error::Geometry)
+        );
+    }
+    assert_eq!(
+        check(GlyphGrid {
+            bytes: grid.bytes - 1,
+            ..grid
+        }),
+        Err(Error::Length)
+    );
+    for base in [SURFACE.base - 4, PROGRAM, PROGRAM - 262144] {
+        assert_eq!(check(GlyphGrid { base, ..grid }), Err(Error::Overlap));
+    }
+    for base in [0, 1, (1 << 47) - 262144, u64::MAX - 3] {
+        assert_eq!(check(GlyphGrid { base, ..grid }), Err(Error::Address));
+    }
+}

@@ -50,10 +50,15 @@ enum Pass {
     Over,
     Desktop,
     Move,
+    Glyphs,
 }
 const SINGLE: &[Pass] = &[Pass::Fill, Pass::Copy, Pass::Over];
 
 fn passes() -> impl Iterator<Item = Pass> {
+    initial_passes().chain([Pass::Glyphs])
+}
+
+fn initial_passes() -> impl Iterator<Item = Pass> {
     SINGLE.iter().copied().chain([Pass::Desktop, Pass::Move])
 }
 
@@ -73,6 +78,7 @@ impl Pass {
             Self::Over => 2 * SLOT,
             Self::Desktop => 3 * SLOT,
             Self::Move => 6 * SLOT,
+            Self::Glyphs => 9 * SLOT,
         }
     }
 
@@ -97,6 +103,7 @@ impl Pass {
             Self::Copy => store(self, image, chip.blit(program, source, target, Blit::Copy)),
             Self::Over => store(self, image, chip.blit(program, source, target, Blit::Over)),
             Self::Desktop | Self::Move => desktop::encode(chip, image, self),
+            Self::Glyphs => store(self, image, desktop::glyphs(chip, program)),
         }
     }
 }
@@ -108,7 +115,7 @@ fn store<const N: usize>(
 ) -> Result<()> {
     let job = job.map_err(|_| Error::Encoding)?;
     let [code, ibs, ..] = image;
-    let index = pass as usize;
+    let index = (pass.offset() / SLOT) as usize;
     let slot = code
         .as_chunks_mut::<64>()
         .0
@@ -165,7 +172,7 @@ fn over(dst: u32, src: u32) -> u32 {
 }
 
 fn reference(pass: Pass, image: &mut Image) {
-    if matches!(pass, Pass::Desktop | Pass::Move) {
+    if matches!(pass, Pass::Desktop | Pass::Move | Pass::Glyphs) {
         return;
     }
     let [_, _, input, output] = image;
@@ -184,7 +191,7 @@ fn reference(pass: Pass, image: &mut Image) {
                 Pass::Fill => u32::from_le_bytes([b, g, r, 0]),
                 Pass::Copy => s & 0xffffff,
                 Pass::Over => over(*d, s),
-                Pass::Desktop | Pass::Move => return,
+                Pass::Desktop | Pass::Move | Pass::Glyphs => return,
             };
         }
     }
@@ -308,7 +315,7 @@ fn execute(
     mut emit: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     device.upload(&expected)?;
-    for pass in passes() {
+    for pass in initial_passes() {
         let (seq, elapsed) = submit(&device, pass, budget)?;
         verify(&device, pass, &mut expected)?;
         let elapsed = elapsed.as_micros();
@@ -324,14 +331,28 @@ fn execute(
     verify(&device, Pass::Move, &mut expected)?;
     eprintln!("TD-GPU-SELFTEST final Move ok fence={last}");
     let (seq, _) = submit(&device, Pass::Desktop, budget)?;
-    let packets = verify(&device, Pass::Desktop, &mut expected)?;
+    verify(&device, Pass::Desktop, &mut expected)?;
     eprintln!("TD-GPU-SELFTEST final Desktop ok fence={seq}");
+    // The glyph dispatch deliberately leaves the right and bottom desktop margins intact.
+    let (seq, _) = submit(&device, Pass::Glyphs, budget)?;
+    verify(&device, Pass::Glyphs, &mut expected)?;
+    eprintln!("TD-GPU-SELFTEST Glyphs ok fence={seq}");
+    let mut glyphs = [Duration::ZERO; SAMPLES];
+    for time in &mut glyphs {
+        (last, *time) = submit(&device, Pass::Glyphs, budget)?;
+    }
+    let packets = verify(&device, Pass::Glyphs, &mut expected)?;
+    eprintln!("TD-GPU-SELFTEST final Glyphs ok fence={last}");
     device.release()?;
     let mut storage = [0; RECORD_BYTES];
     for pass in passes() {
         emit(packet_record(chip, pass, &packets, &mut storage)?)?;
     }
-    for (pass, times) in [(Pass::Desktop, &mut full), (Pass::Move, &mut damage)] {
+    for (pass, times) in [
+        (Pass::Desktop, &mut full),
+        (Pass::Move, &mut damage),
+        (Pass::Glyphs, &mut glyphs),
+    ] {
         let stats = latency(times)?;
         eprintln!("TD-GPU-SELFTEST {pass:?} samples={SAMPLES} submit_to_fence={stats:?}");
     }

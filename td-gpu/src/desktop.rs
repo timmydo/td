@@ -92,6 +92,30 @@ pub(super) fn encode(chip: Chip, image: &mut Image, pass: Pass) -> Result<()> {
     Ok(())
 }
 
+// Reinterpret the existing read-only video pattern as masks, ramp and
+// indices. The desktop and grid can share an upload and the same mappings.
+pub(super) fn glyphs(
+    chip: Chip,
+    program: u64,
+) -> core::result::Result<td_gpu::Dispatch<35>, td_gpu::Error> {
+    chip.glyph_grid(
+        program,
+        td_gpu::GlyphGrid {
+            base: INPUT,
+            bytes: 4 * VIDEO as u64,
+            cell_width: 10,
+            cell_height: 21,
+        },
+        Target {
+            base: SCREEN,
+            bytes: 4 * OUTPUT_WORDS as u64,
+            pitch: 1920 * 4,
+            width: 1910,
+            height: 1071,
+        },
+    )
+}
+
 fn video(i: usize) -> u32 {
     let x = (i % 1280) as u8;
     let y = (i / 1280) as u8;
@@ -114,11 +138,19 @@ pub(super) fn initial(i: usize) -> u32 {
 
 /// Destination coordinates, independent of the planner's intersections.
 pub(super) fn expected(i: usize, pass: Pass) -> u32 {
-    if i < INPUT_WORDS || !matches!(pass, Pass::Desktop | Pass::Move) {
+    if i < INPUT_WORDS || !matches!(pass, Pass::Desktop | Pass::Move | Pass::Glyphs) {
         return initial(i);
     }
     let p = i - INPUT_WORDS;
     let (x, y) = (p % 1920, p / 1920);
+    if pass == Pass::Glyphs && x < 1910 && y < 1071 {
+        let palette = 256 * 32 * 32 / 4;
+        let cell = (y / 21) * 191 + x / 10;
+        let id = (video(palette + 256 + cell) & 255) as usize;
+        let byte = (id * 32 + y % 21) * 32 + x % 10;
+        let coverage = (video(byte / 4) >> (8 * (byte % 4))) & 255;
+        return video(palette + coverage as usize) & 0xffffff;
+    }
     let mut rgb = if y >= 640 && x < 799 {
         video((y - 640) * 1280 + x + 481) & 0x00ffffff
     } else if (160..1440).contains(&x) && (96..816).contains(&y) {

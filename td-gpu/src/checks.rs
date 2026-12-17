@@ -47,6 +47,8 @@ impl Device for &Fake {
             if n < 3 {
                 model::run(&mut self.image.borrow_mut(), pass);
             }
+        } else if n >= 246 {
+            assert_eq!(pass, Pass::Glyphs);
         } else {
             assert_eq!(
                 pass,
@@ -79,12 +81,14 @@ impl Device for &Fake {
                 5 => (5, Pass::Move),
                 6 => (245, Pass::Move),
                 7 => (246, Pass::Desktop),
+                8 => (247, Pass::Glyphs),
+                9 => (367, Pass::Glyphs),
                 _ => return Err(Error::Fence),
             }
         );
         if matches!(self.fault, Fault::ReadMismatch | Fault::ResetAfterRead)
             || (self.fault == Fault::BadMoveRead && self.reads.get() == 6)
-            || (self.fault == Fault::BadLastRead && self.reads.get() == 7)
+            || (self.fault == Fault::BadLastRead && self.reads.get() == 9)
         {
             return Err(Error::Mismatch {
                 word: 4096,
@@ -93,7 +97,7 @@ impl Device for &Fake {
             });
         }
         *image = *self.image.borrow();
-        if self.fault == Fault::BadPacket && self.reads.get() == 7 {
+        if self.fault == Fault::BadPacket && self.reads.get() == 9 {
             image[1][0] ^= 1;
         }
         if self.fault == Fault::Corrupt {
@@ -134,6 +138,7 @@ fn packet_records_cover_exactly_the_submitted_words() {
                 Pass::Over => "Over ",
                 Pass::Desktop => "Desktop ",
                 Pass::Move => "Move ",
+                Pass::Glyphs => "Glyphs ",
             };
             let hex = line
                 .strip_prefix(prefix)
@@ -156,15 +161,15 @@ fn packet_records_cover_exactly_the_submitted_words() {
                 Err(Error::Encoding)
             );
         }
-        assert_eq!(next, 576);
+        assert_eq!(next, 640);
     }
 }
 
 #[test]
 fn execution_requires_fence_and_clean_context_before_read_or_reuse() {
     for (fault, expected, reads) in [
-        (Fault::None, Ok(()), 7),
-        (Fault::Release, Err(Error::Mapping), 7),
+        (Fault::None, Ok(()), 9),
+        (Fault::Release, Err(Error::Mapping), 9),
         (
             Fault::BadPacket,
             Err(Error::Mismatch {
@@ -172,7 +177,7 @@ fn execution_requires_fence_and_clean_context_before_read_or_reuse() {
                 expected: COMPUTE_PREAMBLE[0],
                 actual: COMPUTE_PREAMBLE[0] ^ 1,
             }),
-            7,
+            9,
         ),
         (Fault::ResetDuringRun, Err(Error::Reset(5)), 5),
         (
@@ -182,7 +187,7 @@ fn execution_requires_fence_and_clean_context_before_read_or_reuse() {
                 expected: 5,
                 actual: 7,
             }),
-            7,
+            9,
         ),
         (
             Fault::BadMoveRead,
@@ -231,7 +236,7 @@ fn execution_requires_fence_and_clean_context_before_read_or_reuse() {
         let mut emitted = 0;
         let result = execute(&fake, Chip::Gfx1103, image, budget, |line| {
             assert!(fake.released.get());
-            assert_eq!(fake.reads.get(), 7);
+            assert_eq!(fake.reads.get(), 9);
             let pass = remaining.next().unwrap();
             let mut storage = [0; RECORD_BYTES];
             assert_eq!(
@@ -242,12 +247,12 @@ fn execution_requires_fence_and_clean_context_before_read_or_reuse() {
             Ok(())
         });
         assert_eq!(result, expected);
-        assert_eq!(emitted, if expected.is_ok() { 5 } else { 0 });
+        assert_eq!(emitted, if expected.is_ok() { 6 } else { 0 });
         assert_eq!(fake.reads.get(), reads);
         assert_eq!(
             fake.submits.get(),
             match fake.fault {
-                Fault::None | Fault::BadLastRead | Fault::BadPacket | Fault::Release => 246,
+                Fault::None | Fault::BadLastRead | Fault::BadPacket | Fault::Release => 367,
                 Fault::BadMoveRead => 245,
                 Fault::ResetDuringRun => 70,
                 _ => 1,
@@ -302,8 +307,11 @@ fn command_processor_and_shader_fetches_require_executable_pages() {
             if matches!(pass, Pass::Desktop | Pass::Move) {
                 assert_eq!(ib, IB + if pass == Pass::Desktop { 768 } else { 1536 });
                 assert_eq!(pass.bytes(), 768);
-                assert!(image[1][576..].iter().all(|&w| w == 0));
-                assert!(image[0][192..].iter().all(|&w| w == 0xbf9f0000));
+                assert!(image[1][640..].iter().all(|&w| w == 0));
+                assert!(image[0][192..576]
+                    .iter()
+                    .chain(&image[0][640..])
+                    .all(|&w| w == 0xbf9f0000));
                 continue;
             }
             let lo = pass.offset() as usize / 4 + COMPUTE_PREAMBLE.len() + 2;

@@ -937,7 +937,8 @@ the helper, not the compositor.
 ## td-gpu: the compositor's GPU backend
 
 **Scope.** [`td-gpu`](../td-gpu/DESIGN.md) encodes solid fills, linear
-copies and source-over dispatches. A separate offscreen test submits
+copies, source-over dispatches and an offscreen-only opaque glyph
+grid with a resident coverage atlas. A separate offscreen test submits
 them on the compositor's card through the [recorded Linux boundary](../unsafe/td-gpu.md).
 Each chip requires its own selftest, verified packet comparison and
 primary-plane checks. Only gfx1103 is enabled for live compute. The
@@ -1066,10 +1067,11 @@ overwrite a frame on glass.
   for the default session. Check `/var/log/svc/wayland.log` for
   `TD-GPU-SELFTEST` with the expected chip, five initial passes
   (Fill, Copy, Over, 1920×1080 Desktop and a partial Move), final
-  Move and Desktop verification, both 120-sample latency summaries
+  Move and Desktop verification, initial and final Glyphs verification,
+  three 120-sample latency summaries
   and a final `PASS`. Each readback must agree exactly with the
   scalar reference. A command acknowledgement alone cannot establish that.
-  Save the five `TD-GPU-PM4` lines with the chip and revision. Compare
+  Save the six `TD-GPU-PM4` lines with the chip and revision. Compare
   them word for word with that chip's output from the host test
   `packet_records_cover_exactly_the_submitted_words` run with
   `--nocapture`. These are readbacks of the submitted indirect buffers.

@@ -11,7 +11,7 @@ integration contract lives in
 
 | GC IP | Compiler target | Shader and PM4 layout |
 | --- | --- | --- |
-| 11.0.1 | gfx1103 | Wave32, five user SGPRs for fill and seven for transfers |
+| 11.0.1 | gfx1103 | Wave32, five user SGPRs for fill, seven for transfers, twelve for glyph grids |
 | 11.5.1 | gfx1151 | Same |
 
 Match the complete device IP tuple. Linux
@@ -82,6 +82,34 @@ write XRGB8888 with a zero high byte. Each invocation owns its pixel.
 Ordering across invocations that touch the same pixel is the caller's
 responsibility.
 
+## Opaque glyph grids
+
+`Chip::glyph_grid` draws a rectangular array of equal cells with
+one color pair. It is an offscreen diagnostic kernel. It has no live
+client or device grant. Its private read-only span contains 256
+top-left-aligned 32 × 32 A8 masks (256 KiB), a 256-word XRGB table
+indexed by coverage, then one little-endian word per cell in row order.
+Only the low byte of a cell selects a mask. The table can contain the
+same rounded foreground and background mixtures as a CPU renderer.
+Zero coverage writes the background. Overlapping or transparent
+glyphs and partial cells are outside this contract.
+
+Both cell axes must be in 1 through 32 and divide the target exactly.
+The output follows the fill bounds. Require the complete input span,
+output span and program slot to be pairwise disjoint. There are no more
+index words than output pixels, so their byte offsets also fit in
+32 bits. The submitter owns and pins all storage through retirement.
+
+The first eight user registers supply the output, atlas, table and
+index base address pairs. The next four supply output pitch, cell
+width, column count and cell height. Workgroup X, Y and Z in s12
+through s14 select a column, cell row and scanline within the cell.
+One wave masks out lanes past the cell width before any memory access.
+It fetches the cell index, an aligned word of four coverages and the
+selected color in order. Neither high index bits nor unused mask bytes
+can select another slot. Each active lane owns exactly one output pixel
+and clears the high byte.
+
 ## Verification and limits
 
 The instruction fields follow AMD's
@@ -108,8 +136,10 @@ serial and cannot establish cache coherence, scheduling or timing.
 Qualify each chip independently before enabling live composition.
 Run the fixed-scene selftest on that chip, compare all submitted IBs
 with the verified hardware readback and require acceptance of both
-private KMS framebuffers. Only gfx1103 has passed. Keep gfx1151 on
-CPU composition until its own validation. A word comparison or a CPU
+private KMS framebuffers. Only gfx1103 has passed for the five passes
+using fill, copy and over. The offscreen glyph grid still requires
+independent hardware verification on both chips. Keep gfx1151 on CPU
+composition until its own validation. A word comparison or a CPU
 model of the lane addresses cannot certify execution.
 
 ## Linear scene planning
@@ -202,7 +232,7 @@ shader and indirect buffer pages require GPU read and execute access.
 The command processor fetches the indirect buffer as instructions.
 Only the two output ranges are GPU-writable. All pixel data is
 non-executable. Each program
-has its own 256-byte slot padded with S_CODE_END. Three 256-byte IBs
+has its own 256-byte slot padded with S_CODE_END. Four 256-byte IBs
 and two 768-byte IBs each end with a type 3 NOP. Every IB starts by restoring compute
 resource limits, all eight static thread masks, scratch ring size,
 dispatch interleave and user accumulators to their reset values.
@@ -229,8 +259,13 @@ Generate and compare the large ranges word by word.
 After these checks, alternate 120 full repaints and 120 moves in
 that order with one submission in flight and no intervening readback.
 Verify all ranges after the last move and again after one final full
-repaint. Only these endpoints have pixel checks during the repeat
-test. Every submission requires its own clean completion. Report
+repaint. Then interpret the existing read-only video pattern as
+an atlas, table and index words. Render 191 × 51 cells of 10 × 21
+pixels into the upper left of that desktop. Check the complete result,
+including the ten right columns and nine bottom rows retained from
+the desktop. Repeat the grid 120 times without changing the inputs,
+then verify it again. Only the endpoints have pixel checks during
+repeat tests. Every submission requires its own clean completion. Report
 nearest-rank p50, p95, p99, maximum and count over one 60 Hz period
 for each set of 120 samples. These are offscreen latencies with no
 pacing, presentation or client work.
@@ -241,7 +276,7 @@ After final readback verification and successful release, log one
 `TD-GPU-PM4` line per pass from the verified command page. Each line
 contains the chip, pass name and entire indirect buffer in order,
 eight lowercase hex digits per u32 including preamble and padding.
-The line and newline fit together in one pipe write. Only the five
+The line and newline fit together in one pipe write. Only the six
 fixed-scene command ranges appear. This captures the submitted user
 packets, excluding kernel-generated synchronization and queue state.
 The host test `packet_records_cover_exactly_the_submitted_words` prints
