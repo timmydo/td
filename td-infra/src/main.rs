@@ -22,6 +22,9 @@ mod providers;
 const USAGE: &str =
     "td-infra context create NAME PROFILE | context list | context show [NAME] | context use NAME
 td-infra --context NAME agent [--allow-provision ABS_ARCHIVE GENERATION]
+td-infra --context NAME inventory forge ABS_DESKTOP_CLIENT_JSON
+td-infra --context NAME apply forge teardown ABS_DESKTOP_CLIENT_JSON INVENTORY_SHA256
+td-infra exchange PROFILE inventory | teardown INVENTORY_SHA256
 td-infra --context NAME plan bootstrap USER_EMAIL
 td-infra --context NAME apply bootstrap ABS_DESKTOP_CLIENT_JSON USER_EMAIL
 td-infra exchange PROFILE bootstrap USER_EMAIL

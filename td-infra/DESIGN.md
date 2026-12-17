@@ -180,6 +180,11 @@ Status inspects the provisioned Compute resources only. The DNS token
 is used only for optional DNS checks and publication. Successful operations emit a single
 JSON receipt. On error, check provider state before any further writes.
 There is no automatic deletion, credential refresh or rollback.
+[Rehearsal inventory and teardown](CLEANUP.md) use a separate
+administrator session and require an explicit context. Compute
+descriptions include the environment, project, namespace, image
+and bucket. Older deployments without the environment marker do not
+qualify for adoption or cleanup.
 
 ## Delegating to an agent
 

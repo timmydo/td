@@ -146,7 +146,7 @@ contracts. All URLs are literal HTTPS endpoints on Google APIs.
   instance, disk, firewall, address, subnet, network and image. Clearing
   deletion protection uses the other empty POST, with the literal query
   `deletionProtection=false`. The operator can read operations and the
-  named daily policy. Snapshot, disk and object version lists use fixed
+  named daily policy. Global snapshot, zonal instant snapshot, disk and object version lists use fixed
   field selections with at most 100 entries and a continuation marker.
   A continuation marker means the inventory is incomplete.
 

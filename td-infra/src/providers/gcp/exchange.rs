@@ -67,7 +67,20 @@ fn field<'a>(v: Value<'a>, key: &str) -> Result<&'a str> {
         .ok_or("missing reply field")
 }
 
-fn completed(body: Value<'_>) -> Result<bool> {
+pub(super) fn operation_url<'a>(scope: &str, name: &str, path: &'a mut [u8]) -> Result<&'a str> {
+    if !(2..=128).contains(&name.len())
+        || !name.starts_with(|c: char| c.is_ascii_lowercase())
+        || name.ends_with('-')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("invalid operation name");
+    }
+    td_alloc::format_into(path, format_args!("{scope}/operations/{name}")).map_err(|_| IO)
+}
+
+pub(super) fn completed(body: Value<'_>) -> Result<bool> {
     if ["error", "httpErrorStatusCode", "httpErrorMessage"]
         .iter()
         .any(|k| body.get(k).is_some())
@@ -160,23 +173,13 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
             return Ok(());
         }
         let name = field(body, "name")?;
-        if !(2..=128).contains(&name.len())
-            || !name.starts_with(|c: char| c.is_ascii_lowercase())
-            || name.ends_with('-')
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
-            return Err("invalid operation name");
-        }
         let scope = if r.kind == "attach-schedule" {
             r.create.split_once("/disks/").ok_or(IO)?.0
         } else {
             r.create.rsplit_once('/').ok_or(IO)?.0
         };
         let mut path = [0; 512];
-        let url = td_alloc::format_into(&mut path, format_args!("{scope}/operations/{name}"))
-            .map_err(|_| IO)?;
+        let url = operation_url(scope, name, &mut path)?;
         let expected = url.rsplit_once('/').ok_or(IO)?.1;
         let start = std::time::Instant::now();
         for _ in 0..450 {

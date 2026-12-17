@@ -9,7 +9,7 @@ use td_json::arena::Value;
 
 mod policy;
 
-const CRM: &str = "https://cloudresourcemanager.googleapis.com/v1/projects";
+pub(super) const CRM: &str = "https://cloudresourcemanager.googleapis.com/v1/projects";
 const IAM: &str = "https://iam.googleapis.com/v1/projects";
 const STORAGE: &str = "https://storage.googleapis.com/storage/v1/b";
 const USAGE: &str = "https://serviceusage.googleapis.com/v1";
@@ -92,7 +92,7 @@ pub(super) fn plan(p: &Profile<'_>, user: &str, out: &mut impl Write) -> Result<
     Ok(())
 }
 
-fn project(api: &mut Api<'_>, url: &str, expected: &str) -> Result<u64> {
+pub(super) fn project(api: &mut Api<'_>, url: &str, expected: &str) -> Result<u64> {
     let v = api.require("GET", url, None)?;
     if field(v, "projectId")? != expected || field(v, "lifecycleState")? != "ACTIVE" {
         return Err("wrong or inactive project");
@@ -216,25 +216,27 @@ fn bucket(api: &mut Api<'_>, p: &Profile<'_>, url: &str, number: u64) -> Result<
             p.environment
         ),
     )?;
-    ensure(api, url, create, body, |v| {
-        let labels = v.get("labels").ok_or(MISMATCH)?;
-        let config = v.get("iamConfiguration").ok_or(MISMATCH)?;
-        if field(v, "name")? != p.bucket()
-            || field(v, "projectNumber")?.parse::<u64>().ok() != Some(number)
-            || !field(v, "location")?.eq_ignore_ascii_case(p.gcp().region)
-            || field(labels, "td-forge")? != p.namespace
-            || field(labels, "td-environment")? != p.environment
-            || field(config, "publicAccessPrevention")? != "enforced"
-            || config
-                .get("uniformBucketLevelAccess")
-                .and_then(|u| u.get("enabled"))
-                .and_then(|b| b.as_bool())
-                != Some(true)
-        {
-            return Err("foreign bucket or staging privacy mismatch");
-        }
-        Ok(())
-    })
+    ensure(api, url, create, body, |v| verify_bucket(v, p, number))
+}
+
+pub(super) fn verify_bucket(v: Value<'_>, p: &Profile<'_>, number: u64) -> Result<()> {
+    let labels = v.get("labels").ok_or(MISMATCH)?;
+    let config = v.get("iamConfiguration").ok_or(MISMATCH)?;
+    if field(v, "name")? != p.bucket()
+        || field(v, "projectNumber")?.parse::<u64>().ok() != Some(number)
+        || !field(v, "location")?.eq_ignore_ascii_case(p.gcp().region)
+        || field(labels, "td-forge")? != p.namespace
+        || field(labels, "td-environment")? != p.environment
+        || field(config, "publicAccessPrevention")? != "enforced"
+        || config
+            .get("uniformBucketLevelAccess")
+            .and_then(|u| u.get("enabled"))
+            .and_then(|b| b.as_bool())
+            != Some(true)
+    {
+        return Err("foreign bucket or staging privacy mismatch");
+    }
+    Ok(())
 }
 
 fn role(api: &mut Api<'_>, name: &str, id: &str, marker: &str, permissions: &[&str]) -> Result<()> {

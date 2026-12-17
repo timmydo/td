@@ -1,6 +1,6 @@
 //! Operator-only control plane. The live transport never accepts request
 //! lines. Offline exchanges never read a client file or a credential.
-use super::{bootstrap, exchange::Reply};
+use super::{bootstrap, cleanup, exchange::Reply};
 use crate::{
     context, google, parse,
     profile::{Profile, Result},
@@ -10,6 +10,7 @@ use td_json::arena::{Token, Value};
 
 pub(crate) enum Task<'a> {
     Bootstrap(&'a str),
+    Cleanup(Option<&'a str>),
 }
 
 pub(crate) fn plan(p: &Profile<'_>, user: &str, out: &mut impl Write) -> Result<()> {
@@ -24,6 +25,7 @@ pub(crate) fn run(
 ) -> Result<()> {
     match task {
         Task::Bootstrap(user) => bootstrap::check(p, user)?,
+        Task::Cleanup(confirm) => cleanup::allowed(p, confirm)?,
     }
     let mut net = [0; 4096];
     let mut reply = Reply {
@@ -38,6 +40,7 @@ pub(crate) fn run(
         };
         match task {
             Task::Bootstrap(user) => bootstrap::run(p, user, &mut api),
+            Task::Cleanup(confirm) => cleanup::run(p, confirm, &mut api),
         }
     };
     if let Some(file) = client {
@@ -102,13 +105,23 @@ impl Api<'_> {
         };
         let status = v.get("status").and_then(|s| s.as_number()).ok_or(BAD)?;
         if status == "404" && method == "GET" {
+            if v.get("body").and_then(|o| o.as_object()).map(|o| o.len()) != Some(0) {
+                return Err(BAD);
+            }
             return Ok(None);
         }
-        if !matches!(status, "200" | "201") {
+        let object_delete =
+            method == "DELETE" && url.starts_with("https://storage.googleapis.com/");
+        if object_delete && status != "204"
+            || !object_delete && status != "200" && !(method == "POST" && status == "201")
+        {
             return Err(BAD);
         }
         let value = v.get("body").ok_or(BAD)?;
-        if value.as_object().is_none() || value.get("error").is_some() {
+        if value.as_object().is_none()
+            || value.get("error").is_some()
+            || object_delete && value.as_object().is_some_and(|o| o.len() != 0)
+        {
             return Err(BAD);
         }
         Ok(Some(value))

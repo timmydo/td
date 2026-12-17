@@ -114,6 +114,16 @@ fn compute<'a>(method: &str, url: &'a str) -> Option<Route<'a>> {
                 "global/snapshots",
                 "maxResults=100&fields=nextPageToken,items(name,id,sourceDisk,sourceDiskId)",
             ) => Some(Route::Admin),
+            (
+                "GET",
+                _,
+                "maxResults=100&fields=nextPageToken,items(name,id,sourceDisk,sourceDiskId)",
+            ) => {
+                let zone = scope
+                    .strip_prefix("zones/")?
+                    .strip_suffix("/instantSnapshots")?;
+                name(zone).then_some(Route::Admin)
+            }
             ("GET", _, "maxResults=100&fields=nextPageToken,items(name,id,sourceSnapshot)") => {
                 let zone = scope.strip_prefix("zones/")?.strip_suffix("/disks")?;
                 name(zone).then_some(Route::Admin)
@@ -334,6 +344,7 @@ mod tests {
             format!("{base}/regions/us-central1/operations/operation-1"),
             format!("{base}/zones/us-central1-a/operations/operation-1"),
             format!("{base}/regions/us-central1/resourcePolicies/vm-daily"),
+            format!("{base}/zones/us-central1-a/instantSnapshots?maxResults=100&fields=nextPageToken,items(name,id,sourceDisk,sourceDiskId)"),
             format!("{base}/global/snapshots?maxResults=100&fields=nextPageToken,items(name,id,sourceDisk,sourceDiskId)"),
             format!("{base}/zones/us-central1-a/disks?maxResults=100&fields=nextPageToken,items(name,id,sourceSnapshot)"),
             format!("{BUCKET}/o?versions=true&maxResults=100&fields=nextPageToken,items(name,generation)"),
@@ -344,6 +355,10 @@ mod tests {
             assert!(!parsed("GET",&format!("{path}&pageToken=abc")));
         }
         assert!(!parsed("DELETE", &format!("{base}/global/snapshots/vm")));
+        assert!(!parsed(
+            "DELETE",
+            &format!("{base}/zones/us-central1-a/instantSnapshots/saved")
+        ));
         assert!(!parsed("GET", ARCHIVE));
         assert!(!parsed("DELETE", ARCHIVE));
         assert!(!parsed(

@@ -244,6 +244,17 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
             }
         };
     }
+    if let ["inventory", "forge", client] | ["apply", "forge", "teardown", client, _] = words {
+        if !explicit {
+            return Err("cleanup requires --context NAME");
+        }
+        return match &p.provider {
+            Provider::Gcp(_) => {
+                use crate::providers::gcp::operator::{self, Task};
+                operator::run(&p, Some(client), Task::Cleanup(words.get(4).copied()), out)
+            }
+        };
+    }
     let ops: &[&str] = match words {
         [op @ ("plan" | "package" | "exchange" | "preflight" | "certificates"), "forge", rest @ ..]
             if !matches!(

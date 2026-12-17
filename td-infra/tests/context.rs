@@ -240,3 +240,63 @@ fn reject_reserved_role_names_before_any_authorization() {
         assert!(r.call(command, false).contains("reserved IAM"));
     }
 }
+
+#[test]
+fn require_an_explicit_rehearsal_before_operator_sign_in() {
+    let r = Registry::new();
+    r.call(&["context", "create", "prod", PROD], true);
+    r.call(&["context", "create", "test", TEST], true);
+    r.call(&["context", "use", "test"], true);
+    assert!(r
+        .call(&["inventory", "forge", "/missing"], false)
+        .contains("--context"));
+    assert!(r
+        .call(
+            &["--context", "prod", "inventory", "forge", "/missing"],
+            false
+        )
+        .contains("rehearsal"));
+    let digest = "c".repeat(64);
+    assert!(r
+        .call(
+            &[
+                "--context",
+                "prod",
+                "apply",
+                "forge",
+                "teardown",
+                "/missing",
+                &digest
+            ],
+            false
+        )
+        .contains("rehearsal"));
+    assert!(r
+        .call(
+            &[
+                "--context",
+                "test",
+                "apply",
+                "forge",
+                "teardown",
+                "/missing",
+                "short"
+            ],
+            false
+        )
+        .contains("SHA-256"));
+    assert!(r
+        .call(
+            &[
+                "--context",
+                "test",
+                "apply",
+                "forge",
+                "teardown",
+                "/missing",
+                &digest
+            ],
+            false
+        )
+        .contains("desktop OAuth"));
+}

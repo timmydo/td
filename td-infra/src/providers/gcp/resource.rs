@@ -182,7 +182,8 @@ impl Step<'_> {
             Snapshot(_)=>format_into(&mut fields,format_args!(r#""sourceDisk":"projects/{project}/zones/{zone}/disks/{n}""#)),
             RecoveryDisk(_)=>format_into(&mut fields,format_args!(r#""sourceSnapshot":"projects/{project}/global/snapshots/{id}","type":"projects/{project}/zones/{zone}/diskTypes/pd-balanced""#)),
         }.map_err(|_|SPACE)?;
-        let body=format_into(&mut buf.body,format_args!(r#"{{"name":"{id}","description":"td-infra {project}/{n} {image} {bucket}",{extra}}}"#)).map_err(|_|SPACE)?;
+        let environment = p.environment;
+        let body=format_into(&mut buf.body,format_args!(r#"{{"name":"{id}","description":"td-infra {environment} {project}/{n} {image} {bucket}",{extra}}}"#)).map_err(|_|SPACE)?;
         Ok(Resource {
             kind: self.kind(),
             read,

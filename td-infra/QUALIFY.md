@@ -109,9 +109,9 @@ td-infra --context forge-test status forge
 
 ## Close the rehearsal
 
-Time-box even a failed import. Use the separately authorized project
-administrator to retire the disposable resources. The CLI never
-deletes them. Check the project and recorded IDs before changing
+Time-box even a failed import. Use [inventory and teardown](CLEANUP.md)
+with the separately authorized project administrator. Check the project
+and recorded IDs before changing
 deletion protection. Account for the VM, retained boot and restored
 disks, snapshot schedules, manual and automatic snapshots, reserved
 address, image, staging object versions and bucket, firewall rules,
