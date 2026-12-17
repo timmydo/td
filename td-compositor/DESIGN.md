@@ -4044,8 +4044,13 @@ compositor.
 The application-window observer is an oracle's readiness check, apart from the
 card: it is optional in either mode, and configured by the paired
 `--application-ready-socket`, `--application-app-id`, and
-`--application-content-rgb-a`/`--application-content-rgb-b` arguments. Its
-socket path must be an absolute
+`--application-content-rgb-a`/`--application-content-rgb-b` arguments.
+The authority service supplies these arguments on every boot. Only
+the exact `td.autotest=1` word in the bounded command line read for
+dmabuf selection enables its observer. On ordinary boots the service
+opens no probe socket and scans no Firefox buffers for test colors.
+A development run without the authority can opt in with the arguments
+alone. The socket path must be an absolute
 path whose resolved parent and final name differ from the Wayland
 socket, so the ordinary compositor listener cannot answer its probe before a
 window exists. Both resolved endpoints are retained after validation rather

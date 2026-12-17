@@ -365,6 +365,15 @@ struct RunOptions {
     application_content_rgb_b: Option<String>,
 }
 
+impl RunOptions {
+    fn observer_socket(&self, autotest: bool) -> Option<&Path> {
+        // The installed service supplies the oracle arguments on every boot.
+        self.application_ready_socket
+            .as_deref()
+            .filter(|_| !self.terminal_authority || autotest)
+    }
+}
+
 fn parse_run(args: &[String]) -> Result<RunOptions, String> {
     let mut framebuffer = None;
     let mut card = None;
@@ -620,7 +629,8 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
             (runtime, Some(flips), described)
         }
     };
-    let dmabuf_test_mode = dmabuf::boot_test_mode(Path::new("/proc/cmdline"));
+    let boot_tests = dmabuf::read_boot_tests(Path::new("/proc/cmdline"));
+    let dmabuf_test_mode = boot_tests.vgem;
     let feedback = dmabuf_feedback(card, dmabuf_test_mode);
     // The `dmabuf` control report is the test boot's alone, and only when
     // it names vgem's node.
@@ -647,8 +657,7 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
         }
     }
     if let Some((((path, app_id), content_rgb_a), content_rgb_b)) = options
-        .application_ready_socket
-        .as_deref()
+        .observer_socket(boot_tests.autotest)
         .zip(options.application_app_id.as_deref())
         .zip(options.application_content_rgb_a.as_deref())
         .zip(options.application_content_rgb_b.as_deref())
@@ -3699,6 +3708,9 @@ pub struct MappedRegion {
         authority[at + 1] = "stdin".into();
         let remote = super::parse_run(&authority).unwrap();
         assert!(remote.terminal_authority);
+        assert!(remote.observer_socket(false).is_none());
+        assert!(remote.observer_socket(true).is_some());
+        assert!(options.observer_socket(false).is_some());
         assert!(remote.terminal_client.is_none());
         assert!(remote.launcher_client.is_none());
         // The card has no update row: an application updates only from

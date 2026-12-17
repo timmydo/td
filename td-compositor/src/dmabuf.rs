@@ -233,24 +233,32 @@ pub(crate) fn vgem_render_node(sys: &Path) -> Option<u64> {
     found
 }
 
-/// Whether a kernel command line asks for the test mode: both the autotest
-/// word and the mode's own. Either alone is an ordinary boot.
-pub(crate) fn vgem_test_mode(cmdline: &str) -> bool {
-    let (mut autotest, mut vgem) = (false, false);
-    for word in cmdline.split_ascii_whitespace() {
-        autotest |= word == AUTOTEST_TOKEN;
-        vgem |= word == VGEM_TOKEN;
+#[derive(Default)]
+pub(crate) struct BootTests {
+    pub autotest: bool,
+    pub vgem: bool,
+}
+
+fn boot_tests(cmdline: &str) -> BootTests {
+    let has = |token| cmdline.split_ascii_whitespace().any(|word| word == token);
+    let autotest = has(AUTOTEST_TOKEN);
+    BootTests {
+        autotest,
+        vgem: autotest && has(VGEM_TOKEN),
     }
-    autotest && vgem
 }
 
 /// The boot's command line, read once at start; one that cannot be read
 /// whole is an ordinary boot's.
-pub(crate) fn boot_test_mode(cmdline: &Path) -> bool {
+pub(crate) fn read_boot_tests(cmdline: &Path) -> BootTests {
     let mut text = String::new();
     let read = File::open(cmdline)
         .and_then(|file| file.take(MAX_CMDLINE_BYTES + 1).read_to_string(&mut text));
-    read.is_ok_and(|count| count as u64 <= MAX_CMDLINE_BYTES) && vgem_test_mode(&text)
+    if read.is_ok_and(|count| count as u64 <= MAX_CMDLINE_BYTES) {
+        boot_tests(&text)
+    } else {
+        BootTests::default()
+    }
 }
 
 /// The render node the compositor names, if it names one: in the test
@@ -521,8 +529,10 @@ mod tests {
     /// that cannot be read whole.
     #[test]
     fn the_test_mode_takes_the_autotest_word_and_its_own() {
-        assert!(vgem_test_mode("ro td.autotest=1 quiet td.vgem-dmabuf=1"));
-        assert!(vgem_test_mode("td.vgem-dmabuf=1 td.autotest=1\n"));
+        assert!(boot_tests("ro td.autotest=1 quiet td.vgem-dmabuf=1").vgem);
+        assert!(boot_tests("td.vgem-dmabuf=1 td.autotest=1\n").vgem);
+        assert!(boot_tests("ro td.autotest=1 quiet").autotest);
+        assert!(!boot_tests("td.autotest=10 xtd.autotest=1").autotest);
         for ordinary in [
             "",
             "ro quiet",
@@ -533,7 +543,7 @@ mod tests {
             "td.autotest=1 xtd.vgem-dmabuf=1",
             "td.autotest=1 td.vgem-dmabuf=0",
         ] {
-            assert!(!vgem_test_mode(ordinary), "{ordinary}");
+            assert!(!boot_tests(ordinary).vgem, "{ordinary}");
         }
         let root = TempDir::new("td-dmabuf-cmdline").unwrap();
         let cmdline = root.path().join("cmdline");
@@ -542,14 +552,16 @@ mod tests {
             "BOOT_IMAGE=/vmlinuz td.autotest=1 td.vgem-dmabuf=1\n",
         )
         .unwrap();
-        assert!(boot_test_mode(&cmdline));
+        assert!(read_boot_tests(&cmdline).vgem);
         fs::write(&cmdline, "BOOT_IMAGE=/vmlinuz td.vgem-dmabuf=1\n").unwrap();
-        assert!(!boot_test_mode(&cmdline));
+        assert!(!read_boot_tests(&cmdline).vgem);
         let mut long = "td.autotest=1 td.vgem-dmabuf=1 ".to_string();
         long.push_str(&"x".repeat(MAX_CMDLINE_BYTES as usize));
         fs::write(&cmdline, long).unwrap();
-        assert!(!boot_test_mode(&cmdline));
-        assert!(!boot_test_mode(&root.path().join("absent")));
+        let long = read_boot_tests(&cmdline);
+        assert!(!long.vgem && !long.autotest);
+        let absent = read_boot_tests(&root.path().join("absent"));
+        assert!(!absent.vgem && !absent.autotest);
     }
 
     /// The table: XRGB8888 then ARGB8888, each with four bytes of padding
