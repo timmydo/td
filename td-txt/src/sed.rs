@@ -38,7 +38,7 @@ use crate::escapes::{normalize_buffer, normalize_regex};
 use crate::listing::{cols_line_wrap, line_length_arg, list, list_width};
 use crate::regex::{Options, Regex};
 use crate::replacement::{
-    compile_replacement, expand, max_group, CompileError, Half, Repl, Translation,
+    compile_replacement, max_group, substitute, ApplyError, CompileError, Half, Repl, Translation,
 };
 use crate::util::{errmsg, number, posixly_correct, print_line, Input, Out, Records, VERSION};
 
@@ -4223,90 +4223,11 @@ impl Sed {
         let hay = std::mem::take(&mut self.pattern);
         let a = allocation::Alloc::UNLIMITED;
         let mut out = Vec::new();
-        let apply = (|| {
-            allocation::reserve_vec_exact(&a, &mut out, hay.len()).map_err(|_| Vec::new())?;
-            let mut pos = 0usize;
-            let mut count: u64 = 0;
-            let mut changed = false;
-            let mut last_end: Option<usize> = None;
-            loop {
-                // A SUBSTITUTION is confined to one segment under `M` with a
-                // non-newline separator; an address is not. See `search_subst`.
-                //
-                // And an ADDRESS regex reused by `s//…/` is one GNU RECOMPILES
-                // before this call, so it reads the delimiter as the RUN has it.
-                let found = match re.no_sub {
-                    true => re.search_subst_recompiled(&hay, pos),
-                    false => re.search_subst(&hay, pos),
-                };
-                let caps = match found {
-                    Ok(Some(c)) => c,
-                    Ok(None) => break,
-                    Err(e) => {
-                        return Err(e.msg.into_bytes());
-                    }
-                };
-                let (s, e) = (caps.start(), caps.end());
-                // An empty match abutting the previous one is not a new occurrence:
-                // `s/a*/X/g` on `baac` gives `XbXcX`, and `s/a*/x/3` on `bac` counts
-                // the empty match at end-of-line as the third — which is why this
-                // must not depend on whether the previous match was REPLACED.
-                if e == s && last_end == Some(s) {
-                    allocation::extend_from_slice_in(
-                        &a,
-                        &mut out,
-                        hay.get(pos..s).unwrap_or_default(),
-                    )
-                    .map_err(|_| Vec::new())?;
-                    if let Some(b) = hay.get(s) {
-                        allocation::push_in(&a, &mut out, *b).map_err(|_| Vec::new())?;
-                    }
-                    pos = s + 1;
-                    if pos > hay.len() {
-                        break;
-                    }
-                    continue;
-                }
-                count += 1;
-                let replace_this = count >= occurrence && (global || count == occurrence);
-                allocation::extend_from_slice_in(&a, &mut out, hay.get(pos..s).unwrap_or_default())
-                    .map_err(|_| Vec::new())?;
-                if replace_this {
-                    expand(&a, &sub.replacement, &hay, |n| caps.group(n), &mut out)
-                        .map_err(|_| Vec::new())?;
-                    changed = true;
-                } else {
-                    allocation::extend_from_slice_in(
-                        &a,
-                        &mut out,
-                        hay.get(s..e).unwrap_or_default(),
-                    )
-                    .map_err(|_| Vec::new())?;
-                }
-                last_end = Some(e);
-                if e == s {
-                    if let Some(b) = hay.get(e) {
-                        allocation::push_in(&a, &mut out, *b).map_err(|_| Vec::new())?;
-                    }
-                    pos = e + 1;
-                } else {
-                    pos = e;
-                }
-                if pos > hay.len() {
-                    break;
-                }
-                if !global && count >= occurrence {
-                    break;
-                }
-            }
-            allocation::extend_from_slice_in(
-                &a,
-                &mut out,
-                hay.get(pos.min(hay.len())..).unwrap_or_default(),
-            )
-            .map_err(|_| Vec::new())?;
-            Ok(changed)
-        })();
+        let apply = substitute(&a, re, &sub.replacement, &hay, global, occurrence, &mut out)
+            .map_err(|err| match err {
+                ApplyError::Regex(e) => e.msg.into_bytes(),
+                ApplyError::Storage => Vec::new(),
+            });
         let changed = match apply {
             Ok(c) => c,
             Err(e) => {

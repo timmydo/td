@@ -330,10 +330,138 @@ pub fn expand(
     result
 }
 
+#[derive(Debug)]
+pub enum ApplyError {
+    Regex(crate::regex::Error),
+    Storage,
+}
+
+/// Append a complete substitution result, restoring the original prefix
+/// on regex failure or refused growth.
+pub fn substitute(
+    a: &impl Reservations,
+    re: &crate::regex::Regex,
+    repl: &[Repl],
+    hay: &[u8],
+    global: bool,
+    occurrence: u64,
+    out: &mut Vec<u8>,
+) -> Result<bool, ApplyError> {
+    let before = out.len();
+    let result = (|| {
+        allocation::reserve_vec_exact(a, out, hay.len()).map_err(|_| ApplyError::Storage)?;
+        let mut pos = 0usize;
+        let mut count: u64 = 0;
+        let mut changed = false;
+        let mut last_end: Option<usize> = None;
+        loop {
+            // A SUBSTITUTION is confined to one segment under `M` with a
+            // non-newline separator; an address is not. See `search_subst`.
+            //
+            // And an ADDRESS regex reused by `s//…/` is one GNU RECOMPILES
+            // before this call, so it reads the delimiter as the RUN has it.
+            let found = match re.no_sub {
+                true => re.search_subst_recompiled(hay, pos),
+                false => re.search_subst(hay, pos),
+            };
+            let caps = match found {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(e) => {
+                    return Err(ApplyError::Regex(e));
+                }
+            };
+            let (s, e) = (caps.start(), caps.end());
+            // An empty match abutting the previous one is not a new occurrence:
+            // `s/a*/X/g` on `baac` gives `XbXcX`, and `s/a*/x/3` on `bac` counts
+            // the empty match at end-of-line as the third — which is why this
+            // must not depend on whether the previous match was REPLACED.
+            if e == s && last_end == Some(s) {
+                allocation::extend_from_slice_in(a, out, hay.get(pos..s).unwrap_or_default())
+                    .map_err(|_| ApplyError::Storage)?;
+                if let Some(b) = hay.get(s) {
+                    allocation::push_in(a, out, *b).map_err(|_| ApplyError::Storage)?;
+                }
+                pos = s + 1;
+                if pos > hay.len() {
+                    break;
+                }
+                continue;
+            }
+            count += 1;
+            let replace_this = count >= occurrence && (global || count == occurrence);
+            allocation::extend_from_slice_in(a, out, hay.get(pos..s).unwrap_or_default())
+                .map_err(|_| ApplyError::Storage)?;
+            if replace_this {
+                expand(a, repl, hay, |n| caps.group(n), out).map_err(|_| ApplyError::Storage)?;
+                changed = true;
+            } else {
+                allocation::extend_from_slice_in(a, out, hay.get(s..e).unwrap_or_default())
+                    .map_err(|_| ApplyError::Storage)?;
+            }
+            last_end = Some(e);
+            if e == s {
+                if let Some(b) = hay.get(e) {
+                    allocation::push_in(a, out, *b).map_err(|_| ApplyError::Storage)?;
+                }
+                pos = e + 1;
+            } else {
+                pos = e;
+            }
+            if pos > hay.len() {
+                break;
+            }
+            if !global && count >= occurrence {
+                break;
+            }
+        }
+        allocation::extend_from_slice_in(a, out, hay.get(pos.min(hay.len())..).unwrap_or_default())
+            .map_err(|_| ApplyError::Storage)?;
+        Ok(changed)
+    })();
+    if result.is_err() {
+        out.truncate(before);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::allocation::Alloc;
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn substitutions_count_empty_matches_and_rollback_late_refusals() {
+        let re = crate::regex::Regex::compile(b"a*", Default::default()).unwrap();
+        let repl = [Repl::Literal(b"replace".to_vec())];
+        let mut passed = false;
+        for attempts in 0..32 {
+            let mut out = vec![b'!'];
+            match substitute(
+                &allocation::Alloc::new(attempts),
+                &re,
+                &repl,
+                b"abb",
+                true,
+                2,
+                &mut out,
+            ) {
+                Err(ApplyError::Storage) => assert_eq!(out, b"!"),
+                Ok(true) => {
+                    assert!(attempts > 1);
+                    assert_eq!(out, b"!abreplacebreplace");
+                    passed = true;
+                    break;
+                }
+                _ => panic!("unexpected substitution result"),
+            }
+        }
+        assert!(passed);
+        let admission = Alloc::UNLIMITED;
+        let mut out = vec![b'!'];
+        assert!(substitute(&admission, &re, &repl, b"abb", true, 2, &mut out).unwrap());
+        assert_eq!(out, b"!abreplacebreplace");
+    }
     #[test]
     fn refusal_after_a_partial_expansion_restores_the_prefix() {
         let mut out = Vec::with_capacity(3);
