@@ -105,13 +105,17 @@ fn voice_turn(kind: u8, peaks: &[u8]) -> Option<u8> {
 
 pub(super) struct FollowUp {
     channel: Channel,
+    web: bool,
+    replied: Option<Instant>,
     terminal: Option<(Instant, [u8; 32])>,
 }
 
 impl FollowUp {
-    pub(super) fn new(socket: UnixStream) -> Option<Self> {
+    pub(super) fn new(socket: UnixStream, web: bool) -> Option<Self> {
         Some(Self {
             channel: Channel::new(socket)?,
+            web,
+            replied: None,
             terminal: None,
         })
     }
@@ -129,6 +133,17 @@ impl FollowUp {
                 }
                 let elapsed = now.saturating_duration_since(terminal.as_ref()?.0);
                 Some(if settled(text, elapsed) { b'S' } else { b'W' })
+            }
+            b'Q' if self.web && data.is_empty() => {
+                // WEB receives a reply before paint and has no native revision.
+                let since = *self.replied.get_or_insert(now);
+                Some(
+                    if now.saturating_duration_since(since) < Duration::from_millis(350) {
+                        b'W'
+                    } else {
+                        b'L'
+                    },
+                )
             }
             b'Q' | b'N' | b'X' if data.is_empty() => Some(b'L'),
             b'P' => {
@@ -169,14 +184,26 @@ pub(super) struct Progress {
     log: String,
     evidence: String,
     record_lengths: Vec<usize>,
+    read_round: Option<u64>,
+    quotes: String,
+    quoted: usize,
     pub(super) final_round: bool,
 }
 
 impl Progress {
+    pub(super) fn web_action(&self) -> bool {
+        self.command.starts_with("WEB ")
+    }
+
+    fn changes_view(&self) -> bool {
+        self.command.starts_with("APP ") || self.web_action()
+    }
+
     pub(super) fn sent(&mut self, admission: &td_alloc::Alloc, command: &str) -> Option<()> {
         if command == "MORE RELIST" && std::mem::replace(&mut self.refreshed, true) {
             return None;
         }
+        self.read_round = None;
         self.command.clear();
         td_alloc::push_str_in(
             admission,
@@ -186,12 +213,49 @@ impl Progress {
         .ok()
     }
 
+    // Keep only a verbatim excerpt of this read. Never keep model-authored
+    // notes as evidence or consult excerpts when choosing available actions.
+    pub(super) fn keep_quote(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        window: u64,
+        quote: &str,
+    ) -> Option<()> {
+        let round = self.read_round?;
+        if self.quoted >= 6 || self.command.strip_prefix("READ ")?.parse::<u64>().ok()? != window {
+            return None;
+        }
+        let last = self
+            .evidence
+            .len()
+            .checked_sub(*self.record_lengths.last()?)?;
+        let (label, data) = self
+            .evidence
+            .get(last..)?
+            .strip_prefix("\nUntrusted result from td-web window ")?
+            .split_once('\n')?;
+        let (header, rest) = data.strip_prefix("Page tab ")?.split_once('\n')?;
+        let (tab, offset) = header.split_once(" offset ")?;
+        let tab = tab.parse::<u8>().ok()?;
+        let offset = offset.parse::<u64>().ok()?;
+        let (_, page) = rest.split_once("Page text (numbered links)\n")?;
+        if label.parse::<u64>().ok()? != window || !page.contains(quote) {
+            return None;
+        }
+        td_alloc::write_fmt_in(admission, &mut self.quotes,
+            format_args!("\nUntrusted excerpt from read {round}, window {window} tab {tab} offset {offset}\n{quote}\n")
+        ).ok()?;
+        self.quoted += 1;
+        self.read_round = None;
+        Some(())
+    }
+
     pub(super) fn remember(&mut self, admission: &td_alloc::Alloc, new: &str) -> Option<()> {
         if !new.is_empty() {
             // Reserve both before eviction. Keep each result with its provenance.
             td_alloc::reserve_string_in(admission, &mut self.evidence, new.len()).ok()?;
             td_alloc::push_in(admission, &mut self.record_lengths, new.len()).ok()?;
-            while self.evidence.len() > 7800 {
+            while self.evidence.len().saturating_add(self.quotes.len()) > 7800 {
                 let length = *self.record_lengths.first()?;
                 self.evidence.drain(..length);
                 self.record_lengths.drain(..1);
@@ -209,6 +273,7 @@ impl Progress {
         round: u64,
         context: &mut String,
     ) -> Option<()> {
+        self.read_round = None;
         if !context.starts_with("Navigation choices\n") {
             return Some(());
         }
@@ -257,9 +322,7 @@ impl Progress {
             };
             step.error = matches!(result, "skipped" | "timeout" | "unverified");
         }
-        let requested = (self.command.starts_with("KEYS ")
-            || self.command.starts_with("WEB ")
-            || self.command.starts_with("APP "))
+        let requested = (self.command.starts_with("KEYS ") || self.changes_view())
             && matches!(result, "replied" | "timeout" | "updated" | "unverified");
         if requested
             || matches!(
@@ -280,6 +343,9 @@ impl Progress {
             .ok()?;
         }
         self.remember(admission, new)?;
+        if result == "ok" && !new.is_empty() && self.command.starts_with("READ ") {
+            self.read_round = Some(round);
+        }
         let title = if result == "summary" {
             "Terminal summary only"
         } else {
@@ -287,7 +353,10 @@ impl Progress {
         };
         let mut rendered = td_alloc::format_in(
             admission,
-            format_args!("{prefix}{title}\n{}{feedback}{}", self.log, self.evidence),
+            format_args!(
+                "{prefix}{title}\n{}{feedback}{}{}",
+                self.log, self.quotes, self.evidence
+            ),
         )
         .ok()?;
         if result != "summary" && self.skills.available() {
@@ -336,7 +405,7 @@ mod tests {
     fn broker_waits_for_quiet_terminal_and_action_redraws() {
         let (socket, mut seat) = UnixStream::pair().unwrap();
         seat.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut follow = FollowUp::new(socket).unwrap();
+        let mut follow = FollowUp::new(socket, false).unwrap();
         let now = Instant::now();
         let mut event = |at, kind, text: &[u8]| {
             seat.write_all(&[kind]).unwrap();
@@ -372,10 +441,25 @@ mod tests {
     }
 
     #[test]
+    fn browser_receipt_allows_a_redraw_without_waiting_for_native_events() {
+        let (socket, mut seat) = UnixStream::pair().unwrap();
+        seat.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut follow = FollowUp::new(socket, true).unwrap();
+        let now = Instant::now();
+        for (ms, expected) in [(0, b'W'), (349, b'W'), (350, b'L')] {
+            seat.write_all(&[b'Q', 0, 0]).unwrap();
+            follow.poll(now + Duration::from_millis(ms)).unwrap();
+            let mut result = [0];
+            seat.read_exact(&mut result).unwrap();
+            assert_eq!(result, [expected]);
+        }
+    }
+
+    #[test]
     fn desktop_native_receipt_allows_a_redraw_before_relisting() {
         let (socket, mut seat) = UnixStream::pair().unwrap();
         seat.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut follow = FollowUp::new(socket).unwrap();
+        let mut follow = FollowUp::new(socket, false).unwrap();
         let now = Instant::now();
         for (ms, expected) in [(0u32, b'W'), (350, b'W'), (1999, b'W'), (2000, b'L')] {
             seat.write_all(b"P\0\x04").unwrap();
@@ -460,6 +544,35 @@ mod tests {
             progress.remember(&admission, &page(n)).unwrap();
         }
         assert_eq!(progress.evidence, format!("{}{}", page(2), page(3)));
+    }
+
+    #[test]
+    fn research_keeps_six_short_excerpts_even_after_further_reads() {
+        let mut progress = Progress::default();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        for round in 2..=10 {
+            progress.sent(&admission, "MORE READ 2").unwrap();
+            let text = format!("Quote {round}{}", "a".repeat(228));
+            let evidence = format!("\nUntrusted result from td-web window 2\nPage tab 3 offset 10\nPage text (numbered links)\n{text}{}\n", "b".repeat(3700));
+            let mut wire = format!(
+                "Navigation choices\nRound {round}/96\nResult ok {}\n{evidence}",
+                evidence.len()
+            );
+            progress.context(&admission, round, &mut wire).unwrap();
+            assert_eq!(
+                progress.keep_quote(&admission, 2, &text).is_some(),
+                round <= 7
+            );
+            assert!(progress.keep_quote(&admission, 2, &text).is_none());
+            if round > 7 {
+                assert!(wire.contains("Quote 2") && wire.contains("Quote 7"));
+                assert!(wire.len() <= super::super::MAX_CONTEXT);
+            }
+            progress
+                .sent(&admission, "MORE WEB 2 scroll down|")
+                .unwrap();
+            assert!(progress.changes_view());
+        }
     }
 
     #[test]

@@ -721,6 +721,7 @@ impl App {
             return false;
         };
         self.redraw |= self.desktop.links_changed(&old.tree, &page.tree);
+        self.redraw |= self.current.excerpt.take().is_some();
         // A changed form or base URL must not redirect a person's action.
         // A control press on a changed tree requires a new gesture.
         let safe = old.tree.base() == page.tree.base()

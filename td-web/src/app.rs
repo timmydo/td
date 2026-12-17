@@ -770,6 +770,7 @@ struct Current {
     task: Option<script::PageTask>,
     fragment: Option<String>,
     view: View,
+    excerpt: Option<desktop::Continuation>,
     /// The measure the shown layout was laid with: its faces, scale and
     /// body family, so replayed advances agree with it.
     measure: Option<Measure>,
@@ -844,6 +845,7 @@ impl Current {
             doc,
             task: None,
             fragment,
+            excerpt: None,
             view: View {
                 controls: true,
                 ..View::default()
@@ -3610,6 +3612,7 @@ impl App {
     /// Lets what waited on the person go, and its prompt with it where
     /// the status row still says it: the page it waited on is left.
     fn let_pending_go(&mut self) {
+        self.redraw |= self.current.excerpt.take().is_some();
         if let Some((_, prompt)) = self.current.pending.take() {
             if matches!(&self.message, Some(Cow::Borrowed(m)) if *m == prompt) {
                 self.message = None;
@@ -4316,6 +4319,7 @@ impl App {
                 // old one's.
                 let same = BudgetShared::ptr_eq(&shown.tree, &page.tree);
                 let old = std::mem::replace(shown, page);
+                self.current.excerpt = None;
                 // Copies refused while the old layout held its own are
                 // made again, once a want, the layout shown kept beside:
                 // the old goes to the lane before the relayout does, so
@@ -7451,12 +7455,14 @@ impl App {
         self.draw_frame(surface, canvas, None);
     }
 
+    /// Whether observation stopped before the paint was complete.
     fn draw_frame(
         &mut self,
         surface: Surface,
         canvas: &mut dyn Canvas,
         report: Option<&mut dyn FnMut(paint::PageChar) -> bool>,
-    ) {
+    ) -> bool {
+        let mut description_cut = false;
         if surface != self.surface {
             self.menu = None;
             self.switcher = None;
@@ -7571,6 +7577,7 @@ impl App {
                 };
                 self.scratch = scratch;
                 self.current.cut = painted.is_some_and(|p| p.cut);
+                description_cut = painted.is_some_and(|p| p.description_cut);
             }
         }
         // Any other frame lets a page's fonts go from the window's faces:
@@ -7607,6 +7614,7 @@ impl App {
         }
         self.menu_paint(canvas);
         self.switcher_paint(canvas);
+        description_cut
     }
 
     fn flow(&self) -> Flow {

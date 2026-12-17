@@ -163,7 +163,9 @@ and background colours, and centres outside the clip or under higher
 boxes, including those with transparent backgrounds or disabled
 pointer events. Charge each layered coverage test the full box count
 plus one against a separate MAX_PAINT_WORK. Exhaustion or a callback
-returning false ends observation without interrupting paint. The caller
+returning false ends observation without interrupting paint and sets
+`Painted::description_cut`, so a caller can decline operations that
+require complete observation, such as matching a link by name. The caller
 discards a description when paint is cut. This is an excerpt of the
 laid text. Overlapping glyphs, custom fonts and page colours can make
 it differ from the pixels.

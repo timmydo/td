@@ -121,6 +121,8 @@ pub struct Painted {
     pub pixels: u64,
     /// `MAX_PAINT` or the pixel bound was reached and the rest skipped.
     pub cut: bool,
+    /// Prose observation stopped at the reader's or the coverage budget's limit.
+    pub description_cut: bool,
 }
 
 fn area(rect: Rect) -> u64 {
@@ -473,6 +475,7 @@ impl<'s, 'k> Painter<'s, 'k> {
             drawn: self.drawn,
             pixels: self.pixels,
             cut: self.cut,
+            description_cut: false,
         }
     }
 }
@@ -2591,6 +2594,7 @@ pub fn paint_described(
     sink: &mut dyn FnMut(Draw),
     report: Option<&mut dyn FnMut(PageChar) -> bool>,
 ) -> Painted {
+    let observing = report.is_some();
     let mut reading = Reading {
         report,
         layer: 0,
@@ -2795,7 +2799,9 @@ pub fn paint_described(
         // What this layer drew lies under the next's fills.
         p.flush();
     }
-    p.finish()
+    let mut painted = p.finish();
+    painted.description_cut = observing && reading.report.is_none();
+    painted
 }
 
 pub fn reserve(scratch: &mut Scratch, memory: &Budget) -> Result<(), BudgetError> {

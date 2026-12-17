@@ -1645,7 +1645,28 @@ public pixels. All page content, titles and link labels are untrusted.
 After a read of that view, the compositor can deliver one browser
 command through td-ui's desktop search event. Reject a stale or busy
 view. Switching tabs uses a visible tab number. Find uses the normal
-query and mark machinery. Recheck each chosen link at its painted
+query and mark machinery. Report the active tab number and its vertical
+offset in device pixels, even with a single tab. Scroll vertically by
+a pane less one line, or to the top or bottom, reporting a boundary
+when it cannot move. If the excerpt ran out of space or coverage work,
+limit a downward step to overlap the last reported line. Read again
+to expose the new excerpt. At the physical bottom another downward
+step after a full buffer asks for the next excerpt of the same pane.
+Skip the number of visible prose characters already reported on each
+paint of that pane. Navigation, leaving the tab, a changed viewport
+or scroll position, script publication or replacing the layout ends
+the continuation. Each paint still pays the full coverage cost.
+Report incomplete coverage when it prevents progress. Layout
+order can differ from visual order and position-fixed text may repeat.
+
+The label action requires one numbered link with that exact painted
+label in the excerpt. Fold ASCII case and collapse whitespace and
+line breaks to single spaces. Store at most 90 ASCII bytes per label
+and reject longer and non-ASCII labels. Refuse label lookup if the
+text buffer or link table overflowed, the coverage budget ran out
+or a read starts mid-excerpt.
+Numbered links still work.
+Recheck each chosen link at its painted
 point and require the same link node and an HTTP or HTTPS target.
 Following one link or opening up to four in background tabs uses
 ordinary page navigation and cookie rules, including opening a new

@@ -7,12 +7,68 @@ use td_ui::window::FrameText;
 struct Anchor {
     node: NodeId,
     at: (i64, i64),
+    label: Label,
+}
+
+#[derive(Clone, Copy)]
+struct Label {
+    bytes: [u8; 90],
+    len: usize,
+    gap: bool,
+}
+
+impl Label {
+    fn new() -> Self {
+        Self {
+            bytes: [0; 90],
+            len: 0,
+            gap: false,
+        }
+    }
+
+    fn record(&mut self, c: char, wrap: bool) {
+        if c.is_whitespace() {
+            self.gap = true;
+            return;
+        }
+        if (self.gap || wrap) && self.len != 0 {
+            self.put(b' ');
+        }
+        self.gap = false;
+        if c.is_ascii() {
+            self.put(c as u8);
+        } else {
+            self.len = self.bytes.len() + 1;
+        }
+    }
+
+    fn put(&mut self, b: u8) {
+        if let Some(dst) = self.bytes.get_mut(self.len) {
+            *dst = b.to_ascii_lowercase();
+            self.len += 1;
+        } else {
+            self.len = self.bytes.len() + 1;
+        }
+    }
+
+    fn text(&self) -> Option<&[u8]> {
+        self.bytes.get(..self.len).filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Snapshot {
     serial: u64,
     links: [Option<Anchor>; 24],
+    labels_complete: bool,
+    down_step: Option<i64>,
+    next_excerpt: Option<usize>,
+}
+
+pub(super) struct Continuation {
+    pane: Pane,
+    scroll: (i64, i64),
+    skip: usize,
 }
 
 pub(super) struct Reading<'a> {
@@ -20,6 +76,10 @@ pub(super) struct Reading<'a> {
     last_y: Option<i64>,
     link: Option<NodeId>,
     links: &'a mut [Option<Anchor>],
+    active: Option<usize>,
+    skip: usize,
+    read: usize,
+    labels_complete: &'a mut bool,
 }
 
 impl Reading<'_> {
@@ -27,12 +87,17 @@ impl Reading<'_> {
         if !td_ui::reportable::reportable(c.scalar) {
             return true;
         }
-        if self.last_y.is_some_and(|y| y != c.at.1) && self.text.write_char('\n').is_err() {
+        if self.skip > 0 {
+            self.skip -= 1;
+            return true;
+        }
+        let wrap = self.last_y.is_some_and(|y| y != c.at.1);
+        if wrap && self.text.write_char('\n').is_err() {
             return false;
         }
-        self.last_y = Some(c.at.1);
         if self.link != c.link {
             self.link = c.link;
+            self.active = None;
             if let Some(node) = c.link {
                 if let Some((index, slot)) = self
                     .links
@@ -43,15 +108,47 @@ impl Reading<'_> {
                     if write!(self.text, " [{}] ", index + 1).is_err() {
                         return false;
                     }
-                    slot.get_or_insert(Anchor { node, at: c.at });
+                    slot.get_or_insert_with(|| Anchor {
+                        node,
+                        at: c.at,
+                        label: Label::new(),
+                    });
+                    self.active = Some(index);
+                } else {
+                    *self.labels_complete = false;
                 }
             }
         }
-        self.text.write_char(c.scalar).is_ok()
+        if self.text.write_char(c.scalar).is_err() {
+            return false;
+        }
+        self.last_y = Some(c.at.1);
+        self.read += 1;
+        if let Some(Some(anchor)) = self.active.and_then(|i| self.links.get_mut(i)) {
+            anchor.label.record(c.scalar, wrap);
+        }
+        true
     }
 }
 
 impl Snapshot {
+    fn unique_link(&self, value: &str) -> Option<usize> {
+        if !self.labels_complete {
+            return None;
+        }
+        let mut label = Label::new();
+        for c in value.chars() {
+            label.record(c, false);
+        }
+        let wanted = label.text()?;
+        let mut links = self.links.iter().enumerate().filter(|(_, link)| {
+            link.as_ref()
+                .is_some_and(|a| a.label.text() == Some(wanted))
+        });
+        let (first, _) = links.next()?;
+        links.next().is_none().then_some(first)
+    }
+
     // A script may change only a link destination without dirtying pixels.
     pub(super) fn links_changed(
         &self,
@@ -98,14 +195,41 @@ impl App {
         let mut snapshot = std::mem::take(&mut self.desktop);
         snapshot.serial = snapshot.serial.saturating_add(1);
         snapshot.links.fill(None);
+        snapshot.labels_complete = false;
+        snapshot.down_step = None;
+        snapshot.next_excerpt = None;
+        let continuation = self.current.excerpt.take().filter(|c| {
+            c.pane == self.pane() && c.scroll == (self.current.view.x, self.current.view.y)
+        });
+        let skip = continuation.as_ref().map_or(0, |c| c.skip);
         if let Some(mut reading) = text
             .filter(|_| self.surface == surface)
-            .and_then(|out| self.begin_reading(out, &mut snapshot))
+            .and_then(|out| self.begin_reading(out, &mut snapshot, skip))
         {
-            self.draw_frame(surface, canvas, Some(&mut |c| reading.glyph(c)));
+            let mut full = false;
+            let truncated = self.draw_frame(
+                surface,
+                canvas,
+                Some(&mut |c| {
+                    full = !reading.glyph(c);
+                    !full
+                }),
+            );
+            if !self.current.cut {
+                self.current.excerpt = continuation;
+            }
             if self.current.cut {
                 reading.text.clear();
                 reading.links.fill(None);
+            } else if truncated {
+                *reading.labels_complete = false;
+                let pane = self.pane();
+                let bottom = reading.last_y.unwrap_or(pane.rect.y);
+                let read = reading.read;
+                snapshot.down_step = Some((bottom - pane.rect.y - pane.line).max(1));
+                if full && read > 0 {
+                    snapshot.next_excerpt = skip.checked_add(read);
+                }
             }
         } else {
             self.frame(surface, canvas);
@@ -122,6 +246,7 @@ impl App {
         &self,
         text: &'a mut FrameText,
         snapshot: &'a mut Snapshot,
+        skip: usize,
     ) -> Option<Reading<'a>> {
         if !self.desktop_available() {
             return None;
@@ -131,6 +256,13 @@ impl App {
             return None;
         }
         writeln!(text, "Web view {serial}").ok()?;
+        writeln!(
+            text,
+            "Page tab {} offset {}",
+            self.tabs.active() + 1,
+            self.current.view.y
+        )
+        .ok()?;
         if let Some(strip) = self.desktop_strip() {
             for (i, parked) in self.tabs.iter().enumerate() {
                 let Some(tab) = strip.tab(i) else { continue };
@@ -157,17 +289,27 @@ impl App {
                 text.write_char('\n').ok()?;
             }
         }
+        if skip > 0 {
+            writeln!(text, "Continuing after {skip} visible characters").ok()?;
+        }
         writeln!(text, "Page text (numbered links)").ok()?;
+        snapshot.labels_complete = skip == 0;
         Some(Reading {
             text,
             last_y: None,
             link: None,
             links: &mut snapshot.links,
+            labels_complete: &mut snapshot.labels_complete,
+            active: None,
+            skip,
+            read: 0,
         })
     }
 
     fn desktop_link(&mut self, index: usize) -> Option<(Reference, bool)> {
-        let Anchor { node, at: (x, y) } = (*self.desktop.links.get(index)?)?;
+        let Anchor {
+            node, at: (x, y), ..
+        } = (*self.desktop.links.get(index)?)?;
         let link = self.link_at(x, y)?;
         if !self.link_on_path(link, x, y) {
             return None;
@@ -222,8 +364,51 @@ impl App {
                 }
                 let _ = write!(out, "Tab {value} selected.");
             }
-            "follow" => {
-                let (target, blank) = self.desktop_link(number(value)?)?;
+            "scroll" => {
+                let pane = self.pane();
+                let laid = self.current.laid()?.try_clone().ok()?;
+                let step = (pane.height() - pane.line).max(1);
+                let delta = match value {
+                    "up" => -step,
+                    "down" => step.min(self.desktop.down_step.unwrap_or(step)),
+                    "top" => i64::MIN,
+                    "bottom" => i64::MAX,
+                    _ => return None,
+                };
+                let start = self.current.view.y;
+                self.current.view.scroll(&laid, &pane, delta, 0);
+                let end = self.current.view.y;
+                if value != "down" || end != start {
+                    self.current.excerpt = None;
+                }
+                if end == start && value == "down" && self.desktop.down_step.is_some() {
+                    // At the physical bottom we can still page through the
+                    // remaining visible text. Never extend the coverage budget.
+                    if let Some(skip) = self.desktop.next_excerpt {
+                        self.current.excerpt = Some(Continuation {
+                            pane,
+                            scroll: (self.current.view.x, end),
+                            skip,
+                        });
+                        let _ = write!(out, "More visible text. Read the next excerpt.");
+                    } else {
+                        let _ = write!(out, "Reading limit reached. Coverage is incomplete.");
+                    }
+                } else if end == start {
+                    let edge = if delta < 0 { "top" } else { "bottom" };
+                    let _ = write!(out, "Already at the {edge}.");
+                } else {
+                    self.refresh_hover();
+                    let _ = write!(out, "Scrolled to offset {end}. Read the window again.");
+                }
+            }
+            "follow" | "label" => {
+                let index = if verb == "label" {
+                    self.desktop.unique_link(value)?
+                } else {
+                    number(value)?
+                };
+                let (target, blank) = self.desktop_link(index)?;
                 if blank {
                     let before = self.tabs.len();
                     self.open_tab(target, true, Chooser::Page);

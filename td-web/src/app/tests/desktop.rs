@@ -78,6 +78,139 @@ fn desktop_actions_survive_polling_an_unchanged_download() {
     assert!(answer.contains("Matches:"), "{answer}");
 }
 
+#[test]
+fn reading_a_long_page_advances_without_losing_the_last_line_and_finds_the_boundary() {
+    let mut a = article();
+    assert!(describe(&mut a).contains("Page tab 1 offset 0\n"));
+    assert!(act(&mut a, "scroll down").contains("Scrolled"));
+    assert!((1..a.pane().height()).contains(&a.current.view.y));
+    assert!(act(&mut a, "scroll up").contains("Scrolled"));
+    assert_eq!(a.current.view.y, 0);
+    assert!(act(&mut a, "scroll up").contains("top"));
+    assert!(act(&mut a, "scroll bottom").contains("Scrolled"));
+    assert!(describe(&mut a).contains("offscreen"));
+    assert!(act(&mut a, "scroll down").contains("bottom"));
+    assert!(act(&mut a, "scroll top").contains("Scrolled"));
+    assert!(describe(&mut a).contains("Page tab 1 offset 0\n"));
+    assert!(act(&mut a, "scroll diagonal").contains("unavailable"));
+}
+
+#[test]
+fn a_label_must_name_one_visible_link_and_never_a_prefix() {
+    let mut a = app(site().page(
+        "https://example.org/labels",
+        "text/html",
+        "<a href=/a>More</a> <a href=/b>MORE</a> <a href=/a>Read <strong>Now</strong></a>
+        <a style='display:none' href=/b>Read Now</a>",
+    ));
+    typed(&mut a, "example.org/labels");
+    for action in ["label More", "label Read", "label Rea", "label Read Later"] {
+        assert!(act(&mut a, action).contains("unavailable"));
+        assert!(a.loading.is_none());
+    }
+    assert!(act(&mut a, "label read   now").contains("Navigation"));
+    settle(&mut a);
+    assert_eq!(a.address.text(), "https://example.org/a");
+}
+
+#[test]
+fn long_or_incompletely_enumerated_links_decline_label_navigation() {
+    let long = "b".repeat(90);
+    let html = format!("<a href=/a>{long}x</a>");
+    let mut a = app(site().page("https://example.org/many", "text/html", &html));
+    a.surface = Surface::new(2048, 1024, Scale::default()).unwrap();
+    typed(&mut a, "example.org/many");
+    assert!(describe(&mut a).contains(&long));
+    assert!(act(&mut a, &format!("label {long}")).contains("unavailable"));
+    let html = format!(
+        "<a href=/a>X</a> {}<a href=/b>X</a>",
+        "<a href=/a>a</a> ".repeat(23)
+    );
+    let mut a = app(site().page("https://example.org/many", "text/html", &html));
+    typed(&mut a, "example.org/many");
+    assert!(describe(&mut a).contains("[24]"));
+    assert!(act(&mut a, "label X").contains("unavailable"));
+    assert!(act(&mut a, "follow 1").contains("Navigation"));
+}
+
+#[test]
+fn a_short_coverage_budget_must_not_make_a_duplicate_label_unique() {
+    let html = format!(
+        "<a href=/a>More</a><p>{}</p><a href=/b>More</a><div style='position:relative'>{}</div>",
+        "text ".repeat(320),
+        "<div></div>".repeat(1100)
+    );
+    let mut a = app(site().page("https://example.org/limited", "text/html", &html));
+    a.surface = Surface::new(1600, 1000, Scale::default()).unwrap();
+    typed(&mut a, "example.org/limited");
+    let frame = describe(&mut a);
+    assert!(frame.contains("[1] More"), "{frame}");
+    assert!(!frame.contains("[2]"), "{frame}");
+    assert!(frame.len() < 4000);
+    assert!(act(&mut a, "label More").contains("unavailable"));
+}
+
+#[test]
+fn scrolling_a_dense_page_overlaps_even_when_the_description_fills() {
+    let mut html = String::from("<pre>");
+    for n in 0..300 {
+        html.push_str(&format!("row{n:03} {}\n", "a".repeat(130)));
+    }
+    let mut a = app(site().page("https://example.org/dense", "text/html", &html));
+    a.surface = Surface::new(1800, 1400, Scale::default()).unwrap();
+    typed(&mut a, "example.org/dense");
+    let before = describe(&mut a);
+    assert_eq!(before.len(), 4096);
+    let last = before.lines().rev().nth(1).unwrap();
+    assert!(last.starts_with("row"), "{last}");
+    assert!(act(&mut a, "scroll down").contains("Scrolled"));
+    let after = describe(&mut a);
+    assert!(after.contains(last), "missing {last:?} in {after}");
+    let mut frame = after;
+    for _ in 0..25 {
+        if frame.contains("Continuing after") {
+            let repainted = describe(&mut a);
+            assert_eq!(
+                frame.split_once('\n').unwrap().1,
+                repainted.split_once('\n').unwrap().1
+            );
+            frame = repainted;
+        }
+        if frame.contains("row299") {
+            key(&mut a, "C-t");
+            key(&mut a, "C-1");
+            relaid(&mut a);
+            assert!(!describe(&mut a).contains("Continuing after"));
+            return;
+        }
+        let serial = frame
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("Web view ")
+            .unwrap();
+        let answer = send(&mut a, &format!("\u{e000}{serial} scroll down"));
+        assert!(!answer.contains("Already"), "{answer}");
+        frame = describe(&mut a);
+    }
+    panic!("last line never became readable");
+}
+
+#[test]
+fn a_same_pane_fragment_navigation_restarts_the_visible_excerpt() {
+    let html = format!("<pre>{}</pre>", format!("{}\n", "a".repeat(120)).repeat(45));
+    let mut a = app(site().page("https://example.org/long", "text/html", &html));
+    a.surface = Surface::new(1800, 1400, Scale::default()).unwrap();
+    typed(&mut a, "example.org/long");
+    act(&mut a, "scroll bottom");
+    act(&mut a, "scroll down");
+    assert!(describe(&mut a).contains("Continuing after"));
+    let top = a.current.view.y;
+    a.go("https://example.org/long#missing");
+    assert_eq!(a.current.view.y, top);
+    assert!(!describe(&mut a).contains("Continuing after"));
+}
+
 fn article() -> App {
     let mut app = app(site().page(
         "https://example.org/story",
