@@ -230,6 +230,12 @@ pub trait PageHost: Host {
         false
     }
 
+    /// The same media inputs the stylesheet cascade sees this turn.
+    /// Availability is fixed at realm creation.
+    fn viewport(&self) -> Option<td_css::conditions::Environment> {
+        None
+    }
+
     /// Return the current viewport-relative border box and client sizes
     /// in CSS pixels. Charge scans to the binding and observe cancellation.
     fn geometry(

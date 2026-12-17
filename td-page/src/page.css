@@ -5,7 +5,9 @@
 html { color: #48453f; font-family: "td-body"; font-size: 16px }
 a:link { color: #7a4d74 }
 code, kbd, samp { background-color: #e1dbcf }
-[hidden] { display: none }
+dialog { display: block }
+[hidden], dialog:not([open]) { display: none }
+mark { color: black; background-color: yellow }
 hr {
   display: block; margin: 0.5em 0;
   border-top-width: 1px; border-top-style: solid; border-top-color: #b5ada0 }

@@ -586,6 +586,9 @@ impl crate::PageHost for Access<'_> {
     fn has_geometry(&self) -> bool {
         self.host.has_geometry()
     }
+    fn viewport(&self) -> Option<td_css::conditions::Environment> {
+        self.host.viewport()
+    }
     fn geometry(
         &mut self,
         view: crate::LayoutSource<'_>,

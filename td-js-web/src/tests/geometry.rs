@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Default)]
 struct Layout {
+    viewport: Option<td_css::conditions::Environment>,
     fractional: Option<f64>,
     style: Option<td_css::ComputedStyle>,
     versions: Vec<LayoutVersion>,
@@ -72,6 +73,9 @@ impl PageHost for Layout {
 
     fn has_geometry(&self) -> bool {
         true
+    }
+    fn viewport(&self) -> Option<td_css::conditions::Environment> {
+        self.viewport
     }
     fn geometry(
         &mut self,
@@ -494,4 +498,89 @@ fn stale_or_stopped_measurements_do_not_consume_edits() {
         Err(Termination::Cancelled)
     );
     assert!(!session.acknowledge_layout(current));
+}
+
+#[test]
+fn viewport_values_are_replaceable_without_changing_css() {
+    let mut h = Layout {
+        viewport: Some(td_css::conditions::Environment::default()),
+        ..Layout::default()
+    };
+    let (_storage, session) = with_storage(
+        &mut h,
+        r#"<script>
+        "use strict";
+        const desc=Object.getOwnPropertyDescriptor(window,"innerWidth");
+        if(desc.get.call(undefined)!==1280) throw 3;
+        try{desc.set.call({},5);throw 4}catch(e){if(!(e instanceof TypeError))throw e}
+        try{desc.get.call({});throw 5}catch(e){if(!(e instanceof TypeError))throw e}
+        desc.set.call(null,5);
+        Object.getOwnPropertyDescriptor(window,"innerHeight").set.call(undefined,10);
+        window.devicePixelRatio=7;
+        if(innerWidth!==5 || innerHeight!==10 || devicePixelRatio!==7) throw 1;
+        if(!matchMedia('(min-width: 1200px)').matches) throw 2;
+    </script>"#,
+    )
+    .unwrap();
+    assert_eq!(session.errors(), 0);
+}
+
+#[test]
+fn live_media_queries_are_bounded_and_release_the_last_observation() {
+    let mut h = Layout {
+        viewport: Some(td_css::conditions::Environment::default()),
+        ..Layout::default()
+    };
+    let (mut storage,mut session) = with_storage(&mut h, r#"<p id=out>.</p><script>
+        if(innerWidth!==1280 || innerHeight!==720 || devicePixelRatio!==1) throw 1;
+        if(!matchMedia('screen and (orientation: landscape)').matches || matchMedia('print').matches)throw 2;
+        let reads=0;
+        const manual=new MediaQueryListEvent("change",{get media(){reads++;return "screen"}});
+        if(manual.media!=="screen"||reads!==1||manual.matches||manual.isTrusted) throw 9;
+        const out=document.getElementById('out'), q=matchMedia('(max-width: 700px)');
+        if(q.matches || !(q instanceof MediaQueryList) || !(q instanceof EventTarget)) throw 3;
+        const log=[];
+        function update(e){
+            if(!q.matches || e.media!==q.media || !e.matches || !(e instanceof MediaQueryListEvent))throw 4;
+            log.push('change');
+            q.removeListener(update);
+            out.textContent=log.join();
+        }
+        q.addListener(update);
+        q.addEventListener('change',update);
+        q.onchange=()=>{throw 5};q.onchange=null;
+        const lists=[];
+        function dummy(){}
+        for(let i=0;i<63;i++){
+            const list=matchMedia('screen');
+            list.addListener(dummy);
+            lists.push(list);
+        }
+        try{matchMedia('print').addListener(dummy);throw 6}catch(e){if(!(e instanceof RangeError))throw e}
+        for(const list of lists) list.removeEventListener('change',dummy);
+        try{matchMedia('x'.repeat(4097));throw 7}catch(e){if(!(e instanceof RangeError))throw e}
+        const later=matchMedia('(max-width: 650px)');
+        q.removeListener(update);
+        later.addEventListener('change',()=>{
+            log.push('later');
+            out.textContent=log.join();
+        },{once:true});
+        q.addListener(update);
+        onresize=()=>{log.push('resize');onresize=null};
+        const r=new ResizeObserver(()=>{throw 8});
+        r.observe(out);
+        r.disconnect();
+    </script>"#).unwrap();
+    assert_eq!(session.errors(), 0);
+    assert_eq!(session.observations(), Some(true));
+    session.run_observers(&mut storage, &mut h).unwrap();
+    assert_eq!(session.observations(), Some(false));
+    h.viewport.as_mut().unwrap().width = 600.;
+    session.run_observers(&mut storage, &mut h).unwrap();
+    assert_eq!(session.errors(), 0);
+    assert_eq!(session.observations(), None);
+    assert!(session.dirty());
+    assert!(h.versions.is_empty());
+    let doc = session.snapshot(&Budget::new(2 << 20).unwrap()).unwrap();
+    assert_eq!(first(&doc, by_id(&doc, "out")), "resize,change,later");
 }

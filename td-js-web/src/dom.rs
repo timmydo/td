@@ -663,6 +663,37 @@ impl Host for Environment<'_> {
         if is(b"hasGeometry") {
             return Ok(Reply::Bool(self.host.has_geometry()));
         }
+        if is(b"hasViewport") {
+            return Ok(Reply::Bool(self.host.viewport().is_some()));
+        }
+        if is(b"viewport") || is(b"matchMedia") {
+            use td_css::conditions::{media_matches_with_budget, MAX_MEDIA_BYTES};
+            let view = self
+                .host
+                .viewport()
+                .ok_or(BindingError::Type("Viewport unavailable"))?;
+            if is(b"viewport") {
+                return Ok(Reply::Number(match call.number(1)? {
+                    0.0 => view.width,
+                    1.0 => view.height,
+                    2.0 => view.resolution_dppx,
+                    _ => return Err(Termination::Fault(Fault::Corrupt).into()),
+                }));
+            }
+            if !bounded_string(self.host, &mut dom.scratch, call.text(1)?, MAX_MEDIA_BYTES)? {
+                return Err(BindingError::Range("Media query too long"));
+            }
+            call.charge(64 + dom.scratch.len() as u32 * 16);
+            let matches = media_matches_with_budget(&dom.scratch, &view, dom.tree.budget());
+            dom.scratch.clear();
+            dom.trim();
+            check(self.host)?;
+            return Ok(Reply::Bool(match matches {
+                Ok(result) => result,
+                Err(td_css::Error::Memory(e)) => return Err(Termination::from(e).into()),
+                Err(_) => false,
+            }));
+        }
         if is(b"publicField") {
             let node = dom.resolve(call.number(1)?)?;
             return Ok(Reply::Bool(dom.controls.read(node).is_some()));

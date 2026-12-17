@@ -34,6 +34,7 @@ pub(super) enum Action {
 
 #[derive(Clone, Copy)]
 pub(super) enum Position {
+    Before,
     Start,
     End,
     Replace,
@@ -68,6 +69,7 @@ impl Action {
             (b"newShadow", CreateShadow),
             (b"insert", Insert),
             (b"remove", Remove),
+            (b"textBefore", Contents(Position::Before)),
             (b"prepend", Contents(Position::Start)),
             (b"append", Contents(Position::End)),
             (b"replace", Contents(Position::Replace)),
@@ -668,6 +670,10 @@ impl Dom {
             match position {
                 Position::Replace => self.tree.replace_children(parent, Some(node), fuel),
                 Position::End => self.tree.append_child(parent, node, fuel),
+                Position::Before => {
+                    let before = self.resolve(call.number(4)?)?;
+                    self.tree.insert_before(parent, node, Some(before), fuel)
+                }
                 Position::Start => {
                     // Building the fragment may already have moved the first child.
                     let first = self.tree.node(parent).and_then(Node::first_child);

@@ -357,6 +357,10 @@ impl PageHost for Clock<'_> {
         self.layout.is_some()
     }
 
+    fn viewport(&self) -> Option<td_css::conditions::Environment> {
+        self.layout.as_ref().map(|layout| layout.want.environment())
+    }
+
     fn geometry(
         &mut self,
         view: LayoutSource<'_>,

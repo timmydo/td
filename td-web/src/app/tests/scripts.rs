@@ -52,6 +52,7 @@ fn script_builds_an_inline_svg_without_fetching_foreign_content() {
     assert_eq!(table.urls(), [HERE]);
 }
 
+mod compatibility;
 mod computed;
 mod controls;
 mod geometry;

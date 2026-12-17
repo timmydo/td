@@ -1015,6 +1015,20 @@ handlers or change resource and navigation targets this way.
 Writes and toggles check the DOM Standard's
 [attribute name syntax](https://dom.spec.whatwg.org/#valid-attribute-local-name).
 
+HTMLElement reflects title, lang, dir and hidden through these same
+edits. Read dir as a lower-case known direction or an empty string.
+The hidden getter reports false, true or `until-found`. That state
+stays hidden during page searches. Element also reflects role and
+the ariaLabel, ariaLive, ariaExpanded, ariaPressed, ariaHidden,
+ariaSelected, ariaDisabled, ariaChecked, ariaCurrent and ariaBusy
+strings. Null removes these nullable attributes.
+
+Element.insertAdjacentElement moves an existing element with the
+same tree and observation rules as insertBefore. insertAdjacentText
+creates a literal text node. As for insertAdjacentHTML, accept the
+four positions case-insensitively. An outside insertion with no
+parent does nothing and insertAdjacentElement then returns null.
+
 Each Element has a stable live style object. Its
 [CSSStyleDeclaration](https://www.w3.org/TR/cssom-1/#the-cssstyledeclaration-interface)
 subset exposes cssText, length, indexed names, item, getPropertyValue,
@@ -1587,6 +1601,25 @@ records, including control and bitmap changes. A mismatch leaves
 all changes available for a normal snapshot.
 
 ### Layout observers
+
+A geometry host can additionally supply the current stylesheet media
+environment through `PageHost::viewport`. Read rounded CSS pixels from
+`innerWidth` and `innerHeight`, and effective resolution in device pixels
+per CSS pixel from `devicePixelRatio`. These properties can be shadowed
+by assignment without changing CSS. Queries do not force layout.
+`matchMedia` uses td-css's media list evaluator and the page budget.
+Input over 4096 UTF-8 bytes throws RangeError. Unsupported queries
+do not match. Each call returns a new MediaQueryList EventTarget
+with the original query text in media and a live matches getter.
+
+Up to 64 lists can have change listeners at once. addListener and
+removeListener are aliases for ordinary change listeners. Removing the
+last listener, including onchange and once registrations, releases
+that list's observation. On each observation task, sample these lists,
+deliver a window resize event for a changed viewport size, then deliver
+a MediaQueryListEvent for each changed result in list creation order.
+The geometry observers sample after these events. All observers and
+resize listeners share the same host wakeup.
 
 Geometry hosts supply `ResizeObserver` and `IntersectionObserver`.
 The session holds up to 256 active observer-target pairs. Each pair

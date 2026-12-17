@@ -253,12 +253,14 @@
         }
     }.cancelAnimationFrame;
 
+    let interest;
     function remove(s, entry) {
         if (entry.previous) entry.previous.next = entry.next;
         else s.head = entry.next;
         if (entry.next) entry.next.previous = entry.previous;
         else s.tail = entry.previous;
         entry.removed = true;
+        if(interest) interest(s,entry.type,false);
     }
     function listen(object, type, callback, options, add) {
         const s = state(object);
@@ -280,6 +282,7 @@
         appendListener(s,type,callback,capture,once,passive,false);
     }
     function appendListener(s,type,callback,capture,once,passive,handler) {
+        if(interest) interest(s,type,true);
         const entry = {type, callback, capture, once, passive, handler, previous:s.tail, next:null, removed:false};
         if (s.tail) s.tail.next=entry;
         else s.head=entry;
@@ -1049,6 +1052,24 @@
         };
         define(window,"getComputedStyle",{value:methods.getComputedStyle,enumerable:true,writable:true,configurable:true});
     }
+    function adjacentPosition(key) {
+        const where=key.length<=11 ? apply(lower,key,[]) : "";
+        if(where!=="beforebegin" && where!=="afterbegin" &&
+           where!=="beforeend" && where!=="afterend") throw new Invalid("Invalid position");
+        return where;
+    }
+    function adjacent(id,key,element,text) {
+        const where=adjacentPosition(key);
+        const inside=where==="afterbegin" || where==="beforeend";
+        const parent=inside?id:native("parent",id);
+        if(parent===null) return false;
+        const before=where==="beforebegin"?id:where==="afterbegin"?native("firstChild",id,0):
+                     where==="afterend"?native("next",id,0):null;
+        if(element!==null) edit("insert",parent,element,before===null?-1:before);
+        else if(before===null) edit("append",parent,1,text);
+        else edit("textBefore",parent,1,text,before);
+        return true;
+    }
     class Element extends ParentNode {
         get shadowRoot(){receiver(this);return apply(weakGet,shadowRoots,[this])??null;}
         attachShadow(options) {
@@ -1073,10 +1094,15 @@
         insertAdjacentHTML(position,markup) {
             const id=elementId(this,arguments.length,2);
             const key=string(position), text=string(markup);
-            const where=key.length<=11 ? apply(lower,key,[]) : "";
-            if(where!=="beforebegin" && where!=="afterbegin" &&
-               where!=="beforeend" && where!=="afterend") throw new Invalid("Invalid position");
-            edit("setHTML",id,where,text);
+            edit("setHTML",id,adjacentPosition(key),text);
+        }
+        insertAdjacentText(position,text) {
+            const id=elementId(this,arguments.length,2);
+            adjacent(id,string(position),null,string(text));
+        }
+        insertAdjacentElement(position,element) {
+            const id=elementId(this,arguments.length,2);
+            return adjacent(id,string(position),receiver(element),null)?element:null;
         }
         get dataset() {return dataset(this);}
         getAttributeNames() {return nullArray(attributeNames(receiver(this),false),proto);}
@@ -1119,8 +1145,27 @@
             return s.tokens;
         }
     }
+    for(const [key,name] of [
+        ["role","role"],["ariaLabel","aria-label"],["ariaLive","aria-live"],
+        ["ariaExpanded","aria-expanded"],["ariaPressed","aria-pressed"],
+        ["ariaHidden","aria-hidden"],["ariaSelected","aria-selected"],
+        ["ariaDisabled","aria-disabled"],["ariaChecked","aria-checked"],
+        ["ariaCurrent","aria-current"],["ariaBusy","aria-busy"]
+    ]) define(Element.prototype,key,{
+        enumerable:true,configurable:true,
+        get(){return native("getAttribute",receiver(this),name);},
+        set(value){
+            const id=receiver(this);
+            if(value==null) edit("removeAttribute",id,name);
+            else edit("setAttribute",id,name,string(value));
+        }
+    });
     const boxes=new WeakTable();
-    let observe;
+    let observe, geometryCount=0, mediaCount=0, resizeCount=0;
+    function watch(count) {
+        geometryCount=count;
+        native("observeGeometry",geometryCount+mediaCount+resizeCount);
+    }
     if(native("hasGeometry")) {
         const round=Math.round, min=Math.min, max=Math.max;
         function box(target,mutable=false) {
@@ -1169,7 +1214,7 @@
         }
         define(window,"DOMRectReadOnly",{value:DOMRectReadOnly,writable:true,configurable:true});
         define(window,"DOMRect",{value:DOMRect,writable:true,configurable:true});
-        observe=installGeometry(native,receiver,DOMRectReadOnly,constant);
+        observe=installGeometry(native,receiver,DOMRectReadOnly,constant,watch);
 
         // Read all primitive fields before any page code can run.
         const field=i=>native("geometryField",i);
@@ -1349,7 +1394,37 @@
         }
         flushCustom(list);
     }
+    function htmlId(node) {
+        const id=receiver(node);
+        if(native("namespaceURI",id)!==htmlURI) throw new BadReceiver("Expected HTML element");
+        return id;
+    }
     class HTMLElement extends Element {
+        get hidden() {
+            const value=native("getAttribute",htmlId(this),"hidden");
+            if(value===null) return false;
+            return value.length===11 && apply(lower,value,[])==="until-found"?"until-found":true;
+        }
+        set hidden(value) {
+            const id=htmlId(this);
+            if(value!=null && typeof value!=="boolean" && typeof value!=="number") value=string(value);
+            if(!value) edit("removeAttribute",id,"hidden");
+            else {
+                const until=typeof value==="string" && value.length===11 && apply(lower,value,[])==="until-found";
+                edit("setAttribute",id,"hidden",until?"until-found":"");
+            }
+        }
+        get title() {return native("getAttribute",htmlId(this),"title")??"";}
+        set title(value) {edit("setAttribute",htmlId(this),"title",string(value));}
+        get lang() {return native("getAttribute",htmlId(this),"lang")??"";}
+        set lang(value) {edit("setAttribute",htmlId(this),"lang",string(value));}
+        get dir() {
+            const text=native("getAttribute",htmlId(this),"dir");
+            if(!text || text.length>4) return "";
+            const value=apply(lower,text,[]);
+            return value==="auto" || value==="rtl" || value==="ltr" ? value : "";
+        }
+        set dir(value) {edit("setAttribute",htmlId(this),"dir",string(value));}
         constructor() {
             const def=apply(get,byConstructor,[new.target]);
             if(!def) throw new BadReceiver("Illegal constructor");
@@ -2111,6 +2186,98 @@
                 }
             }
         });
+    }
+    if(observe && native("hasViewport")) {
+        const viewport=i=>native("viewport",i), round=Math.round, Limit=RangeError;
+        for(const [name,index] of [["innerWidth",0],["innerHeight",1],["devicePixelRatio",2]])
+            define(window,name,{configurable:true,enumerable:true,get(){
+                if((this??window)!==window) throw new BadReceiver("Illegal invocation");
+                return index===2?viewport(index):round(viewport(index));
+            },set(value){
+                if((this??window)!==window) throw new BadReceiver("Illegal invocation");
+                define(window,name,{__proto__:null,value,writable:true,configurable:true,enumerable:true});
+            }});
+        const active=new KeySet(), add=KeySet.prototype.add, drop=KeySet.prototype.delete;
+        const globalState=state(window), sampleGeometry=observe;
+        let width=0,height=0,nextMedia=0;
+        class MediaQueryList {
+            constructor(){throw new BadReceiver("Illegal constructor");}
+            get media(){return state(this,MediaQueryList).owner.query;}
+            get matches(){return native("matchMedia",state(this,MediaQueryList).owner.query);}
+            addListener(fn){
+                state(this,MediaQueryList);
+                listen(this,"change",fn,false,true);
+            }
+            removeListener(fn){
+                state(this,MediaQueryList);
+                listen(this,"change",fn,false,false);
+            }
+        }
+        class MediaQueryListEvent {
+            constructor(type,init=undefined) {
+                initEvent(this,arguments,false);
+                const media=init?.media;
+                constant(this,"media",media===undefined?"":string(media));
+                constant(this,"matches",!!init?.matches);
+            }
+        }
+        setPrototype(MediaQueryList.prototype,EventTarget.prototype);
+        setPrototype(MediaQueryList,EventTarget);
+        setPrototype(MediaQueryListEvent.prototype,Event.prototype);
+        setPrototype(MediaQueryListEvent,Event);
+        handlerProperty(MediaQueryList.prototype,MediaQueryList,"change");
+        handlerProperty(window,EventTarget,"resize");
+        for(const type of [MediaQueryList,MediaQueryListEvent])
+            define(window,type.name,{value:type,configurable:true,writable:true});
+        window.matchMedia={matchMedia(value){
+            if(!arguments.length) throw new BadReceiver("Expected a media query");
+            const query=string(value), list=create(MediaQueryList.prototype);
+            const last=native("matchMedia",query);
+            register(list,null,MediaQueryList,false,{__proto__:null,list,query,last,count:0,index:nextMedia++});
+            return list;
+        }}.matchMedia;
+        // Keep a strong root only while change listeners are attached.
+        interest=(s,type,on)=>{
+            if(s===globalState && type==="resize") {
+                if(on && !resizeCount) {width=viewport(0);height=viewport(1);}
+                resizeCount+=on?1:-1;
+            } else if(s.kind===MediaQueryList && type==="change") {
+                const q=s.owner;
+                if(on) {
+                    if(!q.count) {
+                        if(mediaCount>=64) throw new Limit("Too many observed media queries");
+                        q.last=native("matchMedia",q.query);
+                        apply(add,active,[q]);
+                        mediaCount++;
+                    }
+                    q.count++;
+                } else if(!--q.count) {
+                    apply(drop,active,[q]);
+                    mediaCount--;
+                }
+            } else return;
+            watch(geometryCount);
+        };
+        observe=()=>{
+            const batch=nullArray([],null);
+            apply(forKeys,active,[q=>{
+                const result=native("matchMedia",q.query);
+                if(result!==q.last) {
+                    q.last=result;
+                    batch[batch.length]={__proto__:null,list:q.list,media:q.query,matches:result,index:q.index};
+                }
+            }]);
+            if(resizeCount && (width!==viewport(0) || height!==viewport(1))) {
+                width=viewport(0);height=viewport(1);
+                dispatch(window,new Event("resize"),true);
+            }
+            if(batch.length>1) apply(sortObservers,batch,[(a,b)=>a.index-b.index]);
+            for(let i=0;i<batch.length;i++){
+                const item=batch[i];
+                dispatch(item.list,new MediaQueryListEvent("change",item),true);
+            }
+            sampleGeometry();
+        };
     }
     for(const kind of ["click","keydown","keyup","input","change","load","error","submit","invalid"]) {
         handlerProperty(window,EventTarget,kind);

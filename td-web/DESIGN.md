@@ -2433,6 +2433,11 @@ pipeline steps and during box scans. A refused measurement terminates the
 task without trying fallbacks. It cannot consume pending edits or
 change the window during the task.
 
+The window dimensions, device pixel ratio and matchMedia results
+come from the current layout request's media environment including
+zoom. They require no forced layout. Resize and media query listeners
+use the same observation tasks as box observers.
+
 Layout observations (td-js-web/DESIGN.md, "Layout observers") run
 on the render thread after registration and on publication, host
 relayout or a change to the current scroll or viewport. The window
@@ -3314,7 +3319,8 @@ A page's sheets, in cascade order:
    origin after it: td's look and what `HTML_UA_CSS` lacks. The root's
    ink is `INK`, links are `ACCENT`, `code`, `kbd` and `samp` lie on
    `CHROME`; the root's family is `"td-body"` (below, "Faces") at 16
-   px, td-ui's `SIZE`; `[hidden]` is not displayed and `hr` is a block
+   px, td-ui's `SIZE`. Hide `[hidden]` and closed dialogs. Open dialogs
+   are blocks in flow and `mark` uses black on yellow. `hr` is a block
    with a rule; a `plaintext` element (a text page's, below, "Cuts") is
    a block in monospace, `white-space: pre-wrap`. `PAPER` is the
    canvas's default, not the root's background, so a body's background

@@ -152,3 +152,86 @@ fn svg_attribute_case_and_namespaces() {
     "#,
     );
 }
+
+#[test]
+fn reflected_html_and_aria_attributes_are_live_and_use_the_mutation_path() {
+    let mut p = page(
+        "<div title='old' hidden=UNTIL-FOUND lang=en dir=RTL></div><svg></svg>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const x=document.querySelector('div');
+        if (x.title!=='old'||x.lang!=='en'||x.dir!=='rtl'||x.hidden!=='until-found') throw 1;
+        const mo=new MutationObserver(()=>{});
+        mo.observe(x,{attributes:true});
+        x.hidden=false;
+        x.title=42;
+        x.lang='fr';
+        x.dir='weird';
+        x.ariaLabel='Read';
+        x.role='button';
+        if(x.hasAttribute('hidden')||x.dir!==''||x.lang!=='fr'||
+           x.getAttribute('title')!=='42'||x.ariaLabel!=='Read'||x.getAttribute('role')!=='button')throw 2;
+        if(mo.takeRecords().map(r=>r.attributeName).join()!=='hidden,title,lang,dir,aria-label,role')throw 3;
+        x.setAttribute('aria-label','Open');
+        if(x.ariaLabel!=='Open')throw 4;
+        x.ariaLabel=null;
+        if(x.ariaLabel!==null||x.hasAttribute('aria-label'))throw 5;
+        x.hidden='uNTiL-FouNd';
+        if(x.getAttribute('hidden')!=='until-found')throw 6;
+        x.hidden={toString(){return 'UNTIL-FOUND'}};
+        if(x.hidden!=='until-found')throw 9;
+        x.hidden=undefined;
+        if(x.hidden!==false)throw 10;
+        try {x.hidden=Symbol();throw 11} catch(e) {if(!(e instanceof TypeError))throw e}
+        x.hidden='false';
+        if(x.hidden!==true||x.getAttribute('hidden')!=='')throw 7;
+        try {Object.getOwnPropertyDescriptor(HTMLElement.prototype,'lang').get.call(document.querySelector('svg'));throw 8}
+        catch(e){if(!(e instanceof TypeError)) throw e}
+    "#,
+    );
+}
+
+#[test]
+fn rejected_adjacent_text_does_not_keep_unpublished_nodes() {
+    let mut p = page("<p></p>", true);
+    let initial = p.dom.tree.live_nodes();
+    run(
+        &mut p,
+        r#"
+        for(let i=0;i<20;i++) {
+            try {
+                document.documentElement.insertAdjacentText(i%2 ? "afterend" : "beforebegin","bad");
+                throw 1;
+            }
+            catch(e) {if(!(e instanceof TypeError)) throw e}
+        }
+    "#,
+    );
+    assert_eq!(p.dom.tree.live_nodes(), initial);
+}
+
+#[test]
+fn adjacent_insertions_keep_identity_and_use_literal_text() {
+    let mut p = page("<div><span>x</span>z</div>", true);
+    run(
+        &mut p,
+        r#"
+        const box=document.querySelector('div'), x=box.firstChild;
+        const y=document.createElement('em');
+        if(y.insertAdjacentElement('afterend',x)!==null||x.parentNode!==box)throw 1;
+        y.insertAdjacentText('beforeend','<y>');
+        if(x.insertAdjacentElement('AFTEREND',y)!==y || x.nextSibling!==y || y.childElementCount!==0)throw 2;
+        x.insertAdjacentText('beforebegin','before');
+        x.insertAdjacentText('afterbegin','left');
+        x.insertAdjacentText('beforeend','right');
+        if(box.textContent!=='beforeleftxright<y>z')throw 3;
+        try{x.insertAdjacentElement('beforeend',box);throw 4}catch(e){if(!(e instanceof TypeError))throw e}
+        try{x.insertAdjacentText('bad','fail');throw 5}catch(e){if(!(e instanceof SyntaxError))throw e}
+        try{x.insertAdjacentElement('afterbegin',box.lastChild);throw 6}catch(e){if(!(e instanceof TypeError))throw e}
+        if(x.insertAdjacentElement('beforebegin',y)!==y || x.previousSibling!==y)throw 7;
+    "#,
+    );
+}

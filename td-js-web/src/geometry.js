@@ -1,5 +1,5 @@
 // Installed before page code, only when the host supplies layout.
-((native,receiver,Rect,constant)=>{
+((native,receiver,Rect,constant,watch)=>{
     "use strict";
     const apply=Reflect.apply, define=Object.defineProperty, create=Object.create,
         proto=Array.prototype, setPrototype=Object.setPrototypeOf, freeze=Object.freeze,
@@ -32,13 +32,13 @@
             if(!s.count++) apply(put,active,[s,s]);
         }
         apply(put,s.items,[target,{id,target,box,width:0,height:0,index:-1,hit:false,sample:null}]);
-        native("observeGeometry",targets);
+        watch(targets);
     }
     function drop(s,target){
         receiver(target);
         if(apply(remove,s.items,[target])){
             if(!--s.count) apply(remove,active,[s]);
-            native("observeGeometry",--targets);
+            watch(--targets);
         }
     }
     function disconnect(s){
@@ -47,7 +47,7 @@
         s.count=0;
         apply(clear,s.items,[]);
         apply(remove,active,[s]);
-        native("observeGeometry",targets);
+        watch(targets);
     }
     function take(s){
         const entries=s.entries;
