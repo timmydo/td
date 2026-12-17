@@ -14,6 +14,71 @@ use td_gpu::scene::{Layer, Scene, Step};
 #[cfg(test)]
 use td_gpu::{Blit, Target};
 
+/// Cumulative work on one output. Taking two snapshots needs no reset
+/// and does not compete with another observer.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Stats {
+    pub disabled: bool,
+    pub gpu_flips: u64,
+    pub cpu_flips: u64,
+    pub submitted: u64,
+    pub queued: u64,
+    pub fallback: u64,
+    pub late: u64,
+    pub busy: u64,
+    pub upload_bytes: u64,
+    pub dmabuf_layers: u64,
+    pub upload_us: u64,
+    pub submit_us: u64,
+    pub wait_us: u64,
+    pub helper_jobs: u64,
+    pub helper_us: u64,
+    pub lock_us: u64,
+    pub landed: u64,
+    pub read_bytes: u64,
+    pub read_us: u64,
+}
+
+impl Stats {
+    pub fn fields(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        [
+            ("disabled", u64::from(self.disabled)),
+            ("gpu_flips", self.gpu_flips),
+            ("cpu_flips", self.cpu_flips),
+            ("submitted", self.submitted),
+            ("queued", self.queued),
+            ("fallback", self.fallback),
+            ("late", self.late),
+            ("busy", self.busy),
+            ("upload_bytes", self.upload_bytes),
+            ("dmabuf_layers", self.dmabuf_layers),
+            ("upload_us", self.upload_us),
+            ("submit_us", self.submit_us),
+            ("wait_us", self.wait_us),
+            ("helper_jobs", self.helper_jobs),
+            ("helper_us", self.helper_us),
+            ("lock_us", self.lock_us),
+            ("landed", self.landed),
+            ("read_bytes", self.read_bytes),
+            ("read_us", self.read_us),
+        ]
+        .into_iter()
+    }
+}
+
+impl std::fmt::Display for Stats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (name, value) in self.fields() {
+            writeln!(f, "{name}={value}")?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn add_time(total: &mut u64, duration: std::time::Duration) {
+    *total = total.saturating_add(u64::try_from(duration.as_micros()).unwrap_or(u64::MAX));
+}
+
 /// Keep one per pair of private slots. Recreate on a mode change.
 pub struct Repairs {
     width: u16,
@@ -451,7 +516,7 @@ impl<'a> Batch<'a> {
         }
     }
 
-    pub fn stage(&mut self, layer: crate::scene::ClientRect<'_>) -> Option<()> {
+    pub fn stage(&mut self, layer: crate::scene::ClientRect<'_>, stats: &mut Stats) -> Option<()> {
         use crate::buffer::Opacity;
         use td_gpu::{scene::Step, Blit, Chip, Target};
         let (x, y) = layer.destination;
@@ -478,6 +543,7 @@ impl<'a> Batch<'a> {
         let pixels = surface.linear_bytes()?.get(first..)?;
         let staged = self.arena.get_mut(self.used..end)?;
         let src_stride = surface.width().checked_mul(4)?;
+        let started = std::time::Instant::now();
         if src_stride == row {
             staged.copy_from_slice(pixels.get(..size)?);
         } else {
@@ -485,6 +551,11 @@ impl<'a> Batch<'a> {
                 let start = i.checked_mul(src_stride)?;
                 dst.copy_from_slice(pixels.get(start..start.checked_add(row)?)?);
             }
+        }
+        add_time(&mut stats.upload_us, started.elapsed());
+        stats.upload_bytes = stats.upload_bytes.saturating_add(size as u64);
+        if surface.is_dmabuf() {
+            stats.dmabuf_layers = stats.dmabuf_layers.saturating_add(1);
         }
         let width = u16::try_from(w).ok()?;
         let height = u16::try_from(h).ok()?;
@@ -576,21 +647,30 @@ mod tests {
             size: (2, 2),
         };
         let mut batch = Batch::new(&mut arena, output);
+        let mut stats = Stats::default();
         assert!(batch
-            .stage(ClientRect {
-                source: (usize::MAX, 0),
-                ..layer(&opaque)
-            })
+            .stage(
+                ClientRect {
+                    source: (usize::MAX, 0),
+                    ..layer(&opaque)
+                },
+                &mut stats
+            )
             .is_none());
         assert!(batch
-            .stage(ClientRect {
-                destination: (11, 1),
-                ..layer(&opaque)
-            })
+            .stage(
+                ClientRect {
+                    destination: (11, 1),
+                    ..layer(&opaque)
+                },
+                &mut stats
+            )
             .is_none());
-        batch.stage(layer(&opaque)).unwrap();
-        batch.stage(layer(&alpha)).unwrap();
-        assert!(batch.stage(layer(&alpha)).is_none());
+        batch.stage(layer(&opaque), &mut stats).unwrap();
+        batch.stage(layer(&alpha), &mut stats).unwrap();
+        assert!(batch.stage(layer(&alpha), &mut stats).is_none());
+        assert_eq!(stats.upload_bytes, 32);
+        assert_eq!(stats.dmabuf_layers, 0);
         let bytes = batch.encode().unwrap() as usize;
         let dst = Target {
             base: first + 336,

@@ -2274,7 +2274,7 @@ struct Live<M> {
     repairs: crate::gpu::Repairs,
     late: Option<td_gpu::frames::Job>,
     target: (usize, usize, usize),
-    started: bool,
+    stats: crate::gpu::Stats,
     disabled: bool,
 }
 
@@ -2285,13 +2285,15 @@ impl<M: ScanoutMemory> Live<M> {
         }
         match buffer {
             Primary::Compute(job) if self.frames.flipped(job) => {
-                if event && !self.started {
-                    self.started = true;
+                if event && self.stats.gpu_flips == 0 {
                     eprintln!(
                         "TD-GPU-LIVE Gfx1103 flip=ok fb={} fence={}",
                         self.pair.fb_id(job.slot()),
                         job.fence()
                     );
+                }
+                if event {
+                    self.stats.gpu_flips = self.stats.gpu_flips.saturating_add(1);
                 }
                 Ok(())
             }
@@ -2353,7 +2355,7 @@ impl Live<ScanoutBuffer> {
                 usize::from(display.height),
                 display.stride,
             ),
-            started: false,
+            stats: crate::gpu::Stats::default(),
             disabled: false,
         }))
     }
@@ -2364,6 +2366,7 @@ impl<M: ScanoutMemory> Live<M> {
         if !self.disabled {
             eprintln!("TD-GPU-LIVE disabled {reason}");
             self.disabled = true;
+            self.stats.disabled = true;
         }
         let _ = self.frames.disable();
         self.repairs.invalidate_all();
@@ -2395,7 +2398,10 @@ impl<M: ScanoutMemory> Live<M> {
             let poll = self.arena.poll_job(self.ctx, job);
             match self.frames.poll(job, poll, true, |_| Err(Failure::Refused)) {
                 Action::Retired => self.late = None,
-                Action::Late => return None,
+                Action::Late => {
+                    self.stats.busy = self.stats.busy.saturating_add(1);
+                    return None;
+                }
                 _ => {
                     self.disable("late fence");
                     return None;
@@ -2424,13 +2430,16 @@ impl<M: ScanoutMemory> Live<M> {
                 };
                 let mut batch = crate::gpu::Batch::new(self.arena.bytes_mut(), dst);
                 foreground = scene.stage_clients(output.bytes_mut(), target, area, &mut |layer| {
-                    batch.stage(layer).is_some()
+                    batch.stage(layer, &mut self.stats).is_some()
                 });
                 if foreground.is_none() {
                     return Err(Failure::Refused);
                 }
                 let bytes = batch.encode().ok_or(Failure::Refused)?;
-                self.arena.submit_to(ctx, output, bytes)
+                let start = Instant::now();
+                let fence = self.arena.submit_to(ctx, output, bytes);
+                crate::gpu::add_time(&mut self.stats.submit_us, start.elapsed());
+                fence
             };
             self.repairs
                 .submit(slot, draw)
@@ -2447,10 +2456,18 @@ impl<M: ScanoutMemory> Live<M> {
         // Poll only our own private work. A late job can never flip, and
         // neither its output nor the upload area is touched until retirement.
         let start = Instant::now();
+        self.stats.submitted = self.stats.submitted.saturating_add(1);
         let mut queued = None;
         loop {
             let poll = self.arena.poll_job(self.ctx, job);
-            let missed = start.elapsed() >= Duration::from_millis(4);
+            let elapsed = start.elapsed();
+            let missed = elapsed >= Duration::from_millis(4);
+            if missed || poll != Poll::Busy {
+                crate::gpu::add_time(&mut self.stats.wait_us, elapsed);
+                if missed && matches!(poll, Poll::Busy | Poll::Signalled) {
+                    self.stats.late = self.stats.late.saturating_add(1);
+                }
+            }
             let action = self.frames.poll(job, poll, missed, |slot| {
                 let output = match slot {
                     ComputeSlot::First => &mut self.pair.first,
@@ -2772,6 +2789,10 @@ fn refuses_the_plane(failure: sys::DrmFailure) -> bool {
 }
 
 impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for SwapChain<C, M> {
+    fn gpu_stats(&mut self) -> Option<&mut crate::gpu::Stats> {
+        Some(&mut self.live.as_mut()?.stats)
+    }
+
     fn paint(&mut self, scene: &crate::scene::Scene, damage: Damage) -> Result<Submission, String> {
         if let Some(id) = self.try_live(scene, damage)? {
             return Ok(Submission::Queued(id));
@@ -2995,7 +3016,13 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
                 self.shown = false;
             }
             _ => {
-                self.front = queued.buffer.cpu()?;
+                let index = queued.buffer.cpu()?;
+                if index != self.front {
+                    if let Some(stats) = self.gpu_stats() {
+                        stats.cpu_flips = stats.cpu_flips.saturating_add(1);
+                    }
+                }
+                self.front = index;
                 self.shown = self.buffers.get(self.front).is_some_and(|slot| !slot.stale);
                 self.cpu_visible();
             }
@@ -3240,6 +3267,11 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
                 }
             }
         });
+        if result.is_some() {
+            live.stats.queued = live.stats.queued.saturating_add(1);
+        } else {
+            live.stats.fallback = live.stats.fallback.saturating_add(1);
+        }
         self.live = Some(live);
         if let Some((frame, cursor)) = uncertain {
             // Only a public scene could have submitted. Reserve its CPU
@@ -3980,7 +4012,7 @@ pub(crate) mod testing {
             repairs: crate::gpu::Repairs::new(160, 160),
             late: None,
             target: (160, 160, 640),
-            started: false,
+            stats: crate::gpu::Stats::default(),
             disabled: false,
         });
         (chain, log)
@@ -5689,7 +5721,7 @@ mod tests {
         assert!(matches!(chain.queued.unwrap().buffer, Primary::Compute(_)));
         assert!(chain.completed().is_none());
         chain.recover_stalled_frame(first).unwrap();
-        assert!(!chain.live.as_ref().unwrap().started);
+        assert_eq!(chain.gpu_stats().unwrap().gpu_flips, 0);
         assert!(chain.completed().is_some());
         let image = cursor(&[1; 16], 2, false, (0, 0));
         chain.show_cursor(image, (9, 8)).unwrap();
@@ -5710,7 +5742,10 @@ mod tests {
         );
         assert!(chain.frame_presented(motion).is_err());
         chain.frame_presented(next).unwrap();
-        assert!(chain.live.as_ref().unwrap().started);
+        let stats = chain.gpu_stats().unwrap();
+        assert_eq!((stats.submitted, stats.queued, stats.gpu_flips), (2, 2, 1));
+        assert_eq!((stats.cpu_flips, stats.fallback), (0, 0));
+        assert!(stats.upload_bytes > 0);
         assert_eq!(
             chain.live.as_ref().unwrap().frames.idle_front(),
             Some(ComputeSlot::Second)
@@ -5736,9 +5771,21 @@ mod tests {
         );
         assert!(matches!(chain.queued.unwrap().buffer, Primary::Cpu(_)));
         assert!(chain.live.as_ref().unwrap().late.is_some());
+        let stats = chain.gpu_stats().unwrap();
+        assert_eq!((stats.submitted, stats.late, stats.fallback), (1, 1, 1));
+        assert_eq!((stats.queued, stats.gpu_flips, stats.cpu_flips), (0, 0, 0));
         chain.frame_presented(FIRST_FLIP).unwrap();
+        assert_eq!(chain.gpu_stats().unwrap().cpu_flips, 1);
+        let busy = FIRST_FLIP.next();
+        assert_eq!(
+            chain.paint(&scene, Damage::Whole).unwrap(),
+            Submission::Queued(busy)
+        );
+        let stats = chain.gpu_stats().unwrap();
+        assert_eq!((stats.busy, stats.fallback, stats.cpu_flips), (1, 2, 1));
+        chain.frame_presented(busy).unwrap();
         chain.live.as_mut().unwrap().ctx = 0;
-        let id = FIRST_FLIP.next();
+        let id = busy.next();
         assert_eq!(
             chain.paint(&scene, Damage::Whole).unwrap(),
             Submission::Queued(id)
@@ -5747,6 +5794,7 @@ mod tests {
         assert!(matches!(chain.queued.unwrap().buffer, Primary::Compute(_)));
         log.lock().unwrap().reset = ResetState::Repaint;
         assert_eq!(chain.poll_reset(false).unwrap(), ResetState::Repaint);
+        assert!(chain.gpu_stats().unwrap().disabled);
         log.lock().unwrap().fail_next_set = true;
         assert!(chain.recover_stalled_frame(id).is_err());
         assert!(chain.replacing_primary());

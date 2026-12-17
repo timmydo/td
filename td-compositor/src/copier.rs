@@ -289,11 +289,12 @@ pub(crate) fn copy_once(
         CopyTake::Idle => return Ok(Turn::Idle),
         CopyTake::Gone => return Ok(Turn::Gone),
     };
+    let start = Instant::now();
     let copied = copier.copy(&job);
-    runtime
-        .lock()
-        .map_err(|_| "runtime lock poisoned")?
-        .finish_copy(client, job, copied);
+    let done = Instant::now();
+    let mut runtime = runtime.lock().map_err(|_| "runtime lock poisoned")?;
+    runtime.record_copy_time(done.saturating_duration_since(start), done.elapsed());
+    runtime.finish_copy(client, job, copied);
     Ok(Turn::Copied)
 }
 

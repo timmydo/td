@@ -111,6 +111,7 @@ pub enum Request {
     /// check reads (`DESIGN.md`, "A dmabuf is composited on the CPU").
     Dmabuf,
     GpuSelftest,
+    GpuStats,
     Workspace(u8),
     Send(u8),
     Focus(Direction),
@@ -388,6 +389,7 @@ pub const USAGE: &[(&str, &str)] = &[
         "in the dmabuf test boot only, report what each window shows of a client dmabuf",
     ),
     ("gpu-selftest", "queue the offscreen amdgpu test once per session and log the result"),
+    ("gpu-stats", "report cumulative GPU presentation, fallback and copy counters"),
     ("workspace <1-9>", "show that workspace"),
     (
         "send <1-9>",
@@ -532,6 +534,7 @@ impl Request {
             "resume-state" => Request::ResumeState,
             "dmabuf" => Request::Dmabuf,
             "gpu-selftest" => Request::GpuSelftest,
+            "gpu-stats" => Request::GpuStats,
             "workspace" => Request::Workspace(workspace(words.next(), verb)?),
             "send" => send_request(&mut words, verb)?,
             "focus" => focus_request(&mut words, verb)?,
@@ -657,6 +660,7 @@ impl std::fmt::Display for Request {
             Request::ResumeState => out.write_str("resume-state"),
             Request::Dmabuf => out.write_str("dmabuf"),
             Request::GpuSelftest => out.write_str("gpu-selftest"),
+            Request::GpuStats => out.write_str("gpu-stats"),
             Request::Workspace(number) => write!(out, "workspace {number}"),
             Request::Send(number) => write!(out, "send {number}"),
             Request::Focus(direction) => write!(out, "focus {}", direction_word(direction)),
@@ -1332,6 +1336,15 @@ pub fn apply(runtime: &mut Runtime, request: Request) -> Result<Answer, String> 
             return Ok(Answer::NoSuchRequest(DMABUF_UNKNOWN));
         }
         Request::Dmabuf => return Ok(Answer::Report(dmabuf_report(runtime.dmabuf_windows()))),
+        Request::GpuStats => {
+            let stats = runtime.gpu_stats().ok_or_else(|| {
+                crate::allocation::string_in(&runtime.admission, "GPU statistics unavailable")
+                    .unwrap_or_default()
+            })?;
+            let report = crate::allocation::format_in(&runtime.admission, format_args!("{stats}"))
+                .map_err(|_| String::new())?;
+            return Ok(Answer::Report(report));
+        }
         Request::GpuSelftest => {
             let Some(card) = take_diagnostic_card(runtime) else {
                 return Ok(Answer::GpuUnavailable);
@@ -2153,6 +2166,10 @@ pub fn ask_in(
         let answer = ask_bounded(admission, path, b"resume-state\n", REQUEST_LIMIT)?;
         return take_answer_body(answer, decode_resume_state);
     }
+    if request == Request::GpuStats {
+        let answer = ask_bounded(admission, path, line.as_bytes(), REQUEST_LIMIT)?;
+        return take_answer_body(answer, |bytes| decode_gpu_stats_in(admission, bytes));
+    }
     if let Some((verb, kind, _, _)) = request.grant_parts() {
         let answer = ask_bounded(admission, path, line.as_bytes(), GRANTS_LIMIT)?;
         return decode_grant_answer_in(admission, answer, kind, verb);
@@ -2448,6 +2465,32 @@ fn decode_resume_state(answer: &[u8]) -> Result<&str, ControlFailure> {
         Some((resumes, frames)) if count(resumes) && count(frames) => Ok(body),
         _ => Err(bad()),
     }
+}
+
+fn decode_gpu_stats_in<'a>(
+    admission: &crate::allocation::Alloc,
+    answer: &'a [u8],
+) -> Result<&'a str, ControlFailure> {
+    let bad = || match crate::allocation::string_in(admission, "malformed gpu-stats reply") {
+        Ok(message) => ControlFailure::Unreachable(message),
+        Err(_) => ControlFailure::OutOfMemory,
+    };
+    let text = std::str::from_utf8(answer).map_err(|_| bad())?;
+    let Some(body) = text.strip_prefix("ok\n") else {
+        return split_answer_body(text, false).and_then(|_| Err(bad()));
+    };
+    let mut lines = body.strip_suffix('\n').ok_or_else(bad)?.split('\n');
+    for (name, _) in crate::gpu::Stats::default().fields() {
+        let (field, word) = lines
+            .next()
+            .and_then(|line| line.split_once('='))
+            .ok_or_else(bad)?;
+        let value = parse_counter(word).ok_or_else(bad)?;
+        if field != name || (name == "disabled" && value > 1) {
+            return Err(bad());
+        }
+    }
+    lines.next().is_none().then_some(body).ok_or_else(bad)
 }
 
 fn decode_clipboard_record(answer: &[u8], request: Request) -> Result<&str, ControlFailure> {
@@ -3304,12 +3347,63 @@ mod tests {
     }
 
     #[test]
+    fn gpu_stats_require_an_unlocked_live_output_and_a_complete_report() {
+        fn decode_gpu_stats(answer: &[u8]) -> Result<&str, ControlFailure> {
+            let admission = crate::allocation::Alloc::UNLIMITED;
+            decode_gpu_stats_in(&admission, answer)
+        }
+        assert_eq!(
+            decode_gpu_stats_in(&crate::allocation::Alloc::new(0), b"ok\nbad\n"),
+            Err(ControlFailure::OutOfMemory)
+        );
+        assert!(Request::parse("gpu-stats reset").is_err());
+        let (chain, _) = crate::drm::testing::live_chain();
+        let mut runtime = Runtime::new(chain);
+        runtime.record_copy_time(Duration::from_micros(20), Duration::from_micros(42));
+        for _ in 0..2 {
+            let Answer::Report(report) = apply(&mut runtime, Request::GpuStats).unwrap() else {
+                panic!("missing stats");
+            };
+            assert!(report.contains("helper_jobs=1\nhelper_us=20\nlock_us=42\n"));
+            let wire = format!("ok\n{report}");
+            assert_eq!(decode_gpu_stats(wire.as_bytes()).unwrap(), report);
+            assert!(decode_gpu_stats(wire.trim_end().as_bytes()).is_err());
+            for bad in [
+                "disabled=2",
+                "disabled=-1",
+                "disabled=00",
+                "gpu_flips=0",
+                "",
+            ] {
+                assert!(decode_gpu_stats(wire.replace("disabled=0", bad).as_bytes()).is_err());
+            }
+            assert!(decode_gpu_stats(format!("{wire}extra=0\n").as_bytes()).is_err());
+        }
+        let max = crate::gpu::Stats::default()
+            .fields()
+            .map(|(name, _)| name.len() + 22)
+            .sum::<usize>();
+        assert!(max + 3 < REQUEST_LIMIT);
+        runtime.admission = crate::allocation::Alloc::new(0);
+        assert!(matches!(apply(&mut runtime, Request::GpuStats), Err(reason) if reason.is_empty()));
+        runtime.admission = crate::allocation::Alloc::UNLIMITED;
+        runtime.enable_attention(true);
+        runtime.lock_session(&crate::input::test_origin()).unwrap();
+        assert!(
+            matches!(apply(&mut runtime, Request::GpuStats), Err(reason) if reason == "GPU statistics unavailable")
+        );
+        runtime.admission = crate::allocation::Alloc::new(0);
+        assert!(matches!(apply(&mut runtime, Request::GpuStats), Err(reason) if reason.is_empty()));
+    }
+
+    #[test]
     fn gpu_selftest_accepts_no_operands_and_consumes_one_card_only_while_unlocked() {
         assert!(Request::parse("gpu-selftest /dev/dri/card0").is_err());
         let dir = crate::temp_dir::TempDir::new("td-ctl-gpu").unwrap();
         let path = dir.join("fb");
         let fb = crate::framebuffer::Framebuffer::test_file(&path, 240, 600, 240 * 4).unwrap();
         let mut runtime = Runtime::new(fb);
+        assert!(apply(&mut runtime, Request::GpuStats).is_err());
         assert!(matches!(
             apply(&mut runtime, Request::GpuSelftest),
             Ok(Answer::GpuUnavailable)
@@ -3339,6 +3433,7 @@ mod tests {
             Request::ResumeState,
             Request::Dmabuf,
             Request::GpuSelftest,
+            Request::GpuStats,
             Request::Workspace(1),
             Request::Workspace(9),
             Request::Send(4),

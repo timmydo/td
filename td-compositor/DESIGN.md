@@ -6764,6 +6764,10 @@ the same admission: the suspends resume detection has seen in this
 generation and the public paints submitted while the last one's lock
 was owed ("Session lock and login-key entry" item 7), both zero outside
 the paired profile; `td-ctl` accepts only that line.
+`gpu-stats` is available while unlocked on an output with initialized
+live compute, including after it disables itself. It reads the
+[presentation counters](#presentation-counters) without starting a
+diagnostic, taking the card or requesting a frame.
 `dmabuf` answers, on the same admission, a count
 line and one record per window in `layout`'s order: its handle, its
 client's commits held on a fence and run of expired fences, whether its
@@ -6929,6 +6933,40 @@ completion can log `TD-GPU-LIVE Gfx1103 flip=ok`.
 The first CPU paint after GPU display rebuilds the whole CPU target.
 An asleep CRTC wakes on CPU storage. Private screens always use CPU
 storage.
+
+### Presentation counters
+
+`td-ctl --socket /run/td-compositor/1000/td-control gpu-stats` answers
+one decimal `name=value` per line in the fixed order in `gpu::Stats`.
+The client checks every name, count and line ending. Subtract two
+reports on the same compositor process for an interval. The counts
+saturate and persist across display sleep and lock. Totals cover the
+whole output, including CPU activity on private screens. They contain
+no client identifiers, addresses or pixels.
+
+- `disabled` is 0 or 1. `gpu_flips` and `cpu_flips` count matched
+  primary flip events. Cursor-only commits, modesets, unchanged CPU
+  frames and superseded or reset-invalidated GPU jobs earn no flip.
+- `submitted` counts successful compute submissions. `queued` counts
+  accepted GPU display requests. `fallback` counts live paint attempts
+  routed to CPU, including unsupported scenes and disabled compute.
+  A display wake bypasses live paint. `late` counts submissions that
+  missed the fence deadline, even if already signalled when polled.
+  `busy` counts later paints still waiting for one of those submissions.
+- `upload_bytes` and `upload_us` cover packing client pixels into
+  staging, including work discarded before submission. `dmabuf_layers`
+  counts staged dmabuf crops. `submit_us` measures submission calls,
+  `wait_us` the initial wait through the last fence check before
+  queuing or falling back.
+- `helper_jobs` counts dmabuf copy attempts, including failures.
+  `helper_us` measures the helper call and `lock_us` the following
+  wait to regain the runtime. `landed`, `read_bytes` and `read_us`
+  count successful snapshot updates, their packed bytes and the time
+  to prepare and read them.
+
+Times are cumulative wall microseconds, truncated per measurement.
+Workers can overlap. These are neither CPU times nor a video frame
+counter. A paint can combine several copies or reuse an earlier one.
 
 ### Offscreen GPU diagnostic
 
@@ -9384,8 +9422,8 @@ input and render contract is in `REMOTE-DESKTOP.md`. The evdev adapter runs no
 ordinary binding on the lock surface (terminal, launcher, sheet, workspaces and tiling).
 Input automation, public capture and observation, and clipboard
 control already refuse the paired profile, the only one that locks. The
-control socket's tiling and report requests do not: while locked it
-still answers every tiling and report request: layout, workspace,
+control socket refuses `gpu-stats` and `gpu-selftest` while locked.
+It still answers layout and tiling requests including workspace,
 focus, move, fullscreen, `send` to a workspace, `present` and `group`,
 and focus, send and move of a named window. None of them delivers input or a pixel,
 but a session process can choose which window has focus once the

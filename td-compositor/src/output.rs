@@ -484,6 +484,11 @@ impl std::fmt::Display for CursorFault {
 
 /// Scanout, behind one interface.
 pub trait OutputBackend {
+    /// Present only when the live compute backend was initialized.
+    fn gpu_stats(&mut self) -> Option<&mut crate::gpu::Stats> {
+        None
+    }
+
     /// This output, named: id, scanout size, scale and transform.
     ///
     /// Not defaulted. A backend that reported `Normal` at scale 1 by

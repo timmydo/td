@@ -2268,6 +2268,21 @@ impl Runtime {
         }
     }
 
+    pub(crate) fn gpu_stats(&mut self) -> Option<crate::gpu::Stats> {
+        if self.session_locked() {
+            return None;
+        }
+        Some(*self.backend.gpu_stats()?)
+    }
+
+    pub(crate) fn record_copy_time(&mut self, helper: Duration, reacquire: Duration) {
+        if let Some(stats) = self.backend.gpu_stats() {
+            stats.helper_jobs = stats.helper_jobs.saturating_add(1);
+            crate::gpu::add_time(&mut stats.helper_us, helper);
+            crate::gpu::add_time(&mut stats.lock_us, reacquire);
+        }
+    }
+
     /// A copy a worker finished. Done, its rows are read from the memfd
     /// into the snapshot of the dmabuf surface `key` shows, if it is still
     /// of the copy's geometry and stream, and that damage is repainted.
@@ -2503,6 +2518,8 @@ impl Runtime {
         let Some((slot, bytes)) = surface.snapshot_target(width, height) else {
             return Ok(false);
         };
+        let start = Instant::now();
+        let mut read = 0u64;
         if slot.is_none() {
             if !whole {
                 return Err("a damage-only copy reached a surface with no snapshot");
@@ -2551,7 +2568,13 @@ impl Runtime {
                 destination
                     .read_exact_at(target, position)
                     .map_err(|_| "the copy could not be read back")?;
+                read = read.saturating_add(length as u64);
             }
+        }
+        if let Some(stats) = self.backend.gpu_stats() {
+            stats.landed = stats.landed.saturating_add(1);
+            stats.read_bytes = stats.read_bytes.saturating_add(read);
+            crate::gpu::add_time(&mut stats.read_us, start.elapsed());
         }
         Ok(true)
     }
@@ -17385,6 +17408,51 @@ mod tests {
         runtime.detach_desktop().unwrap();
         runtime.display_idle_tick(now);
         assert!(!runtime.display_asleep(), "a dropped D outlived the viewer");
+    }
+
+    #[test]
+    fn live_stats_follow_a_dmabuf_from_copy_to_presentation() {
+        use crate::buffer::DmabufBuffer;
+        let dir = crate::temp_dir::TempDir::new("td-live-copy").unwrap();
+        let path = dir.path().join("plane");
+        std::fs::write(&path, vec![11; 100 * 100 * 4]).unwrap();
+        let buffer = Arc::new(DmabufBuffer::over_file(
+            100,
+            100,
+            std::fs::File::open(path).unwrap(),
+        ));
+        let key = SurfaceKey {
+            client: 1,
+            object: 4,
+        };
+        let (chain, _) = crate::drm::testing::live_chain();
+        let mut runtime = Runtime::new(chain);
+        runtime
+            .register_client_resources(key.client, Arc::new(ClientResourceHighWater::default()))
+            .unwrap();
+        let contents = runtime.dmabuf_contents(key, &buffer, None, &DamageRegion::default());
+        runtime
+            .apply_contents(key, Some(contents), None, None)
+            .unwrap();
+        if let Some(id) = runtime.frame_in_flight() {
+            runtime.output_event(OutputEvent::Presented(id)).unwrap();
+        }
+        let runtime = Mutex::new(runtime);
+        let mut copier = crate::copier::FileCopier::default();
+        assert_eq!(
+            crate::copier::copy_once(&runtime, key.client, &mut copier).unwrap(),
+            crate::copier::Turn::Copied
+        );
+        let mut runtime = runtime.lock().unwrap();
+        let stats = runtime.gpu_stats().unwrap();
+        assert_eq!(
+            (stats.helper_jobs, stats.landed, stats.read_bytes),
+            (1, 1, 40_000)
+        );
+        assert_eq!((stats.dmabuf_layers, stats.gpu_flips), (1, 0));
+        let id = runtime.frame_in_flight().unwrap();
+        runtime.output_event(OutputEvent::Presented(id)).unwrap();
+        assert_eq!(runtime.gpu_stats().unwrap().gpu_flips, 1);
     }
 
     #[test]
