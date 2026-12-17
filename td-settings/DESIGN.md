@@ -24,7 +24,8 @@ Click the action or press Return or Space. Up and Down or the wheel
 scroll assignments. F5 refreshes, F1 lists shortcuts and Esc closes
 the window. The local running state does not imply a live scheduler
 connection. Use `td-forge worker status` for complete job IDs and
-interrupted work.
+active work. After disabling and draining, **Review jobs** shows
+complete interrupted IDs as well.
 
 Settings invokes only fixed operations of `/bin/td-forge worker`.
 The bounded `worker settings` [diagnostics response](../td-forge/DESIGN.md#local-worker-diagnostics)
@@ -84,6 +85,24 @@ under lock before running checkout code. Keep failed input editable
 only while the same profile remains eligible. The previous cache and
 reports remain in place. The builder stays disabled across reboot
 until enabled explicitly.
+
+### Interrupted assignments
+
+An interrupted marker stops local slot reuse. While disabled, offer
+**Review jobs** only when the worker returned a token for the displayed
+set of assignments. Show the full ID on two lines, including in compact
+layouts, or explicitly identify an unknown job. Up and Down move between
+assignments. Direct the operator to the private forge's **Builders** page,
+reports and job log, including all work on this machine for an unknown
+ID. Resolve outstanding attempts on the forge before acknowledging.
+Settings has no forge operator credentials.
+
+Require **I checked** or Return and a separately submitted confirmation
+before **Acknowledge** or Ctrl+Return. Changing jobs, losing focus or
+resizing disarms the confirmation. Esc goes back. Pass the exact slot,
+job and snapshot token to `worker acknowledge`. Each action affects
+one local marker, reads the result back and leaves activation separate.
+The worker rejects a stale selection under the enrollment lock.
 
 ## Verification
 

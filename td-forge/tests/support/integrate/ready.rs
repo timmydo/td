@@ -1217,6 +1217,79 @@ fn enrolled() -> (Fixture, TempDir) {
 
 #[test]
 #[ignore = "requires host Git"]
+fn interrupted_assignment_acknowledgment_matches_the_reviewed_snapshot() {
+    let (f, _guard) = enrolled();
+    let state = f.scratch.join(".td-forge-worker");
+    let status = || {
+        let out = managed(&f, "settings").output().unwrap();
+        assert!(out.status.success());
+        assert!(out.stdout.len() < 2048);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let token = |snapshot: &str| {
+        snapshot
+            .lines()
+            .last()
+            .unwrap()
+            .strip_prefix("reconcile ")
+            .unwrap()
+            .to_owned()
+    };
+    let acknowledge = |slot: &str, job: &str, stamp: &str| {
+        managed(&f, "acknowledge")
+            .args([slot, job, stamp])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let unknown = state.join("slot-1");
+    let known = state.join("slot-16");
+    let job = "1".repeat(64);
+    fs::write(&unknown, "unknown").unwrap();
+    fs::write(&known, &job).unwrap();
+    assert!(!status().contains("reconcile "));
+    assert!(managed(&f, "disable").status().unwrap().success());
+    let original = token(&status());
+    assert_eq!(original.len(), 64);
+    assert!(!acknowledge("16", &"1".repeat(12), &original));
+    assert!(!acknowledge("1", &job, &original));
+    assert!(!acknowledge("2", "unknown", &original));
+    assert!(!acknowledge("1", "unknown", "invalid"));
+    {
+        let lock = File::open(&state).unwrap();
+        lock.lock().unwrap();
+        assert!(!status().contains("reconcile "));
+        assert!(!acknowledge("1", "unknown", &original));
+    }
+    fs::copy(state.join("configured"), state.join("enabled")).unwrap();
+    assert!(!acknowledge("1", "unknown", &original));
+    let worker = schedule::Service(managed(&f, "serve").spawn().unwrap());
+    wait_for(|| health(&f).contains(" interrupted "));
+    assert!(!acknowledge("1", "unknown", &original));
+    assert!(managed(&f, "disable").status().unwrap().success());
+    expect_off(worker);
+    let prior = token(&status());
+    let temp = state.join("replacement");
+    fs::write(&temp, "unknown").unwrap();
+    fs::rename(&temp, &unknown).unwrap();
+    assert!(!acknowledge("1", "unknown", &prior));
+    assert!(unknown.exists());
+    let current = token(&status());
+    assert!(acknowledge("16", &job, &current));
+    assert!(unknown.exists() && !known.exists());
+    assert!(!acknowledge("1", "unknown", &current));
+    assert!(!managed(&f, "enable").output().unwrap().status.success());
+    assert!(acknowledge("1", "unknown", &token(&status())));
+    assert!(!status().contains("reconcile "));
+    assert_eq!(
+        managed(&f, "summary").output().unwrap().stdout,
+        b"disabled 1\n"
+    );
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn managed_worker_counts_confirmed_jobs_only_in_this_session() {
     let (f, _guard) = enrolled();
     let worker = schedule::Service(managed(&f, "serve").spawn().unwrap());

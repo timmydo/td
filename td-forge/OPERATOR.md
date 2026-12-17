@@ -676,11 +676,23 @@ Run `td-forge worker disable` to withdraw idle slots and finish work
 already offered. Wait for `worker status` to show `disabled` before
 changing inputs. For strict cutoffs first set server capacity to zero.
 Each remaining `slot N JOB` line blocks reuse after an interruption.
-Inspect the server job log and reports, reconcile any outstanding
-attempt as described above, then run `td-forge worker acknowledge N JOB`
-while disabled. If the header broke before giving a job ID, inspect
-all assignments to this machine and use the displayed `unknown`.
-Acknowledgment only clears the local marker. Re-enable explicitly.
+In Settings, choose **Review jobs** and select a slot with **Next job**
+or Up and Down. On the private review site, open **Builders → Recent
+assignments**. Match the full job ID and builder. Follow the ticket
+history and check the retained report. The list is bounded. Inspect
+older attempts with `job-log` on the forge. For an **unknown** ID the
+header was interrupted. Review all assignments to this machine around
+the interruption. If you cannot establish which jobs are outstanding,
+keep the marker and leave the worker disabled.
+
+Resolve outstanding attempts with the forge operator using the ready
+retry procedure above. Then choose **I checked** or Return, verify
+the slot and job again, and choose **Acknowledge** or Ctrl+Return.
+If the assignments changed, reopen the list and check the current
+markers again. From the terminal, run `td-forge worker acknowledge N JOB`
+while disabled, using the complete ID or the displayed `unknown`.
+Acknowledgment clears only that local marker. It leaves forge verdicts
+and reports intact. Re-enable explicitly after all slots are clear.
 
 ### Local worker diagnostics
 

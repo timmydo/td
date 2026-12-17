@@ -1,7 +1,6 @@
 //! Enrollment and input refresh. Preparation requires a submitted review frame.
-use super::Layout;
+use super::{Event, Layout};
 use crate::worker;
-use std::process::Command;
 use td_ui::chrome::{Button, TextEntry};
 use td_ui::entry_model::{Action, EntryModel, Refusal};
 use td_ui::raster::{text_run, Draw, GlyphStyle, Rect, ACCENT, INK, PAPER, WARNING};
@@ -15,12 +14,6 @@ const LABEL: &[(&str, &str)] = &[
     ("Slots", "1 to 16"),
     ("Suite ID", "Paste 64 hex digits"),
 ];
-
-pub(super) enum Event {
-    None,
-    Cancel,
-    Prepare(Command),
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum ButtonId {
@@ -204,7 +197,7 @@ impl Form {
                 return Event::None;
             }
             if let Ok(command) = worker::prepare(self.values(), self.refresh.as_ref()) {
-                return Event::Prepare(command);
+                return Event::Run(command);
             }
         }
         match worker::validate(self.values(), self.refresh.as_ref()) {

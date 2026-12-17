@@ -1510,9 +1510,10 @@ Its [Optional services](../td-settings/DESIGN.md) section runs
 After explicit review and trust confirmation, Settings can run
 `worker setup-new` for initial local enrollment or `worker refresh`
 to replace the tools and cache of a disabled, drained profile.
-Both leave the builder disabled. Interrupted job recovery stays
-in the terminal. The launcher request carries no arguments and cannot
-itself enable work.
+Both leave the builder disabled. After the operator checks the forge
+job log, Settings can request `worker acknowledge` for one explicitly
+confirmed local interruption, binding the slot, job and marker snapshot.
+The launcher request carries no arguments and cannot itself enable work.
 
 Request `0b` is the same shape as `08` and `09` for td-dua, the disk
 usage analyzer: it execs `/bin/td-dua` with no arguments from the

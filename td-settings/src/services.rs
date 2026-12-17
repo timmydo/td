@@ -1,4 +1,5 @@
 //! Optional services for the current desktop account.
+mod recovery;
 mod setup;
 use crate::worker::{Action, Link, State, Summary};
 use crate::Section;
@@ -18,8 +19,15 @@ use td_ui::CELL_WIDTH;
 enum Control {
     Refresh,
     Maintain,
+    Recover,
     Setup,
     Change(Action),
+}
+
+enum Event {
+    None,
+    Cancel,
+    Run(Command),
 }
 
 type Outcome = Option<(Summary, bool)>;
@@ -44,6 +52,7 @@ pub(super) struct Services {
     update: fn(Option<Action>) -> Outcome,
     summary: Option<Summary>,
     form: Option<setup::Form>,
+    review: Option<recovery::Review>,
     prepare: fn(Command, Launch) -> bool,
     launch: Option<BudgetShared<OnceLock<()>>>,
     failed_in: Option<State>,
@@ -64,6 +73,7 @@ impl Services {
             update,
             summary: None,
             form: None,
+            review: None,
             launch: None,
             prepare: |mut cmd, launch| {
                 let child = cmd.spawn();
@@ -86,7 +96,11 @@ impl Services {
     }
 
     fn available(&self) -> bool {
-        !self.blurred && !self.changing && self.queued.is_none() && self.form.is_none()
+        !self.blurred
+            && !self.changing
+            && self.queued.is_none()
+            && self.form.is_none()
+            && self.review.is_none()
     }
 
     fn action(&self) -> Option<Action> {
@@ -100,6 +114,9 @@ impl Services {
         let summary = self.summary?;
         if summary.unconfigured() {
             return self.pending.is_none().then_some(Control::Setup);
+        }
+        if summary.interrupted() {
+            return self.pending.is_none().then_some(Control::Recover);
         }
         self.action().map(Control::Change)
     }
@@ -130,19 +147,22 @@ impl Services {
 
     fn close_form(&mut self) {
         self.form = None;
+        self.review = None;
         self.shown = None;
         self.pressed = None;
         self.summary = None;
         self.next = Some(0);
     }
 
-    fn begin_setup(&mut self, command: Command) {
+    fn begin_command(&mut self, command: Command) {
         let start = Budget::new(4096)
             .and_then(|b| BudgetShared::new(&b, OnceLock::new()))
             .and_then(|gate| Ok((Launch(gate.try_clone()?), gate)));
         let Ok((launch, gate)) = start else {
             if let Some(form) = &mut self.form {
                 form.failed();
+            } else {
+                self.failed_in = Some(State::Disabled);
             }
             return;
         };
@@ -201,7 +221,7 @@ impl Services {
     }
 
     fn scroll(&mut self, by: isize) {
-        let count = self.summary.map_or(0, Summary::count);
+        let count = self.summary.as_ref().map_or(0, Summary::count);
         self.offset = self
             .offset
             .saturating_add_signed(by)
@@ -220,7 +240,7 @@ impl Services {
             self.queued = action;
             return;
         }
-        if self.shown == Some(Control::Setup) {
+        if matches!(self.shown, Some(Control::Setup | Control::Recover)) {
             self.shown = None;
             self.pressed = None;
         }
@@ -313,6 +333,10 @@ impl Services {
                     "Waiting for the local worker.",
                     "Starts at boot. Works on battery.",
                 ),
+                State::Disabled if s.interrupted() => (
+                    "Resolve interrupted work on the forge.",
+                    "Review local markers one at a time.",
+                ),
                 State::Disabled if s.count() != 0 => (
                     "Check interrupted jobs before enabling.",
                     "Run td-forge worker status.",
@@ -341,12 +365,20 @@ impl Section for Services {
         ("F5", "refresh local status"),
         ("F6", "refresh tools and cache while disabled"),
         ("Up/Down", "scroll assignments"),
+        ("Return", "review an interrupted job or confirm checks"),
+        ("C-Return", "acknowledge the reviewed local marker"),
         ("Escape", "edit setup, cancel or close Settings"),
     ];
 
     fn back(&mut self) -> bool {
         if self.changing {
             return false;
+        }
+        if let Some(review) = &mut self.review {
+            if !review.back() {
+                self.close_form();
+            }
+            return true;
         }
         if let Some(form) = &mut self.form {
             if !form.back() {
@@ -367,6 +399,25 @@ impl Section for Services {
 
     fn input(&mut self, input: Input<'_>, surface: Surface) {
         let layout = Layout(surface);
+        if let Some(review) = &mut self.review {
+            match input {
+                Input::Focus(focused) => {
+                    self.blurred = !focused;
+                    review.reset();
+                }
+                Input::Resize(_) => review.reset(),
+                _ if self.blurred => {}
+                _ => match review.input(input, layout) {
+                    Event::None => {}
+                    Event::Cancel => self.close_form(),
+                    Event::Run(command) => {
+                        self.review = None;
+                        self.begin_command(command);
+                    }
+                },
+            }
+            return;
+        }
         if let Some(form) = &mut self.form {
             match input {
                 Input::Focus(focused) => {
@@ -379,9 +430,9 @@ impl Section for Services {
                 }
                 _ if self.blurred || self.changing => {}
                 _ => match form.input(input, layout) {
-                    setup::Event::None => {}
-                    setup::Event::Cancel => self.close_form(),
-                    setup::Event::Prepare(command) => self.begin_setup(command),
+                    Event::None => {}
+                    Event::Cancel => self.close_form(),
+                    Event::Run(command) => self.begin_command(command),
                 },
             }
             return;
@@ -459,6 +510,14 @@ impl Section for Services {
             Some(Control::Setup) if self.primary() == Some(Control::Setup) => {
                 self.open_form(layout, None)
             }
+            Some(Control::Recover) if self.primary() == Some(Control::Recover) => {
+                self.shown = None;
+                self.pressed = None;
+                self.next = None;
+                self.review = self
+                    .summary
+                    .and_then(|s| recovery::Review::new(s, self.offset));
+            }
             Some(Control::Maintain) => {
                 if let Some(old) = self.maintenance() {
                     self.open_form(layout, Some(old));
@@ -501,6 +560,11 @@ impl Section for Services {
     fn submitted(&mut self, surface: Surface) {
         let layout = Layout(surface);
         self.rows = layout.rows();
+        if let Some(review) = &mut self.review {
+            if !self.blurred {
+                review.submitted(layout);
+            }
+        }
         if let Some(form) = &mut self.form {
             if !self.blurred && !self.changing {
                 form.submitted(layout);
@@ -510,6 +574,9 @@ impl Section for Services {
     }
 
     fn status(&self, surface: Surface, columns: usize) -> &'static str {
+        if let Some(review) = &self.review {
+            return review.status();
+        }
         if let Some(form) = &self.form {
             if self.changing {
                 return "Preparing builder    Esc  Close";
@@ -537,6 +604,10 @@ impl Section for Services {
             );
             return;
         };
+        if let Some(review) = &self.review {
+            review.emit(layout, !self.blurred, damage, sink);
+            return;
+        }
         if let Some(form) = self.form.as_ref().filter(|_| !self.changing) {
             form.emit(layout, !self.blurred, damage, sink);
             return;
@@ -653,17 +724,16 @@ impl Section for Services {
                 ) {
                     line(1, 11, text, heading);
                 }
-                for (row, (index, id)) in s
-                    .jobs
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, id)| Some((i, std::str::from_utf8(id.as_ref()?).ok()?)))
+                for (row, (number, job)) in s
+                    .assignments()
                     .skip(self.offset)
                     .take(layout.rows())
                     .enumerate()
                 {
+                    let id = job.text().unwrap_or_default();
+                    let short = id.get(..12).unwrap_or(id);
                     if let Ok(text) =
-                        td_alloc::format_into(&mut buf, format_args!("{:>4}     {id}", index + 1))
+                        td_alloc::format_into(&mut buf, format_args!("{number:>4}     {short}"))
                     {
                         line(1, 12 + row, text, body);
                     }
@@ -689,6 +759,7 @@ impl Section for Services {
                 _ if self.form.is_some() => "Preparing…",
                 _ if self.changing || self.queued.is_some() => "Saving…",
                 Some(s) if s.unconfigured() => "Set up builder",
+                Some(s) if s.interrupted() => "Review jobs",
                 Some(s) if s.action() == Some(Action::Disable) => "Disable builder",
                 _ => "Enable builder",
             },
@@ -997,13 +1068,150 @@ mod tests {
     }
 
     #[test]
+    fn review_one_interrupted_job_from_the_exact_submitted_snapshot() {
+        for surface in [surface(368, 312, 1), surface(1600, 1200, 2)] {
+            let mut app = Settings {
+                surface,
+                page: Services::new(fixture),
+                dirty: true,
+            };
+            app.input(Input::Focus(true), &mut Selection);
+            let job = format!("{}{}", "1".repeat(32), "2".repeat(32));
+            let snap = Summary::settings(&format!(
+                "disabled 2\nslot 1 unknown\nslot 16 {job}\nhealth offline - 0 0 0 0 0 0 none -\nreconcile {}\n",
+                "b".repeat(64)
+            )).unwrap();
+            app.page.receive(Some((snap, true)), 0);
+            app.input(key("Return"), &mut Selection);
+            assert!(app.page.review.is_none());
+            assert!(frame(&mut app).contains("Review jobs"));
+            app.input(key("Return"), &mut Selection);
+            let first = frame(&mut app);
+            for field in [
+                "Unknown job ID",
+                "Check all assignments",
+                "Recent assignments",
+                "job-log",
+                "Resolve open attempts",
+                "I checked",
+            ] {
+                assert!(first.contains(field), "{field} in {first}");
+            }
+            app.input(key("C-Return"), &mut Selection);
+            assert!(app.page.pending.is_none());
+            app.input(key("Down"), &mut Selection);
+            app.input(key("Return"), &mut Selection);
+            let second = frame(&mut app);
+            assert!(
+                second.contains(&job) && second.contains("Slot 16") && second.contains("I checked"),
+                "{second}"
+            );
+            app.input(key("Return"), &mut Selection);
+            app.input(key("C-Return"), &mut Selection);
+            assert!(app.page.pending.is_none());
+            assert!(frame(&mut app).contains("Acknowledge"));
+            app.input(Input::Focus(false), &mut Selection);
+            app.input(Input::Focus(true), &mut Selection);
+            app.input(key("C-Return"), &mut Selection);
+            assert!(frame(&mut app).contains("I checked"));
+            app.input(key("Return"), &mut Selection);
+            assert!(frame(&mut app).contains("Acknowledge"));
+            app.input(Input::Resize(surface), &mut Selection);
+            app.input(key("C-Return"), &mut Selection);
+            assert!(frame(&mut app).contains("I checked"));
+            let click = |app: &mut Settings<Services>, x| {
+                let rect = Layout(surface).rect(x, 10, 1);
+                for phase in [PointerPhase::Press, PointerPhase::Release] {
+                    app.input(
+                        Input::Pointer {
+                            phase,
+                            x: rect.x + 4,
+                            y: rect.y + 4,
+                            extend: false,
+                            follow: false,
+                        },
+                        &mut Selection,
+                    );
+                }
+            };
+            click(&mut app, 27);
+            let confirmed = frame(&mut app);
+            assert!(
+                confirmed.contains(&job) && confirmed.contains("Clear only this local marker?"),
+                "{confirmed}"
+            );
+            click(&mut app, 27);
+            app.input(key("Return"), &mut Selection);
+            assert!(app.page.pending.is_none());
+            app.page.prepare = |cmd, _| {
+                let job = format!("{}{}", "1".repeat(32), "2".repeat(32));
+                assert_eq!(cmd.get_program(), "/bin/td-forge");
+                assert!(cmd
+                    .get_args()
+                    .eq(["worker", "acknowledge", "16", &job, &"b".repeat(64)]));
+                true
+            };
+            click(&mut app, 12);
+            finish(&mut app.page);
+            assert!(app.page.review.is_none());
+            app.input(key("Return"), &mut Selection);
+            assert!(app.page.pending.is_none());
+            assert!(frame(&mut app).contains("Enable builder"));
+        }
+    }
+
+    #[test]
+    fn stale_local_acknowledgment_fails_without_enabling() {
+        let surface = surface(800, 600, 1);
+        let mut app = Settings {
+            surface,
+            page: Services::new(|_| {
+                Some((
+                    Summary::settings(&format!(
+                "disabled 1\nslot 1 unknown\nhealth offline - 0 0 0 0 0 0 none -\nreconcile {}\n",
+                "b".repeat(64)
+            ))?,
+                    true,
+                ))
+            }),
+            dirty: true,
+        };
+        app.input(Input::Focus(true), &mut Selection);
+        assert!(app.page.poll(0));
+        finish(&mut app.page);
+        assert!(frame(&mut app).contains("Review jobs"));
+        app.input(key("Return"), &mut Selection);
+        assert!(frame(&mut app).contains("Unknown job ID"));
+        app.input(key("Return"), &mut Selection);
+        assert!(frame(&mut app).contains("Acknowledge"));
+        assert_eq!(app.input(key("Escape"), &mut Selection), Flow::Continue);
+        assert!(frame(&mut app).contains("I checked"));
+        app.input(key("Return"), &mut Selection);
+        assert!(frame(&mut app).contains("Acknowledge"));
+        app.page.prepare = |cmd, _| {
+            assert!(cmd
+                .get_args()
+                .eq(["worker", "acknowledge", "1", "unknown", &"b".repeat(64)]));
+            false
+        };
+        app.input(key("C-Return"), &mut Selection);
+        finish(&mut app.page);
+        let failed = frame(&mut app);
+        assert!(
+            failed.contains("Change failed") && failed.contains("Review jobs"),
+            "{failed}"
+        );
+        assert!(app.page.action().is_none());
+    }
+
+    #[test]
     fn assignments_scroll_and_clamp() {
         let surface = surface(800, 700, 2);
         let mut page = Services::new(fixture);
         page.input(Input::Focus(true), surface);
         let mut full = Summary::parse(&format!("running 16\nslot 1 {}", "a".repeat(64))).unwrap();
-        assert_eq!(full.jobs[0], Some(*b"aaaaaaaaaaaa"));
-        full.jobs.fill(Some(*b"aaaaaaaaaaaa"));
+        assert_eq!(full.jobs[0], Some(crate::worker::Job::Id([b'a'; 64])));
+        full.jobs.fill(Some(crate::worker::Job::Id([b'a'; 64])));
         page.receive(Some((full, true)), 0);
         page.submitted(surface);
         page.input(key("Down"), surface);

@@ -1173,6 +1173,21 @@ slot and job locally. Other slots stay available. A disconnect before
 an offer reaches the worker can still leave an outstanding attempt on
 the forge. The job log remains authoritative.
 
+For a disabled worker with interrupted assignments, `worker settings`
+appends `reconcile TOKEN` and LF to the diagnostics response instead
+of refresh metadata. TOKEN is a SHA-256 fingerprint of all present
+markers in slot order. Include the slot, ID length and bytes, device,
+inode and change time, so a replacement with the same `unknown` value
+also invalidates an old selection. This is a local freshness check.
+The operator remains responsible for checking actual forge history.
+
+`worker acknowledge SLOT JOB [TOKEN]` takes the exclusive enrollment
+lock, requires no enabled profile and compares the complete ID or
+literal `unknown`. If a token is supplied it must still describe the
+whole set. Settings always supplies it. Remove only that slot's marker
+and sync the directory. Preserve other slots, saved enrollment and
+reports. No command here changes a forge job or requests activation.
+
 ### Local worker diagnostics
 
 `worker summary` reports the enrollment state, configured capacity and

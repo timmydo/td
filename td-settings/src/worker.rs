@@ -18,8 +18,24 @@ pub(super) struct Summary {
     pub state: State,
     pub health: Option<Health>,
     pub slots: usize,
-    pub jobs: [Option<[u8; 12]>; 16],
+    pub jobs: [Option<Job>; 16],
     pub refresh: Option<Refresh>,
+    revision: Option<[u8; 64]>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Job {
+    Unknown,
+    Id([u8; 64]),
+}
+
+impl Job {
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Id(bytes) => std::str::from_utf8(bytes).ok(),
+            Self::Unknown => Some("unknown"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,10 +77,10 @@ impl Summary {
         for line in lines {
             let (slot, id) = line.strip_prefix("slot ")?.split_once(' ')?;
             let pos = slot.parse::<usize>().ok()?.checked_sub(1)?;
-            let short = if id == "unknown" {
-                *b"unknown     "
+            let job = if id == "unknown" {
+                Job::Unknown
             } else if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                id.as_bytes().get(..12)?.try_into().ok()?
+                Job::Id(id.as_bytes().try_into().ok()?)
             } else {
                 return None;
             };
@@ -73,7 +89,7 @@ impl Summary {
             if item.is_some() {
                 return None;
             }
-            *item = Some(short);
+            *item = Some(job);
         }
         Some(Self {
             state,
@@ -81,37 +97,64 @@ impl Summary {
             jobs,
             health: None,
             refresh: None,
+            revision: None,
         })
     }
 
     pub fn settings(text: &str) -> Option<Self> {
-        let Some((head, tail)) = text.split_once("\nrefresh ") else {
+        let (head, tail) = text.strip_suffix('\n')?.rsplit_once('\n')?;
+        if tail.starts_with("health ") {
             return Self::diagnostics(text);
-        };
-        let (token, suite) = tail.strip_suffix('\n')?.split_once(' ')?;
-        let mut summary = Self::diagnostics(text.get(..=head.len())?)?;
-        if summary.action() != Some(Action::Enable) {
-            return None;
         }
+        let mut summary = Self::diagnostics(text.get(..=head.len())?)?;
         let hex = |s: &str| -> Option<[u8; 64]> {
             s.bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                 .then_some(())?;
             s.as_bytes().try_into().ok()
         };
-        summary.refresh = Some(Refresh {
-            slots: summary.slots,
-            token: hex(token)?,
-            suite: hex(suite)?,
-        });
+        if summary.state == State::Disabled && summary.count() > 0 {
+            summary.revision = Some(hex(tail.strip_prefix("reconcile ")?)?);
+        } else if summary.action() == Some(Action::Enable) {
+            let (token, suite) = tail.strip_prefix("refresh ")?.split_once(' ')?;
+            summary.refresh = Some(Refresh {
+                slots: summary.slots,
+                token: hex(token)?,
+                suite: hex(suite)?,
+            });
+        } else {
+            return None;
+        }
         Some(summary)
+    }
+
+    pub fn interrupted(&self) -> bool {
+        self.state == State::Disabled && self.revision.is_some() && self.count() > 0
+    }
+
+    pub fn assignments(&self) -> impl Iterator<Item = (usize, &Job)> {
+        self.jobs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, job)| Some((index + 1, job.as_ref()?)))
+    }
+
+    pub fn acknowledge(&self, index: usize) -> Option<Command> {
+        self.interrupted().then_some(())?;
+        let (number, job) = self.assignments().nth(index)?;
+        let token = std::str::from_utf8(self.revision.as_ref()?).ok()?;
+        let mut buf = [0; 2];
+        let slot = td_alloc::format_into(&mut buf, format_args!("{number}")).ok()?;
+        let mut cmd = worker("acknowledge");
+        cmd.args([slot, job.text()?, token]);
+        Some(cmd)
     }
 
     pub fn unconfigured(&self) -> bool {
         self.state == State::Disabled && self.slots == 0 && self.count() == 0
     }
 
-    pub fn count(self) -> usize {
+    pub fn count(&self) -> usize {
         self.jobs.iter().flatten().count()
     }
 
@@ -371,6 +414,37 @@ mod tests {
             assert!(record("disabled 1", bad).is_none());
         }
         assert!(record("disabled 1", &digest).is_some_and(|s| s.refresh.is_some()));
+    }
+
+    #[test]
+    fn reject_unbound_and_partial_acknowledgments() {
+        let token = "a".repeat(64);
+        let parse = |head: &str, token: &str| {
+            Summary::settings(&format!(
+                "{head}\nhealth offline - 0 0 0 0 0 0 none -\nreconcile {token}\n"
+            ))
+        };
+        for bad in [
+            "disabled 2",
+            "running 1\nslot 1 unknown",
+            "draining 1\nslot 1 unknown",
+            "disabled 1\nslot 1 aaaaaaaaaaaa",
+        ] {
+            assert!(parse(bad, &token).is_none());
+        }
+        for bad in [
+            "",
+            "short",
+            &"g".repeat(64),
+            &format!("{token} extra"),
+            &format!("{token}\nreconcile {token}"),
+        ] {
+            assert!(parse("disabled 1\nslot 1 unknown", bad).is_none());
+        }
+        let old = Summary::parse("disabled 1\nslot 1 unknown");
+        assert!(old.is_some_and(|s| !s.interrupted() && s.acknowledge(0).is_none()));
+        let valid = parse("disabled 1\nslot 1 unknown", &token);
+        assert!(valid.is_some_and(|s| s.acknowledge(1).is_none()));
     }
 
     #[test]

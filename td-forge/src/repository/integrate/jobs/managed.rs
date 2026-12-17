@@ -151,6 +151,36 @@ fn pending(slot: u8) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(id))
 }
 
+/// Under the enrollment lock, bind a local review to the entire marker
+/// set. Two interrupted offers can both have the literal ID "unknown".
+fn assignments(out: &mut impl Write, snapshot: bool) -> io::Result<Option<Id>> {
+    let mut hash = None;
+    for slot in 1..=LIMIT {
+        let Some(id) = pending(slot)? else {
+            continue;
+        };
+        if snapshot {
+            let meta = fs::symlink_metadata(marker(slot, &mut [0; 32])?)?;
+            if !meta.is_file() || meta.len() != id.len() as u64 {
+                return Err(invalid());
+            }
+            let hash = hash.get_or_insert_with(Sha256::new);
+            hash.update(&[slot, id.len() as u8]);
+            hash.update(&id);
+            hash.update(&meta.dev().to_be_bytes());
+            hash.update(&meta.ino().to_be_bytes());
+            hash.update(&meta.ctime().to_be_bytes());
+            hash.update(&meta.ctime_nsec().to_be_bytes());
+        }
+        writeln!(
+            out,
+            "slot {slot} {}",
+            std::str::from_utf8(&id).map_err(|_| invalid())?
+        )?;
+    }
+    Ok(hash.map(|h| Id::Sha256(h.finalize())))
+}
+
 fn supervise() -> Result<(), Failure> {
     let guard = directory(Path::new("."))?;
     guard.lock()?;
@@ -416,7 +446,9 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
                 other => other?,
             }
         }
-        ("acknowledge", Some(_), Some(_), None) => td_fs::check_private_dir(state)?,
+        ("acknowledge", Some(_), Some(_), _) if args.next().is_none() => {
+            td_fs::check_private_dir(state)?
+        }
         _ => return Err(Failure::Usage),
     }
     std::env::set_current_dir(state)?;
@@ -456,20 +488,13 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
             } else {
                 writeln!(out, "{state}")?;
             }
-            let mut assigned = false;
-            for slot in 1..=LIMIT {
-                if let Some(id) = pending(slot)? {
-                    assigned = true;
-                    writeln!(
-                        out,
-                        "slot {slot} {}",
-                        std::str::from_utf8(&id).map_err(|_| invalid())?
-                    )?;
-                }
-            }
+            let settings = op == "settings" && state == "disabled";
+            let revision = assignments(&mut out, settings)?;
             if matches!(op, "diagnostics" | "settings") {
                 health::print(&mut out, state, slots, true)?;
-                if op == "settings" && state == "disabled" && slots > 0 && !assigned {
+                if let Some(token) = revision {
+                    writeln!(out, "reconcile {token}")?;
+                } else if settings && slots > 0 {
                     let data = td_fs::read_bounded_real_file(
                         Path::new(SAVED),
                         "worker configuration",
@@ -488,13 +513,19 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
             }
             Ok(())
         }
-        ("acknowledge", Some(slot), Some(job), None) => {
+        ("acknowledge", Some(slot), Some(job), token) => {
             let slot = slot_number(arg(&slot)?)?;
             if !lock(&dir)?
                 || enabled.try_exists()?
                 || pending(slot)?.as_deref() != Some(arg(&job)?.as_bytes())
             {
                 return Err(invalid().into());
+            }
+            if let Some(token) = token {
+                let expected = Id::Sha256(checks::digest(arg(&token)?)?);
+                if assignments(&mut io::sink(), true)? != Some(expected) {
+                    return Err(io::Error::other("worker assignments changed").into());
+                }
             }
             remove(marker(slot, &mut [0; 32])?)?;
             Ok(())
