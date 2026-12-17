@@ -237,6 +237,10 @@ const STAGED_FILES: &[(&str, &str)] = &[
         include_str!("../../../td-agent-prompt/src/paint.rs"),
     ),
     (
+        "td-agent-prompt/src/watch.rs",
+        include_str!("../../../td-agent-prompt/src/watch.rs"),
+    ),
+    (
         "td-time/src/request.rs",
         include_str!("../../../td-time/src/request.rs"),
     ),
@@ -928,6 +932,19 @@ mod tests {
     #[test]
     fn both_compositor_builds_link_the_prompt_library() {
         let steps = recipe().steps.unwrap_or_default();
+        let library = include_str!("../../../td-agent-prompt/src/lib.rs");
+        for module in library
+            .lines()
+            .filter_map(|line| line.strip_prefix("mod ")?.strip_suffix(';'))
+        {
+            let staged = format!("{{src}}/td-agent-prompt/src/{module}.rs");
+            assert!(
+                steps.iter().any(|step| matches!(step,
+                    Step::WriteFile { path, .. } if path == &staged
+                )),
+                "missing {staged}"
+            );
+        }
         let mut linked = Vec::new();
         for step in steps {
             if let Step::Run { argv, .. } = step {

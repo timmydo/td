@@ -764,8 +764,10 @@ leased background turn cannot schedule another through that tool.
 
 Agent-picture opcode 19 gives the destination broker a bounded
 snapshot of visible titles and eligible public text for local watch
-comparison. The target byte selects all (0), td-term (1), Mail (2),
-News (3), td-web (4) or Firefox (5). Withhold it when the seat is
+comparison. The target byte indexes td-agent-prompt's WATCH_TARGETS,
+shared with the broker and its worker. Reject unknown tags. Apply the
+group filter before collecting titles and descriptions. Terminal-only
+watches skip windows without eligible text. Withhold the sample when the seat is
 unavailable or a prompt or popup intervenes. No pixel data is sent.
 
 The installed application list includes launcher labels and workspace

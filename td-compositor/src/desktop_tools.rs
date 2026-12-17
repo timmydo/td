@@ -5,6 +5,7 @@ use super::*;
 impl Runtime {
     // Same public tile eligibility as a requested native observation.
     pub(crate) fn visible_sample(&self, tag: u8) -> Option<String> {
+        let target = td_agent_prompt::WatchTarget::from_tag(tag)?;
         if !self.agent_capture_enabled
             || self.dragging.is_some()
             || self.desktop.prompt.is_some()
@@ -29,15 +30,7 @@ impl Runtime {
         {
             let key = t.key;
             let app = self.scene.app_id(key).unwrap_or_default();
-            if !matches!(
-                (tag, app),
-                (0, _)
-                    | (1, "td-term")
-                    | (2, "td-mail")
-                    | (3, "td-news")
-                    | (4, "td-web")
-                    | (5, "firefox" | "org.mozilla.firefox")
-            ) {
+            if !target.includes(app) {
                 continue;
             }
             if !self.scene.is_mapped(key) || self.topmost_parented(key) != key {
@@ -48,7 +41,7 @@ impl Runtime {
                 .scene
                 .eligible_description(key, t.rect, self.scene.surface(key)?)
                 .unwrap_or_default();
-            if tag == 1 && text.trim().is_empty() {
+            if target.terminal && text.trim().is_empty() {
                 continue;
             }
             let prior = out.len();

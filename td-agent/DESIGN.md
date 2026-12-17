@@ -1177,7 +1177,10 @@ decide how to proceed. An interrupted turn or NEED INPUT answer waits
 for explicit resume. The usual per-turn execution and spend limits apply.
 
 **Background watches.** `td-agent tasks watch APP GOAL` targets all,
-term, mail, news, web or firefox. A broker sampler feeds the isolated
+term, mail, news, web or firefox. The shared td-agent-prompt watch
+table binds each name to its wire tag, application IDs and terminal
+handling. The broker, compositor and worker use the same table.
+A broker sampler feeds the isolated
 worker bounded visible titles and eligible public descriptions once
 a second, only for watched groups. There are no pixels or provider
 requests in the sampling loop. A settled view wakes the goal, which

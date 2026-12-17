@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 use td_alloc::Alloc;
 
-pub(super) const TARGETS: &[&str] = &["all", "term", "mail", "news", "web", "firefox"];
+pub(super) use td_agent_prompt::WATCH_TARGETS as TARGETS;
 const MAX: usize = 61440;
 pub(super) type Digest = [u8; 32];
 type Samples = [Option<Digest>; TARGETS.len()];
@@ -178,7 +178,9 @@ pub(crate) fn worker(input: &mut impl Read, out: &mut impl Write) -> io::Result<
             .get_mut(usize::from(tag))
             .ok_or(io::ErrorKind::InvalidData)?;
         let text = desktop_worker::read(input, &mut buf)?;
-        let digest = change.observe(Instant::now(), text, tag == 1);
+        let target =
+            td_agent_prompt::WatchTarget::from_tag(tag).ok_or(io::ErrorKind::InvalidData)?;
+        let digest = change.observe(Instant::now(), text, target.terminal);
         out.write_all(&digest)?;
         out.flush()?;
     }

@@ -4,7 +4,9 @@
 #![forbid(unsafe_code)]
 
 mod paint;
+mod watch;
 pub use paint::{Draw, Microphone, Progress, View, WAVE_LENGTH};
+pub use watch::{WatchTarget, WATCH_TARGETS};
 
 pub const CELL_WIDTH: usize = 8;
 pub const RECORD: usize = 1 + 32 + 512 + 512;

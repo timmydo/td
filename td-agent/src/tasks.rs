@@ -812,14 +812,14 @@ struct Watch {
 impl Watch {
     fn new(target: &str) -> Option<Self> {
         Some(Self {
-            target: monitor::TARGETS.iter().position(|s| *s == target)?,
+            target: monitor::TARGETS.iter().position(|s| s.name == target)?,
             ..Self::default()
         })
     }
     fn name(&self) -> &'static str {
         monitor::TARGETS
             .get(self.target)
-            .copied()
+            .map(|t| t.name)
             .unwrap_or_default()
     }
     fn parse(value: &str) -> Option<Self> {
