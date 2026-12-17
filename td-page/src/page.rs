@@ -1359,7 +1359,14 @@ impl Laid {
     /// A narrow proof that all original line breaks and source ranges
     /// still apply. Text is measured one scalar at a time, with ink
     /// bounds taken from the style. Never compare cached widths alone.
-    fn same_metrics(&self, measure: &mut Measure, id: NodeId, before: &str, after: &str) -> bool {
+    fn same_metrics(
+        &self,
+        measure: &mut Measure,
+        id: NodeId,
+        before: &str,
+        after: &str,
+        changes: &mut usize,
+    ) -> bool {
         let Some(text) = self
             .styled
             .box_of(id)
@@ -1378,11 +1385,16 @@ impl Laid {
             return false;
         };
         before.bytes().zip(after.bytes()).all(|(a, b)| {
-            a == b
-                || (a.is_ascii_alphanumeric()
-                    && b.is_ascii_alphanumeric()
-                    && measure.advance(style, char::from(a))
-                        == measure.advance(style, char::from(b)))
+            if a == b {
+                return true;
+            }
+            let Some(next) = changes.checked_sub(1) else {
+                return false;
+            };
+            *changes = next;
+            a.is_ascii_alphanumeric()
+                && b.is_ascii_alphanumeric()
+                && measure.advance(style, char::from(a)) == measure.advance(style, char::from(b))
         })
     }
 
@@ -1410,15 +1422,18 @@ impl Laid {
             .output_bytes
             .saturating_add(self.styled.styled.charges().tree);
         let mut keep = tree.document().charged_bytes() == self.tree().document().charged_bytes();
-        let mut left = 4096usize;
+        // Comparing unchanged bytes is cheap beside measuring new glyphs.
+        let mut scan = 64 * 1024usize;
+        let mut changes = 4096usize;
         let Some(updated) = self.styled.styled.with_text_changes(
             tree.shared()?,
             Some(td_layout::MAX_PAGE_BYTES.saturating_sub(retained)),
             cancel,
             |id, before, after| {
-                keep =
-                    keep && before.len() <= left && self.same_metrics(measure, id, before, after);
-                left = left.saturating_sub(before.len());
+                keep = keep
+                    && before.len() <= scan
+                    && self.same_metrics(measure, id, before, after, &mut changes);
+                scan = scan.saturating_sub(before.len());
             },
         )?
         else {

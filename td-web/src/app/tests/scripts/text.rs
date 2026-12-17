@@ -221,3 +221,64 @@ fn measure_counter_refresh() {
         }
     }
 }
+
+#[test]
+fn sparse_text_changes_keep_geometry_with_a_limit_on_measurements() {
+    for (change, reuse) in [("1001", true), ("1 01", false), ("many", false)] {
+        let tail = "ab ".repeat(2200);
+        let next = if change == "many" {
+            "1234".to_owned() + &"xy ".repeat(2200) + "2"
+        } else {
+            change.to_owned() + &tail + "2"
+        };
+        let html = counter(0, &format!("q.textContent='{next}'"))
+            .replace(">1000</p>", &format!(">1000{tail}1</p>"));
+        let (mut fast, _) = visit(true, 200, HTML, &html);
+        let (mut full, _) = visit(true, 200, HTML, &html);
+        full.current.doc.script.as_mut().unwrap().refit_work = None;
+        let old = fast.current.laid().unwrap().try_clone().unwrap();
+        dispatch(&mut fast);
+        dispatch(&mut full);
+        assert!(shared_boxes(&old, &fast));
+        assert_eq!(
+            std::ptr::eq(&old.layout, &laid(&fast).layout),
+            reuse,
+            "{change}"
+        );
+        assert_eq!(page_text(&fast), page_text(&full));
+        assert!(window_pixels(&mut fast) == window_pixels(&mut full));
+    }
+}
+
+#[test]
+fn text_scan_and_measurement_budgets_span_all_changed_nodes() {
+    for (bytes, changes, reuse) in [
+        (32768, 1, true),
+        (32769, 1, false),
+        (2048, 2048, true),
+        (2049, 2049, false),
+    ] {
+        let suffix = " a".repeat(bytes / 2);
+        let tail = &suffix[..bytes - changes];
+        let old = "1".repeat(changes) + tail;
+        let next = "2".repeat(changes) + tail;
+        let html = format!(
+            r#"<style>p{{font-family:monospace}}</style><p id=x>{old}</p><p id=y>{old}</p>
+            <script>document.addEventListener('click',()=>{{
+                const text='{next}';
+                document.getElementById('x').textContent=text;
+                document.getElementById('y').textContent=text;
+            }})</script>"#
+        );
+        let (mut app, _) = visit(true, 200, HTML, &html);
+        let before = app.current.laid().unwrap().try_clone().unwrap();
+        dispatch(&mut app);
+        assert!(shared_boxes(&before, &app));
+        assert!(page_text(&app).contains('2'));
+        assert_eq!(
+            std::ptr::eq(&before.layout, &laid(&app).layout),
+            reuse,
+            "{bytes}"
+        );
+    }
+}

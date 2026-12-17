@@ -284,9 +284,10 @@ and lends its immutable boxes and styles to a new styled document.
 The node index, decorations, sheet bases and font rules stay shared.
 The old layout continues to see the old document.
 
-For up to 4096 bytes across changed text nodes, equal-length changes
+For up to 64 KiB across changed text nodes, equal-length changes
 in ordinary text boxes can also keep the geometry, stacking and line
-indexes. Each differing byte must replace one ASCII letter or digit
+indexes. At most 4096 differing bytes are measured across those nodes.
+Each differing byte must replace one ASCII letter or digit
 with another of equal scalar advance in that style. Thus byte offsets,
 line breaking, space folding and measurement are unchanged. Vertical
 ink bounds are per style. The document charge must match, to keep
