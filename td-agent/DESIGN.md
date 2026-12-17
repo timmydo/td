@@ -972,7 +972,14 @@ The compositor keeps a single conversation ID across submissions and
 tool rounds until the session ends. On the first result the broker
 creates a desktop log and lists it without switching the active window.
 Closing or canceling before the result drops the subscription.
-Save no partial streams, images, audio, window context or tool arguments.
+The subscription binds the first serial and conversation ID. While
+that row is open, show the latest requested tool in the window.
+Store the tool name with an empty argument object and a short status
+in the conversation's ordinary call and result events. These events
+describe the completed turn after the fact. They never cause execution
+or enter the three exchanges sent on resume. A dispatch or app reply
+does not verify its effect. Save no partial streams, images, audio,
+window context, raw results or tool arguments.
 The saved text can itself reveal screen contents. A crash, storage
 failure or lost connection can leave a turn missing. If the first save
 fails, close the card and start another session. A continuation cannot
@@ -1102,8 +1109,8 @@ and `desktop_timeout` (30–3600 seconds) to adjust these bounds.
 Spending limits still apply. WAIT N with more set checks for a window
 update without input. Local feedback distinguishes a changed target,
 an unchanged one and a skipped step. Repeating the same command against
-an unchanged target stops the task. Only the final text answer and
-original question enter the session history.
+an unchanged target stops the task. The conversation records the
+question, tool activity and final text or status.
 
 The broker keeps task progress with the desktop instruction snapshot.
 It admits only the next serial for an expected round and reserves the
@@ -1490,7 +1497,9 @@ Desktop conversations (§2) are text records of compositor sessions. The
 broker alone appends completed turns under the conversation lock. Their
 `desktop` role excludes them from the post office and scheduled work.
 They have no conversation process. The window supports list, replay,
-archive, delete and typed follow-ups.
+archive, delete and typed follow-ups. Enter on an empty desktop composer
+reopens the prompt with history and the microphone off. Enter there
+starts a voice follow-up.
 
 Every ordinary conversation is a peer. Each has the same log and model client,
 the same system prompt and the same conversation tools; what tells one

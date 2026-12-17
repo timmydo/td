@@ -1160,6 +1160,15 @@ fn todo(given: &[(String, Json)]) -> Result<Vec<TodoItem>, String> {
     Ok(list)
 }
 
+pub(crate) fn arguments_json(arguments: &str) -> Result<Json, td_json::ParseError> {
+    // Some providers encode a no-arguments call as empty text.
+    td_json::parse(if arguments.trim().is_empty() {
+        "{}"
+    } else {
+        arguments
+    })
+}
+
 /// A call to `name` with `arguments` from a conversation: its arguments
 /// parsed, or why they cannot be, which the call is answered with and
 /// nothing is done.
@@ -1196,14 +1205,8 @@ pub fn parse_offered(
             arguments.len()
         ));
     }
-    // An empty text is the no-arguments call some providers send.
-    let arguments = if arguments.trim().is_empty() {
-        "{}"
-    } else {
-        arguments
-    };
     let value =
-        td_json::parse(arguments).map_err(|e| format!("the arguments are not JSON: {e}"))?;
+        arguments_json(arguments).map_err(|e| format!("the arguments are not JSON: {e}"))?;
     let tool_name = tool.name();
     Ok(match tool {
         Tool::TodoWrite => Args::Todo(todo(members(tool_name, &value, &["items"])?)?),

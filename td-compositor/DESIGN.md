@@ -1086,13 +1086,15 @@ Opcode 7 takes the same fields as a reply. It previews text
 without committing history, acting or enabling copy. It returns the same liveness
 byte as opcode 4. Closing the session rejects later previews.
 
-Opcodes 12 and 13 take a 32-byte lowercase hexadecimal conversation ID.
-With 12 the broker proposes a fresh ID followed by the round limit
+Opcodes 17 and 13 take a 32-byte lowercase hexadecimal conversation ID.
+With 17 the broker proposes a fresh ID followed by the round limit
 (u8, 2–96) and task timeout (big-endian u16 seconds, 30–3600).
 Apply limits before the first collection, measured from submission.
 The broker waits on the socket for the
 current task's final answer or status. Reply immediately with 1 to
-accept a subscriber or 0 to decline. Keep one subscriber for all
+accept a subscriber or 0 to decline. On acceptance immediately send
+the first submission serial (big-endian u64) and the established or
+proposed ID so td-agent can match activity to the turn. Keep one subscriber for all
 rounds. On completion write a flags byte (bit 0 creates a log, bit 1
 marks a successful answer), the established or proposed ID and two
 512-byte zero-padded fields for question and answer. Drop the socket on
@@ -1101,7 +1103,8 @@ cancellation. Captions alone have no subscriber.
 Opcode 13 resumes a saved conversation from the full td-agent window.
 Any process with the primary human's authority can submit a desktop
 task this way. After the ID send a 256-byte question and three prior
-pairs in opcode 9 format. Return 1 on submission, 0 on refusal.
+pairs in opcode 9 format. An all-zero question opens the prompt with
+history, without recording or submitting. Return 1 on success, 0 on refusal.
 Check the ordinary seat and avoid replacing a different prompt or
 pending input. The local input adapter notices an open card before
 routing the next event. On the remote seat use F7's input handoff

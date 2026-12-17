@@ -1917,7 +1917,7 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             return Ok(());
         }
         [9] => {}
-        [12] | [13] => {
+        [17] | [13] => {
             let mut session = [0; 32];
             let mut receive = |mut rest: &mut [u8]| -> Result<(), String> {
                 while !rest.is_empty() {
@@ -1942,7 +1942,7 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             {
                 return Ok(());
             }
-            if request == [12] {
+            if request == [17] {
                 let mut limits = [0; 3];
                 receive(&mut limits)?;
                 stream.set_nonblocking(true).map_err(|_| String::new())?;

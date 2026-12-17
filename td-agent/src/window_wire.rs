@@ -758,6 +758,19 @@ pub fn encode_view(view: &View) -> Vec<u8> {
             )],
         ),
         View::Note(message) => ("note", vec![field("message", text(message))]),
+        View::DesktopProgress(of, message) => {
+            let admission = td_alloc::Alloc::UNLIMITED;
+            let mut fields = Vec::new();
+            for pair in [
+                field("of", of.as_ref().map_or(Json::Null, id_json)),
+                field("message", text(message)),
+            ] {
+                if td_alloc::push_in(&admission, &mut fields, pair).is_err() {
+                    return Vec::new();
+                }
+            }
+            ("desktop_progress", fields)
+        }
         View::Withdraw(conversation, call) => (
             "withdraw",
             vec![
@@ -1101,6 +1114,9 @@ pub fn decode_view(bytes: &[u8]) -> Result<View, String> {
             None => return Err("no share".into()),
         }),
         Some("note") => View::Note(string(value, "message")?),
+        Some("desktop_progress") => {
+            View::DesktopProgress(of_from(value)?, string(value, "message")?)
+        }
         Some("withdraw") => View::Withdraw(
             id_from(value, "conversation")?,
             maybe_number(value, "call")?,
@@ -2116,6 +2132,8 @@ mod tests {
             View::SetShare(None),
             View::SetShare(Some((u32::MAX, 1))),
             View::Note(AWKWARD.into()),
+            View::DesktopProgress(Some(id(1)), AWKWARD.into()),
+            View::DesktopProgress(None, String::new()),
             View::Withdraw(id(1), None),
             View::Withdraw(id(1), Some(u64::MAX)),
             View::SetActive(id(1)),
@@ -2487,6 +2505,7 @@ mod tests {
             View::Counted(..) => "Counted",
             View::SetShare(..) => "SetShare",
             View::Note(..) => "Note",
+            View::DesktopProgress(..) => "DesktopProgress",
             View::Withdraw(..) => "Withdraw",
             View::SetActive(..) => "SetActive",
             View::Update(..) => "Update",

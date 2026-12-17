@@ -2055,6 +2055,8 @@ impl Session {
                     pictures,
                     td_alloc::string_in(&admission, why).unwrap_or_default(),
                 );
+            } else if text.is_empty() {
+                self.view.note("Opened the desktop prompt.");
             } else {
                 self.view.note("Sent to the desktop prompt.");
             }
@@ -2924,7 +2926,12 @@ impl Session {
                 }
                 wake = true;
             }
-            if let Some(result) = crate::screen::log::Receipt::poll(&mut receipt, &self.state) {
+            let subscribed = receipt.is_some();
+            if let Some(result) = crate::screen::log::Receipt::poll(
+                &mut receipt,
+                &self.state,
+                instructions.as_deref(),
+            ) {
                 match result {
                     Ok(row) => {
                         let refresh = self.view.active() == Some(&row.id);
@@ -2936,6 +2943,21 @@ impl Session {
                     Err(error) => {
                         logged!("td-agent: saving desktop history: {error}");
                         self.view.note("Could not save desktop history. Close the prompt and start a new session.");
+                    }
+                }
+            }
+            if subscribed && receipt.is_none() {
+                self.view.desktop_progress(None, String::new());
+            }
+            if let (Some(receipt), Some(active), Some(instructions)) = (
+                receipt.as_mut(),
+                self.view.active(),
+                instructions.as_deref(),
+            ) {
+                if let Some(note) = receipt.progress(active, instructions) {
+                    let admission = td_alloc::Alloc::UNLIMITED;
+                    if let Ok(Some(id)) = Id::parse_in(&admission, active.as_str()) {
+                        self.view.desktop_progress(Some(id), note);
                     }
                 }
             }

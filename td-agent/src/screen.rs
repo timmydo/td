@@ -378,6 +378,7 @@ impl Instructions {
         &self,
         admission: &td_alloc::Alloc,
         serial: u64,
+        tool: &str,
         command: &str,
         now: Instant,
     ) -> bool {
@@ -387,14 +388,28 @@ impl Instructions {
         let Some(s) = snapshot.as_mut().filter(|s| s.last == serial) else {
             return false;
         };
-        if command == "LOOK"
+        if s.progress.activity.len() >= 96 || s.waiting.is_some() {
+            return false;
+        }
+        let Ok(name) = td_alloc::string_in(admission, tool) else {
+            return false;
+        };
+        let step = log::Step {
+            name,
+            result: "Requested. No separate result received.",
+            error: false,
+        };
+        let follow = command == "LOOK"
             || command.starts_with("MORE ")
             || command == "LOAD"
-            || command.starts_with("SAVE ")
-        {
-            if s.progress.final_round || s.progress.sent(admission, command).is_none() {
-                return false;
-            }
+            || command.starts_with("SAVE ");
+        if follow && (s.progress.final_round || s.progress.sent(admission, command).is_none()) {
+            return false;
+        }
+        if td_alloc::push_in(admission, &mut s.progress.activity, step).is_err() {
+            return false;
+        }
+        if follow {
             s.waiting = Some(now + Duration::from_secs(120));
         }
         true
@@ -815,12 +830,7 @@ fn arguments(answer: &client::Completion) -> Option<(&store::Call, td_json::Json
     {
         return None;
     }
-    let args = td_json::parse(if call.arguments.trim().is_empty() {
-        "{}"
-    } else {
-        &call.arguments
-    })
-    .ok()?;
+    let args = crate::tools::arguments_json(&call.arguments).ok()?;
     Some((call, args))
 }
 
@@ -1021,7 +1031,7 @@ fn completion(
     result: Result<td_fetch_client::Stream, td_fetch_client::Error>,
     mut preview: impl FnMut(&str) -> bool,
 ) -> Result<client::Completion, Failure> {
-    use crate::sse::{self, Event, Fault};
+    use crate::sse::{self, Fault};
     let mut stream = match result {
         Ok(stream) => stream,
         Err(error) => return client::classify(Err(error)),
@@ -1070,12 +1080,7 @@ fn completion(
                 })
             }
         };
-        let progress = reader.feed(bytes, &mut |event| {
-            if let Event::Data(data) = event {
-                assembled.event(data)?;
-            }
-            Ok(())
-        });
+        let progress = assembled.feed(&mut reader, bytes);
         match progress {
             Ok(()) => {}
             Err(Fault::Sink(e)) => return Err(e),
@@ -1446,7 +1451,7 @@ fn tool_command(
     } else {
         None
     };
-    if !instructions.continuing(admission, serial, &command, Instant::now()) {
+    if !instructions.continuing(admission, serial, &call.name, &command, Instant::now()) {
         return Err(interrupted);
     }
     if let Some(query) = query {
@@ -2632,7 +2637,7 @@ data: [DONE]
         instructions
             .system(&admission, owned.path(), 10, 1, &mut context)
             .unwrap();
-        assert!(instructions.continuing(&admission, 10, "LOAD", Instant::now()));
+        assert!(instructions.continuing(&admission, 10, "desktop_action", "LOAD", Instant::now()));
         assert!(instructions.layout_result(&admission, 9, "stale").is_none());
         instructions
             .layout_result(&admission, 10, "\nfrom layout\n")
@@ -2655,7 +2660,7 @@ data: [DONE]
             .system(&admission, owned.path(), 10, 1, &mut context)
             .unwrap();
         let start = Instant::now();
-        assert!(instructions.continuing(&admission, 10, "MORE WATCH 1", start));
+        assert!(instructions.continuing(&admission, 10, "desktop_action", "MORE WATCH 1", start));
         let (agent, mut seat) = UnixStream::pair().unwrap();
         seat.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         instructions.follow_up(10, Some(agent));
@@ -2676,8 +2681,8 @@ data: [DONE]
             .unwrap();
         assert_eq!(context.lines().nth(2), Some("Terminal summary only"));
         assert!(context.ends_with("done"));
-        assert!(!instructions.continuing(&admission, 11, "MORE LIST", end));
-        assert!(!instructions.continuing(&admission, 10, "LOOK", end));
+        assert!(!instructions.continuing(&admission, 11, "desktop_action", "MORE LIST", end));
+        assert!(!instructions.continuing(&admission, 10, "desktop_action", "LOOK", end));
     }
 
     #[test]
@@ -2743,24 +2748,42 @@ data: [DONE]
         assert!(instructions.ends_with(layout));
         prompts::save(root, Name::Desktop, Some("Mail on the left")).unwrap();
         let now = Instant::now();
-        prefs.continuing(&admission, 100, "MORE SPLIT firefox mail news", now);
+        prefs.continuing(
+            &admission,
+            100,
+            "desktop_action",
+            "MORE SPLIT firefox mail news",
+            now,
+        );
         prefs.follow_up(99, None);
         assert!(prefs.waiting(now));
         prefs.follow_up(100, None);
         assert!(!prefs.waiting(now));
-        prefs.continuing(&admission, 100, "MORE SPLIT firefox mail news", now);
+        prefs.continuing(
+            &admission,
+            100,
+            "desktop_action",
+            "MORE SPLIT firefox mail news",
+            now,
+        );
         assert!(prefs.waiting(now + Duration::from_secs(90)));
         assert!(!prefs.waiting(now + Duration::from_secs(121)));
         assert_eq!(system(ask(101, 2, true, false).unwrap()), instructions);
         assert!(!prefs.waiting(now));
-        prefs.continuing(&admission, 101, "SPLIT firefox mail news", now);
+        prefs.continuing(
+            &admission,
+            101,
+            "desktop_action",
+            "SPLIT firefox mail news",
+            now,
+        );
         assert!(!prefs.waiting(now));
         assert!(system(ask(102, 1, false, true).unwrap()).ends_with("Mail on the left"));
         assert!(ask(103, 4, false, false).is_err());
         assert!(ask(100, 1, false, false).is_err());
 
         let path = root.join(prompts::DIR).join(Name::Desktop.word());
-        prefs.continuing(&admission, 102, "LOOK", now);
+        prefs.continuing(&admission, 102, "desktop_action", "LOOK", now);
         assert!(prefs.waiting(now));
         std::fs::write(&path, [255]).unwrap();
         assert!(ask(104, 1, false, false)

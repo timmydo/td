@@ -901,6 +901,7 @@ pub struct App {
     /// The model a conversation with none of its own uses.
     default_model: String,
     desktop_model: String,
+    desktop_progress: (Option<Id>, String),
     /// Each model's context length, as the models list gives it.
     contexts: Vec<(String, u64)>,
     /// The configuration's reasoning effort.
@@ -1127,6 +1128,7 @@ impl App {
             stream_plain: false,
             default_model: String::new(),
             desktop_model: String::new(),
+            desktop_progress: (None, String::new()),
             contexts: Vec::new(),
             effort: String::new(),
             offers: Vec::new(),
@@ -1527,10 +1529,12 @@ impl App {
             } else {
                 &self.desktop_model
             };
-            emit(StatusPart::plain(
-                format_args!("Desktop · Enter sends to the desktop prompt"),
-                1,
-            ))?;
+            let label = if self.desktop_progress.0.as_ref() == self.active() {
+                self.desktop_progress.1.as_str()
+            } else {
+                "Desktop · Enter sends or opens an empty prompt"
+            };
+            emit(StatusPart::plain(format_args!("{label}"), 1))?;
             return emit(StatusPart::plain(format_args!("{model}"), 3));
         }
         if !card.is_empty() {
@@ -2025,6 +2029,11 @@ impl App {
     /// Select this desktop model on the next opening.
     pub fn set_desktop_model(&mut self, model: String) {
         self.desktop_model = model;
+    }
+
+    pub(crate) fn desktop_progress(&mut self, id: Option<Id>, message: String) {
+        self.desktop_progress = (id, message);
+        self.touch();
     }
 
     /// The default model is now `model`.
@@ -4534,7 +4543,7 @@ impl App {
         }
     }
 
-    /// Sends the composer's text, when there is any, and empties it.
+    /// An empty desktop message opens the prompt without starting a turn.
     fn send(&mut self) {
         let text = self.composer.text().to_string();
         if text.trim().is_empty() {
@@ -4542,8 +4551,17 @@ impl App {
             // status row says, and any request is that.
             if self.away.is_some() {
                 self.requests.push(Request::Redraw);
+                return;
             }
-            return;
+            if !text.is_empty()
+                || !self
+                    .book
+                    .rows
+                    .iter()
+                    .any(|r| r.desktop && Some(&r.id) == self.active())
+            {
+                return;
+            }
         }
         if text.len() > MAX_TEXT {
             self.note(format!(
@@ -4991,6 +5009,10 @@ impl App {
     /// every label held or returned, and the returned text says the new
     /// label, so neither picture stands for the other.
     pub fn give_back(&mut self, text: &str, pictures: Vec<Attached>, why: String) {
+        if text.is_empty() && pictures.is_empty() {
+            self.note(why);
+            return;
+        }
         self.attached = self.pictures_named(self.composer.text());
         let number = |r: &Reference| {
             r.label
@@ -8452,6 +8474,34 @@ pub mod tests {
         assert_eq!(name, "describe");
         assert_eq!(pictures.len(), 1);
         assert_eq!(&*pictures[0].1, &one[..]);
+    }
+
+    #[test]
+    fn desktop_empty_return_opens_only_the_desktop_prompt() {
+        let mut app = app();
+        key(&mut app, "Return");
+        assert!(app.take_requests().is_empty());
+        app.set_rows(vec![Row {
+            desktop: true,
+            ..row(1, 100)
+        }]);
+        app.desktop_progress(Some(id(2)), "wrong row".into());
+        assert!(!status_fitted(&app, 100).contains("wrong row"));
+        app.desktop_progress(Some(id(1)), "Desktop step 1 · app_search".into());
+        assert!(status_fitted(&app, 100).contains("app_search"));
+        app.desktop_progress(None, String::new());
+        assert!(!status_fitted(&app, 100).contains("app_search"));
+        paste_picture(&mut app, [1, 2, 3]);
+        app.composer.fresh();
+        assert!(!app.attached.is_empty());
+        key(&mut app, "Return");
+        assert_eq!(
+            app.take_requests(),
+            [Request::Send(String::new(), Vec::new())]
+        );
+        key(&mut app, "x");
+        app.give_back("", vec![], "refused".into());
+        assert_eq!(app.composed(), "x");
     }
 
     #[test]

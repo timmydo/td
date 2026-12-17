@@ -90,6 +90,18 @@ fn failed(message: impl Into<String>, usage: Option<Usage>) -> Failure {
 }
 
 impl Assembly {
+    /// Both the conversation window and desktop prompt use this decoder.
+    pub(crate) fn feed(
+        &mut self,
+        reader: &mut crate::sse::Reader,
+        bytes: &[u8],
+    ) -> Result<(), crate::sse::Fault<Failure>> {
+        reader.feed(bytes, &mut |event| match event {
+            crate::sse::Event::Data(text) => self.event(text),
+            crate::sse::Event::Done => Ok(()),
+        })
+    }
+
     /// One event's text, a chunk of the completion.
     pub fn event(&mut self, data: &str) -> Result<(), Failure> {
         let chunk = td_json::parse(data)

@@ -7294,11 +7294,7 @@ impl Session {
                     plain.extend_from_slice(&bytes);
                     return None;
                 }
-                let reply = &mut reading.reply;
-                let fed = reading.reader.feed(&bytes, &mut |event| match event {
-                    sse::Event::Data(text) => reply.event(text),
-                    sse::Event::Done => Ok(()),
-                });
+                let fed = reading.reply.feed(&mut reading.reader, &bytes);
                 let (reasoning, content) = reading.reply.fresh();
                 // A frame's events may complete one begun frames before,
                 // so what they bring is sent in pieces a frame holds

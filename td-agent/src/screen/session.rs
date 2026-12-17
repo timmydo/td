@@ -173,6 +173,7 @@ fn settled(text: &str, elapsed: Duration) -> bool {
 
 #[derive(Default)]
 pub(super) struct Progress {
+    pub(super) activity: Vec<super::log::Step>,
     pub(super) offers: super::native::Offers,
     pub(super) skills: super::skill::Catalog,
     command: String,
@@ -250,6 +251,16 @@ impl Progress {
             "summary" => "Terminal settled or may need input. Give a text summary and suggest a next step if useful. No more tools.\n",
             _ => return None,
         };
+        if let Some(step) = self.activity.last_mut() {
+            step.result = match result {
+                "ok" => "Continued with updated context.",
+                "done" => "Dispatched.",
+                "summary" => "Terminal ready for a summary.",
+                "replied" => "App replied. Check its view for the result.",
+                _ => feedback.trim(),
+            };
+            step.error = matches!(result, "skipped" | "timeout");
+        }
         let requested = (self.command.starts_with("KEYS ")
             || self.command.starts_with("WEB ")
             || self.native_action())

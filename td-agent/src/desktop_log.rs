@@ -1,5 +1,5 @@
-//! A desktop conversation records the card's final text, including action
-//! results computed by the compositor. It never runs a conversation agent.
+//! Desktop turns use the conversation transcript and tool activity view.
+//! Persist only broker-selected names and status, never the tool payload.
 
 use super::{connect, ENDPOINT};
 use crate::book::{Row, RowState};
@@ -11,7 +11,30 @@ use std::time::{Duration, Instant};
 
 const RECORD: usize = 1 + 32 + 512 + 512;
 
+pub(super) struct Step {
+    pub name: String,
+    pub result: &'static str,
+    pub error: bool,
+}
+
+impl super::Instructions {
+    fn take_activity(&self, first: u64) -> Vec<Step> {
+        self.current
+            .lock()
+            .ok()
+            .and_then(|mut slot| {
+                slot.as_mut()
+                    .filter(|s| s.first == first)
+                    .map(|s| std::mem::take(&mut s.progress.activity))
+            })
+            .unwrap_or_default()
+    }
+}
+
 pub(crate) struct Receipt {
+    first: u64,
+    session: [u8; 32],
+    shown: usize,
     socket: UnixStream,
     bytes: [u8; RECORD],
     used: usize,
@@ -21,7 +44,7 @@ pub(crate) struct Receipt {
 impl Receipt {
     pub(crate) fn watch(limits: crate::config::DesktopLimits) -> Option<Self> {
         let proposed = Id::random().ok()?;
-        let mut socket = connect(Path::new(ENDPOINT), 12)?;
+        let mut socket = connect(Path::new(ENDPOINT), 17)?;
         socket.write_all(proposed.as_str().as_bytes()).ok()?;
         let [hi, lo] = limits.seconds.to_be_bytes();
         socket.write_all(&[limits.rounds, hi, lo]).ok()?;
@@ -31,8 +54,15 @@ impl Receipt {
         if accepted != [1] {
             return None;
         }
+        let mut first = [0; 8];
+        let mut session = [0; 32];
+        socket.read_exact(&mut first).ok()?;
+        socket.read_exact(&mut session).ok()?;
         socket.set_nonblocking(true).ok()?;
         Some(Self {
+            first: u64::from_be_bytes(first),
+            session,
+            shown: 0,
             socket,
             bytes: [0; RECORD],
             used: 0,
@@ -40,8 +70,32 @@ impl Receipt {
         })
     }
 
+    pub(crate) fn progress(
+        &mut self,
+        active: &Id,
+        instructions: &super::Instructions,
+    ) -> Option<String> {
+        if active.as_str().as_bytes() != self.session {
+            return None;
+        }
+        let current = instructions.current.try_lock().ok()?;
+        let s = current.as_ref().filter(|s| s.first == self.first)?;
+        let count = s.progress.activity.len();
+        if count == self.shown {
+            return None;
+        }
+        let name = &s.progress.activity.last()?.name;
+        self.shown = count;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        td_alloc::format_in(&admission, format_args!("Desktop step {count} · {name}")).ok()
+    }
+
     /// EOF without a record means cancellation, a caption or a lost seat.
-    pub(crate) fn poll(slot: &mut Option<Self>, state: &StateDir) -> Option<Result<Row, String>> {
+    pub(crate) fn poll(
+        slot: &mut Option<Self>,
+        state: &StateDir,
+        instructions: Option<&super::Instructions>,
+    ) -> Option<Result<Row, String>> {
         let receipt = slot.as_mut()?;
         while let Some(rest) = receipt
             .bytes
@@ -65,7 +119,13 @@ impl Receipt {
             }
         }
         let record = slot.take()?;
-        Some(save(state, &record.bytes))
+        if record.bytes.get(1..33) != Some(record.session.as_slice()) {
+            return Some(Err(String::new()));
+        }
+        let steps = instructions
+            .map(|i| i.take_activity(record.first))
+            .unwrap_or_default();
+        Some(save(state, &record.bytes, &steps))
     }
 }
 
@@ -77,7 +137,7 @@ fn field(bytes: &[u8]) -> Result<&str, String> {
     std::str::from_utf8(value).map_err(|_| String::new())
 }
 
-fn save(state: &StateDir, bytes: &[u8; RECORD]) -> Result<Row, String> {
+fn save(state: &StateDir, bytes: &[u8; RECORD], steps: &[Step]) -> Result<Row, String> {
     let admission = td_alloc::Alloc::UNLIMITED;
     let ([flags], rest) = bytes.split_first_chunk::<1>().ok_or_else(String::new)?;
     let (name, rest) = rest.split_first_chunk::<32>().ok_or_else(String::new)?;
@@ -120,6 +180,58 @@ fn save(state: &StateDir, bytes: &[u8; RECORD]) -> Result<Row, String> {
         },
     )?
     .seq;
+    for (index, step) in steps.iter().enumerate() {
+        let id = td_alloc::format_in(&admission, format_args!("desktop-{started}-{index}"))
+            .map_err(|_| String::new())?;
+        let mut calls = Vec::new();
+        td_alloc::push_in(
+            &admission,
+            &mut calls,
+            store::Call {
+                id: copy(&id)?,
+                name: copy(&step.name)?,
+                arguments: copy("{}")?,
+            },
+        )
+        .map_err(|_| String::new())?;
+        let reply = Conversation::append(
+            &mut log,
+            Kind::Assistant {
+                request: started,
+                content: None,
+                reasoning: None,
+                details: None,
+                finish: copy("tool_calls")?,
+                incomplete: false,
+                calls,
+            },
+        )?
+        .seq;
+        let call = Conversation::append(
+            &mut log,
+            Kind::ToolCall {
+                reply,
+                id: copy(&id)?,
+                name: copy(&step.name)?,
+            },
+        )?
+        .seq;
+        Conversation::append(
+            &mut log,
+            Kind::ToolResult {
+                reply,
+                id,
+                name: copy(&step.name)?,
+                call,
+                content: copy(step.result)?,
+                error: step.error,
+                kept: None,
+                digest: None,
+                digests: Vec::new(),
+                pictures: Vec::new(),
+            },
+        )?;
+    }
     Conversation::append(
         &mut log,
         Kind::Assistant {
@@ -161,8 +273,11 @@ fn history(events: &[Event]) -> [[u8; 768]; 3] {
         match &event.kind {
             Kind::User { text, .. } => question = Some(text.as_bytes()),
             Kind::Assistant {
-                content, finish, ..
-            } => {
+                content,
+                finish,
+                calls,
+                ..
+            } if calls.is_empty() => {
                 let Some(q) = question.take() else {
                     continue;
                 };
@@ -200,7 +315,7 @@ fn history(events: &[Event]) -> [[u8; 768]; 3] {
 
 pub(crate) fn resume(state: &StateDir, id: &Id, text: &str) -> Result<(), &'static str> {
     let text = text.trim().as_bytes();
-    if text.is_empty() || text.len() > 256 || !text.iter().all(|b| (32..=126).contains(b)) {
+    if text.len() > 256 || !text.iter().all(|b| (32..=126).contains(b)) {
         return Err("Desktop questions take up to 256 printable ASCII characters.");
     }
     let mut question = [0; 256];
@@ -260,7 +375,7 @@ mod tests {
         record[1..33].fill(b'a');
         record[33..38].copy_from_slice(b"Hello");
         record[545..547].copy_from_slice(b"Hi");
-        let row = save(&state, &record).unwrap();
+        let row = save(&state, &record, &[]).unwrap();
         assert_eq!(row.state, RowState::Closed);
         assert!(row.title.contains("Desktop") && row.title.contains("Hello"));
         assert!(state.desktop(&row.id).unwrap());
@@ -271,7 +386,7 @@ mod tests {
         let (writer, _) = Conversation::open(&state, &row.id, None, store::LOCK_WAIT).unwrap();
         let mut held = Some(writer);
         reopen(&record, |bytes| {
-            let result = save(&state, bytes);
+            let result = save(&state, bytes, &[]);
             if held.take().is_some() {
                 assert!(result.is_err());
             }
@@ -281,7 +396,7 @@ mod tests {
         record[0] = 2;
         record[33..545].fill(b'x');
         record[545..550].copy_from_slice(b"Again");
-        reopen(&record, |bytes| save(&state, bytes)).unwrap();
+        reopen(&record, |bytes| save(&state, bytes, &[])).unwrap();
         let events = store::read_log(&state, &row.id).unwrap();
         assert_eq!(events.len(), 12);
         assert!(
@@ -289,7 +404,7 @@ mod tests {
         );
         let prior = history(&events);
         record[545..].fill(b' ');
-        reopen(&record, |bytes| save(&state, bytes)).unwrap();
+        reopen(&record, |bytes| save(&state, bytes, &[])).unwrap();
         assert_eq!(history(&store::read_log(&state, &row.id).unwrap()), prior);
         assert_eq!(prior[0], [0; 768]);
         assert_eq!(&prior[1][..5], b"Hello");
@@ -297,11 +412,76 @@ mod tests {
         assert_eq!(&prior[2][..15], b"[Voice request]");
         assert_eq!(&prior[2][256..261], b"Again");
         state.delete(&row.id).unwrap();
-        assert!(save(&state, &record).is_err());
+        assert!(save(&state, &record, &[]).is_err());
         assert!(state.list().0.is_empty());
         Conversation::open(&state, &row.id, Some(Role::Conversation), Duration::ZERO).unwrap();
-        assert!(save(&state, &record).is_err());
+        assert!(save(&state, &record, &[]).is_err());
         assert!(store::read_log(&state, &row.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn desktop_activity_is_bound_to_its_turn_and_excludes_arguments_and_results() {
+        let tmp = td_fs::TempDir::new("desktop-activity").unwrap();
+        let state = StateDir::at(tmp.path().to_path_buf());
+        state.ensure().unwrap();
+        let instructions = super::super::Instructions::default();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut first = "Navigation choices\nRound 1/3\nResult ok 0\n".to_owned();
+        instructions
+            .system(&admission, state.root(), 17, 1, &mut first)
+            .unwrap();
+        assert!(instructions.continuing(
+            &admission,
+            17,
+            "app_search",
+            "MORE APP 1 42 search private-query|",
+            Instant::now()
+        ));
+        let (socket, mut sender) = UnixStream::pair().unwrap();
+        let mut receipt = Receipt {
+            first: 17,
+            session: [b'a'; 32],
+            shown: 0,
+            socket,
+            bytes: [0; RECORD],
+            used: 0,
+            until: Instant::now() + Duration::from_secs(5),
+        };
+        let id = Id::parse(&"a".repeat(32)).unwrap();
+        assert!(receipt
+            .progress(&Id::random().unwrap(), &instructions)
+            .is_none());
+        assert!(receipt
+            .progress(&id, &instructions)
+            .unwrap()
+            .contains("app_search"));
+        assert!(receipt.progress(&id, &instructions).is_none());
+        let mut next =
+            "Navigation choices\nRound 2/3\nResult replied 14\nprivate-result".to_owned();
+        instructions
+            .system(&admission, state.root(), 18, 2, &mut next)
+            .unwrap();
+        assert!(instructions.take_activity(18).is_empty());
+        let mut bytes = [0; RECORD];
+        bytes[0] = 3;
+        bytes[1..33].fill(b'a');
+        bytes[33..38].copy_from_slice(b"Hello");
+        bytes[545..547].copy_from_slice(b"Hi");
+        sender.write_all(&bytes).unwrap();
+        let row = Receipt::poll(&mut Some(receipt), &state, Some(&instructions))
+            .unwrap()
+            .unwrap();
+        let events = store::read_log(&state, &row.id).unwrap();
+        assert_eq!(events.len(), 7);
+        assert!(
+            matches!(&events[2].kind,Kind::Assistant {calls,..} if calls[0].name=="app_search" && calls[0].arguments=="{}")
+        );
+        assert!(
+            matches!(&events[4].kind,Kind::ToolResult{reply,call,content,error:false,..} if *reply==events[2].seq && *call==events[3].seq && content.contains("App replied"))
+        );
+        assert!(!format!("{events:?}").contains("private-"));
+        assert_eq!(&history(&events)[2][256..258], b"Hi");
+        assert!(instructions.take_activity(17).is_empty());
     }
 
     #[test]
@@ -312,17 +492,20 @@ mod tests {
         let (socket, mut sender) = UnixStream::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
         let mut slot = Some(Receipt {
+            first: 1,
+            session: [b'a'; 32],
+            shown: 0,
             socket,
             bytes: [0; RECORD],
             used: 0,
             until: Instant::now() + Duration::from_secs(5),
         });
         sender.write_all(&[3]).unwrap();
-        assert!(Receipt::poll(&mut slot, &state).is_none());
+        assert!(Receipt::poll(&mut slot, &state, None).is_none());
         assert_eq!(slot.as_ref().unwrap().used, 1);
         // A concurrent Git child can briefly inherit the sender before exec.
         sender.shutdown(std::net::Shutdown::Write).unwrap();
-        assert!(Receipt::poll(&mut slot, &state).is_none());
+        assert!(Receipt::poll(&mut slot, &state, None).is_none());
         assert!(slot.is_none());
         assert!(state.list().0.is_empty());
     }

@@ -84,6 +84,7 @@ pub enum View {
     SetDefaultRouting(String),
     SetDefaultModel(String),
     SetDesktopModel(String),
+    DesktopProgress(Option<Id>, String),
     OpenNewTemplate(Option<String>),
     FocusComposer,
     /// What came of a `Request::ListFolders`: for the window that asked, so
@@ -319,6 +320,7 @@ impl Port {
             | View::SetLimits(_)
             | View::SetDefaultRouting(_)
             | View::SetDesktopModel(_)
+            | View::DesktopProgress(..)
             | View::SetDefaultModel(_) => {
                 // Said every turn, most of these, and worth saying when changed:
                 // a window at the far end of ssh pays for each.
@@ -783,6 +785,10 @@ impl Port {
         self.say(View::SetDesktopModel(model));
     }
 
+    pub fn desktop_progress(&mut self, id: Option<Id>, message: String) {
+        self.say(View::DesktopProgress(id, message));
+    }
+
     pub fn set_default_model(&mut self, model: &str) {
         self.say(View::SetDefaultModel(model.into()));
     }
@@ -878,6 +884,7 @@ impl App {
             View::SetDefaultRouting(routing) => self.set_default_routing(&routing),
             View::SetDefaultModel(model) => self.set_default_model(&model),
             View::SetDesktopModel(model) => self.set_desktop_model(model),
+            View::DesktopProgress(id, message) => self.desktop_progress(id, message),
             View::OpenNewTemplate(remote) => self.open_new_template(remote.as_deref()),
             View::FocusComposer => self.focus_composer(),
             View::Folders(answer) => self.folders(answer),

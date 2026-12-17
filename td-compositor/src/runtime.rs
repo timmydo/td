@@ -7479,7 +7479,20 @@ impl Runtime {
                 }
             }
         }
-        if stream.write_all(&[1]).is_ok() {
+        let Some(first) = p
+            .pending
+            .as_ref()
+            .and_then(|(id, _, _)| id.checked_sub(u64::try_from(p.task.as_ref()?.steps).ok()?))
+        else {
+            let _ = stream.write_all(&[0]);
+            return;
+        };
+        if stream
+            .write_all(&[1])
+            .and_then(|()| stream.write_all(&first.to_be_bytes()))
+            .and_then(|()| stream.write_all(&p.session.unwrap_or(proposed)))
+            .is_ok()
+        {
             p.receipt = Some((proposed, stream));
             if self.asking() {
                 let _ = self.repaint();
@@ -7499,7 +7512,8 @@ impl Runtime {
                 && text.iter().any(u8::is_ascii_graphic)
                 && field.iter().skip(text.len()).all(|b| *b == 0)
         }
-        if !valid(&question)
+        let open_only = question == [0; 256];
+        if (!open_only && !valid(&question))
             || history.iter().any(|turn| {
                 let (q, a) = turn.split_at(256);
                 turn.iter().any(|b| *b != 0) && !(valid(q) && valid(a))
@@ -7540,8 +7554,13 @@ impl Runtime {
             }
             core::mem::replace(&mut self.scene.screenshot.prompt, Some(prompt))
         };
-        let result = self.submit_prompt(false).and_then(|()| {
-            if !self.prompt_mut().is_some_and(|p| p.pending.is_some()) {
+        let submit = if open_only {
+            Ok(())
+        } else {
+            self.submit_prompt(false)
+        };
+        let result = submit.and_then(|()| {
+            if !open_only && !self.prompt_mut().is_some_and(|p| p.pending.is_some()) {
                 return Ok(false);
             }
             if remote {
@@ -11938,14 +11957,19 @@ mod tests {
             client.write_all(&[name; 32]).unwrap();
             client.write_all(extra).unwrap();
             crate::screenshot::deliver(server, &runtime).unwrap();
-            if op == 12 {
-                let mut ack = [0];
+            if op == 17 {
+                let mut ack = [0; 41];
                 client.read_exact(&mut ack).unwrap();
-                assert_eq!(ack, [1]);
+                assert_eq!(ack[0], 1);
+                assert_eq!(
+                    ack[1..9],
+                    runtime.lock().unwrap().agent_serial.to_be_bytes()
+                );
+                assert_eq!(ack[9..], [b'a'; 32]);
             }
             client
         };
-        let mut receipt = request(12, b'a', &[9, 0, 90]);
+        let mut receipt = request(17, b'a', &[9, 0, 90]);
         assert!(runtime
             .lock()
             .unwrap()
@@ -11977,7 +12001,7 @@ mod tests {
         assert_eq!(resume(b'a'), 1);
         assert_eq!(resume(b'a'), 0);
         assert!(queue.program().is_some());
-        let mut receipt = request(12, b'b', &[9, 0, 90]);
+        let mut receipt = request(17, b'b', &[9, 0, 90]);
         {
             let mut rt = runtime.lock().unwrap();
             assert!(rt.asking());
@@ -11993,8 +12017,22 @@ mod tests {
         assert_eq!(record[0], 2);
         assert_eq!(&record[1..33], &[b'a'; 32]);
         assert_eq!(&record[545..551], b"second");
+        let mut open = body;
+        open[0] = 0;
+        let mut status = [0];
+        request(13, b'a', &open).read_exact(&mut status).unwrap();
+        assert_eq!(status, [1]);
+        {
+            let mut rt = runtime.lock().unwrap();
+            let prompt = rt.prompt_mut().unwrap();
+            assert_eq!(prompt.session, Some([b'a'; 32]));
+            assert_eq!(&prompt.history[2][256..261], b"first");
+            assert!(prompt.recording.is_none() && prompt.pending.is_none());
+            assert!(!rt.agent_waiting());
+            rt.screenshot(Cancel).unwrap();
+        }
         assert_eq!(resume(b'a'), 1);
-        let mut canceled = request(12, b'b', &[9, 0, 90]);
+        let mut canceled = request(17, b'b', &[9, 0, 90]);
         runtime.lock().unwrap().screenshot(Cancel).unwrap();
         assert_eq!(canceled.read(&mut [0]).unwrap(), 0);
         runtime.lock().unwrap().desktop.protected = 1;
@@ -13062,9 +13100,11 @@ mod tests {
                 assert_eq!(rt.agent_audio().unwrap(), pcm);
                 let (server, mut receiver) = std::os::unix::net::UnixStream::pair().unwrap();
                 rt.watch_desktop([b'a'; 32], server, [48, 4, 176]);
-                let mut ack = [0];
+                let mut ack = [0; 41];
                 receiver.read_exact(&mut ack).unwrap();
-                assert_eq!(ack, [1]);
+                assert_eq!(ack[0], 1);
+                assert_eq!(ack[1..9], (id - u64::from(look)).to_be_bytes());
+                assert_eq!(ack[9..], [b'a'; 32]);
                 let mut returned = [0; 512];
                 if remote {
                     assert_eq!(rt.desktop_agent_answer(false, &mut returned), Some(false));
