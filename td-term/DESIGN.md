@@ -379,12 +379,21 @@ description fills. It includes selection coordinates and status row
 replacement and omits clipped cells and identical ink and background.
 Only the current viewport contributes to a frame. An explicit desktop
 search also checks retained history and live rows, newest first. Return
-bounded excerpts without moving the viewport or writing to the child. A separate desktop submission event can queue one printable line
-and Return. Require the live viewport, no search and a foreground
-process group leader named codex in this terminal session. Refuse
-slash commands. Group membership can change between the procfs check
-and consumption, and a process can choose its name. This is a guard
-against wrong-window mistakes. It cannot authenticate a program. A working directory must be
+bounded excerpts without moving the viewport or writing to the child.
+A separate desktop input event queues up to 240 printable ASCII bytes,
+optionally followed by Return. Return alone is valid. Require a leading
+version byte of 1, decimal view number and colon. Strip this prefix
+before writing. Require the live viewport,
+no search or close in progress and a live foreground process group
+leader in this terminal session. When describing a frame, sample the
+child's foreground group with one bounded stat read. Include a local
+view number in the header when the sample succeeds. Change it when
+the group changes or input invalidates the previous frame. Require
+the view number and foreground group to match at delivery. Each send
+consumes its view. The shell itself can receive input.
+Group membership can change between the procfs check and consumption.
+This guards against wrong-window mistakes. It cannot authenticate a
+program. A working directory must be
 visible in the prompt or title. See td-ui/DESIGN.md, "Widget window".
 
 The first implementation pins one licensed PSF2 bitmap font with a Unicode

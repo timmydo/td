@@ -592,6 +592,26 @@ struct Proof {
     selection: bool,
 }
 
+#[derive(Default)]
+struct DesktopFrame {
+    generation: u64,
+    group: Option<u32>,
+    refresh: bool,
+}
+
+impl DesktopFrame {
+    fn describe(&mut self, group: Option<u32>, out: &mut td_ui::window::FrameText) {
+        use std::fmt::Write;
+        if self.group != group {
+            self.generation = self.generation.wrapping_add(1);
+            self.group = group;
+        }
+        if group.is_some() {
+            let _ = writeln!(out, "Terminal view {}", self.generation);
+        }
+    }
+}
+
 pub struct Window {
     client: Client<Object>,
     font: td_ui::font::Font,
@@ -610,6 +630,7 @@ pub struct Window {
     sender: Option<SyncSender<Event>>,
     waker: Waker,
     child: Option<Child>,
+    desktop_frame: DesktopFrame,
     /// The size the surface holds, from the last acknowledged configure.
     current: Option<Size>,
     /// Whether any configure CHOSE a size; the first on td's compositor is
@@ -711,6 +732,7 @@ impl Window {
             sender: Some(sender),
             waker,
             child: None,
+            desktop_frame: DesktopFrame::default(),
             current: None,
             layout_configured: false,
             needs_commit: false,
@@ -797,6 +819,8 @@ impl Window {
     /// Queue bytes for the child whole, or ring: a queue that cannot take a
     /// whole sequence means the child is not draining.
     fn enqueue(&mut self, bytes: &[u8]) -> Result<bool> {
+        // A child with echo disabled may never trigger another paint.
+        self.desktop_frame.refresh |= self.desktop_frame.group.take().is_some();
         self.input.push(bytes)
     }
 
@@ -1323,7 +1347,7 @@ impl Window {
                     // Motion is not worth a bell: a child that is not
                     // reading would ring it on every cell the pointer
                     // crossed.
-                    self.input.push(report.as_slice())?;
+                    self.enqueue(report.as_slice())?;
                 }
                 Ok(false)
             }
@@ -1857,7 +1881,7 @@ impl Window {
         match paste_input(text.into_bytes(), bracketed) {
             Ok(bytes) if bytes.is_empty() => {}
             Ok(bytes) => {
-                if self.input.push(&bytes)? {
+                if self.enqueue(&bytes)? {
                     self.typed = true;
                     self.viewport = keys::Viewport::new();
                     self.clear_selection();
@@ -2083,6 +2107,7 @@ impl Window {
         // does not fit rings rather than arriving in part.
         let mut refused = false;
         terminal.drain_replies(|reply| -> Result<()> {
+            self.desktop_frame.group = None;
             refused |= !self.input.push(reply)?;
             Ok(())
         })?;
@@ -2629,34 +2654,49 @@ impl App for Window {
                     let mut reply = td_ui::wire::Builder::new();
                     reply.u32(args.u32()?);
                     reply.u32(args.u32()?);
-                    let prompt = args.string_ref()?;
+                    let payload = args.string_ref()?;
                     args.finish()?;
-                    let mut bytes = [0u8; 241];
-                    let mut output = bytes.as_mut_slice();
-                    let allowed = (1..=240).contains(&prompt.len())
-                        && prompt.bytes().all(|b| (32..=126).contains(&b))
-                        && !prompt.trim_start().starts_with('/')
-                        && !prompt.trim().is_empty()
-                        && self
-                            .model
-                            .as_ref()
-                            .is_some_and(|term| self.viewport.offset(term.scrollback()) == 0)
-                        && self.search.is_none()
-                        && self.closing.is_none()
-                        && self.child.as_ref().is_some_and(|c| {
-                            c.status.is_none() && job::codex_foreground(&self.procfs, c.pid)
+                    let input = payload
+                        .strip_prefix('\x01')
+                        .and_then(|s| s.split_once(':'))
+                        .filter(|(id, _)| {
+                            id.parse::<u64>().ok() == Some(self.desktop_frame.generation)
+                        })
+                        .map(|(_, keys)| keys)
+                        .filter(|keys| {
+                            let text = keys.strip_suffix('\r').unwrap_or(keys);
+                            !keys.is_empty()
+                                && text.len() <= 240
+                                && text.bytes().all(|b| (32..=126).contains(&b))
                         });
-                    let sent = allowed
-                        && std::io::Write::write_all(&mut output, prompt.as_bytes()).is_ok()
-                        && std::io::Write::write_all(&mut output, b"\r").is_ok()
-                        && self.enqueue(bytes.get(..prompt.len() + 1).unwrap_or_default())?;
+                    let live = self
+                        .model
+                        .as_ref()
+                        .is_some_and(|term| self.viewport.offset(term.scrollback()) == 0)
+                        && self.search.is_none()
+                        && self.closing.is_none();
+                    let current = self
+                        .child
+                        .as_ref()
+                        .filter(|c| live && c.status.is_none())
+                        .and_then(|c| job::live_foreground(&self.procfs, c.pid));
+                    let allowed = self.desktop_frame.group.take() == current && current.is_some();
+                    self.desktop_frame.refresh = true;
+                    let sent = match input {
+                        Some(keys) if allowed => self.enqueue(keys.as_bytes())?,
+                        _ => false,
+                    };
                     if sent {
                         self.typed = true;
                     }
                     reply.string(if sent {
-                        "Prompt queued for foreground Codex."
+                        if payload.ends_with('\r') {
+                            "Keystrokes including Return queued for the terminal."
+                        } else {
+                            "Text queued for the terminal without Return."
+                        }
                     } else {
-                        "Not sent. Check foreground Codex and prompt text."
+                        "Not sent. Check the live terminal, foreground job and keystrokes."
                     })?;
                     self.client.send(message.object, 1, reply, None)?;
                 }
@@ -2750,7 +2790,9 @@ impl App for Window {
         // because what comes between is superseded before anything is
         // allocated for it.
         let resize = self.adopted != Some(wanted.size);
-        if self.client.can_present() && (self.drawn != Some(wanted) || self.stale || resize) {
+        if self.client.can_present()
+            && (self.drawn != Some(wanted) || self.stale || resize || self.desktop_frame.refresh)
+        {
             // Drawn for the model the screen already shows, or not.
             let same_model = !self.stale && !resize;
             if resize {
@@ -2796,6 +2838,12 @@ impl App for Window {
                 Some(Object::VisibleText),
                 &mut |pixels, held, text| {
                     if let Some(out) = text {
+                        let group = self
+                            .child
+                            .as_ref()
+                            .filter(|c| c.status.is_none())
+                            .and_then(|c| job::frame_group(&self.procfs, c.pid));
+                        self.desktop_frame.describe(group, out);
                         let _ = snapshot.describe(
                             palette,
                             height / self.cell.1.max(1),
@@ -2823,6 +2871,7 @@ impl App for Window {
                 }
                 self.drawn = Some(wanted);
                 self.stale = false;
+                self.desktop_frame.refresh = false;
                 self.needs_commit = false;
                 let shows_model =
                     same_model && self.frame.as_ref().is_some_and(|frame| frame.shows_model);
@@ -3542,7 +3591,9 @@ mod tests {
     fn keys_and_pastes_mark_the_terminal_typed_into() {
         let (mut window, _peer) = fixture();
         assert!(!window.typed);
+        window.desktop_frame.group = Some(100);
         window.pasted("ls".into()).unwrap();
+        assert_eq!(window.desktop_frame.group, None);
         assert!(window.typed);
         let (mut window, _peer) = fixture();
         window.route("a", Some('a')).unwrap();
@@ -3607,13 +3658,104 @@ mod tests {
         (window, peer)
     }
 
+    fn desktop_event(window: &mut Window, id: u32, low: u32, text: &str) {
+        let mut payload = Builder::new();
+        payload.u32(7);
+        payload.u32(low);
+        payload.string(text).unwrap();
+        window
+            .event(
+                wire::take(&mut payload.message(id, 1).unwrap())
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+    }
+
+    fn describe_job(window: &mut Window) {
+        let mut out = td_ui::window::FrameText::default();
+        window
+            .desktop_frame
+            .describe(job::frame_group(&window.procfs, 100), &mut out);
+        assert_eq!(
+            out.as_str(),
+            format!("Terminal view {}\n", window.desktop_frame.generation)
+        );
+    }
+
     #[test]
-    fn desktop_codex_event_requires_the_selected_foreground_job() {
+    fn desktop_input_without_echo_replaces_the_invalidated_view() {
+        let proc = procfs(&[IDLE_SHELL]);
+        let (mut window, peer) = running(Profile::Desktop, &proc);
+        peer::drain(&peer).unwrap();
+        window.event(global(7, "td_visible_text_v1", 1)).unwrap();
+        window.output(b"shell $").unwrap();
+        window.draw().unwrap();
+        let (requests, _) = peer::drain(&peer).unwrap();
+        let bind = requests
+            .iter()
+            .find(|m| m.object == td_ui::client::REGISTRY && m.opcode == 0)
+            .unwrap();
+        let mut args = wire::Cursor::new(&bind.payload);
+        assert_eq!(args.u32().unwrap(), 7);
+        assert_eq!(args.string_ref().unwrap(), "td_visible_text_v1");
+        assert_eq!(args.u32().unwrap(), 1);
+        let id = args.u32().unwrap();
+        let check = |messages: &[Message], generation: u64| {
+            let text = messages
+                .iter()
+                .find(|m| m.object == id && m.opcode == 0)
+                .unwrap();
+            let mut args = wire::Cursor::new(&text.payload);
+            assert_eq!(args.u32().unwrap(), SURFACE);
+            let description = args.string_ref().unwrap();
+            assert!(description.starts_with(&format!("Terminal view {generation}\n")));
+            assert!(description.contains("shell $"));
+        };
+        check(&requests, 1);
+        complete(&mut window);
+        window.send(b"x").unwrap();
+        assert!(window.desktop_frame.refresh && !window.stale);
+        assert_eq!(window.desktop_frame.group, None);
+        window.draw().unwrap();
+        assert!(!window.desktop_frame.refresh);
+        check(&peer::drain(&peer).unwrap().0, 2);
+        desktop_event(&mut window, id, 8, "\x012:\r");
+        assert_eq!(window.input.take_for_test(), b"x\r");
+    }
+
+    #[test]
+    fn desktop_input_does_not_follow_a_job_back_to_the_shell() {
+        let proc = procfs(&[
+            "100 (sh) S 1 100 100 34816 200 0",
+            "200 (editor) S 100 200 100 34816 200 0",
+        ]);
+        let (mut window, _peer) = running(Profile::Desktop, &proc);
+        let id = window.client.allocate(Object::VisibleText).unwrap();
+        describe_job(&mut window);
+        assert_eq!(window.desktop_frame.group, Some(200));
+        std::fs::write(proc.path().join("100/stat"), IDLE_SHELL).unwrap();
+        desktop_event(&mut window, id, 8, "\x011:quit\r");
+        describe_job(&mut window);
+        assert_eq!(window.desktop_frame.group, Some(100));
+        desktop_event(&mut window, id, 9, "\x011:quit\r");
+        assert!(window.input.take_for_test().is_empty());
+    }
+
+    #[test]
+    fn desktop_keystrokes_reach_the_live_shell_or_foreground_job() {
         for (name, group, text, expected) in [
-            ("codex", 200, "continue", b"continue\r".as_slice()),
-            ("codex", 200, " /exit", b""),
-            ("codex", 100, "continue", b""),
-            ("vim", 200, "continue", b""),
+            ("sh", 100, "\x01pwd", b"pwd".as_slice()),
+            ("sh", 100, "\x01pwd\r", b"pwd\r"),
+            ("sh", 100, "\x01\r", b"\r"),
+            ("editor", 200, "\x01 /help ", b" /help "),
+            ("python", 200, "\x01print(42)\r", b"print(42)\r"),
+            ("editor", 300, "\x01text", b""),
+            ("sh", 100, "old prompt", b""),
+            ("sh", 100, "\x01one\rtwo", b""),
+            ("sh", 100, "\x01bad\n", b""),
+            ("sh", 100, "\x01\x1b", b""),
+            ("sh", 100, "\x01", b""),
         ] {
             let proc = procfs(&[
                 &format!("100 (sh) S 1 100 100 34816 {group} 0"),
@@ -3621,17 +3763,10 @@ mod tests {
             ]);
             let (mut window, _peer) = running(Profile::Desktop, &proc);
             let id = window.client.allocate(Object::VisibleText).unwrap();
-            let mut payload = Builder::new();
-            payload.u32(7);
-            payload.u32(8);
-            payload.string(text).unwrap();
-            window
-                .event(
-                    wire::take(&mut payload.message(id, 1).unwrap())
-                        .unwrap()
-                        .unwrap(),
-                )
-                .unwrap();
+            describe_job(&mut window);
+            let payload = text.replacen('\x01', "\x011:", 1);
+            desktop_event(&mut window, id, 8, &payload);
+            desktop_event(&mut window, id, 8, "\x011:more");
             assert_eq!(window.input.take_for_test(), expected);
         }
     }
@@ -4246,7 +4381,9 @@ mod tests {
             b"\x1b[<1;3;3M\x1b[<37;4;3M\x1b[<1;4;3m\x1b[<2;4;3M\x1b[<34;5;3M\x1b[<2;5;3m"
         );
         window.output(b"\x1b[?1003h").unwrap();
+        window.desktop_frame.group = Some(100);
         hover(&mut window, 4, 5);
+        assert_eq!(window.desktop_frame.group, None);
         hover(&mut window, 4, 5);
         modifiers(&mut window, SHIFT);
         hover(&mut window, 5, 5);
@@ -5111,6 +5248,22 @@ mod tests {
             }))
         );
         modifiers(&mut window, 0);
+    }
+
+    #[test]
+    fn desktop_description_refresh_keeps_the_shown_link_clickable() {
+        let (mut window, _peer) = presented();
+        focus(&mut window, 5);
+        window.output(b"see https://e.example/x now").unwrap();
+        shown(&mut window);
+        let point = (10 * 8 * 256 + 128, 128);
+        assert!(window.shown_link(point).is_some());
+        window.desktop_frame.group = Some(100);
+        window.send(b"x").unwrap();
+        assert!(window.shown_link(point).is_some());
+        window.draw().unwrap();
+        assert!(window.frame.as_ref().is_some_and(|frame| !frame.presented));
+        assert!(window.shown_link(point).is_some());
     }
 
     /// A frame drawn only because the hovered link changed shows the same
@@ -6353,6 +6506,11 @@ mod tests {
     #[test]
     fn desktop_text_tracks_codex_viewport_selection_and_status() {
         let mut terminal = Terminal::new(3, 30).unwrap();
+        let mut empty = td_ui::window::FrameText::default();
+        render::Snapshot::new(&terminal, false, false)
+            .describe(&render::Palette::pinned(), 3, 30, &mut empty)
+            .unwrap();
+        assert_eq!(empty.as_str(), "Terminal rows, bottom first\n");
         terminal.feed(b"gone\r\nCodex\r\nTests pass\r\ncovered");
         let mut results = td_ui::window::FrameText::default();
         desktop_search(&terminal, "GONE", &mut results);

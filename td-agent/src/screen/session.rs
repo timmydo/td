@@ -227,27 +227,31 @@ impl Progress {
             "skipped" => "No input sent. Target changed or unavailable. Inspect again.\n",
             "replied" => "App replied.\n",
             "timeout" => "App reply timed out. Check the result before continuing.\n",
-            "summary" => "Terminal settled or may need input. Give a text summary and suggest the next prompt. No more tools.\n",
+            "summary" => "Terminal settled or may need input. Give a text summary and suggest a next step if useful. No more tools.\n",
             _ => return None,
         };
-        if matches!(
-            result,
-            "done" | "moved" | "unchanged" | "changed" | "unknown"
-        ) {
+        let keys = self.command.starts_with("KEYS ") && matches!(result, "replied" | "timeout");
+        if keys
+            || matches!(
+                result,
+                "done" | "moved" | "unchanged" | "changed" | "unknown"
+            )
+        {
             if self.log.len() > 3500 {
                 let tail = self.log.get(1000..)?;
                 self.log.drain(..1001 + tail.find('\n')?);
             }
+            let verb = if keys { "Requested" } else { "Ran" };
             td_alloc::write_fmt_in(
                 admission,
                 &mut self.log,
-                format_args!("Ran {}\n", self.command),
+                format_args!("{verb} {}\n", self.command),
             )
             .ok()?;
         }
         self.remember(admission, new)?;
         let title = if result == "summary" {
-            "Codex summary only"
+            "Terminal summary only"
         } else {
             "Desktop task"
         };
@@ -388,10 +392,12 @@ mod tests {
         assert_eq!(third.lines().nth(2), Some("Desktop task"));
         assert!(third.contains(fake) && !third.contains("No input sent."));
         let fourth = step(5, "MORE WATCH 1", "summary", "done");
-        assert_eq!(fourth.lines().nth(2), Some("Codex summary only"));
+        assert_eq!(fourth.lines().nth(2), Some("Terminal summary only"));
         assert!(fourth.contains(fake) && fourth.contains("Ran OPEN news\n"));
         let large = "é".repeat(2048);
-        for n in 6..=96 {
+        let keys = step(6, "MORE KEYS 1 pwd|enter", "replied", "Queued");
+        assert!(keys.contains("Requested KEYS 1 pwd|enter\n") && !keys.contains("Ran KEYS"));
+        for n in 7..=96 {
             step(
                 n,
                 &format!("MORE TYPE 1 {}", "x".repeat(200)),

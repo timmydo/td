@@ -67,6 +67,10 @@ impl Stat {
 /// spaces and parentheses itself, so it ends at the LAST `)`), then the
 /// fields after it.
 fn parse(bytes: &[u8]) -> Option<Stat> {
+    parse_stat(bytes, true)
+}
+
+fn parse_stat(bytes: &[u8], include_name: bool) -> Option<Stat> {
     let open = bytes.iter().position(|byte| *byte == b'(')?;
     let close = bytes.iter().rposition(|byte| *byte == b')')?;
     let pid = std::str::from_utf8(bytes.get(..open)?)
@@ -74,7 +78,12 @@ fn parse(bytes: &[u8]) -> Option<Stat> {
         .trim_end()
         .parse()
         .ok()?;
-    let name = String::from_utf8_lossy(bytes.get(open.checked_add(1)?..close)?).into_owned();
+    let raw = bytes.get(open.checked_add(1)?..close)?;
+    let name = if include_name {
+        String::from_utf8_lossy(raw).into_owned()
+    } else {
+        String::new()
+    };
     let rest = std::str::from_utf8(bytes.get(close.checked_add(1)?..)?).ok()?;
     let mut fields = rest.split_ascii_whitespace();
     let mut state = fields.next()?.chars();
@@ -242,25 +251,37 @@ fn members(proc: &Path, group: i64, shell: u32) -> io::Result<Members> {
     Ok(found)
 }
 
-pub fn codex_foreground(proc: &Path, child: u32) -> bool {
-    let Some(leader) = read_stat(proc, child).ok().flatten() else {
-        return false;
-    };
-    let Ok(group) = u32::try_from(leader.tpgid) else {
-        return false;
-    };
+/// One bounded stat read for a described frame. Keep the PID local.
+pub fn frame_group(proc: &Path, child: u32) -> Option<u32> {
+    use std::io::{Read, Write};
+    let mut path = [0u8; 256];
+    let size = path.len();
+    let mut rest = path.as_mut_slice();
+    write!(rest, "{}/{child}/stat", proc.to_str()?).ok()?;
+    let used = size.checked_sub(rest.len())?;
+    let mut file = std::fs::File::open(std::str::from_utf8(path.get(..used)?).ok()?).ok()?;
+    let mut buf = [0u8; MAX_STAT_BYTES as usize];
+    let len = file.read(&mut buf).ok()?;
+    let leader = parse_stat(buf.get(..len)?, false)?;
+    let group = u32::try_from(leader.tpgid).ok()?;
+    (leader.pid == child && !leader.gone() && leader.session == i64::from(child) && group != 0)
+        .then_some(group)
+}
+
+pub fn live_foreground(proc: &Path, child: u32) -> Option<u32> {
+    let leader = read_stat(proc, child).ok().flatten()?;
+    let group = u32::try_from(leader.tpgid).ok()?;
     if group == 0 || leader.gone() || leader.session != i64::from(child) {
-        return false;
+        return None;
     }
-    read_stat(proc, group).ok().flatten().is_some_and(|job| {
-        job.pid == group
-            && job.session == leader.session
-            && job.pgrp == leader.tpgid
-            && job.tpgid == job.pgrp
-            && !job.gone()
-            && matches!(job.state, 'S' | 'R')
-            && job.name == "codex"
-    })
+    let job = read_stat(proc, group).ok().flatten()?;
+    (job.pid == group
+        && job.session == leader.session
+        && job.pgrp == leader.tpgid
+        && job.tpgid == job.pgrp
+        && !job.gone()
+        && matches!(job.state, 'S' | 'R'))
+    .then_some(group)
 }
 
 /// What a close would end, for the terminal whose child is `child`.
@@ -392,26 +413,24 @@ mod tests {
         assert_eq!(read_stat(Path::new("/nonexistent-proc"), 1).unwrap(), None);
     }
 
-    /// Interactive external jobs lead a separate foreground group.
-    /// A shared-group pipeline cannot identify an input recipient.
     #[test]
-    fn desktop_codex_requires_a_live_foreground_group_in_this_session() {
+    fn desktop_input_requires_a_live_foreground_group_in_this_session() {
         let inherited = table(&[
             (100, "sh", 'S', 1, 100, 99, 200),
-            (200, "codex", 'S', 100, 200, 99, 200),
+            (200, "editor", 'S', 100, 200, 99, 200),
         ]);
-        assert!(!codex_foreground(&path(&inherited), 100));
+        assert_eq!(live_foreground(&path(&inherited), 100), None);
         for (name, session, state, ok) in [
-            ("codex", 100, 'S', true),
-            ("codex", 101, 'S', false),
-            ("codex", 100, 'T', false),
-            ("bash", 100, 'S', false),
+            ("editor", 100, 'S', true),
+            ("editor", 101, 'S', false),
+            ("editor", 100, 'T', false),
+            ("bash", 100, 'S', true),
         ] {
             let proc = table(&[
                 (100, "sh", 'S', 1, 100, 100, 200),
                 (200, name, state, 100, 200, session, 200),
             ]);
-            assert_eq!(codex_foreground(&path(&proc), 100), ok);
+            assert_eq!(live_foreground(&path(&proc), 100), ok.then_some(200));
         }
     }
     #[test]

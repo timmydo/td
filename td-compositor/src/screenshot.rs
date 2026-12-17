@@ -381,6 +381,54 @@ pub(crate) fn action_text(answer: &[u8]) -> Option<&[u8]> {
     Some(answer.get(..end)?.trim_ascii())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TerminalRead {
+    tile: PromptTile,
+    pub view: u64,
+    digest: [u8; 32],
+}
+
+impl TerminalRead {
+    pub fn new(tile: PromptTile, text: &str) -> Option<Self> {
+        let (header, text) = text.split_once('\n')?;
+        let view = header.strip_prefix("Terminal view ")?.parse().ok()?;
+        // Snapshot::describe also emits a header and optional selection.
+        if tile.app != "td-term"
+            || !text.lines().any(|line| {
+                line.split_once(' ').is_some_and(|(row, content)| {
+                    row.parse::<u32>().is_ok_and(|n| n > 0) && !content.trim().is_empty()
+                })
+            })
+        {
+            return None;
+        }
+        let mut hash = crate::sha256::Sha256::new();
+        hash.update(text.as_bytes());
+        Some(Self {
+            tile,
+            view,
+            digest: hash.finalize(),
+        })
+    }
+}
+
+// The suffix preserves trailing spaces through action_text's trimming.
+pub(crate) fn terminal_keys(op: &[u8]) -> Option<(&str, &'static str)> {
+    let [b'1'..=b'8', b' ', arg @ ..] = op.strip_prefix(b"KEYS ")? else {
+        return None;
+    };
+    let (text, mode) = std::str::from_utf8(arg).ok()?.rsplit_once('|')?;
+    let enter = match mode {
+        "enter" => "\r",
+        "type" if !text.is_empty() => "",
+        _ => return None,
+    };
+    if text.len() > 240 || !text.bytes().all(|b| (32..=126).contains(&b)) {
+        return None;
+    }
+    Some((text, enter))
+}
+
 /// Reserve the last round for a final answer or action.
 /// A task retains no pictures between submissions.
 pub(crate) struct Task {
@@ -393,7 +441,7 @@ pub(crate) struct Task {
     pub query: Option<(PromptTile, u64)>,
     pub monitor: Option<PromptTile>,
     pub summarizing: bool,
-    pub sent_codex: bool,
+    pub terminal_read: Option<TerminalRead>,
     pub evidence: String,
     seen: Vec<[u8; 32]>,
     pub started: Instant,
@@ -421,7 +469,7 @@ impl Task {
             query: None,
             monitor: None,
             summarizing: false,
-            sent_codex: false,
+            terminal_read: None,
             evidence: String::new(),
             seen: Vec::new(),
         }
@@ -450,6 +498,28 @@ impl Task {
 
     pub fn can_continue(&self) -> bool {
         self.steps + 1 < self.limit
+    }
+
+    pub fn accept_keys(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+        current: TerminalRead,
+        keys: (&str, &str),
+    ) -> bool {
+        if self.terminal_read.take() != Some(current) {
+            return false;
+        }
+        let mut hash = crate::sha256::Sha256::new();
+        hash.update(b"terminal input");
+        hash.update(&current.tile.surface.generation.to_be_bytes());
+        hash.update(&current.tile.surface.key.client.to_be_bytes());
+        hash.update(&current.tile.surface.key.object.to_be_bytes());
+        hash.update(&current.digest);
+        hash.update(keys.0.as_bytes());
+        hash.update(keys.1.as_bytes());
+        let signature = hash.finalize();
+        !self.seen.contains(&signature)
+            && crate::allocation::push_in(admission, &mut self.seen, signature).is_ok()
     }
 
     pub fn record(
@@ -1105,23 +1175,9 @@ impl Prompt {
         }
     }
 
-    pub fn codex_requested(&self) -> bool {
-        let question = self.log_question();
-        let text = question
-            .split(|b| *b == 0)
-            .next()
-            .unwrap_or_default()
-            .trim_ascii();
-        [
-            b"ask codex".as_slice(),b"tell codex",b"send codex",b"send to codex",b"submit to codex",
- ].iter().any(|prefix|{
- text.get(..prefix.len()).is_some_and(|s|s.eq_ignore_ascii_case(prefix)) && matches!(text.get(prefix.len()..),Some([b' '|b':'|b',',rest @ ..]) if rest.iter().any(u8::is_ascii_alphanumeric))
-        })
-    }
-
     pub fn resume(&mut self) {
         if self.task.as_ref().is_some_and(|t| t.monitor.is_some()) {
-            self.finish(b"Stopped watching Codex.");
+            self.finish(b"Stopped watching terminal.");
         }
         self.paused = false;
         self.handed_off = false;
@@ -1315,11 +1371,11 @@ impl Prompt {
     pub fn paint(&self, frame: &mut [u8], width: usize, height: usize, stride: usize, text: &Text) {
         if self.paused {
             let label = if self.task.as_ref().is_some_and(|t| t.monitor.is_some()) {
-                "TD-AGENT   Watching Codex   Resume to stop"
+                "TD-AGENT   Watching terminal   Resume to stop"
             } else if self.task.as_ref().is_some_and(|t| t.summarizing) {
-                "TD-AGENT   Summarizing Codex"
+                "TD-AGENT   Summarizing terminal"
             } else if self.handed_off {
-                "TD-AGENT   Draft copied   Check Codex before pasting"
+                "TD-AGENT   Draft copied   Check terminal before pasting"
             } else if self.success {
                 "TD-AGENT   Answer ready"
             } else if !self.answer().is_empty() {
@@ -1540,7 +1596,7 @@ impl Prompt {
             } else if self.copied == Some(false) {
                 "Copy unavailable   Check draft and selected window"
             } else {
-                "CODEX DRAFT   Check outlined window   Type to edit"
+                "TERMINAL DRAFT   Check outlined window   Type to edit"
             };
             line(0, heading, accent);
             for (i, part) in draft.text().chunks(columns).enumerate() {
@@ -2084,17 +2140,18 @@ mod tests {
     }
 
     #[test]
-    fn desktop_codex_submission_requires_direct_request() {
-        for (s, allowed) in [
-            ("Ask Codex: continue", true),
-            ("tell Codex, continue", true),
-            ("ask codex", false),
-            ("please ask codex", false),
-            ("ask codexes", false),
+    fn desktop_terminal_input_preserves_spaces_and_enter() {
+        assert_eq!(terminal_keys(b"KEYS 1 pwd |type"), Some(("pwd ", "")));
+        assert_eq!(terminal_keys(b"KEYS 2 |enter"), Some(("", "\r")));
+        assert_eq!(terminal_keys(b"KEYS 2 a|enter|type"), Some(("a|enter", "")));
+        for bad in [
+            "KEYS 2 |type",
+            "KEYS 1 exit\n|type",
+            "KEYS 0 exit|enter",
+            "KEYS 2 x|run",
+            "KEYS 1 exit",
         ] {
-            let mut p = Prompt::new();
-            p.question[..s.len()].copy_from_slice(s.as_bytes());
-            assert_eq!(p.codex_requested(), allowed);
+            assert!(terminal_keys(bad.as_bytes()).is_none());
         }
     }
     #[test]

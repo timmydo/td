@@ -3905,7 +3905,7 @@ td-term/src/app.rs	allocating-constructor	4
 td-term/src/app.rs	allocating-conversion	10
 td-term/src/app.rs	allocation-macro	39
 td-term/src/app.rs	heap-owner	2
-td-term/src/app.rs	unchecked-growth-or-clone	33
+td-term/src/app.rs	unchecked-growth-or-clone	31
 td-term/src/job.rs	allocating-conversion	7
 td-term/src/job.rs	allocation-macro	2
 td-term/src/main.rs	allocating-conversion	3

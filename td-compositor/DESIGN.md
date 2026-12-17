@@ -821,11 +821,20 @@ current description against that digest before accepting the decision.
 Reopening stops a pending watch.
 A summary has no further actions. The paused badge shows readiness.
 
-CODEX N text takes an explicit instruction beginning with Ask Codex,
-Tell Codex, Send Codex, Send to Codex or Submit to Codex. It uses
-event 1 on the search object with at most 240 printable bytes.
-At most one such dispatch per task. The terminal checks the foreground
-process again before queuing input. Process names are claims.
+TERM N reads the visible text of a listed td-term. It and READ N
+on a terminal remember the tile and digest of its nonblank text for
+the next step only. KEYS N takes text followed by `|type` or `|enter`.
+Require an idle desktop, the same eligible tile and unchanged text.
+Reject repeated input on the same surface and text within a task.
+Require the frame's `Terminal view N` header and visible row content
+for input. The view number changes when td-term observes a new
+foreground group or queues intervening input. Event 1 on the search
+object carries a serial and a string starting with byte 1, the decimal
+view number and a colon. Follow this with up to 240 printable ASCII
+bytes and an optional final carriage return. Require at least one byte
+after the colon.
+The marker makes older clients refuse the input. The terminal checks
+its foreground job before queuing input. A receipt reports queueing.
 
 Ctrl+T after a successful answer ends hands-free mode and opens a
 separate editable copy of the displayed bytes. Cancel a pending voice

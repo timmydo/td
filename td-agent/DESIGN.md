@@ -1154,9 +1154,10 @@ actions. The broker never runs scripts from them.
 Each round is a fresh Chat Completions request. Offer `skill`, `search_td_source`,
 `read_td_source`, `list_windows`, `read_window`, `search_history`, `get_window`,
 `list_apps`, `tile_windows`, `switch_workspace`, `save_layout`, `load_layout`,
-`watch_codex`, `submit_codex`, `get_screen`, `move_mouse`, `click` and `desktop_action` as function tools. Accept
+`td-term-read-window-text`, `td-term-watch`, `td-term-send-keystrokes`,
+`get_screen`, `move_mouse`, `click` and `desktop_action` as function tools. Accept
 one complete call per step. A screen call supplies the next round's
-image and numbered windows. Pointer and key tools require that view.
+image and numbered windows. Pointer and desktop gestures require that view.
 Opening and arranging apps by name needs no screen. A tool requesting
 more work returns its command in the next round's progress log.
 Ordinary text is always an answer, including text resembling a command. The compositor checks
@@ -1167,16 +1168,18 @@ accounts, News feeds and terminal history in the selected app. Results
 are bounded excerpts. HTML search reads up to 8 KiB per part. News
 scans for up to 350 ms and Mail waits that long for account results.
 A busy or large cache may yield partial results. Server-only mail and evicted history may be
-absent. Firefox uses key gestures and pixels. There is no browser DOM,
-general terminal input or unattended Codex submission. Ask to watch
-one listed terminal for a one-shot summary and suggested prompt.
-Activity detection is approximate. Start a separate request with
-“Ask Codex”, “Tell Codex”, “Send Codex”, “Send to Codex” or
-“Submit to Codex” to allow a single prompt submission. A watch
-summary has no tools.
-Only the selected terminal can accept it and it checks that Codex
-is in the foreground. The prompt goes at the current caret and Enter
-follows, so leave the input line clear. The model gets
+absent. Firefox uses key gestures and pixels. There is no browser DOM.
+
+List windows and read one td-term viewport without a screenshot. A
+watch gives one text summary with no further tools. Activity detection
+is approximate. Instruct the model to send input only on the user's
+explicit request and to verify the program and current input first.
+This is model guidance. The compositor enforces a fresh read of the
+selected terminal immediately before each send. Up to 240 printable
+ASCII bytes go to the foreground job at the current caret. Set
+`enter` to append Return or send Return alone. A shell can execute
+commands and interactive programs can act on individual characters.
+Read the viewport again to check the result of queued input. The model gets
 a separate instruction and the request, with no general agent tools,
 other chats, workspace, classifier or automatic retry.
 

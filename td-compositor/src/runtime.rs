@@ -449,7 +449,7 @@ pub enum KeyboardDelivery {
         object: u32,
         serial: u64,
         query: String,
-        submit: bool,
+        terminal: bool,
     },
     Event(RoutedKeyboardEvent),
     /// Keep the press and release together even at queue capacity.
@@ -8825,6 +8825,35 @@ impl Runtime {
             .arrange_grid(&self.admission, &keys, destination, &columns)
     }
 
+    fn send_reader_event(&self, client: u64, terminal: bool, query: String) -> bool {
+        self.keyboard_subscribers
+            .get(&client)
+            .is_some_and(|sender| {
+                sender.reader.is_some_and(|object| {
+                    matches!(
+                        sender.try_send_transient(KeyboardDelivery::Search {
+                            object,
+                            serial: self.agent_serial,
+                            terminal,
+                            query
+                        }),
+                        KeyboardQueueResult::Sent
+                    )
+                })
+            })
+    }
+
+    fn terminal_read(
+        &self,
+        tile: crate::screenshot::PromptTile,
+    ) -> Option<crate::screenshot::TerminalRead> {
+        let key = tile.surface.key;
+        let text = self
+            .scene
+            .eligible_description(key, tile.rect, self.scene.surface(key)?)?;
+        crate::screenshot::TerminalRead::new(tile, text)
+    }
+
     fn inspect_window(
         &mut self,
         choices: crate::screenshot::Choices,
@@ -8913,16 +8942,15 @@ impl Runtime {
             return self.request_view(false, None, true);
         }
         let valid_text = |rest: &[u8], max| matches!(rest,[b'1'..=b'8',b' ',query @ ..] if (1..=max).contains(&query.len()) && query.iter().any(u8::is_ascii_graphic) && query.iter().all(|b|(32..=126).contains(b)));
-        let single = [b"READ ".as_slice(), b"CROP ", b"WATCH "]
+        let keys = crate::screenshot::terminal_keys(op);
+        let single = [b"READ ".as_slice(), b"CROP ", b"WATCH ", b"TERM "]
             .iter()
             .any(|verb| matches!(op.strip_prefix(*verb), Some([b'1'..=b'8'])));
         if !single
             && !op
                 .strip_prefix(b"SEARCH ")
                 .is_some_and(|q| valid_text(q, 128))
-            && !op
-                .strip_prefix(b"CODEX ")
-                .is_some_and(|q| valid_text(q, 240))
+            && keys.is_none()
         {
             return Err(String::new());
         }
@@ -8940,18 +8968,17 @@ impl Runtime {
                     .flatten()
             })
             .filter(|t| listed && self.prompt_tiles().any(|now| now == *t));
-        if target.is_none() && (op.starts_with(b"WATCH ") || op.starts_with(b"CODEX ")) {
+        if (keys.is_some() || op.starts_with(b"WATCH ") || op.starts_with(b"TERM "))
+            && target.is_none_or(|t| t.app != "td-term")
+        {
             return Err(String::new());
         }
         if let Some(tile) = target {
-            if op.starts_with(b"WATCH ") && tile.app != "td-term" {
-                return Err(String::new());
-            }
-            if op.starts_with(b"WATCH ") && tile.app == "td-term" {
+            if op.starts_with(b"WATCH ") {
                 if let Some(p) = self.prompt_mut() {
                     if let Some(task) = p.task.as_mut() {
                         task.monitor = Some(tile);
-                        p.preview(b"Watching Codex.");
+                        p.preview(b"Watching terminal.");
                         p.paused = true;
                     }
                 }
@@ -8960,54 +8987,49 @@ impl Runtime {
                 }
                 return Ok(());
             }
-            let submit = op.starts_with(b"CODEX ");
-            if submit
-                && !(tile.app == "td-term"
-                    && self.prompt_mut().is_some_and(|p| {
-                        p.codex_requested() && p.task.as_ref().is_some_and(|t| !t.sent_codex)
-                    }))
-            {
-                if let Some(p) = self.prompt_mut() {
-                    p.finish(b"To submit a prompt, start with Ask Codex and select a terminal.");
-                }
-                return Ok(());
-            }
-            if let Some(query) = op
-                .strip_prefix(if submit {
-                    b"CODEX ".as_slice()
-                } else {
-                    b"SEARCH "
-                })
-                .and_then(|arg| arg.get(2..))
-                .and_then(|q| std::str::from_utf8(q).ok())
-                .filter(|q| {
-                    (1..=if submit { 240 } else { 128 }).contains(&q.len())
-                        && !q.chars().any(char::is_control)
-                })
-            {
+            let terminal = keys.is_some();
+            let query = if let Some(keys) = keys {
+                let accepted = self.terminal_read(tile).filter(|read| {
+                    self.desktop_action_idle()
+                        && self
+                            .desktop
+                            .prompt
+                            .as_mut()
+                            .or(self.scene.screenshot.prompt.as_mut())
+                            .and_then(|p| p.task.as_mut())
+                            .is_some_and(|task| task.accept_keys(&self.admission, *read, keys))
+                });
+                let Some(read) = accepted else {
+                    if let Some(p) = self.prompt_mut() {
+                        p.finish(b"No keys sent. Read the live terminal again before typing.");
+                    }
+                    return Ok(());
+                };
+                let mut payload = String::new();
+                crate::allocation::write_fmt_in(
+                    &self.admission,
+                    &mut payload,
+                    format_args!("\x01{}:{}{}", read.view, keys.0, keys.1),
+                )
+                .map_err(|_| String::new())?;
+                Some(payload)
+            } else if let Some(arg) = op.strip_prefix(b"SEARCH ") {
+                let text = arg
+                    .get(2..)
+                    .and_then(|q| std::str::from_utf8(q).ok())
+                    .ok_or_else(String::new)?;
+                Some(
+                    crate::allocation::string_in(&self.admission, text)
+                        .map_err(|_| String::new())?,
+                )
+            } else {
+                None
+            };
+            if let Some(query) = query {
                 let serial = self.agent_serial;
-                let query = crate::allocation::string_in(&self.admission, query)
-                    .map_err(|_| String::new())?;
-                if self
-                    .keyboard_subscribers
-                    .get(&tile.surface.key.client)
-                    .is_some_and(|sender| {
-                        sender.reader.is_some_and(|object| {
-                            matches!(
-                                sender.try_send_transient(KeyboardDelivery::Search {
-                                    object,
-                                    serial,
-                                    submit,
-                                    query
-                                }),
-                                KeyboardQueueResult::Sent
-                            )
-                        })
-                    })
-                {
+                if self.send_reader_event(tile.surface.key.client, terminal, query) {
                     if let Some(task) = self.prompt_mut().and_then(|p| p.task.as_mut()) {
                         task.query = Some((tile, serial));
-                        task.sent_codex |= submit;
                         task.ready =
                             Some((Instant::now() + Duration::from_secs(8), choices.workspace));
                     }
@@ -9015,8 +9037,8 @@ impl Runtime {
                 }
                 self.keep_window_result(
                     tile,
-                    if submit {
-                        "Could not deliver the prompt to the terminal."
+                    if terminal {
+                        "Could not deliver keystrokes to the terminal."
                     } else {
                         "Search unavailable. Check that the app supports search."
                     },
@@ -9041,7 +9063,30 @@ impl Runtime {
         let text =
             crate::allocation::string_in(&self.admission, text).map_err(|_| String::new())?;
         if let Some(tile) = target {
-            self.keep_window_result(tile, &text)?;
+            let mut label = String::new();
+            let number = choices
+                .tiles
+                .iter()
+                .position(|t| *t == Some(tile))
+                .ok_or_else(String::new)?
+                + 1;
+            crate::allocation::write_fmt_in(
+                &self.admission,
+                &mut label,
+                format_args!("{} window {number}", self.tile_label(tile)),
+            )
+            .map_err(|_| String::new())?;
+            let read = crate::screenshot::TerminalRead::new(tile, &text);
+            if let Some(task) = self.prompt_mut().and_then(|p| p.task.as_mut()) {
+                task.terminal_read = read;
+            }
+            let body = if read.is_some() {
+                text.split_once('\n')
+                    .map_or(text.as_str(), |(_, body)| body)
+            } else {
+                text.as_str()
+            };
+            self.keep_result(&label, body)?;
         } else {
             self.keep_result("Unavailable", &text)?;
         }
@@ -9071,9 +9116,12 @@ impl Runtime {
         let Some(task) = &mut p.task else {
             return Ok(());
         };
+        if !operation.starts_with(b"KEYS ") {
+            task.terminal_read = None;
+        }
         if command.starts_with(b"MORE ")
             || operation.starts_with(b"WATCH ")
-            || operation.starts_with(b"CODEX ")
+            || operation.starts_with(b"KEYS ")
             || operation.starts_with(b"SEARCH ")
         {
             let Ok(link) = crate::screenshot::Link::new(stream) else {
@@ -9083,7 +9131,7 @@ impl Runtime {
             task.follow_up = Some(link);
         }
         let result = if task.summarizing {
-            p.finish(b"Codex status changed. Ask again for details.");
+            p.finish(b"Terminal status changed. Ask again for details.");
             Ok(())
         } else if p.paused || choices.workspace != workspace || Instant::now() >= task.until {
             p.finish(b"Desktop changed or task expired.");
@@ -9095,7 +9143,8 @@ impl Runtime {
                 || operation.starts_with(b"SWITCH ")
                 || operation == b"LIST"
                 || operation.starts_with(b"WATCH ")
-                || operation.starts_with(b"CODEX ")
+                || operation.starts_with(b"KEYS ")
+                || operation.starts_with(b"TERM ")
                 || operation.starts_with(b"SEARCH ")
                 || operation.starts_with(b"READ ")
                 || operation.starts_with(b"CROP "))
@@ -13684,7 +13733,7 @@ mod tests {
                 && !ctx.contains("private mail")
         );
         let peer = deferred(&mut rt, id, b"MORE SEARCH 2 build");
-        assert!(events.try_iter().any(|ev|matches!(ev,KeyboardDelivery::Search{object:17,serial,query,submit:false} if serial==id && query=="build")));
+        assert!(events.try_iter().any(|ev|matches!(ev,KeyboardDelivery::Search{object:17,serial,query,terminal:false} if serial==id && query=="build")));
         rt.search_reply(1, id, "wrong client");
         rt.search_reply(2, id - 1, "wrong serial");
         rt.search_reply(2, id, "build successful");
@@ -13705,6 +13754,133 @@ mod tests {
             (r.width, r.height, r.width * r.height * 4)
         );
         assert!(!ctx.contains("private mail"));
+    }
+
+    #[test]
+    fn desktop_terminal_keys_require_a_fresh_read_of_the_same_tile() {
+        use ScreenshotAction::*;
+        for case in [
+            "type",
+            "return",
+            "changed",
+            "other",
+            "missing",
+            "blank",
+            "intervening",
+            "repeat",
+        ] {
+            let (mut rt, _frames) = recorded(false);
+            let launcher = app_launcher(&mut rt);
+            let term = app_window(&mut rt, 1, "td-term");
+            let other = app_window(&mut rt, 2, "td-term");
+            let empty = "Terminal view 7\nTerminal rows, bottom first\n";
+            rt.set_description(
+                term,
+                Some(
+                    if case == "blank" {
+                        empty
+                    } else {
+                        "Terminal view 7\n1 shell $"
+                    }
+                    .into(),
+                ),
+            );
+            rt.set_description(
+                other,
+                Some(
+                    if case == "blank" {
+                        empty
+                    } else {
+                        "Terminal view 7\n1 other $"
+                    }
+                    .into(),
+                ),
+            );
+            let (events, _stop) = rt.subscribe_keyboard(1).unwrap().split();
+            rt.register_reader(1, 17);
+            let (others, _stop2) = rt.subscribe_keyboard(2).unwrap().split();
+            rt.register_reader(2, 19);
+            for action in [Ask, Type(b'x'), Submit] {
+                rt.screenshot(action).unwrap();
+            }
+            let take = |rt: &mut Runtime| {
+                assert!(launcher.program().is_some());
+                assert_eq!(rt.agent_launch(), 1);
+                let (id, _, frame, _, ctx) = rt.take_agent_capture().unwrap();
+                assert!(frame.pixels.is_empty());
+                (id, ctx)
+            };
+            let (id, _) = take(&mut rt);
+            rt.tool_agent(id, b"MORE LIST").unwrap();
+            let (mut id, _) = take(&mut rt);
+            let mut saw = None;
+            if case != "missing" {
+                rt.tool_agent(id, b"MORE TERM 1").unwrap();
+                let (next, ctx) = take(&mut rt);
+                id = next;
+                assert!(ctx.contains("td-term window 1\n"));
+                if case == "blank" {
+                    assert!(ctx.contains(empty));
+                } else {
+                    saw = Some(if ctx.contains("shell $") { term } else { other });
+                    assert!(ctx.contains("shell $") || ctx.contains("other $"));
+                    assert!(!ctx.contains("Terminal view 7"));
+                }
+            }
+            if case == "changed" {
+                rt.set_description(
+                    saw.unwrap(),
+                    Some("Terminal view 7\n1 another process".into()),
+                );
+            }
+            if case == "intervening" {
+                rt.tool_agent(id, b"MORE LIST").unwrap();
+                id = take(&mut rt).0;
+            }
+            let command = match case {
+                "other" => b"MORE KEYS 2 pwd|enter".as_slice(),
+                "return" => b"MORE KEYS 1 |enter",
+                _ => b"MORE KEYS 1 pwd |type",
+            };
+            let peer = deferred(&mut rt, id, command);
+            let deliveries = || {
+                events
+                    .try_iter()
+                    .chain(others.try_iter())
+                    .filter_map(|e| match e {
+                        KeyboardDelivery::Search {
+                            terminal: true,
+                            serial,
+                            query,
+                            ..
+                        } => Some((serial, query)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            if matches!(case, "type" | "return" | "repeat") {
+                let expected = if case == "return" {
+                    "\x017:\r"
+                } else {
+                    "\x017:pwd "
+                };
+                assert_eq!(deliveries(), vec![(id, expected.to_owned())]);
+                if case == "repeat" {
+                    rt.search_reply(saw.unwrap().client, id, "Text queued");
+                    assert!(!rt.advance_desktop_task(Instant::now()));
+                    decide(&peer, b'Q', b'L');
+                    assert!(rt.advance_desktop_task(Instant::now()));
+                    let (id, ctx) = take(&mut rt);
+                    assert!(ctx.contains("Text queued"));
+                    rt.tool_agent(id, b"MORE TERM 1").unwrap();
+                    let (id, _) = take(&mut rt);
+                    rt.tool_agent(id, command).unwrap();
+                    assert!(deliveries().is_empty());
+                }
+            } else {
+                assert!(deliveries().is_empty(), "{case}");
+            }
+        }
     }
 
     #[test]
