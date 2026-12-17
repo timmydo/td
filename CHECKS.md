@@ -42,9 +42,13 @@ the oracles after the host preflight.
   of an unknown `build-run` target.
 
 The hosted sandbox portions of `stage0-cold-start` and `recipe-rs`
-each request one 1 GiB memory token. Compilation has already finished.
-The process and descendant tree limits both respect that smaller grant.
-These gates are blocking. Host provisioning failures stop the request.
+each request one 1 GiB memory token. These gates are blocking.
+The `build-recipes` prelude, `daemon-budget`, `sandbox-hardening` and
+the current store checks each use one token too. They exercise prepared
+tools and small fixtures. The process and descendant tree limits both
+respect that smaller grant. The runner names these gates individually
+so new gates default to the standard grant used by `recipe-checks`.
+Host provisioning failures stop the request.
 Exit 69 from a gate follows the same failure rules as any nonzero exit.
 Individual recipe checks can still report genuine host gaps. A partial
 recipe run names them and emits `[td-gates-skipped:re#469]`. The journal

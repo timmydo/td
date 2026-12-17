@@ -256,10 +256,8 @@ fn derive_graph(set: &mut GateSet, build_gates: &[String]) -> Result<(), String>
         deps: last_cheap.iter().cloned().collect(),
         extra_env: vec![("TD_BUILD_SPECS".to_string(), set.build_specs.join(" "))],
         specs: Vec::new(),
-        // build-recipes builds the corpus via the shared daemon — it fails
-        // on a host that cannot realize the seed, so it is non-blocking
-        // too (its SoftFailed still satisfies its BUILD_GATE dependents'
-        // readiness).
+        // The prelude checks the prepared tools. Its SoftFailed still
+        // satisfies its BUILD_GATE dependents' readiness.
         non_blocking: true,
     };
     set.index.insert(BUILD_RECIPES.to_string(), set.gates.len());
@@ -655,8 +653,26 @@ enum Grant {
 
 impl SlotPool {
     fn tokens(&self, name: &str) -> usize {
-        // Only inspection and CLI probes remain after host compilation.
-        if prepared_binary_gate(name) {
+        // These probes use prepared tools and small fixtures. Leave new
+        // gates on the standard grant until their bodies are audited.
+        if prepared_binary_gate(name)
+            || matches!(
+                name,
+                BUILD_RECIPES
+                    | "daemon-budget"
+                    | "sandbox-hardening"
+                    | "store-add"
+                    | "store-add-referenced"
+                    | "store-add-tree"
+                    | "store-backend"
+                    | "store-gc"
+                    | "store-gc-sweep"
+                    | "store-native-profile"
+                    | "store-ns"
+                    | "store-register"
+                    | "store-verify"
+            )
+        {
             self.standard.min(1)
         } else {
             self.standard
@@ -2454,10 +2470,7 @@ mod tests {
         // The derived graph holds: the synthetic build-recipes prelude node is present.
         let br = set.gates.iter().find(|g| g.name == BUILD_RECIPES).unwrap();
         assert!(br.extra_env.iter().any(|(k, _)| k == "TD_BUILD_SPECS"));
-        assert!(
-            takes_slot(br),
-            "build-recipes performs compiler work and needs a grant"
-        );
+        assert!(takes_slot(br), "build-recipes needs a grant");
         for (_, def) in defs().into_iter().filter(|(_, def)| def.build_gate) {
             let gate = set.gates.iter().find(|gate| gate.name == def.name).unwrap();
             assert!(
@@ -2599,7 +2612,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_binary_checks_can_use_the_last_token() {
+    fn lightweight_checks_can_use_the_last_token() {
         use crate::check_memory::{HostBudget, TokenPool, TOKEN_BYTES};
         let dir = tmpdir("prepared");
         let budget = HostBudget {
@@ -2618,16 +2631,19 @@ mod tests {
         let late = || std::time::Instant::now() > deadline;
         let _busy = pool.acquire(budget.token_count - 1, 0, &late).unwrap();
         let set = load().unwrap();
-        for g in &set.gates {
-            if !matches!(g.name.as_str(), "recipe-rs" | "stage0-cold-start") {
-                assert_eq!(slots.tokens(&g.name), budget.gate_tokens, "{}", g.name);
-            }
+        for name in ["recipe-checks", "cargo-test", "store-future"] {
+            assert_eq!(slots.tokens(name), budget.gate_tokens, "{name}");
         }
         assert!(pool
-            .acquire(slots.tokens(BUILD_RECIPES), 0, &|| true)
+            .acquire(slots.tokens("recipe-checks"), 0, &|| true)
             .is_err());
-        for name in ["recipe-rs", "stage0-cold-start"] {
-            assert!(takes_slot(&set.gates[set.index[name]]));
+        for g in &set.gates {
+            let name = g.name.as_str();
+            if matches!(name, "cargo-test" | "recipe-checks") {
+                continue;
+            }
+            assert!(takes_slot(g), "{name}");
+            assert_eq!(slots.tokens(name), 1, "{name}");
             let permit = pool.acquire(slots.tokens(name), 0, &late).unwrap();
             assert_eq!(permit.bytes(), TOKEN_BYTES);
             assert!(pool.acquire(1, 0, &|| true).is_err());
@@ -2646,7 +2662,7 @@ mod tests {
         std::thread::scope(|scope| {
             for (name, grant, limits) in [
                 ("recipe-rs", GIB, (1024, 1024)),
-                (BUILD_RECIPES, 8 * GIB, (4096, 8192)),
+                ("recipe-checks", 8 * GIB, (4096, 8192)),
             ] {
                 let cfg = &c;
                 scope.spawn(move || {
@@ -2662,7 +2678,7 @@ mod tests {
         crate::gate_timing::report(&dir, &[]);
         let table =
             std::fs::read_to_string(dir.join(".td-build-cache/gate-timing/latest.txt")).unwrap();
-        for (name, mib) in [("recipe-rs", "1024"), (BUILD_RECIPES, "8192")] {
+        for (name, mib) in [("recipe-rs", "1024"), ("recipe-checks", "8192")] {
             let row = table.lines().find(|line| line.starts_with(name)).unwrap();
             assert!(row.split_whitespace().skip(3).eq(["1234", mib]));
         }
