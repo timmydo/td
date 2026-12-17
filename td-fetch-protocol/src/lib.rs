@@ -4,3 +4,6 @@
 
 #[path = "../../td-fetch-client/src/protocol.rs"]
 pub mod protocol;
+
+#[path = "../../td-fetch-client/src/reply.rs"]
+pub mod reply;

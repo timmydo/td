@@ -1028,13 +1028,8 @@ fn read_line<'a>(
     Err(Error::Io("a reply line past the bound".into()))
 }
 
-/// How a reply head said its body comes.
-enum Framing {
-    /// Counted: this many bytes after the head.
-    Body(u64),
-    /// As `chunk` frames to an `end` or `error` line.
-    Stream,
-}
+mod reply;
+use reply::Framing;
 
 struct Head {
     status: u16,
@@ -1059,51 +1054,31 @@ fn parse_head(
 ) -> Result<(u16, Framing), Error> {
     let mut scratch = [0; MAX_LINE];
     let first = read_line(reader, &mut scratch)?;
-    if first != PROTOCOL {
-        return Err(Error::Io(format!(
-            "the reply began {first:?}, not {PROTOCOL:?}"
-        )));
-    }
-    let mut status = None;
-    let mut framing = None;
+    let mut reply = reply::Reply::begin(first).map_err(reply_error)?;
     loop {
         let line = read_line(reader, &mut scratch)?;
-        if line.is_empty() {
-            break;
-        }
-        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-        match key {
-            "status" => {
-                status = Some(
-                    value
-                        .parse::<u16>()
-                        .map_err(|_| Error::Io(format!("status {value:?}")))?,
-                );
+        match reply.line(line).map_err(reply_error)? {
+            reply::Line::More => {}
+            reply::Line::Header(name, value) => {
+                header(name, value).ok_or_else(|| Error::Io(String::new()))?
             }
-            "header" => {
-                let (name, value) = value
-                    .split_once(':')
-                    .ok_or_else(|| Error::Io(format!("header line {value:?}")))?;
-                header(name, value.strip_prefix(' ').unwrap_or(value))
-                    .ok_or_else(|| Error::Io(String::new()))?;
-            }
-            "body" | "stream" if framing.is_some() => {
-                return Err(Error::Io("a reply framed twice".into()));
-            }
-            "body" => {
-                framing = Some(Framing::Body(
-                    value
-                        .parse::<u64>()
-                        .map_err(|_| Error::Io(format!("body {value:?}")))?,
-                ));
-            }
-            "stream" if line == "stream" => framing = Some(Framing::Stream),
-            "error" => return Err(fault(value)),
-            other => return Err(Error::Io(format!("reply key {other:?}"))),
+            reply::Line::Complete(status, framing) => return Ok((status, framing)),
         }
     }
-    let status = status.ok_or_else(|| Error::Io("a reply with no status".into()))?;
-    Ok((status, framing.unwrap_or(Framing::Body(0))))
+}
+
+fn reply_error(err: reply::Invalid<'_>) -> Error {
+    use reply::Invalid::*;
+    Error::Io(match err {
+        Protocol(first) => format!("the reply began {first:?}, not {PROTOCOL:?}"),
+        Status(value) => format!("status {value:?}"),
+        Header(value) => format!("header line {value:?}"),
+        Duplicate => "a reply framed twice".into(),
+        Length(value) => format!("body {value:?}"),
+        Fault(value) => return fault(value),
+        Key(other) => format!("reply key {other:?}"),
+        NoStatus => "a reply with no status".into(),
+    })
 }
 
 fn read_head(reader: &mut impl BufRead) -> Result<Head, Error> {
