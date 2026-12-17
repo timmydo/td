@@ -247,3 +247,126 @@ fn database_grants_follow_the_document_and_forget_both_scopes() {
     check(&mut app, FIRST, "2");
     check(&mut app, SECOND, "1");
 }
+
+#[test]
+fn site_controls_clear_only_the_final_origin_after_confirmation() {
+    let mut a = browser();
+    visit(&mut a, SECOND, "1/1");
+    visit(&mut a, REDIRECT, "1/1");
+    key(&mut a, "C-i");
+    let frame = framed_text(&mut a);
+    assert!(
+        frame.contains("https://example.org") && frame.contains("Clear site storage"),
+        "{frame}"
+    );
+    key(&mut a, "Up");
+    key(&mut a, "Up");
+    key(&mut a, "Return");
+    assert!(framed_text(&mut a).contains("IndexedDB"));
+    key(&mut a, "Return");
+    visit(&mut a, FIRST, "2/2");
+    for k in ["C-i", "Up", "Up", "Return", "Down", "Return"] {
+        key(&mut a, k)
+    }
+    assert!(a.status_text().contains("storage cleared"));
+    visit(&mut a, FIRST, "1/1");
+    visit(&mut a, SECOND, "2/2");
+}
+
+#[test]
+fn site_controls_honour_the_no_script_switch() {
+    let mut a = browser();
+    visit(&mut a, FIRST, "1/1");
+    key(&mut a, "C-i");
+    key(&mut a, "Return");
+    settle(&mut a);
+    assert_eq!(page_text(&a).trim(), "off");
+    key(&mut a, "C-i");
+    assert!(framed_text(&mut a).contains("Allow JavaScript"));
+    key(&mut a, "Escape");
+    a.script = false;
+    key(&mut a, "C-i");
+    assert!(framed_text(&mut a).contains("JavaScript disabled"));
+}
+
+#[test]
+fn site_storage_removes_only_the_selected_modes_database_row() {
+    let dir = td_fs::TempDir::new("td-web-site-clear").unwrap();
+    let mut a = app_with_profile(Arc::new(site()), &dir);
+    let profile = a.profile.as_ref().unwrap().try_clone().unwrap();
+    let table = &crate::profile::DATABASES;
+    let here = b"https://example.org";
+    let there = b"https://example.org:8443";
+    let mut txn = profile.writing();
+    txn.put(table, here, b"here");
+    txn.put(table, there, b"there");
+    txn.commit().unwrap();
+    for private in [true, false] {
+        key(&mut a, "C-S-p");
+        assert_eq!(a.private, private);
+        typed(&mut a, "example.org/");
+        a.open_site(true);
+        key(&mut a, "Down");
+        key(&mut a, "Return");
+        let txn = profile.writing();
+        assert_eq!(txn.found(table, here), private);
+        assert!(txn.found(table, there));
+    }
+}
+
+#[test]
+fn site_clear_reaches_parked_tabs_of_that_origin() {
+    let mut a = browser();
+    visit(&mut a, FIRST, "1/1");
+    key(&mut a, "C-t");
+    visit(&mut a, FIRST, "2/1");
+    a.open_site(true);
+    key(&mut a, "Down");
+    key(&mut a, "Return");
+    key(&mut a, "C-1");
+    settle(&mut a);
+    visit(&mut a, FIRST, "1/1");
+}
+
+#[test]
+fn site_confirmation_fits_and_forgets_deleted_database_bytes() {
+    let dir = td_fs::TempDir::new("td-web-removed-db").unwrap();
+    let mut a = app_with_profile(Arc::new(site()), &dir);
+    typed(&mut a, "example.org/");
+    let profile = a.profile.as_ref().unwrap().try_clone().unwrap();
+    let table = &crate::profile::DATABASES;
+    let here = b"https://example.org";
+    let mut txn = profile.writing();
+    txn.put(table, b"https://other.example", &[0; 2048]);
+    let marker = b"old-database-contents";
+    txn.put(table, here, marker);
+    txn.commit().unwrap();
+    let mut txn = profile.writing();
+    txn.remove(table, here);
+    txn.commit().unwrap();
+    let on_disk = || {
+        std::fs::read(dir.path().join("td-web/profile.tdkv"))
+            .unwrap()
+            .windows(marker.len())
+            .any(|s| s == marker)
+    };
+    assert!(on_disk());
+    a.input(
+        Input::Resize(Surface::new(240, 480, Scale::new(1).unwrap()).unwrap()),
+        &mut Board::default(),
+    );
+    relaid(&mut a);
+    a.open_site(true);
+    let frame = framed_text(&mut a);
+    for part in [
+        "Web Storage",
+        "IndexedDB",
+        "Cookies stay.",
+        "https://example.org",
+    ] {
+        assert!(frame.contains(part), "{frame}");
+    }
+    key(&mut a, "Down");
+    key(&mut a, "Return");
+    assert!(!on_disk());
+}

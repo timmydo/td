@@ -35,6 +35,7 @@ pub struct Grant {
 }
 
 pub struct Backend {
+    pending: Mutex<Option<td_alloc::BudgetString>>,
     clear: AtomicBool,
     forgetting: AtomicBool,
     data: Mutex<Data>,
@@ -70,6 +71,7 @@ impl Window {
                 BudgetShared::new(
                     &b,
                     Backend {
+                        pending: Mutex::new(None),
                         clear: AtomicBool::new(false),
                         forgetting: AtomicBool::new(false),
                         data: Mutex::new(Data {
@@ -114,6 +116,34 @@ impl Window {
         for backend in self.active.iter().chain(self.aside.iter()) {
             backend.forgetting.store(active, Ordering::Release);
         }
+    }
+
+    /// Queue one exact origin on the active backend. Take the profile
+    /// writer before publishing so an older task cannot restore its image.
+    pub fn clear_origin(
+        &self,
+        origin: td_alloc::BudgetString,
+        profile: Option<&crate::profile::Profile>,
+        renderer: &Renderer,
+    ) -> Result<crate::profile::Forgetting, &'static str> {
+        let mut txn = profile.map(|p| p.writing());
+        if let Some(txn) = txn.as_mut() {
+            txn.remove(&crate::profile::DATABASES, origin.as_bytes());
+        }
+        if let Some(backend) = &self.active {
+            let mut pending = backend.pending.lock().map_err(|_| "storage unavailable")?;
+            if pending.is_some() {
+                return Err("storage busy, try again");
+            }
+            *pending = Some(origin);
+        }
+        let outcome = match txn {
+            // Deleted databases may still appear in older log records.
+            Some(txn) => txn.commit_and_rewrite(),
+            _ => crate::profile::Forgetting::Done,
+        };
+        self.sweep(renderer);
+        Ok(outcome)
     }
 
     pub fn clear(&self, renderer: &Renderer) {
@@ -162,8 +192,11 @@ impl Backend {
                 data.storage.close_tab(i as u64);
             }
         }
+        let pending = self.pending.lock().ok()?.take();
         if self.clear.swap(false, Ordering::AcqRel) {
             data.storage.clear();
+        } else if let Some(origin) = pending {
+            data.storage.clear_origin(origin.as_str());
         }
         Some(data)
     }
@@ -179,9 +212,12 @@ pub(super) struct Disk<'a> {
     backend: &'a Backend,
 }
 impl Disk<'_> {
-    fn clearing(&self) -> bool {
+    fn clearing(&self, origin: &str) -> bool {
         self.backend.forgetting.load(Ordering::Acquire)
             || self.backend.clear.load(Ordering::Acquire)
+            || self.backend.pending.lock().map_or(true, |pending| {
+                pending.as_ref().is_some_and(|s| s.as_str() == origin)
+            })
     }
 }
 
@@ -192,7 +228,7 @@ impl td_js_web::Databases for Disk<'_> {
         out: &mut td_alloc::BudgetVec<u8>,
     ) -> Result<(), td_js::Termination> {
         let txn = self.profile.writing();
-        if self.clearing() {
+        if self.clearing(origin) {
             return Err(td_js::Termination::Cancelled);
         }
         if self.disabled.load(Ordering::Acquire) {
@@ -206,7 +242,7 @@ impl td_js_web::Databases for Disk<'_> {
     fn write(&self, origin: &str, image: &[u8]) -> bool {
         let mut txn = self.profile.writing();
         // Hold the same writer as Forget before checking the flags.
-        if self.clearing() {
+        if self.clearing(origin) {
             return false;
         }
         if self.disabled.load(Ordering::Acquire) {
@@ -312,6 +348,7 @@ mod tests {
                 .profile;
         let b = Budget::new(16 << 20).unwrap();
         let backend = Backend {
+            pending: Mutex::new(None),
             clear: AtomicBool::new(false),
             forgetting: AtomicBool::new(false),
             data: Mutex::new(Data {
@@ -332,6 +369,11 @@ mod tests {
         assert!(disk.write("https://b.test", b"other"));
         disk.read(origin, &mut out).unwrap();
         assert_eq!(out.as_slice(), b"first");
+        *backend.pending.lock().unwrap() = Some(td_alloc::BudgetString::copy(&b, origin).unwrap());
+        assert!(!disk.write(origin, b"stale"));
+        assert!(disk.read(origin, &mut out).is_err());
+        assert!(disk.write("https://b.test", b"other"));
+        backend.sweep();
         backend.forgetting.store(true, Ordering::Release);
         disabled.store(true, Ordering::Release);
         assert!(disk.read(origin, &mut out).is_err());

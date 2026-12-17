@@ -1168,6 +1168,23 @@ its local, session and database areas together. The budget holds old
 and new values during replacement. A storage refusal at script startup
 takes the ordinary script-off fallback.
 
+**Site information.** `Ctrl+I` or Site information in the menu shows
+the final origin, the JavaScript choice for its scheme and host and the
+blocking choice for its host. Both controls use the shortcut paths,
+including their reload and the global `--no-script` restriction.
+Clearing site storage needs a separate confirmation with Cancel
+selected. It forgets local and session storage and IndexedDB for that
+exact origin across the active mode's tabs. It keeps cookies, other
+origins and the inactive mode. It does not revoke future writes.
+
+The window takes the profile writer before queuing a single origin on
+the active backend. It releases the queue lock before committing the
+deletion and requesting a rewrite. An earlier task using that writer
+checks the pending origin before database access. A second clear while
+one is queued reports busy. The next backend access drains the request,
+or clears everything if a global clear intervened. Failure to delete a
+durable image warns that saved data can return.
+
 Only the render thread takes the backend lock. The window marks the
 tab closed or the backend due for clearing atomically and posts a
 cleanup on the render lane. The renderer also checks for both before
@@ -1426,6 +1443,7 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Ctrl+C` | copy the address, find or encoding row's selection while it has focus, else the page's selection, else the focused link's URL, else the page's |
 | `Ctrl+S` | save the document into Downloads (§5, "Saving") |
 | `Ctrl+J` | view downloads and cancel a pending fetch |
+| `Ctrl+I` | show site information, change scripts or blocking, or clear this origin's storage |
 | `Ctrl+O` | open a kept PDF in the td-pdf-view beside td-web (§5, "Opening a PDF") |
 | `Ctrl+U` | the page's source as text in a new tab, as the page holds it ("Source") |
 | `Ctrl+Alt+R` | the page's main text alone in its place, or the page again as it was left ("Reader view") |

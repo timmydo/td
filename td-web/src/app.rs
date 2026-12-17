@@ -6223,6 +6223,7 @@ impl App {
                 let _ = self.address.act(Action::SelectAll);
                 return;
             }
+            "C-i" => return self.open_site(false),
             "C-j" => return self.open_downloads(),
             "C-k" => return self.start_search(),
             "F10" => return self.open_menu(),
@@ -6774,6 +6775,7 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("Ctrl+L, F6", "the address"),
     ("Ctrl+K", "search the web"),
     ("Ctrl+J", "downloads"),
+    ("Ctrl+I", "site information and storage"),
     ("Alt+Left, Alt+Right", "back, forward"),
     ("Ctrl+R, F5", "reload"),
     (

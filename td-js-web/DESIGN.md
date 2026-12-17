@@ -754,6 +754,8 @@ borrows the original backend exclusively, matching the token by
 identity. `close_tab` revokes the tab's tokens across origins and
 forgets its session data before the id can be reused. Local data
 survives. A revoked grant or substituted backend stops the session.
+`clear_origin` forgets the matching serialized origin's local data,
+databases and all tabs' session data, keeping live grants valid.
 `clear` forgets all data and keeps grants valid for live pages. The
 browser's clear-data operation clears each backend with its cookies
 (td-web/DESIGN.md §6, "Storage").

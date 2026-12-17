@@ -5,9 +5,14 @@ use td_ui::menus::{Controller, Error, Event, Fit, Item, Key, Kind, Model, Node, 
 
 mod context;
 pub(super) mod downloads;
+mod site;
 
 enum Details {
     Downloads,
+    Site {
+        origin: td_alloc::BudgetString,
+        confirm: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -27,6 +32,11 @@ enum Command {
     Downloads,
     Cancel,
     ClearDownloads,
+    Site,
+    Scripts,
+    Blocking,
+    AskClear,
+    ClearSite,
     Dismiss,
 }
 
@@ -107,6 +117,12 @@ impl App {
             row("Close tab", "Ctrl+W", self.tabs.len() > 1, Command::Close),
             row(self.provider.label(), "", true, Command::Provider),
             row("Downloads", "Ctrl+J", true, Command::Downloads),
+            row(
+                "Site information",
+                "Ctrl+I",
+                self.site_url().is_some(),
+                Command::Site,
+            ),
         ];
         self.show_menu(
             &mut items,
@@ -219,6 +235,9 @@ impl App {
             if let (Some(details), Some(header)) = (&menu.details, menu.panel.panel(0)) {
                 match details {
                     Details::Downloads => self.download_details(canvas, header),
+                    Details::Site { origin, confirm } => {
+                        self.site_details(canvas, header, origin.as_str(), *confirm)
+                    }
                 }
             }
         }
@@ -293,12 +312,35 @@ impl App {
         if menu.panel.is_open() && result.is_ok() {
             return true;
         }
-        let page = self.menu.take().and_then(|menu| menu.page);
+        let Some(menu) = self.menu.take() else {
+            return true;
+        };
+        let page = menu.page;
+        let details = menu.details;
+        drop(menu.panel);
+        drop(menu._charge);
         self.refresh_hover();
         if let Ok(Outcome::Activated(action)) = result {
             self.message = None;
             self.track_field();
-            self.run_menu(action, page, clipboard);
+            if let Some(Details::Site { origin, confirm }) = details {
+                if self
+                    .site_url()
+                    .is_some_and(|url| url.origin() == origin.as_str())
+                {
+                    match action {
+                        Command::Scripts => self.toggle_site_scripts(),
+                        Command::Blocking => self.toggle_blocking(),
+                        Command::AskClear => self.open_site(true),
+                        Command::ClearSite if confirm => self.clear_site(origin),
+                        _ => {}
+                    }
+                } else {
+                    self.message = Some(Cow::Borrowed("page changed, reopen site information"));
+                }
+            } else {
+                self.run_menu(action, page, clipboard);
+            }
             self.track_field();
         }
         true
@@ -342,7 +384,12 @@ impl App {
                 self.downloads = menu::downloads::Downloads::default();
                 self.message = Some(Cow::Borrowed("download list cleared, files kept"));
             }
-            Command::Dismiss => {}
+            Command::Site => self.open_site(false),
+            Command::Dismiss
+            | Command::Scripts
+            | Command::Blocking
+            | Command::AskClear
+            | Command::ClearSite => {}
         }
     }
 }

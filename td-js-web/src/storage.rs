@@ -216,10 +216,22 @@ impl Storage {
 
     /// Forget all data while keeping the current pages' grants valid.
     pub fn clear(&mut self) {
+        self.clear_matching(None);
+    }
+
+    /// Forget one serialized origin without revoking the tabs that use it.
+    pub fn clear_origin(&mut self, origin: &str) {
+        self.clear_matching(Some(origin));
+    }
+
+    fn clear_matching(&mut self, origin: Option<&str>) {
         for i in (0..self.origins.len()).rev() {
             let Some(o) = self.origins.get_mut(i) else {
                 continue;
             };
+            if origin.is_some_and(|name| name != o.name.as_str()) {
+                continue;
+            }
             if o.tabs.is_empty() {
                 self.origins.remove(i);
                 continue;
