@@ -6,9 +6,11 @@ use std::process::{Command, ExitCode, Stdio};
 use td_json::arena::{self, ParseLimits, Token, Value};
 
 mod exchange;
+mod image;
 mod profile;
 
 const USAGE: &str = "td-infra plan PROFILE
+td-infra package PROFILE RAW ARCHIVE.tar.gz
 td-infra exchange PROFILE status|provision|publish IP|snapshot TAG|recover TAG
 td-infra rehearse-vm ABSOLUTE_TD_CHECKOUT
 All cloud operations use JSON lines. No credentials or network access.
@@ -75,7 +77,7 @@ fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     let (op, file, rest) = match args {
         ["help"] | ["--help"] | [] => return writeln!(out, "{USAGE}").map_err(|_| "output failed"),
         ["rehearse-vm", root] => return rehearse(Path::new(root), out),
-        [op @ ("plan" | "exchange"), file, rest @ ..] => (*op, *file, rest),
+        [op @ ("plan" | "exchange" | "package"), file, rest @ ..] => (*op, *file, rest),
         _ => return Err("invalid command, see --help"),
     };
     let mut raw = [0; 4097];
@@ -96,6 +98,30 @@ fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     let p = Profile::parse(parse(bytes, &mut tokens)?)?;
     match (op, rest) {
         ("plan", []) => plan(&p, out),
+        ("package", [raw, dest]) => {
+            let path = Path::new(dest);
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|s| s.strip_suffix(".tar.gz"))
+                != Some(p.image())
+            {
+                return Err("archive name must be IMAGE.tar.gz from profile");
+            }
+            image::package(Path::new(raw), path, p.disk_gib()).map_err(|e| match e.kind() {
+                io::ErrorKind::AlreadyExists => "archive already exists",
+                io::ErrorKind::WouldBlock => "image busy",
+                io::ErrorKind::InvalidInput => "invalid input or incorrect raw disk size",
+                _ => "packaging failed, check destination before retry",
+            })?;
+            writeln!(
+                out,
+                r#"{{"type":"packaged","archive":"{}.tar.gz","disk_gib":{}}}"#,
+                p.image(),
+                p.disk_gib()
+            )
+            .map_err(|_| "output failed")
+        }
         ("exchange", _) => exchange::run(&p, rest, io::stdin().lock(), out),
         _ => Err("invalid arguments, see --help"),
     }

@@ -12,6 +12,9 @@ td-alloc = { path = "../td-alloc" }
 td-fs = { path = "../td-fs" }
 td-json = { path = "../td-json" }
 
+[dev-dependencies]
+td-inflate = { path = "../td-inflate" }
+
 [package.metadata.td-gate]
 clippy-all-targets = true
 

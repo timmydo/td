@@ -134,3 +134,25 @@ eight landings, a power cut and recovery from a cold copy. The CLI
 forwards diagnostics to stderr and writes one success object to stdout.
 This does not boot a GCE image or prove live DNS, certificate issuance,
 provider permissions or support for a particular cloud API response.
+
+## GCE image archive
+
+```sh
+td-infra package td-infra/forge.example.json forge.img td-forge-001.tar.gz
+```
+
+Start with a fresh, unbooted, offline raw image. Use the exact profile
+disk size and the profile image name with a .tar.gz suffix. This command
+takes a shared advisory lock and compares the source file version across
+two passes. The first records a bounded sparse map. The second streams
+one old GNU sparse member named disk.raw in gzip stored blocks, including
+extension maps and GNU binary fields for large files. Storage is bounded
+independently of disk size. The output directory must be trusted, support
+hard links and have room for the nonzero tiles and framing. Publication
+uses a private staged file and refuses to replace an existing name. Check
+the destination before retrying an interrupted publication.
+
+The command verifies length and stability. It does not inspect partitions,
+guest configuration, keys, DNS settings or the guest's bootability. Treat
+the archive as private and stage only images you trust. The KVM rehearsal
+and GNU tar interoperability checks do not certify GCE import.

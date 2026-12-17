@@ -14,11 +14,20 @@ name = "td-fs"
 version = "0.1.0"
 
 [[package]]
+name = "td-inflate"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
+
+[[package]]
 name = "td-infra"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
  "td-fs",
+ "td-inflate",
  "td-json",
 ]
 
