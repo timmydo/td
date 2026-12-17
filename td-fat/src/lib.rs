@@ -19,9 +19,8 @@ use std::fmt;
 use std::io::{self, Read};
 
 use td_fat_format::{
-    self as format, put, BootEdit, BootSector, DirEntry, Geometry, Kind, BACKUP_BOOT_SECTOR,
-    BOOT_DIR, DELETED, DOT, DOTDOT, EFI_DIR, END, ENTRY, EOC, FSINFO_SECTOR, FSINFO_UNKNOWN,
-    MAX_SECTOR,
+    self as format, put, BootEdit, BootSector, DirEntry, Geometry, BACKUP_BOOT_SECTOR, BOOT_DIR,
+    DELETED, EFI_DIR, END, ENTRY, EOC, FSINFO_SECTOR, FSINFO_UNKNOWN, MAX_SECTOR,
 };
 pub use td_fat_format::{
     FileEntry, Pair, INITRD, KERNEL, MAX_CLUSTERS, MAX_CLUSTER_BYTES, MAX_DEPTH, MAX_ENTRIES,
@@ -587,30 +586,14 @@ impl<D: Device> Esp<D> {
             entries: 0,
         };
         let root = self.chain(self.geo.root_cluster())?;
-        walk.claim(&root, 1)?;
-        let mut boot = None;
-        let mut efi = None;
+        format::claim(&mut walk.reach, &root)?;
         let root_entries = self.dir_entries(&root, &mut walk)?;
-        for e in &root_entries {
-            if e.name == EFI_DIR && e.kind()? == Kind::Directory {
-                if efi.is_some() {
-                    return Err(Error::Foreign("two EFI directories"));
-                }
-                efi = Some(e.first_cluster);
-            }
-        }
+        let efi = format::directory(&root_entries, EFI_DIR)?;
         self.descend(&root_entries, &mut walk, 1)?;
         let efi = efi.ok_or(Error::Foreign("no EFI directory"))?;
         let efi_entries = self.dir_entries(&self.chain(efi)?, &mut Walk::scratch())?;
-        for e in &efi_entries {
-            if e.name == BOOT_DIR && e.kind()? == Kind::Directory {
-                if boot.is_some() {
-                    return Err(Error::Foreign("two BOOT directories"));
-                }
-                boot = Some(e.first_cluster);
-            }
-        }
-        let boot = boot.ok_or(Error::Foreign("no BOOT directory"))?;
+        let boot = format::directory(&efi_entries, BOOT_DIR)?
+            .ok_or(Error::Foreign("no BOOT directory"))?;
         self.reach = walk.reach;
         self.admit_boot(efi, boot)
     }
@@ -618,30 +601,15 @@ impl<D: Device> Esp<D> {
     /// Walk the subdirectories among `entries`, then mark each file's chain.
     fn descend(&self, entries: &[DirEntry], walk: &mut Walk, depth: usize) -> Result<()> {
         for e in entries {
-            let kind = e.kind()?;
-            if kind == Kind::Label || e.name == DOT || e.name == DOTDOT {
+            let Some(child) = e.child()? else {
                 continue;
-            }
+            };
             let chain = self.chain(e.first_cluster)?;
-            if kind == Kind::Directory {
-                if depth > MAX_DEPTH {
-                    return Err(Error::Volume("directories nest too deep"));
-                }
-                if chain.is_empty() {
-                    return Err(Error::Damaged("a directory has no cluster"));
-                }
-                walk.claim(&chain, 1)?;
+            child.check(&self.geo, chain.len(), depth)?;
+            format::claim(&mut walk.reach, &chain)?;
+            if matches!(child, format::Child::Directory) {
                 let children = self.dir_entries(&chain, walk)?;
                 self.descend(&children, walk, depth + 1)?;
-            } else {
-                let want = self
-                    .geo
-                    .clusters_for(u64::from(e.size))
-                    .ok_or(Error::Damaged("a file's size overflows"))?;
-                if chain.len() != to_usize(want)? {
-                    return Err(Error::Damaged("a file's chain does not match its size"));
-                }
-                walk.claim(&chain, 1)?;
             }
         }
         Ok(())
@@ -734,20 +702,6 @@ impl Walk {
             reach: Vec::new(),
             entries: 0,
         }
-    }
-
-    fn claim(&mut self, chain: &[u32], mark: u8) -> Result<()> {
-        for &c in chain {
-            let slot = self
-                .reach
-                .get_mut(c as usize)
-                .ok_or(Error::Damaged("a chain leaves the volume"))?;
-            if *slot != 0 {
-                return Err(Error::Damaged("two entries share a cluster"));
-            }
-            *slot = mark;
-        }
-        Ok(())
     }
 }
 

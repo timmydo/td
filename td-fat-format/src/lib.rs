@@ -369,7 +369,77 @@ pub enum Kind {
     File,
 }
 
+/// Locate a unique child directory without changing the order in which
+/// the caller checks the rest of the volume.
+pub fn directory(entries: &[DirEntry], name: [u8; 11]) -> Result<Option<u32>> {
+    let mut first = None;
+    for e in entries {
+        if e.name == name && e.kind()? == Kind::Directory {
+            if first.is_some() {
+                return Err(Error::Foreign(if name == EFI_DIR {
+                    "two EFI directories"
+                } else if name == BOOT_DIR {
+                    "two BOOT directories"
+                } else {
+                    "duplicate directory"
+                }));
+            }
+            first = Some(e.first_cluster);
+        }
+    }
+    Ok(first)
+}
+
+/// The caller must discard the reachability map on any walk error.
+pub fn claim(reach: &mut [u8], chain: &[u32]) -> Result<()> {
+    for &c in chain {
+        let slot = reach
+            .get_mut(c as usize)
+            .ok_or(Error::Damaged("a chain leaves the volume"))?;
+        if *slot != 0 {
+            return Err(Error::Damaged("two entries share a cluster"));
+        }
+        *slot = 1;
+    }
+    Ok(())
+}
+
+pub enum Child {
+    Directory,
+    File(u32),
+}
+impl Child {
+    pub fn check(&self, geo: &Geometry, len: usize, depth: usize) -> Result<()> {
+        match self {
+            Self::Directory if depth > MAX_DEPTH => Err(Error::Volume("directories nest too deep")),
+            Self::Directory if len == 0 => Err(Error::Damaged("a directory has no cluster")),
+            Self::Directory => Ok(()),
+            Self::File(bytes) => {
+                let want = geo
+                    .clusters_for(u64::from(*bytes))
+                    .ok_or(Error::Damaged("a file's size overflows"))?;
+                if len != want as usize {
+                    return Err(Error::Damaged("a file's chain does not match its size"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 impl DirEntry {
+    pub fn child(&self) -> Result<Option<Child>> {
+        let kind = self.kind()?;
+        if kind == Kind::Label || self.name == DOT || self.name == DOTDOT {
+            return Ok(None);
+        }
+        Ok(Some(if kind == Kind::Directory {
+            Child::Directory
+        } else {
+            Child::File(self.size)
+        }))
+    }
+
     pub fn long_name(&self) -> bool {
         self.attr & ATTR_LONG_NAME_MASK == ATTR_LONG_NAME
     }
@@ -714,6 +784,28 @@ fn four(b: &[u8]) -> Result<[u8; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_claims_and_depth_are_bounded() -> Result<()> {
+        let geo = Geometry {
+            bps: 512,
+            spc: 1,
+            reserved: 32,
+            fat_sectors: 1,
+            clusters: 5,
+            root: 2,
+        };
+        let mut reach = [0; 7];
+        claim(&mut reach, &[2, 3])?;
+        assert!(claim(&mut reach, &[3]).is_err());
+        assert!(claim(&mut reach, &[7]).is_err());
+        assert!(Child::Directory.check(&geo, 1, MAX_DEPTH).is_ok());
+        assert!(Child::Directory.check(&geo, 1, MAX_DEPTH + 1).is_err());
+        assert!(Child::Directory.check(&geo, 0, 1).is_err());
+        assert!(Child::File(513).check(&geo, 1, 1).is_err());
+        assert!(Child::File(513).check(&geo, 2, 1).is_ok());
+        Ok(())
+    }
 
     #[test]
     fn both_fat_copies_and_reachability_govern_reclamation() {
