@@ -391,9 +391,85 @@ impl Pinned {
         &self.file
     }
 
+    /// Called after the installed @var mount, with the mapping held on
+    /// encrypted installs. Tuning and logging must never abort boot.
+    pub(crate) fn report_data_reclaim(&self, uuid: &Uuid, sys: &Path, out: &mut dyn Write) {
+        if self.device == Path::new("/dev/ram0") {
+            return;
+        }
+        let mut block = [0; SUPER_BYTES];
+        let identity = self
+            .file
+            .read_exact_at(&mut block, SUPER_OFFSET)
+            .and_then(|()| identify(&block));
+        if !matches!(identity, Ok(Some(ref id)) if id == uuid) {
+            let _ = crate::diagnostic(
+                out,
+                format_args!("TD-BTRFS-RECLAIM {uuid} skipped (filesystem identity unconfirmed)"),
+            );
+            return;
+        }
+        let dynamic = enable_reclaim(sys, uuid, "dynamic_reclaim");
+        let periodic = if dynamic.is_ok() {
+            enable_reclaim(sys, uuid, "periodic_reclaim")
+        } else {
+            Err("skipped")
+        };
+        let _ = crate::diagnostic(
+            out,
+            format_args!(
+                "TD-BTRFS-RECLAIM {uuid} data dynamic={} periodic={}",
+                dynamic.err().unwrap_or("on"),
+                periodic.err().unwrap_or("on")
+            ),
+        );
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(file: File, device: PathBuf) -> Self {
         Self { file, device }
+    }
+}
+
+fn enable_reclaim(sys: &Path, uuid: &Uuid, control: &str) -> Result<(), &'static str> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut storage = [0; 512];
+    let mut path = storage.as_mut_slice();
+    path.write_all(sys.as_os_str().as_bytes())
+        .map_err(|_| "path-error")?;
+    write!(path, "/{uuid}/allocation/data/{control}").map_err(|_| "path-error")?;
+    let left = path.len();
+    let bytes = storage
+        .get(..storage.len().saturating_sub(left))
+        .ok_or("path-error")?;
+    let path = Path::new(std::ffi::OsStr::from_bytes(bytes));
+    let read = || {
+        let mut value = [0; 2];
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(OPEN_FLAGS)
+            .open(path)
+            .map_err(|_| "unavailable")?;
+        file.read_exact(&mut value).map_err(|_| "read-error")?;
+        match &value {
+            b"0\n" => Ok(false),
+            b"1\n" => Ok(true),
+            _ => Err("unexpected-value"),
+        }
+    };
+    if read()? {
+        return Ok(());
+    }
+    OpenOptions::new()
+        .write(true)
+        .custom_flags(OPEN_FLAGS)
+        .open(path)
+        .and_then(|mut file| file.write_all(b"1\n"))
+        .map_err(|_| "write-error")?;
+    if read()? {
+        Ok(())
+    } else {
+        Err("off")
     }
 }
 
@@ -1260,6 +1336,55 @@ mod tests {
             .copy_from_slice(protocol::VOLUME_LABEL.as_bytes());
         checksum(&mut bytes);
         bytes
+    }
+
+    #[test]
+    fn reclaim_is_verified_and_scoped_to_the_pinned_filesystem_data_pool() {
+        let temp = crate::test_temp::TempDir::new("td-reclaim").unwrap();
+        let uuid = Uuid([0x12; 16]);
+        let sys = temp.path();
+        let device = sys.join("device");
+        let file = File::create(&device).unwrap();
+        file.write_all_at(&superblock(), SUPER_OFFSET).unwrap();
+        drop(file);
+        let mut pinned = Pinned::for_test(File::open(device).unwrap(), "/dev/vda2".into());
+        let pool = sys.join(uuid.to_string()).join("allocation");
+        let data = pool.join("data");
+        let metadata = pool.join("metadata");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&metadata).unwrap();
+        let dynamic = data.join("dynamic_reclaim");
+        let periodic = data.join("periodic_reclaim");
+        let other = metadata.join("dynamic_reclaim");
+        fs::write(&other, b"0\n").unwrap();
+        fs::write(&periodic, b"0\n").unwrap();
+        let run = |pinned: &Pinned, id: &Uuid| {
+            let mut log = Vec::new();
+            pinned.report_data_reclaim(id, sys, &mut log);
+            String::from_utf8(log).unwrap()
+        };
+        assert!(run(&pinned, &uuid).contains("dynamic=unavailable periodic=skipped"));
+        assert!(!dynamic.exists());
+        assert_eq!(fs::read(&periodic).unwrap(), b"0\n");
+        fs::write(&dynamic, b"0\n").unwrap();
+        assert!(run(&pinned, &Uuid([3; 16])).contains("identity unconfirmed"));
+        pinned.device = "/dev/ram0".into();
+        assert!(run(&pinned, &uuid).is_empty());
+        assert_eq!(fs::read(&dynamic).unwrap(), b"0\n");
+        pinned.device = "/dev/vda2".into();
+        fs::write(&periodic, b"2\n").unwrap();
+        assert!(run(&pinned, &uuid).contains("dynamic=on periodic=unexpected-value"));
+        assert_eq!(fs::read(&periodic).unwrap(), b"2\n");
+        fs::write(&periodic, b"0\n").unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                run(&pinned, &uuid),
+                format!("TD-BTRFS-RECLAIM {uuid} data dynamic=on periodic=on\n")
+            );
+        }
+        assert_eq!(fs::read(dynamic).unwrap(), b"1\n");
+        assert_eq!(fs::read(periodic).unwrap(), b"1\n");
+        assert_eq!(fs::read(other).unwrap(), b"0\n");
     }
 
     #[test]

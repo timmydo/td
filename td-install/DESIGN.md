@@ -1337,6 +1337,19 @@ state setup are unchanged. The full-system oracle moves an installed
 pending candidate to `/dev/vdb` behind a blank disk, then requires its
 UUID evidence, persistent state, greeter and successful acknowledgement.
 
+After a successful `on-volume mount-var` on the installed system,
+td-boot checks the Btrfs UUID on the held device (the mapping for
+encrypted installs) against the handoff. On a match it enables and
+reads back `dynamic_reclaim`, then `periodic_reclaim`, under
+`/sys/fs/btrfs/<uuid>/allocation/data/`. The kernel can relocate
+underused data block groups to leave room for new metadata groups.
+Periodic reclaim is requested only if the dynamic threshold is on.
+The `TD-BTRFS-RECLAIM` boot line reports both results or an identity
+skip. This is best effort. Missing controls, failed verification and
+diagnostic failures do not prevent boot. The live RAM volume, explicit
+device verbs and other filesystems are outside this policy. The line
+reports kernel settings and makes no promise of immediate space recovery.
+
 Encrypted volumes follow [ENCRYPTION.md](ENCRYPTION.md)
 "Selector release". Discovery identifies a LUKS2 partition whose header,
 read by td-protector's bounded reader, carries the expected UUID and the

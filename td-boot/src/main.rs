@@ -3662,7 +3662,12 @@ fn on_volume(mut operation: Mode) -> io::Result<()> {
         Binding::Halt(reason) => halt(&reason),
     };
     report_volume_binding(&mut mirror::stderr(), &uuid, &pinned.device)?;
-    dispatch(operation)
+    let mount_var = matches!(operation, Mode::MountVolume { var: true, .. });
+    dispatch(operation)?;
+    if mount_var {
+        pinned.report_data_reclaim(&uuid, Path::new("/sys/fs/btrfs"), &mut mirror::stderr());
+    }
+    Ok(())
 }
 
 /// The installed selector on a td LUKS2 volume (td-install/ENCRYPTION.md
@@ -7584,7 +7589,8 @@ mod tests {
             position("unlock::unlock("),
             position("Binding::Halt(reason) => halt(&reason),"),
             position("report_volume_binding("),
-            position("dispatch(operation)"),
+            position("dispatch(operation)?"),
+            position("pinned.report_data_reclaim("),
         ];
         assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{body}");
         let unlock = include_str!("unlock.rs");
