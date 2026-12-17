@@ -127,6 +127,8 @@ mod link {
 }
 pub(crate) use link::{HandsFree, Link};
 
+use td_agent_prompt::{Card, Draw, Key, Microphone, Progress, View, WAVE_LENGTH};
+const _: () = assert!(crate::text::CELL_WIDTH == td_agent_prompt::CELL_WIDTH);
 use crate::clock::Clock;
 use crate::help::Row;
 use crate::runtime::Runtime;
@@ -756,60 +758,25 @@ impl PromptTile {
     }
 }
 
-/// Edits stay out of the answer and the model's conversation.
-pub(crate) struct Draft {
-    pub target: Option<PromptTile>,
-    bytes: [u8; 512],
-    cursor: usize,
-}
-
-impl Draft {
-    pub fn text(&self) -> &[u8] {
-        self.bytes.split(|b| *b == 0).next().unwrap_or_default()
+impl ScreenshotAction {
+    pub fn prompt_key(self) -> Option<Key> {
+        Some(match self {
+            Self::Pause => Key::Pause,
+            Self::Tab => Key::Tab,
+            Self::Review => Key::Review,
+            Self::Left => Key::Left,
+            Self::Right => Key::Right,
+            Self::Delete => Key::Delete,
+            Self::CopyAnswer => Key::CopyAnswer,
+            Self::VoiceMode => Key::VoiceMode,
+            Self::HandsFree => Key::HandsFree,
+            Self::Backspace => Key::Backspace,
+            Self::Submit => Key::Submit,
+            Self::PointerPress => Key::PointerPress,
+            Self::Type(c) => Key::Type(c),
+            Self::Take | Self::Ask | Self::Copy | Self::Save | Self::Cancel => return None,
+        })
     }
-
-    fn edit(&mut self, action: ScreenshotAction) {
-        let n = self.text().len();
-        match action {
-            ScreenshotAction::Left => self.cursor = self.cursor.saturating_sub(1),
-            ScreenshotAction::Right => self.cursor = (self.cursor + 1).min(n),
-            ScreenshotAction::Type(byte) if n < self.bytes.len() && (32..127).contains(&byte) => {
-                if let Some(tail) = self.bytes.get_mut(self.cursor..=n) {
-                    tail.rotate_right(1);
-                    if let Some(first) = tail.first_mut() {
-                        *first = byte;
-                        self.cursor += 1;
-                    }
-                }
-            }
-            ScreenshotAction::Backspace if self.cursor > 0 => {
-                self.cursor -= 1;
-                self.edit(ScreenshotAction::Delete);
-            }
-            ScreenshotAction::Delete if self.cursor < n => {
-                if let Some(tail) = self.bytes.get_mut(self.cursor..n) {
-                    tail.rotate_left(1);
-                    if let Some(last) = tail.last_mut() {
-                        *last = 0;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn rows(&self, columns: usize) -> usize {
-        (self.text().len() + 1).div_ceil(columns)
-    }
-
-    pub fn fits(&self, width: usize, height: usize) -> bool {
-        // Keep the opposite half of the screen clear for the selected tile.
-        columns(width) >= 60 && height / 2 >= 81 + 19 * self.rows(columns(width))
-    }
-}
-
-fn columns(width: usize) -> usize {
-    (width.saturating_sub(16).min(800).saturating_sub(24) / crate::text::CELL_WIDTH).max(1)
 }
 
 pub(crate) const BLOCK_BYTES: usize = 6400;
@@ -822,7 +789,6 @@ pub(crate) struct Caption {
 }
 
 const WAVE_POINTS: usize = 8;
-const WAVE_LENGTH: usize = 80;
 
 fn peak(pcm: &[u8]) -> u16 {
     pcm.as_chunks::<2>()
@@ -1135,7 +1101,7 @@ impl Recording {
             }
             if let Some((prefix, tail)) = out.split_at_mut_checked(gap) {
                 prefix.fill(b' ');
-                Prompt::display(tail, text);
+                td_agent_prompt::display(tail, text);
                 if done {
                     self.confirmed += gap + tail.iter().take_while(|&&b| b != 0).count();
                 }
@@ -1180,65 +1146,45 @@ impl Recording {
 
 /// The prompt owns one submission. The pixels leave it at most once.
 pub(crate) struct Prompt {
+    pub card: Card<PromptTile>,
     pub hands_free: Option<HandsFree>,
     pub remote: Option<ViewerAnswer>,
     pub forwarded: bool,
     pub speech: Option<Speech>,
     pub speech_failed: bool,
-    pub session: Option<[u8; 32]>,
     pub receipt: Option<([u8; 32], UnixStream)>,
-    pub spoken: [u8; 512],
     pub local_mic: bool,
     pub recording: Option<Recording>,
     pub viewer: Result<Option<crate::commit::Target>, ()>,
     pub audio: Vec<u8>,
-    pub question: [u8; 256],
     pub pending: Option<(u64, Instant, Option<Capture>)>,
-    answer: [u8; 512],
-    submitted: [u8; 256],
-    pub history: [[u8; 768]; 3],
     pub context: String,
-    pub paused: bool,
-    pub copied: Option<bool>,
-    pub success: bool,
-    pub draft: Option<Draft>,
     pub choices: Option<Choices>,
     pub task: Option<Task>,
     pub page: Option<(PromptTile, u64)>,
     pub apps: Option<AppPlan>,
-    pub handed_off: bool,
 }
 
 impl Prompt {
     pub fn new() -> Self {
         Self {
-            question: [0; 256],
+            card: Card::default(),
             recording: None,
             local_mic: false,
-            session: None,
             hands_free: None,
             remote: None,
             forwarded: false,
             speech: None,
             speech_failed: false,
             receipt: None,
-            spoken: [0; 512],
             viewer: Ok(None),
             audio: Vec::new(),
             pending: None,
-            answer: [0; 512],
-            submitted: [0; 256],
-            history: [[0; 768]; 3],
             context: String::new(),
-            paused: false,
-            copied: None,
-            success: false,
-            draft: None,
             choices: None,
             task: None,
             page: None,
             apps: None,
-            handed_off: false,
         }
     }
 
@@ -1246,102 +1192,36 @@ impl Prompt {
         if self.task.as_ref().is_some_and(|t| t.monitor.is_some()) {
             self.finish(b"Stopped watching terminal.");
         }
-        self.paused = false;
-        self.handed_off = false;
-        self.copied = None;
+        self.card.resume();
     }
 
     pub fn review(&mut self, target: Option<PromptTile>) {
-        if self.pending.is_none() && self.success {
+        if self.pending.is_none() && self.card.success {
             self.hands_free = None;
             self.speech = None;
             self.recording = None;
-            self.copied = None;
-            self.draft = Some(Draft {
-                target,
-                bytes: self.answer,
-                cursor: self.answer().len(),
-            });
+            self.card.review(target);
         }
     }
 
     pub fn selected_tile(&self) -> Option<PromptTile> {
         self.page
             .map(|(tile, _)| tile)
-            .or_else(|| self.draft.as_ref()?.target)
-    }
-
-    pub fn edit(&mut self, action: ScreenshotAction) -> bool {
-        if self.pending.is_some() || self.viewer.is_err() {
-            return false;
-        }
-        if self.page.take().is_some() {
-            self.preview(&[]);
-        }
-        self.copied = None;
-        if let Some(draft) = &mut self.draft {
-            draft.edit(action);
-            return false;
-        }
-        let n = self.question.iter().take_while(|b| **b != 0).count();
-        match action {
-            ScreenshotAction::Type(byte) if (32..127).contains(&byte) => {
-                if let Some(next) = self.question.get_mut(n) {
-                    self.submitted.fill(0);
-                    *next = byte;
-                }
-            }
-            ScreenshotAction::Backspace => {
-                if let Some(last) = n.checked_sub(1).and_then(|i| self.question.get_mut(i)) {
-                    *last = 0;
-                }
-            }
-            ScreenshotAction::Submit => return self.question.iter().any(|b| b.is_ascii_graphic()),
-            _ => {}
-        }
-        false
-    }
-
-    pub fn answer(&self) -> &[u8] {
-        self.answer.split(|b| *b == 0).next().unwrap_or_default()
+            .or_else(|| self.card.draft.as_ref()?.target)
     }
 
     pub fn complete(&mut self, answer: &[u8]) {
-        let question = self.log_question();
         self.end_turn(answer, true);
-        if !self.answer().is_empty() {
-            self.success = true;
-            self.history.rotate_left(1);
-            if let Some(turn) = self.history.last_mut() {
-                let (q, a) = turn.split_at_mut(256);
-                q.copy_from_slice(&question);
-                a.copy_from_slice(&self.answer);
-            }
-        }
     }
 
     pub fn performed(&mut self, workspace: u8, answer: &[u8]) {
         if let Some(task) = &mut self.task {
             task.ready = Some((Instant::now(), workspace));
             self.apps = None;
-            self.preview(answer);
+            self.card.preview(answer);
         } else {
             self.finish(answer);
         }
-    }
-
-    fn log_question(&self) -> [u8; 256] {
-        if self.audio.is_empty() {
-            return self.question;
-        }
-        if let Some((words, rest)) = self.spoken.split_first_chunk::<256>() {
-            if self.spoken.first() != Some(&0) && rest.iter().all(|b| *b == 0) {
-                return *words;
-            }
-        }
-        let mut marker = [0; 256];
-        let _ = marker.as_mut_slice().write_all(b"[Voice request]");
-        marker
     }
 
     pub fn finish(&mut self, answer: &[u8]) {
@@ -1355,428 +1235,89 @@ impl Prompt {
         if let Some(hands) = &mut self.hands_free {
             hands.end_turn();
         }
-        self.preview(answer);
-        if let Some((proposed, mut stream)) =
-            self.receipt.take().filter(|_| !self.answer().is_empty())
-        {
-            let session = self.session.unwrap_or(proposed);
-            let flags = u8::from(self.session.is_none()) | (u8::from(success) << 1);
-            let mut record = [0; 1 + 32 + 512 + 512];
-            let mut label = self.spoken;
-            if label.first() == Some(&0) {
-                let _ = label.as_mut_slice().write_all(&self.log_question());
-            }
-            let mut fields = record.as_mut_slice();
-            if fields
-                .write_all(&[flags])
-                .and_then(|()| fields.write_all(&session))
-                .and_then(|()| fields.write_all(&label))
-                .and_then(|()| fields.write_all(&self.answer))
-                .is_ok()
-                && stream.write_all(&record).is_ok()
-            {
-                self.session = Some(session);
-            }
-        }
-        self.spoken.fill(0);
-        self.submitted = if answer.first().is_none_or(|&b| b == 0) || !self.audio.is_empty() {
-            [0; 256]
-        } else {
-            self.question
-        };
+        let receipt = self.receipt.take();
+        let proposal = receipt.as_ref().map(|(id, _)| *id);
+        self.card.end_turn(
+            answer,
+            success,
+            !self.audio.is_empty(),
+            proposal,
+            |record| receipt.is_some_and(|(_, mut stream)| stream.write_all(record).is_ok()),
+        );
         self.speech = None;
         self.remote = None;
         self.recording = None;
         self.audio = Vec::new();
         self.task = None;
-        self.draft = None;
         self.choices = None;
         self.page = None;
         self.apps = None;
-        self.handed_off = false;
-        self.copied = None;
-        self.success = false;
         self.pending = None;
         self.context = String::new();
-        self.question.fill(0);
     }
 
-    fn idle_heading(&self) -> &'static str {
-        if matches!(self.viewer, Ok(Some(_))) {
-            "TD-AGENT   Remote desktop"
-        } else if self.question == [0; 256] && !self.answer().is_empty() && self.page.is_none() {
-            if self.success {
-                "TD-AGENT   Answer"
-            } else {
-                "TD-AGENT   Status"
-            }
-        } else {
-            "TD-AGENT"
+    pub(crate) fn page_feedback(&self, frame: &[u8], stride: usize) -> Option<bool> {
+        if self.card.paused {
+            return None;
         }
-    }
-
-    fn shown_question(&self) -> &[u8] {
-        let q = if self.question == [0; 256] && !self.answer().is_empty() {
-            &self.submitted
-        } else {
-            &self.question
-        };
-        q.split(|b| *b == 0).next().unwrap_or_default()
-    }
-
-    pub fn preview(&mut self, answer: &[u8]) {
-        Self::display(&mut self.answer, answer);
-    }
-
-    pub fn display(bytes: &mut [u8], answer: &[u8]) {
-        bytes.fill(0);
-        for (out, b) in bytes.iter_mut().zip(answer.iter().take_while(|b| **b != 0)) {
-            *out = if b.is_ascii_graphic() { *b } else { b' ' };
-        }
+        let (tile, baseline) = self.page?;
+        Some(tile.sample(frame, stride)? != baseline)
     }
 
     pub fn paint(&self, frame: &mut [u8], width: usize, height: usize, stride: usize, text: &Text) {
-        if self.paused {
-            let label = if self.task.as_ref().is_some_and(|t| t.monitor.is_some()) {
-                "TD-AGENT   Watching terminal   Resume to stop"
-            } else if self.task.as_ref().is_some_and(|t| t.summarizing) {
-                "TD-AGENT   Summarizing terminal"
-            } else if self.handed_off {
-                "TD-AGENT   Draft copied   Check terminal before pasting"
-            } else if self.success {
-                "TD-AGENT   Answer ready"
-            } else if !self.answer().is_empty() {
-                "TD-AGENT   Status available"
-            } else {
-                "TD-AGENT   Paused"
-            };
-            let w = (Text::width(label) + 24).min(width);
-            let x = width.saturating_sub(w + 10);
-            let y = height.saturating_sub(40);
-            let card = (x, y, w, 30);
-            ui::fill(frame, width, height, stride, card, CARD);
-            ui::border(frame, width, height, stride, card, [0x70, 0xc0, 0xf0, 0]);
-            text.draw(
-                frame,
-                width,
-                height,
-                stride,
-                (x + 12, y + 7),
-                label,
-                ([0xb0, 0xd8, 0xf0, 0], CARD),
-                card,
-            );
-            return;
-        }
-        let w = width.saturating_sub(16).min(800);
-        let columns = columns(width);
-        let trim = |bytes: &[u8]| bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-        let question = self.shown_question();
-        let answer = self.answer.get(..trim(&self.answer)).unwrap_or_default();
-        let words = self
-            .recording
-            .as_ref()
-            .and_then(|r| r.words.get(..trim(&r.words)))
-            .unwrap_or_default();
-        let rows = self.draft.as_ref().map_or_else(
-            || {
-                if self.recording.is_some() {
-                    4 + words.len().div_ceil(columns) + answer.len().div_ceil(columns)
-                } else {
-                    question.len().div_ceil(columns).max(1) + answer.len().div_ceil(columns)
-                }
-            },
-            |draft| draft.rows(columns),
-        );
-        let h = (65 + rows * 19).min(height.saturating_sub(16));
-        let x = width.saturating_sub(w) / 2;
-        let changed = self
-            .page
-            .and_then(|(tile, baseline)| Some(tile.sample(frame, stride)? != baseline));
+        let changed = self.page_feedback(frame, stride);
         let target = self
+            .card
             .draft
             .as_ref()
             .filter(|d| d.fits(width, height))
             .and_then(|d| d.target)
-            .or_else(|| self.page.map(|(tile, _)| tile));
-        let mut y = height.saturating_sub(h + 12);
-        if let Some(target) = target {
-            let r = target.rect;
-            for i in 0..3 {
-                ui::border(
-                    frame,
-                    width,
-                    height,
-                    stride,
-                    (
-                        r.x + i,
-                        r.y + i,
-                        r.width.saturating_sub(2 * i),
-                        r.height.saturating_sub(2 * i),
-                    ),
-                    [0x50, 0xe0, 0xff, 0],
-                );
-            }
-            if r.y + r.height / 2 > height / 2 {
-                y = 8;
-            }
-        }
-        let card = (x, y, w, h);
-        ui::fill(frame, width, height, stride, card, CARD);
-        let accent = [0xb0, 0xd8, 0xf0, 0];
-        ui::border(frame, width, height, stride, card, accent);
-        let mut line = |row, label: &str, ink| {
-            text.draw(
-                frame,
-                width,
-                height,
-                stride,
-                (
-                    if row == 0 {
-                        x + w.saturating_sub(Text::width(label)) / 2
-                    } else {
-                        x + 12
-                    },
-                    y + 10 + row * 19,
-                ),
-                label,
-                (ink, CARD),
-                card,
-            )
-        };
-        if self.viewer.is_err() {
-            line(0, "TD-AGENT   Viewer unavailable", accent);
-            line(1, "Update both desktops to use Super+A.", accent);
-            line(2, "Press Esc, then F7 to type a remote prompt.", accent);
-            return;
-        }
-        if let Some(recording) = &self.recording {
-            line(
-                0,
-                if self.hands_free.is_some() && recording.viewer.is_some() {
-                    "Remote desktop   Hands-free   Ctrl+H off"
-                } else if self.hands_free.is_some() {
-                    "TD-AGENT   Hands-free   Ctrl+H off"
-                } else if recording.viewer.is_some() {
-                    "TD-AGENT   Remote desktop"
-                } else {
-                    "TD-AGENT"
-                },
-                accent,
-            );
-            line(
-                1,
-                if recording.transcribing {
-                    "MIC OFF   Transcribing full recording..."
-                } else if recording.submitting && recording.held.is_some() {
-                    "MIC OFF   Preparing request..."
-                } else if recording.submitting {
-                    "Stopping microphone..."
-                } else if recording.held.is_some() {
-                    "MIC OFF   Recording ready"
-                } else if !recording.received {
-                    "MIC ON   Waiting for sound..."
-                } else if recording.wave.iter().any(|p| *p >= 32000) {
-                    "MIC ON   Clipping   Lower input volume"
-                } else if recording.wave.iter().all(|p| *p < 64) {
-                    "MIC ON   Very quiet   Check microphone"
-                } else {
-                    "MIC ON   Listening   Up to 11.5s"
-                },
-                accent,
-            );
-            if !recording.submitting {
-                line(
-                    3,
-                    if recording.as_text {
-                        "Speech to text   Enter sends text   Ctrl+M switch"
-                    } else {
-                        "Direct audio   Enter sends audio   Ctrl+M switch"
-                    },
-                    [255, 255, 255, 0],
-                );
-            }
-            line(
-                4,
-                if recording.submitting {
-                    "Esc discard"
-                } else if recording.failed {
-                    "Captions unavailable   Type for text   Esc discard"
-                } else if self.hands_free.is_some() && self.speech_failed {
-                    "Voice playback unavailable   Ctrl+H off"
-                } else if self.hands_free.is_some() {
-                    "Pause to send   Speak to interrupt   Esc end"
-                } else {
-                    "Provider captions   Ctrl+H hands-free   Esc end"
-                },
-                accent,
-            );
-            for (row, chunk) in words.chunks(columns).enumerate() {
-                line(
-                    row + 5,
-                    std::str::from_utf8(chunk).unwrap_or_default(),
-                    accent,
-                );
-            }
-            for (row, chunk) in answer.chunks(columns).enumerate() {
-                line(
-                    row + 5 + words.len().div_ceil(columns),
-                    std::str::from_utf8(chunk).unwrap_or_default(),
-                    [255, 255, 255, 0],
-                );
-            }
-            let span = w.saturating_sub(24);
-            let middle = y + 10 + 2 * 19 + 8;
-            if middle + 8 < y + h && span >= WAVE_LENGTH {
-                for (i, &level) in recording.wave.iter().enumerate() {
-                    let half =
-                        level.saturating_div(64).checked_ilog2().unwrap_or(0).min(7) as usize;
-                    let color = if level >= 32000 {
-                        [100, 140, 255, 0]
-                    } else if level < 64 {
-                        [120, 104, 90, 0]
-                    } else {
-                        [194, 214, 96, 0]
-                    };
-                    ui::fill(
-                        frame,
-                        width,
-                        height,
-                        stride,
-                        (
-                            x + 12 + i * span / WAVE_LENGTH,
-                            middle - half,
-                            (span / WAVE_LENGTH).saturating_sub(2).max(1),
-                            half * 2 + 1,
-                        ),
-                        color,
-                    );
-                }
-            }
-            return;
-        }
-        if let Some(draft) = &self.draft {
-            let heading = if !draft.fits(width, height) {
-                "Enlarge window to review"
-            } else if target.is_none() {
-                "No terminal selected   Show td-term and press Tab"
-            } else if self.copied == Some(false) {
-                "Copy unavailable   Check draft and selected window"
-            } else {
-                "TERMINAL DRAFT   Check outlined window   Type to edit"
-            };
-            line(0, heading, accent);
-            for (i, part) in draft.text().chunks(columns).enumerate() {
-                line(
-                    i + 1,
-                    std::str::from_utf8(part).unwrap_or_default(),
-                    [255, 255, 255, 0],
-                );
-            }
-            line(
-                rows + 1,
-                "Tab next   Ctrl+C copy + focus   Ctrl+T back   Esc end",
-                accent,
-            );
-            if draft.fits(width, height) {
-                ui::fill(
-                    frame,
-                    width,
-                    height,
-                    stride,
-                    (
-                        x + 12 + draft.cursor % columns * crate::text::CELL_WIDTH,
-                        y + 29 + draft.cursor / columns * 19,
-                        2,
-                        16,
-                    ),
-                    accent,
-                );
-            }
-            return;
-        }
-        let mut progress = [0u8; 64];
-        if let Some(task) = &self.task {
-            let _ = progress.as_mut_slice().write_fmt(format_args!(
-                "TD-AGENT   Step {} of {}   {}",
-                task.steps + 1,
-                task.limit,
-                if self
+            .or_else(|| self.page.map(|(tile, _)| tile))
+            .map(|tile| {
+                let r = tile.rect;
+                (r.x, r.y, r.width, r.height)
+            });
+        let view = View {
+            changed,
+            target,
+            page: self.page.is_some(),
+            opening: self.apps.is_some(),
+            choices: self.choices.is_some(),
+            viewer: self.viewer.map(|v| v.is_some()),
+            local_mic: self.local_mic,
+            hands_free: self.hands_free.is_some(),
+            speech_failed: self.speech_failed,
+            task: self.task.as_ref().map(|t| Progress {
+                monitoring: t.monitor.is_some(),
+                summarizing: t.summarizing,
+                waiting: t.ready.is_some(),
+                collecting: self
                     .pending
                     .as_ref()
-                    .is_some_and(|(_, _, capture)| capture.is_some())
-                {
-                    "Waiting for td-agent..."
-                } else if task.ready.is_some() {
-                    "Waiting for the desktop..."
-                } else if task.observed {
-                    "Sharing requested screen"
-                } else {
-                    "Working..."
-                }
-            ));
-        }
-        line(
-            0usize,
-            if self.apps.is_some() {
-                "TD-AGENT   Opening windows..."
-            } else if self.task.is_some() {
-                std::str::from_utf8(&progress)
-                    .unwrap_or_default()
-                    .trim_end_matches('\0')
-            } else {
-                self.idle_heading()
-            },
-            accent,
-        );
-        line(
-            rows + 1,
-            match self.copied {
-                Some(true) => "Answer copied   Ctrl+T review   Tab pause   Esc end",
-                Some(false) => "Copy unavailable   Tab pause   Esc end",
-                None if self.choices.is_some() || self.apps.is_some() || self.task.is_some() => {
-                    "Backspace cancel   Tab cancel and pause   Esc end"
-                }
-                None if changed == Some(true) => "Window pixels changed   Tab pause   Esc end",
-                None if changed == Some(false) => "No visual change detected   Tab pause   Esc end",
-                None if self.question != [0; 256] => "Enter send   Tab pause   Esc end",
-                None if self.page.is_some() => "Tab pause   Esc end",
-                None if self.local_mic && self.success => {
-                    "Enter voice   Ctrl+T review   Ctrl+C copy   Esc end"
-                }
-                None if self.local_mic => "Enter voice   Tab pause   Esc end",
-                None if self.success => "Ctrl+T review   Ctrl+C copy   Tab pause   Esc end",
-                None => "Tab pause   Esc end",
-            },
-            [0x98, 0xa8, 0xb8, 0],
-        );
-        if question.is_empty() {
-            line(
-                1,
-                if answer.is_empty() {
-                    "Ask a question or give a task..."
-                } else if self.success {
-                    "Previous answer"
-                } else {
-                    "Desktop prompt"
-                },
-                [0x98, 0xa8, 0xb8, 0],
-            );
-        }
-        for (i, part) in question.chunks(columns).enumerate() {
-            line(
-                i + 1,
-                std::str::from_utf8(part).unwrap_or_default(),
-                [255, 255, 255, 0],
-            );
-        }
-        for (i, part) in answer.chunks(columns).enumerate() {
-            line(
-                i + 1 + question.len().div_ceil(columns).max(1),
-                std::str::from_utf8(part).unwrap_or_default(),
-                accent,
-            );
-        }
+                    .is_some_and(|(_, _, capture)| capture.is_some()),
+                observed: t.observed,
+                steps: t.steps,
+                limit: t.limit,
+            }),
+            recording: self.recording.as_ref().map(|r| Microphone {
+                words: &r.words,
+                wave: &r.wave,
+                received: r.received,
+                failed: r.failed,
+                submitting: r.submitting,
+                held: r.held.is_some(),
+                as_text: r.as_text,
+                remote: r.viewer.is_some(),
+                transcribing: r.transcribing,
+            }),
+        };
+        self.card.paint((width, height), view, |op| match op {
+            Draw::Fill(rect, color) => ui::fill(frame, width, height, stride, rect, color),
+            Draw::Border(rect, color) => ui::border(frame, width, height, stride, rect, color),
+            Draw::Text(at, label, colors, clip) => {
+                text.draw(frame, width, height, stride, at, label, colors, clip)
+            }
+        });
     }
 }
 
@@ -1806,7 +1347,7 @@ impl Chooser {
     }
 
     pub fn visible(&self) -> bool {
-        self.capture.is_some() || self.prompt.as_ref().is_some_and(|p| !p.paused)
+        self.capture.is_some() || self.prompt.as_ref().is_some_and(|p| !p.card.paused)
     }
 
     pub fn saves(&self) -> bool {
@@ -2225,7 +1766,10 @@ mod tests {
     fn desktop_prompt_identifies_the_remote_destination_even_without_a_microphone() {
         let mut p = Prompt::new();
         p.finish(b"Microphone unavailable.");
-        assert!(p.idle_heading().contains("Status"));
+        assert!(p
+            .card
+            .idle_heading(matches!(p.viewer, Ok(Some(_))), p.page.is_some())
+            .contains("Status"));
         p.viewer = Ok(Some(crate::commit::Target {
             key: crate::scene::SurfaceKey {
                 client: 1,
@@ -2233,9 +1777,15 @@ mod tests {
             },
             generation: 1,
         }));
-        assert!(p.idle_heading().contains("Remote desktop"));
-        p.edit(ScreenshotAction::Type(b'h'));
-        assert!(p.idle_heading().contains("Remote desktop"));
+        assert!(p
+            .card
+            .idle_heading(matches!(p.viewer, Ok(Some(_))), p.page.is_some())
+            .contains("Remote desktop"));
+        p.card.edit(Key::Type(b'h'));
+        assert!(p
+            .card
+            .idle_heading(matches!(p.viewer, Ok(Some(_))), p.page.is_some())
+            .contains("Remote desktop"));
     }
 
     #[test]
@@ -2243,28 +1793,28 @@ mod tests {
         for ok in [true, false] {
             let mut p = Prompt::new();
             for b in b"hello" {
-                p.edit(ScreenshotAction::Type(*b));
+                p.card.edit(Key::Type(*b));
             }
-            assert!(p.edit(ScreenshotAction::Submit));
+            assert!(p.card.edit(Key::Submit));
             if ok {
                 p.complete(b"Hello!");
             } else {
                 p.finish(b"Could not start td-agent");
             }
-            assert_eq!(p.shown_question(), b"hello");
-            assert!(!p.answer().is_empty());
-            assert!(!p.edit(ScreenshotAction::Submit));
-            p.edit(ScreenshotAction::Type(b'x'));
-            assert_eq!(p.shown_question(), b"x");
-            p.edit(ScreenshotAction::Backspace);
-            assert!(p.shown_question().is_empty());
-            p.question[0] = b'x';
+            assert_eq!(p.card.shown_question(), b"hello");
+            assert!(!p.card.answer().is_empty());
+            assert!(!p.card.edit(Key::Submit));
+            p.card.edit(Key::Type(b'x'));
+            assert_eq!(p.card.shown_question(), b"x");
+            p.card.edit(Key::Backspace);
+            assert!(p.card.shown_question().is_empty());
+            p.card.question[0] = b'x';
             p.audio = vec![1; 3200];
             p.complete(b"answer");
-            assert!(p.shown_question().is_empty());
-            p.question[0] = b'y';
+            assert!(p.card.shown_question().is_empty());
+            p.card.question[0] = b'y';
             p.finish(&[0; 512]);
-            assert_eq!(p.submitted, [0; 256]);
+            assert!(p.card.shown_question().is_empty());
         }
     }
 
@@ -2424,25 +1974,25 @@ mod tests {
         let mut p = Prompt::new();
         p.finish(b"error");
         p.review(None);
-        assert!(p.draft.is_none());
+        assert!(p.card.draft.is_none());
         p.complete(&[b'x'; 512]);
         p.review(None);
-        let draft = p.draft.as_mut().unwrap();
+        let draft = p.card.draft.as_mut().unwrap();
         assert!(!draft.fits(320, 600));
         assert!(!draft.fits(800, 120));
         assert!(draft.fits(800, 600));
-        draft.edit(ScreenshotAction::Type(b'y'));
+        draft.edit(Key::Type(b'y'));
         assert_eq!(draft.text(), &[b'x'; 512]);
         for _ in 0..513 {
-            draft.edit(ScreenshotAction::Left);
+            draft.edit(Key::Left);
         }
-        draft.edit(ScreenshotAction::Backspace);
-        draft.edit(ScreenshotAction::Delete);
-        draft.edit(ScreenshotAction::Type(b'\n'));
-        draft.edit(ScreenshotAction::Type(b'y'));
+        draft.edit(Key::Backspace);
+        draft.edit(Key::Delete);
+        draft.edit(Key::Type(b'\n'));
+        draft.edit(Key::Type(b'y'));
         assert_eq!(&draft.text()[..2], b"yx");
         assert_eq!(draft.text().len(), 512);
-        assert_eq!(p.answer(), &[b'x'; 512]);
+        assert_eq!(p.card.answer(), &[b'x'; 512]);
     }
 
     #[test]

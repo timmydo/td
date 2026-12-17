@@ -174,6 +174,10 @@ const MODULES: &[(&str, &str)] = &[
     ),
     ("runtime", RUNTIME_RS),
     (
+        "desktop_prompt",
+        include_str!("../../../td-compositor/src/desktop_prompt.rs"),
+    ),
+    (
         "desktop_tools",
         include_str!("../../../td-compositor/src/desktop_tools.rs"),
     ),
@@ -224,6 +228,14 @@ const MODULES: &[(&str, &str)] = &[
 /// Sibling sources staged beside the modules, at the paths the
 /// `target-recipe` side of each `cfg_attr` mount names.
 const STAGED_FILES: &[(&str, &str)] = &[
+    (
+        "td-agent-prompt/src/lib.rs",
+        include_str!("../../../td-agent-prompt/src/lib.rs"),
+    ),
+    (
+        "td-agent-prompt/src/paint.rs",
+        include_str!("../../../td-agent-prompt/src/paint.rs"),
+    ),
     (
         "td-time/src/request.rs",
         include_str!("../../../td-time/src/request.rs"),
@@ -412,6 +424,7 @@ pub fn recipe() -> Recipe {
     }
     for directory in [
         "{src}/auth",
+        "{src}/td-agent-prompt/src",
         "{src}/tests",
         "{src}/td-authd/src",
         "{src}/td-time/src",
@@ -467,6 +480,30 @@ pub fn recipe() -> Recipe {
                 "-o",
                 "{src}/libtd_backlight.rlib",
                 "{src}/backlight.rs",
+            ],
+        )
+        .env("SOURCE_DATE_EPOCH", "1"),
+        target_rustc(
+            "{src}",
+            rustc,
+            &[
+                "--edition",
+                "2021",
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "td_agent_prompt",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
+                "-o",
+                "{src}/libtd_agent_prompt.rlib",
+                "{src}/td-agent-prompt/src/lib.rs",
             ],
         )
         .env("SOURCE_DATE_EPOCH", "1"),
@@ -583,6 +620,8 @@ pub fn recipe() -> Recipe {
                 "--extern",
                 "td_backlight={src}/libtd_backlight.rlib",
                 "--extern",
+                "td_agent_prompt={src}/libtd_agent_prompt.rlib",
+                "--extern",
                 "td_pulse={src}/libtd_pulse.rlib",
                 "-L",
                 "dependency={src}",
@@ -688,6 +727,8 @@ pub fn recipe() -> Recipe {
             &[
                 "--extern",
                 "td_backlight={src}/libtd_backlight.rlib",
+                "--extern",
+                "td_agent_prompt={src}/libtd_agent_prompt.rlib",
                 "--extern",
                 "td_pulse={src}/libtd_pulse.rlib",
                 "--extern",
@@ -882,6 +923,26 @@ mod tests {
         assert!(args
             .windows(2)
             .any(|pair| pair == ["-o", "{root}/session-tests"]));
+    }
+
+    #[test]
+    fn both_compositor_builds_link_the_prompt_library() {
+        let steps = recipe().steps.unwrap_or_default();
+        let mut linked = Vec::new();
+        for step in steps {
+            if let Step::Run { argv, .. } = step {
+                if argv
+                    .windows(2)
+                    .any(|a| a == ["--extern", "td_agent_prompt={src}/libtd_agent_prompt.rlib"])
+                {
+                    linked.push(argv);
+                }
+            }
+        }
+        assert_eq!(linked.len(), 2);
+        for name in ["{out}/bin/td-compositor", "td_compositor_session_tests"] {
+            assert!(linked.iter().any(|args| args.iter().any(|arg| arg == name)));
+        }
     }
 
     /// The mounted encoders, td-font's sfnt.rs, td-coverage's coverage.rs, atlas.rs, face.rs,

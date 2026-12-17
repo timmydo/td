@@ -1,3 +1,6 @@
+#[cfg_attr(not(feature = "target-recipe"), path = "desktop_prompt.rs")]
+#[cfg_attr(feature = "target-recipe", path = "desktop_prompt.rs")]
+mod desktop_prompt;
 #[cfg_attr(not(feature = "target-recipe"), path = "desktop_tools.rs")]
 #[cfg_attr(feature = "target-recipe", path = "desktop_tools.rs")]
 mod desktop_tools;
@@ -6590,1178 +6593,6 @@ impl Runtime {
             && (!self.desktop.attached || self.desktop_available())
     }
 
-    fn copy_prompt(&mut self) -> Result<(), String> {
-        self.revalidate_prompt();
-        let size = self.desktop_dimensions();
-        let Some(p) = self
-            .desktop
-            .prompt
-            .as_ref()
-            .or(self.scene.screenshot.prompt.as_ref())
-            .filter(|p| p.success && p.pending.is_none() && !p.paused)
-        else {
-            return Ok(());
-        };
-        let (text, target) = if let Some(draft) = &p.draft {
-            if !draft.fits(size.width, size.height) {
-                return Ok(());
-            }
-            let Some(target) = draft.target else {
-                return Ok(());
-            };
-            (draft.text(), Some(target.surface.key))
-        } else {
-            (p.answer(), None)
-        };
-        if !text.iter().any(u8::is_ascii_graphic) || self.clipboard_writer.is_none() {
-            return Ok(());
-        }
-        let Ok(bytes) = crate::allocation::copy_vec(&self.admission, text) else {
-            return Ok(());
-        };
-        // A change of client offers the new selection on keyboard enter.
-        let focused = self
-            .keyboard_target()
-            .map(|k| k.client)
-            .filter(|client| target.is_none_or(|key| key.client == *client));
-        if self
-            .own_selection(
-                bytes,
-                OwnedKind::Text,
-                &["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"],
-                focused,
-            )
-            .is_ok()
-        {
-            if let Some(p) = self.prompt_mut() {
-                p.copied = Some(true);
-                p.handed_off = target.is_some();
-                p.paused = target.is_some();
-                p.draft = None;
-            }
-            if let Some(key) = target {
-                self.desktop.draining_handoff = self.desktop.attached;
-                self.focus_surface(key)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn voice_destination(&self) -> Result<Option<crate::commit::Target>, ()> {
-        let Some(key) = self
-            .scene
-            .focused()
-            .filter(|&k| self.scene.app_id(k) == Some("td-desktop"))
-        else {
-            return Ok(None);
-        };
-        if self.voice_delivery.is_some() {
-            return Err(());
-        }
-        self.client_resources
-            .get(&key.client)
-            .and_then(|r| r.2.as_ref())
-            .ok_or(())?;
-        Ok(Some(crate::commit::Target {
-            key,
-            generation: self.surface_generation(key),
-        }))
-    }
-
-    fn begin_voice(&mut self) {
-        self.poll_voice_delivery();
-        if self.prompt_mut().is_none_or(|p| {
-            p.pending.is_some()
-                || p.task.is_some()
-                || p.apps.is_some()
-                || p.draft.is_some()
-                || p.question != [0; 256]
-        }) {
-            return;
-        }
-        let destination = self.voice_destination();
-        let mut recording = destination
-            .ok()
-            .and_then(|viewer| crate::screenshot::Recording::start(&self.admission, viewer));
-        if let Some(r) = recording.as_mut() {
-            r.as_text = self.voice_as_text;
-        }
-        if let Some(p) = self.prompt_mut() {
-            p.local_mic = true;
-            p.viewer = destination;
-            p.finish(if destination.is_ok() && recording.is_none() {
-                b"Microphone unavailable. Check td-audio."
-            } else {
-                b""
-            });
-            p.recording = recording;
-        }
-    }
-
-    pub(crate) fn attach_voice(&mut self, stream: std::os::unix::net::UnixStream) {
-        if !self.agent_scene_available() || self.desktop.attached {
-            return;
-        }
-        let queued = self.provider_waiting();
-        let target = self.voice_destination();
-        if let Some(hands) = self
-            .scene
-            .screenshot
-            .prompt
-            .as_mut()
-            .filter(|p| target.is_ok() && p.viewer == target && !p.paused)
-            .and_then(|p| p.hands_free.as_mut())
-        {
-            let _ = hands.attach(stream, queued);
-        }
-    }
-
-    fn advance_hands_free(&mut self) -> bool {
-        let Some(p) = self
-            .scene
-            .screenshot
-            .prompt
-            .as_ref()
-            .filter(|p| p.hands_free.is_some())
-        else {
-            return false;
-        };
-        if p.recording.is_none()
-            && (!p.success
-                || p.answer().is_empty()
-                || p.question != [0; 256]
-                || p.task.is_some()
-                || p.pending.is_some())
-        {
-            return false;
-        }
-        let valid = !p.paused
-            && self.agent_scene_available()
-            && p.viewer.is_ok()
-            && p.viewer == self.voice_destination();
-        let Some(p) = self.scene.screenshot.prompt.as_mut() else {
-            return false;
-        };
-        let Some(hands) = &mut p.hands_free else {
-            return false;
-        };
-        if valid {
-            match hands.sample(p.recording.as_ref()) {
-                Ok(None) => return false,
-                Ok(Some(b'P')) if p.recording.is_none() => self.restart_voice(true),
-                Ok(Some(b'I')) if p.recording.is_some() => return p.speech.take().is_some(),
-                Ok(Some(b'S')) if p.recording.is_some() => {
-                    p.speech = None;
-                    if let Some(r) = &mut p.recording {
-                        r.stop();
-                    }
-                }
-                Ok(Some(b'R')) if p.recording.as_ref().is_some_and(|r| r.held.is_some()) => {
-                    self.restart_voice(false);
-                }
-                _ => {
-                    p.hands_free = None;
-                    p.speech = None;
-                }
-            }
-            return true;
-        }
-        p.hands_free = None;
-        p.speech = None;
-        p.recording = None;
-        true
-    }
-
-    fn restart_voice(&mut self, play: bool) {
-        let Some(viewer) = self.scene.screenshot.prompt.as_ref().map(|p| p.viewer) else {
-            return;
-        };
-        let mut mic = viewer.ok().and_then(|v| {
-            #[cfg(test)]
-            if let Some(stream) = self.next_mic.take() {
-                return crate::screenshot::Recording::begin(&self.admission, v, move || {
-                    Some(stream)
-                });
-            }
-            crate::screenshot::Recording::start(&self.admission, v)
-        });
-        if let Some(r) = &mut mic {
-            r.as_text = self.voice_as_text;
-        }
-        let speech = if play && mic.is_some() {
-            self.agent_serial
-                .checked_add(1)
-                .filter(|_| self.wake_agent())
-                .map(|id| {
-                    self.agent_serial = id;
-                    crate::screenshot::Speech {
-                        id,
-                        pending: true,
-                        until: Instant::now() + Duration::from_secs(45),
-                    }
-                })
-        } else {
-            None
-        };
-        if let Some(p) = self.prompt_mut() {
-            if mic.is_none() {
-                p.hands_free = None;
-            }
-            if play {
-                p.speech_failed = speech.is_none();
-                p.speech = speech;
-            }
-            p.recording = mic;
-        }
-    }
-
-    pub(crate) fn take_speech(&mut self) -> Option<(u64, [u8; 512])> {
-        self.live_speech().filter(|s| s.pending)?;
-        let p = self.scene.screenshot.prompt.as_mut()?;
-        let mut text = [0; 512];
-        crate::screenshot::Prompt::display(&mut text, p.answer());
-        let s = p.speech.as_mut()?;
-        s.pending = false;
-        Some((s.id, text))
-    }
-
-    pub(crate) fn speech_finished(&mut self, id: u64, ok: bool) {
-        if let Some(p) = self
-            .scene
-            .screenshot
-            .prompt
-            .as_mut()
-            .filter(|p| p.speech.as_ref().is_some_and(|s| s.id == id && !s.pending))
-        {
-            p.speech = None;
-            p.speech_failed = !ok;
-            let _ = self.repaint();
-        }
-    }
-    fn poll_voice_delivery(&mut self) -> bool {
-        if let Some(rx) = &self.voice_delivery {
-            use std::sync::mpsc::TryRecvError;
-            match rx.try_recv() {
-                Ok(()) => self.voice_delivery = None,
-                Err(TryRecvError::Disconnected) => {
-                    self.voice_delivery = None;
-                    return !self.session_locked()
-                        && crate::allocation::string_in(
-                            &self.admission,
-                            "Viewer prompt delivery failed",
-                        )
-                        .is_ok_and(|message| self.notice(message));
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        false
-    }
-
-    pub(crate) fn voice_tick(&mut self) -> bool {
-        let deferred = self
-            .prompt_mut()
-            .and_then(|p| p.task.as_ref())
-            .is_some_and(|t| t.follow_up.is_some());
-        if !deferred
-            && !self.scene.screenshot.prompt.as_ref().is_some_and(|p| {
-                p.recording.is_some()
-                    || p.remote.is_some()
-                    || p.speech.is_some()
-                    || p.hands_free.is_some()
-            })
-        {
-            return false;
-        }
-        if self.advance_voice() | self.advance_desktop_task(Instant::now()) {
-            let _ = self.repaint();
-        }
-        true
-    }
-
-    fn viewer_answer(&mut self) -> bool {
-        if self.voice_delivery.is_some() {
-            return false;
-        }
-        let Some(p) = self
-            .scene
-            .screenshot
-            .prompt
-            .as_mut()
-            .filter(|p| p.remote.is_some())
-        else {
-            return false;
-        };
-        let viewer = p.viewer;
-        let result = p.remote.as_mut().ok_or(()).and_then(|r| r.poll());
-        if matches!(result, Ok(None)) {
-            return false;
-        }
-        let valid = self.agent_scene_available() && self.voice_destination() == viewer;
-        if let Some(p) = self.scene.screenshot.prompt.as_mut() {
-            if let Some(answer) = result.ok().flatten().filter(|_| valid) {
-                p.complete(&answer);
-            } else {
-                p.hands_free = None;
-                p.finish(b"Remote voice unavailable. Check viewer and host or use F7.");
-            }
-        }
-        true
-    }
-    fn advance_voice(&mut self) -> bool {
-        let mut changed = false;
-        if let Some(p) = self.scene.screenshot.prompt.as_mut() {
-            if let Some(s) = &p.speech {
-                if Instant::now() >= s.until {
-                    p.speech_failed = true;
-                    p.speech = None;
-                    changed = true;
-                }
-            }
-        }
-        changed
-            | self.poll_voice_delivery()
-            | self.viewer_answer()
-            | self.poll_recording()
-            | self.advance_hands_free()
-            | self.queue_caption()
-    }
-
-    fn queue_caption(&mut self) -> bool {
-        if self.scene.screenshot.prompt.as_ref().is_some_and(|p| {
-            p.hands_free.is_some() && p.recording.as_ref().is_some_and(|r| r.held.is_some())
-        }) {
-            return false;
-        }
-        if self
-            .scene
-            .screenshot
-            .prompt
-            .as_ref()
-            .and_then(|p| p.speech.as_ref())
-            .is_some_and(|s| s.pending)
-        {
-            return false;
-        }
-        let Some(r) = self
-            .scene
-            .screenshot
-            .prompt
-            .as_mut()
-            .and_then(|p| p.recording.as_mut())
-        else {
-            return false;
-        };
-        let Some(pcm) = r.latest(&self.admission, Instant::now()) else {
-            return false;
-        };
-        let Some(id) = self.agent_serial.checked_add(1) else {
-            return false;
-        };
-        self.agent_serial = id;
-        if !self.wake_agent() {
-            return false;
-        }
-        if let Some(r) = self.prompt_mut().and_then(|p| p.recording.as_mut()) {
-            r.sent();
-            r.caption = Some(crate::screenshot::Caption {
-                id,
-                until: Instant::now() + Duration::from_secs(10),
-                pcm: Some(pcm),
-            });
-        }
-        true
-    }
-
-    fn caption(&mut self) -> Option<&mut crate::screenshot::Caption> {
-        if !self.agent_scene_available() {
-            return None;
-        }
-        let target = self.voice_destination().ok()?;
-        let r = self.scene.screenshot.prompt.as_mut()?.recording.as_mut()?;
-        if (r.submitting && !r.transcribing) || r.viewer != target {
-            return None;
-        }
-        r.caption.as_mut().filter(|c| Instant::now() < c.until)
-    }
-
-    pub(crate) fn take_caption(&mut self) -> Option<(u64, Vec<u8>)> {
-        let c = self.caption()?;
-        Some((c.id, c.pcm.take()?))
-    }
-
-    fn poll_recording(&mut self) -> bool {
-        let Some(r) = self
-            .scene
-            .screenshot
-            .prompt
-            .as_mut()
-            .and_then(|p| p.recording.as_mut())
-        else {
-            return false;
-        };
-        let viewer = r.viewer;
-        let wave_changed = r.update_wave();
-        let expired =
-            r.transcribing && r.caption.as_ref().is_none_or(|c| Instant::now() >= c.until);
-        let held = r.held.is_some();
-        let valid = self.agent_scene_available() && self.voice_destination() == Ok(viewer);
-        let Some(p) = self.prompt_mut() else {
-            return false;
-        };
-        if expired {
-            p.finish(b"Transcription timed out. Enter to record again.");
-            return true;
-        }
-        let result = if valid {
-            p.recording.as_mut().ok_or(()).and_then(|r| r.poll())
-        } else {
-            Err(())
-        };
-        let pcm = match result {
-            Ok(None) => {
-                return wave_changed
-                    || (!held && p.recording.as_ref().is_some_and(|r| r.held.is_some()))
-            }
-            Err(()) => {
-                if p.hands_free.is_some() && p.success {
-                    p.hands_free = None;
-                    p.recording = None;
-                    p.speech = None;
-                } else {
-                    p.finish(b"Recording unavailable. Type a prompt or check the microphone.");
-                }
-                return true;
-            }
-            Ok(Some(clip)) => clip,
-        };
-        if crate::screenshot::quiet_clip(&pcm) {
-            p.finish(b"Very quiet recording. Check microphone and press Enter to retry.");
-            return true;
-        }
-        if p.recording.as_ref().is_some_and(|r| r.as_text) {
-            let id = self
-                .agent_serial
-                .checked_add(1)
-                .filter(|_| self.wake_agent());
-            if let Some(id) = id {
-                self.agent_serial = id;
-                if let Some(r) = self.prompt_mut().and_then(|p| p.recording.as_mut()) {
-                    r.transcribing = true;
-                    r.words.fill(0);
-                    r.caption = Some(crate::screenshot::Caption {
-                        id,
-                        until: Instant::now() + Duration::from_secs(45),
-                        pcm: Some(pcm),
-                    });
-                }
-            } else if let Some(p) = self.prompt_mut() {
-                p.finish(b"Could not start transcription. Type or press Enter to retry.");
-            }
-            return true;
-        }
-        let spoken = p
-            .recording
-            .take()
-            .map(|r| r.words)
-            .filter(crate::desktop_wire::valid_caption);
-        if let Some(target) = viewer {
-            self.forward_prompt(target, 1, pcm, spoken);
-        } else if self.submit_voice(pcm, spoken).is_err() {
-            if let Some(p) = self.prompt_mut() {
-                p.finish(b"Voice submission failed.");
-            }
-        }
-        true
-    }
-
-    fn forward_prompt(
-        &mut self,
-        target: crate::commit::Target,
-        mode: u8,
-        pcm: Vec<u8>,
-        spoken: Option<[u8; 512]>,
-    ) {
-        let hands = self
-            .scene
-            .screenshot
-            .prompt
-            .as_ref()
-            .is_some_and(|p| p.hands_free.is_some());
-        let mut response = None;
-        let (delivered, result) = std::sync::mpsc::sync_channel(1);
-        let sent = self
-            .client_resources
-            .get_mut(&target.key.client)
-            .and_then(|r| r.2.take())
-            .is_some_and(|mut stream| {
-                if hands {
-                    let Ok(socket) = stream.try_clone() else {
-                        return false;
-                    };
-                    response = Some(crate::screenshot::ViewerAnswer {
-                        socket,
-                        used: 0,
-                        bytes: [0; 512],
-                        until: Instant::now() + Duration::from_secs(3610),
-                    });
-                }
-                std::thread::Builder::new()
-                    .spawn(move || {
-                        use std::io::Write;
-                        stream
-                            .set_write_timeout(Some(Duration::from_secs(3)))
-                            .ok()?;
-                        let label = spoken
-                            .as_ref()
-                            .map_or(&[] as &[u8], |words| words.as_slice());
-                        let mode = if spoken.is_some() { 3 } else { mode };
-                        stream
-                            .write_all(&[if hands { mode | 128 } else { mode }])
-                            .ok()?;
-                        stream
-                            .write_all(&((pcm.len() + label.len()) as u32).to_be_bytes())
-                            .ok()?;
-                        stream.write_all(label).ok()?;
-                        stream.write_all(&pcm).ok()?;
-                        delivered.send(()).ok()
-                    })
-                    .is_ok()
-            });
-        if sent {
-            self.voice_delivery = Some(result);
-            if hands {
-                if let Some(p) = self.prompt_mut() {
-                    p.finish(&[]);
-                    p.preview(b"Waiting for remote td-agent... Esc to cancel.");
-                    p.remote = response;
-                }
-                return;
-            }
-            self.scene.screenshot.close();
-            let _ = self.chooser_closed();
-        } else if let Some(p) = self.prompt_mut() {
-            p.finish(b"Viewer unavailable.");
-        }
-    }
-
-    fn submit_voice(&mut self, pcm: Vec<u8>, spoken: Option<[u8; 512]>) -> Result<(), String> {
-        let p = self.prompt_mut().ok_or_else(String::new)?;
-        p.finish(&[]);
-        p.audio = pcm;
-        p.spoken = spoken.unwrap_or([0; 512]);
-        let instruction = b"Use my attached spoken request. If unclear, ask for clarification.";
-        if let Some(start) = p.question.get_mut(..instruction.len()) {
-            start.copy_from_slice(instruction);
-        }
-        self.submit_prompt(false)
-    }
-
-    pub(crate) fn agent_audio(&self) -> Result<Vec<u8>, String> {
-        let p = self
-            .desktop
-            .prompt
-            .as_ref()
-            .or(self.scene.screenshot.prompt.as_ref())
-            .ok_or_else(String::new)?;
-        crate::allocation::copy_vec(&self.admission, &p.audio).map_err(|_| String::new())
-    }
-
-    fn prompt_action(&mut self, action: ScreenshotAction) -> Result<(), String> {
-        if self.prompt_mut().is_some_and(|p| p.remote.is_some()) {
-            return Ok(());
-        }
-        if action == ScreenshotAction::HandsFree {
-            let destination = self.voice_destination();
-            if !self.desktop.attached && destination.is_ok() && self.agent_scene_available() {
-                if let Some(p) = self.prompt_mut().filter(|p| {
-                    p.viewer == destination
-                        && p.pending.is_none()
-                        && p.choices.is_none()
-                        && p.apps.is_none()
-                        && p.page.is_none()
-                        && !p.paused
-                        && p.task.is_none()
-                        && p.question == [0; 256]
-                        && p.draft.is_none()
-                }) {
-                    if p.hands_free.take().is_some() {
-                        p.speech = None;
-                    } else if self.wake_agent() {
-                        if let Some(p) = self.prompt_mut() {
-                            p.hands_free = Some(crate::screenshot::HandsFree::start());
-                            p.speech_failed = false;
-                            if p.recording.is_none() {
-                                self.begin_voice();
-                            }
-                        }
-                    } else if let Some(p) = self.prompt_mut() {
-                        p.finish(b"Could not start td-agent.");
-                    }
-                }
-            }
-            return Ok(());
-        }
-        if matches!(
-            action,
-            ScreenshotAction::Pause
-                | ScreenshotAction::Tab
-                | ScreenshotAction::Type(_)
-                | ScreenshotAction::Backspace
-                | ScreenshotAction::PointerPress
-        ) {
-            if let Some(p) = self.prompt_mut() {
-                p.hands_free = None;
-                p.speech = None;
-            }
-        }
-        if action == ScreenshotAction::VoiceMode {
-            if let Some(r) = self
-                .prompt_mut()
-                .and_then(|p| p.recording.as_mut())
-                .filter(|r| !r.submitting)
-            {
-                r.as_text = !r.as_text;
-                self.voice_as_text = r.as_text;
-            }
-            return Ok(());
-        }
-        if action == ScreenshotAction::Submit
-            && !self.desktop.attached
-            && self.prompt_mut().is_some_and(|p| {
-                p.recording.is_none()
-                    && p.question == [0; 256]
-                    && p.viewer.is_ok()
-                    && p.page.is_none()
-                    && p.pending.is_none()
-                    && p.draft.is_none()
-                    && p.task.is_none()
-                    && p.apps.is_none()
-                    && p.choices.is_none()
-            })
-        {
-            let destination = self.voice_destination();
-            if self.prompt_mut().is_some_and(|p| p.viewer == destination) {
-                self.begin_voice();
-            } else if let Some(p) = self.prompt_mut() {
-                p.finish(b"Destination changed. Reopen the prompt.");
-            }
-            return Ok(());
-        }
-        if let Some(p) = self.prompt_mut().filter(|p| p.recording.is_some()) {
-            match action {
-                ScreenshotAction::Submit => {
-                    p.speech = None;
-                    if let Some(r) = p.recording.as_mut() {
-                        r.stop();
-                    }
-                    return Ok(());
-                }
-                ScreenshotAction::Backspace | ScreenshotAction::PointerPress => {
-                    p.finish(b"Recording discarded.");
-                    return Ok(());
-                }
-                ScreenshotAction::Review
-                    if p.success && p.recording.as_ref().is_some_and(|r| !r.submitting) => {}
-                ScreenshotAction::Tab | ScreenshotAction::Pause | ScreenshotAction::Type(_) => {
-                    p.finish(&[])
-                }
-                _ => return Ok(()),
-            }
-        }
-        if let Some(p) = self
-            .prompt_mut()
-            .filter(|p| p.choices.is_some() || p.apps.is_some() || p.task.is_some())
-        {
-            match action {
-                ScreenshotAction::Pause | ScreenshotAction::Tab => {
-                    p.finish(b"Task interrupted. Check the desktop before continuing.")
-                }
-                ScreenshotAction::Backspace | ScreenshotAction::PointerPress => {
-                    let question = if p.audio.is_empty() {
-                        p.question
-                    } else {
-                        [0; 256]
-                    };
-                    p.finish(&[]);
-                    p.question = question;
-                    return Ok(());
-                }
-                _ => return Ok(()),
-            }
-        }
-        if action == ScreenshotAction::PointerPress {
-            return Ok(());
-        }
-        let reviewing = self.prompt_mut().is_some_and(|p| p.draft.is_some());
-        if action == ScreenshotAction::Review || (action == ScreenshotAction::Tab && reviewing) {
-            if reviewing && action == ScreenshotAction::Review {
-                if let Some(p) = self.prompt_mut() {
-                    p.draft = None;
-                    p.copied = None;
-                }
-                return Ok(());
-            }
-            let current = self.prompt_mut().and_then(|p| p.draft.as_ref()?.target);
-            let next = {
-                let mut targets = self.prompt_tiles().filter(|t| t.app == "td-term");
-                let first = targets.next();
-                if let Some(current) = current {
-                    let mut all = first.into_iter().chain(targets);
-                    all.find(|t| *t == current)
-                        .and_then(|_| all.next())
-                        .or(first)
-                } else {
-                    first
-                }
-            };
-            if let Some(p) = self.prompt_mut() {
-                if let Some(draft) = &mut p.draft {
-                    draft.target = next;
-                    p.copied = None;
-                } else {
-                    p.review(next);
-                }
-            }
-            return Ok(());
-        }
-        if matches!(action, ScreenshotAction::Pause | ScreenshotAction::Tab) {
-            if let Some(p) = self.prompt_mut() {
-                p.paused = true;
-                p.handed_off = false;
-                p.draft = None;
-                p.copied = None;
-            }
-            return Ok(());
-        }
-        if action == ScreenshotAction::CopyAnswer {
-            if let Some(p) = self.prompt_mut() {
-                p.copied = Some(false);
-            }
-            return self.copy_prompt();
-        }
-        if !self.prompt_mut().is_some_and(|p| p.edit(action)) {
-            return Ok(());
-        }
-        if !self.desktop.attached {
-            let Some(p) = self.prompt_mut() else {
-                return Ok(());
-            };
-            let viewer = p.viewer;
-            let question = p.question;
-            if viewer.is_err() {
-                return Ok(());
-            }
-            if self.voice_destination() != viewer || !self.agent_scene_available() {
-                if let Some(p) = self.prompt_mut() {
-                    p.preview(b"Destination changed. Reopen the prompt.");
-                }
-                return Ok(());
-            }
-            if let Ok(Some(target)) = viewer {
-                let text = question.split(|b| *b == 0).next().unwrap_or_default();
-                let bytes = crate::allocation::copy_vec(&self.admission, text)
-                    .map_err(|_| String::new())?;
-                self.forward_prompt(target, 2, bytes, None);
-                return Ok(());
-            }
-        }
-        self.submit_prompt(false)
-    }
-
-    fn submit_prompt(&mut self, observe: bool) -> Result<(), String> {
-        self.request_view(observe, None, false)
-    }
-
-    fn wake_agent(&mut self) -> bool {
-        // A new submission can reuse an unclaimed wake after Escape.
-        let waking = self
-            .agent_launch
-            .is_some_and(|start| start.elapsed() < Duration::from_secs(10));
-        let launched = waking
-            || self
-                .desktop
-                .authority
-                .as_ref()
-                .is_some_and(|queue| queue.start(crate::authority::Program::Agent));
-        if launched && !waking {
-            self.agent_launch = Some(Instant::now());
-        }
-        launched
-    }
-
-    // A canceled submission can still have a fixed launch in flight.
-    pub(crate) fn agent_launch(&mut self) -> u8 {
-        if self
-            .agent_launch
-            .take()
-            .is_none_or(|start| start.elapsed() >= Duration::from_secs(10))
-        {
-            0
-        } else if self.agent_waiting() {
-            1
-        } else {
-            2
-        }
-    }
-
-    fn agent_waiting(&mut self) -> bool {
-        if self
-            .scene
-            .screenshot
-            .prompt
-            .as_ref()
-            .and_then(|p| p.hands_free.as_ref())
-            .is_some_and(|h| h.waiting())
-        {
-            return true;
-        }
-        self.provider_waiting()
-    }
-
-    fn provider_waiting(&mut self) -> bool {
-        if self.live_speech().is_some_and(|s| s.pending) {
-            return true;
-        }
-        if self.caption().is_some_and(|c| c.pcm.is_some()) {
-            return true;
-        }
-        self.agent_capture_allowed()
-            && self
-                .prompt_mut()
-                .and_then(|p| p.pending.as_ref())
-                .is_some_and(|(_, until, pixels)| Instant::now() < *until && pixels.is_some())
-    }
-
-    pub(crate) fn watch_desktop(
-        &mut self,
-        proposed: [u8; 32],
-        mut stream: std::os::unix::net::UnixStream,
-        [rounds, hi, lo]: [u8; 3],
-    ) {
-        use std::io::Write;
-        let available = self.agent_scene_available();
-        let seconds = u16::from_be_bytes([hi, lo]);
-        let Some(p) = self
-            .desktop
-            .prompt
-            .as_mut()
-            .or(self.scene.screenshot.prompt.as_mut())
-            .filter(|p| {
-                (2..=96).contains(&rounds)
-                    && (30..=3600).contains(&seconds)
-                    && available
-                    && p.task.is_some()
-                    && p.pending.is_some()
-                    && p.receipt.is_none()
-            })
-        else {
-            let _ = stream.write_all(&[0]);
-            return;
-        };
-        if let (Some(task), Some((_, until, Some(_)))) = (&mut p.task, &mut p.pending) {
-            if task.steps == 0 {
-                task.limit = usize::from(rounds);
-                task.until = task.started + Duration::from_secs(seconds.into());
-                *until = (*until).min(task.until);
-                p.context.clear();
-                if crate::allocation::write_fmt_in(
-                    &self.admission,
-                    &mut p.context,
-                    format_args!("Navigation choices\nRound 1/{rounds}\nResult ok 0\n"),
-                )
-                .is_err()
-                {
-                    p.finish(b"Could not apply desktop limits.");
-                    let _ = stream.write_all(&[0]);
-                    if self.asking() {
-                        let _ = self.repaint();
-                    }
-                    return;
-                }
-            }
-        }
-        let Some(first) = p
-            .pending
-            .as_ref()
-            .and_then(|(id, _, _)| id.checked_sub(u64::try_from(p.task.as_ref()?.steps).ok()?))
-        else {
-            let _ = stream.write_all(&[0]);
-            return;
-        };
-        if stream
-            .write_all(&[1])
-            .and_then(|()| stream.write_all(&first.to_be_bytes()))
-            .and_then(|()| stream.write_all(&p.session.unwrap_or(proposed)))
-            .is_ok()
-        {
-            p.receipt = Some((proposed, stream));
-            if self.asking() {
-                let _ = self.repaint();
-            }
-        }
-    }
-
-    pub(crate) fn resume_desktop(
-        &mut self,
-        session: [u8; 32],
-        question: [u8; 256],
-        history: [[u8; 768]; 3],
-    ) -> Result<bool, String> {
-        fn valid(field: &[u8]) -> bool {
-            let text = field.split(|b| *b == 0).next().unwrap_or_default();
-            text.iter().all(|b| (32..=126).contains(b))
-                && text.iter().any(u8::is_ascii_graphic)
-                && field.iter().skip(text.len()).all(|b| *b == 0)
-        }
-        let open_only = question == [0; 256];
-        if (!open_only && !valid(&question))
-            || history.iter().any(|turn| {
-                let (q, a) = turn.split_at(256);
-                turn.iter().any(|b| *b != 0) && !(valid(q) && valid(a))
-            })
-            || !self.agent_capture_enabled
-            || self.dragging.is_some()
-            || self.scene.portal_modal().is_some()
-            || self.prompt_mut().is_some_and(|p| {
-                !p.paused
-                    || p.session != Some(session)
-                    || p.recording.is_some()
-                    || p.task.is_some()
-                    || p.pending.is_some()
-                    || p.apps.is_some()
-                    || p.draft.is_some()
-                    || p.question != [0; 256]
-            })
-        {
-            return Ok(false);
-        }
-        let remote = self.desktop.attached;
-        let mut prompt = crate::screenshot::Prompt::new();
-        prompt.session = Some(session);
-        prompt.local_mic = !remote;
-        prompt.history = history;
-        prompt.question = question;
-        let prior = if remote {
-            if !self.desktop_available()
-                || self.desktop.launcher.is_some()
-                || self.desktop.draining_handoff
-            {
-                return Ok(false);
-            }
-            core::mem::replace(&mut self.desktop.prompt, Some(prompt))
-        } else {
-            if !self.agent_scene_available() || self.scene.modal() {
-                return Ok(false);
-            }
-            core::mem::replace(&mut self.scene.screenshot.prompt, Some(prompt))
-        };
-        let submit = if open_only {
-            Ok(())
-        } else {
-            self.submit_prompt(false)
-        };
-        let result = submit.and_then(|()| {
-            if !open_only && !self.prompt_mut().is_some_and(|p| p.pending.is_some()) {
-                return Ok(false);
-            }
-            if remote {
-                self.claim_viewer_prompt()?;
-            } else {
-                self.repaint()?;
-                self.refresh_focus()?;
-            }
-            Ok(true)
-        });
-        if !matches!(result, Ok(true)) {
-            if remote {
-                self.desktop.prompt = prior;
-            } else {
-                self.scene.screenshot.prompt = prior;
-            }
-        }
-        result
-    }
-
-    pub(crate) fn take_agent_capture(
-        &mut self,
-    ) -> Option<(u64, [u8; 256], Capture, [[u8; 768]; 3], String)> {
-        if !self.agent_waiting() {
-            return None;
-        }
-        let p = self.prompt_mut()?;
-        let (id, _, pixels) = p.pending.as_mut()?;
-        let capture = (
-            *id,
-            p.question,
-            pixels.take()?,
-            p.history,
-            std::mem::take(&mut p.context),
-        );
-        if self.asking() {
-            let _ = self.repaint();
-        }
-        Some(capture)
-    }
-
-    fn live_speech(&self) -> Option<&crate::screenshot::Speech> {
-        let p = self.scene.screenshot.prompt.as_ref()?;
-        let speech = p.speech.as_ref()?;
-        (p.hands_free.is_some()
-            && !p.paused
-            && Instant::now() < speech.until
-            && p.viewer.is_ok()
-            && self.agent_scene_available()
-            && self.voice_destination() == p.viewer)
-            .then_some(speech)
-    }
-    pub(crate) fn playback_live(&self, id: u64) -> bool {
-        self.live_speech().is_some_and(|s| s.id == id && !s.pending)
-    }
-    pub(crate) fn agent_live(&mut self, id: u64) -> bool {
-        if self
-            .caption()
-            .is_some_and(|c| c.id == id && c.pcm.is_none())
-        {
-            return true;
-        }
-        self.agent_capture_allowed()
-            && self
-                .prompt_mut()
-                .and_then(|p| p.pending.as_ref())
-                .is_some_and(|(request, until, pixels)| {
-                    *request == id && Instant::now() < *until && pixels.is_none()
-                })
-    }
-
-    pub(crate) fn preview_agent(&mut self, id: u64, answer: &[u8]) -> Result<bool, String> {
-        if !self.agent_live(id) {
-            return Ok(false);
-        }
-        if let Some(p) = self.prompt_mut() {
-            if let Some(r) = &mut p.recording {
-                if r.transcribing {
-                    crate::screenshot::Prompt::display(&mut r.words, answer);
-                } else {
-                    r.transcript(answer, false);
-                }
-            } else {
-                p.preview(answer);
-            }
-            if self.asking() {
-                self.repaint()?;
-            }
-        }
-        Ok(true)
-    }
-
-    pub(crate) fn answer_agent(
-        &mut self,
-        id: u64,
-        answer: &[u8],
-        success: bool,
-    ) -> Result<(), String> {
-        if !self.agent_live(id) {
-            return Ok(());
-        }
-        if let Some(p) = self.prompt_mut() {
-            if p.recording.as_ref().is_some_and(|r| r.transcribing) {
-                let text = answer
-                    .split(|&b| b == 0)
-                    .next()
-                    .unwrap_or_default()
-                    .trim_ascii();
-                if !success {
-                    p.finish(if text.is_empty() {
-                        b"Could not transcribe audio."
-                    } else {
-                        text
-                    });
-                } else if !crate::desktop_wire::valid_prompt(text) {
-                    p.finish(b"Transcript empty or too long. Try a shorter request.");
-                } else {
-                    p.finish(&[]);
-                    if let Some(start) = p.question.get_mut(..text.len()) {
-                        start.copy_from_slice(text);
-                    }
-                    self.prompt_action(ScreenshotAction::Submit)?;
-                }
-            } else if let Some(r) = &mut p.recording {
-                r.caption = None;
-                r.failed |= !success;
-                r.transcript(if success { answer } else { b"" }, true);
-            } else if success {
-                p.complete(answer);
-            } else {
-                p.finish(answer);
-            }
-        }
-        if self.scene.screenshot.prompt.is_some() {
-            self.repaint()?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn asking(&self) -> bool {
-        self.scene
-            .screenshot
-            .prompt
-            .as_ref()
-            .is_some_and(|p| !p.paused)
-    }
-
-    fn ask_local(&mut self, action: ScreenshotAction) -> Result<bool, String> {
-        if action == ScreenshotAction::Ask {
-            if self.scene.modal()
-                || self.scene.portal_modal().is_some()
-                || !self.agent_capture_allowed()
-                || self.desktop.attached
-            {
-                self.input_notice("DESKTOP SHARING UNAVAILABLE")?;
-                return Ok(false);
-            }
-            self.scene
-                .screenshot
-                .prompt
-                .get_or_insert_with(crate::screenshot::Prompt::new)
-                .resume();
-            self.cancel_drag_under_overlay();
-            if self
-                .prompt_mut()
-                .is_some_and(|p| !p.success && p.answer().is_empty())
-            {
-                self.begin_voice();
-            }
-        } else if action == ScreenshotAction::Cancel
-            || (matches!(action, ScreenshotAction::Pause | ScreenshotAction::Tab)
-                && self
-                    .scene
-                    .screenshot
-                    .prompt
-                    .as_ref()
-                    .is_some_and(|p| p.viewer.is_err()))
-        {
-            self.scene.screenshot.close();
-            self.chooser_closed()?;
-            return Ok(false);
-        } else if self.scene.screenshot.prompt.is_some() {
-            let focused = self.scene.focused();
-            if let Err(e) = self.prompt_action(action) {
-                self.scene.screenshot.close();
-                return Err(e);
-            }
-            if self.scene.focused() != focused {
-                // focus_surface already settled the new overlay and seat.
-                return Ok(self.scene.chooser_visible());
-            }
-        }
-        if let Err(e) = self.repaint().and_then(|()| self.refresh_focus()) {
-            self.scene.screenshot.close();
-            return Err(e);
-        }
-        Ok(self.scene.chooser_visible())
-    }
-
     /// Print's chooser (DESIGN.md, "Screenshots"). Answers whether the card
     /// is up afterwards, as `help` does, so the adapter routes the next key
     /// to it.
@@ -9037,7 +7868,7 @@ impl Runtime {
     }
 
     fn viewer_asking(&self) -> bool {
-        self.desktop.prompt.as_ref().is_some_and(|p| !p.paused)
+        self.desktop.prompt.as_ref().is_some_and(|p| !p.card.paused)
     }
 
     pub(crate) fn desktop_snapshot(&self) -> Option<u64> {
@@ -9348,10 +8179,10 @@ impl Runtime {
             return Some(false);
         }
         p.forwarded = false;
-        if !p.success || p.answer().is_empty() {
+        if !p.card.success || p.card.answer().is_empty() {
             return None;
         }
-        crate::screenshot::Prompt::display(out, p.answer());
+        td_agent_prompt::display(out, p.card.answer());
         Some(true)
     }
     pub(crate) fn desktop_input(
@@ -9392,8 +8223,8 @@ impl Runtime {
                         p.pending.is_some()
                             || p.task.is_some()
                             || p.apps.is_some()
-                            || p.draft.is_some()
-                            || p.question != [0; 256]
+                            || p.card.draft.is_some()
+                            || p.card.question != [0; 256]
                     })
                 {
                     return Ok(Reply::Unavailable);
@@ -9412,7 +8243,8 @@ impl Runtime {
                 } else {
                     let p = self.prompt_mut().ok_or_else(String::new)?;
                     p.finish(&[]);
-                    p.question
+                    p.card
+                        .question
                         .get_mut(..clip.len())
                         .ok_or_else(String::new)?
                         .copy_from_slice(&clip);
@@ -11861,14 +10693,14 @@ mod tests {
     fn desktop_question_evicts_old_answers_and_distinguishes_failure() {
         let mut prompt = crate::screenshot::Prompt::new();
         for byte in b'a'..=b'd' {
-            prompt.question[0] = byte;
+            prompt.card.question[0] = byte;
             prompt.complete(&[byte]);
-            assert!(prompt.success);
+            assert!(prompt.card.success);
         }
         prompt.finish(b"Timed out");
-        assert!(!prompt.success);
+        assert!(!prompt.card.success);
         assert_eq!(
-            prompt.history.map(|turn| (turn[0], turn[256])),
+            prompt.card.history.map(|turn| (turn[0], turn[256])),
             [(b'b', b'b'), (b'c', b'c'), (b'd', b'd')]
         );
     }
@@ -12027,8 +10859,8 @@ mod tests {
         {
             let mut rt = runtime.lock().unwrap();
             let prompt = rt.prompt_mut().unwrap();
-            assert_eq!(prompt.session, Some([b'a'; 32]));
-            assert_eq!(&prompt.history[2][256..261], b"first");
+            assert_eq!(prompt.card.session, Some([b'a'; 32]));
+            assert_eq!(&prompt.card.history[2][256..261], b"first");
             assert!(prompt.recording.is_none() && prompt.pending.is_none());
             assert!(!rt.agent_waiting());
             rt.screenshot(Cancel).unwrap();
@@ -12125,27 +10957,30 @@ mod tests {
         client.read_exact(&mut ack).unwrap();
         assert_eq!(ack, [1]);
         let mut rt = runtime.into_inner().unwrap();
-        assert_eq!(rt.prompt_mut().unwrap().answer(), &[b'x'; 512]);
+        assert_eq!(rt.prompt_mut().unwrap().card.answer(), &[b'x'; 512]);
         rt.prompt_action(ScreenshotAction::CopyAnswer).unwrap();
-        assert_eq!(rt.prompt_mut().unwrap().copied, None);
+        assert_eq!(rt.prompt_mut().unwrap().card.copied, None);
         rt.answer_agent(id + 1, b"stale", true).unwrap();
         assert!(!rt.preview_agent(id + 1, b"stale").unwrap());
         assert!(rt.preview_agent(id, b"ans").unwrap());
-        assert_eq!(rt.prompt_mut().unwrap().answer(), b"ans");
-        assert_eq!(rt.prompt_mut().unwrap().history, [[0; 768]; 3]);
+        assert_eq!(rt.prompt_mut().unwrap().card.answer(), b"ans");
+        assert_eq!(rt.prompt_mut().unwrap().card.history, [[0; 768]; 3]);
         assert!(rt.prompt_mut().unwrap().pending.is_some());
         rt.answer_agent(id, b"answer", true).unwrap();
         assert!(!rt.screenshot(ScreenshotAction::Pause).unwrap());
         assert!(!rt.scene.modal());
         assert!(rt.screenshot(ScreenshotAction::Ask).unwrap());
-        assert_eq!(rt.prompt_mut().unwrap().answer(), b"answer");
-        assert_eq!(rt.prompt_mut().unwrap().history[2][0], b'a');
-        assert_eq!(&rt.prompt_mut().unwrap().history[2][256..262], b"answer");
+        assert_eq!(rt.prompt_mut().unwrap().card.answer(), b"answer");
+        assert_eq!(rt.prompt_mut().unwrap().card.history[2][0], b'a');
+        assert_eq!(
+            &rt.prompt_mut().unwrap().card.history[2][256..262],
+            b"answer"
+        );
         assert!(rt.prompt_mut().unwrap().pending.is_none());
         rt.screenshot(ScreenshotAction::Type(b'b')).unwrap();
         rt.screenshot(ScreenshotAction::Submit).unwrap();
         assert!(rt.agent_waiting());
-        assert!(rt.prompt_mut().unwrap().answer().is_empty());
+        assert!(rt.prompt_mut().unwrap().card.answer().is_empty());
         assert!(!rt.screenshot(ScreenshotAction::Cancel).unwrap());
         assert!(!rt.preview_agent(id, b"late").unwrap());
         assert!(rt.take_agent_capture().is_none());
@@ -12699,7 +11534,7 @@ mod tests {
             assert!(!rt.agent_live(id));
             assert!(!rt.agent_waiting());
             let p = rt.prompt_mut().unwrap();
-            assert!(!p.success && p.task.is_none() && !p.answer().is_empty());
+            assert!(!p.card.success && p.task.is_none() && !p.card.answer().is_empty());
         }
     }
 
@@ -12714,7 +11549,7 @@ mod tests {
         }
         let p = rt.prompt_mut().unwrap();
         assert!(p.viewer.is_err() && p.recording.is_none());
-        assert_eq!(p.question, [0; 256]);
+        assert_eq!(p.card.question, [0; 256]);
         assert!(!rt.agent_waiting() && queue.program().is_none());
         for close in [Pause, Tab] {
             assert!(!rt.screenshot(close).unwrap());
@@ -12728,7 +11563,7 @@ mod tests {
         rt.screenshot(Type(b'y')).unwrap();
         let p = rt.prompt_mut().unwrap();
         assert_eq!(p.viewer, Ok(None));
-        assert_eq!(p.question[0], b'y');
+        assert_eq!(p.card.question[0], b'y');
     }
 
     #[test]
@@ -12766,12 +11601,12 @@ mod tests {
             assert!(rt.preview_agent(id, b"open mail").unwrap());
             let p = rt.prompt_mut().unwrap();
             assert_eq!(&p.recording.as_ref().unwrap().words[..9], b"open mail");
-            assert_eq!(p.question, [0; 256]);
-            assert!(p.audio.is_empty() && p.answer().is_empty());
+            assert_eq!(p.card.question, [0; 256]);
+            assert!(p.audio.is_empty() && p.card.answer().is_empty());
             rt.screenshot(ScreenshotAction::Type(b'x')).unwrap();
             assert!(!rt.agent_live(id));
             rt.answer_agent(id, b"stale", true).unwrap();
-            assert_eq!(rt.prompt_mut().unwrap().history, [[0; 768]; 3]);
+            assert_eq!(rt.prompt_mut().unwrap().card.history, [[0; 768]; 3]);
             rt.screenshot(ScreenshotAction::Submit).unwrap();
             if remote {
                 let mut msg = [0; 6];
@@ -12812,11 +11647,11 @@ mod tests {
         assert!(r.failed);
         assert_eq!(&r.words[..5], b"Open\0");
         rt.screenshot(ScreenshotAction::Backspace).unwrap();
-        let status = rt.prompt_mut().unwrap().answer().to_vec();
+        let status = rt.prompt_mut().unwrap().card.answer().to_vec();
         assert!(!status.is_empty());
         rt.screenshot(ScreenshotAction::Pause).unwrap();
         rt.screenshot(ScreenshotAction::Ask).unwrap();
-        assert_eq!(rt.prompt_mut().unwrap().answer(), status.as_slice());
+        assert_eq!(rt.prompt_mut().unwrap().card.answer(), status.as_slice());
     }
 
     #[test]
@@ -12875,7 +11710,7 @@ mod tests {
             }
             assert!(queue.program().is_none());
             let p = rt.prompt_mut().unwrap();
-            assert!(!p.answer().is_empty() && p.recording.is_none() && p.pending.is_none());
+            assert!(!p.card.answer().is_empty() && p.recording.is_none() && p.pending.is_none());
         }
     }
 
@@ -12918,7 +11753,7 @@ mod tests {
             assert!(playback.is_none_or(|id| !rt.playback_live(id)));
             assert!(!rt.advance_hands_free());
             let p = rt.prompt_mut().unwrap();
-            assert!(p.draft.is_some() && p.hands_free.is_none());
+            assert!(p.card.draft.is_some() && p.hands_free.is_none());
             assert!(p.recording.is_none() && p.speech.is_none());
             assert!(queue.program().is_none());
         }
@@ -12970,15 +11805,15 @@ mod tests {
             rt.advance_voice();
             assert!(Instant::now() < until);
         }
-        assert_eq!(rt.prompt_mut().unwrap().answer(), b"hello");
+        assert_eq!(rt.prompt_mut().unwrap().card.answer(), b"hello");
         assert!(rt.take_speech().is_none());
         decide(&broker, b'A', b'P');
         rt.advance_voice();
         assert!(queue.program().is_some());
-        rt.prompt_mut().unwrap().paused = true;
+        rt.prompt_mut().unwrap().card.paused = true;
         assert!(rt.take_speech().is_none());
         assert!(!rt.agent_waiting());
-        rt.prompt_mut().unwrap().paused = false;
+        rt.prompt_mut().unwrap().card.paused = false;
         let until = rt.prompt_mut().unwrap().speech.as_ref().unwrap().until;
         rt.prompt_mut().unwrap().speech.as_mut().unwrap().until = Instant::now();
         assert!(rt.take_speech().is_none());
@@ -12990,7 +11825,7 @@ mod tests {
         assert!(rt.playback_live(id));
         assert!(!rt.agent_live(id));
         rt.answer_agent(id, b"failure", false).unwrap();
-        assert_eq!(rt.prompt_mut().unwrap().answer(), b"hello");
+        assert_eq!(rt.prompt_mut().unwrap().card.answer(), b"hello");
         let mut control = [0];
         listening.read_exact(&mut control).unwrap();
         assert_eq!(control, [3]);
@@ -13076,6 +11911,7 @@ mod tests {
         assert!(rt
             .prompt_mut()
             .unwrap()
+            .card
             .answer()
             .starts_with(b"Microphone unavailable"));
         let mut mic = test_microphone(&mut rt, None);
@@ -13162,7 +11998,8 @@ mod tests {
                 if look {
                     observe(&mut rt);
                 }
-                let (id, _, image, _, _) = rt.take_agent_capture().unwrap();
+                let (id, question, image, _, _) = rt.take_agent_capture().unwrap();
+                assert!(question.starts_with(td_agent_prompt::VOICE.as_bytes()));
                 assert_eq!(!image.pixels.is_empty(), look);
                 assert_eq!(rt.agent_audio().unwrap(), pcm);
                 let (server, mut receiver) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -13193,7 +12030,7 @@ mod tests {
                 assert_eq!(&record[33..33 + label.len()], label);
                 assert_eq!(&record[545..550], b"Heard");
                 let p = rt.prompt_mut().unwrap();
-                assert_eq!(p.answer(), b"Heard");
+                assert_eq!(p.card.answer(), b"Heard");
                 assert!(p.audio.is_empty() && p.recording.is_none());
             }
         }
@@ -13316,12 +12153,12 @@ mod tests {
             rt.display_idle_tick(Instant::now() + Duration::from_secs(seconds));
             let prompt = rt.prompt_mut().unwrap();
             assert!(
-                prompt.answer().starts_with(reason.as_bytes()),
+                prompt.card.answer().starts_with(reason.as_bytes()),
                 "{:?}",
-                prompt.answer()
+                prompt.card.answer()
             );
             assert!(prompt.pending.is_none());
-            assert!(!prompt.success);
+            assert!(!prompt.card.success);
         }
     }
 
@@ -13380,8 +12217,8 @@ mod tests {
             assert!(rt.agent_live(second));
             rt.answer_agent(second, b"Visible headline", true).unwrap();
             let p = rt.prompt_mut().unwrap();
-            assert!(p.success && p.task.is_none() && p.choices.is_none());
-            assert_eq!(p.answer(), b"Visible headline");
+            assert!(p.card.success && p.task.is_none() && p.choices.is_none());
+            assert_eq!(p.card.answer(), b"Visible headline");
             assert_eq!(queue.supervised(), None);
             assert!(queue.program().is_none());
             if remote {
@@ -13455,6 +12292,7 @@ mod tests {
         assert!(rt
             .prompt_mut()
             .unwrap()
+            .card
             .answer()
             .starts_with(b"Desktop task interrupted"));
         assert!(!rt.agent_waiting());
@@ -13504,7 +12342,7 @@ mod tests {
         rt.answer_agent(id, b"Done", true).unwrap();
         assert!(!rt.asking());
         rt.screenshot(Ask).unwrap();
-        assert_eq!(rt.prompt_mut().unwrap().answer(), b"Done");
+        assert_eq!(rt.prompt_mut().unwrap().card.answer(), b"Done");
     }
 
     #[test]
@@ -13533,6 +12371,7 @@ mod tests {
                 assert!(rt
                     .prompt_mut()
                     .unwrap()
+                    .card
                     .answer()
                     .starts_with(b"Waiting requires"));
             }
@@ -13601,6 +12440,7 @@ mod tests {
                     assert!(rt
                         .prompt_mut()
                         .unwrap()
+                        .card
                         .answer()
                         .starts_with(b"Stopped before"));
                 }
@@ -13629,11 +12469,12 @@ mod tests {
         rt.screenshot(Submit).unwrap();
         // Leave the single authority slot occupied by the agent wake.
         let (id, ..) = rt.take_agent_capture().unwrap();
-        assert!(!rt.prompt_mut().unwrap().success);
+        assert!(!rt.prompt_mut().unwrap().card.success);
         rt.tool_agent(id, b"OPEN news").unwrap();
         assert!(rt
             .prompt_mut()
             .unwrap()
+            .card
             .answer()
             .starts_with(b"Could not start"));
         let actual = frames.lock().unwrap().last().unwrap().clone();
@@ -13651,7 +12492,7 @@ mod tests {
             let terminal = with_terminal.then(|| app_window(&mut rt, 4, "td-term"));
             rt.screenshot(Ask).unwrap();
             let question = b"open firefox, mail and news with firefox on the left and mail and news split on the right";
-            rt.prompt_mut().unwrap().question[..question.len()].copy_from_slice(question);
+            rt.prompt_mut().unwrap().card.question[..question.len()].copy_from_slice(question);
             rt.screenshot(Submit).unwrap();
             assert!(queue.program().is_some());
             let (id, _, _, _, context) = rt.take_agent_capture().unwrap();
@@ -13788,9 +12629,9 @@ mod tests {
             let (id, ..) = rt.take_agent_capture().unwrap();
             if op.starts_with(b"MORE TILE") {
                 assert!(rt.layout_live(id));
-                rt.prompt_mut().unwrap().paused = true;
+                rt.prompt_mut().unwrap().card.paused = true;
                 assert!(!rt.layout_live(id));
-                rt.prompt_mut().unwrap().paused = false;
+                rt.prompt_mut().unwrap().card.paused = false;
                 assert!(!rt.layout_live(id + 1));
             }
             rt.tool_agent(id, op).unwrap();
@@ -13948,6 +12789,7 @@ mod tests {
                 assert!(rt
                     .prompt_mut()
                     .unwrap()
+                    .card
                     .answer()
                     .starts_with(b"No empty workspace"));
                 continue;
@@ -14000,7 +12842,7 @@ mod tests {
         rt.set_status("refused".into()).unwrap();
         let p = rt.prompt_mut().unwrap();
         assert!(p.apps.is_none());
-        assert!(p.answer().starts_with(b"App did not open"));
+        assert!(p.card.answer().starts_with(b"App did not open"));
         assert_eq!(queue.supervised(), None);
     }
 
@@ -14040,7 +12882,7 @@ mod tests {
                 .try_iter()
                 .all(|event| !matches!(event, KeyboardDelivery::Pointer(_))));
             rt.tool_agent(id, reply.as_bytes()).unwrap();
-            assert!(rt.prompt_mut().unwrap().paused);
+            assert!(rt.prompt_mut().unwrap().card.paused);
             rt.tool_agent(id, reply.as_bytes()).unwrap();
             assert_eq!(rt.scene.pointer_at(), (x as i32, y as i32));
             assert_eq!(rt.scene.focused(), Some(if click { window } else { term }));
@@ -14097,6 +12939,7 @@ mod tests {
         assert!(rt
             .prompt_mut()
             .unwrap()
+            .card
             .answer()
             .starts_with(b"Could not move"));
         let actual = frames.lock().unwrap().last().unwrap().clone();
@@ -14137,6 +12980,7 @@ mod tests {
         assert!(rt
             .prompt_mut()
             .unwrap()
+            .card
             .answer()
             .starts_with(b"Could not queue"));
         assert_eq!(rt.scene.focused(), Some(term));
@@ -14203,6 +13047,7 @@ mod tests {
                 assert!(rt
                     .prompt_mut()
                     .unwrap()
+                    .card
                     .answer()
                     .starts_with(b"Pointer unavailable"));
             }
@@ -14261,7 +13106,7 @@ mod tests {
                 }
                 5 => {
                     rt.screenshot(PointerPress).unwrap();
-                    assert_eq!(rt.prompt_mut().unwrap().question[0], b'x');
+                    assert_eq!(rt.prompt_mut().unwrap().card.question[0], b'x');
                 }
                 _ => {}
             }
@@ -14436,10 +13281,17 @@ mod tests {
                     .zip(after[start..].as_chunks::<3200>().0)
                     .take(16)
                     .any(|(a, b)| a[80..1900] != b[80..1900]));
+                let prompt = rt.prompt_mut().unwrap();
+                let feedback = prompt.page_feedback(&after, 3200);
+                assert!(feedback.is_some());
+                prompt.card.pause();
+                assert_eq!(prompt.page_feedback(&after, 3200), None);
+                prompt.card.resume();
+                assert_eq!(prompt.page_feedback(&after, 3200), feedback);
             }
             assert!(pages.next().is_none());
             assert_eq!(rt.prompt_mut().unwrap().page.is_some(), keycode.is_some());
-            assert_eq!(rt.prompt_mut().unwrap().history, [[0; 768]; 3]);
+            assert_eq!(rt.prompt_mut().unwrap().card.history, [[0; 768]; 3]);
             assert!(queue.program().is_none() && !rt.agent_waiting());
             rt.screenshot(Backspace).unwrap();
             assert!(rt.prompt_mut().unwrap().page.is_none());
@@ -14480,6 +13332,7 @@ mod tests {
             assert!(rt
                 .prompt_mut()
                 .unwrap()
+                .card
                 .answer()
                 .starts_with(b"Window cannot"));
         }
@@ -14503,6 +13356,7 @@ mod tests {
         assert!(rt
             .prompt_mut()
             .unwrap()
+            .card
             .answer()
             .starts_with(b"Could not start"));
         rt.set_application_id(key, "td-news").unwrap();
@@ -14514,7 +13368,7 @@ mod tests {
         observe(&mut rt);
         let (id, ..) = rt.take_agent_capture().unwrap();
         rt.answer_agent(id, b"DOWN 1", true).unwrap();
-        assert_eq!(rt.prompt_mut().unwrap().answer(), b"DOWN 1");
+        assert_eq!(rt.prompt_mut().unwrap().card.answer(), b"DOWN 1");
         let mut choices = rt.navigation_choices().unwrap().0;
         choices.samples[0] = Some(0);
         for bad in [
@@ -14780,12 +13634,13 @@ mod tests {
         assert!(context.contains("td-mail") && context.contains("td-term"));
         rt.preview_agent(id, b"partial").unwrap();
         rt.screenshot(Review).unwrap();
-        assert!(rt.prompt_mut().unwrap().draft.is_none());
+        assert!(rt.prompt_mut().unwrap().card.draft.is_none());
         rt.answer_agent(id, b"Try it.\n", true).unwrap();
         rt.screenshot(Type(b'q')).unwrap();
         let selected = |rt: &mut Runtime| {
             rt.prompt_mut()
                 .unwrap()
+                .card
                 .draft
                 .as_ref()
                 .unwrap()
@@ -14854,10 +13709,10 @@ mod tests {
         assert!(rt.selection_for_client(mail.client).2.is_none());
         rt.screenshot(Ask).unwrap();
         let p = rt.prompt_mut().unwrap();
-        assert_eq!(p.answer(), b"Try it. ");
-        assert_eq!(p.question[0], b'q');
-        assert_eq!(&p.history[2][256..264], b"Try it. ");
-        assert!(p.draft.is_none());
+        assert_eq!(p.card.answer(), b"Try it. ");
+        assert_eq!(p.card.question[0], b'q');
+        assert_eq!(&p.card.history[2][256..264], b"Try it. ");
+        assert!(p.card.draft.is_none());
     }
 
     #[test]
@@ -14884,6 +13739,7 @@ mod tests {
         let selected = |rt: &mut Runtime| {
             rt.prompt_mut()
                 .unwrap()
+                .card
                 .draft
                 .as_ref()
                 .unwrap()
@@ -14928,7 +13784,7 @@ mod tests {
         }
         assert!(selected(&mut rt) && rt.selection.is_none());
         assert!(!rt.screenshot(Pause).unwrap());
-        assert!(rt.prompt_mut().unwrap().draft.is_none());
+        assert!(rt.prompt_mut().unwrap().card.draft.is_none());
         rt.screenshot(Ask).unwrap();
         rt.screenshot(Review).unwrap();
         rt.control_focus(other).unwrap();
@@ -14963,6 +13819,7 @@ mod tests {
         assert!(rt
             .prompt_mut()
             .unwrap()
+            .card
             .draft
             .as_ref()
             .unwrap()
@@ -14992,6 +13849,7 @@ mod tests {
         assert!(rt
             .prompt_mut()
             .unwrap()
+            .card
             .draft
             .as_ref()
             .unwrap()
@@ -15001,6 +13859,7 @@ mod tests {
         assert!(rt
             .prompt_mut()
             .unwrap()
+            .card
             .draft
             .as_ref()
             .unwrap()
@@ -15011,7 +13870,7 @@ mod tests {
             assert!(rt.screenshot(action).unwrap());
         }
         assert!(rt.selection.is_none());
-        assert!(rt.prompt_mut().unwrap().draft.is_none());
+        assert!(rt.prompt_mut().unwrap().card.draft.is_none());
         assert!(rt.keyboard_target().is_none());
     }
 
@@ -15053,9 +13912,9 @@ mod tests {
         };
         chord(&mut rt, &[65]);
         chord(&mut rt, &[29, 25]);
-        assert_eq!(rt.prompt_mut().unwrap().question[0], 0);
+        assert_eq!(rt.prompt_mut().unwrap().card.question[0], 0);
         chord(&mut rt, &[25]);
-        assert_eq!(rt.prompt_mut().unwrap().question[0], b'p');
+        assert_eq!(rt.prompt_mut().unwrap().card.question[0], b'p');
         rt.prompt_mut().unwrap().complete(b"test");
         chord(&mut rt, &[29, 20]);
         chord(&mut rt, &[31]);

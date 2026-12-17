@@ -24,6 +24,7 @@ path = "tools/import-unifont.rs"
 target-recipe = []
 
 [dependencies]
+td-agent-prompt = { path = "../td-agent-prompt" }
 td-backlight = { path = "../td-backlight" }
 td-gpu = { path = "../td-gpu" }
 td-pulse = { path = "../td-pulse" }

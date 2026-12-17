@@ -198,7 +198,7 @@ impl std::fmt::Display for Quoted<'_> {
     }
 }
 
-struct History([[u8; 768]; 3]);
+struct History(td_agent_prompt::History);
 
 impl std::fmt::Display for History {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -617,6 +617,11 @@ fn build_body(
     let question = std::str::from_utf8(&question)
         .map_err(|_| invalid)?
         .trim_end_matches('\0');
+    let question = if !audio.is_empty() && question == td_agent_prompt::VOICE {
+        "Use my attached spoken request. If unclear, ask for clarification."
+    } else {
+        question
+    };
     let (width, height) = (
         u32::from_be_bytes(w) as usize,
         u32::from_be_bytes(h) as usize,
@@ -2057,7 +2062,9 @@ mod tests {
         assert!(body(&admission, &request, &mut spoken.as_slice()).is_err());
         let mut request = request;
         request.audio = true;
+        td_agent_prompt::display(&mut spoken[..256], td_agent_prompt::VOICE.as_bytes());
         let (json, mode) = body(&admission, &request, &mut spoken.as_slice()).unwrap();
+        assert!(json.contains("Use my attached spoken request."));
         assert_eq!(mode, Mode::Screen);
         let mut clip = vec![0; 256];
         clip.extend_from_slice(&3200u32.to_be_bytes());

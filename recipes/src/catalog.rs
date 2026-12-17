@@ -695,6 +695,7 @@ mod tests {
                 "td-acme",
                 "td-adblock",
                 "td-agent",
+                "td-agent-prompt",
                 "td-alloc",
                 "td-alloc-std",
                 "td-authd",

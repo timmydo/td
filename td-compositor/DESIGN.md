@@ -739,6 +739,13 @@ on an 800x600 output at a height of 518 pixels.
 
 The td-agent broker keeps the model conversation, tool schemas,
 application commands, saved preferences and follow-up decisions.
+The runtime's desktop_prompt module connects the physical and viewer
+seats to td-agent-prompt. This allocation-free library owns prompt
+transitions, drafts, turn records and layout. It receives bounded text,
+waveform levels and opaque targets and emits input decisions and drawing
+operations. It has no access to the framebuffer, audio samples, sockets
+or window registry. The compositor owns those resources, validates the
+destination and seat, executes the effects and clips the overlay.
 The runtime's desktop_tools module serves both seats. It builds
 observations, checks live targets and delivers requests. Keep the
 per-seat deadline, step ceiling, single-use serials and checks for

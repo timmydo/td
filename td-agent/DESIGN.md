@@ -74,7 +74,7 @@ reimplements none of them and inherits none of their compatibility claims.
 
 td-agent is its own crate, `td-agent/`, and its own static binary, built by
 td's pinned Rust toolchain. Its manifest declares
-dependencies, all td crates by path: `td-alloc`, `td-sandbox`, `td-civil`, `td-civil-std`, `td-editor`, `td-encoding`,
+dependencies, all td crates by path: `td-agent-prompt`, `td-alloc`, `td-sandbox`, `td-civil`, `td-civil-std`, `td-editor`, `td-encoding`,
 `td-fetch-client`, `td-fs`, `td-html`, `td-jpeg`, `td-json`,
 `td-markdown`, `td-png`, `td-remote`, for its frames, `td-toml`,
 `td-ui` and `td-url`, whose strict URLs `web_fetch` judges a
@@ -966,6 +966,14 @@ attachments. Opening history never starts a request. Sending uses the
 desktop model and tools, with the last three successful text exchanges.
 A different open prompt, an unavailable seat or protected input can
 prevent resuming. The composer gets the message back on refusal.
+
+The dependency-free `td-agent-prompt` library owns the compact prompt's
+input transitions, text and draft editing, turn completion, history
+format and layout. Both the broker's log replay and the compositor's
+live prompt use its three-turn history. The library runs synchronously
+in the seat process for input and painting so the first key works
+before the broker wakes. The broker supplies the instruction for a
+voice request only when it receives the marker with an audio clip.
 
 The broker subscribes to the compositor's final result on wake.
 The compositor keeps a single conversation ID across submissions and

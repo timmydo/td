@@ -1,0 +1,248 @@
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+use td_agent_prompt::*;
+
+fn local() -> Input {
+    Input {
+        local: true,
+        connected: true,
+        ..Input::default()
+    }
+}
+
+#[test]
+fn enter_respects_seat_and_recording_state() {
+    let mut card = Card::<()>::default();
+    let host = Input {
+        local: false,
+        ..local()
+    };
+    assert_eq!(card.plan(Key::Submit, local()).action, Action::Listen);
+    assert_eq!(card.plan(Key::HandsFree, host).action, Action::None);
+    assert_eq!(
+        card.plan(Key::Submit, host).action,
+        Action::Edit(Key::Submit)
+    );
+    assert!(!card.edit(Key::Submit));
+    let recording = Input {
+        recording: true,
+        ..local()
+    };
+    assert_eq!(card.plan(Key::Submit, recording).action, Action::SendVoice);
+    assert_eq!(
+        card.plan(Key::VoiceMode, recording).action,
+        Action::ToggleVoiceMode
+    );
+    assert_eq!(
+        card.plan(
+            Key::VoiceMode,
+            Input {
+                submitting: true,
+                ..recording
+            }
+        )
+        .action,
+        Action::None
+    );
+    let key = Key::Type(b'a');
+    assert_eq!(
+        card.plan(key, recording),
+        Plan {
+            stop_voice: true,
+            stop: Some(Stop::Discard),
+            action: Action::Edit(key)
+        }
+    );
+    card.edit(key);
+    for seat in [local(), host] {
+        assert_eq!(
+            card.plan(Key::Submit, seat).action,
+            Action::Edit(Key::Submit)
+        );
+        assert!(card.edit(Key::Submit));
+    }
+    assert_eq!(
+        card.plan(
+            Key::Submit,
+            Input {
+                connected: false,
+                ..local()
+            }
+        )
+        .action,
+        Action::None
+    );
+}
+
+#[test]
+fn tab_interrupts_work_and_cycles_a_draft() {
+    let mut card = Card::<u8>::default();
+    let busy = Input {
+        busy: true,
+        pending: true,
+        ..local()
+    };
+    assert_eq!(
+        card.plan(Key::Tab, busy),
+        Plan {
+            stop_voice: true,
+            stop: Some(Stop::Interrupt),
+            action: Action::Pause
+        }
+    );
+    assert_eq!(
+        card.plan(Key::Backspace, busy).stop,
+        Some(Stop::RestoreQuestion)
+    );
+    assert_eq!(card.plan(Key::Submit, busy).action, Action::None);
+    card.edit(Key::Type(b'q'));
+    card.end_turn(b"hello", true, false, None, |_| false);
+    card.review(Some(1));
+    card.edit(Key::Type(b'!'));
+    assert_eq!(card.plan(Key::Tab, local()).action, Action::Review);
+    card.review(Some(2));
+    assert_eq!(card.draft.as_ref().unwrap().text(), b"hello!");
+    assert_eq!(card.answer(), b"hello");
+    card.pause();
+    assert!(card.draft.is_none());
+    card.resume();
+    assert_eq!(card.answer(), b"hello");
+}
+
+#[test]
+fn only_published_turns_adopt_an_id_and_only_successes_enter_history() {
+    let mut card = Card::<()>::default();
+    let id = [b'a'; 32];
+    card.voice_request(None);
+    let mut sent = false;
+    card.end_turn(b"", false, true, Some(id), |_| {
+        sent = true;
+        true
+    });
+    assert!(!sent);
+    assert_eq!(card.session, None);
+    card.voice_request(None);
+    card.end_turn(b"failed", false, true, Some(id), |record| {
+        assert_eq!(record[0], 1);
+        assert!(record[33..].starts_with(VOICE.as_bytes()));
+        false
+    });
+    assert_eq!(card.history, [[0; 768]; 3]);
+    assert_eq!(card.session, None);
+    for n in 1..=4 {
+        let mut words = [0; 512];
+        words[..n * 100].fill(b'a' + n as u8);
+        card.voice_request(Some(words));
+        card.end_turn(
+            b"yes\n",
+            true,
+            true,
+            Some(if n == 1 { id } else { [b'b'; 32] }),
+            |record| {
+                assert_eq!(record[0], if n == 1 { 3 } else { 2 });
+                assert_eq!(record[1..33], id);
+                assert_eq!(record[33..545], words);
+                assert!(record[545..].starts_with(b"yes "));
+                true
+            },
+        );
+        assert_eq!(card.session, Some(id));
+        assert!(card.shown_question().is_empty());
+    }
+    let mut replay = [[0; 768]; 3];
+    for n in 2..=4 {
+        remember(&mut replay, &vec![b'a' + n as u8; n * 100], b"yes ");
+    }
+    assert_eq!(card.history, replay);
+    assert!(card.history[2].starts_with(VOICE.as_bytes()));
+}
+
+fn view() -> View<'static> {
+    View {
+        task: None,
+        viewer: Ok(false),
+        recording: None,
+        local_mic: true,
+        hands_free: false,
+        speech_failed: false,
+        page: false,
+        changed: None,
+        target: None,
+        opening: false,
+        choices: false,
+    }
+}
+
+#[test]
+fn card_centers_the_title_and_keeps_paused_content_out_of_draws() {
+    let mut card = Card::<()>::default();
+    card.edit(Key::Type(b'x'));
+    card.end_turn(b"private", true, false, None, |_| false);
+    let labels = |card: &Card<()>, view| {
+        let mut lines = Vec::new();
+        card.paint((1024, 768), view, |op| {
+            if let Draw::Text((x, _), label, _, _) = op {
+                lines.push((x, label.to_string()));
+            }
+        });
+        lines
+    };
+    let lines = labels(&card, view());
+    assert_eq!(lines[0].0 * 2 + lines[0].1.len() * CELL_WIDTH, 1024);
+    assert!(lines.iter().any(|(_, line)| line == "private"));
+    card.pause();
+    let badge = labels(&card, view());
+    assert_eq!(badge.len(), 1);
+    assert!(badge[0].1.contains("Answer ready"));
+    card.resume();
+    let progress = labels(
+        &card,
+        View {
+            task: Some(Progress {
+                steps: 7,
+                limit: 48,
+                waiting: true,
+                ..Progress::default()
+            }),
+            ..view()
+        },
+    );
+    assert!(progress[0]
+        .1
+        .contains("Step 8 of 48   Waiting for the desktop"));
+}
+
+#[test]
+fn viewer_recording_draws_levels_and_captions_without_access_to_audio() {
+    let card = Card::<()>::default();
+    let mut words = [0; 512];
+    display(&mut words, b"hello");
+    let recording = Microphone {
+        words: &words,
+        wave: &[32000; WAVE_LENGTH],
+        received: true,
+        failed: false,
+        submitting: false,
+        held: false,
+        as_text: true,
+        remote: true,
+        transcribing: false,
+    };
+    let mut bars = 0;
+    let mut lines = Vec::new();
+    card.paint(
+        (800, 600),
+        View {
+            recording: Some(recording),
+            ..view()
+        },
+        |op| match op {
+            Draw::Fill(_, [100, 140, 255, 0]) => bars += 1,
+            Draw::Text(_, text, _, _) => lines.push(text.to_owned()),
+            _ => {}
+        },
+    );
+    assert_eq!(bars, WAVE_LENGTH);
+    assert!(lines[0].contains("Remote desktop"));
+    assert!(lines[1].contains("Clipping"));
+    assert!(lines.iter().any(|s| s == "hello"));
+}

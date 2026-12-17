@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "td-agent-prompt"
+version = "0.1.0"
+
+[[package]]
 name = "td-backlight"
 version = "0.1.0"
 
@@ -10,6 +14,7 @@ version = "0.1.0"
 name = "td-compositor"
 version = "0.1.0"
 dependencies = [
+ "td-agent-prompt",
  "td-backlight",
  "td-gpu",
  "td-pulse",

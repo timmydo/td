@@ -1,0 +1,22 @@
+[package]
+name = "td-agent-prompt"
+version = "0.1.0"
+edition = "2021"
+description = "Desktop agent prompt state, layout and conversation records"
+
+[workspace]
+
+[lib]
+doctest = false
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

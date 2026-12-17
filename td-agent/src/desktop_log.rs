@@ -8,8 +8,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
-
-const RECORD: usize = 1 + 32 + 512 + 512;
+use td_agent_prompt::{History, RECORD};
 
 pub(super) struct Step {
     pub name: String,
@@ -266,7 +265,7 @@ fn save(state: &StateDir, bytes: &[u8; RECORD], steps: &[Step]) -> Result<Row, S
     })
 }
 
-fn history(events: &[Event]) -> [[u8; 768]; 3] {
+fn history(events: &[Event]) -> History {
     let mut turns = [[0; 768]; 3];
     let mut question = None;
     for event in events {
@@ -291,21 +290,7 @@ fn history(events: &[Event]) -> [[u8; 768]; 3] {
                 if finish != "stop" || a.len() > 512 || !printable(q) || !printable(a) {
                     continue;
                 }
-                let q = if q.len() > 256 {
-                    b"[Voice request]".as_slice()
-                } else {
-                    q
-                };
-                turns.rotate_left(1);
-                if let Some(turn) = turns.last_mut() {
-                    turn.fill(0);
-                    let (left, right) = turn.split_at_mut(256);
-                    if let (Some(l), Some(r)) = (left.get_mut(..q.len()), right.get_mut(..a.len()))
-                    {
-                        l.copy_from_slice(q);
-                        r.copy_from_slice(a);
-                    }
-                }
+                td_agent_prompt::remember(&mut turns, q, a);
             }
             _ => {}
         }

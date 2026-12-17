@@ -1551,6 +1551,7 @@ mod confinement {
         ("reportable.rs", include_str!("reportable.rs")),
         ("quit_target.rs", include_str!("quit_target.rs")),
         ("runtime.rs", include_str!("runtime.rs")),
+        ("desktop_prompt.rs", include_str!("desktop_prompt.rs")),
         ("desktop_tools.rs", include_str!("desktop_tools.rs")),
         ("scene.rs", include_str!("scene.rs")),
         ("screenshot.rs", include_str!("screenshot.rs")),

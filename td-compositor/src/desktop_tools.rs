@@ -66,7 +66,7 @@ impl Runtime {
         };
         if !self.prompt_tiles().any(|now| now == target) {
             if let Some(p) = self.prompt_mut() {
-                if let Some(draft) = &mut p.draft {
+                if let Some(draft) = &mut p.card.draft {
                     draft.target = None;
                 } else {
                     p.page = None;
@@ -300,7 +300,7 @@ impl Runtime {
             || self.launch.as_ref().is_some_and(|(row, pending)| {
                 plan.starting.is_some_and(|app| app.name() == row.name) && pending.blocks_start()
             });
-        let Some(p) = self.prompt_mut().filter(|p| !p.paused) else {
+        let Some(p) = self.prompt_mut().filter(|p| !p.card.paused) else {
             return Ok(false);
         };
         if let Err(reason) = valid {
@@ -520,7 +520,7 @@ impl Runtime {
                 }
             }
         });
-        let p = self.prompt_mut().filter(|p| !p.paused).ok_or(())?;
+        let p = self.prompt_mut().filter(|p| !p.card.paused).ok_or(())?;
         let task = p.task.as_mut().ok_or(())?;
         task.ready = None;
         task.watch = None;
@@ -816,7 +816,7 @@ impl Runtime {
                     b"Pointer moved."
                 },
             );
-            p.paused = p.task.is_none();
+            p.card.paused = p.task.is_none();
         }
         let focused = aim.click && self.scene.focus_key(key);
         self.settle(focused)
@@ -1028,8 +1028,8 @@ impl Runtime {
         if launched {
             prompt.choices = Some(choices);
             prompt.context = context;
-            prompt.success = false;
-            prompt.preview(&[]);
+            prompt.card.success = false;
+            prompt.card.preview(&[]);
             let until = Instant::now() + Duration::from_secs(90);
             prompt.pending = Some((
                 id,
@@ -1082,7 +1082,7 @@ impl Runtime {
         }
         let workspace = self.scene.layout().active_workspace();
         if !self.prompt_mut().is_some_and(|p| {
-            !p.paused
+            !p.card.paused
                 && p.task.as_ref().is_some_and(|t| {
                     t.ready
                         .is_some_and(|(at, w)| w == workspace && Instant::now() < at)
@@ -1125,7 +1125,7 @@ impl Runtime {
         self.agent_live(id)
             && self.layout_available()
             && self.prompt_mut().is_some_and(|p| {
-                !p.paused
+                !p.card.paused
                     && p.choices.is_some_and(|c| c.workspace == ws)
                     && p.task.as_ref().is_some_and(|t| {
                         !t.summarizing && t.can_continue() && Instant::now() < t.until
@@ -1365,8 +1365,8 @@ impl Runtime {
                 if let Some(p) = self.prompt_mut() {
                     if let Some(task) = p.task.as_mut() {
                         task.monitor = Some(tile);
-                        p.preview(b"Watching terminal.");
-                        p.paused = true;
+                        p.card.preview(b"Watching terminal.");
+                        p.card.paused = true;
                     }
                 }
                 if self.desktop.prompt.is_none() {
@@ -1587,7 +1587,7 @@ impl Runtime {
         let result = if task.summarizing {
             p.finish(b"Terminal status changed. Ask again for details.");
             Ok(())
-        } else if p.paused || choices.workspace != workspace || Instant::now() >= task.until {
+        } else if p.card.paused || choices.workspace != workspace || Instant::now() >= task.until {
             p.finish(b"Desktop changed or task expired.");
             Ok(())
         } else if task.can_continue()

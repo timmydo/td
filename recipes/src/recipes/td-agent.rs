@@ -15,6 +15,7 @@ pub fn recipe() -> Recipe {
     Recipe::rust("td-agent", "0.1.0")
         .local_source("td-agent")
         .local_source_trees(&[
+            "td-agent-prompt",
             "td-calendar",
             "td-civil",
             "td-civil-std",
@@ -72,6 +73,7 @@ mod tests {
         assert_eq!(
             r.local_source_trees,
             Some(vec![
+                "td-agent-prompt".into(),
                 "td-calendar".into(),
                 "td-civil".into(),
                 "td-civil-std".into(),
