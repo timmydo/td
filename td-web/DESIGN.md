@@ -1492,6 +1492,16 @@ retains the drag over a suggestion, the tab strip or the page.
 Cancellation, focus loss, other input and replacement of the address
 end the gesture. Gaining window focus after a press preserves it.
 
+**Page menu.** A right press on the page offers copying the page
+address or selected text, find, back, forward and reload. On an HTTP
+or HTTPS link it also offers copying the resolved link address and
+opening the link in a new tab, shown immediately or in the background.
+The window charges the saved link to its budget, checks the hit and
+destination again on activation and follows the same cookie rules as
+a middle click. A right press dismissing completion or another menu
+opens nothing. Copying a selection requires it to still match the one
+at the right press. A page sees none of these gestures.
+
 **Suggestions.** Each edit of the address row's text asks the history
 (§6, "History") for the pages whose URL or title holds what is typed,
 its spaces about it trimmed and ASCII letters in either case alike,

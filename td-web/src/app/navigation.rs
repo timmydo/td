@@ -175,7 +175,7 @@ impl App {
                 label,
                 enabled
                     && (if self.menu.is_some() {
-                        action == Hit::Menu
+                        self.browser_menu_open() && action == Hit::Menu
                     } else {
                         self.pressed.or(hovered) == Some(action)
                     }),

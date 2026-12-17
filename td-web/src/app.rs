@@ -203,11 +203,15 @@ impl Entry {
     /// The bytes it holds beside itself: its URL's text and its fragment
     /// (a form's body is charged where it is made).
     fn held_bytes(&self) -> usize {
-        self.url.origin().len()
-            + self.url.path_and_query().len()
-            + self.url.destination.host.len()
-            + self.fragment.as_ref().map_or(0, String::len)
+        address_bytes(&self.url, self.fragment.as_deref())
     }
+}
+
+fn address_bytes(url: &Url, fragment: Option<&str>) -> usize {
+    url.origin().len()
+        + url.path_and_query().len()
+        + url.destination.host.len()
+        + fragment.map_or(0, str::len)
 }
 
 /// The bytes a history list holds: its places and its entries' text.
@@ -6787,7 +6791,7 @@ impl Handler for App {
     }
 
     fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow {
-        if self.menu_input(input) {
+        if self.menu_input(input, clipboard) {
             return self.flow();
         }
         // The editor as the focus stands before this input, whatever moved
@@ -6918,6 +6922,7 @@ impl Handler for App {
                 self.message = None;
                 self.paste(text);
             }
+            Input::Context { x, y } => self.page_menu(x, y),
             Input::Close => self.quit = true,
             Input::Focus(focused) => {
                 self.window_blurred = !focused;
@@ -7469,6 +7474,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
     mod address;
     mod async_scripts;
+    mod context;
     mod csp;
     mod document_cookie;
     mod imports;

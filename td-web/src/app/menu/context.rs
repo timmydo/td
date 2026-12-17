@@ -1,0 +1,199 @@
+//! Page actions for a right press. Keep the link that was under the
+//! pointer and require the same node and destination on activation.
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum PageAction {
+    OpenLink,
+    Behind,
+    CopyLink,
+    CopySelection,
+    CopyPage,
+    Find,
+    Back,
+    Forward,
+    Reload,
+}
+
+pub(super) struct PageMenu {
+    link: Option<Link>,
+    selection: Option<Selection>,
+}
+
+struct Link {
+    at: (i64, i64),
+    node: NodeId,
+    target: Reference,
+    _charge: td_alloc::Charge,
+}
+
+impl App {
+    fn hit_link(&mut self, x: i64, y: i64) -> Option<(NodeId, Reference)> {
+        let index = self.link_at(x, y)?;
+        if self.current.doc.script.is_some() && !self.link_on_path(index, x, y) {
+            return None;
+        }
+        let laid = self.current.laid()?;
+        let &(node, _) = self.current.view.ring(laid).get(index)?;
+        let target = self.link_target(index)?.ok()?;
+        matches!(target, Reference::Fetch { .. }).then_some((node, target))
+    }
+
+    pub(in crate::app) fn page_menu(&mut self, x: i64, y: i64) {
+        if self.suggestions.is_some() {
+            self.let_suggestions_go();
+            return;
+        }
+        if !self.page_rect().contains(x, y)
+            || self.current.laid().is_none() && self.current.visible_url().is_none()
+        {
+            return;
+        }
+        let link = match self.hit_link(x, y) {
+            Some((node, Reference::Fetch { url, fragment })) => {
+                let bytes = address_bytes(&url, fragment.as_deref());
+                let target = Reference::Fetch { url, fragment };
+                let Ok(charge) = self.window_budget.charge(bytes) else {
+                    self.message = Some(Cow::Borrowed("no memory for the link"));
+                    return;
+                };
+                Some(Link {
+                    at: (x, y),
+                    node,
+                    target,
+                    _charge: charge,
+                })
+            }
+            _ => None,
+        };
+        let page = self.current.doc.page().is_some();
+        let selected = self
+            .current
+            .view
+            .selection
+            .and_then(Selection::range)
+            .is_some();
+        let mut items = [
+            row(
+                "Open link in new tab",
+                "",
+                self.tabs.room(),
+                Command::Page(PageAction::OpenLink),
+            ),
+            row(
+                "Open in background",
+                "",
+                self.tabs.room(),
+                Command::Page(PageAction::Behind),
+            ),
+            row(
+                "Copy link address",
+                "",
+                true,
+                Command::Page(PageAction::CopyLink),
+            ),
+            row(
+                "Copy selection",
+                "Ctrl+C",
+                selected,
+                Command::Page(PageAction::CopySelection),
+            ),
+            row(
+                "Copy page address",
+                "",
+                self.current.visible_url().is_some(),
+                Command::Page(PageAction::CopyPage),
+            ),
+            row(
+                "Find in page",
+                "Ctrl+F",
+                page,
+                Command::Page(PageAction::Find),
+            ),
+            row(
+                "Back",
+                "Alt+Left",
+                !self.back.is_empty() || self.script_delta(Motion::Back).is_some(),
+                Command::Page(PageAction::Back),
+            ),
+            row(
+                "Forward",
+                "Alt+Right",
+                !self.forward.is_empty() || self.script_delta(Motion::Forward).is_some(),
+                Command::Page(PageAction::Forward),
+            ),
+            row(
+                "Reload",
+                "Ctrl+R",
+                self.current.visible_url().is_some() && self.loading.is_none(),
+                Command::Page(PageAction::Reload),
+            ),
+        ];
+        let first = if link.is_some() { 0 } else { 3 };
+        if let Some(shown) = items.get_mut(first..) {
+            let selection = self.current.view.selection;
+            self.show_menu(shown, x, y, Some(PageMenu { link, selection }));
+        }
+    }
+
+    pub(super) fn page_action(
+        &mut self,
+        menu: PageMenu,
+        command: PageAction,
+        clipboard: &mut dyn Clipboard,
+    ) {
+        match command {
+            PageAction::OpenLink | PageAction::Behind | PageAction::CopyLink => {
+                let Some(link) = menu.link else { return };
+                let Some((_, target)) = self
+                    .hit_link(link.at.0, link.at.1)
+                    .filter(|(node, target)| *node == link.node && *target == link.target)
+                else {
+                    self.message = Some(Cow::Borrowed("link changed, open the menu again"));
+                    return;
+                };
+                if matches!(command, PageAction::CopyLink) {
+                    if let Reference::Fetch { url, fragment } = target {
+                        let address = ShownAddress::Fetched(url, fragment);
+                        self.offer_copy(
+                            OwnedText::from_pieces(&self.window_budget, address.pieces(), MAX_COPY),
+                            clipboard,
+                        );
+                    }
+                } else {
+                    let by = if self.current.doc.own_list {
+                        Chooser::Person
+                    } else {
+                        Chooser::Page
+                    };
+                    self.open_tab(target, matches!(command, PageAction::OpenLink), by);
+                }
+            }
+            PageAction::CopySelection => {
+                if menu.selection == self.current.view.selection {
+                    if let Some(text) = self.selected_text() {
+                        return self.offer_copy(text, clipboard);
+                    }
+                }
+                self.message = Some(Cow::Borrowed("selection changed, select the text again"));
+            }
+            PageAction::CopyPage => {
+                if let Some(url) = self.current.visible_url() {
+                    let fragment = self.current.fragment.as_deref();
+                    let hash = if fragment.is_some() { "#" } else { "" };
+                    let parts = [url.origin(), url.path_and_query(), hash]
+                        .into_iter()
+                        .chain(document::visible_parts(fragment.unwrap_or("")));
+                    self.offer_copy(
+                        OwnedText::from_pieces(&self.window_budget, parts, MAX_COPY),
+                        clipboard,
+                    );
+                }
+            }
+            PageAction::Find => self.open_find(),
+            PageAction::Back => self.step(Motion::Back),
+            PageAction::Forward => self.step(Motion::Forward),
+            PageAction::Reload => self.reload(),
+        }
+    }
+}

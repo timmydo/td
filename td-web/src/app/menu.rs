@@ -3,8 +3,11 @@ use super::*;
 use td_ui::chrome::Row;
 use td_ui::menus::{Controller, Error, Event, Fit, Item, Key, Kind, Model, Node, Outcome};
 
+mod context;
+
 #[derive(Clone, Copy)]
 enum Command {
+    Page(context::PageAction),
     New,
     Reopen,
     Bookmark(Option<u64>),
@@ -18,6 +21,7 @@ enum Command {
 }
 
 pub(super) struct Menu {
+    page: Option<context::PageMenu>,
     panel: Controller<'static, Command, ()>,
     _charge: td_alloc::Charge,
 }
@@ -95,10 +99,21 @@ impl App {
             &mut items,
             self.surface.width as i64,
             i64::from(self.address_rect().height),
+            None,
         );
     }
 
-    fn show_menu(&mut self, items: &mut [Node<'static, Command>], x: i64, y: i64) {
+    pub(super) fn browser_menu_open(&self) -> bool {
+        self.menu.as_ref().is_some_and(|m| m.page.is_none())
+    }
+
+    fn show_menu(
+        &mut self,
+        items: &mut [Node<'static, Command>],
+        x: i64,
+        y: i64,
+        page: Option<context::PageMenu>,
+    ) {
         self.let_suggestions_go();
         self.gesture.cancel();
         self.pressed = None;
@@ -122,6 +137,7 @@ impl App {
             let mut panel = Controller::new_in(model, self.surface, Fit::Adaptive, budget)?;
             panel.open_context(x, y)?;
             Ok::<_, Error>(Menu {
+                page,
                 panel,
                 _charge: charge,
             })
@@ -155,7 +171,7 @@ impl App {
     }
 
     // While open, no input reaches a covered tab, page script or editor.
-    pub(super) fn menu_input(&mut self, input: Input<'_>) -> bool {
+    pub(super) fn menu_input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> bool {
         // The window can repeat a key after it activated or dismissed a row.
         if let Input::Key { repeat, .. } = input {
             if !repeat {
@@ -209,21 +225,32 @@ impl App {
         };
         let result = menu.panel.event(Some(()), event);
         self.redraw = true;
-        if !menu.panel.is_open() || result.is_err() {
-            self.menu = None;
-            self.refresh_hover();
+        if menu.panel.is_open() && result.is_ok() {
+            return true;
         }
+        let page = self.menu.take().and_then(|menu| menu.page);
+        self.refresh_hover();
         if let Ok(Outcome::Activated(action)) = result {
             self.message = None;
             self.track_field();
-            self.run_menu(action);
+            self.run_menu(action, page, clipboard);
             self.track_field();
         }
         true
     }
 
-    fn run_menu(&mut self, action: Command) {
+    fn run_menu(
+        &mut self,
+        action: Command,
+        page: Option<context::PageMenu>,
+        clipboard: &mut dyn Clipboard,
+    ) {
         match action {
+            Command::Page(action) => {
+                if let Some(page) = page {
+                    self.page_action(page, action, clipboard)
+                }
+            }
             Command::New => {
                 self.new_tab(false);
             }

@@ -1177,3 +1177,59 @@ fn toolbar_and_address_completion_revisit_a_streamed_page() {
     assert!(web.finish());
     compositor.stop();
 }
+
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
+fn link_menu_opens_a_tab_and_the_toolbar_restores_it() {
+    use td_fs::TempDir;
+    const HOME: &str = "https://example.org/";
+    const NEXT: &str = "https://example.org/next";
+    let server = TempDir::new_in(Path::new("/dev/shm"), "td-actions-seat").unwrap();
+    let mut compositor = Compositor::start(server.path(), Controls::default());
+    let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-actions").unwrap();
+    let service = MockFetch::start(
+        runtime.path(),
+        vec![
+            (
+                HOME,
+                "text/html",
+                b"<title>Start</title><style>body{margin:0}</style><a href='/next'>Read more</a>"
+                    .to_vec(),
+            ),
+            (
+                NEXT,
+                "text/html",
+                b"<title>Article</title><p>More to read</p>".to_vec(),
+            ),
+        ],
+    );
+    let web = Web::launch(runtime.path(), &compositor.display(), HOME, true);
+    let p = web.placement(&compositor);
+    let article = [
+        ("loading", "none"),
+        ("title", "Article - td-web"),
+        ("tabs", "2"),
+    ];
+    let home = [
+        ("loading", "none"),
+        ("title", "Start - td-web"),
+        ("tabs", "1"),
+    ];
+    web.until(&home);
+    let (x, y) = (p.x + 20, p.y + td_ui::chrome::ROW + 10);
+    compositor.pointer(x, y, 2);
+    compositor.pointer(x, y, 0);
+    compositor.click(x + 40, y + 10);
+    web.until(&article);
+    assert_eq!(service.asked(), [HOME, NEXT]);
+    let menu = p.x + p.width - 32;
+    compositor.click(menu, p.y + 10);
+    compositor.click(menu - 80, p.y + 10 * td_ui::chrome::ROW + 10);
+    web.until(&home);
+    compositor.click(menu, p.y + 10);
+    compositor.click(menu - 80, p.y + 2 * td_ui::chrome::ROW + 10);
+    web.until(&article);
+    web.request(&["action", "close"]);
+    assert!(web.finish());
+    compositor.stop();
+}
