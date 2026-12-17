@@ -76,6 +76,7 @@ pub enum Address {
 pub struct Readings {
     pub load_centi: Option<u64>,
     temperature: CpuTemperature,
+    battery: Battery,
     pub used_kb: Option<u64>,
     pub total_kb: Option<u64>,
     available_disk_kib: Option<u64>,
@@ -128,6 +129,7 @@ impl Readings {
         Self {
             load_centi,
             temperature: CpuTemperature::sample(sys_root),
+            battery: Battery::sample(sys_root),
             // Used is what a person means by "how much is gone", which is
             // total minus AVAILABLE — MemFree counts neither cache nor
             // reclaimable slab and reads alarmingly low on an idle machine.
@@ -144,6 +146,60 @@ impl Readings {
             link: sample_link(admission, bytes, proc_root, sys_root, netd_status),
             audio: None,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Battery {
+    #[default]
+    Absent,
+    Unknown,
+    Percent(u8),
+}
+
+impl Battery {
+    fn sample(sys_root: &Path) -> Self {
+        let mut path = [0; 4096];
+        let Some(entries) = sysfs_child(&mut path, sys_root, &[b"class/power_supply"])
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+        else {
+            return Self::Absent;
+        };
+        let mut count = 0u64;
+        let mut sum = 0u64;
+        let mut weighted = Some((0u128, 0u128));
+        let mut missing = Self::Absent;
+        for entry in entries.flatten() {
+            let supply = entry.path();
+            let mut buf = [0; 64];
+            if attribute(&supply, &[b"type"], &mut buf) != Some("Battery")
+                || attribute(&supply, &[b"scope"], &mut buf) == Some("Device")
+                || attribute(&supply, &[b"present"], &mut buf) == Some("0")
+            {
+                continue;
+            }
+            missing = Self::Unknown;
+            let read = |name: &[u8]| {
+                attribute(&supply, &[name], &mut [0; 64])?
+                    .parse::<u64>()
+                    .ok()
+            };
+            let Some(percent) = read(b"capacity").filter(|&n| n <= 100) else {
+                continue;
+            };
+            sum += percent;
+            count += 1;
+            // Combine packs by usable size only when all report comparable units.
+            weighted = weighted.and_then(|(total, size)| {
+                let full = u128::from(read(b"energy_full").filter(|&n| n > 0)?);
+                Some((total + full * u128::from(percent), size + full))
+            });
+        }
+        if count == 0 {
+            return missing;
+        }
+        let (total, size) = weighted.unwrap_or((u128::from(sum), u128::from(count)));
+        Self::Percent(((total + size / 2) / size) as u8)
     }
 }
 
@@ -563,6 +619,11 @@ impl std::fmt::Display for StatusFields<'_> {
                 };
                 write!(f, "{name} {state}")?;
             }
+        }
+        match readings.battery {
+            Battery::Absent => (),
+            Battery::Unknown => f.write_str("  BAT ?")?,
+            Battery::Percent(percent) => write!(f, "  BAT {percent}%")?,
         }
         f.write_str("  LOAD ")?;
         match readings.load_centi {
@@ -1197,6 +1258,52 @@ Local:
             line(&Clock::Utc, &readings),
             "NET ?  LOAD 0.42  TEMP ?  MEM 2.6G/7.6G  FREE ?  UP 2D 04:00  2026-02-02 02:40:00 UTC"
         );
+    }
+
+    #[test]
+    fn the_bar_follows_system_batteries_and_ignores_accessories() {
+        let fixture = Fixture::new("0.42 1 2", "", "");
+        let class = fixture.sys_root.join("class/power_supply");
+        let write = |name: &str, attr: &str, value: &str| {
+            let dir = class.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(attr), value).unwrap();
+        };
+        let sample = || line(&Clock::Utc, &fixture.sample(Some(0)));
+        let desktop = sample();
+        write("AC", "type", "Mains\n");
+        write("AC", "capacity", "100");
+        write("mouse", "type", "Battery");
+        write("mouse", "scope", "Device\n");
+        write("mouse", "capacity", "47");
+        write("pack", "type", "Battery\n");
+        write("pack", "present", "0");
+        assert_eq!(sample(), desktop);
+        write("pack", "present", "1\n");
+        for bad in ["", "101", "-1", "broken"] {
+            write("pack", "capacity", bad);
+            assert!(sample().contains("NET ?  BAT ?  LOAD 0.42"));
+        }
+        for percent in [0, 87, 100] {
+            write("pack", "capacity", &format!("{percent}\n"));
+            assert!(sample().contains(&format!("NET ?  BAT {percent}%  LOAD 0.42")));
+        }
+        write("BAT1", "type", "Battery");
+        write("BAT1", "scope", "System");
+        write("BAT1", "capacity", "0");
+        assert!(sample().contains(" BAT 50% "));
+        write("BAT1", "energy_full", "30000000");
+        // A single weight cannot be used to compare the two packs.
+        write("BAT1", "capacity", "1");
+        assert!(sample().contains(" BAT 51% "));
+        write("BAT1", "capacity", "bad");
+        assert!(sample().contains(" BAT 100% "));
+        write("BAT1", "capacity", "0");
+        write("pack", "energy_full", "10000000");
+        assert!(sample().contains(" BAT 25% "));
+        write("BAT1", "present", "0");
+        write("pack", "present", "0");
+        assert_eq!(sample(), desktop);
     }
 
     #[test]
@@ -2225,6 +2332,7 @@ Local:
             &Readings {
                 load_centi: Some(1_234),
                 temperature: CpuTemperature(Some(-12)),
+                battery: Battery::Percent(100),
                 used_kb: Some(2_800_000),
                 available_disk_kib: Some(2 * 1024 * 1024),
                 total_kb: Some(8_039_384),
@@ -2306,6 +2414,7 @@ Local:
                 &Readings {
                     uptime_secs: Some(60),
                     epoch_secs: Some(0),
+                    battery: Battery::Percent(75),
                     audio,
                     ..Readings::default()
                 },

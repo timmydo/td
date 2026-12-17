@@ -235,8 +235,17 @@ on, and the reason the reservation has a test of its own: fullscreen is the
 one arrangement with no gap, so it is the only one whose pixels would reach
 row 0 if the reservation were dropped.
 
-The status line shows load, CPU temperature, memory, uptime, the audio
-output and a clock. The audio field, just before the clock, is what the
+The status line shows network, battery when present, load, CPU
+temperature, memory, free disk space, uptime, audio output and a clock.
+The battery field follows the network so it stays visible on narrow
+screens. Each tick checks `/sys/class/power_supply` for supplies of type
+`Battery`, excluding device-scoped batteries and packs reporting
+`present=0`. Without a system battery the field takes no space.
+`BAT 87%` shows the rounded mean of readable capacity percentages,
+weighted by full energy when all those packs report `energy_full`.
+If no present pack has a valid capacity the field reads `BAT ?`.
+
+The audio field, just before the clock, is what the
 volume threads last read: `VOL 45%`, `MUTE`, or `NO AUDIO` until the
 daemon answers and whenever the watcher loses it; a key that fails
 says so in its notice and leaves the field to the watcher. A press on

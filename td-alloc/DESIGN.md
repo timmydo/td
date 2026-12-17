@@ -286,12 +286,13 @@ can contain false positives such as nonallocating custom `push` methods. Reviewi
 failures remain required. A baseline is a record of debt, not permission
 to add unchecked allocation to existing code.
 
-The compositor's CPU temperature sampler admits the standard library's
-owned directory entry path when enumerating the kernel's hwmon class.
+The compositor's CPU temperature and system battery samplers admit
+the standard library's owned directory entry path when enumerating
+the kernel's hwmon and power_supply classes.
 Stable Rust exposes both the entry name and path as owned values. The
 sampler holds one such path at a time, drops it before the next device,
 and uses fixed buffers for attribute paths and values. The remaining
-infallible allocation in `DirEntry::path` is specific to this enumeration.
+infallible allocation in `DirEntry::path` is specific to those two enumerations.
 The network sampler likewise receives an owned name from `DirEntry::file_name`
 for each interface. It keeps the selected name and transfers a valid UTF-8 name
 directly from the directory entry. Conversion of an invalid name uses the
