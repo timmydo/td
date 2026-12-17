@@ -19,7 +19,6 @@ use crate::fstree::{mode_kind, FsTree, INODE_NODATASUM};
 use crate::read::{roots, ReadItem, Super, Visited, Visits, Volume, TREE_LOG};
 
 const FREE_SPACE_USING_BITMAPS: u32 = 1;
-const UUID_KEY_RECEIVED_SUBVOL: u8 = 252;
 const VERIFY_BUFFER: usize = 1 << 20;
 
 #[derive(Debug, Default)]
@@ -718,17 +717,12 @@ fn check_subvolumes(
     uuid_items: Option<&Vec<ReadItem>>,
     report: &mut Report,
 ) -> io::Result<()> {
-    let mut refs: HashMap<(u64, u64), (u64, u64, Vec<u8>)> = HashMap::new();
-    let mut backrefs: HashMap<(u64, u64), (u64, u64, Vec<u8>)> = HashMap::new();
+    let mut refs: HashMap<(u64, u64), RootReference<'_>> = HashMap::new();
+    let mut backrefs: HashMap<(u64, u64), RootReference<'_>> = HashMap::new();
     for item in root_items {
         let key = item.key;
         if key.kind == ROOT_REF || key.kind == ROOT_BACKREF {
-            let len = usize::from(get16(&item.data, 16).map_err(format_error)?);
-            let value = (
-                get64(&item.data, 0).map_err(format_error)?,
-                get64(&item.data, 8).map_err(format_error)?,
-                slice(&item.data, 18, len).map_err(format_error)?.to_vec(),
-            );
+            let value = RootReference::decode(&item.data).map_err(format_error)?;
             if key.kind == ROOT_REF {
                 refs.insert((key.objectid, key.offset), value);
             } else {
@@ -739,19 +733,18 @@ fn check_subvolumes(
     if refs != backrefs {
         report.error("root references and back references disagree");
     }
-    let subvols: Vec<u64> = fs_trees
+    report.subvolumes = 0;
+    for id in fs_trees
         .keys()
-        .copied()
-        .filter(|id| *id == FS_TREE || (*id >= FIRST_FREE && *id <= LAST_FREE))
-        .collect();
-    report.subvolumes = subvols.len();
-    for id in &subvols {
+        .filter(|&&id| id == FS_TREE || (FIRST_FREE..=LAST_FREE).contains(&id))
+    {
+        report.subvolumes += 1;
         if *id != FS_TREE && backrefs.keys().filter(|(_, child)| child == id).count() != 1 {
             report.error(format!("subvolume {id} does not have exactly one parent"));
         }
     }
     // Every entry naming a subvolume, as (parent tree, dir, index, name, child).
-    let mut subvol_entries: Vec<(u64, u64, u64, Vec<u8>, u64)> = Vec::new();
+    let mut subvol_entries = Vec::new();
     for (id, tree) in fs_trees {
         let root_dir = roots
             .get(id)
@@ -767,10 +760,9 @@ fn check_subvolumes(
         );
         report.inodes += tree.inodes.len();
     }
-    for (tree, dir, index, name, child) in &subvol_entries {
+    for (tree, entry, child) in &subvol_entries {
         match refs.get(&(*tree, *child)) {
-            Some((dirid, sequence, ref_name))
-                if dirid == dir && sequence == index && ref_name == name => {}
+            Some(reference) if reference == entry => {}
             _ => report.error(format!(
                 "subvolume {child}'s entry in tree {tree} has no matching root reference"
             )),
@@ -782,7 +774,7 @@ fn check_subvolumes(
     for (tree, child) in refs.keys() {
         if !subvol_entries
             .iter()
-            .any(|(t, _, _, _, c)| t == tree && c == child)
+            .any(|(t, _, c)| t == tree && c == child)
         {
             report.error(format!(
                 "subvolume {child} has no directory entry in tree {tree}"
@@ -792,17 +784,14 @@ fn check_subvolumes(
     if let Some(items) = uuid_items {
         for item in items {
             let key = item.key;
-            let mut uuid = [0u8; 16];
-            uuid[..8].copy_from_slice(&key.objectid.to_le_bytes());
-            uuid[8..].copy_from_slice(&key.offset.to_le_bytes());
-            if key.kind != UUID_KEY_SUBVOL && key.kind != UUID_KEY_RECEIVED_SUBVOL {
+            let Some(uuid) = SubvolumeUuid::decode(key) else {
                 report.error(format!("unexpected uuid tree item {key:?}"));
                 continue;
-            }
+            };
             for id in item.data.chunks(8) {
                 let id = u64::from_le_bytes(id.try_into().unwrap_or_default());
                 match roots.get(&id) {
-                    Some(root) if key.kind == UUID_KEY_RECEIVED_SUBVOL || root.uuid == uuid => {}
+                    Some(root) if uuid.accepts(root.uuid) => {}
                     _ => report.error(format!(
                         "uuid tree entry {key:?} names subvolume {id}, which does not carry it"
                     )),
@@ -813,12 +802,12 @@ fn check_subvolumes(
     Ok(())
 }
 
-fn check_tree(
+fn check_tree<'a>(
     id: u64,
     root_dir: u64,
-    tree: &FsTree,
+    tree: &'a FsTree,
     generation: u64,
-    subvol_entries: &mut Vec<(u64, u64, u64, Vec<u8>, u64)>,
+    subvol_entries: &mut Vec<(u64, RootReference<'a>, u64)>,
     report: &mut Report,
 ) {
     let mut error = |message: String| report.errors.push(format!("tree {id}: {message}"));
@@ -930,9 +919,11 @@ fn check_tree(
                 }
                 ROOT_ITEM if entry.kind == FT_DIR => subvol_entries.push((
                     id,
-                    *ino,
-                    *index,
-                    entry.name.clone(),
+                    RootReference {
+                        dirid: *ino,
+                        sequence: *index,
+                        name: &entry.name,
+                    },
                     entry.location.objectid,
                 )),
                 _ => error(format!(

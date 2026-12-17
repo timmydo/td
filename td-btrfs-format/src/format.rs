@@ -172,6 +172,32 @@ pub const DEV_ITEM: u8 = 216;
 pub const CHUNK_ITEM: u8 = 228;
 pub const PERSISTENT_ITEM: u8 = 249;
 pub const UUID_KEY_SUBVOL: u8 = 251;
+pub const UUID_KEY_RECEIVED_SUBVOL: u8 = 252;
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum SubvolumeUuid {
+    Local(u128),
+    Received,
+}
+
+impl SubvolumeUuid {
+    pub fn decode(key: Key) -> Option<Self> {
+        match key.kind {
+            UUID_KEY_SUBVOL => Some(Self::Local(
+                u128::from(key.objectid) | (u128::from(key.offset) << 64),
+            )),
+            UUID_KEY_RECEIVED_SUBVOL => Some(Self::Received),
+            _ => None,
+        }
+    }
+
+    pub fn accepts(&self, uuid: [u8; 16]) -> bool {
+        match self {
+            Self::Local(value) => *value == u128::from_le_bytes(uuid),
+            Self::Received => true,
+        }
+    }
+}
 
 // Block group profile and type bits.
 pub const BG_DATA: u64 = 1 << 0;
@@ -484,6 +510,24 @@ pub fn dir_item(location: Key, transid: u64, kind: u8, name: &[u8], out: &mut Ve
     put16(out, name.len() as u16);
     put8(out, kind);
     out.extend_from_slice(name);
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct RootReference<'a> {
+    pub dirid: u64,
+    pub sequence: u64,
+    pub name: &'a [u8],
+}
+
+impl<'a> RootReference<'a> {
+    pub fn decode(data: &'a [u8]) -> Result<Self> {
+        let len = usize::from(get16(data, 16)?);
+        Ok(Self {
+            dirid: get64(data, 0)?,
+            sequence: get64(data, 8)?,
+            name: slice(data, 18, len)?,
+        })
+    }
 }
 
 pub fn root_ref(dirid: u64, sequence: u64, name: &[u8]) -> Vec<u8> {
@@ -894,6 +938,31 @@ mod tests {
             ..Root::default()
         };
         assert_eq!(Root::decode(&root.encode()).unwrap(), root);
+    }
+
+    #[test]
+    fn subvolume_references_borrow_the_encoded_name() {
+        let data = root_ref(17, 23, b"sub");
+        assert_eq!(
+            RootReference::decode(&data),
+            Ok(RootReference {
+                dirid: 17,
+                sequence: 23,
+                name: b"sub"
+            })
+        );
+        for end in 0..data.len() {
+            assert!(RootReference::decode(data.get(..end).unwrap_or_default()).is_err());
+        }
+        let local = SubvolumeUuid::decode(Key::new(1, UUID_KEY_SUBVOL, 2)).unwrap();
+        assert!(local.accepts([1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!local.accepts([0; 16]));
+        assert!(
+            SubvolumeUuid::decode(Key::new(1, UUID_KEY_RECEIVED_SUBVOL, 2))
+                .unwrap()
+                .accepts([0; 16])
+        );
+        assert!(SubvolumeUuid::decode(Key::new(1, ROOT_ITEM, 2)).is_none());
     }
 
     #[test]
