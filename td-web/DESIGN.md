@@ -1483,6 +1483,15 @@ while open. Use the arrows or Tab and Shift+Tab, then Enter, or press
 a row. Escape, an outside press, focus loss, a resize or a change of
 document dismisses the menu. Input within it stays out of page scripts.
 
+**Address editing.** A click that focuses the address field selects
+its text on release. A click in the focused field places the caret
+and a Shift-click extends the selection. Dragging selects from the
+press even on the first click. Beyond the field's horizontal edges,
+the selection extends into text scrolled out of view. The field
+retains the drag over a suggestion, the tab strip or the page.
+Cancellation, focus loss, other input and replacement of the address
+end the gesture. Gaining window focus after a press preserves it.
+
 **Suggestions.** Each edit of the address row's text asks the history
 (§6, "History") for the pages whose URL or title holds what is typed,
 its spaces about it trimmed and ASCII letters in either case alike,
@@ -1500,8 +1509,11 @@ the status row saying which (`2 of 3: its title`); `Up` from the first
 gives back what was typed, and `Down` stays on the last. `Enter` goes
 to what the row holds, `Escape` restores the current URL, and either,
 or `Tab`, lets the suggestions go, as does anything else that takes
-the focus from the address row; with none, `Down` goes to the page. A
-paste is no edit the row suggests for. A window with no profile
+the focus from the address row. With none, `Down` goes to the page.
+Pasting in the field, or pasting on the page outside a text control,
+offers suggestions for the resulting address. Losing window focus
+dismisses suggestions and suppresses them until focus returns,
+including for a late clipboard reply. A window with no profile
 suggests nothing, and a private window, started private or made so,
 shows no suggestion at all, so nothing of the history it keeps aside
 appears in it; making a window private or not lets the suggestions
@@ -1807,15 +1819,15 @@ prints the action table.
   release lets the button go and says where it is. The key list opens
   from the person's keyboard and pointer only (td-ui/DESIGN.md, "Key
   list"), so a `?` through the seam leaves it closed. A press carries
-  no Shift, `focus` changes nothing, the roles `held` name nothing, and
-  `tick MS` is the window's poll at that time on the window's own
-  clock, taking what has come. An input answers `quit` once the window
-  closes and `changed` when it must paint again, which every key,
-  press, release, wheel turn and resize the window takes asks, whether
-  or not it moved anything; a move with no button held answers
-  `changed` only when the hover moved, and `focus`, `held` and a tick
-  that took nothing `ignored`; a press while one is held and a release
-  with none are dropped, `ignored`, as the window drops them. On the
+  no Shift, `focus` follows the window's focus handling and the roles
+  `held` name nothing. `tick MS` is the window's poll at that time on the
+  window's own clock, taking what has come. An input answers `quit`
+  once the window closes and `changed` when it must paint again. Every
+  key, press, release, wheel turn, resize and focus loss the window
+  takes asks for a repaint. A move with no button held answers
+  `changed` only when the hover moved. Focus gain, `held` and a tick
+  that took nothing answer `ignored`. A press while one is held and a
+  release with none are dropped, `ignored`, as the window drops them. On the
   live window the display sets the surface, so its next paint undoes a
   `resize`.
 - **State.** `KEY=VALUE` fields, a value's controls each a space: `url`;

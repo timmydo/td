@@ -69,6 +69,7 @@ use td_page::{
 };
 use td_ui::prose::PageFaces;
 
+mod address;
 pub mod control;
 mod menu;
 mod navigation;
@@ -1000,6 +1001,7 @@ pub struct App {
     suggestions: Option<td_alloc::BudgetVec<suggest::Suggestion>>,
     suggested: Option<usize>,
     suggestion_hint: Option<Cow<'static, str>>,
+    window_blurred: bool,
     pressed: Option<navigation::Hit>,
     menu: Option<menu::Menu>,
     menu_key: bool,
@@ -1510,6 +1512,7 @@ impl App {
             suggestions: None,
             suggested: None,
             suggestion_hint: None,
+            window_blurred: false,
             pressed: None,
             menu: None,
             menu_key: false,
@@ -3863,6 +3866,9 @@ impl App {
 
     /// The address row says where the page is, or where it is going.
     fn show_address(&mut self) {
+        if matches!(self.pressed, Some(navigation::Hit::Address { .. })) {
+            self.pressed = Some(navigation::Hit::Disabled);
+        }
         self.let_suggestions_go();
         // The page loading, else the one shown, else the one held on the
         // paper while room was made for a picture.
@@ -5579,8 +5585,8 @@ impl App {
     /// how many more `Down` reaches.
     fn suggest(&mut self, admission: td_alloc::Alloc) {
         self.let_suggestions_go();
-        // A private window shows none, started private or made so.
-        if self.private {
+        // A delayed paste can arrive after the window lost focus.
+        if self.private || self.window_blurred {
             return;
         }
         let Ok(profile) = &self.profile else {
@@ -6299,10 +6305,7 @@ impl App {
                 let _ = self.query.paste(line);
                 self.refind();
             }
-            Focus::Address => {
-                self.let_suggestions_go();
-                let _ = self.address.paste(line);
-            }
+            Focus::Address => self.paste_address(line),
             Focus::Encoding => {
                 let _ = self.encodings.paste(line);
             }
@@ -6310,15 +6313,17 @@ impl App {
                 let _ = self.folders.paste(line);
             }
             Focus::Page => {
-                self.let_suggestions_go();
                 self.focus = Focus::Address;
                 let _ = self.address.act(Action::SelectAll);
-                let _ = self.address.paste(line);
+                self.paste_address(line);
             }
         }
     }
 
     fn pointer(&mut self, phase: PointerPhase, x: i64, y: i64, extend: bool, behind: bool) {
+        if self.address_motion(phase, x, y) {
+            return;
+        }
         match phase {
             PointerPhase::Press => self.press(x, y, extend, behind),
             PointerPhase::Move => self.drag(x, y),
@@ -6335,12 +6340,8 @@ impl App {
         if self.navigation_press(x, y) {
             return;
         }
-        let address = self.address_rect();
-        if address.contains(x, y) {
-            self.focus = Focus::Address;
-            if let Some(entry) = TextEntry::new(self.surface, address) {
-                self.address.place(entry, x, y, false);
-            }
+        if self.address_rect().contains(x, y) {
+            self.address_press(x, y, extend);
             return;
         }
         self.let_suggestions_go();
@@ -6825,7 +6826,8 @@ impl Handler for App {
                 phase: PointerPhase::Press,
                 ..
             } => self.pressed = None,
-            Input::Pointer { .. } => {}
+            // The compositor may grant focus after delivering a press.
+            Input::Pointer { .. } | Input::Focus(true) => {}
             // Intervening input cancels activation, not the physical hold.
             _ if self.pressed.is_some() => self.pressed = Some(navigation::Hit::Disabled),
             _ => {}
@@ -6917,7 +6919,14 @@ impl Handler for App {
                 self.paste(text);
             }
             Input::Close => self.quit = true,
-            Input::Focus(false) => self.discard_page_keys(),
+            Input::Focus(focused) => {
+                self.window_blurred = !focused;
+                if focused {
+                    return self.flow();
+                }
+                self.discard_page_keys();
+                self.let_suggestions_go();
+            }
             _ => return self.flow(),
         }
         if unsent {

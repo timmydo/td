@@ -11,6 +11,7 @@ pub(super) enum Hit {
     Reload,
     Stop,
     Suggestion(usize),
+    Address { last_x: i64, select_all: bool },
     Disabled,
 }
 
@@ -100,7 +101,7 @@ impl App {
             Hit::Reload => self.current.visible_url().is_some() || self.current.held.is_some(),
             Hit::Stop => self.loading.is_some(),
             Hit::Suggestion(_) => true,
-            Hit::Disabled => false,
+            Hit::Address { .. } | Hit::Disabled => false,
         }
     }
 
@@ -270,7 +271,7 @@ impl App {
             Hit::Stop => {
                 self.stop();
             }
-            Hit::NewTab | Hit::Menu | Hit::Suggestion(_) | Hit::Disabled => {}
+            Hit::NewTab | Hit::Menu | Hit::Suggestion(_) | Hit::Address { .. } | Hit::Disabled => {}
         }
     }
 }

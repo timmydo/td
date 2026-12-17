@@ -71,7 +71,7 @@ fn menu_mouse_selection_honours_privacy_and_keeps_history_out_of_the_tab_strip()
         key(&mut a, c);
     }
     a.paste("m");
-    assert!(a.suggestions.is_none());
+    assert!(a.suggestions.is_some());
     key(&mut a, "p");
     assert!(a.suggestions.is_some());
     key(&mut a, "C-S-Backspace");
@@ -234,4 +234,21 @@ fn menu_key_repeats_cannot_escape_into_the_address_field() {
     key(&mut a, "F10");
     a.go_by("https://example.org/", crate::app::Chooser::Elsewhere);
     assert!(a.menu.is_none());
+}
+
+#[test]
+fn opening_a_menu_before_keyboard_focus_does_not_hide_later_suggestions() {
+    let dir = td_fs::TempDir::new("td-menu-focus").unwrap();
+    let mut a = app_with_profile(Arc::new(cookie_sites()), &dir);
+    typed(&mut a, "example.org/");
+    let mut board = Board::default();
+    a.input(Input::Focus(false), &mut board);
+    a.click_at((776, 12), 20);
+    a.input(Input::Focus(true), &mut board);
+    assert!(a.menu.is_some());
+    key(&mut a, "Escape");
+    key(&mut a, "C-l");
+    key(&mut a, "e");
+    key(&mut a, "x");
+    assert!(a.suggestions.is_some());
 }

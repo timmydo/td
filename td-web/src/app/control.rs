@@ -1310,6 +1310,21 @@ mod tests {
         assert!(has(&seam, "title=Home - td-web"), "{seam:?}");
     }
 
+    #[test]
+    fn clicking_an_inactive_address_field_keeps_the_press_through_focus_gain() {
+        let mut app = app(site());
+        open(&mut app, "https://example.org/");
+        let x = app.address_rect().x + 40;
+        assert_eq!(body(&ask(&mut app, "1\t1\tfocus\t0")), "changed");
+        ask(&mut app, &format!("1\t2\tpointer\tpress\t{x}\t5"));
+        assert_eq!(body(&ask(&mut app, "1\t3\tfocus\t1")), "ignored");
+        ask(&mut app, &format!("1\t4\tpointer\trelease\t{x}\t5"));
+        assert_eq!(
+            app.address.selected_text().unwrap(),
+            Some("https://example.org/")
+        );
+    }
+
     /// A press in the address row holds the button too: a move over a
     /// link then is no hover.
     #[test]

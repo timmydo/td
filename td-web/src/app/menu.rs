@@ -199,6 +199,7 @@ impl App {
                 None => Event::Other,
             },
             Input::Context { .. } => Event::FocusLost,
+            Input::Focus(true) => return false,
             Input::Focus(false) | Input::Resize(_) | Input::Close => {
                 self.menu = None;
                 self.redraw = true;
