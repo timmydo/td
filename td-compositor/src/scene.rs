@@ -10856,6 +10856,39 @@ mod tests {
     }
 
     #[test]
+    fn staged_empty_desktop_repairs_a_cold_slot_and_background_damage() {
+        let scene = Scene::new();
+        let (w, h, stride) = (451, 257, 451 * 4 + 12);
+        let mut expected = vec![0xab; h * stride];
+        scene.render(&mut expected, w, h, stride);
+        let mut got = vec![0xab; h * stride];
+        let full = td_gpu::scene::Rect {
+            x: 0,
+            y: 0,
+            width: w as u16,
+            height: h as u16,
+        };
+        let stats = replay_desktop(&scene, &mut got, (w, h, stride), full);
+        assert_eq!(stats.upload_bytes, 0);
+        assert!(got == expected);
+
+        // The last window disappeared. Its old pixels must not survive
+        // even when this repair misses the status strip entirely.
+        let damage = td_gpu::scene::Rect {
+            x: 23,
+            y: 117,
+            width: 67,
+            height: 45,
+        };
+        for row in got.chunks_exact_mut(stride).skip(117).take(45) {
+            row.get_mut(23 * 4..90 * 4).unwrap().fill(0xed);
+        }
+        let stats = replay_desktop(&scene, &mut got, (w, h, stride), damage);
+        assert_eq!(stats.upload_bytes, 0);
+        assert!(got == expected);
+    }
+
+    #[test]
     fn staged_windows_fill_only_matching_rows_of_opaque_shm() {
         let (width, height) = (800, 480);
         let stride = width * 4;

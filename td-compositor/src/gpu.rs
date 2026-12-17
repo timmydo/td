@@ -627,7 +627,6 @@ impl<'a> Batch<'a> {
             let previous = std::mem::take(resident);
             let mut batch = Batch::new(arena, output);
             batch.previous = Some(&previous);
-            let mut clients = false;
             let mut expanded = false;
             let fg = scene.stage_clients(
                 frame,
@@ -637,7 +636,6 @@ impl<'a> Batch<'a> {
                     desktop,
                     draw: &mut |part| match part {
                         Paint::Client(layer) => {
-                            clients = true;
                             if scan != 0 && !layer.surface.is_dmabuf() {
                                 let start = std::time::Instant::now();
                                 let band = solid_band(&layer, &mut scan);
@@ -666,7 +664,8 @@ impl<'a> Batch<'a> {
                 }
                 return None;
             };
-            if !clients {
+            // A background fill alone can repair a newly empty desktop.
+            if batch.count == 0 {
                 return None;
             }
             if fg.bar && batch.bar(scene, false).is_some() {

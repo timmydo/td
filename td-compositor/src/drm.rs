@@ -5733,6 +5733,32 @@ mod tests {
     }
 
     #[test]
+    fn live_empty_desktop_warms_both_slots_then_ticks_without_a_client() {
+        let (mut chain, _) = testing::live_chain();
+        let mut scene = crate::scene::Scene::new();
+        let mut id = FIRST_FLIP;
+        for tick in 0..4 {
+            scene.set_status(crate::bar::Status {
+                text: format!("{tick}"),
+                audio: None,
+            });
+            let damage = if tick == 0 {
+                Damage::Whole
+            } else {
+                Damage::StatusBar
+            };
+            assert_eq!(chain.paint(&scene, damage).unwrap(), Submission::Queued(id));
+            assert!(matches!(chain.queued.unwrap().buffer, Primary::Compute(_)));
+            chain.frame_presented(id).unwrap();
+            id = id.next();
+        }
+        let stats = chain.gpu_stats().unwrap();
+        assert_eq!(stats.gpu_flips, 4);
+        assert_eq!(stats.fallback, 0);
+        assert_eq!(stats.upload_bytes, 0);
+    }
+
+    #[test]
     fn live_clock_reuses_both_primaries_without_uploading_windows() {
         let (mut chain, _) = testing::live_chain();
         let mut scene = client_scene();

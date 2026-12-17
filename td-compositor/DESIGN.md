@@ -6984,7 +6984,10 @@ Clipped subsurfaces and popups participate in the same walk.
 One ordered batch copies opaque layers and blends premultiplied ARGB.
 The public status strip is an opaque final copy. Rasterize it into
 packed staging with the same CPU painter. If the client layers leave
-no room, draw the bar after the fence. An empty desktop stays on CPU.
+no room, draw the bar after the fence. A background fill alone can
+repair an empty desktop, including a region vacated by the last window.
+Cold slots take the same initial fill and public strip as a populated
+desktop.
 Charge status changes to the top rows of each slot. When those rows
 are all the slot owes, stage just the strip with its clipped software
 pointer. Leave the rest of that primary untouched. A cold slot or one
