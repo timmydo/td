@@ -257,10 +257,14 @@ pub(crate) fn account(options: &ServerImageOptions) -> Result<ProvisionedAccount
             match fs::symlink_metadata(&path) {
                 Ok(_) => read_key_file(&path).map(Some),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(_) => Err("cannot inspect optional forge origin".into()),
+                Err(_) => Err("cannot inspect optional forge setting".into()),
             }
         };
-        account.forge_web(optional("public")?, optional("review")?)?;
+        account.forge_web(
+            optional("public")?,
+            optional("review")?,
+            optional("listen")?.as_deref(),
+        )?;
     }
     Ok(account)
 }

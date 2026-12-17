@@ -2,12 +2,16 @@
 use super::{forge, invalid, BIN, INTERVAL, REPO};
 use std::fs::File;
 use std::io::{self, Read};
+use std::net::TcpListener;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
 const PUBLIC: &str = "/var/lib/td/forge-public";
 const REVIEW: &str = "/var/lib/td/forge-review";
+const LISTEN: &str = "/var/lib/td/forge-listen";
 const SNAPSHOT: &str = "/var/lib/td/forge-snapshots/main";
 const PUBLIC_RUN: &str = "/run/td-public";
 const REVIEW_RUN: &str = "/run/td-review-web";
@@ -79,17 +83,67 @@ pub(super) fn operator(op: &str, mut words: std::str::Split<'_, char>) -> io::Re
     }
 }
 
-fn router(public: &Origin<'_>, review: &Origin<'_>) -> Command {
-    let mut cmd = Command::new("/bin/td-https");
-    cmd.args([
-        "--route",
-        "0.0.0.0:8080",
-        "0.0.0.0:8443",
-        public.host,
-        PUBLIC_INGRESS,
-        review.host,
-        REVIEW_INGRESS,
+// td-svc has already checked the common ancestors through the review
+// condition. No origin parsing or network reads before td-login.
+fn trusted_file(path: &str) -> io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+fn direct() -> io::Result<bool> {
+    match trusted_file(LISTEN) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    }
+    let mut buf = [0; 8];
+    let n = io::copy(&mut File::open(LISTEN)?.take(8), &mut &mut buf[..])?;
+    if buf.get(..n as usize) != Some(b"direct\n".as_slice()) {
+        return Err(invalid());
+    }
+    trusted_file(PUBLIC)?;
+    trusted_file(REVIEW)?;
+    Ok(true)
+}
+
+fn drop_to_router(direct: bool) -> Command {
+    let mut cmd = Command::new("/bin/td-login");
+    cmd.env_clear().args([
+        "exec-service-as",
+        "td-route",
+        "--",
+        BIN,
+        "appliance",
+        if direct {
+            "https-router-direct"
+        } else {
+            "https-router"
+        },
     ]);
+    cmd
+}
+
+pub(super) fn start_router() -> io::Result<()> {
+    let direct = direct()?;
+    let mut cmd = drop_to_router(direct);
+    if direct {
+        // Only this unit's exec chain inherits the listeners. Logs use stderr.
+        cmd.stdin(OwnedFd::from(TcpListener::bind("0.0.0.0:80")?))
+            .stdout(OwnedFd::from(TcpListener::bind("0.0.0.0:443")?));
+    }
+    Err(cmd.exec())
+}
+
+fn router(public: &Origin<'_>, review: &Origin<'_>, direct: bool) -> Command {
+    let mut cmd = Command::new("/bin/td-https");
+    if direct {
+        cmd.arg("--route-stdio");
+    } else {
+        cmd.args(["--route", "0.0.0.0:8080", "0.0.0.0:8443"]);
+    }
+    cmd.args([public.host, PUBLIC_INGRESS, review.host, REVIEW_INGRESS]);
     cmd
 }
 
@@ -140,6 +194,9 @@ pub(super) fn service(role: &str) -> io::Result<()> {
     let mut b = [0; 2049];
     let public = load(PUBLIC, &mut a)?;
     let review = load(REVIEW, &mut b)?;
+    if (public.is_none() || review.is_none()) && Path::new(LISTEN).try_exists()? {
+        return Err(invalid());
+    }
     let Some(mut command) = select(role, public.as_ref(), review.as_ref())? else {
         return Ok(());
     };
@@ -167,7 +224,11 @@ fn select(
         }
     }
     let selected = match role {
-        "https-router" => return Ok(public.zip(review).map(|(p, r)| router(p, r))),
+        "https-router" => return Ok(public.zip(review).map(|(p, r)| router(p, r, false))),
+        "https-router-direct" => {
+            let (p, r) = public.zip(review).ok_or_else(invalid)?;
+            return Ok(Some(router(p, r, true)));
+        }
         "public-https" | "public-scgi" => public,
         "review-https" | "review-scgi" => review,
         _ => return Err(invalid()),
@@ -183,6 +244,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn both_router_modes_pass_through_the_fixed_service_identity() {
+        for (direct, role) in [(false, "https-router"), (true, "https-router-direct")] {
+            let cmd = drop_to_router(direct);
+            assert_eq!(cmd.get_program(), "/bin/td-login");
+            assert!(cmd.get_args().eq([
+                "exec-service-as",
+                "td-route",
+                "--",
+                "/bin/td-forge",
+                "appliance",
+                role
+            ]));
+        }
+    }
+
+    #[test]
     fn only_a_pair_enables_routing() {
         let p = parse("forge.test ops@example.org https://ca.invalid/directory --accept-terms\n")
             .unwrap();
@@ -190,6 +267,7 @@ mod tests {
             .unwrap();
         for (a, b) in [(None, None), (Some(&p), None), (None, Some(&r))] {
             assert!(select("https-router", a, b).unwrap().is_none());
+            assert!(select("https-router-direct", a, b).is_err());
         }
         assert!(select("https-router", Some(&p), Some(&p)).is_err());
         let alias = Origin {
@@ -213,6 +291,16 @@ mod tests {
                 "--route",
                 "0.0.0.0:8080",
                 "0.0.0.0:8443",
+                "forge.test",
+                "/run/td-public-ingress",
+                "review.test",
+                "/run/td-review-ingress"
+            ]
+        );
+        assert_eq!(
+            args("https-router-direct"),
+            [
+                "--route-stdio",
                 "forge.test",
                 "/run/td-public-ingress",
                 "review.test",

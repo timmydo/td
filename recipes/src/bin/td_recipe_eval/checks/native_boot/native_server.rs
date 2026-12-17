@@ -89,6 +89,7 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
             runner.admission,
             "review.example.invalid ops@example.invalid https://ca.invalid/directory --accept-terms",
         )),
+        Some("direct"),
     )?;
     let disk = child(runner.admission, root, "server.img")?;
     let id = compose(

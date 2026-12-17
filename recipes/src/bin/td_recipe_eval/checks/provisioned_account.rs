@@ -60,6 +60,7 @@ struct Forge {
     hosts: String,
     public: Option<String>,
     review: Option<String>,
+    direct: bool,
 }
 
 fn web_host(line: &str) -> Result<&str, String> {
@@ -251,6 +252,7 @@ impl ProvisionedAccount {
             hosts,
             public: None,
             review: None,
+            direct: false,
         });
         Ok(())
     }
@@ -259,6 +261,7 @@ impl ProvisionedAccount {
         &mut self,
         public: Option<String>,
         review: Option<String>,
+        listen: Option<&str>,
     ) -> Result<(), String> {
         let forge = self
             .forge
@@ -269,6 +272,11 @@ impl ProvisionedAccount {
         if p.is_some() && p == r {
             return Err("public and private forge hosts must differ".into());
         }
+        forge.direct = match listen {
+            None => false,
+            Some("direct" | "direct\n") if p.is_some() && r.is_some() => true,
+            _ => return Err("forge listen requires 'direct' and both public and review".into()),
+        };
         forge.public = public;
         forge.review = review;
         Ok(())
@@ -360,6 +368,9 @@ impl ProvisionedAccount {
             }
             if let Some(line) = &forge.review {
                 write_line("@var/lib/td/forge-review", line.trim_end())?;
+            }
+            if forge.direct {
+                write_line("@var/lib/td/forge-listen", "direct")?;
             }
         }
         write_line(USERNAME, &self.name)?;
@@ -767,13 +778,15 @@ mod tests {
         fs::write(root.join("public"), public).unwrap();
         fs::write(root.join("review"), public).unwrap();
         assert!(account(&options).is_err());
-        for (p, r) in [
-            (None, None),
-            (Some(public), None),
-            (None, Some(review.as_str())),
-            (Some(public), Some(review.as_str())),
+        for (p, r, listen) in [
+            (None, None, None),
+            (Some(public), None, None),
+            (None, Some(review.as_str()), None),
+            (Some(public), Some(review.as_str()), None),
+            (Some(public), Some(review.as_str()), Some("direct")),
+            (Some(public), Some(review.as_str()), Some("direct\n")),
         ] {
-            for (file, content) in [("public", p), ("review", r)] {
+            for (file, content) in [("public", p), ("review", r), ("listen", listen)] {
                 let path = root.join(file);
                 if let Some(text) = content {
                     fs::write(path, text).unwrap();
@@ -808,6 +821,7 @@ mod tests {
             for (name, expected) in [
                 ("@var/lib/td/forge-public", p),
                 ("@var/lib/td/forge-review", r),
+                ("@var/lib/td/forge-listen", listen.map(|_| "direct\n")),
             ] {
                 let file = seed.path().join(name);
                 if let Some(expected) = expected {
@@ -820,6 +834,14 @@ mod tests {
                     assert!(!file.exists());
                 }
             }
+            if p.is_none() || r.is_none() {
+                fs::write(root.join("listen"), "direct").unwrap();
+                assert!(account(&options).is_err());
+            }
+        }
+        for invalid in ["other", "direct\nextra", "direct\n\n"] {
+            fs::write(root.join("listen"), invalid).unwrap();
+            assert!(account(&options).is_err());
         }
     }
 

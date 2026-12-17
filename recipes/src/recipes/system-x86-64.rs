@@ -2090,7 +2090,7 @@ log=/var/log/svc/review-https.log
 [https-router]
 type=daemon
 condition-path=/var/lib/td/forge-review
-exec=/bin/td-login exec-service-as td-route -- /bin/td-forge appliance https-router
+exec=/bin/td-forge appliance start-router
 after=hostname,td-firstboot,rootcheck,netup
 requires=td-firstboot
 restart=on-failure
@@ -20147,15 +20147,19 @@ mod server_tests {
             ("exec-service-as td-https", "public-https", "public"),
             ("exec-as td-git", "review-scgi", "review"),
             ("exec-service-as td-review-https", "review-https", "review"),
-            ("exec-service-as td-route", "https-router", "review"),
+            ("", "https-router", "review"),
         ] {
             let unit = table.split_once(&format!("[{role}]\n")).unwrap().1;
             let unit = unit.split("\n\n").next().unwrap();
             assert!(unit.contains(&format!("condition-path=/var/lib/td/forge-{origin}\n")));
             assert!(unit.contains("restart=on-failure\n"));
-            assert!(unit.contains(&format!(
-                "exec=/bin/td-login {identity} -- /bin/td-forge appliance {role}\n"
-            )));
+            if role == "https-router" {
+                assert!(unit.contains("exec=/bin/td-forge appliance start-router\n"));
+            } else {
+                assert!(unit.contains(&format!(
+                    "exec=/bin/td-login {identity} -- /bin/td-forge appliance {role}\n"
+                )));
+            }
         }
         for form in [ssh_policy::Form::Ordinary, ssh_policy::Form::Enforced] {
             let policy = ssh_policy::config("ada", form, ssh_policy::Provisioned::Forge);

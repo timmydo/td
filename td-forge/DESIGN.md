@@ -2495,7 +2495,20 @@ activation use td's fixed paths.
 * A single enrolled gateway listens directly on its assigned ports.
   With both names enrolled, td-route (977) runs the
   [shared address router](../td-https/DESIGN.md#shared-address) on
-  TCP 8080 and 8443. Each gateway listens on local `http.sock` and
+  TCP 8080 and 8443 by default. The optional `listen` profile file
+  accepts only `direct` with both names enrolled. This provisions
+  `/var/lib/td/forge-listen` containing `direct` and a newline.
+  The router unit starts with a fixed launcher. It checks the marker
+  and both enrollments are root-owned regular files without group
+  or other write access before binding IPv4 wildcard ports 80 and
+  443. The supervisor checks their common ancestors. The launcher
+  passes these listeners on stdin and stdout through `td-login
+  exec-service-as td-route`. Without the marker it invokes the same
+  identity switch without opening sockets. Only the service account
+  parses host settings or accepts connections. A failed handoff
+  stops startup without falling back to high ports.
+
+  Each gateway listens on local `http.sock` and
   `tls.sock` in its own 2710 directory, `/run/td-public-ingress` or
   `/run/td-review-ingress`. Group td-route can connect to those 0660
   sockets. Trust the router with HTTP-01 validation and availability.

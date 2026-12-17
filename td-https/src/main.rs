@@ -3,13 +3,14 @@
 use std::{
     ffi::{OsStr, OsString},
     net::{SocketAddr, TcpListener},
+    os::fd::AsFd,
     path::Path,
     process::ExitCode,
 };
 use td_acme::order::Settings;
 use td_https::Application;
 
-const USAGE: &str = "usage: td-https HOST EMAIL DIRECTORY_URL CHECKPOINT SOCKET (HTTP_BIND HTTPS_BIND | --routed RUN EXTERNAL_TLS_PORT) --accept-terms [--git-protocol | --session-cookie NAME] | td-https --check HOST EMAIL DIRECTORY_URL | td-https --route HTTP_BIND HTTPS_BIND NAME RUN NAME RUN";
+const USAGE: &str = "usage: td-https HOST EMAIL DIRECTORY_URL CHECKPOINT SOCKET (HTTP_BIND HTTPS_BIND | --routed RUN EXTERNAL_TLS_PORT) --accept-terms [--git-protocol | --session-cookie NAME] | td-https --check HOST EMAIL DIRECTORY_URL | td-https (--route HTTP_BIND HTTPS_BIND | --route-stdio) NAME RUN NAME RUN";
 
 fn endpoints(http: &OsStr, https: &OsStr) -> Result<(TcpListener, TcpListener), &'static str> {
     let bind = |s: &OsStr| {
@@ -26,9 +27,24 @@ fn endpoints(http: &OsStr, https: &OsStr) -> Result<(TcpListener, TcpListener), 
     ))
 }
 
-fn route(mut args: impl Iterator<Item = OsString>) -> Result<(), &'static str> {
-    let http = args.next().ok_or(USAGE)?;
-    let https = args.next().ok_or(USAGE)?;
+fn inherited(fd: impl AsFd, port: u16) -> Result<TcpListener, &'static str> {
+    let fd = fd
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|_| "missing router listener")?;
+    let listener = TcpListener::from(fd);
+    if listener.local_addr().ok() != Some(SocketAddr::from(([0, 0, 0, 0], port))) {
+        return Err("wrong router listener address");
+    }
+    Ok(listener)
+}
+
+fn route(stdio: bool, mut args: impl Iterator<Item = OsString>) -> Result<(), &'static str> {
+    let bind = if stdio {
+        None
+    } else {
+        Some((args.next().ok_or(USAGE)?, args.next().ok_or(USAGE)?))
+    };
     let a = args.next().ok_or(USAGE)?;
     let first = args.next().ok_or(USAGE)?;
     let b = args.next().ok_or(USAGE)?;
@@ -41,7 +57,13 @@ fn route(mut args: impl Iterator<Item = OsString>) -> Result<(), &'static str> {
         (b.to_str().ok_or(USAGE)?, Path::new(&second)),
     )
     .map_err(|_| "invalid or duplicate route")?;
-    let (http, https) = endpoints(&http, &https)?;
+    let (http, https) = match bind {
+        Some((http, https)) => endpoints(&http, &https)?,
+        None => (
+            inherited(std::io::stdin(), 80)?,
+            inherited(std::io::stdout(), 443)?,
+        ),
+    };
     td_https::route(
         &routes,
         http,
@@ -60,8 +82,8 @@ fn run() -> Result<(), &'static str> {
         }
         td_transport::resolver::run_helper_and_exit();
     }
-    if host == "--route" {
-        return route(args);
+    if host == "--route" || host == "--route-stdio" {
+        return route(host == "--route-stdio", args);
     }
     let check = host == "--check";
     let host = if check {
@@ -147,5 +169,25 @@ fn main() -> ExitCode {
             eprintln!("td-https: {message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inherited_listeners_must_match_the_expected_binding() -> std::io::Result<()> {
+        let socket = TcpListener::bind("0.0.0.0:0")?;
+        let port = socket.local_addr()?.port();
+        assert!(inherited(&socket, 0).is_err());
+        let local = TcpListener::bind("127.0.0.1:0")?;
+        assert!(inherited(&local, local.local_addr()?.port()).is_err());
+        assert!(inherited(std::fs::File::open("/dev/null")?, port).is_err());
+        let listener = inherited(socket, port).map_err(std::io::Error::other)?;
+        let _client = std::net::TcpStream::connect(("127.0.0.1", port))?;
+        listener.set_nonblocking(true)?;
+        let _ = listener.accept()?;
+        Ok(())
     }
 }

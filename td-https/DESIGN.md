@@ -176,6 +176,14 @@ td-https --route 0.0.0.0:8080 0.0.0.0:8443 \
     forge.example.org /run/forge-ingress review.example.org /run/review-ingress
 ```
 
+On a [forge disk](../td-forge/OPERATOR.md#enable-https-on-the-forge-disk)
+with direct listeners, `--route-stdio` replaces `--route HTTP_BIND
+HTTPS_BIND`. The trusted launcher supplies TCP listeners on stdin
+and stdout. The unprivileged router checks for local addresses
+`0.0.0.0:80` and `0.0.0.0:443` in that order. It writes diagnostics
+to stderr and starts no child process. Neither gateway inherits the
+listeners.
+
 The argument after each runtime directory in `--routed` is the client
 HTTPS port for Host validation. Use 443 for private review. The router
 can reach only the gateway sockets. Keep ACME accounts, certificate

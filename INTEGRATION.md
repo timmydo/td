@@ -136,9 +136,11 @@ and boots it with pristine firmware variables. Check the host key,
 main, receiver tip and interrupted attempt. Authorize the exact retry,
 require `uncertain` followed by `observed`, and compare both delivery
 histories with the landing log. Both boots also
-check the public tip, the two HTTP-01 responders and unissued TLS
-gateways on the shared address, closure of the standalone review
-ports, the separate runtime permissions and operator revocation.
+check the public tip, both HTTP-01 responders and unissued TLS
+gateways on shared ports 80 and 443 with `listen` set to `direct`.
+Require the router to run as td-route without effective capabilities,
+all four high ports closed, separate runtime permissions and operator
+revocation.
 The VM has an isolated network and an unreachable test issuer. This
 exercise covers listener startup and persistence. Certificate issuance
 and valid TLS requests need a separate issuer test. The guest fixture

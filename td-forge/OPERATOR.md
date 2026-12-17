@@ -139,14 +139,21 @@ The composer runs the packaged static `td-https --check` offline
 for each origin before creating the volume. This verifies syntax
 only. Rehearse against staging using a separate disposable disk.
 
+For a VM with its own public IPv4 address and no port translation,
+enroll both origins and put the single word `direct` on one line in
+`profile/listen`. Allow inbound TCP 80 and 443 in the VM firewall.
+The router takes both standard ports and leaves all four high ports
+closed. Omit `listen` to use port forwarding.
+
 | Files present | Route TCP 80 to | Route TCP 443 to |
 | --- | --- | --- |
 | `public` alone | VM port 8080 | VM port 8443 |
 | `review` alone | VM port 8081 | VM port 8444 |
-| Both | VM port 8080 | VM port 8443 |
+| `public` and `review` | VM port 8080 | VM port 8443 |
+| `public`, `review` and `listen` | VM port 80 | VM port 443 |
 
 Point both names at the same public address for a dual enrollment.
-Forward those two ports to the VM over IPv4. Preserve HTTP Host and
+Use the VM ports above over IPv4. Preserve HTTP Host and
 TLS SNI. The [router](../td-https/DESIGN.md#shared-address) forwards
 challenges and encrypted traffic to the respective gateways.
 Keep both persistent checkpoints, `/var/home/td-https/account` and

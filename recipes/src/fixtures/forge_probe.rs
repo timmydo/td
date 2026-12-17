@@ -524,7 +524,7 @@ fn web() -> io::Result<()> {
             matches!(UnixStream::connect(path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied),
         )?;
     }
-    for port in [8081, 8444] {
+    for port in [8080, 8081, 8443, 8444] {
         check(
             matches!(TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)), Err(e) if e.kind() == io::ErrorKind::ConnectionRefused),
         )?;
@@ -555,20 +555,40 @@ fn web() -> io::Result<()> {
             io::stdout(),
             "forge-probe: checking {host} HTTP-01 and TLS ports"
         )?;
-        let mut listener = connect(8080)?;
+        let mut listener = connect(80)?;
         write!(listener, "GET / HTTP/1.1\r\nHost: {host}\r\n\r\n")?;
         let mut response = [0; 12];
         listener.read_exact(&mut response)?;
         check(&response == b"HTTP/1.1 404")?;
         // No issuer. This checks closure only. The loopback issuer
         // fixture separately exercises successful TLS through the router.
-        let mut tls = connect(8443)?;
+        let mut tls = connect(443)?;
         client_hello(&mut tls, host)?;
         expect_closed(tls)?;
     }
-    let mut unknown = connect(8080)?;
+    let mut unknown = connect(80)?;
     unknown.write_all(b"GET / HTTP/1.1\r\nHost: unknown.example.invalid\r\n\r\n")?;
     expect_closed(unknown)?;
+    let status = run(Command::new("/bin/td-svc").args(["status", "https-router"]))?;
+    let pid = status
+        .split_ascii_whitespace()
+        .find_map(|s| s.strip_prefix("pid="))
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(invalid)?;
+    let mut path = [0; 32];
+    let mut dst = &mut path[..];
+    write!(dst, "/proc/{pid}/status")?;
+    let n = 32 - dst.len();
+    let path = std::str::from_utf8(path.get(..n).ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let process = fs::read_to_string(path)?;
+    for expected in [
+        "Name:\ttd-https",
+        "Uid:\t977\t977\t977\t977",
+        "Gid:\t977\t977\t977\t977",
+        "CapEff:\t0000000000000000",
+    ] {
+        check(process.lines().any(|line| line == expected))?;
+    }
     writeln!(io::stdout(), "TD-FORGE-ORIGINS")
 }
 

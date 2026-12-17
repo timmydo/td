@@ -38,7 +38,10 @@ authority. Four further accounts are service-only. The public reader
 (978) and the paired review gateway (979) have separate persistent
 keys and can reach only their respective handler sockets. The router
 (977) shares one address across both gateways without their keys or
-handler access. Trust it with both HTTP-01 validations. Trust the
+handler access. In direct mode the router's service launcher passes
+the two fixed TCP listeners on stdin and stdout through
+`exec-service-as td-route`. The router needs no capability to bind
+additional privileged ports. Trust it with both HTTP-01 validations. Trust the
 review gateway with active review sessions. Only the handler running
 as the Git account can create the owner-only pairing control socket.
 See [forge deployment](../td-forge/DESIGN.md#td-server-profile).

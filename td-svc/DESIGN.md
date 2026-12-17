@@ -1876,6 +1876,10 @@ of persistent SCGI handlers each require an enrollment file via
 `/var/lib/td/forge-review`. The `https-router` unit also checks
 the review file and exits successfully if the public file is absent.
 Both enrollments together enable the shared HTTP-01 and TLS listeners.
+The router unit execs a fixed launcher. In direct mode this binds
+ports 80 and 443 and passes them through the service identity switch.
+The supervisor and sibling units never hold these sockets. Router
+diagnostics still go to the unit log via stderr.
 These five units use `restart=on-failure`.
 The review handler also requires the database. Public reads use a
 separate snapshot. The six core units stay supervised independently of
