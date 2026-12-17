@@ -2,7 +2,7 @@
 //! phases. A worker's database timings nest inside the parallel wall span.
 
 use std::cell::Cell;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::ExitCode;
@@ -10,6 +10,88 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use td_engine::allocation;
 
 pub(crate) const ID_ENV: &str = "TD_LOOP_TIMING_ID";
+
+// PSI totals count host-wide stall time in microseconds. Sample at span
+// boundaries so a short check doesn't inherit the previous ten seconds.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct IoTotals {
+    some: u64,
+    full: u64,
+}
+
+impl IoTotals {
+    fn read() -> Option<Self> {
+        let mut buf = [0; 512];
+        let n = std::fs::File::open("/proc/pressure/io")
+            .ok()?
+            .read(&mut buf)
+            .ok()?;
+        Self::parse(std::str::from_utf8(buf.get(..n)?).ok()?)
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let rows = text.strip_suffix('\n')?;
+        let total = |kind| {
+            rows.lines()
+                .find_map(|line| line.strip_prefix(kind))?
+                .split_ascii_whitespace()
+                .find_map(|field| field.strip_prefix("total="))?
+                .parse()
+                .ok()
+        };
+        Some(Self {
+            some: total("some ")?,
+            full: total("full ")?,
+        })
+    }
+
+    fn since(self, start: Self) -> Option<Self> {
+        Some(Self {
+            some: self.some.checked_sub(start.some)?,
+            full: self.full.checked_sub(start.full)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum IoSpan {
+    #[default]
+    Absent,
+    Missing,
+    Measured(IoTotals),
+}
+
+impl IoSpan {
+    fn add(&mut self, delta: Option<IoTotals>) {
+        // A partial total cannot be compared with the whole phase.
+        *self = match (*self, delta) {
+            (_, None) | (Self::Missing, _) => Self::Missing,
+            (Self::Absent, Some(d)) => Self::Measured(d),
+            (Self::Measured(a), Some(d)) => Self::Measured(IoTotals {
+                some: a.some.saturating_add(d.some),
+                full: a.full.saturating_add(d.full),
+            }),
+        };
+    }
+
+    fn finish(&mut self, start: Option<IoTotals>) {
+        self.add(start.and_then(|s| IoTotals::read()?.since(s)));
+    }
+}
+
+impl std::fmt::Display for IoSpan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Measured(t) => write!(
+                f,
+                "{{\"some_ms\":{},\"full_ms\":{}}}",
+                t.some / 1000,
+                t.full / 1000
+            ),
+            _ => f.write_str("null"),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub(crate) struct Misses {
@@ -30,6 +112,9 @@ pub(crate) struct DbTimes {
 
 #[derive(Clone, Copy, Default)]
 struct Times {
+    io: IoSpan,
+    cargo_workers_io: IoSpan,
+    gates_io: IoSpan,
     host_key: u64,
     misses: Misses,
     forward: Duration,
@@ -77,10 +162,15 @@ pub(crate) enum Phase {
     Gates,
 }
 
-pub(crate) struct Span(Phase, Instant);
+pub(crate) struct Span(Phase, Instant, Option<IoTotals>);
 
 pub(crate) fn start(phase: Phase) -> Span {
-    Span(phase, Instant::now())
+    let io = if matches!(phase, Phase::CargoWorkers | Phase::Gates) && id().is_some() {
+        IoTotals::read()
+    } else {
+        None
+    };
+    Span(phase, Instant::now(), io)
 }
 
 impl Drop for Span {
@@ -99,6 +189,11 @@ impl Drop for Span {
             Phase::Gates => &mut times.gates,
         };
         *slot += self.1.elapsed();
+        match self.0 {
+            Phase::CargoWorkers => times.cargo_workers_io.finish(self.2),
+            Phase::Gates => times.gates_io.finish(self.2),
+            _ => {}
+        }
         TIMES.set(times);
     }
 }
@@ -141,6 +236,7 @@ pub(crate) fn cargo(
 }
 
 pub(crate) fn measure(verb: &str, run: impl FnOnce() -> ExitCode) -> ExitCode {
+    let io_start = IoTotals::read();
     let started = Instant::now();
     let at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -157,7 +253,8 @@ pub(crate) fn measure(verb: &str, run: impl FnOnce() -> ExitCode) -> ExitCode {
     RUN.set(None);
     let role = if hosted { "host" } else { "client" };
     let ok = code == ExitCode::SUCCESS;
-    let t = TIMES.get();
+    let mut t = TIMES.get();
+    t.io.finish(io_start);
     let mut out = std::io::stderr().lock();
     let _ = write!(
         out,
@@ -189,6 +286,20 @@ pub(crate) fn measure(verb: &str, run: impl FnOnce() -> ExitCode) -> ExitCode {
     }
     if t.plan_grant_mib > 0 {
         let _ = write!(out, " plan-grant={}MiB", t.plan_grant_mib);
+    }
+    for (label, span) in [
+        ("io", t.io),
+        ("cargo-workers-io", t.cargo_workers_io),
+        ("gates-io", t.gates_io),
+    ] {
+        if let IoSpan::Measured(totals) = span {
+            let _ = write!(
+                out,
+                " {label}-some={}ms {label}-full={}ms",
+                totals.some / 1000,
+                totals.full / 1000
+            );
+        }
     }
     if t.cargo_selected > 0 {
         let _ = write!(
@@ -264,6 +375,7 @@ impl Row<'_> {
                 "{{\"run\":\"{}\",\"at\":{},\"command\":\"{}\",\"role\":\"{}\",\"ok\":{},\
                  \"wall_ms\":{},\"forward_ms\":{},\"selection_ms\":{},\"preflight_ms\":{},\
                  \"plan_wait_ms\":{},\"plan_grant_mib\":{},\
+                 \"io\":{},\"cargo_workers_io\":{},\"gates_io\":{},\
                  \"cargo_setup_ms\":{},\"cargo_workers_ms\":{},\"cargo_selected\":{},\"cargo_reused\":{},\
                 \"cargo_db_wait_ms\":{},\"cargo_db_run_ms\":{},\
                 \"cargo_host\":\"{:016x}\",\"cargo_misses\":{{\"forced\":{},\"unavailable\":{},\
@@ -273,6 +385,7 @@ impl Row<'_> {
                 self.id, self.at, self.verb, self.role, self.ok, self.elapsed.as_millis(),
                 t.forward.as_millis(), t.selection.as_millis(), t.preflight.as_millis(),
                 t.plan_wait.as_millis(), t.plan_grant_mib,
+                t.io, t.cargo_workers_io, t.gates_io,
                 t.cargo_setup.as_millis(), t.cargo_workers.as_millis(), t.cargo_selected, t.cargo_reused,
                 t.db.wait.as_millis(), t.db.run.as_millis(),
                 t.host_key, m.forced, m.unavailable, m.empty, m.blocked, m.no_pass, m.not_compared, m.affected,
@@ -301,12 +414,47 @@ mod tests {
     use td_engine::json::{parse, Json};
 
     #[test]
+    fn pressure_counts_only_the_sampled_interval() {
+        let before = IoTotals::parse(
+            "some avg10=1.45 avg60=0.90 avg300=0.83 total=9900000000\nfull avg10=0.12 total=5100000\n",
+        )
+        .unwrap();
+        let after = IoTotals::parse("full total=5100500\nsome total=9900002800\n").unwrap();
+        let delta = after.since(before);
+        assert_eq!(
+            delta,
+            Some(IoTotals {
+                some: 2800,
+                full: 500
+            })
+        );
+        assert_eq!(before.since(after), None);
+        assert_eq!(after.since(after), Some(IoTotals::default()));
+        for bad in [
+            "",
+            "some total=4\n",
+            "some total=4\nfull total=2",
+            "some total=x\nfull total=1\n",
+            "some avg10=2.0\nfull total=1\n",
+        ] {
+            assert!(IoTotals::parse(bad).is_none());
+        }
+        let mut span = IoSpan::default();
+        span.add(delta);
+        span.add(delta);
+        assert_eq!(span.to_string(), r#"{"some_ms":5,"full_ms":1}"#);
+        span.add(None);
+        span.add(delta);
+        assert_eq!(span.to_string(), "null");
+    }
+
+    #[test]
     fn repeated_preflights_remain_one_wall_span_per_phase() {
         TIMES.set(Times::default());
         for _ in 0..2 {
             let now = Instant::now();
             let earlier = now.checked_sub(Duration::from_millis(10)).unwrap();
-            drop(Span(Phase::Preflight, earlier));
+            drop(Span(Phase::Preflight, earlier, None));
         }
         cargo(
             7,
@@ -337,6 +485,11 @@ mod tests {
             ok: false,
             elapsed: Duration::from_millis(60),
             times: Times {
+                io: IoSpan::Measured(IoTotals {
+                    some: 17123,
+                    full: 9030,
+                }),
+                cargo_workers_io: IoSpan::Measured(IoTotals::default()),
                 plan_wait: Duration::from_millis(4),
                 plan_grant_mib: 20480,
                 preflight: Duration::from_millis(50),
@@ -372,6 +525,15 @@ mod tests {
         let text = std::fs::read_to_string(&log).unwrap();
         let rows: Vec<_> = text.lines().map(|line| parse(line).unwrap()).collect();
         assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].get("io"),
+            Some(&parse(r#"{"some_ms":17,"full_ms":9}"#).unwrap())
+        );
+        assert_eq!(
+            rows[0].get("cargo_workers_io"),
+            Some(&parse(r#"{"some_ms":0,"full_ms":0}"#).unwrap())
+        );
+        assert_eq!(rows[0].get("gates_io"), Some(&Json::Null));
         assert_eq!(rows[0].get("ok"), Some(&Json::Bool(false)));
         assert_eq!(
             rows[0].get("cargo_host"),

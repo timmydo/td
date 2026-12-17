@@ -63,6 +63,17 @@ client's wall time is the end-to-end measurement from dispatch, excluding
 any initial Cargo build of td-builder. Queries, help and record-only runs
 are excluded.
 
+The `io`, `cargo_workers_io` and `gates_io` fields report host-wide
+Linux I/O pressure during the matching wall, Cargo worker and gate
+intervals. The builder samples cumulative `/proc/pressure/io` counters
+at the boundaries. Each object gives `some_ms` (at least one task
+stalled on I/O) and `full_ms` (all non-idle tasks stalled on I/O).
+Compare each with its own interval, for example `gates_io.some_ms`
+with `gates_ms`. Full stalls are included in some stalls. Other work
+on the machine contributes to both. A missing phase, unavailable
+reading or counter reset yields `null` and no stderr fields for that
+interval. These measurements never affect scheduling or verdicts.
+
 Standalone `build-with-budget` runs use the same history. On the host,
 `plan_wait_ms` covers compiler grant acquisition after base admission
 and `plan_grant_mib` is the resulting compiler budget. Compare the host
