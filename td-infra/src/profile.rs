@@ -55,7 +55,7 @@ pub fn name(s: &str, max: usize) -> bool {
     label(s, max) && s.starts_with(|c: char| c.is_ascii_lowercase())
 }
 
-fn dns(s: &str) -> bool {
+pub(crate) fn dns(s: &str) -> bool {
     // The routing name shares td-http's 243-byte ACME enrollment ceiling.
     s.len() <= 243
         && s.contains('.')

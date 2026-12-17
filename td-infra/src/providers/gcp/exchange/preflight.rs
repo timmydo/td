@@ -7,7 +7,7 @@ use std::io::{BufRead, Write};
 use td_alloc::format_into;
 use td_json::arena::Value;
 
-const COMPUTE: &[&str] = &[
+pub(in crate::providers::gcp) const COMPUTE: &[&str] = &[
     "compute.zones.get",
     "compute.machineTypes.get",
     "compute.globalOperations.get",
@@ -18,6 +18,7 @@ const COMPUTE: &[&str] = &[
     "compute.images.useReadOnly",
     "compute.networks.create",
     "compute.networks.get",
+    "compute.networks.use",
     "compute.networks.updatePolicy",
     "compute.subnetworks.create",
     "compute.subnetworks.get",
@@ -36,7 +37,8 @@ const COMPUTE: &[&str] = &[
     "compute.instances.setTags",
     "compute.instances.setDeletionProtection",
 ];
-const BUCKET: &[&str] = &["storage.objects.create", "storage.objects.get"];
+pub(in crate::providers::gcp) const BUCKET: &[&str] =
+    &["storage.objects.create", "storage.objects.get"];
 
 fn checked(reply: Value<'_>) -> Result<Value<'_>> {
     if reply.get("status").and_then(|v| v.as_number()) != Some("200") {

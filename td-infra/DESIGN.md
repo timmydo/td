@@ -66,7 +66,7 @@ placeholders before use. Keep secrets out of these regular JSON files.
 Each fits in 4096 bytes. Duplicate and additional keys are errors.
 
 * `provider` selects the hosting implementation. Only `gcp` is currently
-  supported. Its own section names a project, zone, pre-existing private
+  supported. Its own section names a project, zone, private
   staging bucket and service account belonging to the project.
 * `namespace` names the VM and its dedicated network. Use distinct names,
   service accounts and buckets per environment. Project-wide grants
@@ -98,6 +98,14 @@ body. The literal `$ADDRESS` stands for the reserved address. A plan
 describes a fresh installation and never consults the cloud. Use the
 provider exchange or the built-in cloud driver for observed state. Consume output only after checking
 exit status. Diagnostics go to stderr.
+
+## Project setup
+
+Follow [project bootstrap](BOOTSTRAP.md) to provision the Google
+services, deployment account, private staging bucket and role bindings.
+The operator must name the context and sign in separately for this
+operation. A local plan lists the permissions and their intended scopes.
+The deployment service account is trusted across its project.
 
 ## Fresh deployment checks
 
@@ -131,7 +139,7 @@ to install a short-lived Google bearer in `NAME/gcp.token` and place
 a separate Cloudflare bearer for DNS
 in `NAME/cloudflare.token` under the registry. See the token format in
 [td-net](../net/INFRA.md). Production writes require an explicit context.
-Only the `apply` verb can write provider state. Without a subcommand it
+Only the `apply` verb can write provider state. For forge without an action it
 runs the provision phase. Inspect the plan before any writes.
 
 ```text

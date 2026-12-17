@@ -1,7 +1,9 @@
 //! Google Compute Engine and Cloud Storage. The provider owns operation
 //! polling, resource dependencies, and its own request grammar.
+mod bootstrap;
 pub mod cloud;
 pub mod exchange;
+pub(crate) mod operator;
 mod resource;
 
 use super::Storage;
@@ -97,6 +99,9 @@ pub fn run(p: &Profile<'_>, op: &str, rest: &[&str], out: &mut impl Write) -> Re
     match (op, rest) {
         ("plan", []) => plan(p, out),
         ("certificates", ["--apply", net, days]) => cloud::certificates(p, net, days, out),
+        ("exchange", ["bootstrap", user]) => {
+            operator::run(p, None, operator::Task::Bootstrap(user), out)
+        }
         ("exchange", _) => exchange::run(p, rest, std::io::stdin().lock(), out, None),
         _ => Err("invalid arguments, see --help"),
     }

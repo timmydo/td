@@ -7,6 +7,10 @@ agent workspace or capture a login URL in a chat or build transcript.
 
 ## Set up the project
 
+For a fresh context, use [project bootstrap](BOOTSTRAP.md) for steps 1
+and 2 after creating the client in step 3. For manual setup follow
+all three steps.
+
 1. In Google Cloud Console, choose the project recorded in the
    context. Enable the IAM Service Account Credentials API.
    Create a dedicated service account for this deployment with
@@ -55,7 +59,7 @@ request ends the attempt. Retry with a fresh login after any failure.
 The CLI sends the code and verifier to [td-net](../net/INFRA.md), then
 uses the user token once to request a
 [one-hour service account token](https://docs.cloud.google.com/iam/docs/reference/credentials/rest/v1/projects.serviceAccounts/generateAccessToken).
-Each helper gets its input on stdin, an empty environment and 90 seconds
+Each helper gets its input on stdin, an empty environment and 100 seconds
 for reply and exit. Keep the computer's clock synchronized. The reported
 lifetime must be within five minutes of one hour. Only the impersonated
 token is returned to the credential store. The login requests online

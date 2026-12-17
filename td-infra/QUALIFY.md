@@ -56,7 +56,8 @@ td-net. Set CLIENT to the absolute path of the private desktop client
 file for [Google login](LOGIN.md). Run one
 command at a time. Stop on any error, unexpected resource or receipt.
 There is no Cloudflare token, web firewall opening or DNS publication
-in this rehearsal.
+in this rehearsal. If [project bootstrap](BOOTSTRAP.md) already
+registered the profile, skip the create command.
 
 ```sh
 td-infra context create forge-test "$PROFILE"

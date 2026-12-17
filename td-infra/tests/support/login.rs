@@ -58,10 +58,20 @@ pub fn exercise(cli: impl Fn() -> Command, dir: &Path, token: &Path, archive: &P
             .output()
             .unwrap()
     };
-    for code in ["sample%2Ftoken", "broken"] {
-        let mut child = selected()
-            .arg("login")
-            .arg(&client)
+    for (code, bootstrap) in [
+        ("sample%2Ftoken", false),
+        ("broken", false),
+        ("sample%2Ftoken", true),
+    ] {
+        let mut cmd = selected();
+        if bootstrap {
+            cmd.args(["apply", "bootstrap"])
+                .arg(&client)
+                .arg("ops@example.org");
+        } else {
+            cmd.arg("login").arg(&client);
+        }
+        let mut child = cmd
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
             .stdout(Stdio::piped())
@@ -74,6 +84,10 @@ pub fn exercise(cli: impl Fn() -> Command, dir: &Path, token: &Path, archive: &P
         }
         let (head, state) = log.trim_end().split_once("&state=").unwrap();
         assert_eq!(state.len(), 43);
+        assert_eq!(
+            head.contains("&prompt=select_account%20consent&"),
+            bootstrap
+        );
         assert!(head.contains("code_challenge_method=S256"));
         let port = head
             .split_once("127.0.0.1%3A")
@@ -97,9 +111,13 @@ pub fn exercise(cli: impl Fn() -> Command, dir: &Path, token: &Path, archive: &P
         assert!(reply.starts_with("HTTP/1.1 200"));
         reader.read_to_string(&mut log).unwrap();
         let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.success(), code != "broken", "{log}");
+        let ok = code != "broken" && !bootstrap;
+        if bootstrap {
+            assert!(log.contains("wrong or inactive project"), "{log}");
+        }
+        assert_eq!(output.status.success(), ok, "{log}");
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(stdout.contains(r#""login":true"#), code != "broken");
+        assert_eq!(stdout.contains(r#""login":true"#), ok);
         for secret in [
             "provider-private",
             "test-secret",

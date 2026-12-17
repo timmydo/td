@@ -1,6 +1,6 @@
 //! One state machine for td-net and the local agent protocol. Never
 //! follow provider links or replay writes on an uncertain response.
-mod preflight;
+pub(super) mod preflight;
 mod schedule;
 use super::resource::{self, Step, PROVISION, PUBLISH};
 use crate::parse;
@@ -35,13 +35,13 @@ struct Session<'a, R, W> {
     image: Option<u64>,
 }
 
-struct Reply {
-    bytes: [u8; 65536],
-    tokens: [Token; 4096],
+pub(super) struct Reply {
+    pub(super) bytes: [u8; 65537],
+    pub(super) tokens: [Token; 4096],
 }
 
 impl Reply {
-    fn read(&mut self, input: &mut impl BufRead) -> Result<Value<'_>> {
+    pub(super) fn read(&mut self, input: &mut impl BufRead) -> Result<Value<'_>> {
         let mut len = 0;
         loop {
             let mut byte = [0];
@@ -50,7 +50,11 @@ impl Reply {
             if b == b'\n' {
                 break;
             }
-            *self.bytes.get_mut(len).ok_or("reply too large")? = b;
+            *self
+                .bytes
+                .get_mut(..65536)
+                .and_then(|b| b.get_mut(len))
+                .ok_or("reply too large")? = b;
             len += 1;
         }
         parse(self.bytes.get_mut(..len).ok_or(IO)?, &mut self.tokens)
@@ -390,7 +394,7 @@ pub(crate) fn run(
         image: None,
     };
     let buf = &mut Reply {
-        bytes: [0; 65536],
+        bytes: [0; 65537],
         tokens: [Token::EMPTY; 4096],
     };
     match args {

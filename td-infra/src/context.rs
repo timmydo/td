@@ -228,6 +228,22 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
             Provider::Gcp(_) => crate::google::session(dir, id, &p, words.get(1).copied(), out),
         };
     }
+    if let ["plan", "bootstrap", user] | ["apply", "bootstrap", _, user] = words {
+        if !explicit {
+            return Err("bootstrap requires --context NAME");
+        }
+        return match &p.provider {
+            Provider::Gcp(_) => {
+                use crate::providers::gcp::operator::{self, Task};
+                match words {
+                    ["apply", _, client, _] => {
+                        operator::run(&p, Some(client), Task::Bootstrap(user), out)
+                    }
+                    _ => operator::plan(&p, user, out),
+                }
+            }
+        };
+    }
     let ops: &[&str] = match words {
         [op @ ("plan" | "package" | "exchange" | "preflight" | "certificates"), "forge", rest @ ..]
             if !matches!(

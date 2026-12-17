@@ -39,6 +39,14 @@ fn selections_are_explicit_or_local_and_production_needs_an_explicit_target() {
     assert_eq!(r.call(&["context", "list"], true).lines().count(), 2);
     r.call(&["context", "show"], false);
     r.call(&["context", "use", "test"], true);
+    let user = "ops@example.org";
+    let plan = r.call(&["--context", "test", "plan", "bootstrap", user], true);
+    assert_eq!(plan.lines().count(), 4);
+    assert!(plan.contains("user:ops@example.org"));
+    assert!(plan.contains("td_forge_compute_forge_test"));
+    assert!(!plan.contains(".delete"));
+    r.call(&["plan", "bootstrap", user], false);
+    r.call(&["apply", "bootstrap", "/missing", user], false);
     let before = r.call(&["plan", "forge"], true);
     assert!(before.contains("git-forge-1"));
     assert!(!before.contains("api.cloudflare.com"));
@@ -204,4 +212,31 @@ fn transport_and_credentials_are_separate_and_bound_to_the_context() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("absolute TD_INFRA_NET"));
+}
+
+#[test]
+fn reject_reserved_role_names_before_any_authorization() {
+    let r = Registry::new();
+    let path = r.0.join("profile");
+    fs::write(
+        &path,
+        fs::read_to_string(TEST)
+            .unwrap()
+            .replace("forge-test@", "forge-withcond-test@"),
+    )
+    .unwrap();
+    r.call(&["context", "create", "test", path.to_str().unwrap()], true);
+    for command in [
+        &["--context", "test", "plan", "bootstrap", "ops@example.org"][..],
+        &[
+            "--context",
+            "test",
+            "apply",
+            "bootstrap",
+            "/missing",
+            "ops@example.org",
+        ],
+    ] {
+        assert!(r.call(command, false).contains("reserved IAM"));
+    }
 }

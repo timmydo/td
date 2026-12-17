@@ -123,6 +123,7 @@ pub(super) fn receive<'a>(
     id: &str,
     challenge: &str,
     state: &str,
+    privileged: bool,
     code: &'a mut [u8],
 ) -> Result<(u16, &'a str)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| IO)?;
@@ -139,7 +140,12 @@ pub(super) fn receive<'a>(
         "Open this URL on this computer in the next five minutes. Keep it private."
     )
     .map_err(|_| IO)?;
-    writeln!(operator, "https://accounts.google.com/o/oauth2/v2/auth?client_id={id}&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2F&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform&access_type=online&prompt=select_account&code_challenge={challenge}&code_challenge_method=S256&state={state}").map_err(|_| IO)?;
+    let prompt = if privileged {
+        "select_account%20consent"
+    } else {
+        "select_account"
+    };
+    writeln!(operator, "https://accounts.google.com/o/oauth2/v2/auth?client_id={id}&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2F&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform&access_type=online&prompt={prompt}&code_challenge={challenge}&code_challenge_method=S256&state={state}").map_err(|_| IO)?;
     operator.flush().map_err(|_| IO)?;
 
     let mut buffer = Secret([0; MESSAGE]);

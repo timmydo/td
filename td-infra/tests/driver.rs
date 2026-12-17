@@ -13,6 +13,20 @@ fn helper(args: &[String]) -> ExitCode {
         return login::helper(op);
     }
     if let [op, host, days] = args {
+        if op == "operator" {
+            assert_eq!(std::env::vars_os().count(), 0);
+            assert_eq!(host, "GET");
+            assert_eq!(
+                days,
+                "https://cloudresourcemanager.googleapis.com/v1/projects/td-example"
+            );
+            assert_eq!(
+                std::io::read_to_string(std::io::stdin()).unwrap(),
+                "user-token\n"
+            );
+            println!(r#"{{"status":200,"body":{{"projectId":"other-project"}}}}"#);
+            return ExitCode::SUCCESS;
+        }
         assert_eq!(op, "certificate");
         assert_eq!(std::env::vars_os().count(), 0);
         assert!(matches!(

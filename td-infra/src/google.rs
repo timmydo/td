@@ -94,15 +94,21 @@ fn nonce(buf: &mut [u8; 44]) -> Result<&str> {
     base64url(&raw.0, buf)
 }
 
-fn invoke(helper: &str, action: &str, body: &str, out: &mut [u8]) -> Result<usize> {
+pub(crate) fn call(helper: &str, args: &[&str], parts: &[&[u8]], out: &mut [u8]) -> Result<usize> {
     let (reader, mut writer) = UnixStream::pair().map_err(|_| FAILED)?;
     writer.set_nonblocking(true).map_err(|_| FAILED)?;
-    writer.write_all(body.as_bytes()).map_err(|_| FAILED)?;
+    for part in parts {
+        writer.write_all(part).map_err(|_| FAILED)?;
+    }
     drop(writer);
     let mut command = Command::new(helper);
-    command.env_clear().args(["infra", "google", action]);
+    command.env_clear().arg("infra").args(args);
     let input = Stdio::from(OwnedFd::from(reader));
-    admin::exchange_with_input(command, input, Duration::from_secs(90), out).map_err(|_| FAILED)
+    admin::exchange_with_input(command, input, Duration::from_secs(100), out).map_err(|_| FAILED)
+}
+
+fn invoke(helper: &str, action: &str, body: &str, out: &mut [u8]) -> Result<usize> {
+    call(helper, &["google", action], &[body.as_bytes()], out)
 }
 
 fn fresh(expiry: &str, now: i64) -> bool {
@@ -112,13 +118,14 @@ fn fresh(expiry: &str, now: i64) -> bool {
             .is_some_and(|s| (3300..=3900).contains(&s))
 }
 
-fn authorize(
+fn consent<'a>(
     client: Client<'_>,
-    service_account: &str,
-    token: &mut [u8],
     operator: &mut impl Write,
     mut send: impl FnMut(&str, &str, &mut [u8]) -> Result<usize>,
-) -> Result<usize> {
+    privileged: bool,
+    user: &'a mut [u8],
+    fields: &'a mut [Token],
+) -> Result<&'a str> {
     let mut state = Secret([0; 44]);
     let state = nonce(&mut state.0)?;
     let mut verifier = Secret([0; 44]);
@@ -126,17 +133,22 @@ fn authorize(
     let mut encoded = [0; 44];
     let challenge = base64url(&Sha256::digest(verifier.as_bytes()), &mut encoded)?;
     let mut code = Secret([0; 4096]);
-    let (port, code) = callback::receive(operator, client.id, challenge, state, &mut code.0)?;
+    let (port, code) = callback::receive(
+        operator,
+        client.id,
+        challenge,
+        state,
+        privileged,
+        &mut code.0,
+    )?;
     let mut request = Secret([0; MESSAGE]);
     let payload = format_into(&mut request.0, format_args!(
         r#"{{"client_id":"{}","client_secret":"{}","code":"{code}","code_verifier":"{verifier}","port":{port}}}"#,
         client.id, client.secret,
     )).map_err(|_| FAILED)?;
-    let mut user = Secret([0; MESSAGE + 1]);
-    let used = send("exchange", payload, &mut user.0)
-        .map_err(|_| "Google authorization code exchange failed")?;
-    let mut fields = [Token::EMPTY; 8];
-    let json = parse(user.0.get_mut(..used).ok_or(FAILED)?, &mut fields)?;
+    let used =
+        send("exchange", payload, user).map_err(|_| "Google authorization code exchange failed")?;
+    let json = parse(user.get_mut(..used).ok_or(FAILED)?, fields)?;
     let access = json
         .get("access_token")
         .and_then(|v| v.as_str())
@@ -145,6 +157,27 @@ fn authorize(
     if json.as_object().ok_or(FAILED)?.len() != 1 {
         return Err(FAILED);
     }
+    Ok(access)
+}
+
+fn authorize(
+    client: Client<'_>,
+    service_account: &str,
+    token: &mut [u8],
+    operator: &mut impl Write,
+    mut send: impl FnMut(&str, &str, &mut [u8]) -> Result<usize>,
+) -> Result<usize> {
+    let mut user = Secret([0; MESSAGE + 1]);
+    let mut records = [Token::EMPTY; 8];
+    let access = consent(
+        client,
+        operator,
+        &mut send,
+        false,
+        &mut user.0,
+        &mut records,
+    )?;
+    let mut request = Secret([0; MESSAGE]);
     let payload = format_into(
         &mut request.0,
         format_args!(r#"{{"access_token":"{access}","service_account":"{service_account}"}}"#),
@@ -224,6 +257,37 @@ pub(crate) fn session(
     .map_err(|_| "output failed")
 }
 
+fn load<'a>(
+    file: &str,
+    project: &str,
+    bytes: &'a mut [u8],
+    records: &'a mut [Token],
+) -> Result<Client<'a>> {
+    desktop_client(read_client(Path::new(file), bytes)?, records, project)
+}
+
+pub(crate) fn with_operator(
+    helper: &str,
+    client: &str,
+    project: &str,
+    run: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let mut bytes = Secret([0; MESSAGE]);
+    let mut records = [Token::EMPTY; 128];
+    let client = load(client, project, &mut bytes.0, &mut records)?;
+    let mut user = Secret([0; MESSAGE + 1]);
+    let mut fields = [Token::EMPTY; 8];
+    let access = consent(
+        client,
+        &mut io::stderr().lock(),
+        |op, body, buf| invoke(helper, op, body, buf),
+        true,
+        &mut user.0,
+        &mut fields,
+    )?;
+    run(access)
+}
+
 fn login(
     helper: &str,
     client: &str,
@@ -235,9 +299,8 @@ fn login(
         return Err("expected absolute td-net path");
     }
     let mut bytes = Secret([0; MESSAGE]);
-    let data = read_client(Path::new(client), &mut bytes.0)?;
     let mut records = [Token::EMPTY; 128];
-    let client = desktop_client(data, &mut records, project)?;
+    let client = load(client, project, &mut bytes.0, &mut records)?;
     authorize(
         client,
         service_account,
