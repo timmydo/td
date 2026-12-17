@@ -233,6 +233,10 @@ interval, with exact name selection. No private CA switch is exposed.
 
 ## Connection limits and responses
 
+`td-http-model` checks the same SCGI response parser as the gateway. The
+adapter owns the buffer, reads and deadline. The parser inspects only the
+head, including delimiters that straddle reads.
+
 The listener has eight workers with a ten-second handshake deadline,
 a thirty-second request read limit, thirty seconds per TLS write or
 flush and a ten-minute TLS session limit. Each gateway caps simultaneous

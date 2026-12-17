@@ -5,6 +5,7 @@ mod limits;
 mod proxy;
 mod routed;
 mod router;
+mod scgi;
 mod tls;
 
 pub use certificates::Account;

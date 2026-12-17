@@ -170,58 +170,10 @@ fn response(app: &mut UnixStream, buf: &mut [u8]) -> io::Result<usize> {
         if read == 0 {
             break;
         }
-        let start = n.saturating_sub(3);
+        let previous = n;
         n += read;
         let bytes = buf.get(..n).ok_or_else(invalid)?;
-        if let Some(end) = bytes
-            .get(start..)
-            .ok_or_else(invalid)?
-            .windows(4)
-            .position(|p| p == b"\r\n\r\n")
-        {
-            let head = std::str::from_utf8(bytes.get(..start + end).ok_or_else(invalid)?)
-                .map_err(|_| invalid())?;
-            let mut lines = head.split("\r\n");
-            let status = lines
-                .next()
-                .and_then(|s| s.strip_prefix("Status: "))
-                .ok_or_else(invalid)?;
-            if !matches!(
-                status.as_bytes(),
-                [b'2'..=b'5', b'0'..=b'9', b'0'..=b'9', b' ', ..]
-            ) || status.bytes().any(|b| !(32..=126).contains(&b))
-            {
-                return Err(invalid());
-            }
-            let mut length = false;
-            for field in lines {
-                let (name, value) = field.split_once(':').ok_or_else(invalid)?;
-                if name.eq_ignore_ascii_case("content-length") {
-                    let size = value.trim_matches([' ', '\t']);
-                    if length
-                        || !size.bytes().all(|b| b.is_ascii_digit())
-                        || size.parse::<u64>().is_err()
-                    {
-                        return Err(invalid());
-                    }
-                    length = true;
-                }
-                if name.is_empty()
-                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    || field.bytes().any(|b| !(32..=126).contains(&b))
-                    || [
-                        "status",
-                        "transfer-encoding",
-                        "connection",
-                        "upgrade",
-                        "trailer",
-                    ]
-                    .iter()
-                    .any(|h| name.eq_ignore_ascii_case(h))
-                {
-                    return Err(invalid());
-                }
-            }
+        if crate::scgi::response(bytes, previous).map_err(|_| invalid())? {
             return Ok(n);
         }
     }

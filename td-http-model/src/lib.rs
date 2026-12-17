@@ -15,6 +15,9 @@ pub mod outgoing;
 #[path = "../../td-http/src/reply.rs"]
 pub mod reply;
 
+#[path = "../../td-https/src/scgi.rs"]
+pub mod scgi;
+
 #[cfg(test)]
 mod tests {
     use super::request::{decode_component, Error};
