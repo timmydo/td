@@ -853,8 +853,8 @@ td-agent/src/client.rs	allocating-constructor	1
 td-agent/src/client.rs	allocating-conversion	19
 td-agent/src/client.rs	allocation-macro	47
 td-agent/src/client.rs	unchecked-growth-or-clone	56
-td-agent/src/commands.rs	allocating-conversion	9
-td-agent/src/commands.rs	allocation-macro	18
+td-agent/src/commands.rs	allocating-conversion	8
+td-agent/src/commands.rs	allocation-macro	16
 td-agent/src/commands.rs	unchecked-growth-or-clone	2
 td-agent/src/compact.rs	allocating-conversion	12
 td-agent/src/compact.rs	allocation-macro	14
@@ -1045,10 +1045,8 @@ td-agent/src/shell.rs	allocating-conversion	10
 td-agent/src/shell.rs	allocation-macro	26
 td-agent/src/shell.rs	heap-owner	2
 td-agent/src/shell.rs	unchecked-growth-or-clone	34
-td-agent/src/skills.rs	allocating-conversion	23
-td-agent/src/skills.rs	allocation-macro	17
-td-agent/src/skills.rs	heap-owner	1
-td-agent/src/skills.rs	unchecked-growth-or-clone	23
+td-agent/src/skills.rs	allocating-conversion	7
+td-agent/src/skills.rs	unchecked-growth-or-clone	2
 td-agent/src/sse.rs	unchecked-growth-or-clone	3
 td-agent/src/store.rs	allocating-conversion	101
 td-agent/src/store.rs	allocation-macro	98

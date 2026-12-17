@@ -136,19 +136,49 @@ pub fn real_dir(dir: &Path) -> Result<bool, String> {
 /// a place a workspace writes, or blocking, as a FIFO would. With `whole`,
 /// all of it, refused past `most` bytes; else its first `most`.
 pub fn real(path: &Path, label: &str, most: u64, whole: bool) -> Result<Option<Vec<u8>>, String> {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    real_in(&admission, path, label, most, whole)
+}
+
+pub(crate) fn real_in(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+    label: &str,
+    most: u64,
+    whole: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let error =
+        |args: std::fmt::Arguments<'_>| td_alloc::format_in(admission, args).unwrap_or_default();
     let (file, meta) = match td_fs::open_real_file(path, label) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(error(format_args!("{e}"))),
         Ok(opened) => opened,
     };
-    let past = || format!("{label} {} exceeds {most} bytes", path.display());
+    let past = || {
+        error(format_args!(
+            "{label} {} exceeds {most} bytes",
+            path.display()
+        ))
+    };
     if whole && meta.len() > most {
         return Err(past());
     }
     let mut bytes = Vec::new();
-    file.take(most.saturating_add(u64::from(whole)))
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("{label} {}: {e}", path.display()))?;
+    let mut input = file.take(most.saturating_add(u64::from(whole)));
+    let mut block = [0; 8192];
+    loop {
+        match input.read(&mut block) {
+            Ok(0) => break,
+            Ok(n) => td_alloc::extend_from_slice_in(
+                admission,
+                &mut bytes,
+                block.get(..n).ok_or_else(String::new)?,
+            )
+            .map_err(|_| String::new())?,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(error(format_args!("{label} {}: {e}", path.display()))),
+        }
+    }
     if whole && u64::try_from(bytes.len()).map_or(true, |read| read > most) {
         return Err(past());
     }

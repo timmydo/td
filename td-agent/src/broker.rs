@@ -2963,7 +2963,8 @@ impl Session {
                 if let Some(slot) = workers.iter_mut().find(|slot| slot.is_none()) {
                     screen_requested = false;
                     if instructions.is_none() {
-                        instructions = crate::screen::Instructions::shared().ok();
+                        instructions =
+                            crate::screen::Instructions::shared(crate::skills::dir()).ok();
                     }
                     *slot = crate::screen::Worker::start(
                         self.state.root(),

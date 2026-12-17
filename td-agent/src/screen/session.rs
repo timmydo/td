@@ -157,6 +157,7 @@ fn settled(text: &str, elapsed: Duration) -> bool {
 
 #[derive(Default)]
 pub(super) struct Progress {
+    pub(super) skills: super::skill::Catalog,
     command: String,
     log: String,
     evidence: String,
@@ -255,6 +256,9 @@ impl Progress {
             format_args!("{prefix}{title}\n{}{feedback}{}", self.log, self.evidence),
         )
         .ok()?;
+        if result != "summary" && self.skills.available() {
+            self.skills.append_index(admission, &mut rendered, 0)?;
+        }
         let space = super::MAX_CONTEXT.checked_sub(rendered.len())?;
         let length = windows.floor_char_boundary(space.min(windows.len()));
         td_alloc::push_str_in(admission, &mut rendered, windows.get(..length)?).ok()?;

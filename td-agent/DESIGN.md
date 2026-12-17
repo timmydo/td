@@ -1137,7 +1137,21 @@ line for longer reads. Each call consumes a normal task round. No
 screenshot, window listing or source text is sent to the compositor
 by these tools.
 
-Each round is a fresh Chat Completions request. Offer `search_td_source`,
+Super+A uses the answering machine's personal skills (§12). At the
+start of each task the broker takes a snapshot of the same catalog
+as the conversation window. The desktop provider sees the first page
+of names and descriptions with task context. A `skill` call without
+arguments lists them. Pass `name` for a skill body and optionally
+`file` for one of its reference files. Only listed skills are available.
+Files are read on demand and may change between requests. For a longer
+catalog or result repeat the call with the suggested zero-based byte
+`offset` in the displayed text. Each page carries up to 3000 bytes
+within the ordinary context limit. Skill calls use a normal round
+without an image or window list. Nothing from the catalog goes to
+microphone captioning. Skills provide guidance and grant no additional
+actions. The broker never runs scripts from them.
+
+Each round is a fresh Chat Completions request. Offer `skill`, `search_td_source`,
 `read_td_source`, `list_windows`, `read_window`, `search_history`, `get_window`,
 `list_apps`, `tile_windows`, `switch_workspace`, `save_layout`, `load_layout`,
 `watch_codex`, `submit_codex`, `get_screen`, `move_mouse`, `click` and `desktop_action` as function tools. Accept
