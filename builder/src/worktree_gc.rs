@@ -1027,6 +1027,148 @@ mod cargo_cache {
         Ok(bytes)
     }
 
+    fn boot_time() -> io::Result<i64> {
+        use std::io::Read;
+        check_proc_visibility(Path::new("/proc"))?;
+        let mut stat = fs::File::open("/proc/stat")?;
+        let mut chunk = [0; 4096];
+        let mut line = [0; 32];
+        let mut used = 0;
+        loop {
+            let n = stat.read(&mut chunk)?;
+            if n == 0 {
+                return Err(io::Error::other("missing boot time"));
+            }
+            for &b in chunk.iter().take(n) {
+                if b == b'\n' {
+                    if let Some(value) = line.get(..used).and_then(|s| s.strip_prefix(b"btime ")) {
+                        return std::str::from_utf8(value)
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .filter(|&t| t > 0)
+                            .ok_or_else(|| io::Error::other("invalid boot time"));
+                    }
+                    used = 0;
+                } else {
+                    if let Some(slot) = line.get_mut(used) {
+                        *slot = b;
+                    }
+                    used = used.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn before_boot(path: &Path, boot: i64, check: impl FnOnce(&str) -> bool) -> io::Result<bool> {
+        use std::io::Read;
+        if !regular(path) {
+            return Ok(false);
+        }
+        let mut file = open_file(path)?;
+        let meta = file.metadata()?;
+        let mut buf = [0; 512];
+        if meta.nlink() != 1 || meta.ctime() >= boot || meta.mtime() >= boot || meta.len() > 512 {
+            return Ok(false);
+        }
+        let Some(bytes) = buf.get_mut(..meta.len() as usize) else {
+            return Ok(false);
+        };
+        file.read_exact(bytes)?;
+        Ok(std::str::from_utf8(bytes).is_ok_and(check))
+    }
+
+    fn agent_name<'a>(
+        admission: &allocation::Alloc,
+        root: &'a Path,
+        common: &Path,
+    ) -> io::Result<Option<&'a str>> {
+        let Some(name) = root.file_name().and_then(|s| s.to_str()) else {
+            return Ok(None);
+        };
+        let Some(id) = name.strip_prefix("agent-") else {
+            return Ok(None);
+        };
+        let Some(primary) = common.parent() else {
+            return Ok(None);
+        };
+        if id.len() != 17
+            || !id.starts_with('a')
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || common.file_name() != Some(".git".as_ref())
+            || root.parent() != Some(child(admission, primary, ".claude/worktrees")?.as_path())
+        {
+            return Ok(None);
+        }
+        Ok(Some(name))
+    }
+
+    // Only the cache sweep can look through a Claude lock. Never unlock
+    // the worktree, even if the owner is known to have exited.
+    fn abandoned_agent(
+        admission: &allocation::Alloc,
+        name: &str,
+        admin: &Path,
+        boot: i64,
+    ) -> io::Result<bool> {
+        if admin.file_name() != Some(name.as_ref()) {
+            return Ok(false);
+        }
+        let marker = child(admission, admin, "locked")?;
+        before_boot(&marker, boot, |reason| {
+            let Some((pid, start)) = reason
+                .strip_suffix('\n')
+                .unwrap_or(reason)
+                .strip_prefix("claude agent ")
+                .and_then(|s| s.strip_prefix(name))
+                .and_then(|s| s.strip_prefix(" (pid "))
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| s.split_once(" start "))
+            else {
+                return false;
+            };
+            let (Ok(pid), Ok(start)) = (pid.parse::<i32>(), start.parse::<u64>()) else {
+                return false;
+            };
+            pid > 0
+                && start > 0
+                && matches!(crate::run_record::starttime_of(i64::from(pid)), Ok(None))
+        })
+    }
+
+    fn boot_uuid(id: &str) -> bool {
+        id.len() == 36
+            && id.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit() && !b.is_ascii_uppercase(),
+            })
+    }
+
+    fn inactive_runs(runs: &Path, prior: Option<i64>) -> io::Result<bool> {
+        if !runs.try_exists()? {
+            return Ok(true);
+        }
+        if !directory(runs) {
+            return Ok(false);
+        }
+        for entry in fs::read_dir(runs)? {
+            let Some(boot) = prior else { return Ok(false) };
+            let path = entry?.path();
+            let current = crate::run_record::boot_id()?;
+            if !boot_uuid(&current)
+                || path.extension() != Some("run".as_ref())
+                || !before_boot(&path, boot, |s| {
+                    crate::run_record::Record::parse(s)
+                        .is_some_and(|r| boot_uuid(&r.boot) && r.boot != current)
+                })?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn scan(
         admission: &allocation::Alloc,
         repo: &Path,
@@ -1036,11 +1178,16 @@ mod cargo_cache {
         dry: bool,
     ) -> io::Result<u64> {
         let root = &row.path;
-        if row.primary
-            || row.locked
-            || !directory(root)
-            || !regular(&child(admission, root, ".git")?)
-        {
+        let prior = if row.locked {
+            let Some(name) = agent_name(admission, root, common)? else {
+                return Ok(0);
+            };
+            let Ok(boot) = boot_time() else { return Ok(0) };
+            Some((name, boot))
+        } else {
+            None
+        };
+        if row.primary || !directory(root) || !regular(&child(admission, root, ".git")?) {
             return Ok(0);
         }
         let canonical = fs::canonicalize(root)?;
@@ -1049,11 +1196,15 @@ mod cargo_cache {
         }
         let now = SystemTime::now();
         let runs = child(admission, root, ".td-build-cache/runs")?;
-        if runs.try_exists()? && fs::read_dir(runs)?.next().is_some() {
-            return Ok(0);
-        }
         let admin = fs::canonicalize(text(root, &["rev-parse", "--absolute-git-dir"])?)?;
+        let reserved = || match prior {
+            Some((name, boot)) => abandoned_agent(admission, name, &admin, boot).map(|dead| !dead),
+            None => Ok(false),
+        };
+        let prior = prior.map(|(_, boot)| boot);
         if admin.parent() != Some(child(admission, common, "worktrees")?.as_path())
+            || reserved()?
+            || !inactive_runs(&runs, prior)?
             || !old(&admin, now, idle)?
             || !git(
                 root,
@@ -1077,9 +1228,15 @@ mod cargo_cache {
         }
         let current = worktrees(repo)?
             .into_iter()
-            .any(|r| r.path == *root && !r.locked && r.head == row.head);
-        if !current {
+            .any(|r| r.path == *root && r.locked == row.locked && r.head == row.head);
+        if !current || reserved()? || !inactive_runs(&runs, prior)? {
             return Ok(0);
+        }
+        if row.locked {
+            eprintln!(
+                "Cargo cache GC: prior-boot Claude agent lock retained in {}",
+                root.display()
+            );
         }
         let mut bytes = prune(admission, root, now, idle, dry)?;
         // crypto-cargo passes --target. Only the triple directory carries
@@ -1478,6 +1635,97 @@ mod cargo_cache {
             let first = last_change(&stamp).unwrap();
             automatic_cache_gc(tree);
             assert_eq!(last_change(&stamp).unwrap(), first);
+        }
+
+        #[test]
+        fn unrelated_lock_skips_git_even_if_checkout_is_broken() {
+            let (_root, repo, mut row, _, _) = super::super::tests::fixture();
+            row.locked = true;
+            fs::write(row.path.join(".git"), "missing").unwrap();
+            assert_eq!(
+                scan(
+                    &allocation::Alloc::UNLIMITED,
+                    &repo,
+                    &row,
+                    &repo.join(".git"),
+                    Duration::ZERO,
+                    true
+                )
+                .unwrap(),
+                0
+            );
+        }
+
+        #[test]
+        fn only_preboot_claude_locks_with_absent_owners_admit_cache_cleanup() {
+            let (_root, repo, _, _, _) = super::super::tests::fixture();
+            let common = repo.join(".git");
+            let name = "agent-a0123456789abcdef";
+            let tree = repo.join(".claude/worktrees").join(name);
+            let admin = common.join("worktrees").join(name);
+            let reason = format!("claude agent {name} (pid 2147483647 start 901)");
+            git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    "--lock",
+                    "--reason",
+                    &reason,
+                    tree.to_str().unwrap(),
+                ],
+            )
+            .unwrap();
+            let check = |path: &Path, boot| {
+                let alloc = allocation::Alloc::UNLIMITED;
+                agent_name(&alloc, path, &common)
+                    .unwrap()
+                    .is_some_and(|agent| abandoned_agent(&alloc, agent, &admin, boot).unwrap())
+            };
+            let future = i64::MAX;
+            assert!(!check(&tree, 1));
+            assert!(check(&tree, future));
+            assert!(!check(&repo.join(name), future));
+            let marker = admin.join("locked");
+            for bad in [
+                "manual".to_owned(),
+                reason.replace("901", "0"),
+                reason.replace(name, "other"),
+                reason.replace("2147483647", &std::process::id().to_string()),
+            ] {
+                fs::write(&marker, bad).unwrap();
+                assert!(!check(&tree, future));
+            }
+            fs::remove_file(&marker).unwrap();
+            fs::write(admin.join("other"), reason).unwrap();
+            symlink("other", &marker).unwrap();
+            assert!(!check(&tree, future));
+        }
+
+        #[test]
+        fn previous_run_must_agree_with_both_boot_checks() {
+            let root = TempDir::new("td-run").unwrap();
+            let path = root.join("old.run");
+            let test = |time| inactive_runs(&root, time).unwrap();
+            let record = |id: &str| {
+                fs::write(
+                    &path,
+                    format!("pid 1\nstarttime 55\nverb ready\nboot {id}\n"),
+                )
+                .unwrap()
+            };
+            let previous = Some(i64::MAX);
+            record("wrong");
+            assert!(!test(previous));
+            record(&crate::run_record::boot_id().unwrap());
+            assert!(!test(previous));
+            record("11111111-1111-1111-1111-111111111111");
+            assert!(!test(None));
+            assert!(!test(Some(1)));
+            assert!(test(previous));
+            fs::write(root.join("unknown"), []).unwrap();
+            assert!(!test(previous));
         }
 
         #[test]

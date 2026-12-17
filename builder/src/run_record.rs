@@ -46,7 +46,7 @@ const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 
 /// This boot's identity. An error, never a guess: `stop_all` turns it into a
 /// problem and stops nothing, and `Guard::record` declines to record.
-fn boot_id() -> io::Result<String> {
+pub(crate) fn boot_id() -> io::Result<String> {
     Ok(std::fs::read_to_string(BOOT_ID)?.trim().to_string())
 }
 
@@ -106,7 +106,7 @@ impl Record {
 
     /// `None` for anything this cannot read as a record. The caller treats
     /// that as a fault rather than an absence — see `stop`.
-    fn parse(text: &str) -> Option<Record> {
+    pub(crate) fn parse(text: &str) -> Option<Record> {
         let mut pid = None;
         let mut starttime = None;
         let mut verb = None;

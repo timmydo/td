@@ -204,10 +204,21 @@ running. After a complete sweep a timestamp in the common Git directory
 suppresses further automatic sweeps for 24 hours across worktrees.
 There is no timer or background process.
 
-The sweep skips primary, invoking and Git-locked checkouts, worktrees
-with recorded runs or recent private Git metadata, and trees with tracked
+The sweep skips primary and invoking checkouts, worktrees with recent
+private Git metadata, and trees with tracked
 or nonignored files in the target paths. Worktrees must be registered
 under their canonical paths. Rolling and unlanded branches are eligible.
+
+Git locks and recorded runs reserve caches. The cache-only sweep makes
+one exception for a Claude agent under the primary checkout's
+`.claude/worktrees/agent-a…`. Its Git lock must name that agent and
+predate the current boot by both modification and inode change times.
+The recorded PID must be gone. Every remaining run record must also
+predate boot and identify a different boot. The sweep reports these
+locks and leaves them and the run records intact. The ordinary idle and
+compiler lock checks still apply. Whole-worktree cleanup respects every
+Git lock.
+
 The sweep looks under Cargo-tagged `target/debug` at the root, in
 `net` and in top-level `td-*` crates. The same rules cover the default
 crypto Cargo cache at `.td-build-cache/crypto-target/<host>/debug`
