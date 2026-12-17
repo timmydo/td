@@ -1,14 +1,15 @@
 //! Wayland presentation and input, with an optional asynchronous file session.
 
 use crate::control::ControlAnswer;
-use crate::control_jobs::ReloadOutcome;
+use crate::control_jobs::{
+    input_wait, poll_wait, spelling_wait, ControlTurn, ReloadOutcome, CONTROL_JOBS_PER_TURN,
+};
 use crate::font::Font;
 use crate::wire::Message;
 use std::collections::VecDeque;
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::time::Duration;
 use td_ui::client::{run, App, Client, ClipboardEvent, Handled, KeyboardEvent, Tag};
 use td_ui::data::{PLAIN, UTF8};
 use td_ui::editor::{Controller, Event, Outcome};
@@ -20,7 +21,6 @@ use td_ui::raster::Raster;
 use td_ui::wayland::{connect, endpoint};
 
 type Result<T> = std::result::Result<T, String>;
-const CONTROL_JOBS_PER_TURN: usize = 2;
 
 fn error(value: impl std::fmt::Display) -> String {
     value.to_string()
@@ -1400,18 +1400,14 @@ impl Window {
                 }
             }
         }
-        let wait = Duration::from_millis(self.client.wait_ms(now));
-        self.client.connection().set_wait(wait);
-        if self.clipboard.incoming.is_some()
+        let pending = self.clipboard.incoming.is_some()
             || self.clipboard.outgoing.is_some()
             || self
                 .path_completion
                 .as_ref()
-                .is_some_and(|worker| worker.pending())
-        {
-            let connection = self.client.connection();
-            connection.set_wait(connection.wait().min(Duration::from_millis(10)));
-        }
+                .is_some_and(|worker| worker.pending());
+        let wait = input_wait(self.client.wait_ms(now), pending);
+        self.client.connection().set_wait(wait);
         self.cancel_stale_paste();
         self.searches.observe(self.ui.editor());
         self.frames
@@ -1429,7 +1425,7 @@ impl Window {
         }
         if self.spelling.running() {
             let connection = self.client.connection();
-            connection.set_wait(connection.wait().min(Duration::from_millis(1)));
+            connection.set_wait(spelling_wait(connection.wait()));
         }
         self.observe_control_jobs();
         self.control_tick();
@@ -1444,9 +1440,9 @@ impl Window {
         }
         if self.control.is_some() {
             let connection = self.client.connection();
-            connection.set_wait(connection.wait().min(Duration::from_millis(10)));
+            connection.set_wait(poll_wait(connection.wait()));
         }
-        let mut budget = CONTROL_JOBS_PER_TURN;
+        let mut budget = ControlTurn::default();
         // Inspect each held job once. Replies share the ordinary admission budget.
         for _ in 0..self.frame_waiters.len() {
             let Some(job) = self.frame_waiters.pop_front() else {
@@ -1462,8 +1458,7 @@ impl Window {
                 // Only waits are queued; unexpected jobs still use ordinary admission.
                 _ => true,
             };
-            if ready && budget > 0 {
-                budget -= 1;
+            if ready && budget.admit() {
                 if let Err(detail) = job.respond_with(|request| self.control_response(request)) {
                     self.notify(format!("Control response refused: {detail}"));
                 }
@@ -1473,7 +1468,7 @@ impl Window {
         }
         // One outer turn, not every decoded Wayland event, budgets UI work.
         for _ in 0..CONTROL_JOBS_PER_TURN {
-            if budget == 0 || self.control_input_error.is_some() {
+            if budget.full() || self.control_input_error.is_some() {
                 break;
             }
             let Some(worker) = self.control.as_ref() else {
@@ -1490,7 +1485,9 @@ impl Window {
             if !job.is_live() {
                 continue;
             }
-            budget -= 1;
+            if !budget.admit() {
+                break;
+            }
             if let crate::control::Operation::WaitFrame(target) = job.request().operation {
                 if self.frames.wait(target) == Ok(None) {
                     if self.frame_waiters.len() < td_ui::control_worker::CONNECTIONS {
@@ -5312,7 +5309,7 @@ mod tests {
     use std::os::unix::fs::FileExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use td_ui::client::{
         COMPOSITOR, DISPLAY, INITIAL_DEADLINE, REGISTRY, SHM, SURFACE, SYNC, TOPLEVEL, WM,
         XDG_SURFACE,

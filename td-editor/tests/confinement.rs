@@ -381,7 +381,7 @@ fn complete_raw_layer_and_production_callers_are_pinned() {
             .count(),
         1
     );
-    assert_eq!(production.matches("self.client.connection()").count(), 4);
+    assert_eq!(production.matches("self.client.connection()").count(), 3);
     assert_eq!(production.matches(".pop_descriptor()").count(), 0);
     assert_eq!(production.matches("self.client.receive(").count(), 1);
     assert_eq!(
@@ -697,12 +697,15 @@ fn native_control_is_opt_in_and_liveness_checked_with_bounded_outer_turns() {
     assert!(end_turn.contains("self.frames.generation().map_err(error)?"));
     let poll = production.split("fn control_tick(").nth(1).unwrap();
     let poll = poll.split("\n    fn ").next().unwrap();
-    assert!(production.contains("const CONTROL_JOBS_PER_TURN: usize = 2;"));
-    assert!(poll.contains("let mut budget = CONTROL_JOBS_PER_TURN;"));
+    let jobs = include_str!("../../td-editor-model/src/control_jobs.rs");
+    assert!(jobs.contains("const CONTROL_JOBS_PER_TURN: usize = 2;"));
+    assert!(jobs.contains("self.used >= CONTROL_JOBS_PER_TURN"));
+    assert!(jobs.contains("current.min(Duration::from_millis(10))"));
+    assert!(poll.contains("let mut budget = ControlTurn::default();"));
     assert!(poll.contains("for _ in 0..self.frame_waiters.len()"));
     assert!(poll.contains("self.frame_waiters.len() < td_ui::control_worker::CONNECTIONS"));
     assert!(poll.contains("error: crate::Error::Limit"));
-    assert_eq!(poll.matches("budget -= 1;").count(), 2);
+    assert_eq!(poll.matches("budget.admit()").count(), 2);
     assert_eq!(production.matches("self.frames.complete()").count(), 1);
     let draw = production
         .split("fn draw(")
@@ -717,7 +720,7 @@ fn native_control_is_opt_in_and_liveness_checked_with_bounded_outer_turns() {
     assert!(draw.find("client.present(").unwrap() < draw.find("self.frames.submit").unwrap());
     for pin in [
         "if self.client.closed()",
-        "Duration::from_millis(10)",
+        "poll_wait(connection.wait())",
         "for _ in 0..CONTROL_JOBS_PER_TURN",
         "worker.try_request()",
         "job.respond_with(|request| self.control_response(request))",

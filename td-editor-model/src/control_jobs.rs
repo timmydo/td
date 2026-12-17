@@ -5,6 +5,66 @@ use crate::{Error, Result};
 use td_widgets::editor_model::{Editor, TabId};
 
 const RECORDS: usize = 64;
+use core::time::Duration;
+
+pub const CONTROL_JOBS_PER_TURN: usize = 2;
+
+/// Held replies and fresh requests consume the same two slots. Expired
+/// requests still count toward the separate bound on queue polls.
+#[derive(Default)]
+pub struct ControlTurn {
+    used: usize,
+}
+
+impl ControlTurn {
+    pub fn full(&self) -> bool {
+        self.used >= CONTROL_JOBS_PER_TURN
+    }
+    pub fn admit(&mut self) -> bool {
+        if self.full() {
+            return false;
+        }
+        self.used += 1;
+        true
+    }
+}
+
+pub fn poll_wait(current: Duration) -> Duration {
+    current.min(Duration::from_millis(10))
+}
+pub fn input_wait(repeat_ms: u64, pending: bool) -> Duration {
+    let wait = Duration::from_millis(repeat_ms);
+    if pending {
+        poll_wait(wait)
+    } else {
+        wait
+    }
+}
+pub fn spelling_wait(current: Duration) -> Duration {
+    current.min(Duration::from_millis(1))
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+    #[test]
+    fn replies_share_the_turn_and_pending_work_never_delays_repeat() {
+        let mut budget = ControlTurn::default();
+        assert!(budget.admit());
+        assert!(!budget.full());
+        assert!(budget.admit());
+        assert!(!budget.admit());
+        assert!(budget.full());
+        assert_eq!(input_wait(30, false), Duration::from_millis(30));
+        assert_eq!(input_wait(30, true), Duration::from_millis(10));
+        assert_eq!(poll_wait(input_wait(3, true)), Duration::from_millis(3));
+        assert_eq!(
+            spelling_wait(input_wait(30, true)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(spelling_wait(input_wait(0, false)), Duration::ZERO);
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileRefusal {
