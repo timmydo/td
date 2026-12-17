@@ -2,6 +2,53 @@
 use crate::menu::Sort;
 use core::fmt::{self, Write};
 
+pub const ENTRIES: usize = 4096;
+pub const NAME_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+pub struct Listing {
+    count: usize,
+    bytes: usize,
+}
+
+impl Listing {
+    pub fn admit(&mut self, name: &[u8]) -> Result<(), &'static str> {
+        let total = self.bytes.saturating_add(name.len());
+        if self.count >= ENTRIES || total > NAME_BYTES {
+            return Err("names are past the bound");
+        }
+        if name.is_empty()
+            || matches!(name, b"." | b"..")
+            || name.contains(&b'/')
+            || name.contains(&0)
+        {
+            return Err("entry is no directory entry's name");
+        }
+        self.count += 1;
+        self.bytes = total;
+        Ok(())
+    }
+}
+
+pub fn entry_kind(value: u32) -> Option<char> {
+    char::from_u32(value).filter(|kind| "d-lbcps?".contains(*kind))
+}
+
+pub fn directory_path(raw: &[u8]) -> Result<&[u8], &'static str> {
+    if raw.is_empty() || raw.len() > 4096 || raw.contains(&0) {
+        return Err("Path must contain 1..=4096 non-NUL bytes");
+    }
+    let trimmed = raw.strip_suffix(b"/").map_or(raw, |_| {
+        let end = raw
+            .iter()
+            .rposition(|byte| *byte != b'/')
+            .map_or(1, |i| i + 1);
+        raw.get(..end).unwrap_or(raw)
+    });
+
+    Ok(trimmed)
+}
+
 pub struct Key<'a> {
     pub name: &'a [u8],
     pub kind: char,
@@ -89,6 +136,26 @@ pub fn row_bound(name: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn listings_enforce_both_limits_without_charging_rejections() {
+        let mut listing = Listing::default();
+        for name in [b"".as_slice(), b".", b"..", b"a/b", b"\0"] {
+            assert!(listing.admit(name).is_err());
+        }
+        for _ in 0..ENTRIES {
+            assert!(listing.admit(b"\xff").is_ok());
+        }
+        assert!(listing.admit(b"x").is_err());
+        let mut listing = Listing::default();
+        assert!(listing.admit(&vec![1; NAME_BYTES]).is_ok());
+        assert!(listing.admit(b"x").is_err());
+        assert_eq!(entry_kind(0xD800), None);
+        assert_eq!(entry_kind(u32::from('d')), Some('d'));
+        assert_eq!(directory_path(b"///"), Ok(b"/".as_slice()));
+        assert_eq!(directory_path(b"dir///"), Ok(b"dir".as_slice()));
+        assert!(directory_path(b"a\0").is_err());
+    }
+
     #[test]
     fn directory_rows_escape_names_and_fit_the_bound() {
         let name = b"\xff\n";

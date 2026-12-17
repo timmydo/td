@@ -7,8 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use td_remote::codec::{Reader, Writer};
 
-const ENTRIES: usize = 4096;
-const NAME_BYTES: usize = 1024 * 1024;
+use td_editor_model::directory::{directory_path, entry_kind, Listing, ENTRIES, NAME_BYTES};
 
 #[derive(Clone)]
 pub(crate) struct Snapshot {
@@ -83,23 +82,11 @@ impl Snapshot {
         let parent_identity = (r.u64()?, r.u64()?);
         let count = r.count(ENTRIES)?;
         let mut entries = Vec::with_capacity(count);
-        let mut names = 0usize;
+        let mut listing = Listing::default();
         for _ in 0..count {
             let name = r.bytes(NAME_BYTES)?;
-            names = names.saturating_add(name.len());
-            if names > NAME_BYTES {
-                return Err(refuse("names are past the bound"));
-            }
-            if name.is_empty()
-                || matches!(name, b"." | b"..")
-                || name.contains(&b'/')
-                || name.contains(&0)
-            {
-                return Err(refuse("entry is no directory entry's name"));
-            }
-            let kind = char::from_u32(r.u32()?)
-                .filter(|kind| "d-lbcps?".contains(*kind))
-                .ok_or_else(|| refuse("entry has an unknown kind"))?;
+            listing.admit(name).map_err(refuse)?;
+            let kind = entry_kind(r.u32()?).ok_or_else(|| refuse("entry has an unknown kind"))?;
             entries.push(Entry {
                 delete: false,
                 name: std::ffi::OsStr::from_bytes(name).to_os_string(),
@@ -276,16 +263,7 @@ fn timestamp(seconds: i64) -> impl std::fmt::Display {
 /// are not followed, including when the caller supplied a trailing slash.
 pub(crate) fn read(path: &Path) -> Result<Option<Snapshot>, String> {
     let raw = path.as_os_str().as_bytes();
-    if raw.is_empty() || raw.len() > 4096 || raw.contains(&0) {
-        return Err("Path must contain 1..=4096 non-NUL bytes".into());
-    }
-    let trimmed = raw.strip_suffix(b"/").map_or(raw, |_| {
-        let end = raw
-            .iter()
-            .rposition(|byte| *byte != b'/')
-            .map_or(1, |i| i + 1);
-        raw.get(..end).unwrap_or(raw)
-    });
+    let trimmed = directory_path(raw)?;
     let path = Path::new(std::ffi::OsStr::from_bytes(trimmed));
     let before = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => meta,
@@ -298,14 +276,11 @@ pub(crate) fn read(path: &Path) -> Result<Option<Snapshot>, String> {
         return Err("Resolved directory path exceeds 4096 bytes".into());
     }
     let mut entries = Vec::new();
-    let mut names = 0usize;
+    let mut listing = Listing::default();
     for entry in std::fs::read_dir(&path).map_err(|e| format!("Cannot list directory: {e}"))? {
         let entry = entry.map_err(|e| format!("Cannot read directory entry: {e}"))?;
         let name = entry.file_name();
-        names = names
-            .checked_add(name.as_bytes().len())
-            .ok_or("Directory name budget exhausted")?;
-        if entries.len() == ENTRIES || names > NAME_BYTES {
+        if listing.admit(name.as_bytes()).is_err() {
             return Err(
                 "Directory exceeds 4096 entries or 1 MiB of names; no partial listing admitted"
                     .into(),
