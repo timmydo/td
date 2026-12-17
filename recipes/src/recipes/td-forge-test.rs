@@ -62,6 +62,11 @@ fn plan(admission: &Alloc) -> Result<(Vec<Step>, Vec<RecipeCheck>), allocation::
             content: include_str!("../fixtures/forge_probe.rs").into(),
             exec: false,
         },
+        Step::WriteFile {
+            path: "{src}/temp_dir.rs".into(),
+            content: include_str!("../../../td-fs/src/temp_dir.rs").into(),
+            exec: false,
+        },
         crate::shared::target_rustc(
             "{src}",
             "{in:rust-toolchain}/bin/rustc",

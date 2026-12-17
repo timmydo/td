@@ -115,13 +115,27 @@ run just the native server oracle from a checkout, invoke
 Run the forge variant with `td-recipe-eval native-boot-forge
 /absolute/path/to/td-vmm`. It boots a persistent disk and a private SSH
 peer. The peer transfers a disposable client to the primary account.
-That client imports main, clones and pushes with stock Git, offers two
-outbound slots and verifies the higher priority slot checks the candidate
-bundle. It tests refusal before approval, approval and landing, then
-waits for readback from two real local Git receivers. After a power cut
-it copies the cold disk to a backup, removes the original, restores a
-fresh disk and boots it with pristine firmware variables. It checks
-the same host key, main and both acknowledgements. Both boots also
+That client imports main and clones with stock Git. It submits eight
+successive changes, checking the higher priority of two outbound slots
+verifies each bundle. Each round requires refusal before approval,
+explicit approval, landing and separate publication of the public tip.
+
+The fixture generates a disposable host key for the server and pins
+it for an SSH backup receiver on loopback. Only this test disk carries
+the private key at composition. A forced command runs Git receive-pack
+as the primary account. For the first attempt it uses a full object
+store on the VM's volatile `/tmp`, capped at 1 GiB of test writes.
+The local primary mirror must advance independently. Require a Git
+storage error, an unchanged backup ref and a retry. Release the space,
+wait for catch-up and check each backup with `git fsck --strict`.
+
+On the last landing the receiver holds completion after Git commits
+the ref, leaving the forge in `sending`. The host cuts power, copies
+the cold disk to a backup, removes the original, restores a fresh disk
+and boots it with pristine firmware variables. Check the host key,
+main, receiver tip and interrupted attempt. Authorize the exact retry,
+require `uncertain` followed by `observed`, and compare both delivery
+histories with the landing log. Both boots also
 check the public tip, the two HTTP-01 responders and unissued TLS
 gateways on the shared address, closure of the standalone review
 ports, the separate runtime permissions and operator revocation.

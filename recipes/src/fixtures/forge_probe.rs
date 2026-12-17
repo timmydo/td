@@ -1,14 +1,20 @@
 //! Disposable client for the two-boot forge oracle. Runs as the ordinary
-//! primary in the isolated VM. The only candidate is the fixture below.
+//! primary in the isolated VM. All submissions are generated here.
 #![forbid(unsafe_code)]
+// The recipe stages this sibling. Rustfmt checks its source in td-fs.
+#[rustfmt::skip]
+pub mod temp_dir;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const SUITE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const EVIDENCE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const HOST: &str = "td-git@127.0.0.1";
+const ROUNDS: usize = 8;
 const OPTIONS: &[&str] = &[
     "-F",
     "/dev/null",
@@ -23,10 +29,16 @@ fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
+#[track_caller]
 fn check(ok: bool) -> io::Result<()> {
     if ok {
         Ok(())
     } else {
+        writeln!(
+            io::stderr(),
+            "forge-probe: assertion at {}",
+            std::panic::Location::caller()
+        )?;
         Err(invalid())
     }
 }
@@ -134,6 +146,7 @@ fn verify_bundle(worker: &str) -> io::Result<()> {
         "verify",
         "/var/home/grace/candidate.bundle",
     ]))?;
+    fs::remove_file("/var/home/grace/candidate.bundle")?;
     fs::write("/var/home/grace/worker", worker)?;
     writeln!(io::stdout(), "{job} pass {EVIDENCE}")
 }
@@ -143,6 +156,98 @@ fn bind(name: &str, public: &str, role: &str, dest: &mut File) -> io::Result<()>
     let key = fs::read_to_string(public)?;
     let blob = key.split_ascii_whitespace().nth(1).ok_or_else(invalid)?;
     writeln!(dest, "restrict,command=\"{role}\" ssh-ed25519 {blob}")
+}
+
+fn backup() -> io::Result<()> {
+    git(&["init", "--bare", "-b", "main", "backup.git"])?;
+    let key = operator(&["publish-key", "backup"])?;
+    let blob = key
+        .strip_prefix("ssh-ed25519 ")
+        .and_then(|k| k.split_ascii_whitespace().next())
+        .ok_or_else(invalid)?;
+    check(
+        blob.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)),
+    )?;
+    if !Path::new(".ssh").try_exists()? {
+        fs::DirBuilder::new().mode(0o700).create(".ssh")?;
+    }
+    let mut keys = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(".ssh/authorized_keys")?;
+    writeln!(
+        keys,
+        "restrict,command=\"/var/home/grace/probe receive\" ssh-ed25519 {blob}"
+    )?;
+    keys.sync_all()?;
+    File::open(".ssh")?.sync_all()?;
+    File::create_new("pressure")?;
+    Ok(())
+}
+
+// Fill only this disposable guest's separate /tmp. Bound the ballast even
+// if a later image changes the mount or the 2 GiB guest memory size.
+fn full_volume(dir: &Path) -> io::Result<File> {
+    check(
+        fs::read_to_string("/proc/mounts")?
+            .lines()
+            .any(|l| l.starts_with("tmpfs /tmp tmpfs ")),
+    )?;
+    std::env::set_current_dir(dir)?;
+    let mut file = File::create_new("ballast")?;
+    fs::remove_file("ballast")?;
+    std::env::set_current_dir("/var/home/grace")?;
+    let block = [0; 65536];
+    for _ in 0..16384 {
+        match file.write_all(&block) {
+            Err(e) if e.kind() == io::ErrorKind::StorageFull => return Ok(file),
+            Err(e) => return Err(e),
+            Ok(()) => {}
+        }
+    }
+    Err(invalid())
+}
+
+// A forced SSH receiver. Only the backup's first, empty object store
+// goes to tmpfs. Never put the live appliance store under pressure.
+fn receive() -> io::Result<()> {
+    check(std::env::current_dir()? == Path::new("/var/home/grace"))?;
+    check(std::env::var("SSH_ORIGINAL_COMMAND").as_deref() == Ok("git-receive-pack 'backup.git'"))?;
+    let mut git = Command::new("/bin/git");
+    git.args(["-c", "core.fsync=all", "receive-pack", "backup.git"]);
+    if Path::new("pressure").try_exists()? {
+        check(!Path::new("backup.git/refs/heads/main").try_exists()?)?;
+        let dir = temp_dir::TempDir::new_in(Path::new("/tmp"), "objects")?;
+        let ballast = full_volume(dir.path())?;
+        // receive-pack can report unpack failure in-band and exit zero.
+        let _ = git
+            .env("GIT_OBJECT_DIRECTORY", dir.path())
+            .stderr(File::create("receiver-error")?)
+            .status()?;
+        drop(ballast);
+        return Ok(());
+    }
+    check(git.status()?.success())?;
+    if Path::new("hold").try_exists()? {
+        check(
+            fs::read_to_string("backup.git/refs/heads/main")?.trim_end()
+                == fs::read_to_string("hold")?,
+        )?;
+        // Git has updated the receiver. Hold SSH completion until the VM
+        // loses power, before the publisher can start its readback.
+        File::create_new("delivered")?;
+        std::thread::sleep(Duration::from_secs(180));
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn verify_backup(result: &str) -> io::Result<()> {
+    check(git(&["-C", "backup.git", "rev-parse", "refs/heads/main"])?.trim_end() == result)?;
+    git(&["-C", "backup.git", "fsck", "--strict"])?;
+    Ok(())
 }
 
 fn listening_paths(table: &str) -> impl Iterator<Item = &str> {
@@ -218,12 +323,23 @@ fn integration() -> io::Result<()> {
     git(&["clone", "td-git@127.0.0.1:td.git", "checkout"])?;
     check(git(&["-C", "checkout", "rev-parse", "HEAD"])? == base)?;
     writeln!(io::stdout(), "TD-FORGE-CLONE")?;
-    fs::write("checkout/README", "candidate\n")?;
-    git(&["-C", "checkout", "commit", "-am", "candidate"])?;
+    backup()?;
     operator(&["set-builder", "low", "0", "1", "1"])?;
     operator(&["set-builder", "high", "0", "10", "1"])?;
     let _low = worker("low")?;
     let _high = worker("high")?;
+    for n in 1..=ROUNDS {
+        let previous = git(&["-C", "checkout", "rev-parse", "HEAD"])?;
+        landing(n, previous.trim())?;
+    }
+    verify(false)
+}
+
+fn landing(n: usize, base: &str) -> io::Result<()> {
+    writeln!(File::create("checkout/README")?, "round {n}")?;
+    git(&["-C", "checkout", "commit", "-am", "candidate"])?;
+    let tip = git(&["-C", "checkout", "rev-parse", "HEAD"])?;
+    let public = if n == 1 { "-" } else { base };
     wait(&["builder-status"], |s| s == "high 1 0\nlow 1 0\n")?;
     git(&[
         "-C",
@@ -248,10 +364,11 @@ fn integration() -> io::Result<()> {
         .split_ascii_whitespace();
     let ticket = row.nth(6).ok_or_else(invalid)?;
     let result = row.nth(1).ok_or_else(invalid)?;
-    writeln!(io::stdout(), "TD-FORGE-PREPARED")?;
+    check(tip.trim() == result)?;
     wait(&["candidate-status", ticket], |s| s.starts_with("pass 1 "))?;
     check(fs::read_to_string("worker")? == "high")?;
-    check(operator(&["queue"])?.starts_with(base.trim()))?;
+    fs::remove_file("worker")?;
+    check(operator(&["queue"])?.starts_with(base))?;
     check(
         !ssh("operator", &["land", ticket, result])
             .stdout(Stdio::null())
@@ -261,27 +378,74 @@ fn integration() -> io::Result<()> {
     )?;
     operator(&["candidate-diff", ticket])?;
     check(
-        !ssh("operator", &["publish-public", ticket, result, "-"])
+        !ssh("operator", &["publish-public", ticket, result, public])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()?
             .success(),
     )?;
-    check(operator(&["public-status"])? == "-\n")?;
+    let unchanged = operator(&["public-status"])?;
+    check(unchanged.split_ascii_whitespace().last() == Some(public))?;
     operator(&["approve", ticket, result, "1", EVIDENCE])?;
+    if n == ROUNDS {
+        fs::write("hold", result)?;
+    }
     operator(&["land", ticket, result])?;
-    check(operator(&["public-status"])? == "-\n")?;
-    operator(&["publish-public", ticket, result, "-"])?;
-    // Persist only the client's independent witness before the power cut.
-    fs::write("result", result)?;
-    for name in ["result", "agent", "known", "."] {
-        File::open(name)?.sync_all()?;
+    check(operator(&["public-status"])? == unchanged)?;
+    operator(&["publish-public", ticket, result, public])?;
+    check(operator(&["public-status"])?.trim().strip_prefix("sha1 ") == Some(result))?;
+    if n == 1 {
+        for name in ["primary", "backup"] {
+            operator(&["add-mirror", name, ticket, result, "-"])?;
+        }
     }
-    writeln!(io::stdout(), "TD-FORGE-LANDED")?;
-    for name in ["primary", "backup"] {
-        operator(&["add-mirror", name, ticket, result, "-"])?;
+    let current = |s: &str| {
+        s.split_ascii_whitespace().nth(1) == Some("current")
+            && s.split_ascii_whitespace().nth(3) == Some(result)
+    };
+    wait(&["mirror-status", "primary"], current)?;
+    if n == 1 {
+        wait(&["mirror-status", "backup"], |s| {
+            s.starts_with("backup retry 0 - ")
+        })?;
+        let diagnostic = fs::read_to_string("receiver-error")?;
+        if !diagnostic.contains("No space left on device") {
+            writeln!(
+                io::stderr(),
+                "forge-probe: expected exhausted object storage, got {diagnostic:?}"
+            )?;
+            return Err(invalid());
+        }
+        check(!Path::new("backup.git/refs/heads/main").try_exists()?)?;
+        fs::remove_file("pressure")?;
+        writeln!(io::stdout(), "TD-FORGE-ENOSPC")?;
     }
-    verify()
+    if n == ROUNDS {
+        wait(&["mirror-status", "backup"], |s| {
+            s.starts_with("backup sending ") && Path::new("delivered").exists()
+        })?;
+        // Persist only the independent Git receiver and client witnesses.
+        fs::write("result", result)?;
+        for name in [
+            "result",
+            "hold",
+            "agent",
+            "known",
+            "backup.git/refs/heads",
+            "backup.git/refs",
+            "backup.git",
+            ".",
+        ] {
+            File::open(name)?.sync_all()?;
+        }
+    } else {
+        wait(&["mirror-status", "backup"], current)?;
+    }
+    verify_backup(result)?;
+    writeln!(
+        io::stdout(),
+        "forge-probe: verified landing {n} of {ROUNDS}"
+    )
 }
 
 // A single handshake record with only the routing extension. The VM
@@ -408,7 +572,37 @@ fn web() -> io::Result<()> {
     writeln!(io::stdout(), "TD-FORGE-ORIGINS")
 }
 
-fn verify() -> io::Result<()> {
+fn witness(name: &str, data: &str, recovered: bool) -> io::Result<()> {
+    if recovered {
+        check(fs::read_to_string(name)? == data)
+    } else {
+        let mut file = File::create_new(name)?;
+        file.write_all(data.as_bytes())?;
+        file.sync_all()?;
+        File::open(".")?.sync_all()
+    }
+}
+
+fn contiguous(history: &str, expected: u64) -> bool {
+    let mut last = 0_u64;
+    for line in history.lines() {
+        let Some(next) = last.checked_add(1) else {
+            return false;
+        };
+        if line
+            .split_ascii_whitespace()
+            .next()
+            .and_then(|id| id.parse().ok())
+            != Some(next)
+        {
+            return false;
+        }
+        last = next;
+    }
+    last == expected
+}
+
+fn verify(recovered: bool) -> io::Result<()> {
     let result = fs::read_to_string("result")?;
     web()?;
     check(
@@ -420,20 +614,130 @@ fn verify() -> io::Result<()> {
     let queue = operator(&["queue"])?;
     check(queue.split_ascii_whitespace().next() == Some(&result))?;
     let log = operator(&["landing-log"])?;
-    let mut fields = log.split_ascii_whitespace();
+    check(log.lines().count() == ROUNDS)?;
+    witness("landings", &log, recovered)?;
+    let mut fields = log
+        .lines()
+        .next_back()
+        .ok_or_else(invalid)?
+        .split_ascii_whitespace();
     let generation = fields.next().ok_or_else(invalid)?;
-    check(fields.nth(6) == Some(&result))?;
+    let ticket = fields.next().ok_or_else(invalid)?;
+    let previous = fields.nth(4).ok_or_else(invalid)?;
+    check(fields.next() == Some(&result))?;
+    verify_backup(&result)?;
+    let status = operator(&["mirror-status", "backup"])?;
+    witness("sending", &status, recovered)?;
+    let mut fields = status.split_ascii_whitespace();
+    check(
+        fields.next() == Some("backup")
+            && fields.next() == Some("sending")
+            && fields.nth(1) == Some(previous)
+            && fields.next() == Some(generation)
+            && fields.next() == Some(ticket)
+            && fields.next() == Some(&result),
+    )?;
+    let attempt = fields.next().ok_or_else(invalid)?;
+    let held = attempt.parse::<u64>().map_err(|_| invalid())?;
+    if recovered {
+        fs::remove_file("hold")?;
+        operator(&["publish", "backup", ticket, &result, attempt])?;
+        let clone = temp_dir::TempDir::new_in(Path::new("."), "restored")?;
+        let path = clone.path().to_str().ok_or_else(invalid)?;
+        git(&["clone", "td-git@127.0.0.1:td.git", path])?;
+        check(git(&["-C", path, "rev-parse", "HEAD"])?.trim() == result)?;
+        git(&["-C", path, "fsck", "--strict"])?;
+    }
     for name in ["primary", "backup"] {
-        wait(&["mirror-status", name], |s| {
-            let mut fields = s.split_ascii_whitespace();
-            fields.next() == Some(name)
-                && fields.next() == Some("current")
-                && fields.next() == Some(generation)
-                && fields.next() == Some(&result)
-        })?;
+        let history = operator(&["mirror-log", name])?;
+        let last = if name == "backup" {
+            held.checked_add(u64::from(recovered)).ok_or_else(invalid)?
+        } else {
+            ROUNDS as u64
+        };
+        check(contiguous(&history, last))?;
+        let mut deliveries = history.lines().peekable();
+        if name == "backup" {
+            let mut first = log
+                .lines()
+                .next()
+                .ok_or_else(invalid)?
+                .split_ascii_whitespace();
+            let generation = first.next().ok_or_else(invalid)?;
+            let ticket = first.next().ok_or_else(invalid)?;
+            let mut retried = false;
+            while let Some(line) =
+                deliveries.next_if(|l| l.split_ascii_whitespace().nth(3) == Some("retry"))
+            {
+                let mut retry = line.split_ascii_whitespace();
+                check(
+                    retry.nth(1) == Some(generation)
+                        && retry.next() == Some(ticket)
+                        && retry.nth(1) == Some("-"),
+                )?;
+                retried = true;
+            }
+            check(retried)?;
+        }
+        for row in log.lines() {
+            let mut entry = row.split_ascii_whitespace();
+            let mut delivered = deliveries
+                .next()
+                .ok_or_else(invalid)?
+                .split_ascii_whitespace();
+            check(delivered.nth(1) == entry.next() && delivered.next() == entry.next())?;
+            let id = entry.nth(5).ok_or_else(invalid)?;
+            if name == "backup" && id == result {
+                check(delivered.next() == Some(if recovered { "uncertain" } else { "sending" }))?;
+                check(delivered.next() == Some("-"))?;
+                if !recovered {
+                    continue;
+                }
+                delivered = deliveries
+                    .next()
+                    .ok_or_else(invalid)?
+                    .split_ascii_whitespace();
+                check(
+                    delivered.nth(1) == Some(generation)
+                        && delivered.next() == Some(ticket)
+                        && delivered.next() == Some("observed"),
+                )?;
+            } else {
+                check(delivered.next() == Some("sent"))?;
+            }
+            check(delivered.next() == Some(id))?;
+        }
+        check(deliveries.next().is_none())?;
+        if name == "primary" || recovered {
+            let current = operator(&["mirror-status", name])?;
+            let mut fields = current.split_ascii_whitespace();
+            check(
+                fields.next() == Some(name)
+                    && fields.next() == Some("current")
+                    && fields.next() == Some(generation)
+                    && fields.next() == Some(&result)
+                    && fields.nth(3).and_then(|id| id.parse().ok()) == Some(last),
+            )?;
+        }
     }
     check(git(&["ls-remote", "td-git@127.0.0.1:td.git", "refs/heads/main"])?.starts_with(&result))?;
-    writeln!(io::stdout(), "TD-FORGE-CURRENT")
+    if recovered {
+        writeln!(io::stdout(), "TD-FORGE-RECONCILED")
+    } else {
+        writeln!(io::stdout(), "TD-FORGE-INTERRUPT")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn deliveries_cover_every_attempt_through_the_pinned_end() {
+    let history = "1 retry\n2 sent\n3 uncertain\n4 observed\n";
+    assert!(contiguous(history, 4));
+    assert!(!contiguous(history, 3));
+    assert!(!contiguous(history, 5));
+    assert!(!contiguous("2 sent\n3 uncertain\n4 observed\n", 4));
+    assert!(!contiguous("1 retry\n2 sent\n4 uncertain\n3 observed\n", 4));
+    assert!(!contiguous("1 retry\n2 sent\n2 uncertain\n4 observed\n", 4));
 }
 
 // This probe runs only inside the recipe's empty, offline root.
@@ -473,6 +777,7 @@ fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("check") => return verify_bundle(&args.next().ok_or_else(invalid)?),
+        Some("receive") => return receive(),
         Some("disabled") => return disabled(&args.next().ok_or_else(invalid)?),
         Some("gateway") => {
             let gateway = args.next().ok_or_else(invalid)?;
@@ -523,7 +828,7 @@ fn main() -> io::Result<()> {
     std::env::set_current_dir("/var/home/grace")?;
     if std::path::Path::new("result").try_exists()? {
         writeln!(io::stdout(), "TD-FORGE-RECOVERED")?;
-        verify()
+        verify(true)
     } else {
         integration()
     }

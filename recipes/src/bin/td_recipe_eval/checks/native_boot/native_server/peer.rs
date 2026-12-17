@@ -561,10 +561,10 @@ impl Peer {
         let timeout = super::super::boot_timeout();
         let basic = ["TD-PEER-LOGIN-OK", expected, "TD-PEER-STRANGER-REFUSED"];
         let [login, key, refusal] = basic;
-        let stage = if stable {
-            "TD-FORGE-RECOVERED"
+        let (stage, outcome) = if stable {
+            ("TD-FORGE-RECOVERED", "TD-FORGE-RECONCILED")
         } else {
-            "TD-FORGE-LANDED"
+            ("TD-FORGE-ENOSPC", "TD-FORGE-INTERRUPT")
         };
         let forge = [
             login,
@@ -572,7 +572,7 @@ impl Peer {
             refusal,
             stage,
             "TD-FORGE-ORIGINS",
-            "TD-FORGE-CURRENT",
+            outcome,
             "TD-FORGE-OK",
         ];
         let published = [

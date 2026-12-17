@@ -31,8 +31,34 @@ use td_recipe::{
 
 use super::native_console::error;
 
+// Only the disposable appliance has to pin itself before first boot.
+pub(super) fn stage_loopback_key(
+    admission: &Alloc,
+    seed: &Path,
+    private: &Path,
+    public: &Path,
+) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let dir = child(admission, seed, "@var/lib/td/ssh")?;
+    std::fs::DirBuilder::new()
+        .mode(0o711)
+        .create(&dir)
+        .and_then(|()| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711)))
+        .map_err(|e| error(admission, "stage private host directory", e))?;
+    for (source, name, mode) in [
+        (private, "ssh_host_ed25519_key", 0o600),
+        (public, "ssh_host_ed25519_key.pub", 0o644),
+    ] {
+        let dest = child(admission, &dir, name)?;
+        std::fs::copy(source, &dest)
+            .and_then(|_| std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode)))
+            .map_err(|e| error(admission, "stage test mirror host key", e))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
-    use super::server_image::{compose, Format, DEFAULT_DISK_GIB, FORGE};
+    use super::server_image::{compose, Disk, FORGE};
     use crate::checks::provisioned_account::ProvisionedAccount;
     let inputs = ImageInputs::build_for(runner, FORGE)?;
     let temp = TempDir::new_in(runner.scratch_dir(), "forge")
@@ -42,12 +68,16 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
     let identity = root_owned_identity(runner)?;
     let mut peer = peer::Peer::prepare(runner, root, "grace", None)?;
     let mut account = ProvisionedAccount::new(FORGE, "grace", &peer.public_key)?;
-    let local = || message(runner.admission, "local sha1");
+    let admission = runner.admission;
+    let keygen = child(admission, &output(runner, "td-ssh")?, "bin/td-ssh-keygen")?;
+    let private = child(admission, root, "host")?;
+    let public = child(admission, root, "host.pub")?;
+    let host = keypair(admission, &keygen, &private)?;
     account.enroll_forge(
         &peer.provision_forge(runner, root)?,
-        local(),
-        local(),
-        message(runner.admission, "local"),
+        message(admission, "local sha1"),
+        message(admission, "grace@127.0.0.1 backup.git"),
+        line(admission, format_args!("127.0.0.1 {}", host.trim_end()))?,
     )?;
     // The private network contains only the SSH peer. No CA is reachable.
     account.forge_web(
@@ -66,8 +96,10 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
         &inputs,
         &identity,
         &account,
-        DEFAULT_DISK_GIB << 30,
-        Format::Raw,
+        Disk::ForgeLoopback {
+            private: &private,
+            public: &public,
+        },
         root,
         &disk,
     )?;
@@ -283,7 +315,7 @@ fn published(
     inputs: &ImageInputs,
     identity: &super::RunVolume,
 ) -> Result<(), String> {
-    use super::server_image::{compose, Format, DEFAULT_DISK_GIB};
+    use super::server_image::{compose, Disk, Format, DEFAULT_DISK_GIB};
     use crate::checks::provisioned_account::ProvisionedAccount;
     let scratch = TempDir::new_in(parent, "published")
         .map_err(|e| error(runner.admission, "create published image fixture", e))?;
@@ -301,8 +333,10 @@ fn published(
         inputs,
         identity,
         &account,
-        DEFAULT_DISK_GIB << 30,
-        Format::Raw,
+        Disk::Published {
+            bytes: DEFAULT_DISK_GIB << 30,
+            format: Format::Raw,
+        },
         root,
         &disk,
     )?;

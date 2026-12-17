@@ -394,8 +394,10 @@ pub(crate) fn run(
             &inputs,
             &identity,
             account,
-            disk_bytes,
-            format,
+            Disk::Published {
+                bytes: disk_bytes,
+                format,
+            },
             &scratch.dir,
             &staged,
         )?,
@@ -527,18 +529,34 @@ pub(crate) fn compose_iso(
     Ok(id)
 }
 
+pub(super) enum Disk<'a> {
+    Published { bytes: u64, format: Format },
+    ForgeLoopback { private: &'a Path, public: &'a Path },
+}
+
 /// Write the image to `out`, which must not exist, returning the
 /// deployment id. `scratch` holds the volume until it is copied in.
-pub(crate) fn compose(
+pub(super) fn compose(
     admission: &Alloc,
     inputs: &ImageInputs,
     identity: &RunVolume,
     account: &ProvisionedAccount,
-    disk_bytes: u64,
-    format: Format,
+    disk: Disk<'_>,
     scratch: &Path,
     out: &Path,
 ) -> Result<String, String> {
+    let (disk_bytes, format, layout) = match disk {
+        Disk::Published { bytes, format } => (bytes, format, VolumeLayout::Basic),
+        Disk::ForgeLoopback { private, public } => (
+            DEFAULT_DISK_GIB * GIB,
+            Format::Raw,
+            VolumeLayout::ForgeLoopback {
+                admission,
+                private,
+                public,
+            },
+        ),
+    };
     if format == Format::Iso {
         return Err("a live medium is composed by compose_iso, not as a disk".into());
     }
@@ -552,7 +570,7 @@ pub(crate) fn compose(
         &inputs.mkfs,
         &inputs.btrfs,
         &volume,
-        VolumeLayout::Basic,
+        layout,
         false,
         identity,
         TestProbes::NONE,

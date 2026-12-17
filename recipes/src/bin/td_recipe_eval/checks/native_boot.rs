@@ -4503,6 +4503,11 @@ pub(crate) fn create_release_volume(
 }
 
 enum VolumeLayout<'a> {
+    ForgeLoopback {
+        admission: &'a Alloc,
+        private: &'a Path,
+        public: &'a Path,
+    },
     Desktop {
         keys: &'a Path,
         admission: &'a Alloc,
@@ -4608,7 +4613,9 @@ fn create_persistent_volume_layout(
     let deployment_id = crate::sha256::sha256_file(&manifest)
         .map_err(|e| format!("hash deployment manifest {}: {e}", manifest.display()))?;
     let copies: u64 = match layout {
-        VolumeLayout::Basic | VolumeLayout::Desktop { .. } => 1,
+        VolumeLayout::Basic | VolumeLayout::Desktop { .. } | VolumeLayout::ForgeLoopback { .. } => {
+            1
+        }
         // Initial/current/previous, repository, verified cache and download.
         VolumeLayout::Admin(_) => 6,
         VolumeLayout::Transactional => 3,
@@ -4663,12 +4670,22 @@ fn create_persistent_volume_layout(
     if let VolumeLayout::Desktop { keys, admission } = &layout {
         update::desktop::stage(admission, keys, &seed)?;
     }
+    if let VolumeLayout::ForgeLoopback {
+        admission,
+        private,
+        public,
+    } = &layout
+    {
+        native_server::stage_loopback_key(admission, &seed, private, public)?;
+    }
     let alternate_id = match layout {
         VolumeLayout::Admin(fixture) => {
             update::admin::stage(&fixture, &seed)?;
             deployment_id.clone()
         }
-        VolumeLayout::Desktop { .. } | VolumeLayout::Basic => deployment_id.clone(),
+        VolumeLayout::ForgeLoopback { .. } | VolumeLayout::Desktop { .. } | VolumeLayout::Basic => {
+            deployment_id.clone()
+        }
         VolumeLayout::Transactional => {
             let channel = seed.join(td_boot_protocol::VOLUME_CHANNEL_DIR);
             let candidate = channel.join(td_boot_protocol::CHANNEL_CANDIDATE);
