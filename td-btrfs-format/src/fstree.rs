@@ -201,6 +201,77 @@ impl FsTree {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum LinkError<'a> {
+    FutureGeneration,
+    BadSelfReference,
+    MissingEntry { parent: u64, name: &'a [u8] },
+    BadRoot,
+    DirectoryLinks(u32),
+    FileLinks { recorded: u32, actual: u32 },
+    DirectoryCount(u32),
+}
+
+impl FsTree {
+    /// Check both the directory index and the link count, including
+    /// the special self reference and unlinked orphan conventions.
+    pub fn check_links<'a>(
+        &self,
+        ino: u64,
+        rec: &'a InodeRec,
+        root_dir: u64,
+        generation: u64,
+        orphan: bool,
+        mut error: impl FnMut(LinkError<'a>),
+    ) -> Option<&'a Inode> {
+        let inode = rec.inode.as_ref()?;
+        let newest = generation.saturating_add(1);
+        if inode.generation > newest || inode.transid > newest {
+            error(LinkError::FutureGeneration);
+        }
+        let mut links = 0usize;
+        for (parent, index, name) in &rec.refs {
+            if ino == root_dir && *parent == root_dir {
+                if *index != 0 || name != b".." {
+                    error(LinkError::BadSelfReference);
+                }
+                continue;
+            }
+            links += 1;
+            let entry = self.inodes.get(parent).and_then(|dir| dir.index.get(index));
+            if !entry.is_some_and(|entry| {
+                entry.name == *name && entry.location == Key::new(ino, INODE_ITEM, 0)
+            }) {
+                error(LinkError::MissingEntry {
+                    parent: *parent,
+                    name,
+                });
+            }
+        }
+        let links = links as u32;
+        let directory = mode_kind(inode.mode) == FT_DIR;
+        let removed = inode.nlink == 0 && orphan;
+        if ino == root_dir {
+            if !directory || rec.refs.len() != 1 || links != 0 {
+                error(LinkError::BadRoot);
+            }
+        } else if directory {
+            if links != 1 && !(links == 0 && removed) {
+                error(LinkError::DirectoryLinks(links));
+            }
+        } else if links != inode.nlink {
+            error(LinkError::FileLinks {
+                recorded: inode.nlink,
+                actual: links,
+            });
+        }
+        if directory && inode.nlink != 1 && !removed {
+            error(LinkError::DirectoryCount(inode.nlink));
+        }
+        Some(inode)
+    }
+}
+
 /// The directory-entry type a mode implies.
 pub fn mode_kind(mode: u32) -> u8 {
     match mode & S_IFMT {
@@ -212,5 +283,76 @@ pub fn mode_kind(mode: u32) -> u8 {
         0o140000 => 6, // SOCK
         S_IFLNK => FT_SYMLINK,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_from_another_directory_is_not_the_roots_self_reference() {
+        let mut tree = FsTree::default();
+        let mut parent = InodeRec::default();
+        parent.index.insert(
+            2,
+            DirEntry {
+                location: Key::new(1, INODE_ITEM, 0),
+                kind: FT_DIR,
+                name: b"other".to_vec(),
+            },
+        );
+        tree.inodes.insert(9, parent);
+        let rec = InodeRec {
+            inode: Some(Inode {
+                mode: S_IFDIR,
+                nlink: 1,
+                ..Inode::default()
+            }),
+            refs: vec![(9, 2, b"other".to_vec())],
+            ..InodeRec::default()
+        };
+        let mut errors = Vec::new();
+        assert!(tree
+            .check_links(1, &rec, 1, 0, false, |e| errors.push(e))
+            .is_some());
+        assert_eq!(errors, [LinkError::BadRoot]);
+    }
+    #[test]
+    fn removed_directories_and_self_references_have_distinct_rules() {
+        let tree = FsTree::default();
+        let mut rec = InodeRec {
+            inode: Some(Inode {
+                mode: S_IFDIR,
+                transid: 5,
+                ..Inode::default()
+            }),
+            ..InodeRec::default()
+        };
+        let mut errors = Vec::new();
+        assert!(tree
+            .check_links(2, &rec, 1, 4, true, |e| errors.push(e))
+            .is_some());
+        assert!(errors.is_empty());
+        assert!(tree
+            .check_links(2, &rec, 1, 3, false, |e| errors.push(e))
+            .is_some());
+        assert_eq!(
+            errors,
+            [
+                LinkError::FutureGeneration,
+                LinkError::DirectoryLinks(0),
+                LinkError::DirectoryCount(0)
+            ]
+        );
+        rec.refs.push((1, 1, b"..".to_vec()));
+        let mut errors = Vec::new();
+        assert!(tree
+            .check_links(1, &rec, 1, 4, false, |e| errors.push(e))
+            .is_some());
+        assert_eq!(
+            errors,
+            [LinkError::BadSelfReference, LinkError::DirectoryCount(0)]
+        );
     }
 }

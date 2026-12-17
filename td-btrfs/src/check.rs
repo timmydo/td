@@ -15,7 +15,7 @@ use std::path::Path;
 
 use crate::crc32c;
 use crate::format::*;
-use crate::fstree::{mode_kind, FsTree, INODE_NODATASUM};
+use crate::fstree::{mode_kind, FsTree, LinkError, INODE_NODATASUM};
 use crate::read::{roots, ReadItem, Super, Visited, Visits, Volume, TREE_LOG};
 
 const FREE_SPACE_USING_BITMAPS: u32 = 1;
@@ -817,61 +817,43 @@ fn check_tree<'a>(
     let orphans: HashSet<u64> = tree.orphans.iter().copied().collect();
     let sector = u64::from(SECTORSIZE);
     for (ino, rec) in &tree.inodes {
-        let Some(inode) = &rec.inode else {
+        let Some(inode) = tree.check_links(
+            *ino,
+            rec,
+            root_dir,
+            generation,
+            orphans.contains(ino),
+            |issue| {
+                error(match issue {
+                    LinkError::FutureGeneration => {
+                        format!("inode {ino} is from a future generation")
+                    }
+                    LinkError::BadSelfReference => {
+                        format!("root directory {ino} has a bad self reference")
+                    }
+                    LinkError::MissingEntry { parent, name } => format!(
+                        "inode {ino}'s link {:?} in {parent} has no matching directory entry",
+                        String::from_utf8_lossy(name)
+                    ),
+                    LinkError::BadRoot => format!(
+                        "root directory {ino} is not a directory with only its self reference"
+                    ),
+                    LinkError::DirectoryLinks(links) => {
+                        format!("directory {ino} has {links} links")
+                    }
+                    LinkError::FileLinks { recorded, actual } => {
+                        format!("inode {ino} records {recorded} links, {actual} exist")
+                    }
+                    LinkError::DirectoryCount(count) => {
+                        format!("directory {ino} records {count} links")
+                    }
+                })
+            },
+        ) else {
             error(format!("inode {ino} has items but no inode item"));
             continue;
         };
-        let newest = generation.saturating_add(1);
-        if inode.generation > newest || inode.transid > newest {
-            error(format!("inode {ino} is from a future generation"));
-        }
         let kind = mode_kind(inode.mode);
-        // Each link must be a directory entry naming this inode.
-        for (parent, index, name) in &rec.refs {
-            if *ino == root_dir && *parent == root_dir {
-                if *index != 0 || name != b".." {
-                    error(format!("root directory {ino} has a bad self reference"));
-                }
-                continue;
-            }
-            let entry = tree.inodes.get(parent).and_then(|dir| dir.index.get(index));
-            match entry {
-                Some(entry)
-                    if entry.name == *name && entry.location == Key::new(*ino, INODE_ITEM, 0) => {}
-                _ => error(format!(
-                    "inode {ino}'s link {:?} in {parent} has no matching directory entry",
-                    String::from_utf8_lossy(name)
-                )),
-            }
-        }
-        let links = rec
-            .refs
-            .iter()
-            .filter(|(parent, _, _)| !(*ino == root_dir && *parent == root_dir))
-            .count() as u32;
-        if *ino == root_dir {
-            if kind != FT_DIR || rec.refs.len() != 1 {
-                error(format!(
-                    "root directory {ino} is not a directory with only its self reference"
-                ));
-            }
-        } else if kind == FT_DIR {
-            // A directory removed while open is an orphan with no link,
-            // which the kernel finishes deleting at the next mount.
-            let removed = links == 0 && inode.nlink == 0 && orphans.contains(ino);
-            if links != 1 && !removed {
-                error(format!("directory {ino} has {links} links"));
-            }
-        } else if links != inode.nlink {
-            error(format!(
-                "inode {ino} records {} links, {links} exist",
-                inode.nlink
-            ));
-        }
-        if kind == FT_DIR && inode.nlink != 1 && !(inode.nlink == 0 && orphans.contains(ino)) {
-            error(format!("directory {ino} records {} links", inode.nlink));
-        }
-        // Directory entries.
         let mut names = 0u64;
         let mut named = HashSet::new();
         for (index, entry) in &rec.index {
