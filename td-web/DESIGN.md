@@ -923,8 +923,9 @@ Each table beside `meta` has its share of the bounds, the shares and
 so a profile td-web wrote always opens again: `cookies`, 1,000 rows and
 768 KiB ("Cookies", "Kept between runs"), `history`, 1,000 rows and
 512 KiB ("History"), `indexed`, 128 rows and 1 MiB ("Storage"),
-and `bookmarks`, 1,000 rows and 252 KiB
-("Bookmarks"). A write to a table is one
+`bookmarks`, 1,000 rows and 252 KiB ("Bookmarks"), `search`, one
+row and 128 bytes ("Address search"), and `zoom`, one
+row and 3 KiB (§8, "Page zoom"). A write to a table is one
 td-kv commit, fitted to its share before it is made, its oldest rows
 let go first for cookies and history. Bookmarks and databases refuse
 a write that would require eviction.
@@ -1418,6 +1419,7 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | Key | Does |
 |---|---|
 | `F10` | open or dismiss the browser menu |
+| `Ctrl++` or `Ctrl+=`, `Ctrl+-`, `Ctrl+0` | zoom in, zoom out, reset zoom |
 | `Ctrl+L`, `F6` | focus the address row, its text selected |
 | `Enter` (address) | submit a search or visit the address, defaulting to `https://` |
 | `Ctrl+K` | start an explicit web search with `? ` |
@@ -1513,13 +1515,33 @@ pixels for the address field. Keyboard commands remain available at
 all widths.
 
 The browser menu offers tab actions, bookmarks and history, find,
-reader view, source and save through the same commands as the keys.
+reader view, source, save and zoom through the same commands as the keys.
 Close tab is disabled on the last tab. The shared td-ui controller
 places and scrolls the menu. Shortcuts give way to labels in a narrow
 window. The window reserves 4 KiB for the controller and its rows
 while open. Use the arrows or Tab and Shift+Tab, then Enter, or press
 a row. Escape, an outside press, focus loss, a resize or a change of
 document dismisses the menu. Input within it stays out of page scripts.
+
+**Page zoom.** Control with vertical wheel travel zooms in for up and
+out for down, one step per wheel frame. The browser menu and keyboard
+offer the same commands and a reset. A navigation takes a snapshot of
+zoom settings for its initial layout and scripts. Wait for it to finish
+before changing zoom. Pages start at 100% and move in
+steps of ten percentage points between 50% and 200%. The window shows
+the result in the status row. Reset remains available after a page
+runs out of resources. The toolbar and a standalone picture
+keep their usual size. The layout on screen keeps its own projection
+for paint and hit tests until the render thread publishes a replacement.
+
+The window remembers overrides by exact origin. A navigation uses the
+final origin after redirects. The `zoom` table's `sites` row holds up
+to 3,000 bytes of one-byte percentages followed by NUL-terminated
+origins, most recently changed first. Returning to 100% removes that
+origin. Oldest overrides fall off first. These settings are independent
+of history. A private window begins with no overrides, keeps changes
+in memory and discards them when private browsing ends. Pages without
+an origin share a separate in-memory setting for the current mode.
 
 **Address editing.** A click that focuses the address field selects
 its text on release. A click in the focused field places the caret
@@ -2032,7 +2054,7 @@ a time:
    admission ceiling, set to the sheets term the page has charged
    first, and dropped once the cascade is done: the styled document
    holds none and layout takes none. The environment is screen, the
-   viewport's width and height in CSS pixels, the window's scale as
+   viewport's width and height in CSS pixels, the page's scale as
    its resolution, light, and reduced motion, since nothing in td-web
    moves.
 4. **Cascade**: a `td_layout::StyledDocument`, parents before children
@@ -2061,6 +2083,7 @@ the flag at its first step and every 4,096 after (`WALK_INTERVAL`),
 since a deep nest of elements without geometry over many boxes makes
 that walk long.
 
+The page's scale is its window's scale times its zoom factor.
 The viewport, in CSS pixels, is the page pane less a cell's inset each
 side, divided by the scale, and never narrower than `MIN_WRAP_EMS` ems;
 a narrower pane shows the page's left and scrolls across it. The
@@ -3269,7 +3292,7 @@ density is its width over the `sizes` attribute's size (td-css's
 `conditions::source_size`, its parse charged to the pictures term and
 returned; 100vw when absent or refused), and `src` joins the set at 1x
 unless a candidate is 1x or has a width, as "update the source set"
-has it. Of those, the one chosen has the least density at least the window's scale,
+has it. Of those, the one chosen has the least density at least the page's scale,
 else the greatest, the first of equal densities: the spec's text, as
 Firefox has it, not Chrome's, which takes a lower density within a
 geometric-mean tolerance of the screen's; td does not take it. An

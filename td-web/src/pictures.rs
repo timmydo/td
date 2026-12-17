@@ -380,7 +380,7 @@ struct Repainted {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Look {
     color: [u8; 4],
-    scale: u8,
+    scale: f64,
     viewport: Option<(f32, f32)>,
 }
 
@@ -752,7 +752,7 @@ pub struct Pictures {
     repaint_at: Option<usize>,
     /// The width, height and scale the page is laid at, and when it was
     /// first seen: `PAGE_REPAINT_WORK` is given again for each.
-    sized: Option<((f64, f64, u8), u64)>,
+    sized: Option<((f64, f64, f64), u64)>,
     /// When the first painting again since the last settle came.
     batch_from: Option<u64>,
     /// One was refused for its room beside those come: none is posted
@@ -1626,7 +1626,7 @@ impl Pictures {
             Ok::<_, BudgetError>(Drawings {
                 tree: tree.try_clone()?,
                 each: td_alloc::BudgetVec::with_capacity(&self.term, count)?,
-                scale: f64::from(laid.want.scale.max(1)),
+                scale: laid.want.density(),
                 term: self.term.try_clone()?,
             })
         })();
@@ -1670,7 +1670,7 @@ impl Pictures {
             }
             entry.look = Some(Look {
                 color,
-                scale: laid.want.scale,
+                scale: laid.want.density(),
                 viewport,
             });
             let drawn = Drawn {
@@ -1942,7 +1942,7 @@ impl Pictures {
             return;
         }
         let want = with.laid.want;
-        let size = (want.width, want.height, want.scale);
+        let size = (want.width, want.height, want.density());
         if self.sized.is_none_or(|(was, _)| was != size) {
             self.sized = Some((size, now));
             #[cfg(not(test))]
@@ -2035,7 +2035,7 @@ impl Pictures {
         };
         let term = self.term.try_clone().ok()?;
         let inbox = self.inbox.try_clone().ok()?;
-        let scale = f64::from(laid.want.scale.max(1));
+        let scale = laid.want.density();
         let (width, height) = next.laid;
         // A drawing reads the very CSS size its look holds, not one its
         // device pixels round to.
@@ -2251,7 +2251,7 @@ impl Pictures {
         let want = laid.want;
         let resized = self
             .sized
-            .is_none_or(|(was, _)| was != (want.width, want.height, want.scale));
+            .is_none_or(|(was, _)| was != (want.width, want.height, want.density()));
         let refused = resized && self.agains.iter().any(|again| again.for_work);
         self.repaint_wanted =
             self.repaint_at.is_none() && !gone && (refused || self.repaint_next(laid).is_some());
@@ -2811,7 +2811,7 @@ fn laid_boxes(
 fn look_of(laid: &Laid, node: NodeId) -> Option<Look> {
     Some(Look {
         color: laid.color(node)?,
-        scale: laid.want.scale,
+        scale: laid.want.density(),
         viewport: laid.laid_size(node),
     })
 }
@@ -4121,7 +4121,7 @@ pub(crate) mod tests {
             };
             pictures.entries[0].look = Some(Look {
                 color: BLUE,
-                scale: 1,
+                scale: 1.0,
                 viewport: Some((4.0, 4.0)),
             });
             pictures.came = 1;
@@ -4166,7 +4166,7 @@ pub(crate) mod tests {
                     laid: (4, 4),
                     look: Some(Look {
                         color,
-                        scale,
+                        scale: f64::from(scale),
                         viewport,
                     }),
                     armed: true,
@@ -4189,7 +4189,7 @@ pub(crate) mod tests {
             };
             let blue = Look {
                 color: BLUE,
-                scale: 1,
+                scale: 1.0,
                 viewport: Some((4.0, 4.0)),
             };
             assert_eq!((pictures.entries[0].look, *now), (Some(blue), came));

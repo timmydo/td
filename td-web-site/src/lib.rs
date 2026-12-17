@@ -107,6 +107,7 @@ impl Document {
                 width: pane.width() as f64,
                 height: pane.height() as f64,
                 scale: 1,
+                zoom: Default::default(),
                 body: TextFamily::Sans,
                 styles: true,
                 pictures: 0,
@@ -185,6 +186,7 @@ impl Site {
         if !(1..=32).contains(&slots)
             || per_document == 0
             || pane.scale != 1
+            || pane.zoom != Default::default()
             || pane.inset != 0
             || pane.rect.x != 0
             || pane.rect.y != 0

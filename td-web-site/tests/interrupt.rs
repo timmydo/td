@@ -121,6 +121,7 @@ impl Shared<'_> {
             },
             inset: 0,
             scale: 1,
+            zoom: Default::default(),
             line: 16,
         };
         let mut site = Site::new(b, 2, 56 << 20, pane).map_err(|_| io::ErrorKind::OutOfMemory)?;

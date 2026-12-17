@@ -2014,6 +2014,7 @@ pub(crate) mod tests {
             width: 600.0,
             height: 400.0,
             scale: 1,
+            zoom: Default::default(),
             body: TextFamily::Sans,
             styles: true,
             pictures: 0,

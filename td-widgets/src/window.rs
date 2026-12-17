@@ -385,6 +385,17 @@ pub trait Handler {
     /// An input, with the clipboard to copy to or paste from while it
     /// is handled.
     fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow;
+
+    /// A wheel frame delivered while Control is held. Scroll as usual
+    /// unless the handler has a separate gesture for it.
+    fn control_wheel(
+        &mut self,
+        rows: isize,
+        columns: isize,
+        clipboard: &mut dyn Clipboard,
+    ) -> Flow {
+        self.input(Input::Wheel { rows, columns }, clipboard)
+    }
     /// Each turn, with monotonic milliseconds since the loop began: read
     /// what arrived elsewhere, run timers.
     fn poll(&mut self, now: u64) -> Flow;

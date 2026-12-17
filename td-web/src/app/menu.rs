@@ -41,6 +41,7 @@ enum Command {
     Pin,
     Duplicate,
     Search,
+    Zoom(zoom::Step),
 }
 
 pub(super) struct Menu {
@@ -118,6 +119,24 @@ impl App {
             ),
             row("Save page", "Ctrl+S", url, Command::Save),
             row("Close tab", "Ctrl+W", self.tabs.len() > 1, Command::Close),
+            row(
+                "Zoom in",
+                "Ctrl++",
+                page && self.loading.is_none() && self.zoom_level().percent() < 200,
+                Command::Zoom(zoom::Step::In),
+            ),
+            row(
+                "Zoom out",
+                "Ctrl+-",
+                page && self.loading.is_none() && self.zoom_level().percent() > 50,
+                Command::Zoom(zoom::Step::Out),
+            ),
+            row(
+                "Reset zoom",
+                "Ctrl+0",
+                self.loading.is_none() && self.can_reset_zoom(),
+                Command::Zoom(zoom::Step::Reset),
+            ),
             row(self.provider.label(), "", true, Command::Provider),
             row("Downloads", "Ctrl+J", true, Command::Downloads),
             row(
@@ -413,6 +432,7 @@ impl App {
             Command::Search => self.search_tabs(),
             Command::Pin => self.toggle_pin(),
             Command::Duplicate => self.duplicate_tab(),
+            Command::Zoom(step) => self.zoom(step),
         }
     }
 }

@@ -90,10 +90,17 @@ pub const SEARCH: Table = Table {
     bytes: 128,
 };
 
+/// Recently changed page magnifications by origin.
+pub const ZOOM: Table = Table {
+    name: "zoom",
+    rows: 1,
+    bytes: 3 << 10,
+};
+
 /// Every table but `meta`, whose shares fit `BUDGET` and `MAX_ROWS` with
 /// `meta`'s two entries beside them.
 #[cfg(test)]
-const TABLES: &[&Table] = &[&COOKIES, &HISTORY, &BOOKMARKS, &DATABASES, &SEARCH];
+const TABLES: &[&Table] = &[&COOKIES, &HISTORY, &BOOKMARKS, &DATABASES, &SEARCH, &ZOOM];
 
 /// Why the profile is not kept this run: td-web runs on, keeping
 /// nothing between runs.

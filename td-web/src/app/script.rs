@@ -715,7 +715,6 @@ impl App {
     }
 
     fn publish(&mut self, page: Page, action: &Action, background: bool) -> bool {
-        let pane = self.pane();
         let focused = self.focused().filter(|_| background);
         let Some(old) = self.current.doc.page_mut() else {
             self.renderer.let_go(Dropped::Page(page));
@@ -772,6 +771,7 @@ impl App {
         }
         self.current.find_refused = false;
         self.gesture.cancel();
+        let pane = self.pane();
         let view = &mut self.current.view;
         let old_scroll = (view.x, view.y);
         view.focus = None;

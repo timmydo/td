@@ -15,6 +15,7 @@ pub(crate) const WANT: Want = Want {
     width: 400.0,
     height: 300.0,
     scale: 1,
+    zoom: td_layout::viewport::Zoom::NORMAL,
     body: TextFamily::Sans,
     styles: true,
     pictures: 0,

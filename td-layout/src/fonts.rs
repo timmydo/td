@@ -1,5 +1,6 @@
 //! CSS font selection and measurement for page layout.
 use crate::inline::{FontLine, FontMetrics, UNIT};
+use crate::viewport::Zoom;
 use core::borrow::BorrowMut;
 use td_css::values::{ComputedValue, Family, Property};
 use td_css::ComputedStyle;
@@ -64,6 +65,10 @@ pub fn named(name: &str) -> Option<TextFamily> {
 /// of 600, italic for italic and oblique, and its computed pixels times
 /// the scale, rounded to a device pixel within the prose size bounds.
 pub fn font(style: &ComputedStyle, body: TextFamily, scale: Scale) -> Font {
+    font_at(style, body, scale, Zoom::NORMAL)
+}
+
+fn font_at(style: &ComputedStyle, body: TextFamily, scale: Scale, zoom: Zoom) -> Font {
     let bold =
         matches!(style.get(Property::FontWeight), Some(ComputedValue::Weight(w)) if *w >= 600);
     let italic = matches!(
@@ -79,13 +84,16 @@ pub fn font(style: &ComputedStyle, body: TextFamily, scale: Scale) -> Font {
     Font {
         family: family(style, body),
         style: style_of,
-        size: size(style.font_size(), scale),
+        size: device_size(style.font_size() * zoom.density(scale.value() as i64)),
     }
 }
 
 /// CSS pixels times the scale, rounded, clamped to the prose size bounds.
 pub fn size(pixels: f64, scale: Scale) -> Size {
-    let device = pixels * scale.value() as f64;
+    device_size(pixels * scale.value() as f64)
+}
+
+fn device_size(device: f64) -> Size {
     let rounded = if device.is_finite() && device > 0.0 {
         td_math::f64::round(device).min(u32::MAX as f64) as u32
     } else {
@@ -98,6 +106,7 @@ pub fn size(pixels: f64, scale: Scale) -> Size {
 pub struct Measure<M = Metrics> {
     metrics: M,
     body: TextFamily,
+    zoom: Zoom,
     /// Recently asked styles by address, and their fonts. Cleared by
     /// `forget` before each layout, which names other styles.
     remembered: [(usize, Option<(Scale, Font)>); REMEMBERED],
@@ -120,12 +129,20 @@ impl<M: BorrowMut<Metrics>> Measure<M> {
         Self {
             metrics,
             body,
+            zoom: Zoom::NORMAL,
             remembered: [(0, None); REMEMBERED],
         }
     }
 
     pub fn scale(&self) -> Scale {
         self.metrics.borrow().scale()
+    }
+
+    pub fn set_zoom(&mut self, zoom: Zoom) {
+        if self.zoom != zoom {
+            self.forget();
+            self.zoom = zoom;
+        }
     }
 
     pub fn body(&self) -> TextFamily {
@@ -152,7 +169,7 @@ impl<M: BorrowMut<Metrics>> Measure<M> {
                 return *font;
             }
         }
-        let found = font(style, self.body, scale);
+        let found = font_at(style, self.body, scale, self.zoom);
         if let Some(entry) = self.remembered.get_mut(slot) {
             *entry = (address, Some((scale, found)));
         }
@@ -165,7 +182,7 @@ impl<M: BorrowMut<Metrics>> Measure<M> {
             self.metrics
                 .borrow_mut()
                 .advance_at(font.size, font.family, font.style, scalar);
-        css(device, self.metrics.borrow().scale())
+        css_at(device, self.scale(), self.zoom)
     }
 
     /// How far ink of `font` reaches past its line box, in device pixels.
@@ -195,8 +212,12 @@ pub fn glyph_ink<M: BorrowMut<Metrics>>(
 
 /// Device units of 1/64 px at `scale` as 1/64 CSS px, rounded.
 pub fn css(device: u32, scale: Scale) -> u32 {
-    let scale = scale.value() as u64;
-    ((u64::from(device) + scale / 2) / scale) as u32
+    css_at(device, scale, Zoom::NORMAL)
+}
+
+fn css_at(device: u32, scale: Scale, zoom: Zoom) -> u32 {
+    let density = scale.value() as u64 * u64::from(zoom.percent());
+    u32::try_from((u64::from(device) * 100 + density / 2) / density).unwrap_or(u32::MAX)
 }
 
 impl<M: BorrowMut<Metrics>> FontMetrics for Measure<M> {
@@ -210,8 +231,8 @@ impl<M: BorrowMut<Metrics>> FontMetrics for Measure<M> {
         let line = self.metrics.borrow().line_at(font.size);
         let scale = self.metrics.borrow().scale();
         FontLine {
-            height: css(line.height.saturating_mul(UNIT), scale),
-            baseline: css(line.baseline.saturating_mul(UNIT), scale),
+            height: css_at(line.height.saturating_mul(UNIT), scale, self.zoom),
+            baseline: css_at(line.baseline.saturating_mul(UNIT), scale, self.zoom),
         }
     }
 }

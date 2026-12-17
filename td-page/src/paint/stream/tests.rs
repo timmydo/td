@@ -283,6 +283,7 @@ fn scrolled_paint_replays_in_original_order() {
         x: 0,
         y: 16,
         scale: 1,
+        zoom: Default::default(),
         fixed: (0, 0),
     };
     let mut encoder = Encoder::new(&mut storage, req.ticket).unwrap();

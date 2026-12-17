@@ -147,7 +147,7 @@ impl View {
         };
         self.scroll_to(pane, line.y, line.height);
         if let Some(x) = x {
-            let s = pane.scale.max(1) as f64;
+            let s = pane.density();
             let x = math::round(x * s) as i64;
             let margin = pane.line;
             if x < self.x {
@@ -162,7 +162,7 @@ impl View {
     /// Scrolls a box of the layout into the pane, down and across, its
     /// top and its left first where it is taller or wider.
     pub fn show_box(&mut self, laid: &Laid, pane: &Pane, b: td_layout::block::Rect) {
-        let s = pane.scale.max(1) as f64;
+        let s = pane.density();
         let top = math::floor(b.y * s) as i64;
         let bottom = math::ceil((b.y + b.height) * s) as i64;
         if bottom - top > pane.height() {
@@ -181,7 +181,7 @@ impl View {
     }
 
     fn scroll_to(&mut self, pane: &Pane, y: f64, height: f64) {
-        let s = pane.scale.max(1) as f64;
+        let s = pane.density();
         let top = math::floor(y * s) as i64;
         let bottom = math::ceil((y + height) * s) as i64;
         if top < self.y {
@@ -249,7 +249,7 @@ impl View {
     pub fn restore(&mut self, laid: &Laid, pane: &Pane, anchor: Anchor) {
         let at = text::line_of(laid, anchor.place);
         if let Some(line) = laid.lines().get(at) {
-            self.y = math::round((line.y + anchor.dy) * pane.scale as f64) as i64;
+            self.y = math::round((line.y + anchor.dy) * pane.density()) as i64;
         }
         self.clamp(laid, pane);
     }
@@ -273,7 +273,7 @@ impl View {
     /// A point of the window as the page's CSS px.
     pub fn point(&self, pane: &Pane, x: i64, y: i64) -> (f64, f64) {
         let frame = self.frame(pane);
-        let s = pane.scale.max(1) as f64;
+        let s = pane.density();
         ((x - frame.x) as f64 / s, (y - frame.y) as f64 / s)
     }
 
@@ -688,6 +688,7 @@ mod tests {
             },
             inset: 8,
             scale: 1,
+            zoom: Default::default(),
             line: 22,
         }
     }

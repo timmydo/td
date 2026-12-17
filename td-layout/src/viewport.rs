@@ -7,6 +7,34 @@ fn bounded(value: i128) -> i64 {
     value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
+/// Page magnification, independent of the window's integer surface scale.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Zoom(u8);
+
+impl Default for Zoom {
+    fn default() -> Self {
+        Self::NORMAL
+    }
+}
+
+impl Zoom {
+    pub const NORMAL: Self = Self(100);
+
+    pub fn new(percent: u8) -> Option<Self> {
+        (50..=200).contains(&percent).then_some(Self(percent))
+    }
+
+    pub fn percent(self) -> u8 {
+        self.0
+    }
+
+    /// Multiply before dividing so exact comparisons against a parsed
+    /// CSS resolution make the same rounding decision.
+    pub fn density(self, scale: i64) -> f64 {
+        (scale as f64 * f64::from(self.0)) / 100.0
+    }
+}
+
 /// The page's pane in the window: its rectangle, the inset each side and
 /// the scale.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -14,11 +42,15 @@ pub struct Pane {
     pub rect: Rect,
     pub inset: i64,
     pub scale: i64,
+    pub zoom: Zoom,
     /// A body line, in device pixels: what `Up` and `Down` scroll.
     pub line: i64,
 }
 
 impl Pane {
+    pub fn density(&self) -> f64 {
+        self.zoom.density(self.scale.max(1))
+    }
     /// Project the page origin after scrolling, in device pixels.
     pub fn frame(&self, scroll_x: i64, scroll_y: i64) -> Frame {
         let origin = bounded(i128::from(self.rect.x) + i128::from(self.inset));
@@ -27,12 +59,13 @@ impl Pane {
             x: bounded(i128::from(origin) - i128::from(scroll_x)),
             y: self.rect.y.saturating_sub(scroll_y),
             scale: self.scale,
+            zoom: self.zoom,
             fixed: (origin, self.rect.y),
         }
     }
     /// Furthest horizontal and vertical scroll offsets in device pixels.
     pub fn scroll_limits(&self, overflow: crate::block::Rect, layout_height: f64) -> (i64, i64) {
-        let scale = self.scale as f64;
+        let scale = self.density();
         let right = (overflow.x + overflow.width).max(0.0);
         let bottom = (overflow.y + overflow.height).max(layout_height).max(0.0);
         let width = td_math::f64::ceil(right * scale) as i64;
@@ -45,7 +78,7 @@ impl Pane {
 
     /// Visible vertical interval in page CSS pixels at a device scroll offset.
     pub fn visible_y(&self, scroll_y: i64) -> (f64, f64) {
-        let scale = self.scale.max(1) as f64;
+        let scale = self.density();
         let bottom = i128::from(scroll_y) + i128::from(self.height());
         (scroll_y as f64 / scale, bottom as f64 / scale)
     }
@@ -93,10 +126,19 @@ pub struct Frame {
     pub x: i64,
     pub y: i64,
     pub scale: i64,
+    pub zoom: Zoom,
     pub fixed: (i64, i64),
 }
 
 impl Frame {
+    pub fn density(&self) -> f64 {
+        self.zoom.density(self.scale.max(1))
+    }
+    /// A one-CSS-pixel stroke, always visible.
+    pub fn stroke(&self) -> u32 {
+        (td_math::f64::round(self.density()) as u32).max(1)
+    }
+
     /// The frame a fixed box is drawn in: the page unscrolled.
     pub fn pinned(&self) -> Self {
         Self {
@@ -108,7 +150,7 @@ impl Frame {
     /// The scroll in CSS px: what a point on the page less a point on a
     /// fixed box is.
     pub fn scroll(&self) -> (f64, f64) {
-        let s = self.scale.max(1) as f64;
+        let s = self.density();
         (
             self.fixed.0.saturating_sub(self.x) as f64 / s,
             self.fixed.1.saturating_sub(self.y) as f64 / s,
@@ -116,11 +158,11 @@ impl Frame {
     }
     pub fn x(&self, css: f64) -> i64 {
         self.x
-            .saturating_add(td_math::f64::round(css * self.scale as f64) as i64)
+            .saturating_add(td_math::f64::round(css * self.zoom.density(self.scale)) as i64)
     }
     pub fn y(&self, css: f64) -> i64 {
         self.y
-            .saturating_add(td_math::f64::round(css * self.scale as f64) as i64)
+            .saturating_add(td_math::f64::round(css * self.zoom.density(self.scale)) as i64)
     }
     /// Project both edges before computing the device width and height.
     pub fn rect(&self, x: f64, y: f64, width: f64, height: f64) -> Option<Rect> {
@@ -185,6 +227,7 @@ mod tests {
             },
             inset: 4,
             scale: 2,
+            zoom: Zoom::NORMAL,
             line: 12,
         };
         let overflow = crate::block::Rect {
@@ -212,6 +255,7 @@ mod tests {
             },
             inset: 5,
             scale: 2,
+            zoom: Zoom::NORMAL,
             line: 20,
         };
         let frame = pane.frame(10, 8);

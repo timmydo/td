@@ -78,6 +78,7 @@ mod script;
 mod script_sites;
 mod search;
 mod tab_tools;
+mod zoom;
 
 const MAX_ADDRESS: usize = 4096;
 const MAX_QUERY: usize = td_page::search::MAX_QUERY;
@@ -1098,6 +1099,8 @@ pub struct App {
     /// The window's own prose metrics, for its body line.
     metrics: Metrics,
     serif: bool,
+    zooms: zoom::Sites,
+    zooms_aside: zoom::Sites,
     gesture: Pointer<Target>,
     clock: Clock,
     scratch: Scratch,
@@ -1157,7 +1160,7 @@ fn arrive(
     renderer: &Renderer,
     url: Url,
     fragment: Option<String>,
-    want: Want,
+    layout_for: impl FnOnce(&Url) -> Want,
     stopped: &Arc<AtomicBool>,
     told: &Told,
 ) -> Option<Arrival> {
@@ -1165,6 +1168,7 @@ fn arrive(
     // made into its page with no fetch, in UTF-8, as its label says,
     // under the status its page was answered with.
     if let Some((body, status)) = sheets.held.take() {
+        let want = layout_for(&url);
         let reading = (Some("text/html; charset=utf-8"), None, sheets.source, None);
         let budget = renderer.budget();
         return match renderer
@@ -1197,6 +1201,7 @@ fn arrive(
     ) {
         Ok(mut loaded) => {
             let came = Instant::now();
+            let want = layout_for(&loaded.url);
             let fragment = loaded.fragment.or(if loaded.inherit_fragment {
                 fragment
             } else {
@@ -1283,6 +1288,7 @@ fn arrive(
         Err(_) if gone() => None,
         Err(why) => {
             // A source's tab whose fetch failed is a source's still.
+            let want = layout_for(&url);
             let mut doc = renderer.error(Some(url), &why, want);
             doc.source = sheets.source;
             Some((doc, fragment))
@@ -1587,6 +1593,8 @@ impl App {
             show_keys: false,
             metrics,
             serif: false,
+            zooms: zoom::Sites::default(),
+            zooms_aside: zoom::Sites::default(),
             gesture: Pointer::new(MULTI_CLICK_MS),
             clock: Clock::new(),
             scratch,
@@ -1623,6 +1631,7 @@ impl App {
             },
             Err(unkept) => Err(unkept),
         };
+        self.load_zoom();
         if let Err(unkept) = self.profile {
             self.message = Some(Cow::Borrowed(unkept.notice()));
         }
@@ -1662,31 +1671,20 @@ impl App {
         }
     }
 
-    fn inset(&self) -> i64 {
-        CELL_WIDTH as i64 * self.scale()
-    }
-
-    /// The pane a layout made at `scale` is shown in.
-    fn pane_at(&self, scale: u8) -> Pane {
-        let scale = i64::from(scale.max(1));
+    /// Keep the projection of the displayed layout until a replacement
+    /// arrives, even when another zoom level is already requested.
+    fn pane(&self) -> Pane {
+        let (scale, zoom) = self.current.laid().map_or_else(
+            || (self.scale(), self.zoom_level()),
+            |laid| (i64::from(laid.want.scale.max(1)), laid.want.zoom),
+        );
         Pane {
             rect: self.page_rect(),
-            inset: CELL_WIDTH as i64 * scale,
+            inset: (CELL_WIDTH as f64 * zoom.density(scale)).round() as i64,
             scale,
-            line: i64::from(self.metrics.line().height.max(1)),
+            zoom,
+            line: (f64::from(self.metrics.line().height.max(1)) * zoom.density(1)).round() as i64,
         }
-    }
-
-    /// The pane the shown layout is in.
-    fn pane(&self) -> Pane {
-        let scale = self
-            .current
-            .laid()
-            .map_or(self.surface.scale.value(), |laid| {
-                usize::from(laid.want.scale)
-            });
-        let scale = u8::try_from(scale).unwrap_or(1);
-        self.pane_at(scale)
     }
 
     fn body(&self) -> TextFamily {
@@ -1700,17 +1698,36 @@ impl App {
     /// What a page is laid for now: the pane less a cell's inset each
     /// side, never narrower than `MIN_WRAP_EMS` ems, in CSS px.
     fn want(&self) -> Want {
-        let scale = self.scale().max(1);
-        let width = i64::from(self.page_rect().width) - 2 * self.inset();
-        let least = MIN_WRAP_EMS * i64::from(td_ui::prose::SIZE);
-        let height = i64::from(self.page_rect().height);
         Want {
-            width: ((width / scale).max(least)) as f64,
-            height: ((height / scale).max(1)) as f64,
-            scale: u8::try_from(self.surface.scale.value()).unwrap_or(1),
-            body: self.body(),
             styles: self.current.styles,
             pictures: self.current.pictures.as_ref().map_or(0, Pictures::settled),
+            ..Self::page_size(
+                self.page_rect(),
+                self.surface.scale,
+                self.body(),
+                self.zoom_level(),
+            )
+        }
+    }
+
+    fn page_size(
+        rect: Rect,
+        scale: Scale,
+        body: TextFamily,
+        zoom: td_layout::viewport::Zoom,
+    ) -> Want {
+        let percent = scale.value() as i64 * i64::from(zoom.percent());
+        let inset = (CELL_WIDTH as i64 * percent + 50) / 100;
+        let width = i64::from(rect.width) - 2 * inset;
+        let least = MIN_WRAP_EMS * i64::from(td_ui::prose::SIZE);
+        Want {
+            width: (width * 100 / percent).max(least) as f64,
+            height: (i64::from(rect.height) * 100 / percent).max(1) as f64,
+            zoom,
+            scale: u8::try_from(scale.value()).unwrap_or(1),
+            body,
+            styles: true,
+            pictures: 0,
         }
     }
 
@@ -2511,7 +2528,7 @@ impl App {
                 // A fixed box's line is shown however the page is
                 // scrolled: the page is not scrolled to it.
                 if let Some(line) = laid.lines().get(at).filter(|l| !text::pinned(laid, l)) {
-                    current.view.y = (line.y * pane.scale as f64).floor() as i64;
+                    current.view.y = (line.y * pane.density()).floor() as i64;
                 }
                 current.view.clamp(laid, &pane);
                 true
@@ -2664,13 +2681,11 @@ impl App {
         };
         let stopped = Arc::new(AtomicBool::new(false));
         let told = Arc::clone(&stopped);
-        // A navigation is laid out with the page's own styles, before
-        // any of its pictures has come.
-        let want = Want {
-            styles: true,
-            pictures: 0,
-            ..self.want()
-        };
+        // Choose zoom only once the final origin is known, before a
+        // redirected page can measure its viewport during script startup.
+        let zooms = self.zooms;
+        let (rect, scale, body) = (self.page_rect(), self.surface.scale, self.body());
+        let layout_for = move |url: &Url| Self::page_size(rect, scale, body, zooms.get(Some(url)));
         self.workers.fetch_add(1, Ordering::SeqCst);
         let worker = Worker(Arc::clone(&self.workers));
         let spawned = subresource::fetch_thread(budget, "td-web fetch").spawn(move || {
@@ -2681,7 +2696,7 @@ impl App {
                 &renderer,
                 target,
                 named,
-                want,
+                layout_for,
                 &told,
                 &channels,
             );
@@ -2999,8 +3014,7 @@ impl App {
             return;
         }
         let want = self.want();
-        let environment =
-            td_page::sheets::environment(want.width, want.height, u32::from(want.scale));
+        let environment = want.environment();
         // Background pictures only where the page's styles name a URL.
         let access = if let Some(script) = &self.current.doc.script {
             if page.tree.pictures().is_empty() {
@@ -3065,8 +3079,7 @@ impl App {
         let Some(want) = self.current.laid().map(|laid| laid.want) else {
             return;
         };
-        let environment =
-            td_page::sheets::environment(want.width, want.height, u32::from(want.scale));
+        let environment = want.environment();
         let (Some(page), Some(pictures)) =
             (self.current.doc.page(), self.current.pictures.as_mut())
         else {
@@ -4025,8 +4038,7 @@ impl App {
         // to the layout shown, evaluates no `sizes`.
         #[cfg(test)]
         tests::SETS.with(|sets| sets.set(sets.get() + 1));
-        let environment =
-            td_page::sheets::environment(want.width, want.height, u32::from(want.scale));
+        let environment = want.environment();
         let pictures = self
             .current
             .pictures
@@ -4474,7 +4486,7 @@ impl App {
         let Some(laid) = self.current.laid().and_then(|laid| laid.try_clone().ok()) else {
             return;
         };
-        let dx = columns.saturating_mul(CELL_WIDTH as i64 * pane.scale);
+        let dx = columns.saturating_mul(pane.inset);
         self.current.view.scroll(&laid, &pane, 0, dx);
     }
 
@@ -6149,6 +6161,11 @@ impl App {
         if let Some(job) = &mut self.saving {
             job.visible = false;
         }
+        if self.private {
+            self.zooms_aside = std::mem::take(&mut self.zooms);
+        } else {
+            self.zooms = std::mem::take(&mut self.zooms_aside);
+        }
         // Nothing of the mode left crosses into the other: the navigation
         // out is stopped and its answer dropped, the page shown let go with
         // its pictures still to come, its held entry and form body, and the
@@ -6235,6 +6252,9 @@ impl App {
             "C-j" => return self.open_downloads(),
             "C-k" => return self.start_search(),
             "F10" => return self.open_menu(),
+            "C-+" | "C-=" => return self.zoom(zoom::Step::In),
+            "C--" => return self.zoom(zoom::Step::Out),
+            "C-0" => return self.zoom(zoom::Step::Reset),
             "C-r" | "F5" => return self.reload(),
             "M-Left" => return self.step(Motion::Back),
             "M-Right" => return self.step(Motion::Forward),
@@ -6784,6 +6804,10 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("Ctrl+K", "search the web"),
     ("Ctrl+J", "downloads"),
     ("Ctrl+I", "site information and storage"),
+    (
+        "Ctrl++, Ctrl+-, Ctrl+0",
+        "zoom in, out or reset, or Ctrl+wheel to zoom",
+    ),
     ("Alt+Left, Alt+Right", "back, forward"),
     ("Ctrl+R, F5", "reload"),
     (
@@ -6844,6 +6868,28 @@ impl Handler for App {
 
     fn title(&self) -> &str {
         &self.title
+    }
+
+    fn control_wheel(
+        &mut self,
+        rows: isize,
+        columns: isize,
+        clipboard: &mut dyn Clipboard,
+    ) -> Flow {
+        if rows == 0 || self.menu.is_some() || self.switcher.is_some() || self.prompted() {
+            return self.input(Input::Wheel { rows, columns }, clipboard);
+        }
+        // This synthetic shortcut does not release a physical key.
+        let held = self.menu_key;
+        let flow = self.input(
+            Input::Key {
+                chord: if rows < 0 { "C-+" } else { "C--" },
+                repeat: false,
+            },
+            clipboard,
+        );
+        self.menu_key = held;
+        flow
     }
 
     fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow {
@@ -7554,6 +7600,7 @@ mod tests {
     mod sockets;
     mod storage;
     mod tab_tools;
+    mod zoom;
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
 
@@ -10672,7 +10719,7 @@ mod tests {
             &renderer,
             late,
             None,
-            app.want(),
+            |_| app.want(),
             &stopped,
             &told,
         );
@@ -11085,7 +11132,7 @@ mod tests {
         typed(&mut app, "example.org");
         let link = point(&app, 0, 0);
         let page = app.page_rect();
-        app.motion(Some((page.x + app.inset() - 1, link.1)));
+        app.motion(Some((page.x + app.pane().inset - 1, link.1)));
         assert_eq!(app.hover, None, "the inset");
         app.motion(Some(link));
         assert_eq!(app.hover, Some(0));
@@ -12364,7 +12411,7 @@ mod tests {
         let frame = app.current.view.frame(&pane);
         let line = &laid(app).lines()[line];
         let left = text::horizontal(line).0;
-        let scale = pane.scale as f64;
+        let scale = pane.density();
         let x = (left + (CELL_WIDTH * glyph) as f64) * scale;
         (
             frame.x + x as i64 + 1,
@@ -12384,7 +12431,7 @@ mod tests {
             .map(|r| (r.x, r.y))
             .or_else(|| laid.control_box(node).map(|b| (b.x, b.y)))
             .unwrap();
-        let scale = pane.scale as f64;
+        let scale = pane.density();
         (
             frame.x + ((x + 2.0) * scale) as i64,
             frame.y + ((y + 2.0) * scale) as i64,
@@ -14658,7 +14705,7 @@ mod tests {
         let pane = app.pane();
         let frame = app.current.view.frame(&pane);
         let line = &laid(&app).lines()[0];
-        let scale = pane.scale as f64;
+        let scale = pane.density();
         let x = (text::horizontal(line).0 + (CELL_WIDTH * 7) as f64) * scale;
         let at = (
             frame.fixed.0 + x as i64 + 1,
@@ -15591,8 +15638,8 @@ mod tests {
             let mut out = Vec::new();
             for f in line.fragments.iter() {
                 text::extents(&laid, measure, line, f, |e| {
-                    let x = frame.x + (e.x * pane.scale as f64).round() as i64;
-                    let end = frame.x + ((e.x + e.width) * pane.scale as f64).round() as i64;
+                    let x = frame.x + (e.x * pane.density()).round() as i64;
+                    let end = frame.x + ((e.x + e.width) * pane.density()).round() as i64;
                     out.push((x, end, e.shown));
                 });
             }
@@ -15656,7 +15703,7 @@ mod tests {
         let font = td_ui::font::pinned().unwrap();
         let surface = app.surface;
         let page = app.page_rect();
-        let left = page.x + app.inset();
+        let left = page.x + app.pane().inset;
         let mut pixels = vec![0u8; surface.width * surface.height * 4];
         {
             let mut raster = Raster::new(&mut pixels, &font, surface, surface.width * 4)
@@ -16502,7 +16549,7 @@ mod tests {
     fn picture_point(app: &App, node: usize) -> (i64, i64) {
         let pane = app.pane();
         let frame = app.current.view.frame(&pane);
-        let scale = frame.scale as f64;
+        let scale = frame.density();
         let laid = laid(app);
         let inline = laid
             .lines()
@@ -19209,7 +19256,7 @@ mod tests {
             .flat_map(|line| line.replaced.iter())
             .find(|r| r.node.index() == node)
             .unwrap();
-        let scale = frame.scale as f64;
+        let scale = frame.density();
         (
             frame.x + (r.x * scale) as i64,
             frame.y + (r.y * scale) as i64,

@@ -2997,7 +2997,10 @@ state, and the pointer has entered the surface (a held button's grab
 keeps it entered through travel past an edge), and `None` once either
 ends, delivered on a change only, button held or not, so a handler marks
 the link a Control-press there would follow; `Wheel` in cell rows and
-columns as `pointer::Wheel` accumulates a frame; `Resize` with the
+columns as `pointer::Wheel` accumulates a frame. For a wheel frame
+delivered with Control held, `Handler::control_wheel` receives those
+rows and columns. Its default implementation sends the usual `Wheel`
+to `input`. The handler also receives `Resize` with the
 `Surface` the handler lays out for; `Focus` and `Close`. Motion is
 delivered as `Pointer` only while the button is held and as `Hover` only
 while Control is, so a handler without drags sees no motion stream as

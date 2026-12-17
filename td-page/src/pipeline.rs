@@ -172,7 +172,7 @@ fn style(
     page: &Budget,
 ) -> Result<BudgetShared<Styled>, Refusal> {
     let terms = terms(page, sheets)?;
-    let environment = sheets::environment(want.width, want.height, u32::from(want.scale));
+    let environment = want.environment();
     let (set, omitted, bases) =
         sheets::compile(tree, sheets, own, &environment, &terms).map_err(css)?;
     stopped(cancel, Step::Compile)?;
@@ -715,6 +715,7 @@ fn fitted(
     let text = node_text(&tree);
     let input = text.len() + TEXT_PREFIX.len();
     let styled = style(&tree, None, false, want, input, 0, cancel, page)?;
+    measure.set_zoom(want.zoom);
     measure.forget();
     let fit = td_layout::text::fit(
         styled.styled(),
@@ -827,7 +828,11 @@ pub enum Redo {
 }
 
 pub fn redo(was: Want, want: Want) -> Redo {
-    if was.width != want.width || was.scale != want.scale || was.styles != want.styles {
+    if was.width != want.width
+        || was.scale != want.scale
+        || was.zoom != want.zoom
+        || was.styles != want.styles
+    {
         Redo::Cascade
     } else if was.height != want.height || was.body != want.body || was.pictures != want.pictures {
         Redo::Layout
@@ -908,7 +913,9 @@ pub fn again(again: Again, measure: &mut Measure, cancel: &AtomicBool) -> Result
         // A text page counts its text again when its face or scale moved.
         let (tree, shown) = match source {
             Source::Text
-                if was.is_none_or(|was| was.scale != want.scale || was.body != want.body) =>
+                if was.is_none_or(|was| {
+                    was.scale != want.scale || was.zoom != want.zoom || was.body != want.body
+                }) =>
             {
                 fitted(tree.try_clone()?, notes.shown, want, measure, cancel, page)?
             }
@@ -2136,6 +2143,7 @@ pub(crate) mod tests {
                 x: 0,
                 y: 0,
                 scale: 1,
+                zoom: Default::default(),
                 fixed: (0, 0),
             };
             let started = Instant::now();

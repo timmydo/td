@@ -634,17 +634,7 @@ impl Script {
                 .transpose()
                 .ok()?,
             pictures: images
-                .map(|p| {
-                    p.set(
-                        &page.tree,
-                        &td_page::sheets::environment(
-                            want.width,
-                            want.height,
-                            u32::from(want.scale),
-                        ),
-                        &page.budget,
-                    )
-                })
+                .map(|p| p.set(&page.tree, &want.environment(), &page.budget))
                 .transpose()
                 .ok()?,
             previous: page.tree.try_clone().ok()?,

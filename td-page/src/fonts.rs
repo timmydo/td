@@ -165,6 +165,7 @@ impl Measure {
     /// this measure. A share of them refused (a count past its bound)
     /// measures with none.
     pub fn follow(&mut self, laid: &crate::page::Laid) {
+        self.set_zoom(laid.want.zoom);
         let same = match (&self.fonts, laid.fonts()) {
             (Some(mine), Some(its)) => BudgetShared::ptr_eq(mine, its),
             (None, None) => true,
@@ -230,6 +231,10 @@ impl Measure {
     #[cfg(test)]
     pub(crate) fn remembers(&self, place: u8, scalar: char) -> bool {
         self.coverage.remembers(place, scalar) && self.lent.remembers(place, scalar)
+    }
+
+    pub(crate) fn set_zoom(&mut self, zoom: td_layout::viewport::Zoom) {
+        self.inner.set_zoom(zoom);
     }
 
     pub fn scale(&self) -> Scale {

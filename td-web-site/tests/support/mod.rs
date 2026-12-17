@@ -13,6 +13,7 @@ pub fn pane() -> Pane {
         rect: surface().bounds(),
         inset: 0,
         scale: 1,
+        zoom: Default::default(),
         line: 16,
     }
 }

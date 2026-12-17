@@ -791,6 +791,7 @@ mod tests {
             x: 0,
             y: 0,
             scale: 1,
+            zoom: Default::default(),
             fixed: (0, 0),
         };
         let mut out = Vec::new();
@@ -856,6 +857,7 @@ mod tests {
             x: 0,
             y: 0,
             scale: 1,
+            zoom: Default::default(),
             fixed: (0, 0),
         }
     }

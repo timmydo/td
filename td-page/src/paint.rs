@@ -210,7 +210,7 @@ impl<'s, 'k> Painter<'s, 'k> {
             sink,
             damage,
             scale: frame.surface_scale(),
-            zoom: frame.scale.max(1) as f64,
+            zoom: frame.density(),
             taken: 0,
             unordered: 0,
             worked: 0,
@@ -978,7 +978,7 @@ fn radii_of(
         Property::BorderBottomRightRadius,
         Property::BorderBottomLeftRadius,
     ];
-    let scale = frame.scale.max(1) as f64;
+    let scale = frame.density();
     let mut radii = [(0.0, 0.0); 4];
     let mut round = false;
     for (slot, property) in radii.iter_mut().zip(CORNERS) {
@@ -1041,7 +1041,7 @@ fn paint_images(
     let area = gradient::Area {
         edges,
         radii,
-        scale: frame.scale.max(1) as f64,
+        scale: frame.density(),
     };
     gradient::paint(p, images, &area, ground, clip);
 }
@@ -1081,7 +1081,7 @@ fn paint_shadows(
         .unwrap_or([(0.0, 0.0); 4]);
     let caster = shadow::Caster { outer, radii };
     let ground = under.enter(opacity_at(laid, at));
-    let shade = shadow::Shade::of(p, shadows, frame.scale.max(1) as f64, &caster, ground)?;
+    let shade = shadow::Shade::of(p, shadows, frame.density(), &caster, ground)?;
     shadow::paint(p, &shade, &caster, clip);
     Some(shade)
 }
@@ -1342,9 +1342,7 @@ fn paint_box(
         && crate::controls::is_button(laid.tree().document(), g.node)
     {
         if let Some(rect) = frame.rect(b.x, b.y, b.width, b.height) {
-            let one = u32::try_from(frame.scale.max(1))
-                .unwrap_or(1)
-                .saturating_mul(2);
+            let one = frame.stroke().saturating_mul(2);
             frame_sides(p, rect, one, SELECTED, clip);
         }
     }
@@ -1530,7 +1528,7 @@ fn paint_text(
         return;
     }
     let font = measure.font(style);
-    let scale = frame.scale;
+    let scale = i64::from(frame.stroke());
     let overhang = i64::from(td_draw::overhang(font.size, frame.surface_scale()));
     // Ink reaches an em past a pen at most: none past these is drawn.
     let left_edge = clip.x - overhang;
@@ -1918,7 +1916,7 @@ fn paint_picture(
             marks,
         );
     }
-    let one = u32::try_from(frame.scale.max(1)).unwrap_or(1);
+    let one = frame.stroke();
     let selected = laid
         .tree()
         .link(r.node)
@@ -2055,7 +2053,7 @@ fn paint_control(
     };
     // Focused, its frame drawn in the selection's colour, twice as thick.
     let focused = marks.focus == Some(r.node);
-    let scale = u32::try_from(frame.scale.max(1)).unwrap_or(1);
+    let scale = frame.stroke();
     let one = if focused {
         scale.saturating_mul(2)
     } else {
@@ -2470,7 +2468,7 @@ pub fn same_text_in_frame(old: &Laid, new: &Laid, frame: &Frame) -> bool {
     for layer in 0..new.layer_count() {
         let pinned = new.layer_pinned(layer).then(|| frame.pinned());
         let frame = pinned.as_ref().unwrap_or(frame);
-        let scale = frame.scale.max(1) as f64;
+        let scale = frame.density();
         let start = i128::from(frame.pane.y) - i128::from(frame.y);
         let top = start as f64 / scale;
         let bottom = (start + i128::from(frame.pane.height)) as f64 / scale;
@@ -2531,7 +2529,7 @@ pub fn paint(
         styled.coloured,
         scratch.glyphs.as_mut(),
     );
-    let (canvas, made) = canvas(laid, frame.scale.max(1) as f64);
+    let (canvas, made) = canvas(laid, frame.density());
     // Making the canvas's gradients costs their stops.
     p.work(made);
     let mut grounds = Chain::new(Ground::of(canvas));
@@ -2567,7 +2565,7 @@ pub fn paint(
         }
         paint_tiles(&mut p, laid, frame, at, frame.pane, None);
     }
-    let scale = frame.scale.max(1) as f64;
+    let scale = frame.density();
     // Each paint layer whole, lowest first: its boxes in tree order,
     // floats and what lies in them after the rest, then its lines' content
     // and its markers, its glyphs drawn before the next layer's fills. Only
@@ -2732,6 +2730,7 @@ mod tests {
             x: 0,
             y: 0,
             scale: 1,
+            zoom: Default::default(),
             fixed: (0, 0),
         }
     }

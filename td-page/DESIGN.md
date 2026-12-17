@@ -30,7 +30,7 @@ A page made, laid out and painted, and the places over it:
   painter draws with the same measure. Supplying UI metrics transfers
   their font data and cache together to the page. The pipeline takes
   that measure through parsing, refusal fallbacks, text fitting and
-  relayout for a new viewport, scale, face or styles;
+  relayout for a new viewport, scale, zoom, face or styles;
 - `faces`: a page's own fonts, matched to a computed style and a
   scalar, measured and painted in, and those its text wants
   (td-web/DESIGN.md, "Web fonts");
@@ -205,7 +205,7 @@ caller brings:
   td's callers share, each at its own limits. `Inline::from_painted` moves
   a painted SVG's charged pixels and blank state into the page and selects
   placement by its natural dimensions or its ratio alone;
-- a `page::Want` (viewport, scale, body face, styles, pictures) and
+- a `page::Want` (viewport, window scale, zoom, body face, styles, pictures) and
   `fonts::Measure` over the caller's prose metrics, given the page's
   own fonts, if any, with `set_fonts`.
 
@@ -213,9 +213,12 @@ It gives back a `pipeline::Page` and its `page::Laid`, which the caller
 paints, searches and scrolls on whatever thread it chooses. Placing,
 selecting and hit-testing over a layout (`text`, `view`) take any
 `FontMetrics`; a caller passing its page measure first has it measure
-with the layout's own fonts (`Measure::follow`), as a paint does
+with the layout's zoom and own fonts (`Measure::follow`), as a paint does
 itself, so a place is found where its glyph was laid and drawn. A page's
-last drop is the caller's to place: td-web keeps it on its render
+caller passes that same zoom in `view::Pane` or `paint::Frame`.
+`Want::density` combines it with the surface scale for the CSS resolution,
+picture fitting, measured text and paint. A page's last drop is the
+caller's to place. td-web keeps it on its render
 thread. An `inline::Witnessed` rides on a page, each decoded picture and
 each fitted copy, and tells a witness, when one is given, what dropped
 on the thread that dropped it; none is given in production.

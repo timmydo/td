@@ -241,6 +241,7 @@ mod cases {
             x: 0,
             y: 0,
             scale: 1,
+            zoom: Default::default(),
             fixed: (0, 0),
         }
     }

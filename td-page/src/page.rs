@@ -41,14 +41,28 @@ pub struct Want {
     /// The viewport in CSS px.
     pub width: f64,
     pub height: f64,
-    /// Device pixels to a CSS px.
+    /// The window scale and independent magnification of the page.
     pub scale: u8,
+    pub zoom: td_layout::viewport::Zoom,
     pub body: TextFamily,
     /// With the page's own sheets and `style` attributes; `F9` clears it.
     pub styles: bool,
     /// The page's inline pictures come by its last settle, which it lays
     /// at their size (td-web/DESIGN.md §10, "Subresources").
     pub pictures: u32,
+}
+
+impl Want {
+    pub fn density(self) -> f64 {
+        self.zoom.density(i64::from(self.scale.max(1)))
+    }
+
+    pub fn environment(self) -> td_css::conditions::Environment {
+        td_css::conditions::Environment {
+            resolution_dppx: self.density(),
+            ..crate::sheets::environment(self.width, self.height, u32::from(self.scale))
+        }
+    }
 }
 
 /// A tree styled: td-layout's styled document, its environment, and
@@ -1272,7 +1286,7 @@ impl Laid {
         }
         let tree = self.tree().refresh_pixels(page, work, read)?;
         let surfaces = tree.canvases.as_ref().ok_or(Error::Invalid)?;
-        let scale = f64::from(self.want.scale.max(1));
+        let scale = self.want.density();
         let (fits, short, _) = match surfaces.painted.as_ref() {
             Some(set) => fit(&self.layout, (set, None), None, scale, cancel, page)?,
             None => (BudgetVec::new(page)?, BudgetVec::new(page)?, 0),
@@ -1387,6 +1401,7 @@ impl Laid {
         {
             return Ok(None);
         }
+        measure.set_zoom(self.want.zoom);
         measure.forget();
         // Only the immutable cascade is common to both snapshots. The
         // previous layout's admission may itself include a predecessor.
@@ -1448,6 +1463,7 @@ impl Laid {
         pictures: Option<&Set>,
         reuse: Option<&Laid>,
     ) -> Result<Self, Error> {
+        measure.set_zoom(want.zoom);
         measure.forget();
         let sizes = alt_sizes(&styled, measure, pictures, memory)?;
         let intrinsic = Sizes(&sizes);
@@ -1462,7 +1478,7 @@ impl Laid {
         };
         let layout = layout_with_budget(styled.styled(), measure, &request, memory)?;
         drop(sizes);
-        let scale = f64::from(want.scale.max(1));
+        let scale = want.density();
         let surfaces = styled
             .tree()
             .canvases
@@ -2740,6 +2756,7 @@ pub(crate) mod tests {
         width: 400.0,
         height: 300.0,
         scale: 1,
+        zoom: td_layout::viewport::Zoom::NORMAL,
         body: TextFamily::Sans,
         styles: true,
         pictures: 0,
@@ -2806,7 +2823,7 @@ pub(crate) mod tests {
         reuse: Option<&Laid>,
     ) -> Laid {
         let tree = BudgetShared::new(&page, tree).unwrap();
-        let environment = sheets::environment(want.width, want.height, u32::from(want.scale));
+        let environment = want.environment();
         let (set, omitted, bases) =
             sheets::compile(&tree, None, want.styles, &environment, &page).unwrap();
         let limits = Limits {

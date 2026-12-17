@@ -373,6 +373,17 @@ impl<'a, H: Handler, C: Host, T: Themes> Session<'a, H, C, T> {
     fn pointer(&mut self, event: crate::pointer::Event) -> Result<()> {
         let (entered, held) = self.client.pointer_state();
         let action = self.view.pointer_in(self.storage, event, entered, held)?;
+        if let Action::Deliver {
+            input: Input::Wheel { rows, columns },
+            ..
+        } = action
+        {
+            if held.control {
+                return self.deliver_with(None, |handler, board| {
+                    handler.control_wheel(rows, columns, board)
+                });
+            }
+        }
         self.act(action)
     }
 
@@ -666,6 +677,11 @@ mod tests {
         fn take_show_keys(&mut self) -> bool {
             core::mem::take(&mut self.help)
         }
+        fn control_wheel(&mut self, rows: isize, columns: isize, _: &mut dyn Clipboard) -> Flow {
+            assert_eq!((rows, columns), (-3, 0));
+            self.calls.push("control wheel");
+            Flow::Continue
+        }
         fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow {
             match input {
                 Input::Key { repeat: false, .. } => {
@@ -827,6 +843,20 @@ mod tests {
             window.close_requested()?;
             assert_eq!(window.handler.calls, ["notice", "close", "close"]);
             assert!(!window.client.closed);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn control_on_a_wheel_frame_selects_the_alternate_handler() -> Result<()> {
+        run(|window| {
+            use crate::pointer::Event;
+            for control in [true, false] {
+                window.client.held.control = control;
+                window.pointer(Event::Discrete(0, -1))?;
+                window.pointer(Event::Frame)?;
+            }
+            assert_eq!(window.handler.calls, ["control wheel", "input"]);
             Ok(())
         })
     }

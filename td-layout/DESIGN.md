@@ -12,7 +12,11 @@ Whole-pixel and 1/64-pixel geometry uses td-math for rounding.
 Rounding to nearest takes ties away from zero. `viewport::Pane` projects a
 scrolled CSS page into a device-pixel `Frame`, which keeps the origin
 unscrolled too, where a fixed box is drawn (`Frame::fixed`, `pinned`,
-`scroll`). It clips against the pane
+`scroll`). The pane and frame combine the window scale with a
+`viewport::Zoom` of 50 to 200 percent. Their `density()` is the number
+of device pixels per CSS pixel. The same factor projects both edges,
+sets the scroll limits and converts a point back into CSS coordinates.
+The frame clips against the pane
 before narrowing the result to td-pixels' rectangle dimensions. Scroll
 limits include the layout height and overflow, rounded outward to device
 pixels, with the horizontal inset deducted from the available width. The library does not
@@ -322,7 +326,8 @@ td-layout's fonts::Measure over td-font's prose measurements (td-web/DESIGN.md Â
 "Faces") maps a computed family, style and size to a prose family,
 style and device size, calls advance_at and line_at at that size, and
 divides the returned device units, line height and baseline multiplied
-by 64, by the scale. td-web paints at the same sizes with the same
+by 64, by the same density. `set_zoom` changes both that divisor and
+the device size and invalidates remembered fonts. td-web paints at the same sizes with the same
 metrics, so what it draws agrees with what was laid out. `glyph_ink`
 uses the baseline, line box and ink reach to bound a glyph's vertical
 extent in CSS pixels, allowing one device pixel for pen rounding; the

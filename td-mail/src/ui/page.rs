@@ -452,6 +452,7 @@ fn want(rect: Rect, scale: i64) -> Option<Want> {
         width: css(i64::from(rect.width) - 2 * INSET * scale),
         height: css(i64::from(rect.height)),
         scale: u8::try_from(scale).ok()?,
+        zoom: Default::default(),
         body: TextFamily::Sans,
         styles: true,
         pictures: 0,
@@ -862,6 +863,7 @@ impl Paged {
             rect: self.rect,
             inset: INSET * self.scale,
             scale: self.scale,
+            zoom: Default::default(),
             line: self.line,
         }
     }
@@ -1299,6 +1301,7 @@ impl Paged {
                 x: self.rect.x + inset,
                 y,
                 scale: self.scale,
+                zoom: Default::default(),
                 // A message's fixed boxes scroll with it: its parts are
                 // stacked in one pane, no part a viewport of its own.
                 fixed: (self.rect.x + inset, y),
