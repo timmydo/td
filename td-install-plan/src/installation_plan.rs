@@ -859,13 +859,50 @@ impl<'a> Block<'a> {
                 .all(|peer| peer.holders.is_empty() && peer.slaves.is_empty())
     }
     /// Links in the bounded inventory have already been sorted by name.
-    pub fn reciprocates(self, other: Self, holder: bool) -> bool {
+    fn reciprocates(self, other: Self, holder: bool) -> bool {
         let reverse = if holder { other.slaves } else { other.holders };
         self.name != other.name
             && reverse
                 .binary_search_by(|s| s.as_str().cmp(self.name))
                 .is_ok()
     }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum RelationshipError<'a, E> {
+    Missing(&'a str, &'a str),
+    Inconsistent(&'a str, &'a str),
+    Observe(E),
+}
+
+/// The inventory and each link list are sorted by name. Require both
+/// the observed target and the reverse edge before accepting a link.
+pub fn relationships<'a, T, E>(
+    devices: &'a [T],
+    block: impl Fn(&'a T) -> Block<'a>,
+    mut observes: impl FnMut(&T, &str, &str, &T) -> Result<bool, E>,
+) -> Result<(), RelationshipError<'a, E>> {
+    for device in devices {
+        let source = block(device);
+        for (links, holders, directory) in [
+            (source.holders, true, "holders"),
+            (source.slaves, false, "slaves"),
+        ] {
+            for link in links {
+                let peer = devices
+                    .binary_search_by(|d| block(d).name.cmp(link))
+                    .ok()
+                    .and_then(|i| devices.get(i))
+                    .ok_or(RelationshipError::Missing(source.name, link))?;
+                if !observes(device, directory, link, peer).map_err(RelationshipError::Observe)?
+                    || !source.reciprocates(block(peer), holders)
+                {
+                    return Err(RelationshipError::Inconsistent(source.name, link));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1176,6 +1213,36 @@ mod topology_tests {
             ..disk
         };
         let devices = [disk, child, sr];
+        let observed = |_: &Block<'_>, _: &str, _: &str, _: &Block<'_>| Ok::<_, ()>(true);
+        assert_eq!(
+            relationships(&devices, |d| *d, observed),
+            Err(RelationshipError::Missing("sda1", "dm-0"))
+        );
+        let holder = Block {
+            name: "dm-0",
+            ..disk
+        };
+        assert_eq!(
+            relationships(&[holder, child], |d| *d, observed),
+            Err(RelationshipError::Inconsistent("sda1", "dm-0"))
+        );
+        let slaves = [String::from("sda1")];
+        let pair = [
+            Block {
+                slaves: &slaves,
+                ..holder
+            },
+            child,
+        ];
+        assert_eq!(relationships(&pair, |d| *d, observed), Ok(()));
+        assert_eq!(
+            relationships(&pair, |d| *d, |_, dir, _, _| Ok::<_, ()>(dir == "holders")),
+            Err(RelationshipError::Inconsistent("dm-0", "sda1"))
+        );
+        assert_eq!(
+            relationships(&pair, |d| *d, |_, _, _, _| Err(7)),
+            Err(RelationshipError::Observe(7))
+        );
         assert!(!disk.candidate(devices.into_iter(), |_, _| true));
         assert!(!sr.candidate(devices.into_iter(), |_, _| true));
         assert_eq!(backing_disk(|| devices.into_iter(), "11:0"), Ok("sr0"));

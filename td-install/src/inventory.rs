@@ -257,32 +257,19 @@ fn validate(devices: &mut [Device]) -> io::Result<()> {
             devices.get_mut(i).ok_or(io::ErrorKind::InvalidData)?.parent = Some(name);
         }
     }
-    for device in devices.iter() {
-        for (links, holders) in [(&device.holders, true), (&device.slaves, false)] {
-            for link in links {
-                let peer = devices
-                    .binary_search_by(|d| d.name.cmp(link))
-                    .ok()
-                    .and_then(|index| devices.get(index))
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "{}: unresolved block relationship {link}",
-                            device.name
-                        ))
-                    })?;
-                let directory = if holders { "holders" } else { "slaves" };
-                if paths::canonicalize(&device.sysfs.join(directory).join(link))? != peer.sysfs
-                    || !block(device).reciprocates(block(peer), holders)
-                {
-                    return Err(invalid(format!(
-                        "{}: inconsistent block relationship {link}",
-                        device.name
-                    )));
-                }
-            }
+    use installation_plan::RelationshipError;
+    installation_plan::relationships(devices, block, |device, directory, link, peer| {
+        Ok(paths::canonicalize(&device.sysfs.join(directory).join(link))? == peer.sysfs)
+    })
+    .map_err(|error| match error {
+        RelationshipError::Missing(name, link) => {
+            invalid(format!("{name}: unresolved block relationship {link}"))
         }
-    }
-    Ok(())
+        RelationshipError::Inconsistent(name, link) => {
+            invalid(format!("{name}: inconsistent block relationship {link}"))
+        }
+        RelationshipError::Observe(error) => error,
+    })
 }
 
 fn quoted(output: &mut impl Write, value: &str) -> io::Result<()> {
