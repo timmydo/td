@@ -41,6 +41,7 @@ mod fetchd;
 mod flathub;
 mod git_remote;
 mod http;
+mod infra;
 mod launch;
 mod openpgp;
 mod ostree;
@@ -131,13 +132,14 @@ fn main() {
                 Some("subst") => "td-subst",
                 Some("fetchd") => "td-fetchd",
                 Some("egressd") => "td-egressd",
+                Some("infra") => return infra::run(args.get(2..).unwrap_or_default()),
                 Some("launch") => "td-launch",
                 Some("test-https") => "td-test-https",
                 Some("release") => "td-release",
                 Some("s3") => "td-s3",
                 _ => {
                     eprintln!(
-                        "usage: td-net <app|rust|fetch|feed|subst|fetchd|egressd|launch|test-https|release|s3> ...\n  \
+                        "usage: td-net <app|rust|fetch|feed|subst|fetchd|egressd|infra|launch|test-https|release|s3> ...\n  \
                          (or invoke via the td-fetch / td-feed / td-subst / \
                          td-fetchd / td-test-https applet links)"
                     );

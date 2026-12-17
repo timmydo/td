@@ -1,0 +1,764 @@
+//! One td-infra request per process. Validate the literal URL before
+//! td-url can normalize it. No ambient proxy, redirect or retry.
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::indexing_slicing
+)]
+
+use crate::{td_fs, transport};
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::Path;
+use std::time::{Duration, Instant};
+use td_engine::json::{self, Json};
+use td_url::Url;
+use transport::{Client, Payload, Request, Response, Timing};
+
+type Result<T> = std::result::Result<T, &'static str>;
+const GCE: &str = "https://compute.googleapis.com/compute/v1/projects/";
+const CF: &str = "https://api.cloudflare.com/client/v4/zones/";
+const STORAGE: &str = "https://storage.googleapis.com/upload/storage/v1/b/";
+const REFUSED: &str = "refused provider request";
+const TOKEN: &str = "expected a bearer token in an owned private regular file";
+const ARCHIVE: &str = "expected a private stable IMAGE.tar.gz";
+const UNCONFIRMED: &str = "request unconfirmed, inspect state before retry";
+const MAX_REPLY: usize = 65536;
+const MAX_TOKEN: usize = 8192;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Route<'a> {
+    Compute,
+    Cloudflare,
+    Upload { bucket: &'a str, object: &'a str },
+}
+
+fn label(s: &str) -> bool {
+    (1..=63).contains(&s.len())
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn name(s: &str) -> bool {
+    label(s) && s.starts_with(|c: char| c.is_ascii_lowercase())
+}
+
+fn route<'a>(provider: &str, method: &str, url: &'a str) -> Option<Route<'a>> {
+    match (provider, method) {
+        ("gcp", "GET" | "POST") => {
+            let mut parts = url.strip_prefix(GCE)?.split('/');
+            let project = parts.next()?;
+            if !(6..=30).contains(&project.len()) || !name(project) {
+                return None;
+            }
+            let scope = parts.next()?;
+            match scope {
+                "global" => (),
+                "regions" | "zones" if name(parts.next()?) => (),
+                _ => return None,
+            }
+            match (scope, parts.next()?) {
+                (_, "operations") if method == "GET" => {
+                    let id = parts.next()?;
+                    if !(2..=128).contains(&id.len())
+                        || !id.starts_with(|c: char| c.is_ascii_lowercase())
+                        || id.ends_with('-')
+                        || !id
+                            .bytes()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+                    {
+                        return None;
+                    }
+                }
+                ("global", "images" | "networks" | "firewalls" | "snapshots")
+                | ("regions", "addresses" | "subnetworks")
+                | ("zones", "disks" | "instances") => {
+                    if method == "GET" && !name(parts.next()?) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            parts.next().is_none().then_some(Route::Compute)
+        }
+        ("cloudflare", "GET" | "POST") => {
+            let path = url.strip_prefix(CF)?;
+            let (zone, tail) = path.split_at_checked(32)?;
+            if !zone
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            {
+                return None;
+            }
+            match (method, tail) {
+                ("GET", "") | ("POST", "/dns_records") => Some(Route::Cloudflare),
+                ("GET", tail) => {
+                    let dns = tail
+                        .strip_prefix("/dns_records?name.exact=")?
+                        .strip_suffix("&per_page=5")?;
+                    (dns.len() <= 243
+                        && dns.contains('.')
+                        && dns.split('.').all(label)
+                        && name(dns.rsplit('.').next()?))
+                    .then_some(Route::Cloudflare)
+                }
+                _ => None,
+            }
+        }
+        ("gcp", "UPLOAD") => {
+            let (bucket, object) = url
+                .strip_prefix(STORAGE)?
+                .strip_suffix("&ifGenerationMatch=0")?
+                .split_once("/o?uploadType=media&name=")?;
+            (label(bucket)
+                && bucket.len() >= 3
+                && !bucket.starts_with("goog")
+                && name(object.strip_suffix(".tar.gz")?))
+            .then_some(Route::Upload { bucket, object })
+        }
+        _ => None,
+    }
+}
+
+fn bounded<'a>(mut input: impl Read, storage: &'a mut [u8], why: &'static str) -> Result<&'a [u8]> {
+    let mut n = 0;
+    loop {
+        let tail = storage.get_mut(n..).filter(|s| !s.is_empty()).ok_or(why)?;
+        let read = input.read(tail).map_err(|_| why)?;
+        if read == 0 {
+            return storage.get(..n).ok_or(why);
+        }
+        n += read;
+    }
+}
+
+fn private(path: &Path, why: &'static str) -> Result<(File, Metadata)> {
+    let (file, meta) = td_fs::open_real_file(path, "private input").map_err(|_| why)?;
+    file.try_lock_shared().map_err(|_| why)?;
+    if meta.uid() != fs::metadata("/proc/self").map_err(|_| why)?.uid()
+        || meta.mode() & 0o077 != 0
+        || meta.nlink() != 1
+    {
+        return Err(why);
+    }
+    Ok((file, meta))
+}
+
+fn stable(file: &File, before: &Metadata, why: &'static str) -> Result<()> {
+    let version = |m: &Metadata| {
+        (
+            m.len(),
+            m.ctime(),
+            m.ctime_nsec(),
+            m.mtime(),
+            m.mtime_nsec(),
+        )
+    };
+    if version(before) != version(&file.metadata().map_err(|_| why)?) {
+        return Err(why);
+    }
+    Ok(())
+}
+
+fn bearer<'a>(path: &Path, storage: &'a mut [u8]) -> Result<&'a str> {
+    let (file, meta) = private(path, TOKEN)?;
+    let bytes = bounded(&file, storage, TOKEN)?;
+    stable(&file, &meta, TOKEN)?;
+    let token =
+        std::str::from_utf8(bytes.strip_suffix(b"\n").unwrap_or(bytes)).map_err(|_| TOKEN)?;
+    let unpadded = token.trim_end_matches('=');
+    if unpadded.is_empty()
+        || token.len() > MAX_TOKEN
+        || !unpadded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
+    {
+        return Err(TOKEN);
+    }
+    Ok(token)
+}
+
+// Reserve td-infra's envelope (one level, object, two keys, status)
+// before entering the engine parser. Count each key and each value
+// including containers, as td-json's arena does.
+// Parse the original bytes so stripping whitespace cannot repair bad input.
+fn object<'a>(bytes: &[u8], scratch: &'a mut [u8], why: &'static str) -> Result<(Json, &'a str)> {
+    let mut depth = 0usize;
+    let mut tokens = 0;
+    let mut start = true;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut used = 0;
+    for &b in bytes {
+        if quoted {
+            if b < 32 {
+                return Err(why);
+            }
+            if b == b'"' && !escaped {
+                quoted = false;
+            }
+            escaped = b == b'\\' && !escaped;
+        } else {
+            match b {
+                b' ' | b'\n' | b'\r' | b'\t' => continue,
+                b'[' | b'{' => {
+                    depth += 1;
+                    tokens += 1;
+                    start = true;
+                }
+                b',' | b':' => start = true,
+                b']' | b'}' => {
+                    depth = depth.checked_sub(1).ok_or(why)?;
+                    start = false;
+                }
+                _ => {
+                    if start {
+                        tokens += 1;
+                        start = false;
+                    }
+                    quoted = b == b'"';
+                }
+            }
+        }
+        if tokens > 4096 - 4 || depth > 32 - 1 {
+            return Err(why);
+        }
+        *scratch.get_mut(used).ok_or(why)? = b;
+        used += 1;
+    }
+    let parsed = json::parse(std::str::from_utf8(bytes).map_err(|_| why)?).map_err(|_| why)?;
+    if !matches!(parsed, Json::Obj(_)) {
+        return Err(why);
+    }
+    let compact = std::str::from_utf8(scratch.get(..used).ok_or(why)?).map_err(|_| why)?;
+    Ok((parsed, compact))
+}
+
+fn echoes(v: &Json, token: &str) -> bool {
+    match v {
+        Json::Obj(obj) => obj
+            .iter()
+            .any(|(k, v)| k.contains(token) || echoes(v, token)),
+        Json::Arr(arr) => arr.iter().any(|v| echoes(v, token)),
+        Json::Str(s) | Json::Num(s) => s.contains(token),
+        _ => false,
+    }
+}
+
+fn missing(body: &Json) -> bool {
+    let Some(error) = body.get("error") else {
+        return false;
+    };
+    matches!(error.get("code"), Some(Json::Num(code)) if code == "404")
+        && error
+            .get("status")
+            .is_none_or(|s| s.as_str() == Some("NOT_FOUND"))
+        && matches!(error.get("errors").and_then(Json::as_arr), Some([cause])
+            if cause.get("reason").and_then(Json::as_str) == Some("notFound"))
+}
+
+fn reply(
+    route: Route<'_>,
+    method: &str,
+    response: Response,
+    token: &str,
+    size: u64,
+    out: &mut impl Write,
+) -> Result<()> {
+    let status = response.status;
+    if !response.delimited()
+        || response
+            .header_values("content-encoding")
+            .any(|s| !s.eq_ignore_ascii_case(b"identity"))
+        || !(status == 200
+            || status == 201 && method == "POST"
+            || status == 404 && method == "GET" && route == Route::Compute)
+    {
+        return Err(UNCONFIRMED);
+    }
+    let mut storage = [0; MAX_REPLY + 1];
+    let mut compact = [0; MAX_REPLY];
+    let raw = bounded(response.into_body(), &mut storage, UNCONFIRMED)?;
+    let (body, mut text) = object(raw, &mut compact, UNCONFIRMED)?;
+    if status == 404 {
+        if !missing(&body) {
+            return Err(UNCONFIRMED);
+        }
+        text = "{}";
+    } else {
+        if body.get("error").is_some()
+            || body
+                .get("errors")
+                .is_some_and(|v| !matches!(v.as_arr(), Some([])))
+            || echoes(&body, token)
+        {
+            return Err(UNCONFIRMED);
+        }
+        match route {
+            Route::Cloudflare if !body.get("success").is_some_and(Json::is_true) => {
+                return Err(UNCONFIRMED)
+            }
+            Route::Upload { bucket, object } => {
+                let field = |name| body.get(name).and_then(Json::as_str);
+                if field("bucket") != Some(bucket)
+                    || field("name") != Some(object)
+                    || field("size").and_then(|n| n.parse::<u64>().ok()) != Some(size)
+                {
+                    return Err(UNCONFIRMED);
+                }
+            }
+            _ => (),
+        }
+    }
+    let line = td_alloc::format_into(
+        &mut storage,
+        format_args!("{{\"status\":{status},\"body\":{text}}}\n"),
+    )
+    .map_err(|_| UNCONFIRMED)?;
+    if line.len() > MAX_REPLY {
+        return Err(UNCONFIRMED);
+    }
+    out.write_all(line.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|_| UNCONFIRMED)
+}
+
+struct Call<'a> {
+    route: Route<'a>,
+    url: Url,
+    method: &'a str,
+    token: &'a Path,
+    archive: Option<&'a Path>,
+}
+
+impl<'a> Call<'a> {
+    fn parse(args: &'a [String]) -> Result<Self> {
+        let [provider, token, method, raw, rest @ ..] = args else {
+            return Err(REFUSED);
+        };
+        let route = route(provider, method, raw).ok_or(REFUSED)?;
+        let archive = match (route, rest) {
+            (Route::Upload { object, .. }, [file])
+                if Path::new(file).file_name().is_some_and(|f| f == object) =>
+            {
+                Some(Path::new(file))
+            }
+            (Route::Upload { .. }, _) => return Err(REFUSED),
+            (_, []) => None,
+            _ => return Err(REFUSED),
+        };
+        Ok(Self {
+            route,
+            url: Url::parse_within(raw, 1024).map_err(|_| REFUSED)?,
+            method: if archive.is_some() { "POST" } else { method },
+            token: Path::new(token),
+            archive,
+        })
+    }
+
+    fn execute(&self, client: &Client, input: impl Read, out: &mut impl Write) -> Result<()> {
+        let mut token_bytes = [0; MAX_TOKEN + 2];
+        let token = bearer(self.token, &mut token_bytes)?;
+        let mut auth = [0; MAX_TOKEN + 7];
+        let header =
+            td_alloc::format_into(&mut auth, format_args!("Bearer {token}")).map_err(|_| TOKEN)?;
+        let media = if self.archive.is_some() {
+            "application/gzip"
+        } else {
+            "application/json"
+        };
+        let fields = [
+            ("authorization", header),
+            ("accept", "application/json"),
+            ("content-type", media),
+        ];
+        let request = |body| Request {
+            method: self.method,
+            url: &self.url,
+            fields: &fields,
+            body,
+        };
+        let seconds = if self.archive.is_some() { 3600 } else { 90 };
+        let timing = Timing {
+            deadline: Some(Instant::now() + Duration::from_secs(seconds)),
+            read: Some(Duration::from_secs(60)),
+            write: Some(Duration::from_secs(60)),
+        };
+        let (response, size) = if let Some(archive) = self.archive {
+            let (file, before) = private(archive, ARCHIVE)?;
+            let mut magic = [0; 3];
+            file.read_exact_at(&mut magic, 0).map_err(|_| ARCHIVE)?;
+            if magic != [0x1f, 0x8b, 8] {
+                return Err(ARCHIVE);
+            }
+            let size = before.len();
+            let mut reader = (&file).take(size);
+            let response = client
+                .send(
+                    request(Some(Payload::Reader(&mut reader, Some(size)))),
+                    timing,
+                )
+                .map_err(|_| UNCONFIRMED)?;
+            stable(&file, &before, UNCONFIRMED)?;
+            if reader.limit() != 0 {
+                return Err(UNCONFIRMED);
+            }
+            (response, size)
+        } else {
+            let mut storage = [0; 2050];
+            let body = if self.method == "POST" {
+                let bytes = bounded(input, &mut storage, REFUSED)?;
+                let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+                let mut scratch = [0; 2048];
+                let (_, compact) = object(bytes, &mut scratch, REFUSED)?;
+                if bytes != compact.as_bytes() {
+                    return Err(REFUSED);
+                }
+                Some(Payload::Bytes(bytes))
+            } else {
+                None
+            };
+            (
+                client
+                    .send(request(body), timing)
+                    .map_err(|_| UNCONFIRMED)?,
+                0,
+            )
+        };
+        reply(self.route, self.method, response, token, size, out)
+    }
+}
+
+pub(super) fn run(args: &[String]) {
+    let result = Call::parse(args).and_then(|call| {
+        let tls = transport::public_tls().map_err(|_| "TLS initialization failed")?;
+        let client = Client::new(tls, crate::http::CONNECT_TIMEOUT);
+        call.execute(&client, io::stdin().lock(), &mut io::stdout().lock())
+    });
+    if let Err(why) = result {
+        // Neither a transport diagnostic nor a provider error is public.
+        eprintln!("td-net infra: {why}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use crate::test_temp::TempDir;
+    use std::net::TcpListener;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    const INSTANCE: &str = "https://compute.googleapis.com/compute/v1/projects/forge1/zones/us-central1-a/instances/vm";
+    const ZONE: &str =
+        "https://api.cloudflare.com/client/v4/zones/ab1234567890ab1234567890ab123456";
+    const UPLOAD: &str = "https://storage.googleapis.com/upload/storage/v1/b/disk-images/o?uploadType=media&name=vm.tar.gz&ifGenerationMatch=0";
+
+    #[test]
+    fn only_the_expected_method_origin_path_and_query() {
+        for path in [
+            "global/images",
+            "global/firewalls",
+            "global/networks",
+            "global/snapshots",
+            "regions/us-west1/subnetworks",
+            "regions/us-west1/addresses",
+            "zones/us-west1-b/disks",
+            "zones/us-west1-b/instances",
+        ] {
+            let url = format!("{GCE}forge1/{path}");
+            let get = format!("{url}/vm");
+            assert_eq!(route("gcp", "POST", &url), Some(Route::Compute));
+            assert_eq!(route("gcp", "GET", &get), Some(Route::Compute));
+            assert_eq!(route("gcp", "GET", &url), None);
+            assert_eq!(route("gcp", "POST", &get), None);
+        }
+        for scope in ["global", "regions/us-west1", "zones/us-west1-b"] {
+            let url = format!("{GCE}forge1/{scope}/operations");
+            assert_eq!(
+                route("gcp", "GET", &format!("{url}/operation-12-ef")),
+                Some(Route::Compute)
+            );
+            assert_eq!(
+                route("gcp", "GET", &format!("{url}/{}", "a".repeat(129))),
+                None
+            );
+            assert_eq!(route("gcp", "POST", &url), None);
+        }
+        for url in [
+            INSTANCE.replace("https:", "http:"),
+            INSTANCE.replace("https://", "https://user@"),
+            INSTANCE.replace(".com/", ".com:443/"),
+            INSTANCE.replace(".com/", ".com.example/"),
+            INSTANCE.replace("instances", "instances/../instances"),
+            INSTANCE.replace("instances", "addresses"),
+            format!("{INSTANCE}/start"),
+            format!("{INSTANCE}%2Fstart"),
+            format!("{INSTANCE}#section"),
+            format!("{INSTANCE}?alt=media"),
+        ] {
+            assert_eq!(route("gcp", "GET", &url), None, "{url}");
+        }
+        assert_eq!(route("cloudflare", "GET", INSTANCE), None);
+        assert_eq!(route("gcp", "DELETE", INSTANCE), None);
+        assert_eq!(route("cloudflare", "GET", ZONE), Some(Route::Cloudflare));
+        let records = format!("{ZONE}/dns_records");
+        assert_eq!(
+            route("cloudflare", "POST", &records),
+            Some(Route::Cloudflare)
+        );
+        for name in [
+            "code.tdlinux.org",
+            "a&b.example",
+            "a%00.example",
+            "bad.",
+            "bad/host.example",
+        ] {
+            assert_eq!(
+                route(
+                    "cloudflare",
+                    "GET",
+                    &format!("{records}?name.exact={name}&per_page=5")
+                )
+                .is_some(),
+                name == "code.tdlinux.org"
+            );
+        }
+        assert_eq!(
+            route("gcp", "UPLOAD", UPLOAD),
+            Some(Route::Upload {
+                bucket: "disk-images",
+                object: "vm.tar.gz"
+            })
+        );
+        for url in [
+            UPLOAD.replace("=0", "=1"),
+            UPLOAD.replace("&ifGenerationMatch=0", ""),
+            UPLOAD.replace("vm.", "x/vm."),
+        ] {
+            assert_eq!(route("gcp", "UPLOAD", &url), None);
+        }
+    }
+
+    fn write(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn private_owned_stable_inputs() {
+        let dir = TempDir::new("infra-files").unwrap();
+        let path = dir.path().join("test");
+        let other = dir.path().join("alias");
+        let mut bytes = [0; MAX_TOKEN + 2];
+        write(&path, b"test-token\n");
+        assert_eq!(bearer(&path, &mut bytes), Ok("test-token"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(bearer(&path, &mut bytes), Err(TOKEN));
+        for data in [
+            b"".as_slice(),
+            b"test-token\n\n",
+            b"first second",
+            b"x\nHeader:value",
+            &vec![b'a'; MAX_TOKEN + 1],
+        ] {
+            write(&path, data);
+            assert_eq!(bearer(&path, &mut bytes), Err(TOKEN));
+        }
+        write(&path, b"another-token");
+        symlink(&path, &other).unwrap();
+        assert_eq!(bearer(&other, &mut bytes), Err(TOKEN));
+        let (file, before) = private(&path, ARCHIVE).unwrap();
+        fs::write(&path, b"changed").unwrap();
+        assert_eq!(stable(&file, &before, ARCHIVE), Err(ARCHIVE));
+        fs::hard_link(&path, dir.path().join("link")).unwrap();
+        assert_eq!(bearer(&path, &mut bytes), Err(TOKEN));
+    }
+
+    #[test]
+    fn only_bounded_unambiguous_json_objects() {
+        let mut scratch = [0; MAX_REPLY];
+        for bad in [
+            "[]",
+            "{}{}",
+            "{\"x\":\"\n\"}",
+            r#"{"x":1 2}"#,
+            r#"{"a":1,"\u0061":0}"#,
+            &format!(r#"{{"x":{}0{}}}"#, "[".repeat(32), "]".repeat(32)),
+            &format!(r#"{{"x":[{}0]}}"#, "0,".repeat(4096)),
+        ] {
+            assert!(object(bad.as_bytes(), &mut scratch, REFUSED).is_err());
+        }
+        let (_, s) = object(br#"{ "text": " [ }] \" \\ " }"#, &mut scratch, REFUSED).unwrap();
+        assert_eq!(s, r#"{"text":" [ }] \" \\ "}"#);
+    }
+
+    // Change only the test call's destination after literal URL validation.
+    fn exchange(
+        method: &str,
+        url: &str,
+        request: &[u8],
+        status: u16,
+        body: &str,
+    ) -> Result<String> {
+        let dir = TempDir::new("infra-call").unwrap();
+        let path = dir.path().join("token");
+        write(&path, b"test-token\n");
+        let mut args = vec![
+            if url.starts_with(CF) {
+                "cloudflare"
+            } else {
+                "gcp"
+            }
+            .into(),
+            path.to_str().unwrap().into(),
+            method.into(),
+            url.into(),
+        ];
+        if method == "UPLOAD" {
+            let file = dir.path().join("vm.tar.gz");
+            write(&file, request);
+            args.push(file.to_str().unwrap().into());
+        }
+        let mut call = Call::parse(&args).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = call.url.path_and_query().to_owned();
+        assert!(url.ends_with(&target));
+        call.url = Url::parse(&format!(
+            "http://{}{target}",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let client = Client::new(transport::public_tls().unwrap(), Duration::from_secs(5));
+        let mut out = Vec::new();
+        let result = std::thread::scope(|scope| {
+            let wire_method = call.method;
+            let server = scope.spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let until = Instant::now() + Duration::from_secs(5);
+                let (mut stream, _) = loop {
+                    match listener.accept() {
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && Instant::now() < until =>
+                        {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        connection => break connection.unwrap(),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut head = Vec::new();
+                let mut b = [0; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut b).unwrap();
+                    head.extend(b);
+                }
+                let head = String::from_utf8(head).unwrap();
+                assert!(head.starts_with(&format!("{wire_method} {target} HTTP/1.1\r\n")));
+                assert!(head
+                    .to_lowercase()
+                    .contains("\r\nauthorization: bearer test-token\r\n"));
+                let mut payload = vec![0; request.len()];
+                stream.read_exact(&mut payload).unwrap();
+                assert_eq!(payload, request);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\n\
+                     Location: /follow\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+            let result = call.execute(&client, request, &mut out);
+            server.join().unwrap();
+            result
+        });
+        if result.is_err() {
+            assert!(out.is_empty());
+        }
+        result.map(|()| String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn one_request_compact_response_and_streamed_upload() {
+        let response = exchange(
+            "POST",
+            INSTANCE.strip_suffix("/vm").unwrap(),
+            br#"{"name":"vm"}"#,
+            200,
+            "{\n \"status\": \"RUNNING\" }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            response,
+            "{\"status\":200,\"body\":{\"status\":\"RUNNING\"}}\n"
+        );
+        assert!(exchange("GET", ZONE, b"", 200, r#"{"success":true}"#).is_ok());
+        let archive = [b"\x1f\x8b\x08".as_slice(), &vec![7; 131072]].concat();
+        let metadata = r#"{"name":"vm.tar.gz","bucket":"disk-images","size":"131075"}"#;
+        assert!(exchange("UPLOAD", UPLOAD, &archive, 200, metadata).is_ok());
+        assert!(exchange("UPLOAD", UPLOAD, &archive, 200, "{}").is_err());
+    }
+
+    #[test]
+    fn reply_limits_include_the_envelope_and_lf() {
+        // The envelope consumes one level and four tokens. The body
+        // object, key and array consume another two levels and three tokens.
+        let nested = |n| format!(r#"{{"x":{}0{}}}"#, "[".repeat(n), "]".repeat(n));
+        let many = |n: usize| format!(r#"{{"x":[{}0]}}"#, "0,".repeat(n - 1));
+        let padding = MAX_REPLY - "{\"status\":200,\"body\":{\"x\":\"\"}}\n".len();
+        let long = |n| format!(r#"{{"x":"{}"}}"#, "x".repeat(n));
+        for (admitted, refused) in [
+            (nested(30), nested(31)),
+            (many(4089), many(4090)),
+            (long(padding), long(padding + 1)),
+        ] {
+            let expected = format!("{{\"status\":200,\"body\":{admitted}}}\n");
+            assert_eq!(exchange("GET", INSTANCE, b"", 200, &admitted), Ok(expected));
+            assert!(exchange("GET", INSTANCE, b"", 200, &refused).is_err());
+        }
+    }
+
+    #[test]
+    fn only_compute_not_found_signals_absence() {
+        let missing =
+            r#"{"error":{"code":404,"errors":[{"reason":"notFound","message":"test-token"}]}}"#;
+        assert_eq!(
+            exchange("GET", INSTANCE, b"", 404, missing).unwrap(),
+            "{\"status\":404,\"body\":{}}\n"
+        );
+        for (url, code, body) in [
+            (ZONE, 404, missing),
+            (INSTANCE, 404, "{}"),
+            (INSTANCE, 404, &missing.replace("notFound", "forbidden")),
+            (INSTANCE, 302, "{}"),
+            (INSTANCE, 403, missing),
+            (INSTANCE, 200, missing),
+            (ZONE, 200, r#"{"success":false}"#),
+            (
+                ZONE,
+                200,
+                r#"{"success":true,"errors":[{"message":"private"}]}"#,
+            ),
+            (INSTANCE, 200, r#"{"name":"test\u002dtoken"}"#),
+            (
+                INSTANCE,
+                200,
+                &format!(r#"{{"key":"{}"}}"#, "x".repeat(MAX_REPLY)),
+            ),
+        ] {
+            assert_eq!(exchange("GET", url, b"", code, body), Err(UNCONFIRMED));
+        }
+    }
+}
