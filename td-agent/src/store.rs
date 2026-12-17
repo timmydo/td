@@ -963,7 +963,7 @@ pub(crate) fn instructions_json(all: &[Instructed]) -> Json {
 }
 
 /// A lock file, created when missing, never through a final link.
-fn open_lock(path: &Path) -> Result<File, String> {
+pub(crate) fn open_lock(path: &Path) -> Result<File, String> {
     OpenOptions::new()
         .read(true)
         .write(true)

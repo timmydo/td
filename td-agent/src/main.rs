@@ -16,6 +16,7 @@ use td_agent::workspace::Workspace;
 const USAGE: &str = "usage: td-agent [--control-socket ABSOLUTE-PATH]\n\
 \x20                [--remote HOST [--remote-program PATH]]\n\
 \x20      td-agent serve [--stop]\n\
+\x20      td-agent tasks [list|start GOAL|show ID|pause ID|resume ID|cancel ID|remove ID]\n\
 \x20      td-agent attach\n\
 \x20      td-agent review --commit REV [--model MODEL]\n\
 \x20                      [--max-cost USD] [--repo DIRECTORY]\n\
@@ -224,6 +225,9 @@ fn main() -> ExitCode {
         Some((first, rest)) if first == "conversation" => conversation(rest),
         Some((first, [])) if first == "supervised" => {
             state().and_then(|s| td_agent::window::supervised(&s, &program()?))
+        }
+        Some((first, rest)) if first == "tasks" => {
+            state().and_then(|s| td_agent::tasks::cli(&s, &program()?, rest))
         }
         Some((first, [])) if first == "serve" => serve(),
         Some((first, rest)) if first == "desktop-worker" => td_agent::desktop_worker::serve(rest),

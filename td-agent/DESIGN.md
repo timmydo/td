@@ -1134,6 +1134,23 @@ window list to disambiguate duplicates or arrange up to eight tiles
 on the logical desktop. Commas separate equal columns and plus signs
 stack rows. A subset needs an empty destination workspace.
 
+**Persistent desktop goals.** Run `td-agent tasks start "GOAL"` on the
+destination, including over SSH. `list` shows the index. `show`, `pause`,
+`resume`, `cancel` and `remove` take a unique ID prefix of at least four
+characters. Removing an inactive task retains its conversation. The
+private desktop-tasks index holds up to 32 IDs, phases, log cursors
+and goals of up to 180 printable ASCII characters. Serialize updates
+under desktop-tasks.lock and replace the index atomically.
+
+The broker runs one goal at a time on an available seat. It sends the
+goal with the last three exchanges and requests a fresh visible window
+list. Only get_screen or get_window requests pixels. A live connection
+holds the compact prompt while acting. Pausing or cancelling drops it.
+The log cursor precedes dispatch. On broker restart a newer final reply
+settles the task, otherwise inspect the desktop again and let the model
+decide how to proceed. An interrupted turn or NEED INPUT answer waits
+for explicit resume. The usual per-turn execution and spend limits apply.
+
 Ask to save a preferred layout, then say “set up my desktop” to
 restore it. The desktop model constructs the plan from your request
 and observations. `save_layout` replaces `desktop-layout.txt` under

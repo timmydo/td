@@ -299,6 +299,15 @@ fn history(events: &[Event]) -> History {
 }
 
 pub(crate) fn resume(state: &StateDir, id: &Id, text: &str) -> Result<(), &'static str> {
+    dispatch(state, id, text, false).map(drop)
+}
+
+pub(crate) fn dispatch(
+    state: &StateDir,
+    id: &Id,
+    text: &str,
+    managed: bool,
+) -> Result<UnixStream, &'static str> {
     let text = text.trim().as_bytes();
     if text.len() > 256 || !text.iter().all(|b| (32..=126).contains(b)) {
         return Err("Desktop questions take up to 256 printable ASCII characters.");
@@ -311,7 +320,8 @@ pub(crate) fn resume(state: &StateDir, id: &Id, text: &str) -> Result<(), &'stat
     let events = store::read_log(state, id).map_err(|_| "Could not load desktop history.")?;
     let prior = history(&events);
     let unavailable = "Desktop unavailable. Check the seat and close other prompts.";
-    let mut link = connect(Path::new(ENDPOINT), 13).ok_or(unavailable)?;
+    let mut link =
+        connect(Path::new(ENDPOINT), if managed { 18 } else { 13 }).ok_or(unavailable)?;
     let mut ack = [0];
     link.write_all(id.as_str().as_bytes())
         .and_then(|()| link.write_all(&question))
@@ -321,7 +331,8 @@ pub(crate) fn resume(state: &StateDir, id: &Id, text: &str) -> Result<(), &'stat
     if ack != [1] {
         return Err(unavailable);
     }
-    Ok(())
+    link.set_nonblocking(true).map_err(|_| unavailable)?;
+    Ok(link)
 }
 
 #[cfg(test)]

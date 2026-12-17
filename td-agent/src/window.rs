@@ -59,7 +59,7 @@ const HEARD_PER_TURN: usize = 1024;
 
 /// Reaches the broker over `state` by the socket `name`, starting one when
 /// nothing answers there.
-fn dial(state: &Path, name: &str, program: &Path) -> Result<UnixStream, String> {
+pub(crate) fn dial(state: &Path, name: &str, program: &Path) -> Result<UnixStream, String> {
     let path = state.join(name);
     let refused = |e: &io::Error| {
         matches!(

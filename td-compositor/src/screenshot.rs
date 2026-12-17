@@ -1152,6 +1152,7 @@ pub(crate) struct Prompt {
     pub forwarded: bool,
     pub speech: Option<Speech>,
     pub speech_failed: bool,
+    pub lease: Option<UnixStream>,
     pub receipt: Option<([u8; 32], UnixStream)>,
     pub local_mic: bool,
     pub recording: Option<Recording>,
@@ -1176,6 +1177,7 @@ impl Prompt {
             forwarded: false,
             speech: None,
             speech_failed: false,
+            lease: None,
             receipt: None,
             viewer: Ok(None),
             audio: Vec::new(),
@@ -1204,6 +1206,18 @@ impl Prompt {
         }
     }
 
+    pub(crate) fn lease_ended(&mut self) -> bool {
+        use std::io::{ErrorKind, Read};
+        let Some(link) = &mut self.lease else {
+            return false;
+        };
+        (self.task.is_none() && self.apps.is_none())
+            || match link.read(&mut [0]) {
+                Err(e) => !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
+                Ok(_) => true,
+            }
+    }
+
     pub fn selected_tile(&self) -> Option<PromptTile> {
         self.page
             .map(|(tile, _)| tile)
@@ -1219,6 +1233,8 @@ impl Prompt {
             task.ready = Some((Instant::now(), workspace));
             self.apps = None;
             self.card.preview(answer);
+        } else if self.lease.is_some() {
+            self.complete(answer);
         } else {
             self.finish(answer);
         }
@@ -1492,7 +1508,7 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             return Ok(());
         }
         [9] => {}
-        [17] | [13] => {
+        [17] | [13] | [18] => {
             let mut session = [0; 32];
             let mut receive = |mut rest: &mut [u8]| -> Result<(), String> {
                 while !rest.is_empty() {
@@ -1531,10 +1547,17 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             let mut turns = [[0; 768]; 3];
             receive(&mut question)?;
             receive(turns.as_flattened_mut())?;
+            let lease = if request == [18] {
+                let link = stream.try_clone().map_err(|_| String::new())?;
+                link.set_nonblocking(true).map_err(|_| String::new())?;
+                Some(link)
+            } else {
+                None
+            };
             let accepted = runtime
                 .lock()
                 .map_err(|_| String::new())?
-                .resume_desktop(session, question, turns)?;
+                .start_desktop(session, question, turns, lease)?;
             return crate::control::write_answer(&mut stream, &[u8::from(accepted)], deadline);
         }
         [10] => {

@@ -131,6 +131,7 @@ pub mod store;
 pub mod supervisor;
 pub mod system;
 pub mod sysview;
+pub mod tasks;
 pub mod templatedialog;
 pub mod toolhost;
 pub mod tools;

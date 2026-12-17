@@ -2894,7 +2894,7 @@ fn of_the_shown(request: &Request) -> bool {
 impl Session {
     /// Serves until no window is attached and nothing is under way, or something
     /// dials `stop`.
-    fn run(&mut self, doors: &[Door], stop: &Door, screen: &Door) {
+    fn run(&mut self, doors: &[Door], stop: &Door, screen: &Door, tasks: &Door) {
         let (hellos, said) = mpsc::channel();
         let mut window: Option<Attached> = None;
         // Connections still saying hello.
@@ -2903,6 +2903,7 @@ impl Session {
         let mut claiming: Vec<(Peer, Instant)> = Vec::new();
         let mut last_needed = Instant::now();
         let mut next_look_at_log = Instant::now();
+        let mut scheduler = crate::tasks::Scheduler::default();
         let mut screen_requested = false;
         let mut receipt = None;
         // Allow a replacement question while a canceled POST finishes.
@@ -3092,7 +3093,13 @@ impl Session {
             if !desktop_active {
                 instructions = None;
             }
+            let busy = scheduler.poll(
+                &self.state,
+                !desktop_active && voice.is_none(),
+                tasks.listener.accept().is_ok(),
+            );
             if desktop_active
+                || busy
                 || voice.is_some()
                 || window.is_some()
                 || greeting > 0
@@ -3285,6 +3292,7 @@ pub fn run(
         Door::bind(&state, crate::window::ATTACH_SOCKET, true)?,
     ];
     let stop = Door::bind(&state, crate::window::STOP_SOCKET, false)?;
+    let tasks = Door::bind(&state, crate::tasks::DOOR, false)?;
     let screen = Door::bind(&state, crate::screen::DOOR, false)?;
     let mut view = Port::new(state.clone());
     view.set_share(state.load_share());
@@ -3589,7 +3597,8 @@ pub fn run(
         session.view.set_active(id.clone());
         session.open(id, None);
     }
-    session.run(&doors, &stop, &screen);
+    session.run(&doors, &stop, &screen, &tasks);
+    tasks.close();
     screen.close();
     for door in doors {
         door.close();

@@ -10869,7 +10869,21 @@ mod tests {
         let mut canceled = request(17, b'b', &[9, 0, 90]);
         runtime.lock().unwrap().screenshot(Cancel).unwrap();
         assert_eq!(canceled.read(&mut [0]).unwrap(), 0);
+        let mut lease = request(18, b'a', &body);
+        lease.read_exact(&mut status).unwrap();
+        assert_eq!(status, [1]);
+        let _subscription = request(17, b'a', &[9, 0, 90]);
+        {
+            let mut rt = runtime.lock().unwrap();
+            assert!(rt.prompt_mut().unwrap().context.contains("Workspace "));
+            assert!(!rt.advance_desktop_task(Instant::now()));
+            drop(lease);
+            assert!(rt.advance_desktop_task(Instant::now()));
+            assert!(rt.prompt_mut().is_none());
+        }
         runtime.lock().unwrap().desktop.protected = 1;
+        request(18, b'a', &body).read_exact(&mut status).unwrap();
+        assert_eq!(status, [0]);
         assert_eq!(resume(b'a'), 0);
     }
 

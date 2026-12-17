@@ -757,6 +757,13 @@ observations, checks live targets and delivers requests. Keep the
 per-seat deadline, step ceiling, single-use serials and checks for
 repeated input with the surfaces they protect.
 
+An agent-picture request with opcode 18 uses the same session,
+question and history as a desktop resume. It requires an empty prompt
+slot, includes a fresh window list and holds a nonblocking connection
+for the turn. The status tick releases that prompt when the turn ends
+or its broker disconnects. A closed connection invalidates pending
+tools. This never permits a second simultaneous prompt.
+
 Super+A opens a keyboard prompt with the screenshot card's modal input,
 lock and secure attention lifetime. It takes up to 256 printable US ASCII
 bytes, Backspace edits and Escape closes. Enter submits nonblank input without a screenshot or window details.

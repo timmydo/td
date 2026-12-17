@@ -837,11 +837,15 @@ impl Runtime {
                 task.limit = usize::from(rounds);
                 task.until = task.started + Duration::from_secs(seconds.into());
                 *until = (*until).min(task.until);
-                p.context.clear();
+                let original = std::mem::take(&mut p.context);
+                let windows = original
+                    .split_once("\nResult ok 0\n")
+                    .map(|(_, tail)| tail)
+                    .unwrap_or_default();
                 if crate::allocation::write_fmt_in(
                     &self.admission,
                     &mut p.context,
-                    format_args!("Navigation choices\nRound 1/{rounds}\nResult ok 0\n"),
+                    format_args!("Navigation choices\nRound 1/{rounds}\nResult ok 0\n{windows}"),
                 )
                 .is_err()
                 {
@@ -875,11 +879,21 @@ impl Runtime {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn resume_desktop(
         &mut self,
         session: [u8; 32],
         question: [u8; 256],
         history: [[u8; 768]; 3],
+    ) -> Result<bool, String> {
+        self.start_desktop(session, question, history, None)
+    }
+    pub(crate) fn start_desktop(
+        &mut self,
+        session: [u8; 32],
+        question: [u8; 256],
+        history: [[u8; 768]; 3],
+        lease: Option<std::os::unix::net::UnixStream>,
     ) -> Result<bool, String> {
         fn valid(field: &[u8]) -> bool {
             let text = field.split(|b| *b == 0).next().unwrap_or_default();
@@ -888,6 +902,10 @@ impl Runtime {
                 && field.iter().skip(text.len()).all(|b| *b == 0)
         }
         let open_only = question == [0; 256];
+        let managed = lease.is_some();
+        if managed && (open_only || self.prompt_mut().is_some()) {
+            return Ok(false);
+        }
         if (!open_only && !valid(&question))
             || history.iter().any(|turn| {
                 let (q, a) = turn.split_at(256);
@@ -911,6 +929,7 @@ impl Runtime {
         }
         let remote = self.desktop.attached;
         let mut prompt = crate::screenshot::Prompt::new();
+        prompt.lease = lease;
         prompt.card.session = Some(session);
         prompt.local_mic = !remote;
         prompt.card.history = history;
@@ -931,6 +950,8 @@ impl Runtime {
         };
         let submit = if open_only {
             Ok(())
+        } else if managed {
+            self.request_view(false, None, true)
         } else {
             self.submit_prompt(false)
         };
@@ -992,6 +1013,9 @@ impl Runtime {
         self.live_speech().is_some_and(|s| s.id == id && !s.pending)
     }
     pub(crate) fn agent_live(&mut self, id: u64) -> bool {
+        if self.prompt_mut().is_some_and(|p| p.lease_ended()) {
+            return false;
+        }
         if self
             .caption()
             .is_some_and(|c| c.id == id && c.pcm.is_none())

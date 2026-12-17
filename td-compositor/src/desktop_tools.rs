@@ -423,6 +423,15 @@ impl Runtime {
     }
 
     pub(super) fn advance_desktop_task(&mut self, now: Instant) -> bool {
+        if self.prompt_mut().is_some_and(|p| p.lease_ended()) {
+            if self.desktop.prompt.is_some() {
+                self.desktop.prompt = None;
+            } else {
+                self.scene.screenshot.close();
+                let _ = self.chooser_closed();
+            }
+            return true;
+        }
         let Some(p) = self.prompt_mut() else {
             return false;
         };
