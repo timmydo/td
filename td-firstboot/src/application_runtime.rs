@@ -4,7 +4,7 @@
 //! install or a sandbox's.
 
 use crate::workload_accounts::{
-    delegation, APPLICATION_DELEGATION_PREFIX, APPLICATION_UIDS, WORKLOAD_DELEGATION_PREFIX,
+    delegation, Kind, APPLICATION_DELEGATION_PREFIX, APPLICATION_UIDS, WORKLOAD_DELEGATION_PREFIX,
     WORKLOAD_UIDS,
 };
 use std::collections::BTreeSet;
@@ -181,7 +181,7 @@ pub(crate) fn prepare(admission: &crate::allocation::Alloc, uid: u32) -> Result<
         crate::allocation::format_in(admission, format_args!("format cgroup name: {error}"))
             .unwrap_or_default()
     })?;
-    delegate(name, uid, "application").map_err(|error| {
+    delegate(name, uid, "application", false).map_err(|error| {
         crate::allocation::format_in(
             admission,
             format_args!("prepare application uid {uid} cgroup: {error}"),
@@ -213,6 +213,7 @@ pub(crate) fn ensure(
     admission: &crate::allocation::Alloc,
     uid: u32,
     fresh: bool,
+    kind: Kind,
 ) -> Result<(), String> {
     let name = delegation(uid).ok_or_else(|| {
         crate::allocation::string_in(admission, "invalid workload account uid").unwrap_or_default()
@@ -230,7 +231,7 @@ pub(crate) fn ensure(
     let steps = ensure_steps(admission, uid, fresh, found, runtime)?;
     let label = steps.label;
     if steps.delegate {
-        delegate(name, uid, label).map_err(|error| {
+        delegate(name, uid, label, kind == Kind::Sandbox).map_err(|error| {
             crate::allocation::format_in(
                 admission,
                 format_args!("prepare {label} uid {uid} cgroup: {error}"),
@@ -354,7 +355,7 @@ fn child_owner(parent: &File, name: &str) -> io::Result<Option<(u32, u32)>> {
 /// application's, it is prepared at sysinit, before anything runs as the
 /// account.
 pub(crate) fn prepare_runtime_account() -> Result<(), String> {
-    delegate(RUNTIME_DELEGATION, RUNTIME_UID, "runtime account")
+    delegate(RUNTIME_DELEGATION, RUNTIME_UID, "runtime account", false)
         .map_err(|error| format!("prepare runtime account cgroup: {error}"))
 }
 
@@ -374,7 +375,7 @@ fn hierarchy() -> io::Result<File> {
 
 /// An empty domain cgroup `name` below the root, delegated to `uid`, with
 /// a root-owned `session` leaf whose membership files `uid` writes.
-fn delegate(name: &str, uid: u32, kind: &str) -> io::Result<()> {
+fn delegate(name: &str, uid: u32, kind: &str, sandbox: bool) -> io::Result<()> {
     let hierarchy = hierarchy()?;
     require_controllers(&read(&hierarchy, "cgroup.controllers", 0)?)?;
     // td-svc enables these before firstboot. Failure withholds enrollment;
@@ -397,34 +398,65 @@ fn delegate(name: &str, uid: u32, kind: &str) -> io::Result<()> {
             "{kind} delegation has live descendant processes"
         )));
     }
-    require_controllers(&read(&app, "cgroup.controllers", uid)?)?;
-    write(&app, "cgroup.subtree_control", "+cpu +memory +pids\n", uid)?;
-    require_controllers(&read(&app, "cgroup.subtree_control", uid)?)?;
-    let session = create(&app, "session", 0)?;
-    if read(&session, "cgroup.type", 0)? != "domain"
-        || !read(&session, "cgroup.procs", uid)?.is_empty()
-        || !read(&session, "cgroup.threads", uid)?.is_empty()
-        || !read(&session, "cgroup.subtree_control", 0)?.is_empty()
-    {
-        return Err(invalid(&format!(
-            "{kind} session must be an empty domain leaf before startup"
-        )));
+    let available = read(&app, "cgroup.controllers", uid)?;
+    require_controllers(&available)?;
+    let io = sandbox && has_io(&available);
+    let request = if io {
+        "+cpu +memory +pids +io\n"
+    } else {
+        "+cpu +memory +pids\n"
+    };
+    write(&app, "cgroup.subtree_control", request, uid)?;
+    let active = read(&app, "cgroup.subtree_control", uid)?;
+    require_controllers(&active)?;
+    if io && !has_io(&active) {
+        return Err(invalid("sandbox io controller did not read back"));
     }
-    assign(&session, 0)?;
+    let session = prepare_leaf(&app, "session", uid)?;
+    if sandbox {
+        prepare_leaf(&app, "builders", uid)?;
+    }
     for name in ["cgroup.procs", "cgroup.subtree_control", "cgroup.threads"] {
         assign(&control(&app, name, false, uid)?, uid)?;
     }
-    for name in ["cgroup.procs", "cgroup.threads"] {
-        assign(&control(&session, name, false, uid)?, uid)?;
-    }
+    assign(&control(&session, "cgroup.threads", false, uid)?, uid)?;
     // Delegate the directory only after controllers and ownership read back.
     assign(&app, uid)
+}
+
+fn has_io(controllers: &str) -> bool {
+    controllers
+        .split_ascii_whitespace()
+        .any(|word| word == "io")
+}
+
+fn prepare_leaf(app: &File, name: &str, uid: u32) -> io::Result<File> {
+    let leaf = create(app, name, 0)?;
+    if read(&leaf, "cgroup.type", 0)? != "domain"
+        || !read(&leaf, "cgroup.procs", uid)?.is_empty()
+        || !read(&leaf, "cgroup.threads", uid)?.is_empty()
+        || !read(&leaf, "cgroup.subtree_control", 0)?.is_empty()
+    {
+        return Err(invalid(&format!(
+            "{name} must be an empty domain leaf before startup"
+        )));
+    }
+    assign(&leaf, 0)?;
+    assign(&control(&leaf, "cgroup.procs", false, uid)?, uid)?;
+    Ok(leaf)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_io_is_a_whole_controller_name() {
+        assert!(has_io("cpu io memory pids\n"));
+        assert!(!has_io("cpu blkio memory pids"));
+        assert!(!has_io("cpu memory pids"));
+    }
 
     #[test]
     fn mount_admission_requires_one_writable_unified_root() {
@@ -465,7 +497,7 @@ mod tests {
             for attempts in 0..16 {
                 let policy = || crate::allocation::Alloc::new(attempts);
                 let wrong_uid = prepare(&policy(), 0).unwrap_err();
-                let wrong_account = ensure(&policy(), 0, true).unwrap_err();
+                let wrong_account = ensure(&policy(), 0, true, Kind::Application).unwrap_err();
                 let foreign = Some((1000, 1000));
                 let cgroup = ensure_steps(&policy(), 98304, false, foreign, None).unwrap_err();
                 let runtime = ensure_steps(&policy(), 66560, false, None, foreign).unwrap_err();
@@ -504,7 +536,7 @@ mod tests {
             );
             for fresh in [false, true] {
                 assert_eq!(
-                    ensure(&crate::TEST_ADMISSION, uid, fresh).unwrap_err(),
+                    ensure(&crate::TEST_ADMISSION, uid, fresh, Kind::Sandbox).unwrap_err(),
                     "invalid workload account uid"
                 );
             }
@@ -515,7 +547,7 @@ mod tests {
                 "invalid application runtime uid"
             );
         }
-        assert!(ensure(&crate::TEST_ADMISSION, 131072, true).is_err());
+        assert!(ensure(&crate::TEST_ADMISSION, 131072, true, Kind::Sandbox).is_err());
     }
 
     /// A sandbox's account is delegated as an application's is, under the

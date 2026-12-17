@@ -925,7 +925,13 @@ Only application homes migrate, so a workload's takes no
 `.migration.lock`; the principal lock serializes it. Its cgroup is
 `td-workload-UID` at the unified root, delegated as an application's is
 ("Application runtime preparation") and only when absent or root's
-interrupted creation. It gets no `/run/user/UID`: td-login sets no
+interrupted creation. For a sandbox row, td-firstboot also creates
+the root-owned `builders` sibling of `session` as an empty domain
+leaf and gives the account only that leaf's `cgroup.procs`. When the
+delegation offers `io`, it enables and verifies that controller too.
+Both leaves are prepared before publishing the delegation. Workspace
+rows retain the single session leaf at preparation.
+It gets no `/run/user/UID`: td-login sets no
 `XDG_RUNTIME_DIR`, and a workspace jail binds nothing of `/run`. For a row
 this allocation added, an existing home, delegation or `/run/user/UID`
 the account owns refuses, as for an application. A failed preparation
@@ -3829,8 +3835,9 @@ SIGSTOP and SIGCONT take parents first and other signals take children first.
 The `signal-processes` principal grant allows the owner to present the
 immutable set as consent operation 47 through secure attention's H item.
 Its nonce binds that set, requesting process, signal and scope for one
-approval. Sandbox and workspace processes retain the workload session leaf. A
-packaged app must be in its named instance leaf below the app delegation.
+approval. A workspace process must be in the workload session leaf.
+A sandbox process may be in that leaf or the direct `builders` sibling.
+A packaged app must be in its named instance leaf below the app delegation.
 Every member must be in the same leaf. After confirmation root passes
 each retained process directory as standard input to a fixed td-taskmgr
 helper through td-login as the workload account. Only one helper runs at

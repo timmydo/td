@@ -20,10 +20,10 @@
 //! Either way it ranks what one kill would end by the anonymous and
 //! shared memory plus swap that kill frees, and kills from the top. An
 //! instance leaf under a workload delegation dies whole through its
-//! `cgroup.kill`. A `session` leaf, which holds an account's own
-//! services and td-jail's launchers, never does: its largest process
-//! competes alone and is killed alone, through td-svc's one `kill(2)`,
-//! once its start time and leaf are read back. Nothing smaller than
+//! `cgroup.kill`. Session and sandbox builders leaves hold unrelated
+//! tasks. Their largest process competes alone and is killed alone,
+//! through td-svc's one `kill(2)`, once its start time and leaf are
+//! read back. Nothing smaller than
 //! `MIN_VICTIM_PERCENT` of RAM is killed.
 //! `/system`, where td-svc's own services run (the compositor, td-authd
 //! and this watcher among them), and the hierarchy root, where PID 1 and
@@ -66,12 +66,21 @@ struct Leaf {
 }
 
 impl Leaf {
-    fn is_session(&self) -> bool {
-        self.path.file_name().and_then(|name| name.to_str()) == Some(SESSION_LEAF)
+    fn is_shared(&self) -> bool {
+        match self.path.file_name().and_then(|name| name.to_str()) {
+            Some(SESSION_LEAF) => true,
+            Some("builders") => self
+                .path
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("td-workload-")),
+            _ => false,
+        }
     }
 }
 
-/// One process of a session leaf.
+/// One process of a shared leaf.
 #[derive(Debug, PartialEq)]
 struct Process {
     pid: i32,
@@ -80,7 +89,7 @@ struct Process {
     bytes: u64,
 }
 
-/// What one kill would end: an instance leaf whole, or a session leaf's
+/// What one kill would end: an instance leaf whole, or a shared leaf's
 /// largest process, ranked by that process alone, since that is all the
 /// kill frees.
 #[derive(Debug, PartialEq)]
@@ -228,7 +237,7 @@ fn act(reason: &Reason, memory: &Memory, said: &mut Said) {
     }
     let mut victims = Vec::with_capacity(leaves.len());
     for leaf in leaves {
-        if !leaf.is_session() {
+        if !leaf.is_shared() {
             victims.push(Victim::Leaf(leaf));
             continue;
         }
@@ -242,7 +251,7 @@ fn act(reason: &Reason, memory: &Memory, said: &mut Said) {
             Err(e) => say(&format!("reading {}: {e}", leaf.path.display())),
         }
         if unread > 0 {
-            say(&format!("{unread} session processes could not be read"));
+            say(&format!("{unread} shared processes could not be read"));
         }
     }
     rank(&mut victims);
@@ -366,7 +375,7 @@ fn populated(dir: &Path) -> io::Result<bool> {
     Ok(populated_leaf(&events))
 }
 
-/// The largest process of a session leaf, streaming its pid list so no
+/// The largest process of a shared leaf, streaming its pid list so no
 /// length makes the leaf unreadable. A process that is gone, unreadable,
 /// pid 1, or exempt by an `oom_score_adj` of -1000 is not a candidate;
 /// one that could not be read is counted in `unread`.
@@ -403,7 +412,7 @@ fn largest_process(leaf: &Path, unread: &mut u32) -> io::Result<Option<Process>>
 /// every figure, its leaf among them, is that process's: `None` when it is
 /// gone, exempt, no longer in the leaf, or a different process by the end.
 /// The leaf is read rather than trusted from the list: a listed pid that
-/// exited and was reused elsewhere must not be judged as the session's.
+/// exited and was reused elsewhere must not be judged as the leaf's.
 fn process(pid: i32, membership: &str) -> io::Result<Option<Process>> {
     let Some(before) = procfs::stat_of(pid)? else {
         return Ok(None);
@@ -496,9 +505,12 @@ mod tests {
         rank(&mut victims);
         let order: Vec<u64> = victims.iter().map(Victim::bytes).collect();
         assert_eq!(order, [30, 20, 10]);
-        assert!(leaf("/c/td-user-1000/session", 1).is_session());
-        assert!(leaf("/c/td-app-65536/session", 1).is_session());
-        assert!(!leaf("/c/td-app-65536/sessions", 1).is_session());
+        assert!(leaf("/c/td-user-1000/session", 1).is_shared());
+        assert!(leaf("/c/td-app-65536/session", 1).is_shared());
+        assert!(leaf("/c/td-workload-98304/builders", 1).is_shared());
+        assert!(!leaf("/c/td-workload-98304/builders-1", 1).is_shared());
+        assert!(!leaf("/c/td-app-65536/builders", 1).is_shared());
+        assert!(!leaf("/c/td-app-65536/sessions", 1).is_shared());
     }
 
     #[test]

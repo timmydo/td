@@ -378,7 +378,7 @@ impl Row<'_> {
         let Ok(line) = allocation::format_into(
             &mut buf,
             format_args!(
-                "{{\"run\":\"{}\",\"at\":{},\"command\":\"{}\",\"role\":\"{}\",\"ok\":{},\
+                "{{\"run\":\"{}\",\"at\":{},\"command\":\"{}\",\"role\":\"{}\",\"cgroup\":\"{}\",\"ok\":{},\
                  \"wall_ms\":{},\"forward_ms\":{},\"selection_ms\":{},\"preflight_ms\":{},\
                  \"plan_wait_ms\":{},\"plan_grant_mib\":{},\
                  \"io\":{},\"cargo_workers_io\":{},\"gates_io\":{},{},\
@@ -388,7 +388,7 @@ impl Row<'_> {
                 \"empty\":{},\"blocked\":{},\"no_pass\":{},\"not_compared\":{},\"affected\":{}}},\
                 \"stage0_ms\":{},\"stage0_source\":\"{}\",\"evaluator_ms\":{},\"evaluator_source\":\"{}\",\
                 \"targets_ms\":{},\"provision_ms\":{},\"warm_ms\":{},\"gates_ms\":{}}}\n",
-                self.id, self.at, self.verb, self.role, self.ok, self.elapsed.as_millis(),
+                self.id, self.at, self.verb, self.role, crate::check_host::placement::current(), self.ok, self.elapsed.as_millis(),
                 t.forward.as_millis(), t.selection.as_millis(), t.preflight.as_millis(),
                 t.plan_wait.as_millis(), t.plan_grant_mib,
                 t.io, t.cargo_workers_io, t.gates_io, self.storage,

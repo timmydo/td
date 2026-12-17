@@ -151,6 +151,13 @@ enrollment success. The exact pre-session runtime contract lives in
 as above; application admission must require firstboot success and verify
 placement after td-login. A reservation alone creates no cgroup.
 
+After enabling the three required controllers at the root, td-svc
+requests `io` separately and reads it back. Failure is logged and
+leaves the required setup in place on kernels without block cgroups.
+td-firstboot enables it below a sandbox delegation when offered, so
+the `session` and `builders` leaves have separate I/O accounting.
+This sets no device target, weight or rate limit.
+
 System services get leaves of their own, under `/sys/fs/cgroup/system`. That
 parent is a sibling of the delegated application root rather than a child of
 it — these are the system's services and uid 1000 owns no part of them — and,
@@ -2413,7 +2420,9 @@ workload delegation (`td-user-*`, `td-app-*`, `td-workload-*`,
   human's terminal and every `cgroup=session` unit (`terminal`, `fetchd`,
   `egressd`, `vm-guest`, `forge-worker`, `media-watch` for the human; an application
   account's `mail-fetch`, `news-fetch`, `web-fetch`) and td-jail's stage
-  1 and cleanup watcher. Its candidate is its largest process alone,
+  1 and cleanup watcher. A sandbox's sibling `builders` leaf has the
+  same treatment because unrelated checks share it. In either case
+  the candidate is its largest process alone,
   ranked by that process's `RssAnon`, `RssShmem` and `VmSwap`, since that
   is all its kill frees, and sent `SIGKILL` through `send_signal`. The
   process's start time is read first, then its `/proc/PID/cgroup` must

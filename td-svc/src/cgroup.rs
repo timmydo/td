@@ -44,6 +44,10 @@ pub(crate) fn delegate_session() -> io::Result<()> {
     // each one a leaf. Only the empty application subtree is delegated below
     // the enabled controllers.
     enable_controllers(root, "root cgroup")?;
+    // Keep the mandatory delegation usable on kernels without block cgroups.
+    if let Err(error) = enable_workload_io(Path::new("/sys/fs/cgroup/cgroup.subtree_control")) {
+        crate::logs::log_fmt(format_args!("workload I/O accounting unavailable: {error}"));
+    }
 
     let delegate = Path::new(DELEGATE);
     create_leaf(delegate)?;
@@ -63,6 +67,11 @@ pub(crate) fn delegate_session() -> io::Result<()> {
         set_owner(&path, SESSION_UID, SESSION_GID)?;
     }
     Ok(())
+}
+
+fn enable_workload_io(control: &Path) -> io::Result<()> {
+    write_control(control, "+io")?;
+    require_words(&read_control(control)?, &["io"], "root subtree control")
 }
 
 /// Create the parent every per-service leaf hangs from, and enable the
@@ -579,8 +588,21 @@ mod tests {
 
     #[test]
     fn controller_names_are_tokens() {
+        require_words("cpu io memory pids", &["io"], "controllers").unwrap();
+        assert!(require_words("cpu bio memory pids", &["io"], "controllers").is_err());
         require_words("cpu memory pids", &["cpu", "memory", "pids"], "controllers").unwrap();
         assert!(require_words("memoryish pids", &["memory"], "controllers").is_err());
+    }
+
+    #[test]
+    fn io_activation_requires_kernel_readback() {
+        let root = td_fs::TempDir::new("td-svc-io").unwrap();
+        let control = root.path().join("cgroup.subtree_control");
+        assert!(enable_workload_io(&control).is_err());
+        fs::write(&control, "").unwrap();
+        // A regular file only echoes the request, not the active controllers.
+        assert!(enable_workload_io(&control).is_err());
+        assert_eq!(fs::read_to_string(&control).unwrap(), "+io\n");
     }
 
     /// `cgroup.procs` reads `0` as "the writing process". td-svc writing it

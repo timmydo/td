@@ -107,6 +107,16 @@ Each line carries the same run ID as stderr, the process start time
 separate successes from failures. In a typical ready run read the three
 rows from the outside in.
 
+The `cgroup` field records the process's observed `session` or
+`builders` leaf under its own td workload account, or `unknown` for
+other placements or unreadable membership. At startup the check host
+in a native development sandbox writes its own membership through
+`/run/td-builder-join` and verifies the move before spawning workers.
+The client stays in `session`. Compare client and host rows for the
+same run to check deployment. A missing mount leaves the host where it
+started. A failed move is logged and checks continue. Placement alone
+does not imply that the kernel enforces any I/O limit.
+
 - The client covers local validation, selection and forwarding.
   Subtract the hosted ready wall time from `forward_ms` to estimate time
   outside the hosted command, including queueing, startup, transport and

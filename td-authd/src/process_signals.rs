@@ -75,7 +75,8 @@ fn in_workload(cgroup: &str, uid: u32, kind: Kind, name: &str) -> Result<bool, S
         return Ok(false);
     };
     Ok(match kind {
-        Kind::Sandbox | Kind::Workspace => leaf == "session",
+        Kind::Sandbox => matches!(leaf, "session" | "builders"),
+        Kind::Workspace => leaf == "session",
         Kind::Application => leaf.rsplit_once('-').is_some_and(|(app, suffix)| {
             app == name
                 && suffix.len() == 16
@@ -436,6 +437,20 @@ mod tests {
             assert!(prepare("SIGSTOP", "subtree", members).is_err());
         }
         assert!(prepare("SIGKILL", "selected", format!("{child} {selected_member}")).is_err());
+        let builders = "0::/td-workload-98304/builders\n";
+        std::fs::write(tree.path().join("20/cgroup"), builders).unwrap();
+        assert!(prepare("SIGTERM", "selected", selected_member.clone()).is_ok());
+        assert!(prepare("SIGTERM", "subtree", format!("{child} {selected_member}")).is_err());
+        std::fs::write(tree.path().join("21/cgroup"), builders).unwrap();
+        assert!(prepare("SIGTERM", "subtree", format!("{child} {selected_member}")).is_ok());
+        assert!(!in_workload(builders, uid, Kind::Workspace, "agent-1").unwrap());
+        assert!(!in_workload(
+            "0::/td-workload-98304/builders/sub\n",
+            uid,
+            Kind::Sandbox,
+            "demo"
+        )
+        .unwrap());
         assert!(plan.advance(&mut None).is_err());
         plan.approve().unwrap();
     }

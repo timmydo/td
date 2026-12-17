@@ -1,5 +1,7 @@
 //! Lazy, rootless per-user host for memory-heavy check entry points.
 
+pub(crate) mod placement;
+
 use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -1301,6 +1303,10 @@ fn stop(socket: &Path) -> Result<(), ResponseError> {
 
 /// Discover what this machine can afford, then serve on it.
 fn serve(runtime: &Path) -> Result<(), String> {
+    if let Err(error) = placement::join() {
+        eprintln!("check host: could not join sandbox builders: {error}");
+    }
+    eprintln!("check host: cgroup={}", placement::current());
     serve_with_budget(runtime, HostBudget::discover()?)
 }
 

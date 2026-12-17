@@ -467,7 +467,12 @@ fn run_with_primary(
                 application_runtime::delegated_uids,
                 |uid, fresh| {
                     application_state::create(admission, &name, uid, fresh)?;
-                    application_runtime::ensure(admission, uid, fresh)
+                    application_runtime::ensure(
+                        admission,
+                        uid,
+                        fresh,
+                        workload_accounts::Kind::Application,
+                    )
                 },
             )
             .map_err(Failure::Failed)?;
@@ -485,7 +490,7 @@ fn run_with_primary(
                 application_runtime::delegated_uids,
                 |uid, fresh| {
                     application_state::create_workload(admission, kind, uid, fresh)?;
-                    application_runtime::ensure(admission, uid, fresh)
+                    application_runtime::ensure(admission, uid, fresh, kind)
                 },
             )
             .map_err(Failure::Failed)?;
@@ -500,7 +505,7 @@ fn run_with_primary(
             // loses at shutdown, are made again.
             let uid = principal_store::prepare_workload(admission, owner, kind, &name, |uid| {
                 application_state::create_workload(admission, kind, uid, false)?;
-                application_runtime::ensure(admission, uid, false)
+                application_runtime::ensure(admission, uid, false, kind)
             })
             .map_err(Failure::Failed)?;
             // As `allocate-workload`'s, written as it is formatted.

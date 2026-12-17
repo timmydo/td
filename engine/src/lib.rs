@@ -101,7 +101,7 @@ pub mod sha256;
 pub mod target_profile;
 // `workload_accounts` is the workload account ledger, which td-firstboot
 // `#[path]`-includes to seed it and td-login and the bus policy's includers
-// to read it; td-builder and td-recipe-eval do not use it.
+// to read it. td-builder also verifies the sandbox membership mount here.
 pub mod workload_accounts;
 // `workload_grants` is the workload grant table and the per-account view
 // manifest: td-firstboot seeds the table, td-authd publishes from it and

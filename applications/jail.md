@@ -1509,7 +1509,7 @@ it loads or `dlopen`s by name that its `RUNPATH` does not hold (glibc's
 own `dlopen` of `libgcc_s.so.1` among them, unless the process already
 has it loaded): a td process there can load Flathub code built against
 another glibc. This is stated, not prevented. There is no `/home` but
-the admitted directories, no `/sys`, no cgroupfs, and no host Wayland,
+the admitted directories, no `/sys`, no cgroup hierarchy, and no host Wayland,
 bus, audio, fetch, tty or runtime directory. Stage 2 reads all of it
 back before confinement: the exact names of the root, of every directory
 between it and an admitted tree, and of `/run`, `/etc` and
@@ -1593,10 +1593,23 @@ profile, or with a runtime td's `/bin` and then `/usr/bin`), `TERM=dumb`
 and `TMPDIR=/tmp`. When the assembled root contains
 `/etc/ssl/certs/ca-certificates.crt`, the entry also gets
 `SSL_CERT_FILE` naming that bundle and `SSL_CERT_DIR=/etc/ssl/certs`. It
-starts in the first worktree, else in the home. No cgroup is created and
-no data limit set: an instance keeps its launcher's cgroup and whatever
-limit it inherits, and says so with one named diagnostic,
+starts in the first worktree, else in the home. td-jail creates no
+cgroup and sets no data limit. An instance starts in its launcher's
+cgroup with whatever limit it inherits, and says so with one named diagnostic,
 `workspace-memory-task-and-cpu-caps=unenforced`.
+
+Only a ledger sandbox with a development profile (online or offline)
+and no Flathub runtime gets a writable `/run/td-builder-join` in its
+private root. Stage 1 binds just the pinned file
+`/sys/fs/cgroup/td-workload-UID/builders/cgroup.procs` belonging to
+the launching account. Stage 2 verifies a single cgroup2 mount with
+that root and `rw,nosuid,nodev,noexec` before entry. This exposes
+neither a directory nor any controller settings. It is cooperative
+scheduling. Any process there can move itself or another visible
+process in its delegation, including the interactive client, into
+`builders`. No file to move back is exposed. Both leaves stay inside
+the delegation that account deletion drains. The file is absent from
+agent workspaces, host profiles and application jails.
 
 **Tied to its launcher.** The launcher names its own pid. td-jail's
 outer process, before it starts the session bootstrap, arms the

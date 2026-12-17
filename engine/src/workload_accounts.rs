@@ -102,6 +102,45 @@ pub const WORKLOAD_ACCOUNT_PREFIX: &str = "tdw";
 /// this, then its uid; a sandbox's or workspace's the next.
 pub const APPLICATION_DELEGATION_PREFIX: &str = "td-app-";
 pub const WORKLOAD_DELEGATION_PREFIX: &str = "td-workload-";
+
+/// The one writable membership file in a development sandbox's private /run.
+pub const BUILDER_JOIN: &str = "/run/td-builder-join";
+
+/// Both the jail and the host check this before trusting a membership file.
+pub fn builder_join_mount(mountinfo: &str, uid: u32) -> bool {
+    if !WORKLOAD_UIDS.contains(&uid) {
+        return false;
+    }
+    let mut matches = mountinfo
+        .lines()
+        .filter(|line| line.split_ascii_whitespace().nth(4) == Some(BUILDER_JOIN));
+    let Some((left, right)) = matches.next().and_then(|line| line.split_once(" - ")) else {
+        return false;
+    };
+    let mut fields = left.split_ascii_whitespace();
+    let Some(digits) = fields
+        .nth(3)
+        .and_then(|root| root.strip_prefix("/td-workload-"))
+        .and_then(|path| path.strip_suffix("/builders/cgroup.procs"))
+    else {
+        return false;
+    };
+    let Some(options) = fields.nth(1) else {
+        return false;
+    };
+    matches.next().is_none()
+        && digits
+            .as_bytes()
+            .first()
+            .is_some_and(|digit| matches!(digit, b'1'..=b'9'))
+        && digits.parse::<u32>() == Ok(uid)
+        && right.split_ascii_whitespace().next() == Some("cgroup2")
+        && ["rw", "nosuid", "nodev", "noexec"]
+            .iter()
+            .all(|required| options.split(',').any(|word| word == *required))
+        && !options.split(',').any(|word| word == "ro")
+}
+
 /// The root intake at which the primary human's programs ask root to start
 /// a sandbox's shell as its account (td-authd/DESIGN.md, "Workspace launch
 /// intake"). An accepted connection carries this name in
@@ -631,6 +670,25 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn builder_join_requires_just_the_sandboxes_own_membership_file() {
+        let row = "22 1 0:5 /td-workload-98304/builders/cgroup.procs /run/td-builder-join rw,nosuid,nodev,noexec - cgroup2 cgroup rw\n";
+        assert!(builder_join_mount(row, 98304));
+        assert!(!builder_join_mount(row, 98305));
+        for wrong in [
+            row.repeat(2),
+            row.replace("98304", "098304"),
+            row.replace("builders", "session"),
+            row.replace("cgroup.procs", "io.max"),
+            row.replace("cgroup2", "tmpfs"),
+            row.replace("noexec", "exec"),
+            row.replace("rw", "ro"),
+            row.replace("/run/", "/tmp/"),
+        ] {
+            assert!(!builder_join_mount(&wrong, 98304));
+        }
+    }
 
     const SEEDED: &str = "td-accounts-v1\napplication\tfirefox\t65536\napplication\tmail\t65537\napplication\tnews\t65538\napplication\tpdf\t65541\napplication\tweb\t65540\n";
 

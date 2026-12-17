@@ -4,7 +4,7 @@ use crate::{
         FilesystemGrant, FilesystemSourceKind, LaunchPlan, ResolvedFile, ResolvedResourceLimits,
     },
     cgroup, firefox, seccomp, sys,
-    workload_accounts::{KVM_DEVICE, KVM_RDEV},
+    workload_accounts::{builder_join_mount, BUILDER_JOIN, KVM_DEVICE, KVM_RDEV},
     workspace::{self, WorkspacePlan},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -494,6 +494,10 @@ enum ScratchMounts {
 }
 
 impl ScratchMounts {
+    fn builder_join(self, development: bool, runtime: bool) -> bool {
+        self == Self::Sandbox && development && !runtime
+    }
+
     fn for_workspace(plan: &WorkspacePlan) -> Self {
         if plan.sandbox {
             Self::Sandbox
@@ -8250,6 +8254,42 @@ fn refresh_workspace_run_link(target: &Path, resolved: &Path) -> io::Result<()> 
     }
 }
 
+fn mount_builder_join(
+    admission: &impl crate::allocation::Reservations,
+    uid: u32,
+) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let source = crate::text_in(
+        admission,
+        format_args!("/sys/fs/cgroup/td-workload-{uid}/builders/cgroup.procs"),
+    )?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(authority::O_PATH | crate::workload_accounts::O_NOFOLLOW)
+        .open(source)?;
+    let expected = file.metadata()?;
+    if !expected.is_file()
+        || expected.uid() != uid
+        || expected.gid() != uid
+        || expected.mode() & 0o7222 != 0o200
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let pinned = crate::text_in(
+        admission,
+        format_args!("/proc/self/fd/{}", file.as_raw_fd()),
+    )?;
+    let target = crate::text_in(admission, format_args!("{NEW_ROOT}{BUILDER_JOIN}"))?;
+    fs::File::create_new(&target)?;
+    mount_private_bind(Path::new(&pinned), &target, false)?;
+    let actual = fs::symlink_metadata(&target)?;
+    if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
 fn prepare_workspace_mount_plan(
     admission: &impl crate::allocation::Reservations,
     plan: &WorkspacePlan,
@@ -8299,6 +8339,9 @@ fn prepare_workspace_mount_plan(
     )?;
     if let Some(source) = &plan.kvm {
         mount_sandbox_kvm(admission, source, identity.uid)?;
+    }
+    if ScratchMounts::for_workspace(plan).builder_join(plan.development, plan.runtime.is_some()) {
+        mount_builder_join(admission, identity.uid)?;
     }
     for grant in &plan.scratch {
         mount_grant(grant, grant.target != Path::new("/dev/shm"))?;
@@ -8929,11 +8972,18 @@ fn require_workspace_mount_plan(
     if plan.native {
         require_native_abi(admission, &workspace::native_abi(admission)?)?;
     }
+    let join = plan.scratch.builder_join(plan.development, plan.runtime);
+    if join && !builder_join_mount(&mountinfo, current_identity()?.uid) {
+        return Err(io::Error::other("invalid sandbox builder membership mount"));
+    }
     for name in if plan.scratch == ScratchMounts::Workspace {
         BTreeSet::new()
     } else {
         read_dir_names("/run")?
     } {
+        if join && Some(name.as_str()) == BUILDER_JOIN.strip_prefix("/run/") {
+            continue;
+        }
         if !workspace::RUN_LINKS.contains(&name.as_str())
             || !fs::symlink_metadata(format!("/run/{name}"))?
                 .file_type()
@@ -9325,6 +9375,11 @@ fn require_planned_rows(plan: &Stage2Workspace, mountinfo: &str) -> io::Result<(
     );
     planned.extend(plan.trees().map(Path::to_path_buf));
     for row in grant_mount_rows(mountinfo, Path::new("/"))? {
+        if row.mountpoint == Path::new(BUILDER_JOIN)
+            && plan.scratch.builder_join(plan.development, plan.runtime)
+        {
+            continue;
+        }
         if row.mountpoint != Path::new("/")
             && !(plan.runtime && row.mountpoint == Path::new(RUNTIME_ROOT))
             && !planned
@@ -10049,6 +10104,16 @@ mod tests {
         assert!(require_planned_rows(&plan(false), &base).is_ok());
         assert!(require_planned_rows(&plan(true), &base).is_ok());
         assert!(require_planned_rows(&plan_of(false, true), &base).is_ok());
+        let mounted = format!("{base}{}", row(5, BUILDER_JOIN));
+        let mut sandbox = plan(false);
+        sandbox.scratch = ScratchMounts::Sandbox;
+        assert!(require_planned_rows(&sandbox, &mounted).is_err());
+        sandbox.development = true;
+        assert!(require_planned_rows(&sandbox, &mounted).is_ok());
+        sandbox.runtime = true;
+        assert!(require_planned_rows(&sandbox, &mounted).is_err());
+        assert!(!ScratchMounts::Workspace.builder_join(true, false));
+        assert!(!ScratchMounts::Ephemeral.builder_join(true, false));
         // Below the runtime's tree, or at a replaced tree's link: the
         // host's own trees may carry mounts, a runtime's carries none.
         for stray in [

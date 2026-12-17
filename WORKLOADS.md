@@ -277,6 +277,12 @@ applications need nor td-agent's workspace rows; a workspace's name is
 one of td-agent's own slots, so spending those only makes slots
 td-agent adopts (td-authd/DESIGN.md, "Workload account ledger").
 
+The sandbox account's cgroup has two shared leaves. Launches enter
+`session`. A native development sandbox can move its td-builder check
+host and descendants into `builders` through one membership file
+(applications/jail.md, “The workspace kind”). Both leaves belong to
+the same permanent account and are drained together on deletion.
+
 ## Grants
 
 Directory views, service sockets, devices and network policy bound what a
