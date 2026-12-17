@@ -856,6 +856,116 @@ mod cargo_cache {
         Ok(bytes)
     }
 
+    // Cargo keeps four small files per completed unit even after its
+    // output disappears. On Btrfs these can consume scarce metadata.
+    fn fingerprints(
+        admission: &allocation::Alloc,
+        debug: &Path,
+        now: SystemTime,
+        idle: Duration,
+        dry: bool,
+    ) -> io::Result<u64> {
+        let prints = child(admission, debug, ".fingerprint")?;
+        let deps = child(admission, debug, "deps")?;
+        if !directory(&prints) || !directory(&deps) {
+            return Ok(0);
+        }
+        let mut bytes = 0u64;
+        'unit: for entry in fs::read_dir(prints)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some((package, hash)) = name.to_str().and_then(|s| s.rsplit_once('-')) else {
+                continue;
+            };
+            if !entry.file_type()?.is_dir()
+                || package.is_empty()
+                || !package
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                || hash.len() != 16
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                continue;
+            }
+            let dir = entry.path();
+            let mut dep = None;
+            let mut count = 0;
+            let mut size = 0u64;
+            for file in fs::read_dir(&dir)? {
+                let file = file?;
+                let meta = file.metadata()?;
+                if !meta.is_file() || meta.nlink() != 1 || count == 4 {
+                    continue 'unit;
+                }
+                count += 1;
+                size = size.saturating_add(meta.blocks().saturating_mul(512));
+                let file = file.file_name();
+                if file.as_encoded_bytes().starts_with(b"dep-") {
+                    dep = Some(file);
+                }
+            }
+            let Some(unit) = dep
+                .as_ref()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix("dep-"))
+            else {
+                continue;
+            };
+            let Some(krate) = ["lib-", "test-lib-", "test-bin-", "test-integration-test-"]
+                .iter()
+                .find_map(|prefix| unit.strip_prefix(prefix))
+            else {
+                continue;
+            };
+            if count != 4 || krate.is_empty() {
+                continue;
+            }
+            // Cargo names the fingerprint after the target, rustc the
+            // dep-info and outputs after the normalized crate.
+            let mut buf = [0; 256];
+            let Some(stem) = buf.get_mut(..krate.len()) else {
+                continue;
+            };
+            for (dst, byte) in stem.iter_mut().zip(krate.bytes()) {
+                *dst = match byte {
+                    b'-' => b'_',
+                    b'_' | b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => byte,
+                    _ => continue 'unit,
+                };
+            }
+            let krate = std::str::from_utf8(stem).map_err(io::Error::other)?;
+            let named = |root: &Path, args: std::fmt::Arguments<'_>| {
+                let mut buf = [0; 512];
+                let file = allocation::format_into(&mut buf, args).map_err(io::Error::other)?;
+                child(admission, root, file)
+            };
+            if !regular(&named(&deps, format_args!("{krate}-{hash}.d"))?)
+                || !regular(&child(admission, &dir, "invoked.timestamp")?)
+                || !regular(&child(admission, &dir, unit)?)
+                || !regular(&named(&dir, format_args!("{unit}.json"))?)
+            {
+                continue;
+            }
+            for (prefix, suffix) in [("", ""), ("lib", ".rlib"), ("lib", ".rmeta")] {
+                let output = named(&deps, format_args!("{prefix}{krate}-{hash}{suffix}"))?;
+                if !output
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                {
+                    continue 'unit;
+                }
+            }
+            if !old(&dir, now, idle)? {
+                continue;
+            }
+            if !dry {
+                fs::remove_dir_all(&dir)?;
+            }
+            bytes = bytes.saturating_add(size);
+        }
+        Ok(bytes)
+    }
+
     fn prune(
         admission: &allocation::Alloc,
         root: &Path,
@@ -900,7 +1010,8 @@ mod cargo_cache {
         let Ok(_artifacts) = hold(&child(admission, &debug, ".cargo-artifact-lock")?) else {
             return Ok(0);
         };
-        let mut bytes = artifacts(admission, &debug, now, idle, dry)?;
+        let mut bytes = fingerprints(admission, &debug, now, idle, dry)?;
+        bytes = bytes.saturating_add(artifacts(admission, &debug, now, idle, dry)?);
         if !directory(&inc) {
             return Ok(bytes);
         }
@@ -1071,6 +1182,85 @@ mod cargo_cache {
         use super::*;
         use crate::test_temp::TempDir;
         use std::os::unix::fs::symlink;
+
+        #[test]
+        fn only_idle_complete_orphan_fingerprints_are_pruned() {
+            let root = TempDir::new("td-fingerprint").unwrap();
+            let debug = root.join("target/debug");
+            let deps = debug.join("deps");
+            let prints = debug.join(".fingerprint");
+            let dir = prints.join("td-ui-0123456789abcdef");
+            fs::create_dir_all(&dir).unwrap();
+            fs::create_dir_all(&deps).unwrap();
+            fs::write(root.join("target/CACHEDIR.TAG"), TAG).unwrap();
+            for name in [".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock"] {
+                fs::write(debug.join(name), []).unwrap();
+            }
+            let now = SystemTime::now();
+            let future = now + MIN_IDLE + Duration::from_secs(60);
+            let collect = |time, dry| {
+                prune(&allocation::Alloc::UNLIMITED, &root, time, MIN_IDLE, dry).unwrap()
+            };
+            for name in [
+                "invoked.timestamp",
+                "dep-lib-td_ui",
+                "lib-td_ui",
+                "lib-td_ui.json",
+            ] {
+                fs::write(dir.join(name), b"0123456789abcdef").unwrap();
+            }
+            assert_eq!(collect(future, false), 0);
+            let dep = deps.join("td_ui-0123456789abcdef.d");
+            fs::write(&dep, b"deps").unwrap();
+            for ext in ["rlib", "rmeta"] {
+                let output = deps.join(format!("libtd_ui-0123456789abcdef.{ext}"));
+                fs::write(&output, b"kept").unwrap();
+                assert_eq!(collect(future, false), 0);
+                fs::remove_file(output).unwrap();
+            }
+            fs::write(dir.join("notes"), b"keep").unwrap();
+            assert_eq!(collect(future, false), 0);
+            fs::remove_file(dir.join("notes")).unwrap();
+            let json = dir.join("lib-td_ui.json");
+            fs::remove_file(&json).unwrap();
+            symlink(&dep, &json).unwrap();
+            assert_eq!(collect(future, false), 0);
+            fs::remove_file(&json).unwrap();
+            fs::hard_link(&dep, &json).unwrap();
+            assert_eq!(collect(future, false), 0);
+            fs::remove_file(&json).unwrap();
+            fs::write(&json, [0; 8192]).unwrap();
+            let lock = hold(&debug.join(".cargo-lock")).unwrap();
+            assert_eq!(collect(future, false), 0);
+            drop(lock);
+            assert_eq!(collect(now, false), 0);
+            let bytes = collect(future, true);
+            assert!(bytes > 0);
+            assert!(dir.exists());
+            assert_eq!(collect(future, false), bytes);
+            assert!(!dir.exists());
+            assert!(dep.exists());
+
+            fs::create_dir(&dir).unwrap();
+            for name in [
+                "invoked.timestamp",
+                "dep-test-bin-td-ui",
+                "test-bin-td-ui",
+                "test-bin-td-ui.json",
+            ] {
+                fs::write(dir.join(name), [0; 4096]).unwrap();
+            }
+            let exe = deps.join("td_ui-0123456789abcdef");
+            fs::write(exe.with_extension("d"), b"deps").unwrap();
+            fs::write(&exe, b"kept").unwrap();
+            assert_eq!(collect(future, false), 0);
+            fs::remove_file(&exe).unwrap();
+            symlink("missing", &exe).unwrap();
+            assert_eq!(collect(future, false), 0);
+            fs::remove_file(exe).unwrap();
+            assert!(collect(future, false) > 0);
+            assert!(!dir.exists());
+        }
 
         #[test]
         fn only_finalized_idle_cargo_sessions_are_pruned() {

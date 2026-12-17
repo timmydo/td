@@ -221,6 +221,13 @@ must be old enough.
 
 - In `incremental` it takes the completed rustc session lock without
   waiting and leaves sessions with unfamiliar entries in place.
+- Before pruning artifacts it removes idle library and test fingerprints
+  in `.fingerprint` whose executable, rlib and rmeta are already absent.
+  Each must have matching dep-info in `deps` and exactly the four expected
+  regular files with no other hard links. This leaves newly orphaned
+  fingerprints for a later sweep and keeps dry runs consistent. Removing
+  these small files can release filesystem metadata even when the data
+  space they occupy is small.
 - When the whole `deps` directory is idle it removes hashed executables,
   rlibs and metadata with matching compiler dep-info and file headers.
   Symlinks and files with multiple hard links are excluded. The sweep
