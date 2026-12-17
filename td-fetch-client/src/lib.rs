@@ -35,7 +35,7 @@ pub use protocol::MAX_TLS_CA;
 mod protocol;
 use protocol::script_https;
 
-const PROTOCOL: &str = "td-fetch 1";
+use protocol::PROTOCOL;
 const SOCKET_DIRECTORY: &str = "td-fetch";
 const SOCKET_FILE: &str = "socket";
 /// A head line in either direction, the service's bound.
@@ -58,9 +58,6 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(420);
 /// for a stream, and a minute for the service itself.
 const STREAM_HEAD_TIMEOUT: Duration = Duration::from_secs(31 * 60);
 const NO_REPLY: &str = "the service closed without a reply";
-/// The longest `deadline` the service takes, its own whole-exchange
-/// budget with the origin, in milliseconds.
-const MAX_DEADLINE_MS: u128 = 300_000;
 
 #[derive(Debug)]
 pub struct Response {
@@ -843,6 +840,50 @@ struct Shape<'a> {
     deadline: Option<Duration>,
 }
 
+/// Keep the original write error for settle(), including an early service reply.
+struct HeadWriter<'a> {
+    socket: &'a mut UnixStream,
+    watch: Option<Watch<'a>>,
+    buf: [u8; MAX_LINE],
+    used: usize,
+    failure: Option<std::io::Error>,
+}
+impl HeadWriter<'_> {
+    fn flush(&mut self) -> std::io::Result<()> {
+        let bytes = self
+            .buf
+            .get(..self.used)
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        match self.watch {
+            Some(w) => w.write(self.socket, bytes)?,
+            None => self.socket.write_all(bytes)?,
+        }
+        self.used = 0;
+        Ok(())
+    }
+}
+impl std::fmt::Write for HeadWriter<'_> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let mut bytes = text.as_bytes();
+        while !bytes.is_empty() {
+            if self.used == self.buf.len() {
+                self.flush().map_err(|e| {
+                    self.failure = Some(e);
+                    std::fmt::Error
+                })?;
+            }
+            let tail = self.buf.get_mut(self.used..).ok_or(std::fmt::Error)?;
+            let n = tail.len().min(bytes.len());
+            tail.get_mut(..n)
+                .ok_or(std::fmt::Error)?
+                .copy_from_slice(bytes.get(..n).ok_or(std::fmt::Error)?);
+            self.used += n;
+            bytes = bytes.get(n..).ok_or(std::fmt::Error)?;
+        }
+        Ok(())
+    }
+}
+
 /// Connect and write the request whole: the reader for the reply, and how
 /// the write went, which matters only if the reply says nothing.
 fn send(
@@ -863,16 +904,17 @@ fn send(
         unix_socket,
         deadline,
     } = shape;
-    protocol::Scope {
+    let mut scope = protocol::Scope {
         unix_socket,
         tls_ca,
         redirects,
         public,
         stream,
         deadline,
-    }
-    .validate(method, url, body)
-    .map_err(|s| Error::Malformed(s.into()))?;
+    };
+    scope
+        .validate(method, url, body)
+        .map_err(|s| Error::Malformed(s.into()))?;
     check_head(url, headers)?;
     let path = socket_path()
         .ok_or_else(|| Error::Io(no_socket(std::env::var_os("XDG_RUNTIME_DIR").as_deref())))?;
@@ -896,50 +938,39 @@ fn send(
         .set_read_timeout(Some(timeout))
         .and_then(|()| socket.set_write_timeout(Some(timeout)))
         .map_err(|e| Error::Io(e.to_string()))?;
-    let mut head = format!("{PROTOCOL}\nmethod {method}\nurl {url}\n");
-    if let Some(path) = unix_socket {
-        head.push_str(&format!("unix-socket {path}\n"));
-    }
-    for (name, value) in headers {
-        head.push_str("header ");
-        head.push_str(name);
-        head.push_str(": ");
-        head.push_str(value);
-        head.push('\n');
-    }
-    head.push_str(&format!("limit {limit}\n"));
-    if let Some(redirects) = redirects {
-        head.push_str(&format!("redirects {redirects}\n"));
-    }
-    if stream {
-        head.push_str("stream\n");
-    }
-    if public {
-        head.push_str("public\n");
-    }
-    if let Some(deadline) = deadline {
-        // The service takes 1 ms to its own five minutes.
-        let millis = deadline.as_millis().clamp(1, MAX_DEADLINE_MS);
-        head.push_str(&format!("deadline {millis}\n"));
-    }
-    if let Some(ca) = tls_ca {
-        head.push_str(&format!("tls-ca {}\n", ca.len()));
-    }
-    head.push_str(&format!("body {}\n\n", body.len()));
-    // Written whole before anything is read; the service may already have
-    // answered and closed, and then the reply is what matters, not EPIPE.
-    let written = if let Some(watch) = watch {
-        watch
-            .write(&mut socket, head.as_bytes())
-            .and_then(|()| watch.write(&mut socket, tls_ca.unwrap_or_default()))
-            .and_then(|()| watch.write(&mut socket, body))
-    } else {
-        socket
-            .write_all(head.as_bytes())
-            .and_then(|()| socket.write_all(tls_ca.unwrap_or_default()))
-            .and_then(|()| socket.write_all(body))
-            .and_then(|()| socket.flush())
+    scope.deadline = deadline;
+    let request = protocol::Request {
+        method,
+        url,
+        headers,
+        limit,
+        body_len: body.len(),
     };
+    let mut writer = HeadWriter {
+        socket: &mut socket,
+        watch,
+        buf: [0; MAX_LINE],
+        used: 0,
+        failure: None,
+    };
+    let written = match scope.write_head(request, &mut writer) {
+        Ok(()) => writer.flush(),
+        Err(_) => Err(writer
+            .failure
+            .unwrap_or_else(|| std::io::ErrorKind::InvalidData.into())),
+    }
+    .and_then(|()| {
+        if let Some(watch) = watch {
+            watch
+                .write(&mut socket, tls_ca.unwrap_or_default())
+                .and_then(|()| watch.write(&mut socket, body))
+        } else {
+            socket
+                .write_all(tls_ca.unwrap_or_default())
+                .and_then(|()| socket.write_all(body))
+                .and_then(|()| socket.flush())
+        }
+    });
     Ok((BufReader::new(socket), written))
 }
 
@@ -1172,6 +1203,54 @@ fn read_stream_head(reader: &mut impl BufRead) -> Result<(u16, Vec<(String, Stri
 )]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_head_flush_keeps_the_service_verdict_or_the_write_error() {
+        use std::fmt::Write as _;
+        for silent in [true, false] {
+            let (mut socket, peer) = UnixStream::pair().unwrap();
+            drop(peer);
+            let mut writer = HeadWriter {
+                socket: &mut socket,
+                watch: None,
+                buf: [0; MAX_LINE],
+                used: 0,
+                failure: None,
+            };
+            assert!(writer.write_str(&"x".repeat(MAX_LINE + 1)).is_err());
+            let error = writer.failure.unwrap();
+            let expected = format!("write: {error}");
+            let reply = if silent {
+                Error::Io(NO_REPLY.into())
+            } else {
+                Error::Refused("stop".into())
+            };
+            let verdict = settle::<()>(Err(reply), Err(error)).unwrap_err();
+            if silent {
+                assert!(matches!(verdict,Error::Io(s) if s==expected));
+            } else {
+                assert!(matches!(verdict,Error::Refused(s) if s=="stop"));
+            }
+        }
+    }
+    #[test]
+    fn head_writer_spans_buffers_even_through_a_code_point() {
+        use std::fmt::Write as _;
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        let mut writer = HeadWriter {
+            socket: &mut a,
+            watch: None,
+            buf: [0; MAX_LINE],
+            used: 0,
+            failure: None,
+        };
+        let input = format!("{}€end", "x".repeat(MAX_LINE - 1));
+        writer.write_str(&input).unwrap();
+        writer.flush().unwrap();
+        drop(a);
+        let mut bytes = Vec::new();
+        b.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, input.as_bytes());
+    }
 
     /// Held by every test that points `XDG_RUNTIME_DIR` at a directory of
     /// its own: the environment is one per process and the tests run in

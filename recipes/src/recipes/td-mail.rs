@@ -261,8 +261,8 @@ mod tests {
                 .map(|rest| rest.trim_end_matches(';').trim().to_string())
         };
         let client = bound(
-            include_str!("../../../td-fetch-client/src/lib.rs"),
-            "const MAX_DEADLINE_MS: u128 =",
+            include_str!("../../../td-fetch-client/src/protocol.rs"),
+            "pub const MAX_DEADLINE_MS: u128 =",
         );
         let service = bound(
             include_str!("../../../net/src/fetchd.rs"),

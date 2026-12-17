@@ -1,5 +1,9 @@
 //! Scope and syntax for the client half of the local fetch protocol.
-use core::time::Duration;
+use core::{fmt, time::Duration};
+pub const PROTOCOL: &str = "td-fetch 1";
+/// The longest `deadline` the service takes, its own whole-exchange
+/// budget with the origin, in milliseconds.
+pub const MAX_DEADLINE_MS: u128 = 300_000;
 
 pub const MAX_TLS_CA: usize = 64 * 1024;
 
@@ -89,9 +93,94 @@ pub fn check_head<'a>(url: &str, headers: &[(&'a str, &str)]) -> Result<(), Inva
     Ok(())
 }
 
+/// Emit a checked head to a caller sink. Call validate and check_head
+/// before connecting. The transmitted deadline may shrink while connecting.
+pub struct Request<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    pub headers: &'a [(&'a str, &'a str)],
+    pub limit: u64,
+    pub body_len: usize,
+}
+
+impl Scope<'_> {
+    pub fn write_head(&self, request: Request<'_>, out: &mut impl fmt::Write) -> fmt::Result {
+        let Request {
+            method,
+            url,
+            headers,
+            limit,
+            body_len,
+        } = request;
+        writeln!(out, "{PROTOCOL}\nmethod {method}\nurl {url}")?;
+        if let Some(path) = self.unix_socket {
+            writeln!(out, "unix-socket {path}")?;
+        }
+        for (name, value) in headers {
+            writeln!(out, "header {name}: {value}")?;
+        }
+        writeln!(out, "limit {limit}")?;
+        if let Some(redirects) = self.redirects {
+            writeln!(out, "redirects {redirects}")?;
+        }
+        if self.stream {
+            out.write_str("stream\n")?;
+        }
+        if self.public {
+            out.write_str("public\n")?;
+        }
+        if let Some(deadline) = self.deadline {
+            writeln!(
+                out,
+                "deadline {}",
+                deadline.as_millis().clamp(1, MAX_DEADLINE_MS)
+            )?;
+        }
+        if let Some(ca) = self.tls_ca {
+            writeln!(out, "tls-ca {}", ca.len())?;
+        }
+        writeln!(out, "body {body_len}\n")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn alternate_connection_and_deadline_fields_keep_wire_order() {
+        let mut s = Scope {
+            unix_socket: Some("/a"),
+            tls_ca: None,
+            redirects: Some(0),
+            public: false,
+            stream: false,
+            deadline: Some(Duration::from_nanos(1)),
+        };
+        let req = || Request {
+            method: "GET",
+            url: "http://localhost/",
+            headers: &[("accept", "text/plain")],
+            limit: 8,
+            body_len: 0,
+        };
+        let mut text = String::new();
+        assert!(s.write_head(req(), &mut text).is_ok());
+        assert_eq!(text,"td-fetch 1\nmethod GET\nurl http://localhost/\nunix-socket /a\nheader accept: text/plain\nlimit 8\nredirects 0\ndeadline 1\nbody 0\n\n");
+        s.unix_socket = None;
+        s.deadline = Some(Duration::MAX);
+        s.tls_ca = Some(b"abc");
+        text.clear();
+        assert!(s
+            .write_head(
+                Request {
+                    url: "https://a/",
+                    ..req()
+                },
+                &mut text
+            )
+            .is_ok());
+        assert!(text.ends_with("deadline 300000\ntls-ca 3\nbody 0\n\n"));
+    }
     #[test]
     fn script_and_private_scopes_are_disjoint() {
         let mut s = Scope {
