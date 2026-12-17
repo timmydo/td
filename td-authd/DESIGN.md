@@ -1615,8 +1615,10 @@ The operand-free form selects `default`. The workspace intake admits the
 selected sandbox and applies its grants at launch.
 
 For terminal requests it execs `/bin/td-term run --socket
-/run/td-compositor/UID/wayland-0 --ready-socket
-/run/user/UID/td-auth-terminal-GENERATION-HANDLE.ready`. The task variant adds
+/run/td-compositor/UID/wayland-0 --launch-socket
+/run/user/UID/td-auth-terminal-GENERATION-HANDLE.ready`. This selects
+td-term's dynamic launch deadline so a mapped window can wait for a
+sleeping display before starting the child. The task variant adds
 `--working-directory /home/NAME/src/td-vm/work`, deriving NAME through the
 shared primary-account reader after checking the human credentials and
 session cgroup. The ordinary variant keeps the verified account home.

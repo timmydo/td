@@ -333,7 +333,7 @@ fn terminal_command(
         "run",
         "--socket",
         &format!("/run/td-compositor/{uid}/wayland-0"),
-        "--ready-socket",
+        "--launch-socket",
         &format!("/run/user/{uid}/td-auth-terminal-{generation}-{handle}.ready"),
     ]);
     if terminal == Program::Task {

@@ -54,7 +54,10 @@ type Launch = (pty::ChildCommand, PathBuf, Vec<(OsString, OsString)>);
 pub enum Profile {
     /// td's session program: supervised through its readiness socket, the
     /// child's environment constructed for the verified account.
-    Td { ready_socket: PathBuf },
+    Td {
+        ready_socket: PathBuf,
+        launched: bool,
+    },
     /// A terminal on a desktop: the inherited environment and the person's
     /// shell, ending with the child's status.
     Desktop,
@@ -79,9 +82,7 @@ pub struct Options {
 pub const TITLE: &str = "td terminal";
 const APP_ID: &str = "td-term";
 
-/// Bound on reaching readiness. Past this the compositor is not coming, and
-/// a terminal that waits forever is one td-svc reports as down without ever
-/// saying why; it is set below the supervisor's 30.
+/// Supervised readiness or a launched window's initial frame and keymap.
 const HANDSHAKE_MS: u64 = 20_000;
 
 /// How long a bell's ring stays on screen after the frame that took it.
@@ -2016,7 +2017,7 @@ impl Window {
         {
             wait = wait.min(TRANSFER_WAIT_MS);
         }
-        if self.child.is_none() {
+        if self.child.is_none() && self.handshake_bound() {
             wait = wait.min(HANDSHAKE_MS.saturating_sub(now).max(1));
         }
         if let Some(until) = self.flash {
@@ -2174,6 +2175,20 @@ impl Window {
         self.ready() && self.client.keyboard().is_some() && self.keymap_ready
     }
 
+    // A sleeping output can withhold both startup frames. The launcher
+    // observes mapping. Only the supervised terminal has a readiness probe.
+    fn handshake_bound(&self) -> bool {
+        match self.options.profile {
+            Profile::Desktop => false,
+            Profile::Td {
+                launched: false, ..
+            } => true,
+            Profile::Td { launched: true, .. } => {
+                self.drawn.is_none() || !self.keymap_ready || self.client.keyboard().is_none()
+            }
+        }
+    }
+
     /// Whether the child may start: td's terminal once presented, its
     /// readiness; a desktop's once its first frame is committed, since a
     /// compositor may keep that buffer, or never call back for a window on
@@ -2261,7 +2276,7 @@ impl Window {
         })?;
         let writer = pty::spawn_writer(sink, Arc::clone(&self.input))?;
         let published = match &self.options.profile {
-            Profile::Td { ready_socket } => Some(ready::publish(ready_socket, rows, columns)?),
+            Profile::Td { ready_socket, .. } => Some(ready::publish(ready_socket, rows, columns)?),
             Profile::Desktop => None,
         };
         let announce = published.is_some();
@@ -2765,7 +2780,7 @@ impl App for Window {
         if self.child.is_none() {
             if self.may_start() {
                 self.start()?;
-            } else if now > HANDSHAKE_MS && self.options.profile != Profile::Desktop {
+            } else if now > HANDSHAKE_MS && self.handshake_bound() {
                 return Err(format!(
                     "the terminal was not ready within {} s",
                     HANDSHAKE_MS / 1000
@@ -3256,6 +3271,7 @@ mod tests {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Profile::Td {
+            launched: false,
             ready_socket: std::env::temp_dir().join(format!(
                 "td-term-unused-ready-{}-{serial}",
                 std::process::id()
@@ -3494,6 +3510,67 @@ mod tests {
         // A seat that withdraws its keyboard is no longer a terminal.
         window.event(message(SEAT, 0, &[1])).unwrap();
         assert!(!window.presented());
+    }
+
+    fn launched_window() -> (Window, UnixStream) {
+        let mut profile = fixture_profile();
+        if let Profile::Td { launched, .. } = &mut profile {
+            *launched = true;
+        }
+        fixture_for(profile)
+    }
+
+    #[test]
+    fn the_boot_terminal_keeps_its_deadline_with_a_frame_pending() {
+        let (mut window, _peer) = fixture();
+        keymap(&mut window);
+        configure(&mut window, 0, 0, false);
+        window.draw().unwrap();
+        assert!(window.end_turn(HANDSHAKE_MS + 1, true).is_err());
+    }
+
+    #[test]
+    fn a_dark_display_can_delay_both_startup_frames() {
+        let (mut window, _peer) = launched_window();
+        keymap(&mut window);
+        configure(&mut window, 0, 0, false);
+        window.draw().unwrap();
+        window.end_turn(10, true).unwrap();
+        let wake = HANDSHAKE_MS * 4;
+        window.end_turn(wake, true).unwrap();
+        assert!(window.next_wait(wake) > 1);
+        assert!(!window.may_start());
+        complete(&mut window);
+        window.end_turn(wake + 1, true).unwrap();
+        assert!(!window.may_start());
+        configure(&mut window, 640, 320, true);
+        window.draw().unwrap();
+        window.end_turn(wake + 2, true).unwrap();
+        window.end_turn(wake * 2, true).unwrap();
+        assert!(!window.may_start());
+        complete(&mut window);
+        assert!(window.may_start());
+    }
+
+    #[test]
+    fn a_keymap_delivered_in_the_timeout_turn_counts() {
+        let (mut window, _peer) = launched_window();
+        configure(&mut window, 640, 320, true);
+        window.draw().unwrap();
+        window.end_turn(HANDSHAKE_MS, true).unwrap();
+        window.tick(HANDSHAKE_MS + 1).unwrap();
+        keymap(&mut window);
+        window.end_turn(HANDSHAKE_MS + 1, true).unwrap();
+        assert!(!window.may_start());
+    }
+
+    #[test]
+    fn a_missing_keymap_still_times_out_with_a_frame_pending() {
+        let (mut window, _peer) = launched_window();
+        configure(&mut window, 640, 320, true);
+        window.draw().unwrap();
+        window.end_turn(5, true).unwrap();
+        assert!(window.end_turn(HANDSHAKE_MS + 1, true).is_err());
     }
 
     /// A desktop's floating window is never given a size, and a compositor

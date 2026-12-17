@@ -38,7 +38,7 @@ fn terminal() {
             "run",
             "--socket",
             "/run/td-compositor/1000/wayland-0",
-            "--ready-socket"
+            "--launch-socket"
         ]
     );
     assert!(args[4].starts_with("/run/user/1000/td-auth-terminal-"));

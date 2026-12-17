@@ -1530,9 +1530,14 @@ the child, and starts the waiter, reader and writer, in that order; only then
 does it publish the readiness socket and print
 `TD-TERM-READY rows=R columns=C` on stdout in one locked write, so a probe
 told the terminal is up is never told so about a terminal whose shell never
-started. Readiness not reached within 20 seconds of the loop's start closes
-the terminal, below td-svc's 30-second ready timeout, so the supervisor
-hears the terminal's own reason. One encoder produces both the diagnostic
+started. At the end of each event turn past 20 seconds, a terminal
+still waiting for readiness closes, ahead of td-svc's 30-second probe
+deadline. Events delivered in that turn count. With `--launch-socket`,
+td-authd's dynamically launched terminal can continue waiting if it has
+committed a frame and has a working keyboard at that check. The compositor
+can withhold presentation indefinitely while asleep. The window stays
+mapped and the same readiness checks still gate the shell and socket.
+One encoder produces both the diagnostic
 and the socket's answer, since the integration test compares them and two
 spellings could drift while each stayed plausible. A readiness line is parsed
 fail-closed and order-pinned -- no sign, no leading zero, nothing after the
@@ -1540,7 +1545,7 @@ grid -- and its grid is held to the same definition the winsize ioctl is: a
 line describing a grid no terminal could have been set to is not readiness.
 The terminal refuses to publish a grid its own probe would reject.
 
-The readiness socket is the `--ready-socket` path, bound mode 0600. A socket
+Both options bind the specified readiness path mode 0600. A socket
 a dead terminal left behind is replaced, while a live one or a path that is
 not a socket is refused. A listener thread (`td-term-ready`) answers every
 caller with the line under a five-second write bound, so a caller that never

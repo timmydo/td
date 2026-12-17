@@ -294,7 +294,7 @@ fn fixed_commands_select_the_account_and_all_terminal_arguments() {
             "run",
             "--socket",
             "/run/td-compositor/1000/wayland-0",
-            "--ready-socket",
+            "--launch-socket",
             "/run/user/1000/td-auth-terminal-000102030405060708090a0b0c0d0e0f-17.ready",
         ]
     );
@@ -1565,7 +1565,7 @@ fn sandbox_request_is_a_fixed_unprivileged_terminal_command() {
             "run",
             "--socket",
             "/run/td-compositor/1000/wayland-0",
-            "--ready-socket",
+            "--launch-socket",
             "/run/user/1000/td-auth-terminal-0123456789abcdef0123456789abcdef-7.ready",
             "--command",
             "/bin/td-sandbox",

@@ -16,7 +16,7 @@ use td_ui::vt_terminfo as terminfo;
 fn usage() -> String {
     "usage: td-term [--socket PATH] [--working-directory PATH] [--font-size POINTS] \
      [-e|--command|-- PROGRAM [ARG...]] | td-term -h|--help | \
-     td-term run [--socket PATH] --ready-socket PATH [--working-directory PATH] \
+     td-term run [--socket PATH] (--ready-socket|--launch-socket) PATH [--working-directory PATH] \
      [--command PROGRAM [ARG...]] | td-term probe READY_SOCKET | td-term terminfo PATH | \
      td-term selftest"
         .into()
@@ -109,6 +109,7 @@ fn parse_run(args: &[OsString], desktop: bool) -> Result<app::Options, String> {
     let (flags, command) = split_command(args, desktop)?;
     let mut socket = None;
     let mut ready_socket = None;
+    let mut launched = false;
     let mut working_directory = None;
     let mut font_size = None;
     let mut words = flags.iter();
@@ -133,7 +134,10 @@ fn parse_run(args: &[OsString], desktop: bool) -> Result<app::Options, String> {
         }
         let slot = match flag {
             "--socket" => &mut socket,
-            "--ready-socket" if !desktop => &mut ready_socket,
+            "--ready-socket" | "--launch-socket" if !desktop => {
+                launched = flag == "--launch-socket";
+                &mut ready_socket
+            }
             "--working-directory" => &mut working_directory,
             _ => return Err(format!("unknown flag '{flag}': {}", usage())),
         };
@@ -159,7 +163,8 @@ fn parse_run(args: &[OsString], desktop: bool) -> Result<app::Options, String> {
         app::Profile::Desktop
     } else {
         app::Profile::Td {
-            ready_socket: ready_socket.ok_or("--ready-socket is required")?,
+            launched,
+            ready_socket: ready_socket.ok_or("--ready-socket or --launch-socket is required")?,
         }
     };
     Ok(app::Options {
@@ -251,6 +256,7 @@ mod tests {
         assert_eq!(
             options.profile,
             app::Profile::Td {
+                launched: false,
                 ready_socket: PathBuf::from("/run/r")
             }
         );
@@ -365,8 +371,18 @@ mod tests {
         assert_eq!(
             profile(&["run", "--ready-socket", "/r"]),
             Some(app::Profile::Td {
+                launched: false,
                 ready_socket: PathBuf::from("/r")
             })
+        );
+        assert!(matches!(
+            profile(&["run", "--launch-socket", "/r"]),
+            Some(app::Profile::Td { launched: true, .. })
+        ));
+        assert_eq!(profile(&["--launch-socket", "/r"]), None);
+        assert_eq!(
+            profile(&["run", "--ready-socket", "/r", "--launch-socket", "/r"]),
+            None
         );
         assert_eq!(profile(&["--ready-socket", "/r"]), None);
         assert_eq!(profile(&["run", "--ready-socket=/r"]), None);
