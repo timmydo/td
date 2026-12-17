@@ -1,10 +1,10 @@
 //! Consumer-side scheduling for the bounded control worker.
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use td_alloc::Reservations;
+use td_alloc::{Budget, BudgetShared, Reservations};
 use td_encoding::control::{
-    worker::{Connections, CONNECTIONS, IO_BYTES},
-    OwnedFrame, Result,
+    worker::{Attempt, Connections, Response, Session, CONNECTIONS, IO_BYTES},
+    OwnedFrame, Parse, Result,
 };
 use td_std::string::String;
 
@@ -48,6 +48,61 @@ pub enum Turn {
     Service,
     /// Only attempt pending output. Never accept, read or dispatch.
     Shutdown,
+}
+
+pub trait Transport<W> {
+    fn read(&self, bytes: &mut [u8]) -> Attempt;
+    fn poll(&self, response: &mut W) -> Response;
+    fn write(&self, head: &[u8], body: &[u8]) -> Attempt;
+}
+
+/// One framed exchange. A queued job can retain its share of the token
+/// after disconnect but cannot revive it or extend the deadline.
+pub struct Conversation<D: Ord, W> {
+    live: BudgetShared<Live<D>>,
+    session: Session<W>,
+}
+
+impl<D: Ord, W> Conversation<D, W> {
+    pub fn accept_in(budget: &Budget, deadline: D) -> Option<Self> {
+        Some(Self {
+            live: BudgetShared::new(budget, Live::new(deadline)).ok()?,
+            session: Session::default(),
+        })
+    }
+    pub fn cancel(&self) {
+        self.live.cancel();
+    }
+    pub fn step<R: Parse>(
+        &mut self,
+        turn: Turn,
+        now: D,
+        scratch: &mut [u8; IO_BYTES],
+        io: &impl Transport<W>,
+        provide: impl FnOnce(usize) -> Option<td_std::vec::Vec<u8>>,
+        submit: impl FnOnce(R, BudgetShared<Live<D>>) -> Option<W>,
+    ) -> bool {
+        if !self.live.at(now) {
+            return false;
+        }
+        self.session.step(
+            scratch,
+            |bytes| match turn {
+                Turn::Service => io.read(bytes),
+                Turn::Shutdown => Attempt::Failed,
+            },
+            provide,
+            |request| submit(request, self.live.try_clone().ok()?),
+            |reply| io.poll(reply),
+            |head, body| io.write(head, body),
+        )
+    }
+}
+
+impl<D: Ord, W> Drop for Conversation<D, W> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 /// Advance every admitted client once per turn. Drop all remaining

@@ -828,17 +828,15 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
     let production = source.split("#[cfg(test)]").next().unwrap();
     for pin in [
         "pub use td_encoding::control::worker::CONNECTIONS;",
-        "self.session.step(",
-        "Turn::Shutdown => Attempt::Failed",
         "let mut scratch = [0; IO_BYTES];",
         "td_alloc::string_in(&budget, \"td-ui-control\")",
         ".name(name)",
         "Connection::accept_in(stop.budget(), stream, Instant::now())",
-        "self.live.try_clone().ok()?",
         ".checked_add(DEADLINE)",
-        "self.live.at(now)",
         "mpsc::sync_channel(CONNECTIONS)",
         "mpsc::sync_channel(1)",
+        "self.conversation.step(",
+        "Conversation::accept_in(budget, deadline)",
         "drive(",
         "respond_copy_in(",
         "requests.try_send(job)",
@@ -847,7 +845,6 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
         "respond_in(",
         "reply.try_send(response)",
         "thread::park_timeout",
-        "self.live.cancel()",
         ".join()",
     ] {
         assert!(production.contains(pin), "{pin}");
@@ -857,6 +854,11 @@ fn control_worker_keeps_bounded_nonblocking_transport_separate_from_consumer_sta
         .next()
         .unwrap();
     for pin in [
+        "self.session.step(",
+        "Turn::Shutdown => Attempt::Failed",
+        "self.live.try_clone().ok()?",
+        "self.live.at(now)",
+        "self.live.cancel()",
         "connections.turn(",
         "park(poll_interval(connections.is_empty()))",
         "while !stop.load(Ordering::Acquire)",

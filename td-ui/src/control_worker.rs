@@ -11,10 +11,10 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::Instant;
 use td_alloc::{Budget, BudgetShared};
-use td_encoding::control::worker::{Attempt, Response, Session, IO_BYTES};
+use td_encoding::control::worker::{Attempt, Response, IO_BYTES};
 use td_encoding::control::OwnedFrame;
 use td_widgets::control_worker::{
-    drive, next_live, respond_copy_in, respond_in, Live, Turn, DEADLINE,
+    drive, next_live, respond_copy_in, respond_in, Conversation, Live, Transport, Turn, DEADLINE,
 };
 
 pub use td_encoding::control::worker::CONNECTIONS;
@@ -162,9 +162,27 @@ impl<R> Drop for Worker<R> {
 }
 
 struct Connection {
+    conversation: Conversation<Instant, Receiver<OwnedFrame>>,
     stream: UnixStream,
-    live: BudgetShared<Live<Instant>>,
-    session: Session<Receiver<OwnedFrame>>,
+}
+
+struct Stream<'a>(&'a UnixStream);
+impl Transport<Receiver<OwnedFrame>> for Stream<'_> {
+    fn read(&self, bytes: &mut [u8]) -> Attempt {
+        let mut stream = self.0;
+        attempt(stream.read(bytes))
+    }
+    fn poll(&self, response: &mut Receiver<OwnedFrame>) -> Response {
+        match response.try_recv() {
+            Ok(reply) => Response::Ready(reply),
+            Err(TryRecvError::Empty) => Response::Pending,
+            Err(TryRecvError::Disconnected) => Response::Abandoned,
+        }
+    }
+    fn write(&self, head: &[u8], body: &[u8]) -> Attempt {
+        let mut stream = self.0;
+        write_step(&mut stream, head, body)
+    }
 }
 
 impl Connection {
@@ -173,14 +191,12 @@ impl Connection {
             .checked_add(DEADLINE)
             .ok_or_else(|| io::Error::other("control deadline overflow"))?;
         // Refusal closes just the new stream and ends admission this turn.
-        let Ok(live) = BudgetShared::new(budget, Live::new(deadline)) else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            stream,
-            live,
-            session: Session::default(),
-        }))
+        Ok(
+            Conversation::accept_in(budget, deadline).map(|conversation| Self {
+                conversation,
+                stream,
+            }),
+        )
     }
 
     fn step_with<R: Parse>(
@@ -191,20 +207,13 @@ impl Connection {
         requests: &SyncSender<Job<R>>,
         provide: &mut impl FnMut(usize) -> Option<Vec<u8>>,
     ) -> bool {
-        if !self.live.at(now) {
-            return false;
-        }
-        let mut reader = &self.stream;
-        let mut writer = &self.stream;
-        self.session.step(
+        self.conversation.step(
+            turn,
+            now,
             scratch,
-            |buf| match turn {
-                Turn::Service => attempt(reader.read(buf)),
-                Turn::Shutdown => Attempt::Failed,
-            },
+            &Stream(&self.stream),
             provide,
-            |request| {
-                let live = self.live.try_clone().ok()?;
+            |request, live| {
                 let (reply, response) = mpsc::sync_channel(1);
                 let job = Job {
                     request,
@@ -215,19 +224,7 @@ impl Connection {
                 requests.try_send(job).ok()?;
                 Some(response)
             },
-            |response| match response.try_recv() {
-                Ok(reply) => Response::Ready(reply),
-                Err(TryRecvError::Empty) => Response::Pending,
-                Err(TryRecvError::Disconnected) => Response::Abandoned,
-            },
-            |head, body| write_step(&mut writer, head, body),
         )
-    }
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.live.cancel();
     }
 }
 
@@ -600,7 +597,7 @@ mod tests {
                 .unwrap();
             assert!(connection.step(now, &mut [0; IO_BYTES], &tx));
             if id + 1 != CONNECTIONS {
-                connection.live.cancel();
+                connection.conversation.cancel();
             }
             connections.push((connection, peer));
         }
