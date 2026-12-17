@@ -3108,6 +3108,7 @@ impl Session {
                 &self.state,
                 !desktop_active && voice.is_none(),
                 tasks.listener.accept().is_ok(),
+                |message| self.view.note(message),
             );
             if desktop_active
                 || busy

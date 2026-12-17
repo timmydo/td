@@ -315,7 +315,12 @@ pub(crate) fn command(state: &StateDir, line: &str) -> Result<String, String> {
                 } => Some(text),
                 _ => None,
             }) {
-                write_fmt_in(&A, &mut result, format_args!("\n{text}"))
+                let label = if t.phase == Phase::Input {
+                    "Last recorded reply (may predate this status)\n"
+                } else {
+                    ""
+                };
+                write_fmt_in(&A, &mut result, format_args!("\n{label}{text}"))
                     .map_err(|_| String::new())?;
             }
             return Ok(result);
@@ -353,11 +358,17 @@ pub(crate) struct Scheduler {
     pending: bool,
 }
 impl Scheduler {
-    pub(crate) fn poll(&mut self, state: &StateDir, free: bool, wake: bool) -> bool {
+    pub(crate) fn poll(
+        &mut self,
+        state: &StateDir,
+        free: bool,
+        wake: bool,
+        note: impl FnMut(String),
+    ) -> bool {
         let now = Instant::now();
         if wake || self.next.is_none_or(|at| now >= at) {
             self.next = Some(now + Duration::from_secs(1));
-            match self.step(state, free) {
+            match self.step(state, free, note) {
                 Ok(active) => self.pending = active,
                 Err(e) => {
                     logged!("td-agent desktop task: {e}");
@@ -367,10 +378,43 @@ impl Scheduler {
         }
         self.pending
     }
-    fn step(&mut self, state: &StateDir, free: bool) -> Result<bool, String> {
+    fn step(
+        &mut self,
+        state: &StateDir,
+        free: bool,
+        mut note: impl FnMut(String),
+    ) -> Result<bool, String> {
         let root = state.root();
         let _guard = lock(root)?;
         let mut tasks = load(root)?;
+        // A step never reorders the locked index. Report a transition only
+        // after its save, even if this step also dispatches another task.
+        let mut active = [false; LIMIT];
+        for (slot, t) in active.iter_mut().zip(&tasks) {
+            *slot = t.phase.active();
+        }
+        let mut checkpoint = |tasks: &[Task]| -> Result<(), String> {
+            save(root, tasks)?;
+            for (was_active, t) in active.iter_mut().zip(tasks) {
+                if std::mem::replace(was_active, t.phase.active()) {
+                    let status = match t.phase {
+                        Phase::Input => "needs your input",
+                        Phase::Done => "completed",
+                        _ => continue,
+                    };
+                    if let Ok(message) = td_alloc::format_in(
+                        &A,
+                        format_args!(
+                            "Desktop task {status}. Check status with /tasks show {}.",
+                            t.id
+                        ),
+                    ) {
+                        note(message);
+                    }
+                }
+            }
+            Ok(())
+        };
         let mut removed = false;
         for t in tasks.iter_mut().filter(|t| t.phase == Phase::Watching) {
             if let Some(phase) = unavailable(state, t) {
@@ -379,7 +423,7 @@ impl Scheduler {
             }
         }
         if self.observe(&mut tasks) || removed {
-            save(root, &tasks)?;
+            checkpoint(&tasks)?;
         }
         if let Some(lease) = &mut self.lease {
             if let Some(t) = tasks
@@ -390,7 +434,7 @@ impl Scheduler {
                     lease.stopping = Some(phase);
                     let _ = lease.link.shutdown(std::net::Shutdown::Both);
                     t.phase = phase;
-                    save(root, &tasks)?;
+                    checkpoint(&tasks)?;
                     self.lease = None;
                     return Ok(true);
                 }
@@ -408,7 +452,7 @@ impl Scheduler {
                                 .and_then(|events| outcome(t.cursor, &events, &t.question()))
                                 .unwrap_or(Phase::Input),
                         );
-                        save(root, &tasks)?;
+                        checkpoint(&tasks)?;
                     }
                 }
             }
@@ -425,7 +469,7 @@ impl Scheduler {
         };
         if let Some(phase) = unavailable(state, t) {
             t.phase = phase;
-            save(root, &tasks)?;
+            checkpoint(&tasks)?;
             return Ok(true);
         }
         let question = t.question();
@@ -437,20 +481,20 @@ impl Scheduler {
             .ok_or_else(String::new)?;
         let Ok(events) = store::read_log(state, &t.id) else {
             t.phase = Phase::Input;
-            save(root, &tasks)?;
+            checkpoint(&tasks)?;
             return Ok(true);
         };
         if t.phase == Phase::Running {
             if let Some(done) = outcome(t.cursor, &events, &question) {
                 t.settle(done);
-                save(root, &tasks)?;
+                checkpoint(&tasks)?;
                 return Ok(true);
             }
         }
         t.cursor = events.last().map_or(0, |e| e.seq);
         // Never claim a seat before the recovery cursor is durable.
         t.phase = Phase::Running;
-        save(root, &tasks)?;
+        checkpoint(&tasks)?;
         if let Ok(link) = crate::screen::log::dispatch(state, &id, &question, true) {
             self.lease = Some(Lease {
                 id,
@@ -461,7 +505,7 @@ impl Scheduler {
             if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
                 t.phase = Phase::Ready;
             }
-            save(root, &tasks)?;
+            checkpoint(&tasks)?;
             self.next = Some(Instant::now() + Duration::from_secs(5));
         }
         Ok(true)
@@ -635,6 +679,94 @@ mod tests {
         );
     }
     #[test]
+    fn desktop_task_messages_follow_persisted_settlement_once() {
+        for (reply, prior, phase, status) in [
+            (None, false, Phase::Input, "needs your input"),
+            (
+                Some("prior success"),
+                true,
+                Phase::Input,
+                "needs your input",
+            ),
+            (
+                Some("NEED INPUT which app?"),
+                false,
+                Phase::Input,
+                "needs your input",
+            ),
+            (Some("private answer"), false, Phase::Done, "completed"),
+        ] {
+            let dir = td_fs::TempDir::new("desktop-notes").unwrap();
+            let state = StateDir::at(dir.path().into());
+            state.ensure().unwrap();
+            command(&state, "start private goal").unwrap();
+            let mut tasks = load(state.root()).unwrap();
+            let task = tasks.first_mut().unwrap();
+            task.phase = Phase::Running;
+            let id = task.id.as_str().to_owned();
+            if let Some(text) = reply {
+                let (mut log, _) =
+                    Conversation::open(&state, &task.id, None, store::LOCK_WAIT).unwrap();
+                log.append(store::Kind::User {
+                    text: task.question(),
+                    delivery: store::random_hex(16).unwrap(),
+                    pictures: Vec::new(),
+                })
+                .unwrap();
+                let event = log
+                    .append(store::Kind::Assistant {
+                        request: 1,
+                        content: Some(text.into()),
+                        finish: "stop".into(),
+                        reasoning: None,
+                        details: None,
+                        incomplete: false,
+                        calls: Vec::new(),
+                    })
+                    .unwrap();
+                if prior {
+                    task.cursor = event.seq;
+                }
+                log.sync().unwrap();
+            }
+            save(state.root(), &tasks).unwrap();
+            let (link, peer) = UnixStream::pair().unwrap();
+            let mut scheduler = Scheduler {
+                lease: Some(Lease {
+                    id: tasks.remove(0).id,
+                    link,
+                    stopping: None,
+                }),
+                ..Default::default()
+            };
+            drop(peer);
+            let mut messages = Vec::new();
+            scheduler
+                .step(&state, true, |message| {
+                    assert_eq!(load(state.root()).unwrap().first().unwrap().phase, phase);
+                    messages.push(message);
+                })
+                .unwrap();
+            scheduler
+                .step(&state, true, |message| messages.push(message))
+                .unwrap();
+            let shown = command(&state, &format!("show {id}")).unwrap();
+            if prior {
+                assert!(shown.contains("may predate this status)\nprior success"));
+            }
+            assert_eq!(
+                shown.contains("may predate"),
+                phase == Phase::Input && reply.is_some()
+            );
+            assert_eq!(
+                messages,
+                [format!(
+                    "Desktop task {status}. Check status with /tasks show {id}."
+                )]
+            );
+        }
+    }
+    #[test]
     fn desktop_tasks_reopen_pause_resume_and_finish() {
         let dir = td_fs::TempDir::new("desktop-goals").unwrap();
         let state = StateDir::at(dir.path().into());
@@ -647,15 +779,23 @@ mod tests {
         assert_eq!(tasks.first().unwrap().id.as_str(), id);
         assert!(state.desktop(&tasks.first().unwrap().id).unwrap());
         assert!(run(&format!("remove {id}")).is_err());
+        let mut notes = Vec::new();
         run(&format!("pause {id}")).unwrap();
-        assert!(!Scheduler::default().step(&state, true).unwrap());
+        assert!(!Scheduler::default()
+            .step(&state, true, |msg| notes.push(msg))
+            .unwrap());
         run(&format!("resume {id}")).unwrap();
-        assert!(Scheduler::default().step(&state, false).unwrap());
+        assert!(Scheduler::default()
+            .step(&state, false, |msg| notes.push(msg))
+            .unwrap());
         tasks.first_mut().unwrap().phase = Phase::Running;
         save(state.root(), &tasks).unwrap();
         assert_eq!(outcome(0, &[], "goal"), None);
         run(&format!("cancel {id}")).unwrap();
-        assert!(!Scheduler::default().step(&state, true).unwrap());
+        assert!(!Scheduler::default()
+            .step(&state, true, |msg| notes.push(msg))
+            .unwrap());
+        assert!(notes.is_empty());
         assert!(run("list").unwrap().contains("cancelled"));
         run(&format!("remove {id}")).unwrap();
         assert!(load(state.root()).unwrap().is_empty());

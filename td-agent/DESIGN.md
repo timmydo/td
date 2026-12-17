@@ -1142,6 +1142,13 @@ conversation in history for the full exchange. The same commands as
 `td-agent tasks` follow `/tasks` in the composer. Over SSH or a remote
 window the destination broker owns all state. Commands typed in the
 composer bypass the model. A window disconnect does not cancel a goal.
+On completion or a request for input the broker posts a Messages note
+with a command to check status. The note contains only status and ID.
+An interrupted turn can lack a reply, so `show` labels the last recorded
+answer as potentially older than a needs-input status.
+A detached broker retains notes for its next window while it lives.
+After broker exit the Tasks view and conversation remain authoritative.
+Watches that rearm silently on WAIT produce no note.
 
 In Super+A ask to watch an app, run a goal in the background or
 manage existing tasks. The desktop_tasks tool uses the same command
