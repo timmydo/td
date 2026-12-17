@@ -56,6 +56,7 @@ pub(crate) const SHM_BYTES_PER_PIXEL: usize = 4;
 /// `Debug` would let a stray `{:?}` print megabytes; `PartialEq` would hide
 /// a multi-megabyte `memcmp`. Add one when a caller needs it.
 pub struct ShmSnapshot {
+    version: Option<u64>,
     width: usize,
     height: usize,
     pixels: Vec<u8>,
@@ -63,6 +64,20 @@ pub struct ShmSnapshot {
 }
 
 impl ShmSnapshot {
+    /// Omit the cache key permanently on exhaustion. Only uniqueness
+    /// matters here. The runtime lock serializes writes and paints.
+    fn version() -> Option<u64> {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.try_update(Relaxed, Relaxed, |id| id.checked_add(1))
+            .ok()
+    }
+
+    fn pixels_mut(&mut self) -> &mut [u8] {
+        self.version = Self::version();
+        &mut self.pixels
+    }
+
     /// The copy the ingestion point produces, checked against its own
     /// geometry and against the format roster. `Err` rather than a clamp: a
     /// caller that miscounted has a bug, and drawing its best guess would
@@ -108,6 +123,7 @@ impl ShmSnapshot {
             ));
         }
         Ok(ShmSnapshot {
+            version: Self::version(),
             width,
             height,
             pixels,
@@ -821,6 +837,13 @@ impl Surface {
         }
     }
 
+    pub(crate) fn shm_version(&self) -> Option<u64> {
+        match &self.buffer {
+            SurfaceBuffer::Shm(shm) => shm.version,
+            SurfaceBuffer::Dmabuf(_) => None,
+        }
+    }
+
     /// The bytes the next copy of a buffer with this geometry and format
     /// may overwrite in place, so a client's steady stream of same-sized
     /// frames reuses one allocation. `None` for any other shape: the copy
@@ -837,7 +860,7 @@ impl Surface {
             SurfaceBuffer::Shm(shm)
                 if shm.width == width && shm.height == height && shm.format == format =>
             {
-                Some(&mut shm.pixels)
+                Some(shm.pixels_mut())
             }
             SurfaceBuffer::Shm(_) | SurfaceBuffer::Dmabuf(_) => None,
         }
@@ -849,7 +872,7 @@ impl Surface {
     #[cfg(test)]
     pub fn linear_bytes_mut(&mut self) -> Option<&mut [u8]> {
         match &mut self.buffer {
-            SurfaceBuffer::Shm(shm) => Some(&mut shm.pixels),
+            SurfaceBuffer::Shm(shm) => Some(shm.pixels_mut()),
             SurfaceBuffer::Dmabuf(_) => None,
         }
     }

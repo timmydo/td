@@ -6925,6 +6925,14 @@ a GPU fill. Verify every byte of that band in the private snapshot.
 Scan at most two page-rounded frames of crops. Use the unsplit copy
 on retry. This works on ordinary td-term and td-web buffers without
 granting clients device access. Client-side rasterization stays on CPU.
+The private staging object may retain packed shared-memory pixels
+between consecutive batches. Give each snapshot a process-unique
+version and replace it before lending writable bytes, even on failed
+refills. Exhaustion disables reuse for subsequent versions. Require
+the same dispatch index, version, source crop and packed byte offset.
+Packing only advances, so earlier writes end before a retained crop.
+Forget the previous table on a failed plan, strip-only write, whole
+repair, CPU paint or device loss. Never reuse dmabuf snapshots.
 Clipped subsurfaces and popups participate in the same walk.
 One ordered batch copies opaque layers and blends premultiplied ARGB.
 The public status strip is an opaque final copy. Rasterize it into
@@ -6980,7 +6988,8 @@ no client identifiers, addresses or pixels.
   missed the fence deadline, even if already signalled when polled.
   `busy` counts later paints still waiting for one of those submissions.
 - `upload_bytes` counts client pixels packed into staging in bytes.
-  `shm_fill_bytes` counts bytes replaced by solid fills. `upload_us`
+  `shm_fill_bytes` counts bytes replaced by solid fills and
+  `shm_reuse_bytes` counts bytes reused in place. `upload_us`
   includes the search and packing. All include work discarded before
   submission. `dmabuf_layers`
   counts staged dmabuf crops. `submit_us` measures submission calls,

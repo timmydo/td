@@ -28,6 +28,7 @@ pub(crate) struct Stats {
     pub busy: u64,
     pub upload_bytes: u64,
     pub shm_fill_bytes: u64,
+    pub shm_reuse_bytes: u64,
     pub dmabuf_layers: u64,
     pub upload_us: u64,
     pub submit_us: u64,
@@ -53,6 +54,7 @@ impl Stats {
             ("busy", self.busy),
             ("upload_bytes", self.upload_bytes),
             ("shm_fill_bytes", self.shm_fill_bytes),
+            ("shm_reuse_bytes", self.shm_reuse_bytes),
             ("dmabuf_layers", self.dmabuf_layers),
             ("upload_us", self.upload_us),
             ("submit_us", self.submit_us),
@@ -560,12 +562,29 @@ fn solid_band(layer: &crate::scene::ClientRect<'_>, budget: &mut usize) -> Optio
     best
 }
 
+const STEPS: usize = 24;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Packed {
+    version: u64,
+    start: usize,
+    source: (usize, usize),
+    size: (usize, usize),
+}
+
+/// Describes only the immediately preceding contents of this private
+/// staging object. No client memory or buffer lifetime is retained.
+#[derive(Default)]
+pub(crate) struct Resident([Option<Packed>; STEPS]);
+
 /// Pack stable client crops and public text strips after the code and IB.
 pub(crate) struct Batch<'a> {
     arena: &'a mut [u8],
+    previous: Option<&'a Resident>,
+    saved: Resident,
     used: usize,
     output: td_gpu::Target,
-    steps: [td_gpu::scene::Step; 24],
+    steps: [td_gpu::scene::Step; STEPS],
     count: usize,
 }
 
@@ -573,6 +592,8 @@ impl<'a> Batch<'a> {
     pub fn new(arena: &'a mut [u8], output: td_gpu::Target) -> Self {
         Self {
             arena,
+            previous: None,
+            saved: Resident::default(),
             used: 8192,
             output,
             steps: std::array::from_fn(|_| td_gpu::scene::Step::Unused),
@@ -588,6 +609,7 @@ impl<'a> Batch<'a> {
         scene: &crate::scene::Scene,
         area: Rect,
         stats: &mut Stats,
+        resident: &mut Resident,
     ) -> Option<(u32, crate::scene::Foreground)> {
         use crate::scene::{Paint, Stage};
         let target = (
@@ -601,7 +623,10 @@ impl<'a> Batch<'a> {
             } else {
                 0
             };
+            // A failed attempt may have overwritten any earlier crop.
+            let previous = std::mem::take(resident);
             let mut batch = Batch::new(arena, output);
+            batch.previous = Some(&previous);
             let mut clients = false;
             let mut expanded = false;
             let fg = scene.stage_clients(
@@ -647,7 +672,10 @@ impl<'a> Batch<'a> {
             if fg.bar && batch.bar(scene, false).is_some() {
                 fg.bar = false;
             }
-            return Some((batch.encode()?, fg));
+            let saved = std::mem::take(&mut batch.saved);
+            let bytes = batch.encode()?;
+            *resident = saved;
+            return Some((bytes, fg));
         }
         None
     }
@@ -727,8 +755,22 @@ impl<'a> Batch<'a> {
             .checked_mul(4)?;
         let pixels = surface.linear_bytes()?.get(first..)?;
         let src_stride = surface.width().checked_mul(4)?;
+        // Packing advances monotonically. An exact start match proves
+        // that no earlier write in this batch touched these bytes.
+        let key = surface.shm_version().map(|version| Packed {
+            version,
+            start: self.used,
+            source: layer.source,
+            size: layer.size,
+        });
+        let reuse = key.is_some() && self.previous.and_then(|p| p.0.get(self.count)) == Some(&key);
+        *self.saved.0.get_mut(self.count)? = key;
         let staged = self.blit(layer.destination, layer.size, surface.opacity())?;
         let size = staged.len();
+        if reuse {
+            stats.shm_reuse_bytes = stats.shm_reuse_bytes.saturating_add(size as u64);
+            return Some(());
+        }
         let row = w.checked_mul(4)?;
         let started = std::time::Instant::now();
         if src_stride == row {
@@ -894,6 +936,63 @@ mod tests {
                 assert_eq!(found.map(|s| s.rows), expected, "{start}..={end}");
             }
         }
+    }
+
+    #[test]
+    fn resident_pixels_require_an_exact_immutable_crop_at_the_same_offset() {
+        use crate::buffer::SHM_XRGB8888;
+        let pixels: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let mut surface = Surface::from_shm_pixels(4, 2, pixels.into(), SHM_XRGB8888).unwrap();
+        let mut arena = [0; 8192 + 128];
+        let mut last = Resident::default();
+        let mut check = |surface: &Surface, x, offset, hit| {
+            let mut batch = Batch::new(
+                &mut arena,
+                Target {
+                    base: COMPUTE_CODE + (64 << 20),
+                    ..PRIVATE
+                },
+            );
+            batch.previous = Some(&last);
+            batch.used += offset;
+            let mut stats = Stats::default();
+            batch
+                .stage(
+                    crate::scene::ClientRect {
+                        surface,
+                        source: (x, 0),
+                        destination: (0, 0),
+                        size: (2, 2),
+                    },
+                    &mut stats,
+                )
+                .unwrap();
+            assert_eq!(stats.shm_reuse_bytes, if hit { 16 } else { 0 });
+            assert_eq!(stats.upload_bytes, if hit { 0 } else { 16 });
+            let next = std::mem::take(&mut batch.saved);
+            batch.encode().unwrap();
+            last = next;
+            let first = 8192 + offset;
+            for y in 0..2 {
+                let src = x * 4 + y * 16;
+                let dst = first + y * 8;
+                assert_eq!(
+                    arena.get(dst..dst + 8).unwrap(),
+                    surface.linear_bytes().unwrap().get(src..src + 8).unwrap()
+                );
+            }
+        };
+        check(&surface, 0, 0, false);
+        check(&surface, 0, 0, true);
+        check(&surface, 1, 0, false);
+        check(&surface, 1, 4, false);
+        check(&surface, 1, 4, true);
+        surface.refill_target(4, 2, SHM_XRGB8888).unwrap().fill(77);
+        check(&surface, 1, 4, false);
+        check(&surface, 1, 4, true);
+        let other = Surface::from_shm_pixels(4, 2, vec![44; 32], SHM_XRGB8888).unwrap();
+        check(&other, 1, 4, false);
+        check(&surface, 1, 4, false);
     }
 
     #[test]

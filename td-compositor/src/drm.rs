@@ -2269,6 +2269,7 @@ impl Diagnostic {
 struct Live<M> {
     pair: ComputePair<M>,
     arena: M,
+    resident: crate::gpu::Resident,
     ctx: u32,
     frames: td_gpu::frames::Frames,
     repairs: crate::gpu::Repairs,
@@ -2348,6 +2349,7 @@ impl Live<ScanoutBuffer> {
             },
             ctx,
             frames: td_gpu::frames::Frames::default(),
+            resident: crate::gpu::Resident::default(),
             repairs: crate::gpu::Repairs::new(display.width, display.height),
             late: None,
             target: (
@@ -2369,6 +2371,7 @@ impl<M: ScanoutMemory> Live<M> {
             self.stats.disabled = true;
         }
         let _ = self.frames.disable();
+        self.resident = crate::gpu::Resident::default();
         self.repairs.invalidate_all();
     }
 
@@ -2391,6 +2394,9 @@ impl<M: ScanoutMemory> Live<M> {
     ) -> Option<FrameId> {
         use td_gpu::frames::{Action, Failure, Flip, Poll};
         self.repairs.record(damage);
+        if matches!(damage, Damage::Whole) {
+            self.resident = crate::gpu::Resident::default();
+        }
         if self.disabled {
             return None;
         }
@@ -2435,6 +2441,7 @@ impl<M: ScanoutMemory> Live<M> {
                 {
                     // This slot owes only opaque bar pixels. Clip the pointer
                     // to the strip so its retained lower half blends once.
+                    self.resident = crate::gpu::Resident::default();
                     let mut batch = crate::gpu::Batch::new(arena, dst);
                     batch.bar(scene, true).ok_or(Failure::Refused)?;
                     batch.encode().ok_or(Failure::Refused)?
@@ -2446,6 +2453,7 @@ impl<M: ScanoutMemory> Live<M> {
                         scene,
                         area,
                         &mut self.stats,
+                        &mut self.resident,
                     )
                     .ok_or(Failure::Refused)?;
                     foreground = Some(fg);
@@ -2891,6 +2899,7 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
     fn begin_frame(&mut self, damage: Damage) -> Result<FrameTarget<'_>, String> {
         if let Some(live) = self.live.as_mut() {
             live.repairs.invalidate_all();
+            live.resident = crate::gpu::Resident::default();
         }
         if matches!(damage, Damage::Whole) {
             self.force = true;
@@ -4022,6 +4031,7 @@ pub(crate) mod testing {
             arena: memory(0, 8192 + 2 * bytes),
             ctx: 0,
             frames: td_gpu::frames::Frames::default(),
+            resident: crate::gpu::Resident::default(),
             repairs: crate::gpu::Repairs::new(160, 160),
             late: None,
             target: (160, 160, 640),
@@ -5744,7 +5754,9 @@ mod tests {
             chain.frame_presented(id).unwrap();
             id = id.next();
             let after = chain.gpu_stats().unwrap().upload_bytes;
-            if tick < 2 {
+            let reused = chain.gpu_stats().unwrap().shm_reuse_bytes;
+            assert_eq!(reused, if tick == 0 { 0 } else { 40_000 });
+            if tick == 0 {
                 assert!(after > before);
             } else {
                 assert_eq!(after, before);
@@ -5765,7 +5777,7 @@ mod tests {
             } else {
                 0
             };
-            let start = 8192 + title + (after - before) as usize;
+            let start = 8192 + title + if tick < 2 { 100 * 100 * 4 } else { 0 };
             let bytes = crate::bar::BAR_HEIGHT * 640;
             assert_eq!(
                 arena
@@ -5776,6 +5788,26 @@ mod tests {
                     .position(|(a, b)| a != b),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn live_strip_and_whole_repair_discard_staging_history() {
+        let (mut chain, _) = testing::live_chain();
+        let scene = client_scene();
+        let mut id = FIRST_FLIP;
+        for (damage, uploads) in [
+            (Damage::Whole, 1),
+            (Damage::StatusBar, 1),
+            (Damage::StatusBar, 1),
+            (Damage::Unknown, 2),
+            (Damage::Unknown, 2),
+            (Damage::Whole, 3),
+        ] {
+            assert_eq!(chain.paint(&scene, damage).unwrap(), Submission::Queued(id));
+            chain.frame_presented(id).unwrap();
+            assert_eq!(chain.gpu_stats().unwrap().upload_bytes, uploads * 40_000);
+            id = id.next();
         }
     }
 

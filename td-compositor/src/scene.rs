@@ -10803,8 +10803,16 @@ mod tests {
         let mut arena = vec![0; 8192 + 2 * frame.len()];
         let mut stats = Stats::default();
         let before = frame.to_vec();
-        let (bytes, fg) =
-            Batch::compose(&mut arena, output, frame, scene, damage, &mut stats).unwrap();
+        let (bytes, fg) = Batch::compose(
+            &mut arena,
+            output,
+            frame,
+            scene,
+            damage,
+            &mut stats,
+            &mut crate::gpu::Resident::default(),
+        )
+        .unwrap();
         assert!(frame == before);
         assert!(!fg.bar);
         let words = arena[4096..4096 + bytes as usize].as_chunks::<4>().0;
