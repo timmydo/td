@@ -215,6 +215,7 @@ impl UnifiedInboxView {
             mailbox_id: id,
             page_size: size,
             position,
+            search_id: None,
             search_query: None,
             received_after: None,
             received_before: None,
@@ -778,6 +779,7 @@ impl View for UnifiedInboxView {
                 }
             }
             BackendResponse::Emails {
+                filtered: false,
                 pushed,
                 mailbox_id,
                 emails,
@@ -1004,6 +1006,7 @@ mod tests {
             pushed: false,
             search_skipped: 0,
             filtered: false,
+            search_id: None,
             mailbox_id: mailbox_id.to_string(),
             emails: Ok(list),
             total: None,
@@ -1278,6 +1281,7 @@ mod tests {
             pushed: false,
             search_skipped: 0,
             filtered: false,
+            search_id: None,
             mailbox_id: mailbox_id.to_string(),
             emails: Ok(list),
             total: None,
@@ -1334,6 +1338,7 @@ mod tests {
                 loaded: 2,
                 search_skipped: 0,
                 filtered: false,
+                search_id: None,
                 thread_counts: HashMap::new(),
             };
             view.on_account_response(0, &reply);

@@ -239,6 +239,7 @@ struct App {
     log_window_hint: [Cell<Option<(usize, u64)>>; 2],
     quitting: bool,
     pending_redraw: bool,
+    caret_redraw: bool,
     mouse_config: bool,
     /// Rows kept shown past a list's selection on each side, `[ui].scrolloff`.
     scrolloff: usize,
@@ -328,6 +329,7 @@ impl App {
             log_window_hint: [Cell::new(None), Cell::new(None)],
             quitting: false,
             pending_redraw: true,
+            caret_redraw: false,
             mouse_config: config.ui.mouse,
             scrolloff: config.ui.scrolloff,
             browser: config.ui.browser.clone(),
@@ -617,7 +619,7 @@ impl App {
     /// The loop's clock, for the pane's caret.
     fn tick(&mut self, now: u64) {
         if self.pane_event(Event::Tick(now)) == Outcome::Changed && self.pane_shown() {
-            self.pending_redraw = true;
+            self.caret_redraw = true;
         }
     }
 
@@ -1725,6 +1727,7 @@ impl App {
             text.composition(&self.admission, &Frame { app: self });
         }
         self.pending_redraw = false;
+        self.caret_redraw = false;
         Ok(())
     }
 

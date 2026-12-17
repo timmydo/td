@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 #[path = "desktop_log.rs"]
 pub(crate) mod log;
+mod native;
 mod session;
 mod skill;
 mod source;
@@ -25,6 +26,9 @@ const MAX_PIXELS: usize = 4096 * 2160;
 const MAX_CONTEXT: usize = 20480;
 const OUTPUT: u64 = 1024;
 const TOOLS: &str = r#"[
+{"type":"function","function":{"name":"app_navigate","description":"Use a listed native action on the current view. Open the selection or original link, move the selection, or go back.","parameters":{"type":"object","properties":{"window":{"type":"integer"},"action":{"type":"string","enum":["next","previous","open","back","open_link"]}},"required":["window","action"],"additionalProperties":false}}},
+{"type":"function","function":{"name":"app_search","description":"Search the current Mail mailbox or filter the current News feed, replacing the filter. Use search_history to search all cached items without changing the view.","parameters":{"type":"object","properties":{"window":{"type":"integer"},"query":{"type":"string","maxLength":128}},"required":["window","query"],"additionalProperties":false}}},
+{"type":"function","function":{"name":"mail_draft","description":"Compose or reply in Mail. Fill a blank recipient, subject or first body line. Use insert to continue at the caret. Text is up to 240 printable ASCII characters. Give empty text for the other actions. Send only on explicit request.","parameters":{"type":"object","properties":{"window":{"type":"integer"},"action":{"type":"string","enum":["compose","reply","recipient","subject","body","insert","newline","save","send"]},"text":{"type":"string"}},"required":["window","action","text"],"additionalProperties":false}}},
 {"type":"function","function":{"name":"skill","description":"Read a listed user skill by name or one of its relative text files. Omit name and file to list skills. To continue a result, repeat with the suggested zero-based byte offset.","parameters":{"type":"object","properties":{"name":{"type":"string"},"file":{"type":"string"},"offset":{"type":"integer"}},"additionalProperties":false}}},
 {"type":"function","function":{"name":"search_td_source","description":"Find a case-insensitive literal phrase in local td source and documentation. Returns path:line:match. Optionally narrow to a repository-relative directory or file.","parameters":{"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"}},"required":["query"],"additionalProperties":false}}},
 {"type":"function","function":{"name":"read_td_source","description":"Read numbered lines from a td repository-relative file. Specify the first line and, for a long line, the suggested continuation byte within that line. Both are one-based and default to 1.","parameters":{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"integer"},"byte":{"type":"integer"}},"required":["path"],"additionalProperties":false}}},
@@ -62,11 +66,9 @@ pub(crate) const INSTRUCTION: &str = "Answer the current request in plain ASCII 
     Use desktop_action for a single command. Set more if more work remains. After a command the next round has no image. \
     Never repeat a failed or unchanged action. Finish within the stated round budget including get_screen. \
     With more=true use WAIT N for a slow window to change. Use FOCUS N, DOWN N or UP N to focus, page down or page up in window N. \
-    Use KEY N NAME for one control. Mail and News lists support NEXT, PREV and ENTER to open the selection. \
-    Use BACK from an article, article list, email or email list. In Mail email_list or News ArticleList use SEARCH \
-    to focus search, then TYPE N text to enter up to 240 printable ASCII characters at the caret, then KEY N ENTER. \
-    News articles support NEXT, PREV and LINK to open the original in a browser. \
-    Mail supports COMPOSE and on messages REPLY. In Mail draft use TYPE, ENTER for newline, SAVE or SEND. \
+    For Mail and News use list_windows. Each Actions line gives window number, revision and available actions. Use only actions in the most recent window list. \
+    Use app_navigate, app_search and mail_draft without screenshots. Use read_window to check the current selection and results. Use open_link only when asked to open the original. \
+    Draft edits are local. Send only on explicit request. A receipt alone cannot establish delivery. Use KEY N NAME for browser controls. \
     For a webpage use td-web (OPEN @web) unless the person names another browser. Never put the URL in OPEN. \
     In td-web or Firefox use KEY N ADDRESS, observe the selected location bar, TYPE N url, verify it, then KEY N ENTER. \
     Use only the requested address. Never type secrets. TYPE only in a visible focused field. \
@@ -435,7 +437,8 @@ impl Instructions {
                 .as_mut()
                 .filter(|s| s.last == serial && s.waiting.is_some())
             {
-                s.follow_up = socket.and_then(session::FollowUp::new);
+                s.follow_up = socket
+                    .and_then(|stream| session::FollowUp::new(stream, s.progress.native_action()));
                 if s.follow_up.is_none() {
                     s.waiting = None;
                 }
@@ -1370,6 +1373,24 @@ fn tool_command(
     };
     let command = if query.is_some() || skill.is_some() {
         td_alloc::string_in(admission, "MORE CONTINUE").map_err(|_| interrupted)?
+    } else if matches!(
+        call.name.as_str(),
+        "app_navigate" | "app_search" | "mail_draft"
+    ) {
+        let offers = instructions
+            .current
+            .lock()
+            .ok()
+            .and_then(|current| {
+                current
+                    .as_ref()
+                    .filter(|s| s.last == serial)
+                    .map(|s| s.progress.offers)
+            })
+            .ok_or(interrupted)?;
+        offers
+            .command(admission, &call.name, &args)
+            .ok_or("App action unavailable. List windows again.")?
     } else {
         desktop_command(admission, call, &args, mode == Mode::Screen).ok_or(invalid)?
     };
@@ -1918,7 +1939,7 @@ mod tests {
                     .as_str(),
                 Some(expected)
             );
-            assert_eq!(value.get("tools").unwrap().as_arr().unwrap().len(), 19);
+            assert_eq!(value.get("tools").unwrap().as_arr().unwrap().len(), 22);
         };
         instruction(&value, INSTRUCTION);
         for name in [

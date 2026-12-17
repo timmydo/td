@@ -437,6 +437,7 @@ struct Session {
     last_user_activity: Instant,
     last_sync: Instant,
     dirty: bool,
+    caret_redraw: bool,
     quitting: bool,
     /// The window's close was asked with a draft unsaved: the draft's
     /// question is up, and its answer closes the window or keeps it.
@@ -518,6 +519,7 @@ impl Session {
             last_user_activity: Instant::now(),
             last_sync: Instant::now(),
             dirty: true,
+            caret_redraw: false,
             quitting: false,
             closing: false,
             asks: Vec::new(),
@@ -1306,6 +1308,20 @@ impl Session {
             Outcome::Changed => self.redraw(),
             Outcome::Request { name, .. } => self.request(name),
             Outcome::Created(_) | Outcome::Prefix | Outcome::Ignored => {}
+        }
+    }
+
+    fn insert_draft(&mut self, text: &str) -> bool {
+        match self.pane.insert(text) {
+            Ok(true) => {
+                self.redraw();
+                true
+            }
+            Ok(false) => false,
+            Err(why) => {
+                self.note(format!("paste refused: {why}"));
+                false
+            }
         }
     }
 
@@ -2431,6 +2447,78 @@ fn fit_note(note: &str) -> String {
 }
 
 impl Handler for Session {
+    fn desktop_actions(&self) -> &'static [td_ui::window::NativeAction] {
+        use td_ui::window::NativeAction::*;
+        if !self.describes_frame() || self.closing || self.quitting {
+            return &[];
+        }
+        if self.editing(false) {
+            if !self.pane.insertion_point() {
+                return &[Save, Send];
+            }
+            return &[Recipient, Subject, FirstLine, Insert, Newline, Save, Send];
+        }
+        if self.tree_focused() {
+            return &[Previous, Next, Open];
+        }
+        let Some(view) = self.stack.current() else {
+            return &[];
+        };
+        match view.desktop_view() {
+            Some("email_list") if !view.desktop_row_available() => &[Back, Search, Compose],
+            Some("email_list") => &[Previous, Next, Open, Back, Search, Compose, Reply],
+            Some("email_view") => &[Back, Compose, Reply],
+            Some("mailbox_list" | "unified_inbox") => &[Previous, Next, Open, Compose],
+            Some("thread_view") => &[Previous, Next, Open, Back, Compose],
+            _ => &[],
+        }
+    }
+
+    fn desktop_action(&mut self, action: td_ui::window::NativeAction, text: &str) -> &'static str {
+        use td_ui::window::NativeAction::*;
+        if !self.desktop_actions().contains(&action) || !action.accepts(text) {
+            return "Unavailable in this Mail view.";
+        }
+        match action {
+            Next => self.key(Key::Down),
+            Previous => self.key(Key::Up),
+            Open => self.key(Key::Enter),
+            Back => self.key(Key::Char('q')),
+            Compose => self.key(Key::Char('c')),
+            Reply => self.key(Key::Char('r')),
+            Search => {
+                let Ok(query) = td_alloc::string_in(&self.admission, text) else {
+                    return "Insufficient storage for Mail search.";
+                };
+                if !self
+                    .stack
+                    .current_mut()
+                    .is_some_and(|v| v.desktop_filter(query))
+                {
+                    return "Mailbox search unavailable.";
+                }
+                self.redraw();
+                return "Mailbox search requested. Read the updated message list.";
+            }
+            Recipient | Subject | FirstLine | Insert | Newline => {
+                if matches!(action, Recipient | Subject | FirstLine)
+                    && !self.pane.draft_field(action)
+                {
+                    return "Draft field missing or already populated. No text inserted.";
+                }
+                let value = if action == Newline { "\n" } else { text };
+                if !self.insert_draft(value) {
+                    return "Draft edit refused.";
+                }
+                return "Draft edited locally.";
+            }
+            Save => self.request("save"),
+            Send => self.request("send"),
+            OpenLink => return "Link opening unavailable.",
+        }
+        "Mail received the action. Check the resulting view before reporting success."
+    }
+
     fn desktop_search(&mut self, query: &str, out: &mut td_ui::window::FrameText) {
         use std::fmt::Write;
         let scan_until = std::time::Instant::now() + std::time::Duration::from_millis(300);
@@ -2528,11 +2616,7 @@ impl Handler for Session {
                     if target.is_none() || target != self.pane.tab() || !self.editing(false) {
                         self.note("paste dropped: the draft it was asked for is not being edited");
                     } else {
-                        match self.pane.insert(text) {
-                            Ok(true) => self.redraw(),
-                            Ok(false) => {}
-                            Err(why) => self.note(format!("paste refused: {why}")),
-                        }
+                        self.insert_draft(text);
                     }
                 }
                 Input::Close => {
@@ -2724,7 +2808,7 @@ impl Handler for Session {
                 .shape()
                 .is_some_and(|shape| shape.layout.pane.is_some())
         {
-            self.redraw();
+            self.caret_redraw = true;
         }
         if let Some(interval) = self.sync_interval {
             if self.last_sync.elapsed() >= interval {
@@ -2789,6 +2873,9 @@ impl Handler for Session {
 
     fn needs_redraw(&self) -> bool {
         self.dirty
+    }
+    fn caret_redraw(&self) -> bool {
+        self.caret_redraw
     }
 
     fn describes_frame(&self) -> bool {
@@ -2869,6 +2956,7 @@ impl Handler for Session {
             }
         }
         self.dirty = false;
+        self.caret_redraw = false;
         Ok(())
     }
 
@@ -4051,6 +4139,7 @@ mod frame_tests {
             pushed: false,
             search_skipped: 0,
             filtered: false,
+            search_id: None,
             mailbox_id: inbox.to_string(),
             emails: Ok(vec![email]),
             total: None,
@@ -5301,6 +5390,53 @@ mod frame_tests {
         assert_eq!(session.pane.hovered(), link);
     }
 
+    #[test]
+    fn desktop_mail_navigates_searches_and_edits_only_a_live_draft() {
+        use td_ui::window::NativeAction::*;
+        let state = td_fs::TempDir::new("td-mail-desktop").unwrap();
+        let (mut session, commands, _responses) = session(true);
+        session.setup.draft_dir = Some(state.path().join("drafts"));
+        assert!(session.desktop_actions().contains(&Open));
+        assert!(!session.desktop_actions().contains(&Send));
+        session.desktop_action(Next, "");
+        session.desktop_action(Open, "");
+        assert_eq!(session.stack.depth(), 2);
+        assert!(session
+            .desktop_action(Search, "project")
+            .contains("requested"));
+        assert!(commands.try_iter().any(
+            |c| matches!(c,BackendCommand::QueryEmails{ search_query:Some(q),..} if q=="project")
+        ));
+        assert!(!session.desktop_actions().contains(&Reply));
+        assert!(!session.desktop_actions().contains(&Open));
+        session.desktop_action(Back, "");
+        session.desktop_action(Compose, "");
+        assert!(session.desktop_actions().contains(&Insert));
+        assert!(session
+            .desktop_action(Recipient, "to@example.org")
+            .contains("edited"));
+        assert!(!session
+            .desktop_action(Recipient, "other@example.org")
+            .contains("edited"));
+        assert!(session.desktop_action(Subject, "Friday").contains("edited"));
+        assert!(session
+            .desktop_action(FirstLine, "hello")
+            .contains("edited"));
+        assert!(session.desktop_action(Insert, " world").contains("edited"));
+        assert!(session.desktop_action(Newline, "").contains("edited"));
+        let (_, body) = session.draft().snapshot().unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("\nTo: to@example.org\nCc: \nSubject: Friday\n--text follows this line--\nhello world\n"),"{body}");
+        assert!(!session.desktop_actions().contains(&Open));
+        assert_eq!(session.pane.chord("C-a"), td_ui::editor::Outcome::Changed);
+        assert!(!session.desktop_actions().contains(&Insert));
+        assert!(!session.desktop_actions().contains(&Newline));
+        session.desktop_action(Save, "");
+        assert!(!commands
+            .try_iter()
+            .any(|c| matches!(c, BackendCommand::SendDraft { .. })));
+    }
+
     /// The frame reads back as text: the mailboxes with their counts,
     /// the title the header row was, then the folder opened by Return
     /// with the backend asked for its messages; `?` asks the window for
@@ -5377,7 +5513,7 @@ mod frame_tests {
         for now in [100, 600, 1100] {
             session.poll(now);
         }
-        assert!(session.dirty, "the caret blinked");
+        assert!(session.caret_redraw, "the caret blinked");
         key(&mut session, "q");
         assert_eq!(session.stack.depth(), 1);
         assert_eq!(

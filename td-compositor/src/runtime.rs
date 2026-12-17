@@ -449,7 +449,7 @@ pub enum KeyboardDelivery {
         object: u32,
         serial: u64,
         query: String,
-        terminal: bool,
+        opcode: u16,
     },
     Event(RoutedKeyboardEvent),
     /// Keep the press and release together even at queue capacity.
@@ -6685,6 +6685,7 @@ impl Runtime {
     }
     fn navigation_choices(&self) -> Option<(crate::screenshot::Choices, String)> {
         let mut choices = [None; 8];
+        let mut revisions = [0; 8];
         let mut text =
             crate::allocation::string_in(&self.admission, "Navigation choices\n").ok()?;
         let windows = self
@@ -6708,10 +6709,23 @@ impl Runtime {
                 ),
             )
             .ok()?;
+            if let Some((revision, names)) = self
+                .native_text(t)
+                .and_then(crate::screenshot::native_offer)
+            {
+                *revisions.get_mut(i)? = revision;
+                crate::allocation::write_fmt_in(
+                    &self.admission,
+                    &mut text,
+                    format_args!("Actions {} {revision} {names}\n", i + 1),
+                )
+                .ok()?;
+            }
         }
         Some((
             crate::screenshot::Choices {
                 tiles: choices,
+                revisions,
                 samples: [None; 8],
                 digests: [None; 8],
                 workspace: self.scene.layout().active_workspace(),
@@ -7179,13 +7193,7 @@ impl Runtime {
                 command,
                 digest,
             } => {
-                let view = self
-                    .scene
-                    .surface(key)
-                    .and_then(|s| s.description.as_deref())
-                    .and_then(|s| s.lines().next())
-                    .unwrap_or_default();
-                let Some(gesture) = Gesture::for_view(target.app, view, typing, command)
+                let Some(gesture) = Gesture::browser(target.app, typing, command)
                     .filter(|_| self.current_digest(target) == Some(digest))
                 else {
                     self.skipped_step(
@@ -8825,7 +8833,7 @@ impl Runtime {
             .arrange_grid(&self.admission, &keys, destination, &columns)
     }
 
-    fn send_reader_event(&self, client: u64, terminal: bool, query: String) -> bool {
+    fn send_reader_event(&self, client: u64, opcode: u16, query: String) -> bool {
         self.keyboard_subscribers
             .get(&client)
             .is_some_and(|sender| {
@@ -8834,7 +8842,7 @@ impl Runtime {
                         sender.try_send_transient(KeyboardDelivery::Search {
                             object,
                             serial: self.agent_serial,
-                            terminal,
+                            opcode,
                             query
                         }),
                         KeyboardQueueResult::Sent
@@ -8843,14 +8851,17 @@ impl Runtime {
             })
     }
 
+    fn native_text(&self, tile: crate::screenshot::PromptTile) -> Option<&str> {
+        let key = tile.surface.key;
+        self.scene
+            .eligible_description(key, tile.rect, self.scene.surface(key)?)
+    }
+
     fn terminal_read(
         &self,
         tile: crate::screenshot::PromptTile,
     ) -> Option<crate::screenshot::TerminalRead> {
-        let key = tile.surface.key;
-        let text = self
-            .scene
-            .eligible_description(key, tile.rect, self.scene.surface(key)?)?;
+        let text = self.native_text(tile)?;
         crate::screenshot::TerminalRead::new(tile, text)
     }
 
@@ -8943,6 +8954,7 @@ impl Runtime {
         }
         let valid_text = |rest: &[u8], max| matches!(rest,[b'1'..=b'8',b' ',query @ ..] if (1..=max).contains(&query.len()) && query.iter().any(u8::is_ascii_graphic) && query.iter().all(|b|(32..=126).contains(b)));
         let keys = crate::screenshot::terminal_keys(op);
+        let native = op.starts_with(b"APP ");
         let single = [b"READ ".as_slice(), b"CROP ", b"WATCH ", b"TERM "]
             .iter()
             .any(|verb| matches!(op.strip_prefix(*verb), Some([b'1'..=b'8'])));
@@ -8951,6 +8963,7 @@ impl Runtime {
                 .strip_prefix(b"SEARCH ")
                 .is_some_and(|q| valid_text(q, 128))
             && keys.is_none()
+            && !native
         {
             return Err(String::new());
         }
@@ -8987,8 +9000,30 @@ impl Runtime {
                 }
                 return Ok(());
             }
-            let terminal = keys.is_some();
-            let query = if let Some(keys) = keys {
+            let opcode = if native {
+                2
+            } else if keys.is_some() {
+                1
+            } else {
+                0
+            };
+            let query = if native {
+                let call = self
+                    .native_text(tile)
+                    .and_then(|live| crate::screenshot::native_request(op, &choices, live))
+                    .filter(|_| self.desktop_action_idle());
+                let Some(payload) = call else {
+                    self.keep_window_result(
+                        tile,
+                        "Action unavailable or view changed. Inspect again.",
+                    )?;
+                    return self.request_view(false, None, true);
+                };
+                Some(
+                    crate::allocation::string_in(&self.admission, payload)
+                        .map_err(|_| String::new())?,
+                )
+            } else if let Some(keys) = keys {
                 let accepted = self.terminal_read(tile).filter(|read| {
                     self.desktop_action_idle()
                         && self
@@ -9027,7 +9062,7 @@ impl Runtime {
             };
             if let Some(query) = query {
                 let serial = self.agent_serial;
-                if self.send_reader_event(tile.surface.key.client, terminal, query) {
+                if self.send_reader_event(tile.surface.key.client, opcode, query) {
                     if let Some(task) = self.prompt_mut().and_then(|p| p.task.as_mut()) {
                         task.query = Some((tile, serial));
                         task.ready =
@@ -9037,7 +9072,9 @@ impl Runtime {
                 }
                 self.keep_window_result(
                     tile,
-                    if terminal {
+                    if native {
+                        "Could not deliver the app action."
+                    } else if keys.is_some() {
                         "Could not deliver keystrokes to the terminal."
                     } else {
                         "Search unavailable. Check that the app supports search."
@@ -9145,6 +9182,7 @@ impl Runtime {
                 || operation.starts_with(b"WATCH ")
                 || operation.starts_with(b"KEYS ")
                 || operation.starts_with(b"TERM ")
+                || operation.starts_with(b"APP ")
                 || operation.starts_with(b"SEARCH ")
                 || operation.starts_with(b"READ ")
                 || operation.starts_with(b"CROP "))
@@ -13733,7 +13771,7 @@ mod tests {
                 && !ctx.contains("private mail")
         );
         let peer = deferred(&mut rt, id, b"MORE SEARCH 2 build");
-        assert!(events.try_iter().any(|ev|matches!(ev,KeyboardDelivery::Search{object:17,serial,query,terminal:false} if serial==id && query=="build")));
+        assert!(events.try_iter().any(|ev|matches!(ev,KeyboardDelivery::Search{object:17,serial,query,opcode:0} if serial==id && query=="build")));
         rt.search_reply(1, id, "wrong client");
         rt.search_reply(2, id - 1, "wrong serial");
         rt.search_reply(2, id, "build successful");
@@ -13754,6 +13792,78 @@ mod tests {
             (r.width, r.height, r.width * r.height * 4)
         );
         assert!(!ctx.contains("private mail"));
+    }
+
+    #[test]
+    fn desktop_native_actions_follow_the_listed_view_locally_and_remotely() {
+        use ScreenshotAction::*;
+        for (remote, change) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (mut rt, frames) = recorded(remote);
+            let enrolled = login(&[1, 1, 7, 7, 7, 7]).current().unwrap();
+            if remote {
+                rt.first_paint(Some(&enrolled), None).unwrap();
+            }
+            let launcher = app_launcher(&mut rt);
+            let app = app_window(&mut rt, 1, "td-news");
+            if remote {
+                assert!(rt.attach_desktop());
+            }
+            rt.set_description(
+                app,
+                Some("Actions 42 open next\nNews FeedList\nprivate title".into()),
+            );
+            let (events, _stop) = rt.subscribe_keyboard(1).unwrap().split();
+            rt.register_reader(1, 17);
+            if remote {
+                for k in [65, 30, 28] {
+                    viewer_press(&mut rt, &[k]);
+                }
+            } else {
+                for action in [Ask, Type(b'x'), Submit] {
+                    rt.screenshot(action).unwrap();
+                }
+            }
+            let take = |rt: &mut Runtime| {
+                assert!(launcher.program().is_some());
+                assert_eq!(rt.agent_launch(), 1);
+                let (id, _, frame, _, ctx) = rt.take_agent_capture().unwrap();
+                assert!(frame.pixels.is_empty());
+                (id, ctx)
+            };
+            let (id, ctx) = take(&mut rt);
+            assert!(!ctx.contains("Actions "));
+            rt.tool_agent(id, b"MORE LIST").unwrap();
+            let (id, ctx) = take(&mut rt);
+            assert!(
+                ctx.contains("Actions 1 42 open next") && !ctx.contains("private title"),
+                "{ctx}"
+            );
+            if change {
+                rt.set_description(app, Some("Actions 43 open next\nchanged".into()));
+            }
+            let peer = deferred(&mut rt, id, b"MORE APP 1 42 open |");
+            let sent=events.try_iter().any(|e|matches!(e,KeyboardDelivery::Search{object:17,serial,opcode:2,query} if serial==id && query=="42 open "));
+            assert_eq!(sent, !change);
+            if !change {
+                rt.search_reply(1, id, "Opened selection");
+                assert!(!rt.advance_desktop_task(Instant::now()));
+                decide(&peer, b'Q', b'L');
+                assert!(rt.advance_desktop_task(Instant::now()));
+            }
+            let (_, ctx) = take(&mut rt);
+            assert!(ctx.contains(if change {
+                "view changed"
+            } else {
+                "Opened selection"
+            }));
+            if remote {
+                assert_eq!(
+                    frames.lock().unwrap().last(),
+                    Some(&lock_surface(Some(&enrolled)))
+                );
+                rt.detach_desktop().unwrap();
+            }
+        }
     }
 
     #[test]
@@ -13849,7 +13959,7 @@ mod tests {
                     .chain(others.try_iter())
                     .filter_map(|e| match e {
                         KeyboardDelivery::Search {
-                            terminal: true,
+                            opcode: 1,
                             serial,
                             query,
                             ..
@@ -15508,30 +15618,12 @@ mod tests {
     fn desktop_keys_follow_the_live_view_and_restore_modifiers() {
         use ScreenshotAction::*;
         for (app, view, reply, changed, expected) in [
-            (
-                "td-mail",
-                "Mail email_list",
-                "KEY 1 SEARCH",
-                false,
-                vec![31],
-            ),
+            ("td-mail", "Mail email_list", "KEY 1 SEARCH", false, vec![]),
             ("td-mail", "Mail draft", "KEY 1 SEND", true, vec![]),
-            (
-                "td-mail",
-                "Mail draft",
-                "TYPE 1 Hi!",
-                false,
-                vec![35, 23, 2],
-            ),
+            ("td-mail", "Mail draft", "TYPE 1 Hi!", false, vec![]),
             ("td-mail", "Mail email_list", "TYPE 1 D", false, vec![]),
-            ("td-news", "News ArticleList", "KEY 1 LINK", false, vec![24]),
-            (
-                "td-news",
-                "News search",
-                "TYPE 1 a b",
-                false,
-                vec![30, 57, 48],
-            ),
+            ("td-news", "News ArticleList", "KEY 1 LINK", false, vec![]),
+            ("td-news", "News search", "TYPE 1 a b", false, vec![]),
             ("firefox", "", "KEY 1 ADDRESS", false, vec![38]),
             ("td-web", "", "KEY 1 ADDRESS", false, vec![38]),
             (

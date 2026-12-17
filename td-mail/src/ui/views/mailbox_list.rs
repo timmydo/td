@@ -653,6 +653,7 @@ impl MailboxListView {
             mailbox_id: mailbox.id.clone(),
             page_size: self.page_size,
             position: 0,
+            search_id: None,
             search_query: None,
             received_after: None,
             received_before: None,
@@ -1762,6 +1763,7 @@ mod tests {
             thread_counts: HashMap::new(),
             search_skipped: skipped,
             filtered,
+            search_id: None,
         };
         view.on_response(&page(true, 0));
         assert!(view.email_cache.is_empty());

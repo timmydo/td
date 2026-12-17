@@ -50,6 +50,7 @@ pub enum BackendCommand {
         mailbox_id: String,
         page_size: u32,
         position: u32,
+        search_id: Option<u64>,
         search_query: Option<String>,
         received_after: Option<String>,
         received_before: Option<String>,
@@ -223,6 +224,7 @@ pub enum BackendResponse {
         loaded: u32,
         search_skipped: u32,
         filtered: bool,
+        search_id: Option<u64>,
         thread_counts: HashMap<String, (usize, usize)>,
     },
     ThreadEmails {
@@ -1198,6 +1200,7 @@ fn handle_offline_command(
             });
         }
         BackendCommand::QueryEmails {
+            search_id,
             origin,
             mailbox_id,
             position,
@@ -1223,7 +1226,10 @@ fn handle_offline_command(
                 let _ = resp_tx.send(BackendResponse::Emails {
                     pushed,
                     search_skipped: 0,
-                    filtered: false,
+                    filtered: search_query.is_some()
+                        || received_after.is_some()
+                        || received_before.is_some(),
+                    search_id: *search_id,
                     mailbox_id: mailbox_id.clone(),
                     emails: Err(offline_error(
                         if pushed {
@@ -1256,6 +1262,7 @@ fn handle_offline_command(
                         pushed: false,
                         search_skipped: 0,
                         filtered: false,
+                        search_id: *search_id,
                         mailbox_id: mailbox_id.clone(),
                         emails,
                         total: None,
@@ -1268,6 +1275,7 @@ fn handle_offline_command(
                         pushed: false,
                         search_skipped: 0,
                         filtered: false,
+                        search_id: *search_id,
                         mailbox_id: mailbox_id.clone(),
                         emails: Ok(Vec::new()),
                         total: Some(0),
@@ -1281,6 +1289,7 @@ fn handle_offline_command(
                     pushed: false,
                     search_skipped: 0,
                     filtered: false,
+                    search_id: *search_id,
                     mailbox_id: mailbox_id.clone(),
                     emails: Err(offline_error("cache unavailable", reason)),
                     total: None,
@@ -2330,6 +2339,7 @@ fn backend_loop(
                 let _ = resp_tx.send(BackendResponse::MailboxDeleted { name, result });
             }
             BackendCommand::QueryEmails {
+                search_id,
                 origin,
                 mailbox_id,
                 page_size,
@@ -2370,6 +2380,7 @@ fn backend_loop(
                                 pushed: false,
                                 search_skipped: 0,
                                 filtered: false,
+                                search_id,
                                 mailbox_id: mailbox_id.clone(),
                                 emails: Ok(cached_emails),
                                 total: cached_total,
@@ -2684,6 +2695,7 @@ fn backend_loop(
                     filtered: search_query.is_some()
                         || received_after.is_some()
                         || received_before.is_some(),
+                    search_id,
                     search_skipped,
                     mailbox_id: mailbox_id.clone(),
                     emails,
@@ -4760,6 +4772,7 @@ mod tests {
                 mailbox_id: "inbox".into(),
                 page_size: 50,
                 position: 0,
+                search_id: None,
                 search_query: None,
                 received_after: None,
                 received_before: None,

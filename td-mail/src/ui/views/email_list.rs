@@ -96,6 +96,7 @@ pub struct EmailListView {
     search_mode: bool,
     search_input: String,
     active_search: Option<String>,
+    search_id: Option<u64>,
     search_skipped: u32,
     status_message: Option<String>,
     next_write_op_id: u64,
@@ -149,6 +150,7 @@ impl EmailListView {
             search_mode: false,
             search_input: String::new(),
             active_search: None,
+            search_id: None,
             search_skipped: 0,
             status_message: None,
             next_write_op_id: 1,
@@ -184,6 +186,13 @@ impl EmailListView {
     }
 
     fn request_prefix(&mut self, origin: &str, page_size: u32) {
+        // A late page from a closed folder can have the same search text.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEARCH: AtomicU64 = AtomicU64::new(1);
+        self.search_id = self
+            .active_search
+            .as_ref()
+            .map(|_| SEARCH.fetch_add(1, Ordering::Relaxed));
         if origin != crate::backend::CHANGED_EMAILS {
             self.next_query_position = 0;
             self.last_loaded_count = 0;
@@ -195,6 +204,7 @@ impl EmailListView {
             mailbox_id: self.mailbox_id.clone(),
             page_size,
             position: 0,
+            search_id: self.search_id,
             search_query: self.active_search.clone(),
             received_after: None,
             received_before: None,
@@ -225,6 +235,7 @@ impl EmailListView {
             mailbox_id: self.mailbox_id.clone(),
             page_size: self.page_size,
             position: self.next_query_position,
+            search_id: self.search_id,
             search_query: self.active_search.clone(),
             received_after: None,
             received_before: None,
@@ -725,6 +736,19 @@ impl EmailListView {
 }
 
 impl View for EmailListView {
+    fn desktop_row_available(&self) -> bool {
+        self.error.is_none() && !self.loading && self.emails.get(self.cursor).is_some()
+    }
+
+    fn desktop_filter(&mut self, query: String) -> bool {
+        if self.search_mode || self.move_source.is_some() {
+            return false;
+        }
+        self.active_search = Some(query);
+        self.request_refresh("email_list.search_submit");
+        true
+    }
+
     fn desktop_view(&self) -> Option<&'static str> {
         self.move_source.is_none().then_some(if self.search_mode {
             "search"
@@ -1210,8 +1234,9 @@ impl View for EmailListView {
                 loaded,
                 thread_counts,
                 search_skipped,
+                search_id,
                 ..
-            } if *mailbox_id == self.mailbox_id => {
+            } if *mailbox_id == self.mailbox_id && *search_id == self.search_id => {
                 self.loading = false;
                 self.loading_more = false;
                 if *pushed {
@@ -1631,6 +1656,7 @@ mod tests {
             loaded: 3,
             search_skipped: 0,
             filtered: false,
+            search_id: None,
             thread_counts: HashMap::new(),
         };
         assert!(view.on_response(&fresh));
@@ -1665,6 +1691,7 @@ mod tests {
                 loaded: 1,
                 search_skipped: 0,
                 filtered: false,
+                search_id: None,
                 thread_counts: HashMap::new(),
             };
             view.on_response(&reply);
@@ -1899,6 +1926,7 @@ mod tests {
             loaded: 2,
             search_skipped: 0,
             filtered: false,
+            search_id: None,
             thread_counts: HashMap::new(),
         };
         view.on_response(&reply);
@@ -2210,6 +2238,77 @@ mod tests {
     }
 
     #[test]
+    fn desktop_rows_are_unavailable_during_and_after_a_failed_search() {
+        let (mut view, _cmd_rx) = make_view();
+        assert!(view.desktop_row_available());
+        assert!(view.desktop_filter("new search".into()));
+        assert!(!view.desktop_row_available());
+        let old_search = view.search_id;
+        assert!(view.desktop_filter("latest".into()));
+        let reply = |search_id: Option<u64>, emails| BackendResponse::Emails {
+            pushed: false,
+            mailbox_id: "mbox-inbox".into(),
+            emails,
+            total: None,
+            position: 0,
+            loaded: 1,
+            thread_counts: HashMap::new(),
+            search_skipped: 0,
+            filtered: search_id.is_some(),
+            search_id,
+        };
+        for old in [None, old_search] {
+            assert!(!view.on_response(&reply(old, Ok(vec![make_email("old", "thread-old")]))));
+            assert!(view.loading);
+            assert!(!view.desktop_row_available());
+        }
+        assert!(view.on_response(&reply(view.search_id, Err("failed".to_owned()))));
+        assert!(!view.desktop_row_available());
+        assert!(view.on_response(&reply(
+            view.search_id,
+            Ok(vec![make_email("new", "thread-new")])
+        )));
+        assert!(view.desktop_row_available());
+    }
+
+    #[test]
+    fn a_page_from_a_closed_search_cannot_unlock_a_repeated_search() {
+        let (mut view, commands) = make_view();
+        assert!(view.desktop_filter("project".into()));
+        let response = |search_id, position| BackendResponse::Emails {
+            pushed: false,
+            mailbox_id: "mbox-inbox".into(),
+            emails: Ok(vec![make_email("result", "thread")]),
+            total: Some(3),
+            position,
+            loaded: 1,
+            thread_counts: HashMap::new(),
+            search_skipped: 0,
+            filtered: true,
+            search_id,
+        };
+        assert!(view.on_response(&response(view.search_id, 0)));
+        assert!(view.request_load_more());
+        let Some(BackendCommand::QueryEmails {
+            search_id,
+            position,
+            ..
+        }) = commands.try_iter().last()
+        else {
+            panic!()
+        };
+        assert_eq!(position, 1);
+        drop(view);
+        let (mut reopened, _commands) = make_view();
+        assert!(reopened.desktop_filter("project".into()));
+        assert!(!reopened.on_response(&response(search_id, position)));
+        assert!(reopened.loading && !reopened.desktop_row_available());
+        assert!(reopened.on_response(&response(reopened.search_id, 0)));
+        assert!(reopened.desktop_row_available());
+        assert_eq!(reopened.emails.len(), 1);
+    }
+
+    #[test]
     fn searching_shows_the_entry_over_the_messages() {
         let (mut view, _cmd_rx) = make_view();
         assert_eq!(view.desktop_view(), Some("email_list"));
@@ -2302,6 +2401,7 @@ mod tests {
         let final_response = BackendResponse::Emails {
             pushed: false,
             filtered: false,
+            search_id: None,
             search_skipped: 0,
             mailbox_id: view.mailbox_id.clone(),
             emails: Ok(vec![make_email("final", "final-thread")]),
@@ -2400,6 +2500,7 @@ mod tests {
             let completed = BackendResponse::Emails {
                 pushed: false,
                 filtered: false,
+                search_id: None,
                 search_skipped: 0,
                 mailbox_id: view.mailbox_id.clone(),
                 emails: Ok(vec![make_email("preview", "preview-thread")]),
@@ -2457,6 +2558,7 @@ mod tests {
             thread_counts: HashMap::new(),
             search_skipped: skipped,
             filtered: true,
+            search_id: None,
         };
         let first = response(0, 2, vec![make_email("one", "thread-one")]);
         let next = response(1, 2, vec![make_email("two", "thread-two")]);

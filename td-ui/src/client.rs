@@ -267,19 +267,28 @@ impl<T: Tag> Client<T> {
         message: &Message,
         search: impl FnOnce(&str, &mut FrameText),
     ) -> Result<()> {
+        self.answer_desktop(message, 0, search)
+    }
+
+    pub(crate) fn answer_desktop(
+        &mut self,
+        message: &Message,
+        opcode: u16,
+        answer: impl FnOnce(&str, &mut FrameText),
+    ) -> Result<()> {
         let mut args = crate::wire::Cursor::new(&message.payload);
         let hi = args.u32()?;
         let lo = args.u32()?;
         let query = args.string_ref()?;
         args.finish()?;
-        if message.opcode != 0
-            || !(1..=128).contains(&query.len())
+        if message.opcode != opcode
+            || !(1..=if opcode == 2 { 288 } else { 128 }).contains(&query.len())
             || query.chars().any(char::is_control)
         {
-            return Err(event_error("invalid desktop search"));
+            return Err(event_error("invalid desktop request"));
         }
         let mut text = FrameText::default();
-        search(query, &mut text);
+        answer(query, &mut text);
         let mut body = Builder::new();
         body.u32(hi);
         body.u32(lo);

@@ -2958,6 +2958,19 @@ Mail queries the live accounts' backend caches, News visits cached
 feeds and td-term searches retained lines. These calls do not change
 the displayed selection. Replies use the event's serial.
 
+Widget handlers opt into native desktop actions with `desktop_actions`
+and `desktop_action`. A described frame can start with `Actions N`
+followed by space-separated identifiers from `NativeAction`. N is the
+nonzero revision of the presented view. A caret blink alone may reuse
+the revision. A pending full redraw always takes precedence over a
+blink, including after an action. Event 2 on the description object
+supplies a serial and a bounded request for one advertised operation.
+Reject a stale revision, dirty or paused frame, open key list, hidden
+description, unavailable action or invalid text. Consume the frame
+before dispatch and invalidate it for repaint. The handler returns
+a short receipt on the existing response path. Each app owns which
+operations its views offer and how they reach its model.
+
 Mail and News read back their clipped composition, including visible
 headers, message or article text and the position of a selected list
 row. Mail skips draft editors, menus, entry fields and the chooser.

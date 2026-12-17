@@ -283,10 +283,81 @@ impl core::fmt::Write for FrameText {
     }
 }
 
+/// Only these identifiers may be advertised to the desktop agent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeAction {
+    Next,
+    Previous,
+    Open,
+    Back,
+    OpenLink,
+    Search,
+    Compose,
+    Reply,
+    Recipient,
+    Subject,
+    FirstLine,
+    Insert,
+    Newline,
+    Save,
+    Send,
+}
+
+impl NativeAction {
+    pub fn named(name: &str) -> Option<Self> {
+        use NativeAction::*;
+        const ALL: &[NativeAction] = &[
+            Next, Previous, Open, Back, OpenLink, Search, Compose, Reply, Insert, Newline, Save,
+            Send, Recipient, Subject, FirstLine,
+        ];
+        ALL.iter().copied().find(|a| a.name() == name)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Next => "next",
+            Self::Previous => "previous",
+            Self::Open => "open",
+            Self::Back => "back",
+            Self::OpenLink => "open_link",
+            Self::Search => "search",
+            Self::Compose => "compose",
+            Self::Reply => "reply",
+            Self::Recipient => "recipient",
+            Self::Subject => "subject",
+            Self::FirstLine => "body",
+            Self::Insert => "insert",
+            Self::Newline => "newline",
+            Self::Save => "save",
+            Self::Send => "send",
+        }
+    }
+
+    pub fn accepts(self, text: &str) -> bool {
+        if !text.bytes().all(|b| (32..=126).contains(&b)) {
+            return false;
+        }
+        match self {
+            Self::Search => !text.trim().is_empty() && text.len() <= 128,
+            Self::Recipient | Self::Subject | Self::FirstLine => {
+                !text.trim().is_empty() && text.len() <= 240
+            }
+            Self::Insert => (1..=240).contains(&text.len()),
+            _ => text.is_empty(),
+        }
+    }
+}
+
 /// The program behind a widget window. It names the toplevel, reads the
 /// window's inputs, is polled each turn, and paints the surface when it
 /// says it must.
 pub trait Handler {
+    fn desktop_actions(&self) -> &'static [NativeAction] {
+        &[]
+    }
+    fn desktop_action(&mut self, _action: NativeAction, _text: &str) -> &'static str {
+        "Action unavailable."
+    }
     fn desktop_search(&mut self, _query: &str, _out: &mut FrameText) {}
     fn describes_frame(&self) -> bool {
         false
@@ -324,6 +395,10 @@ pub trait Handler {
     fn wait_ms(&self, now: u64) -> u64;
     /// Whether the surface must be painted again before the next present.
     fn needs_redraw(&self) -> bool;
+    /// A blink alone changes no target, selection or document.
+    fn caret_redraw(&self) -> bool {
+        false
+    }
     /// Paints the surface whole into a raster over it; the window presents
     /// it. A paint, not a frame: the window calls it again when the client
     /// had no buffer to present the last one in, so it must be repeatable.
@@ -547,6 +622,7 @@ pub enum Action<'a> {
 
 /// Geometry, title, content and key list must advance together.
 pub struct View {
+    desktop_revision: u64,
     pub frame: Frame,
     pub painter: Painter,
     keys: crate::keys::Overlay,
@@ -562,6 +638,7 @@ impl View {
         })?;
         Ok(Self {
             frame,
+            desktop_revision: 0,
             painter: Painter::new_in(admission)?,
             keys: Default::default(),
             pointer: Pointer::default(),
@@ -781,6 +858,41 @@ impl View {
         self.title.send_in(admission, title, |s| presenter.title(s))
     }
 
+    pub fn desktop_action(
+        &mut self,
+        handler: &mut impl Handler,
+        request: &str,
+        out: &mut FrameText,
+    ) {
+        use core::fmt::Write;
+        let parsed = request.split_once(' ').and_then(|(rev, rest)| {
+            let (name, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            let action = handler
+                .desktop_actions()
+                .iter()
+                .copied()
+                .find(|a| a.name() == name)?;
+            (rev.parse::<u64>().ok()? == self.desktop_revision
+                && self.desktop_revision != 0
+                && action.accepts(text))
+            .then_some((action, text))
+        });
+        let result = match parsed {
+            Some((action, text))
+                if !self.frame.paused()
+                    && !self.frame.needs_redraw()
+                    && !handler.needs_redraw()
+                    && !self.keys.is_open()
+                    && handler.describes_frame() =>
+            {
+                self.frame.invalidate();
+                handler.desktop_action(action, text)
+            }
+            _ => "Action unavailable or view changed. Read the window again.",
+        };
+        let _ = writeln!(out, "{result}");
+    }
+
     /// Return true on entering the storage pause, so the caller cancels
     /// gestures once. A retitle during paint rides the next attempt.
     pub fn draw_in(
@@ -793,23 +905,42 @@ impl View {
         if handler.needs_redraw() {
             self.frame.invalidate();
         }
-        if !self.frame.needs_redraw() || !presenter.ready() {
+        let blink = !self.frame.needs_redraw() && handler.caret_redraw();
+        if !(self.frame.needs_redraw() || blink) || !presenter.ready() {
             return Ok(false);
         }
         self.title_in(admission, presenter, handler.title())?;
         let describe = !self.keys.is_open() && handler.describes_frame();
-        let result = presenter.submit(self.frame.surface(), describe, &mut |pixels, text| {
-            self.painter.paint_in(
-                admission,
-                pixels,
-                &self.frame,
-                theme,
-                &mut self.keys,
-                |raster, extent| handler.paint_described(raster, extent, text),
-            )
-        })?;
+        let revision = if blink {
+            self.desktop_revision
+        } else {
+            self.desktop_revision.wrapping_add(1).max(1)
+        };
+        let result =
+            presenter.submit(self.frame.surface(), describe, &mut |pixels, mut text| {
+                if let Some(out) = text.as_deref_mut().filter(|_| describe) {
+                    use core::fmt::Write;
+                    let actions = handler.desktop_actions();
+                    if !actions.is_empty() {
+                        let _ = write!(out, "Actions {revision}");
+                        for action in actions {
+                            let _ = write!(out, " {}", action.name());
+                        }
+                        let _ = writeln!(out);
+                    }
+                }
+                self.painter.paint_in(
+                    admission,
+                    pixels,
+                    &self.frame,
+                    theme,
+                    &mut self.keys,
+                    |raster, extent| handler.paint_described(raster, extent, text),
+                )
+            })?;
         match result {
             Submission::Presented => {
+                self.desktop_revision = revision;
                 if let Some(surface) = self.frame.submitted(self.keys.is_open()) {
                     handler.frame_submitted(surface);
                 }
@@ -1172,6 +1303,8 @@ mod tests {
 
     #[derive(Default)]
     struct Content {
+        native: bool,
+        blink: bool,
         painted: usize,
         submitted: usize,
         dirty: bool,
@@ -1181,6 +1314,19 @@ mod tests {
     }
 
     impl Handler for Content {
+        fn describes_frame(&self) -> bool {
+            self.native
+        }
+        fn desktop_actions(&self) -> &'static [NativeAction] {
+            if self.native {
+                &[NativeAction::Next, NativeAction::Search]
+            } else {
+                &[]
+            }
+        }
+        fn desktop_action(&mut self, _action: NativeAction, _text: &str) -> &'static str {
+            "Handled"
+        }
         fn take_withdrawal(&mut self) -> bool {
             core::mem::take(&mut self.withdraw)
         }
@@ -1212,7 +1358,11 @@ mod tests {
         fn needs_redraw(&self) -> bool {
             self.dirty
         }
+        fn caret_redraw(&self) -> bool {
+            self.blink
+        }
         fn paint(&mut self, _: &mut Raster<'_, '_>, _: Surface) -> Result<(), String> {
+            self.blink = false;
             self.painted += 1;
             self.dirty = false;
             Ok(())
@@ -1318,12 +1468,19 @@ mod tests {
         fn submit(
             &mut self,
             surface: Surface,
-            _describe: bool,
+            describe: bool,
             paint: &mut PaintFrame<'_>,
         ) -> Result<Submission, String> {
             self.requests.push("submit".into());
             if self.result != Submission::NoBuffer {
-                paint(&mut vec![0; surface.width * surface.height * 4], None)?;
+                let mut out = FrameText::default();
+                paint(
+                    &mut vec![0; surface.width * surface.height * 4],
+                    describe.then_some(&mut out),
+                )?;
+                if describe {
+                    self.requests.push(out.as_str().into());
+                }
             }
             Ok(self.result)
         }
@@ -1540,6 +1697,54 @@ mod tests {
         assert!(notices
             .first()
             .is_some_and(|s| s.starts_with("window extent refused")));
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_actions_consume_only_the_advertised_clean_frame() -> Result<(), String> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut view = View::new_in(&admission)?;
+        let mut content = Content {
+            native: true,
+            ..Default::default()
+        };
+        let mut display = Display {
+            ready: true,
+            result: Submission::Presented,
+            requests: Vec::new(),
+        };
+        view.draw_in(&admission, &mut display, &mut content, &crate::theme::SAND)?;
+        assert!(display
+            .requests
+            .iter()
+            .any(|s| s == "Actions 1 next search\n"));
+        let dispatch = |view: &mut View, content: &mut Content, request| {
+            let mut response = FrameText::default();
+            view.desktop_action(content, request, &mut response);
+            response.as_str() == "Handled\n"
+        };
+        for invalid in [
+            "1 send ",
+            "1 next extra",
+            "1 search ",
+            "1 search a\nb",
+            "0 next ",
+            "2 next ",
+        ] {
+            assert!(!dispatch(&mut view, &mut content, invalid));
+        }
+        content.blink = true;
+        view.draw_in(&admission, &mut display, &mut content, &crate::theme::SAND)?;
+        assert_eq!(content.painted, 2);
+        assert!(dispatch(&mut view, &mut content, "1 search my query"));
+        content.blink = true;
+        assert!(!dispatch(&mut view, &mut content, "1 search my query"));
+        view.draw_in(&admission, &mut display, &mut content, &crate::theme::SAND)?;
+        assert!(!dispatch(&mut view, &mut content, "1 next "));
+        content.dirty = true;
+        assert!(!dispatch(&mut view, &mut content, "2 next "));
+        content.dirty = false;
+        assert!(dispatch(&mut view, &mut content, "2 next "));
         Ok(())
     }
 

@@ -105,13 +105,17 @@ fn voice_turn(kind: u8, peaks: &[u8]) -> Option<u8> {
 
 pub(super) struct FollowUp {
     channel: Channel,
+    native: bool,
+    replied: Option<Instant>,
     terminal: Option<(Instant, [u8; 32])>,
 }
 
 impl FollowUp {
-    pub(super) fn new(socket: UnixStream) -> Option<Self> {
+    pub(super) fn new(socket: UnixStream, native: bool) -> Option<Self> {
         Some(Self {
             channel: Channel::new(socket)?,
+            native,
+            replied: None,
             terminal: None,
         })
     }
@@ -130,7 +134,19 @@ impl FollowUp {
                 let elapsed = now.saturating_duration_since(terminal.as_ref()?.0);
                 Some(if settled(text, elapsed) { b'S' } else { b'W' })
             }
-            b'Q' if data.is_empty() => Some(b'L'),
+            b'Q' if data.is_empty() => {
+                // The receipt precedes the window's next frame on Wayland.
+                let since = *self.replied.get_or_insert(now);
+                Some(
+                    if self.native
+                        && now.saturating_duration_since(since) < Duration::from_millis(350)
+                    {
+                        b'W'
+                    } else {
+                        b'L'
+                    },
+                )
+            }
             b'D' | b'R' => {
                 let elapsed = u32::from_be_bytes(data.try_into().ok()?);
                 let delay = if kind == b'R' { 2350 } else { 350 };
@@ -157,6 +173,7 @@ fn settled(text: &str, elapsed: Duration) -> bool {
 
 #[derive(Default)]
 pub(super) struct Progress {
+    pub(super) offers: super::native::Offers,
     pub(super) skills: super::skill::Catalog,
     command: String,
     log: String,
@@ -166,6 +183,9 @@ pub(super) struct Progress {
 }
 
 impl Progress {
+    pub(super) fn native_action(&self) -> bool {
+        self.command.starts_with("APP ")
+    }
     pub(super) fn sent(&mut self, admission: &td_alloc::Alloc, command: &str) -> Option<()> {
         self.command.clear();
         td_alloc::push_str_in(
@@ -230,8 +250,9 @@ impl Progress {
             "summary" => "Terminal settled or may need input. Give a text summary and suggest a next step if useful. No more tools.\n",
             _ => return None,
         };
-        let keys = self.command.starts_with("KEYS ") && matches!(result, "replied" | "timeout");
-        if keys
+        let requested = (self.command.starts_with("KEYS ") || self.native_action())
+            && matches!(result, "replied" | "timeout");
+        if requested
             || matches!(
                 result,
                 "done" | "moved" | "unchanged" | "changed" | "unknown"
@@ -241,7 +262,7 @@ impl Progress {
                 let tail = self.log.get(1000..)?;
                 self.log.drain(..1001 + tail.find('\n')?);
             }
-            let verb = if keys { "Requested" } else { "Ran" };
+            let verb = if requested { "Requested" } else { "Ran" };
             td_alloc::write_fmt_in(
                 admission,
                 &mut self.log,
@@ -265,6 +286,11 @@ impl Progress {
         }
         let space = super::MAX_CONTEXT.checked_sub(rendered.len())?;
         let length = windows.floor_char_boundary(space.min(windows.len()));
+        self.offers = super::native::Offers::read(if windows.starts_with("\nWorkspace ") {
+            windows.get(..length)?
+        } else {
+            prefix
+        });
         td_alloc::push_str_in(admission, &mut rendered, windows.get(..length)?).ok()?;
         *context = rendered;
         Some(())
@@ -301,7 +327,7 @@ mod tests {
     fn broker_waits_for_quiet_terminal_and_action_redraws() {
         let (socket, mut seat) = UnixStream::pair().unwrap();
         seat.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut follow = FollowUp::new(socket).unwrap();
+        let mut follow = FollowUp::new(socket, false).unwrap();
         let now = Instant::now();
         let mut event = |at, kind, text: &[u8]| {
             seat.write_all(&[kind]).unwrap();
@@ -334,6 +360,53 @@ mod tests {
         assert_eq!(event(21000, b'Q', &[]), b'L');
         seat.shutdown(std::net::Shutdown::Both).unwrap();
         assert!(follow.poll(now).is_none());
+    }
+
+    #[test]
+    fn desktop_native_receipt_allows_a_redraw_before_relisting() {
+        let (socket, mut seat) = UnixStream::pair().unwrap();
+        seat.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut follow = FollowUp::new(socket, true).unwrap();
+        let now = Instant::now();
+        for (ms, expected) in [(0, b'W'), (349, b'W'), (350, b'L')] {
+            seat.write_all(b"Q\0\0").unwrap();
+            follow.poll(now + Duration::from_millis(ms)).unwrap();
+            let mut result = [0];
+            seat.read_exact(&mut result).unwrap();
+            assert_eq!(result, [expected]);
+        }
+    }
+
+    #[test]
+    fn desktop_native_offers_expire_and_ignore_untrusted_evidence() {
+        let mut progress = Progress::default();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let args = td_json::parse(r#"{"window":1,"action":"next"}"#).unwrap();
+        let offer = "\nWorkspace 1\nActions 1 42 next\n";
+        let mut wire = format!("Navigation choices\nRound 1/5\nResult ok 0\n{offer}");
+        progress.context(&admission, 1, &mut wire).unwrap();
+        assert!(progress
+            .offers
+            .command(&admission, "app_navigate", &args)
+            .is_some());
+        let mut wire = format!(
+            "Navigation choices\nRound 2/5\nResult ok {}\n{offer}",
+            offer.len()
+        );
+        progress.context(&admission, 2, &mut wire).unwrap();
+        assert!(progress
+            .offers
+            .command(&admission, "app_navigate", &args)
+            .is_none());
+        let mut wire = "Navigation choices\n1 td-news x=0 y=0 width=900 height=600\nActions 1 43 next\nRound 3/5\nResult ok 0\n".to_owned();
+        progress.context(&admission, 3, &mut wire).unwrap();
+        assert_eq!(
+            progress
+                .offers
+                .command(&admission, "app_navigate", &args)
+                .as_deref(),
+            Some("MORE APP 1 43 next |")
+        );
     }
 
     #[test]

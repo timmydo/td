@@ -2207,7 +2207,7 @@ fn seat_worker(
             KeyboardDelivery::Search {
                 object,
                 serial,
-                terminal,
+                opcode,
                 query,
             } => {
                 let mut event = wire::Builder::new();
@@ -2217,7 +2217,7 @@ fn seat_worker(
                 let mut connection = outbound
                     .lock()
                     .map_err(poisoned("Wayland outbound lock poisoned"))?;
-                connection.send(&event.message(object, u16::from(terminal))?)?;
+                connection.send(&event.message(object, opcode)?)?;
                 if connection.disconnected {
                     return Ok(());
                 }

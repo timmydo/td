@@ -3543,72 +3543,26 @@ pub(crate) enum Gesture<'a> {
 }
 
 impl<'a> Gesture<'a> {
-    pub(crate) fn for_view(app: &str, view: &str, typing: bool, command: &'a [u8]) -> Option<Self> {
+    pub(crate) fn browser(app: &str, typing: bool, command: &'a [u8]) -> Option<Self> {
         let web = app == "td-web";
         let browser = web || matches!(app, "firefox" | "org.mozilla.firefox");
-        let mail = app == "td-mail";
-        let news = app == "td-news";
-        let draft = mail && view == "Mail draft";
-        let search = mail && view == "Mail search" || news && view == "News search";
-        let messages = mail && view == "Mail email_list";
-        let articles = news && view == "News ArticleList";
-        let list = messages
-            || articles
-            || mail
-                && matches!(
-                    view,
-                    "Mail mailbox_list"
-                        | "Accounts sidebar"
-                        | "Mail unified_inbox"
-                        | "Mail thread_view"
-                )
-            || news && view == "News FeedList";
-        let reading = mail && view == "Mail email_view";
-        let article = news && view == "News Article";
+        if !browser {
+            return None;
+        }
         if typing {
-            return (browser || draft || search).then_some(Self::Type(command));
+            return Some(Self::Type(command));
         }
         let (code, mask) = match command {
-            b"ENTER" if browser || list || draft || search => (28, 0),
-            b"NEXT" if list => (108, 0),
-            b"PREV" if list => (103, 0),
-            b"NEXT" if article => (49, 0),
-            b"PREV" if article => (25, 0),
-            b"BACK"
-                if messages
-                    || reading
-                    || articles
-                    || article
-                    || mail && view == "Mail thread_view" =>
-            {
-                (16, 0)
-            }
-            b"BACK" if browser => (105, MOD_ALT),
-            b"ADDRESS" if browser => (38, MOD_CONTROL),
-            b"NEWTAB" if browser => (20, MOD_CONTROL),
+            b"ENTER" => (28, 0),
+            b"BACK" => (105, MOD_ALT),
+            b"ADDRESS" => (38, MOD_CONTROL),
+            b"NEWTAB" => (20, MOD_CONTROL),
             b"NEXTTAB" if web => (15, MOD_CONTROL),
             b"PREVTAB" if web => (15, MOD_CONTROL | MOD_SHIFT),
-            b"NEXTTAB" if browser => (109, MOD_CONTROL),
-            b"PREVTAB" if browser => (104, MOD_CONTROL),
-            b"RELOAD" if browser => (19, MOD_CONTROL),
-            b"FORWARD" if browser => (106, MOD_ALT),
-            b"SEARCH" if messages => (31, 0),
-            b"SEARCH" if articles => (53, 0),
-            b"LINK" if article || articles => (24, 0),
-            b"REPLY" if messages || reading => (19, 0),
-            b"COMPOSE"
-                if messages
-                    || reading
-                    || mail
-                        && matches!(
-                            view,
-                            "Mail mailbox_list" | "Mail unified_inbox" | "Mail thread_view"
-                        ) =>
-            {
-                (46, 0)
-            }
-            b"SAVE" if draft => (31, MOD_CONTROL),
-            b"SEND" if draft => (28, MOD_CONTROL),
+            b"NEXTTAB" => (109, MOD_CONTROL),
+            b"PREVTAB" => (104, MOD_CONTROL),
+            b"RELOAD" => (19, MOD_CONTROL),
+            b"FORWARD" => (106, MOD_ALT),
             _ => return None,
         };
         Some(Self::Stroke(code, mask))
@@ -5669,28 +5623,20 @@ mod tests {
         for (gesture, expected) in [
             (Gesture::Type(b"Hi!"), vec![MOD_SHIFT, 0, MOD_SHIFT]),
             (
-                Gesture::for_view("td-web", "", false, b"PREVTAB").unwrap(),
+                Gesture::browser("td-web", false, b"PREVTAB").unwrap(),
                 vec![MOD_CONTROL | MOD_SHIFT],
             ),
             (
-                Gesture::for_view("td-web", "", false, b"NEXTTAB").unwrap(),
+                Gesture::browser("td-web", false, b"NEXTTAB").unwrap(),
                 vec![MOD_CONTROL],
             ),
             (
-                Gesture::for_view("firefox", "", false, b"ADDRESS").unwrap(),
+                Gesture::browser("firefox", false, b"ADDRESS").unwrap(),
                 vec![MOD_CONTROL],
             ),
             (
-                Gesture::for_view("firefox", "", false, b"BACK").unwrap(),
+                Gesture::browser("firefox", false, b"BACK").unwrap(),
                 vec![MOD_ALT],
-            ),
-            (
-                Gesture::for_view("td-mail", "Mail unified_inbox", false, b"COMPOSE").unwrap(),
-                vec![0],
-            ),
-            (
-                Gesture::for_view("td-mail", "Mail thread_view", false, b"BACK").unwrap(),
-                vec![0],
             ),
         ] {
             let mut masks = Vec::new();

@@ -37,8 +37,8 @@ type Result<T> = std::result::Result<T, String>;
 static WINDOW_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
 pub use td_widgets::window::{
-    Clipboard, Flow, FrameText, Handler, Input, NoClipboard, PointerPhase, Refusal, DEFAULT_HEIGHT,
-    DEFAULT_WIDTH,
+    Clipboard, Flow, FrameText, Handler, Input, NativeAction, NoClipboard, PointerPhase, Refusal,
+    DEFAULT_HEIGHT, DEFAULT_WIDTH,
 };
 
 /// The window's half of the clipboard, over its client and its transfers.
@@ -303,6 +303,16 @@ impl<H: Handler> App for Window<'_, H> {
             self.session.client.kind(message.object),
             Ok(crate::client::Kind::App(Object::VisibleText))
         ) {
+            if message.opcode == 2 {
+                return self
+                    .session
+                    .client
+                    .answer_desktop(&message, 2, |request, out| {
+                        self.session
+                            .view
+                            .desktop_action(self.session.handler, request, out)
+                    });
+            }
             return self.session.client.answer_search(&message, |query, out| {
                 self.session.handler.desktop_search(query, out)
             });

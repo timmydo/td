@@ -101,6 +101,48 @@ impl Session<'_> {
 }
 
 impl Handler for Session<'_> {
+    fn desktop_actions(&self) -> &'static [td_ui::window::NativeAction] {
+        use td_ui::window::NativeAction::*;
+        if self.app.quitting || self.app.show_keys || self.app.url_picking || self.app.search_mode {
+            return &[];
+        }
+        match self.app.view {
+            super::View::FeedList => &[Next, Previous, Open],
+            super::View::ArticleList => &[Next, Previous, Open, Back, OpenLink, Search],
+            super::View::Article => &[Next, Previous, Back, OpenLink],
+            super::View::Log => &[],
+        }
+    }
+
+    fn desktop_action(&mut self, action: td_ui::window::NativeAction, text: &str) -> &'static str {
+        use super::input::Key;
+        use td_ui::window::NativeAction::*;
+        if !self.desktop_actions().contains(&action) || !action.accepts(text) {
+            return "Unavailable in this News view.";
+        }
+        let key = match action {
+            Next if self.app.view == super::View::Article => Key::Char('n'),
+            Previous if self.app.view == super::View::Article => Key::Char('p'),
+            Next => Key::Down,
+            Previous => Key::Up,
+            Open => Key::Enter,
+            Back => Key::Char('q'),
+            OpenLink => Key::Char('o'),
+            Search => {
+                let Ok(query) = td_alloc::string_in(&self.app.admission, text) else {
+                    return "Insufficient storage for News search.";
+                };
+                self.app.search = query;
+                self.app.selected_article = 0;
+                self.app.pending_redraw = true;
+                return "Feed filter applied. Read the updated article list.";
+            }
+            _ => return "Action unavailable.",
+        };
+        self.app.handle_key(key, "", self.cache, self.cmd_tx);
+        "News received the action. Check the resulting view before reporting success."
+    }
+
     fn desktop_search(&mut self, query: &str, out: &mut td_ui::window::FrameText) {
         self.search_until(
             query,
@@ -148,6 +190,9 @@ impl Handler for Session<'_> {
     fn needs_redraw(&self) -> bool {
         self.app.pending_redraw
     }
+    fn caret_redraw(&self) -> bool {
+        self.app.caret_redraw
+    }
 
     fn describes_frame(&self) -> bool {
         self.app.view != super::View::Log
@@ -187,6 +232,34 @@ mod tests {
     use crate::testing::tempdir;
     use crate::ui::tests::{seed_cache, test_config, Board};
     use crate::ui::View;
+
+    #[test]
+    fn desktop_news_navigates_and_replaces_the_feed_filter() {
+        use td_ui::window::NativeAction::*;
+        let dir = td_fs::TempDir::new("news-native").unwrap();
+        let cache = Cache::open_at(dir.path().join("test.tdkv")).unwrap();
+        seed_cache(&cache, false);
+        let (cmd_tx, _commands) = mpsc::channel();
+        let (_responses, resp_rx) = mpsc::channel();
+        let config = test_config();
+        let mut session = Session {
+            app: App::new(&config, &cache, true).unwrap(),
+            cache: &cache,
+            cmd_tx: &cmd_tx,
+            resp_rx: &resp_rx,
+        };
+        assert!(session.desktop_actions().contains(&Open));
+        session.desktop_action(Open, "");
+        assert_eq!(session.app.view, View::ArticleList);
+        session.desktop_action(Search, "first");
+        session.desktop_action(Search, "second");
+        assert_eq!(session.app.search, "second");
+        session.desktop_action(Back, "");
+        assert_eq!(session.app.view, View::FeedList);
+        assert!(!session.desktop_actions().contains(&Search));
+        session.app.view = View::Log;
+        assert!(session.desktop_actions().is_empty());
+    }
 
     /// The copy a chord asked for is offered to the clipboard before the
     /// handler's `input` returns, at the input that asked it, and once.

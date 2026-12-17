@@ -203,6 +203,12 @@ pub trait View {
     fn desktop_view(&self) -> Option<&'static str> {
         self.keys().map(|table| table.id)
     }
+    fn desktop_row_available(&self) -> bool {
+        false
+    }
+    fn desktop_filter(&mut self, _query: String) -> bool {
+        false
+    }
 
     /// The view's keys, which the key list shows first.
     fn keys(&self) -> Option<&'static crate::keybindings::Table> {
@@ -744,6 +750,7 @@ fn pushed_page(
         search_skipped: query.search_skipped,
         emails: Ok(emails),
         filtered: false,
+        search_id: None,
         thread_counts: Default::default(),
     }
 }

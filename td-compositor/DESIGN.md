@@ -922,16 +922,21 @@ the submission, retaining only a digest in memory. The result
 describes pixel changes, which can include unrelated redraws and
 can miss changes between samples. It triggers no model request.
 
-`KEY N NAME` and `TYPE N text` take the same numbered targets as paging.
-Recheck the tile digest including the first description line before
-focusing. Mail and News name the current view there. Search and draft
-labels in Mail omit the entry and editor text. NEXT, PREV and ENTER
-navigate lists. BACK returns from messages or articles and their lists.
-SEARCH opens search in a message or article list. LINK opens a News
-article in the browser. Mail supports COMPOSE and REPLY, plus SAVE and
-SEND in the draft. Firefox and td-web support ADDRESS, BACK, ENTER and tab navigation. TYPE
-accepts one line of up to 240 printable US ASCII bytes in either browser,
-a search field or a draft. ENTER also works in these fields.
+For native actions relay the eligible description's first line when it
+advertises `Actions REVISION NAMES`. Include the window number in the
+list and retain the revision alongside the tile. APP N REVISION NAME
+and a space followed by up to 240 printable ASCII bytes and a trailing
+vertical bar request one action. Recheck the seat, listed revision,
+live tile and current advertisement. Strip the final delimiter and send
+event 2 on td_visible_text_v1 with the serial and the revision, name
+and argument as one string. Use the search reply path. Both local and
+viewer seats use the same checks. The app owns the operation and
+checks its live state (td-ui/DESIGN.md, “Widget window”).
+
+`KEY N NAME` and `TYPE N text` are browser gestures. Recheck the tile
+digest including the first description line before focusing. Firefox
+and td-web support ADDRESS, BACK, ENTER and tab navigation. TYPE
+accepts one line of up to 240 printable US ASCII bytes in either browser.
 Queue the complete gesture as one delivery with paired keys and
 temporary modifier changes. Delivery can race a client view change
 and does not establish that the application processed the gesture.

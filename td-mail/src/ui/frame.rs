@@ -564,6 +564,68 @@ impl Pane {
         }
     }
 
+    pub fn insertion_point(&self) -> bool {
+        self.target().is_some_and(|(tab, _)| {
+            self.controller.editor().document(tab).is_ok_and(|doc| {
+                let selection = doc.selection();
+                selection.anchor == selection.caret && !doc.read_only()
+            })
+        })
+    }
+
+    /// Locate an empty template field without exposing the draft to the agent.
+    pub fn draft_field(&mut self, action: td_ui::window::NativeAction) -> bool {
+        use td_ui::window::NativeAction;
+        let Some((tab, _)) = self.target() else {
+            return false;
+        };
+        let Ok(document) = self.controller.editor().document(tab) else {
+            return false;
+        };
+        let source = document.text();
+        let Some((headers, body)) = source.split_once("\n--text follows this line--\n") else {
+            return false;
+        };
+        let at = match action {
+            NativeAction::FirstLine if body.starts_with('\n') || body.is_empty() => {
+                source.len() - body.len()
+            }
+            NativeAction::Recipient | NativeAction::Subject => {
+                let field = if action == NativeAction::Recipient {
+                    "\nTo:"
+                } else {
+                    "\nSubject:"
+                };
+                let Some((_, tail)) = headers.split_once(field) else {
+                    return false;
+                };
+                let line = tail.lines().next().unwrap_or_default();
+                if !line.trim().is_empty() {
+                    return false;
+                }
+                headers.len() - tail.len() + line.len()
+            }
+            _ => return false,
+        };
+        let before = document.selection();
+        let target = Selection {
+            anchor: at,
+            caret: at,
+        };
+        self.select(tab, target);
+        if self
+            .controller
+            .editor()
+            .document(tab)
+            .is_ok_and(|doc| doc.selection() == target)
+        {
+            true
+        } else {
+            self.select(tab, before);
+            false
+        }
+    }
+
     /// The kill ring into the document, over its selection: whether the
     /// document changed, or why the paste was refused.
     pub fn paste(&mut self) -> Result<bool, String> {

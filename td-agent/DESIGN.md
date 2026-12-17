@@ -1153,6 +1153,7 @@ actions. The broker never runs scripts from them.
 
 Each round is a fresh Chat Completions request. Offer `skill`, `search_td_source`,
 `read_td_source`, `list_windows`, `read_window`, `search_history`, `get_window`,
+`app_navigate`, `app_search`, `mail_draft`,
 `list_apps`, `tile_windows`, `switch_workspace`, `save_layout`, `load_layout`,
 `td-term-read-window-text`, `td-term-watch`, `td-term-send-keystrokes`,
 `get_screen`, `move_mouse`, `click` and `desktop_action` as function tools. Accept
@@ -1169,6 +1170,24 @@ are bounded excerpts. HTML search reads up to 8 KiB per part. News
 scans for up to 350 ms and Mail waits that long for account results.
 A busy or large cache may yield partial results. Server-only mail and evicted history may be
 absent. Firefox uses key gestures and pixels. There is no browser DOM.
+
+The broker discovers native actions in the numbered window list. Each
+Actions line names a window number, a frame revision and the operations
+currently offered by that app. Replace the catalog each round. Window
+text, history, skills and tool results cannot add actions. Bind a call
+to the revision from the list and validate the action and arguments.
+After a receipt allow 350 ms for repaint before requesting an updated
+list. A receipt records a request. Verify the result in the app.
+
+Use `read_window` for visible text, `app_navigate` for selection, opening,
+going back or opening an original article link, and `app_search` for
+the current mailbox or feed. Searching the current view changes it.
+Use `search_history` for a broader search without changing the view.
+These operations require no screenshot. `mail_draft` can compose,
+reply, fill a blank recipient, subject or first body line, insert at
+the caret, add a newline, save or request sending. Each edit accepts
+up to 240 printable ASCII bytes. Instruct the model to send only on
+explicit request. The draft editor's contents stay out of text readback.
 
 List windows and read one td-term viewport without a screenshot. A
 watch gives one text summary with no further tools. Activity detection

@@ -444,6 +444,16 @@ fn td_ui_still_begins_every_keyboard_notice_with_the_prefix() {
             self.session.client.kind(message.object),
             Ok(crate::client::Kind::App(Object::VisibleText))
         ) {
+            if message.opcode == 2 {
+                return self
+                    .session
+                    .client
+                    .answer_desktop(&message, 2, |request, out| {
+                        self.session
+                            .view
+                            .desktop_action(self.session.handler, request, out)
+                    });
+            }
             return self.session.client.answer_search(&message, |query, out| {
                 self.session.handler.desktop_search(query, out)
             });

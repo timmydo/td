@@ -259,6 +259,7 @@ pub(crate) struct PromptTile {
 #[derive(Clone, Copy)]
 pub(crate) struct Choices {
     pub tiles: [Option<PromptTile>; 8],
+    pub revisions: [u64; 8],
     pub digests: [Option<[u8; 32]>; 8],
     pub samples: [Option<u64>; 8],
     pub workspace: u8,
@@ -379,6 +380,36 @@ pub(crate) fn action_text(answer: &[u8]) -> Option<&[u8]> {
         return None;
     }
     Some(answer.get(..end)?.trim_ascii())
+}
+
+pub(crate) fn native_offer(text: &str) -> Option<(u64, &str)> {
+    let header = text.lines().next()?.strip_prefix("Actions ")?;
+    let (revision, names) = header.split_once(' ')?;
+    let revision = revision.parse::<u64>().ok()?;
+    (revision != 0
+        && (1..=160).contains(&names.len())
+        && names.split(' ').all(|name| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        }))
+    .then_some((revision, names))
+}
+
+pub(crate) fn native_request<'a>(op: &'a [u8], choices: &Choices, live: &str) -> Option<&'a str> {
+    let [digit @ b'1'..=b'8', b' ', arg @ ..] = op.strip_prefix(b"APP ")? else {
+        return None;
+    };
+    let slot = usize::from(digit.checked_sub(b'1')?);
+    let payload = std::str::from_utf8(arg).ok()?.strip_suffix('|')?;
+    let (rev, rest) = payload.split_once(' ')?;
+    let (name, value) = rest.split_once(' ')?;
+    let (current, actions) = native_offer(live)?;
+    (rev.parse::<u64>().ok()? == current
+        && *choices.revisions.get(slot)? == current
+        && actions.split(' ').any(|a| a == name)
+        && payload.len() <= 288
+        && value.len() <= 240
+        && value.bytes().all(|b| (32..=126).contains(&b)))
+    .then_some(payload)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2327,6 +2358,7 @@ mod tests {
         let mut task = Task::new();
         let choices = Choices {
             tiles: [None; 8],
+            revisions: [0; 8],
             samples: [None; 8],
             digests: [None; 8],
             workspace: 1,
