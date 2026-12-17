@@ -615,6 +615,17 @@ installed. Refresh with a new destination after disabling and draining,
 then explicitly enable again. Keep earlier destinations until you have
 retained their reports. The setup command never deletes an old snapshot.
 
+To update an existing setup in Settings, disable the builder, wait for
+**Disabled** and choose **Refresh tools** or F6. Supply the trusted
+checkout, main source and a new, absent cache directory. Verify the
+suite ID and edit it if the operator changed suites. Review the values
+and choose **Trust and prepare**. This rebuilds the tools, reclones main
+and warms fresh input snapshots. It keeps the local slot count and
+transport, including the builder SSH alias. Enable separately after
+success. If the saved profile changed in another window, reopen the
+form. Use the terminal setup command to change slots or transport or
+replace a manual installation with a different layout.
+
 `worker summary` prints the local state and configured slot count
 followed by active or interrupted assignments. Zero means no saved
 profile. `worker disable` preserves the configuration for reuse.

@@ -284,10 +284,7 @@ fn publish_profile(
 
 fn active(dir: &File) -> io::Result<bool> {
     match dir.try_lock_shared() {
-        Ok(()) => {
-            dir.unlock()?;
-            Ok(false)
-        }
+        Ok(()) => Ok(false),
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(e)) => Err(e),
     }
@@ -311,7 +308,7 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
     std::env::set_current_dir(&home)?;
     let state = Path::new(STATE);
     let enabled = Path::new(PROFILE);
-    if matches!(op, "setup" | "setup-new" | "enable") {
+    if matches!(op, "setup" | "setup-new" | "refresh" | "enable") {
         let mut data = [0; MAX];
         let mut tail = &mut data[..];
         for word in args {
@@ -323,10 +320,12 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
         }
         let n = MAX - tail.len();
         let data = data.get(..n).ok_or_else(invalid)?;
-        let plan = (op != "enable").then(|| setup::plan(data)).transpose()?;
+        let plan = matches!(op, "setup" | "setup-new")
+            .then(|| setup::plan(data))
+            .transpose()?;
         if plan.is_some() {
             td_fs::private_dir(state)?;
-        } else if data.is_empty() {
+        } else if data.is_empty() || op == "refresh" {
             td_fs::check_private_dir(state)?;
         } else {
             let (_, profile) = parse(data)?;
@@ -354,6 +353,17 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
                 );
             }
         }
+        let prior;
+        let plan = if op == "refresh" {
+            prior = td_fs::read_bounded_real_file(
+                Path::new(SAVED),
+                "worker configuration",
+                MAX as u64,
+            )?;
+            Some(setup::refresh(data, &prior, Path::new(&home))?)
+        } else {
+            plan
+        };
         let mut prepared = [0; MAX];
         let data = if let Some(plan) = plan {
             let path = Path::new("./preparing");
@@ -389,15 +399,15 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
     }
     let request = (op, args.next(), args.next(), args.next());
     match &request {
-        ("status" | "summary" | "diagnostics" | "disable", None, None, None) => {
+        ("status" | "summary" | "diagnostics" | "settings" | "disable", None, None, None) => {
             match td_fs::check_private_dir(state) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     if op == "status" {
                         writeln!(io::stdout().lock(), "disabled")?;
-                    } else if matches!(op, "summary" | "diagnostics") {
+                    } else if matches!(op, "summary" | "diagnostics" | "settings") {
                         let mut out = io::stdout().lock();
                         writeln!(out, "disabled 0")?;
-                        if op == "diagnostics" {
+                        if matches!(op, "diagnostics" | "settings") {
                             health::print(&mut out, "disabled", 0, true)?;
                         }
                     }
@@ -419,8 +429,13 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
             }
             Ok(())
         }
-        ("status" | "summary" | "diagnostics", None, None, None) => {
+        ("status" | "summary" | "diagnostics" | "settings", None, None, None) => {
+            // Keep a disabled Settings snapshot stable across the marker
+            // scan and the profile fingerprint.
             let busy = active(&dir)?;
+            if !busy && op != "settings" {
+                dir.unlock()?;
+            }
             let mut out = io::stdout().lock();
             let state = match (enabled.try_exists()?, busy) {
                 (true, true) => "running",
@@ -441,8 +456,10 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
             } else {
                 writeln!(out, "{state}")?;
             }
+            let mut assigned = false;
             for slot in 1..=LIMIT {
                 if let Some(id) = pending(slot)? {
+                    assigned = true;
                     writeln!(
                         out,
                         "slot {slot} {}",
@@ -450,8 +467,18 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
                     )?;
                 }
             }
-            if op == "diagnostics" {
+            if matches!(op, "diagnostics" | "settings") {
                 health::print(&mut out, state, slots, true)?;
+                if op == "settings" && state == "disabled" && slots > 0 && !assigned {
+                    let data = td_fs::read_bounded_real_file(
+                        Path::new(SAVED),
+                        "worker configuration",
+                        MAX as u64,
+                    )?;
+                    if let Some(old) = setup::saved(&data) {
+                        writeln!(out, "refresh {} {}", old.token, old.suite)?;
+                    }
+                }
             } else if op == "status" && matches!(state, "running" | "draining") {
                 // The operator still needs interrupted IDs if the saved profile broke.
                 match configured_slots() {

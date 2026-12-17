@@ -19,6 +19,20 @@ pub(super) struct Summary {
     pub health: Option<Health>,
     pub slots: usize,
     pub jobs: [Option<[u8; 12]>; 16],
+    pub refresh: Option<Refresh>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Refresh {
+    pub slots: usize,
+    token: [u8; 64],
+    suite: [u8; 64],
+}
+
+impl Refresh {
+    pub fn suite(&self) -> &str {
+        std::str::from_utf8(&self.suite).unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,7 +80,31 @@ impl Summary {
             slots,
             jobs,
             health: None,
+            refresh: None,
         })
+    }
+
+    pub fn settings(text: &str) -> Option<Self> {
+        let Some((head, tail)) = text.split_once("\nrefresh ") else {
+            return Self::diagnostics(text);
+        };
+        let (token, suite) = tail.strip_suffix('\n')?.split_once(' ')?;
+        let mut summary = Self::diagnostics(text.get(..=head.len())?)?;
+        if summary.action() != Some(Action::Enable) {
+            return None;
+        }
+        let hex = |s: &str| -> Option<[u8; 64]> {
+            s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                .then_some(())?;
+            s.as_bytes().try_into().ok()
+        };
+        summary.refresh = Some(Refresh {
+            slots: summary.slots,
+            token: hex(token)?,
+            suite: hex(suite)?,
+        });
+        Some(summary)
     }
 
     pub fn unconfigured(&self) -> bool {
@@ -88,7 +126,7 @@ impl Summary {
 
 fn command(action: Option<Action>) -> Command {
     let op = match action {
-        None => "diagnostics",
+        None => "settings",
         Some(Action::Enable) => "enable",
         Some(Action::Disable) => "disable",
     };
@@ -117,7 +155,7 @@ pub(super) fn update(action: Option<Action>) -> Option<(Summary, bool)> {
         .ok()
         .filter(|n| *n < buf.len())?;
     let text = std::str::from_utf8(buf.get(..n)?).ok()?;
-    Some((Summary::diagnostics(text)?, ok))
+    Some((Summary::settings(text)?, ok))
 }
 
 // Only the preconfigured SSH aliases may select transport identities.
@@ -159,7 +197,7 @@ fn source(value: &str) -> bool {
 pub(super) type Fields<'a> = [&'a str; 6];
 pub(super) type Problem = (usize, &'static str);
 
-pub(super) fn validate(fields: Fields<'_>) -> Result<(), Problem> {
+pub(super) fn validate(fields: Fields<'_>, refresh: Option<&Refresh>) -> Result<(), Problem> {
     for (i, field) in fields.iter().enumerate() {
         if field.is_empty() || field.trim() != *field {
             return Err((i, "Enter a value without surrounding space."));
@@ -182,7 +220,7 @@ pub(super) fn validate(fields: Fields<'_>) -> Result<(), Problem> {
     if path.starts_with(root) || std::path::Path::new(root).starts_with(path) {
         return Err((2, "Keep the cache and checkout separate."));
     }
-    if !alias(host) {
+    if refresh.is_none() && !alias(host) {
         return Err((3, "Use the SSH alias for builder access."));
     }
     if !matches!(slots.parse::<u8>(), Ok(1..=16)) || !slots.bytes().all(|b| b.is_ascii_digit()) {
@@ -199,9 +237,16 @@ pub(super) fn validate(fields: Fields<'_>) -> Result<(), Problem> {
     Ok(())
 }
 
-pub(super) fn prepare(fields: Fields<'_>) -> Result<Command, Problem> {
-    validate(fields)?;
+pub(super) fn prepare(fields: Fields<'_>, refresh: Option<&Refresh>) -> Result<Command, Problem> {
+    validate(fields, refresh)?;
     let [root, main, dest, host, slots, suite] = fields;
+    if let Some(previous) = refresh {
+        let token =
+            std::str::from_utf8(&previous.token).map_err(|_| (0, "Read the profile again."))?;
+        let mut cmd = worker("refresh");
+        cmd.args([token, suite, root, main, dest]);
+        return Ok(cmd);
+    }
     let mut cmd = worker("setup-new");
     cmd.args([
         slots,
@@ -226,7 +271,7 @@ mod tests {
     #[test]
     fn fixed_path_and_operations_only() {
         for (op, literal) in [
-            (None, "diagnostics"),
+            (None, "settings"),
             (Some(Action::Enable), "enable"),
             (Some(Action::Disable), "disable"),
         ] {
@@ -246,7 +291,7 @@ mod tests {
             "2",
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         ];
-        let cmd = prepare(valid).ok();
+        let cmd = prepare(valid, None).ok();
         let [root, main, dest, host, slots, suite] = valid;
         assert!(cmd.is_some_and(|cmd| cmd.get_program() == "/bin/td-forge"
             && cmd.get_args().eq([
@@ -290,7 +335,10 @@ mod tests {
             if let Some(slot) = fields.get_mut(i) {
                 *slot = bad;
             }
-            assert!(matches!(prepare(fields),Err((at,_)) if at==i), "{bad}");
+            assert!(
+                matches!(prepare(fields, None),Err((at,_)) if at==i),
+                "{bad}"
+            );
         }
         for v in [
             "/srv/td.git",
@@ -299,6 +347,30 @@ mod tests {
         ] {
             assert!(source(v));
         }
+    }
+
+    #[test]
+    fn only_offer_maintenance_for_a_disabled_drained_snapshot() {
+        let digest = "1".repeat(64);
+        let record = |summary: &str, token: &str| {
+            Summary::settings(&format!(
+                "{summary}\nhealth offline - 0 0 0 0 0 0 none -\nrefresh {token} {digest}\n"
+            ))
+        };
+        for bad in [
+            "enabled 1",
+            "running 1",
+            "draining 1",
+            "preparing 1",
+            "disabled 0",
+            "disabled 3\nslot 2 unknown",
+        ] {
+            assert!(record(bad, &digest).is_none());
+        }
+        for bad in ["short", &"A".repeat(64), &"g".repeat(64)] {
+            assert!(record("disabled 1", bad).is_none());
+        }
+        assert!(record("disabled 1", &digest).is_some_and(|s| s.refresh.is_some()));
     }
 
     #[test]

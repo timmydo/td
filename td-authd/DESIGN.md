@@ -1505,12 +1505,13 @@ needs an agent fails from the card where a terminal's may not.
 
 Request `34` opens `/bin/td-settings` in the verified account home.
 Its [Optional services](../td-settings/DESIGN.md) section runs
-`/bin/td-forge worker diagnostics` as the human. A local action requests
+`/bin/td-forge worker settings` as the human. A local action requests
 `worker enable` or `worker disable` using the human's existing profile.
 After explicit review and trust confirmation, Settings can run
-`worker setup-new` for initial local enrollment. The resulting profile
-starts disabled. Replacement and interrupted job recovery stay in
-the terminal. The launcher request carries no arguments and cannot
+`worker setup-new` for initial local enrollment or `worker refresh`
+to replace the tools and cache of a disabled, drained profile.
+Both leave the builder disabled. Interrupted job recovery stays
+in the terminal. The launcher request carries no arguments and cannot
 itself enable work.
 
 Request `0b` is the same shape as `08` and `09` for td-dua, the disk

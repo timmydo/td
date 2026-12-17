@@ -1,4 +1,4 @@
-//! Initial builder enrollment. Preparation requires a submitted review frame.
+//! Enrollment and input refresh. Preparation requires a submitted review frame.
 use super::Layout;
 use crate::worker;
 use std::process::Command;
@@ -29,6 +29,7 @@ enum ButtonId {
 }
 
 pub(super) struct Form {
+    refresh: Option<worker::Refresh>,
     fields: [EntryModel; 6],
     focus: usize,
     review: Option<usize>,
@@ -39,17 +40,30 @@ pub(super) struct Form {
 }
 
 impl Form {
-    pub(super) fn new() -> Result<Self, Refusal> {
+    pub(super) fn new(refresh: Option<worker::Refresh>) -> Result<Self, Refusal> {
+        let mut host = EntryModel::new(255)?;
         let mut slots = EntryModel::new(2)?;
-        slots.set_text("1")?;
+        let mut suite = EntryModel::new(64)?;
+        if let Some(old) = &refresh {
+            let mut buf = [0; 2];
+            host.set_text("Keep current transport")?;
+            slots.set_text(
+                td_alloc::format_into(&mut buf, format_args!("{}", old.slots))
+                    .map_err(|_| Refusal::Limit)?,
+            )?;
+            suite.set_text(old.suite())?;
+        } else {
+            slots.set_text("1")?;
+        }
         Ok(Self {
+            refresh,
             fields: [
                 EntryModel::new(1024)?,
                 EntryModel::new(1024)?,
                 EntryModel::new(970)?,
-                EntryModel::new(255)?,
+                host,
                 slots,
-                EntryModel::new(64)?,
+                suite,
             ],
             focus: 0,
             review: None,
@@ -58,6 +72,25 @@ impl Form {
             shown: false,
             pasting: false,
         })
+    }
+
+    pub(super) fn retry(&self, summary: worker::Summary) -> bool {
+        self.refresh.map_or_else(
+            || summary.unconfigured(),
+            |old| summary.refresh == Some(old),
+        )
+    }
+
+    fn fixed(&self, i: usize) -> bool {
+        self.refresh.is_some() && matches!(i, 3 | 4)
+    }
+
+    fn label(&self, i: usize, label: &'static str) -> &'static str {
+        if i == 3 && self.refresh.is_some() {
+            "Connection"
+        } else {
+            label
+        }
     }
 
     fn values(&self) -> worker::Fields<'_> {
@@ -73,7 +106,11 @@ impl Form {
 
     pub(super) fn failed(&mut self) {
         self.reset();
-        self.problem = Some("Setup failed. Check tree, reader, cache.");
+        self.problem = Some(if self.refresh.is_some() {
+            "Refresh failed. Use a fresh cache path."
+        } else {
+            "Setup failed. Check tree, reader, cache."
+        });
     }
 
     pub(super) fn back(&mut self) -> bool {
@@ -131,8 +168,10 @@ impl Form {
         let cols = layout.width().saturating_sub(13).max(1);
         LABEL
             .iter()
+            .enumerate()
+            .map(|(i, &(label, _))| self.label(i, label))
             .zip(self.values())
-            .flat_map(move |(&(label, _), v)| {
+            .flat_map(move |(label, v)| {
                 v.as_bytes()
                     .chunks(cols)
                     .enumerate()
@@ -164,11 +203,11 @@ impl Form {
                 self.review = Some(offset + Self::page_size(layout));
                 return Event::None;
             }
-            if let Ok(command) = worker::prepare(self.values()) {
+            if let Ok(command) = worker::prepare(self.values(), self.refresh.as_ref()) {
                 return Event::Prepare(command);
             }
         }
-        match worker::validate(self.values()) {
+        match worker::validate(self.values(), self.refresh.as_ref()) {
             Ok(()) => self.review = Some(0),
             Err((index, problem)) => {
                 self.focus = index;
@@ -205,7 +244,11 @@ impl Form {
             } => {
                 self.pressed = self.target(layout, x, y);
                 if self.review.is_none() {
+                    let refresh = self.refresh.is_some();
                     for (i, field) in self.fields.iter_mut().enumerate() {
+                        if refresh && matches!(i, 3 | 4) {
+                            continue;
+                        }
                         if let Some(entry) =
                             Self::entry(layout, i).filter(|e| e.rect().contains(x, y))
                         {
@@ -250,6 +293,9 @@ impl Form {
                 ..
             } => {
                 self.focus = (self.focus + 1) % self.fields.len();
+                if self.fixed(self.focus) {
+                    self.focus = 5;
+                }
                 self.problem = None;
             }
             Input::Key {
@@ -257,6 +303,9 @@ impl Form {
                 ..
             } => {
                 self.focus = (self.focus + self.fields.len() - 1) % self.fields.len();
+                if self.fixed(self.focus) {
+                    self.focus = 2;
+                }
                 self.problem = None;
             }
             _ => {
@@ -322,7 +371,17 @@ impl Form {
         let warning = GlyphStyle::medium(WARNING, PAPER);
         let buttons = layout.rows() + 10;
         let (next, back) = if let Some(offset) = self.review {
-            line(0, 1, "Review builder setup", body.bold(), sink);
+            line(
+                0,
+                1,
+                if self.refresh.is_some() {
+                    "Review replacement inputs"
+                } else {
+                    "Review builder setup"
+                },
+                body.bold(),
+                sink,
+            );
             for (row, (name, value)) in self
                 .lines(layout)
                 .skip(offset)
@@ -362,18 +421,32 @@ impl Form {
                 "Edit",
             )
         } else {
-            line(0, 1, "Set up Forge Builder", body.bold(), sink);
+            line(
+                0,
+                1,
+                if self.refresh.is_some() {
+                    "Refresh builder tools and cache"
+                } else {
+                    "Set up Forge Builder"
+                },
+                body.bold(),
+                sink,
+            );
             for (i, (&(label, hint), field)) in LABEL.iter().zip(self.fields.iter()).enumerate() {
                 if let Some(entry) = Self::entry(layout, i) {
                     let active = i == self.focus && focused;
                     line(
                         0,
                         Self::row(layout, i),
-                        label,
+                        self.label(i, label),
                         if active { accent.bold() } else { body },
                         sink,
                     );
-                    entry.emit(field.field(hint, active, active), damage, sink);
+                    if self.fixed(i) {
+                        line(13, Self::row(layout, i), field.text(), body, sink);
+                    } else {
+                        entry.emit(field.field(hint, active, active), damage, sink);
+                    }
                 }
             }
             if let Some(error) = self.problem {
@@ -382,12 +455,23 @@ impl Form {
                 line(
                     0,
                     buttons - 1,
-                    "Use separate reader and builder aliases.",
+                    if self.refresh.is_some() {
+                        "The previous cache and reports stay."
+                    } else {
+                        "Use separate reader and builder aliases."
+                    },
                     accent,
                     sink,
                 );
             }
-            ("Review setup", "Cancel")
+            (
+                if self.refresh.is_some() {
+                    "Review"
+                } else {
+                    "Review setup"
+                },
+                "Cancel",
+            )
         };
         for (id, label) in [(ButtonId::Next, next), (ButtonId::Back, back)] {
             if let Some(b) = self.button(layout, id) {

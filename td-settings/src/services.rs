@@ -17,6 +17,7 @@ use td_ui::CELL_WIDTH;
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Control {
     Refresh,
+    Maintain,
     Setup,
     Change(Action),
 }
@@ -103,12 +104,22 @@ impl Services {
         self.action().map(Control::Change)
     }
 
-    fn open_form(&mut self, layout: Layout) {
+    fn maintenance(&self) -> Option<crate::worker::Refresh> {
+        if self.pending.is_some()
+            || self.shown != Some(Control::Change(Action::Enable))
+            || self.primary() != self.shown
+        {
+            return None;
+        }
+        self.summary?.refresh
+    }
+
+    fn open_form(&mut self, layout: Layout, refresh: Option<crate::worker::Refresh>) {
         self.shown = None;
         self.pressed = None;
         self.next = None;
         self.failed_in = None;
-        match setup::Form::new() {
+        match setup::Form::new(refresh) {
             Ok(mut form) => {
                 form.reveal(layout);
                 self.form = Some(form);
@@ -157,7 +168,7 @@ impl Services {
         self.launch = None;
         let next = result.map(|(s, _)| s);
         if let Some(form) = &mut self.form {
-            if matches!(result,Some((s,false)) if s.unconfigured()) {
+            if matches!(result,Some((s,false)) if form.retry(s)) {
                 form.failed();
             } else {
                 self.form = None;
@@ -167,6 +178,10 @@ impl Services {
             self.failed_in = result.and_then(|(s, ok)| (!ok).then_some(s.state));
         } else if self.failed_in != next.map(|s| s.state) {
             self.failed_in = None;
+        }
+        if self.summary.and_then(|s| s.refresh) != next.and_then(|s| s.refresh) {
+            self.shown = None;
+            self.pressed = None;
         }
         self.summary = next;
         self.changing = false;
@@ -227,6 +242,9 @@ impl Services {
         }
         if layout.refresh().is_some_and(|b| b.hit(x, y)) {
             return Some(Control::Refresh);
+        }
+        if self.maintenance().is_some() && layout.maintain().is_some_and(|b| b.hit(x, y)) {
+            return Some(Control::Maintain);
         }
         self.shown
             .filter(|_| layout.toggle().is_some_and(|b| b.hit(x, y)))
@@ -321,6 +339,7 @@ impl Section for Services {
         ("Return", "review setup or see the next page"),
         ("C-Return", "trust the reviewed checkout and prepare"),
         ("F5", "refresh local status"),
+        ("F6", "refresh tools and cache while disabled"),
         ("Up/Down", "scroll assignments"),
         ("Escape", "edit setup, cancel or close Settings"),
     ];
@@ -417,6 +436,10 @@ impl Section for Services {
                 chord: "F5",
                 repeat: false,
             } => Some(Control::Refresh),
+            Input::Key {
+                chord: "F6",
+                repeat: false,
+            } => Some(Control::Maintain),
             Input::Key { chord: "Down", .. } => {
                 self.scroll(1);
                 None
@@ -434,7 +457,12 @@ impl Section for Services {
         match choice {
             Some(Control::Refresh) => self.start(None),
             Some(Control::Setup) if self.primary() == Some(Control::Setup) => {
-                self.open_form(layout)
+                self.open_form(layout, None)
+            }
+            Some(Control::Maintain) => {
+                if let Some(old) = self.maintenance() {
+                    self.open_form(layout, Some(old));
+                }
             }
             Some(Control::Change(op)) if Some(op) == self.action() => self.start(Some(op)),
             _ => {}
@@ -642,6 +670,19 @@ impl Section for Services {
                 }
             }
         }
+        if let Some(s) = self.summary {
+            if s.refresh.is_some() && self.form.is_none() {
+                if let Some(button) = layout.maintain() {
+                    button.emit(
+                        "Refresh tools",
+                        self.pressed == Some(Control::Maintain),
+                        self.available() && self.pending.is_none(),
+                        damage,
+                        sink,
+                    );
+                }
+            }
+        }
         let offered = self.primary().is_some();
         toggle.emit(
             match self.summary {
@@ -702,6 +743,11 @@ impl Layout {
     fn refresh(self) -> Option<Button> {
         self.toggle()?;
         Button::new(self.0, self.rect(22, 9, 14))
+    }
+
+    fn maintain(self) -> Option<Button> {
+        self.toggle()?;
+        Button::new(self.0, self.rect(24, 4, 18))
     }
 }
 
@@ -1102,6 +1148,91 @@ mod tests {
         app.input(key("C-v"), &mut Selection);
         app.input(Input::Paste(&"a".repeat(64)), &mut Selection);
         app
+    }
+
+    #[test]
+    fn refresh_preserves_transport_and_requires_a_submitted_review() {
+        let surface = surface(368, 312, 1);
+        let mut app = Settings {
+            surface,
+            page: Services::new(fixture),
+            dirty: true,
+        };
+        app.input(Input::Focus(true), &mut Selection);
+        let prior = |token: char| {
+            Summary::settings(&format!(
+                "disabled 16\nhealth offline - 0 0 0 0 0 0 none -\nrefresh {} {}\n",
+                token.to_string().repeat(64),
+                "b".repeat(64)
+            ))
+            .unwrap()
+        };
+        app.page.receive(Some((prior('a'), true)), 0);
+        app.input(key("F6"), &mut Selection);
+        assert!(app.page.form.is_none());
+        assert!(frame(&mut app).contains("Refresh tools"));
+        let button = Layout(surface).maintain().unwrap().rect();
+        let click = |phase| Input::Pointer {
+            phase,
+            x: button.x + 5,
+            y: button.y + 5,
+            extend: false,
+            follow: false,
+        };
+        app.input(click(PointerPhase::Press), &mut Selection);
+        app.page.receive(Some((prior('c'), true)), 0);
+        let _ = frame(&mut app);
+        app.input(click(PointerPhase::Release), &mut Selection);
+        assert!(app.page.form.is_none());
+        for phase in [PointerPhase::Press, PointerPhase::Release] {
+            app.input(click(phase), &mut Selection);
+        }
+        let form = frame(&mut app);
+        assert!(
+            form.contains("Keep current transport") && form.contains("Slots16"),
+            "{form}"
+        );
+        for value in ["/home/me/td", "reader:td.git", "/home/me/new"] {
+            app.input(key("C-v"), &mut Selection);
+            app.input(Input::Paste(value), &mut Selection);
+            app.input(key("Tab"), &mut Selection);
+        }
+        app.input(key("C-a"), &mut Selection);
+        app.input(key("C-v"), &mut Selection);
+        app.input(Input::Paste(&"d".repeat(64)), &mut Selection);
+        app.input(key("Return"), &mut Selection);
+        let first = frame(&mut app);
+        assert!(
+            first.contains("Next page")
+                && first.contains("/home/me/new")
+                && first.contains("Keep current transport"),
+            "{first}"
+        );
+        app.input(key("Return"), &mut Selection);
+        app.input(key("C-Return"), &mut Selection);
+        assert!(app.page.pending.is_none());
+        let last = frame(&mut app);
+        assert!(
+            last.contains(&"d".repeat(64)) && last.contains("Trust and prepare"),
+            "{last}"
+        );
+        app.page.prepare = |cmd, _| {
+            assert_eq!(cmd.get_program(), "/bin/td-forge");
+            assert!(cmd.get_args().eq([
+                "worker",
+                "refresh",
+                &"c".repeat(64),
+                &"d".repeat(64),
+                "/home/me/td",
+                "reader:td.git",
+                "/home/me/new"
+            ]));
+            true
+        };
+        app.input(key("C-Return"), &mut Selection);
+        finish(&mut app.page);
+        assert!(app.page.form.is_none() && app.page.action() == Some(Action::Enable));
+        assert_eq!(app.page.wait_ms(0), u64::MAX);
     }
 
     #[test]

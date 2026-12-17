@@ -135,12 +135,105 @@ pub(super) struct Plan<'a> {
     dest: &'a Path,
     transport: &'a str,
 }
+
+/// A setup profile has one private input tree and no external build cache.
+/// Its transport stays entirely on the worker side of the UI boundary.
+pub(super) struct Saved<'a> {
+    pub token: Id,
+    pub suite: Id,
+    slots: &'a str,
+    dest: &'a Path,
+    transport: &'a str,
+}
+
+pub(super) fn saved(data: &[u8]) -> Option<Saved<'_>> {
+    let text = std::str::from_utf8(data).ok()?;
+    let (head, transport) = text.split_once("\n--connect\n")?;
+    let mut lines = head.lines();
+    let slots = lines.next()?;
+    slot_number(slots).ok()?;
+    let suite = Id::Sha256(checks::digest(lines.next()?).ok()?);
+    let prefix = lines.next()?.strip_suffix("/td-builder")?;
+    let dest = Path::new(prefix.strip_suffix("/inputs")?);
+    if !dest.is_absolute() || transport.is_empty() || text.contains(['\0', '\r']) {
+        return None;
+    }
+    for part in ["/main.git/objects", "/sources", "", "/scratch", "/reports"] {
+        let value = lines.next()?;
+        if !part.is_empty() && value.strip_prefix(prefix) != Some(part) {
+            return None;
+        }
+    }
+    lines.next().is_none().then(|| Saved {
+        token: Id::Sha256(Sha256::digest(data)),
+        suite,
+        slots,
+        dest,
+        transport,
+    })
+}
+
+pub(super) fn refresh<'a>(
+    data: &'a [u8],
+    prior: &'a [u8],
+    home: &Path,
+) -> Result<Plan<'a>, Failure> {
+    let old = saved(prior).ok_or_else(invalid)?;
+    let text = std::str::from_utf8(data).map_err(|_| invalid())?;
+    let (token, rest) = text.split_once('\n').ok_or(Failure::Usage)?;
+    if Id::Sha256(checks::digest(token)?) != old.token {
+        return Err(io::Error::other("saved profile changed").into());
+    }
+    let next = validated(old.slots, rest, old.transport)?;
+    let mut buf = [0; 4096];
+    let mut child = |root: &Path, part: &str| resolved(ready::child_path(root, part, &mut buf)?);
+    let writes = [
+        resolved(next.dest)?,
+        fs::canonicalize(next.root)?,
+        child(next.root, "target")?,
+        child(next.root, "target/release")?,
+        child(next.root, ".td-build-cache")?,
+        child(next.root, ".td-build-cache/crate-vendor")?,
+        child(home, ".td/sources")?,
+    ];
+    // The input tree or one of its working directories may have moved
+    // independently of the profile's top-level directory.
+    for part in [
+        "",
+        "inputs",
+        "inputs/main.git",
+        "inputs/main.git/objects",
+        "inputs/sources",
+        "inputs/sources/crate-vendor",
+        "inputs/scratch",
+        "inputs/reports",
+    ] {
+        let previous = if part.is_empty() {
+            resolved(old.dest)?
+        } else {
+            child(old.dest, part)?
+        };
+        if writes
+            .iter()
+            .any(|path| path.starts_with(&previous) || previous.starts_with(path))
+        {
+            return Err(io::Error::other("keep the previous cache separate").into());
+        }
+    }
+    absent(next.dest)?;
+    Ok(next)
+}
+
 pub(super) fn plan(data: &[u8]) -> Result<Plan<'_>, Failure> {
     let text = std::str::from_utf8(data).map_err(|_| invalid())?;
     let (head, transport) = text.split_once("\n--connect\n").ok_or(Failure::Usage)?;
-    let mut fields = head.lines();
-    let (Some(slots), Some(suite), Some(root), Some(origin), Some(dest), None) = (
-        fields.next(),
+    let (slots, rest) = head.split_once('\n').ok_or(Failure::Usage)?;
+    validated(slots, rest, transport)
+}
+
+fn validated<'a>(slots: &'a str, rest: &'a str, transport: &'a str) -> Result<Plan<'a>, Failure> {
+    let mut fields = rest.lines();
+    let (Some(suite), Some(root), Some(origin), Some(dest), None) = (
         fields.next(),
         fields.next(),
         fields.next(),

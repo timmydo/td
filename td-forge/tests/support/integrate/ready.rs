@@ -1383,6 +1383,74 @@ fn main(){
         );
     }
     let profile = fs::read(&saved).unwrap();
+    let settings = || {
+        let out = managed(&f, "settings").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let first = settings();
+    assert!(first.starts_with("disabled 2\nhealth offline - 0 0 0 0 0 0 none -\nrefresh "));
+    let record = first.lines().last().unwrap();
+    let token = record.split(' ').nth(1).unwrap();
+    assert_eq!(token.len(), 64);
+    assert_eq!(record, format!("refresh {token} {SUITE}"));
+    let refresh = |dir: &Path| {
+        managed(&f, "refresh")
+            .env(
+                "PATH",
+                format!("{}/bin:{}", paths[3], std::env::var("PATH").unwrap()),
+            )
+            .args([token, &"b".repeat(64)])
+            .arg(&root)
+            .arg(f.scratch.path())
+            .arg(dir)
+            .output()
+            .unwrap()
+    };
+    let next = guard.join("next");
+    let marker = saved.parent().unwrap().join("slot-16");
+    fs::write(&marker, "unknown").unwrap();
+    assert!(!settings().contains("refresh "));
+    assert!(!refresh(&next).status.success());
+    fs::remove_file(marker).unwrap();
+    {
+        let lock = File::open(saved.parent().unwrap()).unwrap();
+        lock.lock().unwrap();
+        assert!(!settings().contains("refresh "));
+        assert!(!refresh(&next).status.success());
+    }
+    assert!(!next.exists());
+    let alias = guard.join("old");
+    std::os::unix::fs::symlink(&dest, &alias).unwrap();
+    assert!(!refresh(&alias.join("new")).status.success());
+    assert!(!dest.join("new").exists());
+    // Redirecting an existing input tree cannot hide it from the overlap check.
+    let moved = guard.join("moved");
+    fs::rename(&inputs, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &inputs).unwrap();
+    assert!(!refresh(&moved.join("reports/new")).status.success());
+    assert!(!refresh(&inputs.join("reports/new")).status.success());
+    assert!(!moved.join("reports/new").exists());
+    fs::remove_file(&inputs).unwrap();
+    fs::rename(&moved, &inputs).unwrap();
+    for redirected in [
+        root.join(".td-build-cache"),
+        root.join("target"),
+        root.join(".td-build-cache/crate-vendor"),
+        sources.clone(),
+    ] {
+        let original = f.scratch.join("original");
+        fs::rename(&redirected, &original).unwrap();
+        std::os::unix::fs::symlink(inputs.join("sources"), &redirected).unwrap();
+        let result = refresh(&next);
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("keep the previous cache separate")
+        );
+        assert!(!next.exists());
+        fs::remove_file(&redirected).unwrap();
+        fs::rename(&original, &redirected).unwrap();
+    }
     assert!(!setup(&dest).status.success());
     let other = guard.join("other");
     let stale = prepare("setup-new", &other);
@@ -1392,12 +1460,41 @@ fn main(){
     assert_eq!(fs::read(&saved).unwrap(), profile);
     fs::write(root.join("dirty"), b"x").unwrap();
     assert!(!setup(&other).status.success());
+    assert!(!refresh(&next).status.success());
+    assert!(!next.exists());
     assert!(!other.exists());
     fs::remove_file(root.join("dirty")).unwrap();
     fs::create_dir(sources.join("crate-vendor")).unwrap();
     assert!(!setup(&other).status.success());
     assert!(!other.join("inputs").exists());
+    assert!(!refresh(&guard.join("failed")).status.success());
     assert_eq!(fs::read(&saved).unwrap(), profile);
+    fs::remove_dir(sources.join("crate-vendor")).unwrap();
+    assert!(managed(&f, "enable").status().unwrap().success());
+    assert!(!settings().contains("refresh "));
+    assert!(!refresh(&next).status.success());
+    assert!(!next.exists());
+    assert!(managed(&f, "disable").status().unwrap().success());
+    fs::write(inputs.join("reports/keep"), "old").unwrap();
+    fs::write(sources.join("pin"), "fresh").unwrap();
+    let out = refresh(&next);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(next.join("inputs/sources/pin")).unwrap(), b"fresh");
+    assert_eq!(fs::read(inputs.join("sources/pin")).unwrap(), b"archive");
+    assert_eq!(fs::read(inputs.join("reports/keep")).unwrap(), b"old");
+    assert!(settings().starts_with("disabled 2\n"));
+    assert!(!settings().contains(token));
+    let current = fs::read_to_string(&saved).unwrap();
+    assert!(current.starts_with(&format!("2\n{}\n", "b".repeat(64))));
+    assert!(current.ends_with(&format!("--connect\n{SERVER}\n")));
+    let stale = guard.join("stale");
+    assert!(!refresh(&stale).status.success());
+    assert!(!stale.exists());
+    assert_eq!(fs::read_to_string(&saved).unwrap(), current);
     assert!(managed(&f, "enable").status().unwrap().success());
     assert_eq!(
         managed(&f, "summary").output().unwrap().stdout,

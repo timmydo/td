@@ -1134,6 +1134,27 @@ or running build daemon enters a job. A setup failure leaves any
 previous configuration selected. Keep the separate manual enrollment
 form for other suites, offline farms and optional build snapshots.
 
+`worker settings` prints the diagnostics response below. While disabled
+it holds a shared enrollment lock for the snapshot. Only for a drained
+setup profile with its single input tree and no external build cache
+append `refresh TOKEN SUITE` and LF. TOKEN is the lowercase SHA-256 of
+the complete saved profile. No transport arguments leave the worker.
+The total output still fits the diagnostics bound.
+
+`worker refresh TOKEN SUITE CHECKOUT MAIN_URL DEST` requires the same
+setup layout and matching digest under the exclusive enrollment lock.
+Refuse an enabled, running or preparing worker and any remaining slot
+marker before preparing inputs. Keep the local slots and literal
+transport from the saved profile. Run setup with the supplied suite,
+checkout and main source into a previously absent destination outside
+the old cache. Keep both the checkout and destination separate from the
+old cache even after resolving aliases. Check the checkout's Cargo
+target, warm cache and vendor directories and the user's source cache
+against the saved input paths before preparation. Replace the saved profile only
+after successful preparation. A late directory sync error can leave an
+already renamed profile visible. Read back status before retrying.
+Never delete the old inputs, reports or scratch, or enable a worker.
+
 Hold an exclusive directory lock across all active slots. Offer one
 outbound ready daemon per configured slot (1–16), including on battery.
 Disabling removes the active copy. Exit idle sessions at the next heartbeat

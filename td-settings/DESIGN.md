@@ -27,7 +27,7 @@ connection. Use `td-forge worker status` for complete job IDs and
 interrupted work.
 
 Settings invokes only fixed operations of `/bin/td-forge worker`.
-The bounded [diagnostics response](../td-forge/DESIGN.md#local-worker-diagnostics)
+The bounded `worker settings` [diagnostics response](../td-forge/DESIGN.md#local-worker-diagnostics)
 supplies state, capacity, assignment IDs and current session counters.
 Display the last scheduler contact, busy, idle and blocked slots,
 completed and failed jobs over the current uptime and the latest issue.
@@ -70,6 +70,20 @@ the trusted tools and saves the disabled profile. Closing the window
 does not cancel preparation. On failure, retain editable input only
 while a fresh summary confirms the machine remains unconfigured.
 Settings never enables the builder as part of setup.
+
+### Builder maintenance
+
+Offer **Refresh tools** or F6 on a submitted frame for a disabled,
+drained setup profile with a worker-issued refresh token. The form
+accepts a checkout, main source, fresh cache path and suite ID. Prefill
+the current suite. Show the retained slots and unchanged transport as
+read-only. Require the same explicit trust review as initial setup.
+Run `worker refresh` with the original profile token and four reviewed
+values. The worker compares the token and checks eligibility again
+under lock before running checkout code. Keep failed input editable
+only while the same profile remains eligible. The previous cache and
+reports remain in place. The builder stays disabled across reboot
+until enabled explicitly.
 
 ## Verification
 
