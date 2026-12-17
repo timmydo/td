@@ -39,6 +39,41 @@ impl<T> Tabs<T> {
         })
     }
 
+    /// Build separately from the starting tab so one damaged row or a
+    /// refusal leaves the window untouched. The initial vacancy stands in
+    /// for the active tab, or for an explicit launch address at the end.
+    pub fn from_session(
+        budget: &Budget,
+        entries: impl Iterator<Item = Option<(T, bool, bool)>>,
+    ) -> Option<(Self, Option<T>)> {
+        let mut tabs = Self::new(budget).ok()?;
+        let mut shown = None;
+        let mut active = None;
+        let mut ordinary = false;
+        for entry in entries {
+            let (tab, pin, live) = entry?;
+            if pin && ordinary {
+                return None;
+            }
+            ordinary |= !pin;
+            if live {
+                if shown.is_some() {
+                    return None;
+                }
+                active = Some(tabs.len() - 1);
+                shown = Some(tab);
+            } else if tabs.room() {
+                tabs.slots.push_within_capacity(Some(tab)).ok()?;
+            } else {
+                // All 32 saved places plus an explicit launch address.
+                break;
+            }
+            tabs.pins += usize::from(pin);
+        }
+        tabs.place(0, active.unwrap_or(tabs.len() - 1));
+        Some((tabs, shown))
+    }
+
     pub fn len(&self) -> usize {
         self.slots.len()
     }

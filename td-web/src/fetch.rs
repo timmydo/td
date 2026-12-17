@@ -104,14 +104,21 @@ pub struct Body<'a> {
     pub media: &'a str,
 }
 
-/// How the POST that answered a navigation went, which sending it again
-/// keeps: its cookies' context and whether it was asked `public` (a
-/// reload or history step to its answer is the person's, but neither
-/// makes a cross-site POST same-site nor reaches the local network).
+/// The cookie context and network reach of a navigation. Replaying a
+/// POST or restoring a GET from a saved session preserves both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resent {
     pub context: Context,
     pub public: bool,
+}
+
+impl From<Context> for Resent {
+    fn from(context: Context) -> Self {
+        Self {
+            context,
+            public: false,
+        }
+    }
 }
 
 /// Method and body for one origin-bearing hop. Preflight has neither
@@ -379,6 +386,8 @@ pub struct Loaded {
     /// navigation's,
     /// which no redirect turned into a GET.
     pub posted: Option<Resent>,
+    /// Only a GET navigation that answered can be saved for startup.
+    pub resume: Option<Resent>,
 }
 
 /// Fetches `url`, a navigation, following at most `MAX_REDIRECTS`
@@ -402,15 +411,16 @@ pub fn navigate(
     fetcher: &dyn Fetcher,
     cookies: &Cookies,
     url: Url,
-    context: Context,
+    first: impl Into<Resent>,
     stopped: &dyn Fn() -> bool,
     post: Option<Post<'_>>,
 ) -> Result<Loaded, String> {
     let mut url = url;
     let mut fragment = None;
     let mut inherit_fragment = true;
-    let mut public = post.is_some_and(|p| p.public);
-    let mut context = context;
+    let first = first.into();
+    let mut public = first.public || post.is_some_and(|p| p.public);
+    let mut context = first.context;
     let mut post = post.map(|p| Body {
         bytes: p.body,
         media: p.media,
@@ -461,6 +471,10 @@ pub fn navigate(
                     reply,
                     off_site: false,
                     posted: post.map(|_| Resent { context, public }),
+                    resume: post.is_none().then_some(Resent {
+                        context: hop,
+                        public,
+                    }),
                 })
             }
         };
@@ -897,6 +911,7 @@ pub fn subresource_request(
                         reply,
                         off_site: !on_site,
                         posted: None,
+                        resume: None,
                     },
                     hops > 0,
                 ));

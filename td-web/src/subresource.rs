@@ -712,6 +712,7 @@ mod tests {
             },
             off_site: false,
             posted: None,
+            resume: None,
         }
     }
 

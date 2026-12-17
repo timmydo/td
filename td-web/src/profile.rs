@@ -20,7 +20,7 @@ pub const FILE: &str = "td-web/profile.tdkv";
 /// any set aside before.
 pub const SET_ASIDE: &str = "td-web/profile.tdkv.damaged";
 /// The format the profile's tables are written in.
-pub const VERSION: &[u8] = b"3";
+pub const VERSION: &[u8] = b"4";
 /// The table the version is kept in, under `VERSION_KEY`.
 const META: &str = "meta";
 const VERSION_KEY: &[u8] = b"version";
@@ -31,7 +31,7 @@ const REWRITE_KEY: &[u8] = b"rewrite";
 pub const REWRITE_INTERVAL: u64 = 60;
 /// The most bytes the profile's entries hold together, as td-kv counts
 /// an entry: its table's name, key and value and 13 bytes of framing.
-pub const BUDGET: usize = 2560 << 10;
+pub const BUDGET: usize = 2628 << 10;
 /// The most entries it holds. td-kv keeps every entry in memory, each
 /// with its own allocations beside its bytes.
 pub const MAX_ROWS: usize = 4096;
@@ -97,10 +97,19 @@ pub const ZOOM: Table = Table {
     bytes: 3 << 10,
 };
 
+/// Opt-in restart addresses and the preference itself.
+pub const SESSION: Table = Table {
+    name: "session",
+    rows: crate::tabs::MAX_TABS + 1,
+    bytes: 68 << 10,
+};
+
 /// Every table but `meta`, whose shares fit `BUDGET` and `MAX_ROWS` with
 /// `meta`'s two entries beside them.
 #[cfg(test)]
-const TABLES: &[&Table] = &[&COOKIES, &HISTORY, &BOOKMARKS, &DATABASES, &SEARCH, &ZOOM];
+const TABLES: &[&Table] = &[
+    &COOKIES, &HISTORY, &BOOKMARKS, &DATABASES, &SEARCH, &ZOOM, &SESSION,
+];
 
 /// Why the profile is not kept this run: td-web runs on, keeping
 /// nothing between runs.
@@ -289,7 +298,7 @@ impl Profile {
         let read = self.store.read();
         let version = read.table(META).and_then(|meta| meta.get(VERSION_KEY));
         match version {
-            Some(VERSION | b"1" | b"2") => {}
+            Some(VERSION | b"1" | b"2" | b"3") => {}
             Some(_) => return Err(Unkept::Version),
             None if read.tables().next().is_some() => return Err(Unkept::Version),
             None => {}
@@ -300,6 +309,12 @@ impl Profile {
         }
         if version != Some(VERSION) {
             let mut write = self.store.write();
+            // Older profiles never opted in to restoring tabs.
+            if let Some(table) = read.table(SESSION.name) {
+                for (key, _) in table.iter() {
+                    write.remove(SESSION.name, key);
+                }
+            }
             // Old rows encode HttpOnly by default. Discard malformed
             // flags before the new reader can interpret a reserved bit.
             if version == Some(b"1") {
@@ -728,6 +743,32 @@ mod tests {
     }
 
     #[test]
+    fn version_three_keeps_the_profile_and_never_opts_in() {
+        let dir = TempDir::new("td-web-profile").unwrap();
+        let (file, _) = paths(&dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        {
+            let store = Store::open(&file).unwrap();
+            let mut write = store.write();
+            write.insert(META, VERSION_KEY, b"3");
+            write.insert(BOOKMARKS.name, b"k", b"kept");
+            write.insert(SESSION.name, b"on", b"1");
+            write.commit().unwrap();
+        }
+        let opened = open_in(&dir).unwrap();
+        let read = opened.profile.store.read();
+        assert_eq!(read.table(META).unwrap().get(VERSION_KEY), Some(VERSION));
+        assert_eq!(
+            read.table(BOOKMARKS.name).unwrap().get(b"k"),
+            Some(b"kept".as_slice())
+        );
+        assert!(read
+            .table(SESSION.name)
+            .and_then(|t| t.get(b"on"))
+            .is_none());
+    }
+
+    #[test]
     fn version_two_rows_keep_their_flags() {
         let dir = TempDir::new("td-web-v2").unwrap();
         let (file, _) = paths(&dir);
@@ -791,7 +832,7 @@ mod tests {
         {
             let store = Store::open(&file).unwrap();
             let mut write = store.write();
-            write.insert(META, VERSION_KEY, b"4");
+            write.insert(META, VERSION_KEY, b"5");
             write.commit().unwrap();
         }
         let before = std::fs::read(&file).unwrap();

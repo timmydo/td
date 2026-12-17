@@ -42,6 +42,7 @@ enum Command {
     Duplicate,
     Search,
     Zoom(zoom::Step),
+    Restore,
 }
 
 pub(super) struct Menu {
@@ -161,6 +162,16 @@ impl App {
                 "Ctrl+Alt+D",
                 self.can_duplicate(),
                 Command::Duplicate,
+            ),
+            row(
+                if self.restores_tabs() {
+                    "Disable restore"
+                } else {
+                    "Restore on launch"
+                },
+                "",
+                profile && !self.private,
+                Command::Restore,
             ),
         ];
         self.show_menu(
@@ -430,6 +441,7 @@ impl App {
             | Command::AskClear
             | Command::ClearSite => {}
             Command::Search => self.search_tabs(),
+            Command::Restore => self.toggle_restore(),
             Command::Pin => self.toggle_pin(),
             Command::Duplicate => self.duplicate_tab(),
             Command::Zoom(step) => self.zoom(step),

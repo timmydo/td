@@ -831,16 +831,16 @@ on the cell. Text is unkerned and unshaped (td-ui/DESIGN.md,
 
 ## 6. State
 
-A td-web window keeps, in memory only: its tabs (Window and keys,
-"Tabs"), each with its back and forward history (each entry a URL and
+A td-web window keeps its tabs in memory (Window and keys, "Tabs"),
+each with its back and forward history (each entry a URL and
 the place its top was left at, and the answer to a form's POST that
 form's body, in the window's budget, and how the POST that answered
 went, its cookies' context and its reach), the tab shown with its
 current document and its layout, and recently left tabs theirs while
 the page root has room; and the window's cookies (below) and the sites
-blocking is off for ("Blocking"). Closing the window forgets all of
-it. What
-td-web keeps between runs is its profile, below, written under the
+blocking is off for ("Blocking"). Closing the window releases this
+state. Tab addresses can be saved under "Session restoration" below.
+What td-web keeps between runs is its profile, written under the
 account's own home and never in the login user's; the only other file
 it writes is one the person saves into Downloads (§5, "Saving"), which
 is the human's, not td-web's state. No cache is kept on disk.
@@ -855,15 +855,17 @@ the jail is the account's own (§3). `profile.rs` holds it:
   td-web that finds the profile held, or has no absolute data
   directory, runs on keeping nothing between runs, and its status row
   says so once at startup (`nothing is kept between runs: ...`).
-- **Versioned.** A `meta` table holds `version`, `3`. A new store is
-  stamped with it. Version 2 retains its rows and gains the `indexed`
+- **Versioned.** A `meta` table holds `version`, `4`. A new store is
+  stamped with it. Version 3 retains its data. All earlier versions
+  start with an empty `session` table and restoration off.
+  Version 2 retains its rows and gains the `indexed`
   table on first use. Version 1 is upgraded at startup under "Cookies",
   "Kept between runs". A store of any other version, or one holding
   tables but no version, is not used and is left as it is (td-kv
   opening it cuts a torn tail, as it does any): a later format migrates
   its own predecessor, and an earlier td-web never writes over a later
   one's entries.
-- **Bounded.** At most `BUDGET` (2.5 MiB) of entries, as td-kv counts
+- **Bounded.** At most `BUDGET` (2628 KiB) of entries, as td-kv counts
   one (its table's name, key and value and 13 bytes of framing), and
   `MAX_ROWS` (4096) entries; a file past `MAX_FILE` (10 MiB) is not
   read, one of exactly that size is. td-kv rewrites its log once it is
@@ -925,7 +927,8 @@ so a profile td-web wrote always opens again: `cookies`, 1,000 rows and
 512 KiB ("History"), `indexed`, 128 rows and 1 MiB ("Storage"),
 `bookmarks`, 1,000 rows and 252 KiB ("Bookmarks"), `search`, one
 row and 128 bytes ("Address search"), and `zoom`, one
-row and 3 KiB (§8, "Page zoom"). A write to a table is one
+row and 3 KiB (§8, "Page zoom"), and `session`, 33 rows and 68 KiB
+("Session restoration"). A write to a table is one
 td-kv commit, fitted to its share before it is made, its oldest rows
 let go first for cookies and history. Bookmarks and databases refuse
 a write that would require eviction.
@@ -1218,6 +1221,32 @@ the disk refused the rewrite, which stays owed ("The profile",
 visit keeps nothing new and shows nothing. The back and forward steps
 of §8 are the window's, in memory, and are not this history.
 
+**Session restoration.** The browser menu's Restore on launch opts
+in to saving ordinary HTTP and HTTPS addresses on a clean exit. The
+profile's `session` table holds at most 33 rows and 68 KiB. The
+`on` row with value `1` enables the feature. A tab's key holds its
+position and flags for pin, active, cross-site and public-only
+requests. Its value
+holds the URL including query and fragment, up to 2048 bytes. Longer
+addresses, source views, internal pages, forms' POST answers, blank
+tabs, closed tabs and back and forward steps are skipped. A reader
+view saves the original address. No page contents, form state or
+session storage are saved here.
+
+On launch, reload the active page and fetch the others only as their
+tabs are shown. Save an eligible navigation in progress, including a
+restoration stopped on its held entry. Keep the request's cookie
+context and public-only restriction through restart. For a completed
+page these are the final GET's, including redirect restrictions. A
+failed GET keeps its initial request so an offline launch cannot
+discard a tab. A failed POST never supplies a restart address. A valid
+HTTP or HTTPS launch address gets its own tab after the saved ones, taking the last
+place if all 32 were saved. A skipped active page opens a blank tab.
+If the saved list cannot be read into the window budget, leave it
+untouched. Choosing Disable restore or forgetting history turns off
+restoration, clears these rows and requests a profile rewrite.
+A private window neither restores nor saves tabs.
+
 **Private windows.** `Ctrl+Shift+P` makes the window private, and again
 not; `td-web --private` starts it private. A private window records no
 history, and its cookies are a jar of its own, empty when it begins,
@@ -1456,7 +1485,7 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Ctrl+Shift+D` | the folder row: file the page's bookmark in a folder, `Enter` to file, `Escape` to leave it |
 | `Ctrl+Shift+O` | the bookmarks page (§6, "Pages of td-web's own") |
 | `Ctrl+Shift+I`, `Ctrl+Shift+X` | import a bookmarks file chosen in td-portal's chooser; export the bookmarks into Downloads |
-| `Ctrl+Shift+Backspace` | forget the history (§6, "History") |
+| `Ctrl+Shift+Backspace` | forget the history and stop restoring tabs (§6, "History", "Session restoration") |
 | `Ctrl+Shift+P` | make the window private, or not (§6, "Private windows") |
 | `Ctrl+Shift+B` | turn blocking off for the page's site for this session, or on again, and load the page again ("Blocking") |
 | `Ctrl+Shift+J` | turn scripting off for this site or allow it again and reload ("Page scripts") |
@@ -3117,7 +3146,7 @@ relayout does not fit beside it and lets the old layout go first.
   private jar of the window is made from one pair of those terms, so a
   private jar a fetch still holds after the window left private shares
   them with the next, never a third;
-- the profile's td-kv tables, 16.8 MB (§6, "The profile"): twice its
+- the profile's td-kv tables, 16.9 MB (§6, "The profile"): twice its
   `BUDGET` of entries with each of its `MAX_ROWS` entries' key and
   value allocations and map slot reckoned at 128 bytes, since a commit
   copies the tables a reader still holds, and the one record replaying
@@ -3135,7 +3164,7 @@ relayout does not fit beside it and lets the old layout go first.
   GitHub's sheets.
 
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
-13.5 + 67.1 + 33.6 + 2.62 + 4.4 + 16.8 + 6.8 + 67.1 + 335.5 ≈ 692.4 MB,
+13.5 + 67.1 + 33.6 + 2.62 + 4.4 + 16.9 + 6.8 + 67.1 + 335.5 ≈ 692.5 MB,
 over 20 MB below 680 MiB. The jail also allows four site processes
 of 160 MiB each and 64 MiB for the renderer's transport. Each child gets a 128 MiB
 allocation root, leaving 32 MiB for executable pages, two thread

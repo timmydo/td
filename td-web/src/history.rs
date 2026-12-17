@@ -91,6 +91,7 @@ pub fn forget(profile: &Profile) -> (usize, Forgetting) {
     let mut writing = profile.writing();
     let rows = writing.rows(&profile::HISTORY);
     writing.clear(&profile::HISTORY);
+    writing.clear(&profile::SESSION);
     (rows, writing.commit_and_rewrite())
 }
 

@@ -77,6 +77,7 @@ mod navigation;
 mod script;
 mod script_sites;
 mod search;
+mod session;
 mod tab_tools;
 mod zoom;
 
@@ -135,6 +136,9 @@ struct Entry {
     /// a page shown, but, for one a navigation was cut short going to, as
     /// that navigation stood ("Cookies" under State).
     context: Context,
+    /// Automatic session restoration keeps the original GET's context
+    /// even where an explicit history step would be same-site.
+    resume: Option<fetch::Resent>,
     /// Its page's source shown, not the page (DESIGN.md, "Source").
     source: bool,
 }
@@ -200,6 +204,7 @@ impl Entry {
             },
             encoding: self.encoding,
             context: self.context,
+            resume: self.resume,
             source: self.source,
         })
     }
@@ -242,6 +247,24 @@ struct Parked {
     /// What its history and entry hold, charged to the window's budget
     /// while it is parked.
     _held: td_alloc::Charge,
+}
+
+impl Parked {
+    /// A background link or restored address has no history or live page.
+    pub(super) fn from_entry(budget: &Budget, entry: Entry) -> Option<Self> {
+        let mut name = [0u8; MAX_TAB_LABEL];
+        let host = &entry.url.destination.host;
+        let label = marked(&mut name, host, entry.url.path_and_query());
+        Some(Self {
+            tab: None,
+            back: Vec::new(),
+            forward: Vec::new(),
+            label: td_alloc::BudgetString::copy(budget, label).ok()?,
+            _held: budget.charge(entry.held_bytes()).ok()?,
+            here: Some(entry),
+            kept: None,
+        })
+    }
 }
 
 /// What a tab left gives back: its history, the entry of the page it
@@ -497,7 +520,7 @@ struct Loading {
     encoding: Option<td_charset::Encoding>,
     /// How its first hop stands to its site, kept in its entry when it
     /// is cut short.
-    context: Context,
+    request: fetch::Resent,
     /// Its page's source is shown, not the page.
     source: bool,
     /// Told once the page waits for its sheets.
@@ -541,7 +564,7 @@ struct Sheets {
     /// The window's blocking, and what the navigation's page had blocked.
     blocking: Blocking,
     tally: Tally,
-    context: Context,
+    request: fetch::Resent,
     slots: Slots,
     wait: Duration,
     /// The encoding the person chose for the page, if any.
@@ -1020,6 +1043,7 @@ pub struct App {
     menu: Option<menu::Menu>,
     switcher: Option<tab_tools::Switcher>,
     switcher_paste: bool,
+    resume_failed: bool,
     menu_key: bool,
     typed: Option<td_alloc::BudgetString>,
     /// The folder row's text, and the bookmark it files (DESIGN.md §6,
@@ -1195,7 +1219,7 @@ fn arrive(
         fetcher,
         &sheets.cookies,
         url.clone(),
-        sheets.context,
+        sheets.request,
         &gone,
         post,
     ) {
@@ -1282,6 +1306,7 @@ fn arrive(
             // A document with no URL, made of a failure, has no entry to
             // send again.
             doc.posted = loaded.posted.filter(|_| doc.url.is_some());
+            doc.resume = loaded.resume;
             Some((doc, fragment))
         }
         // Stopped or overtaken: nothing is made, as for a page.
@@ -1546,6 +1571,7 @@ impl App {
             menu: None,
             switcher: None,
             switcher_paste: false,
+            resume_failed: false,
             menu_key: false,
             typed: None,
             folders: entry(bookmarks::MAX_FOLDER)?,
@@ -1829,7 +1855,7 @@ impl App {
                 restores,
                 posted,
                 encoding,
-                context,
+                request,
                 source,
                 ..
             } = loading;
@@ -1845,7 +1871,8 @@ impl App {
                 // would have let it go: never sent again.
                 posted: posted.map(Posted::kept),
                 encoding,
-                context,
+                context: request.context,
+                resume: Some(request),
                 source,
             };
             (motion == Motion::New || restores).then_some((motion == Motion::New, entry))
@@ -2193,29 +2220,14 @@ impl App {
             posted: None,
             encoding: None,
             context,
+            resume: Some(context.into()),
             source: false,
         };
-        let budget = &self.window_budget;
-        let mut name = [0u8; MAX_TAB_LABEL];
-        let host = &entry.url.destination.host;
-        let name = marked(&mut name, host, entry.url.path_and_query());
-        let kept = td_alloc::BudgetString::copy(budget, name)
-            .ok()
-            .zip(budget.charge(entry.held_bytes()).ok());
-        let Some((label, held)) = kept else {
+        let Some(parked) = Parked::from_entry(&self.window_budget, entry) else {
             self.message = Some(Cow::Borrowed(NO_ROOM_FOR_TAB));
             return;
         };
         let before = self.tabs.len();
-        let parked = Parked {
-            tab: None,
-            back: Vec::new(),
-            forward: Vec::new(),
-            here: Some(entry),
-            label,
-            _held: held,
-            kept: None,
-        };
         self.message = Some(Cow::Borrowed(match self.tabs.open_behind(parked) {
             Ok(()) => "opened in a tab behind; Ctrl+Tab shows it",
             Err(_) => TABS_FULL,
@@ -2407,6 +2419,7 @@ impl App {
             posted: None,
             encoding,
             context: Context::SameSite,
+            resume: None,
             source: true,
         };
         // Stopped or refused, the paper holds it, which a reload fetches.
@@ -2476,6 +2489,7 @@ impl App {
             posted: None,
             encoding: None,
             context: Context::SameSite,
+            resume: None,
             source: false,
         };
         self.start(entry, Motion::Reader, false, Context::SameSite, Some(body));
@@ -2557,6 +2571,7 @@ impl App {
             posted: None,
             encoding: None,
             context,
+            resume: Some(context.into()),
             source: false,
         };
         self.load_restoring(entry, motion, false, context);
@@ -2596,8 +2611,13 @@ impl App {
             posted,
             encoding,
             context: _,
+            resume,
             source,
         } = entry;
+        let request = fetch::Resent {
+            context,
+            public: restores && resume.is_some_and(|r| r.public),
+        };
         let refused = |app: &mut Self, url: Url, fragment: Option<String>, top, posted| {
             if restores {
                 app.current.held = Some(Entry {
@@ -2607,6 +2627,7 @@ impl App {
                     posted,
                     encoding,
                     context,
+                    resume,
                     source,
                 });
             }
@@ -2626,7 +2647,7 @@ impl App {
                 cookies: self.cookies.try_clone().ok()?,
                 blocking: self.blocking.try_clone().ok()?,
                 tally: tally.try_clone().ok()?,
-                context,
+                request,
                 slots: self.slots.try_clone().ok()?,
                 wait: self.style_wait,
                 encoding,
@@ -2736,7 +2757,7 @@ impl App {
             styling: false,
             posted,
             encoding,
-            context,
+            request,
             source,
             tally,
         });
@@ -2774,7 +2795,7 @@ impl App {
         let Some(answer) = &loading.answer else {
             return;
         };
-        let (doc, fragment) = match answer.try_recv() {
+        let (mut doc, fragment) = match answer.try_recv() {
             Ok(Some(arrival)) => arrival,
             Err(TryRecvError::Empty) => return,
             Ok(None) | Err(TryRecvError::Disconnected) => (
@@ -2796,6 +2817,11 @@ impl App {
         // A reader view is made beside the page, which stays, and moves
         // no history.
         let reader = loading.motion == Motion::Reader;
+        // The fetch-error page has the initial URL. Keep it through an
+        // offline restart, without ever turning a failed POST into a GET.
+        if !reader && !loading.source && loading.posted.is_none() && doc.resume.is_none() {
+            doc.resume = Some(loading.request);
+        }
         let here = if reader {
             None
         } else {
@@ -3281,6 +3307,7 @@ impl App {
             encoding: self.current.encoding,
             // Fetched again, a page shown is the person's choice.
             context: Context::SameSite,
+            resume: self.current.doc.resume,
             source: self.current.doc.source,
         })
     }
@@ -3532,7 +3559,7 @@ impl App {
             restores,
             posted,
             encoding,
-            context,
+            request,
             source,
             ..
         } = loading;
@@ -3547,7 +3574,8 @@ impl App {
                 top,
                 posted,
                 encoding,
-                context,
+                context: request.context,
+                resume: Some(request),
                 source,
             });
         }
@@ -5250,6 +5278,7 @@ impl App {
                     }),
                     encoding: None,
                     context,
+                    resume: None,
                     source: false,
                 };
                 self.load_restoring(entry, Motion::New, false, context);
@@ -6831,7 +6860,10 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
         "Ctrl+Shift+I, Ctrl+Shift+X",
         "import a bookmarks file, export one into Downloads",
     ),
-    ("Ctrl+Shift+Backspace", "forget the history"),
+    (
+        "Ctrl+Shift+Backspace",
+        "forget history and stop restoring tabs",
+    ),
     (
         "Ctrl+Shift+P",
         "a private window: no history, a jar of its own, or not",
@@ -7568,13 +7600,14 @@ fn run_window(
     );
     static PORTAL: std::sync::OnceLock<pick::Portal> = std::sync::OnceLock::new();
     app.picker = PORTAL.get_or_init(|| pick::Portal::at(bus.as_deref()));
-    if let Some(start) = start {
-        app.open(&start);
-    }
+    app.launch(start.as_deref());
     let ran =
         td_ui::window::run_with_prose(&mut app, stream, std::env::temp_dir(), typeface, prose)
             .map_err(|why| why.to_string());
     app.finish_saving();
+    if ran.is_ok() && app.save_tabs().is_err() {
+        eprintln!("td-web could not save the open tabs");
+    }
     ran
 }
 
@@ -7596,6 +7629,7 @@ mod tests {
     mod script_sites;
     mod scripts;
     mod search;
+    mod session;
     mod session_history;
     mod sockets;
     mod storage;
@@ -8614,6 +8648,7 @@ mod tests {
                 posted: None,
                 encoding: None,
                 context: Context::SameSite,
+                resume: None,
                 source: true,
             };
             app.load_restoring(entry, Motion::Reload, false, Context::SameSite);
@@ -9196,6 +9231,7 @@ mod tests {
                 posted: None,
                 encoding: None,
                 context: Context::SameSite,
+                resume: Some(Context::SameSite.into()),
                 source: false,
             };
             // The page's tally, and the host, origin, path and fragment,
@@ -10693,7 +10729,7 @@ mod tests {
             cookies: app.cookies.try_clone().unwrap(),
             blocking: app.blocking.try_clone().unwrap(),
             tally: Tally::new(&app.window_budget).unwrap(),
-            context: Context::SameSite,
+            request: Context::SameSite.into(),
             slots: app.slots.try_clone().unwrap(),
             wait: app.style_wait,
             encoding: None,
@@ -11437,7 +11473,7 @@ mod tests {
                 styling: false,
                 posted: None,
                 encoding: None,
-                context: Context::SameSite,
+                request: Context::SameSite.into(),
                 source: false,
                 tally: Tally::new(&app.window_budget).unwrap(),
             });
