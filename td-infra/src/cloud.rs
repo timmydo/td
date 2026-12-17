@@ -19,6 +19,22 @@ pub(super) fn upload_url<'a>(p: &Profile<'_>, scratch: &'a mut [u8]) -> Result<&
     td_alloc::format_into(scratch,format_args!("https://storage.googleapis.com/upload/storage/v1/b/{}/o?uploadType=media&name={}.tar.gz&ifGenerationMatch=0",p.bucket(),p.image())).map_err(|_|"invalid staging URL")
 }
 
+const BAD_CHECKSUM: &str = "archive checksum unconfirmed, do not provision this image";
+
+fn archive_crc(file: impl Read, size: u64) -> Result<u32> {
+    let mut input = file.take(size);
+    let mut chunk = [0; 65536];
+    let mut crc = !0;
+    while input.limit() != 0 {
+        let len = input.read(&mut chunk).map_err(|_| BAD_CHECKSUM)?;
+        if len == 0 {
+            return Err(BAD_CHECKSUM);
+        }
+        crc = td_btrfs_format::crc32c::update(crc, chunk.get(..len).ok_or(BAD_CHECKSUM)?);
+    }
+    Ok(!crc)
+}
+
 impl<'a> Driver<'a> {
     fn command(&self, method: &str, url: &str) -> Result<Command> {
         let (provider, file) = if url.starts_with("https://api.cloudflare.com/client/v4/zones/") {
@@ -49,7 +65,13 @@ impl<'a> Driver<'a> {
         execute(cmd, body, out)
     }
 
-    fn upload(&self, p: &Profile<'_>, archive: &str, output: &mut impl Write) -> Result<()> {
+    fn upload(
+        &self,
+        p: &Profile<'_>,
+        archive: &str,
+        verify: bool,
+        output: &mut impl Write,
+    ) -> Result<()> {
         let path = Path::new(archive);
         let base = path
             .file_name()
@@ -60,24 +82,16 @@ impl<'a> Driver<'a> {
             td_fs::open_real_file(path, "archive").map_err(|_| "cannot open regular archive")?;
         file.try_lock_shared().map_err(|_| "archive busy")?;
         let mut scratch = [0; 512];
-        let mut cmd = self.command("UPLOAD", upload_url(p, &mut scratch)?)?;
-        cmd.arg(archive);
+        let (cmd, receipt) = if verify {
+            let url = td_alloc::format_into(&mut scratch,format_args!("https://storage.googleapis.com/storage/v1/b/{}/o/{base}?fields=bucket,name,generation,size,crc32c,contentEncoding",p.bucket())).map_err(|_|"invalid metadata URL")?;
+            (self.command("GET", url)?, "verified-upload")
+        } else {
+            let mut cmd = self.command("UPLOAD", upload_url(p, &mut scratch)?)?;
+            cmd.arg(archive);
+            (cmd, "uploaded")
+        };
         let mut buf = [0; 65536];
         let n = execute(cmd, None, &mut buf)?;
-        let version = |m: &std::fs::Metadata| {
-            (
-                m.dev(),
-                m.ino(),
-                m.len(),
-                m.ctime(),
-                m.ctime_nsec(),
-                m.mtime(),
-                m.mtime_nsec(),
-            )
-        };
-        if version(&meta) != version(&std::fs::symlink_metadata(path).map_err(|_| ERROR)?) {
-            return Err(ERROR);
-        }
         let mut tokens = [Token::EMPTY; 4096];
         let v = parse(buf.get_mut(..n).ok_or(ERROR)?, &mut tokens)?;
         let result = v.get("body").ok_or(ERROR)?;
@@ -93,9 +107,32 @@ impl<'a> Driver<'a> {
         {
             return Err(ERROR);
         }
+        let mut checksum = [0; 4];
+        let encoded = text("crc32c").ok_or(BAD_CHECKSUM)?;
+        if result.get("contentEncoding").is_some()
+            || td_encoding::from_base64_into(encoded.as_bytes(), &mut checksum)
+                != Some(checksum.len())
+            || archive_crc(&file, meta.len())? != u32::from_be_bytes(checksum)
+        {
+            return Err(BAD_CHECKSUM);
+        }
+        let version = |m: &std::fs::Metadata| {
+            (
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.ctime(),
+                m.ctime_nsec(),
+                m.mtime(),
+                m.mtime_nsec(),
+            )
+        };
+        if version(&meta) != version(&std::fs::symlink_metadata(path).map_err(|_| ERROR)?) {
+            return Err(ERROR);
+        }
         writeln!(
             output,
-            r#"{{"type":"uploaded","archive":"{base}","generation":"{generation}"}}"#
+            r#"{{"type":"{receipt}","archive":"{base}","generation":"{generation}"}}"#
         )
         .map_err(|_| ERROR)
     }
@@ -215,7 +252,9 @@ pub(super) fn run(p: &Profile<'_>, args: &[&str], out: &mut impl Write) -> Resul
     };
     let action = match op {
         ["recover-daily", _, _, _, _] => op,
-        ["upload", archive] => return driver.upload(p, archive, out),
+        [action @ ("upload" | "verify-upload"), archive] => {
+            return driver.upload(p, archive, *action == "verify-upload", out)
+        }
         ["preflight", file] | ["publish", _, file] if Path::new(file).is_absolute() => {
             if token_id(google)? == token_id(file)? {
                 return Err("expected separate token files");
@@ -240,6 +279,18 @@ pub(super) fn run(p: &Profile<'_>, args: &[&str], out: &mut impl Write) -> Resul
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    #[test]
+    fn archive_crc_streams_exactly_the_recorded_length() {
+        let data = [19u8; 65541];
+        let expected = td_btrfs_format::crc32c::checksum(&data);
+        assert_eq!(super::archive_crc(data.as_slice(), 65541), Ok(expected));
+        assert!(super::archive_crc(data.as_slice(), 65542).is_err());
+        assert_eq!(
+            super::archive_crc("123456789+".as_bytes(), 9),
+            Ok(0xe3069283)
+        );
+    }
+
     use super::*;
 
     #[test]

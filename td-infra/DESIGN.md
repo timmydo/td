@@ -62,6 +62,7 @@ Keep them outside the checkout and all build and submission environments.
 
 ```text
 td-infra cloud PROFILE --apply NET GCP upload IMAGE.tar.gz
+td-infra cloud PROFILE --apply NET GCP verify-upload IMAGE.tar.gz
 td-infra cloud PROFILE --apply NET GCP provision
 td-infra cloud PROFILE --apply NET GCP status
 td-infra cloud PROFILE --apply NET GCP publish CONFIRMED_IPV4 CLOUDFLARE
@@ -78,8 +79,21 @@ access to the account, executable selection or token paths.
 NET runs once per request with a cleared environment. Only it reads the
 token selected for that provider. Upload uses the package basename and
 a create-only generation precondition. Keep the private archive and
-directory stable. An uploaded receipt checks bucket, object name,
-generation and size. Verify contents independently before import.
+directory stable. Upload checks the returned bucket, object name,
+generation, size and [CRC32C](https://docs.cloud.google.com/storage/docs/data-validation)
+against the local file. Verify-upload reads the live object's
+[metadata](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/get)
+and performs the same checks without writing. Both operations require
+a checksum and reject a stored Content-Encoding. Use a staging bucket
+that returns the checksum. Both read the whole local file.
+
+Verify again before import and compare the generation with the upload
+receipt. After a lost upload reply check the object with verify-upload.
+On any inconsistency stop. Do not provision from an unverified object.
+CRC32C detects accidental corruption. It cannot authenticate a writer.
+The import URL names the live object. Maintain exclusive control of the
+bucket and image throughout, including between verification and import.
+
 Status inspects the provisioned Compute resources only. The DNS token
 is used only for optional DNS checks and publication. Successful operations emit a single
 JSON receipt. On error, check provider state before any further writes.

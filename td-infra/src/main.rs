@@ -26,7 +26,8 @@ td-infra exchange PROFILE schedule DAYS|schedule-status DAYS
 td-infra exchange PROFILE status|provision|publish IP|snapshot TAG|recover TAG
 td-infra cloud PROFILE --apply ABS_TD_NET ABS_GCP_TOKEN ACTION
     ACTION: preflight [ABS_CF_TOKEN]
-            status | upload ARCHIVE | provision | publish IP ABS_CF_TOKEN
+            status | upload ARCHIVE | verify-upload ARCHIVE
+            provision | publish IP ABS_CF_TOKEN
             recover-daily NAME SNAPSHOT_ID DISK_ID POLICY_ID
             snapshot TAG | recover TAG | schedule DAYS | schedule-status DAYS
 td-infra certificates PROFILE --apply ABS_TD_NET DAYS

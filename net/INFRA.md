@@ -36,7 +36,9 @@ match the forms produced by td-infra.
   of storage object permissions.
 * Cloudflare permits a zone read, an exact-name DNS lookup with five
   results per page, and DNS record creation.
-* Cloud Storage permits a single media POST with
+* Cloud Storage permits a metadata GET for one `IMAGE.tar.gz` with
+  the exact selection of bucket, name, generation, size, CRC32C and
+  content encoding. No object downloads are allowed. Upload uses a media POST with
   `ifGenerationMatch=0`. The basename must match the object name
   `IMAGE.tar.gz`. The archive must have the same file protections as
   the token, including a single link. The transport streams its declared

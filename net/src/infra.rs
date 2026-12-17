@@ -35,6 +35,7 @@ const MAX_TOKEN: usize = 8192;
 enum Route<'a> {
     Compute,
     Permissions,
+    Metadata,
     Cloudflare,
     Upload { bucket: &'a str, object: &'a str },
 }
@@ -61,9 +62,19 @@ fn route<'a>(provider: &str, method: &str, url: &'a str) -> Option<Route<'a>> {
                 .then_some(Route::Permissions)
         }
         ("gcp", "GET") if url.starts_with("https://storage.googleapis.com/") => {
-            let bucket=url.strip_prefix("https://storage.googleapis.com/storage/v1/b/")?.strip_suffix("/iam/testPermissions?permissions=storage.objects.create&permissions=storage.objects.get")?;
-            (label(bucket) && bucket.len() >= 3 && !bucket.starts_with("goog"))
-                .then_some(Route::Permissions)
+            let (bucket, suffix) = url
+                .strip_prefix("https://storage.googleapis.com/storage/v1/b/")?
+                .split_once('/')?;
+            if !label(bucket) || bucket.len() < 3 || bucket.starts_with("goog") {
+                return None;
+            }
+            if suffix == "iam/testPermissions?permissions=storage.objects.create&permissions=storage.objects.get" {
+                return Some(Route::Permissions);
+            }
+            let image = suffix.strip_prefix("o/")?.strip_suffix(
+                ".tar.gz?fields=bucket,name,generation,size,crc32c,contentEncoding",
+            )?;
+            name(image).then_some(Route::Metadata)
         }
         ("gcp", "GET" | "POST") => {
             let mut parts = url.strip_prefix(GCE)?.split('/');
@@ -531,6 +542,20 @@ mod tests {
     const ZONE: &str =
         "https://api.cloudflare.com/client/v4/zones/ab1234567890ab1234567890ab123456";
     const UPLOAD: &str = "https://storage.googleapis.com/upload/storage/v1/b/disk-images/o?uploadType=media&name=vm.tar.gz&ifGenerationMatch=0";
+
+    #[test]
+    fn archive_readback_is_metadata_only() {
+        let url = "https://storage.googleapis.com/storage/v1/b/bucket/o/vm.tar.gz?fields=bucket,name,generation,size,crc32c,contentEncoding";
+        assert_eq!(route("gcp", "GET", url), Some(Route::Metadata));
+        assert_eq!(route("gcp", "POST", url), None);
+        assert_eq!(route("cloudflare", "GET", url), None);
+        assert_eq!(route("gcp", "GET", &format!("{url}&alt=media")), None);
+        assert_eq!(route("gcp", "GET", &url.replace("/vm.", "/a/vm.")), None);
+        assert_eq!(
+            route("gcp", "GET", &url.replace("/vm.", "/vm?alt=media&.")),
+            None
+        );
+    }
 
     #[test]
     fn read_only_permission_probes_are_exact() {
