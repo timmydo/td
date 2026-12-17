@@ -190,6 +190,7 @@ table candidates {
     result text(64),
     tree text(64),
     who bytes(..1024),
+    prepared_ms u64,
     decision u64,
     policy u64,
     scope text(9),
@@ -207,12 +208,13 @@ table attempts {
     attempt u64,
     state text(10),
     evidence bytes(32)?,
+    finished_ms u64 default 0,
     latest bool default true,
     primary key (revision, context, attempt),
     unique index by_current (revision, context) where latest = true,
     check (revision > 0 and attempt > 0),
     check ((latest = true or state != 'running') and (latest = false or state != 'superseded')),
-    check ((state in ('running', 'superseded') and evidence is null)
+    check ((state in ('running', 'superseded') and evidence is null and finished_ms = 0)
         or (state in ('pass', 'fail') and evidence is not null)),
 }
 
@@ -221,6 +223,8 @@ table builder_jobs {
     name text(64),
     version u64,
     turn u64,
+    eligible_ms u64,
+    claimed_ms u64,
     primary key (job),
     unique index by_turn (turn),
     index by_builder (name, version),
@@ -647,7 +651,7 @@ query active_submission(name text(211), revision u64, tip text(64)) for forge {
 }
 
 query latest(revision u64, context bytes(32)) for forge {
-    select attempt, state, evidence from attempts using by_current
+    select attempt, state, evidence, finished_ms from attempts using by_current
     where revision = $revision and context = $context and latest = true
 }
 
@@ -673,12 +677,12 @@ command start_check(name text(211), revision u64, tip text(64),
 }
 
 command finish_check(name text(211), revision u64, tip text(64), context bytes(32),
-                     attempt u64, result text(4), evidence bytes(32)) for forge {
+                     attempt u64, result text(4), evidence bytes(32), finished_ms u64) for forge {
     require one branches where name = $name and submission = $revision and tip = $tip
         and $revision > 0 else stale;
     require one attempts where revision = $revision and context = $context
         and attempt = $attempt and state = 'running' else stale;
-    update attempts set state = $result, evidence = $evidence
+    update attempts set state = $result, evidence = $evidence, finished_ms = $finished_ms
         where revision = $revision and context = $context and attempt = $attempt;
 }
 
@@ -717,17 +721,28 @@ command claim_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite byte
         values (c.revision, $context, $previous + 1, $job, $ticket, $stage);
 }
 
-command assign_builder(job bytes(32), name text(64), version u64, turn u64) for forge {
+command assign_builder(job bytes(32), name text(64), version u64, turn u64,
+                       eligible_ms u64, claimed_ms u64) for forge {
     require one check_jobs using by_job where job = $job else stale;
     require one builders where name = $name and version = $version and capacity > 0
         and last_turn < $turn else stale;
     update builders set last_turn = $turn where name = $name;
-    insert builder_jobs (job, name, version, turn) values ($job, $name, $version, $turn);
+    insert builder_jobs (job, name, version, turn, eligible_ms, claimed_ms)
+        values ($job, $name, $version, $turn, $eligible_ms, $claimed_ms);
+}
+
+query builder_window() for forge {
+    select m.ordinal, j.stage, a.state, b.eligible_ms, b.claimed_ms, a.finished_ms
+    from builder_jobs as b using by_turn
+        join builders as m on m.name = b.name
+        join check_jobs as j using by_job on j.job = b.job
+        join attempts as a on a.revision = j.revision and a.context = j.context and a.attempt = j.attempt
+    order by key desc limit 256
 }
 
 query recent_assignments() for forge {
     select b.turn, b.name, b.version, j.job, j.ticket, j.stage, j.revision, j.attempt, a.state, c.topic,
-        exists(select job from check_reports where job = j.job)
+        exists(select job from check_reports where job = j.job), b.eligible_ms, b.claimed_ms, a.finished_ms
     from builder_jobs as b using by_turn
         join check_jobs as j using by_job on j.job = b.job
         join attempts as a on a.revision = j.revision and a.context = j.context and a.attempt = j.attempt
@@ -739,7 +754,8 @@ query job_builder(job bytes(32)) for forge {
     select name, version, turn from builder_jobs where job = $job
 }
 
-command complete_check(job bytes(32), epoch bytes(16), verdict text(4), proof bytes(32)) for forge {
+command complete_check(job bytes(32), epoch bytes(16), verdict text(4), proof bytes(32),
+                       finished_ms u64) for forge {
     require one check_jobs using by_job where job = $job else stale;
     let j = select ticket, revision, context, attempt from check_jobs using by_job where job = $job;
     require one candidates using by_ticket where ticket = j.ticket and epoch = $epoch else stale;
@@ -747,7 +763,7 @@ command complete_check(job bytes(32), epoch bytes(16), verdict text(4), proof by
     require one branches where name = c.topic and submission = j.revision and tip = c.tip else stale;
     require one attempts where revision = j.revision and context = j.context
         and attempt = j.attempt and latest = true and state = 'running' else stale;
-    update attempts set state = $verdict, evidence = $proof
+    update attempts set state = $verdict, evidence = $proof, finished_ms = $finished_ms
         where revision = j.revision and context = j.context and attempt = j.attempt;
 }
 
@@ -838,16 +854,16 @@ query preparation_block(revision u64, previous u64, decision u64, policy u64,
 command prepare(name text(211), revision u64, tip text(64), previous u64,
                 ticket bytes(32), epoch bytes(16), through text(64), against text(64),
                 result text(64), tree text(64), who bytes(..1024), decision u64,
-                policy u64, context bytes(32), source_base text(64)) for forge {
+                policy u64, context bytes(32), source_base text(64), prepared_ms u64) for forge {
     require one branches where name = $name and submission = $revision and tip = $tip
         and $revision > 0 and prepared = $previous and decision = $decision and disposition = 'pending' else stale;
     require one branches where name = 'refs/heads/main' and tip = $against else stale;
     require one protection where singleton = 1 and version = $policy else stale;
     let p = select scope, suite from protection where singleton = 1;
     insert candidates (revision, sequence, ticket, epoch, topic, tip, through, against,
-        result, tree, who, decision, policy, scope, suite, context, source_base)
+        result, tree, who, decision, policy, scope, suite, context, source_base, prepared_ms)
         values ($revision, $previous + 1, $ticket, $epoch, $name, $tip, $through, $against,
-            $result, $tree, $who, $decision, $policy, p.scope, p.suite, $context, $source_base);
+            $result, $tree, $who, $decision, $policy, p.scope, p.suite, $context, $source_base, $prepared_ms);
     update branches set prepared = $previous + 1 where name = $name;
 }
 
@@ -1063,7 +1079,7 @@ query queued_ticket(ticket bytes(32)) for forge {
 }
 
 query queued(revision u64, sequence u64) for forge {
-    select ticket, through, result, context, source_base, tree from candidates
+    select ticket, through, result, context, source_base, tree, prepared_ms from candidates
     where revision = $revision and sequence = $sequence
 }
 

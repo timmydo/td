@@ -460,6 +460,13 @@ logs before replacing any interrupted job. An idle disconnect frees
 its slot. A lost verdict can leave a job running in the log.
 
 Open **Builders** on the private review page to see current activity.
+Use the per-machine breakdown to compare full and result checks.
+The last 256 pool assignments supply the sample, including earlier
+configurations. The 24-hour count can understate throughput on busy
+pools. A long queue can indicate too few slots. Run times include
+network transfer. Inspect the linked reports before attributing
+failures to the builder.
+
 Change priority or the slot limit and save that one machine. Set the
 limit to zero to drain it without interrupting checks. An edit from a
 stale page fails. Reload before trying again. On the CLI these commands

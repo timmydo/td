@@ -559,6 +559,7 @@ impl Request<'_> {
                     Arg::Value(Uint(policy.version)),
                     Arg::Value(Bytes(&context)),
                     Arg::Value(Text(source)),
+                    Arg::Value(Uint(checks::timestamp_ms())),
                 ],
             )
         })?;
@@ -682,6 +683,7 @@ fn eligibility(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<(u64, [u8; 32], boo
 struct Check {
     state: &'static str,
     attempt: u64,
+    finished_ms: u64,
     evidence: Option<[u8; 32]>,
 }
 
@@ -690,6 +692,7 @@ impl Check {
         let mut check = Self {
             state: "unchecked",
             attempt: 0,
+            finished_ms: 0,
             evidence: None,
         };
         db.query(
@@ -705,6 +708,7 @@ impl Check {
                 };
                 if check.state != "running" {
                     check.evidence = Some(bytes(&r, 2)?);
+                    check.finished_ms = number(&r, 3)?;
                 }
                 Ok(())
             },

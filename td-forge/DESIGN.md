@@ -1975,10 +1975,27 @@ slots are the lesser of idle sessions and remaining capacity. A zero
 limit shows draining until the last busy session ends. Refresh to read
 again. A pool job's original builder name, configuration version and
 turn also appear with its inputs on the ticket and in approval history.
+For each machine, summarize the latest 256 assignments across the pool
+and all policy versions from the same snapshot. Separate full checks
+from result checks. Count passed, failed, open and superseded attempts.
+Daily throughput counts verdicts within that sample received in the
+past 24 hours. A superseded attempt has no verdict. A failed check
+is a verdict on a submission, not necessarily a machine fault.
+
+Capture forge wall time in milliseconds at preparation, assignment
+and verdict, in the transactions recording those events. Queue time
+starts at preparation or the required full pass, whichever is later,
+and includes dispatch preparation. Explicit retries have no queue
+sample. Run time spans assignment to verdict, including transport.
+Show mean durations with sample counts. Omit missing and reversed
+intervals. Clock adjustments can skew results. No timestamp influences
+eligibility, slot selection or approval.
+
 Below live status, show the latest 32 pool assignments by descending
 turn with their original configuration, stage, attempt, job ID, current
-verdict, ticket history and any retained report. An open attempt can
-survive a disconnected worker. Use the live slot counts for capacity.
+verdict, queue and run times, ticket history and any retained report.
+An open attempt can survive a disconnected worker. Use the live slot
+counts for capacity.
 This view reports local state without polling machines or contacting
 any provider.
 

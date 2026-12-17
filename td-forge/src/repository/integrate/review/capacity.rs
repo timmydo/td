@@ -1,5 +1,6 @@
 //! The private integrator can adjust enrolled builders, never enroll a peer.
 use super::*;
+mod performance;
 
 fn binding(ready: &td_db_client::wire::Ready, name: &str, version: u64) -> [u8; 32] {
     let mut digest = Sha256::new();
@@ -28,10 +29,19 @@ pub(super) fn show(
                 return Err(invalid().into());
             }
             let ready = db.ready;
+            let mut history = [performance::Machine::default(); 64];
+            performance::read(db, &mut history)?;
             pool::visit(db, root, |row, activity| {
                 any = true;
-                machine(page, (!paired).then_some(&ready), row, activity)
+                let stats = history.get(performance::index(number(&row, 1)?)?).ok_or_else(invalid)?;
+                machine(page, (!paired).then_some(&ready), row, activity, stats)
             })?;
+            if any {
+                page.text("<p>Performance covers the latest 256 pool assignments across all builders and versions.
+                    Daily completions count verdicts in the past 24 hours within this sample.
+                    Queue time starts when the stage becomes eligible. Run time includes transfer and reporting.
+                    A failed check can reflect the submission itself.</p>")?;
+            }
             recent(page, db)
         })
     })?;
@@ -84,6 +94,7 @@ fn assignment(page: &mut Page<'_, impl Reservations>, r: Row<'_>) -> Result<(), 
     page.markup(format_args!(r#"<article><div><strong>{name}</strong> &middot; Turn {turn} &middot; Version {version}<br><a href="?history={ticket}">"#))?;
     page.review_text(text(&r, 9)?.as_bytes(), false)?;
     page.markup(format_args!("</a><br><small>Revision {revision} &middot; {stage} &middot; Attempt {attempt}</small><br><code>{job}</code>"))?;
+    performance::times(page, number(&r, 11)?, number(&r, 12)?, number(&r, 13)?)?;
     if report {
         page.markup(format_args!(
             r#"<br><a href="?report={job}">Ready report</a>"#
@@ -100,6 +111,7 @@ fn machine(
     ready: Option<&td_db_client::wire::Ready>,
     row: Row<'_>,
     activity: pool::Activity,
+    stats: &performance::Machine,
 ) -> Result<(), Failure> {
     let name = text(&row, 0)?;
     mirror::check_name(name).map_err(|_| invalid())?;
@@ -130,6 +142,7 @@ fn machine(
     } else if idle > free && capacity > 0 {
         page.text("<p>The slot limit keeps some idle slots from taking work.</p>")?;
     }
+    stats.show(page)?;
     if let Some(ready) = ready {
         let token = Id::Sha256(binding(ready, name, version));
         page.markup(format_args!(r#"<form method="post" action="?">

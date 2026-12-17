@@ -1,6 +1,15 @@
 //! Trusted operator check evidence, scoped to one received revision.
 use super::*;
 
+// A missing observation must never block a check or a verdict.
+pub(super) fn timestamp_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| d.as_millis().try_into().ok())
+        .unwrap_or(0)
+}
+
 pub(super) fn digest(s: &str) -> Result<[u8; 32], Failure> {
     let Some(Id::Sha256(bytes)) = Id::from_hex(Format::Sha256, s) else {
         return Err(Failure::Usage);
@@ -76,9 +85,10 @@ impl Check<'_> {
             Arg::Value(Uint(number)),
             Arg::Value(Value::Null),
             Arg::Value(Value::Null),
+            Arg::Value(Uint(timestamp_ms())),
         ];
         let call = if let Some((status, ref evidence)) = result {
-            let [.., state, proof] = &mut fields;
+            let [.., state, proof, _] = &mut fields;
             *state = Arg::Value(Text(status));
             *proof = Arg::Value(Bytes(evidence));
             CallIn {

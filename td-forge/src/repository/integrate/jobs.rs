@@ -87,6 +87,12 @@ impl Job<'_> {
                     db,
                     &root,
                     &self.id,
+                    pool::eligible(
+                        self.attempt,
+                        self.prepared.prepared_ms,
+                        self.prerequisite
+                            .map(|_| self.prepared.checks.full.finished_ms),
+                    ),
                     CallIn {
                         statement: db.statement("claim_check")?,
                         args,
@@ -307,6 +313,7 @@ fn finish(
             Arg::Value(Bytes(&epoch)),
             Arg::Value(Text(verdict)),
             Arg::Value(Bytes(proof)),
+            Arg::Value(Uint(checks::timestamp_ms())),
         ];
         let Some(size) = retained else {
             return apply(db, "complete_check", args);

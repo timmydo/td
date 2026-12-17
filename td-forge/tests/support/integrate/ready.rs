@@ -513,6 +513,20 @@ fn record_on_another_machine_after_main_moves() {
         assert!(recent.contains(&format!("?report={report}")));
     }
     assert!(recent.contains("Result check") && recent.contains("Full check"));
+    for (machine, stage) in [("desktop", "Full checks"), ("portable", "Result checks")] {
+        let row = recent
+            .split_once(&format!("<h2>{machine}</h2>"))
+            .unwrap()
+            .1
+            .split_once("</section>")
+            .unwrap()
+            .0;
+        assert!(row.contains(&format!(
+            "{stage}</strong> &middot; Completed in 24h &middot; 1"
+        )));
+        assert!(row.contains("Mean queue") && row.contains("Mean run"));
+        assert_eq!(row.matches("Completed in 24h").count(), 1);
+    }
     let ticket = get(&mut request(&f, &format!("ticket={}", replay.ticket)), 200);
     for value in [
         &format!("?report={job}"),
@@ -635,6 +649,28 @@ fn reject_wrong_bundle_report_and_retry() {
     let (new, proof) = work(&f, &paths, "test", &[&plan.ticket, id, "running"]);
     assert_ne!(id, new);
     assert!(plan.status(&f).contains(&proof));
+    let history = review::view(&f, "builders");
+    assert!(history.contains("1 passed &middot; 0 failed &middot; 0 open &middot; 1 superseded"));
+    assert_eq!(history.matches("Queued for").count(), 1);
+    assert_eq!(history.matches("Ran for").count(), 1);
+    let retry = history
+        .split_once(&format!("<code>{new}</code>"))
+        .unwrap()
+        .1
+        .split_once("</article>")
+        .unwrap()
+        .0;
+    assert!(!retry.contains("Queued for") && retry.contains("Ran for"));
+    for label in ["Mean queue", "Mean run"] {
+        assert!(history
+            .split_once(label)
+            .unwrap()
+            .1
+            .split_once(" (")
+            .unwrap()
+            .1
+            .starts_with("1)"));
+    }
     f.reject(&["complete-check", "repo", id, "pass", &proof]);
 }
 

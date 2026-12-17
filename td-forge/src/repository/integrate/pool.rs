@@ -11,6 +11,18 @@ use td_db_client::wire::Ready;
 const SLOTS: u64 = 16;
 pub(super) const FRESH: Duration = Duration::from_secs(15);
 
+pub(super) fn eligible(attempt: u64, prepared: u64, prerequisite: Option<u64>) -> u64 {
+    // Explicit retries bypass automatic selection and have no queue interval.
+    if attempt != 1 {
+        return 0;
+    }
+    match (prepared, prerequisite) {
+        (0, _) | (_, Some(0)) => 0,
+        (_, Some(full)) => prepared.max(full),
+        (_, None) => prepared,
+    }
+}
+
 fn marker(
     root: &File,
     ordinal: u64,
@@ -259,6 +271,7 @@ impl<'a> Slot<'a> {
         db: &mut Db<'_>,
         root: &File,
         job: &[u8; 32],
+        eligible_ms: u64,
         claim: CallIn<'_>,
     ) -> Result<bool, Failure> {
         self.marker.set_modified(SystemTime::now())?;
@@ -272,6 +285,8 @@ impl<'a> Slot<'a> {
                 Arg::Value(Text(self.name)),
                 Arg::Value(Uint(version)),
                 Arg::Value(Uint(turn)),
+                Arg::Value(Uint(eligible_ms)),
+                Arg::Value(Uint(checks::timestamp_ms())),
             ],
         };
         if !db.txn(&[claim, assign])? {

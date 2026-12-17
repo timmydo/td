@@ -67,6 +67,11 @@ fn priority_draining_rotation_and_disconnect() {
     assert!(review::view(&f, &format!("ticket={}", plan.ticket)).contains(builder));
     let page = review::view(&f, "builders");
     assert!(page.contains(&format!("?history={}", plan.ticket)) && page.contains("Passed"));
+    assert!(page.contains("Full checks</strong> &middot; Completed in 24h &middot; 1"));
+    assert!(page.contains("1 passed &middot; 0 failed"));
+    for label in ["Mean queue", "Mean run", "Queued for", "Ran for"] {
+        assert!(page.contains(label), "{page}");
+    }
     assert!(!page.contains("?report="));
     plan.approve(&f, "1");
     assert!(review::view(&f, &format!("history={}", plan.ticket)).contains(builder));
@@ -87,6 +92,18 @@ fn priority_draining_rotation_and_disconnect() {
     f.submit("offline");
     assigned(&f, "low", "a 2 5\n");
     status(&f, "a 1 0\nz 0 0\n");
+    let html = review::view(&f, "builders");
+    for (name, count) in [("a", 3), ("z", 2)] {
+        let row = html
+            .split_once(&format!("<h2>{name}</h2>"))
+            .unwrap()
+            .1
+            .split_once("</section>")
+            .unwrap()
+            .0;
+        assert!(row.contains(&format!("{count} passed")));
+        assert!(row.contains(&format!("Completed in 24h &middot; {count}")));
+    }
 }
 
 #[test]
@@ -113,6 +130,15 @@ fn saturated_machine_yields_without_preemption() {
     status(&f, "a 1 0\nz 1 1\n");
     let status_page = review::view(&f, "builders");
     assert!(status_page.contains("Draining") && status_page.contains("Open attempt"));
+    let waiting = status_page
+        .split("<h2>z</h2>")
+        .nth(1)
+        .unwrap()
+        .split("</section>")
+        .next()
+        .unwrap();
+    assert!(waiting.contains("0 passed &middot; 0 failed &middot; 1 open"));
+    assert!(waiting.contains("Mean queue") && !waiting.contains("Mean run"));
     assert!(status_page.find("Turn 2").unwrap() < status_page.find("Turn 1").unwrap());
     assert!(status_page.contains("Full check"));
     std::fs::write(f.scratch.path().join("high/release"), "").unwrap();
@@ -302,4 +328,22 @@ fn past_attempts_do_not_imply_live_work() {
     let html = review::view(&f, "builders");
     std::fs::write(f.scratch.join("waiting/release"), "").unwrap();
     assert!(html.contains("Failed") && html.contains("Superseded"));
+    assert!(html.contains("0 passed &middot; 1 failed &middot; 0 open &middot; 1 superseded"));
+    assert!(html.contains("Completed in 24h &middot; 1"));
+    assert!(html
+        .split_once("Mean queue")
+        .unwrap()
+        .1
+        .split_once(" (")
+        .unwrap()
+        .1
+        .starts_with("2)"));
+    assert!(html
+        .split_once("Mean run")
+        .unwrap()
+        .1
+        .split_once(" (")
+        .unwrap()
+        .1
+        .starts_with("1)"));
 }

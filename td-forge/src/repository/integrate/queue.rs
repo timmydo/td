@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) struct Prepared {
+    pub(super) prepared_ms: u64,
     pub(super) checks: Checks,
     pub(super) source: Id,
     pub(super) tree: Id,
@@ -63,13 +64,16 @@ impl Item {
                     bytes::<32>(&r, 3)?,
                     Id::from_hex(format, text(&r, 4)?).ok_or_else(invalid)?,
                     Id::from_hex(format, text(&r, 5)?).ok_or_else(invalid)?,
+                    number(&r, 6)?,
                 ));
                 Ok(())
             },
         )?;
-        let (ticket, through, result, context, source, tree) = selected.ok_or_else(invalid)?;
+        let (ticket, through, result, context, source, tree, prepared_ms) =
+            selected.ok_or_else(invalid)?;
         let (checks, state) = read_status(db, &ticket)?;
         self.prepared = Some(Prepared {
+            prepared_ms,
             checks,
             source,
             tree,
