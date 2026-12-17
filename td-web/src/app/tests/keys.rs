@@ -73,8 +73,8 @@ fn shortcuts_address_and_private_field_keys_never_reach_the_page() {
         <script>document.addEventListener('keydown',()=>document.getElementById('t').textContent='leaked')</script>"#,
     );
     for chord in [
-        "C-l", "x", "Escape", "/", "x", "Escape", "Tab", "x", "Tab", "x", "Tab", "C-f", "x",
-        "Escape",
+        "C-g", "Escape", "C-S-g", "Escape", "F3", "Escape", "S-F3", "Escape", "C-l", "x", "Escape",
+        "/", "x", "Escape", "Tab", "x", "Tab", "x", "Tab", "C-f", "x", "Escape",
     ] {
         key(&mut app, chord);
         assert!(app.current.task.is_none(), "{chord}");

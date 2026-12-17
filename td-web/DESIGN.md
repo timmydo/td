@@ -293,7 +293,10 @@ query is bounded to 256 Unicode scalar values and its matches to
 10,000. A refused search keeps the old marks, current-match index,
 viewport, focus and selection; Enter in find, or n/N on the page,
 retries it. A relayout finds again on the new layout; refused there, it
-keeps the old marks, whose places outlive a layout (§10, "Places").
+keeps the old marks, whose places outlive a layout (§10, "Places"),
+and offers the same retry. Page clicks still work while a retry is
+pending. Clearing the query releases the marks and clears the
+selection without allocating.
 
 Selection copies measure their UTF-8 pieces before allocating, refuse above
 1 MiB, and retain their byte storage against the page's budget. Up to
@@ -1400,7 +1403,8 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Up`, `Down` (control) | a focused select's option before or after, disabled ones passed by, not past its ends |
 | `Alt+Left`, `Alt+Right` | back, forward |
 | `Ctrl+R`, `F5` | reload |
-| `Ctrl+F`, `/` | find in page, the current match selected; `Enter`/`Shift+Enter`, then `n`/`N`, next/previous |
+| `Ctrl+F`, `/` | find in page, the current match selected. `Enter` and `Shift+Enter` step forward and back, as do `n` and `N` on the page |
+| `Ctrl+G`, `F3` | open Find if hidden and step forward, or backward with `Shift`. With no results yet, search the current page first |
 | `Up`, `Down`, `PageUp`, `PageDown`, `Space`, `Home`, `End` | scroll, but as a focused control takes them |
 | `Left`, `Right` (page) | scroll across a page wider than the pane |
 | `Shift+Left`, `Shift+Right` (page) | move the selection's end a character; with `Ctrl`, to the word before's start or the word after's end |
@@ -1501,6 +1505,22 @@ destination again on activation and follows the same cookie rules as
 a middle click. A right press dismissing completion or another menu
 opens nothing. Copying a selection requires it to still match the one
 at the right press. A page sees none of these gestures.
+
+**Find in page.** Find replaces the status row while it has focus
+and no message covers it. Opening Find cancels unfinished address
+edits and previews. Click to place the caret, Shift-click or
+drag to select. Previous and Next step through the matches, wrapping
+at either end. Close and `Escape` return to the page, keeping its
+marks. The counter shows the current match and total, with `+` at
+the 10,000-match cap. After a refusal the counter offers a retry
+and either direction retries without skipping the first match.
+Below 432 logical pixels the buttons use shorter labels. Below 260
+the counter goes, below 148 only Close remains beside the entry,
+and below 92 the entry has the whole row. The keys work at all sizes.
+
+Changing the query drops stale marks on kept pages, including the
+original behind a reader view. Opening Find on a page without results
+runs the retained query there. Changing privacy mode clears the query.
 
 **Suggestions.** Each edit of the address row's text asks the history
 (§6, "History") for the pages whose URL or title holds what is typed,

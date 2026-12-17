@@ -12,6 +12,7 @@ pub(super) enum Hit {
     Stop,
     Suggestion(usize),
     Address { last_x: i64, select_all: bool },
+    Find(find::Part),
     Disabled,
 }
 
@@ -94,6 +95,7 @@ impl App {
         match action {
             Hit::NewTab => self.tabs.room(),
             Hit::Menu => true,
+            Hit::Find(part) => self.find_enabled(part),
             Hit::Back => !self.back.is_empty() || self.script_delta(Motion::Back).is_some(),
             Hit::Forward => {
                 !self.forward.is_empty() || self.script_delta(Motion::Forward).is_some()
@@ -152,6 +154,9 @@ impl App {
     }
 
     pub(super) fn navigation_hit(&self, x: i64, y: i64) -> Option<Hit> {
+        if let Some(hit) = self.find_hit(x, y) {
+            return Some(hit);
+        }
         if let Some((panel, first)) = self.suggestion_panel() {
             if let Some(at) = panel.hit(x, y) {
                 return Some(Hit::Suggestion(first + at));
@@ -240,6 +245,9 @@ impl App {
             self.open_menu();
             return;
         }
+        if let Hit::Find(part) = hit {
+            return self.find_action(part);
+        }
         let local = match hit {
             Hit::Back => self.script_delta(Motion::Back).is_some(),
             Hit::Forward => self.script_delta(Motion::Forward).is_some(),
@@ -271,7 +279,12 @@ impl App {
             Hit::Stop => {
                 self.stop();
             }
-            Hit::NewTab | Hit::Menu | Hit::Suggestion(_) | Hit::Address { .. } | Hit::Disabled => {}
+            Hit::NewTab
+            | Hit::Menu
+            | Hit::Suggestion(_)
+            | Hit::Address { .. }
+            | Hit::Find(_)
+            | Hit::Disabled => {}
         }
     }
 }

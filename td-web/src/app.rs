@@ -71,6 +71,7 @@ use td_ui::prose::PageFaces;
 
 mod address;
 pub mod control;
+mod find;
 mod menu;
 mod navigation;
 mod script;
@@ -4215,6 +4216,9 @@ impl App {
     /// are as many, nothing moved to or selected. A refusal keeps the old
     /// ones, places that outlive a relayout.
     fn remark(&mut self) {
+        // Retain the old places on refusal, but never present their count
+        // as the result of searching this layout.
+        self.current.find_refused = true;
         let Some(laid) = self.current.laid().and_then(|laid| laid.try_clone().ok()) else {
             return;
         };
@@ -4227,6 +4231,7 @@ impl App {
             return;
         };
         if let Ok(hits) = td_page::search::find(&laid, self.query.text(), &memory) {
+            self.current.find_refused = false;
             let view = &mut self.current.view;
             view.at = view.at.min(hits.len().saturating_sub(1));
             view.hits = Some(hits);
@@ -4234,8 +4239,18 @@ impl App {
     }
 
     fn refind(&mut self) {
+        if self.query.text().is_empty() {
+            self.current.find_refused = false;
+            self.current.view.hits = None;
+            self.current.view.at = 0;
+            self.current.view.selection = None;
+            return;
+        }
         let pane = self.pane();
         let Some(laid) = self.current.laid().and_then(|laid| laid.try_clone().ok()) else {
+            if self.current.view.hits.is_some() {
+                self.current.find_refused = true;
+            }
             return;
         };
         let Some(page) = self.current.doc.page() else {
@@ -5394,11 +5409,6 @@ impl App {
         self.relayout();
     }
 
-    fn open_find(&mut self) {
-        self.focus = Focus::Find;
-        let _ = self.query.act(Action::SelectAll);
-    }
-
     fn extend_by(&mut self, motion: text::Move) {
         let pane = self.pane();
         let Some((laid, measure)) =
@@ -6109,6 +6119,7 @@ impl App {
         self.tab = None;
         self.storage.change_mode(self.private, &self.renderer);
         self.script_sites.change_mode(self.private);
+        let _ = self.query.clear();
         self.tabs_counted(before);
         self.let_suggestions_go();
         self.show_title();
@@ -6172,6 +6183,8 @@ impl App {
                 return;
             }
             "C-f" => return self.open_find(),
+            "C-g" | "F3" => return self.step_find(true),
+            "C-S-g" | "S-F3" => return self.step_find(false),
             "C-u" => return self.view_source(),
             "C-M-r" => return self.toggle_reader(),
             "C-S-e" => return self.open_encoding(),
@@ -6254,28 +6267,8 @@ impl App {
                 }
             },
             Focus::Find => {
-                if self.current.find_refused && matches!(chord, "Return" | "S-Return") {
-                    self.refind();
-                    return;
-                }
-                let pane = self.pane();
-                let step = match chord {
-                    "Return" => Some(true),
-                    "S-Return" => Some(false),
-                    _ => None,
-                };
-                if let Some(forward) = step {
-                    if let Some((laid, measure)) =
-                        measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)
-                    {
-                        if let Ok(laid) = laid.try_clone() {
-                            step_hit(&mut self.current.view, &laid, measure, &pane, forward);
-                        }
-                    }
-                    self.refresh_hover();
-                    return;
-                }
                 match chord {
+                    "Return" | "S-Return" => return self.step_find(chord == "Return"),
                     "Escape" => self.focus = Focus::Page,
                     _ => {
                         if Self::edit(
@@ -6284,9 +6277,9 @@ impl App {
                             clipboard,
                             &self.window_budget,
                             &mut self.message,
-                        ) != Edited::Ignored
+                        ) == Edited::Changed
                         {
-                            self.refind();
+                            self.query_changed();
                         }
                     }
                 }
@@ -6306,8 +6299,9 @@ impl App {
         let line = text.lines().next().unwrap_or_default();
         match self.focus {
             Focus::Find => {
-                let _ = self.query.paste(line);
-                self.refind();
+                if self.query.paste(line) == Ok(Outcome::Changed) {
+                    self.query_changed();
+                }
             }
             Focus::Address => self.paste_address(line),
             Focus::Encoding => {
@@ -6325,7 +6319,7 @@ impl App {
     }
 
     fn pointer(&mut self, phase: PointerPhase, x: i64, y: i64, extend: bool, behind: bool) {
-        if self.address_motion(phase, x, y) {
+        if self.address_motion(phase, x, y) || self.find_motion(phase, x, y) {
             return;
         }
         match phase {
@@ -6361,9 +6355,6 @@ impl App {
             return;
         }
         self.focus = Focus::Page;
-        if self.current.find_refused {
-            return;
-        }
         let link = self.link_at(x, y);
         let pane = self.pane();
         let Some((laid, measure)) =
@@ -6709,10 +6700,8 @@ const PAGE_KEYS: &[(&str, &str)] = &[
     ("Space, PageDown, PageUp", "page down or up"),
     ("Left, Right", "across a page wider than the pane"),
     ("Home, End", "top or bottom"),
-    (
-        "/, Ctrl+F",
-        "find and select a match; n and N next and previous",
-    ),
+    ("/, Ctrl+F", "find in the page, then n and N for next and previous"),
+    ("Ctrl+G, F3", "next match, with Shift the previous match"),
     (
         "drag, double or triple click",
         "select text, a word or a paragraph",
@@ -6890,6 +6879,13 @@ impl Handler for App {
                     _ => self.key(chord, clipboard),
                 }
             }
+            Input::Pointer {
+                phase: PointerPhase::Press,
+                x,
+                y,
+                extend,
+                ..
+            } if self.find_press(x, y, extend) => self.message = None,
             Input::Pointer {
                 phase,
                 x,
@@ -7274,11 +7270,7 @@ impl App {
         self.navigation_paint(canvas);
         let status = self.status();
         if self.focus == Focus::Find && self.message.is_none() {
-            if let Some(entry) = TextEntry::new(surface, status.rect()) {
-                self.query.reveal(entry);
-                let field = self.query.field("find in the page", true, true);
-                entry.emit(field, bounds, &mut |draw| canvas.draw(draw));
-            }
+            self.paint_find(canvas);
         } else if self.focus == Focus::Encoding && self.message.is_none() {
             if let Some(entry) = TextEntry::new(surface, status.rect()) {
                 self.encodings.reveal(entry);
@@ -7477,6 +7469,7 @@ mod tests {
     mod context;
     mod csp;
     mod document_cookie;
+    mod find;
     mod imports;
     mod keys;
     mod modules;
