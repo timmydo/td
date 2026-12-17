@@ -105,17 +105,13 @@ fn voice_turn(kind: u8, peaks: &[u8]) -> Option<u8> {
 
 pub(super) struct FollowUp {
     channel: Channel,
-    native: bool,
-    replied: Option<Instant>,
     terminal: Option<(Instant, [u8; 32])>,
 }
 
 impl FollowUp {
-    pub(super) fn new(socket: UnixStream, native: bool) -> Option<Self> {
+    pub(super) fn new(socket: UnixStream) -> Option<Self> {
         Some(Self {
             channel: Channel::new(socket)?,
-            native,
-            replied: None,
             terminal: None,
         })
     }
@@ -134,18 +130,10 @@ impl FollowUp {
                 let elapsed = now.saturating_duration_since(terminal.as_ref()?.0);
                 Some(if settled(text, elapsed) { b'S' } else { b'W' })
             }
-            b'Q' if data.is_empty() => {
-                // The receipt precedes the window's next frame on Wayland.
-                let since = *self.replied.get_or_insert(now);
-                Some(
-                    if self.native
-                        && now.saturating_duration_since(since) < Duration::from_millis(350)
-                    {
-                        b'W'
-                    } else {
-                        b'L'
-                    },
-                )
+            b'Q' | b'N' | b'X' if data.is_empty() => Some(b'L'),
+            b'P' => {
+                let elapsed = u32::from_be_bytes(data.try_into().ok()?);
+                Some(if elapsed >= 2000 { b'L' } else { b'W' })
             }
             b'D' | b'R' => {
                 let elapsed = u32::from_be_bytes(data.try_into().ok()?);
@@ -177,6 +165,7 @@ pub(super) struct Progress {
     pub(super) offers: super::native::Offers,
     pub(super) skills: super::skill::Catalog,
     command: String,
+    refreshed: bool,
     log: String,
     evidence: String,
     record_lengths: Vec<usize>,
@@ -184,10 +173,10 @@ pub(super) struct Progress {
 }
 
 impl Progress {
-    pub(super) fn native_action(&self) -> bool {
-        self.command.starts_with("APP ")
-    }
     pub(super) fn sent(&mut self, admission: &td_alloc::Alloc, command: &str) -> Option<()> {
+        if command == "MORE RELIST" && std::mem::replace(&mut self.refreshed, true) {
+            return None;
+        }
         self.command.clear();
         td_alloc::push_str_in(
             admission,
@@ -239,6 +228,11 @@ impl Progress {
         let (result, size) = header.split_once(' ')?;
         let (new, windows) = data.split_at_checked(size.parse().ok()?)?;
         let prefix = context.get(..context.len().checked_sub(body.len())?)?;
+        let result = if self.command == "RELIST" && result == "ok" {
+            "skipped"
+        } else {
+            result
+        };
         let feedback = match result {
             "ok" | "done" => "",
             "moved" => "Target moved or closed. Inspect again.\n",
@@ -247,6 +241,8 @@ impl Progress {
             "unknown" => "Could not verify the result.\n",
             "skipped" => "No input sent. Target changed or unavailable. Inspect again.\n",
             "replied" => "App replied.\n",
+            "updated" => "App replied and its view changed. Verify the result before proceeding.\n",
+            "unverified" => "App replied but no updated view was observed. Inspect before continuing. Do not repeat the action.\n",
             "timeout" => "App reply timed out. Check the result before continuing.\n",
             "summary" => "Terminal settled or may need input. Give a text summary and suggest a next step if useful. No more tools.\n",
             _ => return None,
@@ -259,12 +255,12 @@ impl Progress {
                 "replied" => "App replied. Check its view for the result.",
                 _ => feedback.trim(),
             };
-            step.error = matches!(result, "skipped" | "timeout");
+            step.error = matches!(result, "skipped" | "timeout" | "unverified");
         }
         let requested = (self.command.starts_with("KEYS ")
             || self.command.starts_with("WEB ")
-            || self.native_action())
-            && matches!(result, "replied" | "timeout");
+            || self.command.starts_with("APP "))
+            && matches!(result, "replied" | "timeout" | "updated" | "unverified");
         if requested
             || matches!(
                 result,
@@ -340,7 +336,7 @@ mod tests {
     fn broker_waits_for_quiet_terminal_and_action_redraws() {
         let (socket, mut seat) = UnixStream::pair().unwrap();
         seat.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut follow = FollowUp::new(socket, false).unwrap();
+        let mut follow = FollowUp::new(socket).unwrap();
         let now = Instant::now();
         let mut event = |at, kind, text: &[u8]| {
             seat.write_all(&[kind]).unwrap();
@@ -379,11 +375,20 @@ mod tests {
     fn desktop_native_receipt_allows_a_redraw_before_relisting() {
         let (socket, mut seat) = UnixStream::pair().unwrap();
         seat.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut follow = FollowUp::new(socket, true).unwrap();
+        let mut follow = FollowUp::new(socket).unwrap();
         let now = Instant::now();
-        for (ms, expected) in [(0, b'W'), (349, b'W'), (350, b'L')] {
-            seat.write_all(b"Q\0\0").unwrap();
-            follow.poll(now + Duration::from_millis(ms)).unwrap();
+        for (ms, expected) in [(0u32, b'W'), (350, b'W'), (1999, b'W'), (2000, b'L')] {
+            seat.write_all(b"P\0\x04").unwrap();
+            seat.write_all(&ms.to_be_bytes()).unwrap();
+            follow.poll(now).unwrap();
+            let mut result = [0];
+            seat.read_exact(&mut result).unwrap();
+            assert_eq!(result, [expected]);
+        }
+        for event in *b"NX" {
+            let expected = b'L';
+            seat.write_all(&[event, 0, 0]).unwrap();
+            follow.poll(now).unwrap();
             let mut result = [0];
             seat.read_exact(&mut result).unwrap();
             assert_eq!(result, [expected]);
@@ -407,10 +412,13 @@ mod tests {
             offer.len()
         );
         progress.context(&admission, 2, &mut wire).unwrap();
-        assert!(progress
-            .offers
-            .command(&admission, "app_navigate", &args)
-            .is_none());
+        assert_eq!(
+            progress
+                .offers
+                .command(&admission, "app_navigate", &args)
+                .as_deref(),
+            Some("MORE RELIST")
+        );
         let mut wire = "Navigation choices\n1 td-news x=0 y=0 width=900 height=600\nActions 1 43 next\nRound 3/5\nResult ok 0\n".to_owned();
         progress.context(&admission, 3, &mut wire).unwrap();
         assert_eq!(

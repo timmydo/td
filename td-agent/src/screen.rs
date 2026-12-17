@@ -463,8 +463,7 @@ impl Instructions {
                 .as_mut()
                 .filter(|s| s.last == serial && s.waiting.is_some())
             {
-                s.follow_up = socket
-                    .and_then(|stream| session::FollowUp::new(stream, s.progress.native_action()));
+                s.follow_up = socket.and_then(session::FollowUp::new);
                 if s.follow_up.is_none() {
                     s.waiting = None;
                 }
@@ -1483,6 +1482,9 @@ fn tool_command(
         instructions
             .layout_result(admission, serial, &result)
             .ok_or(interrupted)?;
+        return td_alloc::string_in(admission, "MORE LIST").map_err(|_| interrupted);
+    }
+    if command == "MORE RELIST" {
         return td_alloc::string_in(admission, "MORE LIST").map_err(|_| interrupted);
     }
     Ok(gesture.unwrap_or(command))
@@ -2626,6 +2628,48 @@ data: [DONE]
             .unwrap();
         assert!(next.contains("Ran KEY 2 NEXTTAB"));
         assert!(key(2, Mode::Screen).is_err());
+    }
+
+    #[test]
+    fn desktop_missing_offer_refreshes_once_without_replaying_input() {
+        let owned = td_fs::TempDir::new("desktop-relist").unwrap();
+        let root = owned.path();
+        let instructions = Instructions::default();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let ask = |id: u64, windows: &str| {
+            let mut context = format!("Navigation choices\nRound {id}/6\nResult ok 0\n{windows}");
+            instructions
+                .system(&admission, root, id, id, &mut context)
+                .unwrap();
+            context
+        };
+        let action = |id: u64| {
+            let answer = client::Completion {
+                finish: "tool_calls".into(),
+                calls: vec![store::Call {
+                    id: "1".into(),
+                    name: "app_navigate".into(),
+                    arguments: r#"{"window":1,"action":"next"}"#.into(),
+                }],
+                ..Default::default()
+            };
+            tool_command(
+                (root, id.to_be_bytes()),
+                (root, &source::Repository::installed()),
+                &instructions,
+                &admission,
+                &answer,
+                Mode::Prompt,
+                || true,
+            )
+        };
+        ask(1, "");
+        assert_eq!(action(1).unwrap(), "MORE LIST");
+        let next = ask(2, "\nWorkspace 1\nActions 1 13 next\n");
+        assert!(next.contains("No input sent"));
+        assert_eq!(action(2).unwrap(), "MORE APP 1 13 next |");
+        ask(3, "");
+        assert!(action(3).is_err());
     }
 
     #[test]

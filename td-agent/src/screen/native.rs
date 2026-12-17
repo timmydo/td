@@ -96,7 +96,7 @@ impl Offers {
         use NativeAction::*;
         let fields = args.as_obj()?.len();
         let n = usize::try_from(args.get("window")?.as_u64()?).ok()?;
-        let (revision, mask) = (*self.actions.get(n.checked_sub(1)?)?)?;
+        let offer = *self.actions.get(n.checked_sub(1)?)?;
         let action = || NativeAction::named(args.get("action")?.as_str()?);
         let (action, text) = match tool {
             "app_search" if fields == 2 => (Search, args.get("query")?.as_str()?),
@@ -111,9 +111,14 @@ impl Offers {
             },
             _ => return None,
         };
-        if mask & 1u16.checked_shl(action as u32)? == 0 || !action.accepts(text) {
+        if !action.accepts(text) {
             return None;
         }
+        let bit = 1u16.checked_shl(action as u32)?;
+        let Some((revision, _)) = offer.filter(|(_, mask)| mask & bit != 0) else {
+            // This internal step requests fresh choices, never the action itself.
+            return td_alloc::string_in(admission, "MORE RELIST").ok();
+        };
         let name = action.name();
         td_alloc::format_in(
             admission,
@@ -164,7 +169,10 @@ mod tests {
             .as_deref(),
             Some("MORE APP 3 58 insert  a| |")
         );
-        assert!(cmd("mail_draft", r#"{"window":2,"action":"send","text":""}"#).is_none());
+        assert_eq!(
+            cmd("mail_draft", r#"{"window":2,"action":"send","text":""}"#).as_deref(),
+            Some("MORE RELIST")
+        );
         assert!(cmd("app_navigate", r#"{"window":3,"action":"send"}"#).is_none());
         assert!(cmd("app_search", r#"{"window":2,"query":"x\ny"}"#).is_none());
         assert!(cmd("app_search", r#"{"window":9,"query":"x"}"#).is_none());

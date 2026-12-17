@@ -7274,7 +7274,9 @@ impl Runtime {
             .filter(|p| p.choices.is_some() || p.apps.is_some() || p.task.is_some())
         {
             match action {
-                ScreenshotAction::Pause | ScreenshotAction::Tab => p.finish(&[]),
+                ScreenshotAction::Pause | ScreenshotAction::Tab => {
+                    p.finish(b"Task interrupted. Check the desktop before continuing.")
+                }
                 ScreenshotAction::Backspace | ScreenshotAction::PointerPress => {
                     let question = if p.audio.is_empty() {
                         p.question
@@ -12383,6 +12385,44 @@ mod tests {
     }
 
     #[test]
+    fn desktop_native_delivery_recovers_after_a_full_queue() {
+        use ScreenshotAction::*;
+        let (mut rt, _) = recorded(false);
+        let launcher = app_launcher(&mut rt);
+        let app = app_window(&mut rt, 1, "td-news");
+        rt.set_description(app, Some("Actions 42 open next\nNews FeedList".into()));
+        let (events, _stop) = rt.subscribe_keyboard(1).unwrap().split();
+        rt.register_reader(1, 17);
+        for action in [Ask, Type(b'x'), Submit] {
+            rt.screenshot(action).unwrap();
+        }
+        let take = |rt: &mut Runtime| {
+            assert!(launcher.program().is_some());
+            assert_eq!(rt.agent_launch(), 1);
+            let (id, _, frame, _, ctx) = rt.take_agent_capture().unwrap();
+            assert!(frame.pixels.is_empty());
+            (id, ctx)
+        };
+        let (id, _) = take(&mut rt);
+        rt.tool_agent(id, b"MORE LIST").unwrap();
+        let (id, _) = take(&mut rt);
+        let sender = rt.keyboard_subscribers.get(&1).unwrap();
+        for _ in 0..MAX_PENDING_KEYBOARD_DELIVERIES {
+            let _ = sender.try_send_transient(KeyboardDelivery::DeleteId(2));
+        }
+        rt.tool_agent(id, b"MORE APP 1 42 open |").unwrap();
+        assert!(!events
+            .try_iter()
+            .any(|e| matches!(e, KeyboardDelivery::Search { .. })));
+        let (id, ctx) = take(&mut rt);
+        assert!(ctx.contains("Could not deliver"));
+        let _peer = deferred(&mut rt, id, b"MORE APP 1 42 open |");
+        assert!(events
+            .try_iter()
+            .any(|e| matches!(e, KeyboardDelivery::Search { opcode: 2, .. })));
+    }
+
+    #[test]
     fn desktop_native_actions_follow_the_listed_view_locally_and_remotely() {
         use ScreenshotAction::*;
         for (remote, change) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -12434,16 +12474,43 @@ mod tests {
             assert_eq!(sent, !change);
             if !change {
                 rt.search_reply(1, id, "Opened selection");
-                assert!(!rt.advance_desktop_task(Instant::now()));
-                decide(&peer, b'Q', b'L');
-                assert!(rt.advance_desktop_task(Instant::now()));
+                let now = Instant::now();
+                assert!(!rt.advance_desktop_task(now));
+                decide(&peer, b'P', b'W');
+                if !remote {
+                    rt.set_description(app, Some("Actions 43 back\nNews Article".into()));
+                }
+                let later = now + Duration::from_secs(2);
+                assert!(!rt.advance_desktop_task(later));
+                decide(&peer, if remote { b'P' } else { b'N' }, b'L');
+                assert!(rt.advance_desktop_task(later));
             }
-            let (_, ctx) = take(&mut rt);
+            let (next, ctx) = take(&mut rt);
+            assert!(ctx.contains(if change {
+                "Result skipped"
+            } else if remote {
+                "Result unverified"
+            } else {
+                "Result updated"
+            }));
             assert!(ctx.contains(if change {
                 "view changed"
             } else {
                 "Opened selection"
             }));
+            if remote && !change {
+                let mut id = next;
+                for revision in ["042", "+42", "42"] {
+                    let action = format!("MORE APP 1 {revision} open |");
+                    let _peer = deferred(&mut rt, id, action.as_bytes());
+                    assert!(!events
+                        .try_iter()
+                        .any(|e| matches!(e, KeyboardDelivery::Search { opcode: 2, .. })));
+                    let (next, ctx) = take(&mut rt);
+                    assert!(ctx.contains("Result skipped") && ctx.contains("Action repeated"));
+                    id = next;
+                }
+            }
             if remote {
                 assert_eq!(
                     frames.lock().unwrap().last(),
@@ -13501,7 +13568,14 @@ mod tests {
                     rt.screenshot(Backspace).unwrap();
                 }
                 1 => {
+                    let (server, mut receipt) = std::os::unix::net::UnixStream::pair().unwrap();
+                    rt.prompt_mut().unwrap().receipt = Some(([b'a'; 32], server));
                     rt.screenshot(Tab).unwrap();
+                    let mut record = [0; 1057];
+                    std::io::Read::read_exact(&mut receipt, &mut record).unwrap();
+                    assert_eq!(record[0], 1);
+                    assert_eq!(record[33], b'x');
+                    assert!(record[545..].starts_with(b"Task interrupted"));
                 }
                 2 => {
                     rt.screenshot(PointerPress).unwrap();

@@ -885,8 +885,10 @@ x, y, width and height), a `Round N/limit` line and a `Result STATUS BYTES`
 line. Exactly BYTES bytes of untrusted result text precede any window
 data. STATUS is ok for observation, done for dispatch, moved, changed,
 unchanged or unknown for target verification, skipped for failed
-dispatch, replied or timeout for native queries and summary for a
-terminal watch. The broker assembles the running task context.
+dispatch, replied or timeout for queries, updated or unverified for
+native replies and summary for a terminal watch. Updated means the
+same tile advertised another revision. It does not confirm the
+requested effect. The broker assembles the running task context.
 Without an observation omit choices and window data. Only a completed
 successful tool call for a live request can act. Accept
 `FOCUS N`, `UP N`, `DOWN N`, `POINT N X Y` or `CLICK N X Y` with N a
@@ -933,7 +935,9 @@ For native actions relay the eligible description's first line when it
 advertises `Actions REVISION NAMES`. Include the window number in the
 list and retain the revision alongside the tile. APP N REVISION NAME
 and a space followed by up to 240 printable ASCII bytes and a trailing
-vertical bar request one action. Recheck the seat, listed revision,
+vertical bar request one action. The revision is positive decimal
+without a sign or leading zeros. A refused queue insertion leaves
+the action available for a new request. Recheck the seat, listed revision,
 live tile and current advertisement. Strip the final delimiter and send
 event 2 on td_visible_text_v1 with the serial and the revision, name
 and argument as one string. Use the search reply path. Both local and
@@ -1038,7 +1042,14 @@ sample. Drop the channel on cancellation, disconnect or invalid reply.
 
 * For D (action) or R (awaiting redraw), send elapsed milliseconds
   as u32. C continues without pixels. For Q (query complete or
-  expired), send no data. L continues with window numbers.
+  expired), send no data. After a native action reply, report N for a
+  new revision of the same tile or X for a lost target, both empty.
+  While awaiting an updated view, P carries u32 milliseconds since
+  the reply. L continues with window numbers. Report an unverified
+  receipt if the target was lost or the broker stopped waiting for
+  a new revision. Refuse a duplicate native action on the same
+  surface generation and revision during a task, including after
+  the window list changes.
 * T carries the watched terminal's eligible UTF-8 text or zero bytes
   if absent. S requests the text-only summary.
 * V (recording) and H (held clip) carry the current clip's waveform
@@ -1098,7 +1109,8 @@ proposed ID so td-agent can match activity to the turn. Keep one subscriber for 
 rounds. On completion write a flags byte (bit 0 creates a log, bit 1
 marks a successful answer), the established or proposed ID and two
 512-byte zero-padded fields for question and answer. Drop the socket on
-cancellation. Captions alone have no subscriber.
+discard or Escape. Pausing an active task with Tab sends an interrupted
+status if subscribed. Captions alone have no subscriber.
 
 Opcode 13 resumes a saved conversation from the full td-agent window.
 Any process with the primary human's authority can submit a desktop

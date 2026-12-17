@@ -971,7 +971,7 @@ The broker subscribes to the compositor's final result on wake.
 The compositor keeps a single conversation ID across submissions and
 tool rounds until the session ends. On the first result the broker
 creates a desktop log and lists it without switching the active window.
-Closing or canceling before the result drops the subscription.
+Closing or discarding before the result drops the subscription.
 The subscription binds the first serial and conversation ID. While
 that row is open, show the latest requested tool in the window.
 Store the tool name with an empty argument object and a short status
@@ -1102,7 +1102,9 @@ through the same desktop tools and Firefox gestures. No program
 arguments, terminal commands or session data are replayed.
 
 While waiting, Backspace or a mouse press cancels the action and
-keeps the request for editing. Tab cancels and pauses. Escape ends the
+keeps the request for editing. Tab stops the task and pauses. If the
+broker is subscribed, the interrupted turn and activity remain in the
+log as a status, outside the successful exchanges. Escape ends the
 session. Apps already started can still open. A task ends after 48 model requests
 or 20 minutes by default. Set top-level `desktop_rounds` (2–96)
 and `desktop_timeout` (30–3600 seconds) to adjust these bounds.
@@ -1200,8 +1202,13 @@ Actions line names a window number, a frame revision and the operations
 currently offered by that app. Replace the catalog each round. Window
 text, history, skills and tool results cannot add actions. Bind a call
 to the revision from the list and validate the action and arguments.
-After a receipt allow 350 ms for repaint before requesting an updated
-list. A receipt records a request. Verify the result in the app.
+For a valid request missing from the catalog, use up to one additional
+round per task to list the windows again. Tell the model the action was
+skipped. Never replay it automatically. After a native receipt, wait for
+a different frame revision of the same tile, for up to two seconds.
+Relist immediately when the revision changes or the target disappears.
+Mark missing or unchanged views unverified. Even a new frame requires
+checking the app to verify the effect.
 
 Use `read_window` for visible text, `app_navigate` for selection, opening,
 going back or opening an original article link, and `app_search` for

@@ -394,7 +394,11 @@ pub(crate) fn native_offer(text: &str) -> Option<(u64, &str)> {
     .then_some((revision, names))
 }
 
-pub(crate) fn native_request<'a>(op: &'a [u8], choices: &Choices, live: &str) -> Option<&'a str> {
+pub(crate) fn native_request<'a>(
+    op: &'a [u8],
+    choices: &Choices,
+    live: &str,
+) -> Option<(u64, &'a str)> {
     let [digit @ b'1'..=b'8', b' ', arg @ ..] = op.strip_prefix(b"APP ")? else {
         return None;
     };
@@ -403,13 +407,14 @@ pub(crate) fn native_request<'a>(op: &'a [u8], choices: &Choices, live: &str) ->
     let (rev, rest) = payload.split_once(' ')?;
     let (name, value) = rest.split_once(' ')?;
     let (current, actions) = native_offer(live)?;
-    (rev.parse::<u64>().ok()? == current
+    (matches!(rev.as_bytes().first(), Some(b'1'..=b'9'))
+        && rev.parse::<u64>().ok()? == current
         && *choices.revisions.get(slot)? == current
         && actions.split(' ').any(|a| a == name)
         && payload.len() <= 288
         && value.len() <= 240
         && value.bytes().all(|b| (32..=126).contains(&b)))
-    .then_some(payload)
+    .then_some((current, payload))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -470,6 +475,7 @@ pub(crate) struct Task {
     pub observed: bool,
     pub listed: bool,
     pub query: Option<(PromptTile, u64)>,
+    pub native: Option<(PromptTile, u64)>,
     pub monitor: Option<PromptTile>,
     pub summarizing: bool,
     pub terminal_read: Option<TerminalRead>,
@@ -499,6 +505,7 @@ impl Task {
             observed: false,
             listed: false,
             query: None,
+            native: None,
             monitor: None,
             summarizing: false,
             terminal_read: None,
@@ -542,14 +549,41 @@ impl Task {
         if self.terminal_read.take() != Some(current) {
             return false;
         }
+        self.accept_input(
+            admission,
+            current.tile,
+            &[
+                b"terminal input",
+                &current.digest,
+                keys.0.as_bytes(),
+                keys.1.as_bytes(),
+            ],
+        )
+    }
+
+    pub fn accept_native(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+        tile: PromptTile,
+        payload: &str,
+    ) -> bool {
+        // The validated payload starts with the app's frame revision.
+        self.accept_input(admission, tile, &[b"native action", payload.as_bytes()])
+    }
+
+    fn accept_input(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+        tile: PromptTile,
+        parts: &[&[u8]],
+    ) -> bool {
         let mut hash = crate::sha256::Sha256::new();
-        hash.update(b"terminal input");
-        hash.update(&current.tile.surface.generation.to_be_bytes());
-        hash.update(&current.tile.surface.key.client.to_be_bytes());
-        hash.update(&current.tile.surface.key.object.to_be_bytes());
-        hash.update(&current.digest);
-        hash.update(keys.0.as_bytes());
-        hash.update(keys.1.as_bytes());
+        hash.update(&tile.surface.generation.to_be_bytes());
+        hash.update(&tile.surface.key.client.to_be_bytes());
+        hash.update(&tile.surface.key.object.to_be_bytes());
+        for part in parts {
+            hash.update(part);
+        }
         let signature = hash.finalize();
         !self.seen.contains(&signature)
             && crate::allocation::push_in(admission, &mut self.seen, signature).is_ok()

@@ -443,19 +443,37 @@ impl Runtime {
                 Ok(false)
             } else {
                 let query = task.query.is_some() || task.feedback == "replied";
-                let event = if query {
+                let native = task.native.filter(|_| task.query.is_none());
+                let redrawing = task.watch.is_some() && !task.redrawn;
+                let event = if let Some((tile, before)) = native {
+                    if !self.prompt_tiles().any(|t| t == tile) {
+                        b'X'
+                    } else {
+                        match self
+                            .native_text(tile)
+                            .and_then(crate::screenshot::native_offer)
+                        {
+                            Some((after, _)) if before != after => b'N',
+                            _ => b'P',
+                        }
+                    }
+                } else if query {
                     b'Q'
-                } else if task.watch.is_some() && !task.redrawn {
+                } else if redrawing {
                     b'R'
                 } else {
                     b'D'
                 };
                 let elapsed = (now.duration_since(at).as_millis() as u32).to_be_bytes();
-                let data = if query { &[][..] } else { elapsed.as_slice() };
+                let data = if query && event != b'P' {
+                    &[][..]
+                } else {
+                    elapsed.as_slice()
+                };
                 match link.sample(now, event, data) {
                     Ok(None) => Ok(false),
-                    Ok(Some(b'C')) if !query => self.continue_action(workspace, false),
-                    Ok(Some(b'L')) if query => self.continue_action(workspace, true),
+                    Ok(Some(b'C')) if !query => self.continue_action(workspace, false, event),
+                    Ok(Some(b'L')) if query => self.continue_action(workspace, true, event),
                     _ => Err(()),
                 }
             }
@@ -480,7 +498,7 @@ impl Runtime {
         }
     }
 
-    fn continue_action(&mut self, workspace: u8, list: bool) -> Result<bool, ()> {
+    fn continue_action(&mut self, workspace: u8, list: bool, event: u8) -> Result<bool, ()> {
         if !self.agent_scene_available()
             || !self.desktop_action_idle()
             || workspace != self.scene.layout().active_workspace()
@@ -506,8 +524,13 @@ impl Runtime {
         let task = p.task.as_mut().ok_or(())?;
         task.ready = None;
         task.watch = None;
+        task.native = None;
         if task.query.take().is_some() {
             task.feedback = "timeout";
+        } else if event == b'P' || event == b'X' {
+            task.feedback = "unverified";
+        } else if event == b'N' {
+            task.feedback = "updated";
         } else if let Some(value) = feedback {
             task.feedback = value;
         }
@@ -1358,18 +1381,31 @@ impl Runtime {
             } else {
                 0
             };
+            let mut revision = None;
             let query = if native {
                 let call = self
                     .native_text(tile)
                     .and_then(|live| crate::screenshot::native_request(op, &choices, live))
-                    .filter(|_| self.desktop_action_idle());
-                let Some(payload) = call else {
+                    .filter(|_| self.desktop_action_idle())
+                    .filter(|(_, payload)| {
+                        self.desktop
+                            .prompt
+                            .as_mut()
+                            .or(self.scene.screenshot.prompt.as_mut())
+                            .and_then(|p| p.task.as_mut())
+                            .is_some_and(|t| t.accept_native(&self.admission, tile, payload))
+                    });
+                let Some((before, payload)) = call else {
+                    if let Some(task) = self.prompt_mut().and_then(|p| p.task.as_mut()) {
+                        task.feedback = "skipped";
+                    }
                     self.keep_window_result(
                         tile,
-                        "Action unavailable or view changed. Inspect again.",
+                        "Action repeated, unavailable or view changed. Inspect again.",
                     )?;
                     return self.request_view(false, None, true);
                 };
+                revision = Some((tile, before));
                 Some(
                     crate::allocation::string_in(&self.admission, payload)
                         .map_err(|_| String::new())?,
@@ -1426,10 +1462,19 @@ impl Runtime {
                 if self.send_reader_event(tile.surface.key.client, opcode, query) {
                     if let Some(task) = self.prompt_mut().and_then(|p| p.task.as_mut()) {
                         task.query = Some((tile, serial));
+                        task.native = revision;
                         task.ready =
                             Some((Instant::now() + Duration::from_secs(8), choices.workspace));
                     }
                     return Ok(());
+                }
+                if let Some(task) = self.prompt_mut().and_then(|p| p.task.as_mut()) {
+                    if native || keys.is_some() {
+                        // No event was queued. Release just this input's signature.
+                        task.skipped();
+                    } else {
+                        task.feedback = "skipped";
+                    }
                 }
                 self.keep_window_result(
                     tile,
@@ -1490,6 +1535,9 @@ impl Runtime {
             };
             self.keep_result(&label, body)?;
         } else {
+            if let Some(task) = self.prompt_mut().and_then(|p| p.task.as_mut()) {
+                task.feedback = "skipped";
+            }
             self.keep_result("Unavailable", &text)?;
         }
         self.request_view(false, None, true)
