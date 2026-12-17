@@ -1222,7 +1222,11 @@ visit keeps nothing new and shows nothing. The back and forward steps
 of §8 are the window's, in memory, and are not this history.
 
 **Session restoration.** The browser menu's Restore on launch opts
-in to saving ordinary HTTP and HTTPS addresses on a clean exit. The
+in to saving ordinary HTTP and HTTPS addresses. Every five seconds
+at a window poll and on a clean exit, compare the eligible tabs with
+the saved list. Commit a changed list in one transaction. If the
+process ends unexpectedly the next launch uses the last committed
+list, so edits since that checkpoint can be lost. The
 profile's `session` table holds at most 33 rows and 68 KiB. The
 `on` row with value `1` enables the feature. A tab's key holds its
 position and flags for pin, active, cross-site and public-only

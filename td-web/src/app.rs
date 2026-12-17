@@ -1045,6 +1045,7 @@ pub struct App {
     switcher: Option<tab_tools::Switcher>,
     switcher_paste: bool,
     resume_failed: bool,
+    checkpoint_at: u64,
     menu_key: bool,
     typed: Option<td_alloc::BudgetString>,
     /// The folder row's text, and the bookmark it files (DESIGN.md §6,
@@ -1574,6 +1575,7 @@ impl App {
             switcher: None,
             switcher_paste: false,
             resume_failed: false,
+            checkpoint_at: 0,
             menu_key: false,
             typed: None,
             folders: entry(bookmarks::MAX_FOLDER)?,
@@ -7142,6 +7144,7 @@ impl Handler for App {
         self.take_links();
         self.settle_pick();
         self.settle_import();
+        self.checkpoint(self.clock.now());
         self.schedule_timer();
         let slow = self.warn_script();
         self.redraw |= self.slow != slow;

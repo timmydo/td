@@ -1,5 +1,5 @@
 //! The per-profile, opt-in session. Only GET addresses, their first-hop
-//! cookie context and tab positions cross a normal restart.
+//! cookie context and tab positions cross a restart.
 use super::*;
 
 const ON: &[u8] = b"on";
@@ -49,7 +49,7 @@ impl App {
             self.resume_failed = false;
             write.put(&profile::SESSION, ON, YES);
             match write.commit() {
-                Ok(()) => "open pages will be saved on exit and restored on launch",
+                Ok(()) => "open pages will be saved periodically and restored on launch",
                 Err(_) => "could not turn on tab restoration",
             }
         };
@@ -85,14 +85,7 @@ impl App {
         ))
     }
 
-    pub(super) fn save_tabs(&self) -> Result<(), Unkept> {
-        if self.resume_failed || !self.restores_tabs() {
-            return Ok(());
-        }
-        let profile = self.profile.as_ref().map_err(|e| *e)?;
-        let mut write = profile.writing();
-        write.clear(&profile::SESSION);
-        write.put(&profile::SESSION, ON, YES);
+    fn session_rows(&self, mut emit: impl FnMut(&[u8], &[u8])) {
         for (at, tab) in self.tabs.iter().enumerate() {
             let address = match tab {
                 Some(tab) => tab.here.as_ref().and_then(entry_to_save),
@@ -127,8 +120,39 @@ impl App {
             ) else {
                 continue;
             };
-            write.put(&profile::SESSION, &[at as u8, flags], text.as_bytes());
+            emit(&[at as u8, flags], text.as_bytes());
         }
+    }
+
+    pub(super) fn checkpoint(&mut self, now: u64) {
+        if now.saturating_sub(self.checkpoint_at) < 5000 {
+            return;
+        }
+        self.checkpoint_at = now;
+        if self.save_tabs().is_err() && !self.prompted() && self.message.is_none() {
+            self.message = Some(Cow::Borrowed("could not update saved tabs, will retry"));
+            self.redraw = true;
+        }
+    }
+
+    pub(super) fn save_tabs(&self) -> Result<(), Unkept> {
+        if self.resume_failed || !self.restores_tabs() {
+            return Ok(());
+        }
+        let profile = self.profile.as_ref().map_err(|e| *e)?;
+        let unchanged = profile.scan(&profile::SESSION, |rows| {
+            let mut saved = rows.filter(|(key, _)| *key != ON);
+            let mut same = true;
+            self.session_rows(|key, text| same &= saved.next() == Some((key, text)));
+            same && saved.next().is_none()
+        });
+        if unchanged {
+            return Ok(());
+        }
+        let mut write = profile.writing();
+        write.clear(&profile::SESSION);
+        write.put(&profile::SESSION, ON, YES);
+        self.session_rows(|key, text| write.put(&profile::SESSION, key, text));
         if !write.fit(&profile::SESSION, |_| ()) {
             return Err(Unkept::TooLarge);
         }

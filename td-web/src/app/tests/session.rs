@@ -339,3 +339,35 @@ fn enabling_restoration_keeps_the_menu_accessible_at_23_columns() {
         a.toggle_restore();
     }
 }
+
+#[test]
+fn an_interrupted_session_recovers_the_last_checkpoint_only_if_enabled() {
+    let dir = td_fs::TempDir::new("td-web-checkpoint").unwrap();
+    {
+        let mut app = app_with_profile(Arc::new(site()), &dir);
+        typed(&mut app, "example.org/");
+        app.clock.fixed = Some(6000);
+        app.poll(0);
+    }
+    {
+        let mut app = app_with_profile(Arc::new(site()), &dir);
+        app.resume_tabs(false);
+        assert!(app.loading.is_none());
+        app.clock.fixed = Some(0);
+        app.toggle_restore();
+        app.poll(u64::MAX);
+        typed(&mut app, "example.org/b");
+        app.clock.fixed = Some(6000);
+        app.poll(0);
+        typed(&mut app, "example.org/");
+        app.poll(u64::MAX);
+        key(&mut app, "C-S-p");
+        typed(&mut app, "example.org/secret");
+        app.clock.fixed = Some(20000);
+        app.poll(0);
+    }
+    let mut app = app_with_profile(Arc::new(site()), &dir);
+    app.resume_tabs(false);
+    settle(&mut app);
+    assert_eq!(app.address.text(), "https://example.org/b");
+}
