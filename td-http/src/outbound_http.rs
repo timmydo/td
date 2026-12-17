@@ -16,18 +16,8 @@ use td_transport::{
 };
 
 const MAX_HEAD: usize = 16384;
-pub const MAX_BODY: usize = 64 * 1024 * 1024;
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error {
-    Invalid,
-    Capacity,
-    Crypto,
-    Protocol,
-    Transport,
-    Deadline,
-    Sink,
-    Status(u16),
-}
+use crate::outgoing::{validate, Validated};
+pub use crate::outgoing::{Error, Request, MAX_BODY};
 pub struct Response {
     pub status: u16,
     pub nonce: Option<String>,
@@ -35,15 +25,6 @@ pub struct Response {
     pub retry_after: Option<String>,
     pub content_type: Option<String>,
     pub bytes: usize,
-}
-pub struct Request<'a> {
-    pub method: &'a str,
-    pub url: &'a str,
-    pub body: &'a [u8],
-    pub content_type: &'a str,
-    pub accept: &'a str,
-    pub authorization: Option<&'a str>,
-    pub body_limit: usize,
 }
 pub struct Client<'a> {
     pub executable: &'a Path,
@@ -57,9 +38,6 @@ fn pause(deadline: Instant) -> Result<(), Error> {
     }
     std::thread::sleep(Duration::from_millis(1));
     Ok(())
-}
-fn header(value: &str, maximum: usize) -> bool {
-    !value.is_empty() && value.len() <= maximum && value.bytes().all(|b| (32..127).contains(&b))
 }
 impl Client<'_> {
     pub fn exchange(
@@ -84,13 +62,12 @@ impl Client<'_> {
         expected_status: Option<u16>,
         mut sink: impl FnMut(&[u8]) -> Result<(), Error>,
     ) -> Result<Response, Error> {
-        let uri = validate(self.origin, &request)?;
+        let checked = validate(self.origin, request)?;
         let deadline = self.deadline.min(Instant::now() + Duration::from_secs(60));
-        let mut transport = connect(self, uri, deadline)?;
+        let mut transport = connect(self, checked.uri(), deadline)?;
         exchange_on(
             &mut transport,
-            uri,
-            request,
+            checked,
             deadline,
             false,
             expected_status,
@@ -105,26 +82,6 @@ type Connection = TlsIo<TcpTransport, Box<[u8; TLS_WIRE_BYTES]>>;
 mod reuse;
 pub use reuse::ReusableClient;
 
-fn validate<'a>(origin: &str, request: &Request<'a>) -> Result<HttpsUri<'a>, Error> {
-    if !matches!(request.method, "GET" | "HEAD" | "POST")
-        || request.body.len() > 1024 * 1024
-        || (request.method != "POST" && !request.body.is_empty())
-        || request.body_limit > MAX_BODY
-        || !header(request.content_type, 128)
-        || !header(request.accept, 256)
-        || request
-            .authorization
-            .is_some_and(|value| !header(value, 4096))
-    {
-        return Err(Error::Invalid);
-    }
-    let origin = HttpsUri::parse(origin).map_err(|_| Error::Invalid)?;
-    let uri = HttpsUri::parse(request.url).map_err(|_| Error::Invalid)?;
-    if !origin.same_origin(uri) {
-        return Err(Error::Invalid);
-    }
-    Ok(uri)
-}
 fn connect(client: &Client<'_>, uri: HttpsUri<'_>, deadline: Instant) -> Result<Connection, Error> {
     let addresses = td_transport::resolver::resolve_host(
         client.executable,
@@ -195,36 +152,16 @@ fn connected(
 }
 fn exchange_on(
     transport: &mut Connection,
-    uri: HttpsUri<'_>,
-    request: Request<'_>,
+    checked: Validated<'_>,
     deadline: Instant,
     keep_alive: bool,
     expected_status: Option<u16>,
     sink: &mut impl FnMut(&[u8]) -> Result<(), Error>,
 ) -> Result<(Response, bool), Error> {
-    let mut target_bytes = [0; 4097];
-    let target = uri
-        .write_request_target(&mut target_bytes)
-        .map_err(|_| Error::Invalid)?;
-    let host = if uri.port() == 443 {
-        uri.host().to_owned()
-    } else {
-        format!("{}:{}", uri.host(), uri.port())
-    };
+    let mut storage = [0; MAX_HEAD];
+    let head = checked.write_head(keep_alive, &mut storage)?;
+    let request = checked.request();
     let method = request.method;
-    let connection = if keep_alive { "keep-alive" } else { "close" };
-    let mut head = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: td-http\r\nAccept: {}\r\nAccept-Encoding: identity\r\nConnection: {connection}\r\n", request.accept);
-    if let Some(auth) = request.authorization {
-        head.push_str(&format!("Authorization: {auth}\r\n"));
-    }
-    if method == "POST" {
-        head.push_str(&format!(
-            "Content-Type: {}\r\nContent-Length: {}\r\n",
-            request.content_type,
-            request.body.len()
-        ));
-    }
-    head.push_str("\r\n");
     for mut part in [head.as_bytes(), request.body] {
         while !part.is_empty() {
             pause_check(deadline)?;

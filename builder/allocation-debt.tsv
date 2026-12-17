@@ -1921,10 +1921,9 @@ td-http/src/http_request_tests.rs	allocation-macro	16
 td-http/src/http_request_tests.rs	heap-owner	2
 td-http/src/http_request_tests.rs	unchecked-growth-or-clone	6
 td-http/src/outbound_http.rs	allocating-constructor	1
-td-http/src/outbound_http.rs	allocating-conversion	2
-td-http/src/outbound_http.rs	allocation-macro	4
+td-http/src/outbound_http.rs	allocating-conversion	1
 td-http/src/outbound_http.rs	heap-owner	5
-td-http/src/outbound_http.rs	unchecked-growth-or-clone	5
+td-http/src/outbound_http.rs	unchecked-growth-or-clone	2
 td-https/src/tls.rs	heap-owner	4
 td-image-transfer/src/erofs.rs	unchecked-growth-or-clone	8
 td-image-transfer/src/main.rs	allocating-conversion	9

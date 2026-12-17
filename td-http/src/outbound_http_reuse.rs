@@ -46,7 +46,7 @@ impl<'a> ReusableClient<'a> {
         mut sink: impl FnMut(&[u8]) -> Result<(), Error>,
     ) -> Result<Response, Error> {
         let retained = self.retained.take();
-        let uri = validate(self.client.origin, &request)?;
+        let checked = validate(self.client.origin, request)?;
         pause_check(self.client.deadline)?;
         let now = Instant::now();
         let retained = retained
@@ -63,7 +63,7 @@ impl<'a> ReusableClient<'a> {
             _ => {
                 let deadline = self.client.deadline.min(now + Duration::from_secs(60));
                 Retained {
-                    transport: connect(&self.client, uri, deadline)?,
+                    transport: connect(&self.client, checked.uri(), deadline)?,
                     deadline,
                     completed: now,
                     requests: 0,
@@ -72,8 +72,7 @@ impl<'a> ReusableClient<'a> {
         };
         let (response, reusable) = exchange_on(
             &mut connection.transport,
-            uri,
-            request,
+            checked,
             connection.deadline,
             true,
             Some(200),

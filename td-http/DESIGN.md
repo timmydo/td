@@ -32,6 +32,9 @@ certificate names up to 253 bytes. Preserve URL spelling when signing.
 Compare origins by DNS case folding and effective port. Supply a slash
 for an empty path and preserve the query and escapes verbatim.
 
+The model validates outbound requests before connection and renders each
+request head into caller storage. A short buffer fails before transmission.
+
 The caller supplies the trusted origin, trust store, absolute deadline,
 resolver helper executable and response sink. The helper must implement
 [the transport resolver protocol](../td-transport/DESIGN.md).

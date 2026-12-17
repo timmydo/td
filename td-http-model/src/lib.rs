@@ -9,6 +9,9 @@ pub mod request;
 #[path = "../../td-http/src/config/values.rs"]
 pub mod values;
 
+#[path = "../../td-http/src/outgoing.rs"]
+pub mod outgoing;
+
 #[cfg(test)]
 mod tests {
     use super::request::{decode_component, Error};
