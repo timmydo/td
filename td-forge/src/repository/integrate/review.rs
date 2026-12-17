@@ -426,10 +426,42 @@ fn check_info(
     Ok(())
 }
 
+fn handoff(
+    page: &mut Page<'_, impl Reservations>,
+    builder: &str,
+    session: &str,
+    token: &[u8; 32],
+    delivery: Option<u64>,
+) -> Result<(), Failure> {
+    // Only validated operator labels enter the selectable command text.
+    check_name(builder)?;
+    check_name(session)?;
+    if session.len() > 32 {
+        return Err(invalid().into());
+    }
+    page.text(r#"<section class="handoff" id="handoff"><h2>Resume task</h2>
+        <p>Check the builder alias and session against the assignment. Use your operator login.</p>"#)?;
+    page.markup(format_args!(
+        "<pre><code>ssh -t {builder} td-mux attach {session}</code></pre>"
+    ))?;
+    page.text("<p>At a shell prompt inside the assigned workspace, use the original submission key. Adjust the example alias <code>agent</code> and project <code>td.git</code> for your setup.</p>")?;
+    match delivery {
+        Some(n) => page.markup(format_args!(
+            "<pre><code>ssh agent resume td.git {n} {}</code></pre><p>Read the assignment and this delivery together. Verify the submitted tip before editing.</p>",
+            Id::Sha256(*token)
+        ))?,
+        None => page.text("<pre><code>ssh agent task td.git</code></pre><p>No comments have been sent for this ticket.</p>")?,
+    }
+    page.text("<small>Press Ctrl-] then d to detach. The forge cannot see session status.</small></section>")?;
+    Ok(())
+}
+
 fn task(
     db: &mut Db<'_>,
     page: &mut Page<'_, impl Reservations>,
     revision: u64,
+    token: &[u8; 32],
+    delivery: Option<u64>,
 ) -> Result<bool, Failure> {
     let mut active = false;
     let epoch = db.ready.store_epoch;
@@ -458,6 +490,11 @@ fn task(
             page.text("</dl><p>")?;
             page.review_text(text(&row, 6)?.as_bytes(), true)?;
             page.text("</p></details>")?;
+            if active {
+                handoff(page, text(&row, 3)?, text(&row, 5)?, token, delivery)?;
+            } else {
+                page.text("<p>The original task grant is inactive.</p>")?;
+            }
             Ok(())
         },
     )?;
@@ -489,8 +526,8 @@ fn detail(
                     return Err(refs::Error::Stale.into());
                 }
                 let policy = policy(db)?.ok_or_else(invalid)?;
-                let active = task(db, &mut notes, revision)?;
-                let count = feedback::list(db, &mut notes, token, true)?;
+                let (count, sent) = feedback::list(db, &mut notes, token, true)?;
+                let active = task(db, &mut notes, revision, token, sent)?;
                 if active {
                     drafts = Some(count);
                 } else if count > 0 {
@@ -543,6 +580,9 @@ fn detail(
         Id::Sha256(*token)
     ))?;
     history::link(page, Id::Sha256(*token))?;
+    if drafts.is_some() {
+        page.text(r##"<p><a href="#handoff">Resume task</a></p>"##)?;
+    }
     if choice.is_some() {
         diff::render(page, &ticket, selected, Id::Sha256(*token), choice, drafts)?;
         return Ok(page.add(&notes.body)?);

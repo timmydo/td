@@ -152,8 +152,8 @@ fn render(
         Ok(())
     })?;
     related(db, page, token, false)?;
-    task(db, page, revision)?;
-    feedback::list(db, page, token, false)?;
+    let (_, sent) = feedback::list(db, page, token, false)?;
+    task(db, page, revision, token, sent)?;
     let checks = Checks::read(db, revision, &context, token, split)?;
     let state = classify(db, token, current, &checks)?;
     if state == "landed" {

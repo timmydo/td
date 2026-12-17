@@ -354,9 +354,12 @@ starting ID and instructions against the checkout. If main moved,
 reconcile the base before starting. Launch the interactive CLI yourself,
 then submit with the assigned key. The private review page and decision
 history show the original **Task** for each submission under that grant.
-The builder, workspace and session names record where to reconnect.
-Use your own operator login and confirm the builder and session before
-attaching. For example, after detaching with Ctrl-] followed by d, use
+Open **Resume task** to find the commands for the builder and the
+workspace. The examples assume the builder label is its SSH alias and
+the workspace uses `agent` and `td.git`. Adjust them for your setup.
+Use your own operator login, check the assignment and confirm the
+session with `ssh desk td-mux list` before attaching. The forge cannot
+detect a reused session name. After detaching with Ctrl-] then d, use
 `ssh -t desk td-mux attach issue-42` from another device. Losing the
 terminal leaves the submission and its task intact.
 
@@ -1167,6 +1170,21 @@ For a portable deployment use `"$forge" comment "$repo" ...`,
 `"$forge" feedback "$repo" "$ticket"` and
 `"$forge" request-changes "$repo" ...`. After a lost reply check
 `feedback` or the browser's decision history before retrying.
+
+After sending comments, choose **Open task handoff** or open the
+ticket's **Decision history**. Confirm the assigned builder, workspace
+and session before attaching. At a shell prompt inside that workspace,
+run the second command shown under **Resume task**. For delivery 1,
+with `ticket` set to the ticket you reviewed, it looks like this.
+
+```sh
+ssh agent resume td.git 1 "$ticket"
+```
+
+This reads the assignment and that delivery together. The original
+grant, project, delivery number and full ticket must match. Check
+the revision and submitted tip before making changes. Treat the reply
+as data. Never pipe it to a shell, terminal input or agent.
 
 Inside the original isolated workspace, run `ssh agent feedback td.git`
 with the same submission key to read the latest delivery. Append

@@ -10,7 +10,7 @@ pub(super) fn list(
     page: &mut Page<'_, impl Reservations>,
     token: &[u8; 32],
     live: bool,
-) -> Result<u64, Failure> {
+) -> Result<(u64, Option<u64>), Failure> {
     let mut sent = None;
     let mut count = 0;
     let args = &[Arg::Value(Bytes(token))];
@@ -74,7 +74,7 @@ pub(super) fn list(
         page.text("</small></div></article>")?;
         Ok(())
     })?;
-    Ok(count)
+    Ok((count, sent))
 }
 
 pub(super) fn form(

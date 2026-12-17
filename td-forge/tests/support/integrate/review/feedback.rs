@@ -35,6 +35,8 @@ fn save(f: &Fixture, p: &Plan, previous: &str, ok: bool) {
 fn send_review_comments_to_own_grant_only() {
     let (mut f, _, pin, p) = setup("sha256");
     let key = format!("ticket={}", p.ticket);
+    let resume = format!("resume td.git 1 {}", p.ticket);
+    ssh::read(&f, &resume, false);
     let file = format!("{key}&step=0&file=1");
     let html = get(&mut request(&f, &file), 200);
     let add = form(&html, "comment");
@@ -70,8 +72,13 @@ fn send_review_comments_to_own_grant_only() {
     p.approve(&f, "1");
     let approved = get(&mut request(&f, &key), 200);
     assert_eq!(ssh::read(&f, "feedback td.git", true), "none\n");
+    assert!(approved.contains("ssh -t desk td-mux attach issue-42"));
+    assert!(approved.contains("ssh agent task td.git"));
+    assert!(!approved.contains("ssh agent resume"));
+    ssh::read(&f, &resume, false);
     let share = form(&approved, "share");
-    post(&f, &share, 200);
+    let receipt = post(&f, &share, 200);
+    assert!(receipt.contains(&format!("?history={}#handoff", p.ticket)));
     post(&f, &share, 409);
     f.reject(&p.land());
     f.db.restart();
@@ -88,6 +95,16 @@ fn send_review_comments_to_own_grant_only() {
         assert!(report.contains(value), "{report}");
     }
     assert_eq!(ssh::read(&f, "feedback td.git 1", true), report);
+    let task = ssh::read(&f, "task td.git", true);
+    assert_eq!(ssh::read(&f, &resume, true), format!("{task}{report}"));
+    for bad in [
+        format!("resume other 1 {}", p.ticket),
+        format!("resume td.git 2 {}", p.ticket),
+        format!("resume td.git 1 {EVIDENCE}"),
+        format!("{resume} extra"),
+    ] {
+        ssh::read(&f, &bad, false);
+    }
     for invalid in [
         "feedback wrong",
         "feedback td.git 0",
@@ -99,6 +116,8 @@ fn send_review_comments_to_own_grant_only() {
     }
     let history = get(&mut request(&f, &format!("history={}", p.ticket)), 200);
     assert!(history.contains("Old line needs a test") && history.contains("Sent to"));
+    assert!(history.contains(&format!("ssh agent {resume}")));
+    assert!(history.contains("ssh -t desk td-mux attach issue-42"));
     assert_eq!(
         f.run(&["review-audit", "repo", &p.ticket]),
         "3 changes alex\n"
@@ -109,6 +128,10 @@ fn send_review_comments_to_own_grant_only() {
         .contains("Old line needs a test"));
     f.run(&["set-agent", "repo", "alpha", "1", TOPIC, "write"]);
     ssh::read(&f, "feedback td.git", false);
+    ssh::read(&f, &resume, false);
+    let inactive = get(&mut request(&f, &format!("history={}", p.ticket)), 200);
+    assert!(inactive.contains("inactive") && !inactive.contains("td-mux attach"));
+    assert!(!inactive.contains("ssh agent resume"));
     fs::write(
         f.scratch.join("grant"),
         f.run(&["agents", "repo"])
@@ -119,6 +142,7 @@ fn send_review_comments_to_own_grant_only() {
     .unwrap();
     assert_eq!(ssh::read(&f, "feedback td.git", true), "none\n");
     ssh::read(&f, "feedback td.git 1", false);
+    ssh::read(&f, &resume, false);
 }
 
 #[test]
@@ -144,6 +168,11 @@ fn comment_cli_withdrawal_and_displaced_grant() {
     assert!(send_all(&p2, "1"));
     assert!(ssh::read(&f, "feedback td.git", true).contains(&p2.ticket));
     assert!(ssh::read(&f, "feedback td.git 1", true).contains(&p.ticket));
+    let resume = format!("resume td.git 1 {}", p.ticket);
+    let exact = ssh::read(&f, &resume, true);
+    assert!(exact.contains(&p.ticket) && !exact.contains(&p2.ticket));
+    ssh::read(&f, &format!("resume td.git 1 {}", p2.ticket), false);
+    ssh::read(&f, &format!("resume td.git 2 {}", p.ticket), false);
     f.run(&["mark-review", "repo", TOPIC, &pin, "3", "pending"]);
     let p3 = prepare(&f, &pin, &base, &p.tip, "2");
     save(&f, &p3, "0", true);
@@ -194,6 +223,10 @@ fn reject_bad_requests_before_opening_database() {
         Some("feedback td.git 0"),
         Some("feedback nope"),
         Some("feedback td.git 1 2"),
+        Some("resume td.git"),
+        Some("resume td.git 1"),
+        Some("resume td.git 01 invalid"),
+        Some("resume td.git 1 bad"),
     ] {
         let mut cmd = Command::new(SERVER);
         cmd.env_remove("TD_FORGE_RUN");

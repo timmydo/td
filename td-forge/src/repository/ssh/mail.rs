@@ -62,6 +62,7 @@ pub(super) fn read(
     actor: &str,
     version: u64,
     delivery: Option<u64>,
+    expected_ticket: Option<[u8; 32]>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
     let mut ticket = None;
@@ -76,6 +77,9 @@ pub(super) fn read(
             return Err(Failure::AccessDenied);
         }
         let key = bytes::<32>(&row, 0)?;
+        if expected_ticket.is_some_and(|expected| expected != key) {
+            return Err(Failure::AccessDenied);
+        }
         ticket = Some(key);
         writeln!(
             out,

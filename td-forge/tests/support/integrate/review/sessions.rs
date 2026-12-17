@@ -203,7 +203,16 @@ fn paired_line_comments_are_private_until_sent() {
     let release = form(&page, "share");
     visit(&fd, "", "", &release, HOST, 401);
     visit(&fd, "", &token, &release, "other.example", 403);
-    visit(&fd, "", &token, &release, HOST, 200);
+    let receipt = visit(&fd, "", &token, &release, HOST, 200);
+    assert!(receipt.contains(&format!("?history={}#handoff", plan.ticket)));
+    let history = format!("history={}", plan.ticket);
+    visit(&fd, &history, "", "", HOST, 401);
+    let handoff = visit(&fd, &history, &token, "", HOST, 200);
+    let read = format!("resume td.git 1 {}", plan.ticket);
+    assert!(handoff.contains(&format!("ssh agent {read}")));
+    assert!(handoff.contains("td-mux attach issue-42"));
+    let resumed = ssh::read(&f, &read, true);
+    assert!(resumed.contains("Correct the parser") && resumed.contains("Check the parser"));
     let reply = ssh::read(&f, "feedback td.git", true);
     assert!(reply.contains("Check the parser") && !reply.contains(USER));
 }

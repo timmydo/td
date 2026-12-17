@@ -285,7 +285,10 @@ pub(super) fn submit(
                 label(action)
             ))?;
             if drafts.is_some() {
-                page.text("<p>Comments are available to the original task.</p>")?;
+                page.markup(format_args!(
+                    r#"<p>Comments are available to the original task. <a href="?history={}#handoff">Open task handoff</a></p>"#,
+                    Id::Sha256(token)
+                ))?;
             }
             disposition(path, &token, Some(actor), action, &checks, drafts)
         }

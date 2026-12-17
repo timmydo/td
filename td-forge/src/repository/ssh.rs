@@ -339,6 +339,35 @@ fn parse_grant(grant: &str) -> Result<(u64, [u8; 16]), Failure> {
     Ok((version, epoch.to_be_bytes()))
 }
 
+enum TaskRead {
+    Assignment,
+    Feedback(Option<u64>),
+    Resume(u64, [u8; 32]),
+}
+
+fn task_request(original: &str, project: &str) -> Result<Option<TaskRead>, Failure> {
+    let mut parts = original.split(' ');
+    let Some(verb @ ("task" | "feedback" | "resume")) = parts.next() else {
+        return Ok(None);
+    };
+    if parts.next() != Some(project) {
+        return Err(Failure::Usage);
+    }
+    let request = match verb {
+        "task" => TaskRead::Assignment,
+        "feedback" => TaskRead::Feedback(parts.next().map(revision_number).transpose()?),
+        "resume" => TaskRead::Resume(
+            revision_number(parts.next().ok_or(Failure::Usage)?)?,
+            checks::digest(parts.next().ok_or(Failure::Usage)?)?,
+        ),
+        _ => return Err(Failure::Usage),
+    };
+    if parts.next().is_some() {
+        return Err(Failure::Usage);
+    }
+    Ok(Some(request))
+}
+
 fn serve(
     admission: &(impl Reservations + Sync),
     path: &Path,
@@ -355,30 +384,15 @@ fn serve(
         std::thread::sleep(std::time::Duration::from_secs(600));
         std::process::exit(1)
     })?;
-    let feedback = original.strip_prefix("feedback ");
-    if original.strip_prefix("task ") == Some(project) || feedback.is_some() {
+    if let Some(request) = task_request(&original, project)? {
         integrate::check_name(actor)?;
         integrate::check_name(project)?;
-        let delivery = if let Some(request) = feedback {
-            let mut words = request.split(' ');
-            if words.next() != Some(project) {
-                return Err(Failure::Usage);
-            }
-            let delivery = words.next().map(revision_number).transpose()?;
-            if words.next().is_some() {
-                return Err(Failure::Usage);
-            }
-            delivery
-        } else {
-            None
-        };
         // A slow reader must not pin a database snapshot.
         let mut reply = td_alloc::filled_vec(
             admission,
-            if feedback.is_some() {
-                96 << 10
-            } else {
-                2 << 10
+            match request {
+                TaskRead::Assignment => 2 << 10,
+                TaskRead::Feedback(_) | TaskRead::Resume(..) => 96 << 10,
             },
             0u8,
         )
@@ -392,10 +406,16 @@ fn serve(
             db.snapshot(|db| {
                 let (format, _) = current(db)?;
                 authorized(db, admission, actor, version, format)?;
-                if feedback.is_some() {
-                    return mail::read(db, actor, version, delivery, &mut dst);
+                if !matches!(request, TaskRead::Feedback(_)) {
+                    task::read(db, actor, version, &mut dst, Failure::AccessDenied)?;
                 }
-                task::read(db, actor, version, &mut dst, Failure::AccessDenied)
+                match request {
+                    TaskRead::Assignment => Ok(()),
+                    TaskRead::Feedback(n) => mail::read(db, actor, version, n, None, &mut dst),
+                    TaskRead::Resume(n, ticket) => {
+                        mail::read(db, actor, version, Some(n), Some(ticket), &mut dst)
+                    }
+                }
             })
         })?;
         let left = dst.len();

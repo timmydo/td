@@ -2172,6 +2172,16 @@ interpret it as a command or write it to a terminal's input queue.
 No pull acknowledges a delivery. No public page, check report or
 advisory request receives comments.
 
+The forced agent request `resume PROJECT N TICKET` reads the task
+and one exact feedback delivery together. Require the assigned project,
+current grant, positive delivery number and full 64-hex-digit ticket.
+Select only by the authorized name, grant version and delivery. Check
+the returned ticket before releasing any bytes. Return the `task`
+response followed immediately by the `feedback` response. Build the
+whole reply in at most 96 KiB in the same authorized snapshot and
+release the snapshot before writing to SSH. An absent, unsent or
+mismatched delivery fails without disclosing the assignment.
+
 ### Private review triage
 
 `triage REPO CONTEXT` lists the inbox in name order with a single
@@ -2679,6 +2689,16 @@ the instruction line. Fail if unassigned. The private review and
 history join the submission revision to its recorded push and matching
 task. Revocation and restore leave that history intact. A new grant
 never inherits the old assignment. Publish none of this metadata.
+
+For an active grant, **Resume task** shows selectable command examples
+in the private review and decision history. Revalidate the operator's
+builder and session labels before displaying the attach command. The
+submission alias and project are examples for the td disk configuration.
+When the ticket has a delivery, offer its pinned `resume` request.
+Otherwise offer only the assignment read. After a grant change keep
+the original assignment visible and omit the commands. The share
+receipt links back to history so the read rechecks the current grant.
+No link runs a command, connects to the builder or verifies a session.
 
 The [td-mux workflow](../td-mux/DESIGN.md)
 uses a prepared workspace on a reachable builder. The desktop image
