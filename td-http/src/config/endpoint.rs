@@ -1,6 +1,6 @@
 //! HTTPS origin comparison preserves verbatim request targets.
 use super::values;
-use std::fmt;
+use core::fmt;
 pub const MAX_URI_BYTES: usize = 4096;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InvalidUri;

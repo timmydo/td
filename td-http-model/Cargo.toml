@@ -1,0 +1,23 @@
+[package]
+name = "td-http-model"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Bounded HTTP protocol decisions over caller storage"
+
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
