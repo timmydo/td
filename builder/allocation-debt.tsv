@@ -3990,8 +3990,7 @@ td-txt/src/sed.rs	unchecked-growth-or-clone	68
 td-txt/src/util.rs	allocating-constructor	2
 td-txt/src/util.rs	allocating-conversion	12
 td-txt/src/util.rs	allocation-macro	2
-td-txt/src/util.rs	direct-reservation	2
-td-txt/src/util.rs	unchecked-growth-or-clone	41
+td-txt/src/util.rs	unchecked-growth-or-clone	37
 td-ui/src/client.rs	allocating-conversion	1
 td-ui/src/control_worker.rs	allocating-conversion	1
 td-ui/src/sys.rs	unchecked-growth-or-clone	1

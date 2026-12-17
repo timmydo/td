@@ -693,29 +693,9 @@ impl<R: std::io::Read> Records<R> {
             }
             self.len = n;
             self.consumed = self.consumed.saturating_add(n as u64);
-            // The verdict as it stood BEFORE this read, which is what decides
-            // whether this read may be skipped: GNU sets `skip_nuls` in the loop
-            // body, after `fillbuf` has already delivered the buffer the verdict
-            // trips on, so that buffer is always kept and zapped and only later
-            // ones are dropped. Under `-z` there is no verdict to wait for.
-            let was_binary = self.binary;
-            if self.buf.get(..n).is_some_and(|s| s.contains(&0)) {
-                self.binary = true;
-            }
-            // From the buffer the verdict trips ON, not the one after it: GNU zaps
-            // the same buffer it decided from, and every later one whether or not
-            // that one holds a NUL of its own. A separator of 0 (`grep -z`) is why
-            // GNU reaches no verdict at all there, so there is nothing to zap.
-            let sep = self.sep;
-            let zapping = self.zap && self.binary && sep != 0;
-            // A record still OPEN is not a reason to keep the read. GNU discards
-            // it and keeps the carry, so an unterminated record joins across the
-            // gap to whatever follows -- a record the unskipped reading never
-            // had, and observably GNU's: `^foo.*bar$` selects it there.
-            if self.skip
-                && ((self.zap && was_binary && sep != 0) || sep == 0)
-                && self.buf.get(..n).is_some_and(|s| s.iter().all(|b| *b == 0))
-            {
+            if self.buf.get_mut(..n).is_some_and(|bytes| {
+                crate::selection::skip_fill(bytes, &mut self.binary, self.sep, self.zap, self.skip)
+            }) {
                 // One empty record per byte is what was dropped, and the count is
                 // owed to whoever numbers lines. With a record OPEN there are no
                 // records to owe -- the gap joins into it -- but GNU numbers past
@@ -731,11 +711,6 @@ impl<R: std::io::Read> Records<R> {
                     self.at = self.emitted;
                 }
                 continue;
-            }
-            if zapping {
-                if let Some(s) = self.buf.get_mut(..n) {
-                    s.iter_mut().filter(|b| **b == 0).for_each(|b| *b = sep);
-                }
             }
             return Ok(());
         }
@@ -760,8 +735,9 @@ impl<R: std::io::Read> Records<R> {
                 self.terminated = true;
                 if self.spilled {
                     let seg = self.buf.get(s..e).unwrap_or_default();
-                    self.spill.try_reserve(seg.len()).map_err(|_| oom())?;
-                    self.spill.extend_from_slice(seg);
+                    let a = crate::allocation::Alloc::UNLIMITED;
+                    crate::allocation::extend_from_slice_in(&a, &mut self.spill, seg)
+                        .map_err(|_| oom())?;
                 } else {
                     (self.start, self.end) = (s, e);
                 }
@@ -779,8 +755,9 @@ impl<R: std::io::Read> Records<R> {
             // carry is what makes a record able to cross a buffer at all.
             if self.pos < self.len {
                 let seg = self.buf.get(self.pos..self.len).unwrap_or_default();
-                self.spill.try_reserve(seg.len()).map_err(|_| oom())?;
-                self.spill.extend_from_slice(seg);
+                let a = crate::allocation::Alloc::UNLIMITED;
+                crate::allocation::extend_from_slice_in(&a, &mut self.spill, seg)
+                    .map_err(|_| oom())?;
                 self.spilled = true;
                 self.pos = self.len;
             }
@@ -1116,26 +1093,7 @@ impl Out {
     }
 }
 
-/// Split a buffer into records on `sep`, reporting for each whether it ended
-/// with the separator. A trailing record without one is still a record.
-pub fn records(buf: &[u8], sep: u8) -> Vec<(&[u8], bool)> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    for (i, b) in buf.iter().enumerate() {
-        if *b == sep {
-            if let Some(rec) = buf.get(start..i) {
-                out.push((rec, true));
-            }
-            start = i + 1;
-        }
-    }
-    if start < buf.len() {
-        if let Some(rec) = buf.get(start..) {
-            out.push((rec, false));
-        }
-    }
-    out
-}
+pub use crate::selection::records;
 
 /// Something the walk has to say about a path.
 pub enum Diag {
@@ -1570,21 +1528,21 @@ mod tests {
 
     #[test]
     fn records_keeps_a_final_unterminated_line() {
-        let r = records(b"a\nb\nc", b'\n');
+        let r: Vec<_> = records(b"a\nb\nc", b'\n').collect();
         assert_eq!(r.len(), 3);
         assert_eq!(r.get(2).map(|(l, nl)| (*l, *nl)), Some((&b"c"[..], false)));
     }
 
     #[test]
     fn records_of_a_terminated_buffer_all_carry_the_separator() {
-        let r = records(b"a\nb\n", b'\n');
+        let r: Vec<_> = records(b"a\nb\n", b'\n').collect();
         assert_eq!(r.len(), 2);
         assert!(r.iter().all(|(_, nl)| *nl));
     }
 
     #[test]
     fn empty_input_has_no_records() {
-        assert!(records(b"", b'\n').is_empty());
+        assert!(records(b"", b'\n').next().is_none());
     }
 
     #[test]

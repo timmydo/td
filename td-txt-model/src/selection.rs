@@ -2,6 +2,29 @@
 use crate::allocation::{self, Error, Reservations};
 use td_std::prelude::*;
 
+/// A final separator terminates its record without starting another.
+pub fn records(buf: &[u8], sep: u8) -> impl Iterator<Item = (&[u8], bool)> {
+    buf.split_inclusive(move |b| *b == sep)
+        .map(move |record| match record.strip_suffix(&[sep]) {
+            Some(rec) => (rec, true),
+            None => (record, false),
+        })
+}
+
+/// Update binary detection before zapping NULs. The first binary block
+/// must reach the matcher even when later all-zero blocks may be skipped.
+pub fn skip_fill(buf: &mut [u8], binary: &mut bool, sep: u8, zap: bool, skip: bool) -> bool {
+    let was_binary = *binary;
+    *binary |= buf.contains(&0);
+    if skip && ((zap && was_binary) || sep == 0) && buf.iter().all(|b| *b == 0) {
+        return true;
+    }
+    if zap && *binary && sep != 0 {
+        buf.iter_mut().filter(|b| **b == 0).for_each(|b| *b = sep);
+    }
+    false
+}
+
 /// Which way a `--include`/`--exclude` group answers for the names it matches.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pick {
@@ -522,6 +545,18 @@ fn settles(on_budget: OnBudget, best: Option<(usize, usize)>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zero_blocks_preserve_the_binary_transition() {
+        let mut binary = false;
+        let mut buf = [0; 3];
+        assert!(!skip_fill(&mut buf, &mut binary, b'\n', true, true));
+        assert!(binary);
+        assert_eq!(buf, [b'\n'; 3]);
+        assert!(skip_fill(&mut [0; 2], &mut binary, b'\n', true, true));
+        assert!(records(b"\0a\0b", 0).eq([(b"".as_slice(), true), (b"a", true), (b"b", false)]));
+        assert_eq!(records(b"", 0).next(), None);
+    }
+
     #[test]
     fn pattern_boundaries_and_dialects_determine_literal_dispatch() {
         let slash = b"a\\".to_vec();
