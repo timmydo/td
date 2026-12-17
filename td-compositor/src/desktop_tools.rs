@@ -209,6 +209,11 @@ impl Runtime {
         Some((
             crate::screenshot::Choices {
                 tiles: choices,
+                terminals: self
+                    .scene
+                    .mapped_app_ids()
+                    .filter(|(_, app)| *app == "td-term")
+                    .count(),
                 revisions,
                 samples: [None; 8],
                 digests: [None; 8],
@@ -610,6 +615,7 @@ impl Runtime {
         } else if let Some(value) = feedback {
             task.feedback = value;
         }
+        let list = std::mem::take(&mut task.list_after_launch) || list;
         p.page = None;
         self.request_view(false, None, list).map_err(|_| ())?;
         Ok(true)
@@ -1335,10 +1341,51 @@ impl Runtime {
                     .map_err(|_| String::new())?;
                 }
             }
+            for (key, _) in self.scene.mapped_app_ids() {
+                if names.len() > 3890 {
+                    break;
+                }
+                let Some(ws) = self.scene.workspace_of(key) else {
+                    continue;
+                };
+                let Some(label) = self.prompt_label(key) else {
+                    continue;
+                };
+                let registry = self.registry_app(key);
+                let (at, name) = if let Some(ref app) = registry {
+                    ("@", app.name())
+                } else {
+                    ("", label)
+                };
+                crate::allocation::write_fmt_in(
+                    &self.admission,
+                    &mut names,
+                    format_args!("\nworkspace {ws} {at}{name}"),
+                )
+                .map_err(|_| String::new())?;
+            }
             self.keep_result("installed registry", &names)?;
             return self.request_view(false, None, true);
         }
-        if op.starts_with(b"TILE ") || op.starts_with(b"SWITCH ") {
+        if op == b"TERMINAL" && listed && self.layout_available() {
+            let count = self
+                .scene
+                .mapped_app_ids()
+                .filter(|(_, app)| *app == "td-term")
+                .count();
+            let p = self.prompt_mut().ok_or_else(String::new)?;
+            let task = p.task.as_mut().ok_or_else(String::new)?;
+            if choices.terminals != count || task.terminal_count.is_some_and(|n| n >= count) {
+                p.finish(b"Waiting for a previous terminal. Check windows before retrying.");
+                return Ok(());
+            }
+            task.terminal_count = Some(count);
+            task.list_after_launch = true;
+            task.feedback = "done";
+            p.performed(choices.workspace, b"Starting terminal.");
+            return self.start_plan_app(crate::screenshot::App::Term);
+        }
+        if op.starts_with(b"TILE ") || op.starts_with(b"SWITCH ") || op.starts_with(b"MOVE ") {
             let mut parts = std::str::from_utf8(op).unwrap_or_default().split(' ');
             let action = parts.next();
             let destination = parts
@@ -1351,6 +1398,26 @@ impl Runtime {
                     (Some("SWITCH"), Some(n), None) => {
                         self.switch_workspace(n)?;
                         true
+                    }
+                    (Some("MOVE"), Some(n), Some(number)) if listed => {
+                        let tile = number
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|i| choices.tiles.get(i.checked_sub(1)?))
+                            .copied()
+                            .flatten();
+                        if let Some(t) = tile.filter(|t| {
+                            self.prompt_tiles().any(|now| now == *t)
+                                && !self
+                                    .toplevel_parents
+                                    .values()
+                                    .any(|r| r.parent == t.surface.key)
+                                && !self.scene.layout().is_fullscreen(t.surface.key)
+                        }) {
+                            matches!(self.control_send(t.surface.key, n)?, Sent::Done)
+                        } else {
+                            false
+                        }
                     }
                     (Some("TILE"), Some(n), Some(spec)) if listed => {
                         if self.tile_numbers(choices, n, spec) {
@@ -1365,6 +1432,17 @@ impl Runtime {
             } else {
                 false
             };
+            if !ok {
+                if let Some(task) = self.prompt_mut().and_then(|p| p.task.as_mut()) {
+                    task.feedback = "skipped";
+                }
+            }
+            if ok && action == Some("MOVE") {
+                if let Some(task) = self.prompt_mut().and_then(|p| p.task.as_mut()) {
+                    task.feedback = "done";
+                }
+                return self.inspect_window(choices, b"APPS");
+            }
             self.keep_result(
                 "window manager",
                 if ok {
@@ -1668,6 +1746,8 @@ impl Runtime {
             Ok(())
         } else if task.can_continue()
             && (operation == b"APPS"
+                || operation == b"TERMINAL"
+                || operation.starts_with(b"MOVE ")
                 || operation.starts_with(b"TILE ")
                 || operation.starts_with(b"SWITCH ")
                 || operation == b"LIST"

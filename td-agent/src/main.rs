@@ -16,7 +16,7 @@ use td_agent::workspace::Workspace;
 const USAGE: &str = "usage: td-agent [--control-socket ABSOLUTE-PATH]\n\
 \x20                [--remote HOST [--remote-program PATH]]\n\
 \x20      td-agent serve [--stop]\n\
-\x20      td-agent tasks [list|start GOAL|watch APP GOAL|show ID|pause ID|resume ID|cancel ID|remove ID]\n\
+\x20      td-agent tasks [list|profile COMMAND|start GOAL|watch APP GOAL|show ID|pause ID|resume ID|cancel ID|remove ID]\n\
 \x20      td-agent attach\n\
 \x20      td-agent review --commit REV [--model MODEL]\n\
 \x20                      [--max-cost USD] [--repo DIRECTORY]\n\

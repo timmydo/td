@@ -261,6 +261,7 @@ pub(crate) struct PromptTile {
 #[derive(Clone, Copy)]
 pub(crate) struct Choices {
     pub tiles: [Option<PromptTile>; 8],
+    pub terminals: usize,
     pub revisions: [u64; 8],
     pub digests: [Option<[u8; 32]>; 8],
     pub samples: [Option<u64>; 8],
@@ -481,6 +482,8 @@ pub(crate) struct Task {
     pub monitor: Option<PromptTile>,
     pub summarizing: bool,
     pub terminal_read: Option<TerminalRead>,
+    pub terminal_count: Option<usize>,
+    pub list_after_launch: bool,
     pub web_read: Option<(PromptTile, u64)>,
     pub evidence: String,
     seen: Vec<[u8; 32]>,
@@ -511,6 +514,8 @@ impl Task {
             monitor: None,
             summarizing: false,
             terminal_read: None,
+            terminal_count: None,
+            list_after_launch: false,
             web_read: None,
             evidence: String::new(),
             seen: Vec::new(),
@@ -1979,6 +1984,7 @@ mod tests {
     fn task_reserves_the_last_round_for_finishing() {
         let mut task = Task::new();
         let choices = Choices {
+            terminals: 0,
             tiles: [None; 8],
             revisions: [0; 8],
             samples: [None; 8],

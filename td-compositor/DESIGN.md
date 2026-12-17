@@ -763,6 +763,12 @@ comparison. The target byte selects all (0), td-term (1), Mail (2),
 News (3), td-web (4) or Firefox (5). Withhold it when the seat is
 unavailable or a prompt or popup intervenes. No pixel data is sent.
 
+The installed application list includes launcher labels and workspace
+locations of mapped windows, without titles or content. MOVE sends a
+freshly listed window to another workspace through the normal layout
+operation. TERMINAL starts one additional home terminal after a list.
+A second such request must observe an increased terminal count.
+
 An agent-picture request with opcode 18 uses the same session,
 question and history as a desktop resume. It requires an empty prompt
 slot, includes a fresh window list and holds a nonblocking connection

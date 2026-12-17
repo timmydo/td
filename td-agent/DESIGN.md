@@ -1176,6 +1176,20 @@ and ask the seat for an updated window list. The model applies the plan
 through the same desktop tools and Firefox gestures. No program
 arguments, terminal commands or session data are replayed.
 
+For named layouts use Super+A or `td-agent tasks profile` followed by
+`list`, `show NAME`, `save NAME PLAN`, `remove NAME` or `restore NAME`.
+For example, `td-agent tasks profile save work "1 firefox,mail+news;2 term,term"`.
+Use up to 32 ASCII letters, digits, underscores or hyphens for a name.
+Separate unique workspace rows with semicolons. Each row takes the
+single-layout grid and URL rules. Up to 32 plans of at most 1800 bytes
+are saved in desktop-profiles. CLI restore queues a desktop goal.
+The desktop_profile tool manages these same plans. The model uses
+list_apps for window locations, switches to each workspace and moves
+freshly listed windows or launches missing apps before tiling. It can
+request another terminal with new_terminal. Restore keeps unrelated
+windows and can include them in the destination grid. Ambiguous
+matches and missing apps can require input. Restore is incremental.
+
 While waiting, Backspace or a mouse press cancels the action and
 keeps the request for editing. Tab stops the task and pauses. If the
 broker is subscribed, the interrupted turn and activity remain in the

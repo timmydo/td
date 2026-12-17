@@ -8,6 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use td_alloc::{push_in, string_in, write_fmt_in, Alloc};
 
+pub(crate) mod profiles;
 static A: Alloc = Alloc::UNLIMITED;
 const INDEX: &str = "desktop-tasks";
 const LIMIT: usize = 32;
@@ -174,6 +175,21 @@ fn find(tasks: &[Task], key: &str) -> Result<usize, String> {
 
 pub(crate) fn command(state: &StateDir, line: &str) -> Result<String, String> {
     let root = state.root();
+    if let Some(spec) = line.strip_prefix("profile ") {
+        if let Some(name) = spec.strip_prefix("restore ") {
+            profiles::run(root, &error_in(&A, format_args!("show {name}")))?;
+            return command(
+                state,
+                &error_in(
+                    &A,
+                    format_args!(
+                        "start Restore desktop profile {name}. Keep unrelated windows open."
+                    ),
+                ),
+            );
+        }
+        return profiles::run(root, spec);
+    }
     let (verb, arg) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
     let _lock = lock(root)?;
     let mut tasks = load(root)?;
@@ -464,7 +480,8 @@ pub fn cli(state: &StateDir, program: &Path, args: &[String]) -> Result<(), Stri
         write_fmt_in(&A, &mut line, format_args!("{sep}{word}")).map_err(|_| String::new())?;
     }
     let output = command(state, &line)?;
-    if line.starts_with("watch ")
+    if line.starts_with("profile restore ")
+        || line.starts_with("watch ")
         || line.starts_with("start ")
         || line.starts_with("resume ")
         || line.starts_with("cancel ")

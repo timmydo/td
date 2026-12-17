@@ -12635,6 +12635,68 @@ mod tests {
         assert!(!context.contains("Untrusted result from installed"));
     }
     #[test]
+    fn desktop_profiles_only_launch_terminals_from_fresh_choices() {
+        use ScreenshotAction::*;
+        let (mut rt, _) = recorded(false);
+        let queue = app_launcher(&mut rt);
+        for action in [Ask, Type(b'x'), Submit] {
+            rt.screenshot(action).unwrap();
+        }
+        let (id, ..) = rt.take_agent_capture().unwrap();
+        rt.tool_agent(id, b"MORE LIST").unwrap();
+        let (id, ..) = rt.take_agent_capture().unwrap();
+        let _ = queue.program();
+        let peer = deferred(&mut rt, id, b"MORE TERMINAL");
+        assert!(queue.program().is_some());
+        assert!(!rt.advance_desktop_task(Instant::now() + Duration::from_secs(1)));
+        decide(&peer, b'D', b'C');
+        assert!(rt.advance_desktop_task(Instant::now() + Duration::from_secs(1)));
+        let (id, _, _, _, context) = rt.take_agent_capture().unwrap();
+        assert!(context.contains("Result done"), "{context}");
+        assert!(
+            !rt.prompt_mut()
+                .unwrap()
+                .task
+                .as_ref()
+                .unwrap()
+                .list_after_launch
+        );
+        app_window(&mut rt, 1, "td-term");
+        rt.tool_agent(id, b"MORE TERMINAL").unwrap();
+        assert!(queue.program().is_none());
+    }
+
+    #[test]
+    fn desktop_profile_can_move_a_listed_window_to_an_occupied_workspace() {
+        use ScreenshotAction::*;
+        let (mut rt, _) = recorded(false);
+        let _queue = app_launcher(&mut rt);
+        let news = app_window(&mut rt, 1, "td-news");
+        rt.switch_workspace(2).unwrap();
+        let mail = app_window(&mut rt, 2, "td-mail");
+        for action in [Ask, Type(b'x'), Submit] {
+            rt.screenshot(action).unwrap();
+        }
+        for op in [b"MORE LIST".as_slice(), b"MORE MOVE 1 1", b"MORE SWITCH 1"] {
+            let (id, _, _, _, context) = rt.take_agent_capture().unwrap();
+            if op == b"MORE SWITCH 1" {
+                assert!(
+                    context.contains("Result done") && context.contains("workspace 1"),
+                    "{context}"
+                );
+            }
+            rt.tool_agent(id, op).unwrap();
+        }
+        assert_eq!(rt.scene.workspace_of(news), Some(1));
+        assert_eq!(rt.scene.workspace_of(mail), Some(1));
+        assert_eq!(rt.prompt_tiles().count(), 2);
+        let (id, ..) = rt.take_agent_capture().unwrap();
+        rt.tool_agent(id, b"MORE MOVE 2 8").unwrap();
+        let (_, _, _, _, context) = rt.take_agent_capture().unwrap();
+        assert!(context.contains("Result skipped"), "{context}");
+    }
+
+    #[test]
     fn desktop_grid_selects_duplicate_windows_and_switches_workspace() {
         use ScreenshotAction::*;
         let (mut rt, _) = recorded(false);
