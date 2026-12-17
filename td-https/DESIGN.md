@@ -236,7 +236,8 @@ interval, with exact name selection. No private CA switch is exposed.
 
 ## Connection limits and responses
 
-`td-http-model` checks the same SCGI response parser as the gateway. The
+`td-http-model` checks routing name selection, per-peer slot accounting
+and the same SCGI response parser as the gateway. The
 adapter owns the buffer, reads and deadline. The parser inspects only the
 head, including delimiters that straddle reads.
 

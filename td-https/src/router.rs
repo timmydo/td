@@ -39,8 +39,7 @@ impl<'a> Routes<'a> {
         static FIRST: Dials = Dials::new(td_fs::UNIX_CONNECTORS / 2);
         static SECOND: Dials = Dials::new(td_fs::UNIX_CONNECTORS / 2);
         let origin = |(host, dir): (&'a str, &Path), dials: &'static Dials| {
-            td_http::config::values::dns_name(host).map_err(|_| invalid())?;
-            if host.bytes().any(|b| b.is_ascii_uppercase()) {
+            if !crate::admission::configured(host) {
                 return Err(invalid());
             }
             Ok(Origin {
@@ -57,9 +56,8 @@ impl<'a> Routes<'a> {
         Ok(Self([origin(first, &FIRST)?, origin(second, &SECOND)?]))
     }
     fn select(&self, host: &str) -> io::Result<&Origin<'_>> {
-        self.0
-            .iter()
-            .find(|o| o.host.eq_ignore_ascii_case(host))
+        crate::admission::route(self.0.iter().map(|o| o.host), host)
+            .and_then(|index| self.0.get(index))
             .ok_or_else(invalid)
     }
 }

@@ -1,21 +1,14 @@
 //! Bound simultaneous connections before any TLS work.
 use std::{net::IpAddr, sync::Mutex};
 
-pub(super) const WORKERS: usize = 8;
-const PER_PEER: usize = WORKERS / 2;
+pub(super) use crate::admission::WORKERS;
+use crate::admission::{Slots, PER_PEER};
 
 #[derive(Default)]
-pub(super) struct Limits(Mutex<[Option<IpAddr>; WORKERS]>);
+pub(super) struct Limits(Mutex<Slots>);
 pub(super) struct Permit<'a> {
     limits: &'a Limits,
     index: usize,
-}
-
-fn prefix(address: IpAddr) -> IpAddr {
-    match address.to_canonical() {
-        IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) & (u128::MAX << 64)).into()),
-        v4 => v4,
-    }
 }
 
 impl Limits {
@@ -23,16 +16,7 @@ impl Limits {
         self.limited(address, PER_PEER)
     }
     pub(super) fn limited(&self, address: IpAddr, per_peer: usize) -> Option<Permit<'_>> {
-        let peer = prefix(address);
-        let mut entries = self.0.lock().ok()?;
-        if entries.iter().flatten().filter(|ip| **ip == peer).count() >= per_peer {
-            return None;
-        }
-        let (index, entry) = entries
-            .iter_mut()
-            .enumerate()
-            .find(|(_, entry)| entry.is_none())?;
-        *entry = Some(peer);
+        let index = self.0.lock().ok()?.admit(address, per_peer)?;
         Some(Permit {
             limits: self,
             index,
@@ -43,9 +27,7 @@ impl Limits {
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
         if let Ok(mut entries) = self.limits.0.lock() {
-            if let Some(slot) = entries.get_mut(self.index) {
-                *slot = None;
-            }
+            entries.release(self.index);
         }
     }
 }
