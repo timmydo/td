@@ -1,6 +1,7 @@
 //! One state machine for td-net and the local agent protocol. Never
 //! follow provider links or replay writes on an uncertain response.
 mod preflight;
+mod schedule;
 use super::parse;
 use crate::profile::provider::{self, Resource, Step, Storage, PROVISION, PUBLISH};
 use crate::profile::{Profile, Result};
@@ -22,6 +23,7 @@ struct Session<'a, R, W> {
     disk: Option<u64>,
     used_disk: bool,
     snapshot: Option<u64>,
+    policy: Option<u64>,
     image: Option<u64>,
 }
 
@@ -167,7 +169,11 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
         {
             return Err("invalid operation name");
         }
-        let (scope, _) = r.create.rsplit_once('/').ok_or(IO)?;
+        let scope = if r.kind == "attach-schedule" {
+            r.create.split_once("/disks/").ok_or(IO)?.0
+        } else {
+            r.create.rsplit_once('/').ok_or(IO)?.0
+        };
         let mut path = [0; 512];
         let url = td_alloc::format_into(&mut path, format_args!("{scope}/operations/{name}"))
             .map_err(|_| IO)?;
@@ -202,6 +208,30 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
             return Err(CONFLICT);
         }
         match step {
+            Step::Schedule(_) => {
+                let current = id(v, "id")?;
+                if self.policy.is_some_and(|prior| prior != current) {
+                    return Err(CONFLICT);
+                }
+                self.policy = Some(current);
+                let policy = v.get("snapshotSchedulePolicy").ok_or(CONFLICT)?;
+                let schedule = policy.get("schedule").ok_or(CONFLICT)?;
+                if field(v, "status")? != "READY"
+                    || schedule.get("hourlySchedule").is_some()
+                    || schedule.get("weeklySchedule").is_some()
+                    || policy.get("snapshotProperties").is_some_and(|props| {
+                        props.as_object().is_none()
+                            || props
+                                .get("guestFlush")
+                                .is_some_and(|f| f.as_bool() != Some(false))
+                            || props
+                                .get("storageLocations")
+                                .is_some_and(|l| l.as_array().map(|a| a.len()) != Some(0))
+                    })
+                {
+                    return Err(CONFLICT);
+                }
+            }
             Step::Subnet if field(v, "state")? != "READY" => return Err(WAIT),
             Step::Address => {
                 let users = v.get("users").and_then(|a| a.as_array());
@@ -238,7 +268,11 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
                     .map_err(|_| "invalid static address")?;
                 self.address = Some(ip);
             }
-            Step::Image | Step::Disk | Step::Snapshot(_) | Step::RecoveryDisk(_) => {
+            Step::Image
+            | Step::Disk
+            | Step::Snapshot(_)
+            | Step::RecoveryDisk(_)
+            | Step::DailyDisk(..) => {
                 if field(v, "status")? != "READY" {
                     return Err(WAIT);
                 }
@@ -262,7 +296,7 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
                         }
                         self.snapshot = Some(id(v, "id")?);
                     }
-                    Step::RecoveryDisk(_) => {
+                    Step::RecoveryDisk(_) | Step::DailyDisk(..) => {
                         if self.snapshot != Some(id(v, "sourceSnapshotId")?) || used_disk(v) {
                             return Err(CONFLICT);
                         }
@@ -361,6 +395,7 @@ pub(super) fn run(
         disk: None,
         used_disk: false,
         snapshot: None,
+        policy: None,
         image: None,
     };
     let buf = &mut Reply {
@@ -407,6 +442,12 @@ pub(super) fn run(
                 matches!(args, ["publish", _])
             )
             .map_err(|_| IO)
+        }
+        ["schedule" | "schedule-status", days] => {
+            session.schedule(buf, p, days, matches!(args, ["schedule", _]))
+        }
+        ["recover-daily", name, snapshot, disk, policy] => {
+            session.recover_daily(buf, p, name, [snapshot, disk, policy])
         }
         ["snapshot", tag] | ["recover", tag] => {
             let recover = matches!(args, ["recover", _]);

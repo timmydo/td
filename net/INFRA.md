@@ -27,7 +27,9 @@ match the forms produced by td-infra.
 * Compute permits individual reads and collection inserts for global
   images, networks, firewalls and snapshots, regional addresses and
   subnetworks, and zonal instances and disks. Individual operations can
-  be read at each scope.
+  be read at each scope. For opt-in snapshots the helper also permits
+  named reads and collection inserts for regional resource policies
+  and POST to a named zonal disk's addResourcePolicies method.
 * Preflight can read a Compute zone and individual machine types. It
   permits POST to a project's testIamPermissions method and GET to
   the staging bucket's testPermissions method with the exact pair

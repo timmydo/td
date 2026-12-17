@@ -206,7 +206,7 @@ impl Fake {
                         body.insert("sourceDiskId", "12");
                         body.insert("status", "READY");
                     }
-                    "recovery-disk" => {
+                    "recovery-disk" | "daily-disk" => {
                         body.insert("id", "14");
                         body.insert("sourceSnapshotId", "13");
                         body.insert("status", "READY");
@@ -233,6 +233,31 @@ impl Fake {
                     "public" | "review" => {
                         assert_eq!(body["content"], json!("198.51.100.45"));
                     }
+                    "schedule" => {
+                        body.insert("id", "97");
+                        assert!(url.ends_with("/regions/us-central1/resourcePolicies"));
+                        assert_eq!(
+                            body["snapshotSchedulePolicy"]["schedule"]["dailySchedule"]
+                                ["startTime"],
+                            json!("04:00")
+                        );
+                        body.insert("status", "READY");
+                        if self.deny == Some("disk-change") {
+                            self.data.get_mut("disk").unwrap().insert("id", "718");
+                        }
+                    }
+                    "attach-schedule" => {
+                        assert!(
+                            url.ends_with("/zones/us-central1-a/disks/forge/addResourcePolicies")
+                        );
+                        assert_eq!(body["resourcePolicies"],json!(["https://compute.googleapis.com/compute/v1/projects/td-example/regions/us-central1/resourcePolicies/forge-daily"]));
+                        if self.deny != Some(kind) {
+                            self.data
+                                .get_mut("disk")
+                                .unwrap()
+                                .insert("resourcePolicies", body["resourcePolicies"].clone());
+                        }
+                    }
                     "network" | "web" | "ssh" => {}
                     other => panic!("{other}"),
                 }
@@ -245,7 +270,11 @@ impl Fake {
                 if cf {
                     json!({"status":200,"body":{"success":true}})
                 } else {
-                    let scope = url.rsplit_once('/').unwrap().0;
+                    let scope = if kind == "attach-schedule" {
+                        url.split_once("/disks/").unwrap().0
+                    } else {
+                        url.rsplit_once('/').unwrap().0
+                    };
                     assert!(operation
                         .replace(format!("{scope}/operations/operation-1"))
                         .is_none());
@@ -497,4 +526,90 @@ fn fresh_project_checks_require_all_grants_and_unused_names() {
     c.run(&["provision"], true);
     c.run(&["preflight"], false);
     assert_eq!(c.creates.len(), 7);
+}
+
+#[test]
+fn schedule_is_opt_in_and_idempotent_after_lost_replies() {
+    let mut c = Fake::default();
+    let add = ["schedule", "14"];
+    let inspect = ["schedule-status", "14"];
+    c.run(&["provision"], true);
+    c.run(&inspect, false);
+    c.run(&["schedule", "0"], false);
+    c.run(&["schedule", "366"], false);
+    assert_eq!(c.creates.len(), 7);
+    for kind in ["schedule", "attach-schedule"] {
+        c.lose_reply = Some(kind);
+        c.run(&add, false);
+    }
+    c.run(&inspect, true);
+    c.run(&add, true);
+    c.run(&["schedule", "12"], false);
+    assert_eq!(c.creates.len(), 9);
+    c.data
+        .get_mut("disk")
+        .unwrap()
+        .insert("resourcePolicies", json!(["unexpected"]));
+    c.run(&add, false);
+    c.run(&inspect, false);
+    assert_eq!(c.creates.len(), 9);
+}
+
+#[test]
+fn schedule_checks_disk_identity_and_attachment_readback() {
+    for (failure, count) in [("disk-change", 8), ("attach-schedule", 9)] {
+        let mut c = Fake {
+            deny: Some(failure),
+            ..Fake::default()
+        };
+        c.run(&["provision"], true);
+        c.run(&["schedule", "14"], false);
+        assert_eq!(c.creates.len(), count);
+    }
+}
+
+#[test]
+fn restore_daily_identifies_disk_policy_and_snapshot_after_loss() {
+    let mut c = Fake::default();
+    c.data.insert("daily-snapshot".into(),json!({"name":"backup-auto","status":"READY","id":"13","sourceDiskId":"12","sourceSnapshotSchedulePolicyId":"97","autoCreated":true}));
+    for args in [
+        ["backup-auto", "14", "12", "97"],
+        ["backup-auto", "13", "14", "97"],
+        ["backup-auto", "13", "12", "96"],
+        ["bad/name", "13", "12", "97"],
+    ] {
+        c.run(
+            &["recover-daily", args[0], args[1], args[2], args[3]],
+            false,
+        );
+    }
+    assert!(c.creates.is_empty());
+    let restore = ["recover-daily", "backup-auto", "13", "12", "97"];
+    c.lose_reply = Some("daily-disk");
+    c.run(&restore, false);
+    c.run(&restore, true);
+    c.data
+        .get_mut("daily-disk")
+        .unwrap()
+        .insert("lastDetachTimestamp", "then");
+    c.run(&restore, false);
+    assert_eq!(c.creates, ["daily-disk"]);
+}
+
+#[test]
+fn schedule_rejects_a_storage_override_before_and_after_attachment() {
+    let mut c = Fake::default();
+    c.run(&["provision"], true);
+    c.run(&["schedule", "14"], true);
+    c.data
+        .get_mut("schedule")
+        .unwrap()
+        .get_mut("snapshotSchedulePolicy")
+        .unwrap()
+        .insert("snapshotProperties", json!({"storageLocations":["eu"]}));
+    c.run(&["schedule-status", "14"], false);
+    c.data.get_mut("disk").unwrap().remove("resourcePolicies");
+    c.data.remove("attach-schedule");
+    c.run(&["schedule", "14"], false);
+    assert_eq!(c.creates.len(), 9);
 }

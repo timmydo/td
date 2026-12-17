@@ -102,13 +102,20 @@ fn route<'a>(provider: &str, method: &str, url: &'a str) -> Option<Route<'a>> {
                     }
                 }
                 ("global", "images" | "networks" | "firewalls" | "snapshots")
-                | ("regions", "addresses" | "subnetworks")
+                | ("regions", "addresses" | "subnetworks" | "resourcePolicies")
                 | ("zones", "disks" | "instances") => {
                     if method == "GET" && !name(parts.next()?) {
                         return None;
                     }
                 }
                 _ => return None,
+            }
+            if (scope, collection, method) == ("zones", Some("disks"), "POST") {
+                if let Some(disk) = parts.next() {
+                    if !name(disk) || parts.next() != Some("addResourcePolicies") {
+                        return None;
+                    }
+                }
             }
             parts.next().is_none().then_some(Route::Compute)
         }
@@ -513,6 +520,7 @@ mod tests {
             "global/snapshots",
             "regions/us-west1/subnetworks",
             "regions/us-west1/addresses",
+            "regions/us-west1/resourcePolicies",
             "zones/us-west1-b/disks",
             "zones/us-west1-b/instances",
         ] {
@@ -522,6 +530,23 @@ mod tests {
             assert_eq!(route("gcp", "GET", &get), Some(Route::Compute));
             assert_eq!(route("gcp", "GET", &url), None);
             assert_eq!(route("gcp", "POST", &get), None);
+        }
+        let attach = format!("{GCE}forge1/zones/us-west1-a/disks/forge/addResourcePolicies");
+        assert_eq!(route("gcp", "POST", &attach), Some(Route::Compute));
+        assert_eq!(route("gcp", "GET", &attach), None);
+        for suffix in [
+            "removeResourcePolicies",
+            "addResourcePolicies/",
+            "addResourcePolicies?test",
+        ] {
+            assert_eq!(
+                route(
+                    "gcp",
+                    "POST",
+                    &format!("{GCE}forge1/zones/us-west1-a/disks/forge/{suffix}")
+                ),
+                None
+            );
         }
         for scope in ["global", "regions/us-west1", "zones/us-west1-b"] {
             let url = format!("{GCE}forge1/{scope}/operations");

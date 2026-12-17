@@ -166,6 +166,36 @@ Never blindly repeat a POST. Check DNS propagation, certificates and
 the separately authorized public Git snapshot independently.
 See the [Cloudflare records API](https://developers.cloudflare.com/api/resources/dns/subresources/records/methods/create/).
 
+## Daily disk backups
+
+```text
+td-infra cloud PROFILE --apply NET GCP schedule 14
+td-infra cloud PROFILE --apply NET GCP schedule-status 14
+td-infra cloud PROFILE --apply NET GCP recover-daily NAME SNAPSHOT_ID DISK_ID POLICY_ID
+```
+
+The pipe exchange accepts the same three operations. Use
+[snapshot schedules](https://docs.cloud.google.com/compute/docs/disks/scheduled-snapshots)
+only after deciding to incur ongoing storage charges. Schedule creates
+a regional policy named MACHINE-daily and attaches it to the matching
+zonal boot disk. The daily window starts at 04:00 UTC. Specify 1–365
+days of retention. Google manages expiry, with automatic snapshots
+retained on deletion of the source disk. An existing policy must match.
+The command cannot replace, detach, delete or alter policies. A lost
+reply requires checking pending operations before another run.
+
+Schedule-status only reads. Save its disk and policy IDs independently.
+This receipt proves attachment. It cannot establish that a snapshot
+has completed or that the online filesystem was consistent.
+Monitor snapshot completion in Compute Engine. Keep cold backups and
+verified logical exports on independent storage.
+
+For recovery, select a READY automatic snapshot in the project. Supply
+its name and numeric ID plus the original disk and policy IDs. Recovery
+checks all three identifiers even if the source disk is gone. It creates
+a fresh, unattached disk named MACHINE-r-SNAPSHOT_ID. Follow the same
+fencing procedure as for manual backups. No writer is started.
+
 ## Backups
 
 Use a fresh label per backup, starting with a lowercase letter and

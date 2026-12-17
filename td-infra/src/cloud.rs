@@ -169,6 +169,7 @@ pub(super) fn run(p: &Profile<'_>, args: &[&str], out: &mut impl Write) -> Resul
         cloudflare: None,
     };
     let action = match op {
+        ["recover-daily", _, _, _, _] => op,
         ["upload", archive] => return driver.upload(p, archive, out),
         ["preflight", file] | ["publish", _, file] if Path::new(file).is_absolute() => {
             if token_id(google)? == token_id(file)? {
@@ -184,7 +185,8 @@ pub(super) fn run(p: &Profile<'_>, args: &[&str], out: &mut impl Write) -> Resul
                 &["preflight", "dns"]
             }
         }
-        ["provision" | "status" | "preflight"] | ["snapshot" | "recover", _] => op,
+        ["provision" | "status" | "preflight"]
+        | ["snapshot" | "recover" | "schedule" | "schedule-status", _] => op,
         _ => return Err("invalid cloud action, see --help"),
     };
     exchange::run(p, action, std::io::empty(), out, Some(&driver))
