@@ -1,0 +1,537 @@
+//! Private local td-db export plus the objects selected by that export.
+use crate::Result;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+use td_alloc::{format_into, push_in, Alloc};
+
+pub(super) const USAGE: &str = "\
+td-infra backup --apply DB RUN OBJECTS VAULT [--every SECONDS] [--keep COUNT]
+td-infra backup verify DB COPY";
+
+const BAD: &str = "invalid backup arguments, see td-infra/BACKUP.md";
+const IO: &str = "cannot access private backup storage";
+const INVALID: &str = "invalid backup or unexpected inventory";
+const FAILED: &str = "td-db-server failed, check backup and source";
+const PUBLICATION: &str = "publication uncertain, inspect vault before retry";
+const MAX: usize = 4096;
+const STAGE: &str = ".td-infra-export";
+const RETIRED: &str = ".td-infra-retired";
+
+fn join<'b>(root: &str, leaf: &str, buf: &'b mut [u8]) -> Result<&'b str> {
+    format_into(buf, format_args!("{root}/{leaf}")).map_err(|_| BAD)
+}
+
+fn hex(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+}
+
+fn absolute(path: &str) -> bool {
+    path.starts_with('/')
+        && !path
+            .split('/')
+            .skip(1)
+            .any(|s| matches!(s, "" | "." | ".."))
+}
+
+fn positive(value: &str) -> Result<u64> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|_| !value.starts_with(['+', '0']))
+        .ok_or(BAD)
+}
+
+fn private(path: &str) -> Result<()> {
+    td_fs::check_private_dir(Path::new(path)).map_err(|_| IO)
+}
+
+fn root(path: &str) -> Result<File> {
+    private(path)?;
+    let dir = File::open(path).map_err(|_| IO)?;
+    let uid = dir.metadata().map_err(|_| IO)?.uid();
+    td_fs::check_server_ancestors(Path::new(path), uid).map_err(|_| IO)?;
+    dir.try_lock()
+        .map_err(|_| "backup vault busy or lock unavailable")?;
+    Ok(dir)
+}
+
+fn private_file(meta: &fs::Metadata) -> Result<()> {
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
+// Include the three separators, a SHA-256 basename and the Linux path terminator.
+fn object_path_fits(vault: &str, name: &str, objects: &str) -> Result<()> {
+    let remaining = 4096usize
+        .checked_sub(3 + 64 + 1)
+        .and_then(|n| n.checked_sub(vault.len()))
+        .and_then(|n| n.checked_sub(name.len()))
+        .and_then(|n| n.checked_sub(objects.len()));
+    remaining
+        .map(|_| ())
+        .ok_or("published object path too long")
+}
+
+struct Database<'a>(&'a str);
+
+impl Database<'_> {
+    fn report<'b>(&self, args: &[&str], buf: &'b mut [u8]) -> Result<&'b str> {
+        let mut child = Command::new(self.0)
+            .env_clear()
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|_| "cannot start td-db-server")?;
+        let read = child
+            .stdout
+            .take()
+            .and_then(|mut pipe| io::copy(&mut pipe, &mut &mut *buf).ok());
+        if read.is_none() {
+            let _ = child.kill();
+        }
+        if !child.wait().map_err(|_| FAILED)?.success() {
+            return Err(FAILED);
+        }
+        let n = read.ok_or(FAILED)? as usize;
+        std::str::from_utf8(buf.get(..n).ok_or(FAILED)?)
+            .ok()
+            .and_then(|s| s.strip_suffix('\n'))
+            .filter(|s| !s.contains('\n'))
+            .ok_or(FAILED)
+    }
+
+    fn metadata(&self, input: &str, store: &str) -> Result<Receipt> {
+        // verify-export opens its input directly. Refuse a FIFO before open.
+        private_file(&fs::symlink_metadata(input).map_err(|_| IO)?)?;
+        let mut buf = [0; 1024];
+        let line = self.report(&["verify-export", "--in", input], &mut buf)?;
+        let (source, info) = line
+            .strip_prefix("export of store ")
+            .and_then(|s| s.split_once(" at commit "))
+            .ok_or(INVALID)?;
+        if store != source {
+            return Err("export and object store differ");
+        }
+        let (commit, rest) = info.split_once(" version ").ok_or(INVALID)?;
+        let (_, digest) = rest.rsplit_once(", sha256 ").ok_or(INVALID)?;
+        Ok(Receipt {
+            commit: commit.parse().map_err(|_| INVALID)?,
+            digest: digest_bytes(digest)?,
+        })
+    }
+}
+
+fn digest_bytes(digest: &str) -> Result<[u8; 64]> {
+    if !hex(digest, 64) {
+        return Err(INVALID);
+    }
+    digest.as_bytes().try_into().map_err(|_| INVALID)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Receipt {
+    commit: u64,
+    digest: [u8; 64],
+}
+
+#[derive(Clone, Copy)]
+struct CopyId {
+    ms: u64,
+    digest: [u8; 64],
+}
+
+impl CopyId {
+    fn parse(name: &str) -> Result<(&str, Self)> {
+        let tail = name.strip_prefix("td-forge-").ok_or(INVALID)?;
+        let (store, rest) = tail
+            .split_once('-')
+            .filter(|(id, _)| hex(id, 32))
+            .ok_or(INVALID)?;
+        let (ms, digest) = rest.split_once('-').ok_or(INVALID)?;
+        Ok((
+            store,
+            Self {
+                ms: positive(ms)?,
+                digest: digest_bytes(digest)?,
+            },
+        ))
+    }
+
+    fn name<'b>(&self, store: &str, buf: &'b mut [u8]) -> Result<&'b str> {
+        let digest = std::str::from_utf8(&self.digest).map_err(|_| INVALID)?;
+        format_into(buf, format_args!("td-forge-{store}-{}-{digest}", self.ms)).map_err(|_| INVALID)
+    }
+
+    fn emit(&self, store: &str, status: &str, pruned: usize, out: &mut impl Write) -> Result<()> {
+        let mut buf = [0; 160];
+        let name = self.name(store, &mut buf)?;
+        writeln!(
+            out,
+            r#"{{"type":"backup","status":"{status}","copy":"{name}","pruned":{pruned}}}"#
+        )
+        .map_err(|_| "output failed")
+    }
+}
+
+fn inventory(dir: &str, store: &str, items: &mut Vec<CopyId>) -> Result<()> {
+    let admission = Alloc::UNLIMITED;
+    for entry in fs::read_dir(dir).map_err(|_| IO)? {
+        let entry = entry.map_err(|_| IO)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|s| s.starts_with("td-forge-")) else {
+            continue;
+        };
+        let (source, id) = CopyId::parse(name)?;
+        if source != store || !entry.file_type().map_err(|_| IO)?.is_dir() {
+            return Err(INVALID);
+        }
+        if items.len() == MAX {
+            return Err("backup inventory full");
+        }
+        push_in(&admission, items, id).map_err(|_| "inventory storage refused")?;
+    }
+    items.sort_unstable_by_key(|id| id.ms);
+    Ok(())
+}
+
+// td-db deliberately ignores extra files. A retention policy must not delete them.
+fn files(dir: &str, objects: &str, count: u64) -> Result<()> {
+    let contents = fs::read_dir(dir).map_err(|_| IO)?;
+    let mut n = 0;
+    for entry in contents {
+        let entry = entry.map_err(|_| IO)?;
+        if entry.file_name() == "metadata.export" {
+            private_file(&entry.metadata().map_err(|_| IO)?)?;
+        } else if entry.file_name() != objects {
+            return Err(INVALID);
+        }
+        n += 1;
+    }
+    if n != 2 {
+        return Err(INVALID);
+    }
+    let mut buf = [0; 4096];
+    let directory = join(dir, objects, &mut buf)?;
+    let mut left = count;
+    for entry in fs::read_dir(directory).map_err(|_| IO)? {
+        let entry = entry.map_err(|_| IO)?;
+        private_file(&entry.metadata().map_err(|_| IO)?)?;
+        if !entry.file_name().to_str().is_some_and(|s| hex(s, 64)) {
+            return Err(INVALID);
+        }
+        left = left.checked_sub(1).ok_or(INVALID)?;
+    }
+    if left != 0 {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
+struct Vault<'a> {
+    db: Database<'a>,
+    path: &'a str,
+    store: &'a str,
+    dir: File,
+}
+
+impl Vault<'_> {
+    fn verify(&self, name: &str, digest: &[u8; 64]) -> Result<Receipt> {
+        let mut path = [0; 4096];
+        let dir = join(self.path, name, &mut path)?;
+        private(dir)?;
+        let mut input = [0; 4096];
+        let input = join(dir, "metadata.export", &mut input)?;
+        let receipt = self.db.metadata(input, self.store)?;
+        if &receipt.digest != digest {
+            return Err(INVALID);
+        }
+        let mut leaf = [0; 64];
+        let leaf =
+            format_into(&mut leaf, format_args!("objects-{}", self.store)).map_err(|_| BAD)?;
+        let mut obj = [0; 4096];
+        let obj = join(dir, leaf, &mut obj)?;
+        private(obj)?;
+        let mut buf = [0; 128];
+        let n = self
+            .db
+            .report(&["verify-objects", "--in", input, "--dir", obj], &mut buf)?
+            .strip_suffix(" external objects verified")
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or(INVALID)?;
+        files(dir, leaf, n)?;
+        Ok(receipt)
+    }
+
+    fn check(&self, copy: CopyId) -> Result<Receipt> {
+        self.verify(copy.name(self.store, &mut [0; 160])?, &copy.digest)
+    }
+
+    fn publish(
+        &self,
+        run: &str,
+        source: &str,
+        ms: u64,
+        previous: Option<Receipt>,
+    ) -> Result<CopyId> {
+        let mut stage = [0; 4096];
+        let stage = join(self.path, STAGE, &mut stage)?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(stage)
+            .map_err(|_| "cannot create staging directory, inspect vault")?;
+        let ready = (|| {
+            let mut input = [0; 4096];
+            let input = join(stage, "metadata.export", &mut input)?;
+            let mut buf = [0; 1024];
+            self.db
+                .report(&["export", "--run", run, "--out", input], &mut buf)?;
+            let receipt = self.db.metadata(input, self.store)?;
+            if previous.is_some_and(|p| {
+                p.commit > receipt.commit || p.commit == receipt.commit && p != receipt
+            }) {
+                return Err("store history changed, use a fresh vault");
+            }
+            let leaf = source.rsplit('/').next().ok_or(BAD)?;
+            let copy = CopyId {
+                ms,
+                digest: receipt.digest,
+            };
+            let mut name = [0; 160];
+            let name = copy.name(self.store, &mut name)?;
+            object_path_fits(self.path, name, leaf)?;
+            let mut dest = [0; 4096];
+            let dest = join(stage, leaf, &mut dest)?;
+            self.db.report(
+                &[
+                    "copy-objects",
+                    "--in",
+                    input,
+                    "--dir",
+                    source,
+                    "--out",
+                    dest,
+                ],
+                &mut buf,
+            )?;
+            self.verify(STAGE, &receipt.digest)?;
+            File::open(stage)
+                .and_then(|d| d.sync_all())
+                .map_err(|_| IO)?;
+            td_fs::rename_entry(&self.dir, STAGE.as_ref(), &self.dir, name.as_ref())
+                .map_err(|_| PUBLICATION)?;
+            Ok(copy)
+        })();
+        if ready.is_err() {
+            let _ = fs::remove_dir_all(stage);
+        }
+        let copy = ready?;
+        self.dir.sync_all().map_err(|_| PUBLICATION)?;
+        self.check(copy)?;
+        Ok(copy)
+    }
+
+    fn retire(&self, copy: CopyId) -> Result<()> {
+        self.check(copy)?;
+        let mut name = [0; 160];
+        let name = copy.name(self.store, &mut name)?;
+        let mut dest = [0; 4096];
+        let dest = join(self.path, RETIRED, &mut dest)?;
+        td_fs::rename_entry(&self.dir, name.as_ref(), &self.dir, RETIRED.as_ref())
+            .map_err(|_| IO)?;
+        self.dir
+            .sync_all()
+            .and_then(|()| fs::remove_dir_all(dest))
+            .and_then(|()| self.dir.sync_all())
+            .map_err(|_| IO)
+    }
+}
+
+fn policy(options: &[&str]) -> Result<(u64, usize)> {
+    let (every, rest) = match options {
+        ["--every", seconds, rest @ ..] => (positive(seconds)?.checked_mul(1000).ok_or(BAD)?, rest),
+        _ => (0, options),
+    };
+    let keep = match rest {
+        [] => MAX,
+        ["--keep", value] => usize::try_from(positive(value)?)
+            .ok()
+            .filter(|n| (2..MAX).contains(n))
+            .ok_or(BAD)?,
+        _ => return Err(BAD),
+    };
+    Ok((every, keep))
+}
+
+pub(super) fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
+    match args {
+        ["verify", db, path] if absolute(db) && absolute(path) => {
+            let (dir, name) = path.rsplit_once('/').ok_or(BAD)?;
+            let (store, id) = CopyId::parse(name)?;
+            let vault = Vault {
+                db: Database(db),
+                path: dir,
+                store,
+                dir: root(dir)?,
+            };
+            vault.check(id)?;
+            id.emit(store, "verified", 0, out)
+        }
+        ["--apply", db, run, source, path, options @ ..]
+            if [db, run, source, path].iter().all(|p| absolute(p)) =>
+        {
+            let (every, keep) = policy(options)?;
+            let store = source
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.strip_prefix("objects-"))
+                .filter(|s| hex(s, 32))
+                .ok_or(BAD)?;
+            for input in [run, source] {
+                if Path::new(path).starts_with(input) || Path::new(input).starts_with(path) {
+                    return Err(BAD);
+                }
+            }
+            private(source)?;
+            let vault = Vault {
+                db: Database(db),
+                path,
+                store,
+                dir: root(path)?,
+            };
+            let mut items = Vec::new();
+            inventory(path, store, &mut items)?;
+            let now = u64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| BAD)?
+                    .as_millis(),
+            )
+            .map_err(|_| BAD)?;
+            let previous = if let Some(&last) = items.last() {
+                let receipt = vault.check(last)?;
+                let elapsed = now
+                    .checked_sub(last.ms)
+                    .ok_or("backup clock moved backwards")?;
+                if elapsed < every {
+                    return last.emit(store, "current", 0, out);
+                }
+                if elapsed == 0 {
+                    return Err("backup already exists at this instant");
+                }
+                Some(receipt)
+            } else {
+                None
+            };
+            if items.len() == MAX {
+                return Err("backup inventory full, archive older copies first");
+            }
+            let copy = vault.publish(run, source, now, previous)?;
+            let prune = items.len().saturating_add(1).saturating_sub(keep);
+            for item in items.into_iter().take(prune) {
+                vault
+                    .retire(item)
+                    .map_err(|_| "copy verified but retention incomplete, inspect vault")?;
+            }
+            copy.emit(store, "published", prune, out)
+        }
+        _ => Err(BAD),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+    #[test]
+    fn unambiguous_policy_and_copy_names() {
+        assert_eq!(policy(&[]), Ok((0, MAX)));
+        assert_eq!(policy(&["--every", "120", "--keep", "2"]), Ok((120000, 2)));
+        for args in [
+            &["--keep", "1"][..],
+            &["--keep", "0"],
+            &["--keep", "4097"],
+            &["--every", "0"],
+            &["--every", "18446744073709551615"],
+            &["--every", "10", "--every", "2"],
+        ] {
+            assert!(policy(args).is_err());
+        }
+        let store = "b".repeat(32);
+        let digest = "1".repeat(64);
+        let name = format!("td-forge-{store}-123-{digest}");
+        let (src, item) = CopyId::parse(&name).unwrap();
+        assert_eq!(src, store);
+        assert_eq!(item.ms, 123);
+        assert_eq!(item.name(src, &mut [0; 160]).unwrap(), name);
+        for bad in [
+            name.replace("123", "00123"),
+            name.to_uppercase(),
+            name.replace("123", "+123"),
+            format!("{name}-"),
+        ] {
+            assert!(CopyId::parse(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn longest_published_path_includes_terminator() {
+        let name = "n".repeat(120);
+        let objects = "o".repeat(40);
+        let mut vault = "v".repeat(4095 - 3 - 64 - name.len() - objects.len());
+        assert!(object_path_fits(&vault, &name, &objects).is_ok());
+        vault.push('v');
+        assert!(object_path_fits(&vault, &name, &objects).is_err());
+        assert!(object_path_fits(&vault, STAGE, &objects).is_ok());
+    }
+
+    #[test]
+    fn refuse_nonregular_or_shared_metadata_before_launch() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = td_fs::TempDir::new("td-export-entry").unwrap();
+        let file = dir.join("metadata.export");
+        let db = Database("/nonexistent/td-db-server");
+        let check = || db.metadata(file.to_str().unwrap(), "").err();
+        let listener = std::os::unix::net::UnixListener::bind(&file).unwrap();
+        assert_eq!(check(), Some(INVALID));
+        drop(listener);
+        fs::remove_file(&file).unwrap();
+        let target = dir.join("file");
+        fs::write(&target, "data").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, &file).unwrap();
+        assert_eq!(check(), Some(INVALID));
+        fs::remove_file(&file).unwrap();
+        fs::hard_link(&target, &file).unwrap();
+        assert_eq!(check(), Some(INVALID));
+        fs::remove_file(target).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(check(), Some(INVALID));
+    }
+
+    #[test]
+    fn retention_refuses_unknown_contents() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = td_fs::TempDir::new("td-infra-pair").unwrap();
+        let export = dir.join("metadata.export");
+        let objects = dir.join("objects");
+        fs::write(&export, "b").unwrap();
+        fs::set_permissions(export, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::create_dir(&objects).unwrap();
+        let check = || files(dir.to_str().unwrap(), "objects", 0);
+        assert!(check().is_ok());
+        let extra = objects.join("a".repeat(64));
+        fs::write(&extra, "extra").unwrap();
+        assert!(check().is_err());
+        fs::remove_file(extra).unwrap();
+        fs::write(dir.join("notes"), "keep").unwrap();
+        assert!(check().is_err());
+    }
+}

@@ -6,6 +6,7 @@ use std::process::{Command, ExitCode, Stdio};
 use td_json::arena::{self, ParseLimits, Token, Value};
 
 mod admin;
+mod backup;
 mod cloud;
 mod exchange;
 mod image;
@@ -89,8 +90,10 @@ fn rehearse(root: &Path, out: &mut impl Write) -> Result<()> {
 fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     let (op, file, rest) = match args {
         ["help"] | ["--help"] | [] => {
-            return writeln!(out, "{USAGE}\n{}", admin::USAGE).map_err(|_| "output failed")
+            return writeln!(out, "{USAGE}\n{}\n{}", admin::USAGE, backup::USAGE)
+                .map_err(|_| "output failed")
         }
+        ["backup", words @ ..] => return backup::run(words, out),
         ["admin", words @ ..] => {
             return admin::run(words, out).map_err(|e| match e.kind() {
                 io::ErrorKind::InvalidInput => "invalid admin request, see --help",
