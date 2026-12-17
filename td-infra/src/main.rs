@@ -6,6 +6,7 @@ use std::process::{Command, ExitCode, Stdio};
 use td_json::arena::{self, ParseLimits, Token, Value};
 
 mod admin;
+mod cloud;
 mod exchange;
 mod image;
 mod profile;
@@ -13,8 +14,12 @@ mod profile;
 const USAGE: &str = "td-infra plan PROFILE
 td-infra package PROFILE RAW ARCHIVE.tar.gz
 td-infra exchange PROFILE status|provision|publish IP|snapshot TAG|recover TAG
+td-infra cloud PROFILE --apply ABS_TD_NET ABS_GCP_TOKEN ACTION
+    ACTION: status | upload ARCHIVE | provision | publish IP ABS_CF_TOKEN
+            snapshot TAG | recover TAG
 td-infra rehearse-vm ABSOLUTE_TD_CHECKOUT
-Plan and exchange use JSON lines locally. Only admin --apply contacts SSH.
+Plan and exchange use JSON lines locally. Cloud --apply uses HTTPS via
+td-net and admin --apply uses SSH.
 See td-infra/DESIGN.md for the transport and readiness contract.";
 
 fn parse<'a>(bytes: &'a mut [u8], tokens: &'a mut [Token]) -> Result<Value<'a>> {
@@ -30,8 +35,10 @@ fn parse<'a>(bytes: &'a mut [u8], tokens: &'a mut [Token]) -> Result<Value<'a>> 
 
 fn plan(p: &Profile<'_>, out: &mut impl Write) -> Result<()> {
     let mut buf = Storage::EMPTY;
+    let mut url = [0; 512];
+    let upload = cloud::upload_url(p, &mut url)?;
     let (bucket, image) = (p.bucket(), p.image());
-    writeln!(out,r#"{{"type":"plan","version":1,"machine":"{}","requires":"gs://{bucket}/{image}.tar.gz","upload":"https://storage.googleapis.com/upload/storage/v1/b/{bucket}/o?uploadType=media&name={image}.tar.gz&ifGenerationMatch=0"}}"#,p.name()).map_err(|_|"output failed")?;
+    writeln!(out,r#"{{"type":"plan","version":1,"machine":"{}","requires":"gs://{bucket}/{image}.tar.gz","upload":"{upload}"}}"#,p.name()).map_err(|_|"output failed")?;
     for (phase, steps) in [("provision", PROVISION), ("publish", PUBLISH)] {
         for step in steps {
             let r = step.resource(p, None, &mut buf)?;
@@ -86,7 +93,7 @@ fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
             })
         }
         ["rehearse-vm", root] => return rehearse(Path::new(root), out),
-        [op @ ("plan" | "exchange" | "package"), file, rest @ ..] => (*op, *file, rest),
+        [op @ ("plan" | "exchange" | "package" | "cloud"), file, rest @ ..] => (*op, *file, rest),
         _ => return Err("invalid command, see --help"),
     };
     let mut raw = [0; 4097];
@@ -131,7 +138,8 @@ fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
             )
             .map_err(|_| "output failed")
         }
-        ("exchange", _) => exchange::run(&p, rest, io::stdin().lock(), out),
+        ("cloud", _) => cloud::run(&p, rest, out),
+        ("exchange", _) => exchange::run(&p, rest, io::stdin().lock(), out, None),
         _ => Err("invalid arguments, see --help"),
     }
 }

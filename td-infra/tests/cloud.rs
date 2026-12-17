@@ -66,6 +66,7 @@ fn strict_profile_refusals_emit_no_partial_plan() {
 struct Fake {
     data: BTreeMap<String, Json>,
     creates: Vec<String>,
+    op_reply: Option<Json>,
     lose_reply: Option<&'static str>,
 }
 
@@ -81,6 +82,8 @@ impl Fake {
             .unwrap();
         let mut input = child.stdin.take().unwrap();
         let mut verified = false;
+        let mut operation = None;
+        let mut running = false;
         for line in BufReader::new(child.stdout.take().unwrap()).lines() {
             let request = parse(&line.unwrap()).unwrap();
             assert!(!verified);
@@ -99,7 +102,18 @@ impl Fake {
             }));
             let mut stop = false;
             let reply = if request["method"] == json!("GET") {
-                if kind == "zone" {
+                if kind == "operation" {
+                    assert_eq!(operation.as_deref(), Some(url));
+                    if running {
+                        running = false;
+                        json!({"status":200,"body":{"status":"RUNNING","name":"operation-1"}})
+                    } else {
+                        operation = None;
+                        self.op_reply.take().unwrap_or_else(
+                            || json!({"status":200,"body":{"status":"DONE","name":"operation-1"}}),
+                        )
+                    }
+                } else if kind == "zone" {
                     json!({"status":200,"body":{"success":true,"result":{"name":"tdlinux.org","status":"active","id":"00000000000000000000000000000000"}}})
                 } else if cf {
                     assert!(url.ends_with(if kind == "public" {
@@ -175,7 +189,12 @@ impl Fake {
                 if cf {
                     json!({"status":200,"body":{"success":true}})
                 } else {
-                    json!({"status":200,"body":{"status":"DONE"}})
+                    let scope = url.rsplit_once('/').unwrap().0;
+                    assert!(operation
+                        .replace(format!("{scope}/operations/operation-1"))
+                        .is_none());
+                    running = true;
+                    json!({"status":200,"body":{"status":"PENDING","name":"operation-1","selfLink":"https://invalid.example"}})
                 }
             };
             if stop {
@@ -322,4 +341,73 @@ fn router_name_limit() {
         let out = Command::new(BIN).arg("plan").arg(&spec).output().unwrap();
         assert_eq!(out.status.success(), size == 243);
     }
+}
+
+#[test]
+fn incomplete_or_failed_operations_stop_creation() {
+    for reply in [
+        json!({"status":200,"body":{"name":"other","status":"DONE"}}),
+        json!({"status":200,"body":{"name":"operation-1","status":"DONE","error":{}}}),
+        json!({"status":200,"body":{"name":"operation-1","status":"DONE","httpErrorStatusCode":409}}),
+        json!({"status":200,"body":{"name":"operation-1","status":"UNKNOWN"}}),
+        json!({"status":404,"body":{}}),
+    ] {
+        let mut cloud = Fake {
+            op_reply: Some(reply),
+            ..Fake::default()
+        };
+        cloud.run(&["provision"], false);
+        assert_eq!(cloud.creates, ["image"]);
+    }
+}
+
+#[test]
+fn cloud_requires_explicit_transport_and_separate_credentials() {
+    for args in [
+        &["status"][..],
+        &["--apply", "td-net", "/token", "provision"],
+        &["--apply", "/missing", "token", "provision"],
+        &[
+            "--apply",
+            "/missing",
+            "/token",
+            "publish",
+            "198.51.100.45",
+            "/token",
+        ],
+        &[
+            "--apply",
+            "/missing",
+            "/token",
+            "publish",
+            "198.51.100.45",
+            "relative",
+        ],
+    ] {
+        let out = Command::new(BIN)
+            .args(["cloud", PROFILE])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("start td-net"));
+    }
+}
+
+#[test]
+fn publish_refuses_aliases_of_one_token_before_launch() {
+    let dir = td_fs::TempDir::new("infra-credentials").unwrap();
+    let token = dir.join("token");
+    std::fs::write(&token, b"placeholder").unwrap();
+    let alias = dir.join("./token");
+    let out = Command::new(BIN)
+        .args(["cloud", PROFILE, "--apply"])
+        .arg(dir.join("absent-helper"))
+        .arg(token)
+        .args(["publish", "198.51.100.45"])
+        .arg(alias)
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("separate token files"));
 }

@@ -29,3 +29,7 @@ unreachable = "deny"
 todo = "deny"
 unimplemented = "deny"
 indexing_slicing = "deny"
+
+[[test]]
+name = "driver"
+harness = false

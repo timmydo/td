@@ -1,5 +1,5 @@
-//! Agent transport. A trusted caller owns HTTPS and credentials. The CLI
-//! emits one request at a time, and never follows a link from a response.
+//! One state machine for td-net and the local agent protocol. Never
+//! follow provider links or replay writes on an uncertain response.
 use super::parse;
 use crate::profile::provider::{self, Resource, Step, Storage, PROVISION, PUBLISH};
 use crate::profile::{Profile, Result};
@@ -13,6 +13,7 @@ const WAIT: &str = "operation pending, inspect state before retry";
 
 struct Session<'a, R, W> {
     profile: &'a Profile<'a>,
+    driver: Option<&'a crate::cloud::Driver<'a>>,
     in_use: bool,
     input: R,
     output: W,
@@ -49,6 +50,20 @@ fn field<'a>(v: Value<'a>, key: &str) -> Result<&'a str> {
     v.get(key)
         .and_then(|v| v.as_str())
         .ok_or("missing reply field")
+}
+
+fn completed(body: Value<'_>) -> Result<bool> {
+    if ["error", "httpErrorStatusCode", "httpErrorMessage"]
+        .iter()
+        .any(|k| body.get(k).is_some())
+    {
+        return Err("cloud operation failed");
+    }
+    match field(body, "status")? {
+        "DONE" => Ok(true),
+        "PENDING" | "RUNNING" => Ok(false),
+        _ => Err("unknown cloud operation status"),
+    }
 }
 
 fn id(v: Value<'_>, key: &str) -> Result<u64> {
@@ -95,6 +110,10 @@ fn observed<'a>(step: Step<'_>, reply: Value<'a>) -> Result<Option<Value<'a>>> {
 
 impl<R: BufRead, W: Write> Session<'_, R, W> {
     fn get<'b>(&mut self, buf: &'b mut Reply, kind: &str, url: &str) -> Result<Value<'b>> {
+        if let Some(driver) = self.driver {
+            let n = driver.exchange(url, None, &mut buf.bytes)?;
+            return parse(buf.bytes.get_mut(..n).ok_or(IO)?, &mut buf.tokens);
+        }
         writeln!(
             self.output,
             r#"{{"type":"request","method":"GET","kind":"{kind}","url":"{url}"}}"#
@@ -104,7 +123,11 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
         buf.read(&mut self.input)
     }
 
-    fn create(&mut self, buf: &mut Reply, step: Step<'_>, r: &Resource<'_>) -> Result<()> {
+    fn post<'b>(&mut self, buf: &'b mut Reply, r: &Resource<'_>) -> Result<Value<'b>> {
+        if let Some(driver) = self.driver {
+            let n = driver.exchange(r.create, Some(r.body), &mut buf.bytes)?;
+            return parse(buf.bytes.get_mut(..n).ok_or(IO)?, &mut buf.tokens);
+        }
         writeln!(
             self.output,
             r#"{{"type":"request","method":"POST","kind":"{}","url":"{}","body":{}}}"#,
@@ -112,7 +135,11 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
         )
         .and_then(|()| self.output.flush())
         .map_err(|_| IO)?;
-        let reply = buf.read(&mut self.input)?;
+        buf.read(&mut self.input)
+    }
+
+    fn create(&mut self, buf: &mut Reply, step: Step<'_>, r: &Resource<'_>) -> Result<()> {
+        let reply = self.post(buf, r)?;
         if !matches!(
             reply.get("status").and_then(|s| s.as_number()),
             Some("200" | "201")
@@ -124,15 +151,46 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
             if body.get("success").and_then(|s| s.as_bool()) != Some(true) {
                 return Err("DNS creation unconfirmed");
             }
-        } else {
-            if body.get("error").is_some() {
-                return Err("cloud operation failed");
+            return Ok(());
+        }
+        if completed(body)? {
+            return Ok(());
+        }
+        let name = field(body, "name")?;
+        if !(2..=128).contains(&name.len())
+            || !name.starts_with(|c: char| c.is_ascii_lowercase())
+            || name.ends_with('-')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err("invalid operation name");
+        }
+        let (scope, _) = r.create.rsplit_once('/').ok_or(IO)?;
+        let mut path = [0; 512];
+        let url = td_alloc::format_into(&mut path, format_args!("{scope}/operations/{name}"))
+            .map_err(|_| IO)?;
+        let expected = url.rsplit_once('/').ok_or(IO)?.1;
+        let start = std::time::Instant::now();
+        for _ in 0..450 {
+            if self.driver.is_some() {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if start.elapsed().as_secs() >= 900 {
+                    break;
+                }
             }
-            if field(body, "status")? != "DONE" {
-                return Err(WAIT);
+            let reply = self.get(buf, "operation", url)?;
+            let body = reply.get("body").ok_or(IO)?;
+            if reply.get("status").and_then(|s| s.as_number()) != Some("200")
+                || field(body, "name")? != expected
+            {
+                return Err("unconfirmed cloud operation");
+            }
+            if completed(body)? {
+                return Ok(());
             }
         }
-        Ok(())
+        Err(WAIT)
     }
 
     fn verify(&mut self, step: Step<'_>, r: &Resource<'_>, v: Value<'_>) -> Result<()> {
@@ -290,9 +348,11 @@ pub(super) fn run(
     args: &[&str],
     input: impl BufRead,
     output: &mut impl Write,
+    driver: Option<&crate::cloud::Driver<'_>>,
 ) -> Result<()> {
     let mut session = Session {
         profile: p,
+        driver,
         in_use: false,
         input,
         output,

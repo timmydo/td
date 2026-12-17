@@ -1,0 +1,244 @@
+//! Optional td-net transport. Only the helper opens a provider token.
+use crate::profile::{Profile, Result};
+use crate::{exchange, parse};
+use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use td_json::arena::Token;
+
+pub(super) struct Driver<'a> {
+    helper: &'a str,
+    google: &'a str,
+    cloudflare: Option<&'a str>,
+}
+
+const ERROR: &str = "td-net request unconfirmed, inspect provider state before retry";
+
+pub(super) fn upload_url<'a>(p: &Profile<'_>, scratch: &'a mut [u8]) -> Result<&'a str> {
+    td_alloc::format_into(scratch,format_args!("https://storage.googleapis.com/upload/storage/v1/b/{}/o?uploadType=media&name={}.tar.gz&ifGenerationMatch=0",p.bucket(),p.image())).map_err(|_|"invalid staging URL")
+}
+
+impl<'a> Driver<'a> {
+    fn command(&self, method: &str, url: &str) -> Result<Command> {
+        let (provider, file) = if url.starts_with("https://api.cloudflare.com/client/v4/zones/") {
+            (
+                "cloudflare",
+                self.cloudflare.ok_or("missing DNS token file")?,
+            )
+        } else if url.starts_with("https://compute.googleapis.com/compute/v1/projects/")
+            || url.starts_with("https://storage.googleapis.com/upload/storage/v1/b/")
+        {
+            ("gcp", self.google)
+        } else {
+            return Err("unrecognized provider");
+        };
+        let mut cmd = Command::new(self.helper);
+        cmd.args(["infra", provider, file, method, url])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        Ok(cmd)
+    }
+
+    pub(super) fn exchange(&self, url: &str, body: Option<&str>, out: &mut [u8]) -> Result<usize> {
+        let cmd = self.command(if body.is_some() { "POST" } else { "GET" }, url)?;
+        execute(cmd, body, out)
+    }
+
+    fn upload(&self, p: &Profile<'_>, archive: &str, output: &mut impl Write) -> Result<()> {
+        let path = Path::new(archive);
+        let base = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|name| name.strip_suffix(".tar.gz") == Some(p.image()))
+            .ok_or("wrong archive name")?;
+        let (file, meta) =
+            td_fs::open_real_file(path, "archive").map_err(|_| "cannot open regular archive")?;
+        file.try_lock_shared().map_err(|_| "archive busy")?;
+        let mut scratch = [0; 512];
+        let mut cmd = self.command("UPLOAD", upload_url(p, &mut scratch)?)?;
+        cmd.arg(archive);
+        let mut buf = [0; 65536];
+        let n = execute(cmd, None, &mut buf)?;
+        let version = |m: &std::fs::Metadata| {
+            (
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.ctime(),
+                m.ctime_nsec(),
+                m.mtime(),
+                m.mtime_nsec(),
+            )
+        };
+        if version(&meta) != version(&std::fs::symlink_metadata(path).map_err(|_| ERROR)?) {
+            return Err(ERROR);
+        }
+        let mut tokens = [Token::EMPTY; 4096];
+        let v = parse(buf.get_mut(..n).ok_or(ERROR)?, &mut tokens)?;
+        let result = v.get("body").ok_or(ERROR)?;
+        let text = |key| result.get(key).and_then(|v| v.as_str());
+        let generation = text("generation")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|g| *g != 0)
+            .ok_or(ERROR)?;
+        if v.get("status").and_then(|v| v.as_number()) != Some("200")
+            || text("bucket") != Some(p.bucket())
+            || text("name") != Some(base)
+            || text("size").and_then(|s| s.parse().ok()) != Some(meta.len())
+        {
+            return Err(ERROR);
+        }
+        writeln!(
+            output,
+            r#"{{"type":"uploaded","archive":"{base}","generation":"{generation}"}}"#
+        )
+        .map_err(|_| ERROR)
+    }
+}
+
+fn read_reply(reader: &mut impl Read, out: &mut [u8]) -> Result<usize> {
+    let mut n = 0;
+    loop {
+        if n == out.len() {
+            if reader.read(&mut [0]).map_err(|_| ERROR)? != 0 {
+                return Err(ERROR);
+            }
+            break;
+        }
+        let buf = out.get_mut(n..).ok_or(ERROR)?;
+        let read = reader.read(buf).map_err(|_| ERROR)?;
+        if read == 0 {
+            break;
+        }
+        n += read;
+    }
+    Ok(n)
+}
+
+fn execute(mut command: Command, body: Option<&str>, out: &mut [u8]) -> Result<usize> {
+    if body.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command.spawn().map_err(|_| "could not start td-net")?;
+    let result = (|| {
+        if let Some(text) = body {
+            child
+                .stdin
+                .take()
+                .ok_or(ERROR)?
+                .write_all(text.as_bytes())
+                .map_err(|_| ERROR)?;
+        }
+        let mut reader = child.stdout.take().ok_or(ERROR)?;
+        let n = read_reply(&mut reader, out)?;
+        if !child.wait().map_err(|_| ERROR)?.success() {
+            return Err(ERROR);
+        }
+        Ok(n)
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+fn token_id(path: &str) -> Result<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "cannot inspect token file")?;
+    if !meta.is_file() {
+        return Err("expected regular token file");
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+pub(super) fn run(p: &Profile<'_>, args: &[&str], out: &mut impl Write) -> Result<()> {
+    let ["--apply", helper, google, op @ ..] = args else {
+        return Err("cloud requires --apply, helper and token file");
+    };
+    if !Path::new(helper).is_absolute() || !Path::new(google).is_absolute() {
+        return Err("expected absolute helper and token paths");
+    }
+    let mut driver = Driver {
+        helper,
+        google,
+        cloudflare: None,
+    };
+    let action = match op {
+        ["upload", archive] => return driver.upload(p, archive, out),
+        ["publish", address, file] if Path::new(file).is_absolute() => {
+            if token_id(google)? == token_id(file)? {
+                return Err("expected separate token files");
+            }
+            address
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|_| "invalid address")?;
+            driver.cloudflare = Some(file);
+            op.get(..2).ok_or(ERROR)?
+        }
+        ["provision" | "status"] | ["snapshot" | "recover", _] => op,
+        _ => return Err("invalid cloud action, see --help"),
+    };
+    exchange::run(p, action, std::io::empty(), out, Some(&driver))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn exact_size_and_overflow() {
+        let mut buf = [0; 65536];
+        for size in [0, 1, 65535, 65536, 65537] {
+            let result = read_reply(&mut std::io::repeat(b'a').take(size), &mut buf);
+            assert_eq!(
+                result,
+                if size > 65536 {
+                    Err(ERROR)
+                } else {
+                    Ok(size as usize)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn helper_receives_only_matching_token_path() {
+        let mut driver = Driver {
+            helper: "/trusted/td-net",
+            google: "/private/google",
+            cloudflare: None,
+        };
+        let zone = "https://api.cloudflare.com/client/v4/zones/a";
+        assert!(driver.command("GET", zone).is_err());
+        driver.cloudflare = Some("/private/dns");
+        for (host, method, provider, token) in [
+            (zone, "GET", "cloudflare", "/private/dns"),
+            (
+                "https://storage.googleapis.com/upload/storage/v1/b/bucket",
+                "UPLOAD",
+                "gcp",
+                "/private/google",
+            ),
+            (
+                "https://compute.googleapis.com/compute/v1/projects/id",
+                "POST",
+                "gcp",
+                "/private/google",
+            ),
+        ] {
+            let cmd = driver.command(method, host).unwrap();
+            assert_eq!(cmd.get_program(), "/trusted/td-net");
+            assert!(cmd.get_args().eq(["infra", provider, token, method, host]));
+        }
+        assert!(driver
+            .command(
+                "GET",
+                "https://api.cloudflare.com.invalid/client/v4/zones/a"
+            )
+            .is_err());
+    }
+}

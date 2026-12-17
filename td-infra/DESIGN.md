@@ -25,8 +25,45 @@ Plan writes a versioned header and one JSON object per resource, in
 dependency order. Each includes a read URL, creation URL and desired
 body. The literal `$ADDRESS` stands for the reserved address. A plan
 describes a fresh installation and never consults the cloud. Use the
-exchange below for observed state. Consume output only after checking
+provider exchange or the built-in cloud driver for observed state. Consume output only after checking
 exit status. Diagnostics go to stderr.
+
+## Cloud driver
+
+Build [td-net](../net/INFRA.md) from the same trusted checkout with
+`cargo build --release --frozen --manifest-path net/Cargo.toml --bin td-net`.
+Use absolute paths for the executable and private bearer token files.
+The profile, executable and file selection are trusted operator inputs.
+Check the plan before granting any access. Use separate short-lived
+credentials, scoped to one dedicated project and one Cloudflare zone.
+Publish checks for distinct regular files before dispatch. Keep their
+paths and directories under exclusive control throughout the command.
+Keep them outside the checkout and all build and submission environments.
+
+```text
+td-infra cloud PROFILE --apply NET GCP upload IMAGE.tar.gz
+td-infra cloud PROFILE --apply NET GCP provision
+td-infra cloud PROFILE --apply NET GCP status
+td-infra cloud PROFILE --apply NET GCP publish CONFIRMED_IPV4 CLOUDFLARE
+td-infra cloud PROFILE --apply NET GCP snapshot TAG
+td-infra cloud PROFILE --apply NET GCP recover TAG
+```
+
+These commands contact real providers and may incur charges. Use the
+offline plan and disposable rehearsals first. Only publish after
+checking SSH, guest identity, enrollment and the private review policy.
+Use an exclusive operator session. Do not give untrusted automation
+access to the account, executable selection or token paths.
+
+NET runs once per request with a cleared environment. Only it reads the
+token selected for that provider. Upload uses the package basename and
+a create-only generation precondition. Keep the private archive and
+directory stable. An uploaded receipt checks bucket, object name,
+generation and size. Verify contents independently before import.
+Status inspects the provisioned Compute resources only. The DNS token
+is used exclusively in publish. Successful operations emit a single
+JSON receipt. On error, check provider state before any further writes.
+There is no automatic deletion, credential refresh or rollback.
 
 ## Provider exchange
 
@@ -39,9 +76,8 @@ td-infra exchange PROFILE recover TAG
 ```
 
 This interface is for a trusted driver on the other end of pipes.
-The CLI only emits requests. It has no HTTP credentials, cloud SDK,
-HTTPS sender or access to a DNS or GCE account. The included driver
-is a test fixture in `tests/cloud.rs`. Run it using
+The exchange command uses no network or credentials. A disposable
+provider fixture lives in `tests/cloud.rs`. Run it using
 `cargo test --frozen --manifest-path td-infra/Cargo.toml --test cloud`.
 It drives the actual binary, including interruption after a provider
 has committed a write. A passing fixture proves local behavior only.
@@ -55,6 +91,13 @@ container levels. A successful exchange ends with one `type=verified`
 line and exit zero. EOF, a refused operation, a pending result or an
 observation outside the supported profile ends the exchange with exit
 one. Never interpret a partial stream as success.
+
+Pending Compute inserts cause GET requests for the named operation
+within the same project and scope. The caller must never follow
+response links. The CLI allows 450 polls. The built-in transport waits
+two seconds between polls and stops starting polls after 15 minutes.
+The pipe driver owns its own pacing. A completed operation still needs
+a successful resource readback.
 
 Any driver that sends requests must independently restrict project,
 zone, resources, operation and hosts, authenticate each provider
@@ -86,9 +129,11 @@ successful DONE result or stop and reconcile from the start. Readback
 is required even after a successful insert. Only reuse a matching
 resource. A surviving web firewall rule makes provision read-only. Never
 boot a previously attached disk through provision. Replacement requires
-manual recovery and fencing of all old writers. Provider-added object fields are permitted, configured lists
-retain their exact order and length. Status checks only the resources in the provision phase.
-It omits the web firewall rule and DNS records. RUNNING establishes VM state only. Verify the host
+manual recovery and fencing of all old writers. Provider-added object
+fields are permitted. Configured lists retain their exact order and
+length. Status checks only the resources in the provision phase. It
+omits the web firewall rule and DNS records. RUNNING establishes VM
+state only. Verify the host
 key and guest health independently before publishing.
 
 Publish requires the same observed IP, a matching active Cloudflare
