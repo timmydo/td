@@ -874,6 +874,10 @@ impl Cookies {
     /// `url`'s answer, the persistent ones mirrored into the profile;
     /// none once a fetch that held the jar ended in a panic.
     pub fn keep(&self, url: &Url, headers: &[(String, String)]) {
+        self.keep_unless(url, headers, &|| false);
+    }
+
+    pub fn keep_unless(&self, url: &Url, headers: &[(String, String)], stopped: &dyn Fn() -> bool) {
         let mut lines = headers
             .iter()
             .filter(|(name, _)| name == "set-cookie")
@@ -885,6 +889,7 @@ impl Cookies {
             Scope::http(url),
             lines.map(|(_, line)| line.as_str()),
             false,
+            stopped,
         );
     }
 
@@ -893,10 +898,15 @@ impl Cookies {
         url: Scope<'_>,
         lines: impl Iterator<Item = &'a str>,
         mut expired: bool,
+        stopped: &dyn Fn() -> bool,
     ) {
         let Ok(mut jar) = self.jar.lock() else {
             return;
         };
+        // A clear may have cancelled this navigation while it waited for the jar.
+        if stopped() {
+            return;
+        }
         let now = now();
         let Some(profile) = self.profile.get() else {
             for line in lines {
@@ -2760,7 +2770,7 @@ mod tests {
                 .unwrap();
         }
         cookies.owe();
-        cookies.keep_lines(scope, std::iter::empty(), false);
+        cookies.keep_lines(scope, std::iter::empty(), false, &|| false);
         assert!(cookies.unkept_once());
         let remove: Vec<_> = (0..MAX_PER_SITE)
             .map(|j| ("set-cookie".into(), format!("k{j}=; Max-Age=0")))

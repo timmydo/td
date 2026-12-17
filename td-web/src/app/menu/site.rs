@@ -116,6 +116,7 @@ impl App {
     }
 
     pub(super) fn clear_host_cookies(&mut self) {
+        self.clear_behind();
         let Some(url) = self.site_url() else { return };
         let message = match self.cookies.forget_host(&url.destination.host) {
             Forgetting::Done => "Host cookies cleared, storage kept",

@@ -252,3 +252,63 @@ fn opening_a_menu_before_keyboard_focus_does_not_hide_later_suggestions() {
     key(&mut a, "x");
     assert!(a.suggestions.is_some());
 }
+
+#[test]
+fn parked_links_fetch_before_selection_and_consume_the_answer_once() {
+    let table = Arc::new(site());
+    let mut app = app_over(table.clone());
+    typed(&mut app, "example.org/");
+    let next = "https://example.org/b";
+    let from = table.urls().len();
+    app.open_tab(
+        td_url::address(next).unwrap(),
+        false,
+        crate::app::Chooser::Page,
+    );
+    app.poll(0);
+    idle(&app);
+    app.poll(0);
+    assert_eq!(asked_since(&table, from), [next]);
+    assert_eq!(app.address.text(), "https://example.org/");
+    key(&mut app, "C-Tab");
+    settle(&mut app);
+    assert_eq!(app.address.text(), next);
+    assert_eq!(asked_since(&table, from), [next]);
+}
+
+#[test]
+fn two_background_gets_overlap_without_crowding_out_the_foreground() {
+    let urls = [
+        "https://example.org/bg1",
+        "https://example.org/bg2",
+        "https://example.org/bg3",
+    ];
+    let (gate, release) = gate(site(), &urls);
+    let mut app = app_over(gate.clone());
+    for url in urls {
+        app.open_tab(
+            td_url::address(url).unwrap(),
+            false,
+            crate::app::Chooser::Page,
+        );
+    }
+    wait(&mut app, |_| out(&gate) >= 2);
+    assert!(app.background_busy());
+    assert_eq!(
+        app.tabs
+            .iter()
+            .flatten()
+            .filter(|t| t.strip_label().starts_with(LOADING_MARK))
+            .count(),
+        2
+    );
+    typed(&mut app, "example.org/b");
+    assert_eq!(out(&gate), 3);
+    assert_eq!(app.address.text(), "https://example.org/b");
+    assert!(app.evict_kept(usize::MAX));
+    assert!(!app.background_busy());
+    drop(release);
+    idle(&app);
+    app.poll(0);
+    assert_eq!(out(&gate), 3);
+}

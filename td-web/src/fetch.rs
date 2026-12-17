@@ -452,6 +452,9 @@ pub fn navigate(
             }
             None => "",
         };
+        if stopped() {
+            return Err(STOPPED.into());
+        }
         let ask = Ask::navigation(public);
         let reply = match post {
             Some(body) => fetcher.post(&url.text(), ask, cookie, body)?,
@@ -460,7 +463,7 @@ pub fn navigate(
         if stopped() {
             return Err(STOPPED.into());
         }
-        cookies.keep(&url, &reply.headers);
+        cookies.keep_unless(&url, &reply.headers, stopped);
         let location = match reply.header("location") {
             Some(location) if REDIRECTS.contains(&reply.status) => location,
             _ => {

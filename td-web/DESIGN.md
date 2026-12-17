@@ -1772,8 +1772,8 @@ focused. A link clicked with Control held, or the focused link's
 behind the one shown, after it and the tabs opened from it since it
 was shown, as an image with no link so clicked opens its address
 (td-ui's window hands td-web the middle press, td-ui/DESIGN.md, "Widget
-window"; the seam has none); that tab fetches nothing
-until it is first shown, and then sends its cookies as the link followed
+window"; the seam has none). This can fetch and store cookies before
+the tab is shown. It sends its cookies as the link followed
 from its page would have (State, "Cookies"), never as the person's own
 choice, but a link on a list of td-web's own, which is the person's
 choice there as in the tab shown (State, "Pages of td-web's own"). A
@@ -1821,14 +1821,26 @@ going lays the page again for the pane's new height (Styled
 documents, "Relayout").
 Each tab is named by its page's title, else its address, as the
 window's title names it, at most 96 bytes; a tab opened behind, never
-shown, by its host and path; the tab shown is marked `… ` while it
-loads, which only the tab shown does. The window's saves, viewers,
+shown, by its host and path. The strip marks loading tabs with `… `.
+A link opened behind queues a document GET on the next poll. Keep up
+to two background requests or results, starting one per turn only
+while fewer than two of the four navigation workers are occupied.
+Run the usual blocking, redirect, public-address and cookie checks,
+including storing response cookies. Hold 17 MiB per job from the
+page root for the document and headers, leaving the foreground
+reserve free. Reclaim these jobs before evicting parked pages under
+memory pressure. Closing the tab, a change of blocking, clearing
+cookies or switching privacy mode also discards outstanding jobs.
+The selected tab takes the result once on its navigation worker.
+Only then parse, admit scripts, load subresources and lay out the
+page. With no job, fetch when shown as for a restored session.
+The window's saves, viewers,
 cookies, blocking and find row are the window's, not a tab's: a save
 runs on through a change of tab.
 
 A tab's pages are recorded in the history as the tab shown's are, when
 they arrive fetched (State, "History"): a tab opened behind is no visit
-until it is shown and its page fetched; a tab shown again from the page
+until it is shown and its page arrives; a tab shown again from the page
 it kept, nothing fetched, is none; and each fetch of a tab shown again
 is one more visit, as a reload is. A tab left on a page of td-web's
 own keeps that page while it keeps any, but forgetting the history

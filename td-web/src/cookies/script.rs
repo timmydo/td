@@ -148,7 +148,7 @@ impl Drop for Access<'_> {
     fn drop(&mut self) {
         if self.dirty {
             self.cookies
-                .keep_lines(self.scope, std::iter::empty(), self.expired);
+                .keep_lines(self.scope, std::iter::empty(), self.expired, &|| false);
         }
     }
 }

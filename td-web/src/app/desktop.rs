@@ -140,8 +140,7 @@ impl App {
                     .ok()?
                     .saturating_sub(8 * scale)
                     / (CELL_WIDTH * scale);
-                let title =
-                    parked.map_or_else(|| tab_label(self.tab_name()), |tab| tab.label.as_str());
+                let title = parked.map_or_else(|| tab_label(self.tab_name()), Parked::strip_label);
                 let active = if self.tabs.active() == i { "*" } else { "" };
                 write!(text, "Tab {}{active} ", i + 1).ok()?;
                 for c in self

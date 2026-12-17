@@ -70,6 +70,7 @@ use td_page::{
 use td_ui::prose::PageFaces;
 
 mod address;
+mod behind;
 pub mod control;
 mod desktop;
 mod find;
@@ -233,6 +234,7 @@ fn list_bytes(list: &[Entry], capacity: usize) -> usize {
 /// the page it showed or was going to, and the page itself while it is
 /// kept; shown again, that page, else the entry loaded as a reload does.
 struct Parked {
+    behind: behind::Behind,
     tab: Option<storage::Tab>,
     back: Vec<Entry>,
     forward: Vec<Entry>,
@@ -261,6 +263,7 @@ impl Parked {
             back: Vec::new(),
             forward: Vec::new(),
             label: td_alloc::BudgetString::copy(budget, label).ok()?,
+            behind: behind::Behind::Idle,
             _held: budget.charge(entry.held_bytes()).ok()?,
             here: Some(entry),
             kept: None,
@@ -533,7 +536,16 @@ struct Loading {
 }
 
 /// A navigation's stop flag, raised when its `Loading` goes.
-struct Stopped(Arc<AtomicBool>);
+struct Stopped(Arc<AtomicBool>, Option<BudgetShared<AtomicBool>>);
+
+impl Stopped {
+    fn cancel(&self) {
+        if let Some(background) = &self.1 {
+            background.store(true, Ordering::SeqCst);
+        }
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
 
 /// A navigation's channels to the window, on its fetch thread.
 struct Told {
@@ -559,6 +571,7 @@ enum Chooser {
 /// What a navigation's fetch thread fetches its page and its sheets with,
 /// and how its first hop stands to the site that led to it.
 struct Sheets {
+    behind: Option<behind::Job>,
     script: Option<script_sites::Permit>,
     fetcher: fetch::Shared,
     cookies: cookies::Shared,
@@ -581,7 +594,7 @@ struct Sheets {
 
 impl Drop for Stopped {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.cancel();
     }
 }
 
@@ -1218,15 +1231,23 @@ fn arrive(
     // Its hops are turned off by its first's site, so the key on the
     // notice of a redirect blocked lets the navigation through.
     let screen = Screen::navigation(&sheets.blocking, &sheets.tally, &url.destination.host);
-    match fetch::navigate(
-        &screen,
-        fetcher,
-        &sheets.cookies,
-        url.clone(),
-        sheets.request,
-        &gone,
-        post,
-    ) {
+    let response = if let Some(job) = sheets.behind.take() {
+        if gone() {
+            return None;
+        }
+        job.receive(&gone)?
+    } else {
+        fetch::navigate(
+            &screen,
+            fetcher,
+            &sheets.cookies,
+            url.clone(),
+            sheets.request,
+            &gone,
+            post,
+        )
+    };
+    match response {
         Ok(mut loaded) => {
             let came = Instant::now();
             let want = layout_for(&loaded.url);
@@ -1866,7 +1887,7 @@ impl App {
                 source,
                 ..
             } = loading;
-            stopped.0.store(true, Ordering::SeqCst);
+            stopped.cancel();
             if let Some(answer) = answer {
                 self.renderer.let_go(Dropped::Arrival(answer));
             }
@@ -2016,6 +2037,7 @@ impl App {
             left: self.left,
         });
         Some(Parked {
+            behind: behind::Behind::Idle,
             tab: self.tab.take(),
             back,
             forward,
@@ -2056,6 +2078,7 @@ impl App {
             self.refresh_hover();
             return;
         }
+        let behind = std::mem::take(&mut parked.behind);
         match self.restore(parked) {
             // A form's answer whose files were not kept is never fetched:
             // its paper holds the entry, as its reload says.
@@ -2071,7 +2094,11 @@ impl App {
             }
             Some(entry) => {
                 let context = entry.context;
-                self.load_restoring(entry, Motion::Reload, true, context);
+                let job = match behind {
+                    behind::Behind::Running(job) => Some(job),
+                    _ => None,
+                };
+                self.start(entry, Motion::Reload, true, context, None, job);
             }
             None => self.focus = Focus::Address,
         }
@@ -2124,6 +2151,20 @@ impl App {
         let root = self.renderer.budget();
         let mut headroom = root.limit().saturating_sub(root.used());
         let mut evicted = false;
+        if headroom < reserve
+            && self
+                .tabs
+                .iter()
+                .flatten()
+                .any(|tab| matches!(tab.behind, behind::Behind::Running(_)))
+        {
+            for tab in self.tabs.parked_mut() {
+                tab.behind = behind::Behind::Idle;
+            }
+            self.redraw = true;
+            headroom = root.limit().saturating_sub(root.used());
+            evicted = true;
+        }
         loop {
             let (mut count, mut least) = (0, None);
             for parked in self.tabs.parked_mut() {
@@ -2199,8 +2240,8 @@ impl App {
         }
     }
 
-    /// `reference` opened in a tab after the one shown: behind it, loaded
-    /// once it is first shown, or (`shown`) at once, as a link whose
+    /// `reference` opened in a tab after the one shown: behind it, with
+    /// the GET queued, or (`shown`) at once, as a link whose
     /// `target` is `_blank` opens; its first fetch goes as the page that
     /// led to it stands to its site, or as the person's choice (`by`) from
     /// a list of td-web's own.
@@ -2230,10 +2271,11 @@ impl App {
             resume: Some(context.into()),
             source: false,
         };
-        let Some(parked) = Parked::from_entry(&self.window_budget, entry) else {
+        let Some(mut parked) = Parked::from_entry(&self.window_budget, entry) else {
             self.message = Some(Cow::Borrowed(NO_ROOM_FOR_TAB));
             return;
         };
+        parked.behind = behind::Behind::Queued;
         let before = self.tabs.len();
         self.message = Some(Cow::Borrowed(match self.tabs.open_behind(parked) {
             Ok(()) => "opened in a tab behind; Ctrl+Tab shows it",
@@ -2289,6 +2331,7 @@ impl App {
         let before = self.tabs.len();
         if self.tabs.close_behind(at) {
             for closed in self.tabs.closed_mut() {
+                closed.behind = behind::Behind::Idle;
                 closed.tab = None;
             }
             self.storage.sweep(&self.renderer);
@@ -2430,7 +2473,14 @@ impl App {
             source: true,
         };
         // Stopped or refused, the paper holds it, which a reload fetches.
-        self.start(entry, Motion::New, true, Context::SameSite, Some(body));
+        self.start(
+            entry,
+            Motion::New,
+            true,
+            Context::SameSite,
+            Some(body),
+            None,
+        );
     }
 
     /// The page shown's reader view in its place, the page kept beside
@@ -2499,7 +2549,14 @@ impl App {
             resume: None,
             source: false,
         };
-        self.start(entry, Motion::Reader, false, Context::SameSite, Some(body));
+        self.start(
+            entry,
+            Motion::Reader,
+            false,
+            Context::SameSite,
+            Some(body),
+            None,
+        );
     }
 
     /// The page kept beside its reader view shown again as it was left,
@@ -2587,7 +2644,7 @@ impl App {
     /// `load`; with `restores`, `entry` is the page let go for a picture's
     /// room, held again if this navigation does not start.
     fn load_restoring(&mut self, entry: Entry, motion: Motion, restores: bool, context: Context) {
-        self.start(entry, motion, restores, context, None);
+        self.start(entry, motion, restores, context, None, None);
     }
 
     /// `load_restoring`, a source the page shown holds (`held`) made into
@@ -2599,6 +2656,7 @@ impl App {
         restores: bool,
         context: Context,
         held: Option<(Vec<u8>, u16)>,
+        behind: Option<behind::Job>,
     ) {
         // The page it makes may want the room a parked tab's page holds.
         self.stop_task();
@@ -2647,8 +2705,12 @@ impl App {
         let budget = &self.window_budget;
         let prepare = || {
             let renderer = self.renderer.try_clone().ok()?;
-            let tally = Tally::new(budget).ok()?;
+            let tally = match &behind {
+                Some(job) => job.tally()?,
+                None => Tally::new(budget).ok()?,
+            };
             let sheets = Sheets {
+                behind,
                 script: None,
                 fetcher: Arc::clone(&self.fetcher),
                 cookies: self.cookies.try_clone().ok()?,
@@ -2707,8 +2769,11 @@ impl App {
             released: given,
             styles: styling,
         };
-        let stopped = Arc::new(AtomicBool::new(false));
-        let told = Arc::clone(&stopped);
+        let stopped = Stopped(
+            Arc::new(AtomicBool::new(false)),
+            sheets.behind.as_mut().and_then(|job| job.stop.take()),
+        );
+        let told = Arc::clone(&stopped.0);
         // Choose zoom only once the final origin is known, before a
         // redirected page can measure its viewport during script startup.
         let zooms = self.zooms;
@@ -2755,7 +2820,7 @@ impl App {
             motion,
             top,
             answer: Some(answer),
-            stopped: Stopped(stopped),
+            stopped,
             room,
             released,
             owed: None,
@@ -3570,7 +3635,7 @@ impl App {
             source,
             ..
         } = loading;
-        stopped.0.store(true, Ordering::SeqCst);
+        stopped.cancel();
         if let Some(answer) = answer {
             self.renderer.let_go(Dropped::Arrival(answer));
         }
@@ -5665,6 +5730,7 @@ impl App {
             }
         };
         if toggled.is_ok() {
+            self.clear_behind();
             self.reload();
         }
         // Said over the loading of the page again.
@@ -6244,6 +6310,7 @@ impl App {
 
     /// Forget cookies and Web Storage in both modes (DESIGN.md §6).
     fn forget_cookies(&mut self, admission: td_alloc::Alloc) {
+        self.clear_behind();
         self.storage.forgetting(true);
         let mut forgot = self.cookies.forget();
         // In a private window, the window's own jar and its profile too.
@@ -6902,7 +6969,7 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("Ctrl+1..Ctrl+8, Ctrl+9", "that tab, or the last"),
     (
         "Ctrl+click, middle click, Ctrl+Return",
-        "open a link in a tab behind, loaded when shown",
+        "open a link and start loading it in a background tab",
     ),
     ("Ctrl+W", "close the tab; the window with its last"),
     ("Ctrl+Shift+T", "open the last tab closed again"),
@@ -7155,6 +7222,7 @@ impl Handler for App {
         self.take_links();
         self.settle_pick();
         self.settle_import();
+        self.poll_behind();
         self.checkpoint(self.clock.now());
         self.schedule_timer();
         let slow = self.warn_script();
@@ -7182,6 +7250,7 @@ impl Handler for App {
         } else if self.loading.is_some()
             || self.current.task.is_some()
             || self.saving.is_some()
+            || self.background_busy()
             || self.current.relayout.is_some()
             || self.current.again
             || self.current.pictures.as_ref().is_some_and(Pictures::busy)
@@ -7366,7 +7435,7 @@ impl App {
             let mut buffer = [0u8; MAX_TAB_LABEL + LOADING_MARK.len()];
             let shown = marked(&mut buffer, mark, tab_label(name));
             let labels = self.tabs.iter().enumerate().map(|(index, tab)| {
-                let title = tab.map_or(shown, |parked| parked.label.as_str());
+                let title = tab.map_or(shown, Parked::strip_label);
                 (title, self.tabs.pinned(index))
             });
             strip.emit(labels, bounds, &mut |draw| canvas.draw(draw));
@@ -7660,6 +7729,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
     mod address;
     mod async_scripts;
+    mod behind;
     mod context;
     mod csp;
     mod desktop;
@@ -10769,6 +10839,7 @@ mod tests {
         });
         let app = app_over(fetcher.clone());
         let mut sheets = Sheets {
+            behind: None,
             script: None,
             fetcher,
             cookies: app.cookies.try_clone().unwrap(),
@@ -11509,7 +11580,7 @@ mod tests {
                 motion: Motion::New,
                 top: None,
                 answer: None,
-                stopped: Stopped(Arc::new(AtomicBool::new(false))),
+                stopped: Stopped(Arc::new(AtomicBool::new(false)), None),
                 room,
                 released,
                 owed: None,
