@@ -397,7 +397,7 @@ impl<'a> Reader<'a> {
         Ok(self.take(count, "channel map")?.to_vec())
     }
 
-    pub fn cvolume(&mut self) -> Result<Vec<u32>> {
+    fn cvolume_count(&mut self) -> Result<usize> {
         self.take_tag(TAG_CVOLUME, "cvolume")?;
         let at = self.at;
         let count = usize::from(self.take(1, "cvolume")?.first().copied().unwrap_or(0));
@@ -408,6 +408,24 @@ impl<'a> Reader<'a> {
                 len: count,
             });
         }
+        Ok(count)
+    }
+
+    pub fn cvolume_into<'b>(&mut self, buffer: &'b mut [u32; CHANNELS_MAX]) -> Result<&'b [u32]> {
+        let count = self.cvolume_count()?;
+        let channels = buffer.get_mut(..count).ok_or(Error::TooLarge {
+            at: self.at,
+            what: "a cvolume",
+            len: count,
+        })?;
+        for channel in channels.iter_mut() {
+            *channel = self.be_u32("cvolume")?;
+        }
+        Ok(channels)
+    }
+
+    pub fn cvolume(&mut self) -> Result<Vec<u32>> {
+        let count = self.cvolume_count()?;
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
             out.push(self.be_u32("cvolume")?);
@@ -939,6 +957,23 @@ ffffff4cffffffff4c000000007602000100000001000030303030303030303050746d656469612e
         let mut reader = Reader::new(&bytes);
         assert_eq!(reader.string().unwrap(), None);
         assert_eq!(reader.string().unwrap(), Some(String::new()));
+    }
+
+    #[test]
+    fn caller_backed_volumes_accept_the_bound_and_reject_truncation() {
+        let mut storage = [0; CHANNELS_MAX];
+        let mut writer = Writer::new();
+        writer.cvolume(&[42; CHANNELS_MAX]);
+        let mut encoded = writer.into_bytes();
+        assert_eq!(
+            Reader::new(&encoded).cvolume_into(&mut storage).unwrap(),
+            &[42; CHANNELS_MAX]
+        );
+        encoded.pop();
+        assert!(Reader::new(&encoded).cvolume_into(&mut storage).is_err());
+        assert!(Reader::new(&[b'v', 255])
+            .cvolume_into(&mut storage)
+            .is_err());
     }
 
     /// A `B` where a boolean belongs desynchronises the packet — which is the

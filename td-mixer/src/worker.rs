@@ -44,7 +44,7 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// full and offers it again.
 const QUEUE: usize = 8;
 
-/// What the subscription asks to hear: outputs, the microphone mute,
+/// What the subscription asks to hear: outputs, the microphone,
 /// streams, the default.
 pub const MASK: u32 = subscription::MASK_SINK
     | subscription::MASK_SOURCE
@@ -488,7 +488,7 @@ mod tests {
             .format_info(1, &[]);
     }
 
-    /// td-audio's microphone mute, as its source list shows it.
+    /// td-audio's microphone, as its source list shows it.
     fn source_entry(writer: &mut Writer, muted: bool) {
         writer
             .u32(0)
@@ -497,7 +497,7 @@ mod tests {
             .sample_spec(spec())
             .channel_map(&[1, 2])
             .u32(tag::INVALID_INDEX)
-            .cvolume(&[client::VOLUME_NORM, client::VOLUME_NORM])
+            .cvolume(&[volume_of(65), volume_of(65)])
             .boolean(muted)
             .u32(tag::INVALID_INDEX)
             .null_string()
@@ -564,7 +564,7 @@ mod tests {
             reply(tag + 2, |writer| {
                 input_entry(writer, 4, 9, "Firefox", volume_of(app), false);
             }),
-            // No microphone mute: a daemon showing none.
+            // No microphone: a daemon showing none.
             reply(tag + 3, |_| {}),
         ]
     }
@@ -1065,6 +1065,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn microphone_gain_uses_the_source_channels_and_index() {
+        let mut client = connected(&[
+            reply(2, |writer| source_entry(writer, true)),
+            reply(3, |_| {}),
+        ]);
+        model::apply(
+            &crate::UNLIMITED,
+            &mut client,
+            &Job::Level(Target::Microphone, 125),
+        )
+        .unwrap();
+        assert_eq!(
+            commands(&mut client),
+            [command::GET_SOURCE_INFO_LIST, command::SET_SOURCE_VOLUME]
+        );
+        let sent = packets(&mut client);
+        let mut reader = Reader::new(sent.last().unwrap());
+        reader.u32().unwrap();
+        reader.u32().unwrap();
+        assert_eq!(reader.u32().unwrap(), 0);
+        assert_eq!(reader.string().unwrap(), None);
+        assert_eq!(reader.cvolume().unwrap(), [0x14000; 2]);
+        reader.finish().unwrap();
+    }
+
     /// The microphone's mute is written to the first source the daemon
     /// shows, by its index; a daemon showing none is written nothing.
     #[test]
@@ -1120,8 +1146,11 @@ mod tests {
         let snapshot = model::read(&crate::UNLIMITED, &mut client).unwrap();
         assert_eq!(
             snapshot.microphone,
-            Some(true),
-            "the microphone mute, muted"
+            Some(Level {
+                percent: 65,
+                muted: true
+            }),
+            "the microphone level and mute"
         );
         assert_eq!(snapshot.outputs[0].label, "intel-0", "no description");
         let apps: Vec<_> = snapshot

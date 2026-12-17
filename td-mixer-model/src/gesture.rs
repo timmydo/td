@@ -1,9 +1,17 @@
 //! Prepare a whole volume change before showing it to the user.
 use crate::{Job, Level, Snapshot, Target};
 use td_alloc::Reservations;
-use td_pulse_protocol::client::MAX_PERCENT;
+use td_pulse_protocol::client::{MAX_MIC_PERCENT, MAX_PERCENT};
 
 use crate::rows::Row;
+
+pub(crate) fn max_percent(microphone: bool) -> u32 {
+    if microphone {
+        MAX_MIC_PERCENT
+    } else {
+        MAX_PERCENT
+    }
+}
 
 /// One step of a level, in whole percent.
 pub const STEP: u32 = 5;
@@ -47,9 +55,6 @@ impl Row<'_> {
                 let name = td_alloc::string_in(admission, &output.name)?;
                 return Ok(Some((Job::Choose(name), None)));
             }
-            Self::Microphone(muted) if !matches!(action, Action::Step(_)) => {
-                return Ok(Some((Job::Mute(Target::Microphone, !muted), None)));
-            }
             _ => {}
         }
         let Some((target, level)) = self.adjustable(admission, choosing)? else {
@@ -59,7 +64,7 @@ impl Row<'_> {
             Action::Step(up) => set_level(
                 admission,
                 target,
-                crate::step(level.percent, up, STEP),
+                crate::step(level.percent, up, STEP, self.max_percent()),
                 level.muted,
             )
             .ok_or(td_alloc::Error)?,
@@ -94,16 +99,17 @@ pub fn set_level(
     percent: u32,
     was_muted: bool,
 ) -> Option<(Job, Option<Job>)> {
-    // The microphone has only a mute switch. A step must never unmute it.
-    if matches!(target, Target::Microphone) {
-        return None;
-    }
-    let unmute = if was_muted {
+    // A gain change must never enable a muted microphone.
+    let microphone = matches!(target, Target::Microphone);
+    let unmute = if was_muted && !microphone {
         Some(Job::Mute(copy(admission, &target)?, false))
     } else {
         None
     };
-    Some((Job::Level(target, percent.min(MAX_PERCENT)), unmute))
+    Some((
+        Job::Level(target, percent.min(max_percent(microphone))),
+        unmute,
+    ))
 }
 
 /// `job` as the snapshot will show it once the daemon has applied it.
@@ -119,11 +125,6 @@ pub fn show(snapshot: &mut Snapshot, job: &Job) {
                 level.percent = *percent;
             }
         }
-        Job::Mute(Target::Microphone, muted) => {
-            if snapshot.microphone.is_some() {
-                snapshot.microphone = Some(*muted);
-            }
-        }
         Job::Mute(target, muted) => {
             if let Some(level) = level_of(snapshot, target) {
                 level.muted = *muted;
@@ -135,7 +136,7 @@ pub fn show(snapshot: &mut Snapshot, job: &Job) {
 fn level_of<'a>(snapshot: &'a mut Snapshot, target: &Target) -> Option<&'a mut Level> {
     match target {
         Target::Master => snapshot.master.as_mut(),
-        Target::Microphone => None,
+        Target::Microphone => snapshot.microphone.as_mut(),
         Target::App(name) => snapshot
             .apps
             .iter_mut()
@@ -159,7 +160,11 @@ mod tests {
             assert_eq!(master.prepare(a, true, action), Ok(None));
         }
         assert_eq!(
-            Row::Microphone(true).prepare(a, true, Action::Activate),
+            Row::Microphone(Level {
+                percent: 100,
+                muted: true
+            })
+            .prepare(a, true, Action::Activate),
             Ok(Some((Job::Mute(Target::Microphone, false), None)))
         );
         let output = crate::Output {
@@ -206,8 +211,14 @@ mod tests {
     }
 
     #[test]
-    fn microphone_has_no_level_gesture() {
-        assert!(set_level(&td_alloc::Alloc::UNLIMITED, Target::Microphone, 0, true).is_none());
+    fn adjusting_a_muted_microphone_never_unmutes_it() {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        for (percent, expected) in [(0, 0), (105, 105), (u32::MAX, 150)] {
+            assert_eq!(
+                set_level(&admission, Target::Microphone, percent, true),
+                Some((Job::Level(Target::Microphone, expected), None))
+            );
+        }
     }
 
     #[test]

@@ -5,7 +5,9 @@
 //! against a logging stub ... and commit the captures as golden fixtures. This is the `.filez` rule
 //! again: the bytes in tree are the oracle."
 //!
-//! Every number below was established that way. The client-to-server commands
+//! The original playback commands and replies were established that way.
+//! The controller-only source volume command follows libpulse 17.0's
+//! native-common.h and introspect.c. The playback commands
 //! were read off a Unix socket while libpulse 16.1 — `pactl`, `paplay`, and a
 //! purpose-built client driving the whole playback lifecycle — talked to a
 //! logging stub; the fixtures in this module's tests are those exact packets.
@@ -84,7 +86,7 @@ pub fn requested_shared_memory(raw_version: u32) -> bool {
     raw_version & FEATURE_BITS != 0
 }
 
-/// Commands, all captured.
+/// Native protocol commands.
 ///
 /// Grouped by direction. Within a group the numbers are in ascending order so
 /// a reader can check the table against a transcript at a glance.
@@ -201,13 +203,17 @@ pub mod command {
     /// A `u32` index and a cvolume.
     pub const SET_SINK_INPUT_VOLUME: u32 = 37;
 
+    /// Same selector and cvolume as SET_SINK_VOLUME (libpulse 17.0,
+    /// pulsecore/native-common.h and pulse/introspect.c).
+    pub const SET_SOURCE_VOLUME: u32 = 38;
+
     /// A `u32` index, a string and a boolean, in `SET_SINK_VOLUME`'s two
     /// forms. Captured in both from the same libpulse 17.0.
     pub const SET_SINK_MUTE: u32 = 39;
 
     /// A `u32` index, a string and a boolean, in `SET_SINK_MUTE`'s two forms:
     /// `pa_context_set_source_mute_by_index` and `_by_name`. td-audio's one
-    /// source is the microphone mute (applications/audio.md#reaching-the-hardware, "The microphone
+    /// source is the microphone (applications/audio.md#reaching-the-hardware, "The microphone
     /// mute"), which only a controller or the compositor is shown.
     pub const SET_SOURCE_MUTE: u32 = 40;
 
@@ -374,6 +380,7 @@ pub fn command_name(command: u32) -> Option<&'static str> {
         command::SET_SINK_VOLUME => "SET_SINK_VOLUME",
         command::SET_SINK_INPUT_VOLUME => "SET_SINK_INPUT_VOLUME",
         command::SET_SINK_MUTE => "SET_SINK_MUTE",
+        command::SET_SOURCE_VOLUME => "SET_SOURCE_VOLUME",
         command::SET_SOURCE_MUTE => "SET_SOURCE_MUTE",
         command::CORK_PLAYBACK_STREAM => "CORK_PLAYBACK_STREAM",
         command::FLUSH_PLAYBACK_STREAM => "FLUSH_PLAYBACK_STREAM",
@@ -841,6 +848,7 @@ pub(crate) mod tests {
             command::SET_SINK_VOLUME,
             command::SET_SINK_INPUT_VOLUME,
             command::SET_SINK_MUTE,
+            command::SET_SOURCE_VOLUME,
             command::SET_SOURCE_MUTE,
             command::CORK_PLAYBACK_STREAM,
             command::FLUSH_PLAYBACK_STREAM,

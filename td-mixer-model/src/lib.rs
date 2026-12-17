@@ -8,7 +8,7 @@
 
 use td_pulse_protocol::apps::{self, shown, App};
 use td_pulse_protocol::client::{
-    self, level, levels_like, percent, volume_of, Client, Transport, DEFAULT_SINK, MAX_PERCENT,
+    self, level, levels_like, percent, volume_of, Client, Transport, DEFAULT_SINK,
 };
 use td_pulse_protocol::proto::error;
 use td_pulse_protocol::tag;
@@ -56,9 +56,8 @@ pub struct AppLevel {
 pub struct Snapshot {
     pub outputs: Vec<Output>,
     pub master: Option<Level>,
-    /// The microphone mute (applications/audio.md#reaching-the-hardware, "The microphone mute"):
-    /// `Some(muted)` when the daemon shows this account one.
-    pub microphone: Option<bool>,
+    /// Present only when the daemon shows a source to this account.
+    pub microphone: Option<Level>,
     pub apps: Vec<AppLevel>,
 }
 
@@ -67,7 +66,6 @@ pub struct Snapshot {
 pub enum Target {
     /// The output that plays.
     Master,
-    /// The microphone mute, which has a mute and no level.
     Microphone,
     /// Every stream of one application, by the name `AppLevel::name` holds.
     App(String),
@@ -227,15 +225,24 @@ pub fn read<T: Transport>(
             },
         )?;
     }
-    // The microphone mute, last: a daemon that shows none leaves no row.
+    snapshot.microphone = microphone(client)?.map(|source| Level {
+        percent: client::mic_percent(level(&source.volume)),
+        muted: source.muted,
+    });
+    Ok(snapshot)
+}
+
+/// Always validate the whole listing before showing or writing the first source.
+fn microphone<T: Transport>(
+    client: &mut Client<T>,
+) -> Result<Option<client::Source>, Error<T::Error>> {
     let sources = client.sources()?;
+    let mut first = None;
     entries(&sources, |source| {
-        if snapshot.microphone.is_none() {
-            snapshot.microphone = Some(source.muted);
-        }
+        first.get_or_insert(source);
         Ok(())
     })?;
-    Ok(snapshot)
+    Ok(first)
 }
 
 /// Ask the daemon for `job`. A stream that ended between the list and its
@@ -259,18 +266,17 @@ pub fn apply<T: Transport>(
             client.set_sink_mute(sink.index, *muted)?;
         }
         Job::Mute(Target::Microphone, muted) => {
-            let sources = client.sources()?;
-            let mut index = None;
-            entries(&sources, |source| {
-                index = index.or(Some(source.index));
-                Ok(())
-            })?;
-            if let Some(index) = index {
-                client.set_source_mute(index, *muted)?;
+            if let Some(source) = microphone(client)? {
+                client.set_source_mute(source.index, *muted)?;
             }
         }
-        // The panel offers no level for it.
-        Job::Level(Target::Microphone, _) => {}
+        Job::Level(Target::Microphone, wanted) => {
+            if let Some(source) = microphone(client)? {
+                let levels =
+                    levels_like(&mut levels, &source.volume, client::mic_volume_of(*wanted));
+                client.set_source_volume(source.index, levels)?;
+            }
+        }
         Job::Level(Target::App(name), wanted) => {
             each_stream(admission, client, name, |client, stream| {
                 let levels = levels_like(&mut levels, &stream.volume, volume_of(*wanted));
@@ -311,17 +317,17 @@ fn each_stream<T: Transport>(
 
 /// `from` one `grid` step up or down, clamped, as the volume keys step: a
 /// level off the grid lands on the next mark in the step's direction.
-pub fn step(from: u32, up: bool, grid: u32) -> u32 {
+pub fn step(from: u32, up: bool, grid: u32, max: u32) -> u32 {
     let grid = grid.max(1);
-    let from = from.min(MAX_PERCENT);
+    let from = from.min(max);
     let to = if up {
-        (from / grid + 1) * grid
+        (from / grid).saturating_add(1).saturating_mul(grid)
     } else if from.is_multiple_of(grid) {
         from.saturating_sub(grid)
     } else {
         from / grid * grid
     };
-    to.min(MAX_PERCENT)
+    to.min(max)
 }
 
 #[cfg(test)]
@@ -360,7 +366,7 @@ mod tests {
             (0, false, 0),
             (150, true, 100),
         ] {
-            assert_eq!(step(from, up, 5), to, "{from} {up}");
+            assert_eq!(step(from, up, 5, client::MAX_PERCENT), to, "{from} {up}");
         }
     }
 }

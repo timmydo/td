@@ -54,7 +54,7 @@ struct Mono {
 }
 
 impl Mono {
-    fn downsample(&mut self, stereo: &[u8], out: &mut [u8]) -> io::Result<()> {
+    fn downsample(&mut self, stereo: &[u8], out: &mut [u8], gain: f32) -> io::Result<()> {
         let (frames, tail) = stereo.as_chunks::<4>();
         if !tail.is_empty() {
             return Err(io::ErrorKind::InvalidData.into());
@@ -65,9 +65,11 @@ impl Mono {
             self.frames += 1;
             if self.frames == 3 {
                 let end = self.bytes + 2;
+                // The float-to-integer cast saturates boosted samples at both rails.
+                let sample = (self.sum as f32 * gain / 6.0) as i16;
                 out.get_mut(self.bytes..end)
                     .ok_or(io::ErrorKind::InvalidData)?
-                    .copy_from_slice(&((self.sum / 6) as i16).to_le_bytes());
+                    .copy_from_slice(&sample.to_le_bytes());
                 self.bytes = end;
                 self.frames = 0;
                 self.sum = 0;
@@ -77,13 +79,10 @@ impl Mono {
     }
 }
 
-fn record(stream: UnixStream, card: u32, device: u32, clip: Vec<u8>) -> io::Result<()> {
-    record_from(stream, clip, || crate::alsa::microphone(card, device))
-}
-
 fn record_from<R: Read>(
     mut stream: UnixStream,
     mut clip: Vec<u8>,
+    gain: f32,
     open: impl FnOnce() -> io::Result<R>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
@@ -114,6 +113,7 @@ fn record_from<R: Read>(
             Ok(n) => mono.downsample(
                 buffer.get(..n).ok_or(io::ErrorKind::InvalidData)?,
                 &mut clip,
+                gain,
             )?,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -903,8 +903,9 @@ impl<S: AudioSink> Server<S> {
         let Ok(cancel) = stream.try_clone() else {
             return;
         };
+        let gain = self.mixer.input_gain();
         if let Ok(worker) = std::thread::Builder::new().spawn(move || {
-            let _ = record(stream, card, device, clip);
+            let _ = record_from(stream, clip, gain, || crate::alsa::microphone(card, device));
         }) {
             self.recorder = Some((cancel, worker));
         }
@@ -2437,7 +2438,7 @@ fn report_disconnect(
 pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
     #[test]
-    fn voice_record_sends_only_tail_after_complete_blocks() {
+    fn voice_record_scales_both_complete_blocks_and_the_final_tail() {
         let (mut client, stream) = UnixStream::pair().unwrap();
         struct Mic(std::io::Cursor<Vec<u8>>);
         impl Read for Mic {
@@ -2448,12 +2449,17 @@ pub(crate) mod tests {
                 }
             }
         }
-        let source = Mic(std::io::Cursor::new(vec![1; 38412]));
+        // Half volume scales every sample from 0x0808 to 0x0101.
+        let mut mixer = Mixer::new(Spec::fixed());
+        mixer.set_input_volume(crate::mixer::VOLUME_NORM / 2);
+        let gain = mixer.input_gain();
+        let source = Mic(std::io::Cursor::new(vec![8; 38412]));
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let worker =
-            std::thread::spawn(move || record_from(stream, vec![0; CLIP_BYTES], || Ok(source)));
+        let worker = std::thread::spawn(move || {
+            record_from(stream, vec![0; CLIP_BYTES], gain, || Ok(source))
+        });
         client.write_all(&[3]).unwrap();
         let mut packet = [0; 6401];
         client.read_exact(&mut packet).unwrap();
@@ -2466,14 +2472,39 @@ pub(crate) mod tests {
         assert_eq!(tail, [0, 0, 25, 2, 1, 1]);
     }
     #[test]
+    fn voice_gain_attenuates_boosts_and_saturates_both_polarities() {
+        let mut mixer = Mixer::new(Spec::fixed());
+        assert_eq!(mixer.input_gain(), 1.0);
+        for (percent, sample, expected) in [
+            (0, 1234i16, 0),
+            (50, -800, -100),
+            (100, -32123, -32123),
+            (150, 800, 2700),
+            (150, 30000, i16::MAX),
+            (150, -30000, i16::MIN),
+        ] {
+            mixer.set_input_volume(td_pulse::client::mic_volume_of(percent));
+            let mut out = [0; 2];
+            Mono::default()
+                .downsample(
+                    &sample.to_le_bytes().repeat(6),
+                    &mut out,
+                    mixer.input_gain(),
+                )
+                .unwrap();
+            assert_eq!(i16::from_le_bytes(out), expected);
+        }
+    }
+
+    #[test]
     fn voice_mixes_complete_stereo_frames_across_periods_and_stops_at_capacity() {
         let mut mono = super::Mono::default();
         let mut out = [0; 2];
-        mono.downsample(&[6, 0, 0, 0], &mut out).unwrap();
-        mono.downsample(&[12, 0, 0, 0, 0, 0, 0, 0], &mut out)
+        mono.downsample(&[6, 0, 0, 0], &mut out, 1.0).unwrap();
+        mono.downsample(&[12, 0, 0, 0, 0, 0, 0, 0], &mut out, 1.0)
             .unwrap();
         assert_eq!(i16::from_le_bytes(out), 3);
-        assert!(mono.downsample(&[0; 12], &mut out).is_err());
+        assert!(mono.downsample(&[0; 12], &mut out, 1.0).is_err());
     }
     use super::*;
     use crate::proto::command;

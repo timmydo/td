@@ -32,7 +32,7 @@ pub const SINK_DESCRIPTION: &str = "td audio";
 /// The sink's index. There is one sink, so it is 0 and stays 0.
 pub const SINK_INDEX: u32 = 0;
 
-/// The microphone mute's one source (applications/audio.md#reaching-the-hardware, "The microphone
+/// The microphone's one source (applications/audio.md#reaching-the-hardware, "The microphone
 /// mute"), shown to a controller or the compositor and to no player. It records nothing: capture is
 /// not in v1.
 pub const SOURCE_NAME: &str = "td-audio-input";
@@ -989,7 +989,9 @@ impl Session {
             command::SET_SINK_INPUT_MUTE => self.set_mute(reader, tag, mixer),
             command::SET_SINK_VOLUME if self.output => self.set_sink_volume(reader, tag, mixer),
             command::SET_SINK_MUTE if self.output => self.set_sink_mute(reader, tag, mixer),
-            command::SET_SOURCE_MUTE if self.output => self.set_source_mute(reader, tag, mixer),
+            command::SET_SOURCE_MUTE | command::SET_SOURCE_VOLUME if self.output => {
+                self.set_source(command, reader, tag, mixer)
+            }
             command::GET_SINK_INPUT_INFO_LIST if self.controller => {
                 reader.finish().map_err(Disconnect::Schema)?;
                 self.route(GlobalRequest::SinkInputList { tag, version });
@@ -1191,7 +1193,7 @@ impl Session {
         // applications/audio.md#the-wire-protocol wants a player shown "an empty list, not an
         // error, so device pickers see 'no microphone' rather than a broken server". An empty list
         // is a REPLY whose payload is nothing at all. A controller or the compositor is shown the
-        // microphone mute's one source (applications/audio.md#reaching-the-hardware, "The
+        // microphone's one source (applications/audio.md#reaching-the-hardware, "The
         // microphone mute"), which records nothing.
         if !self.output {
             self.reply(tag, |_| {});
@@ -1200,27 +1202,39 @@ impl Session {
         let spec = self.sample_spec();
         let muted = mixer.input_muted();
         self.reply(tag, |writer| {
-            write_source_info(writer, spec, version, muted)
+            write_source_info(writer, spec, version, mixer.input_volume(), muted)
         });
         Ok(())
     }
 
-    /// `SET_SOURCE_MUTE` from a controller or the compositor: the
-    /// microphone mute's source by index or name, then a boolean.
-    fn set_source_mute(
+    /// Both input controls use the same selector and change event.
+    fn set_source(
         &mut self,
+        command: u32,
         mut reader: tag::Reader<'_>,
         tag: u32,
         mixer: &mut Mixer,
     ) -> Result<(), Disconnect> {
         let index = reader.u32().map_err(Disconnect::Schema)?;
         let name = reader.string().map_err(Disconnect::Schema)?;
-        let muted = reader.boolean().map_err(Disconnect::Schema)?;
+        enum Setting {
+            Mute(bool),
+            Volume(u32),
+        }
+        let setting = if command == command::SET_SOURCE_MUTE {
+            Some(Setting::Mute(reader.boolean().map_err(Disconnect::Schema)?))
+        } else {
+            let mut storage = [0; tag::CHANNELS_MAX];
+            let volumes = reader
+                .cvolume_into(&mut storage)
+                .map_err(Disconnect::Schema)?;
+            valid_cvolume(volumes).then(|| Setting::Volume(td_pulse::client::level(volumes)))
+        };
         reader.finish().map_err(Disconnect::Schema)?;
-        if !one_selector(index, name.as_deref()) {
+        let Some(setting) = setting.filter(|_| one_selector(index, name.as_deref())) else {
             self.error(tag, error::INVALID);
             return Ok(());
-        }
+        };
         let named = match name.as_deref() {
             Some(name) => matches!(name, SOURCE_NAME | "@DEFAULT_SOURCE@" | "0"),
             None => index == SOURCE_INDEX,
@@ -1229,7 +1243,10 @@ impl Session {
             self.error(tag, error::NOENTITY);
             return Ok(());
         }
-        let changed = mixer.set_input_muted(muted);
+        let changed = match setting {
+            Setting::Mute(muted) => mixer.set_input_muted(muted),
+            Setting::Volume(volume) => mixer.set_input_volume(volume),
+        };
         self.reply(tag, |_| {});
         if changed {
             self.announce(
@@ -2439,11 +2456,16 @@ fn write_ports(writer: &mut tag::Writer, version: u32, ports: Option<crate::sink
     });
 }
 
-/// The microphone mute's source, `source_fill_tagstruct`'s shape: a sink's
+/// The microphone's source, `source_fill_tagstruct`'s shape: a sink's
 /// with the monitored sink where a sink names its monitor source, and its
-/// formats from version 22. Its level is unity and fixed; only the mute is
-/// its own.
-fn write_source_info(writer: &mut tag::Writer, spec: SampleSpec, version: u32, muted: bool) {
+/// formats from version 22.
+fn write_source_info(
+    writer: &mut tag::Writer,
+    spec: SampleSpec,
+    version: u32,
+    volume: u32,
+    muted: bool,
+) {
     writer
         .u32(SOURCE_INDEX)
         .string(SOURCE_NAME)
@@ -2451,7 +2473,7 @@ fn write_source_info(writer: &mut tag::Writer, spec: SampleSpec, version: u32, m
         .sample_spec(spec)
         .channel_map(&CHANNEL_MAP)
         .u32(OWNER_MODULE)
-        .cvolume(&[VOLUME_NORM, VOLUME_NORM])
+        .cvolume(&[volume, volume])
         .boolean(muted)
         // It monitors no sink.
         .u32(tag::INVALID_INDEX)
@@ -3895,6 +3917,7 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
         session.feed(&auth_packet(35), &mut mixer).unwrap();
         let _ = session.take_output();
         mixer.set_input_muted(true);
+        mixer.set_input_volume(VOLUME_NORM / 2);
         session
             .feed(&build(command::GET_SOURCE_INFO_LIST, 7, |_| {}), &mut mixer)
             .unwrap();
@@ -3911,7 +3934,7 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
         reader.sample_spec().unwrap();
         reader.channel_map().unwrap();
         reader.u32().unwrap();
-        reader.cvolume().unwrap();
+        assert_eq!(reader.cvolume().unwrap(), [VOLUME_NORM / 2; 2]);
         assert!(reader.boolean().unwrap(), "muted");
         reader.u32().unwrap();
         reader.string().unwrap();
@@ -3929,6 +3952,63 @@ f53729572f29b951922476138e139f679b8032523865ed4192343b4402926780fab24837";
         assert_eq!(reader.u8().unwrap(), 1, "one format");
         reader.format_info().unwrap();
         reader.finish().expect("one source");
+    }
+
+    #[test]
+    fn source_volume_is_independent_bounded_and_private() {
+        let set = |volumes: &[u32]| {
+            build(command::SET_SOURCE_VOLUME, 2, |w| {
+                w.u32(SOURCE_INDEX).null_string().cvolume(volumes);
+            })
+        };
+        let (session, mut mixer) = fixture();
+        let mut session = session.with_output_control(true);
+        session.feed(&auth_packet(35), &mut mixer).unwrap();
+        session
+            .feed(
+                &build(command::SUBSCRIBE, 1, |w| {
+                    w.u32(subscription::MASK_SOURCE);
+                }),
+                &mut mixer,
+            )
+            .unwrap();
+        let _ = session.take_output();
+        mixer.set_input_muted(true);
+        session
+            .feed(&set(&[1, VOLUME_NORM / 2]), &mut mixer)
+            .unwrap();
+        assert_eq!(
+            commands(&mut session),
+            [command::REPLY, command::SUBSCRIBE_EVENT]
+        );
+        assert!(mixer.input_muted());
+        assert_eq!(mixer.input_volume(), VOLUME_NORM / 2);
+        assert_eq!(mixer.master_volume(), VOLUME_NORM);
+        session.feed(&set(&[VOLUME_NORM / 2]), &mut mixer).unwrap();
+        assert_eq!(commands(&mut session), [command::REPLY]);
+        for invalid in [&[][..], &[1, 2, 3], &[u32::MAX]] {
+            session.feed(&set(invalid), &mut mixer).unwrap();
+            assert_eq!(commands(&mut session), [command::ERROR]);
+            assert_eq!(mixer.input_volume(), VOLUME_NORM / 2);
+        }
+        session
+            .feed(
+                &build(command::SET_SOURCE_VOLUME, 3, |w| {
+                    w.u32(tag::INVALID_INDEX)
+                        .string("@DEFAULT_SOURCE@")
+                        .cvolume(&[VOLUME_NORM * 2]);
+                }),
+                &mut mixer,
+            )
+            .unwrap();
+        assert_eq!(mixer.input_volume(), VOLUME_NORM * 3 / 2);
+
+        let (mut player, mut mixer) = fixture();
+        player.feed(&auth_packet(35), &mut mixer).unwrap();
+        let _ = player.take_output();
+        player.feed(&set(&[0]), &mut mixer).unwrap();
+        assert_eq!(commands(&mut player), [command::ERROR]);
+        assert_eq!(mixer.input_volume(), VOLUME_NORM);
     }
 
     /// `SET_SOURCE_MUTE` sets the microphone mute by index or name, answers,

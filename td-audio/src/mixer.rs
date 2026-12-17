@@ -39,7 +39,7 @@ use std::io;
 /// scale, so the server needs no conversion and this module needs no floats in its
 /// interface.
 pub const VOLUME_NORM: u32 = td_pulse::client::VOLUME_NORM;
-/// The loudest a stream may be set to — 0 dB. td does not offer software gain
+/// The loudest a stream may be set to — 0 dB. td does not offer playback gain
 /// above unity, because summing two amplified streams clips the mix rather than
 /// making either louder.
 pub const VOLUME_MAX: u32 = VOLUME_NORM;
@@ -48,10 +48,14 @@ pub const VOLUME_MAX: u32 = VOLUME_NORM;
 /// `VOLUME_NORM`, which is libpulse's own `pa_sw_volume_to_linear`. A client
 /// that sets a linear amplitude converts it with the inverse curve first
 /// (Firefox's backend does), and a person's 5% steps sound even rather than
-/// crowding all the audible change into the bottom of the range. Above unity
-/// is refused here as it is everywhere else.
+/// crowding all the audible change into the bottom of the range. Playback stops
+/// at unity. Only voice recording permits a boost.
 pub fn gain(volume: u32) -> f32 {
-    let fraction = volume.min(VOLUME_MAX) as f32 / VOLUME_NORM as f32;
+    cubic_gain(volume.min(VOLUME_MAX))
+}
+
+fn cubic_gain(volume: u32) -> f32 {
+    let fraction = volume as f32 / VOLUME_NORM as f32;
     fraction * fraction * fraction
 }
 
@@ -344,9 +348,8 @@ pub struct Mixer {
     /// are applied to the summed mix, after every stream's own gain and
     /// before saturation.
     outputs: OutputSet,
-    /// The microphone mute (applications/audio.md#reaching-the-hardware, "The microphone mute"):
-    /// the input's one setting, which the daemon writes to each card's capture switches. Unmuted at
-    /// start, and not kept across restarts.
+    /// Software gain for voice clips. Only mute drives the capture switches.
+    input_volume: u32,
     input_muted: bool,
     pub(crate) input_interrupted: bool,
 }
@@ -372,6 +375,7 @@ impl Mixer {
             retired_pending_contribution_end: 0,
             next_id: 0,
             outputs: OutputSet::default(),
+            input_volume: VOLUME_NORM,
             input_muted: false,
             input_interrupted: false,
         }
@@ -397,6 +401,20 @@ impl Mixer {
 
     pub fn master_muted(&self) -> bool {
         self.outputs.active().muted
+    }
+
+    pub fn input_volume(&self) -> u32 {
+        self.input_volume
+    }
+
+    pub fn input_gain(&self) -> f32 {
+        cubic_gain(self.input_volume)
+    }
+
+    pub fn set_input_volume(&mut self, volume: u32) -> bool {
+        use td_pulse::client::{mic_volume_of, MAX_MIC_PERCENT};
+        let volume = volume.min(mic_volume_of(MAX_MIC_PERCENT));
+        std::mem::replace(&mut self.input_volume, volume) != volume
     }
 
     pub fn input_muted(&self) -> bool {

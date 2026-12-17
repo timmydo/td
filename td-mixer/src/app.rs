@@ -1,5 +1,5 @@
 //! The panel: one list of rows, the playing output's level first, then
-//! every output, then each application's level, with a slider for the
+//! the microphone when available, every output, then each application's level, with a slider for the
 //! focused level and a status row. Keyboard first: Up/Down or Tab move,
 //! Left/Right step a level by `STEP`, M mutes it, Return chooses an output.
 //! A change shows at once and is sent; the daemon's next snapshot, which
@@ -397,8 +397,9 @@ impl<A: Reservations> App<A> {
                 return;
             }
         };
-        let to = u32::try_from(slider.value_at(x, MAX_PERCENT as usize)).unwrap_or(MAX_PERCENT);
-        if to != level.percent || level.muted {
+        let max = row.max_percent();
+        let to = u32::try_from(slider.value_at(x, max as usize)).unwrap_or(max);
+        if to != level.percent || (level.muted && !matches!(row, Row::Microphone(_))) {
             match gesture::set_level(&self.admission, target, to, level.muted) {
                 Some((job, next)) => self.send(job, next),
                 None => self.no_memory(),
@@ -526,9 +527,9 @@ impl<A: Reservations> Composition for Frame<'_, A> {
                         enabled: true,
                         marked: false,
                     },
-                    Row::Microphone(muted) => Item {
+                    Row::Microphone(_) => Item {
                         label: "Microphone",
-                        meta: if muted { "MUTED" } else { "ON" },
+                        meta,
                         enabled: true,
                         marked: false,
                     },
@@ -580,11 +581,11 @@ impl<A: Reservations> Composition for Frame<'_, A> {
             let value = level.map_or(0, |level| level.percent as usize);
             slider.emit(
                 value,
-                MAX_PERCENT as usize,
-                // Drawn disabled while it would do nothing: muted, or the
-                // playing output's while a choice of output is unanswered.
-                level.is_some_and(|level| !level.muted)
-                    && !(matches!(focused, Some(Row::Master(_))) && app.jobs.choosing()),
+                focused.as_ref().map_or(MAX_PERCENT, Row::max_percent) as usize,
+                // Microphone gain stays adjustable even with capture muted.
+                level.is_some_and(|level| {
+                    !level.muted || matches!(focused, Some(Row::Microphone(_)))
+                }) && !(matches!(focused, Some(Row::Master(_))) && app.jobs.choosing()),
                 damage,
                 sink,
             );

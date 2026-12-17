@@ -682,27 +682,33 @@ fn escape_closes_and_the_keys_are_listed() {
     assert!(app.quitting());
 }
 
-/// The microphone mute is the row after Volume when the daemon shows one:
-/// `m` and Return toggle it and the row says so at once; a step does
-/// nothing, since it has no level; and the panel without one has no row.
 #[test]
-fn the_microphone_row_toggles_its_mute_and_takes_no_step() {
+fn microphone_gain_and_mute_are_independent_for_keys_and_drags() {
     let mut app = App::new(surface());
     let mut shown = snapshot(45, 30);
-    shown.microphone = Some(false);
-    answer(&mut app, shown, 0);
+    shown.microphone = Some(level(100, false));
+    answer(&mut app, shown.clone(), 0);
     key(&mut app, "Down");
-    assert!(text(&app).contains("Microphone"), "{}", text(&app));
-    assert!(text(&app).contains("ON"), "{}", text(&app));
+    assert!(text(&app).contains("Microphone"));
     key(&mut app, "Right");
-    key(&mut app, "Left");
-    assert!(sent(&mut app).is_empty(), "a step has no level to move");
+    assert!(text(&app).contains("105%"));
+    assert_eq!(sent(&mut app), [Job::Level(Target::Microphone, 105)]);
     key(&mut app, "m");
-    assert_eq!(app.snapshot().microphone, Some(true));
-    assert!(text(&app).contains("MUTED"), "{}", text(&app));
     assert_eq!(sent(&mut app), [Job::Mute(Target::Microphone, true)]);
+    key(&mut app, "Left");
+    assert_eq!(sent(&mut app), [Job::Level(Target::Microphone, 100)]);
+    answer(&mut app, shown, 0);
+    assert_eq!(app.snapshot().microphone, Some(level(100, true)));
+    assert!(text(&app).contains("MUTED 100%"));
+    pointer(&mut app, PointerPhase::Press, 300, BAND_Y);
+    pointer(&mut app, PointerPhase::Move, 500, BAND_Y);
+    pointer(&mut app, PointerPhase::Release, 500, BAND_Y);
+    assert_eq!(sent(&mut app), [Job::Level(Target::Microphone, 150)]);
+    assert_eq!(app.snapshot().microphone, Some(level(150, true)));
+    assert_eq!(app.snapshot().master, Some(level(45, false)));
     key(&mut app, "Return");
     assert_eq!(sent(&mut app), [Job::Mute(Target::Microphone, false)]);
+    assert_eq!(app.snapshot().microphone, Some(level(150, false)));
     let without = live(45, 30);
     assert!(!text(&without).contains("Microphone"));
 }

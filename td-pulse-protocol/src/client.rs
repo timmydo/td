@@ -19,7 +19,7 @@
 //! broken, since its framing or its tags are no longer known.
 //!
 //! Requests are the packets libpulse sends for the same questions, and the
-//! tests pin each one against a capture (applications/audio.md#the-wire-protocol): 16.1's where
+//! tests use wire fixtures based on captures (applications/audio.md#the-wire-protocol): 16.1's where
 //! libpulse 17.0 sends the same bytes, 17.0's own otherwise.
 
 use crate::proto::{self, command};
@@ -166,10 +166,11 @@ pub struct Sink {
     pub port: Option<String>,
 }
 
-/// One source: on td-audio, the microphone mute alone.
+/// One source: on td-audio, the microphone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub index: u32,
+    pub volume: Vec<u32>,
     pub name: Option<String>,
     pub description: Option<String>,
     pub muted: bool,
@@ -227,23 +228,39 @@ fn text_property<'a>(properties: &'a [Property], key: &str) -> Option<&'a str> {
 /// `PA_VOLUME_NORM`: unity, and the loudest td's mixer plays anything.
 pub const VOLUME_NORM: u32 = 0x10000;
 
-/// The most a whole-percent level offers: unity, since the mixer caps there
-/// and there is no boost to offer.
+/// Playback stops at unity. Voice capture can boost quiet microphones.
+pub const MAX_MIC_PERCENT: u32 = 150;
 pub const MAX_PERCENT: u32 = 100;
 
 /// A volume as a whole percentage of `VOLUME_NORM`, rounded and clamped:
 /// td's mixer plays nothing louder, whatever a server reports.
 pub fn percent(volume: u32) -> u32 {
+    percent_up_to(volume, MAX_PERCENT)
+}
+
+pub fn mic_percent(volume: u32) -> u32 {
+    percent_up_to(volume, MAX_MIC_PERCENT)
+}
+
+fn percent_up_to(volume: u32, max: u32) -> u32 {
     let norm = u64::from(VOLUME_NORM);
     let rounded = (u64::from(volume) * 100 + norm / 2) / norm;
-    u32::try_from(rounded.min(u64::from(MAX_PERCENT))).unwrap_or(MAX_PERCENT)
+    u32::try_from(rounded.min(u64::from(max))).unwrap_or(max)
 }
 
 /// A whole percentage as a volume, rounded: the inverse of `percent` on
 /// every value `percent` returns.
 pub fn volume_of(percent: u32) -> u32 {
+    volume_up_to(percent, MAX_PERCENT)
+}
+
+pub fn mic_volume_of(percent: u32) -> u32 {
+    volume_up_to(percent, MAX_MIC_PERCENT)
+}
+
+fn volume_up_to(percent: u32, max: u32) -> u32 {
     let norm = u64::from(VOLUME_NORM);
-    let volume = (u64::from(percent.min(MAX_PERCENT)) * norm + 50) / 100;
+    let volume = (u64::from(percent.min(max)) * norm + 50) / 100;
     u32::try_from(volume).unwrap_or(VOLUME_NORM)
 }
 
@@ -427,13 +444,19 @@ impl<T: Transport> Client<T> {
     }
 
     /// Every source the server shows this connection; on td-audio, the
-    /// microphone mute to a controller or the compositor, nothing to a
+    /// microphone to a controller or the compositor, nothing to a
     /// player.
     pub fn sources(&mut self) -> Result<Listing<Source>, T::Error> {
         let packet = self.call(command::GET_SOURCE_INFO_LIST, |_| {})?;
         Ok(Listing {
             packet,
             parse: parse_source,
+        })
+    }
+
+    pub fn set_source_volume(&mut self, index: u32, volume: &[u32]) -> Result<(), T::Error> {
+        self.acknowledged(command::SET_SOURCE_VOLUME, |writer| {
+            writer.u32(index).null_string().cvolume(volume);
         })
     }
 
@@ -978,7 +1001,7 @@ fn parse_source(reader: &mut Reader<'_>) -> tag::Result<Source> {
     reader.sample_spec()?;
     reader.channel_map()?;
     reader.u32()?;
-    reader.cvolume()?;
+    let volume = reader.cvolume()?;
     let muted = reader.boolean()?;
     // Monitored sink's index and name, latency, driver, flags.
     reader.u32()?;
@@ -1012,6 +1035,7 @@ fn parse_source(reader: &mut Reader<'_>) -> tag::Result<Source> {
     }
     Ok(Source {
         index,
+        volume,
         name,
         description,
         muted,
@@ -1349,6 +1373,14 @@ mod tests {
             (captured_17::SET_SINK_VOLUME_BY_INDEX, 2, |client| {
                 client.set_sink_volume(0, &[0x8000, 0x4000]).unwrap();
             }),
+            // The sink-volume fixture with the source opcode from libpulse 17.
+            (
+                "4c000000264c000000024c000000004e76020000800000004000",
+                2,
+                |client| {
+                    client.set_source_volume(0, &[0x8000, 0x4000]).unwrap();
+                },
+            ),
             (captured_17::SET_SINK_MUTE_BY_INDEX, 3, |client| {
                 client.set_sink_mute(0, true).unwrap();
             }),
@@ -1706,6 +1738,9 @@ mod tests {
 
     #[test]
     fn a_percent_and_its_volume_round_trip() {
+        for value in 0..=MAX_MIC_PERCENT {
+            assert_eq!(mic_percent(mic_volume_of(value)), value);
+        }
         for value in 0..=MAX_PERCENT {
             assert_eq!(percent(volume_of(value)), value);
         }

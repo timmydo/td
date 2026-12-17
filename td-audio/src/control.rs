@@ -1089,6 +1089,24 @@ mod tests {
         lines
     }
 
+    #[test]
+    fn microphone_gain_round_trips_through_the_daemon_while_muted() {
+        let daemon = daemon("mic-gain", |_, _| {});
+        let mut writer = connect(&daemon.path, DEADLINE).unwrap_or_else(|e| panic!("{e}"));
+        let mut reader = connect(&daemon.path, DEADLINE).unwrap_or_else(|e| panic!("{e}"));
+        let mut source = || reader.sources().unwrap().iter().next().unwrap().unwrap();
+        let mic = source();
+        assert_eq!(mic.volume, [VOLUME_NORM; 2]);
+        writer.set_source_mute(mic.index, true).unwrap();
+        for percent in [50, 125, 0] {
+            let volume = client::mic_volume_of(percent);
+            writer.set_source_volume(mic.index, &[volume; 2]).unwrap();
+            let shown = source();
+            assert_eq!(shown.volume, [volume; 2]);
+            assert!(shown.muted);
+        }
+    }
+
     /// Every personality, against a daemon with a browser tab playing: the
     /// exact lines each prints, and that the app writes reached the human's
     /// level for the browser rather than its own stream.

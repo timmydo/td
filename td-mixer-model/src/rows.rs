@@ -15,8 +15,7 @@ pub enum Key {
 
 pub enum Row<'a> {
     Master(Level),
-    /// The microphone mute: whether it is muted.
-    Microphone(bool),
+    Microphone(Level),
     Output(&'a Output),
     App(&'a AppLevel),
 }
@@ -41,11 +40,15 @@ impl Row<'_> {
         })
     }
 
+    pub fn max_percent(&self) -> u32 {
+        crate::gesture::max_percent(matches!(self, Self::Microphone(_)))
+    }
+
     pub fn level(&self) -> Option<Level> {
         match self {
-            Self::Master(level) => Some(*level),
+            Self::Master(level) | Self::Microphone(level) => Some(*level),
             Self::App(app) => Some(app.level),
-            Self::Output(_) | Self::Microphone(_) => None,
+            Self::Output(_) => None,
         }
     }
 

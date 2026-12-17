@@ -123,7 +123,7 @@ Playback needs: `AUTH`, `SET_CLIENT_NAME`, `GET_SERVER_INFO`,
 `GET_SOURCE_INFO_LIST` (an **empty list** to a player, not an error, so
 device pickers see "no microphone" rather than a broken server; a
 controller or the compositor is shown
-`applications/audio.md#reaching-the-hardware`'s microphone mute),
+`applications/audio.md#reaching-the-hardware`'s microphone controls),
 `SUBSCRIBE`, `CREATE_PLAYBACK_STREAM`, stream-channel writes,
 server-initiated `REQUEST` byte grants,
 `CORK`/`FLUSH`/`PREBUF`/`TRIGGER`/`DRAIN`, `GET_PLAYBACK_LATENCY`,
@@ -457,16 +457,19 @@ its capture switches alone, with no gain described. A card that will not
 take it, a control node left root's say, is tried again after a rescan
 period that doubles with each failure up to 64 seconds, or at once when
 the mute asked for changes or an output appears, and is said once,
-named, until every card follows. No capture gain is
+named, until every card follows. No hardware capture gain is
 touched, and a capture-only card (a USB microphone with no playback, a
 DMIC behind a driver td does not build) is not an offered output and is
 not told. A controller or the compositor is shown it as one source,
-`td-audio-input` ("Microphone"), index 0, at unity, suspended, with no
-ports, and may set its mute with `SET_SOURCE_MUTE` by that index or name
-or `@DEFAULT_SOURCE@`; a change is a `SOURCE` CHANGE event, which a
-controller and the compositor hear from any connection. A player is
+`td-audio-input` ("Microphone"), index 0, suspended, with no
+ports. They set its mute with `SET_SOURCE_MUTE` and its independent
+software gain with `SET_SOURCE_VOLUME` by index, name or `@DEFAULT_SOURCE@`.
+The same selector and channel checks apply as for output levels. The
+loudest channel sets the mono level. A change to either control is a
+`SOURCE` CHANGE event, which a controller and the compositor hear from
+any connection. A player is
 shown no source and hears of none, as above. The compositor's mic-mute
-key, `td-mixer`'s Microphone row and `td-audio mic` set it, and `td-audio
+key, `td-mixer`'s Microphone row and `td-audio mic` set mute, and `td-audio
 watch` prints its changes.
 
 **Desktop voice prompts.** Only the compositor's output role can
@@ -483,6 +486,11 @@ Use a duplex PCM on the active output, otherwise the first offered
 duplex PCM. Verify identity and configure 48 kHz S16_LE interleaved
 stereo as for playback. Prepare and start explicitly. Read nonblocking
 on the worker and average three frames into each 16 kHz mono sample.
+Each clip takes the input level when its worker starts. The default
+on daemon start is 100% (unity). The worker applies the cube of the
+level relative to unity to the average, saturating at signed 16-bit
+limits. The maximum is 150% to boost quiet microphones. Zero produces
+silence and leaves the mute switch and recording indicator alone.
 Every 200 ms write byte 255 followed by the next 6400 bytes of mono
 PCM. The final reply starts with the total byte count as a big-endian
 u32 (first byte zero) and contains only the unsent tail, shorter than
@@ -722,8 +730,15 @@ transport, and the one each controller hands it is td-pulse's `socket`
 module, a connected Unix stream with a deadline over whole requests.
 That module is the crate's only file that names an OS facility, and only
 the stream, its path, its io traits and errors and a monotonic clock;
-the rest stays bytes in and bytes out. Every request it sends is pinned
-to a packet captured from libpulse for the same question, a stream's
+the rest stays bytes in and bytes out. Only td's own controls send the
+source volume request. Its fixture uses the captured sink volume payload
+and the source command number from libpulse 17.0's
+[`native-common.h`](https://github.com/pulseaudio/pulseaudio/blob/v17.0/src/pulsecore/native-common.h).
+[`pa_context_set_source_volume_by_index`](https://github.com/pulseaudio/pulseaudio/blob/v17.0/src/pulse/introspect.c#L1430-L1451)
+writes the same index, null name and channel volumes. A socket test
+checks this request and the resulting source listing across connections.
+Playback requests are pinned
+to packets captured from libpulse for the same question, a stream's
 create, drain and delete to paplay's, 16.1's where libpulse 17.0 sends
 the same bytes and 17.0's own otherwise; the handshake differs from the
 captured one only in asking for no shared memory and sending a zero
@@ -742,15 +757,15 @@ pending action queue in `td-mixer-model`, a `no_std` library over the
 same protocol client. The
 worker supplies the socket and deadlines. The panel, `td-mixer`, runs with
 no rights the CLI lacks: a td-ui window listing the playing output's
-level first, then the microphone mute when the daemon shows one
+level first, then microphone gain and mute when the daemon shows them
 (`applications/audio.md#reaching-the-hardware`), then every output, the
 playing one marked, then each application's level, named and grouped by
 `apps` as the CLI lists them. It is keyboard first: Up/Down or Tab move,
 Left/Right step the focused level on the 5% grid the volume keys use,
-setting the level and then unmuting it as they do, `m` mutes it, Return
-makes an output the one that plays; on the microphone row, which has no
-level, `m` and Return toggle its mute and a step does nothing; a held
-key repeats only a step. A press focuses a row or chooses an output, and
+unmuting playback after the level change. Return chooses an output.
+On the microphone row, `m` and Return toggle mute. Stepping or dragging
+the gain over 0–150% always preserves mute. A held key repeats only a step.
+A press focuses a row or chooses an output, and
 on the slider drags the level of the row it began on, the drag ending if
 that row goes. The window never waits on the daemon. A control thread
 applies the panel's actions in order over one kept connection, a batch
@@ -990,7 +1005,7 @@ info always reports unity and unmuted, and no sink event reaches it, so
 its view of the output is the one the captured fixtures describe. A
 protocol volume is an amplitude by the cube of its fraction of unity,
 libpulse's own `pa_sw_volume_to_linear` and the inverse of what
-Firefox's backend applies before sending, and nothing is amplified above
+Firefox's backend applies before sending, and playback never amplifies above
 unity. A sink named by its decimal index, in plain digits with no sign
 or space, resolves as the index: `pactl` sends `pactl get-sink-volume 0`
 as the name `"0"`. A controller or the compositor is shown every output
