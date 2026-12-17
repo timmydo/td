@@ -1134,6 +1134,24 @@ window list to disambiguate duplicates or arrange up to eight tiles
 on the logical desktop. Commas separate equal columns and plus signs
 stack rows. A subset needs an empty destination workspace.
 
+**Tasks.** Conversation → Tasks and `/tasks` open a snapshot of
+desktop goals, watch targets and wake counts, and named profiles.
+Press R to refresh or Escape to return to the composer. Use
+`/tasks show ID` to read the latest answer, or find the Desktop
+conversation in history for the full exchange. The same commands as
+`td-agent tasks` follow `/tasks` in the composer. Over SSH or a remote
+window the destination broker owns all state. Commands typed in the
+composer bypass the model. A window disconnect does not cancel a goal.
+
+In Super+A ask to watch an app, run a goal in the background or
+manage existing tasks. The desktop_tasks tool uses the same command
+parser, excluding profiles, which have their own desktop_profile tool.
+The seat must confirm a live foreground turn before task management.
+A scheduled turn cannot call desktop_tasks. Close the foreground prompt
+to make the seat available. Private or unavailable seats suspend
+observation and new dispatch. A watch can only see changes that persist
+until its next sample, and Firefox may expose only its title.
+
 **Persistent desktop goals.** Run `td-agent tasks start "GOAL"` on the
 destination, including over SSH. `list` shows the index. `show`, `pause`,
 `resume`, `cancel` and `remove` take a unique ID prefix of at least four
@@ -8227,7 +8245,7 @@ nothing is asked.
 composer, `/compact` followed by an optional focus ("keep the failing test
 names") that is added to the summary request, or from a button. Neither
 the model nor another conversation can compact a conversation. The
-composer's other commands are the schedules' (§3), `/skills` (§12) and
+composer's other commands are `/tasks`, the schedules' (§3), `/skills` (§12) and
 the person's own (§15).
 
 **Failure is visible.** If the summary request fails, or the compacted
@@ -8420,7 +8438,7 @@ the `commands` directory beside the configuration file, a place no jail
 binds (§8), so their text is the person's. A name is 1 to 32 lowercase
 ASCII letters, digits and `-`, starting with a letter; the composer's
 own commands (`/commands`, `/compact`, `/review`, `/schedule`,
-`/schedules`, `/skills`, `/unschedule`) are never looked up. `/NAME ARGS` in the composer asks
+`/schedules`, `/skills`, `/tasks`, `/unschedule`) are never looked up. `/NAME ARGS` in the composer asks
 the window, which reads the file when it is sent: a regular file of its
 own in a directory of its own, never through a link, whose target could
 be a place a workspace writes, opened without blocking, so a FIFO

@@ -70,6 +70,7 @@ pub enum Action {
     DefaultModel,
     /// Choose the model used by the desktop prompt.
     DesktopModel,
+    Tasks,
     /// Show archived conversations in the list, or hide them again.
     ShowArchived,
     /// Show each tool call and result in the transcript, or fold a step's
@@ -266,6 +267,7 @@ pub fn menu(surface: Surface, state: State<'_>, revision: u64) -> Result<Menu, m
     for (label, action) in [
         (DEFAULT_MODEL, Action::DefaultModel),
         (DESKTOP_MODEL, Action::DesktopModel),
+        ("Tasks", Action::Tasks),
     ] {
         nodes.push(Node {
             parent: Some(conversation),

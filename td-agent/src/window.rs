@@ -451,7 +451,8 @@ impl Unconfirmed {
                 ..,
             )
             | View::GiveBack(text, ..)
-            | View::Restore(text, _) => self.confirmed(text),
+            | View::Restore(text, _)
+            | View::ShowTasks(Some(text), _) => self.confirmed(text),
             View::SetQueued(queued) => {
                 for text in queued {
                     self.confirmed(text);
@@ -1450,6 +1451,18 @@ mod tests {
         assert!(!trying.newly_said("one too many"));
     }
 
+    #[test]
+    fn desktop_tasks_acknowledge_only_the_corresponding_command() {
+        let mut kept = Unconfirmed::default();
+        let now = Instant::now();
+        let request = Request::DesktopTasks(Some("/tasks watch term inspect".into()));
+        let (text, pictures) = request.as_typed().unwrap();
+        kept.sent(&text, &pictures, now);
+        kept.heard(&crate::view::View::ShowTasks(None, vec![]));
+        assert_eq!(kept.sent.len(), 1);
+        kept.heard(&crate::view::View::ShowTasks(Some(text), vec![]));
+        assert!(kept.take(now).is_empty());
+    }
     #[test]
     fn a_message_is_unconfirmed_until_heard_of_and_only_for_a_while() {
         let user = |text: &str| crate::store::Event {

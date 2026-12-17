@@ -1202,6 +1202,9 @@ impl Runtime {
                 .clear_of_popups(&self.scene.tiled_placements(size.width, size.height))
     }
 
+    pub(crate) fn task_management_live(&mut self, id: u64) -> bool {
+        self.layout_live(id) && self.prompt_mut().is_some_and(|p| p.lease.is_none())
+    }
     pub(crate) fn layout_live(&mut self, id: u64) -> bool {
         let ws = self.scene.layout().active_workspace();
         self.agent_live(id)

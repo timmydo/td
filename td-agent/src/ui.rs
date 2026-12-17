@@ -558,6 +558,9 @@ pub enum Request {
     },
     /// List the person's commands.
     Commands,
+    /// None refreshes an open panel. Some carries the command as typed,
+    /// or an empty string when opened from the menu.
+    DesktopTasks(Option<String>),
     /// Open a reply's link in the browser (DESIGN.md §4, "Markdown").
     OpenLink(String),
     /// List the person's skills.
@@ -675,6 +678,10 @@ impl Request {
     /// to the composer if it cannot be done.
     pub fn as_typed(&self) -> Option<(String, Vec<Attached>)> {
         match self {
+            Request::DesktopTasks(Some(text)) if !text.is_empty() => {
+                let a = td_alloc::Alloc::UNLIMITED;
+                Some((td_alloc::string_in(&a, text).ok()?, Vec::new()))
+            }
             Request::Send(text, pictures) => Some((text.clone(), pictures.clone())),
             Request::Command {
                 typed, pictures, ..
@@ -1277,9 +1284,7 @@ impl App {
 
     /// The Messages window, while it is open.
     pub fn messages_window(&self) -> Option<&crate::notes::Panel> {
-        self.notes
-            .as_ref()
-            .filter(|panel| panel.card_of().is_none())
+        self.notes.as_ref().filter(|panel| panel.messages())
     }
 
     /// The workspace card, while it is open.
@@ -2143,11 +2148,7 @@ impl App {
     pub fn note(&mut self, message: impl Into<String>) {
         let at = crate::store::now();
         let text = self.log.push(at, message.into()).to_string();
-        if let Some(panel) = self
-            .notes
-            .as_mut()
-            .filter(|panel| panel.card_of().is_none())
-        {
+        if let Some(panel) = self.notes.as_mut().filter(|panel| panel.messages()) {
             self.log.read();
             panel.push(at, &text, &self.log);
         }
@@ -4543,6 +4544,15 @@ impl App {
         }
     }
 
+    fn desktop_tasks(&mut self, line: Option<String>) -> bool {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        if td_alloc::push_in(&admission, &mut self.requests, Request::DesktopTasks(line)).is_err() {
+            self.note("Cannot queue desktop task request.");
+            return false;
+        }
+        true
+    }
+
     /// An empty desktop message opens the prompt without starting a turn.
     fn send(&mut self) {
         let text = self.composer.text().to_string();
@@ -4582,6 +4592,20 @@ impl App {
         }
         // Input addresses the parent, so its message and reply must show.
         self.parent_transcript();
+        if crate::tasks::typed(&text).is_some() {
+            if !pictures.is_empty() {
+                self.note("Remove attachments before using /tasks.");
+                return;
+            }
+            if !self.desktop_tasks(Some(text)) {
+                return;
+            }
+            self.composer.fresh();
+            self.attached.clear();
+            self.apply_focus();
+            self.touch();
+            return;
+        }
         // The schedule commands are the human's, not messages (§3), and
         // the window's, whatever the open conversation's process is.
         if let Some(command) = crate::schedule::command(&text) {
@@ -5358,6 +5382,9 @@ impl App {
             menu::Action::Compact => self.compact(None),
             menu::Action::DefaultModel => self.open_default_picker(),
             menu::Action::DesktopModel => self.open_desktop_picker(),
+            menu::Action::Tasks => {
+                self.desktop_tasks(Some(String::new()));
+            }
             menu::Action::AutoMode => {
                 if let (true, Some(id), Some(mode)) =
                     (self.live, self.book.active.clone(), self.workspace_mode())
@@ -5557,6 +5584,36 @@ impl App {
         }
     }
 
+    pub fn show_tasks(&mut self, refresh: bool, entries: &[(String, String)]) {
+        if entries.is_empty() {
+            return;
+        }
+        let open = self.notes.as_ref().is_some_and(|p| p.name() == "Tasks");
+        if refresh && !open {
+            return;
+        }
+        if self.other_modal() || (self.notes.is_some() && !open) || self.menu.is_open() {
+            if !refresh {
+                if let Some((label, body)) = entries.first() {
+                    let a = td_alloc::Alloc::UNLIMITED;
+                    self.note(crate::workspace_slot::error_in(
+                        &a,
+                        format_args!("{label} {body}"),
+                    ));
+                }
+            }
+            return;
+        }
+        self.cancel_pointer();
+        match crate::notes::Panel::tasks(self.surface, body(self.surface), entries) {
+            Ok(panel) => {
+                self.notes = Some(panel);
+                self.apply_focus();
+                self.touch();
+            }
+            Err(why) => self.note(why),
+        }
+    }
     /// The schedules, listed read-only over the open conversation as its
     /// process output is; with none open, said as notes.
     pub fn show_schedules(&mut self, entries: &[(String, String)]) {
@@ -5981,8 +6038,10 @@ impl App {
     /// Whether a modal is open: the picker, the Messages window, the
     /// chooser, the key, template or prompt dialog, or the question.
     fn modal(&self) -> bool {
+        self.notes.is_some() || self.other_modal()
+    }
+    fn other_modal(&self) -> bool {
         self.picker.is_some()
-            || self.notes.is_some()
             || self.chooser.is_some()
             || self.dialog.is_some()
             || self.template.is_some()
@@ -6107,6 +6166,18 @@ impl App {
     /// An input while the Messages window is open, which is its own, as
     /// the picker's are.
     fn notes_input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) {
+        if self.notes.as_ref().is_some_and(|p| p.name() == "Tasks")
+            && matches!(
+                input,
+                Input::Key {
+                    chord: "r" | "R",
+                    repeat: false
+                }
+            )
+        {
+            self.desktop_tasks(None);
+            return;
+        }
         match input {
             Input::Resize(surface) => return self.resize(surface),
             Input::Focus(focused) => {
@@ -8179,6 +8250,50 @@ pub mod tests {
         // Listed over the open conversation, read-only.
         app.show_schedules(&[("schedule 0a1b2c3d".into(), "0 9 * * *\nto x".into())]);
         assert!(app.notes.is_some());
+    }
+
+    #[test]
+    fn desktop_tasks_open_outside_chat_and_refresh_without_sending_messages() {
+        let mut app = app();
+        app.menu_action(menu::Action::Tasks);
+        assert_eq!(
+            app.take_requests(),
+            [Request::DesktopTasks(Some(String::new()))]
+        );
+        app.show_tasks(false, &[("abcd".into(), "inspect news".into())]);
+        app.note("unrelated");
+        assert!(app.messages_window().is_none());
+        assert_eq!(app.notes.as_ref().unwrap().len(), 1);
+        key(&mut app, "r");
+        assert_eq!(app.take_requests(), [Request::DesktopTasks(None)]);
+        key(&mut app, "Escape");
+        app.show_tasks(true, &[("stale".into(), "stale".into())]);
+        assert!(app.notes.is_none());
+        paste_picture(&mut app, [1, 2, 3]);
+        assert!(!app.attached.is_empty());
+        app.composer.fresh();
+        assert!(app.composer.insert("/tasks pause abcd").unwrap());
+        key(&mut app, "Return");
+        assert_eq!(
+            app.take_requests(),
+            [Request::DesktopTasks(Some("/tasks pause abcd".into()))]
+        );
+        assert!(app.attached.is_empty());
+        app.set_offers(
+            vec![crate::picker::Offer {
+                id: "m/one".into(),
+                price: String::new(),
+                usable: true,
+                reasoning: false,
+                desktop: true,
+            }],
+            "medium",
+        );
+        app.open_desktop_picker();
+        assert!(app.picker.is_some());
+        app.show_tasks(false, &[("Result".into(), "paused".into())]);
+        assert!(app.notes.is_none());
+        assert!(app.picker.is_some());
     }
 
     /// `/NAME ARGS` asks the window for the person's command, which sends

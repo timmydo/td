@@ -2,7 +2,7 @@
 //! processes and what crosses them, whether or not a window is there. Each turn
 //! it tells the window, by `view::View` messages, what those processes said,
 //! answers their reservations from the day's ledger, and carries out what the
-//! window asked. It listens only on two sockets in the private state directory,
+//! window asked. It listens on sockets in the private state directory,
 //! serves one window at a time, and ends when none is attached and nothing is
 //! under way or scheduled.
 //!
@@ -491,6 +491,17 @@ impl Session {
                     if let Some(refused) = self.folders.ask(candidates, or_home, from, home) {
                         self.view.folders(refused);
                     }
+                }
+                Request::DesktopTasks(line) => {
+                    let command = line.as_deref().and_then(crate::tasks::typed).unwrap_or_default();
+                    let entries = match crate::tasks::panel(&self.state, command) {
+                        Ok(entries) => entries,
+                        Err(why) => {
+                            self.view.note(why);
+                            Vec::new()
+                        }
+                    };
+                    self.view.show_tasks(line, entries);
                 }
                 Request::Commands => match self.commands.as_deref().map(crate::commands::list) {
                     Some(Ok((listed, more))) => self.view.show_commands(&listed, more),

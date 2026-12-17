@@ -173,6 +173,64 @@ fn find(tasks: &[Task], key: &str) -> Result<usize, String> {
     Ok(index)
 }
 
+pub(crate) fn typed(text: &str) -> Option<&str> {
+    text.trim()
+        .strip_prefix("/tasks")
+        .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+        .map(str::trim)
+}
+
+pub(crate) fn from_prompt(root: &Path, line: &str) -> Result<String, String> {
+    let line = line.trim();
+    if !matches!(
+        line.split(' ').next(),
+        Some("list" | "show" | "start" | "watch" | "cancel" | "pause" | "resume" | "remove")
+    ) {
+        return Err(err(HELP));
+    }
+    let path = copy(root.to_str().ok_or_else(|| err("Invalid state root."))?)?;
+    command(&StateDir::at(path.into()), line)
+}
+pub(crate) fn panel(state: &StateDir, line: &str) -> Result<Vec<(String, String)>, String> {
+    let mut rows = Vec::new();
+    let mut add = |label: &str, text: &str| {
+        push_in(&A, &mut rows, (copy(label)?, copy(text)?)).map_err(|_| String::new())
+    };
+    if !matches!(line, "" | "list") {
+        match command(state, line) {
+            Ok(result) => add("Result", &result)?,
+            Err(why) => add("Could not apply command", &why)?,
+        }
+    }
+    let tasks = load(state.root())?;
+    add("Desktop tasks","Esc to return to the composer. Use /tasks show ID, pause ID, resume ID, cancel ID or remove ID. Use the first four or more characters of an ID.")?;
+    if tasks.is_empty() {
+        add(
+            "No desktop tasks",
+            "Try /tasks start GOAL or /tasks watch term GOAL.",
+        )?;
+    }
+    for t in tasks.iter().rev() {
+        let label = match &t.watch {
+            Some(w) => error_in(
+                &A,
+                format_args!(
+                    "{}   {}   {} watch   {}/8",
+                    t.id,
+                    t.phase.name(),
+                    w.name(),
+                    w.wakes
+                ),
+            ),
+            None => error_in(&A, format_args!("{}   {}", t.id, t.phase.name())),
+        };
+        add(&label, &t.goal)?;
+    }
+    let names = profiles::run(state.root(), "list").unwrap_or_else(|e| e);
+    add("Profiles    /tasks profile restore NAME", &names)?;
+    Ok(rows)
+}
+
 pub(crate) fn command(state: &StateDir, line: &str) -> Result<String, String> {
     let root = state.root();
     if let Some(spec) = line.strip_prefix("profile ") {
@@ -498,6 +556,23 @@ pub fn cli(state: &StateDir, program: &Path, args: &[String]) -> Result<(), Stri
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    #[test]
+    fn desktop_tasks_share_one_index_across_the_panel_and_prompt() {
+        let root = td_fs::TempDir::new("desktop-task-panel").unwrap();
+        let state = StateDir::at(root.path().into());
+        state.ensure().unwrap();
+        assert!(from_prompt(state.root(), "profile restore work").is_err());
+        let result = from_prompt(state.root(), "watch all follow the build").unwrap();
+        let key = result.get(..8).unwrap();
+        let rows = panel(&state, &format!("pause {key}")).unwrap();
+        assert!(rows.iter().any(|(a, b)| a.contains("paused")
+            && a.contains("all watch")
+            && b == "follow the build"));
+        assert!(from_prompt(state.root(), "list")
+            .unwrap()
+            .contains("paused"));
+    }
+
     #[test]
     fn desktop_watches_keep_the_last_digest_and_have_a_wake_limit() {
         let root = td_fs::TempDir::new("desktop-watches").unwrap();

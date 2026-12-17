@@ -45,6 +45,10 @@ fn field(name: &str, value: Json) -> (String, Json) {
     (name.to_string(), value)
 }
 
+fn single(name: &str, value: Json) -> Pairs {
+    vec![field(name, value)]
+}
+
 fn text(value: &str) -> Json {
     Json::Str(value.to_string())
 }
@@ -970,9 +974,14 @@ pub fn encode_view(view: &View) -> Vec<u8> {
             ],
         ),
         View::ShowSkills(found) => ("show_skills", vec![field("found", found_json(found))]),
-        View::ShowSchedules(entries) => {
-            ("show_schedules", vec![field("entries", rows_json(entries))])
-        }
+        View::ShowTasks(line, entries) => (
+            "show_tasks",
+            vec![
+                field("line", optional(line)),
+                field("entries", rows_json(entries)),
+            ],
+        ),
+        View::ShowSchedules(entries) => ("show_schedules", single("entries", rows_json(entries))),
         View::ShowCommands(commands, more) => (
             "show_commands",
             vec![
@@ -1235,6 +1244,9 @@ pub fn decode_view(bytes: &[u8]) -> Result<View, String> {
             Box::new(member(value, "record", record_from)?),
         ),
         Some("show_skills") => View::ShowSkills(member(value, "found", found_from)?),
+        Some("show_tasks") => {
+            View::ShowTasks(maybe(value, "line")?, member(value, "entries", rows_from)?)
+        }
         Some("show_schedules") => View::ShowSchedules(member(value, "entries", rows_from)?),
         Some("show_commands") => {
             View::ShowCommands(member(value, "commands", rows_from)?, size(value, "more")?)
@@ -1355,8 +1367,9 @@ pub fn encode_request(request: &Request) -> Vec<u8> {
                 field("from", optional(from)),
             ],
         ),
+        Request::DesktopTasks(line) => ("desktop_tasks", single("line", optional(line))),
         Request::Commands => ("commands", Vec::new()),
-        Request::OpenLink(url) => ("open_link", vec![field("url", text(url))]),
+        Request::OpenLink(url) => ("open_link", single("url", text(url))),
         Request::Skills => ("skills", Vec::new()),
         Request::Resume {
             conversation,
@@ -1612,6 +1625,7 @@ fn request_from(value: &Json) -> Result<Request, String> {
             or_home: flag(value, "or_home")?,
             from: maybe(value, "from")?,
         },
+        Some("desktop_tasks") => Request::DesktopTasks(maybe(value, "line")?),
         Some("commands") => Request::Commands,
         Some("open_link") => Request::OpenLink(string(value, "url")?),
         Some("skills") => Request::Skills,
@@ -2206,6 +2220,8 @@ mod tests {
                 more: 3,
             }),
             View::ShowSkills(Found::default()),
+            View::ShowTasks(None, vec![]),
+            View::ShowTasks(Some(AWKWARD.into()), vec![("a".into(), AWKWARD.into())]),
             View::ShowSchedules(vec![("a".into(), AWKWARD.into())]),
             View::ShowCommands(vec![("a".into(), "b".into())], 4),
             View::ShowOutput(
@@ -2363,6 +2379,8 @@ mod tests {
                 typed: "/go now".into(),
                 pictures: attached(),
             },
+            Request::DesktopTasks(None),
+            Request::DesktopTasks(Some(AWKWARD.into())),
             Request::Commands,
             Request::OpenLink("https://example.org/?a=b".into()),
             Request::Skills,
@@ -2540,6 +2558,7 @@ mod tests {
             View::ShowWorkspace(..) => "ShowWorkspace",
             View::ReshowWorkspace(..) => "ReshowWorkspace",
             View::ShowSkills(..) => "ShowSkills",
+            View::ShowTasks(..) => "ShowTasks",
             View::ShowSchedules(..) => "ShowSchedules",
             View::ShowCommands(..) => "ShowCommands",
             View::ShowOutput(..) => "ShowOutput",
@@ -2584,6 +2603,7 @@ mod tests {
             Request::Schedule(..) => "Schedule",
             Request::Command { .. } => "Command",
             Request::ListFolders { .. } => "ListFolders",
+            Request::DesktopTasks(..) => "DesktopTasks",
             Request::Commands => "Commands",
             Request::OpenLink(..) => "OpenLink",
             Request::Skills => "Skills",

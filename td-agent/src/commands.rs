@@ -19,6 +19,7 @@ const BUILT_IN: &[&str] = &[
     "review",
     "schedule",
     "schedules",
+    "tasks",
     "skills",
     "unschedule",
 ];

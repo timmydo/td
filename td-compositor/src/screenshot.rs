@@ -1587,12 +1587,14 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             }
             return Ok(());
         }
-        [3] | [4] | [6] | [7] | [11] | [14] => {
+        [3] | [4] | [6] | [7] | [11] | [14] | [20] => {
             let mut id = [0; 8];
             stream.read_exact(&mut id).map_err(|_| String::new())?;
-            if matches!(request, [4] | [14]) {
+            if matches!(request, [4] | [14] | [20]) {
                 let mut rt = runtime.lock().map_err(|_| String::new())?;
-                let live = if request == [14] {
+                let live = if request == [20] {
+                    rt.task_management_live(u64::from_be_bytes(id))
+                } else if request == [14] {
                     rt.layout_live(u64::from_be_bytes(id))
                 } else {
                     rt.agent_live(u64::from_be_bytes(id))

@@ -12717,6 +12717,13 @@ mod tests {
             let (id, ..) = rt.take_agent_capture().unwrap();
             if op.starts_with(b"MORE TILE") {
                 assert!(rt.layout_live(id));
+                assert!(rt.task_management_live(id));
+                let (lease, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+                lease.set_nonblocking(true).unwrap();
+                rt.prompt_mut().unwrap().lease = Some(lease);
+                assert!(!rt.task_management_live(id));
+                assert!(rt.layout_live(id));
+                rt.prompt_mut().unwrap().lease = None;
                 rt.prompt_mut().unwrap().card.paused = true;
                 assert!(!rt.layout_live(id));
                 rt.prompt_mut().unwrap().card.paused = false;

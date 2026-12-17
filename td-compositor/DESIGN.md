@@ -757,6 +757,11 @@ observations, checks live targets and delivers requests. Keep the
 per-seat deadline, step ceiling, single-use serials and checks for
 repeated input with the surfaces they protect.
 
+Agent-picture opcode 20 checks the same live serial and conditions
+as layout access and additionally requires a foreground prompt.
+The broker checks this before handling desktop task commands so a
+leased background turn cannot schedule another through that tool.
+
 Agent-picture opcode 19 gives the destination broker a bounded
 snapshot of visible titles and eligible public text for local watch
 comparison. The target byte selects all (0), td-term (1), Mail (2),

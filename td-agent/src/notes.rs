@@ -181,14 +181,27 @@ impl Panel {
         title: String,
         entries: &[(String, String)],
     ) -> Result<Self, String> {
-        Self::carded(surface, body, id, title, entries, WORKSPACE_CARD)
+        Self::carded(surface, body, Some(id), title, entries, WORKSPACE_CARD)
     }
 
-    /// A card named `name`: conversation `id`'s entries over `body`.
+    pub fn tasks(
+        surface: Surface,
+        body: Rect,
+        entries: &[(String, String)],
+    ) -> Result<Self, String> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let title = td_alloc::string_in(&admission, "Tasks    R refresh    Esc close")
+            .map_err(|_| String::new())?;
+        Self::carded(surface, body, None, title, entries, "Tasks")
+    }
+
+    pub fn messages(&self) -> bool {
+        self.name == "Messages window"
+    }
     fn carded(
         surface: Surface,
         body: Rect,
-        id: crate::store::Id,
+        id: Option<crate::store::Id>,
         title: String,
         entries: &[(String, String)],
         name: &'static str,
@@ -200,7 +213,7 @@ impl Panel {
             rect: body,
             list,
             title,
-            card: Some(id),
+            card: id,
             name,
         };
         for (header, text) in entries {
@@ -221,7 +234,7 @@ impl Panel {
     }
 
     /// The conversation whose workspace card it is; none while it is the
-    /// Messages window.
+    /// Messages window or Tasks.
     pub fn card_of(&self) -> Option<&crate::store::Id> {
         self.card.as_ref()
     }
@@ -240,7 +253,7 @@ impl Panel {
         title: String,
         entries: &[(String, String)],
     ) -> Result<Self, String> {
-        Self::carded(surface, body, id, title, entries, "process output")
+        Self::carded(surface, body, Some(id), title, entries, "process output")
     }
 
     /// What a request and its reply carried (the Debug button), read-only
@@ -252,7 +265,7 @@ impl Panel {
         title: String,
         entries: &[(String, String)],
     ) -> Result<Self, String> {
-        Self::carded(surface, body, id, title, entries, "request view")
+        Self::carded(surface, body, Some(id), title, entries, "request view")
     }
 
     /// Adds an entry, the oldest shown going while the list refuses it;
@@ -260,7 +273,7 @@ impl Panel {
     /// A card's entry is never evicted, its recommendation first of all:
     /// one the list refuses is shown saying so instead.
     fn add(&mut self, header: &str, text: &str) {
-        if self.card.is_some() {
+        if !self.messages() {
             let pushed = message(header, text).and_then(|note| self.list.push(note));
             if pushed.is_err() {
                 if let Ok(said) = message(header, TOO_LARGE) {
@@ -297,14 +310,14 @@ impl Panel {
         let laid = self.list.has_layout();
         while let Err(messages::Error::Limit) = self.list.resize(surface, list_rect) {
             // A card waits, unlaid and saying so, for room.
-            if self.list.is_empty() || self.card.is_some() {
+            if self.list.is_empty() || !self.messages() {
                 break;
             }
             self.list.remove_first(self.list.len().div_ceil(8));
         }
         // A card never follows its newest: laid out for the first time,
         // or following because it fitted, it goes to its top.
-        if self.card.is_some() && (!laid || self.list.following()) && self.list.has_layout() {
+        if !self.messages() && (!laid || self.list.following()) && self.list.has_layout() {
             self.top();
         }
         self.surface = surface;
@@ -329,7 +342,7 @@ impl Panel {
     /// the window's clock, for double clicks. A held key closes nothing:
     /// only a press of `Escape`, or the chord that opened it, does.
     pub fn input(&mut self, input: &Input<'_>, clipboard: &mut dyn Clipboard, at_ms: u64) -> Reply {
-        let closing = if self.card.is_some() {
+        let closing = if !self.messages() {
             crate::card::CHORD
         } else {
             "C-S-m"
@@ -424,7 +437,7 @@ impl Panel {
         line(&self.title, title, CHROME, sink);
         if self.list.has_layout() {
             self.list.emit(damage, sink);
-        } else if self.card.is_some() {
+        } else if !self.messages() {
             line(CARD_NO_ROOM, below, PAPER, sink);
         } else {
             line(NO_ROOM, below, PAPER, sink);

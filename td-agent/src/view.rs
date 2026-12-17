@@ -68,6 +68,7 @@ pub enum View {
     ReshowWorkspace(Id, Box<crate::card::Record>),
     ShowSkills(crate::skills::Found),
     ShowSchedules(Vec<(String, String)>),
+    ShowTasks(Option<String>, Vec<(String, String)>),
     ShowCommands(Vec<(String, String)>, usize),
     ShowOutput(Id, u64, Result<crate::output::Output, String>),
     ShowDebug(Id, u64, Result<Vec<(String, String)>, String>),
@@ -702,6 +703,9 @@ impl Port {
         self.say(View::ShowSkills(found.clone()));
     }
 
+    pub fn show_tasks(&mut self, line: Option<String>, entries: Vec<(String, String)>) {
+        self.say(View::ShowTasks(line, entries));
+    }
     pub fn show_schedules(&mut self, entries: &[(String, String)]) {
         self.say(View::ShowSchedules(entries.to_vec()));
     }
@@ -868,6 +872,7 @@ impl App {
             View::ReshowWorkspace(id, record) => self.reshow_workspace(&id, &record),
             View::ShowSkills(found) => self.show_skills(&found),
             View::ShowSchedules(entries) => self.show_schedules(&entries),
+            View::ShowTasks(line, entries) => self.show_tasks(line.is_none(), &entries),
             View::ShowCommands(commands, more) => self.show_commands(&commands, more),
             View::ShowOutput(id, number, read) => self.show_output(&id, number, read),
             View::ShowDebug(id, request, view) => self.show_debug(&id, request, view),
