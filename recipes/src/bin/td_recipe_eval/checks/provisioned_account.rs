@@ -8,6 +8,7 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
+use td_engine::allocation::{push_str_in, Alloc};
 use td_recipe::types::Step;
 
 // Both are boot-harness sources, outside every recipe check's key
@@ -71,14 +72,15 @@ impl ProvisionedAccount {
     /// skipped and a repeated key is kept once. At least one key is required:
     /// a server's only login is SSH.
     pub(crate) fn new(stem: &str, name: &str, public_keys: &str) -> Result<Self, String> {
-        Self::with_admin(stem, name, public_keys, None, false)
+        Self::with_roles(stem, name, public_keys, None, None, false)
     }
 
-    pub(crate) fn with_admin(
+    pub(crate) fn with_roles(
         stem: &str,
         name: &str,
         public_keys: &str,
         admin: Option<&str>,
+        operators: Option<&str>,
         discovered: bool,
     ) -> Result<Self, String> {
         check_name(stem, name).map_err(|error| format!("account name {name:?}: {error}"))?;
@@ -88,11 +90,13 @@ impl ProvisionedAccount {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let key = parse_key(line)
-                .map_err(|error| format!("public key line {}: {error}", number + 1))?;
+            key_blob(line).map_err(|error| format!("public key line {}: {error}", number + 1))?;
+            let mut key = String::new();
+            append_key(&mut key, line)?;
             let blob = key.split(' ').nth(1);
             if !keys.iter().any(|kept| kept.split(' ').nth(1) == blob) {
-                keys.push(key);
+                td_engine::allocation::push_in(&Alloc::UNLIMITED, &mut keys, key)
+                    .map_err(|_| String::new())?;
             }
         }
         if keys.is_empty() {
@@ -107,6 +111,9 @@ impl ProvisionedAccount {
         if let Some(admin) = admin {
             account.enroll_admin(admin, discovered)?;
         }
+        if let Some(keys) = operators.filter(|_| discovered) {
+            account.exclude_discovered(keys)?;
+        }
         if account.keys.len() > MAX_KEYS {
             return Err(format!(
                 "{} public keys exceed the {MAX_KEYS}-key bound",
@@ -117,21 +124,26 @@ impl ProvisionedAccount {
     }
 
     pub(crate) fn enroll_admin(&mut self, text: &str, discovered: bool) -> Result<(), String> {
-        let mut lines = text.lines();
-        let line = lines.next().ok_or("empty admin public key")?;
-        if lines.next().is_some() {
-            return Err("expected one admin public key line".into());
+        let mut keys = String::new();
+        role_keys(&mut keys, text, "")?;
+        if discovered {
+            self.exclude_discovered(&keys)?;
         }
-        let key = parse_key(line)?;
-        let blob = key.split(' ').nth(1);
-        let is_login_key = |login: &String| login.split(' ').nth(1) == blob;
-        if self.keys.iter().any(is_login_key) {
-            if !discovered || self.keys.len() == 1 {
-                return Err("supply a separate primary login key with --authorized-keys".into());
-            }
-            self.keys.retain(|login| !is_login_key(login));
+        self.admin_key = Some(keys);
+        Ok(())
+    }
+
+    // Only explicit --authorized-keys can grant a privileged key a shell.
+    fn exclude_discovered(&mut self, role: &str) -> Result<(), String> {
+        let mut privileged = [None; MAX_KEYS];
+        for (slot, line) in privileged.iter_mut().zip(enrollment::key_lines(role)?) {
+            *slot = line.split_ascii_whitespace().nth(1);
         }
-        self.admin_key = Some(key);
+        let included = |login: &String| privileged.contains(&login.split_ascii_whitespace().nth(1));
+        if self.keys.iter().all(included) {
+            return Err("name shared login keys explicitly with --authorized-keys".into());
+        }
+        self.keys.retain(|login| !included(login));
         Ok(())
     }
 
@@ -142,23 +154,9 @@ impl ProvisionedAccount {
         backup: String,
         hosts: String,
     ) -> Result<(), String> {
-        let mut lines = key.lines();
-        let key = parse_key(lines.next().ok_or("empty forge key")?)?;
-        if lines.next().is_some()
-            || self
-                .keys
-                .iter()
-                .chain(self.admin_key.iter())
-                .any(|k| k.split(' ').nth(1) == key.split(' ').nth(1))
-        {
-            return Err("supply a single separate forge operator public key".into());
-        }
+        let mut operator = String::new();
+        role_keys(&mut operator, key, "restrict,command=\"operator\" ")?;
         enrollment::destinations(&primary, &backup, &hosts)?;
-        let operator = td_engine::allocation::format_in(
-            &td_engine::allocation::Alloc::UNLIMITED,
-            format_args!("restrict,command=\"operator\" {key}"),
-        )
-        .map_err(|_| String::new())?;
         self.forge = Some(Forge {
             operator,
             primary,
@@ -302,7 +300,7 @@ pub(crate) fn check_keys(text: &str) -> Result<(), String> {
     for (number, line) in text.lines().enumerate() {
         let line = line.trim();
         if !line.is_empty() && !line.starts_with('#') {
-            parse_key(line).map_err(|error| format!("line {}: {error}", number + 1))?;
+            key_blob(line).map_err(|error| format!("line {}: {error}", number + 1))?;
         }
     }
     Ok(())
@@ -354,21 +352,29 @@ fn etc_table(stem: &str, name: &str) -> Result<String, String> {
     }
 }
 
-/// One `ssh-ed25519 BASE64 [comment]` line, re-spelled with single spaces.
-/// The blob must be exactly the RFC 8709 public key encoding; options,
-/// other key types and control characters are refused.
-fn parse_key(line: &str) -> Result<String, String> {
-    let blob = key_blob(line)?;
-    let comment = line
-        .split_ascii_whitespace()
-        .skip(2)
-        .collect::<Vec<_>>()
-        .join(" ");
-    Ok(if comment.is_empty() {
-        format!("{KEY_TYPE} {blob}")
-    } else {
-        format!("{KEY_TYPE} {blob} {comment}")
-    })
+fn append(out: &mut String, part: &str) -> Result<(), String> {
+    push_str_in(&Alloc::UNLIMITED, out, part).map_err(|_| String::new())
+}
+
+fn role_keys(out: &mut String, text: &str, prefix: &str) -> Result<(), String> {
+    for line in enrollment::key_lines(text)? {
+        if !out.is_empty() {
+            append(out, "\n")?;
+        }
+        append(out, prefix)?;
+        append_key(out, line)?;
+    }
+    Ok(())
+}
+
+fn append_key(out: &mut String, line: &str) -> Result<(), String> {
+    for (i, word) in line.split_ascii_whitespace().enumerate() {
+        if i != 0 {
+            append(out, " ")?;
+        }
+        append(out, word)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -467,13 +473,13 @@ mod tests {
             format!("{KEY_TYPE} {good} caf\u{e9}"),
             format!("{KEY_TYPE} {good} {}", "x".repeat(MAX_COMMENT + 1)),
         ] {
-            assert!(parse_key(&line).is_err(), "{line}");
+            assert!(key_blob(&line).is_err(), "{line}");
             assert!(
                 ProvisionedAccount::new(STEM, "ada", &line).is_err(),
                 "{line}"
             );
         }
-        assert!(parse_key(&format!("{KEY_TYPE} {good} {}", "x".repeat(MAX_COMMENT))).is_ok());
+        assert!(key_blob(&format!("{KEY_TYPE} {good} {}", "x".repeat(MAX_COMMENT))).is_ok());
     }
 
     #[test]
@@ -497,7 +503,13 @@ mod tests {
         assert!(ProvisionedAccount::new(STEM, "ada", &many).is_err());
         let admin = many.lines().next().unwrap();
         assert_eq!(
-            ProvisionedAccount::with_admin(STEM, "ada", &many, Some(admin), true)
+            ProvisionedAccount::with_roles(STEM, "ada", &many, Some(admin), None, true)
+                .unwrap()
+                .key_count(),
+            MAX_KEYS
+        );
+        assert_eq!(
+            ProvisionedAccount::with_roles(STEM, "ada", &many, None, Some(admin), true)
                 .unwrap()
                 .key_count(),
             MAX_KEYS
@@ -524,10 +536,9 @@ mod tests {
         let mut account =
             ProvisionedAccount::new(STEM, "ada", &format!("{KEY_TYPE} {key} c\n")).unwrap();
         let admin = format!("{KEY_TYPE} {} admin", blob(KEY_TYPE, &[9; 32]));
-        assert!(account
+        account
             .enroll_admin(&format!("{admin}\n{admin}"), false)
-            .is_err());
-        account.enroll_admin(&admin, false).unwrap();
+            .unwrap();
         account.stage(seed.path()).unwrap();
         let mode = |relative: &str| {
             fs::symlink_metadata(seed.path().join(relative))
@@ -562,7 +573,48 @@ mod tests {
     }
 
     #[test]
-    fn forge_enrollment_separates_authority_and_requires_pinned_destinations() {
+    fn overlapping_key_lists_keep_each_forced_command_and_no_extra_logins() {
+        let key = |v| format!("{KEY_TYPE} {}", blob(KEY_TYPE, &[v; 32]));
+        let keys = format!("{}\n# alt\n{} x\n{} copy\n", key(1), key(2), key(1));
+        let mut account = ProvisionedAccount::with_roles(
+            "forge-server-x86-64",
+            "ada",
+            &key(1),
+            Some(&keys),
+            Some(&keys),
+            false,
+        )
+        .unwrap();
+        account
+            .enroll_forge(
+                &keys,
+                "local sha1".into(),
+                "local sha1".into(),
+                "local".into(),
+            )
+            .unwrap();
+        let seed = crate::test_temp::TempDir::new("forge-shared-keys").unwrap();
+        account.stage(seed.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(seed.path().join(AUTHORIZED_KEYS)).unwrap(),
+            format!("{}\n", key(1))
+        );
+        assert_eq!(
+            fs::read_to_string(seed.path().join(ADMIN_KEYS)).unwrap(),
+            format!("{}\n{} x\n", key(1), key(2))
+        );
+        assert_eq!(
+            fs::read_to_string(seed.path().join("@var/lib/td/forge-key")).unwrap(),
+            format!(
+                "restrict,command=\"operator\" {}\nrestrict,command=\"operator\" {} x\n",
+                key(1),
+                key(2)
+            )
+        );
+    }
+
+    #[test]
+    fn forge_enrollment_requires_pinned_destinations() {
         let stem = "forge-server-x86-64";
         let key = |v| format!("{KEY_TYPE} {}", blob(KEY_TYPE, &[v; 32]));
         for user in [
@@ -578,7 +630,11 @@ mod tests {
         let mut account = ProvisionedAccount::new(stem, "ada", &key(1)).unwrap();
         account.enroll_admin(&key(2), false).unwrap();
         let pins = format!("example {}", key(4));
-        for operator in [key(1), key(2), format!("{}\n{}", key(3), key(4))] {
+        for operator in [
+            String::new(),
+            "#none".into(),
+            format!("{}\ninvalid", key(3)),
+        ] {
             assert!(account
                 .enroll_forge(
                     &operator,
@@ -747,8 +803,19 @@ mod tests {
         assert!(account.enroll_admin(&admin, true).is_err());
         let mut account =
             ProvisionedAccount::new(STEM, "ada", &format!("{admin} copy\n{login}")).unwrap();
-        assert!(account.enroll_admin(&admin, false).is_err());
+        account.enroll_admin(&admin, false).unwrap();
+        assert_eq!(account.key_count(), 2);
         account.enroll_admin(&admin, true).unwrap();
+        assert_eq!(account.keys, [login.clone()]);
+        let other = format!("{KEY_TYPE} {}", blob(KEY_TYPE, &[2; 32]));
+        let mut account =
+            ProvisionedAccount::new(STEM, "ada", &format!("{login}\n{admin}\n{other}")).unwrap();
+        account
+            .exclude_discovered(&format!(
+                "# {}\n{admin}\n{other}\u{a0}",
+                login.split_whitespace().nth(1).unwrap()
+            ))
+            .unwrap();
         assert_eq!(account.keys, [login]);
     }
 

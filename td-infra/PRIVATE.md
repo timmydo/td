@@ -18,6 +18,9 @@ Run on a trusted operator machine from a clean checkout including these
 changes. Keep this checkout and your private directory away from agents.
 Use a fresh directory and stop on any error. The two disk builds need
 space for the actual contents and a filesystem supporting sparse files.
+The commands create fresh keys as an example. To reuse keys, supply
+the [public key lists](PREFLIGHT.md#inputs) instead of generating new
+pairs. You may use the same public file for login, admin and operator.
 Use `ssh-keygen` below only in protected storage. These disposable keys
 have no passphrase. Keep all private keys out of the enrollment.
 
@@ -69,7 +72,7 @@ it as a forge. Verify its image name and disk size after substitution.
 "$t" package "$w/forge.json" "$w/forge.raw" "$w/forge-test-001.tar.gz"
 sed -e 's/forge-test-001/forge-test-builder-001/' -e 's/"disk_gib": 100/"disk_gib": 500/' "$w/forge.json" > "$w/pack.json"
 cat "$w/pack.json"
-./build-server-image --user buildops --authorized-keys "$w/worker.pub" --size 500 --out "$w/worker.raw"
+./build-server-image --user buildops --authorized-keys "$w/worker.pub" --admin-key "$w/admin.pub" --size 500 --out "$w/worker.raw"
 "$t" package "$w/pack.json" "$w/worker.raw" "$w/forge-test-builder-001.tar.gz"
 ```
 

@@ -62,7 +62,7 @@ fn public_inputs_are_checked_before_building() {
     );
     assert_eq!(
         String::from_utf8(result.stdout).unwrap().trim(),
-        r#"{"type":"preflight","machine":"forge","public":"code.tdlinux.org","review":"review.tdlinux.org","login_keys":2,"local_receivers":0,"disk_gib":100,"disk_checked":false}"#
+        r#"{"type":"preflight","machine":"forge","public":"code.tdlinux.org","review":"review.tdlinux.org","login_keys":2,"admin_keys":1,"operator_keys":1,"local_receivers":0,"disk_gib":100,"disk_checked":false}"#
     );
     for name in ["primary", "backup"] {
         fs::write(dir.join(name), "local sha1\n").unwrap()
@@ -76,13 +76,38 @@ fn public_inputs_are_checked_before_building() {
 }
 
 #[test]
-fn conflicting_authority_and_invalid_pins_are_refused_without_echo() {
+fn shared_keys_are_counted_once_for_each_role() {
+    let dir = fixture();
+    let keys = format!("# both\n{}\n\n{} copy\n{}\n", key(1), key(1), key(2));
+    for role in ["admin.pub", "operator.pub", "login.pub"] {
+        fs::write(dir.join(role), &keys).unwrap();
+    }
+    let result = check(&dir);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8(result.stdout)
+        .unwrap()
+        .contains(r#""login_keys":2,"admin_keys":2,"operator_keys":2"#));
+    for role in ["admin.pub", "operator.pub", "login.pub"] {
+        let file = dir.join(role);
+        let many = (0..=64).map(key).collect::<Vec<_>>().join("\n");
+        for invalid in [many, "# none".to_owned(), format!("{keys}ssh-rsa bad")] {
+            fs::write(&file, invalid).unwrap();
+            assert!(!check(&dir).status.success());
+        }
+        fs::write(file, &keys).unwrap();
+    }
+}
+
+#[test]
+fn invalid_keys_and_pins_are_refused_without_echo() {
     let dir = fixture();
     for (file, content) in [
-        ("operator.pub", format!("{} altered-comment", key(2))),
-        ("operator.pub", key(3)),
-        ("admin.pub", format!("{} altered-comment", key(1))),
-        ("admin.pub", format!("{}\n{}\n", key(3), key(7))),
+        ("operator.pub", format!("command=\"cat\" {}", key(1))),
+        ("admin.pub", format!("{}\nno-key", key(2))),
         ("login.pub", format!("command=\"cat\" {}", key(1))),
         (
             "login.pub",

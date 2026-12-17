@@ -79,14 +79,14 @@ pub(crate) fn usage() -> String {
          [--admin-key FILE] [--forge DIR] [--size GIB] [--vhd | --iso]\n       \
          --forge DIR             build the persistent forge with operator.pub, primary,\n       \
          \x20                       backup and known_hosts (see td-forge/OPERATOR.md)\n       \
-         --admin-key FILE        enroll one Ed25519 public key on the installed disk\n       \
+         --admin-key FILE        enroll Ed25519 admin keys, one per line\n       \
          --out FILE              where to write the image (default {DEFAULT_RAW_OUT},\n       \
          \x20                       {DEFAULT_VHD_OUT} with --vhd or {DEFAULT_ISO_OUT}\n       \
          \x20                       with --iso); an existing file is refused\n       \
          --user NAME             the account SSH admits (default $USER)\n       \
          --authorized-keys FILE  OpenSSH {KEY_TYPE} public keys it admits; repeatable\n       \
          \x20                       (default every ~/.ssh/*.pub holding only {KEY_TYPE}\n       \
-         \x20                       keys)\n       \
+         \x20                       keys, excluding admin and forge operator keys)\n       \
          --size GIB              the disk's size (default {DEFAULT_DISK_GIB})\n       \
          --vhd                   append a fixed-VHD footer, the disk format Azure\n       \
          \x20                       takes and AWS imports (at most {MAX_VHD_GIB} GiB)\n       \
@@ -219,7 +219,7 @@ pub(crate) fn account(options: &ServerImageOptions) -> Result<ProvisionedAccount
             ));
         }
         for used in &found.used {
-            println!("   [server-image] admitting {}", used.display());
+            println!("   [server-image] login candidates from {}", used.display());
         }
         found.keys
     } else {
@@ -237,17 +237,29 @@ pub(crate) fn account(options: &ServerImageOptions) -> Result<ProvisionedAccount
         .as_deref()
         .map(read_key_file)
         .transpose()?;
-    let mut account = ProvisionedAccount::with_admin(
+    let operators = options
+        .forge
+        .as_ref()
+        .map(|dir| {
+            read_key_file(&super::fixture_path(
+                &Alloc::UNLIMITED,
+                dir,
+                "operator.pub",
+            )?)
+        })
+        .transpose()?;
+    let mut account = ProvisionedAccount::with_roles(
         options.stem(),
         &name,
         &keys,
         admin.as_deref(),
+        operators.as_deref(),
         options.keys.is_empty(),
     )?;
-    if let Some(dir) = &options.forge {
+    if let (Some(dir), Some(operators)) = (&options.forge, operators) {
         let read = |name| read_key_file(&super::fixture_path(&Alloc::UNLIMITED, dir, name)?);
         account.enroll_forge(
-            &read("operator.pub")?,
+            &operators,
             read("primary")?,
             read("backup")?,
             read("known_hosts")?,

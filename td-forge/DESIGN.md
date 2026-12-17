@@ -2447,8 +2447,10 @@ CGI entry points keep their existing paths and protocols. Only the
 appliance service roles, SSH login shell and installed desktop worker
 activation use td's fixed paths.
 
-* The root-owned operator key is independent of primary and administrator
-  enrollment. The td-git account (980) has the forge as its login shell.
+* The root-owned operator list grants the same forced command to each
+  enrolled key. Primary and administrator lists may include those keys.
+  Keep delegated td-git identities separate from the operator list.
+  The td-git account (980) has the forge as its login shell.
   It dispatches the literal per-key role with `-c` and requires a separate
   SSH original request. Client text never selects a role or executable.
   The operator can change policy, delegate keys, review, approve and

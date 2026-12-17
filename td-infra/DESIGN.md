@@ -410,6 +410,6 @@ and GNU tar interoperability checks do not certify GCE import.
 
 Use [td-infra admin](ADMIN.md) for a provisioned machine. The command
 plans locally by default. The explicit SSH operation uses an operator
-alias and dedicated administrator key independent of the provider
+alias and an enrolled administrator key independent of the provider
 profile. Staging an update or rollback and requesting a reboot are
 separate actions.

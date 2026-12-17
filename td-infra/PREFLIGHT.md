@@ -20,10 +20,13 @@ Use the [forge enrollment format](../td-forge/OPERATOR.md). Each public
 input must be a regular UTF-8 file of at most 64 KiB. Use real files and
 a real enrollment directory in place of symlinks.
 
-- Supply one to 64 distinct login keys in `login.pub`. Blank lines,
-  comments and duplicates are ignored. Supply one key in `admin.pub`
-  and one in `enrollment/operator.pub`. Use separate Ed25519 public keys
-  for all three roles. Changing the comment does not change the key.
+- In each of `login.pub`, `admin.pub` and `enrollment/operator.pub`
+  supply one to 64 plain Ed25519 public keys, one per line. Blank
+  lines and comments are ignored. Duplicate blobs within a file count
+  once even with different comments. The same key may appear in any
+  combination of files. Review `login_keys`, `admin_keys` and
+  `operator_keys` against your intended grants. A shared key gives
+  its holder every role that names it.
 - Set `listen` to `direct`. Both `public` and `review` must match the
   respective hostnames in the profile and include the contact, HTTPS
   directory URL and explicit terms flag. The image build still runs

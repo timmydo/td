@@ -1,6 +1,6 @@
 # Signed-release and trusted-main remote administration
 
-The designated admin SSH key authorizes two fixed update paths. `update`
+Each designated admin SSH key authorizes two fixed update paths. `update`
 acquires a release under the machine's separately provisioned publisher
 policy; `update-from-source` builds and installs `main` from
 `https://github.com/timmydo/td.git`. Both reboot after successful installation
@@ -25,10 +25,13 @@ repository, revision, build command, deployment pathname or privileged shell.
 
 ## Initial key enrollment
 
-For server installation media, raw disks and VHDs, supply one Ed25519 public key explicitly
-with `./build-server-image --admin-key FILE`. The ISO carries this key
-for review and enrollment by its local disk installer. The raw and VHD
-image builder writes it as guest root to `/var/lib/td-admin/authorized_keys`. The primary
+For server installation media, raw disks and VHDs, supply one to 64
+Ed25519 public keys, one per line, with `./build-server-image --admin-key
+FILE`. The ISO carries this list for review and enrollment by its local
+disk installer. The raw and VHD image builder writes it as guest root to
+`/var/lib/td-admin/authorized_keys`. A key can also be explicitly granted
+primary login or forge operator access. Loss of that key exposes all
+of its roles. The primary
 account's provision and instance metadata authorize ordinary login only.
 Use `ssh td-admin@HOST update-from-source --no-reboot` to stage a new
 server deployment, `status` to follow it and `reboot` to activate it.

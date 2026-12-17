@@ -67,14 +67,23 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
     let (code, vars) = firmware(runner, root)?;
     let identity = root_owned_identity(runner)?;
     let mut peer = peer::Peer::prepare(runner, root, "grace", None)?;
-    let mut account = ProvisionedAccount::new(FORGE, "grace", &peer.public_key)?;
     let admission = runner.admission;
     let keygen = child(admission, &output(runner, "td-ssh")?, "bin/td-ssh-keygen")?;
     let private = child(admission, root, "host")?;
     let public = child(admission, root, "host.pub")?;
     let host = keypair(admission, &keygen, &private)?;
+    // Keep the peer's single-role keys second, after a shared recovery key.
+    let recovery = keypair(admission, &keygen, &child(admission, root, "recovery")?)?;
+    let keys = |peer: &str| {
+        line(
+            admission,
+            format_args!("{}\n{}", recovery.trim_end(), peer.trim_end()),
+        )
+    };
+    let mut account = ProvisionedAccount::new(FORGE, "grace", &keys(&peer.public_key)?)?;
+    account.enroll_admin(&recovery, false)?;
     account.enroll_forge(
-        &peer.provision_forge(runner, root)?,
+        &keys(&peer.provision_forge(runner, root)?)?,
         message(admission, "local sha1"),
         message(admission, "grace@127.0.0.1 backup.git"),
         line(admission, format_args!("127.0.0.1 {}", host.trim_end()))?,

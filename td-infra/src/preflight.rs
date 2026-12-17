@@ -35,7 +35,6 @@ mod protocol;
 const MAX_INPUT: u64 = 64 * 1024;
 const SECTOR: u64 = 512;
 const RAW: &str = "invalid td server disk";
-const KEY: &str = "login, admin and forge operator need distinct Ed25519 public keys";
 
 fn read(path: &str) -> Result<Vec<u8>> {
     td_fs::read_bounded_real_file(Path::new(path), "public input", MAX_INPUT)
@@ -46,39 +45,8 @@ fn text(bytes: &[u8]) -> Result<&str> {
     std::str::from_utf8(bytes).map_err(|_| "public input is not UTF-8")
 }
 
-fn one(bytes: &[u8]) -> Result<&str> {
-    let mut lines = text(bytes)?.lines();
-    let key = enrollment::key_blob(lines.next().ok_or(KEY)?)?;
-    if lines.next().is_some() {
-        return Err("expected one admin or operator key");
-    }
-    Ok(key)
-}
-
-fn identities(login: &str, admin: &str, operator: &str) -> Result<usize> {
-    if admin == operator {
-        return Err(KEY);
-    }
-    let mut seen = [None; enrollment::MAX_KEYS];
-    let mut count = 0;
-    for line in login
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-    {
-        let key = enrollment::key_blob(line)?;
-        if key == operator || key == admin {
-            return Err(KEY);
-        }
-        if !seen.contains(&Some(key)) {
-            *seen.get_mut(count).ok_or("too many login keys")? = Some(key);
-            count += 1;
-        }
-    }
-    if count == 0 {
-        return Err(KEY);
-    }
-    Ok(count)
+fn key_count(bytes: &[u8]) -> Result<usize> {
+    Ok(enrollment::key_lines(text(bytes)?)?.len())
 }
 
 pub(super) fn run(
@@ -104,11 +72,9 @@ pub(super) fn run(
             .map_err(|_| "enrollment path too long")?;
         read(path)
     };
-    let logins = identities(
-        text(&read(login)?)?,
-        one(&read(admin)?)?,
-        one(&setting("operator.pub")?)?,
-    )?;
+    let logins = key_count(&read(login)?)?;
+    let admins = key_count(&read(admin)?)?;
+    let operators = key_count(&setting("operator.pub")?)?;
     if !matches!(text(&setting("listen")?)?, "direct" | "direct\n") {
         return Err("expected direct HTTPS listeners");
     }
@@ -129,7 +95,7 @@ pub(super) fn run(
     if let Some(path) = raw {
         disk(Path::new(path), p.disk_gib())?;
     }
-    writeln!(out,r#"{{"type":"preflight","machine":"{}","public":"{}","review":"{}","login_keys":{logins},"local_receivers":{receivers},"disk_gib":{},"disk_checked":{}}}"#,p.name(),p.public(),p.review(),p.disk_gib(),raw.is_some()).map_err(|_|"output failed")
+    writeln!(out,r#"{{"type":"preflight","machine":"{}","public":"{}","review":"{}","login_keys":{logins},"admin_keys":{admins},"operator_keys":{operators},"local_receivers":{receivers},"disk_gib":{},"disk_checked":{}}}"#,p.name(),p.public(),p.review(),p.disk_gib(),raw.is_some()).map_err(|_|"output failed")
 }
 
 fn disk(path: &Path, gib: u16) -> Result<()> {

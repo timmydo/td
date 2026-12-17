@@ -1989,14 +1989,19 @@ and a key the server was never given must be refused.
 firmware boots, for one account: `--user` (default `$USER`) and the keys of
 every `--authorized-keys` file. With no file named, it takes every
 `~/.ssh/*.pub` holding only keys the account admits and names each file it
-skipped and why; a named file with no key or any other line is refused. Key
+skipped and why. A named file with no key or an invalid line is refused.
+Discovery excludes explicitly enrolled administrator
+and forge operator keys. Supply `--authorized-keys` to grant those keys
+shell access as well. Key
 comments are kept. The image is td-install/DESIGN.md §4's layout at a
 512-byte sector, sized by `--size` (8 GiB by default). The ESP holds the
 deployment's EFI-stub kernel as the removable-media loader and a selector
 carrying the volume's UUID. The volume carries the deployment as `current`
 and the provisioned pair, all owned by guest root. It carries no test
 scaffolding. For a raw disk or VHD, `--admin-key FILE` grants the fixed
-td-admin SSH operations to one explicitly supplied Ed25519 public key.
+td-admin SSH operations to each listed Ed25519 key. Login, administrator
+and forge operator lists each admit one to 64 distinct keys, one per
+line, and may overlap. Comments do not distinguish duplicate blobs.
 The administrator can install a new server deployment on demand.
 Persistent state in `@var` survives activation and rollback.
 `--vhd` appends a

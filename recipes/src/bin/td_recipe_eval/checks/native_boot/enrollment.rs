@@ -5,7 +5,27 @@ pub(crate) const KEY_TYPE: &str = "ssh-ed25519";
 pub(super) const MAX_KEYS: usize = 64;
 pub(super) const MAX_COMMENT: usize = 256;
 
-/// Compare canonical blobs so differing comments cannot disguise a reused key.
+/// Deduplicate by key material within one grant, keeping the first comment.
+pub(super) fn key_lines(text: &str) -> Result<impl ExactSizeIterator<Item = &str>, &'static str> {
+    let mut entries = [("", ""); MAX_KEYS];
+    let mut count = 0;
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let blob = key_blob(line)?;
+        if !entries.iter().take(count).any(|(old, _)| *old == blob) {
+            *entries.get_mut(count).ok_or("too many keys in role")? = (blob, line);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Err("expected at least one Ed25519 public key");
+    }
+    Ok(entries.into_iter().take(count).map(|(_, line)| line))
+}
+
 pub(super) fn key_blob(line: &str) -> Result<&str, &'static str> {
     let mut fields = line.split_ascii_whitespace();
     if fields.next() != Some(KEY_TYPE) {

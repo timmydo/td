@@ -16,7 +16,10 @@ now follows the installed account ("Media, boot and persistence").
 
 ## Installing TD Server
 
-Build an ISO with a primary login key and a separate administration key.
+Build an ISO with primary login keys and optional administration keys.
+Each file can list up to 64 Ed25519 public keys, one per line. A key
+listed in both files grants both roles on the installed machine. Review
+the fingerprints under each role before authorizing installation.
 
 ```sh
 ./build-server-image --iso --out td-server.iso --user operator \
@@ -39,9 +42,9 @@ After installation, type `POWEROFF`. Remove the ISO once the machine has
 powered off and boot the installed disk. With `REBOOT`, remove the ISO
 when the firmware startup screen returns. The
 installed system boots the reviewed server deployment with a persistent
-Btrfs `@var`. Ordinary SSH access uses the primary key. The optional
+Btrfs `@var`. Ordinary SSH access uses the primary keys. Each
 administration key authorizes fixed update, rollback and reboot requests
-on the installed system. Omitting this key leaves remote administration
+on the installed system. Omitting `--admin-key` leaves remote administration
 unenrolled. To stage an upgrade, follow it, and activate it:
 
 ```sh

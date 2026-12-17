@@ -1,7 +1,7 @@
 # Administer a forge server
 
 `td-infra admin` uses the [td-admin SSH interface](../td-update/ADMIN.md).
-Install the dedicated administrator's Ed25519 public key when building
+Install the administrators' Ed25519 public keys when building
 the server image with `--admin-key`. Verify the machine's SSH host key
 independently and pin it in the operator's known hosts. Choose a trusted
 SSH alias that selects this server, port and admin identity, for example

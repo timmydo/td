@@ -3,13 +3,16 @@
 ## Build a td forge disk
 
 Skip this section for the portable Linux commands below. On td use
-the persistent server image. Keep the primary login key separate from
-the forge operator and any td-admin key. Prepare a private directory
+the persistent server image. Each login, admin and operator
+list admits up to 64 plain Ed25519 public keys, one per line. Keys may
+overlap across these accounts. Grant shell access explicitly with
+`--authorized-keys` when sharing keys. Every operator line gets the
+same forced command. Prepare a private directory
 of **public** inputs named `profile`.
 
 | File | Contents |
 | --- | --- |
-| `operator.pub` | One Ed25519 public key for forge administration |
+| `operator.pub` | Ed25519 public keys for forge administration |
 | `primary` | One line such as `git@github.com owner/project.git` |
 | `backup` | One line such as `git@claw1 /srv/git/project.git` |
 | `known_hosts` | One verified `host ssh-ed25519 BASE64` line per SSH host |
@@ -25,12 +28,12 @@ receivers share the VM disk. Use independent off-machine backups.
 ./build-server-image --forge profile --user ada --authorized-keys login.pub --out dist/forge.img
 ```
 
-For remote source updates include a separate `--admin-key admin.pub`.
+For remote source updates include `--admin-key admin.pub`.
 This profile supports `td-admin update-from-source` and has no signed
 release stream. Size the disk for source builds if enabling that path.
 Boot the disk under UEFI with virtio. Verify the SSH host key. In these
 examples the client host alias `operator` selects user `td-git`, the
-operator identity and this VM. Use a different identity per alias with
+operator identity and this VM. Select the matching identity for each alias with
 `IdentitiesOnly yes`. Run `ssh operator publish-key primary` and
 `ssh operator publish-key backup` for any external destinations.
 Authorize each generated public key only on its assigned repository.
@@ -55,8 +58,8 @@ ssh operator set-builder laptop 0 20 1
 
 Install the complete delegation file with `ssh operator keys < keys`.
 Omit comments, substitute the grant printed by `agents`, and use one
-distinct key per role. Replacement is atomic. Empty input revokes all
-delegated keys for new sessions and leaves the operator key intact.
+distinct key per delegated role, separate from operator keys. Replacement is atomic. Empty input revokes all
+delegated keys for new sessions and leaves the operator keys intact.
 Suspend an agent or drain a builder in the database too.
 
 ```text

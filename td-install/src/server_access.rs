@@ -35,14 +35,21 @@ fn key_blob(line: &str) -> io::Result<[u8; 51]> {
 
 impl Access {
     pub fn read() -> io::Result<Self> {
-        let record = |path, limit| {
+        Self::read_files(
+            Path::new("/run/td-media/provision"),
+            Path::new("/run/td-media/admin.pub"),
+        )
+    }
+
+    fn read_files(provision: &Path, admin: &Path) -> io::Result<Self> {
+        let record = |path: &Path| {
             let bytes =
-                crate::td_fs::read_bounded_real_file(Path::new(path), "live server access", limit)?;
+                crate::td_fs::read_bounded_real_file(path, "live server access", 64 * 1024)?;
             String::from_utf8(bytes).map_err(|_| invalid())
         };
-        let provision = record("/run/td-media/provision", 65536)?;
-        let admin = match record("/run/td-media/admin.pub", 512) {
-            Ok(key) => Some(key),
+        let provision = record(provision)?;
+        let admin = match record(admin) {
+            Ok(keys) => Some(keys),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
@@ -72,17 +79,10 @@ impl Access {
     }
 
     pub fn describe(&self, out: &mut impl Write) -> io::Result<()> {
-        let admin = self.admin.as_deref().map(key_blob).transpose()?;
         let (username, primary) = self.records()?;
-        for (index, line) in primary.split('\n').enumerate() {
-            let blob = key_blob(line)?;
-            if index >= 64 || admin.as_ref() == Some(&blob) {
-                return Err(invalid());
-            }
-            fingerprint(out, username, &blob)?;
-        }
-        if let Some(blob) = admin {
-            fingerprint(out, "td-admin (updates, rollback and reboot)", &blob)?;
+        fingerprints(out, username, primary)?;
+        if let Some(admin) = &self.admin {
+            fingerprints(out, "td-admin (updates, rollback and reboot)", admin)?;
         } else {
             writeln!(
                 out,
@@ -93,24 +93,14 @@ impl Access {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    const BLOB: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-
-    #[test]
-    fn disjoint_blobs_and_printable_comments_are_required() {
-        let mut access = Access {
-            provision: format!("td-provision-v1\nuser hedy\nssh-ed25519 {BLOB} ordinary\n"),
-            admin: None,
-        };
-        assert!(access.describe(&mut io::sink()).is_ok());
-        access.admin = Some(format!("ssh-ed25519 {BLOB} alternate comment"));
-        assert!(access.describe(&mut io::sink()).is_err());
-        access.admin = None;
-        access.provision = access.provision.replace("ordinary", "\x1b[2J");
-        assert!(access.describe(&mut io::sink()).is_err());
+fn fingerprints(out: &mut impl Write, account: &str, keys: &str) -> io::Result<()> {
+    for (index, line) in keys.split('\n').enumerate() {
+        if index >= 64 {
+            return Err(invalid());
+        }
+        fingerprint(out, account, &key_blob(line)?)?;
     }
+    Ok(())
 }
 
 fn fingerprint(out: &mut impl Write, account: &str, blob: &[u8]) -> io::Result<()> {
@@ -119,4 +109,86 @@ fn fingerprint(out: &mut impl Write, account: &str, blob: &[u8]) -> io::Result<(
     let value =
         std::str::from_utf8(encoded.get(..n).ok_or_else(invalid)?).map_err(|_| invalid())?;
     writeln!(out, "{account}  SHA256:{}", value.trim_end_matches('='))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const BLOB: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    #[test]
+    fn each_role_shows_every_fingerprint_and_can_share_a_key() -> io::Result<()> {
+        let mut blob = key_blob(&format!("ssh-ed25519 {BLOB}"))?;
+        let mut admins = String::new();
+        for i in 0..64 {
+            if i != 0 {
+                admins.push('\n');
+            }
+            *blob.last_mut().ok_or_else(invalid)? = i;
+            admins.push_str(&format!(
+                "ssh-ed25519 {} {}",
+                td_encoding::base64(&blob),
+                "x".repeat(256)
+            ));
+        }
+        let temp = ::td_fs::TempDir::new("server-keys")?;
+        let provision = temp.path().join("provision");
+        let admin = temp.path().join("admin.pub");
+        ::td_fs::replace(
+            &provision,
+            format!("td-provision-v1\nuser hedy\nssh-ed25519 {BLOB} ordinary\n").as_bytes(),
+            0o600,
+        )?;
+        ::td_fs::replace(&admin, admins.as_bytes(), 0o600)?;
+        let access = Access::read_files(&provision, &admin)?;
+        assert_eq!(access.admin.as_deref(), Some(admins.as_str()));
+        let mut output = Vec::new();
+        access.describe(&mut output)?;
+        let text = std::str::from_utf8(&output).map_err(|_| invalid())?;
+        let mut lines = text.lines();
+        let primary = lines
+            .next()
+            .and_then(|s| s.strip_prefix("hedy  "))
+            .ok_or_else(invalid)?;
+        let admins_shown = lines
+            .map(|s| s.strip_prefix("td-admin (updates, rollback and reboot)  "))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(invalid)?;
+        assert_eq!(admins_shown.len(), 64);
+        assert_eq!(admins_shown.first().copied(), Some(primary));
+        assert_ne!(admins_shown.last().copied(), Some(primary));
+        *blob.last_mut().ok_or_else(invalid)? = 64;
+        ::td_fs::replace(
+            &admin,
+            format!("{admins}\nssh-ed25519 {}", td_encoding::base64(&blob)).as_bytes(),
+            0o600,
+        )?;
+        assert!(Access::read_files(&provision, &admin).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_grants_and_nonprintable_comments_are_refused() {
+        let mut access = Access {
+            provision: format!("td-provision-v1\nuser hedy\nssh-ed25519 {BLOB} ordinary\n"),
+            admin: None,
+        };
+        assert!(access.describe(&mut io::sink()).is_ok());
+        for invalid in [
+            "",
+            "ssh-ed25519 invalid",
+            "ssh-rsa blob",
+            "restrict ssh-ed25519 blob",
+            &format!("ssh-ed25519 {BLOB} \x1b[2J"),
+            &format!("ssh-ed25519 {BLOB} {}", "x".repeat(257)),
+        ] {
+            access.admin = Some(format!("ssh-ed25519 {BLOB}\n{invalid}"));
+            assert!(access.describe(&mut io::sink()).is_err());
+        }
+        access.admin = Some(String::new());
+        assert!(access.describe(&mut io::sink()).is_err());
+        access.admin = None;
+        access.provision = access.provision.replace("ordinary", "\x1b[2J");
+        assert!(access.describe(&mut io::sink()).is_err());
+    }
 }
