@@ -1,6 +1,8 @@
 //! Optional Linux DMA-BUF v4 feedback for a single client render device.
 //! Device selection, descriptor ownership and I/O stay with the host.
 
+use crate::present::Layout;
+
 pub const INTERFACE: &str = "zwp_linux_dmabuf_v1";
 pub const VERSION: u32 = 4;
 pub const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
@@ -199,6 +201,104 @@ fn device(payload: &[u8]) -> Option<u64> {
     Some(u64::from_ne_bytes(array(payload)?.try_into().ok()?))
 }
 
+/// A single linear image starting at offset zero of a dedicated object.
+/// The host verifies its actual size and retains ownership of the file.
+pub struct Image<'a, F> {
+    layout: Layout,
+    stride: u32,
+    file: &'a F,
+}
+
+impl<'a, F> Image<'a, F> {
+    pub fn new(
+        surface: td_draw::Surface,
+        stride: usize,
+        bytes: usize,
+        file: &'a F,
+    ) -> Option<Self> {
+        surface.check_buffer(stride, bytes).ok()?;
+        if bytes > td_draw::MAX_FRAME_BYTES {
+            return None;
+        }
+        Some(Self {
+            layout: Layout::frame(surface).ok()?,
+            stride: u32::try_from(stride).ok()?,
+            file,
+        })
+    }
+}
+
+/// Keep the params id live until created or failed arrives. Never use
+/// create_immed, which can lose the whole connection on import failure.
+pub struct Import {
+    params: u32,
+    layout: Layout,
+}
+
+impl Feedback {
+    /// A disabled path spends no object id. The host supplies a bound v4
+    /// manager and reserves a fresh client id for params. A transport
+    /// error after any prefix is fatal to the connection.
+    pub fn import<F, E>(
+        &self,
+        manager: u32,
+        image: Image<'_, F>,
+        reserve: impl FnOnce() -> Result<u32, E>,
+        mut send: impl FnMut(u32, u16, &[u32], Option<&F>) -> Result<(), E>,
+    ) -> Result<Option<Import>, E> {
+        if !self.enabled() {
+            return Ok(None);
+        }
+        let params = reserve()?;
+        let (width, height) = image.layout.extent();
+        send(manager, 1, &[params], None)?;
+        // Plane 0, offset 0, explicit DRM_FORMAT_MOD_LINEAR.
+        send(params, 1, &[0, 0, image.stride, 0, 0], Some(image.file))?;
+        send(params, 2, &[width as u32, height as u32, XRGB8888, 0], None)?;
+        Ok(Some(Import {
+            params,
+            layout: image.layout,
+        }))
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Reply {
+    Created { buffer: u32, layout: Layout },
+    Failed,
+    Invalid,
+}
+
+impl Import {
+    pub fn params(&self) -> u32 {
+        self.params
+    }
+
+    /// Route only the matching params event here. On a valid reply the
+    /// host destroys and retires params. A created id must be registered
+    /// in the server id space shared with clipboard offers before use.
+    /// Invalid replies end the connection. Failed imports permit SHM.
+    pub fn reply(self, message: &crate::wire::Message) -> Reply {
+        if message.object != self.params {
+            return Reply::Invalid;
+        }
+        match (message.opcode, message.payload.as_slice()) {
+            (0, &[a, b, c, d]) => {
+                let buffer = u32::from_ne_bytes([a, b, c, d]);
+                if buffer < crate::data::SERVER_IDS {
+                    return Reply::Invalid;
+                }
+                Reply::Created {
+                    buffer,
+                    layout: self.layout,
+                }
+            }
+            (1, []) => Reply::Failed,
+            _ => Reply::Invalid,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,6 +428,101 @@ mod tests {
             assert!(!send(&mut f, op, data));
             assert!(!f.enabled());
             assert!(!send(&mut f, 6, &0u32.to_ne_bytes()));
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn asynchronous_import_uses_one_linear_plane_and_server_ids() {
+        use crate::wire::Message;
+        let mut feedback = Feedback::default();
+        let surface = td_draw::Surface::new(17, 3, Default::default()).unwrap();
+        let fd = 42;
+        let image = || Image::new(surface, 80, 4096, &fd).unwrap();
+        assert!(Image::new(surface, 64, 4096, &fd).is_none());
+        assert!(Image::new(surface, 69, 4096, &fd).is_none());
+        assert!(Image::new(surface, 80, 239, &fd).is_none());
+        assert!(Image::new(surface, 80, td_draw::MAX_FRAME_BYTES + 1, &fd).is_none());
+        assert!(feedback
+            .import(9, image(), || Err(()), |_, _, _, _| Err(()))
+            .unwrap()
+            .is_none());
+
+        assert!(table(&mut feedback, &[entry(XRGB8888, 0)]));
+        assert!(send(&mut feedback, 2, &dev(1)));
+        tranche(&mut feedback, 2, 0);
+        assert!(send(&mut feedback, 0, &[]));
+        let import = || {
+            let mut calls = 0;
+            let pending = feedback
+                .import(
+                    9,
+                    image(),
+                    || Ok(24),
+                    |id, op, args, file| {
+                        match calls {
+                            0 => assert_eq!((id, op, args, file), (9, 1, &[24][..], None)),
+                            1 => assert_eq!(
+                                (id, op, args, file),
+                                (24, 1, &[0, 0, 80, 0, 0][..], Some(&fd))
+                            ),
+                            2 => assert_eq!(
+                                (id, op, args, file),
+                                (24, 2, &[17, 3, 0x34325258, 0][..], None)
+                            ),
+                            _ => return Err(()),
+                        }
+                        calls += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(calls, 3);
+            assert_eq!(pending.params(), 24);
+            pending
+        };
+        let event = |object, opcode, payload: &[u8]| Message {
+            object,
+            opcode,
+            payload: payload.to_vec(),
+        };
+        let buffer = 0xff00_0000u32;
+        let created = event(24, 0, &buffer.to_ne_bytes());
+        assert_eq!(
+            import().reply(&created),
+            Reply::Created {
+                buffer,
+                layout: Layout::frame(surface).unwrap()
+            }
+        );
+        assert_eq!(import().reply(&event(24, 1, &[])), Reply::Failed);
+        for bad in [
+            event(24, 1, &[0; 4]),
+            event(24, 0, &[]),
+            event(24, 0, &42u32.to_ne_bytes()),
+            event(25, 1, &[]),
+            event(24, 2, &[]),
+        ] {
+            assert_eq!(import().reply(&bad), Reply::Invalid);
+        }
+        for fail in 1..=3 {
+            let mut calls = 0;
+            let result = feedback.import(
+                9,
+                image(),
+                || Ok(24),
+                |_, _, _, _| {
+                    calls += 1;
+                    if calls == fail {
+                        Err(fail)
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(result.err(), Some(fail));
+            assert_eq!(calls, fail);
         }
     }
 

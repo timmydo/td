@@ -459,7 +459,7 @@ impl Offer {
     }
 }
 
-const SERVER_IDS: u32 = 0xff00_0000;
+pub(crate) const SERVER_IDS: u32 = 0xff00_0000;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum RegisterError {
