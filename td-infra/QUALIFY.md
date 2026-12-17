@@ -1,5 +1,7 @@
 # Qualify a private forge VM
 
+For a private two-machine trial, start with the [operator steps](PRIVATE.md).
+
 Run the local checks first. Keep separate results for KVM, a disposable
 Google Cloud deployment and any later production installation. Keep a
 private record of the checkout revision, profile, public key fingerprints,
