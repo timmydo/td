@@ -275,12 +275,6 @@ fn unique(slot: &mut Option<String>, value: &str) -> Result<(), Error> {
     *slot = Some(value.to_owned());
     Ok(())
 }
-fn number(value: &str) -> Result<usize, Error> {
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Error::Protocol);
-    }
-    value.parse().map_err(|_| Error::Capacity)
-}
 fn copy_exact(
     reader: &mut impl Read,
     mut count: usize,
@@ -331,30 +325,16 @@ fn receive_framed(
     let mut reader = BufReader::with_capacity(8192, input);
     let status_line = line(&mut reader, MAX_HEAD)?;
     let mut used = status_line.len() + 2;
-    let status_line = std::str::from_utf8(&status_line).map_err(|_| Error::Protocol)?;
-    let mut parts = status_line.splitn(3, ' ');
-    let version = parts.next();
-    if !matches!(version, Some("HTTP/1.0" | "HTTP/1.1")) {
-        return Err(Error::Protocol);
-    }
-    let code = parts.next().ok_or(Error::Protocol)?;
-    if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Error::Protocol);
-    }
-    let status: u16 = code.parse().map_err(|_| Error::Protocol)?;
-    if !(200..600).contains(&status) {
-        return Err(Error::Protocol);
-    }
+    use crate::reply::{Body, Field, Head};
+    let mut parsed = Head::parse(&status_line)?;
     let mut response = Response {
-        status,
+        status: parsed.status(),
         nonce: None,
         location: None,
         retry_after: None,
         content_type: None,
         bytes: 0,
     };
-    let (mut length, mut chunked) = (None, false);
-    let mut reusable = version == Some("HTTP/1.1");
     for index in 0..=100 {
         let bytes = line(
             &mut reader,
@@ -367,59 +347,19 @@ fn receive_framed(
         if index == 100 {
             return Err(Error::Capacity);
         }
-        let text = std::str::from_utf8(&bytes).map_err(|_| Error::Protocol)?;
-        let (name, value) = text.split_once(':').ok_or(Error::Protocol)?;
-        if name.is_empty()
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || value.bytes().any(|b| b < 32 && b != b'\t' || b == 127)
-        {
-            return Err(Error::Protocol);
-        }
-        let value = value.trim_matches([' ', '\t']);
-        match name.to_ascii_lowercase().as_str() {
-            "content-length" => {
-                if length.is_some() {
-                    return Err(Error::Protocol);
-                }
-                length = Some(number(value)?);
-            }
-            "transfer-encoding" => {
-                if chunked || !value.eq_ignore_ascii_case("chunked") {
-                    return Err(Error::Protocol);
-                }
-                chunked = true;
-            }
-            "content-encoding" if !value.eq_ignore_ascii_case("identity") => {
-                return Err(Error::Protocol)
-            }
-            "connection" => {
-                // Unknown connection options may alter framing semantics.
-                for option in value.split(',').map(str::trim) {
-                    if !option.eq_ignore_ascii_case("keep-alive") {
-                        reusable = false;
-                    }
-                }
-            }
-            "upgrade" => reusable = false,
-            "replay-nonce" => unique(&mut response.nonce, value)?,
-            "location" => unique(&mut response.location, value)?,
-            "retry-after" => unique(&mut response.retry_after, value)?,
-            "content-type" => unique(&mut response.content_type, value)?,
-            _ => {}
+        match parsed.field(&bytes)? {
+            Field::Nonce(value) => unique(&mut response.nonce, value)?,
+            Field::Location(value) => unique(&mut response.location, value)?,
+            Field::RetryAfter(value) => unique(&mut response.retry_after, value)?,
+            Field::ContentType(value) => unique(&mut response.content_type, value)?,
+            Field::Other => {}
         }
     }
-    if length.is_some() && chunked {
-        return Err(Error::Protocol);
-    }
-    if expected_status.is_some_and(|expected| status != expected) {
-        return Err(Error::Status(status));
-    }
-    if head || status == 204 || status == 304 {
-        // Keep no-body responses single-use; this also avoids reusing a
-        // connection whose sender incorrectly supplied body framing.
+    let (body, reusable) = parsed.finish(head, expected_status, maximum)?;
+    if body == Body::Empty {
         return Ok((response, false));
     }
-    if chunked {
+    if body == Body::Chunked {
         for _ in 0..65536 {
             let bytes = line(&mut reader, 18)?;
             if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_hexdigit) {
@@ -445,14 +385,10 @@ fn receive_framed(
         }
         return Err(Error::Capacity);
     }
-    if let Some(n) = length {
-        if n > maximum {
-            return Err(Error::Capacity);
-        }
+    if let Body::Length(n) = body {
         copy_exact(&mut reader, n, sink)?;
         response.bytes = n;
     } else {
-        reusable = false;
         let mut buffer = [0; 8192];
         loop {
             let n = reader.read(&mut buffer).map_err(io_error)?;
