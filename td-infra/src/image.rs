@@ -5,9 +5,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 
-#[path = "../../engine/src/crc32.rs"]
-#[allow(dead_code, reason = "gzip uses only the incremental checksum")]
-mod crc32;
+use crate::crc32;
 
 const GIB: u64 = 1 << 30;
 const TILES: usize = 1 << 16;

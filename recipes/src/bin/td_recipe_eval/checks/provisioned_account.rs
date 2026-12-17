@@ -16,13 +16,18 @@ use td_recipe::types::Step;
 #[path = "../../../../../td-encoding/src/encoding.rs"]
 #[allow(dead_code, reason = "only the base64 pair serves key blobs")]
 pub(crate) mod encoding;
+#[path = "native_boot/enrollment.rs"]
+mod enrollment;
 #[path = "../../../../../td-authd/src/primary_account.rs"]
 #[allow(
     dead_code,
     reason = "only the name grammar and passwd parse serve the host rule"
 )]
 mod primary_account;
-use encoding::from_base64;
+pub(crate) use enrollment::KEY_TYPE;
+#[cfg(test)]
+use enrollment::MAX_COMMENT;
+use enrollment::{key_blob, web_host, MAX_KEYS};
 
 /// Seed-relative; the guest's `prepare-primary-profile` reads the first and
 /// its sshd policy names the second. A live medium's seed takes the same pair
@@ -30,9 +35,6 @@ use encoding::from_base64;
 const USERNAME: &str = td_recipe::td_boot_protocol::PROVISIONED_NAME_PATH;
 const AUTHORIZED_KEYS: &str = td_recipe::td_boot_protocol::PROVISIONED_KEYS_PATH;
 const ADMIN_KEYS: &str = "@var/lib/td-admin/authorized_keys";
-pub(crate) const KEY_TYPE: &str = "ssh-ed25519";
-const MAX_KEYS: usize = 64;
-const MAX_COMMENT: usize = 256;
 /// The account forms td-firstboot reserves for sessions and applications:
 /// one of these followed by decimal digits. The application and the sandbox
 /// and workspace forms are the workload account ledger's.
@@ -61,46 +63,6 @@ struct Forge {
     public: Option<String>,
     review: Option<String>,
     direct: bool,
-}
-
-fn web_host(line: &str) -> Result<&str, String> {
-    let mut words = line.strip_suffix('\n').unwrap_or(line).split(' ');
-    let (Some(host), Some(email), Some(directory), Some("--accept-terms"), None) = (
-        words.next(),
-        words.next(),
-        words.next(),
-        words.next(),
-        words.next(),
-    ) else {
-        return Err("expected HOST EMAIL DIRECTORY_URL --accept-terms".into());
-    };
-    if line.len() > 2047
-        || [host, email, directory]
-            .iter()
-            .any(|field| field.is_empty() || !field.bytes().all(|b| b.is_ascii_graphic()))
-        || host.len() > 253
-        || !host.contains('.')
-        || host.split('.').any(|s| {
-            s.is_empty()
-                || s.len() > 63
-                || s.starts_with('-')
-                || s.ends_with('-')
-                || !s
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
-        || !email.split_once('@').is_some_and(|(user, domain)| {
-            !user.is_empty() && !domain.is_empty() && !domain.contains('@')
-        })
-        || !directory.strip_prefix("https://").is_some_and(|url| {
-            !url.starts_with('/') && !url.is_empty() && !url.contains(['@', '#'])
-        })
-    {
-        return Err(
-            "expected a lowercase hostname, contact email and public HTTPS ACME directory".into(),
-        );
-    }
-    Ok(host)
 }
 
 impl ProvisionedAccount {
@@ -191,55 +153,7 @@ impl ProvisionedAccount {
         {
             return Err("supply a single separate forge operator public key".into());
         }
-        let safe = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
-        let valid = |name: &str| {
-            name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.bytes().all(safe)
-        };
-        for peer in [&primary, &backup] {
-            if peer.trim_end().len() >= 1024
-                || peer.lines().count() != 1
-                || !peer.trim_end().is_ascii()
-            {
-                return Err("expected one forge destination per file".into());
-            }
-            if matches!(peer.trim_end(), "local sha1" | "local sha256") {
-                continue;
-            }
-            let (remote, repo) = peer
-                .trim_end()
-                .split_once(' ')
-                .ok_or("expected HOST REPOSITORY")?;
-            let host = match remote.split_once('@') {
-                Some((user, host)) if valid(user) => host,
-                Some(_) => return Err("invalid SSH user".into()),
-                None => remote,
-            };
-            if !valid(host)
-                || repo.is_empty()
-                || repo.starts_with('-')
-                || !repo.bytes().all(|b| safe(b) || b == b'/')
-                || !hosts.lines().any(|line| {
-                    line.split_once(' ')
-                        .is_some_and(|(name, key)| name == host && parse_key(key).is_ok())
-                })
-            {
-                return Err("expected a pinned SSH peer and a literal repository path".into());
-            }
-        }
-        if hosts.is_empty() {
-            return Err("missing forge host pins".into());
-        }
-        if hosts.trim_end() != "local" {
-            for line in hosts.lines() {
-                let (host, key) = line
-                    .split_once(' ')
-                    .ok_or("expected HOST ssh-ed25519 KEY")?;
-                if !valid(host) {
-                    return Err("invalid pinned hostname".into());
-                }
-                parse_key(key)?;
-            }
-        }
+        enrollment::destinations(&primary, &backup, &hosts)?;
         let operator = td_engine::allocation::format_in(
             &td_engine::allocation::Alloc::UNLIMITED,
             format_args!("restrict,command=\"operator\" {key}"),
@@ -444,32 +358,12 @@ fn etc_table(stem: &str, name: &str) -> Result<String, String> {
 /// The blob must be exactly the RFC 8709 public key encoding; options,
 /// other key types and control characters are refused.
 fn parse_key(line: &str) -> Result<String, String> {
-    let mut fields = line.split_ascii_whitespace();
-    let kind = fields.next().unwrap_or_default();
-    if kind != KEY_TYPE {
-        return Err(format!(
-            "only {KEY_TYPE} keys are admitted (td-sshd knows no other), and a \
-             line may carry no options; found {:?}",
-            kind.chars().take(32).collect::<String>()
-        ));
-    }
-    let blob = fields.next().ok_or("the key has no base64 blob")?;
-    let bytes = from_base64(blob).ok_or("the key blob is not canonical base64")?;
-    let mut expected = Vec::with_capacity(51);
-    expected.extend_from_slice(&11u32.to_be_bytes());
-    expected.extend_from_slice(KEY_TYPE.as_bytes());
-    expected.extend_from_slice(&32u32.to_be_bytes());
-    if bytes.len() != 51 || bytes.get(..19) != Some(expected.as_slice()) {
-        return Err(format!(
-            "the key blob is not one {KEY_TYPE} public key (51 bytes)"
-        ));
-    }
-    let comment = fields.collect::<Vec<_>>().join(" ");
-    if comment.len() > MAX_COMMENT || !comment.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
-        return Err(format!(
-            "the key comment must be printable ASCII of at most {MAX_COMMENT} bytes"
-        ));
-    }
+    let blob = key_blob(line)?;
+    let comment = line
+        .split_ascii_whitespace()
+        .skip(2)
+        .collect::<Vec<_>>()
+        .join(" ");
     Ok(if comment.is_empty() {
         format!("{KEY_TYPE} {blob}")
     } else {

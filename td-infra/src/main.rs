@@ -8,12 +8,17 @@ use td_json::arena::{self, ParseLimits, Token, Value};
 mod admin;
 mod backup;
 mod cloud;
+#[path = "../../engine/src/crc32.rs"]
+#[allow(dead_code, reason = "gzip and GPT use CRC32 but not Adler32")]
+mod crc32;
 mod exchange;
 mod image;
 mod monitor;
+mod preflight;
 mod profile;
 
 const USAGE: &str = "td-infra plan PROFILE
+td-infra preflight PROFILE ENROLLMENT_DIR LOGIN.pub ADMIN.pub [RAW]
 td-infra package PROFILE RAW ARCHIVE.tar.gz
 td-infra exchange PROFILE preflight [dns]
 td-infra exchange PROFILE recover-daily NAME SNAPSHOT_ID DISK_ID POLICY_ID
@@ -105,7 +110,7 @@ fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
         }
         ["monitor", words @ ..] => return monitor::run(words, out),
         ["rehearse-vm", root] => return rehearse(Path::new(root), out),
-        [op @ ("plan" | "exchange" | "package" | "cloud" | "certificates"), file, rest @ ..] => {
+        [op @ ("plan" | "exchange" | "package" | "cloud" | "certificates" | "preflight"), file, rest @ ..] => {
             (*op, *file, rest)
         }
         _ => return Err("invalid command, see --help"),
@@ -128,6 +133,9 @@ fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     let p = Profile::parse(parse(bytes, &mut tokens)?)?;
     match (op, rest) {
         ("plan", []) => plan(&p, out),
+        ("preflight", [dir, login, admin, raw @ ..]) if raw.len() <= 1 => {
+            preflight::run(&p, dir, login, admin, raw.first().copied(), out)
+        }
         ("package", [raw, dest]) => {
             let path = Path::new(dest);
             if path

@@ -10,6 +10,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-btrfs-format"
+version = "0.1.0"
+dependencies = [
+ "td-std",
+]
+
+[[package]]
+name = "td-encoding"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
+
+[[package]]
 name = "td-fs"
 version = "0.1.0"
 
@@ -26,6 +41,8 @@ name = "td-infra"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-btrfs-format",
+ "td-encoding",
  "td-fs",
  "td-inflate",
  "td-json",

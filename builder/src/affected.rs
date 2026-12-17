@@ -8223,7 +8223,13 @@ mod tests {
         // td-authd compiles td-boot's admission record codec by `#[path]`.
         assert_eq!(
             readers_of("td-boot"),
-            ["td-authd", "td-install", "td-kexec", "td-update"]
+            [
+                "td-authd",
+                "td-infra",
+                "td-install",
+                "td-kexec",
+                "td-update"
+            ]
         );
         // The interactive terminals and the viewer use the PTY crate.
         assert_eq!(
@@ -11619,7 +11625,14 @@ mod tests {
         // and its wizard without bringing in the supervisor's readers.
         assert_eq!(
             names(&one("td-boot/src/protocol.rs")),
-            ["td-boot", "td-install", "td-kexec", "td-setup", "td-update"]
+            [
+                "td-boot",
+                "td-infra",
+                "td-install",
+                "td-kexec",
+                "td-setup",
+                "td-update"
+            ]
         );
         // The order holds within a narrowed list: the format check, then every
         // test before any clippy, the workspace first.
@@ -11770,15 +11783,20 @@ mod tests {
             return;
         }
         let all = cargo_test_cmds_all(&root).unwrap();
-        let workspace = cargo_test_cmds(&root, &["builder/src/main.rs".to_string()]).unwrap();
+        let expected = cargo_test_cmds(&root, &["td-infra/src/preflight.rs".to_string()]).unwrap();
+        assert!(expected.iter().any(|c| c.contains("--workspace")));
+        assert!(expected
+            .iter()
+            .any(|c| cmd_manifest_crate(c) == Some("td-infra")));
         for path in [
             "recipes/src/bin/td-recipe-eval.rs",
             "recipes/src/bin/td_recipe_eval/check_runner.rs",
             "recipes/src/bin/td_recipe_eval/checks/native_boot.rs",
+            "recipes/src/bin/td_recipe_eval/checks/native_boot/enrollment.rs",
         ] {
             let selected = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
             // Keep the current evaluator reader set in sync with CHECKS.md.
-            assert_eq!(selected, workspace, "{path}");
+            assert_eq!(selected, expected, "{path}");
             assert!(selected.len() < all.len(), "{path}");
         }
         for path in [
