@@ -24,7 +24,7 @@ use crate::sha256::Sha256;
 const REF_LEN: usize = 32;
 const BASE32_CHARS: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
-fn is_base32(b: u8) -> bool {
+pub(crate) fn is_base32(b: u8) -> bool {
     BASE32_CHARS.contains(&b)
 }
 

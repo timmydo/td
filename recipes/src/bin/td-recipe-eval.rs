@@ -20,6 +20,7 @@
 //!                         executed and memoized, median and longest wall time,
 //!                         and the last run's outcome and why it ran;
 //!                         `--durations` prints `CHECK<TAB>SECS` medians only
+//!   gc-seeds [--dry-run] reclaim idle local source snapshots
 //!   clear-store           reset the shared work dir (seed store/db + shared
 //!                         build-cache); the next build re-derives seeds and
 //!                         rebuilds from them. The only path that clears
@@ -368,6 +369,11 @@ fn main() {
                 die_runner(&e);
             }
         }
+        Some("gc-seeds") => {
+            if let Err(e) = check_runner::gc_seeds_cli(args.get(2..).unwrap_or_default()) {
+                die_runner(&e);
+            }
+        }
         Some("gc-store") => {
             let rest = args.get(2..).unwrap_or(&[]);
             if let Err(e) = check_runner::gc_store_cli(&admission, rest) {
@@ -542,7 +548,7 @@ fn main() {
                 die(&e);
             }
         }
-        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|native-secret|native-secret-system|native-login-system|native-boot-kernel|native-boot-uefi|record-eventlog|native-boot-media|native-install-system|native-install-encrypted|native-boot-encrypted|native-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|native-boot-system|native-boot-audio|native-boot-dmabuf|native-boot-audio-hotplug|native-deploy-rollback|native-admin-update|native-remote-desktop|native-update|native-boot-net|native-boot-kexec|run|vm-template|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
+        _ => die("usage: td-recipe-eval list|emit|check-list|check-count|check-script|check-run|build-run|check-history|clear-store|gc-store|gc-seeds|native-secret|native-secret-system|native-login-system|native-boot-kernel|native-boot-uefi|record-eventlog|native-boot-media|native-install-system|native-install-encrypted|native-boot-encrypted|native-boot-live|compose-iso|build-iso|server-image|test-iso|native-boot-erofs|native-boot-system|native-boot-audio|native-boot-dmabuf|native-boot-audio-hotplug|native-deploy-rollback|native-admin-update|native-remote-desktop|native-update|native-boot-net|native-boot-kexec|run|vm-template|warm|verify-store|payload-closure|application-closure|vendor-warm-args|source-pins|source-watches|build-root-pins|build-root-seed|source-pin|seed-digests|local-source-roster"),
     }
 }
 

@@ -68,6 +68,7 @@ mod run_capped;
 mod run_record;
 mod sandbox;
 mod scan;
+mod seed_gc;
 mod spawn;
 mod stage0;
 mod store;
@@ -1635,8 +1636,7 @@ fn store_add_recursive(
         }
     }
     // WARM (or just committed above). Unlocked: a content-addressed tree cannot change
-    // under us — nothing prunes the seed store any more, and a `clear-store` takes the
-    // ladder EXCLUSIVELY, which this caller holds shared for the whole build.
+    // under us. Seed collection and clear-store take the ladder exclusively.
     let got = nar_hash_path(&disk).map_err(|e| e.to_string())?;
     if got != nar {
         return Err(format!(
@@ -1666,6 +1666,13 @@ fn store_add_recursive(
     // concurrent interns of different seeds would otherwise each read the same bytes and
     // the later write would drop the other's row, leaving a store tree nothing vouches.
     let _commit_lock = lock_store_commit(Path::new(out_db))?;
+    // A direct intern outside the ladder may have lost its tree to
+    // collection while hashing. Do not publish a dangling registration.
+    disk.symlink_metadata()
+        .map_err(|_| "seed disappeared during registration")?;
+    if let Err(e) = seed_gc::record_use(&disk, Path::new(out_db)) {
+        eprintln!("gc-seeds: could not record use of {base}: {e}");
+    }
     merge_output_db(Path::new(out_db), std::slice::from_ref(&reg))?;
     Ok(path)
 }
@@ -10888,6 +10895,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        Some("store-gc-seeds") if (3..=4).contains(&args.len()) => seed_gc::cli(&admission, &args),
         // The persistent build cache's GC (`store_gc_unused`): keep the closure of
         // every store basename in ROOTS, one per line (what the worktrees' last runs
         // needed, supplied by `td-recipe-eval gc-store`, the operator verb that holds

@@ -20,6 +20,17 @@ use std::io;
 use std::os::unix::fs::symlink;
 use std::path::{Component, Path, PathBuf};
 
+/// Check before spawning the collector and again under the exclusive
+/// ladder lock, since multiple clients can reach the same deadline.
+pub fn recently_collected(stamp: &Path) -> bool {
+    fs::symlink_metadata(stamp)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| {
+            t.elapsed()
+                .is_ok_and(|d| d < std::time::Duration::from_secs(120))
+        })
+}
+
 /// Entries excluded from local-source staging at every depth: build output,
 /// VCS metadata, and design documents (`BUILD-CACHE.md` "Local-source
 /// staging"). Excluded from BOTH the staged tree and its

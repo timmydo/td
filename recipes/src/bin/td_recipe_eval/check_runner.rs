@@ -442,6 +442,33 @@ pub fn build_root_seed_cli(admission: &allocation::Alloc, args: &[String]) -> Re
     Ok(())
 }
 
+pub fn gc_seeds_cli(args: &[String]) -> Result<(), String> {
+    if !args.is_empty() && !matches!(args,[flag] if flag=="--dry-run") {
+        return Err("usage: gc-seeds [--dry-run]".into());
+    }
+    let root = env::current_dir().map_err(|_| "cannot resolve checkout for seed collection")?;
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let lw = ladder_work_dir(&root, home.as_deref());
+    run_seed_gc(
+        Command::new(find_td_builder_self(&root)?),
+        &lw,
+        args.first().map(String::as_str),
+    )
+}
+
+fn run_seed_gc(mut cmd: Command, lw: &Path, flag: Option<&str>) -> Result<(), String> {
+    let status = cmd
+        .arg("store-gc-seeds")
+        .arg(lw)
+        .args(flag)
+        .status()
+        .map_err(|_| "cannot start seed collector")?;
+    if !status.success() {
+        return Err("seed collector failed".into());
+    }
+    Ok(())
+}
+
 /// `td-recipe-eval gc-store [--dry-run]` — reclaim what no worktree's last run
 /// needed from the shared build cache: the middle ground between `clear-store`
 /// (everything) and the cap eviction (everything, once over a size). Every build,
@@ -3150,9 +3177,23 @@ impl<'a> RecipeCheckRunner<'a> {
         Ok(())
     }
 
+    fn try_seed_gc(&self) -> Result<(), String> {
+        let root = path_str(&self.lw)?;
+        let mut buf = [0; 4096];
+        let stamp = allocation::format_into(&mut buf, format_args!("{root}/automatic-seed-gc"))
+            .map_err(|_| "seed GC path too long")?;
+        if !self.store.is_dir() || td_engine::local_source::recently_collected(Path::new(stamp)) {
+            return Ok(());
+        }
+        run_seed_gc(self.builder_command(), &self.lw, Some("--automatic"))
+    }
+
     /// Try maintenance before taking a build's shared lock; never queue behind
     /// a live build, and never mark a failed or deferred sweep as completed.
     fn maybe_gc_store(&self) {
+        if let Err(e) = self.try_seed_gc() {
+            eprintln!("ladder: automatic seed cleanup failed, will retry: {e}");
+        }
         if let Err(e) = self.try_gc_store() {
             eprintln!("ladder: automatic cache cleanup failed; will retry: {e}");
         }

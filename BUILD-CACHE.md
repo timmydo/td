@@ -92,6 +92,40 @@ reaping; nothing worse than a record naming a removed memo comes of it. A
 missing root costs a rebuild, never a wrong build: the cache is
 content-addressed, and a missing rung cold-climbs on its next use.
 
+# Collecting local source snapshots
+
+Run `td-recipe-eval gc-seeds --dry-run` to count the local source
+snapshots eligible for removal. Omit `--dry-run` to collect them all.
+Both commands wait for the shared build area to be idle and hold it
+exclusively during the scan. Run a full pass at a quiet time. The
+report gives snapshot and filesystem entry counts and file blocks in
+bytes. Reflinks can make that larger than the physical space freed.
+
+Normal builds, checks and boot preparation also attempt a small batch
+before taking the build lock. This is independent of output-cache
+collection. A successful automatic pass suppresses another for two
+minutes. Busy builds or seed publishers defer the attempt without
+waiting. A batch stops after 32 snapshots or after finishing a snapshot
+at least 250 ms into the scan. A slow filesystem or a large tree can
+take longer. Cleanup errors warn and leave the build running.
+
+Only directories with a store digest and a declared local source key
+are candidates. Collection holds both the exclusive ladder lock and
+the seed commit lock. It protects compiled pins and every registered
+basename in every seed database, including other pin tables and
+private run databases. A database read failure stops collection.
+An unregistered snapshot qualifies after two days without changes to
+its root directory. Re-interning a local snapshot refreshes the inode
+change time at most hourly by setting its access time. This keeps its
+modification time and content address stable. Older builders do not
+refresh this timestamp. A collected snapshot is staged again from
+the checkout on demand.
+
+Collection renames a snapshot out of its canonical location before
+deleting it. Interrupted removals remain under a private `.seed-gc-`
+name for a later pass. Source checkouts, pinned downloads, build
+roots, databases and build outputs stay in place.
+
 # Shell proof cache
 
 Beside the ladder's records, `td-shell-cache/` keeps what the
