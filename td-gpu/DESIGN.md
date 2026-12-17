@@ -158,8 +158,11 @@ the job associated with that commit.
 A busy poll leaves the job pending. Missing a deadline permanently
 disqualifies that job for presentation. Use the separate CPU chain
 until the late fence signals. A late completion only retires storage.
-Only the callback for a timely signalled job may draw trusted content
-on the slot and queue it. A refused flip leaves the front unchanged.
+The public status strip alone may be the last opaque copy from private
+CPU staging in a job with no client objects or fences. All other trusted
+drawing stays on CPU. Only the callback for a timely signalled job may
+finish CPU drawing on the slot and queue it. A refused flip leaves the
+front unchanged.
 A definite refusal before submission also permits retry. A queued
 flip holds both slots until completion or a blocking recovery modeset.
 Even CPU fallback must respect KMS serialization. Call `cpu_presented`

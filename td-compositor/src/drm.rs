@@ -2419,7 +2419,7 @@ impl<M: ScanoutMemory> Live<M> {
                 ComputeSlot::First => (&mut self.pair.first, sys::COMPUTE_FIRST),
                 ComputeSlot::Second => (&mut self.pair.second, sys::COMPUTE_SECOND),
             };
-            let draw = |area| {
+            let draw = |area: td_gpu::scene::Rect| {
                 let (width, height, stride) = target;
                 let dst = td_gpu::Target {
                     base,
@@ -2429,11 +2429,25 @@ impl<M: ScanoutMemory> Live<M> {
                     height: height as u16,
                 };
                 let mut batch = crate::gpu::Batch::new(self.arena.bytes_mut(), dst);
-                foreground = scene.stage_clients(output.bytes_mut(), target, area, &mut |layer| {
-                    batch.stage(layer, &mut self.stats).is_some()
-                });
-                if foreground.is_none() {
-                    return Err(Failure::Refused);
+                if height > crate::bar::BAR_HEIGHT
+                    && area.y == 0
+                    && usize::from(area.height) <= crate::bar::BAR_HEIGHT
+                {
+                    // This slot owes only opaque bar pixels. Clip the pointer
+                    // to the strip so its retained lower half blends once.
+                    batch.bar(scene, true).ok_or(Failure::Refused)?;
+                } else {
+                    let mut fg = scene
+                        .stage_clients(output.bytes_mut(), target, area, &mut |layer| {
+                            batch.stage(layer, &mut self.stats).is_some()
+                        })
+                        .ok_or(Failure::Refused)?;
+                    // Preserve the client budget. A packed batch can still
+                    // take the post-fence bar path.
+                    if fg.bar && batch.bar(scene, false).is_some() {
+                        fg.bar = false;
+                    }
+                    foreground = Some(fg);
                 }
                 let bytes = batch.encode().ok_or(Failure::Refused)?;
                 let start = Instant::now();
@@ -2473,11 +2487,9 @@ impl<M: ScanoutMemory> Live<M> {
                     ComputeSlot::First => &mut self.pair.first,
                     ComputeSlot::Second => &mut self.pair.second,
                 };
-                scene.finish_clients(
-                    output.bytes_mut(),
-                    target,
-                    foreground.take().ok_or(Failure::Refused)?,
-                );
+                if let Some(fg) = foreground.take() {
+                    scene.finish_clients(output.bytes_mut(), target, fg);
+                }
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 queued = queue(output.fb_id(), job);
                 queued.map(|_| Flip::Queued).ok_or(Failure::Uncertain)
@@ -5707,6 +5719,78 @@ mod tests {
             )
             .unwrap();
         scene
+    }
+
+    #[test]
+    fn live_clock_reuses_both_primaries_without_uploading_windows() {
+        let (mut chain, _) = testing::live_chain();
+        let mut scene = client_scene();
+        scene.move_pointer(12, 18, 160, 160);
+        let mut id = FIRST_FLIP;
+        for tick in 0..4 {
+            let before = chain.gpu_stats().unwrap().upload_bytes;
+            scene.set_status(crate::bar::Status {
+                text: format!("{tick}"),
+                audio: None,
+            });
+            let damage = if tick == 0 {
+                Damage::Whole
+            } else {
+                Damage::StatusBar
+            };
+            assert_eq!(chain.paint(&scene, damage).unwrap(), Submission::Queued(id));
+            assert!(matches!(chain.queued.unwrap().buffer, Primary::Compute(_)));
+            chain.frame_presented(id).unwrap();
+            id = id.next();
+            let after = chain.gpu_stats().unwrap().upload_bytes;
+            if tick < 2 {
+                assert!(after > before);
+            } else {
+                assert_eq!(after, before);
+            }
+            let mut expected = vec![0; 160 * 640];
+            if tick < 2 {
+                scene.paint_strip(&mut expected, 160, crate::bar::BAR_HEIGHT, 640, false);
+            } else {
+                scene.render(&mut expected, 160, 160, 640);
+            }
+            let arena = chain.live.as_ref().unwrap().arena.completed_bytes();
+            let start = 8192 + (after - before) as usize;
+            let bytes = crate::bar::BAR_HEIGHT * 640;
+            assert_eq!(
+                arena
+                    .get(start..start + bytes)
+                    .unwrap()
+                    .iter()
+                    .zip(expected.iter())
+                    .position(|(a, b)| a != b),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn live_full_staging_finishes_the_bar_on_cpu() {
+        let (mut chain, _) = testing::live_chain();
+        let scene = client_scene();
+        chain.live.as_mut().unwrap().arena = testing::memory(0, 8192 + 100 * 100 * 4);
+        assert_eq!(
+            chain.paint(&scene, Damage::Whole).unwrap(),
+            Submission::Queued(FIRST_FLIP)
+        );
+        assert!(matches!(chain.queued.unwrap().buffer, Primary::Compute(_)));
+        chain.frame_presented(FIRST_FLIP).unwrap();
+        let mut expected = vec![0; 160 * 640];
+        scene.render(&mut expected, 160, 160, 640);
+        let got = chain.live.as_ref().unwrap().completed().unwrap();
+        let bytes = crate::bar::BAR_HEIGHT * 640;
+        assert_eq!(
+            got.iter()
+                .zip(expected.iter())
+                .take(bytes)
+                .position(|(a, b)| a != b),
+            None
+        );
     }
 
     #[test]

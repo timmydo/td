@@ -145,7 +145,7 @@ pub(crate) struct ClientRect<'a> {
 type Stage<'a> = dyn FnMut(ClientRect<'_>) -> bool + 'a;
 
 pub(crate) struct Foreground {
-    bar: bool,
+    pub bar: bool,
     pointer: bool,
 }
 
@@ -4966,10 +4966,22 @@ impl Scene {
         if self.modal() || self.screenshot.prompt.is_some() || self.hint.is_some() {
             return self.render_display(frame, width, height, stride);
         }
-        let rows = height.min(BAR_HEIGHT);
-        self.paint_bar(frame, width, rows, stride, Furniture::Drawn);
-        self.paint_pointer(frame, width, rows, stride);
+        self.paint_strip(frame, width, height.min(BAR_HEIGHT), stride, true);
         Ok(())
+    }
+
+    pub(crate) fn paint_strip(
+        &self,
+        frame: &mut [u8],
+        width: usize,
+        rows: usize,
+        stride: usize,
+        pointer: bool,
+    ) {
+        self.paint_bar(frame, width, rows, stride, Furniture::Drawn);
+        if pointer {
+            self.paint_pointer(frame, width, rows, stride);
+        }
     }
 
     fn paint_bar(

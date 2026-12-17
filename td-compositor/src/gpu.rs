@@ -108,7 +108,11 @@ impl Repairs {
     pub fn record(&mut self, damage: Damage) {
         let region = match damage {
             Damage::Region(r) => Some(r.clipped(self.width.into(), self.height.into())),
-            Damage::Unknown | Damage::Whole | Damage::StatusBar => None,
+            Damage::StatusBar => Some(DamageRegion::whole(
+                self.width.into(),
+                usize::from(self.height).min(crate::bar::BAR_HEIGHT),
+            )),
+            Damage::Unknown | Damage::Whole => None,
         };
         for slot in [&mut self.first, &mut self.second] {
             DamageRegion::accrue(slot, region.as_ref());
@@ -495,8 +499,7 @@ impl<const N: usize> Output<N> {
 
 pub const COMPUTE_CODE: u64 = 8 << 30;
 
-/// The only GPU-readable pixels are copies of committed CPU snapshots.
-/// Pack each visible crop tightly into the input object after code and IB.
+/// Pack stable client crops and the public bar after the code and IB.
 pub(crate) struct Batch<'a> {
     arena: &'a mut [u8],
     used: usize,
@@ -517,32 +520,21 @@ impl<'a> Batch<'a> {
     }
 
     pub fn stage(&mut self, layer: crate::scene::ClientRect<'_>, stats: &mut Stats) -> Option<()> {
-        use crate::buffer::Opacity;
-        use td_gpu::{scene::Step, Blit, Chip, Target};
-        let (x, y) = layer.destination;
         let (w, h) = layer.size;
         let (sx, sy) = layer.source;
         let surface = layer.surface;
-        if w == 0
-            || h == 0
-            || x.checked_add(w)? > usize::from(self.output.width)
-            || y.checked_add(h)? > usize::from(self.output.height)
-            || sx.checked_add(w)? > surface.width()
-            || sy.checked_add(h)? > surface.height()
-        {
+        if sx.checked_add(w)? > surface.width() || sy.checked_add(h)? > surface.height() {
             return None;
         }
-        let step = self.steps.get_mut(self.count)?;
-        let row = w.checked_mul(4)?;
-        let size = row.checked_mul(h)?;
-        let end = self.used.checked_add(size)?;
         let first = sy
             .checked_mul(surface.width())?
             .checked_add(sx)?
             .checked_mul(4)?;
         let pixels = surface.linear_bytes()?.get(first..)?;
-        let staged = self.arena.get_mut(self.used..end)?;
         let src_stride = surface.width().checked_mul(4)?;
+        let staged = self.blit(layer.destination, layer.size, surface.opacity())?;
+        let size = staged.len();
+        let row = w.checked_mul(4)?;
         let started = std::time::Instant::now();
         if src_stride == row {
             staged.copy_from_slice(pixels.get(..size)?);
@@ -556,6 +548,43 @@ impl<'a> Batch<'a> {
         stats.upload_bytes = stats.upload_bytes.saturating_add(size as u64);
         if surface.is_dmabuf() {
             stats.dmabuf_layers = stats.dmabuf_layers.saturating_add(1);
+        }
+        Some(())
+    }
+
+    pub fn bar(&mut self, scene: &crate::scene::Scene, strip_only: bool) -> Option<()> {
+        // Leave an empty desktop on its CPU path.
+        if !strip_only && self.count == 0 {
+            return None;
+        }
+        let width = usize::from(self.output.width);
+        let rows = usize::from(self.output.height).min(crate::bar::BAR_HEIGHT);
+        let pixels = self.blit((0, 0), (width, rows), crate::buffer::Opacity::Opaque)?;
+        scene.paint_strip(pixels, width, rows, width * 4, strip_only);
+        Some(())
+    }
+
+    fn blit(
+        &mut self,
+        (x, y): (usize, usize),
+        (w, h): (usize, usize),
+        opacity: crate::buffer::Opacity,
+    ) -> Option<&mut [u8]> {
+        use crate::buffer::Opacity;
+        use td_gpu::{scene::Step, Blit, Chip, Target};
+        if w == 0
+            || h == 0
+            || x.checked_add(w)? > usize::from(self.output.width)
+            || y.checked_add(h)? > usize::from(self.output.height)
+        {
+            return None;
+        }
+        let step = self.steps.get_mut(self.count)?;
+        let row = w.checked_mul(4)?;
+        let size = row.checked_mul(h)?;
+        let end = self.used.checked_add(size)?;
+        if end > self.arena.len() {
+            return None;
         }
         let width = u16::try_from(w).ok()?;
         let height = u16::try_from(h).ok()?;
@@ -576,7 +605,7 @@ impl<'a> Batch<'a> {
             height,
             pitch: self.output.pitch,
         };
-        let (mode, slot) = match surface.opacity() {
+        let (mode, slot) = match opacity {
             Opacity::Opaque => (Blit::Copy, 256),
             Opacity::Alpha => (Blit::Over, 512),
         };
@@ -596,9 +625,10 @@ impl<'a> Batch<'a> {
             Blit::Copy => Step::Copy(job),
             Blit::Over => Step::Over(job),
         };
+        let start = self.used;
         self.used = end;
         self.count += 1;
-        Some(())
+        self.arena.get_mut(start..end)
     }
 
     pub fn encode(self) -> Option<u32> {
@@ -809,9 +839,25 @@ mod tests {
     }
 
     #[test]
+    fn status_preserves_older_damage_on_each_slot() {
+        let mut r = Repairs::new(64, 32);
+        assert_eq!(next(&mut r, First), ALL);
+        r.record(Damage::StatusBar);
+        assert_eq!(next(&mut r, Second), ALL);
+        r.record(Damage::Region(paint(4, 25)));
+        assert_eq!(next(&mut r, First).unwrap().height, 29);
+        r.record(Damage::StatusBar);
+        assert_eq!(next(&mut r, Second).unwrap().height, 29);
+        assert_eq!(
+            next(&mut r, First).unwrap().height,
+            crate::bar::BAR_HEIGHT as u16
+        );
+    }
+
+    #[test]
     fn refused_or_lost_work_cannot_clear_repairs() {
         let mut r = Repairs::new(64, 32);
-        for damage in [Damage::Whole, Damage::Unknown, Damage::StatusBar] {
+        for damage in [Damage::Whole, Damage::Unknown] {
             r.record(damage);
             assert_eq!(next(&mut r, First), ALL);
             assert_eq!(next(&mut r, Second), ALL);

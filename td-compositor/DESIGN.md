@@ -6917,6 +6917,13 @@ each visible crop from the compositor's packed, stable client snapshot.
 The upload budget is two page-rounded frames and at most 24 layers.
 Clipped subsurfaces and popups participate in the same walk.
 One ordered batch copies opaque layers and blends premultiplied ARGB.
+The public status strip is an opaque final copy. Rasterize it into
+packed staging with the same CPU painter. If the client layers leave
+no room, draw the bar after the fence. An empty desktop stays on CPU.
+Charge status changes to the top rows of each slot. When those rows
+are all the slot owes, stage just the strip with its clipped software
+pointer. Leave the rest of that primary untouched. A cold slot or one
+with older damage below the strip still needs the scene walk.
 There is no client BO, fence, shader, address or command in the job.
 An unreadable layer, exhausted budget, unsupported scene or empty
 batch falls back to CPU. A CPU paint invalidates both compute repairs.
@@ -6926,8 +6933,8 @@ queries and short sleeps for up to 4 ms after submission. This costs
 runtime lock time. The budget cannot bound kernel execution or
 scheduling delays. A late job retains the upload and its output. A later paint
 can retire its fence but can never present it. After a timely signal
-and clean context query, draw the bar and software pointer where
-needed. Queue that framebuffer and any staged cursor together. A
+and clean context query, draw any remaining foreground including
+the software pointer. Queue that framebuffer and any staged cursor together. A
 matching flip establishes the completed front. Cursor motion alone
 keeps the same primary. A stalled commit restores the signalled
 framebuffer and cursor by modeset. A reset invalidates evidence and

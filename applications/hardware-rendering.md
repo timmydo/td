@@ -867,12 +867,17 @@ both targets, because virtio-gpu has no overlay planes to test against.
 - Trusted drawing means the status bar, trusted prompts, the attention
   screen and drag hints.
 - **Where it is drawn.** The CPU writes trusted drawing into the
-  primary frame last. When `td-gpu` composed that frame, the CPU writes
-  only after `td-gpu`'s work on that frame has signalled, and the frame
-  is not presented before.
-  - Trusted drawing is never sampled by `td-gpu`, never placed on a
-    plane, and never lies under a client plane: a candidate it overlaps
-    is composited.
+  primary frame last. After compute submission, CPU writes to the
+  primary and presentation wait for a timely signal.
+  - Only the public status strip may instead be sampled by `td-gpu`.
+    The CPU paints it into private staging. Its opaque copy runs last
+    in a batch restricted to compositor-owned storage and fixed kernels,
+    with no client buffer objects or fences. A strip-only repair can
+    include the clipped software pointer. If direct client imports join
+    a batch, the strip must stay on the post-fence CPU path.
+  - Prompts, attention and drag hints remain CPU-only. Trusted drawing
+    never uses an overlay and never lies under a client plane. Compose
+    any overlapping candidate.
   - So it depends on no client buffer, no client fence and no plane
     ordering beyond the `zpos` the compositor reads.
 - **Unreadable clients.** In a frame the CPU composes, a client whose
@@ -939,8 +944,10 @@ primary-plane checks. Only gfx1103 is enabled for live compute. The
 Framework's gfx1151 stays on CPU composition pending those checks.
 
 The live compositor stages visible linear client snapshots, copies
-opaque layers and blends premultiplied layers on the GPU. It retains
-CPU background, decoration, bar and cursor painting, the hardware
+opaque layers and blends premultiplied layers on the GPU. The CPU
+rasterizes the status bar for a final GPU copy. A clock tick alone
+can reuse a current slot without staging any windows. It retains
+CPU background, decoration and cursor painting, the hardware
 cursor plane and a separate CPU swap chain. Attention, lock, modal
 and unsupported scenes use the CPU. A first confirmed primary flip
 logs `TD-GPU-LIVE Gfx1103 flip=ok`. Check this separately from the
@@ -1001,8 +1008,8 @@ implemented and tested.
 
 **Output.** It composites client surfaces into compositor-owned buffer
 objects in a linear, CPU-mappable layout the primary plane's
-`IN_FORMATS` accepts. The CPU then writes trusted drawing into the same
-buffer ("Trusted drawing never depends on a client"). A trusted blend
+`IN_FORMATS` accepts. The CPU then writes any remaining trusted drawing
+into that buffer ("Trusted drawing never depends on a client"). A trusted blend
 that reads the destination back, such as a translucent drag hint, would
 read write-combined memory per pixel. So the destination rectangle is
 read once into cached scratch, blended there, and written back.
