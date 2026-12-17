@@ -199,6 +199,7 @@ mod test_fonts;"#;
                     | "clipboard.rs"
                     | "clipboard_text.rs"
                     | "data.rs"
+                    | "dmabuf.rs"
                     | "control.rs"
                     | "control_socket.rs"
                     | "control_worker.rs"
@@ -289,6 +290,7 @@ mod test_fonts;"#;
             "control_worker.rs",
             "data.rs",
             "digits.rs",
+            "dmabuf.rs",
             "driven.rs",
             "editor.rs",
             "editor_clipboard.rs",

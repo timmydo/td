@@ -21,6 +21,7 @@ pub mod control_socket;
 pub mod control_worker;
 pub mod data;
 mod digits;
+pub mod dmabuf;
 pub mod driven;
 pub mod editor;
 pub mod editor_clipboard;
