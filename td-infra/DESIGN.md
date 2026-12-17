@@ -173,6 +173,59 @@ is used only for optional DNS checks and publication. Successful operations emit
 JSON receipt. On error, check provider state before any further writes.
 There is no automatic deletion, credential refresh or rollback.
 
+## Delegating to an agent
+
+No service is installed or started. Use a dedicated restricted SSH key
+on the operator computer to run one command per SSH session. For an
+account with the default registry, trusted binaries installed under
+`/bin` and a controlled login environment, an authorized key could be
+
+```text
+restrict,command="/bin/td-infra --context forge-test agent" ssh-ed25519 BASE64
+```
+
+The SSH server must enforce the fixed command, disable forwarding,
+PTY and user startup scripts, and set `SSH_ORIGINAL_COMMAND` itself.
+Do not accept client environment overrides or allow untrusted writes to
+the home directory, binaries or login environment. Give the agent no
+other access to this account. The agent never supplies a path, context,
+provider, credential or flags. Log in locally to the named context
+before delegating network requests. To end delegation, remove the key,
+close existing authenticated SSH connections for that key and inspect
+outstanding jobs and provider operations. A single connection can open
+additional sessions after key removal. Complete revocation before a new
+login or teardown. Logout alone leaves the key authorized for future
+logins.
+
+The three exact commands are
+
+```sh
+ssh -T operator-alias plan forge
+ssh -T operator-alias preflight forge
+ssh -T operator-alias status forge
+```
+
+Plan exposes the deployment configuration, including the project,
+identity, staging bucket, hostnames and SSH range. Status can return
+the external IP. Preflight checks fresh deployment permissions and names
+without probing DNS. Restrict even a read-only key accordingly. Production
+delegation always stops here.
+
+For a disposable rehearsal only, the operator can also authorize
+`ssh -T operator-alias apply forge`. First review the plan, upload the
+archive and independently verify the generation. Append the literal
+`--allow-provision /private/forge-test-001.tar.gz 77` to the **fixed
+command** inside the quotes, substituting the absolute path and verified
+generation. This permits billable resource creation. Keep the archive
+and bucket under exclusive control until the import finishes. The helper
+checks the archive against the live object and pinned generation, runs
+fresh preflight, then provisions under one exclusive context lock. It requires each
+name to be unused again immediately before requesting its creation.
+No agent command uploads, publishes, changes DNS, accesses backup data
+or repairs an existing deployment. A failed or interrupted run needs
+operator inspection. The key can make repeated requests while authorized.
+End delegation before reusing resource names.
+
 ## Provider exchange
 
 ```text

@@ -1,6 +1,6 @@
 //! Install one opt-in daily policy. Never remove or replace another schedule.
 use super::super::resource::Step;
-use super::{id, observed, Reply, Session, CONFLICT, IO};
+use super::{id, observed, Intent, Reply, Session, CONFLICT, IO};
 use crate::profile::{Profile, Result};
 use crate::providers::{Resource, Storage};
 use std::io::{BufRead, Write};
@@ -75,7 +75,7 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
             return Err(CONFLICT);
         }
         self.snapshot = Some(snapshot);
-        self.ensure(buf, p, step, true)?;
+        self.ensure(buf, p, step, Intent::Reconcile)?;
         writeln!(
             self.output,
             r#"{{"type":"verified","snapshot":"{snapshot}","recovery_disk":"{}-r-{snapshot}"}}"#,
@@ -97,9 +97,18 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
         let mut s = Storage::EMPTY;
         let disk = Step::Disk.resource(p, None, &mut d)?;
         let policy = step.resource(p, None, &mut s)?;
-        self.ensure(buf, p, Step::Image, false)?;
+        self.ensure(buf, p, Step::Image, Intent::Read)?;
         let already = self.attached(buf, &disk, policy.read)?;
-        self.ensure(buf, p, step, create && !already)?;
+        self.ensure(
+            buf,
+            p,
+            step,
+            if create && !already {
+                Intent::Reconcile
+            } else {
+                Intent::Read
+            },
+        )?;
         if !already && create && !self.attached(buf, &disk, policy.read)? {
             let mut url = [0; 512];
             let mut data = [0; 512];
@@ -122,7 +131,7 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
         if !self.attached(buf, &disk, policy.read)? {
             return Err("snapshot schedule not attached");
         }
-        self.ensure(buf, p, step, false)?;
+        self.ensure(buf, p, step, Intent::Read)?;
         let disk_id = self.disk.ok_or(IO)?;
         let policy_id = self.policy.ok_or(IO)?;
         writeln!(self.output,r#"{{"type":"verified","schedule":"daily","start_utc":"04:00","retention_days":{days},"disk_id":"{disk_id}","policy_id":"{policy_id}"}}"#).map_err(|_|IO)

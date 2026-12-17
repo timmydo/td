@@ -202,7 +202,10 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     };
     let mut tmp = [0; MAX];
     let dir = path(root, id, &mut tmp)?;
-    let write = matches!(words, ["apply" | "login" | "logout", ..]);
+    let write = matches!(
+        words,
+        ["apply" | "login" | "logout", ..] | ["agent", "--allow-provision", ..]
+    );
     let _lock = directory(dir, write)?;
     drop(registry);
     let mut bytes = [0; MAX];
@@ -210,6 +213,12 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     let p = load(dir, &mut bytes, &mut tokens)?;
     if write && p.environment == "production" && !explicit {
         return Err("production changes require --context NAME");
+    }
+    if let ["agent", policy @ ..] = words {
+        if !explicit {
+            return Err("agent access requires --context NAME");
+        }
+        return crate::agent::serve(&p, dir, policy, out);
     }
     if matches!(words, ["login", _] | ["logout"]) {
         if !explicit {

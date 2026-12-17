@@ -14,6 +14,13 @@ const IO: &str = "transport failed, inspect state before retry";
 const CONFLICT: &str = "resource mismatch, refusing to modify";
 const WAIT: &str = "operation pending, inspect state before retry";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Intent {
+    Read,
+    Reconcile,
+    CreateOnly,
+}
+
 struct Session<'a, R, W> {
     profile: &'a Profile<'a>,
     driver: Option<&'a super::cloud::Driver<'a>>,
@@ -324,7 +331,7 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
         buf: &mut Reply,
         p: &Profile<'_>,
         step: Step<'_>,
-        create: bool,
+        intent: Intent,
     ) -> Result<()> {
         if (step.dns() || step == Step::Instance) && self.address.is_none() {
             return Err("no address");
@@ -332,9 +339,12 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
         let mut storage = Storage::EMPTY;
         let r = step.resource(p, self.address, &mut storage)?;
         if self.inspect(buf, step, &r)? {
+            if intent == Intent::CreateOnly {
+                return Err("deployment name already in use");
+            }
             return Ok(());
         }
-        if !create {
+        if intent == Intent::Read {
             return Err("required resource missing");
         }
         if step == Step::Instance && (self.used_disk || self.in_use) {
@@ -363,6 +373,9 @@ pub(crate) fn run(
     if matches!(args, ["preflight", "dns"] | ["publish", _]) && p.dns.is_none() {
         return Err("publication requires production DNS");
     }
+    if args == ["provision-fresh"] && (driver.is_none() || p.environment != "rehearsal") {
+        return Err("expected a fresh rehearsal");
+    }
     let mut session = Session {
         profile: p,
         driver,
@@ -382,18 +395,32 @@ pub(crate) fn run(
     };
     match args {
         ["preflight"] | ["preflight", "dns"] => session.preflight(buf, p, args.len() == 2),
-        ["status"] | ["provision"] | ["publish", _] => {
+        ["status"] | ["provision"] | ["provision-fresh"] | ["publish", _] => {
             // A surviving web rule means the machine could have been published.
             // Reconciliation must never resurrect a fenced writer.
             let mut storage = Storage::EMPTY;
-            let create = args == ["provision"]
-                && !session.inspect(buf, Step::Web, &Step::Web.resource(p, None, &mut storage)?)?;
+            let intent = if matches!(args, ["provision" | "provision-fresh"]) {
+                let web =
+                    session.inspect(buf, Step::Web, &Step::Web.resource(p, None, &mut storage)?)?;
+                if args == ["provision-fresh"] {
+                    if web {
+                        return Err("expected a fresh rehearsal");
+                    }
+                    Intent::CreateOnly
+                } else if web {
+                    Intent::Read
+                } else {
+                    Intent::Reconcile
+                }
+            } else {
+                Intent::Read
+            };
             for &step in PROVISION {
-                session.ensure(buf, p, step, create)?;
+                session.ensure(buf, p, step, intent)?;
             }
             if !session.in_use {
                 let reserved = session.address;
-                session.ensure(buf, p, Step::Address, false)?;
+                session.ensure(buf, p, Step::Address, Intent::Read)?;
                 if !session.in_use || session.address != reserved {
                     return Err("address binding not confirmed");
                 }
@@ -410,7 +437,7 @@ pub(crate) fn run(
                     session.inspect(buf, step, &step.resource(p, Some(address), &mut storage)?)?;
                 }
                 for &step in PUBLISH {
-                    session.ensure(buf, p, step, true)?;
+                    session.ensure(buf, p, step, Intent::Reconcile)?;
                 }
             }
             writeln!(
@@ -433,11 +460,20 @@ pub(crate) fn run(
             let mut tmp = Storage::EMPTY;
             snapshot.resource(p, None, &mut tmp)?;
             if !recover {
-                session.ensure(buf, p, Step::Disk, false)?;
+                session.ensure(buf, p, Step::Disk, Intent::Read)?;
             }
-            session.ensure(buf, p, snapshot, !recover)?;
+            session.ensure(
+                buf,
+                p,
+                snapshot,
+                if recover {
+                    Intent::Read
+                } else {
+                    Intent::Reconcile
+                },
+            )?;
             if recover {
-                session.ensure(buf, p, Step::RecoveryDisk(tag), true)?;
+                session.ensure(buf, p, Step::RecoveryDisk(tag), Intent::Reconcile)?;
             }
             writeln!(
                 session.output,

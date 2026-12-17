@@ -72,7 +72,7 @@ impl<'a> Driver<'a> {
         archive: &str,
         verify: bool,
         output: &mut impl Write,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let path = Path::new(archive);
         let base = path
             .file_name()
@@ -135,7 +135,8 @@ impl<'a> Driver<'a> {
             output,
             r#"{{"type":"{receipt}","archive":"{base}","generation":"{generation}"}}"#
         )
-        .map_err(|_| ERROR)
+        .map_err(|_| ERROR)?;
+        Ok(generation)
     }
 }
 
@@ -245,7 +246,28 @@ pub(crate) fn run(p: &Profile<'_>, dir: &str, op: &[&str], out: &mut impl Write)
     let action = match op {
         ["recover-daily", _, _, _, _] => op,
         [action @ ("upload" | "verify-upload"), archive] => {
-            return driver.upload(p, archive, *action == "verify-upload", out)
+            return driver
+                .upload(p, archive, *action == "verify-upload", out)
+                .map(|_| ())
+        }
+        ["provision-verified", archive, version] => {
+            let expected = version
+                .parse::<u64>()
+                .ok()
+                .filter(|v| *v > 0 && version.bytes().all(|c| c.is_ascii_digit()))
+                .ok_or("invalid staging generation")?;
+            if driver.upload(p, archive, true, &mut std::io::sink())? != expected {
+                return Err("staging generation changed");
+            }
+            // Partial or existing deployments require the operator.
+            exchange::run(
+                p,
+                &["preflight"],
+                std::io::empty(),
+                &mut std::io::sink(),
+                Some(&driver),
+            )?;
+            &["provision-fresh"][..]
         }
         ["preflight", "dns"] | ["publish", _] => {
             if p.dns.is_none() {

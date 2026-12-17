@@ -3,6 +3,8 @@
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, ExitCode};
 
+#[path = "support/agent.rs"]
+mod agent;
 #[path = "support/login.rs"]
 mod login;
 fn helper(args: &[String]) -> ExitCode {
@@ -28,6 +30,10 @@ fn helper(args: &[String]) -> ExitCode {
     };
     assert_eq!(std::env::vars_os().count(), 0);
     assert_eq!(provider, "gcp");
+    let path = std::path::Path::new(token);
+    if path.ends_with("test/gcp.token") {
+        return agent::helper(path, method, url);
+    }
     if method == "GET" {
         assert_eq!(url,"https://storage.googleapis.com/storage/v1/b/td-example-private-images/o/forge-001.tar.gz?fields=bucket,name,generation,size,crc32c,contentEncoding");
         assert!(rest.is_empty());
@@ -108,6 +114,7 @@ fn main() -> ExitCode {
     let archive = dir.join("forge-001.tar.gz");
     std::fs::write(&archive, b"abc").unwrap();
     login::exercise(cli, &dir, &token, &archive);
+    agent::exercise(cli, &dir, &home);
     for (operation, receipt) in [("upload", "uploaded"), ("verify-upload", "verified-upload")] {
         for mode in ["success", "wrong", "failed", "corrupt", "absent", "encoded"] {
             std::fs::write(&token, mode).unwrap();

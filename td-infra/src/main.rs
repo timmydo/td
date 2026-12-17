@@ -6,6 +6,7 @@ use std::process::{Command, ExitCode, Stdio};
 use td_json::arena::{self, ParseLimits, Token, Value};
 
 mod admin;
+mod agent;
 mod backup;
 mod context;
 #[path = "../../engine/src/crc32.rs"]
@@ -20,6 +21,7 @@ mod providers;
 
 const USAGE: &str =
     "td-infra context create NAME PROFILE | context list | context show [NAME] | context use NAME
+td-infra --context NAME agent [--allow-provision ABS_ARCHIVE GENERATION]
 td-infra --context NAME login ABS_DESKTOP_CLIENT_JSON | logout
 td-infra [--context NAME] plan forge | status forge | preflight forge [dns]
 td-infra [--context NAME] verify-upload forge ARCHIVE | schedule-status forge DAYS
