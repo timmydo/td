@@ -146,9 +146,8 @@ serial and cannot establish cache coherence, scheduling or timing.
 Qualify each chip independently before enabling live composition.
 Run the fixed-scene selftest on that chip, compare all submitted IBs
 with the verified hardware readback and require acceptance of both
-private KMS framebuffers. Only gfx1103 has passed for the five passes
-using fill, copy and over. The offscreen glyph grid still requires
-independent hardware verification on both chips. Keep gfx1151 on CPU
+private KMS framebuffers. Only gfx1103 has passed all six passes,
+including the offscreen glyph grid. Keep gfx1151 on CPU
 composition until its own validation. A word comparison or a CPU
 model of the lane addresses cannot certify execution.
 
@@ -171,7 +170,13 @@ Read-only inputs may alias one another. Only the returned prefix
 describes work. Empty damage needs no dispatch. Insufficient space
 or invalid geometry requires CPU fallback.
 
-Each step is a separate dispatch fragment. `batch::encode` packs the
+Each step is a separate dispatch fragment. A caller staging its own
+opaque grids may interleave `Step::Glyphs` with linear operations. It
+must reserve separate program storage for the grid, validate complete
+spans against the other allocations and supply whole cells. The linear
+planner alone uses only its three slots. The diagnostic and compositor
+share the batch encoder for single and mixed dispatches.
+`batch::encode` packs the
 plan into caller storage with one preamble and a trailing type-3 NOP
 to pad the IB to a 256-byte multiple within the 20-bit dword limit.
 Only submit the returned nonempty prefix, with

@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 use super::*;
 use std::cell::{Cell, RefCell};
+use td_gpu::COMPUTE_PREAMBLE;
 
 #[derive(PartialEq, Eq)]
 enum Fault {

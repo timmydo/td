@@ -7,7 +7,8 @@ mod sys;
 use std::os::fd::AsFd;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use td_gpu::{Blit, Chip, Dispatch, Target, COMPUTE_PREAMBLE};
+use td_gpu::scene::Step;
+use td_gpu::{Blit, Chip, Target};
 
 const PAGE: u64 = 4096;
 const SLOT: u64 = 256;
@@ -98,22 +99,29 @@ impl Pass {
             pitch: INPUT_STRIDE as u32 * 4,
             ..target
         };
-        match self {
-            Self::Fill => store(self, image, chip.fill(program, target, COLOR)),
-            Self::Copy => store(self, image, chip.blit(program, source, target, Blit::Copy)),
-            Self::Over => store(self, image, chip.blit(program, source, target, Blit::Over)),
-            Self::Desktop | Self::Move => desktop::encode(chip, image, self),
-            Self::Glyphs => store(self, image, desktop::glyphs(chip, program)),
+        let step = match self {
+            Self::Fill => chip.fill(program, target, COLOR).map(Step::Fill),
+            Self::Copy => chip
+                .blit(program, source, target, Blit::Copy)
+                .map(Step::Copy),
+            Self::Over => chip
+                .blit(program, source, target, Blit::Over)
+                .map(Step::Over),
+            Self::Desktop | Self::Move => return desktop::encode(chip, image, self),
+            Self::Glyphs => desktop::glyphs(chip, program).map(Step::Glyphs),
         }
+        .map_err(|_| Error::Encoding)?;
+        store(self, image, step)
     }
 }
 
-fn store<const N: usize>(
-    pass: Pass,
-    image: &mut Image,
-    job: std::result::Result<Dispatch<N>, td_gpu::Error>,
-) -> Result<()> {
-    let job = job.map_err(|_| Error::Encoding)?;
+fn store(pass: Pass, image: &mut Image, step: Step) -> Result<()> {
+    let program = match &step {
+        Step::Fill(job) => job.program,
+        Step::Copy(job) | Step::Over(job) => job.program,
+        Step::Glyphs(job) => job.program,
+        Step::Unused => return Err(Error::Encoding),
+    };
     let [code, ibs, ..] = image;
     let index = (pass.offset() / SLOT) as usize;
     let slot = code
@@ -121,27 +129,15 @@ fn store<const N: usize>(
         .0
         .get_mut(index)
         .ok_or(Error::Encoding)?;
-    slot.get_mut(..job.program.len())
+    slot.get_mut(..program.len())
         .ok_or(Error::Encoding)?
-        .copy_from_slice(job.program);
+        .copy_from_slice(program);
     let ib = ibs
         .as_chunks_mut::<64>()
         .0
         .get_mut(index)
         .ok_or(Error::Encoding)?;
-    let (setup, ib) = ib
-        .split_at_mut_checked(COMPUTE_PREAMBLE.len())
-        .ok_or(Error::Encoding)?;
-    setup.copy_from_slice(COMPUTE_PREAMBLE);
-    ib.get_mut(..N)
-        .ok_or(Error::Encoding)?
-        .copy_from_slice(&job.commands);
-    // A type-3 NOP consumes the rest of the aligned IB, including its header.
-    let count = ib
-        .len()
-        .checked_sub(N.saturating_add(2))
-        .ok_or(Error::Encoding)?;
-    *ib.get_mut(N).ok_or(Error::Encoding)? = 0xc000_1000 | ((count as u32) << 16);
+    td_gpu::batch::encode(&[step], ib).map_err(|_| Error::Encoding)?;
     Ok(())
 }
 

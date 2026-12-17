@@ -2,7 +2,7 @@
 //! The scalar reference never supplies a value to this interpreter.
 #![allow(clippy::indexing_slicing, clippy::panic, clippy::unwrap_used)]
 use super::*;
-use td_gpu::scene::{Layer, Rect, Scene, Step};
+use td_gpu::scene::{Layer, Rect, Scene};
 
 const FETCH: u32 = 2 | 8;
 const READ: u32 = 2;
@@ -282,7 +282,7 @@ fn execute_ib(memory: &mut [u32], mut packets: &[u32]) -> usize {
                 // Require each dispatch to program its own complete state.
                 sh[0x207..0x215].fill(None);
                 sh[0x228] = None;
-                sh[0x240..0x247].fill(None);
+                sh[0x240..0x24c].fill(None);
                 packets = rest;
                 continue;
             }
@@ -327,7 +327,7 @@ fn grid_cells_reuse_masks_without_writing_padding_or_inputs() {
         };
         let pass = Pass::Glyphs;
         let job = chip.glyph_grid(BASE + pass.offset(), source, target);
-        store(pass, &mut image, job).unwrap();
+        store(pass, &mut image, Step::Glyphs(job.unwrap())).unwrap();
         let ib = commands(&image[1], pass);
         let mut all = storage::desktop_image(&image);
         let table = word(source.base, READ) + 65536;
@@ -357,6 +357,73 @@ fn grid_cells_reuse_masks_without_writing_padding_or_inputs() {
             assert_eq!(execute_ib(&mut all, ib), 6 * w * h);
             assert_eq!(all.iter().zip(&expected).position(|(a, b)| a != b), None);
         }
+    }
+}
+
+#[test]
+fn glyphs_share_a_batch_with_the_background_and_an_overlay() {
+    for chip in [Chip::Gfx1103, Chip::Gfx1151] {
+        let mut image = [[0; 1024]; 4];
+        prepare(chip, &mut image).unwrap();
+        let mut all = storage::desktop_image(&image);
+        let source = td_gpu::GlyphGrid {
+            base: OUTPUT + PAGE,
+            bytes: 256 * 1024 + 1024 + 8,
+            cell_width: 10,
+            cell_height: 21,
+        };
+        let screen = Target {
+            base: source.base + desktop::INPUT_WORDS as u64 * 4,
+            bytes: 100 * 24,
+            width: 22,
+            height: 24,
+            pitch: 100,
+        };
+        let grid = Target {
+            width: 20,
+            height: 21,
+            ..screen
+        };
+        let pixel = Target {
+            width: 1,
+            height: 1,
+            ..screen
+        };
+        let draw = || {
+            Step::Glyphs(
+                chip.glyph_grid(BASE + Pass::Glyphs.offset(), source, grid)
+                    .unwrap(),
+            )
+        };
+        let steps = [
+            Step::Fill(chip.fill(BASE, screen, [1, 2, 3]).unwrap()),
+            draw(),
+            draw(),
+            Step::Fill(chip.fill(BASE, pixel, [4, 5, 6]).unwrap()),
+        ];
+        let mut commands = [0; 256];
+        let ib = td_gpu::batch::encode(&steps, &mut commands).unwrap();
+        let masks = word(source.base, READ);
+        let table = masks + 65536;
+        all[masks..masks + 256].fill(0);
+        all[masks + 256..masks + 512].fill(u32::MAX);
+        all[table] = 0x112233;
+        all[table + 255] = 0x445566;
+        all[table + 256..table + 258].copy_from_slice(&[1, 0]);
+        let mut expected = storage::snapshot(&all);
+        let start = word(screen.base, WRITE);
+        for y in 0..24 {
+            for x in 0..22 {
+                expected[start + 25 * y + x] = match (x, y) {
+                    (0, 0) => 0x040506,
+                    (0..=9, 0..=20) => 0x445566,
+                    (10..=19, 0..=20) => 0x112233,
+                    _ => 0x010203,
+                };
+            }
+        }
+        assert_eq!(execute_ib(&mut all, ib), 22 * 24 + 2 * 20 * 21 + 1);
+        assert_eq!(all.iter().zip(&expected).position(|(a, b)| a != b), None);
     }
 }
 

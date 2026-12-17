@@ -30,6 +30,7 @@ fn commands(step: &Step) -> Result<&[u32], Error> {
     match step {
         Step::Fill(job) => Ok(&job.commands),
         Step::Copy(job) | Step::Over(job) => Ok(&job.commands),
+        Step::Glyphs(job) => Ok(&job.commands),
         Step::Unused => Err(Error::Incomplete),
     }
 }
@@ -41,7 +42,7 @@ fn padded_len(len: usize) -> Result<usize, Error> {
         .ok_or(Error::Capacity)
 }
 
-/// Encode an ordered plan from one Scene. Reserve a type-3 NOP with
+/// Encode ordered dispatches. Reserve a type-3 NOP with
 /// at least one payload word. Empty damage never submits an IB.
 pub fn encode<'a>(steps: &[Step], storage: &'a mut [u32]) -> Result<&'a [u32], Error> {
     if steps.is_empty() {
