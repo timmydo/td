@@ -622,6 +622,17 @@ bytes of HOST/PATH in Downloads as NAME`, its URL without the scheme and
 cut to 60 characters so a save that ends during a navigation is not
 read as the new page's, or why not.
 
+**Downloads.** `Ctrl+J` and the browser menu show the active save and
+the eight most recent results, newest first, as space allows. A fetch
+has no known size until the service replies. During writing the worker
+publishes accepted bytes after each 64 KiB chunk and reports the sync
+phase separately. Cancel targets only this save, using the same transition
+out of fetching as Escape. A write already started finishes normally.
+
+The window stores at most 192 bytes of each result in memory. Clearing
+the list leaves the files alone. Changing privacy mode discards the list
+and hides both the source and result of a save started in the other mode.
+
 The save carries one reservation allowance from opening Downloads on the
 window thread to the worker's filename, numbered candidates, descriptor
 path and completion message. Candidates and paths reuse their buffers
@@ -1414,6 +1425,7 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Escape` (page) | let a choice of files out go ("Form controls"), else stop loading, else the page's pictures still to come (§10, "Subresources"), else a save still fetching (§5), else clear the focused link, find's marks and the selection |
 | `Ctrl+C` | copy the address, find or encoding row's selection while it has focus, else the page's selection, else the focused link's URL, else the page's |
 | `Ctrl+S` | save the document into Downloads (§5, "Saving") |
+| `Ctrl+J` | view downloads and cancel a pending fetch |
 | `Ctrl+O` | open a kept PDF in the td-pdf-view beside td-web (§5, "Opening a PDF") |
 | `Ctrl+U` | the page's source as text in a new tab, as the page holds it ("Source") |
 | `Ctrl+Alt+R` | the page's main text alone in its place, or the page again as it was left ("Reader view") |

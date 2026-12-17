@@ -455,11 +455,15 @@ const WRITING: u8 = 1;
 const STOPPED: u8 = 2;
 
 struct SaveState {
+    total: AtomicUsize,
+    written: AtomicUsize,
     phase: AtomicU8,
     admission: td_alloc::Alloc,
 }
 
 struct Saving {
+    source: menu::downloads::Source,
+    visible: bool,
     answer: Receiver<Option<Cow<'static, str>>>,
     state: Arc<SaveState>,
     thread: JoinHandle<()>,
@@ -1078,6 +1082,7 @@ pub struct App {
     loading: Option<Loading>,
     message: Option<Cow<'static, str>>,
     saving: Option<Saving>,
+    downloads: menu::downloads::Downloads,
     home: Option<PathBuf>,
     pointer: Option<(i64, i64)>,
     hover: Option<usize>,
@@ -1422,32 +1427,37 @@ fn saved(
         return Some(Cow::Borrowed("not saved: no memory"));
     };
     let from = short(&from);
-    Some(match save::store(admission, directory, &name, body) {
-        Ok(save::Stored {
-            name,
-            unsynced: None,
-        }) => status_message(
-            admission,
-            format_args!(
-                "saved {} bytes of {from} in Downloads as {name}",
-                body.len()
+    state.total.store(body.len(), Ordering::Release);
+    Some(
+        match save::store_progress(admission, directory, &name, body, |bytes| {
+            state.written.store(bytes, Ordering::Release)
+        }) {
+            Ok(save::Stored {
+                name,
+                unsynced: None,
+            }) => status_message(
+                admission,
+                format_args!(
+                    "saved {} bytes of {from} in Downloads as {name}",
+                    body.len()
+                ),
+                "saved in Downloads",
             ),
-            "saved in Downloads",
-        ),
-        Ok(save::Stored {
-            name,
-            unsynced: Some(why),
-        }) => status_message(
-            admission,
-            format_args!(
-                "saved {} bytes of {from} in Downloads as {name}, but Downloads could not be \
+            Ok(save::Stored {
+                name,
+                unsynced: Some(why),
+            }) => status_message(
+                admission,
+                format_args!(
+                    "saved {} bytes of {from} in Downloads as {name}, but Downloads could not be \
              synced: {why}",
-                body.len()
+                    body.len()
+                ),
+                "saved in Downloads, but Downloads could not be synced",
             ),
-            "saved in Downloads, but Downloads could not be synced",
-        ),
-        Err(why) => why.message(admission),
-    })
+            Err(why) => why.message(admission),
+        },
+    )
 }
 
 impl App {
@@ -1561,6 +1571,7 @@ impl App {
             loading: None,
             message: None,
             saving: None,
+            downloads: menu::downloads::Downloads::default(),
             home: None,
             pointer: None,
             hover: None,
@@ -3611,6 +3622,10 @@ impl App {
             self.message = Some("fonts stopped".into());
             return true;
         }
+        self.cancel_save()
+    }
+
+    fn cancel_save(&mut self) -> bool {
         // A save that has answered says what became of it, a failure
         // included, rather than being called stopped.
         self.settle_save();
@@ -3624,8 +3639,12 @@ impl App {
             .is_ok();
         if stopped {
             // Its worker keeps its slot until its fetch returns.
+            if saving.visible {
+                let notice = "save stopped: nothing was written";
+                self.downloads.record(notice);
+                self.message = Some(Cow::Borrowed(notice));
+            }
             self.saving = None;
-            self.message = Some(Cow::Borrowed("save stopped: nothing was written"));
         }
         stopped
     }
@@ -3822,7 +3841,10 @@ impl App {
         };
         // A kept body has nothing to fetch: it is writing from the start.
         let begun = if held.is_some() { WRITING } else { FETCHING };
+        let source = menu::downloads::Source::new(&url);
         let state = Arc::new(SaveState {
+            total: AtomicUsize::new(0),
+            written: AtomicUsize::new(usize::MAX),
             phase: AtomicU8::new(begun),
             admission,
         });
@@ -3844,6 +3866,8 @@ impl App {
         match spawned {
             Ok(thread) => {
                 self.saving = Some(Saving {
+                    visible: true,
+                    source,
                     answer,
                     state,
                     thread,
@@ -3871,8 +3895,13 @@ impl App {
                 Some(Cow::Borrowed("not saved: the save ended without an answer"))
             }
         };
+        if saving.visible {
+            if let Some(notice) = answered.as_deref() {
+                self.downloads.record(notice);
+            }
+            self.message = answered;
+        }
         self.saving = None;
-        self.message = answered;
     }
 
     /// The address row says where the page is, or where it is going.
@@ -6108,6 +6137,10 @@ impl App {
                 "private: a jar of its own, and no history or cookie kept",
             ));
         }
+        self.downloads = menu::downloads::Downloads::default();
+        if let Some(job) = &mut self.saving {
+            job.visible = false;
+        }
         // Nothing of the mode left crosses into the other: the navigation
         // out is stopped and its answer dropped, the page shown let go with
         // its pictures still to come, its held entry and form body, and the
@@ -6190,6 +6223,7 @@ impl App {
                 let _ = self.address.act(Action::SelectAll);
                 return;
             }
+            "C-j" => return self.open_downloads(),
             "C-k" => return self.start_search(),
             "F10" => return self.open_menu(),
             "C-r" | "F5" => return self.reload(),
@@ -6739,6 +6773,7 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("F10", "the browser menu"),
     ("Ctrl+L, F6", "the address"),
     ("Ctrl+K", "search the web"),
+    ("Ctrl+J", "downloads"),
     ("Alt+Left, Alt+Right", "back, forward"),
     ("Ctrl+R, F5", "reload"),
     (
@@ -6999,6 +7034,7 @@ impl Handler for App {
         }
         if self.saving.is_some() {
             self.settle_save();
+            self.update_downloads();
             self.redraw = true;
         }
         if self.current.relayout.is_some() || self.current.again {
@@ -7486,6 +7522,7 @@ mod tests {
     mod context;
     mod csp;
     mod document_cookie;
+    mod downloads;
     mod find;
     mod imports;
     mod keys;
@@ -9426,6 +9463,8 @@ mod tests {
         for attempts in 0..64 {
             let url = Url::parse("https://example.org/notes.txt").unwrap();
             let state = SaveState {
+                total: AtomicUsize::new(0),
+                written: AtomicUsize::new(usize::MAX),
                 phase: AtomicU8::new(FETCHING),
                 admission: td_alloc::Alloc::new(attempts),
             };
@@ -10539,6 +10578,8 @@ mod tests {
         let temp = home();
         let dir = File::open(temp.join("Downloads")).unwrap();
         let state = Arc::new(SaveState {
+            total: AtomicUsize::new(0),
+            written: AtomicUsize::new(usize::MAX),
             phase: AtomicU8::new(FETCHING),
             admission: td_alloc::Alloc::new(usize::MAX),
         });

@@ -638,8 +638,25 @@ pub fn store(
     name: &str,
     body: &[u8],
 ) -> Result<Stored, Refusal> {
+    store_progress(admission, directory, name, body, |_| {})
+}
+
+/// Report accepted bytes separately from the final sync.
+pub fn store_progress(
+    admission: &impl Reservations,
+    directory: &File,
+    name: &str,
+    body: &[u8],
+    mut progress: impl FnMut(usize),
+) -> Result<Stored, Refusal> {
     let name = store_with(admission, directory, name, body, |file, body| {
-        file.write_all(body)?;
+        let mut written = 0;
+        progress(0);
+        for part in body.chunks(64 << 10) {
+            file.write_all(part)?;
+            written += part.len();
+            progress(written);
+        }
         file.sync_all()
     })?;
     let unsynced = directory.sync_all().err();

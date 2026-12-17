@@ -4,8 +4,13 @@ use td_ui::chrome::Row;
 use td_ui::menus::{Controller, Error, Event, Fit, Item, Key, Kind, Model, Node, Outcome};
 
 mod context;
+pub(super) mod downloads;
 
-#[derive(Clone, Copy)]
+enum Details {
+    Downloads,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum Command {
     Page(context::PageAction),
     New,
@@ -19,10 +24,15 @@ enum Command {
     Save,
     Close,
     Provider,
+    Downloads,
+    Cancel,
+    ClearDownloads,
+    Dismiss,
 }
 
 pub(super) struct Menu {
     page: Option<context::PageMenu>,
+    details: Option<Details>,
     panel: Controller<'static, Command, ()>,
     _charge: td_alloc::Charge,
 }
@@ -96,6 +106,7 @@ impl App {
             row("Save page", "Ctrl+S", url, Command::Save),
             row("Close tab", "Ctrl+W", self.tabs.len() > 1, Command::Close),
             row(self.provider.label(), "", true, Command::Provider),
+            row("Downloads", "Ctrl+J", true, Command::Downloads),
         ];
         self.show_menu(
             &mut items,
@@ -106,7 +117,9 @@ impl App {
     }
 
     pub(super) fn browser_menu_open(&self) -> bool {
-        self.menu.as_ref().is_some_and(|m| m.page.is_none())
+        self.menu
+            .as_ref()
+            .is_some_and(|m| m.page.is_none() && m.details.is_none())
     }
 
     fn show_menu(
@@ -141,6 +154,7 @@ impl App {
             Ok::<_, Error>(Menu {
                 page,
                 panel,
+                details: None,
                 _charge: charge,
             })
         };
@@ -154,10 +168,59 @@ impl App {
         self.refresh_hover();
     }
 
+    fn details_menu(&mut self, items: &mut [Node<'static, Command>], details: Details) {
+        let height = i64::from(self.address_rect().height);
+        if self.surface.height < (items.len() + 3) * height as usize {
+            self.message = Some(Cow::Borrowed("enlarge the window to show details"));
+            return;
+        }
+        self.show_menu(items, self.surface.width as i64, height, None);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.details = Some(details);
+        }
+    }
+
+    fn paint_details<'a>(
+        &self,
+        canvas: &mut dyn Canvas,
+        header: Rect,
+        lines: impl Iterator<Item = &'a str>,
+    ) {
+        let row = i64::from(self.address_rect().height);
+        let y = header.y + i64::from(header.height);
+        let count =
+            td_ui::chrome::PANEL_ROWS.min(((self.status().rect().y - y).max(0) / row) as usize);
+        let width = (self.surface.width as i64).min(80 * CELL_WIDTH as i64 * self.scale());
+        let rect = Rect {
+            x: self.surface.width as i64 - width,
+            y,
+            width: width as u32,
+            height: (count as i64 * row) as u32,
+        };
+        if let Some(panel) = td_ui::chrome::Panel::within(self.surface, rect) {
+            panel.emit(
+                lines.take(count).map(|label| Row {
+                    label,
+                    shortcut: "",
+                    enabled: true,
+                    checked: false,
+                }),
+                usize::MAX,
+                self.surface.bounds(),
+                &mut |draw| canvas.draw(draw),
+            );
+        }
+    }
+
     pub(super) fn menu_paint(&self, canvas: &mut dyn Canvas) {
         if let Some(menu) = &self.menu {
             menu.panel
                 .emit(self.surface.bounds(), &mut |draw| canvas.draw(draw));
+            if let (Some(details), Some(header)) = (&menu.details, menu.panel.panel(0)) {
+                match details {
+                    Details::Downloads => self.download_details(canvas, header),
+                }
+            }
         }
     }
 
@@ -269,6 +332,17 @@ impl App {
             Command::Save => self.save(td_alloc::Alloc::UNLIMITED),
             Command::Close => self.close_tab(),
             Command::Provider => self.cycle_search(),
+            Command::Downloads => self.open_downloads(),
+            Command::Cancel => {
+                if !self.cancel_save() && self.saving.is_some() {
+                    self.message = Some(Cow::Borrowed("write already started"));
+                }
+            }
+            Command::ClearDownloads => {
+                self.downloads = menu::downloads::Downloads::default();
+                self.message = Some(Cow::Borrowed("download list cleared, files kept"));
+            }
+            Command::Dismiss => {}
         }
     }
 }

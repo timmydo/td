@@ -2,7 +2,7 @@
 //! pointer and require the same node and destination on activation.
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum PageAction {
     OpenLink,
     Behind,
