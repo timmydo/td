@@ -228,10 +228,19 @@ fn wait_for_exit(
     }
 }
 
-pub(super) fn exchange(mut cmd: Command, limit: Duration, buf: &mut [u8]) -> io::Result<usize> {
+pub(super) fn exchange(cmd: Command, limit: Duration, buf: &mut [u8]) -> io::Result<usize> {
+    exchange_with_input(cmd, Stdio::null(), limit, buf)
+}
+
+pub(super) fn exchange_with_input(
+    mut cmd: Command,
+    input: Stdio,
+    limit: Duration,
+    buf: &mut [u8],
+) -> io::Result<usize> {
     let (reader, writer) = UnixStream::pair()?;
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(Stdio::from(OwnedFd::from(writer)))
         .stderr(Stdio::null())
         .spawn()?;

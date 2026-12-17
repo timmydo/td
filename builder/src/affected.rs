@@ -1042,6 +1042,9 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     }
 
     if pattern_matches("net/*|net/src/*|net/Cargo.toml|net/Cargo.lock", p) {
+        if p == "net/src/infra/syntax.rs" {
+            sel.add_preflight("cargo-test");
+        }
         // The merged td-net (fetch/feed/subst). It holds the host-PREP warm that feeds the
         // recipe-graph consumers (`warm sources`) → the chain targets
         // (former feed coverage); AND, since the old fetch/* rule mapped to the broad
@@ -2993,6 +2996,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_target!("net/src/fetch.rs", "check");
     assert_target!("net/Cargo.toml", "check");
     assert_preflight!("net/src/ostree.rs", "net-test");
+    assert_preflight!("net/src/infra/syntax.rs", "cargo-test");
     assert_preflight!("net/src/http.rs", "net-test");
     assert_preflight!("net/Cargo.toml", "net-test");
     assert_no_preflight!("net/src/fetchd.rs", "local-source-roster");
@@ -6945,6 +6949,10 @@ fn changed_roster_crates(roster: &[GateCrate], changed: &[String]) -> Option<Vec
         if p.contains("..") {
             return None;
         }
+        if p == "net/src/infra/syntax.rs" {
+            push_unique(&mut selected, "td-infra");
+            continue;
+        }
         if mail_restore_input(p) {
             // The native mail leg runs the host operator against PostgreSQL 17.
             push_unique(&mut selected, "td-mta");
@@ -7085,7 +7093,11 @@ fn check_scope(root: &Path, changed: &[String], targets: &[String]) -> Option<Ve
     let rest: Vec<String> = rest.into_iter().cloned().collect();
     // The builder runs every recipe check, so a builder path leaves the run
     // unscoped, though its crate legs may narrow to the workspace.
-    if rest.iter().any(|p| p.starts_with("builder/")) {
+    // The host login reader cannot stand in for net in a target scope.
+    if rest
+        .iter()
+        .any(|p| p.starts_with("builder/") || p.starts_with("net/"))
+    {
         return None;
     }
     let mut crates = if rest.is_empty() {
@@ -8423,6 +8435,14 @@ mod tests {
                 &check
             ),
             Some(paths(&["td-sh", "td-ui"]))
+        );
+        assert_eq!(
+            check_scope(
+                &root,
+                &paths(&["net/src/infra/syntax.rs", "td-sh/spec/a b.txt"]),
+                &check
+            ),
+            None
         );
         let many: Vec<String> = (0..SCOPE_PATHS_MAX / 16)
             .map(|i| format!("td-sh/tests/f{i:08}.rs"))
@@ -11773,6 +11793,20 @@ mod tests {
             );
             assert!(mixed.iter().any(|c| c == "cargo test --frozen --workspace"));
         }
+    }
+
+    #[test]
+    fn google_syntax_checks_both_protocol_endpoints() {
+        let root = repo_root();
+        if discover_gate_crates(&root).is_err() {
+            return;
+        }
+        let path = "net/src/infra/syntax.rs";
+        let cmds = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
+        assert_eq!(
+            cmds,
+            cargo_test_cmds(&root, &["td-infra/src/google.rs".to_string()]).unwrap()
+        );
     }
 
     #[test]

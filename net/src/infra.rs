@@ -11,6 +11,8 @@
 )]
 
 mod google;
+mod syntax;
+use syntax::{token_syntax, MAX_TOKEN};
 
 use crate::{td_fs, transport};
 use std::fs::{self, File, Metadata};
@@ -31,7 +33,6 @@ const TOKEN: &str = "expected a bearer token in an owned private regular file";
 const ARCHIVE: &str = "expected a private stable IMAGE.tar.gz";
 const UNCONFIRMED: &str = "request unconfirmed, inspect state before retry";
 const MAX_REPLY: usize = 65536;
-const MAX_TOKEN: usize = 8192;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Route<'a> {
@@ -218,15 +219,6 @@ fn bearer<'a>(path: &Path, storage: &'a mut [u8]) -> Result<&'a str> {
     let token =
         std::str::from_utf8(bytes.strip_suffix(b"\n").unwrap_or(bytes)).map_err(|_| TOKEN)?;
     token_syntax(token).then_some(token).ok_or(TOKEN)
-}
-
-fn token_syntax(token: &str) -> bool {
-    let unpadded = token.trim_end_matches('=');
-    !unpadded.is_empty()
-        && token.len() <= MAX_TOKEN
-        && unpadded
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
 }
 
 // Reserve td-infra's envelope (one level, object, two keys, status)

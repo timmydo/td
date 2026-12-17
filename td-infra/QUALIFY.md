@@ -1,7 +1,7 @@
 # Qualify a private forge VM
 
 Run the local checks first. Keep separate results for KVM, a disposable
-Google Cloud project and any later production installation. Keep a
+Google Cloud deployment and any later production installation. Keep a
 private record of the checkout revision, profile, public key fingerprints,
 plan, image digest and receipts. Never save bearer tokens in transcripts.
 
@@ -52,14 +52,15 @@ for them. Keep the disk private and unbooted.
 
 Use the [cloud driver](DESIGN.md#cloud-driver). Set PROFILE to the
 isolated profile and TD_INFRA_NET to the absolute path of the matching
-td-net. After registration, install the temporary service account token
-in this private rehearsal context before cloud access. Run one
+td-net. Set CLIENT to the absolute path of the private desktop client
+file for [Google login](LOGIN.md). Run one
 command at a time. Stop on any error, unexpected resource or receipt.
 There is no Cloudflare token, web firewall opening or DNS publication
 in this rehearsal.
 
 ```sh
 td-infra context create forge-test "$PROFILE"
+td-infra --context forge-test login "$CLIENT"
 td-infra --context forge-test plan forge
 td-infra --context forge-test preflight forge
 td-infra --context forge-test apply forge upload forge-test-001.tar.gz

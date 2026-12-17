@@ -202,7 +202,7 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     };
     let mut tmp = [0; MAX];
     let dir = path(root, id, &mut tmp)?;
-    let write = matches!(words, ["apply", ..]);
+    let write = matches!(words, ["apply" | "login" | "logout", ..]);
     let _lock = directory(dir, write)?;
     drop(registry);
     let mut bytes = [0; MAX];
@@ -210,6 +210,14 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     let p = load(dir, &mut bytes, &mut tokens)?;
     if write && p.environment == "production" && !explicit {
         return Err("production changes require --context NAME");
+    }
+    if matches!(words, ["login", _] | ["logout"]) {
+        if !explicit {
+            return Err("session changes require --context NAME");
+        }
+        return match &p.provider {
+            Provider::Gcp(_) => crate::google::session(dir, id, &p, words.get(1).copied(), out),
+        };
     }
     let ops: &[&str] = match words {
         [op @ ("plan" | "package" | "exchange" | "preflight" | "certificates"), "forge", rest @ ..]
@@ -250,6 +258,14 @@ pub fn credential<'a>(dir: &str, leaf: &str, buf: &'a mut [u8]) -> Result<&'a st
     let file = path(dir, leaf, buf)?;
     let meta = fs::symlink_metadata(file).map_err(|_| "missing credential in selected context")?;
     check_file(&meta)?;
+    if leaf == "gcp.token"
+        && !meta
+            .modified()
+            .and_then(|time| time.elapsed().map_err(std::io::Error::other))
+            .is_ok_and(|age| age.as_secs() < 3300)
+    {
+        return Err("stale Google credential, repeat login");
+    }
     Ok(file)
 }
 

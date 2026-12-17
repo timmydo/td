@@ -1,0 +1,76 @@
+# Google Cloud operator login
+
+Run login on a trusted computer with a browser that can reach the
+operator process's local network namespace. Keep the client file,
+terminal output and browser history private. Do not log in from an
+agent workspace or capture a login URL in a chat or build transcript.
+
+## Set up the project
+
+1. In Google Cloud Console, choose the project recorded in the
+   context. Enable the IAM Service Account Credentials API.
+   Create a dedicated service account for this deployment with
+   the [required deployment permissions](DESIGN.md#fresh-deployment-checks).
+   Keep production and rehearsal identities separate.
+2. Grant the human operator permission to
+   [impersonate that account](https://docs.cloud.google.com/iam/docs/create-short-lived-credentials-direct).
+   The required permission is `iam.serviceAccounts.getAccessToken`.
+   If using Service Account Token Creator, grant that role on the
+   individual service account. It includes additional signing powers.
+3. In Google Auth Platform, configure consent and audience, including
+   your test user when appropriate. Authorize the
+   `https://www.googleapis.com/auth/cloud-platform` scope. Create a
+   [Desktop app client](https://developers.google.com/identity/protocols/oauth2/native-app)
+   in this project. Download the JSON to a private directory outside
+   source, submissions and build environments. Use a regular file
+   owned by the operator with mode 0600, one link and at most 16 KiB.
+   Keep its path and the helper installation under operator control.
+   No service account key file is needed.
+
+## Log in
+
+Choose the context naming that project and service account. Use the
+matching trusted td-net executable. For a source checkout, for example,
+
+```sh
+TD_INFRA_NET="$PWD/net/target/release/td-net" td-infra --context forge-test login /private/desktop-client.json
+```
+
+Open the printed URL in the system browser on this computer. Check the
+application and select your Google account. The cloud-platform consent
+can grant a user token broad access within that user's IAM permissions.
+Prefer a dedicated operator identity with only the needed impersonation
+rights. Check the terminal for the final outcome. Receiving a browser
+callback alone does not mean impersonation succeeded.
+
+The desktop client file must contain an `installed` object with matching
+`project_id`, `client_id` and `client_secret`. All Google endpoints are
+fixed by the programs. The CLI selects an ephemeral port on IPv4
+loopback and requests a code with [PKCE S256](https://www.rfc-editor.org/rfc/rfc7636)
+and a separate random state. The listener accepts at most 32 connections
+over five minutes, each with a three-second request deadline and a 16 KiB
+header limit. It requires a matching host, port and state. A denied
+request ends the attempt. Retry with a fresh login after any failure.
+
+The CLI sends the code and verifier to [td-net](../net/INFRA.md), then
+uses the user token once to request a
+[one-hour service account token](https://docs.cloud.google.com/iam/docs/reference/credentials/rest/v1/projects.serviceAccounts/generateAccessToken).
+Each helper gets its input on stdin, an empty environment and 90 seconds
+for reply and exit. Keep the computer's clock synchronized. The reported
+lifetime must be within five minutes of one hour. Only the impersonated
+token is returned to the credential store. The login requests online
+access and keeps no refresh credential. Temporary memory cleanup is best
+effort. Login and logout require an explicit context and exclusive
+access to it. Login replaces its private `gcp.token` atomically after
+successful impersonation. The CLI refuses Google token files with
+future timestamps or at least 55 minutes since the last write.
+An expired file remains private on disk until logout or replacement.
+Repeat login to renew access. The local age check cannot extend the
+provider's expiry. A separate Cloudflare token is unaffected.
+
+```sh
+td-infra --context forge-test logout
+```
+
+Logout clears the local credential. A copy used elsewhere can remain
+valid until it expires.

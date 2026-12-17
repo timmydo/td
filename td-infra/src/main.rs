@@ -11,6 +11,7 @@ mod context;
 #[path = "../../engine/src/crc32.rs"]
 #[allow(dead_code, reason = "gzip and GPT use CRC32 but not Adler32")]
 mod crc32;
+mod google;
 mod image;
 mod monitor;
 mod preflight;
@@ -19,6 +20,7 @@ mod providers;
 
 const USAGE: &str =
     "td-infra context create NAME PROFILE | context list | context show [NAME] | context use NAME
+td-infra --context NAME login ABS_DESKTOP_CLIENT_JSON | logout
 td-infra [--context NAME] plan forge | status forge | preflight forge [dns]
 td-infra [--context NAME] verify-upload forge ARCHIVE | schedule-status forge DAYS
 td-infra [--context NAME] apply forge [ACTION]

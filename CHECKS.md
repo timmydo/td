@@ -606,6 +606,10 @@ as above) and that crate's reader closure. The offline td-infra preflight
 reads the server image builder's enrollment grammar. Recipe-checks still
 treats an evaluator path as a miss and lists every check.
 
+The Google login protocol shares `net/src/infra/syntax.rs` across
+the helper and td-infra. Changes there run net-test and the same
+Cargo checks as an edit to td-infra.
+
 # Image build parallelism
 
 `./publish` runs its image-build child, and `./update build` its

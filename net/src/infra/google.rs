@@ -1,5 +1,6 @@
 //! One private stdin record and one fixed Google token endpoint per process.
 //! Only the two token receipts may reach stdout. Suppress error bodies.
+use super::syntax::{desktop_client, timestamp, unreserved};
 use super::{
     bounded, client, name, object, token_syntax, Client, Duration, Instant, Json, Payload, Request,
     Response, Result, Timing, Url, MAX_TOKEN,
@@ -38,10 +39,6 @@ fn read_input(reader: impl Read) -> Result<Json> {
     Ok(input)
 }
 
-fn unreserved(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"-._~".contains(&b)
-}
-
 struct Post<'a> {
     url: Url,
     token: Option<&'a str>,
@@ -63,16 +60,7 @@ impl<'a> Post<'a> {
                 let Some(Json::Num(port)) = input.get("port") else {
                     return Err(REFUSED);
                 };
-                if id.len() > 256
-                    || !id
-                        .strip_suffix(".apps.googleusercontent.com")
-                        .is_some_and(|s| {
-                            !s.is_empty()
-                                && s.bytes()
-                                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-                        })
-                    || !(1..=512).contains(&secret.len())
-                    || !secret.bytes().all(unreserved)
+                if !desktop_client(id, secret)
                     || !(1..=4096).contains(&code.len())
                     || !code
                         .bytes()
@@ -208,31 +196,6 @@ impl<'a> Post<'a> {
         .and_then(|()| out.flush())
         .map_err(|_| FAILED)
     }
-}
-
-// Google emits UTC with 0, 3, 6 or 9 fractional digits. The operator
-// validates calendar values and lifetime before publishing the credential.
-fn timestamp(s: &str) -> bool {
-    let Some(text) = s.strip_suffix('Z') else {
-        return false;
-    };
-    let whole = if let Some((whole, frac)) = text.split_once('.') {
-        if !matches!(frac.len(), 3 | 6 | 9) || !frac.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        whole
-    } else {
-        text
-    };
-    let shape = b"####-##-##T##:##:##";
-    whole.len() == shape.len()
-        && whole.bytes().zip(shape).all(|(b, &c)| {
-            if c == b'#' {
-                b.is_ascii_digit()
-            } else {
-                b == c
-            }
-        })
 }
 
 #[cfg(test)]

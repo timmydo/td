@@ -3,7 +3,13 @@
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, ExitCode};
 
+#[path = "support/login.rs"]
+mod login;
 fn helper(args: &[String]) -> ExitCode {
+    if let [provider, op] = args {
+        assert_eq!(provider, "google");
+        return login::helper(op);
+    }
     if let [op, host, days] = args {
         assert_eq!(op, "certificate");
         assert_eq!(std::env::vars_os().count(), 0);
@@ -101,6 +107,7 @@ fn main() -> ExitCode {
     let token = home.join("prod/gcp.token");
     let archive = dir.join("forge-001.tar.gz");
     std::fs::write(&archive, b"abc").unwrap();
+    login::exercise(cli, &dir, &token, &archive);
     for (operation, receipt) in [("upload", "uploaded"), ("verify-upload", "verified-upload")] {
         for mode in ["success", "wrong", "failed", "corrupt", "absent", "encoded"] {
             std::fs::write(&token, mode).unwrap();

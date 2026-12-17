@@ -17,6 +17,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-calendar"
+version = "0.1.0"
+
+[[package]]
+name = "td-civil"
+version = "0.1.0"
+dependencies = [
+ "td-calendar",
+ "td-std",
+]
+
+[[package]]
 name = "td-encoding"
 version = "0.1.0"
 dependencies = [
@@ -42,10 +54,12 @@ version = "0.1.0"
 dependencies = [
  "td-alloc",
  "td-btrfs-format",
+ "td-civil",
  "td-encoding",
  "td-fs",
  "td-inflate",
  "td-json",
+ "td-primitives",
 ]
 
 [[package]]
@@ -55,6 +69,10 @@ dependencies = [
  "td-alloc",
  "td-std",
 ]
+
+[[package]]
+name = "td-primitives"
+version = "0.1.0"
 
 [[package]]
 name = "td-std"

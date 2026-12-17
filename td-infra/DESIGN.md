@@ -126,8 +126,9 @@ Build [td-net](../net/INFRA.md) from the same trusted checkout with
 Set `TD_INFRA_NET` to the absolute path of a trusted helper. The default
 is `/bin/td-net`. Keep the executable, registry, environment, credentials
 and archives under the operator's control throughout. Give this account
-no untrusted build or submission work. Use a private, short-lived Google
-bearer in `NAME/gcp.token` and, for DNS, a separate Cloudflare bearer
+no untrusted build or submission work. Use [desktop login](LOGIN.md)
+to install a short-lived Google bearer in `NAME/gcp.token` and place
+a separate Cloudflare bearer for DNS
 in `NAME/cloudflare.token` under the registry. See the token format in
 [td-net](../net/INFRA.md). Production writes require an explicit context.
 Only the `apply` verb can write provider state. Without a subcommand it

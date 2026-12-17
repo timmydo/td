@@ -10,9 +10,11 @@ description = "Plan and rehearse td forge infrastructure"
 [dependencies]
 td-alloc = { path = "../td-alloc" }
 td-btrfs-format = { path = "../td-btrfs-format" }
+td-civil = { path = "../td-civil" }
 td-encoding = { path = "../td-encoding" }
 td-fs = { path = "../td-fs" }
 td-json = { path = "../td-json" }
+td-primitives = { path = "../td-primitives" }
 
 [dev-dependencies]
 td-inflate = { path = "../td-inflate" }
