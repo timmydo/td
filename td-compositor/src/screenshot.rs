@@ -647,7 +647,7 @@ impl<'a> DesktopAction<'a> {
         if matches!(target.app, "td-term" | "installed") {
             return None;
         }
-        if matches!(action, b"KEY" | b"TYPE") {
+        if matches!(action, b"CHORD" | b"TYPE") {
             let command = answer.get(action.len() + 3..)?;
             if !(1..=240).contains(&command.len())
                 || !command.iter().all(|b| (32..=126).contains(b))

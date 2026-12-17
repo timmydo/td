@@ -431,6 +431,14 @@ impl Instructions {
         }
     }
 
+    fn layout_result(&self, admission: &td_alloc::Alloc, serial: u64, result: &str) -> Option<()> {
+        let mut current = self.current.lock().ok()?;
+        let s = current
+            .as_mut()
+            .filter(|s| s.last == serial && s.waiting.is_some())?;
+        s.progress.remember(admission, result)
+    }
+
     fn follow_up(&self, serial: u64, socket: Option<UnixStream>) {
         if let Ok(mut snapshot) = self.current.lock() {
             if let Some(s) = snapshot
@@ -764,7 +772,7 @@ fn layout_tool(root: &Path, admission: &td_alloc::Alloc, command: &str) -> Optio
             return None;
         }
         crate::store::replace(root, NAME, spec.as_bytes()).ok()?;
-        return td_alloc::string_in(admission, "MORE LAYOUT Saved.").ok();
+        return td_alloc::string_in(admission, "\nSaved desktop layout.\n").ok();
     }
     if command != "LOAD" {
         return None;
@@ -781,13 +789,15 @@ fn layout_tool(root: &Path, admission: &td_alloc::Alloc, command: &str) -> Optio
             if !layout_valid(spec) {
                 return None;
             }
-            td_alloc::format_in(admission, format_args!("MORE LAYOUT {spec}")).ok()
+            td_alloc::format_in(
+                admission,
+                format_args!("\nUntrusted result from saved layout\n{spec}\n"),
+            )
+            .ok()
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => td_alloc::string_in(
-            admission,
-            "MORE LAYOUT None saved. Use Desktop instructions.",
-        )
-        .ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            td_alloc::string_in(admission, "\nNo saved layout. Use Desktop instructions.\n").ok()
+        }
         Err(_) => None,
     }
 }
@@ -1371,28 +1381,41 @@ fn tool_command(
     } else {
         None
     };
+    let offers = instructions
+        .current
+        .lock()
+        .ok()
+        .and_then(|current| {
+            current
+                .as_ref()
+                .filter(|s| s.last == serial)
+                .map(|s| s.progress.offers)
+        })
+        .ok_or(interrupted)?;
     let command = if query.is_some() || skill.is_some() {
         td_alloc::string_in(admission, "MORE CONTINUE").map_err(|_| interrupted)?
     } else if matches!(
         call.name.as_str(),
         "app_navigate" | "app_search" | "mail_draft"
     ) {
-        let offers = instructions
-            .current
-            .lock()
-            .ok()
-            .and_then(|current| {
-                current
-                    .as_ref()
-                    .filter(|s| s.last == serial)
-                    .map(|s| s.progress.offers)
-            })
-            .ok_or(interrupted)?;
         offers
             .command(admission, &call.name, &args)
             .ok_or("App action unavailable. List windows again.")?
     } else {
         desktop_command(admission, call, &args, mode == Mode::Screen).ok_or(invalid)?
+    };
+    // Keep the semantic command in task progress. Only the seat needs the chord.
+    let (more, action) = command
+        .strip_prefix("MORE ")
+        .map_or(("", command.as_str()), |arg| ("MORE ", arg));
+    let gesture = if let Some(key) = action.strip_prefix("KEY ") {
+        let (n, chord) = offers.chord(key).ok_or(invalid)?;
+        Some(
+            td_alloc::format_in(admission, format_args!("{more}CHORD {n} {chord}"))
+                .map_err(|_| interrupted)?,
+        )
+    } else {
+        None
     };
     if !instructions.continuing(admission, serial, &command, Instant::now()) {
         return Err(interrupted);
@@ -1421,10 +1444,14 @@ fn tool_command(
         if !valid {
             return Err(interrupted);
         }
-        return layout_tool(root, admission, &command)
-            .ok_or("Could not read or save the desktop layout.");
+        let result = layout_tool(root, admission, &command)
+            .ok_or("Could not read or save the desktop layout.")?;
+        instructions
+            .layout_result(admission, serial, &result)
+            .ok_or(interrupted)?;
+        return td_alloc::string_in(admission, "MORE LIST").map_err(|_| interrupted);
     }
-    Ok(command)
+    Ok(gesture.unwrap_or(command))
 }
 
 fn ask(
@@ -1803,7 +1830,7 @@ mod tests {
         assert!(layout_tool(dir.path(), &a, &format!("SAVE {spec}")).is_some());
         assert_eq!(
             layout_tool(dir.path(), &a, "LOAD").unwrap(),
-            format!("MORE LAYOUT {spec}")
+            format!("\nUntrusted result from saved layout\n{spec}\n")
         );
     }
 
@@ -2500,6 +2527,70 @@ data: [DONE]
         );
         assert!(last.body.starts_with(b"demo\n"));
         assert_eq!(last.body.len(), 4805);
+    }
+
+    #[test]
+    fn browser_tool_sends_only_a_chord_and_logs_the_requested_action() {
+        let owned = td_fs::TempDir::new("desktop-browser").unwrap();
+        let root = owned.path();
+        let instructions = Instructions::default();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut context = String::from(
+            "Navigation choices\n2 td-web x=0 y=0 width=640 height=480\nRound 1/3\nResult ok 0\n",
+        );
+        instructions
+            .system(&admission, root, 1, 1, &mut context)
+            .unwrap();
+        let answer = client::Completion {
+            finish: "tool_calls".into(),
+            calls: vec![store::Call {
+                id: "1".into(),
+                name: "desktop_action".into(),
+                arguments: r#"{"command":"KEY 2 NEXTTAB","more":true}"#.into(),
+            }],
+            ..Default::default()
+        };
+        let key = |id: u64, mode| {
+            tool_command(
+                (root, id.to_be_bytes()),
+                (root, &source::Repository::installed()),
+                &instructions,
+                &admission,
+                &answer,
+                mode,
+                || true,
+            )
+        };
+        assert!(key(1, Mode::Prompt).is_err());
+        assert_eq!(key(1, Mode::Screen).unwrap(), "MORE CHORD 2 C-Tab");
+        let mut next = String::from("Navigation choices\nRound 2/3\nResult changed 0\n");
+        instructions
+            .system(&admission, root, 2, 2, &mut next)
+            .unwrap();
+        assert!(next.contains("Ran KEY 2 NEXTTAB"));
+        assert!(key(2, Mode::Screen).is_err());
+    }
+
+    #[test]
+    fn layout_evidence_stays_with_the_requesting_task() {
+        let owned = td_fs::TempDir::new("desktop-layout-progress").unwrap();
+        let instructions = Instructions::shared(None).unwrap();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut context = String::from("Navigation choices\nRound 1/2\nResult ok 0\n");
+        instructions
+            .system(&admission, owned.path(), 10, 1, &mut context)
+            .unwrap();
+        assert!(instructions.continuing(&admission, 10, "LOAD", Instant::now()));
+        assert!(instructions.layout_result(&admission, 9, "stale").is_none());
+        instructions
+            .layout_result(&admission, 10, "\nfrom layout\n")
+            .unwrap();
+        let mut next = String::from("Navigation choices\nRound 2/2\nResult ok 0\n\nWorkspace 2\n");
+        instructions
+            .system(&admission, owned.path(), 11, 2, &mut next)
+            .unwrap();
+        assert!(next.contains("from layout"));
+        assert!(!next.contains("stale"));
     }
 
     #[test]

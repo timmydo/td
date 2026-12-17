@@ -1551,6 +1551,7 @@ mod confinement {
         ("reportable.rs", include_str!("reportable.rs")),
         ("quit_target.rs", include_str!("quit_target.rs")),
         ("runtime.rs", include_str!("runtime.rs")),
+        ("desktop_tools.rs", include_str!("desktop_tools.rs")),
         ("scene.rs", include_str!("scene.rs")),
         ("screenshot.rs", include_str!("screenshot.rs")),
         ("secret_client.rs", include_str!("secret_client.rs")),
@@ -1771,6 +1772,7 @@ mod confinement {
     fn confinement_inventory_covers_every_module() {
         let mut declared: Vec<&str> = MAIN
             .lines()
+            .chain(include_str!("runtime.rs").lines())
             .filter_map(|line| {
                 line.strip_prefix("pub ")
                     .unwrap_or(line)

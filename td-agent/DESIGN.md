@@ -1079,7 +1079,9 @@ and observations. `save_layout` replaces `desktop-layout.txt` under
 the agent state root. It accepts one workspace, a grid of launcher
 names and optionally a public Firefox HTTPS URL without credentials,
 a query or fragment. Paths can still identify private documents.
-`load_layout` returns this data on request. The model applies the plan
+`load_layout` returns this data on request. Verify the live desktop
+before accessing the file. Keep the result with the requesting task
+and ask the seat for an updated window list. The model applies the plan
 through the same desktop tools and Firefox gestures. No program
 arguments, terminal commands or session data are replayed.
 
@@ -1171,7 +1173,13 @@ scans for up to 350 ms and Mail waits that long for account results.
 A busy or large cache may yield partial results. Server-only mail and evicted history may be
 absent. Firefox uses key gestures and pixels. There is no browser DOM.
 
-The broker discovers native actions in the numbered window list. Each
+Translate a model's browser KEY command to one permitted chord for
+the observed window. Use Ctrl+PageDown and Ctrl+PageUp on Firefox,
+Ctrl+Tab and Ctrl+Shift+Tab on td-web. The seat checks the chord
+against the live browser and verifies the observed tile digest.
+
+The broker discovers native actions in the numbered window list or
+the header of a full-screen observation. Each
 Actions line names a window number, a frame revision and the operations
 currently offered by that app. Replace the catalog each round. Window
 text, history, skills and tool results cannot add actions. Bind a call

@@ -737,6 +737,13 @@ on an 800x600 output at a height of 518 pixels.
 
 ### Desktop questions
 
+The td-agent broker keeps the model conversation, tool schemas,
+application commands, saved preferences and follow-up decisions.
+The runtime's desktop_tools module serves both seats. It builds
+observations, checks live targets and delivers requests. Keep the
+per-seat deadline, step ceiling, single-use serials and checks for
+repeated input with the surfaces they protect.
+
 Super+A opens a keyboard prompt with the screenshot card's modal input,
 lock and secure attention lifetime. It takes up to 256 printable US ASCII
 bytes, Backspace edits and Escape closes. Enter submits nonblank input without a screenshot or window details.
@@ -933,9 +940,10 @@ and argument as one string. Use the search reply path. Both local and
 viewer seats use the same checks. The app owns the operation and
 checks its live state (td-ui/DESIGN.md, “Widget window”).
 
-`KEY N NAME` and `TYPE N text` are browser gestures. Recheck the tile
-digest including the first description line before focusing. Firefox
-and td-web support ADDRESS, BACK, ENTER and tab navigation. TYPE
+`CHORD N chord` and `TYPE N text` are browser gestures. Recheck the tile
+digest including the first description line before focusing. Allow
+Return, C-l, C-t, C-r, M-Left and M-Right. Allow C-PageDown and
+C-PageUp on Firefox and C-Tab and C-S-Tab on td-web. TYPE
 accepts one line of up to 240 printable US ASCII bytes in either browser.
 Queue the complete gesture as one delivery with paired keys and
 temporary modifier changes. Delivery can race a client view change
@@ -965,8 +973,8 @@ workspace 1 through 9. TILE takes a destination and a grid of current
 window numbers, with commas between columns and plus signs within a
 column. Revalidate each identity and geometry and reserve the tree
 before moving any window. Require all current tiles or an empty
-destination. LAYOUT supplies bounded saved preferences from the
-broker. The model applies them through ordinary actions.
+destination. The broker requests a fresh list after a saved layout
+operation. The model applies the preferences through ordinary actions.
 
 Application requests are `OPEN A`, `SPLIT A B` or
 `SPLIT A B C`, with distinct names from `firefox`, `mail`,

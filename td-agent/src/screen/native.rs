@@ -2,14 +2,39 @@
 //! The seat independently checks the live target and frame.
 use td_ui::window::NativeAction;
 
+#[derive(Clone, Copy)]
+enum Browser {
+    Firefox,
+    Web,
+}
+
 #[derive(Default, Clone, Copy)]
-pub(super) struct Offers([Option<(u64, u16)>; 8]);
+pub(super) struct Offers {
+    actions: [Option<(u64, u16)>; 8],
+    browsers: [Option<Browser>; 8],
+}
 
 impl Offers {
     pub(super) fn read(windows: &str) -> Self {
         let mut offers = Self::default();
         if !(windows.starts_with("\nWorkspace ") || windows.starts_with("Navigation choices\n")) {
             return offers;
+        }
+        for line in windows.lines() {
+            let mut words = line.split_ascii_whitespace();
+            let Some(slot) = words
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| offers.browsers.get_mut(i))
+            else {
+                continue;
+            };
+            *slot = match words.next() {
+                Some("firefox" | "org.mozilla.firefox") => Some(Browser::Firefox),
+                Some("td-web") => Some(Browser::Web),
+                _ => None,
+            };
         }
         for line in windows
             .split_inclusive('\n')
@@ -20,7 +45,7 @@ impl Offers {
                 .next()
                 .and_then(|s| s.parse::<usize>().ok())
                 .and_then(|n| n.checked_sub(1))
-                .and_then(|i| offers.0.get_mut(i))
+                .and_then(|i| offers.actions.get_mut(i))
             else {
                 continue;
             };
@@ -39,6 +64,29 @@ impl Offers {
         offers
     }
 
+    pub(super) fn chord(self, key: &str) -> Option<(usize, &'static str)> {
+        let (index, name) = key.split_once(' ')?;
+        let [digit @ b'1'..=b'8'] = index.as_bytes() else {
+            return None;
+        };
+        let n = usize::from(*digit - b'0');
+        let browser = (*self.browsers.get(n - 1)?)?;
+        let chord = match name {
+            "ADDRESS" => "C-l",
+            "ENTER" => "Return",
+            "NEWTAB" => "C-t",
+            "BACK" => "M-Left",
+            "FORWARD" => "M-Right",
+            "RELOAD" => "C-r",
+            "NEXTTAB" if matches!(browser, Browser::Web) => "C-Tab",
+            "PREVTAB" if matches!(browser, Browser::Web) => "C-S-Tab",
+            "NEXTTAB" => "C-PageDown",
+            "PREVTAB" => "C-PageUp",
+            _ => return None,
+        };
+        Some((n, chord))
+    }
+
     pub(super) fn command(
         self,
         admission: &td_alloc::Alloc,
@@ -48,7 +96,7 @@ impl Offers {
         use NativeAction::*;
         let fields = args.as_obj()?.len();
         let n = usize::try_from(args.get("window")?.as_u64()?).ok()?;
-        let (revision, mask) = (*self.0.get(n.checked_sub(1)?)?)?;
+        let (revision, mask) = (*self.actions.get(n.checked_sub(1)?)?)?;
         let action = || NativeAction::named(args.get("action")?.as_str()?);
         let (action, text) = match tool {
             "app_search" if fields == 2 => (Search, args.get("query")?.as_str()?),
@@ -79,6 +127,21 @@ impl Offers {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    #[test]
+    fn browser_shortcuts_follow_the_observed_window() {
+        let offers = Offers::read("Navigation choices\n1 firefox x=0\n2 td-web x=1\n3 org.mozilla.firefox x=2\n4 td-news x=3\nRound 2/4\n");
+        assert_eq!(offers.chord("1 NEXTTAB"), Some((1, "C-PageDown")));
+        assert_eq!(offers.chord("2 NEXTTAB"), Some((2, "C-Tab")));
+        assert_eq!(offers.chord("2 PREVTAB"), Some((2, "C-S-Tab")));
+        assert_eq!(offers.chord("3 PREVTAB"), Some((3, "C-PageUp")));
+        assert_eq!(offers.chord("3 ADDRESS"), Some((3, "C-l")));
+        assert!(offers.chord("4 ADDRESS").is_none());
+        assert!(offers.chord("2 C-x").is_none());
+        assert!(offers.chord("0 ENTER").is_none());
+        assert!(offers.chord("01 ENTER").is_none());
+        assert!(offers.chord("+1 ENTER").is_none());
+    }
+
     #[test]
     fn only_listed_actions_with_typed_arguments_are_routed() {
         let offers =

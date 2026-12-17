@@ -9,6 +9,7 @@ use crate::types::{Recipe, Step};
 // That guard's roster exempts named reviewed bodies from even that, and none
 // of td-compositor's is on it.
 const MAIN_RS: &str = include_str!("../../../td-compositor/src/main.rs");
+const RUNTIME_RS: &str = include_str!("../../../td-compositor/src/runtime.rs");
 const MODULES: &[(&str, &str)] = &[
     (
         "secret_client",
@@ -171,9 +172,10 @@ const MODULES: &[(&str, &str)] = &[
         "reportable",
         include_str!("../../../td-compositor/src/reportable.rs"),
     ),
+    ("runtime", RUNTIME_RS),
     (
-        "runtime",
-        include_str!("../../../td-compositor/src/runtime.rs"),
+        "desktop_tools",
+        include_str!("../../../td-compositor/src/desktop_tools.rs"),
     ),
     ("scene", include_str!("../../../td-compositor/src/scene.rs")),
     (
@@ -377,7 +379,7 @@ const STD: &[(&str, &str)] = &[(
 #[cfg(test)]
 fn declared_modules() -> Vec<&'static str> {
     let mut names = Vec::new();
-    for line in MAIN_RS.lines() {
+    for line in MAIN_RS.lines().chain(RUNTIME_RS.lines()) {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("mod ") {
             if let Some(name) = rest.strip_suffix(';') {

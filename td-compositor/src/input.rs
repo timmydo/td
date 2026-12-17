@@ -3553,16 +3553,16 @@ impl<'a> Gesture<'a> {
             return Some(Self::Type(command));
         }
         let (code, mask) = match command {
-            b"ENTER" => (28, 0),
-            b"BACK" => (105, MOD_ALT),
-            b"ADDRESS" => (38, MOD_CONTROL),
-            b"NEWTAB" => (20, MOD_CONTROL),
-            b"NEXTTAB" if web => (15, MOD_CONTROL),
-            b"PREVTAB" if web => (15, MOD_CONTROL | MOD_SHIFT),
-            b"NEXTTAB" => (109, MOD_CONTROL),
-            b"PREVTAB" => (104, MOD_CONTROL),
-            b"RELOAD" => (19, MOD_CONTROL),
-            b"FORWARD" => (106, MOD_ALT),
+            b"Return" => (28, 0),
+            b"M-Left" => (105, MOD_ALT),
+            b"C-l" => (38, MOD_CONTROL),
+            b"C-t" => (20, MOD_CONTROL),
+            b"C-Tab" if web => (15, MOD_CONTROL),
+            b"C-S-Tab" if web => (15, MOD_CONTROL | MOD_SHIFT),
+            b"C-PageDown" if !web => (109, MOD_CONTROL),
+            b"C-PageUp" if !web => (104, MOD_CONTROL),
+            b"C-r" => (19, MOD_CONTROL),
+            b"M-Right" => (106, MOD_ALT),
             _ => return None,
         };
         Some(Self::Stroke(code, mask))
@@ -5623,19 +5623,19 @@ mod tests {
         for (gesture, expected) in [
             (Gesture::Type(b"Hi!"), vec![MOD_SHIFT, 0, MOD_SHIFT]),
             (
-                Gesture::browser("td-web", false, b"PREVTAB").unwrap(),
+                Gesture::browser("td-web", false, b"C-S-Tab").unwrap(),
                 vec![MOD_CONTROL | MOD_SHIFT],
             ),
             (
-                Gesture::browser("td-web", false, b"NEXTTAB").unwrap(),
+                Gesture::browser("td-web", false, b"C-Tab").unwrap(),
                 vec![MOD_CONTROL],
             ),
             (
-                Gesture::browser("firefox", false, b"ADDRESS").unwrap(),
+                Gesture::browser("firefox", false, b"C-l").unwrap(),
                 vec![MOD_CONTROL],
             ),
             (
-                Gesture::browser("firefox", false, b"BACK").unwrap(),
+                Gesture::browser("firefox", false, b"M-Left").unwrap(),
                 vec![MOD_ALT],
             ),
         ] {
