@@ -20,7 +20,7 @@ use std::io::{self, Read};
 
 use td_fat_format::{
     self as format, put, BootEdit, BootSector, DirEntry, Geometry, BACKUP_BOOT_SECTOR, BOOT_DIR,
-    DELETED, EFI_DIR, END, ENTRY, EOC, FSINFO_SECTOR, FSINFO_UNKNOWN, MAX_SECTOR,
+    DELETED, EFI_DIR, END, ENTRY, FSINFO_SECTOR, FSINFO_UNKNOWN, MAX_SECTOR,
 };
 pub use td_fat_format::{
     FileEntry, Pair, INITRD, KERNEL, MAX_CLUSTERS, MAX_CLUSTER_BYTES, MAX_DEPTH, MAX_ENTRIES,
@@ -396,29 +396,26 @@ impl<D: Device> Esp<D> {
             }
         }
         self.reclaim()?;
-        let allocation = self.allocation();
-        let mut free = allocation.free_clusters();
-        let kchain: Vec<u32> = free.by_ref().take(to_usize(kc)?).collect();
-        let ichain: Vec<u32> = free.take(to_usize(ic)?).collect();
-        if kchain.len() != to_usize(kc)? || ichain.len() != to_usize(ic)? {
-            return Err(Error::Damaged(
-                "free clusters disappeared during the update",
-            ));
-        }
-        self.write_data(&kchain, u64::from(klen), kernel.reader)?;
-        self.write_data(&ichain, u64::from(ilen), initrd.reader)?;
+        let count = kc
+            .checked_add(ic)
+            .ok_or(Error::Input("its size overflows"))?;
+        let selected: Vec<u32> = self
+            .allocation()
+            .free_clusters()
+            .take(to_usize(count)?)
+            .collect();
+        let placement = format::Placement::split(&selected, kc, ic)?;
+        self.write_data(placement.kernel, u64::from(klen), kernel.reader)?;
+        self.write_data(placement.initrd, u64::from(ilen), initrd.reader)?;
         // The chains' flush makes the data durable with them, before the
         // directory sector can name either.
         let mut dirty = Vec::new();
-        for chain in [&kchain, &ichain] {
-            for (n, &c) in chain.iter().enumerate() {
-                let next = chain.get(n + 1).copied().unwrap_or(EOC);
-                self.set_entry(c, next, &mut dirty)?;
-            }
+        for (c, next) in placement.links() {
+            self.set_entry(c, next, &mut dirty)?;
         }
         self.flush_fats(&dirty)?;
-        let first = |chain: &[u32]| chain.first().copied().unwrap_or(0);
-        Ok(((first(&kchain), klen), (first(&ichain), ilen)))
+        let (kernel, initrd) = placement.starts();
+        Ok(((kernel, klen), (initrd, ilen)))
     }
 
     /// Free every allocated cluster no entry reaches, in both FATs.

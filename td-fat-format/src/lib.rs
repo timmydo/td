@@ -712,6 +712,41 @@ pub fn put(buf: &mut [u8], at: usize, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// A kernel followed by an initrd in a single selection of free clusters.
+pub struct Placement<'a> {
+    pub kernel: &'a [u32],
+    pub initrd: &'a [u32],
+}
+impl<'a> Placement<'a> {
+    /// The caller supplies the first kernel + initrd free clusters in order.
+    pub fn split(selected: &'a [u32], kernel: u32, initrd: u32) -> Result<Self> {
+        let missing = Error::Damaged("free clusters disappeared during the update");
+        let (kernel, tail) = selected.split_at_checked(kernel as usize).ok_or(missing)?;
+        if tail.len() != initrd as usize {
+            return Err(missing);
+        }
+        Ok(Self {
+            kernel,
+            initrd: tail,
+        })
+    }
+    /// Emit each chain's final marker separately, even for adjacent files.
+    pub fn links(&self) -> impl Iterator<Item = (u32, u32)> + 'a {
+        [self.kernel, self.initrd].into_iter().flat_map(|chain| {
+            chain
+                .iter()
+                .copied()
+                .zip(chain.iter().copied().skip(1).chain(core::iter::once(EOC)))
+        })
+    }
+    pub fn starts(&self) -> (u32, u32) {
+        (
+            self.kernel.first().copied().unwrap_or(0),
+            self.initrd.first().copied().unwrap_or(0),
+        )
+    }
+}
+
 /// Borrowed allocation view. Reachability marks come from the complete
 /// directory walk, with 2 reserved for an earlier staged pair.
 pub struct Allocation<'a> {
@@ -785,6 +820,18 @@ fn four(b: &[u8]) -> Result<[u8; 4]> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn adjacent_files_keep_separate_chains() -> Result<()> {
+        let plan = Placement::split(&[3, 6, 7, 8], 2, 2)?;
+        assert!(plan.links().eq([(3, 6), (6, EOC), (7, 8), (8, EOC)]));
+        assert_eq!(plan.starts(), (3, 7));
+        let plan = Placement::split(&[2], 0, 1)?;
+        assert!(plan.links().eq([(2, EOC)]));
+        assert_eq!(plan.starts(), (0, 2));
+        assert!(Placement::split(&[2], 1, 1).is_err());
+        assert!(Placement::split(&[], 1, 0).is_err());
+        Ok(())
+    }
     #[test]
     fn directory_claims_and_depth_are_bounded() -> Result<()> {
         let geo = Geometry {

@@ -11,6 +11,8 @@ need in one sibling crate. The allocation-free `no_std` crate
 FAT entry encoding, chain iteration, boot reachability checks, staged
 cluster marking, cluster run planning, allocation
 accounting across both copies, slot selection and complete pair edits.
+The adapter collects free clusters once for the pair. The format layer
+splits this selection and plans two independently terminated chains.
 It renders each edited directory sector in caller storage, confining
 changes to the first 512 bytes. Both crates forbid
 `unsafe`. The adapter retains traversal buffers and write ordering. Its I/O is
