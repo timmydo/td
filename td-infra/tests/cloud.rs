@@ -67,6 +67,8 @@ struct Fake {
     data: BTreeMap<String, Json>,
     creates: Vec<String>,
     op_reply: Option<Json>,
+    deny: Option<&'static str>,
+    reads: Vec<String>,
     lose_reply: Option<&'static str>,
 }
 
@@ -95,6 +97,44 @@ impl Fake {
             let kind = request["kind"].as_str().unwrap();
             let url = request["url"].as_str().unwrap();
             let cf = matches!(kind, "public" | "review" | "zone");
+            self.reads.push(kind.to_owned());
+            if kind == "project-permissions" {
+                assert_eq!(request["method"], json!("POST"));
+                assert_eq!(url,"https://cloudresourcemanager.googleapis.com/v1/projects/td-example:testIamPermissions");
+                let mut grants = request["body"].clone();
+                assert!(grants["permissions"]
+                    .as_arr()
+                    .unwrap()
+                    .contains(&json!("compute.instances.create")));
+                if self.deny == Some(kind) {
+                    let partial: Vec<_> = grants["permissions"]
+                        .as_arr()
+                        .unwrap()
+                        .iter()
+                        .filter(|grant| **grant != json!("compute.instances.setDeletionProtection"))
+                        .cloned()
+                        .collect();
+                    grants = json!({"permissions":partial});
+                }
+                writeln!(input, "{}", json!({"status":200,"body":grants})).unwrap();
+                continue;
+            }
+            if kind == "bucket-permissions" {
+                assert_eq!(request["method"], json!("GET"));
+                assert_eq!(url,"https://storage.googleapis.com/storage/v1/b/td-example-private-images/iam/testPermissions?permissions=storage.objects.create&permissions=storage.objects.get");
+                let read = if self.deny == Some(kind) {
+                    "storage.objects.create"
+                } else {
+                    "storage.objects.get"
+                };
+                writeln!(
+                    input,
+                    "{}",
+                    json!({"status":200,"body":{"permissions":[read,"storage.objects.create"]}})
+                )
+                .unwrap();
+                continue;
+            }
             assert!(url.starts_with(if cf {
                 "https://api.cloudflare.com/client/v4/zones/00000000000000000000000000000000"
             } else {
@@ -102,7 +142,23 @@ impl Fake {
             }));
             let mut stop = false;
             let reply = if request["method"] == json!("GET") {
-                if kind == "operation" {
+                if kind == "compute-zone" {
+                    assert!(url.ends_with("/zones/us-central1-a"));
+                    let state = if self.deny == Some(kind) {
+                        "DOWN"
+                    } else {
+                        "UP"
+                    };
+                    json!({"status":200,"body":{"name":"us-central1-a","status":state}})
+                } else if kind == "machine-type" {
+                    assert!(url.ends_with("/zones/us-central1-a/machineTypes/e2-standard-2"));
+                    let zone = if self.deny == Some(kind) {
+                        "us-central1-b"
+                    } else {
+                        "us-central1-a"
+                    };
+                    json!({"status":200,"body":{"name":"e2-standard-2","zone":zone}})
+                } else if kind == "operation" {
                     assert_eq!(operation.as_deref(), Some(url));
                     if running {
                         running = false;
@@ -410,4 +466,35 @@ fn publish_refuses_aliases_of_one_token_before_launch() {
         .unwrap();
     assert!(!out.status.success() && out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("separate token files"));
+}
+
+#[test]
+fn fresh_project_checks_require_all_grants_and_unused_names() {
+    for deny in [
+        "project-permissions",
+        "bucket-permissions",
+        "compute-zone",
+        "machine-type",
+    ] {
+        let mut c = Fake {
+            deny: Some(deny),
+            ..Fake::default()
+        };
+        c.run(&["preflight", "dns"], false);
+        assert_eq!(c.reads.last().unwrap(), deny);
+        assert!(c.creates.is_empty());
+    }
+    let mut c = Fake::default();
+    c.run(&["preflight"], true);
+    assert!(!c.reads.iter().any(|k| k == "zone"));
+    c.run(&["preflight", "dns"], true);
+    assert!(c
+        .reads
+        .ends_with(&["zone".to_owned(), "public".to_owned(), "review".to_owned()]));
+    c.data.insert("review".into(), json!({"type":"CNAME"}));
+    c.run(&["preflight", "dns"], false);
+    assert!(c.creates.is_empty());
+    c.run(&["provision"], true);
+    c.run(&["preflight"], false);
+    assert_eq!(c.creates.len(), 7);
 }

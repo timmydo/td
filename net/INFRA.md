@@ -28,6 +28,10 @@ match the forms produced by td-infra.
   images, networks, firewalls and snapshots, regional addresses and
   subnetworks, and zonal instances and disks. Individual operations can
   be read at each scope.
+* Preflight can read a Compute zone and individual machine types. It
+  permits POST to a project's testIamPermissions method and GET to
+  the staging bucket's testPermissions method with the exact pair
+  of storage object permissions.
 * Cloudflare permits a zone read, an exact-name DNS lookup with five
   results per page, and DNS record creation.
 * Cloud Storage permits a single media POST with

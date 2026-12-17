@@ -1,5 +1,6 @@
 //! One state machine for td-net and the local agent protocol. Never
 //! follow provider links or replay writes on an uncertain response.
+mod preflight;
 use super::parse;
 use crate::profile::provider::{self, Resource, Step, Storage, PROVISION, PUBLISH};
 use crate::profile::{Profile, Result};
@@ -367,6 +368,7 @@ pub(super) fn run(
         tokens: [Token::EMPTY; 4096],
     };
     match args {
+        ["preflight"] | ["preflight", "dns"] => session.preflight(buf, p, args.len() == 2),
         ["status"] | ["provision"] | ["publish", _] => {
             // A surviving web rule means the machine could have been published.
             // Reconciliation must never resurrect a fenced writer.

@@ -13,9 +13,11 @@ mod profile;
 
 const USAGE: &str = "td-infra plan PROFILE
 td-infra package PROFILE RAW ARCHIVE.tar.gz
+td-infra exchange PROFILE preflight [dns]
 td-infra exchange PROFILE status|provision|publish IP|snapshot TAG|recover TAG
 td-infra cloud PROFILE --apply ABS_TD_NET ABS_GCP_TOKEN ACTION
-    ACTION: status | upload ARCHIVE | provision | publish IP ABS_CF_TOKEN
+    ACTION: preflight [ABS_CF_TOKEN]
+            status | upload ARCHIVE | provision | publish IP ABS_CF_TOKEN
             snapshot TAG | recover TAG
 td-infra rehearse-vm ABSOLUTE_TD_CHECKOUT
 Plan and exchange use JSON lines locally. Cloud --apply uses HTTPS via

@@ -150,6 +150,15 @@ impl<'a> Profile<'a> {
     pub fn domain(&self) -> &str {
         self.domain
     }
+    pub fn project(&self) -> &str {
+        self.project
+    }
+    pub fn zone(&self) -> &str {
+        self.zone
+    }
+    pub fn machine(&self) -> &str {
+        self.machine
+    }
     pub fn zone_id(&self) -> &str {
         self.cf
     }

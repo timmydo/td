@@ -34,6 +34,7 @@ const MAX_TOKEN: usize = 8192;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Route<'a> {
     Compute,
+    Permissions,
     Cloudflare,
     Upload { bucket: &'a str, object: &'a str },
 }
@@ -52,6 +53,18 @@ fn name(s: &str) -> bool {
 
 fn route<'a>(provider: &str, method: &str, url: &'a str) -> Option<Route<'a>> {
     match (provider, method) {
+        ("gcp", "POST") if url.starts_with("https://cloudresourcemanager.googleapis.com/") => {
+            let project = url
+                .strip_prefix("https://cloudresourcemanager.googleapis.com/v1/projects/")?
+                .strip_suffix(":testIamPermissions")?;
+            (project.len() >= 6 && project.len() <= 30 && name(project))
+                .then_some(Route::Permissions)
+        }
+        ("gcp", "GET") if url.starts_with("https://storage.googleapis.com/") => {
+            let bucket=url.strip_prefix("https://storage.googleapis.com/storage/v1/b/")?.strip_suffix("/iam/testPermissions?permissions=storage.objects.create&permissions=storage.objects.get")?;
+            (label(bucket) && bucket.len() >= 3 && !bucket.starts_with("goog"))
+                .then_some(Route::Permissions)
+        }
         ("gcp", "GET" | "POST") => {
             let mut parts = url.strip_prefix(GCE)?.split('/');
             let project = parts.next()?;
@@ -64,7 +77,18 @@ fn route<'a>(provider: &str, method: &str, url: &'a str) -> Option<Route<'a>> {
                 "regions" | "zones" if name(parts.next()?) => (),
                 _ => return None,
             }
-            match (scope, parts.next()?) {
+            let collection = parts.next();
+            if scope == "zones" && method == "GET" {
+                match collection {
+                    None => return Some(Route::Compute),
+                    Some("machineTypes") => {
+                        return (name(parts.next()?) && parts.next().is_none())
+                            .then_some(Route::Compute);
+                    }
+                    _ => (),
+                }
+            }
+            match (scope, collection?) {
                 (_, "operations") if method == "GET" => {
                     let id = parts.next()?;
                     if !(2..=128).contains(&id.len())
@@ -461,6 +485,24 @@ mod tests {
     const ZONE: &str =
         "https://api.cloudflare.com/client/v4/zones/ab1234567890ab1234567890ab123456";
     const UPLOAD: &str = "https://storage.googleapis.com/upload/storage/v1/b/disk-images/o?uploadType=media&name=vm.tar.gz&ifGenerationMatch=0";
+
+    #[test]
+    fn read_only_permission_probes_are_exact() {
+        let iam =
+            "https://cloudresourcemanager.googleapis.com/v1/projects/forge1:testIamPermissions";
+        let bucket="https://storage.googleapis.com/storage/v1/b/bucket/iam/testPermissions?permissions=storage.objects.create&permissions=storage.objects.get";
+        for (url, allowed, other) in [(iam, "POST", "GET"), (bucket, "GET", "POST")] {
+            assert_eq!(route("gcp", allowed, url), Some(Route::Permissions));
+            assert_eq!(route("gcp", other, url), None);
+            assert_eq!(route("gcp", allowed, &format!("{url}&extra")), None);
+            assert_eq!(route("cloudflare", allowed, url), None);
+        }
+        for suffix in ["", "/machineTypes/e2-standard-2"] {
+            let path = format!("{GCE}forge1/zones/us-west1-a{suffix}");
+            assert_eq!(route("gcp", "GET", &path), Some(Route::Compute));
+            assert_eq!(route("gcp", "POST", &path), None);
+        }
+    }
 
     #[test]
     fn only_the_expected_method_origin_path_and_query() {

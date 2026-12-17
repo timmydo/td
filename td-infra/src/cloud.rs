@@ -27,6 +27,8 @@ impl<'a> Driver<'a> {
                 self.cloudflare.ok_or("missing DNS token file")?,
             )
         } else if url.starts_with("https://compute.googleapis.com/compute/v1/projects/")
+            || url.starts_with("https://cloudresourcemanager.googleapis.com/v1/projects/")
+            || url.starts_with("https://storage.googleapis.com/storage/v1/b/")
             || url.starts_with("https://storage.googleapis.com/upload/storage/v1/b/")
         {
             ("gcp", self.google)
@@ -168,17 +170,21 @@ pub(super) fn run(p: &Profile<'_>, args: &[&str], out: &mut impl Write) -> Resul
     };
     let action = match op {
         ["upload", archive] => return driver.upload(p, archive, out),
-        ["publish", address, file] if Path::new(file).is_absolute() => {
+        ["preflight", file] | ["publish", _, file] if Path::new(file).is_absolute() => {
             if token_id(google)? == token_id(file)? {
                 return Err("expected separate token files");
             }
-            address
-                .parse::<std::net::Ipv4Addr>()
-                .map_err(|_| "invalid address")?;
             driver.cloudflare = Some(file);
-            op.get(..2).ok_or(ERROR)?
+            if let ["publish", address, _] = op {
+                address
+                    .parse::<std::net::Ipv4Addr>()
+                    .map_err(|_| "invalid address")?;
+                op.get(..2).ok_or(ERROR)?
+            } else {
+                &["preflight", "dns"]
+            }
         }
-        ["provision" | "status"] | ["snapshot" | "recover", _] => op,
+        ["provision" | "status" | "preflight"] | ["snapshot" | "recover", _] => op,
         _ => return Err("invalid cloud action, see --help"),
     };
     exchange::run(p, action, std::io::empty(), out, Some(&driver))

@@ -28,6 +28,26 @@ describes a fresh installation and never consults the cloud. Use the
 provider exchange or the built-in cloud driver for observed state. Consume output only after checking
 exit status. Diagnostics go to stderr.
 
+## Fresh deployment checks
+
+Run `td-infra cloud PROFILE --apply NET GCP preflight` before creating
+a new VM. Append the separate Cloudflare token file for the DNS check.
+Use `td-infra exchange PROFILE preflight [dns]` for a pipe driver.
+
+This tests a set of Compute Engine permissions using the
+[project IAM query](https://docs.cloud.google.com/resource-manager/reference/rest/v1/projects/testIamPermissions)
+and staging object create and read access using the
+[bucket permission query](https://docs.cloud.google.com/storage/docs/json_api/v1/buckets/testIamPermissions).
+The project query uses POST and changes no state. It also checks that the
+zone is up, the machine type is present, and each planned Compute name is
+free. With DNS requested, require access to the active zone and no records
+at either name. Use status for an existing machine.
+
+These checks cannot reserve resources, detect every conditional grant,
+prove quota or billing, verify bucket privacy or establish DNS write
+access. Ensure exclusive control of the names and private bucket.
+A subsequent operation still requires its own readback and authorization.
+
 ## Cloud driver
 
 Build [td-net](../net/INFRA.md) from the same trusted checkout with
@@ -61,7 +81,7 @@ a create-only generation precondition. Keep the private archive and
 directory stable. An uploaded receipt checks bucket, object name,
 generation and size. Verify contents independently before import.
 Status inspects the provisioned Compute resources only. The DNS token
-is used exclusively in publish. Successful operations emit a single
+is used only for optional DNS checks and publication. Successful operations emit a single
 JSON receipt. On error, check provider state before any further writes.
 There is no automatic deletion, credential refresh or rollback.
 
