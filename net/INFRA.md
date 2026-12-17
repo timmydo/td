@@ -109,3 +109,51 @@ receipt is one JSON line. Discard it on nonzero exit.
 The operator owns account selection and authorization. Keep both
 tokens out of agents and build environments. Both use the same
 8192-byte bound and syntax as the infrastructure token file.
+
+## Google operator transport
+
+`td-net infra operator METHOD URL` carries one trusted operator request
+for project bootstrap, inventory or rehearsal cleanup. Use private pipes
+for both streams. Terminal input and output are refused. Write the user's
+short-lived bearer token, LF, any request body and EOF to stdin. Do not
+write the token to an argument, environment variable, file or log.
+The desktop operator controls the project and request contents.
+Only grant this transport to a trusted operator. An agent's delegated
+commands cannot select it.
+
+Use GET or DELETE without a body. PUT and POST take a compact JSON
+object of at most 49152 bytes plus optional LF. Two POSTs require an
+empty body under the [IAM](https://docs.cloud.google.com/iam/docs/reference/rest/v1/projects.serviceAccounts/getIamPolicy)
+and [Compute](https://docs.cloud.google.com/compute/docs/reference/rest/v1/instances/setDeletionProtection)
+contracts. All URLs are literal HTTPS endpoints on Google APIs.
+
+* Resource Manager permits GET of one project and POST for its policy
+  read or write. Service Usage accepts service GET by numeric project
+  number with `?fields=name,state` and [batch enable](https://docs.cloud.google.com/service-usage/docs/reference/rest/v1/services/batchEnable)
+  for Compute, IAM, IAM Credentials, Storage and Resource Manager.
+* IAM permits creating and reading service accounts and custom roles
+  in a named project. Account reads and policy calls require a literal
+  email address in that project. Role reads use the account-derived
+  td forge role IDs. Account policy reads request version 3 with an
+  empty POST. Account policy writes use POST.
+* Storage permits bucket creation, a named bucket read and bucket
+  policy read (version 3) and write (PUT). Staged archives permit the
+  same metadata read as the file-backed transport. An archive
+  [delete](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/delete)
+  requires a positive `ifGenerationMatch` and HTTP 204 for success.
+  The receipt is `{"status":204,"body":{}}`.
+* Compute permits individual GET and DELETE for the provisioned
+  instance, disk, firewall, address, subnet, network and image. Clearing
+  deletion protection uses the other empty POST, with the literal query
+  `deletionProtection=false`. The operator can read operations and the
+  named daily policy. Snapshot, disk and object version lists use fixed
+  field selections with at most 100 entries and a continuation marker.
+  A continuation marker means the inventory is incomplete.
+
+The 90-second deadline, response bounds and JSON envelope above apply.
+GETs for IAM service accounts and roles require HTTP 404, error code
+404 and status `NOT_FOUND` to report absence. If present, the error
+list must contain one `notFound` reason. Compute named reads and
+Storage bucket and archive reads use the Compute missing-resource
+rule above. A confirmed absence returns `{"status":404,"body":{}}`.
+A failed write can have taken effect. Verify state before any retry.

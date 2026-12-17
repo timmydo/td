@@ -2,8 +2,8 @@
 //! Only the two token receipts may reach stdout. Suppress error bodies.
 use super::syntax::{desktop_client, timestamp, unreserved};
 use super::{
-    bounded, client, name, object, token_syntax, Client, Duration, Instant, Json, Payload, Request,
-    Response, Result, Timing, Url, MAX_TOKEN,
+    account_project, bounded, client, compact_object, object, token_syntax, Client, Duration,
+    Instant, Json, Payload, Request, Response, Result, Timing, Url, MAX_TOKEN,
 };
 use std::io::{self, IsTerminal, Read, Write};
 
@@ -32,11 +32,7 @@ fn read_input(reader: impl Read) -> Result<Json> {
     let bytes = bounded(reader, &mut raw, REFUSED)?;
     let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     let mut scratch = [0; MAX];
-    let (input, compact) = object(bytes, &mut scratch, REFUSED)?;
-    if bytes != compact.as_bytes() {
-        return Err(REFUSED);
-    }
-    Ok(input)
+    compact_object(bytes, &mut scratch, REFUSED)
 }
 
 struct Post<'a> {
@@ -98,15 +94,7 @@ impl<'a> Post<'a> {
             ("impersonate", 2) => {
                 let token = text("access_token")?;
                 let account = text("service_account")?;
-                let (user, project) = account
-                    .strip_suffix(".iam.gserviceaccount.com")
-                    .and_then(|s| s.split_once('@'))
-                    .ok_or(REFUSED)?;
-                if !token_syntax(token)
-                    || ![user, project]
-                        .iter()
-                        .all(|s| (6..=30).contains(&s.len()) && name(s))
-                {
+                if !token_syntax(token) || account_project(account).is_none() {
                     return Err(REFUSED);
                 }
                 let mut path = [0; 256];

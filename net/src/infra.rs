@@ -11,12 +11,13 @@
 )]
 
 mod google;
+mod operator;
 mod syntax;
 use syntax::{token_syntax, MAX_TOKEN};
 
 use crate::{td_fs, transport};
 use std::fs::{self, File, Metadata};
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -37,6 +38,12 @@ const MAX_REPLY: usize = 65536;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Route<'a> {
     Compute,
+    Admin,
+    Enable,
+    Identity,
+    EmptyPost,
+    Staging,
+    ObjectDelete,
     Permissions,
     Metadata,
     Cloudflare,
@@ -55,20 +62,34 @@ fn name(s: &str) -> bool {
     label(s) && s.starts_with(|c: char| c.is_ascii_lowercase())
 }
 
+fn project_id(s: &str) -> bool {
+    (6..=30).contains(&s.len()) && name(s)
+}
+
+fn account_project(account: &str) -> Option<&str> {
+    let (user, project) = account
+        .strip_suffix(".iam.gserviceaccount.com")?
+        .split_once('@')?;
+    (project_id(user) && project_id(project)).then_some(project)
+}
+
+fn bucket_name(bucket: &str) -> bool {
+    label(bucket) && bucket.len() >= 3 && !bucket.starts_with("goog")
+}
+
 fn route<'a>(provider: &str, method: &str, url: &'a str) -> Option<Route<'a>> {
     match (provider, method) {
         ("gcp", "POST") if url.starts_with("https://cloudresourcemanager.googleapis.com/") => {
             let project = url
                 .strip_prefix("https://cloudresourcemanager.googleapis.com/v1/projects/")?
                 .strip_suffix(":testIamPermissions")?;
-            (project.len() >= 6 && project.len() <= 30 && name(project))
-                .then_some(Route::Permissions)
+            project_id(project).then_some(Route::Permissions)
         }
         ("gcp", "GET") if url.starts_with("https://storage.googleapis.com/") => {
             let (bucket, suffix) = url
                 .strip_prefix("https://storage.googleapis.com/storage/v1/b/")?
                 .split_once('/')?;
-            if !label(bucket) || bucket.len() < 3 || bucket.starts_with("goog") {
+            if !bucket_name(bucket) {
                 return None;
             }
             if suffix == "iam/testPermissions?permissions=storage.objects.create&permissions=storage.objects.get" {
@@ -82,7 +103,7 @@ fn route<'a>(provider: &str, method: &str, url: &'a str) -> Option<Route<'a>> {
         ("gcp", "GET" | "POST") => {
             let mut parts = url.strip_prefix(GCE)?.split('/');
             let project = parts.next()?;
-            if !(6..=30).contains(&project.len()) || !name(project) {
+            if !project_id(project) {
                 return None;
             }
             let scope = parts.next()?;
@@ -162,11 +183,8 @@ fn route<'a>(provider: &str, method: &str, url: &'a str) -> Option<Route<'a>> {
                 .strip_prefix(STORAGE)?
                 .strip_suffix("&ifGenerationMatch=0")?
                 .split_once("/o?uploadType=media&name=")?;
-            (label(bucket)
-                && bucket.len() >= 3
-                && !bucket.starts_with("goog")
-                && name(object.strip_suffix(".tar.gz")?))
-            .then_some(Route::Upload { bucket, object })
+            (bucket_name(bucket) && name(object.strip_suffix(".tar.gz")?))
+                .then_some(Route::Upload { bucket, object })
         }
         _ => None,
     }
@@ -277,6 +295,11 @@ fn object<'a>(bytes: &[u8], scratch: &'a mut [u8], why: &'static str) -> Result<
     Ok((parsed, compact))
 }
 
+fn compact_object(bytes: &[u8], scratch: &mut [u8], why: &'static str) -> Result<Json> {
+    let (parsed, compact) = object(bytes, scratch, why)?;
+    (compact.as_bytes() == bytes).then_some(parsed).ok_or(why)
+}
+
 fn echoes(v: &Json, token: &str) -> bool {
     match v {
         Json::Obj(obj) => obj
@@ -288,16 +311,23 @@ fn echoes(v: &Json, token: &str) -> bool {
     }
 }
 
-fn missing(body: &Json) -> bool {
+fn missing(route: Route<'_>, body: &Json) -> bool {
     let Some(error) = body.get("error") else {
         return false;
     };
+    let not_found = error
+        .get("status")
+        .is_some_and(|s| s.as_str() == Some("NOT_FOUND"));
+    let reason = matches!(error.get("errors").and_then(Json::as_arr), Some([cause])
+            if cause.get("reason").and_then(Json::as_str) == Some("notFound"));
     matches!(error.get("code"), Some(Json::Num(code)) if code == "404")
-        && error
-            .get("status")
-            .is_none_or(|s| s.as_str() == Some("NOT_FOUND"))
-        && matches!(error.get("errors").and_then(Json::as_arr), Some([cause])
-            if cause.get("reason").and_then(Json::as_str) == Some("notFound"))
+        && match route {
+            Route::Compute | Route::Staging => {
+                reason && (error.get("status").is_none() || not_found)
+            }
+            Route::Identity => not_found && (error.get("errors").is_none() || reason),
+            _ => false,
+        }
 }
 
 fn reply(
@@ -313,10 +343,22 @@ fn reply(
         || response
             .header_values("content-encoding")
             .any(|s| !s.eq_ignore_ascii_case(b"identity"))
-        || !(status == 200
-            || status == 201 && method == "POST"
-            || status == 404 && method == "GET" && route == Route::Compute)
     {
+        return Err(UNCONFIRMED);
+    }
+    if route == Route::ObjectDelete {
+        if status != 204
+            || response.header_values("content-length").any(|v| v != b"0")
+            || response.header_values("transfer-encoding").next().is_some()
+        {
+            return Err(UNCONFIRMED);
+        }
+        return out
+            .write_all(b"{\"status\":204,\"body\":{}}\n")
+            .and_then(|()| out.flush())
+            .map_err(|_| UNCONFIRMED);
+    }
+    if !(status == 200 || status == 201 && method == "POST" || status == 404 && method == "GET") {
         return Err(UNCONFIRMED);
     }
     let mut storage = [0; MAX_REPLY + 1];
@@ -324,7 +366,7 @@ fn reply(
     let raw = bounded(response.into_body(), &mut storage, UNCONFIRMED)?;
     let (body, mut text) = object(raw, &mut compact, UNCONFIRMED)?;
     if status == 404 {
-        if !missing(&body) {
+        if !missing(route, &body) {
             return Err(UNCONFIRMED);
         }
         text = "{}";
@@ -366,16 +408,32 @@ fn reply(
         .map_err(|_| UNCONFIRMED)
 }
 
+enum Credential<'a> {
+    File(&'a Path),
+    Operator,
+}
+
 struct Call<'a> {
     route: Route<'a>,
     url: Url,
     method: &'a str,
-    token: &'a Path,
+    credential: Credential<'a>,
     archive: Option<&'a Path>,
 }
 
 impl<'a> Call<'a> {
     fn parse(args: &'a [String]) -> Result<Self> {
+        if let [provider, method, raw] = args {
+            if provider == "operator" {
+                return Ok(Self {
+                    route: operator::route(method, raw).ok_or(REFUSED)?,
+                    url: Url::parse_within(raw, 1024).map_err(|_| REFUSED)?,
+                    method,
+                    credential: Credential::Operator,
+                    archive: None,
+                });
+            }
+        }
         let [provider, token, method, raw, rest @ ..] = args else {
             return Err(REFUSED);
         };
@@ -394,14 +452,39 @@ impl<'a> Call<'a> {
             route,
             url: Url::parse_within(raw, 1024).map_err(|_| REFUSED)?,
             method: if archive.is_some() { "POST" } else { method },
-            token: Path::new(token),
+            credential: Credential::File(Path::new(token)),
             archive,
         })
     }
 
     fn execute(&self, client: &Client, input: impl Read, out: &mut impl Write) -> Result<()> {
+        let Credential::File(path) = self.credential else {
+            let mut raw = [0; operator::STORAGE];
+            let (token, body) = operator::read(self.route, self.method, input, &mut raw)?;
+            return self.send(client, token, body, out);
+        };
         let mut token_bytes = [0; MAX_TOKEN + 2];
-        let token = bearer(self.token, &mut token_bytes)?;
+        let token = bearer(path, &mut token_bytes)?;
+        let mut storage = [0; 2050];
+        let body = if self.method == "POST" && self.archive.is_none() {
+            let bytes = bounded(input, &mut storage, REFUSED)?;
+            let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+            let mut scratch = [0; 2048];
+            compact_object(bytes, &mut scratch, REFUSED)?;
+            Some(bytes)
+        } else {
+            None
+        };
+        self.send(client, token, body, out)
+    }
+
+    fn send(
+        &self,
+        client: &Client,
+        token: &str,
+        body: Option<&[u8]>,
+        out: &mut impl Write,
+    ) -> Result<()> {
         let mut auth = [0; MAX_TOKEN + 7];
         let header =
             td_alloc::format_into(&mut auth, format_args!("Bearer {token}")).map_err(|_| TOKEN)?;
@@ -448,22 +531,9 @@ impl<'a> Call<'a> {
             }
             (response, size)
         } else {
-            let mut storage = [0; 2050];
-            let body = if self.method == "POST" {
-                let bytes = bounded(input, &mut storage, REFUSED)?;
-                let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-                let mut scratch = [0; 2048];
-                let (_, compact) = object(bytes, &mut scratch, REFUSED)?;
-                if bytes != compact.as_bytes() {
-                    return Err(REFUSED);
-                }
-                Some(Payload::Bytes(bytes))
-            } else {
-                None
-            };
             (
                 client
-                    .send(request(body), timing)
+                    .send(request(body.map(Payload::Bytes)), timing)
                     .map_err(|_| UNCONFIRMED)?,
                 0,
             )
@@ -520,6 +590,11 @@ pub(super) fn run(args: &[String]) {
     let result = match args {
         [provider, action] if provider == "google" => google::run(action),
         _ => Call::parse(args).and_then(|call| {
+            if matches!(call.credential, Credential::Operator)
+                && (io::stdin().is_terminal() || io::stdout().is_terminal())
+            {
+                return Err(REFUSED);
+            }
             call.execute(&client()?, io::stdin().lock(), &mut io::stdout().lock())
         }),
     };
