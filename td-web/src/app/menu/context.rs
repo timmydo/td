@@ -7,6 +7,7 @@ pub(super) enum PageAction {
     OpenLink,
     Behind,
     CopyLink,
+    SaveLink,
     CopySelection,
     CopyPage,
     Find,
@@ -93,6 +94,12 @@ impl App {
                 Command::Page(PageAction::CopyLink),
             ),
             row(
+                "Save link",
+                "",
+                self.saving.is_none(),
+                Command::Page(PageAction::SaveLink),
+            ),
+            row(
                 "Copy selection",
                 "Ctrl+C",
                 selected,
@@ -129,7 +136,7 @@ impl App {
                 Command::Page(PageAction::Reload),
             ),
         ];
-        let first = if link.is_some() { 0 } else { 3 };
+        let first = if link.is_some() { 0 } else { 4 };
         if let Some(shown) = items.get_mut(first..) {
             let selection = self.current.view.selection;
             self.show_menu(shown, x, y, Some(PageMenu { link, selection }));
@@ -143,7 +150,10 @@ impl App {
         clipboard: &mut dyn Clipboard,
     ) {
         match command {
-            PageAction::OpenLink | PageAction::Behind | PageAction::CopyLink => {
+            PageAction::OpenLink
+            | PageAction::Behind
+            | PageAction::CopyLink
+            | PageAction::SaveLink => {
                 let Some(link) = menu.link else { return };
                 let Some((_, target)) = self
                     .hit_link(link.at.0, link.at.1)
@@ -166,7 +176,13 @@ impl App {
                     } else {
                         Chooser::Page
                     };
-                    self.open_tab(target, matches!(command, PageAction::OpenLink), by);
+                    if command == PageAction::SaveLink {
+                        if let Reference::Fetch { url, .. } = target {
+                            self.save_link(url, by);
+                        }
+                    } else {
+                        self.open_tab(target, matches!(command, PageAction::OpenLink), by);
+                    }
                 }
             }
             PageAction::CopySelection => {

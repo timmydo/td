@@ -91,6 +91,59 @@ fn a_source_reload_can_receive_a_one_time_attachment() {
 }
 
 #[test]
+fn saving_source_keeps_the_redirects_public_restriction() {
+    let temp = home();
+    let target = "https://other.test/index.html";
+    let table = Arc::new(
+        Table::default()
+            .reply("https://example.org/", 302, &[("location", target)], b"")
+            .page(target, "text/html", "<title>Other host</title>"),
+    );
+    let mut a = app_over(table.clone());
+    a.home = Some(temp.to_path_buf());
+    typed(&mut a, "example.org/");
+    key(&mut a, "C-u");
+    settle(&mut a);
+    assert!(a.current.doc.source);
+    key(&mut a, "C-s");
+    assert!(save_done(&mut a).contains("saved "));
+    assert_eq!(
+        table.reach(),
+        [
+            ("https://example.org/".into(), false),
+            (target.into(), true),
+            (target.into(), true)
+        ]
+    );
+}
+
+#[test]
+fn a_partial_reply_cannot_be_saved_as_a_complete_file() {
+    let temp = home();
+    let target = "https://example.org/part";
+    let mut a = app(Table::default().reply(
+        target,
+        206,
+        &[
+            ("content-disposition", "attachment"),
+            ("content-length", "3"),
+            ("content-range", "bytes 0-2/5"),
+        ],
+        b"abc",
+    ));
+    a.home = Some(temp.to_path_buf());
+    typed(&mut a, "example.org/part");
+    assert!(!a.current.doc.holds());
+    key(&mut a, "C-s");
+    assert!(a
+        .status_text()
+        .contains("not saved: the server answered 206"));
+    a.save_link(Url::parse(target).unwrap(), crate::app::Chooser::Person);
+    assert!(save_done(&mut a).contains("not saved: the server answered 206"));
+    assert!(downloaded(&temp).is_empty());
+}
+
+#[test]
 fn downloads_cancel_only_the_fetch_and_keep_results_until_cleared() {
     let temp = home();
     let (gate, release) = gate(downloads_site(), &["https://example.org/notes.txt"]);
@@ -148,21 +201,58 @@ fn download_history_is_local_to_a_privacy_mode() {
 }
 
 #[test]
-fn download_progress_counts_only_written_bytes() {
+fn download_progress_counts_only_written_bytes_and_cancels_mid_write() {
+    use std::io;
+    struct Cancel<'a>(&'a SaveState);
+    impl io::Write for Cancel<'_> {
+        fn write(&mut self, part: &[u8]) -> io::Result<usize> {
+            if self.0.written.load(Ordering::Acquire) > 0 {
+                assert!(self.0.cancel());
+            }
+            Ok(part.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let state = SaveState {
+        total: AtomicUsize::new(0),
+        written: AtomicUsize::new(usize::MAX),
+        phase: AtomicU8::new(WRITING),
+        admission: td_alloc::Alloc::UNLIMITED,
+    };
+    let body = vec![42; 143701];
+    let result = state.write(&mut Cancel(&state), &body, None, Some(body.len()));
+    assert!(
+        matches!(result,Err(save::Refusal::Write(why)) if why.kind()==io::ErrorKind::Interrupted)
+    );
+    assert_eq!(state.written.load(Ordering::Acquire), 131072);
+    assert!(!state.publish());
+}
+
+#[test]
+fn cancellation_after_the_last_chunk_prevents_publication() {
     let temp = home();
     let directory = File::open(temp.join("Downloads")).unwrap();
-    let body = vec![42; 143701];
-    let mut totals = Vec::new();
-    let admission = td_alloc::Alloc::UNLIMITED;
-    save::store_progress(&admission, &directory, "progress.bin", &body, |n| {
-        totals.push(n)
-    })
-    .unwrap();
-    assert_eq!(totals, [0, 65536, 131072, body.len()]);
-    assert_eq!(
-        std::fs::read(temp.join("Downloads/progress.bin")).unwrap(),
-        body
+    let state = SaveState {
+        total: AtomicUsize::new(0),
+        written: AtomicUsize::new(usize::MAX),
+        phase: AtomicU8::new(WRITING),
+        admission: td_alloc::Alloc::UNLIMITED,
+    };
+    let result = save::store_with(
+        &state.admission,
+        &directory,
+        "whole.bin",
+        |file| state.write(file, b"whole", None, Some(5)),
+        || {
+            assert_eq!(state.phase.load(Ordering::SeqCst), SYNCING);
+            assert!(state.cancel());
+            state.publish()
+        },
     );
+    assert!(result.is_err());
+    assert!(downloaded(&temp).is_empty());
 }
 
 #[test]
@@ -190,4 +280,36 @@ fn a_download_finishing_updates_the_open_menu() {
     idle(&a);
     key(&mut a, "C-j");
     assert!(framed_text(&mut a).contains("No downloads"));
+}
+
+#[test]
+fn saving_a_page_restored_from_history_downloads_the_current_bytes() {
+    let temp = home();
+    let url = "https://example.org/report.html";
+    let old = Arc::new(site().reply(
+        url,
+        200,
+        &[
+            ("content-type", "text/html"),
+            ("cache-control", "public, max-age=300"),
+        ],
+        b"<p>earlier",
+    ));
+    let mut a = app_over(old.clone());
+    a.home = Some(temp.to_path_buf());
+    typed(&mut a, url);
+    typed(&mut a, "example.org/b");
+    let fresh = Arc::new(Table::default().page(url, "text/html", "<p>latest"));
+    a.fetcher = fresh.clone();
+    key(&mut a, "M-Left");
+    settle(&mut a);
+    assert!(page_text(&a).contains("earlier"));
+    assert!(fresh.urls().is_empty());
+    key(&mut a, "C-s");
+    assert!(save_done(&mut a).contains("report.html"));
+    assert_eq!(fresh.urls(), [url]);
+    assert_eq!(
+        std::fs::read(temp.join("Downloads/report.html")).unwrap(),
+        b"<p>latest"
+    );
 }

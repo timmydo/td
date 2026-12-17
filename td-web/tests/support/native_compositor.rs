@@ -1233,3 +1233,75 @@ fn link_menu_opens_a_tab_and_the_toolbar_restores_it() {
     assert!(web.finish());
     compositor.stop();
 }
+
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
+fn download_streams_past_the_page_limit_and_cancel_discards_the_partial_file() {
+    use td_fs::TempDir;
+    const HOME: &str = "https://example.org/";
+    const LARGE: &str = "https://example.org/large.bin";
+    const PAUSE: &str = "https://example.org/pause.bin";
+    const CUT: &str = "https://example.org/cut.bin";
+    const REFUSED: &str = "https://example.org/refused.bin";
+    for url in [LARGE, PAUSE, CUT, REFUSED] {
+        let server = TempDir::new_in(Path::new("/dev/shm"), "td-save-seat").unwrap();
+        let mut compositor = Compositor::start(server.path(), Controls::default());
+        let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-save").unwrap();
+        let directory = runtime.join("Downloads");
+        std::fs::create_dir(&directory).unwrap();
+        let service = MockFetch::start_with(
+            runtime.path(),
+            vec![
+                (HOME, "text/html", format!("<title>Start</title><style>body{{margin:0}}</style><a href='{url}'>Download</a>").into_bytes()),
+                (url, "application/octet-stream", Vec::new()),
+            ],
+            vec![(PAUSE, "content-length: 10"), (CUT, "content-length: 10")],
+        );
+        let web = Web::launch(runtime.path(), &compositor.display(), HOME, true);
+        let p = web.placement(&compositor);
+        web.until(&[("loading", "none"), ("title", "Start - td-web")]);
+        let (x, y) = (p.x + 20, p.y + td_ui::chrome::ROW + 10);
+        compositor.pointer(x, y, 2);
+        compositor.pointer(x, y, 0);
+        compositor.click(x + 40, y + 3 * td_ui::chrome::ROW + 10);
+        if url == LARGE {
+            web.until(&[
+                ("saving", "0"),
+                (
+                    "line",
+                    "saved 16842752 bytes of example.org/large.bin in Downloads as large.bin",
+                ),
+            ]);
+            let bytes = std::fs::read(directory.join("large.bin")).unwrap();
+            assert_eq!(bytes.len(), 257 * 65536);
+            assert!(bytes.iter().all(|&b| b == 42));
+        } else if url == REFUSED {
+            web.until(&[
+                ("saving", "0"),
+                (
+                    "line",
+                    "not saved: refused by the fetch service: response over 67108864 bytes",
+                ),
+            ]);
+            assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+        } else if url == CUT {
+            web.until(&[("saving", "0"), ("line", "not saved: incomplete download")]);
+            assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+        } else {
+            web.until(&[("saving", "1"), ("line", "Downloaded 3 of 10 bytes")]);
+            assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+            web.request(&["action", "stop"]);
+            web.until(&[("saving", "0"), ("line", "save stopped: no file saved")]);
+            let end = Instant::now() + Duration::from_secs(3);
+            while !service.cancelled() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(service.cancelled());
+            assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+        }
+        assert_eq!(service.asked(), [HOME, url]);
+        web.request(&["action", "close"]);
+        assert!(web.finish());
+        compositor.stop();
+    }
+}

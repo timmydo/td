@@ -22,6 +22,8 @@ pub(crate) mod cache;
 pub const MAX_REDIRECTS: usize = 5;
 /// The most bytes of a body taken; the service refuses one past it.
 pub const MAX_DOCUMENT: u64 = 16 << 20;
+/// A download streams up to the service's body limit.
+pub const MAX_DOWNLOAD: u64 = 64 << 20;
 /// What a navigation asks for: a page, else text, else a picture td-web
 /// shows, else whatever there is.
 pub const ACCEPT: &str = "text/html, application/xhtml+xml, text/plain;q=0.9, \
@@ -55,6 +57,17 @@ impl td_fetch_client::ReplySink for Reply {
 }
 
 impl Reply {
+    /// An earlier inline header cannot mask an attachment.
+    pub fn attachment(&self) -> Option<usize> {
+        self.headers.iter().position(|(name, value)| {
+            name == "content-disposition"
+                && value
+                    .split(';')
+                    .next()
+                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
+        })
+    }
+
     /// The first value of `name` (lower case), if any.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -165,6 +178,19 @@ fn preflight_headers(origin: &str, method: FetchMethod) -> [(&str, &str); 5] {
 pub trait Fetcher: Send + Sync {
     fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String>;
 
+    /// A user-initiated download. Only fixtures return counted bodies.
+    fn download(
+        &self,
+        url: &str,
+        ask: Ask,
+        cookie: &str,
+        _stopped: &dyn Fn() -> bool,
+        reply: &mut Reply,
+    ) -> Result<Option<td_fetch_client::Download>, String> {
+        *reply = self.get(url, ask, cookie)?;
+        Ok(None)
+    }
+
     /// Script GETs may hand back a live body in addition to the head.
     /// Fixture transports may return a counted response instead.
     fn live_get(
@@ -237,7 +263,63 @@ fn script_headers<'a>(
 static GET_CONNECTORS: td_fs::UnixConnectGroup =
     td_fs::UnixConnectGroup::new(crate::subresource::SCRIPT_SLOTS);
 
+fn stream(
+    scope: td_fetch_client::StreamRequest,
+    url: &str,
+    ask: Ask,
+    cookie: &str,
+    stopped: &dyn Fn() -> bool,
+    reply: &mut Reply,
+) -> Result<Option<td_fetch_client::Download>, td_fetch_client::Error> {
+    let all = [
+        ("accept", ask.accept),
+        ("user-agent", USER_AGENT),
+        ("cookie", cookie),
+    ];
+    let headers = match all.split_last() {
+        Some((_, without)) if cookie.is_empty() => without,
+        _ => &all,
+    };
+    let (status, download) = td_fetch_client::stream_within(
+        scope,
+        url,
+        headers,
+        ask.deadline
+            .ok_or_else(|| td_fetch_client::Error::Io(String::new()))?,
+        reply,
+        stopped,
+        &|path, end| GET_CONNECTORS.connect_until(td_fs::SocketPath::new(path)?, end),
+    )?;
+    reply.status = status;
+    Ok(Some(download))
+}
+
 impl Fetcher for Service {
+    fn download(
+        &self,
+        url: &str,
+        ask: Ask,
+        cookie: &str,
+        stopped: &dyn Fn() -> bool,
+        reply: &mut Reply,
+    ) -> Result<Option<td_fetch_client::Download>, String> {
+        stream(
+            td_fetch_client::StreamRequest::Download {
+                limit: ask.limit,
+                public: ask.public,
+            },
+            url,
+            ask,
+            cookie,
+            stopped,
+            reply,
+        )
+        .map_err(|why| {
+            let admission = td_alloc::Alloc::UNLIMITED;
+            td_alloc::format_in(&admission, format_args!("{why}")).unwrap_or_default()
+        })
+    }
+
     fn live_get(
         &self,
         url: &str,
@@ -246,30 +328,18 @@ impl Fetcher for Service {
         stopped: &dyn Fn() -> bool,
         reply: &mut Reply,
     ) -> Result<Option<td_fetch_client::Download>, Failure> {
-        let all = [
-            ("accept", ask.accept),
-            ("user-agent", USER_AGENT),
-            ("cookie", cookie),
-        ];
-        let headers = if cookie.is_empty() {
-            all.get(..2).ok_or(Failure::Fetch)?
-        } else {
-            &all
-        };
-        let deadline = ask.deadline.ok_or(Failure::Stopped)?;
-        let (status, download) = td_fetch_client::stream_public_within(
+        ask.deadline.ok_or(Failure::Stopped)?;
+        stream(
+            td_fetch_client::StreamRequest::Script { limit: ask.limit },
             url,
-            headers,
-            ask.limit,
-            deadline,
-            reply,
+            ask,
+            cookie,
             stopped,
-            &|path, end| GET_CONNECTORS.connect_until(td_fs::SocketPath::new(path)?, end),
+            reply,
         )
-        .map_err(|_| Failure::Fetch)?;
-        reply.status = status;
-        Ok(Some(download))
+        .map_err(|_| Failure::Fetch)
     }
+
     fn socket(&self, link: &crate::subresource::socket::Connection, origin: &str) {
         link.connect(origin);
     }
@@ -437,7 +507,56 @@ pub(crate) fn navigate_with_cache(
     post: Option<Post<'_>>,
     cache: Option<&cache::Access>,
 ) -> Result<Loaded, String> {
-    let (mut url, first) = target;
+    follow(
+        screen,
+        fetcher,
+        cookies,
+        target.0,
+        target.1,
+        stopped,
+        Journey::Navigation(post, cache),
+    )
+    .map(|(loaded, _)| loaded)
+}
+
+pub fn download(
+    screen: &Screen<'_>,
+    fetcher: &dyn Fetcher,
+    cookies: &Cookies,
+    url: Url,
+    first: Resent,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(Loaded, Option<td_fetch_client::Download>), String> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(30 * 60);
+    follow(
+        screen,
+        fetcher,
+        cookies,
+        url,
+        first,
+        stopped,
+        Journey::Download(deadline),
+    )
+}
+
+enum Journey<'a> {
+    Navigation(Option<Post<'a>>, Option<&'a cache::Access>),
+    Download(Instant),
+}
+
+fn follow(
+    screen: &Screen<'_>,
+    fetcher: &dyn Fetcher,
+    cookies: &Cookies,
+    mut url: Url,
+    first: Resent,
+    stopped: &dyn Fn() -> bool,
+    journey: Journey<'_>,
+) -> Result<(Loaded, Option<td_fetch_client::Download>), String> {
+    let (post, download, cache) = match journey {
+        Journey::Navigation(post, cache) => (post, None, cache),
+        Journey::Download(deadline) => (None, Some(deadline), None),
+    };
     let mut fragment = None;
     let mut inherit_fragment = true;
     let mut public = first.public || post.is_some_and(|p| p.public);
@@ -478,31 +597,43 @@ pub(crate) fn navigate_with_cache(
             return Err(STOPPED.into());
         }
         let ask = Ask::navigation(public);
-        let reply = match post {
-            Some(body) => {
-                let result = fetcher.post(&url.text(), ask, cookie, body);
-                cookies.invalidate_documents();
-                result?
-            }
-            None => {
-                let text = url.text();
-                let load = || fetcher.get(&text, ask, cookie);
-                if let Some(access) = cache.filter(|_| hops == 0) {
-                    access.get(
-                        &text,
-                        (first, cookies.cache_epoch()),
-                        cookie.is_empty() && available,
-                        stopped,
-                        load,
-                    )?
-                } else {
-                    let reply = load()?;
-                    if hops != 0 {
-                        cookies.invalidate_documents();
-                    }
-                    reply
+        let (reply, stream) = if let Some(deadline) = download {
+            let ask = Ask {
+                limit: MAX_DOWNLOAD,
+                deadline: Some(deadline),
+                ..ask
+            };
+            let mut reply = Reply::default();
+            let stream = fetcher.download(&url.text(), ask, cookie, stopped, &mut reply)?;
+            (reply, stream)
+        } else {
+            let reply = match post {
+                Some(body) => {
+                    let result = fetcher.post(&url.text(), ask, cookie, body);
+                    cookies.invalidate_documents();
+                    result?
                 }
-            }
+                None => {
+                    let text = url.text();
+                    let load = || fetcher.get(&text, ask, cookie);
+                    if let Some(access) = cache.filter(|_| hops == 0) {
+                        access.get(
+                            &text,
+                            (first, cookies.cache_epoch()),
+                            cookie.is_empty() && available,
+                            stopped,
+                            load,
+                        )?
+                    } else {
+                        let reply = load()?;
+                        if hops != 0 {
+                            cookies.invalidate_documents();
+                        }
+                        reply
+                    }
+                }
+            };
+            (reply, None)
         };
         if stopped() {
             return Err(STOPPED.into());
@@ -511,18 +642,21 @@ pub(crate) fn navigate_with_cache(
         let location = match reply.header("location") {
             Some(location) if REDIRECTS.contains(&reply.status) => location,
             _ => {
-                return Ok(Loaded {
-                    url,
-                    fragment,
-                    inherit_fragment,
-                    reply,
-                    off_site: false,
-                    posted: post.map(|_| Resent { context, public }),
-                    resume: post.is_none().then_some(Resent {
-                        context: hop,
-                        public,
-                    }),
-                })
+                return Ok((
+                    Loaded {
+                        url,
+                        fragment,
+                        inherit_fragment,
+                        reply,
+                        off_site: false,
+                        posted: post.map(|_| Resent { context, public }),
+                        resume: post.is_none().then_some(Resent {
+                            context: hop,
+                            public,
+                        }),
+                    },
+                    stream,
+                ))
             }
         };
         // A POST redirected by a 303, 301 or 302 goes on as a GET with

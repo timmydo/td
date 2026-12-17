@@ -482,6 +482,8 @@ type Arrival = (Document, Option<String>);
 const FETCHING: u8 = 0;
 const WRITING: u8 = 1;
 const STOPPED: u8 = 2;
+const SYNCING: u8 = 3;
+const PUBLISHING: u8 = 4;
 
 struct SaveState {
     total: AtomicUsize,
@@ -491,6 +493,7 @@ struct SaveState {
 }
 
 struct Saving {
+    progress: (u8, usize),
     source: menu::downloads::Source,
     visible: bool,
     answer: Receiver<Option<Cow<'static, str>>>,
@@ -1270,15 +1273,7 @@ fn arrive(
             } else {
                 None
             });
-            // A later attachment header must not be masked by an earlier
-            // inline one. Decide before granting any code execution.
-            let attachment = loaded.reply.headers.iter().position(|(name, value)| {
-                name == "content-disposition"
-                    && value
-                        .split(';')
-                        .next()
-                        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
-            });
+            let attachment = loaded.reply.attachment();
             let script = sheets
                 .script
                 .take()
@@ -1453,113 +1448,8 @@ fn status_message(
 /// The most characters of a URL the status row names a save by.
 const MAX_SAVED_URL: usize = 60;
 
-/// Saves into `directory` the body `held` of a reply td-web does not
-/// show, with its `content-disposition`, else `url` fetched again as a
-/// reload fetches it, its cookies with it; what the status row says once
-/// it has run, none once `state` says it was stopped before it began to
-/// write.
-fn saved(
-    fetcher: &dyn fetch::Fetcher,
-    cookies: &Cookies,
-    directory: &File,
-    url: Url,
-    held: Option<(crate::document::Held, Option<String>)>,
-    state: &SaveState,
-) -> Option<Cow<'static, str>> {
-    let admission = &state.admission;
-    let fetched;
-    let (name, body, from) = match &held {
-        Some((body, disposition)) => (
-            save::name(admission, disposition.as_deref(), &url),
-            &****body,
-            url,
-        ),
-        // A save fetches by GET alone: a POST's answer is not saved so
-        // (`App::save` refuses it), its form not sent again. It fetches
-        // the page shown, which blocking let through or was turned off
-        // for, unchecked.
-        None => match fetch::navigate(
-            &Screen::NONE,
-            fetcher,
-            cookies,
-            url,
-            Context::SameSite,
-            &|| state.phase.load(Ordering::SeqCst) == STOPPED,
-            None,
-        ) {
-            Ok(loaded) if (200..300).contains(&loaded.reply.status) => {
-                let name = save::name(
-                    admission,
-                    loaded.reply.header("content-disposition"),
-                    &loaded.url,
-                );
-                fetched = loaded.reply.body;
-                (name, fetched.as_slice(), loaded.url)
-            }
-            Ok(loaded) => {
-                return Some(status_message(
-                    admission,
-                    format_args!("not saved: the server answered {}", loaded.reply.status),
-                    "not saved: the server did not return a successful status",
-                ))
-            }
-            // Stopped while it fetched: nothing to say.
-            Err(_) if state.phase.load(Ordering::SeqCst) == STOPPED => return None,
-            Err(why) => {
-                return Some(status_message(
-                    admission,
-                    format_args!("not saved: {why}"),
-                    "not saved: fetch failed",
-                ))
-            }
-        },
-    };
-    // Stopped while it fetched: nothing is written. From here on the
-    // window waits for the write rather than dropping it.
-    if state
-        .phase
-        .compare_exchange(FETCHING, WRITING, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-        && state.phase.load(Ordering::SeqCst) != WRITING
-    {
-        return None;
-    }
-    let Ok(name) = name else {
-        return Some(Cow::Borrowed("not saved: no memory"));
-    };
-    let from = short(&from);
-    state.total.store(body.len(), Ordering::Release);
-    Some(
-        match save::store_progress(admission, directory, &name, body, |bytes| {
-            state.written.store(bytes, Ordering::Release)
-        }) {
-            Ok(save::Stored {
-                name,
-                unsynced: None,
-            }) => status_message(
-                admission,
-                format_args!(
-                    "saved {} bytes of {from} in Downloads as {name}",
-                    body.len()
-                ),
-                "saved in Downloads",
-            ),
-            Ok(save::Stored {
-                name,
-                unsynced: Some(why),
-            }) => status_message(
-                admission,
-                format_args!(
-                    "saved {} bytes of {from} in Downloads as {name}, but Downloads could not be \
-             synced: {why}",
-                    body.len()
-                ),
-                "saved in Downloads, but Downloads could not be synced",
-            ),
-            Err(why) => why.message(admission),
-        },
-    )
-}
+mod saving;
+use saving::saved;
 
 impl App {
     pub fn new(
@@ -2511,6 +2401,7 @@ impl App {
         // Fetched again, it is decoded in the encoding the person chose
         // for the page, if they did.
         let encoding = self.current.encoding;
+        let resume = self.current.doc.resume;
         if !self.new_tab(true) {
             return;
         }
@@ -2521,7 +2412,7 @@ impl App {
             posted: None,
             encoding,
             context: Context::SameSite,
-            resume: None,
+            resume,
             source: true,
         };
         // Stopped or refused, the paper holds it, which a reload fetches.
@@ -2961,7 +2852,7 @@ impl App {
         let reader = loading.motion == Motion::Reader;
         // The fetch-error page has the initial URL. Keep it through an
         // offline restart, without ever turning a failed POST into a GET.
-        if !reader && !loading.source && loading.posted.is_none() && doc.resume.is_none() {
+        if !reader && loading.posted.is_none() && doc.resume.is_none() {
             doc.resume = Some(loading.request);
         }
         let here = if reader {
@@ -3825,15 +3716,11 @@ impl App {
         let Some(saving) = &self.saving else {
             return false;
         };
-        let stopped = saving
-            .state
-            .phase
-            .compare_exchange(FETCHING, STOPPED, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok();
+        let stopped = saving.state.cancel();
         if stopped {
-            // Its worker keeps its slot until its fetch returns.
+            // Its worker keeps its slot until the unnamed file is dropped.
             if saving.visible {
-                let notice = "save stopped: nothing was written";
+                let notice = "save stopped: no file saved";
                 self.downloads.record(notice);
                 self.message = Some(Cow::Borrowed(notice));
             }
@@ -3969,7 +3856,7 @@ impl App {
             self.message = Some(Cow::Borrowed("not saved: the page could not be fetched"));
             return;
         }
-        if !(200..300).contains(&doc.status) {
+        if !save::complete(doc.status) {
             self.message = Some(status_message(
                 &admission,
                 format_args!("not saved: the server answered {}", doc.status),
@@ -3985,28 +3872,7 @@ impl App {
             ));
             return;
         }
-        if self.workers.load(Ordering::SeqCst) >= MAX_WORKERS {
-            self.message = Some(Cow::Borrowed(
-                "earlier pages are still loading; try again shortly",
-            ));
-            return;
-        }
-        let directory = match save::downloads(&admission, self.home.as_deref()) {
-            Ok(directory) => directory,
-            Err(why) => {
-                self.message = Some(why.message(&admission));
-                return;
-            }
-        };
         let Some(url) = copy_url(&admission, url) else {
-            self.message = Some(Cow::Borrowed("not saved: no memory"));
-            return;
-        };
-        let Ok(worker_name) = td_alloc::string_in(&admission, "td-web save") else {
-            self.message = Some(Cow::Borrowed("not saved: no memory"));
-            return;
-        };
-        let Ok(cookies) = self.cookies.try_clone() else {
             self.message = Some(Cow::Borrowed("not saved: no memory"));
             return;
         };
@@ -4032,6 +3898,73 @@ impl App {
             }
             None => None,
         };
+        let first = fetch::Resent {
+            context: Context::SameSite,
+            public: doc.resume.is_some_and(|request| request.public),
+        };
+        self.start_save(admission, url, held, first, false);
+    }
+
+    fn save_link(&mut self, url: Url, by: Chooser) {
+        if self.saving.is_some() {
+            self.message = Some(Cow::Borrowed("a save is under way"));
+            return;
+        }
+        let first = fetch::Resent {
+            context: self.context_for(&url, by),
+            public: by == Chooser::Page
+                && self
+                    .current
+                    .doc
+                    .url
+                    .as_ref()
+                    .is_none_or(|source| !source.same_host(&url)),
+        };
+        self.start_save(td_alloc::Alloc::UNLIMITED, url, None, first, true);
+    }
+
+    fn start_save(
+        &mut self,
+        admission: td_alloc::Alloc,
+        url: Url,
+        held: Option<(document::Held, Option<String>)>,
+        first: fetch::Resent,
+        check_link: bool,
+    ) {
+        if self.workers.load(Ordering::SeqCst) >= MAX_WORKERS {
+            self.message = Some(Cow::Borrowed(
+                "earlier pages are still loading; try again shortly",
+            ));
+            return;
+        }
+        let directory = match save::downloads(&admission, self.home.as_deref()) {
+            Ok(directory) => directory,
+            Err(why) => {
+                self.message = Some(why.message(&admission));
+                return;
+            }
+        };
+        let Ok(worker_name) = td_alloc::string_in(&admission, "td-web save") else {
+            self.message = Some(Cow::Borrowed("not saved: no memory"));
+            return;
+        };
+        let Ok(cookies) = self.cookies.try_clone() else {
+            self.message = Some(Cow::Borrowed("not saved: no memory"));
+            return;
+        };
+        let filters = if check_link {
+            let (Ok(blocking), Ok(tally), Ok(host)) = (
+                self.blocking.try_clone(),
+                Tally::new(&self.window_budget),
+                td_alloc::string_in(&admission, &url.destination.host),
+            ) else {
+                self.message = Some(Cow::Borrowed("not saved: no memory"));
+                return;
+            };
+            Some((blocking, tally, host))
+        } else {
+            None
+        };
         // A kept body has nothing to fetch: it is writing from the start.
         let begun = if held.is_some() { WRITING } else { FETCHING };
         let source = menu::downloads::Source::new(&url);
@@ -4052,13 +3985,22 @@ impl App {
                 let _worker = worker;
                 let (fetcher, cookies, directory, told, send) =
                     (fetcher, cookies, directory, told, send);
-                let result = saved(fetcher.as_ref(), &cookies, &directory, url, held, &told);
+                let screen = match &filters {
+                    Some((blocking, tally, host)) => Screen::navigation(blocking, tally, host),
+                    None => Screen::NONE,
+                };
+                let payload = match held {
+                    Some((body, name)) => saving::Payload::Held(body, name),
+                    None => saving::Payload::Get(first, screen),
+                };
+                let result = saved(fetcher.as_ref(), &cookies, &directory, url, payload, &told);
                 drop(cookies);
                 let _ = send.send(result);
             });
         match spawned {
             Ok(thread) => {
                 self.saving = Some(Saving {
+                    progress: (begun, usize::MAX),
                     visible: true,
                     source,
                     answer,
@@ -6789,7 +6731,16 @@ impl App {
             .map(Cow::Owned)
             .map_err(|_| Cow::Borrowed("loading"));
         }
-        if self.saving.is_some() {
+        if let Some(job) = &self.saving {
+            if job.visible
+                && job.state.phase.load(Ordering::SeqCst) == FETCHING
+                && job.state.written.load(Ordering::Acquire) != usize::MAX
+            {
+                let mut buffer = [0; 144];
+                return td_alloc::string_in(budget, job.state.detail(&mut buffer))
+                    .map(Cow::Owned)
+                    .map_err(|_| Cow::Borrowed("saving in Downloads"));
+            }
             return Ok(Cow::Borrowed("saving in Downloads"));
         }
         let shown = |link: Option<usize>| link.and_then(|link| self.link_shown(link));
@@ -6990,7 +6941,7 @@ const PAGE_KEYS: &[(&str, &str)] = &[
     ("Ctrl+A", "select the page"),
     (
         "Escape",
-        "stop loading or a save fetching, else clear focus, find and selection",
+        "stop loading or a save before publication, else clear focus, find and selection",
     ),
 ];
 const BROWSER_KEYS: &[(&str, &str)] = &[
@@ -7310,6 +7261,14 @@ impl Handler for App {
         if self.saving.is_some() {
             self.settle_save();
             self.redraw |= self.saving.is_none();
+            if let Some(job) = self.saving.as_mut().filter(|job| job.visible) {
+                let current = (
+                    job.state.phase.load(Ordering::SeqCst),
+                    job.state.written.load(Ordering::Acquire),
+                );
+                self.redraw |= current != job.progress;
+                job.progress = current;
+            }
             self.update_downloads();
         }
         if self.current.relayout.is_some() || self.current.again {
@@ -9788,7 +9747,15 @@ mod tests {
                 phase: AtomicU8::new(FETCHING),
                 admission: td_alloc::Alloc::new(attempts),
             };
-            let message = saved(&table, &jar, &dir, url, None, &state).unwrap();
+            let message = saved(
+                &table,
+                &jar,
+                &dir,
+                url,
+                saving::Payload::Get(Context::SameSite.into(), Screen::NONE),
+                &state,
+            )
+            .unwrap();
             let path = temp.join("Downloads/notes.txt");
             if path.exists() {
                 assert_eq!(std::fs::read(&path).unwrap(), b"some notes");
@@ -10909,7 +10876,17 @@ mod tests {
         };
         let jar = jar();
         let late = Url::parse("https://example.org/late").unwrap();
-        assert_eq!(saved(&stopping, &jar, &dir, late, None, &state), None);
+        assert_eq!(
+            saved(
+                &stopping,
+                &jar,
+                &dir,
+                late,
+                saving::Payload::Get(Context::SameSite.into(), Screen::NONE),
+                &state
+            ),
+            None
+        );
         let next = Url::parse("https://example.org/next").unwrap();
         let mut header = jar.header_buffer().unwrap();
         jar.header(&next, Context::SameSite, &mut header);
@@ -11191,7 +11168,7 @@ mod tests {
         wait(&mut app, |_| out(&gate) == 2);
         key(&mut app, "Escape");
         assert!(app.saving.is_none());
-        assert_eq!(app.status_text(), "save stopped: nothing was written");
+        assert_eq!(app.status_text(), "save stopped: no file saved");
         // Another save starts at once, beside the stopped one's fetch.
         key(&mut app, "C-s");
         assert!(app.saving.is_some());
@@ -11248,25 +11225,21 @@ mod tests {
         temp.cleanup().unwrap();
     }
 
-    /// `Escape` does not stop a save writing its file: it clears the
-    /// selection as it would with no save out, and the file is written.
+    /// A completed write cannot be cancelled even before we receive
+    /// the worker's answer.
     #[test]
-    fn escape_leaves_a_write_to_finish_and_clears_as_ever() {
+    fn escape_after_publication_keeps_the_file() {
         let temp = home();
         let mut app = app(downloads_site());
         app.home = Some(temp.to_path_buf());
         typed(&mut app, "example.org/report");
-        key(&mut app, "C-a");
-        assert!(app.current.view.selection.is_some());
-        // A kept body writes from the start.
         key(&mut app, "C-s");
+        let end = std::time::Instant::now() + WAIT;
+        while !app.saving.as_ref().unwrap().thread.is_finished() {
+            assert!(std::time::Instant::now() < end);
+            std::thread::yield_now();
+        }
         key(&mut app, "Escape");
-        assert!(app.current.view.selection.is_none());
-        assert_ne!(app.status_text(), "save stopped: nothing was written");
-        assert_eq!(
-            save_done(&mut app),
-            "saved 13 bytes of example.org/report in Downloads as Q3 report.pdf"
-        );
         assert_eq!(downloaded(&temp), ["Q3 report.pdf"]);
         idle(&app);
         temp.cleanup().unwrap();

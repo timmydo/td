@@ -20,6 +20,11 @@ use std::path::{Path, PathBuf};
 use td_alloc::Reservations;
 use td_url::Url;
 
+/// A browser save asks for the whole file, never a range.
+pub fn complete(status: u16) -> bool {
+    (200..300).contains(&status) && status != 206
+}
+
 /// td-jail's application home (applications/jail.md): td-web's own
 /// account's, in which `Downloads` is the human's only as a grant view.
 pub const JAIL_HOME: &str = "/home/td";
@@ -73,6 +78,7 @@ pub enum Refusal {
     Create(io::Error),
     /// Closing the unnamed file discards the partial write.
     Write(io::Error),
+    Stream(td_fetch_client::PullError),
 }
 
 impl Refusal {
@@ -104,6 +110,7 @@ impl Refusal {
             Self::Directory(_) => "not saved: could not open Downloads",
             Self::Create(_) => "not saved: could not create the file",
             Self::Write(_) => "not saved: the write failed",
+            Self::Stream(_) => "not saved: incomplete download",
         }
     }
 
@@ -135,6 +142,10 @@ impl fmt::Display for Refusal {
             Self::Mounts(why) => write!(f, "not saved: td-web's mounts: {why}"),
             Self::Directory(why) => write!(f, "not saved: Downloads: {why}"),
             Self::Create(why) => write!(f, "not saved: {why}"),
+            Self::Stream(td_fetch_client::PullError::Service(td_fetch_client::Error::Io(
+                detail,
+            ))) if detail.is_empty() => f.write_str(self.fallback()),
+            Self::Stream(why) => write!(f, "not saved: {why}"),
             Self::Write(why) => write!(f, "not saved: {why}"),
         }
     }
@@ -551,46 +562,34 @@ pub fn store(
     name: &str,
     body: &[u8],
 ) -> Result<Stored, Refusal> {
-    store_progress(admission, directory, name, body, |_| {})
-}
-
-/// Report accepted bytes separately from the final sync.
-pub fn store_progress(
-    admission: &impl Reservations,
-    directory: &File,
-    name: &str,
-    body: &[u8],
-    mut progress: impl FnMut(usize),
-) -> Result<Stored, Refusal> {
-    store_with(admission, directory, name, |file| {
-        let mut written = 0;
-        progress(0);
-        for part in body.chunks(64 << 10) {
-            file.write_all(part)?;
-            written += part.len();
-            progress(written);
-        }
-        Ok(())
-    })
+    store_with(
+        admission,
+        directory,
+        name,
+        |file| file.write_all(body).map_err(Refusal::Write),
+        || true,
+    )
 }
 
 /// No directory entry exists until the complete file is on disk.
 /// Exclusive publication also handles a concurrent creator.
-fn store_with(
+pub fn store_with(
     admission: &impl Reservations,
     directory: &File,
     name: &str,
-    write: impl FnOnce(&mut File) -> io::Result<()>,
+    write: impl FnOnce(&mut File) -> Result<(), Refusal>,
+    publish: impl FnOnce() -> bool,
 ) -> Result<Stored, Refusal> {
-    store_with_sync(admission, directory, name, write, File::sync_all)
+    store_with_sync(admission, directory, name, write, File::sync_all, publish)
 }
 
 fn store_with_sync(
     admission: &impl Reservations,
     directory: &File,
     name: &str,
-    write: impl FnOnce(&mut File) -> io::Result<()>,
+    write: impl FnOnce(&mut File) -> Result<(), Refusal>,
     sync: impl FnOnce(&File) -> io::Result<()>,
+    publish: impl FnOnce() -> bool,
 ) -> Result<Stored, Refusal> {
     if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
         return Err(Refusal::Name);
@@ -603,8 +602,11 @@ fn store_with_sync(
         .custom_flags(O_TMPFILE)
         .open(path)
         .map_err(Refusal::Create)?;
-    write(&mut file).map_err(Refusal::Write)?;
+    write(&mut file)?;
     sync(&file).map_err(Refusal::Write)?;
+    if !publish() {
+        return Err(Refusal::Write(io::ErrorKind::Interrupted.into()));
+    }
     let mut candidate = String::new();
     for copy in 1..=MAX_COPIES {
         numbered(admission, &mut candidate, name, copy)?;
@@ -885,12 +887,17 @@ mod tests {
     fn a_save_only_publishes_the_complete_file() {
         let temp = TempDir::new("td-web-save").unwrap();
         let dir = directory(&temp);
-        let saved = store_progress(&UNLIMITED, &dir, "big.bin", b"complete", |n| {
-            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
-            if n == 8 {
-                std::fs::write(temp.join("big.bin"), b"theirs").unwrap();
-            }
-        })
+        let saved = store_with(
+            &UNLIMITED,
+            &dir,
+            "big.bin",
+            |file| {
+                file.write_all(b"complete").map_err(Refusal::Write)?;
+                assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+                std::fs::write(temp.join("big.bin"), b"theirs").map_err(Refusal::Write)
+            },
+            || true,
+        )
         .unwrap();
         assert_eq!(saved.name, "big (2).bin");
         assert_eq!(std::fs::read(temp.join("big.bin")).unwrap(), b"theirs");
@@ -904,11 +911,17 @@ mod tests {
     fn a_write_that_fails_leaves_no_partial_file() {
         let temp = TempDir::new("td-web-save").unwrap();
         let dir = directory(&temp);
-        let failed = store_with(&UNLIMITED, &dir, "big.bin", |file| {
-            file.write_all(b"abc")?;
-            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
-            Err(io::Error::other("the disk is full"))
-        });
+        let failed = store_with(
+            &UNLIMITED,
+            &dir,
+            "big.bin",
+            |file| {
+                file.write_all(b"abc").map_err(Refusal::Write)?;
+                assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+                Err(Refusal::Write(io::Error::other("the disk is full")))
+            },
+            || true,
+        );
         let Err(Refusal::Write(why)) = failed else {
             panic!("{failed:?}");
         };
@@ -923,11 +936,12 @@ mod tests {
             &UNLIMITED,
             &directory(&temp),
             "big.bin",
-            |file| file.write_all(b"whole"),
+            |file| file.write_all(b"whole").map_err(Refusal::Write),
             |file| {
                 assert_eq!(file.metadata()?.len(), 5);
                 Err(io::Error::other("sync failed"))
             },
+            || panic!("failed sync must not publish"),
         );
         assert!(matches!(failed, Err(Refusal::Write(_))));
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);

@@ -49,12 +49,15 @@ impl Downloads {
 
 impl App {
     fn download_rows(&self) -> [Node<'static, Command>; 3] {
-        let fetching = self
-            .saving
-            .as_ref()
-            .is_some_and(|s| s.visible && s.state.phase.load(Ordering::SeqCst) == FETCHING);
+        let cancel = self.saving.as_ref().is_some_and(|job| {
+            job.visible
+                && matches!(
+                    job.state.phase.load(Ordering::SeqCst),
+                    FETCHING | WRITING | SYNCING
+                )
+        });
         [
-            row("Cancel download", "", fetching, Command::Cancel),
+            row("Cancel download", "", cancel, Command::Cancel),
             row(
                 "Clear download list",
                 "",
@@ -77,11 +80,6 @@ impl App {
         ) {
             return;
         }
-        // Byte progress is visible only here, after fetching.
-        self.redraw |= self
-            .saving
-            .as_ref()
-            .is_some_and(|job| job.visible && job.state.phase.load(Ordering::SeqCst) != FETCHING);
         let rows = self.download_rows();
         let Some(menu) = self.menu.as_mut() else {
             return;
@@ -108,24 +106,7 @@ impl App {
         let mut buffer = [0u8; 144];
         let status = match &self.saving {
             Some(job) if !job.visible => "Finishing an earlier download",
-            Some(job) if job.state.phase.load(Ordering::SeqCst) == FETCHING => {
-                "Fetching from server"
-            }
-            Some(job) => {
-                let written = job.state.written.load(Ordering::Acquire);
-                let total = job.state.total.load(Ordering::Acquire);
-                if written == usize::MAX {
-                    "Preparing file"
-                } else if written == total {
-                    "Syncing file"
-                } else {
-                    td_alloc::format_into(
-                        &mut buffer,
-                        format_args!("Writing {written} of {total} bytes"),
-                    )
-                    .unwrap_or("Writing file")
-                }
-            }
+            Some(job) => job.state.detail(&mut buffer),
             None if self.downloads.entries().next().is_none() => "No downloads",
             None => "Recent downloads",
         };

@@ -29,13 +29,14 @@ fn only_saves_publish_an_unnamed_synced_file() {
     let file = include_str!("../src/save.rs");
     let mut body = file.split_once("fn store_with(").unwrap().1;
     for required in [
-        "store_with_sync(admission, directory, name, write, File::sync_all)",
+        "store_with_sync(admission, directory, name, write, File::sync_all, publish)",
         "let fd = directory.as_raw_fd();",
         "let mut file = OpenOptions::new()",
         ".mode(MODE)",
         ".custom_flags(O_TMPFILE)",
-        "write(&mut file).map_err(Refusal::Write)?;",
+        "write(&mut file)?;",
         "sync(&file).map_err(Refusal::Write)?;",
+        "if !publish() {",
         "td_fs::publish_unnamed(&file, directory, candidate.as_ref())",
         "unsynced: directory.sync_all().err()",
     ] {

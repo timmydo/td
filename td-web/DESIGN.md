@@ -482,8 +482,9 @@ by who chose them:
   from so a rebound name carries none of it elsewhere
   (td-js/DESIGN.md, "Fetch", "Navigation and windows").
 
-**Bounds.** A body is taken up to `MAX_DOCUMENT` (16 MiB), a picture's
-too; a larger body is refused by the service and shown as an error. A
+**Bounds.** A navigation takes a body up to `MAX_DOCUMENT` (16 MiB),
+including pictures. A larger body is refused by the service and shown
+as an error. A direct download by Save link can stream 64 MiB (§5). A
 picture is shown within td-ui's bounds (8192 pixels an axis, 16 Mi
 pixels): a larger JPEG, or a larger PNG that is not interlaced, is
 decoded at the largest of td-jpeg's scales that fits (td-picture/
@@ -528,9 +529,9 @@ A check td-adblock cannot decide
 within its bounds (td-adblock/DESIGN.md, "A check") lets the request
 go: a check past its bound errs toward allowing. A URL of 4,000 bytes
 written of the pinned lists' commonest words is
-decided within them, which td-adblock's test holds. A save fetches the
-page shown unchecked, a page blocking let through or was turned off
-for. The status row counts what the page shown had blocked,
+decided within them, which td-adblock's test holds. Saving the current
+page fetches it unchecked, since blocking admitted it or was disabled.
+Save link applies the navigation rules to the target and every redirect. The status row counts what the page shown had blocked,
 its navigation's hops and its subresources: `N requests blocked;
 Ctrl+Shift+B lets the site's through`.
 
@@ -611,31 +612,40 @@ is text or binary"), text:
   that rule, and `Ctrl+S` saves it.
 
 **Saving.** `Ctrl+S` saves the document shown into the human's
-Downloads; nothing else td-web does writes a file. It saves the body as
-the fetch service hands it, its content coding undone (§4), at most
-`MAX_DOCUMENT` as every body is: a larger reply is refused by the
-service for saving as for showing (§11). A reply td-web does not show,
-answered `2xx`, keeps its body in its document for this, shared: each
-save takes a handle of it, as td-pdf-view's writer does (below), and
-the body stays kept, going with the last handle, so it is never fetched
-again for a save or the viewer, a POST's answer above all; only a
-reload fetches it again. A page, text or a picture, whose body decoding
-consumes (§3), is fetched again as a reload fetches it, a navigation
-(§4), and saved when that answer is `2xx`. Only what a
-server answered with success is saved; a page that could not be fetched
-and td-web's own pages are not. The save runs on a worker's thread of its
-own, counted in `MAX_WORKERS` (§8), one at a time; the status row says
-`saving in Downloads` while it runs and then what it saved, `saved N
-bytes of HOST/PATH in Downloads as NAME`, its URL without the scheme and
-cut to 60 characters so a save that ends during a navigation is not
-read as the new page's, or why not.
+Downloads. Save link in the page menu saves the target without
+navigating to it. Both require the writable grant before any save
+fetch starts. A successful reply that td-web does not show keeps its
+body shared between the document, a save and the PDF viewer until the
+last handle goes. Neither saving it nor opening it in the viewer makes
+a second request, even for a POST. Only reloading fetches it again. A page, text or a picture, whose body decoding
+consumes (§3), is fetched again by GET, retaining a public-only
+network restriction on the URL. Save link also uses GET, asking for
+public addresses when a page supplied a different host. A redirect
+to another host makes that and all later hops public-only (§4).
+Saving a page's source retains the page's public-only restriction.
+A download requires a successful (`2xx`) reply and refuses partial
+content (`206`), since saves never request a range. A failed navigation
+and td-web's own pages cannot be saved with `Ctrl+S`.
+
+Download GETs request identity encoding through the fetch service's
+stream protocol, with no service redirects. The service refuses other
+content codings on that path. Each body is bounded at `MAX_DOWNLOAD`
+(64 MiB). One 30-minute client deadline covers all hops. Downloads and script GETs
+share the four connector slots (§3). A save runs
+on its own worker, counted in `MAX_WORKERS` (§8), one active save at
+a time. The worker writes each frame from a reusable 64 KiB buffer
+to the unnamed file. It requires the final end marker and checks
+the byte count against a numeric Content-Length when present.
+
+The status row says `saving in Downloads`, then shows bytes downloaded
+as they are written and finally `saved N bytes of HOST/PATH in Downloads
+as NAME` or the reason it failed. The URL omits the scheme and is cut
+to 60 characters to identify the save even after a navigation.
 
 **Downloads.** `Ctrl+J` and the browser menu show the active save and
-the eight most recent results, newest first, as space allows. A fetch
-has no known size until the service replies. During writing the worker
-publishes accepted bytes after each 64 KiB chunk and reports the sync
-phase separately. Cancel targets only this save, using the same transition
-out of fetching as Escape. A write already started finishes normally.
+the eight most recent results, newest first, as space allows. The panel
+shows downloaded or written bytes, the expected total when known, and
+the file sync and publication phases. Cancel targets this save alone.
 
 The window stores at most 192 bytes of each result in memory. Clearing
 the list leaves the files alone. Changing privacy mode discards the list
@@ -648,17 +658,19 @@ across collisions. A refused reservation before file creation leaves the
 directory untouched. If the detailed completion message cannot grow after
 a write, the status row still reports the save and any directory sync failure.
 
-A save fetching its body is stopped by `Escape` on the page when no
-navigation is in flight (§8): it is let go at once, so a server that
-stalls holds no later save back, and writes nothing, its worker keeping
-its slot until its fetch returns. A save writing its file, which a kept
-body does from the start, is not stopped, and `Escape` then clears as
-it would with no save out; a save that has answered but not yet been
-shown is shown first, so a failure reads as itself, not as stopped.
-Closing the window (`Ctrl+Q`, `Ctrl+W` on its last tab, the compositor's close)
-likewise drops a save still fetching and waits for one writing: for the
-write and both syncs, with no time bound, so a host Downloads on a
-network filesystem that stalls holds the close.
+Cancel or `Escape` on the page (§8) can stop a save while it fetches,
+writes or syncs. A stopped save leaves the window at once. Its worker
+keeps its slot until it exits, checking for cancellation between chunks
+and during socket waits. The file has no name. After the final file
+sync an atomic transition allows either cancellation or publication
+to succeed. Once publication starts it runs to completion. A save
+that has already answered reports its result first.
+
+Closing the window (`Ctrl+Q`, `Ctrl+W` on its last tab, the compositor's
+close) drops a save still fetching, including one streaming to disk.
+It waits for a held body's write, and for any final sync and publication
+already in progress, with no time bound. A network filesystem that
+stalls can hold the close.
 
 Downloads is `$HOME/Downloads`; a `HOME` that is unset, empty or not
 absolute is none. In td-web's jail `HOME` is td-jail's application
@@ -1036,14 +1048,16 @@ is stopped, or overtaken, it asks no more hops and keeps no answer's
 cookies. A request sends `Strict` cookies when the person chose it or
 the target's own site led to it, a site being a scheme and a host, as
 HTML's same site is: an address typed, or given on the command line
-or the control seam (§8), a reload, a history step and a save are the
+or the control seam (§8), a reload, a history step and `Ctrl+S` are the
 person's choice, and a link or picture followed from a page of the target's site, and the page's own
 site's subresources, are that site's. A
 link from another site's page or from td-web's own, a link another
 program hands td-web through the portal (§7), which may be a mail's or
 an untrusted application's, a redirect hop to another site than the
 hop before it, and any hop after that one, send `Lax` and `None` ones
-but no `Strict`. A form's POST so led, its first hop or one a `307` or
+but no `Strict`. Save link sends the same cookies as following the link.
+Streaming downloads handle cookies on receipt of each response head.
+A form's POST so led, its first hop or one a `307` or
 `308` sends again, sends the `None` ones alone (`Context::CrossSitePost`):
 no `Lax` or unstated cookie rides another site's request to change this
 one's state; the GET a `303`, `301` or `302` makes of it is a
@@ -1502,10 +1516,10 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Shift+Left`, `Shift+Right` (page) | move the selection's end a character; with `Ctrl`, to the word before's start or the word after's end |
 | `Shift+Up`, `Shift+Down` (page) | move it to its paragraph's start or end, from there the paragraph before's start or the one after's end |
 | `Ctrl+A` (page) | select the page |
-| `Escape` (page) | let a choice of files out go ("Form controls"), else stop loading, else the page's pictures still to come (§10, "Subresources"), else a save still fetching (§5), else clear the focused link, find's marks and the selection |
+| `Escape` (page) | let a choice of files out go ("Form controls"), else stop loading, else the page's pictures still to come (§10, "Subresources"), else a save before publication (§5), else clear the focused link, find's marks and the selection |
 | `Ctrl+C` | copy the address, find or encoding row's selection while it has focus, else the page's selection, else the focused link's URL, else the page's |
 | `Ctrl+S` | save the document into Downloads (§5, "Saving") |
-| `Ctrl+J` | view downloads and cancel a pending fetch |
+| `Ctrl+J` | view downloads and cancel a save before publication |
 | `Ctrl+I` | show site information, change scripts or blocking, clear storage or host cookies |
 | `Ctrl+,` | open Settings |
 | `Ctrl+O` | open a kept PDF in the td-pdf-view beside td-web (§5, "Opening a PDF") |
@@ -1620,8 +1634,9 @@ end the gesture. Gaining window focus after a press preserves it.
 
 **Page menu.** A right press on the page offers copying the page
 address or selected text, find, back, forward and reload. On an HTTP
-or HTTPS link it also offers copying the resolved link address and
-opening the link in a new tab, shown immediately or in the background.
+or HTTPS link it also offers copying the resolved link address,
+saving the target into Downloads (§5), and opening the link in a new
+tab, shown immediately or in the background.
 The window charges the saved link to its budget, checks the hit and
 destination again on activation and follows the same cookie rules as
 a middle click. A right press dismissing completion or another menu
@@ -2035,7 +2050,7 @@ relayout that keeps the page's tree, as the place at the top is.
   focused link go and `Tab` clears the selection, so `Ctrl+C` copies
   the one there is (the precedence in the table above). `Escape` on
   the page clears the selection with the focus and find's marks,
-  unless it stops a load or a save still fetching. A page arriving, by
+  unless it stops a load or a save before publication. A page arriving, by
   any navigation, reload or history step, starts with none, a press
   held over the page before it is dropped, and the history keeps no
   selection.
@@ -3277,7 +3292,8 @@ relayout does not fit beside it and lets the old layout go first.
   parsing and service setup, 1,280 KiB in all. Their buffers, queued
   writes and shared mailboxes stay in the 32 MiB script child of
   `PAGES`. No socket worker needs a cookie header or HTTP body slot;
-- the live GET connector group, capped at `SCRIPT_SLOTS` including
+- the live GET connector group shared by script requests and downloads,
+  capped at `SCRIPT_SLOTS` including
   late helpers. Allow four 256 KiB stacks and 64 KiB per helper
   for transport setup, 1,280 KiB in all;
 - the cookie jars, 4.4 MB: each its 2 MiB `TERM` and its headers' 96 KiB
@@ -6332,14 +6348,8 @@ order; each is its own design amendment when it starts:
   sprite sheets are used, its referenced elements written out with the
   drawing, bounded; links in a drawing; finding and selecting its
   text.
-- **Downloads past `MAX_DOCUMENT`.** The fetch service already streams
-  a reply in frames to a `stream` request, `public` ones included, so a
-  larger save needs no protocol: td-fetch-client's `get_stream` taking
-  `public`, a navigation whose reply td-web does not show handed to a
-  save before its body is whole, written as its frames come on the
-  save's worker, with progress in the status row and `Escape` or a key
-  of its own to stop it, the partial file then removed as a failed
-  write's is (§5).
+- **Large attachments during navigation.** Offer saving a navigated
+  attachment past `MAX_DOCUMENT` without requiring Save link first.
 - **More of saving**: a name and place
   chosen through td-portal's FileChooser, which today admits Firefox
   alone; saving the page as shown (its text) beside its source.

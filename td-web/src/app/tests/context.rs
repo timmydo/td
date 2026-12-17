@@ -48,6 +48,66 @@ fn choose(a: &mut App, row: usize) -> Board {
 }
 
 #[test]
+fn save_link_downloads_without_navigating_or_relaxing_network_reach() {
+    let temp = home();
+    let url = "https://other.test/export";
+    let table = Arc::new(
+        Table::default()
+            .page(
+                "https://example.org/index",
+                "text/html",
+                "<a href='https://other.test/export'>Download</a>",
+            )
+            .reply(
+                url,
+                302,
+                &[("location", "https://example.org/result")],
+                b"redirect",
+            )
+            .reply(
+                "https://example.org/result",
+                200,
+                &[("content-disposition", "attachment; filename=report.csv")],
+                b"abc",
+            ),
+    );
+    let mut a = app_over(table.clone());
+    a.cookies.keep(
+        &Url::parse(url).unwrap(),
+        &[("set-cookie".into(), "k=v; SameSite=Strict; Secure".into())],
+    );
+    a.home = Some(temp.to_path_buf());
+    typed(&mut a, "example.org/index");
+    let link = point(&a, 0, 1);
+    context(&mut a, link);
+    choose(&mut a, 3);
+    assert!(a.saving.is_some());
+    assert!(save_done(&mut a).contains("saved 3 bytes"));
+    assert_eq!(a.address.text(), "https://example.org/index");
+    assert!(a.back.is_empty());
+    assert_eq!(
+        std::fs::read(temp.join("Downloads/report.csv")).unwrap(),
+        b"abc"
+    );
+    assert_eq!(
+        table.reach(),
+        [
+            ("https://example.org/index".into(), false),
+            (url.into(), true),
+            ("https://example.org/result".into(), true)
+        ]
+    );
+    assert_eq!(table.sent()[1].1, "");
+    assert!(table
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(1)
+        .all(|(_, ask)| ask.limit == fetch::MAX_DOWNLOAD && ask.deadline.is_some()));
+}
+
+#[test]
 fn copying_uses_the_clicked_link_and_includes_fragments() {
     let mut a = app(Table::default().page(
         "https://example.org/index",

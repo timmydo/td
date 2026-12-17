@@ -516,7 +516,7 @@ impl App {
             Command::Downloads => self.open_downloads(),
             Command::Cancel => {
                 if !self.cancel_save() && self.saving.is_some() {
-                    self.message = Some(Cow::Borrowed("write already started"));
+                    self.message = Some(Cow::Borrowed("file publication already started"));
                 }
             }
             Command::ClearDownloads => {

@@ -168,7 +168,38 @@ fn serve(
             }
             if live {
                 head.push_str("stream\n\n");
-                if url == "https://example.org/stall" {
+                if url == "https://example.org/refused.bin" {
+                    let _ = writer.write_all(head.as_bytes());
+                    let _ = writer
+                        .write_all(b"chunk 3\nabcerror refused: response over 67108864 bytes\n");
+                    return;
+                }
+                if url == "https://example.org/cut.bin" {
+                    let _ = writer.write_all(head.as_bytes());
+                    let _ = writer.write_all(b"chunk 3\nabcend\n");
+                    return;
+                }
+                if url == "https://example.org/large.bin" {
+                    let _ = writer.write_all(head.as_bytes());
+                    for _ in 0..257 {
+                        if writer
+                            .write_all(b"chunk 65536\n")
+                            .and_then(|_| writer.write_all(&[42; 65536]))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let _ = writer.write_all(b"end\n");
+                    return;
+                }
+                if url == "https://example.org/pause.bin" {
+                    head.push_str("chunk 3\nabc");
+                }
+                if matches!(
+                    url.as_str(),
+                    "https://example.org/stall" | "https://example.org/pause.bin"
+                ) {
                     let _ = writer.write_all(head.as_bytes());
                     let _ = reader
                         .get_ref()
@@ -271,6 +302,7 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>,
         }
     };
     let mut live = false;
+    let mut wire_deadline = false;
     let mut method = String::new();
     let mut cap = 0;
     let (mut url, mut get, mut body, mut sent) = (None, false, 0usize, Vec::new());
@@ -298,7 +330,10 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>,
             "redirects" => direct = value == "0",
             "public" => public = true,
             "stream" => live = true,
-            "deadline" => deadline = matches!(value.parse::<u64>(), Ok(1..=30000)),
+            "deadline" => {
+                wire_deadline = true;
+                deadline = matches!(value.parse::<u64>(), Ok(1..=30000));
+            }
             other => return Err(format!("head key {other:?}")),
         }
     }
@@ -307,7 +342,17 @@ fn request_of(reader: &mut impl BufRead) -> Result<(String, String, Vec<String>,
         .read_exact(&mut rest)
         .map_err(|error| format!("body: {error}"))?;
     let url = url.ok_or("no url")?;
-    if live && !(get && public && direct && deadline && cap == 4194304 && body == 0) {
+    let download = matches!(
+        url.as_str(),
+        "https://example.org/large.bin"
+            | "https://example.org/pause.bin"
+            | "https://example.org/cut.bin"
+            | "https://example.org/refused.bin"
+    );
+    if download && !(live && get && direct && !wire_deadline && cap == 67108864 && body == 0) {
+        return Err("unexpected save request".into());
+    }
+    if live && !download && !(get && public && direct && deadline && cap == 4194304 && body == 0) {
         return Err("unexpected live request".into());
     }
     if !live

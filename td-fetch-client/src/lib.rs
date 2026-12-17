@@ -373,7 +373,29 @@ pub fn request_public_within(
     settle(receive(&mut reader, limit, storage), written)
 }
 
-/// A public GET's live body. Drop to close the broker connection and
+/// A service or framing failure, or the I/O error reading frame data.
+#[derive(Debug)]
+pub enum PullError {
+    Service(Error),
+    Read(std::io::Error),
+}
+
+impl From<Error> for PullError {
+    fn from(error: Error) -> Self {
+        Self::Service(error)
+    }
+}
+
+impl std::fmt::Display for PullError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Service(error) => error.fmt(f),
+            Self::Read(error) => write!(f, "download: {error}"),
+        }
+    }
+}
+
+/// A GET's live body. Drop to close the broker connection and
 /// interrupt the origin, including between pulls.
 pub struct Download {
     reader: BufReader<UnixStream>,
@@ -456,7 +478,11 @@ impl Download {
 
     /// Wait for at most one frame, filling caller scratch (FRAME_CAPACITY
     /// bytes suffice). Zero is end of stream. Errors are terminal.
-    pub fn pull(&mut self, scratch: &mut [u8], stop: &dyn Fn() -> bool) -> Result<usize, Error> {
+    pub fn pull(
+        &mut self,
+        scratch: &mut [u8],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize, PullError> {
         let mut checked = Checked {
             reader: &mut self.reader,
             watch: Watch {
@@ -470,9 +496,7 @@ impl Download {
         let bytes = scratch
             .get_mut(..count)
             .ok_or_else(|| Error::Io(String::new()))?;
-        checked
-            .read_exact(bytes)
-            .map_err(|_| Error::Io(String::new()))?;
+        checked.read_exact(bytes).map_err(PullError::Read)?;
         self.frames.done = false;
         Ok(count)
     }
@@ -483,7 +507,7 @@ impl Download {
         &mut self,
         scratch: &mut [u8],
         stop: &dyn Fn() -> bool,
-    ) -> Result<usize, Error> {
+    ) -> Result<usize, PullError> {
         let limit = scratch.len().min(MAX_CHUNK);
         let mut used = self.pull(scratch, stop)?;
         while used > 0 && used < limit {
@@ -524,21 +548,34 @@ impl Download {
     }
 }
 
-/// One public HTTPS GET, with redirects disabled. Only the response
+/// A script GET requires public HTTPS and forwards the remaining time
+/// to the service. Downloads have the service's normal stream deadline.
+#[derive(Clone, Copy)]
+pub enum StreamRequest {
+    Script { limit: u64 },
+    Download { limit: u64, public: bool },
+}
+
+/// One GET, with redirects disabled. Only the response
 /// head goes into caller staging. Pull the body using the same deadline.
 /// The caller connects the broker socket by the absolute deadline supplied
 /// to the connector. A late socket is closed without a write.
-pub fn stream_public_within(
+pub fn stream_within(
+    request: StreamRequest,
     url: &str,
     headers: &[(&str, &str)],
-    limit: u64,
     deadline: Instant,
     storage: &mut impl ReplySink,
     stop: &dyn Fn() -> bool,
     connect: &dyn Fn(&std::path::Path, Instant) -> std::io::Result<UnixStream>,
 ) -> Result<(u16, Download), Error> {
     let wait = deadline.saturating_duration_since(Instant::now());
-    if wait.is_zero() || stop() || !script_https(url) {
+    let (limit, public, wire_deadline) = match request {
+        StreamRequest::Script { limit } if script_https(url) => (limit, true, Some(wait)),
+        StreamRequest::Script { .. } => return Err(Error::Malformed(String::new())),
+        StreamRequest::Download { limit, public } => (limit, public, None),
+    };
+    if wait.is_zero() || stop() {
         return Err(Error::Malformed(String::new()));
     }
     let watch = Watch { stop, deadline };
@@ -563,8 +600,8 @@ pub fn stream_public_within(
             redirects: Some(0),
             connect: Some(&open),
             stream: true,
-            public: true,
-            deadline: Some(wait),
+            public,
+            deadline: wire_deadline,
         },
     )?;
     if written.as_ref().is_err_and(|e| {
@@ -911,7 +948,8 @@ fn send(
         .set_read_timeout(Some(timeout))
         .and_then(|()| socket.set_write_timeout(Some(timeout)))
         .map_err(|e| Error::Io(e.to_string()))?;
-    scope.deadline = deadline;
+    // A local watch only shortens an existing wire deadline.
+    scope.deadline = scope.deadline.and(deadline);
     let request = protocol::Request {
         method,
         url,
@@ -1403,8 +1441,25 @@ mod tests {
             std::thread::sleep(Duration::from_millis(60));
             let _ = server.write_all(b"b");
         });
-        assert!(d.pull(&mut [0; 2], &|| false).is_err());
+        let why = d.pull(&mut [0; 2], &|| false).unwrap_err();
+        assert!(why.to_string().contains("timed out"), "{why}");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn frame_data_preserves_the_read_error() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let mut d = Download {
+            reader: BufReader::new(client),
+            frames: Frames::new(2),
+            deadline: Instant::now() + Duration::from_secs(2),
+        };
+        server.write_all(b"chunk 2\na").unwrap();
+        drop(server);
+        assert!(matches!(
+            d.pull_available(&mut [0;2], &|| false),
+            Err(PullError::Read(why)) if why.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
     }
 
     #[test]

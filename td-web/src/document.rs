@@ -460,7 +460,7 @@ impl Document {
                 });
                 // Only what the server answered with success is offered
                 // for saving, and kept for it.
-                let held = ((200..300).contains(&status)
+                let held = (crate::save::complete(status)
                     && (delivery.attachment || !body.is_empty()))
                 .then_some(body);
                 // A PDF, by its declared type, the name it would be saved
