@@ -1,0 +1,369 @@
+//! Agent transport. A trusted caller owns HTTPS and credentials. The CLI
+//! emits one request at a time, and never follows a link from a response.
+use super::parse;
+use crate::profile::provider::{self, Resource, Step, Storage, PROVISION, PUBLISH};
+use crate::profile::{Profile, Result};
+use std::io::{BufRead, Write};
+use std::net::Ipv4Addr;
+use td_json::arena::{Token, Value};
+
+const IO: &str = "transport failed, inspect state before retry";
+const CONFLICT: &str = "resource mismatch, refusing to modify";
+const WAIT: &str = "operation pending, inspect state before retry";
+
+struct Session<'a, R, W> {
+    profile: &'a Profile<'a>,
+    in_use: bool,
+    input: R,
+    output: W,
+    address: Option<Ipv4Addr>,
+    disk: Option<u64>,
+    used_disk: bool,
+    snapshot: Option<u64>,
+    image: Option<u64>,
+}
+
+struct Reply {
+    bytes: [u8; 65536],
+    tokens: [Token; 4096],
+}
+
+impl Reply {
+    fn read(&mut self, input: &mut impl BufRead) -> Result<Value<'_>> {
+        let mut len = 0;
+        loop {
+            let mut byte = [0];
+            input.read_exact(&mut byte).map_err(|_| IO)?;
+            let [b] = byte;
+            if b == b'\n' {
+                break;
+            }
+            *self.bytes.get_mut(len).ok_or("reply too large")? = b;
+            len += 1;
+        }
+        parse(self.bytes.get_mut(..len).ok_or(IO)?, &mut self.tokens)
+    }
+}
+
+fn field<'a>(v: Value<'a>, key: &str) -> Result<&'a str> {
+    v.get(key)
+        .and_then(|v| v.as_str())
+        .ok_or("missing reply field")
+}
+
+fn id(v: Value<'_>, key: &str) -> Result<u64> {
+    field(v, key)?
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n != 0)
+        .ok_or("invalid resource ID")
+}
+
+fn used_disk(v: Value<'_>) -> bool {
+    v.get("lastAttachTimestamp").is_some()
+        || v.get("lastDetachTimestamp").is_some()
+        || v.get("users")
+            .is_some_and(|a| a.as_array().map(|a| a.len()) != Some(0))
+}
+
+fn observed<'a>(step: Step<'_>, reply: Value<'a>) -> Result<Option<Value<'a>>> {
+    let code = reply.get("status").and_then(|s| s.as_number());
+    if !step.dns() && code == Some("404") {
+        return Ok(None);
+    }
+    if code != Some("200") {
+        return Err("provider lookup failed");
+    }
+    let obj = reply.get("body").ok_or(IO)?;
+    if !step.dns() {
+        return Ok(Some(obj));
+    }
+    if obj.get("success").and_then(|v| v.as_bool()) != Some(true) {
+        return Err("DNS lookup failed");
+    }
+    let mut records = obj.get("result").and_then(|v| v.as_array()).ok_or(IO)?;
+    let total = obj
+        .get("result_info")
+        .and_then(|v| v.get("total_count"))
+        .and_then(|v| v.as_number());
+    match (total, records.len()) {
+        (Some("0"), 0) => Ok(None),
+        (Some("1"), 1) => Ok(records.next()),
+        _ => Err("ambiguous or incomplete DNS records"),
+    }
+}
+
+impl<R: BufRead, W: Write> Session<'_, R, W> {
+    fn get<'b>(&mut self, buf: &'b mut Reply, kind: &str, url: &str) -> Result<Value<'b>> {
+        writeln!(
+            self.output,
+            r#"{{"type":"request","method":"GET","kind":"{kind}","url":"{url}"}}"#
+        )
+        .and_then(|()| self.output.flush())
+        .map_err(|_| IO)?;
+        buf.read(&mut self.input)
+    }
+
+    fn create(&mut self, buf: &mut Reply, step: Step<'_>, r: &Resource<'_>) -> Result<()> {
+        writeln!(
+            self.output,
+            r#"{{"type":"request","method":"POST","kind":"{}","url":"{}","body":{}}}"#,
+            r.kind, r.create, r.body
+        )
+        .and_then(|()| self.output.flush())
+        .map_err(|_| IO)?;
+        let reply = buf.read(&mut self.input)?;
+        if !matches!(
+            reply.get("status").and_then(|s| s.as_number()),
+            Some("200" | "201")
+        ) {
+            return Err("creation unconfirmed, inspect state before retry");
+        }
+        let body = reply.get("body").ok_or(IO)?;
+        if step.dns() {
+            if body.get("success").and_then(|s| s.as_bool()) != Some(true) {
+                return Err("DNS creation unconfirmed");
+            }
+        } else {
+            if body.get("error").is_some() {
+                return Err("cloud operation failed");
+            }
+            if field(body, "status")? != "DONE" {
+                return Err(WAIT);
+            }
+        }
+        Ok(())
+    }
+
+    fn verify(&mut self, step: Step<'_>, r: &Resource<'_>, v: Value<'_>) -> Result<()> {
+        let mut bytes = [0; 2048];
+        let body = bytes.get_mut(..r.body.len()).ok_or(IO)?;
+        body.copy_from_slice(r.body.as_bytes());
+        if !provider::matches(parse(body, &mut [Token::EMPTY; 256])?, v) {
+            return Err(CONFLICT);
+        }
+        match step {
+            Step::Subnet if field(v, "state")? != "READY" => return Err(WAIT),
+            Step::Address => {
+                let users = v.get("users").and_then(|a| a.as_array());
+                self.in_use = match field(v, "status")? {
+                    "RESERVED"
+                        if v.get("users").is_none() || users.is_some_and(|a| a.len() == 0) =>
+                    {
+                        false
+                    }
+                    "IN_USE" => {
+                        let mut a = users.ok_or(CONFLICT)?;
+                        let url = a.next().and_then(|v| v.as_str()).ok_or(CONFLICT)?;
+                        let mut tmp = Storage::EMPTY;
+                        let expected = Step::Instance.resource(self.profile, None, &mut tmp)?.read;
+                        if a.len() != 0
+                            || !(url == expected
+                                || url.strip_prefix("https://www.googleapis.com/").is_some_and(
+                                    |suffix| {
+                                        Some(suffix)
+                                            == expected
+                                                .strip_prefix("https://compute.googleapis.com/")
+                                    },
+                                ))
+                        {
+                            return Err(CONFLICT);
+                        }
+                        true
+                    }
+                    "RESERVING" => return Err(WAIT),
+                    _ => return Err(CONFLICT),
+                };
+                let ip = field(v, "address")?
+                    .parse()
+                    .map_err(|_| "invalid static address")?;
+                self.address = Some(ip);
+            }
+            Step::Image | Step::Disk | Step::Snapshot(_) | Step::RecoveryDisk(_) => {
+                if field(v, "status")? != "READY" {
+                    return Err(WAIT);
+                }
+                match step {
+                    Step::Image => {
+                        if id(v, "diskSizeGb")? != u64::from(self.profile.disk_gib()) {
+                            return Err("image and requested disk sizes differ");
+                        }
+                        self.image = Some(id(v, "id")?);
+                    }
+                    Step::Disk => {
+                        if self.image.is_some() && self.image != Some(id(v, "sourceImageId")?) {
+                            return Err(CONFLICT);
+                        }
+                        self.disk = Some(id(v, "id")?);
+                        self.used_disk = used_disk(v);
+                    }
+                    Step::Snapshot(_) => {
+                        if self.disk.is_some() && self.disk != Some(id(v, "sourceDiskId")?) {
+                            return Err(CONFLICT);
+                        }
+                        self.snapshot = Some(id(v, "id")?);
+                    }
+                    Step::RecoveryDisk(_) => {
+                        if self.snapshot != Some(id(v, "sourceSnapshotId")?) || used_disk(v) {
+                            return Err(CONFLICT);
+                        }
+                    }
+                    _ => return Err(CONFLICT),
+                }
+            }
+            Step::Ssh | Step::Web => {
+                if v.get("disabled")
+                    .is_some_and(|x| x.as_bool() != Some(false))
+                    || ["sourceTags", "sourceServiceAccounts", "denied"]
+                        .iter()
+                        .any(|k| v.get(k).is_some())
+                {
+                    return Err(CONFLICT);
+                }
+            }
+            Step::Instance if field(v, "status")? != "RUNNING" => {
+                return Err("instance not running")
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn inspect(&mut self, buf: &mut Reply, step: Step<'_>, r: &Resource<'_>) -> Result<bool> {
+        if let Some(obj) = observed(step, self.get(buf, r.kind, r.read)?)? {
+            self.verify(step, r, obj)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn ensure(
+        &mut self,
+        buf: &mut Reply,
+        p: &Profile<'_>,
+        step: Step<'_>,
+        create: bool,
+    ) -> Result<()> {
+        if (step.dns() || step == Step::Instance) && self.address.is_none() {
+            return Err("no address");
+        }
+        let mut storage = Storage::EMPTY;
+        let r = step.resource(p, self.address, &mut storage)?;
+        if self.inspect(buf, step, &r)? {
+            return Ok(());
+        }
+        if !create {
+            return Err("required resource missing");
+        }
+        if step == Step::Instance && (self.used_disk || self.in_use) {
+            return Err("refusing to boot a previously attached disk");
+        }
+        self.create(buf, step, &r)?;
+        let obj = observed(step, self.get(buf, r.kind, r.read)?)?.ok_or("creation not visible")?;
+        self.verify(step, &r, obj)
+    }
+
+    fn zone(&mut self, buf: &mut Reply, p: &Profile<'_>) -> Result<()> {
+        let mut path = [0; 128];
+        let url = td_alloc::format_into(
+            &mut path,
+            format_args!("https://api.cloudflare.com/client/v4/zones/{}", p.zone_id()),
+        )
+        .map_err(|_| IO)?;
+        let reply = self.get(buf, "zone", url)?;
+        let body = reply.get("body").ok_or(IO)?;
+        let zone = body.get("result").ok_or(IO)?;
+        if reply.get("status").and_then(|s| s.as_number()) != Some("200")
+            || body.get("success").and_then(|s| s.as_bool()) != Some(true)
+            || field(zone, "id")? != p.zone_id()
+            || field(zone, "name")? != p.domain()
+            || field(zone, "status")? != "active"
+        {
+            return Err("wrong or inactive Cloudflare zone");
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn run(
+    p: &Profile<'_>,
+    args: &[&str],
+    input: impl BufRead,
+    output: &mut impl Write,
+) -> Result<()> {
+    let mut session = Session {
+        profile: p,
+        in_use: false,
+        input,
+        output,
+        address: None,
+        disk: None,
+        used_disk: false,
+        snapshot: None,
+        image: None,
+    };
+    let buf = &mut Reply {
+        bytes: [0; 65536],
+        tokens: [Token::EMPTY; 4096],
+    };
+    match args {
+        ["status"] | ["provision"] | ["publish", _] => {
+            // A surviving web rule means the machine could have been published.
+            // Reconciliation must never resurrect a fenced writer.
+            let mut storage = Storage::EMPTY;
+            let create = args == ["provision"]
+                && !session.inspect(buf, Step::Web, &Step::Web.resource(p, None, &mut storage)?)?;
+            for &step in PROVISION {
+                session.ensure(buf, p, step, create)?;
+            }
+            if !session.in_use {
+                let reserved = session.address;
+                session.ensure(buf, p, Step::Address, false)?;
+                if !session.in_use || session.address != reserved {
+                    return Err("address binding not confirmed");
+                }
+            }
+            let address = session.address.ok_or("address missing")?;
+            if let ["publish", expected] = args {
+                if expected.parse::<Ipv4Addr>().ok() != Some(address) {
+                    return Err("address changed");
+                }
+                session.zone(buf, p)?;
+                // Check both names before opening the firewall, then read again before each insert.
+                for step in [Step::Public, Step::Review] {
+                    let mut storage = Storage::EMPTY;
+                    session.inspect(buf, step, &step.resource(p, Some(address), &mut storage)?)?;
+                }
+                for &step in PUBLISH {
+                    session.ensure(buf, p, step, true)?;
+                }
+            }
+            writeln!(
+                session.output,
+                r#"{{"type":"verified","machine":"{}","address":"{address}","dns_verified":{}}}"#,
+                p.name(),
+                matches!(args, ["publish", _])
+            )
+            .map_err(|_| IO)
+        }
+        ["snapshot", tag] | ["recover", tag] => {
+            let recover = matches!(args, ["recover", _]);
+            let snapshot = Step::Snapshot(tag);
+            let mut tmp = Storage::EMPTY;
+            snapshot.resource(p, None, &mut tmp)?;
+            if !recover {
+                session.ensure(buf, p, Step::Disk, false)?;
+            }
+            session.ensure(buf, p, snapshot, !recover)?;
+            if recover {
+                session.ensure(buf, p, Step::RecoveryDisk(tag), true)?;
+            }
+            writeln!(
+                session.output,
+                r#"{{"type":"verified","backup":"{tag}","recovery_disk":{recover}}}"#
+            )
+            .map_err(|_| IO)
+        }
+        _ => Err("invalid exchange, see --help"),
+    }
+}

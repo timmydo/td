@@ -1,0 +1,28 @@
+[package]
+name = "td-infra"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Plan and rehearse td forge infrastructure"
+
+[workspace]
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-fs = { path = "../td-fs" }
+td-json = { path = "../td-json" }
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

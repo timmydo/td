@@ -1,0 +1,135 @@
+use crate::profile::provider::{Storage, PROVISION, PUBLISH};
+use crate::profile::{Profile, Result};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::process::{Command, ExitCode, Stdio};
+use td_json::arena::{self, ParseLimits, Token, Value};
+
+mod exchange;
+mod profile;
+
+const USAGE: &str = "td-infra plan PROFILE
+td-infra exchange PROFILE status|provision|publish IP|snapshot TAG|recover TAG
+td-infra rehearse-vm ABSOLUTE_TD_CHECKOUT
+All cloud operations use JSON lines. No credentials or network access.
+See td-infra/DESIGN.md for the transport and readiness contract.";
+
+fn parse<'a>(bytes: &'a mut [u8], tokens: &'a mut [Token]) -> Result<Value<'a>> {
+    let limits = ParseLimits {
+        max_depth: 32,
+        max_tokens: tokens.len(),
+        max_bytes: bytes.len(),
+    };
+    arena::parse(bytes, tokens, limits)
+        .map(|doc| doc.root())
+        .map_err(|_| "invalid or oversized JSON")
+}
+
+fn plan(p: &Profile<'_>, out: &mut impl Write) -> Result<()> {
+    let mut buf = Storage::EMPTY;
+    let (bucket, image) = (p.bucket(), p.image());
+    writeln!(out,r#"{{"type":"plan","version":1,"machine":"{}","requires":"gs://{bucket}/{image}.tar.gz","upload":"https://storage.googleapis.com/upload/storage/v1/b/{bucket}/o?uploadType=media&name={image}.tar.gz&ifGenerationMatch=0"}}"#,p.name()).map_err(|_|"output failed")?;
+    for (phase, steps) in [("provision", PROVISION), ("publish", PUBLISH)] {
+        for step in steps {
+            let r = step.resource(p, None, &mut buf)?;
+            writeln!(out,r#"{{"type":"resource","phase":"{phase}","kind":"{}","read":"{}","create":"{}","body":{}}}"#,r.kind,r.read,r.create,r.body).map_err(|_|"output failed")?;
+        }
+    }
+    Ok(())
+}
+
+fn rehearse(root: &Path, out: &mut impl Write) -> Result<()> {
+    if !root.is_absolute() {
+        return Err("expected absolute path to trusted td checkout");
+    }
+    let path = |buf, rel| {
+        td_alloc::format_into(buf, format_args!("{}/{rel}", root.display()))
+            .map_err(|_| "checkout path too long")
+    };
+    let mut builder = [0; 4096];
+    let mut runner = [0; 4096];
+    let mut vmm = [0; 4096];
+    let result = Command::new(path(&mut builder, "target/release/td-builder")?)
+        .args([
+            "build-with-budget",
+            path(&mut runner, "target/release/td-recipe-eval")?,
+            "native-boot-forge",
+            path(&mut vmm, "td-vmm/target/release/td-vmm")?,
+        ])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(io::stderr()))
+        .status()
+        .map_err(|_| "cannot launch trusted td-builder")?;
+    if !result.success() {
+        return Err("disposable VM check failed");
+    }
+    writeln!(
+        out,
+        r#"{{"type":"verified","fixture":"native-boot-forge"}}"#
+    )
+    .map_err(|_| "output failed")
+}
+
+fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
+    let (op, file, rest) = match args {
+        ["help"] | ["--help"] | [] => return writeln!(out, "{USAGE}").map_err(|_| "output failed"),
+        ["rehearse-vm", root] => return rehearse(Path::new(root), out),
+        [op @ ("plan" | "exchange"), file, rest @ ..] => (*op, *file, rest),
+        _ => return Err("invalid command, see --help"),
+    };
+    let mut raw = [0; 4097];
+    let mut tokens = [Token::EMPTY; 64];
+    let (mut reader, meta) = td_fs::open_real_file(Path::new(file), "profile")
+        .map_err(|_| "cannot open regular profile file")?;
+    let len = usize::try_from(meta.len()).map_err(|_| "invalid profile length")?;
+    if len > 4096 {
+        return Err("profile exceeds 4096 bytes");
+    }
+    let bytes = raw.get_mut(..len).ok_or("profile length")?;
+    reader
+        .read_exact(bytes)
+        .map_err(|_| "cannot read profile")?;
+    if reader.read(&mut [0]).ok() != Some(0) {
+        return Err("profile changed while reading");
+    }
+    let p = Profile::parse(parse(bytes, &mut tokens)?)?;
+    match (op, rest) {
+        ("plan", []) => plan(&p, out),
+        ("exchange", _) => exchange::run(&p, rest, io::stdin().lock(), out),
+        _ => Err("invalid arguments, see --help"),
+    }
+}
+
+fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    let mut words = [const { None }; 10];
+    for word in &mut words {
+        *word = args.next();
+    }
+    let mut argv = [""; 10];
+    let mut len = 0;
+    for (dst, word) in argv.iter_mut().zip(words.iter().flatten()) {
+        let Some(value) = word.to_str() else {
+            eprintln!("expected UTF-8 arguments");
+            return ExitCode::FAILURE;
+        };
+        *dst = value;
+        len += 1;
+    }
+    let mut out = io::stdout().lock();
+    let result = if args.next().is_some() {
+        Err("too many arguments")
+    } else {
+        argv.get(..len)
+            .ok_or("invalid arguments")
+            .and_then(|a| run(a, &mut out))
+    };
+    match result.and_then(|()| out.flush().map_err(|_| "output failed")) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("td-infra: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

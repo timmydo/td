@@ -1,0 +1,14 @@
+{
+  "project": "td-example",
+  "zone": "us-central1-a",
+  "name": "forge",
+  "machine": "e2-standard-2",
+  "image": "td-forge-001",
+  "bucket": "td-example-private-images",
+  "disk_gib": 100,
+  "ssh_source": "192.0.2.42/32",
+  "domain": "tdlinux.org",
+  "public": "code.tdlinux.org",
+  "review": "review.tdlinux.org",
+  "cloudflare_zone": "00000000000000000000000000000000"
+}

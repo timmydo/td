@@ -1,0 +1,325 @@
+#![allow(clippy::panic, clippy::unwrap_used, clippy::indexing_slicing)]
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+use td_json::{json, parse, Json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_td-infra");
+const PROFILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/forge.example.json");
+
+#[test]
+fn plan_is_deterministic_and_has_no_live_address() {
+    let run = || Command::new(BIN).args(["plan", PROFILE]).output().unwrap();
+    let first = run();
+    assert!(first.status.success());
+    assert_eq!(first.stdout, run().stdout);
+    let rows: Vec<_> = std::str::from_utf8(&first.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| parse(s).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 11);
+    assert!(rows[0]["upload"]
+        .as_str()
+        .unwrap()
+        .ends_with("ifGenerationMatch=0"));
+    assert_eq!(
+        rows[1]["body"]["rawDisk"]["source"].as_str(),
+        Some("https://storage.googleapis.com/td-example-private-images/td-forge-001.tar.gz")
+    );
+    assert_eq!(rows[2]["body"]["mtu"], json!(1500));
+    assert_eq!(rows[5]["body"]["sourceRanges"], json!(["192.0.2.42/32"]));
+    assert_eq!(rows[7]["body"]["disks"][0]["autoDelete"], json!(false));
+    assert_eq!(rows[7]["body"]["serviceAccounts"], json!([]));
+    assert_eq!(rows[8]["body"]["allowed"][0]["ports"], json!(["80", "443"]));
+    for row in &rows[9..] {
+        assert_eq!(row["body"]["content"], json!("$ADDRESS"));
+        assert_eq!(row["body"]["proxied"], json!(false));
+    }
+}
+
+#[test]
+fn strict_profile_refusals_emit_no_partial_plan() {
+    let dir = td_fs::TempDir::new("infra-invalid").unwrap();
+    let spec = dir.join("profile");
+    let original = std::fs::read_to_string(PROFILE).unwrap();
+    for (from, to) in [
+        ("review.tdlinux.org", "code.tdlinux.org"),
+        ("code.tdlinux.org", "code.nottdlinux.org"),
+        ("us-central1-a", "us-central1-az"),
+        ("192.0.2.42/32", "0.0.0.0/0"),
+        ("192.0.2.42/32", "192.0.2.42/24"),
+        ("td-example-private-images", "bad/bucket"),
+        ("100", "2.0"),
+        ("td-forge-001", "a\\\"b"),
+        ("{", "{\"name\":\"bad\","),
+        ("{", "{\"unexpected\":false,"),
+    ] {
+        std::fs::write(&spec, original.replace(from, to)).unwrap();
+        let out = Command::new(BIN).arg("plan").arg(&spec).output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{to}");
+    }
+}
+
+#[derive(Default)]
+struct Fake {
+    data: BTreeMap<String, Json>,
+    creates: Vec<String>,
+    lose_reply: Option<&'static str>,
+}
+
+impl Fake {
+    fn run(&mut self, args: &[&str], success: bool) {
+        let mut child = Command::new(BIN)
+            .args(["exchange", PROFILE])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut verified = false;
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            let request = parse(&line.unwrap()).unwrap();
+            assert!(!verified);
+            if request["type"] == json!("verified") {
+                verified = true;
+                continue;
+            }
+            assert_eq!(request["type"], json!("request"));
+            let kind = request["kind"].as_str().unwrap();
+            let url = request["url"].as_str().unwrap();
+            let cf = matches!(kind, "public" | "review" | "zone");
+            assert!(url.starts_with(if cf {
+                "https://api.cloudflare.com/client/v4/zones/00000000000000000000000000000000"
+            } else {
+                "https://compute.googleapis.com/compute/v1/projects/td-example/"
+            }));
+            let mut stop = false;
+            let reply = if request["method"] == json!("GET") {
+                if kind == "zone" {
+                    json!({"status":200,"body":{"success":true,"result":{"name":"tdlinux.org","status":"active","id":"00000000000000000000000000000000"}}})
+                } else if cf {
+                    assert!(url.ends_with(if kind == "public" {
+                        "?name.exact=code.tdlinux.org&per_page=5"
+                    } else {
+                        "?name.exact=review.tdlinux.org&per_page=5"
+                    }));
+                    let records: Vec<_> = self.data.get(kind).into_iter().cloned().collect();
+                    json!({"status":200,"body":{"success":true,"result_info":{"total_count":records.len()},"result":records}})
+                } else if let Some(row) = self.data.get(kind) {
+                    assert!(url.ends_with(row["name"].as_str().unwrap()));
+                    json!({"status":200,"body":row})
+                } else {
+                    json!({"status":404})
+                }
+            } else {
+                assert_eq!(request["method"], json!("POST"));
+                assert!(!self.data.contains_key(kind));
+                let mut body = request["body"].clone();
+                assert!(!body.to_string().contains("$ADDRESS"));
+                match kind {
+                    "image" => {
+                        body.insert("id", "11");
+                        body.insert("diskSizeGb", "100");
+                        body.insert("status", "READY");
+                    }
+                    "disk" => {
+                        body.insert("id", "12");
+                        body.insert("sourceImageId", "11");
+                        body.insert("status", "READY");
+                    }
+                    "snapshot" => {
+                        body.insert("id", "13");
+                        body.insert("sourceDiskId", "12");
+                        body.insert("status", "READY");
+                    }
+                    "recovery-disk" => {
+                        body.insert("id", "14");
+                        body.insert("sourceSnapshotId", "13");
+                        body.insert("status", "READY");
+                    }
+                    "address" => {
+                        body.insert("status", "RESERVED");
+                        body.insert("address", "198.51.100.45");
+                    }
+                    "subnet" => {
+                        body.insert("state", "READY");
+                        body.insert("network","https://www.googleapis.com/compute/v1/projects/td-example/global/networks/forge");
+                    }
+                    "instance" => {
+                        assert_eq!(
+                            body["networkInterfaces"][0]["accessConfigs"][0]["natIP"],
+                            json!("198.51.100.45")
+                        );
+                        let address = self.data.get_mut("address").unwrap();
+                        address.insert("status", "IN_USE");
+                        address.insert("users",json!(["https://www.googleapis.com/compute/v1/projects/td-example/zones/us-central1-a/instances/forge"]));
+                        body.remove("serviceAccounts");
+                        body.insert("status", "RUNNING");
+                    }
+                    "public" | "review" => {
+                        assert_eq!(body["content"], json!("198.51.100.45"));
+                    }
+                    "network" | "web" | "ssh" => {}
+                    other => panic!("{other}"),
+                }
+                self.data.insert(kind.into(), body);
+                self.creates.push(kind.into());
+                if self.lose_reply == Some(kind) {
+                    stop = true;
+                    self.lose_reply = None;
+                }
+                if cf {
+                    json!({"status":200,"body":{"success":true}})
+                } else {
+                    json!({"status":200,"body":{"status":"DONE"}})
+                }
+            };
+            if stop {
+                break;
+            }
+            writeln!(input, "{reply}").unwrap();
+        }
+        drop(input);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.success(),
+            success,
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(verified, success);
+    }
+}
+
+#[test]
+fn lost_replies_and_reruns_converge_without_duplicate_writes() {
+    let mut cloud = Fake::default();
+    cloud.run(&["status"], false);
+    let provision = ["provision"];
+    for step in ["image", "address", "instance"] {
+        cloud.lose_reply = Some(step);
+        cloud.run(&provision, false);
+    }
+    cloud.run(&provision, true);
+    cloud.run(&["status"], true);
+    cloud.run(&["publish", "198.51.100.46"], false);
+    assert_eq!(cloud.creates.len(), 7);
+    let publish = ["publish", "198.51.100.45"];
+    cloud.lose_reply = Some("public");
+    cloud.run(&publish, false);
+    cloud.run(&publish, true);
+    cloud.run(&publish, true);
+    assert_eq!(cloud.creates.len(), 10);
+    cloud
+        .data
+        .get_mut("public")
+        .unwrap()
+        .insert("proxied", true);
+    cloud.run(&publish, false);
+    cloud
+        .data
+        .get_mut("instance")
+        .unwrap()
+        .insert("serviceAccounts", json!([{"email":"unexpected"}]));
+    cloud.run(&provision, false);
+    assert_eq!(cloud.creates.len(), 10);
+}
+
+#[test]
+fn recovery_creates_only_a_detached_disk_and_checks_snapshot_identity() {
+    let mut cloud = Fake::default();
+    let backup = ["snapshot", "daily"];
+    let recover = ["recover", "daily"];
+    cloud.run(&recover, false);
+    cloud.run(&["snapshot", "../disk"], false);
+    assert!(cloud.creates.is_empty());
+    cloud.run(&["provision"], true);
+    cloud.run(&backup, true);
+    cloud.run(&backup, true);
+    cloud.data.get_mut("disk").unwrap().insert("id", "100");
+    cloud.run(&backup, false);
+    cloud.data.remove("disk");
+    cloud.lose_reply = Some("recovery-disk");
+    cloud.run(&recover, false);
+    cloud.run(&recover, true);
+    cloud.run(&recover, true);
+    for field in ["lastAttachTimestamp", "lastDetachTimestamp"] {
+        cloud
+            .data
+            .get_mut("recovery-disk")
+            .unwrap()
+            .insert(field, "2026-12-17T01:00:00Z");
+        cloud.run(&recover, false);
+        cloud.data.get_mut("recovery-disk").unwrap().remove(field);
+    }
+    cloud
+        .data
+        .get_mut("recovery-disk")
+        .unwrap()
+        .insert("users", json!(["active"]));
+    cloud.run(&recover, false);
+    assert_eq!(cloud.creates.len(), 9);
+}
+
+#[test]
+fn provisioning_never_restarts_a_fenced_publisher() {
+    let mut cloud = Fake::default();
+    cloud.run(&["provision"], true);
+    cloud.run(&["publish", "198.51.100.45"], true);
+    cloud.data.remove("instance");
+    let address = cloud.data.get_mut("address").unwrap();
+    address.insert("status", "RESERVED");
+    address.remove("users");
+    cloud.run(&["provision"], false);
+    cloud.data.remove("web");
+    cloud
+        .data
+        .get_mut("disk")
+        .unwrap()
+        .insert("lastAttachTimestamp", "2026-12-17T01:00:00Z");
+    cloud.run(&["provision"], false);
+    assert_eq!(cloud.creates.len(), 10);
+}
+
+#[test]
+fn size_and_pending_network_resources_block_publication() {
+    let mut cloud = Fake::default();
+    cloud.run(&["provision"], true);
+    for (kind,key,value) in [
+        ("image","diskSizeGb",json!("8")),
+        ("subnet","state",json!("DRAINING")),
+        ("address","status",json!("RESERVING")),
+        ("address","users",json!(["https://www.googleapis.com/compute/v1/projects/td-example/zones/us-central1-a/instances/other"])),
+    ]{
+        let before=cloud.data.get_mut(kind).unwrap().insert(key,value).unwrap();
+        cloud.run(&["publish","198.51.100.45"],false);
+        cloud.data.get_mut(kind).unwrap().insert(key,before);
+        assert_eq!(cloud.creates.len(),7);
+    }
+}
+
+#[test]
+fn router_name_limit() {
+    let dir = td_fs::TempDir::new("infra-domain").unwrap();
+    let spec = dir.join("profile");
+    for size in [243, 244] {
+        let mut p = parse(&std::fs::read_to_string(PROFILE).unwrap()).unwrap();
+        let base = format!(
+            "{}.{}.{}.tdlinux.org",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63)
+        );
+        p.insert(
+            "public",
+            format!("{}.{}", "x".repeat(size - base.len() - 1), base),
+        );
+        std::fs::write(&spec, p.to_string()).unwrap();
+        let out = Command::new(BIN).arg("plan").arg(&spec).output().unwrap();
+        assert_eq!(out.status.success(), size == 243);
+    }
+}
