@@ -19,6 +19,7 @@ td-inflate = { path = "../td-inflate" }
 
 [package.metadata.td-gate]
 clippy-all-targets = true
+trusted-test-root = "private"
 
 [lints.rust]
 unsafe_code = "forbid"

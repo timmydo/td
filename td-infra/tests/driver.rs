@@ -1,6 +1,6 @@
 //! Run this same test executable as a disposable td-net stand-in.
 #![allow(clippy::unwrap_used, clippy::panic)]
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, ExitCode};
 
 fn helper(args: &[String]) -> ExitCode {
@@ -31,8 +31,9 @@ fn helper(args: &[String]) -> ExitCode {
         assert_eq!(url,"https://storage.googleapis.com/upload/storage/v1/b/td-example-private-images/o?uploadType=media&name=forge-001.tar.gz&ifGenerationMatch=0");
         assert_eq!(std::fs::read(file).unwrap(), b"abc");
     }
-    let mode = Path::new(token).file_name().unwrap();
-    let checksum = match mode.to_str().unwrap() {
+    let contents = std::fs::read_to_string(token).unwrap();
+    let mode = contents.as_str();
+    let checksum = match mode {
         "corrupt" => r#","crc32c":"AAAAAA==""#,
         "absent" => "",
         "encoded" => r#","contentEncoding":"gzip","crc32c":"Nks/tw==""#,
@@ -80,22 +81,38 @@ fn main() -> ExitCode {
         }
     }
     let dir = td_fs::TempDir::new("infra-driver").unwrap();
+    let home = dir.join("contexts");
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_td-infra"));
+        cmd.env("TD_INFRA_HOME", &home)
+            .env("TD_INFRA_NET", std::env::current_exe().unwrap());
+        cmd
+    };
+    let setup = cli()
+        .args([
+            "context",
+            "create",
+            "prod",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/forge.example.json"),
+        ])
+        .output()
+        .unwrap();
+    assert!(setup.status.success(), "{setup:?}");
+    let token = home.join("prod/gcp.token");
     let archive = dir.join("forge-001.tar.gz");
     std::fs::write(&archive, b"abc").unwrap();
     for (operation, receipt) in [("upload", "uploaded"), ("verify-upload", "verified-upload")] {
         for mode in ["success", "wrong", "failed", "corrupt", "absent", "encoded"] {
-            let out = Command::new(env!("CARGO_BIN_EXE_td-infra"))
-                .args([
-                    "cloud",
-                    concat!(env!("CARGO_MANIFEST_DIR"), "/forge.example.json"),
-                    "--apply",
-                ])
-                .arg(std::env::current_exe().unwrap())
-                .arg(dir.join(mode))
-                .arg(operation)
-                .arg(&archive)
-                .output()
-                .unwrap();
+            std::fs::write(&token, mode).unwrap();
+            std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let mut cmd = cli();
+            cmd.args(["--context", "prod"]);
+            if operation == "upload" {
+                cmd.args(["apply", "forge", "upload"]);
+            } else {
+                cmd.args(["verify-upload", "forge"]);
+            }
+            let out = cmd.arg(&archive).output().unwrap();
             assert_eq!(out.status.success(), mode == "success");
             if mode == "success" {
                 assert_eq!(

@@ -20,7 +20,7 @@ td-infra package profile.json dist/forge.raw forge-test-001.tar.gz
 mkdir -m 700 unpacked
 tar -xzf forge-test-001.tar.gz -C unpacked
 cmp dist/forge.raw unpacked/disk.raw
-cargo test --frozen --manifest-path td-infra/Cargo.toml
+TD_TEST_TRUSTED_ROOT=private cargo test --frozen --manifest-path td-infra/Cargo.toml
 ```
 
 Run the [logical restore drill](BACKUP.md#rehearsal) and the
@@ -51,17 +51,19 @@ Provision the keys in the image. td does not read GCE instance metadata
 for them. Keep the disk private and unbooted.
 
 Use the [cloud driver](DESIGN.md#cloud-driver). Set PROFILE to the
-isolated profile, NET to the absolute path of the matching td-net and
-GCP to the absolute path of a short-lived credential file. Run one
+isolated profile and TD_INFRA_NET to the absolute path of the matching
+td-net. After registration, install the temporary service account token
+in this private rehearsal context before cloud access. Run one
 command at a time. Stop on any error, unexpected resource or receipt.
 There is no Cloudflare token, web firewall opening or DNS publication
 in this rehearsal.
 
 ```sh
-td-infra plan "$PROFILE"
-td-infra cloud "$PROFILE" --apply "$NET" "$GCP" preflight
-td-infra cloud "$PROFILE" --apply "$NET" "$GCP" upload forge-test-001.tar.gz
-td-infra cloud "$PROFILE" --apply "$NET" "$GCP" verify-upload forge-test-001.tar.gz
+td-infra context create forge-test "$PROFILE"
+td-infra --context forge-test plan forge
+td-infra --context forge-test preflight forge
+td-infra --context forge-test apply forge upload forge-test-001.tar.gz
+td-infra --context forge-test verify-upload forge forge-test-001.tar.gz
 ```
 
 Confirm the planned names, bucket, network and source range before
@@ -69,8 +71,8 @@ upload. Require the same generation on both receipts. Maintain exclusive
 write control throughout. Provision only after verification.
 
 ```sh
-td-infra cloud "$PROFILE" --apply "$NET" "$GCP" provision
-td-infra cloud "$PROFILE" --apply "$NET" "$GCP" status
+td-infra --context forge-test apply forge
+td-infra --context forge-test status forge
 ```
 
 1. Check the reserved IP and the actual VM, disk and image identifiers

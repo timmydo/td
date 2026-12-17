@@ -1,12 +1,13 @@
 use crate::profile::Provider;
 use crate::profile::{Profile, Result};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use td_json::arena::{self, ParseLimits, Token, Value};
 
 mod admin;
 mod backup;
+mod context;
 #[path = "../../engine/src/crc32.rs"]
 #[allow(dead_code, reason = "gzip and GPT use CRC32 but not Adler32")]
 mod crc32;
@@ -16,24 +17,26 @@ mod preflight;
 mod profile;
 mod providers;
 
-const USAGE: &str = "td-infra plan PROFILE
+const USAGE: &str =
+    "td-infra context create NAME PROFILE | context list | context show [NAME] | context use NAME
+td-infra [--context NAME] plan forge | status forge | preflight forge [dns]
+td-infra [--context NAME] verify-upload forge ARCHIVE | schedule-status forge DAYS
+td-infra [--context NAME] apply forge [ACTION]
+    ACTION: upload ARCHIVE | publish IP | snapshot TAG | recover TAG | schedule DAYS
+            recover-daily NAME SNAPSHOT_ID DISK_ID POLICY_ID
+Production changes require --context NAME. Apply without ACTION provisions the machine.
+td-infra plan PROFILE
 td-infra preflight PROFILE ENROLLMENT_DIR LOGIN.pub ADMIN.pub [RAW]
 td-infra package PROFILE RAW ARCHIVE.tar.gz
 td-infra exchange PROFILE preflight [dns]
 td-infra exchange PROFILE recover-daily NAME SNAPSHOT_ID DISK_ID POLICY_ID
 td-infra exchange PROFILE schedule DAYS|schedule-status DAYS
 td-infra exchange PROFILE status|provision|publish IP|snapshot TAG|recover TAG
-td-infra cloud PROFILE --apply ABS_TD_NET ABS_GCP_TOKEN ACTION
-    ACTION: preflight [ABS_CF_TOKEN]
-            status | upload ARCHIVE | verify-upload ARCHIVE
-            provision | publish IP ABS_CF_TOKEN
-            recover-daily NAME SNAPSHOT_ID DISK_ID POLICY_ID
-            snapshot TAG | recover TAG | schedule DAYS | schedule-status DAYS
 td-infra certificates PROFILE --apply ABS_TD_NET DAYS
 td-infra monitor [--apply] OPERATOR_ALIAS OBSERVER_ALIAS MIN_FREE_MIB MIN_ONLINE_SLOTS
 td-infra rehearse-vm ABSOLUTE_TD_CHECKOUT
-Plan and exchange use JSON lines locally. Cloud and certificates use TLS with --apply via
-td-net. Admin and monitor use SSH with --apply.
+Plan and exchange use JSON lines locally. Use a registered context for cloud access.
+Admin and monitor use SSH with --apply.
 See td-infra/DESIGN.md for the transport and readiness contract.";
 
 fn parse<'a>(bytes: &'a mut [u8], tokens: &'a mut [Token]) -> Result<Value<'a>> {
@@ -81,44 +84,28 @@ fn rehearse(root: &Path, out: &mut impl Write) -> Result<()> {
 }
 
 fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
-    let (op, file, rest) = match args {
-        ["help"] | ["--help"] | [] => {
-            return writeln!(out, "{USAGE}\n{}\n{}", admin::USAGE, backup::USAGE)
-                .map_err(|_| "output failed")
+    match args {
+        ["help"] | ["--help"] | [] => writeln!(out, "{USAGE}\n{}\n{}", admin::USAGE, backup::USAGE)
+            .map_err(|_| "output failed"),
+        ["backup", words @ ..] => backup::run(words, out),
+        ["admin", words @ ..] => admin::run(words, out).map_err(|e| match e.kind() {
+            io::ErrorKind::InvalidInput => "invalid admin request, see --help",
+            _ => "admin result unknown, check status before retry",
+        }),
+        ["monitor", words @ ..] => monitor::run(words, out),
+        ["rehearse-vm", root] => rehearse(Path::new(root), out),
+        ["context" | "--context", ..] | [_, "forge", ..] => context::run(args, out),
+        [op @ ("plan" | "exchange" | "package" | "certificates" | "preflight"), file, rest @ ..] => {
+            context::offline(file, op, rest, out)
         }
-        ["backup", words @ ..] => return backup::run(words, out),
-        ["admin", words @ ..] => {
-            return admin::run(words, out).map_err(|e| match e.kind() {
-                io::ErrorKind::InvalidInput => "invalid admin request, see --help",
-                _ => "admin result unknown, check status before retry",
-            })
-        }
-        ["monitor", words @ ..] => return monitor::run(words, out),
-        ["rehearse-vm", root] => return rehearse(Path::new(root), out),
-        [op @ ("plan" | "exchange" | "package" | "cloud" | "certificates" | "preflight"), file, rest @ ..] => {
-            (*op, *file, rest)
-        }
-        _ => return Err("invalid command, see --help"),
-    };
-    let mut raw = [0; 4097];
-    let mut tokens = [Token::EMPTY; 64];
-    let (mut reader, meta) = td_fs::open_real_file(Path::new(file), "profile")
-        .map_err(|_| "cannot open regular profile file")?;
-    let len = usize::try_from(meta.len()).map_err(|_| "invalid profile length")?;
-    if len > 4096 {
-        return Err("profile exceeds 4096 bytes");
+        _ => Err("invalid command, see --help"),
     }
-    let bytes = raw.get_mut(..len).ok_or("profile length")?;
-    reader
-        .read_exact(bytes)
-        .map_err(|_| "cannot read profile")?;
-    if reader.read(&mut [0]).ok() != Some(0) {
-        return Err("profile changed while reading");
-    }
-    let p = Profile::parse(parse(bytes, &mut tokens)?)?;
+}
+
+fn operation(p: &Profile<'_>, op: &str, rest: &[&str], out: &mut impl Write) -> Result<()> {
     match (op, rest) {
         ("preflight", [dir, login, admin, raw @ ..]) if raw.len() <= 1 => {
-            preflight::run(&p, dir, login, admin, raw.first().copied(), out)
+            preflight::run(p, dir, login, admin, raw.first().copied(), out)
         }
         ("package", [raw, dest]) => {
             let path = Path::new(dest);
@@ -145,7 +132,7 @@ fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
             .map_err(|_| "output failed")
         }
         _ => match &p.provider {
-            Provider::Gcp(_) => providers::gcp::run(&p, op, rest, out),
+            Provider::Gcp(_) => providers::gcp::run(p, op, rest, out),
         },
     }
 }

@@ -455,57 +455,6 @@ fn incomplete_or_failed_operations_stop_creation() {
 }
 
 #[test]
-fn cloud_requires_explicit_transport_and_separate_credentials() {
-    for args in [
-        &["status"][..],
-        &["--apply", "td-net", "/token", "provision"],
-        &["--apply", "/missing", "token", "provision"],
-        &[
-            "--apply",
-            "/missing",
-            "/token",
-            "publish",
-            "198.51.100.45",
-            "/token",
-        ],
-        &[
-            "--apply",
-            "/missing",
-            "/token",
-            "publish",
-            "198.51.100.45",
-            "relative",
-        ],
-    ] {
-        let out = Command::new(BIN)
-            .args(["cloud", PROFILE])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(!out.status.success() && out.stdout.is_empty());
-        assert!(!String::from_utf8_lossy(&out.stderr).contains("start td-net"));
-    }
-}
-
-#[test]
-fn publish_refuses_aliases_of_one_token_before_launch() {
-    let dir = td_fs::TempDir::new("infra-credentials").unwrap();
-    let token = dir.join("token");
-    std::fs::write(&token, b"placeholder").unwrap();
-    let alias = dir.join("./token");
-    let out = Command::new(BIN)
-        .args(["cloud", PROFILE, "--apply"])
-        .arg(dir.join("absent-helper"))
-        .arg(token)
-        .args(["publish", "198.51.100.45"])
-        .arg(alias)
-        .output()
-        .unwrap();
-    assert!(!out.status.success() && out.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("separate token files"));
-}
-
-#[test]
 fn fresh_project_checks_require_all_grants_and_unused_names() {
     for deny in [
         "project-permissions",

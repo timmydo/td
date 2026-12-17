@@ -231,21 +231,12 @@ pub(crate) fn certificates(
     }
 }
 
-fn token_id(path: &str) -> Result<(u64, u64)> {
-    let meta = std::fs::symlink_metadata(path).map_err(|_| "cannot inspect token file")?;
-    if !meta.is_file() {
-        return Err("expected regular token file");
-    }
-    Ok((meta.dev(), meta.ino()))
-}
-
-pub(crate) fn run(p: &Profile<'_>, args: &[&str], out: &mut impl Write) -> Result<()> {
-    let ["--apply", helper, google, op @ ..] = args else {
-        return Err("cloud requires --apply, helper and token file");
-    };
-    if !Path::new(helper).is_absolute() || !Path::new(google).is_absolute() {
-        return Err("expected absolute helper and token paths");
-    }
+pub(crate) fn run(p: &Profile<'_>, dir: &str, op: &[&str], out: &mut impl Write) -> Result<()> {
+    let mut g = [0; 4096];
+    let mut cf = [0; 4096];
+    let mut net = [0; 4096];
+    let helper = crate::context::helper(&mut net)?;
+    let google = crate::context::credential(dir, "gcp.token", &mut g)?;
     let mut driver = Driver {
         helper,
         google,
@@ -256,19 +247,21 @@ pub(crate) fn run(p: &Profile<'_>, args: &[&str], out: &mut impl Write) -> Resul
         [action @ ("upload" | "verify-upload"), archive] => {
             return driver.upload(p, archive, *action == "verify-upload", out)
         }
-        ["preflight", file] | ["publish", _, file] if Path::new(file).is_absolute() => {
-            if token_id(google)? == token_id(file)? {
-                return Err("expected separate token files");
+        ["preflight", "dns"] | ["publish", _] => {
+            if p.dns.is_none() {
+                return Err("no DNS provider");
             }
-            driver.cloudflare = Some(file);
-            if let ["publish", address, _] = op {
+            driver.cloudflare = Some(crate::context::credential(
+                dir,
+                "cloudflare.token",
+                &mut cf,
+            )?);
+            if let ["publish", address] = op {
                 address
                     .parse::<std::net::Ipv4Addr>()
                     .map_err(|_| "invalid address")?;
-                op.get(..2).ok_or(ERROR)?
-            } else {
-                &["preflight", "dns"]
             }
+            op
         }
         ["provision" | "status" | "preflight"]
         | ["snapshot" | "recover" | "schedule" | "schedule-status", _] => op,

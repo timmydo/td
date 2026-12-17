@@ -10,6 +10,49 @@ Start with the [qualification runbook](QUALIFY.md). Check [enrollment
 and disk layout](PREFLIGHT.md) before packaging. See [logical
 backups](BACKUP.md) and [monitoring](MONITOR.md) for recurring jobs.
 
+## Named contexts
+
+```sh
+td-infra context create forge-test td-infra/rehearsal.example.json
+td-infra context list
+td-infra context show forge-test
+td-infra context use forge-test
+td-infra context show
+td-infra plan forge
+td-infra --context forge-test plan forge
+```
+
+Use a trusted operator account. `create` validates and copies one
+profile under `$TD_INFRA_HOME/NAME/context.json`. The default root
+is `$HOME/.td-infra`. Its parent must already exist. Choose an absolute
+path with no dot or empty components, on a filesystem that supports
+directory locks. Ancestors must be real directories owned by root or
+the operator and writable by neither group nor others. The CLI creates
+its own directories private and requires private, singly linked regular
+files inside. Keep other data out of the registry.
+
+Create never overwrites or selects a context. It refuses duplicate
+buckets, conflicting DNS origins, or shared identities, images and
+overlapping disk names in the same project. This checks the local
+registry at registration. Keep the registered files immutable. It cannot
+detect deployments managed elsewhere. Choose a new name and new resources
+for a replacement. Use the original context to operate on existing state.
+
+`list` writes one JSON object per registered context. `show` with no
+name reads the current selection. `use` atomically replaces that
+selection. A command resolves it once. Pass `--context NAME` first to
+override it without changing other processes. Always use this form for
+automation. Missing or malformed selections fail closed. A context
+serves one deployment, currently `forge`. This word in the profile
+position selects the registered context. Use `./forge` for a local
+file of that name. Bare profile paths work for local operations and
+certificate probes. Only registered contexts can use cloud credentials.
+
+The registry lock protects installation and selection. Independent
+contexts can run concurrently. Cloud writes take an exclusive lock on
+the selected context. A conflict fails without waiting. These locks
+coordinate a single local registry. Retain one operator across hosts.
+
 ## Plan
 
 ```text
@@ -58,8 +101,8 @@ exit status. Diagnostics go to stderr.
 
 ## Fresh deployment checks
 
-Run `td-infra cloud PROFILE --apply NET GCP preflight` before creating
-a new VM. Append the separate Cloudflare token file for the DNS check.
+Run `td-infra --context NAME preflight forge` before creating a new
+VM. Append `dns` for the optional Cloudflare check.
 Use `td-infra exchange PROFILE preflight [dns]` for a pipe driver.
 
 This tests a set of Compute Engine permissions using the
@@ -80,22 +123,24 @@ A subsequent operation still requires its own readback and authorization.
 
 Build [td-net](../net/INFRA.md) from the same trusted checkout with
 `cargo build --release --frozen --manifest-path net/Cargo.toml --bin td-net`.
-Use absolute paths for the executable and private bearer token files.
-The profile, executable and file selection are trusted operator inputs.
-Check the plan before granting any access. Use separate short-lived
-credentials scoped to the intended resources and optional DNS zone.
-Publish checks for distinct regular files before dispatch. Keep their
-paths and directories under exclusive control throughout the command.
-Keep them outside the checkout and all build and submission environments.
+Set `TD_INFRA_NET` to the absolute path of a trusted helper. The default
+is `/bin/td-net`. Keep the executable, registry, environment, credentials
+and archives under the operator's control throughout. Give this account
+no untrusted build or submission work. Use a private, short-lived Google
+bearer in `NAME/gcp.token` and, for DNS, a separate Cloudflare bearer
+in `NAME/cloudflare.token` under the registry. See the token format in
+[td-net](../net/INFRA.md). Production writes require an explicit context.
+Only the `apply` verb can write provider state. Without a subcommand it
+runs the provision phase. Inspect the plan before any writes.
 
 ```text
-td-infra cloud PROFILE --apply NET GCP upload IMAGE.tar.gz
-td-infra cloud PROFILE --apply NET GCP verify-upload IMAGE.tar.gz
-td-infra cloud PROFILE --apply NET GCP provision
-td-infra cloud PROFILE --apply NET GCP status
-td-infra cloud PROFILE --apply NET GCP publish CONFIRMED_IPV4 CLOUDFLARE
-td-infra cloud PROFILE --apply NET GCP snapshot TAG
-td-infra cloud PROFILE --apply NET GCP recover TAG
+td-infra --context NAME apply forge upload IMAGE.tar.gz
+td-infra --context NAME verify-upload forge IMAGE.tar.gz
+td-infra --context NAME apply forge
+td-infra --context NAME status forge
+td-infra --context NAME apply forge publish CONFIRMED_IPV4
+td-infra --context NAME apply forge snapshot TAG
+td-infra --context NAME apply forge recover TAG
 ```
 
 These commands contact real providers and may incur charges. Use the
@@ -104,7 +149,7 @@ checking SSH, guest identity, enrollment and the private review policy.
 Use an exclusive operator session. Do not give untrusted automation
 access to the account, executable selection or token paths.
 
-NET runs once per request with a cleared environment. Only it reads the
+The helper runs once per request with a cleared environment. Only it reads the
 token selected for that provider. Upload uses the package basename and
 a create-only generation precondition. Keep the private archive and
 directory stable. Upload checks the returned bucket, object name,
@@ -211,9 +256,9 @@ See the [Cloudflare records API](https://developers.cloudflare.com/api/resources
 ## Daily disk backups
 
 ```text
-td-infra cloud PROFILE --apply NET GCP schedule 14
-td-infra cloud PROFILE --apply NET GCP schedule-status 14
-td-infra cloud PROFILE --apply NET GCP recover-daily NAME SNAPSHOT_ID DISK_ID POLICY_ID
+td-infra --context NAME apply forge schedule 14
+td-infra --context NAME schedule-status forge 14
+td-infra --context NAME apply forge recover-daily SNAPSHOT SNAPSHOT_ID DISK_ID POLICY_ID
 ```
 
 The pipe exchange accepts the same three operations. Use

@@ -1,0 +1,264 @@
+//! A trusted operator owns this private registry. A named context is
+//! installed once. The current pointer is a convenience for local use.
+use crate::profile::{name, Profile, Provider, Result};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use td_alloc::format_into;
+use td_json::arena::Token;
+
+const BAD: &str = "invalid context name";
+const IO: &str = "cannot access private context storage";
+const OUT: &str = "output failed";
+const BUSY: &str = "context busy or lock unavailable";
+const MAX: usize = 4096;
+
+fn check_name(id: &str) -> Result<&str> {
+    if name(id, 48) {
+        Ok(id)
+    } else {
+        Err(BAD)
+    }
+}
+
+pub fn path<'b>(base: &str, file: &str, buf: &'b mut [u8]) -> Result<&'b str> {
+    format_into(buf, format_args!("{base}/{file}"))
+        .ok()
+        .filter(|path| path.len() < MAX)
+        .ok_or("context path too long")
+}
+
+fn home(buf: &mut [u8]) -> Result<&str> {
+    let root = match std::env::var("TD_INFRA_HOME") {
+        Ok(dir) => format_into(buf, format_args!("{dir}")).map_err(|_| IO)?,
+        Err(std::env::VarError::NotPresent) => {
+            path(&std::env::var("HOME").map_err(|_| IO)?, ".td-infra", buf)?
+        }
+        Err(_) => return Err(IO),
+    };
+    if !root.starts_with('/')
+        || root
+            .split('/')
+            .skip(1)
+            .any(|s| matches!(s, "" | "." | ".."))
+    {
+        return Err("expected an absolute context home without dot or empty components");
+    }
+    let uid = fs::metadata("/proc/self").map_err(|_| IO)?.uid();
+    td_fs::check_server_ancestors(Path::new(root), uid)
+        .map_err(|_| "untrusted context home ancestors")?;
+    Ok(root)
+}
+
+fn directory(dir: &str, write: bool) -> Result<File> {
+    td_fs::check_private_dir(Path::new(dir)).map_err(|_| IO)?;
+    let f = File::open(dir).map_err(|_| IO)?;
+    if write {
+        f.try_lock()
+    } else {
+        f.try_lock_shared()
+    }
+    .map_err(|_| BUSY)?;
+    Ok(f)
+}
+
+pub fn check_file(meta: &fs::Metadata) -> Result<()> {
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.mode() & 0o077 != 0
+        || meta.uid() != fs::metadata("/proc/self").map_err(|_| IO)?.uid()
+    {
+        return Err("expected a private regular file");
+    }
+    Ok(())
+}
+
+fn read<'a>(file: &str, buf: &'a mut [u8], private: bool) -> Result<&'a mut [u8]> {
+    let (mut reader, meta) = td_fs::open_real_file(Path::new(file), "configuration")
+        .map_err(|_| "cannot open configuration")?;
+    if private {
+        check_file(&meta)?;
+    }
+    let n = usize::try_from(meta.len()).map_err(|_| IO)?;
+    let bytes = buf.get_mut(..n).ok_or("configuration too long")?;
+    reader.read_exact(bytes).map_err(|_| IO)?;
+    if reader.read(&mut [0]).ok() != Some(0) {
+        return Err("configuration changed");
+    }
+    Ok(bytes)
+}
+
+fn current<'a>(root: &str, buf: &'a mut [u8]) -> Result<&'a str> {
+    let mut tmp = [0; MAX];
+    let file = path(root, ".current", &mut tmp)?;
+    let data =
+        read(file, buf, true).map_err(|_| "no usable current context, specify --context NAME")?;
+    check_name(std::str::from_utf8(data).map_err(|_| BAD)?)
+}
+
+fn load<'a>(dir: &str, buf: &'a mut [u8], tokens: &'a mut [Token]) -> Result<Profile<'a>> {
+    td_fs::check_private_dir(Path::new(dir)).map_err(|_| IO)?;
+    let mut tmp = [0; MAX];
+    let bytes = read(path(dir, "context.json", &mut tmp)?, buf, true)?;
+    Profile::parse(crate::parse(bytes, tokens)?)
+}
+
+fn each(root: &str, mut visit: impl FnMut(&str, &Profile<'_>) -> Result<()>) -> Result<()> {
+    for entry in fs::read_dir(root).map_err(|_| IO)? {
+        let leaf = entry.map_err(|_| IO)?.file_name();
+        let id = leaf.to_str().ok_or(BAD)?;
+        if id.starts_with('.') {
+            continue;
+        }
+        let mut tmp = [0; MAX];
+        let dir = path(root, check_name(id)?, &mut tmp)?;
+        let mut bytes = [0; MAX];
+        let mut tokens = [Token::EMPTY; 64];
+        visit(id, &load(dir, &mut bytes, &mut tokens)?)?;
+    }
+    Ok(())
+}
+
+fn describe(out: &mut impl Write, id: &str, p: &Profile<'_>) -> Result<()> {
+    match &p.provider {
+        Provider::Gcp(_) => writeln!(out,r#"{{"context":"{id}","provider":"gcp","project":"{}","zone":"{}","namespace":"{}","environment":"{}","dns":{}}}"#,p.project(),p.zone(),p.namespace,p.environment,p.dns.is_some()).map_err(|_|OUT)
+    }
+}
+
+fn create(root: &str, id: &str, source: &str, out: &mut impl Write) -> Result<()> {
+    let mut tmp = [0; MAX];
+    let dir = path(root, check_name(id)?, &mut tmp)?;
+    let mut raw = [0; MAX];
+    let data = read(source, &mut raw, false)?;
+    // Arena parsing decodes string escapes in place. Persist the original bytes.
+    let mut copy = [0; MAX];
+    let bytes = copy.get_mut(..data.len()).ok_or(IO)?;
+    bytes.copy_from_slice(data);
+    let mut tokens = [Token::EMPTY; 64];
+    let p = Profile::parse(crate::parse(bytes, &mut tokens)?)?;
+    each(root, |other, q| {
+        if id == other || crate::providers::conflict(&p, q) {
+            return Err("context or deployment already registered");
+        }
+        Ok(())
+    })?;
+    // Only complete registrations become visible under the registry lock.
+    let stage = td_fs::TempDir::new_in(Path::new(root), ".create").map_err(|_| IO)?;
+    let mut file = [0; MAX];
+    path(dir, "context.json", &mut file)?;
+    let dest = path(stage.to_str().ok_or(IO)?, "context.json", &mut file)?;
+    td_fs::replace(Path::new(dest), data, 0o600).map_err(|_| IO)?;
+    fs::rename(stage.path(), dir).map_err(|_| IO)?;
+    File::open(root)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| IO)?;
+    describe(out, id, &p)
+}
+
+fn manage(root: &str, args: &[&str], out: &mut impl Write) -> Result<()> {
+    let create_new = matches!(args, ["create", _, _]);
+    if create_new {
+        td_fs::private_dir(Path::new(root)).map_err(|_| IO)?;
+    }
+    let _lock = directory(root, create_new || matches!(args, ["use", _]))?;
+    let mut buf = [0; 48];
+    let id = match args {
+        ["create", id, file] => return create(root, id, file, out),
+        ["list"] => return each(root, |id, p| describe(out, id, p)),
+        ["use" | "show", id] => check_name(id)?,
+        ["show"] => current(root, &mut buf)?,
+        _ => return Err("invalid context operation"),
+    };
+    let mut tmp = [0; MAX];
+    let mut data = [0; MAX];
+    let mut tokens = [Token::EMPTY; 64];
+    let p = load(path(root, id, &mut tmp)?, &mut data, &mut tokens)?;
+    if matches!(args, ["use", _]) {
+        let dst = path(root, ".current", &mut tmp)?;
+        td_fs::replace(Path::new(dst), id.as_bytes(), 0o600).map_err(|_| IO)?;
+    }
+    describe(out, id, &p)
+}
+
+pub fn offline(file: &str, op: &str, rest: &[&str], out: &mut impl Write) -> Result<()> {
+    let mut raw = [0; MAX];
+    let mut tokens = [Token::EMPTY; 64];
+    let p = Profile::parse(crate::parse(read(file, &mut raw, false)?, &mut tokens)?)?;
+    crate::operation(&p, op, rest, out)
+}
+
+pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
+    let mut base = [0; MAX];
+    let root = home(&mut base)?;
+    if let ["context", admin @ ..] = args {
+        return manage(root, admin, out);
+    }
+    let registry = directory(root, false)?;
+    let mut saved = [0; 48];
+    let (id, explicit, words) = match args {
+        ["--context", id, rest @ ..] => (check_name(id)?, true, rest),
+        _ => (current(root, &mut saved)?, false, args),
+    };
+    let mut tmp = [0; MAX];
+    let dir = path(root, id, &mut tmp)?;
+    let write = matches!(words, ["apply", ..]);
+    let _lock = directory(dir, write)?;
+    drop(registry);
+    let mut bytes = [0; MAX];
+    let mut tokens = [Token::EMPTY; 64];
+    let p = load(dir, &mut bytes, &mut tokens)?;
+    if write && p.environment == "production" && !explicit {
+        return Err("production changes require --context NAME");
+    }
+    let ops: &[&str] = match words {
+        [op @ ("plan" | "package" | "exchange" | "preflight" | "certificates"), "forge", rest @ ..]
+            if !matches!(
+                words,
+                ["preflight", "forge"] | ["preflight", "forge", "dns"]
+            ) =>
+        {
+            return crate::operation(&p, op, rest, out)
+        }
+        ["apply", "forge"] => &["provision"],
+        ["apply", "forge", op @ ("upload" | "publish" | "schedule" | "snapshot" | "recover"), arg] => {
+            &[*op, *arg]
+        }
+        ["apply", "forge", "recover-daily", _, _, _, _] => words.get(2..).ok_or(BAD)?,
+        ["status", "forge"] => &["status"],
+        ["preflight", "forge"] => &["preflight"],
+        ["preflight", "forge", "dns"] => &["preflight", "dns"],
+        [op @ ("verify-upload" | "schedule-status"), "forge", arg] => &[*op, *arg],
+        _ => return Err("invalid operation, see --help"),
+    };
+    match &p.provider {
+        Provider::Gcp(_) => crate::providers::gcp::cloud::run(&p, dir, ops, out),
+    }
+}
+
+pub fn helper(buf: &mut [u8]) -> Result<&str> {
+    match std::env::var("TD_INFRA_NET") {
+        Ok(s) if Path::new(&s).is_absolute() => {
+            format_into(buf, format_args!("{s}")).map_err(|_| IO)
+        }
+        Err(std::env::VarError::NotPresent) => Ok("/bin/td-net"),
+        _ => Err("expected absolute TD_INFRA_NET"),
+    }
+}
+
+pub fn credential<'a>(dir: &str, leaf: &str, buf: &'a mut [u8]) -> Result<&'a str> {
+    let file = path(dir, leaf, buf)?;
+    let meta = fs::symlink_metadata(file).map_err(|_| "missing credential in selected context")?;
+    check_file(&meta)?;
+    Ok(file)
+}
+
+#[cfg(test)]
+#[test]
+fn path_reserves_the_terminator() {
+    let mut buf = [0; MAX];
+    let bytes = [b'a'; MAX - 3];
+    let base = std::str::from_utf8(&bytes).unwrap_or_default();
+    assert!(path(base, "x", &mut buf).is_ok());
+    assert!(path(base, "xx", &mut buf).is_err());
+}

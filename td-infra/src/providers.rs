@@ -21,3 +21,18 @@ pub struct Resource<'a> {
     pub create: &'a str,
     pub body: &'a str,
 }
+
+pub fn conflict(a: &crate::profile::Profile<'_>, b: &crate::profile::Profile<'_>) -> bool {
+    use crate::profile::Provider;
+    if a.dns.is_some()
+        && b.dns.is_some()
+        && [a.public(), a.review()]
+            .iter()
+            .any(|n| [b.public(), b.review()].contains(n))
+    {
+        return true;
+    }
+    match (&a.provider, &b.provider) {
+        (Provider::Gcp(_), Provider::Gcp(_)) => gcp::conflict(a, b),
+    }
+}

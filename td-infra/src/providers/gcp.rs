@@ -97,8 +97,24 @@ pub fn run(p: &Profile<'_>, op: &str, rest: &[&str], out: &mut impl Write) -> Re
     match (op, rest) {
         ("plan", []) => plan(p, out),
         ("certificates", ["--apply", net, days]) => cloud::certificates(p, net, days, out),
-        ("cloud", _) => cloud::run(p, rest, out),
         ("exchange", _) => exchange::run(p, rest, std::io::stdin().lock(), out, None),
         _ => Err("invalid arguments, see --help"),
     }
+}
+
+pub(super) fn conflict(a: &Profile<'_>, b: &Profile<'_>) -> bool {
+    // Restores and backups append generated suffixes to the disk name.
+    let overlaps = |left: &str, right: &str| {
+        left.strip_prefix(right).is_some_and(|tail| {
+            matches!(tail, "" | "-backup")
+                || tail.starts_with("-backup-")
+                || tail.starts_with("-r-")
+        })
+    };
+    a.bucket() == b.bucket()
+        || (a.project() == b.project()
+            && (a.gcp().service_account == b.gcp().service_account
+                || a.image() == b.image()
+                || overlaps(a.namespace, b.namespace)
+                || overlaps(b.namespace, a.namespace)))
 }

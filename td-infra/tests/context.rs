@@ -1,0 +1,207 @@
+//! The saved current selection cannot redirect a named command.
+#![allow(clippy::unwrap_used)]
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::process::Command;
+
+const PROD: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/forge.example.json");
+const TEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/rehearsal.example.json");
+
+struct Registry(td_fs::TempDir);
+
+impl Registry {
+    fn new() -> Self {
+        Self(td_fs::TempDir::new("infra-context").unwrap())
+    }
+    fn call(&self, args: &[&str], ok: bool) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_td-infra"))
+            .env_clear()
+            .env("TD_INFRA_HOME", self.0.join("state"))
+            .env("TD_INFRA_NET", "/does/not/exist")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), ok, "{args:?} {output:?}");
+        if ok {
+            String::from_utf8(output.stdout).unwrap()
+        } else {
+            assert!(output.stdout.is_empty(), "{output:?}");
+            String::from_utf8(output.stderr).unwrap()
+        }
+    }
+}
+
+#[test]
+fn selections_are_explicit_or_local_and_production_needs_an_explicit_target() {
+    let r = Registry::new();
+    r.call(&["context", "create", "test", TEST], true);
+    r.call(&["context", "create", "prod", PROD], true);
+    assert_eq!(r.call(&["context", "list"], true).lines().count(), 2);
+    r.call(&["context", "show"], false);
+    r.call(&["context", "use", "test"], true);
+    let before = r.call(&["plan", "forge"], true);
+    assert!(before.contains("git-forge-1"));
+    assert!(!before.contains("api.cloudflare.com"));
+    assert!(r
+        .call(&["--context", "prod", "plan", "forge"], true)
+        .contains("api.cloudflare.com"));
+    assert_eq!(before, r.call(&["plan", "forge"], true));
+    r.call(&["context", "use", "prod"], true);
+    assert!(r
+        .call(&["context", "show"], true)
+        .contains("\"context\":\"prod\""));
+    for action in [
+        &["apply", "forge"][..],
+        &["apply", "forge", "publish", "203.0.113.4"],
+        &["apply", "forge", "snapshot", "copy"],
+        &["apply", "forge", "schedule", "14"],
+    ] {
+        assert!(r.call(action, false).contains("require --context"));
+    }
+    assert!(r
+        .call(&["--context", "prod", "apply", "forge"], false)
+        .contains("credential"));
+    r.call(&["--context", "missing", "plan", "forge"], false);
+    r.call(
+        &[
+            "cloud",
+            PROD,
+            "--apply",
+            "/bin/false",
+            "/dev/null",
+            "provision",
+        ],
+        false,
+    );
+}
+
+#[test]
+fn private_registry_rejects_aliases_overlap_and_replaced_configuration() {
+    let r = Registry::new();
+    for id in [
+        "",
+        "..",
+        "t/demo",
+        "/test",
+        "prod.json",
+        "-opt",
+        "Caps",
+        "test\n",
+    ] {
+        r.call(&["context", "create", id, PROD], false);
+    }
+    let temp = r.0.join("input");
+    let file = temp.to_str().unwrap();
+    let original = fs::read_to_string(TEST).unwrap();
+    fs::write(
+        file,
+        original.replace("forge-test-001", r"forge-test-\u003001"),
+    )
+    .unwrap();
+    r.call(&["context", "create", "test", file], true);
+    fs::remove_file(file).unwrap();
+    assert!(r
+        .call(&["--context", "test", "plan", "forge"], true)
+        .contains("forge-test-001"));
+    r.call(&["context", "create", "test", PROD], false);
+    fs::create_dir(r.0.join("state/.create-interrupted")).unwrap();
+    assert_eq!(r.call(&["context", "list"], true).lines().count(), 1);
+    let separate = original.replace("test-images", "more-images");
+    for extra in [
+        separate.replace("forge-test", "forge-test-backup"),
+        separate
+            .replace("forge-test@", "other-test@")
+            .replace("\"namespace\": \"forge-test\"", "\"namespace\": \"forge\""),
+        separate
+            .replace("forge-test", "other-test")
+            .replace("other-test@", "forge-test@"),
+        original.replace("forge-test", "other-test"),
+        original
+            .replace("test-images", "more-images")
+            .replace("forge-test@", "other-test@"),
+        original
+            .replace("test-images", "more-images")
+            .replace("forge-test", "forge-test-backup-copy"),
+    ] {
+        fs::write(file, extra).unwrap();
+        assert!(r
+            .call(&["context", "create", "another", file], false)
+            .contains("already registered"));
+    }
+    r.call(&["context", "create", "prod", PROD], true);
+    fs::write(
+        file,
+        fs::read_to_string(PROD)
+            .unwrap()
+            .replace("td-example", "other-example"),
+    )
+    .unwrap();
+    assert!(r
+        .call(&["context", "create", "another", file], false)
+        .contains("already registered"));
+    let stored = r.0.join("state/test/context.json");
+    fs::remove_file(&stored).unwrap();
+    symlink(PROD, &stored).unwrap();
+    r.call(&["--context", "test", "plan", "forge"], false);
+    fs::remove_file(&stored).unwrap();
+    fs::write(&stored, original).unwrap();
+    fs::set_permissions(&stored, fs::Permissions::from_mode(0o644)).unwrap();
+    r.call(&["context", "use", "test"], false);
+}
+
+#[test]
+fn locked_or_untrusted_state_is_refused() {
+    let r = Registry::new();
+    r.call(&["context", "create", "test", TEST], true);
+    let dir = r.0.join("state/test");
+    let lock = fs::File::open(&dir).unwrap();
+    lock.try_lock().unwrap();
+    assert!(r
+        .call(&["--context", "test", "status", "forge"], false)
+        .contains("busy"));
+    drop(lock);
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    r.call(&["context", "show", "test"], false);
+    r.call(&["context", "use", "test"], false);
+}
+
+#[test]
+fn transport_and_credentials_are_separate_and_bound_to_the_context() {
+    let r = Registry::new();
+    r.call(&["context", "create", "prod", PROD], true);
+    let dir = r.0.join("state/prod");
+    let token = dir.join("gcp.token");
+    let cf = dir.join("cloudflare.token");
+    fs::write(&token, b"private").unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    let publish = [
+        "--context",
+        "prod",
+        "apply",
+        "forge",
+        "publish",
+        "198.51.100.45",
+    ];
+    for error in [
+        "missing credential",
+        "private regular file",
+        "private regular file",
+    ] {
+        assert!(r.call(&publish, false).contains(error));
+        match fs::symlink_metadata(&cf) {
+            Ok(_) => {
+                fs::remove_file(&cf).unwrap();
+                symlink(&token, &cf).unwrap();
+            }
+            Err(_) => fs::hard_link(&token, &cf).unwrap(),
+        }
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_td-infra"))
+        .env("TD_INFRA_HOME", r.0.join("state"))
+        .env("TD_INFRA_NET", "untrusted")
+        .args(["--context", "prod", "status", "forge"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("absolute TD_INFRA_NET"));
+}
