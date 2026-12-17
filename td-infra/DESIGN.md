@@ -156,3 +156,11 @@ The command verifies length and stability. It does not inspect partitions,
 guest configuration, keys, DNS settings or the guest's bootability. Treat
 the archive as private and stage only images you trust. The KVM rehearsal
 and GNU tar interoperability checks do not certify GCE import.
+
+## Remote administration
+
+Use [td-infra admin](ADMIN.md) for a provisioned machine. The command
+plans locally by default. The explicit SSH operation uses an operator
+alias and dedicated administrator key independent of the provider
+profile. Staging an update or rollback and requesting a reboot are
+separate actions.

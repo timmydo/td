@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use td_json::arena::{self, ParseLimits, Token, Value};
 
+mod admin;
 mod exchange;
 mod image;
 mod profile;
@@ -13,7 +14,7 @@ const USAGE: &str = "td-infra plan PROFILE
 td-infra package PROFILE RAW ARCHIVE.tar.gz
 td-infra exchange PROFILE status|provision|publish IP|snapshot TAG|recover TAG
 td-infra rehearse-vm ABSOLUTE_TD_CHECKOUT
-All cloud operations use JSON lines. No credentials or network access.
+Plan and exchange use JSON lines locally. Only admin --apply contacts SSH.
 See td-infra/DESIGN.md for the transport and readiness contract.";
 
 fn parse<'a>(bytes: &'a mut [u8], tokens: &'a mut [Token]) -> Result<Value<'a>> {
@@ -75,7 +76,15 @@ fn rehearse(root: &Path, out: &mut impl Write) -> Result<()> {
 
 fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     let (op, file, rest) = match args {
-        ["help"] | ["--help"] | [] => return writeln!(out, "{USAGE}").map_err(|_| "output failed"),
+        ["help"] | ["--help"] | [] => {
+            return writeln!(out, "{USAGE}\n{}", admin::USAGE).map_err(|_| "output failed")
+        }
+        ["admin", words @ ..] => {
+            return admin::run(words, out).map_err(|e| match e.kind() {
+                io::ErrorKind::InvalidInput => "invalid admin request, see --help",
+                _ => "admin result unknown, check status before retry",
+            })
+        }
         ["rehearse-vm", root] => return rehearse(Path::new(root), out),
         [op @ ("plan" | "exchange" | "package"), file, rest @ ..] => (*op, *file, rest),
         _ => return Err("invalid command, see --help"),
