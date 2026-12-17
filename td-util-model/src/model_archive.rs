@@ -280,8 +280,96 @@ pub fn target(name: &[u8]) -> Option<&str> {
     Some(rel)
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum MaskError {
+    Missing,
+    Invalid(core::num::ParseIntError),
+    Range,
+}
+
+pub fn process_mask(status: &str) -> Result<u32, MaskError> {
+    let value = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Umask:"))
+        .ok_or(MaskError::Missing)?;
+    let mask = u32::from_str_radix(value.trim(), 8).map_err(MaskError::Invalid)?;
+    if mask > 0o777 {
+        return Err(MaskError::Range);
+    }
+    Ok(mask)
+}
+
+fn components(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    path.split(|b| *b == b'/')
+        .filter(|part| !part.is_empty() && *part != b".")
+}
+
+/// Match raw Unix path components, retaining parent components literally.
+/// The extractor independently validates every output path.
+fn includes(member: &[u8], path: &[u8]) -> bool {
+    if member.is_empty() {
+        return false;
+    }
+    if member.starts_with(b"/") && !path.starts_with(b"/") {
+        return false;
+    }
+    let mut parts = components(path);
+    if !member.starts_with(b"/") && path.starts_with(b"/") && components(member).next().is_some() {
+        return false;
+    }
+    components(member).all(|part| parts.next() == Some(part))
+}
+
+/// Mark every matching operand, including duplicates and overlapping prefixes.
+pub fn select_member(path: &[u8], members: &[&str], found: &mut [bool]) -> bool {
+    let mut selected = false;
+    for (member, seen) in members.iter().zip(found) {
+        if includes(member.as_bytes(), path) {
+            *seen = true;
+            selected = true;
+        }
+    }
+    selected
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn extraction_mask_must_be_octal_permission_bits() {
+        assert_eq!(process_mask("Name: test\nUmask:\t0027\n"), Ok(0o27));
+        assert_eq!(process_mask("Name: test"), Err(MaskError::Missing));
+        assert_eq!(process_mask("Umask: 1000"), Err(MaskError::Range));
+        assert!(matches!(
+            process_mask("Umask: 8"),
+            Err(MaskError::Invalid(_))
+        ));
+    }
+    #[test]
+    fn extraction_selects_every_matching_component_prefix() {
+        let members = ["a", "./a///b", "a", "ab", "a/bb", "", "."];
+        let mut found = [false; 7];
+        assert!(select_member(b"./a/./b/\xff", &members, &mut found));
+        assert_eq!(found, [true, true, true, false, false, false, true]);
+        for member in [
+            "", "a", "./", ".", "../a", "/a", "/", "a/b", "././a", "a//./b/",
+        ] {
+            for path in [
+                "", ".", "./a", "a", "ab", "/a", "../a/b", "a/./b", "a/b/c", "a//b/",
+            ] {
+                let p = std::path::Path::new(path);
+                let m = std::path::Path::new(member);
+                let expected = !member.is_empty()
+                    && p.strip_prefix(".")
+                        .unwrap_or(p)
+                        .starts_with(m.strip_prefix(".").unwrap_or(m));
+                assert_eq!(
+                    includes(member.as_bytes(), path.as_bytes()),
+                    expected,
+                    "{member:?} {path:?}"
+                );
+            }
+        }
+    }
     #[test]
     fn create_operands_normalize_only_relative_components() {
         use crate::allocation::Alloc;

@@ -136,16 +136,7 @@ fn extract(
         return Ok(2);
     };
     let mut include = |path: &Path| {
-        let path = path.strip_prefix(".").unwrap_or(path);
-        let mut selected = false;
-        for (member, seen) in members.iter().zip(&mut found) {
-            let name = Path::new(member);
-            if !member.is_empty() && path.starts_with(name.strip_prefix(".").unwrap_or(name)) {
-                *seen = true;
-                selected = true;
-            }
-        }
-        selected
+        crate::model_archive::select_member(path.as_os_str().as_bytes(), members, &mut found)
     };
     let select = (!members.is_empty()).then_some(&mut include as &mut dyn FnMut(&Path) -> bool);
     if gzip {
@@ -595,14 +586,10 @@ impl Write for Bounded {
 fn process_umask() -> Result<u32, String> {
     let status = std::fs::read_to_string("/proc/self/status")
         .map_err(|e| format!("read process umask: {e}"))?;
-    let value = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Umask:"))
-        .ok_or_else(|| "process status has no Umask field".to_string())?;
-    let mask =
-        u32::from_str_radix(value.trim(), 8).map_err(|e| format!("invalid process umask: {e}"))?;
-    if mask > 0o777 {
-        return Err("process umask exceeds 0777".to_string());
-    }
-    Ok(mask)
+    use crate::model_archive::{process_mask, MaskError};
+    process_mask(&status).map_err(|err| match err {
+        MaskError::Missing => "process status has no Umask field".to_string(),
+        MaskError::Invalid(e) => format!("invalid process umask: {e}"),
+        MaskError::Range => "process umask exceeds 0777".to_string(),
+    })
 }
