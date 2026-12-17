@@ -182,6 +182,47 @@ fn review_queue_and_ticket() {
 
 #[test]
 #[ignore = "requires host Git"]
+fn prepared_topics_have_adjacent_history_across_pushes() {
+    let (f, base) = start("sha1", "topic");
+    let tip = f.submit("earlier");
+    let pin = format!("3:{tip}");
+    let first = prepare(&f, &pin, &base, &tip, "0");
+    let before = prepare(&f, &pin, &base, &tip, "1");
+    let onto = advance_main(&f, &base, 5);
+    let rechecked = prepare(&f, &pin, &onto, &tip, "2");
+    f.submit("never prepared");
+    let tip = f.submit("new round");
+    let pin = format!("8:{tip}");
+    let next = prepare(&f, &pin, &onto, &tip, "0");
+    let last = prepare(&f, &pin, &onto, &tip, "1");
+    let history = |p: &Plan| get(&mut request(&f, &format!("history={}", p.ticket)), 200);
+    let middle = history(&before);
+    for (p, label) in [
+        (&first, "Previous preparation"),
+        (&rechecked, "Next preparation"),
+        (&next, "Next revision"),
+        (&last, "Latest preparation"),
+    ] {
+        assert!(
+            middle.contains(&format!("?history={}\">{label}", p.ticket)),
+            "{label}"
+        );
+    }
+    assert!(!middle.contains("Previous revision"));
+    assert!(!middle.contains("<form"));
+    let current = get(&mut request(&f, &format!("ticket={}", last.ticket)), 200);
+    assert!(current.contains(&format!(
+        "?history={}\">Previous revision",
+        rechecked.ticket
+    )));
+    assert!(current.contains(&format!("?history={}\">Previous preparation", next.ticket)));
+    assert!(!current.contains("Next revision") && !current.contains("Latest preparation"));
+    assert!(!current.contains(&before.ticket));
+    get(&mut request(&f, &format!("ticket={}", first.ticket)), 409);
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn reviewed_commits_and_paths_are_the_replay() {
     for format in ["sha1", "sha256"] {
         let (f, base) = start(format, "topic");
@@ -198,6 +239,9 @@ fn reviewed_commits_and_paths_are_the_replay() {
         let key = format!("ticket={}", plan.ticket);
         let page = get(&mut request(&f, &key), 200);
         assert!(page.contains("first &lt;script&gt; &amp; &#39;test&#39;"));
+        assert!(page.contains("2 commits") && page.contains("1 file"));
+        assert!(page.contains("1 added") && page.contains("0 modified"));
+        assert!(page.contains(r##"href="#commit1"><bdi>first &lt;script&gt;"##));
         assert!(!page.contains("<script>"));
         assert!(page.contains(&original) && page.contains("x&lt;&amp;.txt"));
         assert!(page.contains(&f.git(&["rev-parse", "HEAD^{tree}"])));
@@ -221,8 +265,32 @@ fn reviewed_commits_and_paths_are_the_replay() {
         let prefix = prepare(&f, &pin, &base, &original, "1");
         let summary = get(&mut request(&f, &format!("ticket={}", prefix.ticket)), 200);
         assert!(summary.contains("Prefix only") && !summary.contains("second"));
+        assert!(summary.contains("1 commit") && !summary.contains("2 commits"));
         get(&mut request(&f, &at(1, 1)), 409);
     }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn compact_summary_limits_subjects_and_uses_combined_modes() {
+    let (f, base) = start("sha256", "topic");
+    fs::write(f.scratch.join("run"), "first").unwrap();
+    f.git(&["add", "run"]);
+    let subject = format!("{}界end", "a".repeat(95));
+    f.git(&["commit", "-m", &subject]);
+    for n in 2..9 {
+        f.git(&["commit", "--allow-empty", "-m", &format!("commit {n}")]);
+    }
+    f.git(&["update-index", "--chmod=+x", "run"]);
+    let tip = f.submit("Last");
+    let p = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
+    let page = get(&mut request(&f, &format!("ticket={}", p.ticket)), 200);
+    let (summary, rest) = page.split_once("</section>").unwrap();
+    assert!(summary.contains("9 commits · 1 file") && summary.contains("1 newly executable"));
+    assert!(summary.contains(&format!("{}…", "a".repeat(95))));
+    assert!(!summary.contains("界end") && !summary.contains("Last"));
+    assert!(summary.contains(r##"href="#commit9">1 more in series"##));
+    assert!(rest.contains("界end") && rest.contains("id=\"commit9\"") && rest.contains("Last"));
 }
 
 #[test]
@@ -243,11 +311,17 @@ fn empty_steps_and_non_regular_files() {
     let key = format!("ticket={}", p.ticket);
     let page = get(&mut request(&f, &key), 200);
     assert!(page.contains("empty step") && page.contains("No file changes."));
+    assert!(page.contains("2 added") && page.contains("1 symlink") && page.contains("1 submodule"));
     get(&mut request(&f, &format!("{key}&step=1&file=1")), 400);
     let file = |n| get(&mut request(&f, &format!("{key}&step=2&file={n}")), 200);
     let link = file(1);
     assert!(link.contains("120000") && link.contains("+nowhere"));
+    assert!(link.contains(&format!("?{key}&amp;step=2&amp;file=2\">Next file")));
+    assert!(!link.contains("Previous file"));
     let module = file(2);
+    assert!(module.contains(&format!("?{key}&amp;step=2&amp;file=1\">Previous file")));
+    assert!(module.contains(&format!("?{key}#change2-2")));
+    assert!(!module.contains("Next file"));
     assert!(module.contains("160000") && module.contains("Submodule"));
     assert!(!module.contains("No content change"));
 }

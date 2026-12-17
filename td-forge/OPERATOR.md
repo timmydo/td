@@ -1094,8 +1094,11 @@ login, expiry and isolation with a disposable repository first.
 1. Open the queue. Choose a prepared revision and check whether the
    selection covers the entire branch or just a prefix. Preparation
    and check reporting still use the commands above.
-2. Review the proposed commits and combined and individual file
-   changes. Check the main and result IDs. Inspect the retained reports
+2. Review the change summary. Counts cover the combined diff against
+   main. A commit subject opens its full record. Follow **Files** or
+   **Commits** for the combined or individual changes. **Next file**
+   stays within the same diff. Check **Submission and ticket IDs** for
+   the main and result IDs. Open **Checks** and inspect the retained reports
    against the evidence digests. Follow **View ready report and log**
    to see the tested inputs, elapsed time and output. For a reused
    pass, compare the original ticket with the new result and inspect
@@ -1114,7 +1117,11 @@ login, expiry and isolation with a disposable repository first.
 On a conflict, reopen the queue. If a reply is lost, reopen the old
 review link and follow **Decision history** before trying again.
 It shows the approval evidence, browser actor and landing generation
-when available. The same records are available over SSH.
+when available. **Same topic** links adjacent prepared revisions and
+repeated preparations of one revision. Check the grant and task before
+assuming the same agent submitted both. **Latest preparation** may
+already be stale. Use the queue for current work. The same records
+are available over SSH.
 
 ```sh
 "$forge" review-audit "$repo" "$ticket"

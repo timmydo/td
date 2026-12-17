@@ -198,6 +198,7 @@ table candidates {
     context bytes(32),
     primary key (revision, sequence),
     unique index by_ticket (ticket),
+    index by_topic (topic),
     check (revision > 0 and sequence > 0 and policy > 0),
     check (scope in ('topic', 'candidate', 'split')),
 }
@@ -829,6 +830,35 @@ query preparation(name text(211), revision u64, tip text(64)) for forge {
 query plans(revision u64, after u64) for forge {
     select sequence, ticket, through, against, result, tree, decision, policy, scope, suite, context, source_base
     from candidates where revision = $revision and sequence > $after order by key limit 32
+}
+
+query ticket_position(ticket bytes(32)) for forge {
+    select topic, revision, sequence from candidates using by_ticket where ticket = $ticket
+}
+
+query earlier_revision(topic text(211), revision u64) for forge {
+    select ticket, revision, sequence from candidates using by_topic
+    where topic = $topic and revision < $revision order by key desc limit 1
+}
+
+query later_revision(topic text(211), revision u64) for forge {
+    select ticket, revision, sequence from candidates using by_topic
+    where topic = $topic and revision > $revision order by key limit 1
+}
+
+query newest_ticket(topic text(211)) for forge {
+    select ticket, revision, sequence from candidates using by_topic
+    where topic = $topic order by key desc limit 1
+}
+
+query earlier_plan(revision u64, sequence u64) for forge {
+    select ticket, revision, sequence from candidates
+    where revision = $revision and sequence < $sequence order by key desc limit 1
+}
+
+query later_plan(revision u64, sequence u64) for forge {
+    select ticket, revision, sequence from candidates
+    where revision = $revision and sequence > $sequence order by key limit 1
 }
 
 command block_preparation(name text(211), revision u64, tip text(64), previous u64,

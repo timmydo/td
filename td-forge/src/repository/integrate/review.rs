@@ -500,6 +500,7 @@ fn detail(
                     return Ok((revision, context, checks, state, policy, None, None));
                 }
 
+                history::related(db, &mut notes, token, true)?;
                 advice = advisory::lookup(db, token, state)?;
                 let full = origin::read(
                     page.admission,
@@ -531,9 +532,10 @@ fn detail(
     };
     page.markup(format_args!(
         "<p>Revision {revision} &middot; {selection}</p>
+        <details><summary>Submission and ticket IDs</summary>
         <dl><dt>Submitted tip</dt><dd><code>{}</code></dd><dt>Through</dt><dd><code>{}</code></dd>
         <dt>Main</dt><dd><code>{}</code></dd><dt>Result</dt><dd><code>{}</code></dd>
-        <dt>Ticket</dt><dd><code>{}</code></dd></dl>",
+        <dt>Ticket</dt><dd><code>{}</code></dd></dl></details>",
         ticket.tip,
         ticket.through,
         ticket.against,
@@ -545,7 +547,8 @@ fn detail(
         diff::render(page, &ticket, selected, Id::Sha256(*token), choice, drafts)?;
         return Ok(page.add(&notes.body)?);
     }
-    page.text("<h2>Checks</h2>")?;
+    diff::render(page, &ticket, selected, Id::Sha256(*token), None, None)?;
+    page.text("<h2 id=\"checks\">Checks</h2>")?;
     policy_info(page, &policy)?;
     check_info(
         page,
@@ -565,8 +568,11 @@ fn detail(
     if let Some(advice) = advice {
         advice.link(page, token)?;
     }
-    diff::render(page, &ticket, selected, Id::Sha256(*token), None, None)?;
     page.add(&notes.body)?;
+    page.markup(format_args!(
+        "<p id=\"decision\">{selection} &middot; Result <code>{}</code></p>",
+        ticket.result
+    ))?;
     actions::buttons(page, token, ticket.result, state, &checks, drafts)?;
     Ok(())
 }

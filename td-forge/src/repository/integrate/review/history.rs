@@ -7,6 +7,80 @@ pub(super) fn link(page: &mut Page<'_, impl Reservations>, key: Id) -> Render {
     ))
 }
 
+pub(super) fn related(
+    db: &mut Db<'_>,
+    page: &mut Page<'_, impl Reservations>,
+    token: &[u8; 32],
+    live: bool,
+) -> Result<(), Failure> {
+    let mut position = None;
+    db.query("ticket_position", &[Arg::Value(Bytes(token))], |row| {
+        let topic = td_alloc::string_in(page.admission, text(&row, 0)?)
+            .map_err(|_| refs::Error::Allocation)?;
+        position = Some((topic, number(&row, 1)?, number(&row, 2)?));
+        Ok(())
+    })?;
+    let (topic, revision, sequence) = position.ok_or_else(invalid)?;
+    let branch = [Arg::Value(Text(&topic)), Arg::Value(Uint(revision))];
+    let plan = [Arg::Value(Uint(revision)), Arg::Value(Uint(sequence))];
+    let newest = [Arg::Value(Text(&topic))];
+    let mut any = false;
+    let mut later_plan = None;
+    let mut later_revision = None;
+    for (query, label, args, history_only) in [
+        (
+            "earlier_revision",
+            "Previous revision",
+            branch.as_slice(),
+            false,
+        ),
+        (
+            "earlier_plan",
+            "Previous preparation",
+            plan.as_slice(),
+            false,
+        ),
+        ("later_plan", "Next preparation", plan.as_slice(), true),
+        ("later_revision", "Next revision", branch.as_slice(), true),
+        (
+            "newest_ticket",
+            "Latest preparation",
+            newest.as_slice(),
+            true,
+        ),
+    ] {
+        if live && history_only {
+            continue;
+        }
+        db.query(query, args, |row| {
+            let other = bytes::<32>(&row, 0)?;
+            if &other == token || Some(other) == later_plan || Some(other) == later_revision {
+                return Ok(());
+            }
+            if query == "later_plan" {
+                later_plan = Some(other);
+            } else if query == "later_revision" {
+                later_revision = Some(other);
+            }
+            if !any {
+                page.text(r#"<h2>Same topic</h2><nav class="groups" aria-label="Related decision history">"#)?;
+                any = true;
+            }
+            let key = Id::Sha256(other);
+            let revision = number(&row, 1)?;
+            let sequence = number(&row, 2)?;
+            page.markup(format_args!(
+                r#"<a href="?history={key}">{label} <small>Rev {revision} · Plan {sequence}</small></a>"#
+            ))?;
+            Ok(())
+        })?;
+    }
+    if any {
+        page.text("</nav>")?;
+    }
+    Ok(())
+}
+
 pub(super) fn problem(
     out: impl Write,
     status: &str,
@@ -77,6 +151,7 @@ fn render(
         ))?;
         Ok(())
     })?;
+    related(db, page, token, false)?;
     task(db, page, revision)?;
     feedback::list(db, page, token, false)?;
     let checks = Checks::read(db, revision, &context, token, split)?;

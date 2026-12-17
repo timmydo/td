@@ -2076,6 +2076,14 @@ approval evidence, landing generation if any and browser decisions.
 Link this read-only view from the review, receipt and stale responses.
 Keep it usable after a check retry, new push or completed landing.
 
+On a ticket and in history, link to the previous preparation and
+the last preparation of the previous prepared revision on this topic.
+History also links forward to the next preparation, the first one on
+the next prepared revision and the latest preparation. Avoid duplicate
+destinations. Use one-row lookups on the topic index and revision keys
+in the same snapshot. Skip pushes with no preparation. All such links
+open read-only history. A topic can span multiple grants and tasks.
+
 For each attempt in the live review or the approval record, look up
 the scheduled job by revision, check key and exact attempt number in
 the same snapshot. Show its ID, original main, result and tree. Link
@@ -2096,6 +2104,14 @@ the final tree. Other steps and files are numbered from one in
 replay and raw diff order. Resolve IDs solely from the selected
 diff. Read blobs from the two verified closures. Never follow a
 symlink or fetch a submodule.
+
+Summarize the selected commits and count changes by path and status
+against main. Count paths involving a symlink or submodule and those
+becoming executable, including additions. These counts use the combined
+replay diff without reading blobs. Link the first eight commit subjects
+to the full records, limiting each UTF-8 excerpt to 96 bytes. File pages
+link to adjacent files in that same diff and to the originating row.
+Section jumps and file links never submit a decision.
 
 Show a line comparison for UTF-8 without NUL up to 128 KiB and
 4,096 lines on each side. Show CR, missing final LF and directional

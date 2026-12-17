@@ -122,7 +122,7 @@ impl<'a> Change<'a> {
         file: usize,
     ) -> Render {
         page.markup(format_args!(
-            "<article><div><a href=\"?ticket={key}&amp;step={step}&amp;file={file}\"><bdi>"
+            "<article id=\"change{step}-{file}\"><div><a href=\"?ticket={key}&amp;step={step}&amp;file={file}\"><bdi>"
         ))?;
         page.review_text(self.path, false)?;
         page.markup(format_args!(
@@ -195,6 +195,98 @@ fn changes(
         page.text("<p>No file changes.</p>")?;
     }
     Ok(())
+}
+
+fn summary(
+    page: &mut Page<'_, impl Reservations>,
+    mut raw: &[u8],
+    series: &[td_git::pack::Revision],
+) -> Result<(), Failure> {
+    let (mut added, mut modified, mut deleted, mut types) = (0usize, 0usize, 0usize, 0usize);
+    let (mut links, mut modules, mut executable) = (0usize, 0usize, 0usize);
+    while raw.starts_with(b":") {
+        let change = Change::parse(field(&mut raw)?, field(&mut raw)?)?;
+        match change.status {
+            "Added" => added += 1,
+            "Modified" => modified += 1,
+            "Deleted" => deleted += 1,
+            "Type changed" => types += 1,
+            _ => return Err(invalid().into()),
+        }
+        let modes = [change.old.mode, change.new.mode];
+        links += usize::from(modes.contains(&"120000"));
+        modules += usize::from(modes.contains(&"160000"));
+        executable += usize::from(change.old.mode != "100755" && change.new.mode == "100755");
+    }
+    let files = added + modified + deleted + types;
+    let commits = series.len();
+    let plural = |n| if n == 1 { "" } else { "s" };
+    page.markup(format_args!(
+        r#"<section class="overview" aria-label="Change summary"><strong>{commits} commit{} · {files} file{} against main</strong>
+        <br>{added} added · {modified} modified · {deleted} deleted · {types} type change{}"#,
+        plural(commits), plural(files), plural(types)
+    ))?;
+    if links + modules + executable > 0 {
+        page.markup(format_args!(
+            r#"<p>{links} symlink{} · {modules} submodule{} · {executable} newly executable</p>"#,
+            plural(links),
+            plural(modules)
+        ))?;
+    }
+    page.text("<ol>")?;
+    for (i, revision) in series.iter().take(8).enumerate() {
+        page.markup(format_args!(r##"<li><a href="#commit{}"><bdi>"##, i + 1))?;
+        let subject = message(&revision.body)
+            .ok()
+            .and_then(|m| m.split('\n').next())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("(no text subject)");
+        let n = subject.floor_char_boundary(96);
+        page.review_text(subject.get(..n).ok_or(Error::Limit)?.as_bytes(), false)?;
+        if n < subject.len() {
+            page.text("…")?;
+        }
+        page.text("</bdi></a></li>")?;
+    }
+    page.text("</ol>")?;
+    if commits > 8 {
+        page.markup(format_args!(
+            r##"<a href="#commit9">{} more in series</a>"##,
+            commits - 8
+        ))?;
+    }
+    page.text(
+        r##"</section><nav class="groups" aria-label="Review sections">
+        <a href="#files">Files</a><a href="#series">Commits</a>
+        <a href="#checks">Checks</a><a href="#decision">Decision</a></nav>"##,
+    )?;
+    Ok(())
+}
+
+fn file_links(
+    page: &mut Page<'_, impl Reservations>,
+    key: Id,
+    choice: FileChoice,
+    next: bool,
+) -> Render {
+    let FileChoice { step, file } = choice;
+    page.text(r#"<nav class="groups" aria-label="File navigation">"#)?;
+    if file > 1 {
+        page.markup(format_args!(
+            r#"<a href="?ticket={key}&amp;step={step}&amp;file={}">Previous file</a>"#,
+            file - 1
+        ))?;
+    }
+    page.markup(format_args!(
+        r#"<a href="?ticket={key}#change{step}-{file}">Back to review</a>"#
+    ))?;
+    if next {
+        page.markup(format_args!(
+            r#"<a href="?ticket={key}&amp;step={step}&amp;file={}">Next file</a>"#,
+            file + 1
+        ))?;
+    }
+    page.text("</nav>")
 }
 
 pub(super) fn anchor<'a>(
@@ -295,9 +387,8 @@ pub(super) fn render<A: Reservations>(
                 None
             };
             let change = choose(&mut input, choice)?;
-            page.markup(format_args!(
-                "<p><a href=\"?ticket={key}\">Back to review</a></p>"
-            ))?;
+            let next = input.starts_with(b":");
+            file_links(page, key, choice, next)?;
             if let Some((source, commit)) = commit {
                 heading(page, choice.step, source, commit, true)?;
             } else {
@@ -308,21 +399,26 @@ pub(super) fn render<A: Reservations>(
                     feedback::form(page, key, choice, count)?;
                 }
             }
+            file_links(page, key, choice, next)?;
             return Ok(());
         }
+        summary(page, input, &series)?;
         let tree = Commit::parse(ticket.format, &last.body)
             .ok_or_else(invalid)?
             .tree;
-        page.text("<h2>Proposed landing</h2><dl>")?;
+        page.text("<details><summary>Source base and result tree</summary><dl>")?;
         page.markup(format_args!(
             "<dt>Source base</dt><dd><code>{base}</code></dd>"
         ))?;
         page.markup(format_args!(
-            "<dt>Result tree</dt><dd><code>{tree}</code></dd></dl>"
+            "<dt>Result tree</dt><dd><code>{tree}</code></dd></dl></details>"
         ))?;
-        page.text("<h2>All file changes</h2>")?;
+        page.text("<h2 id=\"files\">All file changes</h2>")?;
         changes(page, &mut input, key, 0)?;
-        page.markup(format_args!("<h2>Commit series ({})</h2>", series.len()))?;
+        page.markup(format_args!(
+            "<h2 id=\"series\">Commit series ({})</h2>",
+            series.len()
+        ))?;
         for (i, commit) in series.iter().enumerate() {
             let source = original(ticket.format, &mut input)?;
             heading(page, i + 1, source, commit, false)?;
@@ -348,7 +444,9 @@ fn heading(
     single: bool,
 ) -> Render {
     let tag = if single { "h2" } else { "h3" };
-    page.markup(format_args!("<{tag}>Commit {step}</{tag}><dl>"))?;
+    page.markup(format_args!(
+        "<{tag} id=\"commit{step}\">Commit {step}</{tag}><dl>"
+    ))?;
     page.markup(format_args!(
         "<dt>Submitted</dt><dd><code>{source}</code></dd>"
     ))?;
