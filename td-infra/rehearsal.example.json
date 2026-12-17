@@ -1,0 +1,20 @@
+{
+  "provider": "gcp",
+  "environment": "rehearsal",
+  "namespace": "forge-test",
+  "gcp": {
+    "project": "git-forge-1",
+    "zone": "us-central1-a",
+    "bucket": "git-forge-1-test-images",
+    "service_account": "forge-test@git-forge-1.iam.gserviceaccount.com"
+  },
+  "forge": {
+    "machine": "e2-standard-2",
+    "image": "forge-test-001",
+    "disk_gib": 100,
+    "ssh_source": "192.0.2.42/32",
+    "domain": "example.invalid",
+    "public": "code.example.invalid",
+    "review": "review.example.invalid"
+  }
+}

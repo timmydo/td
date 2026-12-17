@@ -1,12 +1,12 @@
 //! The dependency order is also the restart order. All URLs come from
 //! the validated profile, never from provider replies.
 use super::{name, Profile, Result};
+use crate::providers::{Resource, Storage};
 use core::net::Ipv4Addr;
 use td_alloc::format_into;
 use td_json::arena::Value;
 
 const GCE: &str = "https://compute.googleapis.com/compute/v1";
-const CF: &str = "https://api.cloudflare.com/client/v4/zones";
 const SPACE: &str = "resource exceeds buffer";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -30,27 +30,6 @@ use Step::*;
 
 pub const PROVISION: &[Step<'static>] = &[Image, Network, Subnet, Address, Ssh, Disk, Instance];
 pub const PUBLISH: &[Step<'static>] = &[Web, Public, Review];
-
-pub struct Storage {
-    collection: [u8; 512],
-    url: [u8; 1024],
-    body: [u8; 2048],
-}
-
-impl Storage {
-    pub const EMPTY: Self = Self {
-        collection: [0; 512],
-        url: [0; 1024],
-        body: [0; 2048],
-    };
-}
-
-pub struct Resource<'a> {
-    pub kind: &'static str,
-    pub read: &'a str,
-    pub create: &'a str,
-    pub body: &'a str,
-}
 
 impl Step<'_> {
     pub fn dns(self) -> bool {
@@ -81,21 +60,23 @@ impl Step<'_> {
         ip: Option<Ipv4Addr>,
         buf: &'b mut Storage,
     ) -> Result<Resource<'b>> {
-        let Profile {
+        let super::Settings {
             project,
             region,
             zone,
-            name: n,
+            bucket,
+            ..
+        } = p.gcp();
+        let crate::profile::Forge {
             machine,
             image,
-            bucket,
             disk,
             ssh,
             public,
             review,
-            cf,
             ..
-        } = p;
+        } = &p.forge;
+        let n = p.namespace;
         let mut addr = [0; 16];
         let address = if let Some(ip) = ip {
             format_into(&mut addr, format_args!("{ip}")).map_err(|_| SPACE)?
@@ -167,24 +148,22 @@ impl Step<'_> {
                 )
             }
         };
-        let create = if self.dns() {
-            format_into(&mut buf.collection, format_args!("{CF}/{cf}/dns_records"))
-        } else {
-            format_into(
-                &mut buf.collection,
-                format_args!("{GCE}/projects/{project}/{collection}"),
-            )
+        if self.dns() {
+            return p.dns.as_ref().ok_or("no DNS provider")?.record(
+                self.kind(),
+                id,
+                address,
+                project,
+                n,
+                buf,
+            );
         }
+        let create = format_into(
+            &mut buf.collection,
+            format_args!("{GCE}/projects/{project}/{collection}"),
+        )
         .map_err(|_| SPACE)?;
-        let read = if self.dns() {
-            format_into(
-                &mut buf.url,
-                format_args!("{create}?name.exact={id}&per_page=5"),
-            )
-        } else {
-            format_into(&mut buf.url, format_args!("{create}/{id}"))
-        }
-        .map_err(|_| SPACE)?;
+        let read = format_into(&mut buf.url, format_args!("{create}/{id}")).map_err(|_| SPACE)?;
         let mut fields = [0; 1536];
         let extra=match self {
             Image=>format_into(&mut fields,format_args!(r#""rawDisk":{{"source":"https://storage.googleapis.com/{bucket}/{image}.tar.gz","containerType":"TAR"}},"guestOsFeatures":[{{"type":"UEFI_COMPATIBLE"}},{{"type":"GVNIC"}}]"#)),
@@ -197,17 +176,13 @@ impl Step<'_> {
             },
             Disk=>format_into(&mut fields,format_args!(r#""sourceImage":"projects/{project}/global/images/{image}","sizeGb":"{disk}","type":"projects/{project}/zones/{zone}/diskTypes/pd-balanced""#)),
             Instance=>format_into(&mut fields,format_args!(r#""machineType":"projects/{project}/zones/{zone}/machineTypes/{machine}","tags":{{"items":["{n}"]}},"disks":[{{"boot":true,"autoDelete":false,"source":"projects/{project}/zones/{zone}/disks/{n}"}}],"networkInterfaces":[{{"subnetwork":"projects/{project}/regions/{region}/subnetworks/{n}","nicType":"GVNIC","accessConfigs":[{{"type":"ONE_TO_ONE_NAT","natIP":"{}"}}]}}],"deletionProtection":true,"shieldedInstanceConfig":{{"enableSecureBoot":false}},"serviceAccounts":[]"#,address)),
-            Public|Review=>format_into(&mut fields,format_args!(r#""type":"A","content":"{}","ttl":300,"proxied":false,"comment":"td-infra {project}/{n}""#,address)),
+            Public|Review=>return Err("expected a Compute resource"),
             DailyDisk(snapshot,_)=>format_into(&mut fields,format_args!(r#""sourceSnapshot":"projects/{project}/global/snapshots/{snapshot}","type":"projects/{project}/zones/{zone}/diskTypes/pd-balanced""#)),
             Schedule(days)=>format_into(&mut fields,format_args!(r#""snapshotSchedulePolicy":{{"schedule":{{"dailySchedule":{{"daysInCycle":1,"startTime":"04:00"}}}},"retentionPolicy":{{"maxRetentionDays":{days},"onSourceDiskDelete":"KEEP_AUTO_SNAPSHOTS"}}}}"#)),
             Snapshot(_)=>format_into(&mut fields,format_args!(r#""sourceDisk":"projects/{project}/zones/{zone}/disks/{n}""#)),
             RecoveryDisk(_)=>format_into(&mut fields,format_args!(r#""sourceSnapshot":"projects/{project}/global/snapshots/{id}","type":"projects/{project}/zones/{zone}/diskTypes/pd-balanced""#)),
         }.map_err(|_|SPACE)?;
-        let body=if self.dns(){
-            format_into(&mut buf.body,format_args!(r#"{{"name":"{id}",{extra}}}"#))
-        }else{
-            format_into(&mut buf.body,format_args!(r#"{{"name":"{id}","description":"td-infra {project}/{n} {image} {bucket}",{extra}}}"#))
-        }.map_err(|_|SPACE)?;
+        let body=format_into(&mut buf.body,format_args!(r#"{{"name":"{id}","description":"td-infra {project}/{n} {image} {bucket}",{extra}}}"#)).map_err(|_|SPACE)?;
         Ok(Resource {
             kind: self.kind(),
             read,

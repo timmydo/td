@@ -1,4 +1,4 @@
-use crate::profile::provider::{Storage, PROVISION, PUBLISH};
+use crate::profile::Provider;
 use crate::profile::{Profile, Result};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -7,15 +7,14 @@ use td_json::arena::{self, ParseLimits, Token, Value};
 
 mod admin;
 mod backup;
-mod cloud;
 #[path = "../../engine/src/crc32.rs"]
 #[allow(dead_code, reason = "gzip and GPT use CRC32 but not Adler32")]
 mod crc32;
-mod exchange;
 mod image;
 mod monitor;
 mod preflight;
 mod profile;
+mod providers;
 
 const USAGE: &str = "td-infra plan PROFILE
 td-infra preflight PROFILE ENROLLMENT_DIR LOGIN.pub ADMIN.pub [RAW]
@@ -46,21 +45,6 @@ fn parse<'a>(bytes: &'a mut [u8], tokens: &'a mut [Token]) -> Result<Value<'a>> 
     arena::parse(bytes, tokens, limits)
         .map(|doc| doc.root())
         .map_err(|_| "invalid or oversized JSON")
-}
-
-fn plan(p: &Profile<'_>, out: &mut impl Write) -> Result<()> {
-    let mut buf = Storage::EMPTY;
-    let mut url = [0; 512];
-    let upload = cloud::upload_url(p, &mut url)?;
-    let (bucket, image) = (p.bucket(), p.image());
-    writeln!(out,r#"{{"type":"plan","version":1,"machine":"{}","requires":"gs://{bucket}/{image}.tar.gz","upload":"{upload}"}}"#,p.name()).map_err(|_|"output failed")?;
-    for (phase, steps) in [("provision", PROVISION), ("publish", PUBLISH)] {
-        for step in steps {
-            let r = step.resource(p, None, &mut buf)?;
-            writeln!(out,r#"{{"type":"resource","phase":"{phase}","kind":"{}","read":"{}","create":"{}","body":{}}}"#,r.kind,r.read,r.create,r.body).map_err(|_|"output failed")?;
-        }
-    }
-    Ok(())
 }
 
 fn rehearse(root: &Path, out: &mut impl Write) -> Result<()> {
@@ -133,7 +117,6 @@ fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     }
     let p = Profile::parse(parse(bytes, &mut tokens)?)?;
     match (op, rest) {
-        ("plan", []) => plan(&p, out),
         ("preflight", [dir, login, admin, raw @ ..]) if raw.len() <= 1 => {
             preflight::run(&p, dir, login, admin, raw.first().copied(), out)
         }
@@ -161,10 +144,9 @@ fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
             )
             .map_err(|_| "output failed")
         }
-        ("certificates", ["--apply", net, days]) => cloud::certificates(&p, net, days, out),
-        ("cloud", _) => cloud::run(&p, rest, out),
-        ("exchange", _) => exchange::run(&p, rest, io::stdin().lock(), out, None),
-        _ => Err("invalid arguments, see --help"),
+        _ => match &p.provider {
+            Provider::Gcp(_) => providers::gcp::run(&p, op, rest, out),
+        },
     }
 }
 

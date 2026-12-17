@@ -12,13 +12,13 @@ Use a trusted checkout on a machine with KVM. Follow the
 and synthetic HTTPS enrollment. Use names under `.invalid` and a test
 directory URL. Never grant the VM authority over a real repository.
 Build an unbooted disk, then package it using the profile's image name.
-In this example the image is `td-forge-001`. In a new private directory
+In this example the image is `forge-test-001`. In a new private directory
 use GNU tar to verify the old GNU sparse archive.
 
 ```sh
-td-infra package profile.json dist/forge.raw td-forge-001.tar.gz
+td-infra package profile.json dist/forge.raw forge-test-001.tar.gz
 mkdir -m 700 unpacked
-tar -xzf td-forge-001.tar.gz -C unpacked
+tar -xzf forge-test-001.tar.gz -C unpacked
 cmp dist/forge.raw unpacked/disk.raw
 cargo test --frozen --manifest-path td-infra/Cargo.toml
 ```
@@ -38,8 +38,11 @@ Remove the local test keys, disks, archive and extracted copy when done.
 
 ## Disposable GCE run
 
-Obtain approval for a dedicated project, zone, maximum spend, finish
-time, teardown authority and a private staging bucket. Check billing,
+Obtain approval for the project, zone, maximum spend, finish time,
+teardown authority and a private staging bucket. Start with
+[rehearsal.example.json](rehearsal.example.json). A shared project
+requires distinct credentials, names and buckets. Never retire a
+shared project to clean up a rehearsal. Check billing,
 quotas, API access and the project's inherited policies independently.
 Choose a machine and disk large enough for a source build if testing
 updates. Limit SSH to the test operator's address. Use a fresh VM name,
@@ -57,8 +60,8 @@ in this rehearsal.
 ```sh
 td-infra plan "$PROFILE"
 td-infra cloud "$PROFILE" --apply "$NET" "$GCP" preflight
-td-infra cloud "$PROFILE" --apply "$NET" "$GCP" upload td-forge-001.tar.gz
-td-infra cloud "$PROFILE" --apply "$NET" "$GCP" verify-upload td-forge-001.tar.gz
+td-infra cloud "$PROFILE" --apply "$NET" "$GCP" upload forge-test-001.tar.gz
+td-infra cloud "$PROFILE" --apply "$NET" "$GCP" verify-upload forge-test-001.tar.gz
 ```
 
 Confirm the planned names, bucket, network and source range before

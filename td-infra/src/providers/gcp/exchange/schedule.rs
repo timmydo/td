@@ -1,7 +1,8 @@
 //! Install one opt-in daily policy. Never remove or replace another schedule.
+use super::super::resource::Step;
 use super::{id, observed, Reply, Session, CONFLICT, IO};
-use crate::profile::provider::{Resource, Step, Storage};
 use crate::profile::{Profile, Result};
+use crate::providers::{Resource, Storage};
 use std::io::{BufRead, Write};
 
 impl<R: BufRead, W: Write> Session<'_, R, W> {

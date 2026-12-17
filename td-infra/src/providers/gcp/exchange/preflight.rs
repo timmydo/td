@@ -1,7 +1,8 @@
 //! Read-only checks for a new deployment. IAM's POST tests the caller.
+use super::super::resource::{Step, PROVISION};
 use super::{field, observed, Reply, Session, IO};
-use crate::profile::provider::{Resource, Step, Storage, PROVISION};
 use crate::profile::{Profile, Result};
+use crate::providers::{Resource, Storage};
 use std::io::{BufRead, Write};
 use td_alloc::format_into;
 use td_json::arena::Value;

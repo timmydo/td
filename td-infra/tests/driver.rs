@@ -23,12 +23,12 @@ fn helper(args: &[String]) -> ExitCode {
     assert_eq!(std::env::vars_os().count(), 0);
     assert_eq!(provider, "gcp");
     if method == "GET" {
-        assert_eq!(url,"https://storage.googleapis.com/storage/v1/b/td-example-private-images/o/td-forge-001.tar.gz?fields=bucket,name,generation,size,crc32c,contentEncoding");
+        assert_eq!(url,"https://storage.googleapis.com/storage/v1/b/td-example-private-images/o/forge-001.tar.gz?fields=bucket,name,generation,size,crc32c,contentEncoding");
         assert!(rest.is_empty());
     } else {
         assert_eq!(method, "UPLOAD");
         let [file] = rest else { panic!() };
-        assert_eq!(url,"https://storage.googleapis.com/upload/storage/v1/b/td-example-private-images/o?uploadType=media&name=td-forge-001.tar.gz&ifGenerationMatch=0");
+        assert_eq!(url,"https://storage.googleapis.com/upload/storage/v1/b/td-example-private-images/o?uploadType=media&name=forge-001.tar.gz&ifGenerationMatch=0");
         assert_eq!(std::fs::read(file).unwrap(), b"abc");
     }
     let mode = Path::new(token).file_name().unwrap();
@@ -40,7 +40,7 @@ fn helper(args: &[String]) -> ExitCode {
     };
     let size = if mode == "wrong" { 4 } else { 3 };
     println!(
-        r#"{{"status":200,"body":{{"bucket":"td-example-private-images","name":"td-forge-001.tar.gz","generation":"77","size":"{size}"{checksum}}}}}"#
+        r#"{{"status":200,"body":{{"bucket":"td-example-private-images","name":"forge-001.tar.gz","generation":"77","size":"{size}"{checksum}}}}}"#
     );
     if mode == "failed" {
         ExitCode::FAILURE
@@ -80,7 +80,7 @@ fn main() -> ExitCode {
         }
     }
     let dir = td_fs::TempDir::new("infra-driver").unwrap();
-    let archive = dir.join("td-forge-001.tar.gz");
+    let archive = dir.join("forge-001.tar.gz");
     std::fs::write(&archive, b"abc").unwrap();
     for (operation, receipt) in [("upload", "uploaded"), ("verify-upload", "verified-upload")] {
         for mode in ["success", "wrong", "failed", "corrupt", "absent", "encoded"] {
@@ -101,7 +101,7 @@ fn main() -> ExitCode {
                 assert_eq!(
                     std::str::from_utf8(&out.stdout).unwrap().trim(),
                     format!(
-                        r#"{{"type":"{receipt}","archive":"td-forge-001.tar.gz","generation":"77"}}"#
+                        r#"{{"type":"{receipt}","archive":"forge-001.tar.gz","generation":"77"}}"#
                     )
                 );
             } else {

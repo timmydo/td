@@ -16,16 +16,40 @@ backups](BACKUP.md) and [monitoring](MONITOR.md) for recurring jobs.
 td-infra plan td-infra/forge.example.json
 ```
 
-The example is inert. Supply a private project, a unique image name,
-a pre-existing private staging bucket, a GCE zone, an IPv4 SSH source
-network that includes the operator and builders, and the Cloudflare
-zone ID. Use separate names under that zone for public Git and private
-review. Keep secrets out of this file. The profile is a regular JSON
-file of at most 4096 bytes. All example fields are required. Duplicate
-and additional keys are errors. Use one machine per dedicated network.
-The example uses a documentation address and the zone ID is a placeholder.
+The [production example](forge.example.json) includes DNS. The
+[rehearsal example](rehearsal.example.json) uses git-forge-1 with
+synthetic origins. Both use documentation SSH addresses. Replace
+placeholders before use. Keep secrets out of these regular JSON files.
+Each fits in 4096 bytes. Duplicate and additional keys are errors.
 
-Plan writes a versioned header and one JSON object per resource, in
+* `provider` selects the hosting implementation. Only `gcp` is currently
+  supported. Its own section names a project, zone, pre-existing private
+  staging bucket and service account belonging to the project.
+* `namespace` names the VM and its dedicated network. Use distinct names,
+  service accounts and buckets per environment. Project-wide grants
+  can cross namespace boundaries. Review effective permissions separately.
+* `forge` describes the deployment. Choose a machine type, an image
+  starting with the namespace followed by a hyphen, a disk size and an
+  IPv4 SSH range that admits the operator and builders. Supply distinct
+  public and review hostnames under the configured domain.
+* The optional `dns` section selects Cloudflare and its zone ID. Only
+  `production` can configure DNS. A `rehearsal` requires a domain ending
+  in `.invalid`. Without DNS the plan omits publication, including the
+  web firewall, and DNS operations fail before the first request.
+
+These profiles describe fresh deployments only. No existing fleet
+is being converted. Preserve the creating tool and configuration for
+any VM outside this naming scheme. Renaming resources or changing
+the expected image can break status and recovery. The plan's service
+account is the intended identity. For a supplied bearer token verify
+that identity independently before use.
+
+The hosting implementation owns provider-specific lifecycle steps,
+URL construction, readback and asynchronous operations. Cloudflare
+owns DNS record construction and result interpretation. The CLI
+chooses the hosting implementation once from the validated input.
+
+Plan writes a version 2 header and one JSON object per resource, in
 dependency order. Each includes a read URL, creation URL and desired
 body. The literal `$ADDRESS` stands for the reserved address. A plan
 describes a fresh installation and never consults the cloud. Use the
@@ -59,7 +83,7 @@ Build [td-net](../net/INFRA.md) from the same trusted checkout with
 Use absolute paths for the executable and private bearer token files.
 The profile, executable and file selection are trusted operator inputs.
 Check the plan before granting any access. Use separate short-lived
-credentials, scoped to one dedicated project and one Cloudflare zone.
+credentials scoped to the intended resources and optional DNS zone.
 Publish checks for distinct regular files before dispatch. Keep their
 paths and directories under exclusive control throughout the command.
 Keep them outside the checkout and all build and submission environments.
@@ -251,7 +275,7 @@ provider permissions or support for a particular cloud API response.
 ## GCE image archive
 
 ```sh
-td-infra package td-infra/forge.example.json forge.img td-forge-001.tar.gz
+td-infra package td-infra/forge.example.json forge.img forge-001.tar.gz
 ```
 
 Start with a fresh, unbooted, offline raw image. Use the exact profile

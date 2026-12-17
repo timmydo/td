@@ -2,9 +2,10 @@
 //! follow provider links or replay writes on an uncertain response.
 mod preflight;
 mod schedule;
-use super::parse;
-use crate::profile::provider::{self, Resource, Step, Storage, PROVISION, PUBLISH};
+use super::resource::{self, Step, PROVISION, PUBLISH};
+use crate::parse;
 use crate::profile::{Profile, Result};
+use crate::providers::{cloudflare, Resource, Storage};
 use std::io::{BufRead, Write};
 use std::net::Ipv4Addr;
 use td_json::arena::{Token, Value};
@@ -15,7 +16,7 @@ const WAIT: &str = "operation pending, inspect state before retry";
 
 struct Session<'a, R, W> {
     profile: &'a Profile<'a>,
-    driver: Option<&'a crate::cloud::Driver<'a>>,
+    driver: Option<&'a super::cloud::Driver<'a>>,
     in_use: bool,
     input: R,
     output: W,
@@ -96,19 +97,7 @@ fn observed<'a>(step: Step<'_>, reply: Value<'a>) -> Result<Option<Value<'a>>> {
     if !step.dns() {
         return Ok(Some(obj));
     }
-    if obj.get("success").and_then(|v| v.as_bool()) != Some(true) {
-        return Err("DNS lookup failed");
-    }
-    let mut records = obj.get("result").and_then(|v| v.as_array()).ok_or(IO)?;
-    let total = obj
-        .get("result_info")
-        .and_then(|v| v.get("total_count"))
-        .and_then(|v| v.as_number());
-    match (total, records.len()) {
-        (Some("0"), 0) => Ok(None),
-        (Some("1"), 1) => Ok(records.next()),
-        _ => Err("ambiguous or incomplete DNS records"),
-    }
+    cloudflare::observed(obj)
 }
 
 impl<R: BufRead, W: Write> Session<'_, R, W> {
@@ -204,7 +193,7 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
         let mut bytes = [0; 2048];
         let body = bytes.get_mut(..r.body.len()).ok_or(IO)?;
         body.copy_from_slice(r.body.as_bytes());
-        if !provider::matches(parse(body, &mut [Token::EMPTY; 256])?, v) {
+        if !resource::matches(parse(body, &mut [Token::EMPTY; 256])?, v) {
             return Err(CONFLICT);
         }
         match step {
@@ -358,33 +347,22 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
 
     fn zone(&mut self, buf: &mut Reply, p: &Profile<'_>) -> Result<()> {
         let mut path = [0; 128];
-        let url = td_alloc::format_into(
-            &mut path,
-            format_args!("https://api.cloudflare.com/client/v4/zones/{}", p.zone_id()),
-        )
-        .map_err(|_| IO)?;
-        let reply = self.get(buf, "zone", url)?;
-        let body = reply.get("body").ok_or(IO)?;
-        let zone = body.get("result").ok_or(IO)?;
-        if reply.get("status").and_then(|s| s.as_number()) != Some("200")
-            || body.get("success").and_then(|s| s.as_bool()) != Some(true)
-            || field(zone, "id")? != p.zone_id()
-            || field(zone, "name")? != p.domain()
-            || field(zone, "status")? != "active"
-        {
-            return Err("wrong or inactive Cloudflare zone");
-        }
-        Ok(())
+        let zone = p.dns.as_ref().ok_or("no DNS provider")?;
+        let reply = self.get(buf, "zone", zone.url(&mut path)?)?;
+        zone.verify(p.forge.domain, reply)
     }
 }
 
-pub(super) fn run(
+pub(crate) fn run(
     p: &Profile<'_>,
     args: &[&str],
     input: impl BufRead,
     output: &mut impl Write,
-    driver: Option<&crate::cloud::Driver<'_>>,
+    driver: Option<&super::cloud::Driver<'_>>,
 ) -> Result<()> {
+    if matches!(args, ["preflight", "dns"] | ["publish", _]) && p.dns.is_none() {
+        return Err("publication requires production DNS");
+    }
     let mut session = Session {
         profile: p,
         driver,

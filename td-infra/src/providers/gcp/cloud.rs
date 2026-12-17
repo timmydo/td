@@ -1,13 +1,14 @@
 //! Optional td-net transport. Only the helper opens a provider token.
+use super::exchange;
+use crate::parse;
 use crate::profile::{Profile, Result};
-use crate::{exchange, parse};
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use td_json::arena::Token;
 
-pub(super) struct Driver<'a> {
+pub(crate) struct Driver<'a> {
     helper: &'a str,
     google: &'a str,
     cloudflare: Option<&'a str>,
@@ -37,7 +38,7 @@ fn archive_crc(file: impl Read, size: u64) -> Result<u32> {
 
 impl<'a> Driver<'a> {
     fn command(&self, method: &str, url: &str) -> Result<Command> {
-        let (provider, file) = if url.starts_with("https://api.cloudflare.com/client/v4/zones/") {
+        let (provider, file) = if url.starts_with(crate::providers::cloudflare::PREFIX) {
             (
                 "cloudflare",
                 self.cloudflare.ok_or("missing DNS token file")?,
@@ -202,7 +203,7 @@ fn probe(helper: &str, host: &str, days: &str) -> Option<bool> {
     v.get("valid")?.as_bool()
 }
 
-pub(super) fn certificates(
+pub(crate) fn certificates(
     p: &Profile<'_>,
     helper: &str,
     days: &str,
@@ -238,7 +239,7 @@ fn token_id(path: &str) -> Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
-pub(super) fn run(p: &Profile<'_>, args: &[&str], out: &mut impl Write) -> Result<()> {
+pub(crate) fn run(p: &Profile<'_>, args: &[&str], out: &mut impl Write) -> Result<()> {
     let ["--apply", helper, google, op @ ..] = args else {
         return Err("cloud requires --apply, helper and token file");
     };

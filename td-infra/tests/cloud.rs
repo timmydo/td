@@ -26,7 +26,7 @@ fn plan_is_deterministic_and_has_no_live_address() {
         .ends_with("ifGenerationMatch=0"));
     assert_eq!(
         rows[1]["body"]["rawDisk"]["source"].as_str(),
-        Some("https://storage.googleapis.com/td-example-private-images/td-forge-001.tar.gz")
+        Some("https://storage.googleapis.com/td-example-private-images/forge-001.tar.gz")
     );
     assert_eq!(rows[2]["body"]["mtu"], json!(1500));
     assert_eq!(rows[5]["body"]["sourceRanges"], json!(["192.0.2.42/32"]));
@@ -45,6 +45,12 @@ fn strict_profile_refusals_emit_no_partial_plan() {
     let spec = dir.join("profile");
     let original = std::fs::read_to_string(PROFILE).unwrap();
     for (from, to) in [
+        ("production", "rehearsal"),
+        ("production", "staging"),
+        ("@td-example.", "@wrong-project."),
+        ("forge-001", "other-001"),
+        ("cloudflare", "other"),
+        ("gcp", "other"),
         ("review.tdlinux.org", "code.tdlinux.org"),
         ("code.tdlinux.org", "code.nottdlinux.org"),
         ("us-central1-a", "us-central1-az"),
@@ -52,7 +58,7 @@ fn strict_profile_refusals_emit_no_partial_plan() {
         ("192.0.2.42/32", "192.0.2.42/24"),
         ("td-example-private-images", "bad/bucket"),
         ("100", "2.0"),
-        ("td-forge-001", "a\\\"b"),
+        ("forge-001", "a\\\"b"),
         ("{", "{\"name\":\"bad\","),
         ("{", "{\"unexpected\":false,"),
     ] {
@@ -418,10 +424,12 @@ fn router_name_limit() {
             "b".repeat(63),
             "c".repeat(63)
         );
-        p.insert(
+        let mut forge = p["forge"].clone();
+        forge.insert(
             "public",
             format!("{}.{}", "x".repeat(size - base.len() - 1), base),
         );
+        p.insert("forge", forge);
         std::fs::write(&spec, p.to_string()).unwrap();
         let out = Command::new(BIN).arg("plan").arg(&spec).output().unwrap();
         assert_eq!(out.status.success(), size == 243);
@@ -612,4 +620,25 @@ fn schedule_rejects_a_storage_override_before_and_after_attachment() {
     c.data.remove("attach-schedule");
     c.run(&["schedule", "14"], false);
     assert_eq!(c.creates.len(), 9);
+}
+
+#[test]
+fn rehearsal_never_emits_publication_requests() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/rehearsal.example.json");
+    let plan = Command::new(BIN).args(["plan", file]).output().unwrap();
+    assert!(plan.status.success());
+    let plan = std::str::from_utf8(&plan.stdout).unwrap();
+    assert_eq!(plan.lines().count(), 8);
+    assert!(plan.contains("\"environment\":\"rehearsal\""));
+    assert!(!plan.contains("cloudflare"));
+    assert!(!plan.contains("publish"));
+    for action in [["publish", "203.0.113.7"], ["preflight", "dns"]] {
+        let reply = Command::new(BIN)
+            .args(["exchange", file])
+            .args(action)
+            .output()
+            .unwrap();
+        assert!(!reply.status.success());
+        assert!(reply.stdout.is_empty());
+    }
 }

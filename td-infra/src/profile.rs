@@ -1,29 +1,48 @@
-//! Offline, bounded forge deployment description and provider requests.
-
+//! Strict, offline selection of a hosting provider, optional DNS and deployment.
+use crate::providers::{cloudflare, gcp};
 use core::net::Ipv4Addr;
 use td_json::arena::Value;
-pub mod provider;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 
-/// Values are validated once, including every URL and JSON interpolation.
-pub struct Profile<'a> {
-    project: &'a str,
-    name: &'a str,
-    region: &'a str,
-    zone: &'a str,
-    machine: &'a str,
-    image: &'a str,
-    bucket: &'a str,
-    disk: u16,
-    ssh: &'a str,
-    domain: &'a str,
-    public: &'a str,
-    review: &'a str,
-    cf: &'a str,
+pub enum Provider<'a> {
+    Gcp(gcp::Settings<'a>),
 }
 
-fn label(s: &str, max: usize) -> bool {
+pub struct Profile<'a> {
+    pub provider: Provider<'a>,
+    pub namespace: &'a str,
+    pub environment: &'a str,
+    pub dns: Option<cloudflare::Zone<'a>>,
+    pub forge: Forge<'a>,
+}
+
+pub struct Forge<'a> {
+    pub machine: &'a str,
+    pub image: &'a str,
+    pub disk: u16,
+    pub ssh: &'a str,
+    pub domain: &'a str,
+    pub public: &'a str,
+    pub review: &'a str,
+}
+
+pub fn field<'a>(value: Value<'a>, key: &str) -> Result<&'a str> {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .ok_or("missing or non-string field")
+}
+
+pub fn exact(value: Value<'_>, count: usize) -> Result<()> {
+    if value.as_object().map(|o| o.len()) == Some(count) {
+        Ok(())
+    } else {
+        Err("unexpected configuration field")
+    }
+}
+
+pub fn label(s: &str, max: usize) -> bool {
     s.len() <= max
         && !s.is_empty()
         && !s.starts_with('-')
@@ -32,7 +51,7 @@ fn label(s: &str, max: usize) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
-fn name(s: &str, max: usize) -> bool {
+pub fn name(s: &str, max: usize) -> bool {
     label(s, max) && s.starts_with(|c: char| c.is_ascii_lowercase())
 }
 
@@ -60,49 +79,73 @@ fn network(cidr: &str) -> Option<()> {
 
 impl<'a> Profile<'a> {
     pub fn parse(value: Value<'a>) -> Result<Self> {
-        let field = |key| {
-            value
-                .get(key)
-                .and_then(|v| v.as_str())
-                .ok_or("missing or non-string profile field")
+        let namespace = field(value, "namespace")?;
+        let environment = field(value, "environment")?;
+        if !name(namespace, 36) || !matches!(environment, "production" | "rehearsal") {
+            return Err("invalid namespace or environment");
+        }
+        let forge = Forge::parse(value.get("forge").ok_or("missing deployment")?, namespace)?;
+        let provider = match field(value, "provider")? {
+            "gcp" => Provider::Gcp(gcp::Settings::parse(
+                value.get("gcp").ok_or("missing gcp settings")?,
+            )?),
+            _ => return Err("unsupported hosting provider"),
         };
-        let project = field("project")?;
-        let instance = field("name")?;
-        let zone = field("zone")?;
-        let machine = field("machine")?;
-        let image = field("image")?;
-        let bucket = field("bucket")?;
-        let ssh = field("ssh_source")?;
-        let domain = field("domain")?;
-        let public = field("public")?;
-        let review = field("review")?;
-        let cf = field("cloudflare_zone")?;
+        let dns = value.get("dns").map(cloudflare::Zone::parse).transpose()?;
+        exact(value, 5 + usize::from(dns.is_some()))?;
+        if environment == "rehearsal" && (dns.is_some() || !forge.domain.ends_with(".invalid")) {
+            return Err("rehearsal requires a .invalid domain and no DNS provider");
+        }
+        Ok(Self {
+            provider,
+            namespace,
+            environment,
+            dns,
+            forge,
+        })
+    }
+
+    pub fn disk_gib(&self) -> u16 {
+        self.forge.disk
+    }
+    pub fn name(&self) -> &str {
+        self.namespace
+    }
+    pub fn image(&self) -> &str {
+        self.forge.image
+    }
+    pub fn public(&self) -> &str {
+        self.forge.public
+    }
+    pub fn review(&self) -> &str {
+        self.forge.review
+    }
+}
+
+impl<'a> Forge<'a> {
+    fn parse(value: Value<'a>, namespace: &str) -> Result<Self> {
+        exact(value, 7)?;
+        let machine = field(value, "machine")?;
+        let image = field(value, "image")?;
+        let ssh = field(value, "ssh_source")?;
+        let domain = field(value, "domain")?;
+        let public = field(value, "public")?;
+        let review = field(value, "review")?;
+        if !name(machine, 63)
+            || !name(image, 63)
+            || !image
+                .strip_prefix(namespace)
+                .is_some_and(|s| s.starts_with('-'))
+        {
+            return Err("invalid machine or image outside namespace");
+        }
         let disk = value
             .get("disk_gib")
             .and_then(|n| n.as_number())
             .and_then(|s| s.parse::<u16>().ok())
             .filter(|n| (10..=2048).contains(n))
             .ok_or("disk_gib must be an integer from 10 to 2048")?;
-        if value.as_object().map(|o| o.len()) != Some(12) {
-            return Err("unexpected profile field");
-        }
-        if !name(project, 30) || project.len() < 6 {
-            return Err("invalid project");
-        }
-        if !name(instance, 36) || !name(machine, 63) || !name(image, 63) {
-            return Err("invalid machine, name or image");
-        }
-        let (region, suffix) = zone.rsplit_once('-').ok_or("invalid zone")?;
-        if !name(zone, 63)
-            || !name(suffix, 1)
-            || !region.contains('-')
-            || !region.ends_with(|c: char| c.is_ascii_digit())
-        {
-            return Err("invalid zone");
-        }
-        if bucket.len() < 3 || !label(bucket, 63) || bucket.starts_with("goog") {
-            return Err("invalid bucket");
-        }
+
         network(ssh).ok_or("ssh_source must be an aligned IPv4 CIDR narrower than /0")?;
         if !dns(domain)
             || public == review
@@ -112,60 +155,15 @@ impl<'a> Profile<'a> {
         {
             return Err("public and review must be distinct, lowercase children of domain");
         }
-        if cf.len() != 32
-            || !cf
-                .bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        {
-            return Err("invalid cloudflare_zone");
-        }
+
         Ok(Self {
-            project,
-            name: instance,
-            zone,
-            region,
             machine,
             image,
-            bucket,
             disk,
             ssh,
             domain,
             public,
             review,
-            cf,
         })
-    }
-    pub fn disk_gib(&self) -> u16 {
-        self.disk
-    }
-    pub fn name(&self) -> &str {
-        self.name
-    }
-    pub fn image(&self) -> &str {
-        self.image
-    }
-    pub fn bucket(&self) -> &str {
-        self.bucket
-    }
-    pub fn public(&self) -> &str {
-        self.public
-    }
-    pub fn review(&self) -> &str {
-        self.review
-    }
-    pub fn domain(&self) -> &str {
-        self.domain
-    }
-    pub fn project(&self) -> &str {
-        self.project
-    }
-    pub fn zone(&self) -> &str {
-        self.zone
-    }
-    pub fn machine(&self) -> &str {
-        self.machine
-    }
-    pub fn zone_id(&self) -> &str {
-        self.cf
     }
 }
