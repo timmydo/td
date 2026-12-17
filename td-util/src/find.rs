@@ -16,7 +16,7 @@ use std::time::SystemTime;
 use crate::allocation;
 
 use crate::model_bytes::{exec_operands, PathBatch};
-use crate::model_predicate::{self, Cmp, Perm};
+use crate::model_predicate::{self, Cmp, Follow, Perm, Traversal as Opts};
 
 type Node<'a> = model_predicate::Find<'a, SystemTime, Action<'a>>;
 #[derive(Debug)]
@@ -31,23 +31,6 @@ enum Action<'a> {
         argv: &'a [OsString],
         batch: Option<usize>,
     },
-}
-
-#[derive(Default, Clone, Copy, PartialEq)]
-enum Follow {
-    #[default]
-    Never,
-    Roots,
-    All,
-}
-
-#[derive(Default)]
-struct Opts {
-    follow: Follow,
-    maxdepth: Option<usize>,
-    mindepth: usize,
-    depth_first: bool,
-    xdev: bool,
 }
 
 struct Parser<'a> {
@@ -515,8 +498,7 @@ impl<'a> Walk<'a> {
         if self.quit {
             return;
         }
-        let follow =
-            self.opts.follow == Follow::All || (depth == 0 && self.opts.follow == Follow::Roots);
+        let follow = self.opts.follows(depth);
         let (meta, identity) = match Identity::inspect(access, follow) {
             Ok(m) => m,
             Err(err) => {
@@ -539,7 +521,7 @@ impl<'a> Walk<'a> {
                 return;
             }
         }
-        let in_range = depth >= self.opts.mindepth;
+        let visit = self.opts.visit(depth, is_dir, id.0, root_dev);
         let entry = Entry {
             path,
             access,
@@ -547,14 +529,11 @@ impl<'a> Walk<'a> {
             identity,
         };
         self.pruned = false;
-        if in_range && !self.opts.depth_first {
+        if visit.before {
             let expr = self.expr;
             self.eval(expr, &entry);
         }
-        let descend = is_dir
-            && !self.pruned
-            && self.opts.maxdepth.is_none_or(|m| depth < m)
-            && !(self.opts.xdev && depth > 0 && entry.meta.dev() != root_dev);
+        let descend = visit.descend && !self.pruned;
         let mut held = None;
         if descend && !self.quit {
             self.ancestors.push((id.0, id.1, path.to_path_buf()));
@@ -595,7 +574,7 @@ impl<'a> Walk<'a> {
             }
             self.ancestors.pop();
         }
-        if in_range && self.opts.depth_first && !self.quit {
+        if visit.after && !self.quit {
             let expr = self.expr;
             self.eval(expr, &entry);
         }

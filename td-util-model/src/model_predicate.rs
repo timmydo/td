@@ -1,6 +1,45 @@
 //! File age, byte counts and permission predicates for find, plus test expressions.
 use crate::model_glob as glob;
 use td_std::boxed::Box;
+#[derive(Default, Clone, Copy, PartialEq)]
+pub enum Follow {
+    #[default]
+    Never,
+    Roots,
+    All,
+}
+
+#[derive(Default)]
+pub struct Traversal {
+    pub follow: Follow,
+    pub maxdepth: Option<usize>,
+    pub mindepth: usize,
+    pub depth_first: bool,
+    pub xdev: bool,
+}
+
+pub struct Visit {
+    pub before: bool,
+    pub descend: bool,
+    pub after: bool,
+}
+
+impl Traversal {
+    pub fn follows(&self, depth: usize) -> bool {
+        self.follow == Follow::All || (depth == 0 && self.follow == Follow::Roots)
+    }
+    pub fn visit(&self, depth: usize, directory: bool, dev: u64, root_dev: u64) -> Visit {
+        let evaluate = depth >= self.mindepth;
+        Visit {
+            before: evaluate && !self.depth_first,
+            after: evaluate && self.depth_first,
+            descend: directory
+                && self.maxdepth.is_none_or(|limit| depth < limit)
+                && !(self.xdev && depth > 0 && dev != root_dev),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Find<'a, T, A> {
     And(Box<Self>, Box<Self>),
@@ -244,6 +283,26 @@ fn binary<'a>(a: &'a str, op: &'a str, b: &'a str) -> Result<bool, TestError<'a>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn boundaries_control_descent_independently_of_visit_order() {
+        let mut walk = Traversal {
+            follow: Follow::Roots,
+            maxdepth: Some(2),
+            mindepth: 1,
+            depth_first: false,
+            xdev: true,
+        };
+        assert!(walk.follows(0) && !walk.follows(1));
+        let root = walk.visit(0, true, 7, 0);
+        assert!(!root.before && !root.after && root.descend);
+        let mount = walk.visit(1, true, 8, 7);
+        assert!(mount.before && !mount.after && !mount.descend);
+        walk.depth_first = true;
+        let child = walk.visit(1, true, 7, 7);
+        assert!(child.descend && child.after && !child.before);
+        assert!(!walk.visit(2, true, 7, 7).descend);
+        assert!(!walk.visit(1, false, 7, 7).descend);
+    }
     #[test]
     fn stopped_and_skipped_actions_do_not_reach_the_next_branch() {
         use super::Find::*;
