@@ -1053,6 +1053,15 @@ the visible target, types a single printable US ASCII line (at most
 as untrusted. Window identifiers are claims, and ordinary gestures
 can reach the wrong field. Keep secrets out of the request and URL.
 
+Try “Summarize the visible part of this page”, “Follow the Examples
+link”, “Open the first three results in background tabs”, “Find
+installation on this page” or “Switch to the News tab”. Super+A can
+read a bounded excerpt from the visible td-web page. This excludes
+form values, private browsing and other tabs' contents. Screenshots
+and ordinary gestures have their existing scope. Review and submit
+browser forms yourself. A link can have side effects and a page can
+supply misleading text.
+
 Try “Find articles about Rust in this News feed”, “Search this mailbox
 for tickets”, “Draft a reply saying Friday works” or “Go to example.org
 in Firefox”. The agent can move a selection, open it, search, follow a
@@ -1158,7 +1167,7 @@ Each round is a fresh Chat Completions request. Offer `skill`, `search_td_source
 `app_navigate`, `app_search`, `mail_draft`,
 `list_apps`, `tile_windows`, `switch_workspace`, `save_layout`, `load_layout`,
 `td-term-read-window-text`, `td-term-watch`, `td-term-send-keystrokes`,
-`get_screen`, `move_mouse`, `click` and `desktop_action` as function tools. Accept
+`get_screen`, `move_mouse`, `click`, `browser_action` and `desktop_action` as function tools. Accept
 one complete call per step. A screen call supplies the next round's
 image and numbered windows. Pointer and desktop gestures require that view.
 Opening and arranging apps by name needs no screen. A tool requesting
@@ -1196,6 +1205,17 @@ reply, fill a blank recipient, subject or first body line, insert at
 the caret, add a newline, save or request sending. Each edit accepts
 up to 240 printable ASCII bytes. Instruct the model to send only on
 explicit request. The draft editor's contents stay out of text readback.
+
+For td-web, use `read_window` after listing windows. A fresh read
+allows one `browser_action` on that same window. Give `follow` a
+numbered link, `background` up to four comma-separated link numbers,
+`tab` a visible tab number or `find` up to 90 printable ASCII bytes.
+Record the requested action in task progress on a reply or timeout.
+Only the visible excerpt is available for summaries. Ask about
+ambiguous links and check the window again after navigation. No form
+submission or arbitrary script is a browser action. The instruction
+leaves browser form submission to the person. This is model guidance
+for the separate gesture tools.
 
 List windows and read one td-term viewport without a screenshot. A
 watch gives one text summary with no further tools. Activity detection

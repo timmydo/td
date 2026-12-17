@@ -1063,6 +1063,18 @@ limit. Firefox and td-web support NEWTAB, NEXTTAB, PREVTAB, RELOAD
 and FORWARD through the same checked key path as ADDRESS. For td-web
 NEXTTAB and PREVTAB use Ctrl+Tab and Ctrl+Shift+Tab. The installed
 launcher name remains `@web`. URLs travel as visible keystrokes.
+
+A td-web READ with a `Web view N` header grants one immediate
+`WEB W command|` on that same listed tile W and view number N. As for
+native actions, strip the final `|` to preserve trailing spaces. Remove
+the header from the untrusted result. Recheck the eligible description,
+seat and workspace before dispatch. Deliver the U+E000 marker, N,
+a space and up to 100 printable ASCII command bytes via event 0 above.
+An ordinary SEARCH cannot send the marker. td-web validates the command,
+including link and tab numbers, and answers with the existing serial.
+A browser response reports dispatch or refusal. Read the page again to
+verify navigation. The view number is client supplied like the app ID.
+
 Opcode 14 rechecks the active workspace, task budget and idle seat
 before a saved layout operation. Opcode 4 with that number checks
 that the collected request is still active before dispatch, returning

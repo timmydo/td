@@ -1191,6 +1191,14 @@ impl Runtime {
         crate::screenshot::TerminalRead::new(tile, text)
     }
 
+    fn web_view(&self, tile: crate::screenshot::PromptTile) -> Option<u64> {
+        if tile.app != "td-web" {
+            return None;
+        }
+        let (header, _) = self.native_text(tile)?.split_once('\n')?;
+        header.strip_prefix("Web view ")?.parse().ok()
+    }
+
     fn inspect_window(
         &mut self,
         choices: crate::screenshot::Choices,
@@ -1273,6 +1281,11 @@ impl Runtime {
         }
         let valid_text = |rest: &[u8], max| matches!(rest,[b'1'..=b'8',b' ',query @ ..] if (1..=max).contains(&query.len()) && query.iter().any(u8::is_ascii_graphic) && query.iter().all(|b|(32..=126).contains(b)));
         let keys = crate::screenshot::terminal_keys(op);
+        let web = op
+            .strip_prefix(b"WEB ")
+            .and_then(|q| q.strip_suffix(b"|"))
+            .filter(|q| valid_text(q, 100))
+            .and_then(|q| std::str::from_utf8(q.get(2..)?).ok());
         let native = op.starts_with(b"APP ");
         let single = [b"READ ".as_slice(), b"CROP ", b"WATCH ", b"TERM "]
             .iter()
@@ -1281,6 +1294,7 @@ impl Runtime {
             && !op
                 .strip_prefix(b"SEARCH ")
                 .is_some_and(|q| valid_text(q, 128))
+            && web.is_none()
             && keys.is_none()
             && !native
         {
@@ -1305,6 +1319,24 @@ impl Runtime {
         {
             return Err(String::new());
         }
+        let web_action = if let Some(command) = web {
+            let read = self
+                .prompt_mut()
+                .and_then(|p| p.task.as_mut()?.web_read.take());
+            let current = target.and_then(|tile| Some((tile, self.web_view(tile)?)));
+            let Some((_, view)) =
+                current.filter(|c| Some(*c) == read && self.desktop_action_idle())
+            else {
+                self.keep_result(
+                    "browser",
+                    "Action skipped. Read the available browser window again.",
+                )?;
+                return self.request_view(false, None, true);
+            };
+            Some((view, command))
+        } else {
+            None
+        };
         if let Some(tile) = target {
             if op.starts_with(b"WATCH ") {
                 if let Some(p) = self.prompt_mut() {
@@ -1342,6 +1374,16 @@ impl Runtime {
                     crate::allocation::string_in(&self.admission, payload)
                         .map_err(|_| String::new())?,
                 )
+            } else if let Some((view, command)) = web_action {
+                // Ordinary desktop searches are ASCII only.
+                let mut payload = String::new();
+                crate::allocation::write_fmt_in(
+                    &self.admission,
+                    &mut payload,
+                    format_args!("\u{e000}{view} {command}"),
+                )
+                .map_err(|_| String::new())?;
+                Some(payload)
             } else if let Some(keys) = keys {
                 let accepted = self.terminal_read(tile).filter(|read| {
                     self.desktop_action_idle()
@@ -1395,6 +1437,8 @@ impl Runtime {
                         "Could not deliver the app action."
                     } else if keys.is_some() {
                         "Could not deliver keystrokes to the terminal."
+                    } else if web_action.is_some() {
+                        "Browser action unavailable."
                     } else {
                         "Search unavailable. Check that the app supports search."
                     },
@@ -1433,10 +1477,12 @@ impl Runtime {
             )
             .map_err(|_| String::new())?;
             let read = crate::screenshot::TerminalRead::new(tile, &text);
+            let web_read = self.web_view(tile).map(|view| (tile, view));
             if let Some(task) = self.prompt_mut().and_then(|p| p.task.as_mut()) {
                 task.terminal_read = read;
+                task.web_read = web_read;
             }
-            let body = if read.is_some() {
+            let body = if read.is_some() || web_read.is_some() {
                 text.split_once('\n')
                     .map_or(text.as_str(), |(_, body)| body)
             } else {
@@ -1472,12 +1518,16 @@ impl Runtime {
         let Some(task) = &mut p.task else {
             return Ok(());
         };
+        if !operation.starts_with(b"WEB ") {
+            task.web_read = None;
+        }
         if !operation.starts_with(b"KEYS ") {
             task.terminal_read = None;
         }
         if command.starts_with(b"MORE ")
             || operation.starts_with(b"WATCH ")
             || operation.starts_with(b"KEYS ")
+            || operation.starts_with(b"WEB ")
             || operation.starts_with(b"SEARCH ")
         {
             let Ok(link) = crate::screenshot::Link::new(stream) else {
@@ -1499,6 +1549,7 @@ impl Runtime {
                 || operation == b"LIST"
                 || operation.starts_with(b"WATCH ")
                 || operation.starts_with(b"KEYS ")
+                || operation.starts_with(b"WEB ")
                 || operation.starts_with(b"TERM ")
                 || operation.starts_with(b"APP ")
                 || operation.starts_with(b"SEARCH ")

@@ -2196,7 +2196,7 @@ impl Laid {
                         return Some(at);
                     }
                 }
-                if pseudo_only && self.covers(at, x, y, scroll) {
+                if pseudo_only && self.covers(at, x, y, scroll, false) {
                     return None;
                 }
             }
@@ -2263,7 +2263,7 @@ impl Laid {
     /// box's unscrolled. The canvas's box draws neither its colour nor
     /// its gradients, which are the canvas's; no box's background
     /// pictures count (`background_gradient`).
-    fn covers(&self, at: u32, x: f64, y: f64, scroll: (f64, f64)) -> bool {
+    fn covers(&self, at: u32, x: f64, y: f64, scroll: (f64, f64), reading: bool) -> bool {
         let Some(g) = self.geometry(at) else {
             return false;
         };
@@ -2278,6 +2278,11 @@ impl Laid {
             || x >= f64::from(c.right)
             || y < f64::from(c.top)
             || y >= f64::from(c.bottom);
+        // Readback conservatively excludes text behind higher boxes,
+        // even where a transparent background or pointer-events allows a hit.
+        if reading {
+            return inside && !clipped && !self.faded(at) && !crate::stack::hidden(style);
+        }
         let colour = |p| match style.get(p) {
             Some(ComputedValue::Color(c)) => c.alpha != 0,
             _ => false,
@@ -2310,12 +2315,23 @@ impl Laid {
     /// stretched by an empty pseudo-element over its card, covers
     /// nothing. 0 on a page of one layer.
     pub fn layer_at(&self, x: f64, y: f64, scroll: (f64, f64)) -> usize {
-        self.layer_over(x, y, scroll, None)
+        self.layer_over(x, y, scroll, None, false)
+    }
+
+    pub(crate) fn reading_layer(&self, x: f64, y: f64, scroll: (f64, f64)) -> usize {
+        self.layer_over(x, y, scroll, None, true)
     }
 
     /// `layer_at` among the boxes not within geometry `own`, if given:
     /// what covers a box but for its own descendants.
-    fn layer_over(&self, x: f64, y: f64, scroll: (f64, f64), own: Option<u32>) -> usize {
+    fn layer_over(
+        &self,
+        x: f64,
+        y: f64,
+        scroll: (f64, f64),
+        own: Option<u32>,
+        reading: bool,
+    ) -> usize {
         if self.stacked.is_none() {
             return 0;
         }
@@ -2329,7 +2345,7 @@ impl Laid {
             for &at in self.painted.get(from..to).unwrap_or(&[]) {
                 let layer = self.layer(at);
                 if layer > top
-                    && self.covers(at, x, y, scroll)
+                    && self.covers(at, x, y, scroll, reading)
                     && !own.is_some_and(|own| self.lies_in(at, own))
                 {
                     top = layer;
@@ -2671,7 +2687,7 @@ impl Laid {
                 && px < f64::from(clip.right)
                 && py >= f64::from(clip.top)
                 && py < f64::from(clip.bottom);
-            let shown = inside && self.layer(at) >= self.layer_over(x, y, scroll, Some(at));
+            let shown = inside && self.layer(at) >= self.layer_over(x, y, scroll, Some(at), false);
             shown.then_some(g.node)
         };
         let mut found = None;

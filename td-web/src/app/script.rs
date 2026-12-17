@@ -720,6 +720,7 @@ impl App {
             self.renderer.let_go(Dropped::Page(page));
             return false;
         };
+        self.redraw |= self.desktop.links_changed(&old.tree, &page.tree);
         // A changed form or base URL must not redirect a person's action.
         // A control press on a changed tree requires a new gesture.
         let safe = old.tree.base() == page.tree.base()

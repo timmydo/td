@@ -71,6 +71,7 @@ use td_ui::prose::PageFaces;
 
 mod address;
 pub mod control;
+mod desktop;
 mod find;
 mod menu;
 mod navigation;
@@ -1117,6 +1118,7 @@ pub struct App {
     /// An image in no link under the pointer, which a click opens.
     hover_image: Option<NodeId>,
     title: String,
+    desktop: desktop::Snapshot,
     redraw: bool,
     quit: bool,
     show_keys: bool,
@@ -1614,6 +1616,7 @@ impl App {
             hover: None,
             hover_image: None,
             title: "td-web".into(),
+            desktop: desktop::Snapshot::default(),
             redraw: true,
             quit: false,
             show_keys: false,
@@ -7128,8 +7131,8 @@ impl Handler for App {
         }
         if self.saving.is_some() {
             self.settle_save();
+            self.redraw |= self.saving.is_none();
             self.update_downloads();
-            self.redraw = true;
         }
         if self.current.relayout.is_some() || self.current.again {
             self.settle_relayout();
@@ -7185,8 +7188,25 @@ impl Handler for App {
         self.redraw
     }
 
+    fn describes_frame(&self) -> bool {
+        !self.private
+    }
+
+    fn desktop_search(&mut self, query: &str, out: &mut td_ui::window::FrameText) {
+        self.desktop_request(query, out);
+    }
+
     fn paint(&mut self, raster: &mut Raster<'_, '_>, surface: Surface) -> Result<(), String> {
-        self.frame(surface, raster);
+        self.paint_described(raster, surface, None)
+    }
+
+    fn paint_described(
+        &mut self,
+        raster: &mut Raster<'_, '_>,
+        surface: Surface,
+        text: Option<&mut td_ui::window::FrameText>,
+    ) -> Result<(), String> {
+        self.describe_frame(surface, raster, text);
         self.redraw = false;
         Ok(())
     }
@@ -7295,6 +7315,15 @@ impl App {
     /// The window at `surface` drawn on `canvas`: the address row, the
     /// page and the status row.
     fn frame(&mut self, surface: Surface, canvas: &mut dyn Canvas) {
+        self.draw_frame(surface, canvas, None);
+    }
+
+    fn draw_frame(
+        &mut self,
+        surface: Surface,
+        canvas: &mut dyn Canvas,
+        report: Option<&mut dyn FnMut(paint::PageChar) -> bool>,
+    ) {
         if surface != self.surface {
             self.menu = None;
             self.switcher = None;
@@ -7393,7 +7422,7 @@ impl App {
                                 }
                                 _ => canvas.draw(draw),
                             };
-                            paint::paint(
+                            paint::paint_described(
                                 &laid,
                                 measure,
                                 &frame,
@@ -7401,6 +7430,7 @@ impl App {
                                 &marks,
                                 &mut scratch,
                                 &mut sink,
+                                report,
                             )
                         })
                     }
@@ -7618,6 +7648,7 @@ mod tests {
     mod async_scripts;
     mod context;
     mod csp;
+    mod desktop;
     mod document_cookie;
     mod downloads;
     mod find;

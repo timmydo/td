@@ -129,11 +129,15 @@ impl App {
         self.refind();
     }
 
-    pub(super) fn open_find(&mut self) {
+    pub(super) fn focus_find(&mut self) {
         if self.focus == Focus::Address {
             self.show_address();
         }
         self.focus = Focus::Find;
+    }
+
+    pub(super) fn open_find(&mut self) {
+        self.focus_find();
         let _ = self.query.act(Action::SelectAll);
         if !self.query.text().is_empty() && self.needs_find() {
             self.refind();
@@ -204,6 +208,19 @@ impl App {
         true
     }
 
+    pub(super) fn find_total(&self) -> Option<(usize, &'static str)> {
+        if self.needs_find() {
+            return None;
+        }
+        let count = self.current.view.hits().len();
+        let limit = if count == td_page::search::MAX_HITS {
+            "+"
+        } else {
+            ""
+        };
+        Some((count, limit))
+    }
+
     fn match_count<'a>(&self, buf: &'a mut [u8; 16]) -> &'a str {
         if self.query.text().is_empty() {
             return "";
@@ -211,19 +228,13 @@ impl App {
         if self.current.laid().is_none() {
             return "No page";
         }
-        if self.needs_find() {
+        let Some((count, limit)) = self.find_total() else {
             return "Enter to try";
-        }
-        let count = self.current.view.hits().len();
+        };
         if count == 0 {
             return "No matches";
         }
         let current = self.current.view.at.saturating_add(1);
-        let limit = if count == td_page::search::MAX_HITS {
-            "+"
-        } else {
-            ""
-        };
         let mut dest = buf.as_mut_slice();
         if write!(dest, "{current}/{count}{limit}").is_err() {
             return "";

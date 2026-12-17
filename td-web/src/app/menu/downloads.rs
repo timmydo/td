@@ -77,6 +77,11 @@ impl App {
         ) {
             return;
         }
+        // Byte progress is visible only here, after fetching.
+        self.redraw |= self
+            .saving
+            .as_ref()
+            .is_some_and(|job| job.visible && job.state.phase.load(Ordering::SeqCst) != FETCHING);
         let rows = self.download_rows();
         let Some(menu) = self.menu.as_mut() else {
             return;
@@ -89,6 +94,7 @@ impl App {
         }) {
             return;
         }
+        self.redraw = true;
         if Model::new_in(Kind::Context, (), &rows, &self.window_budget)
             .and_then(|model| menu.panel.refresh(model))
             .is_err()

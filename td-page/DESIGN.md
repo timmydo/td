@@ -154,6 +154,20 @@ The caller supplies a work check for each box, line, fragment and tree step
 and can abandon a query without allocating.
 The caller handles any special root or viewport rules.
 
+### Visible prose
+
+`paint_described` optionally reports advancing prose characters in
+paint order before font batching, with their link and a point in
+window pixels. Ignore generated text, form values, matching foreground
+and background colours, and centres outside the clip or under higher
+boxes, including those with transparent backgrounds or disabled
+pointer events. Charge each layered coverage test the full box count
+plus one against a separate MAX_PAINT_WORK. Exhaustion or a callback
+returning false ends observation without interrupting paint. The caller
+discards a description when paint is cut. This is an excerpt of the
+laid text. Overlapping glyphs, custom fonts and page colours can make
+it differ from the pixels.
+
 ### Paint replies
 
 `paint::stream` encodes one paint into caller storage for a future

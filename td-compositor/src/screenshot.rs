@@ -473,6 +473,7 @@ pub(crate) struct Task {
     pub monitor: Option<PromptTile>,
     pub summarizing: bool,
     pub terminal_read: Option<TerminalRead>,
+    pub web_read: Option<(PromptTile, u64)>,
     pub evidence: String,
     seen: Vec<[u8; 32]>,
     pub started: Instant,
@@ -501,6 +502,7 @@ impl Task {
             monitor: None,
             summarizing: false,
             terminal_read: None,
+            web_read: None,
             evidence: String::new(),
             seen: Vec::new(),
         }

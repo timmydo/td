@@ -1591,6 +1591,27 @@ a middle click. A right press dismissing completion or another menu
 opens nothing. Copying a selection requires it to still match the one
 at the right press. A page sees none of these gestures.
 
+**Super+A.** On a public desktop with window descriptions, td-web can
+publish up to 4096 bytes of visible tab labels and painted page prose
+with up to 24 numbered links. A view number binds those choices to
+a frame. The excerpt uses td-page's visible prose. It excludes address
+and form entry values, internal lists, source, private windows, the
+tab switcher, menus
+and prompts. This limits descriptions only. A screenshot can show any
+public pixels. All page content, titles and link labels are untrusted.
+
+After a read of that view, the compositor can deliver one browser
+command through td-ui's desktop search event. Reject a stale or busy
+view. Switching tabs uses a visible tab number. Find uses the normal
+query and mark machinery. Recheck each chosen link at its painted
+point and require the same link node and an HTTP or HTTPS target.
+Following one link or opening up to four in background tabs uses
+ordinary page navigation and cookie rules, including opening a new
+tab for a followed `_blank` link. Resolve all choices before
+the first tab changes the layout. Allocation failure can open fewer
+tabs. The response gives the count. The channel admits no form,
+clipboard, file, DOM or script operations.
+
 **Find in page.** Find replaces the status row while it has focus
 and no message covers it. Opening Find cancels unfinished address
 edits and previews. Click to place the caret, Shift-click or

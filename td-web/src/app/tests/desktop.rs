@@ -1,0 +1,248 @@
+use super::*;
+use td_ui::window::FrameText;
+
+fn send(app: &mut App, query: &str) -> String {
+    let mut out = FrameText::default();
+    app.desktop_search(query, &mut out);
+    out.as_str().to_owned()
+}
+
+#[test]
+fn a_plain_search_cannot_control_a_browser() {
+    let mut app = app(site());
+    typed(&mut app, "example.org/");
+    assert!(send(&mut app, "1 follow 1").contains("History search unavailable"));
+    let reply = send(&mut app, "\u{e000}1 follow 1");
+    assert!(reply.contains("Read"), "{reply}");
+    assert!(app.loading.is_none());
+}
+
+fn describe(app: &mut App) -> String {
+    let mut out = FrameText::default();
+    app.describe_frame(app.surface, &mut Recorded(Vec::new()), Some(&mut out));
+    app.redraw = false;
+    out.as_str().to_owned()
+}
+
+fn act(app: &mut App, action: &str) -> String {
+    let frame = describe(app);
+    let view = frame
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("Web view ")
+        .unwrap();
+    send(app, &format!("\u{e000}{view} {action}"))
+}
+
+#[test]
+fn desktop_find_restores_the_address_and_marks_truncated_counts() {
+    let mut app = app(site().page(
+        "https://example.org/many",
+        "text/html",
+        &format!("<p>{}", "a ".repeat(td_page::search::MAX_HITS + 1)),
+    ));
+    typed(&mut app, "example.org/many");
+    app.focus = Focus::Address;
+    app.address.set_text("").unwrap();
+    let answer = act(&mut app, "find a");
+    assert_eq!(
+        (app.address.text(), answer.as_str()),
+        ("https://example.org/many", "Matches: 10000+")
+    );
+}
+
+#[test]
+fn desktop_actions_survive_polling_an_unchanged_download() {
+    let temp = home();
+    let (gate, release) = gate(downloads_site(), &["https://example.org/notes.txt"]);
+    let mut app = app_over(gate.clone());
+    app.home = Some(temp.to_path_buf());
+    type_address(&mut app, "example.org/notes.txt");
+    release.send(()).unwrap();
+    settle(&mut app);
+    key(&mut app, "C-s");
+    wait(&mut app, |_| out(&gate) == 2);
+    let frame = describe(&mut app);
+    let serial = frame
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("Web view ")
+        .unwrap();
+    app.poll(0);
+    let answer = send(&mut app, &format!("\u{e000}{serial} find a"));
+    key(&mut app, "Escape");
+    release.send(()).unwrap();
+    idle(&app);
+    assert!(answer.contains("Matches:"), "{answer}");
+}
+
+fn article() -> App {
+    let mut app = app(site().page(
+        "https://example.org/story",
+        "text/html",
+        "<p>First line. Here are the <a href='/a'>examples</a> and <a href='/b'>manuals</a>.</p>
+     <p><input type=password value=secret><input value=personal><textarea>unshared</textarea></p>
+     <p style='visibility:hidden'>invisible</p><p style='color:white;background:white'>disguised</p>
+     <div style='height:4000px'></div><p>offscreen</p>",
+    ));
+    typed(&mut app, "example.org/story");
+    app
+}
+
+#[test]
+fn browser_descriptions_follow_painted_prose_without_field_values_or_offscreen_text() {
+    let mut app = article();
+    let frame = describe(&mut app);
+    for seen in ["First line.", "[1] examples", "[2] manuals"] {
+        assert!(frame.contains(seen), "{seen}: {frame}");
+    }
+    for hidden in [
+        "secret",
+        "personal",
+        "unshared",
+        "invisible",
+        "disguised",
+        "offscreen",
+        "example.org/story",
+    ] {
+        assert!(!frame.contains(hidden), "{hidden}: {frame}");
+    }
+    assert!(act(&mut app, "find manuals").contains("Matches: 1"));
+    assert_eq!(app.focus, Focus::Find);
+    assert_eq!(app.selected_text().unwrap().unwrap(), "manuals");
+    assert!(act(&mut app, "follow 2").contains("Navigation"));
+    settle(&mut app);
+    assert_eq!(app.address.text(), "https://example.org/b");
+}
+
+#[test]
+fn browser_background_links_use_the_original_pane_and_switch_only_visible_tabs() {
+    let mut app = article();
+    for invalid in [
+        "background 1,1",
+        "background 1,4",
+        "background 1,2,3,4,5",
+        "tab 2",
+        "submit 1",
+    ] {
+        assert!(act(&mut app, invalid).contains("unavailable"));
+        assert_eq!(app.tabs.len(), 1);
+    }
+    assert!(act(&mut app, "background 1,2").contains("Opened 2"));
+    assert_eq!(app.tabs.len(), 3);
+    relaid(&mut app);
+    assert!(describe(&mut app).contains("Tab 3"));
+    assert!(act(&mut app, "tab 3").contains("selected"));
+    settle(&mut app);
+    assert_eq!(app.address.text(), "https://example.org/b");
+}
+
+#[test]
+fn covered_changed_and_private_browser_views_never_authorize_commands() {
+    let mut app = article();
+    describe(&mut app);
+    describe(&mut app);
+    assert!(send(&mut app, "\u{e000}1 follow 1").contains("Read"));
+    key(&mut app, "F10");
+    assert!(describe(&mut app).is_empty());
+    assert!(send(&mut app, "\u{e000}2 follow 1").contains("Read"));
+    key(&mut app, "Escape");
+    app.toggle_private();
+    typed(&mut app, "example.org/story");
+    assert!(app.private);
+    assert!(describe(&mut app).is_empty());
+    assert!(send(&mut app, "\u{e000}2 follow 1").contains("Read"));
+    assert!(app.loading.is_none());
+}
+
+#[test]
+fn a_higher_painted_layer_excludes_the_link_it_covers() {
+    let mut app=app(site().page("https://example.org/over","text/html",
+    "<div style='position:relative;height:60px'><a href=/a>covered</a><div style='position:absolute;inset:0;z-index:1;background:red'>on top</div></div>"));
+    typed(&mut app, "example.org/over");
+    let frame = describe(&mut app);
+    assert!(frame.contains("on top"), "{frame}");
+    assert!(!frame.contains("covered"), "{frame}");
+    assert!(act(&mut app, "follow 1").contains("unavailable"));
+}
+
+#[test]
+fn a_pointer_transparent_cover_still_conceals_link_text() {
+    let mut app=app(site().page("https://example.org/over","text/html",
+    "<div style='position:relative;height:60px'><a href=/a>covered</a><div style='position:absolute;inset:0;z-index:1;background:red;pointer-events:none'>on top</div></div>"));
+    typed(&mut app, "example.org/over");
+    let frame = describe(&mut app);
+    assert!(!frame.contains("covered"), "{frame}");
+    assert!(act(&mut app, "follow 1").contains("unavailable"));
+}
+
+#[test]
+fn following_a_blank_target_keeps_the_original_tab() {
+    let mut app = app(site().page(
+        "https://example.org/story",
+        "text/html",
+        "<a href='/a' target='_blank'>chapter</a>",
+    ));
+    typed(&mut app, "example.org/story");
+    assert!(act(&mut app, "follow 1").contains("Navigation"));
+    settle(&mut app);
+    assert_eq!(app.tabs.len(), 2);
+    key(&mut app, "C-1");
+    assert_eq!(app.address.text(), "https://example.org/story");
+}
+
+#[test]
+fn the_status_row_can_hide_the_entire_tab_strip() {
+    let mut app = article();
+    assert!(act(&mut app, "background 1").contains("Opened 1"));
+    app.surface = Surface::new(600, 48, Scale::default()).unwrap();
+    relaid(&mut app);
+    assert!(!describe(&mut app).contains("Tab 2"));
+    assert!(act(&mut app, "tab 2").contains("unavailable"));
+    assert_eq!(app.tabs.active(), 0);
+}
+
+#[test]
+fn the_tab_switcher_and_browser_panels_block_window_actions() {
+    let mut a = article();
+    for chord in ["C-S-a", "C-i", "C-j"] {
+        let frame = describe(&mut a);
+        let view = frame
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("Web view ")
+            .unwrap();
+        key(&mut a, chord);
+        assert!(send(&mut a, &format!("\u{e000}{view} follow 1")).contains("Read"));
+        assert!(describe(&mut a).is_empty(), "{chord}");
+        assert!(a.loading.is_none());
+        key(&mut a, "Escape");
+    }
+}
+
+#[test]
+fn the_agent_reads_links_at_the_zoom_used_by_startup_scripts() {
+    let mut a=app(site().page("https://example.org/width","text/html",
+        "<p id=t></p><a href='/a'>Example</a><script>document.getElementById('t').textContent='width '+document.body.clientWidth</script>"));
+    a.script = true;
+    typed(&mut a, "example.org/width");
+    key(&mut a, "C-+");
+    relaid(&mut a);
+    key(&mut a, "C-r");
+    key(&mut a, "C-+");
+    settle(&mut a);
+    relaid(&mut a);
+    assert_eq!(a.zoom_level().percent(), 110);
+    let frame = describe(&mut a);
+    assert!(
+        frame.contains(&format!("width {}", a.want().width)),
+        "{frame}"
+    );
+    assert!(frame.contains("[1] Example"), "{frame}");
+    let _ = act(&mut a, "follow 1");
+    settle(&mut a);
+    assert_eq!(a.address.text(), "https://example.org/a");
+}

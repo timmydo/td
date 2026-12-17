@@ -2957,6 +2957,9 @@ on the same object asks the handler for a separate bounded response.
 Mail queries the live accounts' backend caches, News visits cached
 feeds and td-term searches retained lines. These calls do not change
 the displayed selection. Replies use the event's serial.
+For td-web a separate command prefixed by U+E000 uses this event
+after a fresh window read. This can change the view. The marker
+is outside the compositor's ordinary ASCII search alphabet.
 
 Widget handlers opt into native desktop actions with `desktop_actions`
 and `desktop_action`. A described frame can start with `Actions N`

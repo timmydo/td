@@ -1516,6 +1516,7 @@ fn paint_text(
     marks: &Marks,
     tints: &mut Chain<Tint>,
     stack: &mut Stack,
+    reading: &mut Reading,
 ) {
     if !p.work(1) {
         return;
@@ -1662,6 +1663,25 @@ fn paint_text(
         }
         if stack.admits(x) {
             if let Some(slot) = glyphs.get_mut(pending) {
+                if reading.report.is_some()
+                    && !f.generated
+                    && ink != shown_ground
+                    && end > x
+                    && !p.cut
+                {
+                    let at = (x.midpoint(end), line_top.midpoint(line_bottom));
+                    if clip.contains(at.0, at.1) && p.damage.contains(at.0, at.1) {
+                        reading.glyph(
+                            laid,
+                            (e.x + e.width / 2., line.y + line.height / 2.),
+                            PageChar {
+                                at,
+                                scalar: shown(e.shown),
+                                link,
+                            },
+                        );
+                    }
+                }
                 *slot = (x, shown(e.shown), mark, resolver.font(e.shown));
                 pending += 1;
             }
@@ -2514,6 +2534,69 @@ pub fn paint(
     scratch: &mut Scratch,
     sink: &mut dyn FnMut(Draw),
 ) -> Painted {
+    paint_described(laid, measure, frame, damage, marks, scratch, sink, None)
+}
+
+/// A visible prose character and a point in its advance, in window pixels.
+pub struct PageChar {
+    pub at: (i64, i64),
+    pub scalar: char,
+    pub link: Option<NodeId>,
+}
+
+struct Reading<'a> {
+    report: Option<&'a mut dyn FnMut(PageChar) -> bool>,
+    layer: usize,
+    scroll: (f64, f64),
+    work: usize,
+}
+
+impl Reading<'_> {
+    fn glyph(&mut self, laid: &Laid, (x, y): (f64, f64), glyph: PageChar) {
+        // A coverage test can visit the whole box index.
+        if laid.layer_count() > 1 {
+            let Some(left) = self
+                .work
+                .checked_sub(laid.painted().len().saturating_add(1))
+            else {
+                self.report = None;
+                return;
+            };
+            self.work = left;
+            let (sx, sy) = if laid.layer_pinned(self.layer) {
+                self.scroll
+            } else {
+                (0., 0.)
+            };
+            if laid.reading_layer(x + sx, y + sy, self.scroll) > self.layer {
+                return;
+            }
+        }
+        if self.report.as_mut().is_some_and(|report| !report(glyph)) {
+            self.report = None;
+        }
+    }
+}
+
+/// Report clipped prose in layout order before glyph batching. The reader
+/// stops on false. Discard the description if the paint was cut.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_described(
+    laid: &Laid,
+    measure: &mut Measure,
+    frame: &Frame,
+    damage: Rect,
+    marks: &Marks,
+    scratch: &mut Scratch,
+    sink: &mut dyn FnMut(Draw),
+    report: Option<&mut dyn FnMut(PageChar) -> bool>,
+) -> Painted {
+    let mut reading = Reading {
+        report,
+        layer: 0,
+        scroll: frame.scroll(),
+        work: MAX_PAINT_WORK,
+    };
     measure.follow(laid);
     let Some(damage) = damage.intersection(frame.pane) else {
         return Painted::default();
@@ -2574,6 +2657,7 @@ pub fn paint(
     let markers = &laid.layout.markers;
     let lines = laid.lines();
     'layers: for layer in 0..laid.layer_count() {
+        reading.layer = layer;
         // A fixed box's layer is drawn where the page lies unscrolled.
         let pinned = laid.layer_pinned(layer).then(|| frame.pinned());
         let frame = pinned.as_ref().unwrap_or(frame);
@@ -2641,8 +2725,18 @@ pub fn paint(
                         break 'layers;
                     }
                     paint_text(
-                        &mut p, laid, measure, frame, line, f, clip, ground, marks, &mut tints,
+                        &mut p,
+                        laid,
+                        measure,
+                        frame,
+                        line,
+                        f,
+                        clip,
+                        ground,
+                        marks,
+                        &mut tints,
                         &mut stack,
+                        &mut reading,
                     );
                 }
                 paint_replaced(&mut p, laid, measure, frame, line, clip, ground, marks);
@@ -3387,6 +3481,12 @@ mod tests {
             &Marks::default(),
             &mut tints,
             &mut stack,
+            &mut Reading {
+                report: None,
+                layer: 0,
+                scroll: far.scroll(),
+                work: 0,
+            },
         );
         assert_eq!(p.worked, 1);
         paint_replaced(

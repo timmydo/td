@@ -250,7 +250,9 @@ impl Progress {
             "summary" => "Terminal settled or may need input. Give a text summary and suggest a next step if useful. No more tools.\n",
             _ => return None,
         };
-        let requested = (self.command.starts_with("KEYS ") || self.native_action())
+        let requested = (self.command.starts_with("KEYS ")
+            || self.command.starts_with("WEB ")
+            || self.native_action())
             && matches!(result, "replied" | "timeout");
         if requested
             || matches!(
@@ -470,7 +472,11 @@ mod tests {
         let large = "é".repeat(2048);
         let keys = step(6, "MORE KEYS 1 pwd|enter", "replied", "Queued");
         assert!(keys.contains("Requested KEYS 1 pwd|enter\n") && !keys.contains("Ran KEYS"));
-        for n in 7..=96 {
+        let web = step(7, "MORE WEB 2 background 1,3|", "replied", "Opened 2");
+        assert!(web.contains("Requested WEB 2 background 1,3|\n"));
+        let timeout = step(8, "MORE WEB 2 tab 3|", "timeout", "");
+        assert!(timeout.contains("Requested WEB 2 tab 3|\n") && !timeout.contains("Ran WEB"));
+        for n in 9..=96 {
             step(
                 n,
                 &format!("MORE TYPE 1 {}", "x".repeat(200)),

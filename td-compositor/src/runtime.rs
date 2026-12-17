@@ -12204,6 +12204,90 @@ mod tests {
     }
 
     #[test]
+    fn desktop_browser_actions_require_a_read_of_the_live_browser() {
+        use ScreenshotAction::*;
+        for case in [
+            "ok",
+            "spaces",
+            "missing",
+            "changed",
+            "other",
+            "private",
+            "intervening",
+        ] {
+            let (mut rt, _frames) = recorded(false);
+            let launcher = app_launcher(&mut rt);
+            let web = app_window(&mut rt, 1, "td-web");
+            let other = app_window(&mut rt, 2, "td-web");
+            if case != "private" {
+                rt.set_description(web, Some("Web view 12\n[1] read this".into()));
+            }
+            rt.set_description(other, Some("Web view 12\n[1] read this".into()));
+            let (events, _stop) = rt.subscribe_keyboard(1).unwrap().split();
+            rt.register_reader(1, 17);
+            for action in [Ask, Type(b'x'), Submit] {
+                rt.screenshot(action).unwrap();
+            }
+            let take = |rt: &mut Runtime| {
+                assert!(launcher.program().is_some());
+                assert_eq!(rt.agent_launch(), 1);
+                let (id, _, frame, _, ctx) = rt.take_agent_capture().unwrap();
+                assert!(frame.pixels.is_empty());
+                (id, ctx)
+            };
+            let (id, _) = take(&mut rt);
+            rt.tool_agent(id, b"MORE LIST").unwrap();
+            let (mut id, _) = take(&mut rt);
+            if case != "missing" {
+                let read = if case == "other" {
+                    b"MORE READ 2"
+                } else {
+                    b"MORE READ 1"
+                };
+                rt.tool_agent(id, read).unwrap();
+                let (next, ctx) = take(&mut rt);
+                assert_eq!(ctx.contains("[1] read this"), case != "private");
+                id = next;
+            }
+            if case == "changed" {
+                rt.set_description(web, Some("Web view 13\n[1] a different page".into()));
+            }
+            if case == "intervening" {
+                rt.tool_agent(id, b"MORE LIST").unwrap();
+                (id, _) = take(&mut rt);
+            }
+            // The seat transports an opaque command, including pipes and spaces.
+            let (command, expected) = if case == "spaces" {
+                ("MORE WEB 1 a| |", "\u{e000}12 a| ")
+            } else {
+                ("MORE WEB 1 follow 1|", "\u{e000}12 follow 1")
+            };
+            let peer = deferred(&mut rt, id, command.as_bytes());
+            let event = events.try_iter().find_map(|e| match e {
+                KeyboardDelivery::Search {
+                    object: 17,
+                    serial,
+                    query,
+                    opcode: 0,
+                } if serial == id => Some(query),
+                _ => None,
+            });
+            assert_eq!(
+                event.as_deref(),
+                matches!(case, "ok" | "spaces").then_some(expected),
+                "{case}"
+            );
+            if case == "ok" {
+                rt.search_reply(1, id, "Opening link");
+                assert!(!rt.advance_desktop_task(Instant::now()));
+                decide(&peer, b'Q', b'L');
+                assert!(rt.advance_desktop_task(Instant::now()));
+                assert!(take(&mut rt).1.contains("Opening link"));
+            }
+        }
+    }
+
+    #[test]
     fn desktop_native_search_and_crop_keep_other_windows_private() {
         use ScreenshotAction::*;
         let (mut rt, _frames) = recorded(false);
