@@ -1508,6 +1508,19 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             return Ok(());
         }
         [9] => {}
+        [19] => {
+            let mut target = [0];
+            stream.read_exact(&mut target).map_err(|_| String::new())?;
+            let [tag] = target;
+            let text = runtime
+                .lock()
+                .map_err(|_| String::new())?
+                .visible_sample(tag)
+                .unwrap_or_default();
+            let len = u16::try_from(text.len()).map_err(|_| String::new())?;
+            crate::control::write_answer(&mut stream, &len.to_be_bytes(), deadline)?;
+            return crate::control::write_answer(&mut stream, text.as_bytes(), deadline);
+        }
         [17] | [13] | [18] => {
             let mut session = [0; 32];
             let mut receive = |mut rest: &mut [u8]| -> Result<(), String> {

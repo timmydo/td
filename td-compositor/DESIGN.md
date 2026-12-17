@@ -757,6 +757,12 @@ observations, checks live targets and delivers requests. Keep the
 per-seat deadline, step ceiling, single-use serials and checks for
 repeated input with the surfaces they protect.
 
+Agent-picture opcode 19 gives the destination broker a bounded
+snapshot of visible titles and eligible public text for local watch
+comparison. The target byte selects all (0), td-term (1), Mail (2),
+News (3), td-web (4) or Firefox (5). Withhold it when the seat is
+unavailable or a prompt or popup intervenes. No pixel data is sent.
+
 An agent-picture request with opcode 18 uses the same session,
 question and history as a desktop resume. It requires an empty prompt
 slot, includes a fresh window list and holds a nonblocking connection

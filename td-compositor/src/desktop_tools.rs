@@ -3,6 +3,73 @@
 use super::*;
 
 impl Runtime {
+    // Same public tile eligibility as a requested native observation.
+    pub(crate) fn visible_sample(&self, tag: u8) -> Option<String> {
+        if !self.agent_capture_enabled
+            || self.dragging.is_some()
+            || self.desktop.prompt.is_some()
+            || self.scene.screenshot.prompt.is_some()
+            || if self.desktop.attached {
+                !self.desktop_available() || self.desktop.launcher.is_some()
+            } else {
+                !self.agent_scene_available() || self.scene.modal()
+            }
+        {
+            return None;
+        }
+        let size = self.desktop_dimensions();
+        let tiles = self.scene.tiled_placements(size.width, size.height);
+        if !self.scene.clear_of_popups(&tiles) {
+            return None;
+        }
+        let mut out = String::new();
+        for t in tiles
+            .into_iter()
+            .filter(|t| t.visible && t.rect.width > 0 && t.rect.height > 0)
+        {
+            let key = t.key;
+            let app = self.scene.app_id(key).unwrap_or_default();
+            if !matches!(
+                (tag, app),
+                (0, _)
+                    | (1, "td-term")
+                    | (2, "td-mail")
+                    | (3, "td-news")
+                    | (4, "td-web")
+                    | (5, "firefox" | "org.mozilla.firefox")
+            ) {
+                continue;
+            }
+            if !self.scene.is_mapped(key) || self.topmost_parented(key) != key {
+                continue;
+            }
+            let title = self.scene.title(key).unwrap_or_default();
+            let text = self
+                .scene
+                .eligible_description(key, t.rect, self.scene.surface(key)?)
+                .unwrap_or_default();
+            if tag == 1 && text.trim().is_empty() {
+                continue;
+            }
+            let prior = out.len();
+            crate::allocation::write_fmt_in(
+                &self.admission,
+                &mut out,
+                format_args!(
+                    "{:?} {:?}\0{text}\0",
+                    app.get(..app.floor_char_boundary(128))?,
+                    title.get(..title.floor_char_boundary(256))?
+                ),
+            )
+            .ok()?;
+            if out.len() > 61440 {
+                out.truncate(prior);
+                break;
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     fn registry_app(&self, key: SurfaceKey) -> Option<crate::screenshot::App> {
         let id = self.scene.app_id(key)?;
         self.launcher_rows

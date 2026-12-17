@@ -15,13 +15,13 @@ use std::time::{Duration, Instant};
 #[path = "desktop_log.rs"]
 pub(crate) mod log;
 mod native;
-mod session;
+pub(crate) mod session;
 mod skill;
 mod source;
 pub(crate) use session::Voice;
 
 pub(crate) const DOOR: &str = "screen.sock";
-const ENDPOINT: &str = "/run/td-compositor/1000/agent-picture";
+pub(crate) const ENDPOINT: &str = "/run/td-compositor/1000/agent-picture";
 const MAX_PIXELS: usize = 4096 * 2160;
 const MAX_CONTEXT: usize = 20480;
 const OUTPUT: u64 = 1024;
@@ -89,7 +89,7 @@ pub(crate) const INSTRUCTION: &str = "Answer the current request in plain ASCII 
     apps. For example, Firefox on the left and Mail above News on the right is SPLIT firefox mail news. \
     Ask for clarification if ambiguous. Never claim to have acted without a successful result.";
 
-fn connect(endpoint: &Path, op: u8) -> Option<UnixStream> {
+pub(crate) fn connect(endpoint: &Path, op: u8) -> Option<UnixStream> {
     let mut stream =
         td_fs::unix_connect_until(endpoint, Instant::now() + Duration::from_millis(500)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;

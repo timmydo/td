@@ -160,7 +160,7 @@ impl FollowUp {
     }
 }
 
-fn settled(text: &str, elapsed: Duration) -> bool {
+pub(crate) fn settled(text: &str, elapsed: Duration) -> bool {
     let has = |needle: &str| {
         text.as_bytes()
             .windows(needle.len())

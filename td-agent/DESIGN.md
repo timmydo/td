@@ -1151,6 +1151,19 @@ settles the task, otherwise inspect the desktop again and let the model
 decide how to proceed. An interrupted turn or NEED INPUT answer waits
 for explicit resume. The usual per-turn execution and spend limits apply.
 
+**Background watches.** `td-agent tasks watch APP GOAL` targets all,
+term, mail, news, web or firefox. A broker sampler feeds the isolated
+worker bounded visible titles and eligible public descriptions once
+a second, only for watched groups. There are no pixels or provider
+requests in the sampling loop. A settled view wakes the goal, which
+reads the current desktop through its ordinary tools. A WAIT answer
+rearms on a different settled digest. Save only the group, digest and
+wake count in addition to the goal record. A watch waits for human
+input after eight automatic wakes if still unfinished. Resume renews
+this allowance. An unavailable worker also requires resume. Terminal
+settling uses the foreground watch heuristic. Other watches wait two
+seconds. Hidden windows and background mailboxes provide no events.
+
 Ask to save a preferred layout, then say “set up my desktop” to
 restore it. The desktop model constructs the plan from your request
 and observations. `save_layout` replaces `desktop-layout.txt` under

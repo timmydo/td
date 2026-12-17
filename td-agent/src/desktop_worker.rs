@@ -9,12 +9,12 @@ static A: Alloc = Alloc::UNLIMITED;
 fn bad() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
-fn send(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+pub(crate) fn send(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
     out.write_all(&u16::try_from(data.len()).map_err(|_| bad())?.to_be_bytes())?;
     out.write_all(data)?;
     out.flush()
 }
-fn read<'a>(input: &mut impl Read, buf: &'a mut [u8]) -> io::Result<&'a str> {
+pub(crate) fn read<'a>(input: &mut impl Read, buf: &'a mut [u8]) -> io::Result<&'a str> {
     let mut len = [0; 2];
     input.read_exact(&mut len)?;
     let data = buf
@@ -153,6 +153,10 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     let mut input = io::stdin().lock();
     let mut request = [0; 2048];
     let raw = read(&mut input, &mut request).map_err(|_| String::new())?;
+    if raw == "monitor" {
+        return crate::tasks::monitor::worker(&mut input, &mut io::stdout().lock())
+            .map_err(|e| workspace_slot::io_error(&A, e));
+    }
     let a = &A;
     let answer = file(a, Path::new(home), raw)
         .unwrap_or_else(|e| workspace_slot::error_in(a, format_args!("Failed: {e}")));

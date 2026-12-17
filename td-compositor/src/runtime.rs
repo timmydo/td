@@ -10770,6 +10770,18 @@ mod tests {
     }
 
     #[test]
+    fn desktop_watch_samples_only_visible_public_app_text() {
+        let (mut rt, _) = recorded(false);
+        app_launcher(&mut rt);
+        app_window(&mut rt, 1, "td-news");
+        assert!(rt.visible_sample(3).unwrap().contains("td-news"));
+        assert!(rt.visible_sample(2).is_none());
+        assert!(rt.visible_sample(1).is_none());
+        rt.desktop.protected = 1;
+        assert!(rt.visible_sample(0).is_none());
+    }
+
+    #[test]
     fn desktop_history_resumes_the_same_session_only_on_an_available_seat() {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixStream;

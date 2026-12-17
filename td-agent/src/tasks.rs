@@ -11,7 +11,8 @@ use td_alloc::{push_in, string_in, write_fmt_in, Alloc};
 static A: Alloc = Alloc::UNLIMITED;
 const INDEX: &str = "desktop-tasks";
 const LIMIT: usize = 32;
-const HELP: &str = "tasks list | start GOAL | show, pause, resume, cancel or remove ID";
+const HELP: &str =
+    "tasks list | start GOAL | watch APP GOAL | show, pause, resume, cancel or remove ID";
 fn err(msg: &str) -> String {
     error_in(&A, msg)
 }
@@ -22,6 +23,7 @@ fn copy(text: &str) -> Result<String, String> {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Phase {
     Ready,
+    Watching,
     Running,
     Paused,
     Input,
@@ -32,6 +34,7 @@ impl Phase {
     fn name(self) -> &'static str {
         match self {
             Self::Ready => "queued",
+            Self::Watching => "watching",
             Self::Running => "running",
             Self::Paused => "paused",
             Self::Input => "needs-input",
@@ -42,6 +45,7 @@ impl Phase {
     fn parse(name: &str) -> Option<Self> {
         [
             Self::Ready,
+            Self::Watching,
             Self::Running,
             Self::Paused,
             Self::Input,
@@ -52,13 +56,14 @@ impl Phase {
         .find(|p| p.name() == name)
     }
     fn active(self) -> bool {
-        matches!(self, Self::Ready | Self::Running)
+        matches!(self, Self::Ready | Self::Running | Self::Watching)
     }
 }
 struct Task {
     id: Id,
     phase: Phase,
     cursor: u64,
+    watch: Option<Watch>,
     goal: String,
 }
 fn valid(goal: &str) -> bool {
@@ -83,12 +88,20 @@ fn load(root: &Path) -> Result<Vec<Task>, String> {
         let (name, rest) = line.split_once(' ').ok_or_else(invalid)?;
         let (status, rest) = rest.split_once(' ').ok_or_else(invalid)?;
         let (seq, goal) = rest.split_once(' ').ok_or_else(invalid)?;
+        let (seq, watch) = match seq.split_once('/') {
+            Some((seq, value)) => (seq, Some(Watch::parse(value).ok_or_else(invalid)?)),
+            None => (seq, None),
+        };
         let cursor = seq.parse().map_err(|_| invalid())?;
         let id = Id::parse_in(&A, name)
             .map_err(|_| invalid())?
             .ok_or_else(invalid)?;
         let phase = Phase::parse(status).ok_or_else(invalid)?;
-        if tasks.len() >= LIMIT || !valid(goal) || tasks.iter().any(|t: &Task| t.id == id) {
+        if (phase == Phase::Watching && watch.as_ref().is_none_or(|w| w.wakes >= 8))
+            || tasks.len() >= LIMIT
+            || !valid(goal)
+            || tasks.iter().any(|t: &Task| t.id == id)
+        {
             return Err(invalid());
         }
         push_in(
@@ -98,6 +111,7 @@ fn load(root: &Path) -> Result<Vec<Task>, String> {
                 id,
                 phase,
                 cursor,
+                watch,
                 goal: copy(goal)?,
             },
         )
@@ -111,7 +125,18 @@ fn listing(tasks: &[Task], disk: bool) -> Result<String, String> {
         write_fmt_in(&A, &mut text, format_args!("{} {} ", t.id, t.phase.name()))
             .map_err(|_| String::new())?;
         if disk {
-            write_fmt_in(&A, &mut text, format_args!("{} ", t.cursor))
+            write_fmt_in(&A, &mut text, format_args!("{}", t.cursor)).map_err(|_| String::new())?;
+            if let Some(w) = &t.watch {
+                write_fmt_in(&A, &mut text, format_args!("/{}/{}/", w.name(), w.wakes))
+                    .map_err(|_| String::new())?;
+                for b in w.last {
+                    write_fmt_in(&A, &mut text, format_args!("{b:02x}"))
+                        .map_err(|_| String::new())?;
+                }
+            }
+            td_alloc::push_str_in(&A, &mut text, " ").map_err(|_| String::new())?;
+        } else if let Some(w) = &t.watch {
+            write_fmt_in(&A, &mut text, format_args!("[{}] ", w.name()))
                 .map_err(|_| String::new())?;
         }
         write_fmt_in(&A, &mut text, format_args!("{}\n", t.goal)).map_err(|_| String::new())?;
@@ -124,9 +149,14 @@ fn save(root: &Path, tasks: &[Task]) -> Result<(), String> {
 fn lock(root: &Path) -> Result<std::fs::File, String> {
     let file =
         store::open_lock(&joined_in(&A, root, "desktop-tasks.lock").map_err(|e| io_error(&A, e))?)?;
-    file.try_lock()
-        .map_err(|_| err("Desktop tasks busy. Try again."))?;
-    Ok(file)
+    for _ in 0..20 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+            Err(std::fs::TryLockError::Error(e)) => return Err(io_error(&A, e)),
+        }
+    }
+    Err(err("Desktop tasks busy. Try again."))
 }
 fn find(tasks: &[Task], key: &str) -> Result<usize, String> {
     let mut matches = tasks
@@ -154,7 +184,19 @@ pub(crate) fn command(state: &StateDir, line: &str) -> Result<String, String> {
             listing(&tasks, false)
         };
     }
-    if verb == "start" {
+    if matches!(verb, "start" | "watch") {
+        let (arg, watch) = if verb == "watch" {
+            let (target, goal) = arg.split_once(' ').ok_or_else(|| err(HELP))?;
+            (
+                goal,
+                Some(
+                    Watch::new(target)
+                        .ok_or_else(|| err("Watch all, term, mail, news, web or firefox."))?,
+                ),
+            )
+        } else {
+            (arg, None)
+        };
         if !valid(arg) {
             return Err(err("Use a goal of 1 to 180 printable ASCII characters."));
         }
@@ -165,13 +207,19 @@ pub(crate) fn command(state: &StateDir, line: &str) -> Result<String, String> {
         let (mut log, _) = Conversation::open(state, &id, Some(Role::Desktop), Duration::ZERO)?;
         log.retitle(&error_in(&A, format_args!("▣ Desktop · {arg}")))?;
         log.sync()?;
-        let message = error_in(&A, format_args!("{id} queued"));
+        let phase = if watch.is_some() {
+            Phase::Watching
+        } else {
+            Phase::Ready
+        };
+        let message = error_in(&A, format_args!("{id} {}", phase.name()));
         push_in(
             &A,
             &mut tasks,
             Task {
                 id,
-                phase: Phase::Ready,
+                phase,
+                watch,
                 cursor: 0,
                 goal: copy(arg)?,
             },
@@ -208,6 +256,11 @@ pub(crate) fn command(state: &StateDir, line: &str) -> Result<String, String> {
         }
         _ => return Err(err(HELP)),
     };
+    if next == Phase::Ready {
+        if let Some(w) = &mut t.watch {
+            w.wakes = 0;
+        }
+    }
     t.phase = next;
     save(root, &tasks)?;
     copy(next.name())
@@ -220,6 +273,7 @@ struct Lease {
 }
 #[derive(Default)]
 pub(crate) struct Scheduler {
+    monitor: Option<monitor::Monitor>,
     lease: Option<Lease>,
     next: Option<Instant>,
     pending: bool,
@@ -243,6 +297,16 @@ impl Scheduler {
         let root = state.root();
         let _guard = lock(root)?;
         let mut tasks = load(root)?;
+        let mut removed = false;
+        for t in tasks.iter_mut().filter(|t| t.phase == Phase::Watching) {
+            if let Some(phase) = unavailable(state, t) {
+                t.phase = phase;
+                removed = true;
+            }
+        }
+        if self.observe(&mut tasks) || removed {
+            save(root, &tasks)?;
+        }
         if let Some(lease) = &mut self.lease {
             if let Some(t) = tasks
                 .iter_mut()
@@ -264,10 +328,12 @@ impl Scheduler {
                     }
                     _ if !free => return Ok(true),
                     _ => {
-                        t.phase = store::read_log(state, &t.id)
-                            .ok()
-                            .and_then(|events| outcome(t.cursor, &events, &t.question()))
-                            .unwrap_or(Phase::Input);
+                        t.settle(
+                            store::read_log(state, &t.id)
+                                .ok()
+                                .and_then(|events| outcome(t.cursor, &events, &t.question()))
+                                .unwrap_or(Phase::Input),
+                        );
                         save(root, &tasks)?;
                     }
                 }
@@ -277,8 +343,11 @@ impl Scheduler {
         if !free {
             return Ok(tasks.iter().any(|t| t.phase.active()));
         }
-        let Some(t) = tasks.iter_mut().find(|t| t.phase.active()) else {
-            return Ok(false);
+        let Some(t) = tasks
+            .iter_mut()
+            .find(|t| matches!(t.phase, Phase::Ready | Phase::Running))
+        else {
+            return Ok(tasks.iter().any(|t| t.phase == Phase::Watching));
         };
         if let Some(phase) = unavailable(state, t) {
             t.phase = phase;
@@ -299,7 +368,7 @@ impl Scheduler {
         };
         if t.phase == Phase::Running {
             if let Some(done) = outcome(t.cursor, &events, &question) {
-                t.phase = done;
+                t.settle(done);
                 save(root, &tasks)?;
                 return Ok(true);
             }
@@ -342,6 +411,16 @@ fn unavailable(state: &StateDir, t: &Task) -> Option<Phase> {
 }
 impl Task {
     fn question(&self) -> String {
+        if let Some(w) = &self.watch {
+            return error_in(
+                &A,
+                format_args!(
+                    "Inspect {}. Avoid repeats. Reply WAIT for change or NEED INPUT. {}",
+                    w.name(),
+                    self.goal
+                ),
+            );
+        }
         error_in(
             &A,
             format_args!(
@@ -362,13 +441,13 @@ fn outcome(cursor: u64, events: &[store::Event], question: &str) -> Option<Phase
                 finish,
                 calls,
                 ..
-            } if calls.is_empty() => Some(
-                if finish == "stop" && !answer.trim_start().starts_with("NEED INPUT") {
-                    Phase::Done
-                } else {
-                    Phase::Input
-                },
-            ),
+            } if calls.is_empty() => Some(if finish == "stop" && answer.trim() == "WAIT" {
+                Phase::Watching
+            } else if finish == "stop" && !answer.trim_start().starts_with("NEED INPUT") {
+                Phase::Done
+            } else {
+                Phase::Input
+            }),
             _ => None,
         })
 }
@@ -385,7 +464,8 @@ pub fn cli(state: &StateDir, program: &Path, args: &[String]) -> Result<(), Stri
         write_fmt_in(&A, &mut line, format_args!("{sep}{word}")).map_err(|_| String::new())?;
     }
     let output = command(state, &line)?;
-    if line.starts_with("start ")
+    if line.starts_with("watch ")
+        || line.starts_with("start ")
         || line.starts_with("resume ")
         || line.starts_with("cancel ")
         || line.starts_with("pause ")
@@ -401,6 +481,31 @@ pub fn cli(state: &StateDir, program: &Path, args: &[String]) -> Result<(), Stri
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    #[test]
+    fn desktop_watches_keep_the_last_digest_and_have_a_wake_limit() {
+        let root = td_fs::TempDir::new("desktop-watches").unwrap();
+        let state = StateDir::at(root.path().into());
+        state.ensure().unwrap();
+        assert!(command(&state, "watch private bad").is_err());
+        command(&state, "watch term check build").unwrap();
+        let mut tasks = load(root.path()).unwrap();
+        let first = group(&tasks);
+        command(&state, "watch term other").unwrap();
+        assert_ne!(first, group(&load(root.path()).unwrap()));
+        let task = tasks.first_mut().unwrap();
+        assert_eq!(task.phase, Phase::Watching);
+        let w = task.watch.as_mut().unwrap();
+        w.last = [9; 32];
+        w.wakes = 8;
+        task.settle(Phase::Watching);
+        assert_eq!(task.phase, Phase::Input);
+        save(root.path(), &tasks).unwrap();
+        let stored = load(root.path()).unwrap();
+        assert_eq!(
+            stored.first().unwrap().watch.as_ref().unwrap().last,
+            [9; 32]
+        );
+    }
     #[test]
     fn desktop_recovery_only_consumes_new_answers() {
         let exchange = |text: &str| {
@@ -463,5 +568,109 @@ mod tests {
         run(&format!("remove {id}")).unwrap();
         assert!(load(state.root()).unwrap().is_empty());
         assert!(state.desktop(&tasks.first().unwrap().id).unwrap());
+    }
+}
+pub(crate) mod monitor;
+#[derive(Default)]
+struct Watch {
+    target: usize,
+    wakes: u8,
+    last: monitor::Digest,
+}
+impl Watch {
+    fn new(target: &str) -> Option<Self> {
+        Some(Self {
+            target: monitor::TARGETS.iter().position(|s| *s == target)?,
+            ..Self::default()
+        })
+    }
+    fn name(&self) -> &'static str {
+        monitor::TARGETS
+            .get(self.target)
+            .copied()
+            .unwrap_or_default()
+    }
+    fn parse(value: &str) -> Option<Self> {
+        let (name, rest) = value.split_once('/')?;
+        let (wakes, digest) = rest.split_once('/')?;
+        let mut watch = Self::new(name)?;
+        watch.wakes = wakes.parse().ok()?;
+        if watch.wakes > 8 || digest.len() != 64 || !digest.is_ascii() {
+            return None;
+        }
+        for (n, byte) in watch.last.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(digest.get(n * 2..n * 2 + 2)?, 16).ok()?;
+        }
+        Some(watch)
+    }
+}
+impl Task {
+    fn settle(&mut self, phase: Phase) {
+        self.phase = match phase {
+            Phase::Watching if self.watch.is_none() => Phase::Done,
+            Phase::Watching if self.watch.as_ref().is_some_and(|w| w.wakes >= 8) => Phase::Input,
+            other => other,
+        };
+    }
+}
+type Group = [[u8; 32]; LIMIT];
+fn group(tasks: &[Task]) -> Group {
+    let mut ids = [[0; 32]; LIMIT];
+    for (slot, t) in ids
+        .iter_mut()
+        .zip(tasks.iter().filter(|t| t.phase == Phase::Watching))
+    {
+        if let Ok(bytes) = t.id.as_str().as_bytes().try_into() {
+            *slot = bytes;
+        }
+    }
+    ids
+}
+
+impl Scheduler {
+    fn observe(&mut self, tasks: &mut [Task]) -> bool {
+        let mask = tasks
+            .iter()
+            .filter(|t| t.phase == Phase::Watching)
+            .filter_map(|t| t.watch.as_ref())
+            .fold(0u8, |mask, w| mask | (1 << w.target));
+        if mask == 0 {
+            self.monitor = None;
+            return false;
+        }
+        if self.monitor.is_none() {
+            self.monitor = monitor::Monitor::start().ok();
+        }
+        let current = group(tasks);
+        let (observers, samples) = match &self.monitor {
+            Some(m) => m.poll(mask, current),
+            None => (current, Err(ErrorKind::BrokenPipe.into())),
+        };
+        if samples.is_err() {
+            self.monitor = None;
+        }
+        let mut changed = false;
+        for t in tasks.iter_mut().filter(|t| t.phase == Phase::Watching) {
+            let Some(w) = &mut t.watch else { continue };
+            if !observers.iter().any(|id| id == t.id.as_str().as_bytes()) {
+                continue;
+            }
+            let Ok(ready) = &samples else {
+                t.phase = Phase::Input;
+                changed = true;
+                continue;
+            };
+            let Some(digest) = ready.get(w.target).copied().flatten() else {
+                continue;
+            };
+            if w.last == digest {
+                continue;
+            }
+            w.last = digest;
+            w.wakes += 1;
+            t.phase = Phase::Ready;
+            changed = true;
+        }
+        changed
     }
 }
