@@ -1000,11 +1000,15 @@ and fetch threads (`clone`, glibc having tried `clone3`), each thread's
 malloc arena (`mmap`, `mprotect`, `madvise`), its decoders and the
 unwinding that catches a rendering's panic reach only listed calls, and
 the site launcher adds its five argument rules below. Its saves
-into a granted Downloads (td-web/DESIGN.md §5, "Saving") read its own
-mount table and create, write, sync, empty and unlink a file (`openat`,
-`read`, `write`, `fsync`, `ftruncate`, `statx`, `unlink`), calls td-ui's
-shared-memory buffers and theme file already reach, and rename and link
-nothing, so `renameat2` and `linkat` stay off. td-charset, which decodes
+into a granted Downloads (td-web/DESIGN.md §5, "Saving") read the
+mount table and create, write and sync an unnamed file (`openat`,
+`read`, `write`, `fsync`, `statx`). Only web adds `linkat` (265),
+with source directory AT_FDCWD and flags AT_SYMLINK_FOLLOW, to give
+that file its first name via its /proc/self/fd link. Seccomp checks
+the low 32 bits of both int arguments. It cannot prove the source
+path or directory identity. The caller pins these and only the
+browser's mounts are reachable. The site's inner filter still refuses
+linkat. td-charset, which decodes
 its pages' legacy encodings, is no_std and does no I/O: its decoders
 call nothing, and td-web's decoded strings come from the allocator its
 threads already use, so it adds no number.
@@ -1018,7 +1022,8 @@ program from the others, and `fdatasync` on no descriptor answers
 `EBADF` under each, as any kernel does. Only web admits a read-write
 shutdown, a flags-zero filter install, a process descriptor for the
 probe itself, a SIGKILL request on an invalid descriptor and marking
-higher descriptors close-on-exec. The probe uses a null filter and
+higher descriptors close-on-exec. A null source path witnesses web's
+linkat rule with EFAULT and the zero-flags variant is refused. The probe uses a null filter and
 invalid sockets or process descriptors for the kernel's `EFAULT` and
 `EBADF` witnesses. Every program refuses nearby argument combinations. It starts a thread under each. The td-vmm leg runs that on the
 target kernel with no allowance for inherited confinement, as part of

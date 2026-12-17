@@ -15,7 +15,7 @@
 
 mod publication;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use publication::{has_attributes, rename_entry};
+pub use publication::{has_attributes, publish_unnamed, rename_entry};
 pub use publication::{replace, replace_with};
 #[cfg(target_os = "linux")]
 pub use publication::{replace_cache, replace_stream, replace_stream_strict, SyncTimes};
@@ -124,6 +124,30 @@ mod sparse_tests {
 mod write_tests {
     use super::*;
     use std::io;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn unnamed_publication_only_admits_a_literal_name_and_an_unlinked_regular_file() {
+        use std::fs::File;
+        let dir = TempDir::new("unnamed-file").unwrap();
+        let parent = File::open(dir.path()).unwrap();
+        let path = dir.join("source");
+        let source = File::create(&path).unwrap();
+        let invalid = |name: &str| {
+            assert_eq!(
+                publish_unnamed(&source, &parent, name.as_ref())
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        };
+        invalid("copy");
+        std::fs::remove_file(&path).unwrap();
+        for name in ["", ".", "..", "a/b", "a\\b\0", &"q".repeat(256)] {
+            invalid(name);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn a_partial_stream_write_cannot_replace_a_complete_file() {

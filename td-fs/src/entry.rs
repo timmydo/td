@@ -8,6 +8,9 @@ use std::os::fd::AsRawFd;
 compile_error!("the editor file syscalls require Linux x86-64");
 
 const SYS_FLISTXATTR: usize = 196;
+const SYS_LINKAT: usize = 265;
+const AT_FDCWD: usize = (-100isize) as usize;
+const AT_SYMLINK_FOLLOW: usize = 0x400;
 const SYS_RENAMEAT2: usize = 316;
 const RENAME_NOREPLACE: usize = 1;
 
@@ -65,6 +68,46 @@ pub fn rename_entry(
         destination.as_raw_fd() as usize,
         to.as_ptr() as usize,
         RENAME_NOREPLACE,
+    ))
+    .map(|_| ())
+}
+
+/// Give an unnamed regular file its first name in a held directory.
+/// Resolving the live descriptor through procfs avoids AT_EMPTY_PATH's
+/// capability requirement. The new name must be absent, even as a link.
+pub fn publish_unnamed(file: &File, parent: &File, name: &std::ffi::OsStr) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 255
+        || bytes == b"."
+        || bytes == b".."
+        || bytes.contains(&b'/')
+        || bytes.contains(&0)
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut source = [0u8; 32];
+    write!(
+        source.as_mut_slice(),
+        "/proc/self/fd/{}\0",
+        file.as_raw_fd()
+    )?;
+    let mut target = [0u8; 256];
+    target.as_mut_slice().write_all(bytes)?;
+    result(syscall5(
+        SYS_LINKAT,
+        AT_FDCWD,
+        source.as_ptr() as usize,
+        parent.as_raw_fd() as usize,
+        target.as_ptr() as usize,
+        AT_SYMLINK_FOLLOW,
     ))
     .map(|_| ())
 }

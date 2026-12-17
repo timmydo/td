@@ -41,6 +41,7 @@ const OFFSET_ARG1_LOW: u32 = 24;
 const OFFSET_ARG2_LOW: u32 = 32;
 const OFFSET_ARG2_HIGH: u32 = 36;
 const OFFSET_ARG3_LOW: u32 = 40;
+const OFFSET_ARG4_LOW: u32 = 48;
 
 const SYS_IOCTL: u32 = 16;
 const SYS_SOCKET: u32 = 41;
@@ -50,6 +51,7 @@ const SYS_SETSOCKOPT: u32 = 54;
 const SYS_CLONE: u32 = 56;
 const SYS_GETPPID: u32 = 110;
 const SYS_PERSONALITY: u32 = 135;
+const SYS_LINKAT: u32 = 265;
 const SYS_SECCOMP: u32 = 317;
 const SYS_PIDFD_SEND_SIGNAL: u32 = 424;
 const SYS_PIDFD_OPEN: u32 = 434;
@@ -853,7 +855,7 @@ const NEWS_ALLOWED: &[u32] = &[
     75, // fdatasync: td-kv
 ];
 
-// The web launcher's five additional calls all have argument rules.
+// The web launcher and file publisher also have argument rules.
 const WEB_ALLOWED: &[u32] = &[
     75, // fdatasync: td-kv
 ];
@@ -861,6 +863,13 @@ const WEB_ALLOWED: &[u32] = &[
 // The browser's child launcher. Each argument branch returns before
 // the next dispatch, so a miss still has the syscall number loaded.
 const WEB_LAUNCH: &[SockFilter] = &[
+    jump_eq(SYS_LINKAT, 0, 6),
+    load(OFFSET_ARG0_LOW),
+    jump_eq((-100i32) as u32, 0, 3), // AT_FDCWD
+    load(OFFSET_ARG4_LOW),
+    jump_eq(0x400, 0, 1), // AT_SYMLINK_FOLLOW
+    ret(SECCOMP_RET_ALLOW),
+    ret(errno(ENOSYS)),
     jump_eq(SYS_SHUTDOWN, 0, 4),
     load(OFFSET_ARG1_LOW),
     jump_eq(2, 0, 1), // SHUT_RDWR
@@ -1026,6 +1035,7 @@ fn validate(instructions: &[SockFilter], declared_len: usize) -> io::Result<Prog
                             | OFFSET_ARG2_LOW
                             | OFFSET_ARG2_HIGH
                             | OFFSET_ARG3_LOW
+                            | OFFSET_ARG4_LOW
                     )
                 {
                     return Err(invalid_instruction(index));
@@ -1128,6 +1138,7 @@ mod tests {
                         OFFSET_ARG2_LOW => data.args[2] as u32,
                         OFFSET_ARG2_HIGH => (data.args[2] >> 32) as u32,
                         OFFSET_ARG3_LOW => data.args[3] as u32,
+                        OFFSET_ARG4_LOW => data.args[4] as u32,
                         offset => return Err(format!("unsupported load offset {offset}")),
                     };
                     pc += 1;
@@ -1592,6 +1603,7 @@ mod tests {
                             | SYS_CLONE
                             | SYS_CLONE3
                             | SYS_SHUTDOWN
+                            | SYS_LINKAT
                             | SYS_SECCOMP
                             | SYS_PIDFD_SEND_SIGNAL
                             | SYS_PIDFD_OPEN
@@ -1661,10 +1673,15 @@ mod tests {
     }
 
     #[test]
-    fn only_web_admits_the_exact_site_launcher_operations() {
+    fn only_web_admits_the_exact_launcher_and_publication_operations() {
         for (filter, program) in allowlist_programs() {
             for (nr, args, invalid) in [
                 (48, [5, 2, 0, 0, 0, 0], &[(1, 0), (1, 1)][..]),
+                (
+                    265,
+                    [(-100i64) as u64, 0, 3, 0, 0x400, 0],
+                    &[(0, 0), (4, 0), (4, 0x1000), (4, 0x1400)],
+                ),
                 (
                     317,
                     [1, 0, 0x1234, 0, 0, 0],

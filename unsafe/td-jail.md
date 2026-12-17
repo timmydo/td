@@ -445,7 +445,9 @@ the same wrapper and flags, in place of the standard program, for the
 name and runtime stage 1 selects. The web program's additional
 argument rules for shutdown, seccomp filter installation, pidfd_open,
 pidfd_send_signal and close_range admit [td-web-content's
-launcher](td-web-content.md). Its child's computation filter is
+launcher](td-web-content.md). The web-only linkat rule admits the
+AT_FDCWD source base and AT_SYMLINK_FOLLOW flags for the
+[unnamed file publisher](td-editor.md). The launcher's child filter is
 installed by that crate, independently of td-jail.
 
 The development workspace device plan includes /dev/tty through the

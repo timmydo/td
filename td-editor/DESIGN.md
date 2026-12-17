@@ -116,6 +116,9 @@ safe `std` does not supply. The document model and renderer remain safe Rust.
 Before adding a syscall module, read and amend `UNSAFE.md`, define its exact
 callers and descriptor ownership, and add source confinement tests. Reusing
 another module does not transfer its unsafe authorization to a new crate.
+The shared td-fs boundary includes an unnamed-file publication call
+for td-web. The editor never imports it. Its confinement test pins this
+third syscall alongside the two the editor uses.
 
 ## User interface
 

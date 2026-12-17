@@ -4,8 +4,9 @@ One surface record of `UNSAFE.md`, which holds the rule and the
 roster; read it first.
 
 The editor's `sys.rs` imports two safe wrappers from `td-fs/src/entry.rs`.
-That shared module carries exactly TWO x86-64 Linux syscalls through one
-function-scoped instruction: `flistxattr` (196) and `renameat2` (316). It
+That shared module carries exactly three x86-64 Linux syscalls through
+one function-scoped instruction. The editor uses `flistxattr` (196)
+and `renameat2` (316). The third is `linkat` (265) for td-web. It
 adopts no descriptor: the Wayland transport — `recvmsg`, `sendmsg`,
 `fcntl` pinned to `F_DUPFD_CLOEXEC` and the one adoption site — and the
 clipboard destination owner's `fcntl` pinned to `F_GETFL` and `F_SETFL`
@@ -33,6 +34,18 @@ open/read/write, hard-link publication, rename, unlink and sync use `std` too.
 An unsupported query refuses saving, not just replacement. Attributes hidden
 from the calling credentials are not proven absent by Linux's listing API;
 the exact supported-file boundary is recorded in `td-editor/DESIGN.md`.
+
+td-web alone calls `publish_unnamed` to publish a synced O_TMPFILE.
+It checks the file descriptor names a regular file with zero links,
+borrows it across the call and builds its absolute /proc/self/fd/N path
+in 32 stack bytes. A separate buffer holds exactly one Unix basename
+of up to 255 bytes and its trailing zero. Reject empty, dot, dot-dot,
+slash and NUL. The fixed AT_FDCWD source base and AT_SYMLINK_FOLLOW
+resolve the descriptor link without the capability required for
+AT_EMPTY_PATH. The final component under the borrowed destination
+directory must be absent. Neither name outlives the call. No C pointer
+or descriptor is returned. On error no weaker publication is tried.
+The editor's confinement test pins the entire module and its constants.
 
 The td-util tar writer also queries the opened archive and staged file for
 attributes before replacing a regular archive. It uses the same size-only

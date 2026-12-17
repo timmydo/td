@@ -4,13 +4,9 @@
 //! td-jail binds at `/home/td/Downloads` (td-web/DESIGN.md §3), so a save
 //! there needs that view mounted and writable; on a host, run as the
 //! human, it is the human's own `~/Downloads`. A save never overwrites:
-//! it creates its file exclusively under the first free name of
-//! `NAME`, `NAME (2)` and so on, through a descriptor of the directory
-//! opened once without following a link, and writes the whole body, held
-//! in memory before the file is made, then syncs it and the directory.
-//! Every call it makes is on the shared allowlist
-//! (applications/jail.md#per-application-allowlists): `openat`, `read`, `write`, `fsync`,
-//! `ftruncate`, `statx` and `unlink`; no rename or link, which would want `renameat2` or `linkat`.
+//! it gives a fully written unnamed file the first free name of
+//! `NAME`, `NAME (2)` and so on in the directory opened once. A failed
+//! write leaves nothing to unlink.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -18,7 +14,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use td_alloc::Reservations;
@@ -49,6 +45,7 @@ const MODE: u32 = 0o600;
 // x86-64 Linux's open flags; td builds for x86-64 alone.
 const O_DIRECTORY: i32 = 0o200_000;
 const O_NOFOLLOW: i32 = 0o400_000;
+const O_TMPFILE: i32 = 0o20_000_000 | O_DIRECTORY;
 
 /// Why nothing was saved, or what was left. Said in the status row; its
 /// `Display` allocates nothing of its own.
@@ -74,35 +71,8 @@ pub enum Refusal {
     Taken,
     /// The file could not be created.
     Create(io::Error),
-    /// Writing or syncing failed and the partial file was removed.
+    /// Closing the unnamed file discards the partial write.
     Write(io::Error),
-    /// Writing or syncing failed and the partial file, which the name
-    /// still names, could not be removed; whether it was emptied first.
-    Left {
-        why: io::Error,
-        name: String,
-        emptied: bool,
-    },
-    /// Writing or syncing failed and the name no longer named the partial
-    /// file when td-web came to remove it, or could not be told to: what
-    /// the name held then, and whether the file was emptied first.
-    Moved {
-        why: io::Error,
-        name: String,
-        emptied: bool,
-        now: Named,
-    },
-}
-
-/// What a partial file's name held when td-web came to remove the file.
-#[derive(Debug)]
-pub enum Named {
-    /// Nothing: something moved or removed the file.
-    Nothing,
-    /// Another file, which td-web leaves alone.
-    Another,
-    /// Unknown: the name or the file could not be looked at.
-    Unknown(io::Error),
 }
 
 impl Refusal {
@@ -133,21 +103,7 @@ impl Refusal {
             Self::Mounts(_) => "not saved: could not read td-web's mounts",
             Self::Directory(_) => "not saved: could not open Downloads",
             Self::Create(_) => "not saved: could not create the file",
-            Self::Write(_) => "not saved: the write failed and the partial file was removed",
-            Self::Left { emptied: true, .. } => {
-                "not saved: the file was emptied but could not be removed"
-            }
-            Self::Left { emptied: false, .. } => {
-                "not saved: the partial file could not be emptied or removed"
-            }
-            Self::Moved { now, emptied, .. } => match (now, emptied) {
-                (Named::Nothing, true) => "not saved: the emptied file is no longer at its original name",
-                (Named::Nothing, false) => "not saved: the partial file was not emptied and is no longer at its original name",
-                (Named::Another, true) => "not saved: the file was emptied; its old name now names another file, left alone",
-                (Named::Another, false) => "not saved: the partial file was not emptied; its old name now names another file, left alone",
-                (Named::Unknown(_), true) => "not saved: the file was emptied but its name could not be verified and was left alone",
-                (Named::Unknown(_), false) => "not saved: the partial file was not emptied and its name could not be verified and was left alone",
-            },
+            Self::Write(_) => "not saved: the write failed",
         }
     }
 
@@ -179,50 +135,7 @@ impl fmt::Display for Refusal {
             Self::Mounts(why) => write!(f, "not saved: td-web's mounts: {why}"),
             Self::Directory(why) => write!(f, "not saved: Downloads: {why}"),
             Self::Create(why) => write!(f, "not saved: {why}"),
-            Self::Write(why) => write!(f, "not saved: {why}; the partial file was removed"),
-            Self::Left {
-                why,
-                name,
-                emptied: true,
-            } => write!(
-                f,
-                "not saved: {why}; the file was emptied but could not be removed, and is \
-                 left in Downloads as {name}"
-            ),
-            Self::Left {
-                why,
-                name,
-                emptied: false,
-            } => write!(
-                f,
-                "not saved: {why}; the partly written file could be neither emptied nor \
-                 removed, and is left in Downloads as {name}"
-            ),
-            Self::Moved {
-                why,
-                name,
-                emptied,
-                now,
-            } => {
-                let emptied = if *emptied { "emptied" } else { "not emptied" };
-                match now {
-                    Named::Nothing => write!(
-                        f,
-                        "not saved: {why}; the file being written, {emptied}, is no longer \
-                         at {name}: something moved or removed it"
-                    ),
-                    Named::Another => write!(
-                        f,
-                        "not saved: {why}; {name} now names another file, left alone; the \
-                         one being written, {emptied}, was moved or removed"
-                    ),
-                    Named::Unknown(looked) => write!(
-                        f,
-                        "not saved: {why}; whether {name} is still the file being written, \
-                         {emptied}, could not be told ({looked}), so it is left"
-                    ),
-                }
-            }
+            Self::Write(why) => write!(f, "not saved: {why}"),
         }
     }
 }
@@ -649,7 +562,7 @@ pub fn store_progress(
     body: &[u8],
     mut progress: impl FnMut(usize),
 ) -> Result<Stored, Refusal> {
-    let name = store_with(admission, directory, name, body, |file, body| {
+    store_with(admission, directory, name, |file| {
         let mut written = 0;
         progress(0);
         for part in body.chunks(64 << 10) {
@@ -657,85 +570,56 @@ pub fn store_progress(
             written += part.len();
             progress(written);
         }
-        file.sync_all()
-    })?;
-    let unsynced = directory.sync_all().err();
-    Ok(Stored { name, unsynced })
+        Ok(())
+    })
 }
 
-/// `store`, writing with `write`. The file is created exclusively, so
-/// neither an existing file nor a link in its place is touched, through
-/// `/proc/self/fd`, so it is made in the directory opened, whatever its
-/// path names now. While it is written it is visible under its final
-/// name; a write that fails is undone by `discard`. A name that is not
-/// one file's is refused, though `safe` never makes one.
+/// No directory entry exists until the complete file is on disk.
+/// Exclusive publication also handles a concurrent creator.
 fn store_with(
     admission: &impl Reservations,
     directory: &File,
     name: &str,
-    body: &[u8],
-    write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
-) -> Result<String, Refusal> {
-    let descriptor = directory.as_raw_fd();
-    if matches!(name, "" | "." | "..") || name.contains('/') {
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<Stored, Refusal> {
+    store_with_sync(admission, directory, name, write, File::sync_all)
+}
+
+fn store_with_sync(
+    admission: &impl Reservations,
+    directory: &File,
+    name: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<Stored, Refusal> {
+    if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
         return Err(Refusal::Name);
     }
-    let mut path = td_alloc::format_in(admission, format_args!("/proc/self/fd/{descriptor}/"))?;
-    let prefix = path.len();
+    let fd = directory.as_raw_fd();
+    let path = td_alloc::format_in(admission, format_args!("/proc/self/fd/{fd}"))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .mode(MODE)
+        .custom_flags(O_TMPFILE)
+        .open(path)
+        .map_err(Refusal::Create)?;
+    write(&mut file).map_err(Refusal::Write)?;
+    sync(&file).map_err(Refusal::Write)?;
     let mut candidate = String::new();
     for copy in 1..=MAX_COPIES {
         numbered(admission, &mut candidate, name, copy)?;
-        path.truncate(prefix);
-        td_alloc::push_str_in(admission, &mut path, &candidate)?;
-        let created = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(MODE)
-            .custom_flags(O_NOFOLLOW)
-            .open(&path);
-        let mut file = match created {
-            Ok(file) => file,
+        match td_fs::publish_unnamed(&file, directory, candidate.as_ref()) {
+            Ok(()) => {
+                return Ok(Stored {
+                    name: candidate,
+                    unsynced: directory.sync_all().err(),
+                })
+            }
             Err(why) if why.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(why) => return Err(Refusal::Create(why)),
-        };
-        return match write(&mut file, body) {
-            Ok(()) => Ok(candidate),
-            Err(why) => Err(discard(file, Path::new(&path), why, candidate)),
-        };
+        }
     }
     Err(Refusal::Taken)
-}
-
-/// A partial file after `why`: emptied through its own descriptor, which
-/// a full disk may refuse, then removed whether or not it was emptied,
-/// while `path` still names it, the descriptor held open until then so
-/// its inode cannot be another's. The look and the unlink are two steps:
-/// another writer to Downloads can put a file at the name between them,
-/// which only an unlink by descriptor would close, and Linux has none.
-fn discard(file: File, path: &Path, why: io::Error, name: String) -> Refusal {
-    let emptied = file.set_len(0).is_ok();
-    let now = match (file.metadata(), std::fs::symlink_metadata(path)) {
-        (Ok(ours), Ok(named)) if ours.dev() == named.dev() && ours.ino() == named.ino() => None,
-        (Ok(_), Ok(_)) => Some(Named::Another),
-        (Ok(_), Err(looked)) if looked.kind() == io::ErrorKind::NotFound => Some(Named::Nothing),
-        (Err(looked), _) | (_, Err(looked)) => Some(Named::Unknown(looked)),
-    };
-    let Some(now) = now else {
-        let removed = std::fs::remove_file(path).is_ok();
-        drop(file);
-        return if removed {
-            Refusal::Write(why)
-        } else {
-            Refusal::Left { why, name, emptied }
-        };
-    };
-    drop(file);
-    Refusal::Moved {
-        why,
-        name,
-        emptied,
-        now,
-    }
 }
 
 #[cfg(test)]
@@ -998,11 +882,31 @@ mod tests {
     }
 
     #[test]
+    fn a_save_only_publishes_the_complete_file() {
+        let temp = TempDir::new("td-web-save").unwrap();
+        let dir = directory(&temp);
+        let saved = store_progress(&UNLIMITED, &dir, "big.bin", b"complete", |n| {
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+            if n == 8 {
+                std::fs::write(temp.join("big.bin"), b"theirs").unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(saved.name, "big (2).bin");
+        assert_eq!(std::fs::read(temp.join("big.bin")).unwrap(), b"theirs");
+        assert_eq!(
+            std::fs::read(temp.join("big (2).bin")).unwrap(),
+            b"complete"
+        );
+    }
+
+    #[test]
     fn a_write_that_fails_leaves_no_partial_file() {
         let temp = TempDir::new("td-web-save").unwrap();
         let dir = directory(&temp);
-        let failed = store_with(&UNLIMITED, &dir, "big.bin", b"abcdef", |file, body| {
-            file.write_all(&body[..3])?;
+        let failed = store_with(&UNLIMITED, &dir, "big.bin", |file| {
+            file.write_all(b"abc")?;
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
             Err(io::Error::other("the disk is full"))
         });
         let Err(Refusal::Write(why)) = failed else {
@@ -1010,66 +914,23 @@ mod tests {
         };
         assert_eq!(why.to_string(), "the disk is full");
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
-        // A name that no longer names the partial file is left alone; the
-        // file it named was emptied through its own descriptor.
-        let other = temp.join("elsewhere");
-        let failed = store_with(&UNLIMITED, &dir, "big.bin", b"abcdef", |file, body| {
-            file.write_all(body)?;
-            std::fs::rename(temp.join("big.bin"), &other)?;
-            std::fs::write(temp.join("big.bin"), b"theirs")?;
-            Err(io::Error::other("the disk is full"))
-        });
-        let Err(Refusal::Moved {
-            name,
-            emptied: true,
-            now: Named::Another,
-            ..
-        }) = &failed
-        else {
-            panic!("{failed:?}");
-        };
-        assert_eq!(name, "big.bin");
-        let said = failed.unwrap_err().to_string();
-        assert!(said.contains("big.bin now names another file"), "{said}");
-        assert!(!said.contains("left in Downloads as big.bin"), "{said}");
-        assert_eq!(std::fs::read(temp.join("big.bin")).unwrap(), b"theirs");
-        assert_eq!(std::fs::read(&other).unwrap(), b"");
-        // A name that names nothing any more: the file was removed.
-        std::fs::remove_file(temp.join("big.bin")).unwrap();
-        std::fs::remove_file(&other).unwrap();
-        let failed = store_with(&UNLIMITED, &dir, "big.bin", b"abcdef", |file, body| {
-            file.write_all(body)?;
-            std::fs::remove_file(temp.join("big.bin"))?;
-            Err(io::Error::other("the disk is full"))
-        });
-        let Err(Refusal::Moved {
-            now: Named::Nothing,
-            ..
-        }) = &failed
-        else {
-            panic!("{failed:?}");
-        };
-        let said = failed.unwrap_err().to_string();
-        assert!(said.contains("is no longer at big.bin"), "{said}");
-        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
-        temp.cleanup().unwrap();
     }
 
-    /// A full disk may refuse the truncate too: the file is removed all
-    /// the same while its name names it.
     #[test]
-    fn a_partial_file_is_removed_though_it_could_not_be_emptied() {
+    fn a_sync_failure_leaves_no_file_to_discard() {
         let temp = TempDir::new("td-web-save").unwrap();
-        let path = temp.join("part");
-        std::fs::write(&path, b"abc").unwrap();
-        // Open for reading alone, so emptying it through this descriptor
-        // fails as a refused truncate would.
-        let file = File::open(&path).unwrap();
-        let why = io::Error::other("the disk is full");
-        let refusal = discard(file, &path, why, "part".into());
-        assert!(matches!(refusal, Refusal::Write(_)), "{refusal:?}");
-        assert!(!path.exists());
-        temp.cleanup().unwrap();
+        let failed = store_with_sync(
+            &UNLIMITED,
+            &directory(&temp),
+            "big.bin",
+            |file| file.write_all(b"whole"),
+            |file| {
+                assert_eq!(file.metadata()?.len(), 5);
+                Err(io::Error::other("sync failed"))
+            },
+        );
+        assert!(matches!(failed, Err(Refusal::Write(_))));
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -1133,33 +994,6 @@ mod tests {
         ] {
             assert_eq!(why.message(&none), why.fallback());
             assert_eq!(why.message(&UNLIMITED), why.to_string());
-        }
-        for emptied in [false, true] {
-            let left = Refusal::Left {
-                why: io::Error::other("full"),
-                name: "file".into(),
-                emptied,
-            };
-            assert_eq!(left.message(&none).contains("file was emptied"), emptied);
-            for (now, disposition) in [
-                (Named::Nothing, "no longer at its original name"),
-                (Named::Another, "another file, left alone"),
-                (
-                    Named::Unknown(io::Error::other("lookup failed")),
-                    "could not be verified",
-                ),
-            ] {
-                let moved = Refusal::Moved {
-                    why: io::Error::other("full"),
-                    name: "file".into(),
-                    emptied,
-                    now,
-                };
-                let message = moved.message(&none);
-                assert!(matches!(message, Cow::Borrowed(_)));
-                assert!(message.contains(disposition));
-                assert_eq!(message.contains("not emptied"), !emptied);
-            }
         }
     }
 

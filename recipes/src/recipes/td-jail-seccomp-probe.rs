@@ -427,6 +427,14 @@ static int prove_launcher(int web) {
     long fd;
     long range;
     errno = 0;
+    if (expect_errno(syscall(SYS_linkat, -100, NULL, -1, NULL, 0x400),
+                     web ? EFAULT : ENOSYS, "web publication") != 0)
+        return 1;
+    errno = 0;
+    if (expect_errno(syscall(SYS_linkat, -100, NULL, -1, NULL, 0),
+                     ENOSYS, "unrestricted link") != 0)
+        return 1;
+    errno = 0;
     if (expect_errno(syscall(SYS_shutdown, -1, SHUT_RDWR), web ? EBADF : ENOSYS,
                      "web shutdown") != 0)
         return 1;
@@ -825,6 +833,7 @@ mod tests {
             .0;
         for (call, count) in [
             ("SYS_shutdown", 2),
+            ("SYS_linkat", 2),
             ("SYS_seccomp", 2),
             ("SYS_close_range", 2),
             ("SYS_pidfd_send_signal", 3),

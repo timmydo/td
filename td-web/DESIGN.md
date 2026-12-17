@@ -81,7 +81,8 @@ its notice, td-charset's `data/LICENSE-WHATWG` byte for byte, at
 `td-charset-notice` recipe (td-charset/DESIGN.md). It adds no external
 dependency. Both td-web and td-fetch-client forbid unsafe code. The
 raw syscall surfaces in the browser closure are td-ui's Wayland
-transport and td-web-content's process launcher, each recorded
+transport, td-fs's unnamed-file publisher and td-web-content's
+process launcher, each recorded
 in UNSAFE.md. The safe descriptor receipt in `td_ui::rights` is how
 td-web takes a chosen file's descriptor. Its production code follows
 AGENTS.md's rules on panics, indexing and bounded inputs.
@@ -377,11 +378,11 @@ control socket (§8, "Driving") is such a path: its `bind`, `listen`
 and `accept4` are off the list, and the jail never starts td-web with
 one. The link intake's bus connection (§7) is on it as it stands: an
 `AF_UNIX` `connect` with read and write timeouts, then reads and writes;
-it negotiates no descriptor passing and sends no signal. Saving (§5) is held to that list: it reads its mount table and
-creates, writes, syncs, empties and unlinks a file (`openat`, `read`, `write`,
-`fsync`, `ftruncate`, `statx`, `unlink`), calls td-ui's shared-memory
-buffers and theme file already make, and renames and links nothing,
-which would want `renameat2` or `linkat`. The profile (§6, "The
+it negotiates no descriptor passing and sends no signal. Saving (§5)
+reads the mount table and creates, writes and syncs an unnamed file
+(`openat`, `read`, `write`, `statx`, `fsync`). Web also admits `linkat`
+with AT_FDCWD and AT_SYMLINK_FOLLOW for the final publication via
+[td-fs](../unsafe/td-editor.md). The profile (§6, "The
 profile") reaches what td-kv reaches for td-news's cache: it makes its
 directory (`mkdir`), opens and locks its file (`openat`, `flock`),
 reads, appends and syncs it (`read`, `write`, `lseek`, `fdatasync`,
@@ -681,34 +682,22 @@ spaces from its start, in any mix, until neither leads, and spaces from
 its end, so it is one name in Downloads and no hidden file, `.` or
 `..`, and is cut at a character to `MAX_NAME` (200) bytes, an extension
 of at most 16 bytes kept however long the name; one with nothing left
-falls to the next. A save never overwrites: the file is created
-exclusively (`O_CREAT`, `O_EXCL`, `O_NOFOLLOW`, mode 0600, the human's
-alone and every grantee's through its own idmapped view) under the
-first free one of `NAME`, `NAME (2)` up to `NAME (100)` (`MAX_COPIES`),
-the counter before the extension, in the directory opened, named
-through `/proc/self/fd` so a link in its place is never followed or
-replaced and a rename of Downloads meanwhile does not move the save;
-all taken, nothing is saved. A name that is empty, `.`, `..` or holds a
-`/` is refused there again, though none reaches it. The body is written
-whole and synced, then the directory is synced so the name lasts too;
-a directory that cannot be synced is said beside the save.
+falls to the next. A save never overwrites. The worker opens an
+unnamed file with `O_TMPFILE` and mode 0600 through the directory's
+`/proc/self/fd` path. It writes the body and syncs the file before
+publishing it through the open directory. A rename of Downloads
+leaves that destination pinned. The first free name wins among
+`NAME`, `NAME (2)` up to `NAME (100)` (`MAX_COPIES`), the counter before
+the extension. An occupied name, including any symlink, stays untouched.
 
-There is no rename into place, which would want `renameat2`'s
-`RENAME_NOREPLACE` or `linkat` beside the shared allowlist (§3): the
-file holds its final name while it is written, so until the write ends
-it is visible there part written. The whole body is in memory before
-the file is made, so that is the disk's time, not the network's. A
-write or sync that fails empties the file through its own descriptor,
-which a full disk may refuse, then removes it while its name still
-names it, emptied or not, the descriptor held open until then so its
-inode cannot be another file's; the status row says it was removed, or
-left under the name, emptied or partly written, when it could not be,
-or that something moved it away from the name first, naming no other
-file as td-web's. The look at the name and the unlink are two steps: a
-writer to Downloads that puts a file at the name between them loses it,
-a narrow race only an unlink by descriptor would close, which Linux
-lacks. td-web ended during a write, its jail killed or the machine
-stopped, leaves the part written under the final name.
+Publication uses `td_fs::publish_unnamed` and the file's live
+`/proc/self/fd` path, so no partially written file or temporary name
+ever appears. The link needs neither AT_EMPTY_PATH nor a capability.
+On any failure before publication, including an unsupported filesystem,
+closing the last handle discards the unnamed file. Filesystems must
+support unnamed files and hard links. With the file published the
+worker syncs the directory and reports a failure beside the save.
+Bookmark exports use the same path.
 
 **Opening a PDF.** On a host, where `./install-apps` puts td-pdf-view
 beside td-web (td-ui's `viewer`, td-pdf/DESIGN.md §8.5), a kept reply
@@ -6346,12 +6335,6 @@ order; each is its own design amendment when it starts:
   save's worker, with progress in the status row and `Escape` or a key
   of its own to stop it, the partial file then removed as a failed
   write's is (§5).
-- **Saving atomically**: a save written under a hidden name, then made
-  its own by `linkat` (failing on an existing name) or `renameat2` with
-  `RENAME_NOREPLACE`, so no partial file ever holds the final name: one
-  of those calls added to td-web's allowlist, with the probe's witness
-  (`applications/jail.md#per-application-allowlists`;
-  `unsafe/td-jail.md`).
 - **More of saving**: a `content-disposition` of `attachment` on a type
   td-web shows offered for saving rather than shown; a name and place
   chosen through td-portal's FileChooser, which today admits Firefox
