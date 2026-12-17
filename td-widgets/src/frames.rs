@@ -17,13 +17,49 @@ pub fn zero<E>(size: usize, mut write: impl FnMut(u64, &[u8]) -> Result<(), E>) 
     Ok(())
 }
 
+/// Protocol identity, geometry and attachment state belong to the same slot.
+pub struct Frame {
+    id: u32,
+    layout: Layout,
+    state: BufferState,
+}
+
+impl Frame {
+    fn new(id: u32, layout: Layout) -> Self {
+        Self {
+            id,
+            layout,
+            state: BufferState::default(),
+        }
+    }
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+    pub fn size(&self) -> (usize, usize) {
+        self.layout.extent()
+    }
+    pub fn busy(&self) -> bool {
+        self.state.busy()
+    }
+    pub fn state_mut(&mut self) -> &mut BufferState {
+        &mut self.state
+    }
+}
+
 /// Access to the file requires an exclusive borrow of its owner.
 pub trait FrameBuffer {
     type File;
-    fn from_file(id: u32, layout: Layout, file: Self::File) -> Self;
-    fn id(&self) -> u32;
-    fn layout(&self) -> Layout;
-    fn state(&self) -> &BufferState;
+    fn attach_file(frame: Frame, file: Self::File) -> Self;
+    fn frame(&self) -> &Frame;
+    fn id(&self) -> u32 {
+        self.frame().id
+    }
+    fn layout(&self) -> Layout {
+        self.frame().layout
+    }
+    fn state(&self) -> &BufferState {
+        &self.frame().state
+    }
     fn parts(&mut self) -> (&mut BufferState, &Self::File);
 
     /// On close or drop there may be no further release event.
@@ -268,8 +304,12 @@ impl<B: FrameBuffer> Written<'_, B> {
                     .layout
                     .publish_frame_in(admission, objects, &file, &mut send)?;
                 let index = buffers.len();
-                td_alloc::push_in(admission, buffers, B::from_file(id, self.layout, file))
-                    .map_err(|_| String::new())?;
+                td_alloc::push_in(
+                    admission,
+                    buffers,
+                    B::attach_file(Frame::new(id, self.layout), file),
+                )
+                .map_err(|_| String::new())?;
                 index
             }
             Target::Reuse(index) => index,
@@ -451,41 +491,22 @@ fn release<B: FrameBuffer, E>(
 mod tests {
     use super::*;
 
-    struct Memory {
-        id: u32,
-        layout: Layout,
-        state: BufferState,
-    }
-
-    impl Memory {
-        fn new(id: u32, width: usize) -> Self {
+    type Memory = Frame;
+    impl Frame {
+        fn for_test(id: u32, width: usize) -> Self {
             let surface = td_draw::Surface::new(width, 2, Default::default()).unwrap();
-            Self {
-                id,
-                layout: Layout::frame(surface).unwrap(),
-                state: BufferState::default(),
-            }
+            Frame::new(id, Layout::frame(surface).unwrap())
         }
     }
 
-    impl FrameBuffer for Memory {
+    impl FrameBuffer for Frame {
         type File = u32;
-        fn from_file(id: u32, layout: Layout, file: u32) -> Self {
-            assert_eq!(file, id);
-            Self {
-                id,
-                layout,
-                state: BufferState::default(),
-            }
+        fn attach_file(frame: Frame, file: u32) -> Self {
+            assert_eq!(file, frame.id);
+            frame
         }
-        fn id(&self) -> u32 {
-            self.id
-        }
-        fn layout(&self) -> Layout {
-            self.layout
-        }
-        fn state(&self) -> &BufferState {
-            &self.state
+        fn frame(&self) -> &Frame {
+            self
         }
         fn parts(&mut self) -> (&mut BufferState, &u32) {
             (&mut self.state, &self.id)
@@ -559,7 +580,7 @@ mod tests {
                 .unwrap_err(),
             "missing buffer"
         );
-        let mut buffer = Memory::new(id, 2);
+        let mut buffer = Memory::for_test(id, 2);
         buffer.state.submit(1, || Ok::<_, ()>(())).unwrap();
         protocol.frames.buffers.push(buffer);
         protocol.frames.scrub(|_, _| Err(())).unwrap();
@@ -587,7 +608,7 @@ mod tests {
         let storage = td_alloc::Alloc::UNLIMITED;
         let mut frames = Frames::<Memory>::new_in(&storage).unwrap();
         for id in 10..13 {
-            let mut buffer = Memory::new(id, 2);
+            let mut buffer = Memory::for_test(id, 2);
             buffer.state.submit(1, || Ok::<_, ()>(())).unwrap();
             frames.buffers.push(buffer);
         }
@@ -880,7 +901,7 @@ mod tests {
             buffers: &mut buffers,
             frame: 1,
             target: Target::Fresh(11),
-            layout: Memory::new(11, 2).layout,
+            layout: Memory::for_test(11, 2).layout,
             bands: None,
         };
         let mut sent = 0;
@@ -912,7 +933,7 @@ mod tests {
                 buffers: &mut buffers,
                 frame: 9,
                 target: Target::Fresh(11),
-                layout: Memory::new(11, 2).layout,
+                layout: Memory::for_test(11, 2).layout,
                 bands: None,
             };
             let mut count = 0;
@@ -1028,7 +1049,10 @@ mod tests {
         let mut buffers = Vec::new();
         let mut objects = Objects::<bool>::default();
         for width in 1..=3 {
-            buffers.push(Memory::new(objects.allocate(Kind::Buffer).unwrap(), width));
+            buffers.push(Memory::for_test(
+                objects.allocate(Kind::Buffer).unwrap(),
+                width,
+            ));
         }
         let mut requests = Vec::new();
         let mut send = |id, op, words: &[u32]| {
@@ -1058,7 +1082,7 @@ mod tests {
         let mut objects = Objects::<bool>::default();
         for width in 1..=3 {
             let id = objects.allocate(crate::client::Kind::Buffer).unwrap();
-            buffers.push(Memory::new(id, width));
+            buffers.push(Memory::for_test(id, width));
         }
         let plan = prepare_in(
             &td_alloc::Alloc::new(0),
@@ -1079,7 +1103,11 @@ mod tests {
 
     #[test]
     fn scrub_visits_every_released_file_and_defers_busy_storage() {
-        let mut buffers = [Memory::new(10, 1), Memory::new(11, 2), Memory::new(12, 3)];
+        let mut buffers = [
+            Memory::for_test(10, 1),
+            Memory::for_test(11, 2),
+            Memory::for_test(12, 3),
+        ];
         let [_, busy, _] = &mut buffers;
         busy.state.submit(1, || Ok::<_, ()>(())).unwrap();
         let mut zeros = td_std::vec::Vec::new();

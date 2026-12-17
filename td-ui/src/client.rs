@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{EventStream, Events, Protocol, Request, Turns};
 use td_widgets::frames::{self, FrameBuffer};
-use td_widgets::present::{BufferState, CursorImage, CursorOutput, Layout, Presentation, Retry};
+use td_widgets::present::{BufferState, CursorImage, CursorOutput, Presentation, Retry};
 
 static EVENT_STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
@@ -47,33 +47,20 @@ pub const INITIAL_DEADLINE: Duration = Duration::from_secs(20);
 
 /// One SHM buffer over its own unlinked backing file.
 pub struct Buffer {
-    id: u32,
+    frame: frames::Frame,
     file: File,
-    layout: Layout,
-    state: BufferState,
 }
 
 impl FrameBuffer for Buffer {
     type File = File;
-    fn from_file(id: u32, layout: Layout, file: File) -> Self {
-        Self {
-            id,
-            file,
-            layout,
-            state: BufferState::default(),
-        }
+    fn attach_file(frame: frames::Frame, file: File) -> Self {
+        Self { frame, file }
     }
-    fn id(&self) -> u32 {
-        self.id
-    }
-    fn layout(&self) -> Layout {
-        self.layout
-    }
-    fn state(&self) -> &BufferState {
-        &self.state
+    fn frame(&self) -> &frames::Frame {
+        &self.frame
     }
     fn parts(&mut self) -> (&mut BufferState, &File) {
-        (&mut self.state, &self.file)
+        (self.frame.state_mut(), &self.file)
     }
 }
 
@@ -86,16 +73,16 @@ impl Drop for Buffer {
 
 impl Buffer {
     pub fn id(&self) -> u32 {
-        self.id
+        self.frame.id()
     }
 
     pub fn size(&self) -> (usize, usize) {
-        self.layout.extent()
+        self.frame.size()
     }
 
     /// Attached and not yet released by the compositor.
     pub fn busy(&self) -> bool {
-        self.state.busy()
+        self.frame.busy()
     }
 }
 
@@ -1159,7 +1146,7 @@ mod tests {
             }
             for index in 0..2 {
                 let release = Message {
-                    object: client.buffers()[index].id,
+                    object: client.buffers()[index].id(),
                     opcode: 0,
                     payload: Vec::new(),
                 };
@@ -1221,7 +1208,7 @@ mod tests {
                     .open("/dev/full")
                     .unwrap();
                 let release = Message {
-                    object: buffer.id,
+                    object: buffer.id(),
                     opcode: 0,
                     payload: Vec::new(),
                 };
@@ -1235,7 +1222,7 @@ mod tests {
                 );
                 client.pool_diagnostics = td_alloc::Alloc::new(1);
                 client.close();
-                assert!(!client.protocol.frames.buffers_mut()[0].state.available());
+                assert!(!client.protocol.frames.buffers_mut()[0].state().available());
                 assert!(td_alloc::Reservations::admit_allocation(&client.pool_diagnostics).is_ok());
             }
         }
@@ -1285,7 +1272,8 @@ mod tests {
         let original = client.presented();
         client.protocol.frames.presentation.callback = None;
         assert!(client.protocol.frames.buffers_mut()[0]
-            .state
+            .frame
+            .state_mut()
             .release(|| Ok::<_, ()>(()))
             .unwrap());
         let full = std::fs::OpenOptions::new()
@@ -1306,7 +1294,7 @@ mod tests {
         assert!(client.protocol.frames.presentation.callback.is_none());
         assert!(!client.can_present());
         assert!(client.protocol.frames.buffers_mut()[0]
-            .state
+            .state()
             .held()
             .is_none());
         client.protocol.frames.buffers_mut()[0].file = file;
@@ -1389,7 +1377,7 @@ mod tests {
         w.draw().unwrap();
         let callback = w.client().frame_callback().unwrap();
         w.event(message(callback, 0, &[0])).unwrap();
-        let id = w.client().buffers()[0].id;
+        let id = w.client().buffers()[0].id();
         w.event(message(id, 0, &[])).unwrap();
         let full = File::options().write(true).open("/dev/full").unwrap();
         let original =
