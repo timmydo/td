@@ -38,6 +38,9 @@ enum Command {
     AskClear,
     ClearSite,
     Dismiss,
+    Pin,
+    Duplicate,
+    Search,
 }
 
 pub(super) struct Menu {
@@ -122,6 +125,23 @@ impl App {
                 "Ctrl+I",
                 self.site_url().is_some(),
                 Command::Site,
+            ),
+            row("Search tabs", "Ctrl+Shift+A", true, Command::Search),
+            row(
+                if self.tabs.pinned(self.tabs.active()) {
+                    "Unpin tab"
+                } else {
+                    "Pin tab"
+                },
+                "Ctrl+Alt+P",
+                true,
+                Command::Pin,
+            ),
+            row(
+                "Duplicate tab",
+                "Ctrl+Alt+D",
+                self.can_duplicate(),
+                Command::Duplicate,
             ),
         ];
         self.show_menu(
@@ -259,8 +279,8 @@ impl App {
         // The window can repeat a key after it activated or dismissed a row.
         if let Input::Key { repeat, .. } = input {
             if !repeat {
-                self.menu_key = self.menu.is_some();
-            } else if self.menu_key && self.menu.is_none() {
+                self.menu_key = self.menu.is_some() || self.switcher.is_some();
+            } else if self.menu_key && self.menu.is_none() && self.switcher.is_none() {
                 return true;
             }
         }
@@ -390,6 +410,9 @@ impl App {
             | Command::Blocking
             | Command::AskClear
             | Command::ClearSite => {}
+            Command::Search => self.search_tabs(),
+            Command::Pin => self.toggle_pin(),
+            Command::Duplicate => self.duplicate_tab(),
         }
     }
 }

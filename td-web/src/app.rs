@@ -77,6 +77,7 @@ mod navigation;
 mod script;
 mod script_sites;
 mod search;
+mod tab_tools;
 
 const MAX_ADDRESS: usize = 4096;
 const MAX_QUERY: usize = td_page::search::MAX_QUERY;
@@ -1016,6 +1017,8 @@ pub struct App {
     window_blurred: bool,
     pressed: Option<navigation::Hit>,
     menu: Option<menu::Menu>,
+    switcher: Option<tab_tools::Switcher>,
+    switcher_paste: bool,
     menu_key: bool,
     typed: Option<td_alloc::BudgetString>,
     /// The folder row's text, and the bookmark it files (DESIGN.md §6,
@@ -1535,6 +1538,8 @@ impl App {
             window_blurred: false,
             pressed: None,
             menu: None,
+            switcher: None,
+            switcher_paste: false,
             menu_key: false,
             typed: None,
             folders: entry(bookmarks::MAX_FOLDER)?,
@@ -2288,6 +2293,9 @@ impl App {
             "C-t" => {
                 self.new_tab(false);
             }
+            "C-S-a" => self.search_tabs(),
+            "C-M-d" => self.duplicate_tab(),
+            "C-M-p" => self.toggle_pin(),
             "C-w" => self.close_tab(),
             "C-Tab" => self.show_tab((active + 1) % count.max(1)),
             "C-S-Tab" => self.show_tab((active + count.max(1) - 1) % count.max(1)),
@@ -4474,7 +4482,7 @@ impl App {
         // A control shows nothing hovered: only a link is held, so the
         // focused link keeps its mark and a control's motion redraws
         // nothing.
-        if self.menu.is_some() || self.pointed().is_some() {
+        if self.menu.is_some() || self.switcher.is_some() || self.pointed().is_some() {
             self.hover = None;
             self.hover_image = None;
             return;
@@ -6393,7 +6401,7 @@ impl App {
         self.let_suggestions_go();
         if let Some(strip) = self.strip().filter(|strip| strip.rect().contains(x, y)) {
             match strip.hit(x, y) {
-                Some(TabHit::Select(at)) => self.show_tab(at),
+                Some(TabHit::Select(at)) => self.pressed = Some(navigation::Hit::Tab(at)),
                 Some(TabHit::Close(at)) => self.close_tab_at(at),
                 None => {}
             }
@@ -6815,6 +6823,9 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
     ("F8", "body text in Sans or Serif"),
     ("F9", "the page without its own styles, or with them"),
     ("Ctrl+T", "a new tab"),
+    ("Ctrl+Shift+A", "search open tabs"),
+    ("Ctrl+Alt+P", "pin or unpin this tab"),
+    ("Ctrl+Alt+D", "duplicate this page in a new tab"),
     ("Ctrl+Tab, Ctrl+Shift+Tab", "next or previous tab"),
     ("Ctrl+1..Ctrl+8, Ctrl+9", "that tab, or the last"),
     (
@@ -6836,7 +6847,10 @@ impl Handler for App {
     }
 
     fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow {
-        if self.menu_input(input, clipboard) {
+        if self.stale_search_paste(input, clipboard)
+            || self.menu_input(input, clipboard)
+            || self.switcher_input(input, clipboard)
+        {
             return self.flow();
         }
         // The editor as the focus stands before this input, whatever moved
@@ -6913,7 +6927,7 @@ impl Handler for App {
             Input::Key { repeat: true, .. } if self.prompted() => {}
             // A held `Ctrl+O` opens one viewer, not one a repeat.
             Input::Key {
-                chord: "C-o" | "F10",
+                chord: "C-o" | "F10" | "C-M-p" | "C-M-d" | "C-S-a",
                 repeat: true,
             } => {}
             Input::Key { chord, .. } => {
@@ -7104,7 +7118,7 @@ impl Handler for App {
     /// closes that tab; elsewhere it does nothing, pasting no primary
     /// selection (DESIGN.md, "Tabs").
     fn middle(&mut self, x: i64, y: i64) -> Flow {
-        if self.menu.take().is_some() {
+        if self.menu.take().is_some() || self.switcher.take().is_some() {
             self.refresh_hover();
             self.redraw = true;
             return self.flow();
@@ -7205,6 +7219,7 @@ impl App {
     fn frame(&mut self, surface: Surface, canvas: &mut dyn Canvas) {
         if surface != self.surface {
             self.menu = None;
+            self.switcher = None;
             self.surface = surface;
             self.current.fitted = PictureFit::Empty;
             self.relayout();
@@ -7229,9 +7244,9 @@ impl App {
             let name = self.tab_name();
             let mut buffer = [0u8; MAX_TAB_LABEL + LOADING_MARK.len()];
             let shown = marked(&mut buffer, mark, tab_label(name));
-            let labels = self.tabs.iter().map(|tab| match tab {
-                Some(parked) => (parked.label.as_str(), false),
-                None => (shown, false),
+            let labels = self.tabs.iter().enumerate().map(|(index, tab)| {
+                let title = tab.map_or(shown, |parked| parked.label.as_str());
+                (title, self.tabs.pinned(index))
             });
             strip.emit(labels, bounds, &mut |draw| canvas.draw(draw));
         }
@@ -7350,6 +7365,7 @@ impl App {
             });
         }
         self.menu_paint(canvas);
+        self.switcher_paint(canvas);
     }
 
     fn flow(&self) -> Flow {
@@ -7537,6 +7553,7 @@ mod tests {
     mod session_history;
     mod sockets;
     mod storage;
+    mod tab_tools;
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
 

@@ -11,6 +11,7 @@ pub(super) enum Hit {
     Reload,
     Stop,
     Suggestion(usize),
+    Tab(usize),
     Address { last_x: i64, select_all: bool },
     Find(find::Part),
     Start(search::Start),
@@ -105,7 +106,7 @@ impl App {
             Hit::Reload => self.current.visible_url().is_some() || self.current.held.is_some(),
             Hit::Stop => self.loading.is_some(),
             Hit::Suggestion(_) => true,
-            Hit::Address { .. } | Hit::Disabled => false,
+            Hit::Address { .. } | Hit::Tab(_) | Hit::Disabled => false,
         }
     }
 
@@ -241,6 +242,9 @@ impl App {
     }
 
     pub(super) fn navigation_release(&mut self, hit: Hit, x: i64, y: i64) {
+        if let Hit::Tab(from) = hit {
+            return self.drop_tab(from, x, y);
+        }
         if self.navigation_hit(x, y) != Some(hit) || !self.enabled(hit) {
             return;
         }
@@ -288,6 +292,7 @@ impl App {
             Hit::NewTab
             | Hit::Menu
             | Hit::Suggestion(_)
+            | Hit::Tab(_)
             | Hit::Address { .. }
             | Hit::Start(_)
             | Hit::Find(_)

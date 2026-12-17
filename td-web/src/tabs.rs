@@ -14,11 +14,13 @@ pub struct Tabs<T> {
     /// Each tab in order, `None` at the one shown.
     slots: BudgetVec<Option<T>>,
     active: usize,
+    /// The pinned prefix, with no ordinary tab among the pins.
+    pins: usize,
     /// The tabs opened behind the one shown since it was shown, which lie
     /// after it in order, so the next opened goes after them.
     opened: usize,
     /// Tabs closed, the last closed last, each with the place it had.
-    closed: BudgetVec<(usize, T)>,
+    closed: BudgetVec<(usize, bool, T)>,
 }
 
 impl<T> Tabs<T> {
@@ -31,6 +33,7 @@ impl<T> Tabs<T> {
         Ok(Self {
             slots,
             active: 0,
+            pins: 0,
             opened: 0,
             closed: td_alloc::BudgetVec::with_capacity(budget, MAX_CLOSED)?,
         })
@@ -45,6 +48,41 @@ impl<T> Tabs<T> {
         self.active
     }
 
+    pub fn pinned(&self, at: usize) -> bool {
+        at < self.pins
+    }
+
+    /// Move without losing a parked page or changing which tab is shown.
+    fn place(&mut self, from: usize, to: usize) {
+        if let Some(range) = self.slots.get_mut(from.min(to)..=from.max(to)) {
+            if from < to {
+                range.rotate_left(1);
+            } else {
+                range.rotate_right(1);
+            }
+            if let Some(active) = self.slots.iter().position(Option::is_none) {
+                self.active = active;
+            }
+            self.opened = 0;
+        }
+    }
+
+    pub fn toggle_pin(&mut self) {
+        if self.pinned(self.active) {
+            self.pins -= 1;
+            self.place(self.active, self.pins);
+        } else {
+            self.place(self.active, self.pins);
+            self.pins += 1;
+        }
+    }
+
+    pub fn reorder(&mut self, from: usize, to: usize) {
+        if from != to && self.pinned(from) == self.pinned(to) {
+            self.place(from, to);
+        }
+    }
+
     /// Each tab in order: its parked state, none for the one shown.
     pub fn iter(&self) -> impl Iterator<Item = Option<&T>> {
         self.slots.iter().map(Option::as_ref)
@@ -53,13 +91,13 @@ impl<T> Tabs<T> {
     /// Each tab parked, in order, then each closed tab kept, the last
     /// closed last.
     pub fn parked_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        let closed = self.closed.iter_mut().map(|(_, tab)| tab);
+        let closed = self.closed.iter_mut().map(|(_, _, tab)| tab);
         self.slots.iter_mut().flatten().chain(closed)
     }
 
     /// Each closed tab kept, the last closed last.
     pub fn closed_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.closed.iter_mut().map(|(_, tab)| tab)
+        self.closed.iter_mut().map(|(_, _, tab)| tab)
     }
 
     /// Whether another tab fits.
@@ -89,7 +127,7 @@ impl<T> Tabs<T> {
     /// Where a tab opened from the one shown goes: after it and the tabs
     /// opened from it since it was shown.
     fn beside(&self) -> usize {
-        self.active + 1 + self.opened
+        (self.active + 1).max(self.pins) + self.opened
     }
 
     /// `tab` opened behind the one shown, after it and the tabs opened
@@ -143,11 +181,13 @@ impl<T> Tabs<T> {
         }
         let at = self.active;
         self.slots.remove(at);
+        let pinned = self.pinned(at);
+        self.pins -= usize::from(pinned);
         self.active = at.min(self.len() - 1);
         self.opened = 0;
         let next = self.slots.get_mut(self.active).and_then(Option::take);
         if let Some(kept) = kept {
-            self.keep_closed(at, kept);
+            self.keep_closed(at, pinned, kept);
         }
         next
     }
@@ -163,19 +203,21 @@ impl<T> Tabs<T> {
         };
         if at < self.active {
             self.active -= 1;
-        } else if at <= self.active + self.opened {
+        } else if at >= self.pins && at < self.beside() {
             self.opened = self.opened.saturating_sub(1);
         }
-        self.keep_closed(at, tab);
+        let pinned = self.pinned(at);
+        self.pins -= usize::from(pinned);
+        self.keep_closed(at, pinned, tab);
         true
     }
 
-    fn keep_closed(&mut self, at: usize, tab: T) {
+    fn keep_closed(&mut self, at: usize, pinned: bool, tab: T) {
         if self.closed.len() >= MAX_CLOSED {
             self.closed.remove(0);
         }
         // Within the capacity taken at the start, made room for above.
-        let _ = self.closed.push_within_capacity((at, tab));
+        let _ = self.closed.push_within_capacity((at, pinned, tab));
     }
 
     /// The last tab closed, opened again at the place it had and shown,
@@ -186,11 +228,17 @@ impl<T> Tabs<T> {
         if !self.room() {
             return Err(shown);
         }
-        let Some((at, tab)) = self.closed.pop() else {
+        let Some((at, pinned, tab)) = self.closed.pop() else {
             return Err(shown);
         };
         self.park(shown);
-        self.active = self.put(at, None);
+        let place = if pinned {
+            at.min(self.pins)
+        } else {
+            at.max(self.pins)
+        };
+        self.active = self.put(place, None);
+        self.pins += usize::from(pinned);
         self.opened = 0;
         Ok(tab)
     }
@@ -208,9 +256,10 @@ impl<T> Tabs<T> {
                 let_go(tab);
             }
         }
-        while let Some((_, tab)) = self.closed.pop() {
+        while let Some((_, _, tab)) = self.closed.pop() {
             let_go(tab);
         }
+        self.pins = 0;
         self.active = 0;
         self.opened = 0;
     }
@@ -227,6 +276,32 @@ impl<T> Tabs<T> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn pins_stay_together_across_open_close_and_reorder() {
+        let mut tabs = Tabs::new(&budget()).unwrap();
+        tabs.open_behind(1).unwrap();
+        tabs.open_behind(2).unwrap();
+        tabs.toggle_pin();
+        assert_eq!(tabs.show(2, 10), Ok(2));
+        tabs.toggle_pin();
+        assert_eq!(order(&tabs), [10, 0, 1]);
+        assert_eq!(tabs.show(0, 20), Ok(10));
+        tabs.open_behind(3).unwrap();
+        tabs.open_behind(4).unwrap();
+        assert_eq!(order(&tabs), [0, 20, 3, 4, 1]);
+        assert!(tabs.close_behind(1));
+        tabs.open_behind(5).unwrap();
+        assert_eq!(order(&tabs), [0, 3, 4, 5, 1]);
+        tabs.reorder(2, 0);
+        tabs.reorder(1, 3);
+        assert_eq!(order(&tabs), [0, 4, 5, 3, 1]);
+        tabs.toggle_pin();
+        assert_eq!(tabs.reopen(10), Ok(20));
+        assert_eq!(order(&tabs), [0, 10, 4, 5, 3, 1]);
+        assert!(tabs.pinned(0));
+        assert!(!tabs.pinned(1));
+    }
 
     /// Each tab's parked state in order, `0` for the one shown.
     fn order(tabs: &Tabs<u32>) -> std::vec::Vec<u32> {
@@ -390,7 +465,7 @@ mod tests {
         let before = budget.used();
         let tabs = Tabs::<u64>::new(&budget).unwrap();
         let slots = MAX_TABS * std::mem::size_of::<Option<u64>>();
-        let closed = MAX_CLOSED * std::mem::size_of::<(usize, u64)>();
+        let closed = MAX_CLOSED * std::mem::size_of::<(usize, bool, u64)>();
         assert_eq!(budget.used(), before + slots + closed);
         drop(tabs);
         assert_eq!(budget.used(), before);

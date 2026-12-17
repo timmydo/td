@@ -19,7 +19,7 @@ pub struct Suggestion {
 }
 
 /// Whether `hay` holds `needle`, ASCII letters in either case alike.
-fn holds(hay: &str, needle: &str) -> bool {
+pub(crate) fn holds(hay: &str, needle: &str) -> bool {
     let needle = needle.as_bytes();
     !needle.is_empty()
         && hay

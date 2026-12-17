@@ -1461,6 +1461,9 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `F8` | body text in Noto Sans or Noto Serif, for this run |
 | `F9` | the page without its own styles, or with them (§10, "Without the page's styles") |
 | `Ctrl+T` | a new tab with no page, shown, the address row focused ("Tabs") |
+| `Ctrl+Shift+A` | search open tabs by name or URL |
+| `Ctrl+Alt+P` | pin or unpin the tab shown |
+| `Ctrl+Alt+D` | load another copy of this page in a new tab |
 | `Ctrl+Tab`, `Ctrl+Shift+Tab` | show the next or the previous tab, round |
 | `Ctrl+1` … `Ctrl+8`, `Ctrl+9` | show the tab at that place, or the last |
 | `Ctrl+W` | close the tab shown; on the last tab, the window |
@@ -1701,6 +1704,27 @@ the one after it, else the one before; the last tab's `Ctrl+W` closes
 the window. `Ctrl+Shift+T` opens the last tab closed again at the place
 it had and shows it: at most `MAX_CLOSED` (16) are kept, each parked and
 charged as a tab is, the oldest let go first.
+
+Drag a tab by its label and release over another tab to move
+it there and show it. Releasing outside the tabs cancels. Pinned
+tabs stay together at the front, starred in the strip. Pinning moves
+the tab to the end of that group and unpinning makes it the first
+ordinary tab. Dragging stays within a group. New tabs from a pinned
+tab open after the pins. Reopening a closed tab retains its pin and
+places it as near as possible to its old position within the group.
+Duplicating opens the current GET address and fragment with fresh
+history, without copying form data or replaying a POST. It is
+unavailable while loading or viewing source or reader text.
+
+Search tabs takes the status row and shows the matching tab names
+above it. It matches the strip name or URL, ignoring ASCII case.
+The query holds at most 256 bytes. The window charges it and a copy
+of the live tab's name and URL while open. Page updates cannot
+change the matches or dismiss the list. A plus marks a pin.
+Use the arrows, Tab or Shift+Tab, or the wheel, then Enter, or
+click a result. Escape, focus loss, resizing or a press outside
+dismisses the list. Input stays out of the page, including a paste
+delivered after dismissal.
 
 The strip is td-ui's `chrome::Strip` (td-ui/DESIGN.md, "Public
 surface"), a row under the address row while more than one tab is
