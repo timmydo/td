@@ -21,6 +21,7 @@
 
 #![forbid(unsafe_code)]
 
+mod socket_message;
 mod websocket;
 pub use websocket::{SocketMessage, WebSocket};
 

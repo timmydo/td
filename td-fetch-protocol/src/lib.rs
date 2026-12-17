@@ -7,3 +7,6 @@ pub mod protocol;
 
 #[path = "../../td-fetch-client/src/reply.rs"]
 pub mod reply;
+
+#[path = "../../td-fetch-client/src/socket_message.rs"]
+pub mod socket_message;

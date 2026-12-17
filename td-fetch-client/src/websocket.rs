@@ -5,17 +5,13 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 const OK: &[u8] = b"td-fetch 1\nwebsocket\n\n";
-const MAX: usize = 1 << 20;
+#[cfg(test)]
+use crate::socket_message::MAX;
+use crate::socket_message::{self, allowed};
 const SEND: Duration = Duration::from_secs(2);
 const PARTIAL: Duration = Duration::from_secs(30);
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum SocketMessage<'a> {
-    Text(&'a str),
-    Bytes(&'a [u8]),
-    Close { code: Option<u16>, reason: &'a str },
-}
-
+pub use crate::socket_message::SocketMessage;
 /// One writer/reader. Drop to disconnect from the service.
 pub struct WebSocket {
     socket: Option<UnixStream>,
@@ -24,22 +20,6 @@ pub struct WebSocket {
     received: usize,
     partial: Option<Instant>,
     closing: bool,
-}
-
-fn allowed(url: &str, origin: &str) -> bool {
-    let Some(authority) = origin.strip_prefix("https://") else {
-        return false;
-    };
-    !authority.is_empty()
-        && url.len() <= 2048
-        && !authority.contains(['@', '/', '?'])
-        && !url
-            .bytes()
-            .any(|b| !b.is_ascii_graphic() || matches!(b, b'#' | b'\\'))
-        && url
-            .strip_prefix("wss://")
-            .and_then(|s| s.strip_prefix(authority))
-            .is_some_and(|path| path.starts_with('/'))
 }
 
 fn left(until: Instant) -> io::Result<Duration> {
@@ -164,27 +144,17 @@ impl WebSocket {
         if self.closing {
             return Err(ErrorKind::NotConnected.into());
         }
-        let status;
-        let (kind, code, data) = match message {
-            SocketMessage::Text(text) => (1, &[][..], text.as_bytes()),
-            SocketMessage::Bytes(bytes) => (2, &[][..], bytes),
-            SocketMessage::Close {
-                code: None,
-                reason: "",
-            } => (8, &[][..], &[][..]),
-            SocketMessage::Close {
-                code: Some(c @ (1000 | 3000..=4999)),
-                reason,
-            } if reason.len() <= 123 => {
-                status = c.to_be_bytes();
-                (8, status.as_slice(), reason.as_bytes())
-            }
-            _ => return Err(ErrorKind::InvalidInput.into()),
-        };
-        if data.len() > MAX {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        let len = ((code.len() + data.len()) as u32).to_be_bytes();
+        let frame = socket_message::encode(message).map_err(|_| ErrorKind::InvalidInput)?;
+        let socket_message::Outgoing {
+            kind,
+            length: len,
+            code,
+            data,
+        } = frame;
+        let code = code
+            .as_ref()
+            .map(|bytes| bytes.as_slice())
+            .unwrap_or_default();
         let until = Instant::now() + SEND;
         for part in [&[kind][..], len.as_slice(), code, data] {
             if let Err(e) = send(socket, part, until, &cancelled) {
@@ -241,20 +211,17 @@ impl WebSocket {
                     .get_mut(self.head..)
                     .ok_or(ErrorKind::InvalidData)?
             } else {
-                let [kind, a, b, c, d] = self.header;
-                let size = u32::from_be_bytes([a, b, c, d]) as usize;
-                if !matches!(kind, 1 | 2 | 8)
-                    || size > MAX
-                    || kind == 8 && (size == 1 || size > 125)
-                {
-                    return Err(ErrorKind::InvalidData.into());
-                }
+                let size =
+                    socket_message::length(self.header).map_err(|_| ErrorKind::InvalidData)?;
+                let [kind, ..] = self.header;
                 if size == self.received {
                     let body = buffer.get(..size).ok_or(ErrorKind::InvalidInput)?;
                     self.head = 0;
                     self.received = 0;
                     self.partial = None;
-                    return decode(kind, body).map(Some);
+                    return socket_message::decode(kind, body)
+                        .map(Some)
+                        .map_err(|_| ErrorKind::InvalidData.into());
                 }
                 buffer
                     .get_mut(self.received..size)
@@ -278,29 +245,6 @@ impl WebSocket {
                 self.received += n
             }
         }
-    }
-}
-
-fn decode(kind: u8, body: &[u8]) -> io::Result<SocketMessage<'_>> {
-    let text = |b| std::str::from_utf8(b).map_err(|_| ErrorKind::InvalidData);
-    match (kind, body) {
-        (1, _) => Ok(SocketMessage::Text(text(body)?)),
-        (2, _) => Ok(SocketMessage::Bytes(body)),
-        (8, []) => Ok(SocketMessage::Close {
-            code: None,
-            reason: "",
-        }),
-        (8, [a, b, reason @ ..]) => {
-            let code = u16::from_be_bytes([*a, *b]);
-            if !matches!(code,1000..=1003|1007..=1014|3000..=4999) {
-                return Err(ErrorKind::InvalidData.into());
-            }
-            Ok(SocketMessage::Close {
-                code: Some(code),
-                reason: text(reason)?,
-            })
-        }
-        _ => Err(ErrorKind::InvalidData.into()),
     }
 }
 
