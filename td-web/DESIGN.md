@@ -1208,6 +1208,23 @@ clear. A closed tab cannot start another task. Old jobs keep their
 tab's identity alive, so reuse of a renderer slot or a position on the
 strip cannot give them a new tab's data.
 
+**History response cache.** Back and Forward can reuse a fresh public
+HTTPS document in an ordinary window. Never consult this cache for
+a typed address, Reload, a save, a redirect hop or a script request.
+Require the identical URL, network reach and first-hop cookie context,
+a jar header buffer and no outgoing cookies at both requests. Apply
+blocking before lookup. Only a 200 with explicit public and max-age
+qualifies. Account for Age, Date and elapsed time, capping reuse at
+five minutes. Reject ambiguous directives, Vary, Set-Cookie, attachments,
+ranges and authentication challenges. Parse and admit scripts again.
+The page root covers eight slots with a shared 4 MiB limit, 1 MiB per
+response including headers. Evict older responses to make room. Drop
+the cache under page pressure, on a form POST, adoption of a background
+job, clearing cookies or history, changing blocking or switching modes.
+A navigation redirect hop or mutating script request invalidates earlier
+entries across the session. Both monotonic and wall time limit reuse so
+a suspended window cannot extend freshness. It never enters the profile.
+
 **History.** The profile's `history` table (`history.rs`) keeps each
 page visited: its URL (origin, path and query, no fragment, at most
 td-url's `MAX_URL`, 2,048 bytes) as the key, and its last visit in

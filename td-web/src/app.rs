@@ -571,6 +571,7 @@ enum Chooser {
 /// What a navigation's fetch thread fetches its page and its sheets with,
 /// and how its first hop stands to the site that led to it.
 struct Sheets {
+    cache: Option<fetch::cache::Access>,
     behind: Option<behind::Job>,
     script: Option<script_sites::Permit>,
     fetcher: fetch::Shared,
@@ -1060,6 +1061,7 @@ pub struct App {
     resume_failed: bool,
     checkpoint_at: u64,
     checkpoint_failed: bool,
+    page_cache: Option<fetch::cache::Shared>,
     menu_key: bool,
     typed: Option<td_alloc::BudgetString>,
     /// The folder row's text, and the bookmark it files (DESIGN.md §6,
@@ -1237,14 +1239,14 @@ fn arrive(
         }
         job.receive(&gone)?
     } else {
-        fetch::navigate(
+        fetch::navigate_with_cache(
             &screen,
             fetcher,
             &sheets.cookies,
-            url.clone(),
-            sheets.request,
+            (url.clone(), sheets.request),
             &gone,
             post,
+            sheets.cache.take().as_ref(),
         )
     };
     match response {
@@ -1599,6 +1601,7 @@ impl App {
             resume_failed: false,
             checkpoint_at: 0,
             checkpoint_failed: false,
+            page_cache: None,
             menu_key: false,
             typed: None,
             folders: entry(bookmarks::MAX_FOLDER)?,
@@ -2150,6 +2153,12 @@ impl App {
     fn evict_kept(&mut self, reserve: usize) -> bool {
         let root = self.renderer.budget();
         let mut headroom = root.limit().saturating_sub(root.used());
+        if headroom < reserve {
+            if let Some(cache) = &self.page_cache {
+                cache.clear();
+            }
+            headroom = root.limit().saturating_sub(root.used());
+        }
         let mut evicted = false;
         if headroom < reserve
             && self
@@ -2702,6 +2711,23 @@ impl App {
             refused(self, url, fragment, top, posted);
             return;
         }
+        if posted.is_some() || behind.is_some() {
+            fetch::cache::Cache::retire(&mut self.page_cache);
+        }
+        let cache =
+            if !self.private && posted.is_none() && behind.is_none() && held.is_none() && !source {
+                if self.page_cache.is_none() {
+                    self.page_cache = fetch::cache::Cache::new(self.renderer.budget());
+                }
+                self.page_cache.as_ref().and_then(|cache| {
+                    fetch::cache::Access::new(
+                        cache,
+                        matches!(motion, Motion::Back | Motion::Forward),
+                    )
+                })
+            } else {
+                None
+            };
         let budget = &self.window_budget;
         let prepare = || {
             let renderer = self.renderer.try_clone().ok()?;
@@ -2710,6 +2736,7 @@ impl App {
                 None => Tally::new(budget).ok()?,
             };
             let sheets = Sheets {
+                cache,
                 behind,
                 script: None,
                 fetcher: Arc::clone(&self.fetcher),
@@ -6194,6 +6221,7 @@ impl App {
             self.message = Some(Cow::Borrowed("no history is kept"));
             return;
         };
+        fetch::cache::Cache::retire(&mut self.page_cache);
         let result = history::forget(profile);
         if result.1 != Forgetting::Refused {
             self.checkpoint_failed = false;
@@ -6263,6 +6291,7 @@ impl App {
                 "private: a jar of its own, and no history or cookie kept",
             ));
         }
+        fetch::cache::Cache::retire(&mut self.page_cache);
         self.downloads = menu::downloads::Downloads::default();
         if let Some(job) = &mut self.saving {
             job.visible = false;
@@ -10839,6 +10868,7 @@ mod tests {
         });
         let app = app_over(fetcher.clone());
         let mut sheets = Sheets {
+            cache: None,
             behind: None,
             script: None,
             fetcher,

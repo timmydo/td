@@ -121,6 +121,7 @@ impl App {
     }
 
     pub(super) fn clear_behind(&mut self) {
+        fetch::cache::Cache::retire(&mut self.page_cache);
         for tab in self.tabs.parked_mut() {
             tab.behind = Behind::Idle;
         }

@@ -16,6 +16,8 @@ use td_url::{Reference, Url};
 use crate::blocking::{self, Screen};
 use crate::cookies::{self, Context, Cookies, Site};
 
+pub(crate) mod cache;
+
 /// The most redirects one navigation follows.
 pub const MAX_REDIRECTS: usize = 5;
 /// The most bytes of a body taken; the service refuses one past it.
@@ -415,10 +417,29 @@ pub fn navigate(
     stopped: &dyn Fn() -> bool,
     post: Option<Post<'_>>,
 ) -> Result<Loaded, String> {
-    let mut url = url;
+    navigate_with_cache(
+        screen,
+        fetcher,
+        cookies,
+        (url, first.into()),
+        stopped,
+        post,
+        None,
+    )
+}
+
+pub(crate) fn navigate_with_cache(
+    screen: &Screen<'_>,
+    fetcher: &dyn Fetcher,
+    cookies: &Cookies,
+    target: (Url, Resent),
+    stopped: &dyn Fn() -> bool,
+    post: Option<Post<'_>>,
+    cache: Option<&cache::Access>,
+) -> Result<Loaded, String> {
+    let (mut url, first) = target;
     let mut fragment = None;
     let mut inherit_fragment = true;
-    let first = first.into();
     let mut public = first.public || post.is_some_and(|p| p.public);
     let mut context = first.context;
     let mut post = post.map(|p| Body {
@@ -445,6 +466,7 @@ pub fn navigate(
             (None, Context::CrossSitePost) => Context::CrossSiteNavigation,
             _ => context,
         };
+        let available = header.is_some();
         let cookie = match header.as_mut() {
             Some(out) => {
                 cookies.header(&url, hop, out);
@@ -457,8 +479,30 @@ pub fn navigate(
         }
         let ask = Ask::navigation(public);
         let reply = match post {
-            Some(body) => fetcher.post(&url.text(), ask, cookie, body)?,
-            None => fetcher.get(&url.text(), ask, cookie)?,
+            Some(body) => {
+                let result = fetcher.post(&url.text(), ask, cookie, body);
+                cookies.invalidate_documents();
+                result?
+            }
+            None => {
+                let text = url.text();
+                let load = || fetcher.get(&text, ask, cookie);
+                if let Some(access) = cache.filter(|_| hops == 0) {
+                    access.get(
+                        &text,
+                        (first, cookies.cache_epoch()),
+                        cookie.is_empty() && available,
+                        stopped,
+                        load,
+                    )?
+                } else {
+                    let reply = load()?;
+                    if hops != 0 {
+                        cookies.invalidate_documents();
+                    }
+                    reply
+                }
+            }
         };
         if stopped() {
             return Err(STOPPED.into());
@@ -851,7 +895,7 @@ pub fn subresource_request(
             if cross {
                 b.preflight(fetcher, &target, ask, origin, stopped, &mut reply)?;
             }
-            fetcher.script(
+            let result = fetcher.script(
                 &target,
                 ask,
                 cookie,
@@ -861,7 +905,11 @@ pub fn subresource_request(
                     body: b.body,
                 },
                 &mut reply,
-            )?;
+            );
+            if !matches!(b.method, FetchMethod::Get | FetchMethod::Head) {
+                cookies.invalidate_documents();
+            }
+            result?;
             reply
         } else if bound.is_some_and(|b| b.stream.is_some()) {
             let mut reply = Reply::default();
@@ -1351,6 +1399,39 @@ pub mod tests {
         jar.keep(&url(at), &headers);
     }
 
+    #[test]
+    fn superseded_post_still_invalidates_documents_on_return() {
+        struct Late<'a>(&'a Cookies, u64, AtomicBool);
+        impl Fetcher for Late<'_> {
+            fn get(&self, _: &str, _: Ask, _: &str) -> Result<Reply, String> {
+                Err("unexpected GET".into())
+            }
+            fn post(&self, _: &str, _: Ask, _: &str, _: Body<'_>) -> Result<Reply, String> {
+                assert_eq!(self.0.cache_epoch(), self.1);
+                self.2.store(true, Ordering::SeqCst);
+                Ok(Reply::default())
+            }
+        }
+        let jar = jar();
+        let before = jar.cache_epoch();
+        let table = Late(&jar, before, AtomicBool::new(false));
+        let loaded = navigate(
+            &Screen::NONE,
+            &table,
+            &jar,
+            url("https://a.example/change"),
+            Context::SameSite,
+            &|| table.2.load(Ordering::SeqCst),
+            Some(Post {
+                body: b"x",
+                media: "text/plain",
+                public: false,
+            }),
+        );
+        assert_eq!(loaded.err().as_deref(), Some(STOPPED));
+        assert_ne!(jar.cache_epoch(), before);
+    }
+
     /// A form's POST: its body sent; a `303`, `301` or `302` answering it
     /// followed as a GET with no body, the answer no POST's; a `307` or
     /// `308` sending the body again, to another host asked `public`, the
@@ -1437,7 +1518,9 @@ pub mod tests {
             3,
             "the GETs sent no body"
         );
+        let before = jar.cache_epoch();
         let loaded = go("https://a.example/keep", Context::SameSite, b"q=2").unwrap();
+        assert_eq!(jar.cache_epoch(), before + 2, "both POST completions");
         assert_eq!(loaded.url.text(), "https://b.example/keep");
         assert_eq!(
             loaded.posted,

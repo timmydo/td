@@ -312,3 +312,81 @@ fn two_background_gets_overlap_without_crowding_out_the_foreground() {
     app.poll(0);
     assert_eq!(out(&gate), 3);
 }
+
+#[test]
+fn history_reuses_only_explicitly_public_fresh_anonymous_gets() {
+    let url = "https://example.org/cache";
+    for (control, cookie, hits) in [
+        ("public, max-age=120", false, 1),
+        ("max-age=120", false, 2),
+        ("public, max-age=0", false, 2),
+        ("public, no-store, max-age=120", false, 2),
+        ("public, max-age=120", true, 2),
+    ] {
+        let table = Arc::new(site().reply(
+            url,
+            200,
+            &[("content-type", "text/html"), ("cache-control", control)],
+            b"<p>Cached page",
+        ));
+        let mut app = app_over(table.clone());
+        typed(&mut app, url);
+        typed(&mut app, "example.org/b");
+        if cookie {
+            app.cookies.keep(
+                &Url::parse(url).unwrap(),
+                &[("set-cookie".into(), "x=y".into())],
+            );
+        }
+        app.step(Motion::Back);
+        settle(&mut app);
+        assert_eq!(page_text(&app).trim(), "Cached page");
+        let requests = || table.urls().iter().filter(|u| *u == url).count();
+        assert_eq!(requests(), hits, "{control}");
+        app.reload();
+        settle(&mut app);
+        assert_eq!(requests(), hits + 1);
+    }
+}
+
+#[test]
+fn history_discards_cached_bodies_on_pressure_or_session_change() {
+    let url = "https://example.org/cache";
+    let redirect = "https://example.org/redirect";
+    for cause in ["pressure", "write", "redirect"] {
+        let table = Arc::new(
+            site()
+                .reply(
+                    url,
+                    200,
+                    &[
+                        ("content-type", "text/html"),
+                        ("cache-control", "public, max-age=120"),
+                    ],
+                    b"<p>New version",
+                )
+                .reply(redirect, 302, &[("location", url)], b""),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, url);
+        if cause == "redirect" {
+            typed(&mut app, redirect);
+        }
+        typed(&mut app, "example.org/b");
+        if cause == "pressure" {
+            idle(&app);
+            drained(&app.renderer);
+            let hold = app.page_cache.as_ref().unwrap().try_clone().unwrap();
+            let before = app.renderer.budget().used();
+            app.evict_kept(usize::MAX);
+            assert!(app.renderer.budget().used() < before);
+            drop(hold);
+        } else if cause == "write" {
+            app.cookies.invalidate_documents();
+        }
+        let before = table.urls().len();
+        app.step(Motion::Back);
+        settle(&mut app);
+        assert_eq!(asked_since(&table, before), [url], "{cause}");
+    }
+}

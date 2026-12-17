@@ -5,7 +5,7 @@
 //! has no public suffix list. A script never sees an HttpOnly cookie.
 
 use core::cmp::Ordering;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -721,6 +721,8 @@ pub const HEADERS: usize = FETCHES * MAX_HEADER + Budget::metadata_bytes();
 /// term their `cookie` headers are reserved from.
 pub struct Cookies {
     jar: Mutex<Jar>,
+    // Shared by all fetch workers in this session, including script requests.
+    cache_epoch: AtomicU64,
     headers: Budget,
     /// The profile its persistent cookies are mirrored into, once the
     /// window has one (DESIGN.md §6, "Cookies").
@@ -748,6 +750,14 @@ pub const UNKEPT_NOTICE: &str =
 pub type Shared = BudgetShared<Cookies>;
 
 impl Cookies {
+    pub(crate) fn cache_epoch(&self) -> u64 {
+        self.cache_epoch.load(SeqCst)
+    }
+
+    pub(crate) fn invalidate_documents(&self) {
+        self.cache_epoch.fetch_add(1, SeqCst);
+    }
+
     /// The window owns separate reservation allowances for the session's
     /// cookies and the headers its fetch workers hold.
     pub fn for_window(jar_attempts: usize, header_attempts: usize) -> Result<Shared, BudgetError> {
@@ -762,6 +772,7 @@ impl Cookies {
     pub fn shared(term: &Budget, headers: &Budget) -> Result<Shared, BudgetError> {
         let cookies = Self {
             jar: Mutex::new(Jar::new(term)?),
+            cache_epoch: AtomicU64::new(0),
             headers: headers.try_clone()?,
             profile: OnceLock::new(),
             unkept: AtomicU8::new(UNKEPT_NONE),
@@ -1262,7 +1273,7 @@ fn max_age_of(text: &str) -> Option<Option<u64>> {
 /// the year, each taken once, a year of two digits read as 1970 to
 /// 2069. None when one is missing, out of its range, or the date does
 /// not exist.
-fn cookie_date(text: &str) -> Option<i64> {
+pub(crate) fn cookie_date(text: &str) -> Option<i64> {
     let (mut time, mut day, mut month, mut year) = (None, None, None, None);
     let tokens = text.split(delimiter).filter(|token| !token.is_empty());
     for token in tokens {
