@@ -1852,6 +1852,10 @@ and exits successfully when disabled. Enabling requests activation,
 and disabling lets jobs drain before exit. Only explicit enrollment
 in the primary user's home enables outbound check work
 ([worker lifecycle](../td-forge/DESIGN.md#desktop-worker)).
+The desktop's td-agent unit uses primary activation too. It runs
+the existing broker as the human after fetchd and workspace-intake.
+The broker requests its isolated desktop worker from that intake.
+A clean idle exit permits activation by the next client.
 The server
 (`server-x86-64`) runs the same supervisor and boot path, and the same
 inittab but for `run`'s Ctrl-Alt-Del option, which it leaves at the

@@ -1760,6 +1760,7 @@ const TD_SVC_UNITS: &[&str] = &[
     "seat-watch",
     "vm-power",
     "vm-guest",
+    "td-agent",
     "forge-worker",
     "audio",
     "netup",
@@ -2516,6 +2517,16 @@ fn build_desktop_td_svc_conf() -> String {
          requires=seat,td-firstboot\n\
          restart=always\n\
          log=/var/log/svc/td-vm-guest.log\n\
+         \n\
+         [td-agent]\n\
+         type=daemon\n\
+         cgroup=session\n\
+         exec=/bin/td-login exec-primary -- /bin/td-agent supervised\n\
+         after=fetchd,workspace-intake\n\
+         requires=seat,td-firstboot\n\
+         activate=primary\n\
+         restart=on-failure\n\
+         log=/var/log/svc/td-agent.log\n\
          \n\
          [forge-worker]\n\
          type=daemon\n\
@@ -11216,6 +11227,16 @@ mod tests {
     }
 
     #[test]
+    fn the_desktop_agent_is_a_primary_activation_unit() {
+        assert_eq!(
+            unit_key("td-agent", "exec").as_deref(),
+            Some("/bin/td-login exec-primary -- /bin/td-agent supervised")
+        );
+        assert_eq!(unit_key("td-agent", "activate").as_deref(), Some("primary"));
+        assert!(ordered_before("workspace-intake", "td-agent"));
+    }
+
+    #[test]
     fn the_declared_edges_are_exactly_these() {
         let sysinit = ["hostname", "td-firstboot", "rootcheck", "netup"];
         let expected: Vec<(&str, Vec<&str>)> = vec![
@@ -11226,6 +11247,7 @@ mod tests {
             ("seat-watch", vec!["seat"]),
             ("vm-guest", vec!["seat", "netup"]),
             ("forge-worker", vec!["seat", "netup"]),
+            ("td-agent", vec!["fetchd", "workspace-intake"]),
             ("vm-power", vec!["seat"]),
             ("audio", vec!["seat"]),
             ("netup", vec!["rootcheck"]),

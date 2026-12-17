@@ -72,6 +72,41 @@ fn dial(state: &Path, name: &str, program: &Path) -> Result<UnixStream, String> 
         Err(e) if refused(&e) => {}
         Err(e) => return Err(format!("{}: {e}", path.display())),
     }
+    if std::fs::canonicalize(SYSTEM_PROGRAM).is_ok_and(|path| path == program)
+        && Path::new("/run/td-svc-activate/socket").exists()
+        && std::fs::metadata("/proc/self").is_ok_and(|me| me.uid() == 1000)
+        && StateDir::from_env(None, std::env::var_os("HOME")).is_ok_and(|s| s.root() == state)
+    {
+        static A: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+        let a = &A;
+        let status = Command::new("/bin/td-svc")
+            .args(["activate", "td-agent"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .map_err(|e| crate::workspace_slot::io_error(a, e))?;
+        if !status.success() {
+            return Err(crate::workspace_slot::error_in(
+                a,
+                "Could not activate td-agent.",
+            ));
+        }
+        let deadline = Instant::now() + STARTING;
+        loop {
+            match UnixStream::connect(&path) {
+                Ok(socket) => return Ok(socket),
+                Err(e) if refused(&e) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(_) => {
+                    return Err(crate::workspace_slot::error_in(
+                        a,
+                        "td-agent did not start. Check serve.log and /var/log/svc/td-agent.log.",
+                    ))
+                }
+            }
+        }
+    }
     let (mut broker, mut from) = start(state, program)?;
     let deadline = Instant::now() + STARTING;
     loop {
@@ -208,6 +243,28 @@ fn broker_command(program: &Path) -> Command {
 /// where in the log its words begin. It holds nothing of this process's: not
 /// its directory, nor its descriptors, nor the display's.
 fn start(state: &Path, program: &Path) -> Result<(Child, u64), String> {
+    let (opened, from) = broker_log(state)?;
+    let child = broker_command(program)
+        .arg("serve")
+        .current_dir("/")
+        .env_remove("WAYLAND_SOCKET")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(opened)
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("starting td-agent serve: {e}"))?;
+    Ok((child, from))
+}
+
+pub fn supervised(state: &StateDir, program: &Path) -> Result<(), String> {
+    let (opened, _) = broker_log(state.root())?;
+    let error = Command::new(program).arg("serve").stderr(opened).exec();
+    let a = td_alloc::Alloc::UNLIMITED;
+    Err(crate::workspace_slot::io_error(&a, error))
+}
+
+fn broker_log(state: &Path) -> Result<(std::fs::File, u64), String> {
     StateDir::at(state.to_path_buf()).ensure()?;
     rotate_log(state);
     let log = state.join(LOG);
@@ -221,17 +278,7 @@ fn start(state: &Path, program: &Path) -> Result<(Child, u64), String> {
         .metadata()
         .map_err(|e| format!("{}: {e}", log.display()))?
         .len();
-    let child = broker_command(program)
-        .arg("serve")
-        .current_dir("/")
-        .env_remove("WAYLAND_SOCKET")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(opened)
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("starting td-agent serve: {e}"))?;
-    Ok((child, from))
+    Ok((opened, from))
 }
 
 /// A connection to the broker. One that was ending as this dialled closes

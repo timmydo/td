@@ -222,7 +222,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.split_first() {
         Some((first, rest)) if first == "conversation" => conversation(rest),
+        Some((first, [])) if first == "supervised" => {
+            state().and_then(|s| td_agent::window::supervised(&s, &program()?))
+        }
         Some((first, [])) if first == "serve" => serve(),
+        Some((first, rest)) if first == "desktop-worker" => td_agent::desktop_worker::serve(rest),
         Some((first, [flag])) if first == "serve" && flag == "--stop" => {
             state().and_then(|state| td_agent::window::stop(&state))
         }

@@ -317,13 +317,14 @@ impl Progress {
         };
         if let Some(step) = self.activity.last_mut() {
             step.result = match result {
+                _ if step.error => "Tool failed.",
                 "ok" => "Continued with updated context.",
                 "done" => "Dispatched.",
                 "summary" => "Terminal ready for a summary.",
                 "replied" => "App replied. Check its view for the result.",
                 _ => feedback.trim(),
             };
-            step.error = matches!(result, "skipped" | "timeout" | "unverified");
+            step.error |= matches!(result, "skipped" | "timeout" | "unverified");
         }
         let requested = (self.command.starts_with("KEYS ") || self.changes_view())
             && matches!(result, "replied" | "timeout" | "updated" | "unverified");

@@ -685,6 +685,32 @@ Trace setup uses the caller's reservation allowance for its paths,
 resolved system aliases, session name and serialized start record.
 It finishes these reservations before creating the private trace file.
 
+**Desktop automation boundary.** Super+A, the window and SSH belong to
+one destination broker. The conversation log owns the goal's history.
+A persistent task adds a wake condition and lifecycle to a conversation.
+Observation waits make no provider requests. Recovery inspects live
+state before continuing a goal. Never replay a recorded gesture sequence.
+A named profile describes desired workspaces and safe app state. Restore
+only on request, reusing matching windows and keeping other windows open.
+
+The compositor mediates the seat, including lock and visibility checks,
+live target validation, bounded input, rendering and capture on request.
+Keep scheduling, model and skill selection, preferences, monitoring
+decisions and recovery in td-agent. Desktop grants restrict direct file
+tools only. A requested action in an ordinary terminal can exercise all
+of the human's authority. No separate desktop approval card intervenes.
+
+The installed desktop's td-svc unit starts the primary's broker at boot
+and on activation. The idle exit and sole-writer lock still apply.
+A desktop worker is a native isolated workspace instance on a dedicated
+persistent slot. It receives a bounded request over the existing intake
+channel, with no model key, broker socket or compositor connection.
+Its private home persists between instances. Only existing real
+Documents and src directories under the canonical human home are
+requested as writable views. No unconfined fallback is available.
+The desktop_file tool uses the ordinary file reader and digest-checked
+writer. Treat returned text as untrusted. Only write on request.
+
 **One process per conversation.** The broker, `td-agent serve`, is the one
 that stays while conversations run; a window starts it when none answers. It
 owns the configuration, a lock on the state directory that refuses a second

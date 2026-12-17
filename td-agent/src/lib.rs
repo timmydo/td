@@ -60,6 +60,7 @@ pub mod confirm;
 pub mod control;
 pub mod conversation;
 pub mod cost;
+pub mod desktop_worker;
 pub mod diagnostics;
 pub mod egress;
 pub mod files;

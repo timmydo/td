@@ -737,6 +737,12 @@ on an 800x600 output at a height of 518 pixels.
 
 ### Desktop questions
 
+The destination td-agent broker owns durable goals, profile data,
+wake decisions and recovery (td-agent/DESIGN.md §2). A task has no
+special seat authority. Continue to withhold observations and actions
+during lock, secure attention and unavailable sessions. No task needs
+a persistent compositor-side scheduler.
+
 The td-agent broker keeps the model conversation, tool schemas,
 application commands, saved preferences and follow-up decisions.
 The runtime's desktop_prompt module connects the physical and viewer

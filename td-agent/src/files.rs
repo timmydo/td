@@ -508,6 +508,16 @@ pub fn write(
     content: &str,
     expected: Option<&str>,
 ) -> Result<Written, String> {
+    write_checked(admission, path, content, expected, false)
+}
+
+pub(crate) fn write_checked(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+    content: &str,
+    expected: Option<&str>,
+    replacement_only: bool,
+) -> Result<Written, String> {
     let failure = |args: std::fmt::Arguments<'_>| crate::workspace_slot::error_in(admission, args);
     let shown = shown_path(admission, path)?;
     let _held = MUTATIONS
@@ -525,6 +535,11 @@ pub fn write(
             Some(meta)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if replacement_only {
+                return Err(failure(format_args!(
+                    "{shown} disappeared since it was read"
+                )));
+            }
             if fs::symlink_metadata(path).is_ok() {
                 return Err(failure(format_args!(
                     "{shown} is a symbolic link to nothing; write to the path it names, or remove the link"

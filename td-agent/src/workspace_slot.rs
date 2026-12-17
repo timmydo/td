@@ -71,6 +71,9 @@ impl Account {
         }
     }
 
+    pub(crate) fn human_home(&self) -> io::Result<&str> {
+        path_text(&self.home)
+    }
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -462,6 +465,49 @@ fn acquire(
     ))
 }
 
+pub(crate) fn desktop(admission: &td_alloc::Alloc) -> io::Result<(Account, crate::jail::Policy)> {
+    if !product()? {
+        return Err(io::Error::other("desktop worker needs installed td"));
+    }
+    let home = home()?;
+    let pool = joined_in(admission, &home, POOL)?;
+    let owner = joined_in(admission, &pool, "desktop")?;
+    let service = Root::default();
+    let name = acquire(admission, &pool, &owner, &service)?;
+    initialize(admission, &pool, &owner, &name, &service)?;
+    let policy = desktop_policy(admission, &home)?;
+    Ok((Account { name, home }, policy))
+}
+
+fn desktop_policy(admission: &td_alloc::Alloc, home: &Path) -> io::Result<crate::jail::Policy> {
+    let mut write = Vec::new();
+    for name in ["Documents", "src"] {
+        let path = joined_in(admission, home, name)?;
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => {
+                td_alloc::push_in(admission, &mut write, path).map_err(refused)?
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(crate::jail::Policy {
+        account: None,
+        development: false,
+        home: PathBuf::new(),
+        scratch: Vec::new(),
+        worktrees: Vec::new(),
+        checkouts: Vec::new(),
+        repositories: Vec::new(),
+        objects: Vec::new(),
+        read: Vec::new(),
+        write,
+        directory: None,
+        runtime: None,
+        sandbox: None,
+    })
+}
+
 pub(crate) fn ensure_in(
     admission: &impl td_alloc::Reservations,
     state: &StateDir,
@@ -565,6 +611,18 @@ pub(crate) fn delete_in(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[test]
+    fn desktop_views_exclude_links_and_other_directories() -> io::Result<()> {
+        let owned = td_fs::TempDir::new("desktop-views")?;
+        let home = owned.path();
+        fs::create_dir(home.join("Documents"))?;
+        fs::create_dir(home.join("private"))?;
+        std::os::unix::fs::symlink("private", home.join("src"))?;
+        let policy = desktop_policy(&UNLIMITED, home)?;
+        assert_eq!(policy.write, [home.join("Documents")]);
+        assert!(!policy.development);
+        Ok(())
+    }
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
     use super::*;
     use std::cell::RefCell;

@@ -66,6 +66,7 @@ must NOT share a uid with anything an application can become").
 | td-pdf-view (`pdf`) | `tda65541`, with no network; on a host, the human | `application-start` from its launcher card or the open-with card; on a host, beside the application that opens it, unjailed |
 | td-sandbox | `tdw<uid>`, the sandbox's own, from 98304 up | `td-sandbox` → root's workspace intake → `td-jail --workspace` as the account |
 | td-agent conversation tool jails | a per-conversation `agent-N` ledger account on td, or the existing sandbox account explicitly named by its template; the caller on a development host | td-agent → root intake → td-login → td-jail |
+| td-agent desktop worker | a dedicated persistent agent-N slot, isolated native runtime, existing Documents and src writable | the supervised broker through the workspace intake |
 | td-agent reviews | a leased `review-N` ledger account on td; the caller on a development host | td-agent → root intake → td-login → td-jail |
 | td-agent unconfined workspace | the human, no jail | td-agent `--unconfined` |
 
