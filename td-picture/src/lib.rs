@@ -277,6 +277,13 @@ pub struct Plan {
     limits: Limits,
 }
 
+impl Plan {
+    /// Source dimensions before any reduced decoding.
+    pub fn dimensions(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+}
+
 /// What a format's working storage is reckoned from, beside its size.
 #[derive(Clone, Copy, Debug)]
 enum Shape {

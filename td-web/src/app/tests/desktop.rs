@@ -568,3 +568,33 @@ fn the_agent_reads_links_at_the_zoom_used_by_startup_scripts() {
     settle(&mut a);
     assert_eq!(a.address.text(), "https://example.org/a");
 }
+
+#[test]
+fn reported_tab_titles_only_include_cells_visible_beside_icons() {
+    for scale in [1, 2] {
+        let table = Arc::new(
+            site()
+                .page(
+                    "https://example.org/report",
+                    "text/html",
+                    "<link rel=icon href=/i.png><title>abcdefghijklSECRET</title><p>report",
+                )
+                .reply(
+                    "https://example.org/i.png",
+                    200,
+                    &[("content-type", "image/png")],
+                    &png(32, 32, [50, 60, 70]),
+                ),
+        );
+        let mut a = app_at(table, scale);
+        typed(&mut a, "example.org/report");
+        pictured(&mut a);
+        a.tabs.toggle_pin();
+        key(&mut a, "C-t");
+        typed(&mut a, "example.org/b");
+        assert!(a.tab_icon(0).is_some());
+        let frame = describe(&mut a);
+        assert!(frame.lines().any(|l| l == "Tab 1 *abcdefghijkl"), "{frame}");
+        assert!(!frame.contains("SECRET"));
+    }
+}

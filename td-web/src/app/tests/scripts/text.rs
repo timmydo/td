@@ -282,3 +282,52 @@ fn text_scan_and_measurement_budgets_span_all_changed_nodes() {
         );
     }
 }
+
+#[test]
+fn a_tab_icon_never_prevents_a_counter_refresh() {
+    let html = format!("<link rel=icon href=/i.png>{}", counter(3, ""));
+    let (mut app, _) = visit(true, 200, HTML, &html);
+    pictured(&mut app);
+    assert!(app.current.pictures.is_some());
+    let old = app.current.laid().unwrap().try_clone().unwrap();
+    dispatch(&mut app);
+    assert!(page_text(&app).contains("1001"));
+    assert!(shared_boxes(&old, &app));
+    assert!(std::ptr::eq(&old.layout, &laid(&app).layout));
+}
+
+#[test]
+fn removing_the_selected_icon_replaces_it_then_clears_the_strip() {
+    let markup = r#"<link rel=icon href=/one.png><link rel=icon href=/two.png>
+        <p>Swap</p><script>
+        document.addEventListener("click",()=>{
+            document.querySelector('link').remove();
+            if(!document.querySelector('link')) document.querySelector('p').getBoundingClientRect();
+        })
+        </script>"#;
+    let table = Arc::new(
+        Table::default()
+            .page(HERE, "text/html", markup)
+            .picture("https://example.org/one.png", &png(16, 16, [10, 11, 12]))
+            .picture("https://example.org/two.png", &png(16, 16, [20, 21, 22])),
+    );
+    let mut app = app_over(table.clone());
+    app.script = true;
+    app.open(HERE);
+    settle(&mut app);
+    pictured(&mut app);
+    assert_eq!(
+        app.tab_icon(0).unwrap().pixel(0, 0),
+        Some([12, 11, 10, 255])
+    );
+    dispatch(&mut app);
+    pictured(&mut app);
+    assert_eq!(
+        app.tab_icon(0).unwrap().pixel(0, 0),
+        Some([22, 21, 20, 255])
+    );
+    dispatch(&mut app);
+    pictured(&mut app);
+    assert!(app.tab_icon(0).is_none());
+    assert_eq!(table.urls().len(), 3);
+}

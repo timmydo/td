@@ -682,6 +682,12 @@ to `PathBuf`, handles file I/O and owns the display connection.
   surface cannot hold, painting the active one paper and the rest chrome
   under a top and right border, a dirty tab starred and a `CLOSE_WIDTH`
   (24)-pixel close mark at its right; with no tabs it still fills its row.
+  `emit_with_icons` can reserve a 16-pixel square and a 4-pixel gap
+  before each marked title. Paint into `icon` afterwards, clipping to
+  the surface. Narrower than 44 visible logical pixels, the tab drops
+  its icon. `title_columns` reports the number of whole visible cells,
+  counting the star, under the same inset and clipping rules. It requires
+  a vertically complete row. These options leave hit geometry unchanged.
   Document tabs retain that default. `with_close_buttons(false)` gives
   resource tabs the close-mark space for their labels and removes the
   close hit region. `hit` returns typed `Select`/`Close` intents only on

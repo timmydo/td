@@ -2127,6 +2127,11 @@ impl App {
                 return evicted;
             };
             headroom = headroom.saturating_add(held_by(&kept.page));
+            self.redraw |= kept
+                .page
+                .pictures
+                .as_ref()
+                .is_some_and(|pictures| pictures.icon().is_some());
             self.let_go_current(kept.page);
             evicted = true;
         }
@@ -3076,9 +3081,6 @@ impl App {
         let environment = want.environment();
         // Background pictures only where the page's styles name a URL.
         let access = if let Some(script) = &self.current.doc.script {
-            if page.tree.pictures().is_empty() {
-                return;
-            }
             let Some(access) = script
                 .images
                 .as_ref()
@@ -4157,6 +4159,7 @@ impl App {
             .current
             .pictures
             .as_ref()
+            .filter(|pictures| pictures.for_layout())
             .map(|pictures| pictures.set(&page.tree, &environment, &page.budget))
             .transpose();
         let root = self.renderer.budget();
@@ -7236,6 +7239,11 @@ impl Handler for App {
             self.redraw = true;
         }
         self.pictures();
+        for tab in self.tabs.parked_mut() {
+            if let Some(pictures) = tab.kept.as_mut().and_then(|k| k.page.pictures.as_mut()) {
+                self.redraw |= pictures.take_icon();
+            }
+        }
         self.fonts();
         // How a viewer ended, said once the status row is not a prompt's.
         let ended = match self.prompted() {
@@ -7451,8 +7459,18 @@ impl Canvas for Raster<'_, '_> {
 /// The id a picture shown as the page is drawn by, which no layout's
 /// inline picture takes.
 const PAGE_PICTURE: u64 = u64::MAX;
+/// One recording id per tab in the same frame, above layout ids.
+const FIRST_TAB_ICON: u64 = PAGE_PICTURE - MAX_TABS as u64;
 
 impl App {
+    fn tab_icon(&self, index: usize) -> Option<&Fitted> {
+        let page = match self.tabs.iter().nth(index)? {
+            Some(parked) => &parked.kept.as_ref()?.page,
+            None => &self.current,
+        };
+        Some(page.pictures.as_ref()?.icon()?.picture())
+    }
+
     /// The window at `surface` drawn on `canvas`: the address row, the
     /// page and the status row.
     fn frame(&mut self, surface: Surface, canvas: &mut dyn Canvas) {
@@ -7496,9 +7514,28 @@ impl App {
             let shown = marked(&mut buffer, mark, tab_label(name));
             let labels = self.tabs.iter().enumerate().map(|(index, tab)| {
                 let title = tab.map_or(shown, Parked::strip_label);
-                (title, self.tabs.pinned(index))
+                (
+                    title,
+                    self.tabs.pinned(index),
+                    self.tab_icon(index).is_some(),
+                )
             });
-            strip.emit(labels, bounds, &mut |draw| canvas.draw(draw));
+            strip.emit_with_icons(labels, bounds, &mut |draw| canvas.draw(draw));
+            for index in 0..self.tabs.len() {
+                if let Some(rect) = strip.icon(index) {
+                    if let (Some(clip), Some(icon)) =
+                        (bounds.intersection(rect), self.tab_icon(index))
+                    {
+                        canvas.image(
+                            clip,
+                            rect,
+                            FIRST_TAB_ICON + index as u64,
+                            icon,
+                            surface.scale.value(),
+                        );
+                    }
+                }
+            }
         }
         let page = self.page_rect();
         // Whether the raster was given a layout's fonts this frame.
@@ -7798,6 +7835,7 @@ mod tests {
     mod document_cookie;
     mod downloads;
     mod find;
+    mod icons;
     mod imports;
     mod keys;
     mod modules;

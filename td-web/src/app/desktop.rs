@@ -276,13 +276,9 @@ impl App {
         .ok()?;
         if let Some(strip) = self.desktop_strip() {
             for (i, parked) in self.tabs.iter().enumerate() {
-                let Some(tab) = strip.tab(i) else { continue };
-                let scale = self.surface.scale.value();
-                let right = strip.close(i)?.x.min(self.surface.width as i64);
-                let columns = usize::try_from(right.saturating_sub(tab.x))
-                    .ok()?
-                    .saturating_sub(8 * scale)
-                    / (CELL_WIDTH * scale);
+                let Some(columns) = strip.title_columns(i, self.tab_icon(i).is_some()) else {
+                    continue;
+                };
                 let title = parked.map_or_else(|| tab_label(self.tab_name()), Parked::strip_label);
                 let active = if self.tabs.active() == i { "*" } else { "" };
                 write!(text, "Tab {}{active} ", i + 1).ok()?;

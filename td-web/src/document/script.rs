@@ -502,6 +502,7 @@ pub struct Task {
     downloads: Downloads,
     history: Option<BudgetShared<history::Cursor>>,
     pictures: Option<td_page::inline::Set>,
+    track_icons: bool,
     page_fonts: Option<BudgetShared<td_page::faces::PageFonts>>,
     previous: BudgetShared<Tree>,
     sheets: Option<BudgetShared<Sheets>>,
@@ -608,7 +609,9 @@ impl Script {
     ) -> Option<Pending> {
         let cancel = BudgetShared::new(&page.budget, AtomicBool::new(false)).ok()?;
         let answer = BudgetShared::new(&page.budget, Mutex::new(None)).ok()?;
+        let images = images.filter(|p| p.for_layout());
         let task = Task {
+            track_icons: self.images.is_some(),
             retained: page.laid.as_ref().map_or_else(
                 || page.tree.document().charged_bytes(),
                 |old| old.snapshot_bytes(),
@@ -785,10 +788,15 @@ impl Task {
             .layout_version()
             .zip(clean)
             .is_some_and(|(now, old)| now.only_controls_changed(old));
+        let icons_changed = |tree: &Tree| {
+            self.track_icons && !crate::pictures::icon::same_sources(&self.previous, tree)
+        };
         let measured = layout.filter(|_| dirty).and_then(|layout| {
             let version = session.layout_version()?;
             let page = layout.measured_page(version, &self.markup, stopped)?;
-            Some((version, page))
+            // Geometry checks layout sources only. Rebuild a changed
+            // icon collection through the ordinary publication path.
+            (!icons_changed(&page.tree)).then_some((version, page))
         });
         sockets.refresh(session)?;
         downloads.refresh();
@@ -884,7 +892,7 @@ impl Task {
         let tree = snapshot(session, &self.page, Some(&self.previous))?;
         *published = session.layout_version();
         drop(live);
-        let images_changed = !self.previous.same_images(&tree);
+        let images_changed = !self.previous.same_images(&tree) || icons_changed(&tree);
         let sheets_changed = !Sheets::same_sources(&self.previous, &tree);
         let mut sheets = self
             .sheets

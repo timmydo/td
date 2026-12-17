@@ -24,6 +24,8 @@ and its own `Limits`, and gets a td-pixels picture or a refusal.
    eighth on each axis) within both: a JPEG decoded so by td-jpeg, a PNG
    by td-png's reduced decode (`decode_reduced`), each output pixel its
    box's alpha-weighted mean, its inflated rows never held.
+   `Plan::dimensions` exposes the original width and height so a caller
+   can limit the source dimensions before decoding.
 3. **Work.** The plan's reckoned working peak (`work`): each decoder's
    largest phase, from its stated layout, the pixels it keeps and the
    tables it keeps whatever the size. td-web/DESIGN.md §10, "Memory",

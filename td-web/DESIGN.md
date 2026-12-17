@@ -1870,6 +1870,12 @@ the window. `Ctrl+Shift+T` opens the last tab closed again at the place
 it had and shows it: at most `MAX_CLOSED` (16) are kept, each parked and
 charged as a tab is, the oldest let go first.
 
+A page's linked site icon ("Tab icons") occupies a 16-pixel square
+ahead of the pin and title at the window's scale. A parked tab shows
+its icon only while its page is kept. A tab with fewer than 44 visible
+logical pixels leaves that space to its title. Icons select their tab.
+The close region and tab width stay the same.
+
 Drag a tab by its label and release over another tab to move
 it there and show it. Releasing outside the tabs cancels. Pinned
 tabs stay together at the front, starred in the strip. Pinning moves
@@ -3943,6 +3949,28 @@ candidate chosen, else its `src`, on a click as its placeholder did,
 and the status row shows that address (below, "Links"), a `<source>`'s
 candidate among them; an inline drawing in no link opens nothing,
 whatever `src` it is written with.
+
+**Tab icons.** Each picture collection can use its first background
+slot for one same-origin HTTPS `link rel=icon` from the document head.
+Look through the first 128 children at each level from the document
+to the head's links. Match the icon token in at most 128 bytes of rel.
+Consider up to eight nonblank hrefs of at most 2048 bytes, taking the
+first matching origin after base resolution. Skip links with media,
+integrity, non-anonymous crossorigin or an unsupported type. No
+implicit request, redirect, cookies or fallback after failure.
+
+Use the image blocker, public picture slots and deadline, and for a
+scripted page its image policy, attempt count and revision limit.
+An edit to the eligible icon href list also revises the picture
+collection. A new collection can request the icon again.
+Require a complete 200 response with one PNG, JPEG, GIF or
+WebP type. At most 64 KiB of body and a square source up to 256
+pixels across. On the render thread admit decoding within 4 MiB of
+the pictures term and keep only the fit, charged to the same term.
+Its arrival redraws the strip even when the tab is parked. Other
+pictures on parked pages wait for activation. The icon does not
+affect page layout or its reuse, the status row's picture counts
+or stylesheet lookup.
 
 **Background pictures.** A picture a box's `background-image` names by
 URL is fetched, decoded and laid as an `img`'s is, after the page's

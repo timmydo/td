@@ -14,6 +14,8 @@
 //! decoded and laid alike, after its inline pictures, at most
 //! `MAX_BACKGROUNDS`.
 
+pub(crate) mod icon;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -203,6 +205,8 @@ enum Place {
 /// Where a page's picture fetches and decodings answer, and whether the
 /// page has gone, which each reads before each hop and before it puts.
 pub struct Inbox {
+    /// Present only when the first background slot belongs to the tab.
+    icon_origin: Option<BudgetString>,
     access: Option<subresource::assets::Access>,
     places: Mutex<[Place; MAX_PLACES]>,
     gone: AtomicBool,
@@ -237,6 +241,13 @@ pub struct Inbox {
 }
 
 impl Inbox {
+    fn icon_origin(&self, at: usize) -> Option<&str> {
+        self.icon_origin
+            .as_ref()
+            .filter(|_| at == MAX_PICTURES)
+            .map(|s| s.as_str())
+    }
+
     fn stopped(&self) -> bool {
         self.gone.load(Ordering::SeqCst)
             || self.access.as_ref().is_some_and(|access| access.stopped())
@@ -245,6 +256,7 @@ impl Inbox {
     /// An empty inbox, its pictures' bodies kept in `bodies`.
     fn new(bodies: Budget) -> Self {
         Self {
+            icon_origin: None,
             places: Mutex::new(std::array::from_fn(|_| Place::Empty)),
             access: None,
             gone: AtomicBool::new(false),
@@ -515,10 +527,15 @@ fn take_into(
 /// pictures', taken into `backdrops`, each shown numbered as it came or
 /// refused; a refusal no ask is out for is let go, as an inline
 /// picture's is. Whether any had come.
-fn take_backdrops(places: &mut [Place], backdrops: &mut [Backdrop], came: &mut u32) -> bool {
+fn take_backdrops(
+    places: &mut [Place],
+    backdrops: &mut [Backdrop],
+    came: &mut u32,
+    has_icon: bool,
+) -> bool {
     let mut any = false;
     let places = places.get_mut(MAX_PICTURES..).unwrap_or_default();
-    for (place, backdrop) in places.iter_mut().zip(backdrops.iter_mut()) {
+    for (at, (place, backdrop)) in places.iter_mut().zip(backdrops.iter_mut()).enumerate() {
         if !matches!(place, Place::Ready(..)) {
             continue;
         }
@@ -530,6 +547,8 @@ fn take_backdrops(places: &mut [Place], backdrops: &mut [Backdrop], came: &mut u
             continue;
         }
         backdrop.state = match outcome {
+            // A tab icon repaints the strip without scheduling page layout.
+            Outcome::Shown(inline) if at == 0 && has_icon => State::Shown { inline, came: 0 },
             Outcome::Shown(inline) => {
                 *came = came.saturating_add(1);
                 State::Shown {
@@ -889,7 +908,8 @@ impl Pictures {
         access: Option<subresource::assets::Access>,
     ) -> Result<Option<Self>, BudgetError> {
         let nodes = tree.pictures();
-        if nodes.is_empty() && !backgrounds {
+        let icon = icon::find(tree, url);
+        if nodes.is_empty() && !backgrounds && icon.is_none() {
             return Ok(None);
         }
         let term = page.child(term.saturating_add(Budget::metadata_bytes()))?;
@@ -931,7 +951,20 @@ impl Pictures {
         for _ in nodes {
             agains.try_push(Again::default())?;
         }
+        let mut backdrops = BudgetVec::new(&term)?;
+        let icon_origin = icon.and_then(|target| {
+            let origin = BudgetString::copy(&term, url.origin()).ok()?;
+            backdrops
+                .try_push(Backdrop {
+                    url: BudgetString::copy(&term, &target.text()).ok()?,
+                    foreign: true,
+                    state: State::Wanted,
+                })
+                .ok()?;
+            Some(origin)
+        });
         let inbox = Inbox {
+            icon_origin,
             access,
             #[cfg(test)]
             told: tests::named(url),
@@ -941,7 +974,7 @@ impl Pictures {
         };
         let made = Self {
             entries,
-            backdrops: BudgetVec::new(&term)?,
+            backdrops,
             keys: BudgetVec::new(&term)?,
             backdrop_next: 0,
             backdrop_data_at: None,
@@ -1074,6 +1107,43 @@ impl Pictures {
         self.chosen(at)
     }
 
+    pub fn for_layout(&self) -> bool {
+        self.inbox.icon_origin.is_none() || !self.entries.is_empty() || self.backdrops.len() > 1
+    }
+
+    /// A parked tab takes only its icon. Page images wait for activation.
+    pub fn take_icon(&mut self) -> bool {
+        if self.inbox.icon_origin.is_none() {
+            return false;
+        }
+        let Some(icon) = self
+            .backdrops
+            .first_mut()
+            .filter(|b| matches!(b.state, State::Asked))
+        else {
+            return false;
+        };
+        let mut places = self
+            .inbox
+            .places
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        take_backdrops(
+            places.as_mut_slice(),
+            std::slice::from_mut(icon),
+            &mut self.came,
+            true,
+        )
+    }
+
+    pub fn icon(&self) -> Option<&Inline> {
+        self.inbox.icon_origin.as_ref()?;
+        match &self.backdrops.first()?.state {
+            State::Shown { inline, .. } => Some(inline),
+            _ => None,
+        }
+    }
+
     /// Takes what has come into the inbox; whether anything had.
     pub fn take(&mut self) -> bool {
         let mut places = self
@@ -1088,7 +1158,12 @@ impl Pictures {
             &mut self.came,
             &mut self.next,
         );
-        let backdrops = take_backdrops(places.as_mut_slice(), &mut self.backdrops, &mut self.came);
+        let backdrops = take_backdrops(
+            places.as_mut_slice(),
+            &mut self.backdrops,
+            &mut self.came,
+            self.inbox.icon_origin.is_some(),
+        );
         pictures || backdrops
     }
 
@@ -1272,6 +1347,12 @@ impl Pictures {
             let Some(slot) = asker.slots.take_within(asker.most) else {
                 continue;
             };
+            if self.inbox.access.as_ref().is_some_and(|access| {
+                self.inbox.icon_origin(place) != Some(access.origin()) || !access.take()
+            }) {
+                self.mark_backdrop(at, State::Refused(Why::Skipped));
+                continue;
+            }
             let Some(deadline) = Instant::now().checked_add(asker.wait) else {
                 self.mark_backdrop(at, State::Refused(Why::Failed));
                 continue;
@@ -1475,7 +1556,12 @@ impl Pictures {
         foreign: bool,
         work: &mut usize,
     ) -> Result<Option<usize>, BudgetError> {
-        for (at, b) in self.backdrops.iter().enumerate() {
+        for (at, b) in self
+            .backdrops
+            .iter()
+            .enumerate()
+            .skip(usize::from(self.inbox.icon_origin.is_some()))
+        {
             if b.foreign != foreign || b.url.as_str().len() != url.len() {
                 continue;
             }
@@ -2342,7 +2428,12 @@ impl Pictures {
             &mut self.came,
             &mut self.next,
         );
-        take_backdrops(places.as_mut_slice(), &mut self.backdrops, &mut self.came);
+        take_backdrops(
+            places.as_mut_slice(),
+            &mut self.backdrops,
+            &mut self.came,
+            self.inbox.icon_origin.is_some(),
+        );
         drop(places);
         let mut any = false;
         let states = self.entries.iter_mut().map(|entry| &mut entry.state);
@@ -2405,8 +2496,11 @@ impl Pictures {
         }
         // Background pictures count as pictures: shown once laid, which
         // the layout's copies bound as an inline picture's.
-        count.of = count.of.saturating_add(self.backdrops.len());
-        for backdrop in self.backdrops.iter() {
+        let skip = usize::from(self.inbox.icon_origin.is_some());
+        count.of = count
+            .of
+            .saturating_add(self.backdrops.len().saturating_sub(skip));
+        for backdrop in self.backdrops.iter().skip(skip) {
             match &backdrop.state {
                 State::Shown { came, .. } if *came <= self.settled => count.shown += 1,
                 State::Shown { .. } | State::Wanted | State::Asked => count.out = true,
@@ -2669,9 +2763,14 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                 renderer,
             } = asked;
             owed.armed = true;
+            let icon = owed.inbox.icon_origin(owed.at);
             let ask = Ask {
                 deadline: Some(deadline),
-                ..PICTURE
+                ..if icon.is_some() {
+                    icon::REQUEST
+                } else {
+                    PICTURE
+                }
             };
             let access = owed.inbox.access.as_ref();
             let gone =
@@ -2686,17 +2785,14 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
             let fetched = match Url::parse(url.as_str()) {
                 Ok(url) => {
                     let fetcher = fetcher.as_ref();
-                    fetch::subresource_bound(
-                        &screen,
-                        fetcher,
-                        &cookies,
-                        &site,
-                        foreign,
-                        url,
-                        ask,
-                        &gone,
-                        access.map(|a| a.origin()),
+                    let policy = match icon {
+                        Some(origin) => Some(fetch::RequestPolicy::local(origin, true)),
+                        None => access.map(|a| fetch::RequestPolicy::local(a.origin(), false)),
+                    };
+                    fetch::subresource_request(
+                        &screen, fetcher, &cookies, &site, foreign, url, ask, &gone, policy,
                     )
+                    .map(|(loaded, _)| loaded)
                 }
                 Err(_) => Err(Failure::Fetch),
             };
@@ -2712,9 +2808,13 @@ fn spawn(fetcher: &fetch::Shared, asked: Asked, slot: Slot) -> Result<(), ()> {
                     "image/webp",
                     "image/avif",
                 ];
-                if (200..300).contains(&loaded.reply.status)
-                    && (access.is_none() || subresource::complete(&loaded, TYPES) && !gone())
-                {
+                let accepted = if icon.is_some() {
+                    icon::accepts(&loaded) && !gone()
+                } else {
+                    (200..300).contains(&loaded.reply.status)
+                        && (access.is_none() || subresource::complete(&loaded, TYPES) && !gone())
+                };
+                if accepted {
                     renderer.picture(Decode {
                         owed,
                         loaded,
@@ -3007,6 +3107,15 @@ pub(crate) fn decode(job: Decode) {
         term,
     } = job;
     if owed.gone() {
+        return;
+    }
+    if owed.inbox.icon_origin(owed.at).is_some() {
+        let result = match icon::decode(&loaded, &term) {
+            Ok(inline) => come(Ok(inline), 1.0, &term),
+            Err(why) => Outcome::Refused(why),
+        };
+        drop(loaded);
+        owed.answer(result);
         return;
     }
     let reply = &loaded.reply;

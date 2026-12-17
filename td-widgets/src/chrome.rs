@@ -23,6 +23,8 @@ pub const PANEL_ROWS: usize = 13;
 /// A tab's width in font pixels, and its close mark's.
 pub const TAB_WIDTH: usize = 160;
 pub const CLOSE_WIDTH: usize = 24;
+/// Edge of a tab's optional leading icon, before surface scaling.
+pub const TAB_ICON: usize = 16;
 /// The cells a status line shows at most.
 pub const STATUS_COLUMNS: usize = 512;
 /// The rows a text block may reserve, and the scalars its painter visits
@@ -1601,6 +1603,51 @@ impl Strip {
         })
     }
 
+    /// Where the caller paints a tab's leading icon. Keep room for at
+    /// least a star and a title cell even on a clipped tab.
+    pub fn icon(self, index: usize) -> Option<Rect> {
+        let tab = self.tab(index)?;
+        let scale = self.scale();
+        let visible = tab.intersection(self.surface.bounds())?;
+        let minimum = INSET.0 as usize + TAB_ICON + 4 + CELL_WIDTH * 2;
+        if (visible.width as usize) < minimum * scale {
+            return None;
+        }
+        let side = TAB_ICON * scale;
+        Some(Rect {
+            x: tab.x + INSET.0 * scale as i64,
+            y: tab.y + ((ROW * scale - side) / 2) as i64,
+            width: side as u32,
+            height: side as u32,
+        })
+    }
+
+    fn title_inset(self, index: usize, icon: bool) -> u32 {
+        if icon && self.icon(index).is_some() {
+            ((TAB_ICON + 4) * self.scale()) as u32
+        } else {
+            0
+        }
+    }
+
+    /// Whole visible cells including the star, for a vertically complete row.
+    pub fn title_columns(self, index: usize, icon: bool) -> Option<usize> {
+        let tab = self.tab(index)?;
+        if tab.y < 0 || tab.y.saturating_add(i64::from(tab.height)) > self.surface.height as i64 {
+            return None;
+        }
+        let s = self.scale();
+        let right = self
+            .close(index)
+            .map_or(tab.x + i64::from(tab.width) - s as i64, |r| r.x)
+            .min(self.surface.width as i64);
+        let width = usize::try_from(right.saturating_sub(tab.x)).ok()?;
+        Some(
+            width.saturating_sub(self.title_inset(index, icon) as usize + INSET.0 as usize * s)
+                / (CELL_WIDTH * s),
+        )
+    }
+
     /// Paints the row: chrome, then each visible tab in order from
     /// `tabs` (its title and whether it is dirty): paper for the active
     /// tab and chrome otherwise, a top and a right border, the title
@@ -1612,12 +1659,27 @@ impl Strip {
         damage: Rect,
         sink: &mut dyn FnMut(Draw),
     ) {
+        self.emit_with_icons(
+            tabs.into_iter().map(|(t, dirty)| (t, dirty, false)),
+            damage,
+            sink,
+        );
+    }
+
+    /// As `emit`, with a third flag reserving the square returned by
+    /// `icon`. The caller paints each image over that square afterwards.
+    pub fn emit_with_icons<'a>(
+        &self,
+        tabs: impl IntoIterator<Item = (&'a str, bool, bool)>,
+        damage: Rect,
+        sink: &mut dyn FnMut(Draw),
+    ) {
         let Some(damage) = damage.intersection(self.surface.bounds()) else {
             return;
         };
         let s = self.scale() as i64;
         fill(self.rect(), CHROME, damage, sink);
-        for (index, (title, dirty)) in tabs.into_iter().enumerate() {
+        for (index, (title, dirty, icon)) in tabs.into_iter().enumerate() {
             let Some(rect) = self.tab(index) else {
                 continue;
             };
@@ -1644,16 +1706,19 @@ impl Strip {
                 damage,
                 sink,
             );
+            let inset = self.title_inset(index, icon);
             let title_rect = Rect {
+                x: rect.x + i64::from(inset),
                 width: rect
                     .width
-                    .saturating_sub(close.map_or(s as u32, |close| close.width)),
+                    .saturating_sub(close.map_or(s as u32, |close| close.width))
+                    .saturating_sub(inset),
                 ..rect
             };
             text_run(
                 self.surface.scale,
                 if dirty { "*" } else { "" }.chars().chain(title.chars()),
-                (rect.x + INSET.0 * s, rect.y + INSET.1 * s),
+                (title_rect.x + INSET.0 * s, rect.y + INSET.1 * s),
                 title_rect,
                 style,
                 damage,

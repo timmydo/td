@@ -671,6 +671,11 @@ impl Composition for Recorded<'_> {
             if let PictureFit::Ready(fitted) = &self.app.current.fitted {
                 with(fitted, 1);
             }
+        } else if id >= super::FIRST_TAB_ICON {
+            let index = (id - super::FIRST_TAB_ICON) as usize;
+            if let Some(icon) = self.app.tab_icon(index) {
+                with(icon, self.app.surface.scale.value());
+            }
         } else if let Some((fitted, factor)) =
             self.app.current.laid().and_then(|laid| laid.fitted_by(id))
         {
@@ -1166,6 +1171,26 @@ mod tests {
         ask(&mut app, &format!("1\t3\tpointer\trelease\t{x}\t{y}"));
         settle(&mut app);
         assert!(has(&state(&mut app), "title=A - td-web"));
+    }
+
+    #[test]
+    fn tab_icons_replay_with_the_page_at_each_scale() {
+        let table = Table::default()
+            .page(
+                "https://example.org/",
+                "text/html",
+                "<link rel=icon href=/i.png><title>News</title>",
+            )
+            .picture("https://example.org/i.png", &png(32, 32, [0, 200, 0]));
+        let mut app = app(table);
+        open(&mut app, "https://example.org/");
+        pictured(&mut app);
+        assert!(app.tab_icon(0).is_some());
+        assert!(app.new_tab(false));
+        assert_eq!(app.tabs.len(), 2);
+        assert_frames(&mut app);
+        assert_eq!(body(&ask(&mut app, "1\t1\tresize\t640\t400\t2")), "changed");
+        assert_frames(&mut app);
     }
 
     /// The seam's recording replays the window's draws: the paint
