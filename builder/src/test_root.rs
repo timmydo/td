@@ -17,13 +17,14 @@ pub fn enabled(value: Option<&std::ffi::OsStr>) -> io::Result<bool> {
             if value == "1"
                 || value == "private"
                 || value == "mail"
+                || value == "https"
                 || value == "shell"
                 || value == "kvm" =>
         {
             Ok(true)
         }
         Some(_) => Err(io::Error::other(
-            "TD_TEST_TRUSTED_ROOT must be absent or 1, private, mail, shell, or kvm",
+            "TD_TEST_TRUSTED_ROOT must be absent or 1, private, mail, https, shell, or kvm",
         )),
     }
 }
@@ -174,35 +175,38 @@ fn bindings<'a>(
     Ok(binds)
 }
 
-// Cargo runs the tests and TLS peer from the same deps directory.
-// Integration tests also execute two binaries from the profile root.
-// Preserve just those files when a separate target is hidden by /tmp.
-fn mail_helpers(program: &Path, peer: PathBuf) -> io::Result<[PathBuf; 3]> {
+// A private /tmp can hide a separate Cargo target. Keep the service's
+// own CLI and, for mail, the TLS peer from the same build.
+enum Service {
+    Https,
+    Mail(PathBuf),
+}
+
+fn service_helpers(program: &Path, service: Service) -> io::Result<[Option<PathBuf>; 2]> {
     let deps = program
         .parent()
+        .filter(|path| path.ends_with("deps"))
         .ok_or_else(|| io::Error::other("missing test directory"))?;
     let profile = deps
         .parent()
-        .ok_or_else(|| io::Error::other("missing test profile"))?;
-    if !deps.ends_with("deps") || peer.parent() != Some(deps) {
-        return Err(io::Error::other("unexpected mail fixture directory"));
-    }
-    let profile = profile
-        .to_str()
-        .ok_or_else(|| io::Error::other("non-UTF-8 mail test profile"))?;
-    let binary = |name: &str| {
-        td_engine::allocation::format_in(
-            &td_engine::allocation::Alloc::UNLIMITED,
-            format_args!("{profile}/{name}"),
-        )
-        .map(PathBuf::from)
-        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))
+        .and_then(Path::to_str)
+        .ok_or_else(|| io::Error::other("missing or non-UTF-8 test profile"))?;
+    let (name, peer) = match service {
+        Service::Https => ("td-https", None),
+        Service::Mail(peer) if peer.parent() == Some(deps) => ("td-mta", Some(peer)),
+        Service::Mail(_) => return Err(io::Error::other("unexpected mail fixture directory")),
     };
-    let helpers = [peer, binary("td-mta")?, binary("td-https")?];
-    for path in &helpers {
+    let cli = td_engine::allocation::format_in(
+        &td_engine::allocation::Alloc::UNLIMITED,
+        format_args!("{profile}/{name}"),
+    )
+    .map(PathBuf::from)
+    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    let helpers = [Some(cli), peer];
+    for path in helpers.iter().flatten() {
         let meta = path.symlink_metadata()?;
         if !meta.is_file() || meta.mode() & 0o111 == 0 {
-            return Err(io::Error::other("invalid mail test helper"));
+            return Err(io::Error::other("invalid service test helper"));
         }
     }
     Ok(helpers)
@@ -222,13 +226,20 @@ pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
     let temporary = backing.0.join("tmp");
     fs::create_dir(&temporary)?;
     fs::set_permissions(&temporary, fs::Permissions::from_mode(0o1777))?;
-    let mail = std::env::var_os(ENV).is_some_and(|value| value == "mail");
-    let helpers = if mail && program.starts_with("/tmp") {
-        let peer = std::env::var_os("TD_MTA_TEST_TLS_PEER")
-            .ok_or_else(|| io::Error::other("missing mail test peer"))?;
-        Some(mail_helpers(&program, PathBuf::from(peer))?)
+    let mode = std::env::var_os(ENV);
+    let mail = mode.as_deref() == Some("mail".as_ref());
+    let https = mode.as_deref() == Some("https".as_ref());
+    let helpers = if (mail || https) && program.starts_with("/tmp") {
+        let service = if mail {
+            let peer = std::env::var_os("TD_MTA_TEST_TLS_PEER")
+                .ok_or_else(|| io::Error::other("missing mail test peer"))?;
+            Service::Mail(PathBuf::from(peer))
+        } else {
+            Service::Https
+        };
+        service_helpers(&program, service)?
     } else {
-        None
+        [None, None]
     };
     let binds = bindings(
         &cwd,
@@ -236,7 +247,7 @@ pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
             .into_iter()
             .chain(helpers.iter().flatten()),
         &temporary,
-        std::env::var_os(ENV).as_deref() == Some("shell".as_ref()),
+        mode.as_deref() == Some("shell".as_ref()),
     )?;
     let mut env = Vec::new();
     for (key, value) in std::env::vars_os() {
@@ -252,7 +263,7 @@ pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
         env.push((key, value));
     }
     let mut child_args = vec!["test-root-child".into()];
-    if mail || std::env::var_os(ENV).is_some_and(|value| value == "private") {
+    if mail || https || mode.as_deref() == Some("private".as_ref()) {
         child_args.push("--private-directories".into());
     }
     child_args.push(text(&program)?);
@@ -268,7 +279,7 @@ pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
         Some(&env),
         &[],
         &scratch.0,
-        std::env::var_os(ENV).as_deref() == Some("kvm".as_ref()),
+        mode.as_deref() == Some("kvm".as_ref()),
     )
 }
 
@@ -333,6 +344,7 @@ mod tests {
         assert!(enabled(Some("1".as_ref())).unwrap());
         assert!(enabled(Some("private".as_ref())).unwrap());
         assert!(enabled(Some("mail".as_ref())).unwrap());
+        assert!(enabled(Some("https".as_ref())).unwrap());
         assert!(enabled(Some("shell".as_ref())).unwrap());
         assert!(enabled(Some("kvm".as_ref())).unwrap());
         for value in ["", "0", "true", "yes"] {
@@ -376,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn mail_keeps_only_its_executable_helpers_in_a_separate_target() {
+    fn services_keep_only_their_own_executables_in_a_separate_target() {
         let target = crate::test_temp::TempDir::new_in(Path::new("/tmp"), "mail-helpers").unwrap();
         let profile = target.path();
         let deps = profile.join("deps");
@@ -385,20 +397,37 @@ mod tests {
         let peer = deps.join("crypto");
         let cli = profile.join("td-mta");
         let https = profile.join("td-https");
-        for path in [&peer, &cli, &https] {
+        let make = |path: &Path| {
             fs::write(path, b"").unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let helpers = mail_helpers(&program, peer.clone()).unwrap();
-        let binds = bindings(Path::new("/"), &helpers, Path::new("/tmp/private"), false).unwrap();
-        for path in [&peer, &cli, &https] {
-            assert!(binds.iter().any(|b| Path::new(&b.src) == path));
-        }
-        assert!(!binds.iter().any(|b| Path::new(&b.src) == profile));
-        assert!(mail_helpers(&program, cli.clone()).is_err());
+        };
+        let retained = |service| {
+            let helpers = service_helpers(&program, service).unwrap();
+            let binds = bindings(
+                Path::new("/"),
+                helpers.iter().flatten(),
+                Path::new("/tmp/private"),
+                false,
+            )
+            .unwrap();
+            assert!(!binds.iter().any(|b| Path::new(&b.src) == profile));
+            binds
+        };
+        make(&https);
+        let gateway = retained(Service::Https);
+        assert!(gateway.iter().any(|b| Path::new(&b.src) == https));
         fs::remove_file(&https).unwrap();
+        make(&peer);
+        make(&cli);
+        let mail = retained(Service::Mail(peer.clone()));
+        for path in [&peer, &cli] {
+            assert!(mail.iter().any(|b| Path::new(&b.src) == path));
+        }
+        assert!(service_helpers(&program, Service::Mail(cli.clone())).is_err());
         symlink(&cli, &https).unwrap();
-        assert!(mail_helpers(&program, peer).is_err());
+        assert!(service_helpers(&program, Service::Https).is_err());
+        fs::set_permissions(&peer, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(service_helpers(&program, Service::Mail(peer)).is_err());
     }
 
     #[test]
