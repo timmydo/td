@@ -2668,7 +2668,8 @@ received rights and selection ownership to these transport primitives.
 `Incoming::begin` captures Paste intent and creates a private UnixStream
 pair. It returns the producer endpoint as an owned File; the caller must
 drop its local copy after handing it off so EOF can arrive. The receiver
-uses std nonblocking mode, a reusable 16 KiB read buffer and Paste's 1 MiB
+uses std nonblocking mode, the toolkit's streaming `TextReader` over the
+shared `td-widgets` read loop, a reusable 16 KiB buffer and Paste's 1 MiB
 raw-byte budget. A step makes at most four read attempts, counting EINTR,
 and checks the visible active tab/revision/selection before reading. This
 early guard is advisory: an editor replacement with identical visible

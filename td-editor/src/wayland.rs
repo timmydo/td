@@ -4937,6 +4937,10 @@ impl Window {
                 match crate::transfer::Incoming::begin(self.ui.editor(), tab, revision, self.clock)
                 {
                     Ok(pair) => pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                        self.notify_limit("Paste refused: limit");
+                        return Ok(());
+                    }
                     Err(e) => {
                         self.notify(format!("Paste refused: {e}"));
                         return Ok(());

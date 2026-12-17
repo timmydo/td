@@ -11,7 +11,7 @@
 //! the editor's `Paste` as the bytes arrive.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use td_ui::editor_clipboard::Paste;
@@ -19,8 +19,8 @@ use td_ui::editor_model::{Editor, Selection, TabId};
 
 pub use td_ui::clipboard::Outgoing;
 
+#[cfg(test)]
 const CHUNK: usize = 16 * 1024;
-const DEADLINE_MS: u64 = 5000;
 
 /// A bounded private socket receiver. Dropping it cancels without editing.
 pub struct Incoming {
@@ -29,31 +29,20 @@ pub struct Incoming {
     tab: TabId,
     revision: u64,
     selection: Selection,
-    deadline: u64,
-    clock: u64,
-    read: Box<[u8]>,
-    state: TransferState,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum TransferState {
-    Pending,
-    Complete,
-    Failed,
+    reader: td_ui::clipboard::TextReader,
 }
 
 impl Incoming {
     /// Whether a pending transfer must time out without reading any more bytes.
     pub fn expired(&self, now: u64) -> bool {
-        self.state == TransferState::Pending && now >= self.deadline
+        self.reader.expired(now)
     }
 
     /// Return a receiver and its peer endpoint, to pass to a text producer.
     /// Drop the local peer after handing it off so successful EOF is observable.
     pub fn begin(editor: &Editor, tab: TabId, revision: u64, now: u64) -> io::Result<(Self, File)> {
-        let deadline = now
-            .checked_add(DEADLINE_MS)
-            .ok_or_else(|| io::Error::other("clipboard clock exhausted"))?;
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let reader = td_ui::clipboard::TextReader::begin_in(&admission, now)?;
         let paste = Paste::begin(editor, tab, revision).map_err(io::Error::other)?;
         let selection = editor.document(tab).map_err(io::Error::other)?.selection();
         let (stream, peer) = UnixStream::pair()?;
@@ -66,10 +55,7 @@ impl Incoming {
                 tab,
                 revision,
                 selection,
-                deadline,
-                clock: now,
-                read: vec![0; CHUNK].into_boxed_slice(),
-                state: TransferState::Pending,
+                reader,
             },
             file,
         ))
@@ -78,65 +64,29 @@ impl Incoming {
     /// Return true only after EOF. A failure is permanent; no prefix is admitted.
     /// The controller rechecks editor identity and intent when consuming Paste.
     pub fn step(&mut self, editor: &Editor, now: u64) -> io::Result<bool> {
-        match self.state {
-            TransferState::Complete => return Ok(true),
-            TransferState::Failed => return Err(io::Error::other("clipboard read already failed")),
-            TransferState::Pending => {}
-        }
-        match self.read(editor, now) {
-            Ok(done) => {
-                if done {
-                    self.state = TransferState::Complete;
+        self.reader.step(
+            now,
+            &mut self.stream,
+            || {
+                if editor.active() != Some(self.tab)
+                    || !editor.document(self.tab).is_ok_and(|doc| {
+                        doc.revision() == self.revision && doc.selection() == self.selection
+                    })
+                {
+                    return Err(io::Error::other(
+                        "paste cancelled: document or selection changed",
+                    ));
                 }
-                Ok(done)
-            }
-            Err(e) => {
-                self.state = TransferState::Failed;
-                Err(e)
-            }
-        }
-    }
 
-    fn read(&mut self, editor: &Editor, now: u64) -> io::Result<bool> {
-        if now < self.clock {
-            return Err(io::Error::other("clipboard clock moved backwards"));
-        }
-        self.clock = now;
-        if now >= self.deadline {
-            return Err(io::Error::other("clipboard read deadline"));
-        }
-        if editor.active() != Some(self.tab)
-            || !editor.document(self.tab).is_ok_and(|doc| {
-                doc.revision() == self.revision && doc.selection() == self.selection
-            })
-        {
-            return Err(io::Error::other(
-                "paste cancelled: document or selection changed",
-            ));
-        }
-        // Four bounded reads per turn, including Interrupted: peers cannot
-        // starve protocol events by continuously refilling the endpoint.
-        for _ in 0..4 {
-            match self.stream.read(&mut self.read) {
-                Ok(0) => return Ok(true),
-                Ok(count) => {
-                    let bytes = self
-                        .read
-                        .get(..count)
-                        .ok_or_else(|| io::Error::other("clipboard read length"))?;
-                    self.paste.push(bytes).map_err(io::Error::other)?;
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(false)
+                Ok(())
+            },
+            |bytes| self.paste.push(bytes).map_err(io::Error::other),
+        )
     }
 
     /// Consume a successfully completed transfer; this does not edit by itself.
     pub fn finish(self) -> io::Result<Paste> {
-        if self.state != TransferState::Complete {
+        if !self.reader.complete() {
             return Err(io::Error::other("clipboard transfer has no successful EOF"));
         }
         Ok(self.paste)

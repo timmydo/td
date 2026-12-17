@@ -180,13 +180,67 @@ impl Sender {
     }
 }
 
+/// Streaming and buffered consumers share the same clock and work bound.
+/// A failed callback permanently closes admission, including after a prefix.
+pub struct ReadPump {
+    clock: Clock,
+    scratch: Vec<u8>,
+}
+
+impl ReadPump {
+    pub fn text_in(admission: &dyn Reservations, now: u64) -> Result<Self, BeginError> {
+        Self::new(admission, now, CHUNK)
+    }
+    fn new(admission: &dyn Reservations, now: u64, chunk: usize) -> Result<Self, BeginError> {
+        Ok(Self {
+            clock: Clock::new(now)?,
+            scratch: td_alloc::filled_vec(admission, chunk, 0).map_err(|_| BeginError::Storage)?,
+        })
+    }
+    pub fn expired(&self, now: u64) -> bool {
+        self.clock.expired(now)
+    }
+    pub fn complete(&self) -> bool {
+        self.clock.state == State::Complete
+    }
+    pub fn step<E>(
+        &mut self,
+        now: u64,
+        check: impl FnOnce() -> Result<(), E>,
+        mut read: impl FnMut(&mut [u8]) -> Attempt<E>,
+        mut push: impl FnMut(&[u8]) -> Result<(), Error<E>>,
+    ) -> Result<bool, Error<E>> {
+        let result = (|| {
+            if self.clock.done(now)? {
+                return Ok(true);
+            }
+            check().map_err(Error::Io)?;
+            for _ in 0..4 {
+                match read(&mut self.scratch) {
+                    Attempt::Count(0) => return Ok(true),
+                    Attempt::Count(n) => push(self.scratch.get(..n).ok_or(Error::Length)?)?,
+                    Attempt::Interrupted => continue,
+                    Attempt::Blocked => break,
+                    Attempt::Failed(error) => return Err(Error::Io(error)),
+                }
+            }
+            Ok(false)
+        })();
+        self.clock.state = match result {
+            Ok(true) => State::Complete,
+            Ok(false) => State::Pending,
+            Err(_) => State::Failed,
+        };
+        result
+    }
+}
+
 /// Collect bytes until successful EOF. A failed transfer releases its
 /// accumulated bytes and cannot be resumed.
 pub struct Receiver {
-    clock: Clock,
+    pump: ReadPump,
     bytes: Vec<u8>,
     limit: usize,
-    scratch: Vec<u8>,
 }
 
 impl Receiver {
@@ -214,15 +268,14 @@ impl Receiver {
         chunk: usize,
     ) -> Result<Self, BeginError> {
         Ok(Self {
-            clock: Clock::new(now)?,
+            pump: ReadPump::new(admission, now, chunk)?,
             bytes: Vec::new(),
             limit,
-            scratch: td_alloc::filled_vec(admission, chunk, 0).map_err(|_| BeginError::Storage)?,
         })
     }
 
     pub fn expired(&self, now: u64) -> bool {
-        self.clock.expired(now)
+        self.pump.expired(now)
     }
 
     /// Interrupted reads count against the four attempts in one turn.
@@ -232,57 +285,36 @@ impl Receiver {
         now: u64,
         read: impl FnMut(&mut [u8]) -> Attempt<E>,
     ) -> Result<bool, Error<E>> {
-        let result = self.read(admission, now, read);
-        match result {
-            Ok(true) => self.clock.state = State::Complete,
-            Ok(false) => {}
-            Err(_) => {
-                self.clock.state = State::Failed;
-                self.bytes = Vec::new();
-            }
+        let limit = self.limit;
+        let buffer = &mut self.bytes;
+        let result = self.pump.step(
+            now,
+            || Ok(()),
+            read,
+            |bytes| {
+                let needed = buffer.len().saturating_add(bytes.len());
+                if needed > limit {
+                    return Err(Error::Limit);
+                }
+                if needed > buffer.capacity() {
+                    let want = needed.max(buffer.capacity().saturating_mul(2)).min(limit);
+                    let growth = want - buffer.len();
+                    td_alloc::reserve_vec_exact(admission, buffer, growth)
+                        .map_err(|_| Error::Storage)?;
+                }
+                td_alloc::extend_from_slice_in(admission, buffer, bytes)
+                    .map_err(|_| Error::Storage)?;
+                Ok(())
+            },
+        );
+        if result.is_err() {
+            self.bytes = Vec::new();
         }
         result
     }
 
-    fn read<E>(
-        &mut self,
-        admission: &dyn Reservations,
-        now: u64,
-        mut read: impl FnMut(&mut [u8]) -> Attempt<E>,
-    ) -> Result<bool, Error<E>> {
-        if self.clock.done(now)? {
-            return Ok(true);
-        }
-        for _ in 0..4 {
-            match read(&mut self.scratch) {
-                Attempt::Count(0) => return Ok(true),
-                Attempt::Count(count) => {
-                    let bytes = self.scratch.get(..count).ok_or(Error::Length)?;
-                    let needed = self.bytes.len().saturating_add(count);
-                    if needed > self.limit {
-                        return Err(Error::Limit);
-                    }
-                    if needed > self.bytes.capacity() {
-                        let want = needed
-                            .max(self.bytes.capacity().saturating_mul(2))
-                            .min(self.limit);
-                        let growth = want - self.bytes.len();
-                        td_alloc::reserve_vec_exact(admission, &mut self.bytes, growth)
-                            .map_err(|_| Error::Storage)?;
-                    }
-                    td_alloc::extend_from_slice_in(admission, &mut self.bytes, bytes)
-                        .map_err(|_| Error::Storage)?;
-                }
-                Attempt::Interrupted => continue,
-                Attempt::Blocked => break,
-                Attempt::Failed(error) => return Err(Error::Io(error)),
-            }
-        }
-        Ok(false)
-    }
-
     pub fn finish(self) -> Option<Vec<u8>> {
-        (self.clock.state == State::Complete).then_some(self.bytes)
+        self.pump.complete().then_some(self.bytes)
     }
 }
 
@@ -291,6 +323,34 @@ impl Receiver {
 mod tests {
     use super::*;
     use td_alloc::Alloc;
+
+    #[test]
+    fn streaming_refusal_prevents_a_later_read_or_completion() {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        assert!(matches!(
+            ReadPump::text_in(&td_alloc::Alloc::new(0), 0),
+            Err(BeginError::Storage)
+        ));
+        let mut pump = ReadPump::text_in(&admission, 0).unwrap();
+        assert_eq!(
+            pump.step(0, || Ok(()), |_| Attempt::Count(1), |_| Err(Error::Io(7))),
+            Err(Error::Io(7))
+        );
+        let mut called = false;
+        assert_eq!(
+            pump.step(
+                1,
+                || {
+                    called = true;
+                    Ok::<_, u8>(())
+                },
+                |_| Attempt::Count(0),
+                |_| Ok(())
+            ),
+            Err(Error::Failed)
+        );
+        assert!(!called && !pump.complete());
+    }
 
     #[test]
     fn interrupted_writes_count_and_partial_utf8_resumes_at_the_exact_offset() {

@@ -238,6 +238,50 @@ impl std::fmt::Display for PasteError {
     }
 }
 
+fn read_error(error: Error<io::Error>) -> PasteError {
+    match error {
+        Error::Failed => PasteError::Reason("clipboard read already failed"),
+        Error::Backwards => PasteError::Reason("clipboard clock moved backwards"),
+        Error::Deadline => PasteError::Reason("clipboard read deadline"),
+        Error::Length => PasteError::Reason("clipboard read length"),
+        Error::Limit => PasteError::Reason("clipboard paste byte budget"),
+        Error::Storage => PasteError::Io(io::ErrorKind::OutOfMemory.into()),
+        Error::Io(error) => PasteError::Io(error),
+    }
+}
+
+/// Text transfers whose consumer admits each prefix as it arrives.
+pub struct TextReader(td_widgets::transfer::ReadPump);
+impl TextReader {
+    pub fn begin_in(admission: &dyn td_alloc::Reservations, now: u64) -> io::Result<Self> {
+        td_widgets::transfer::ReadPump::text_in(admission, now)
+            .map(Self)
+            .map_err(|e| PasteError::from(e).into_io())
+    }
+    pub fn expired(&self, now: u64) -> bool {
+        self.0.expired(now)
+    }
+    pub fn complete(&self) -> bool {
+        self.0.complete()
+    }
+    pub fn step(
+        &mut self,
+        now: u64,
+        stream: &mut impl Read,
+        check: impl FnOnce() -> io::Result<()>,
+        mut push: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        self.0
+            .step(
+                now,
+                check,
+                |bytes| attempt(stream.read(bytes)),
+                |bytes| push(bytes).map_err(Error::Io),
+            )
+            .map_err(|e| read_error(e).into_io())
+    }
+}
+
 impl Incoming {
     /// Whether a pending transfer must time out without reading more.
     pub fn expired(&self, now: u64) -> bool {
@@ -295,15 +339,7 @@ impl Incoming {
     ) -> Result<bool, PasteError> {
         self.receiver
             .step_in(storage, now, |bytes| attempt(self.stream.read(bytes)))
-            .map_err(|error| match error {
-                Error::Failed => PasteError::Reason("clipboard read already failed"),
-                Error::Backwards => PasteError::Reason("clipboard clock moved backwards"),
-                Error::Deadline => PasteError::Reason("clipboard read deadline"),
-                Error::Length => PasteError::Reason("clipboard read length"),
-                Error::Limit => PasteError::Reason("clipboard paste byte budget"),
-                Error::Storage => PasteError::Io(io::ErrorKind::OutOfMemory.into()),
-                Error::Io(error) => PasteError::Io(error),
-            })
+            .map_err(read_error)
     }
 
     /// The text, whole, of a transfer that reached EOF; not UTF-8 is a

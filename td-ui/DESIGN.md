@@ -3176,7 +3176,11 @@ the receive named, kept with the transfer, under the same rules.
 The no_std `td_widgets::clipboard::Paste` checks authority, occupancy
 and availability before opening an endpoint. It retains the image MIME
 with that endpoint until completion and drops both on failure or
-cancellation. The no_std `td-widgets::transfer::Receiver` admits its scratch and payload
+cancellation. The no_std `td-widgets::transfer::ReadPump` owns the clock,
+read budget and terminal states for both buffered transfers and
+`clipboard::TextReader`. The latter checks the consumer's intent on
+each pending turn and forwards chunks directly to its admission callback.
+The no_std `td-widgets::transfer::Receiver` admits its scratch and payload
 through caller reservations. The no_std session steps a host `Reader`
 and delivers a complete payload without a press serial. The toolkit
 supplies the socket, clock values and unlimited attempts. A failed reservation discards the
