@@ -3015,3 +3015,47 @@ fn a_frame_in_another_face_is_drawn_whole() {
         }
     }
 }
+
+#[test]
+fn shared_ramp_matches_the_scalar_blend_for_every_coverage() {
+    for (paper, ink) in [
+        (DEFAULT_BACKGROUND, DEFAULT_FOREGROUND),
+        ([250; 3], [25, 39, 53]),
+        ([255, 0, 1], [0, 255, 247]),
+    ] {
+        for x in [0, 255] {
+            let table = raster::GlyphRamp::new(
+                u32::from_le_bytes(packed(paper)),
+                u32::from_le_bytes(packed(ink)),
+                x,
+            );
+            for alpha in 0..=255 {
+                let mut expected = packed(mix(paper, ink, alpha));
+                expected[3] = x;
+                assert_eq!(table.pixel(alpha), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn coverage_span_matches_per_column_clipping() {
+    let line = [0, 11, 128, 255, 121, 1];
+    let paper = [0; 4];
+    for distance in [0, 1, 3, 6, 8, usize::MAX] {
+        for offset in [Offset::Before(distance), Offset::Inside(distance)] {
+            for n in 0..=8 {
+                let mut cell = [[42; 4]; 8];
+                offset.cover(&mut cell[..n], &line, paper, |a| [a; 4]);
+                for (column, pixel) in cell.into_iter().enumerate() {
+                    let source = match offset {
+                        Offset::Before(x) => column.checked_add(x),
+                        Offset::Inside(x) => column.checked_sub(x),
+                    };
+                    let value = source.and_then(|i| line.get(i)).copied().unwrap_or(0);
+                    assert_eq!(pixel, if column < n { [value; 4] } else { [42; 4] });
+                }
+            }
+        }
+    }
+}

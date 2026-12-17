@@ -20,7 +20,7 @@ pub const BYTES_PER_PIXEL: usize = 4;
 /// are a table: 16..232 is xterm's 6x6x6 cube and 232..256 its grey ramp,
 /// which foot keeps too, both computed from the arithmetic that defines
 /// them so the entries cannot drift from it.
-const BASE: [[u8; 3]; 16] = [
+const BASE: &[[u8; 3]] = &[
     [0x24, 0x24, 0x24],
     [0xf6, 0x2b, 0x5a],
     [0x47, 0xb4, 0x13],
@@ -1082,7 +1082,7 @@ fn fill_margin(pixels: &mut [u8], stride: usize, (width, height): (usize, usize)
 }
 
 /// XRGB8888 is little-endian in memory: blue, green, red, unused.
-fn packed([red, green, blue]: [u8; 3]) -> [u8; BYTES_PER_PIXEL] {
+const fn packed([red, green, blue]: [u8; 3]) -> [u8; BYTES_PER_PIXEL] {
     [blue, green, red, 0]
 }
 
@@ -1141,6 +1141,13 @@ fn paint_cell(
     if let Some(face) = outline {
         let slot = face.glyph(face.style(attributes.bold, attributes.italic), cell.scalar);
         if slot != Slot::Missing {
+            static DEFAULT_RAMP: raster::GlyphRamp = raster::GlyphRamp::new(
+                u32::from_le_bytes(packed(DEFAULT_BACKGROUND)),
+                u32::from_le_bytes(packed(DEFAULT_FOREGROUND)),
+                0,
+            );
+            let plain =
+                ink.foreground == DEFAULT_FOREGROUND && ink.background == DEFAULT_BACKGROUND;
             let glyph = match slot {
                 Slot::Placed(entry) => Some(Coverage::new(face, entry)),
                 _ => None,
@@ -1154,17 +1161,14 @@ fn paint_cell(
                 };
                 match glyph.as_ref().and_then(|glyph| glyph.row(face, row)) {
                     Some((offset, coverage)) => {
-                        for (column, pixel) in pixels.iter_mut().enumerate() {
-                            let alpha = offset
-                                .entry_column(column)
-                                .and_then(|at| coverage.get(at))
-                                .copied()
-                                .unwrap_or(0);
-                            *pixel = match alpha {
+                        if plain {
+                            offset.cover(pixels, coverage, background, |a| DEFAULT_RAMP.pixel(a));
+                        } else {
+                            offset.cover(pixels, coverage, background, |alpha| match alpha {
                                 0 => background,
                                 u8::MAX => foreground,
                                 _ => packed(mix(ink.background, ink.foreground, alpha)),
-                            };
+                            });
                         }
                     }
                     None => pixels.fill(background),
@@ -1244,11 +1248,24 @@ enum Offset {
 }
 
 impl Offset {
-    /// The entry column under the cell's `column`, none left of the entry.
-    fn entry_column(self, column: usize) -> Option<usize> {
-        match self {
-            Offset::Before(before) => column.checked_add(before),
-            Offset::Inside(inside) => column.checked_sub(inside),
+    /// Clip once per row, including a negative left bearing and a short atlas row.
+    fn cover(
+        self,
+        pixels: &mut [[u8; 4]],
+        coverage: &[u8],
+        background: [u8; 4],
+        color: impl Fn(u8) -> [u8; 4],
+    ) {
+        let (x, line) = match self {
+            Offset::Inside(x) => (x, coverage),
+            Offset::Before(x) => (0, coverage.get(x..).unwrap_or_default()),
+        };
+        let (left, right) = pixels.split_at_mut(x.min(pixels.len()));
+        left.fill(background);
+        let (ink, tail) = right.split_at_mut(line.len().min(right.len()));
+        tail.fill(background);
+        for (pixel, &alpha) in ink.iter_mut().zip(line) {
+            *pixel = color(alpha);
         }
     }
 }

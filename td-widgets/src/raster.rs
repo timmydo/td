@@ -128,6 +128,8 @@ pub fn cell_font(font: &Font) -> Result<td_font::cell::CellFont<'_, Vec<u32>>, E
 
 pub struct Raster<'pixels, 'font> {
     buffer: XrgbBuffer<'pixels>,
+    // Keep one pair per raster so alternating styles cannot churn the table.
+    ramp: Option<(u32, u32, GlyphRamp)>,
     font: td_font::cell::CellFont<'font, Vec<u32>>,
     face: Option<&'font mut Face>,
     /// The prose faces at this raster's scale, when it was given them.
@@ -149,6 +151,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
         let font = cell_font(font)?;
         Ok(Self {
             buffer: XrgbBuffer::new(pixels, surface, stride)?,
+            ramp: None,
             font,
             face: None,
             prose: None,
@@ -312,6 +315,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
                 );
                 blend(
                     &mut self.buffer,
+                    &mut self.ramp,
                     face.atlas().page(),
                     entry,
                     origin,
@@ -356,7 +360,15 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
             match prose.glyph(face, pixels, style.font_style, scalar) {
                 Some((Slot::Placed(entry), atlas)) => {
                     let page = atlas.page();
-                    return blend(&mut self.buffer, page, entry, origin, clip, style);
+                    return blend(
+                        &mut self.buffer,
+                        &mut self.ramp,
+                        page,
+                        entry,
+                        origin,
+                        clip,
+                        style,
+                    );
                 }
                 Some((Slot::Blank, _)) => return,
                 Some((Slot::Missing, _)) | None => {}
@@ -406,6 +418,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
 /// ink by the coverage, never a read of the buffer.
 fn blend(
     buffer: &mut XrgbBuffer<'_>,
+    cache: &mut Option<(u32, u32, GlyphRamp)>,
     page: &[u8],
     entry: Entry,
     (x, y): (i64, i64),
@@ -421,6 +434,14 @@ fn blend(
     let Some(area) = rect.intersection(clip) else {
         return;
     };
+    let (paper, ink, table) = cache.get_or_insert_with(|| {
+        (
+            style.background,
+            style.ink,
+            GlyphRamp::new(style.background, style.ink, 0xff),
+        )
+    });
+    let ramp = (*paper == style.background && *ink == style.ink).then_some(table);
     // The clip lies inside the surface, so the area's coordinates are
     // non-negative and its offsets into the glyph are within the entry.
     for py in area.y..area.y + i64::from(area.height) {
@@ -433,22 +454,48 @@ fn blend(
             if alpha == 0 {
                 continue;
             }
-            let color = mix(style.background, style.ink, alpha) | 0xff000000;
+            let color = match &ramp {
+                Some(table) => table.pixel(alpha),
+                None => (mix(style.background, style.ink, alpha) | 0xff000000).to_le_bytes(),
+            };
             if let Some(pixel) = line.get_mut(px as usize) {
-                pixel.copy_from_slice(&color.to_le_bytes());
+                *pixel = color;
             }
         }
     }
 }
 
+/// Coverage is one byte. The terminal and the toolkit use different X bytes.
+pub(crate) struct GlyphRamp([[u8; 4]; 256]);
+
+impl GlyphRamp {
+    pub(crate) const fn new(from: u32, to: u32, x: u8) -> Self {
+        let mut pixels = [[0; 4]; 256];
+        let mut rest = pixels.as_mut_slice();
+        let mut alpha = 0;
+        while let Some((pixel, tail)) = rest.split_first_mut() {
+            *pixel = (mix(from, to, alpha) | ((x as u32) << 24)).to_le_bytes();
+            rest = tail;
+            alpha = alpha.saturating_add(1);
+        }
+        Self(pixels)
+    }
+
+    pub(crate) fn pixel(&self, alpha: u8) -> [u8; 4] {
+        self.0.get(usize::from(alpha)).copied().unwrap_or_default()
+    }
+}
+
 /// `from` moved toward `to` by `alpha` of 255, per channel, rounded.
-fn mix(from: u32, to: u32, alpha: u8) -> u32 {
-    let alpha = u32::from(alpha);
+const fn mix(from: u32, to: u32, alpha: u8) -> u32 {
+    let alpha = alpha as u32;
     let mut color = 0;
-    for shift in [0, 8, 16] {
+    let mut shift = 0;
+    while shift < 24 {
         let from = (from >> shift) & 255;
         let to = (to >> shift) & 255;
         color |= ((from * (255 - alpha) + to * alpha + 127) / 255) << shift;
+        shift += 8;
     }
     color
 }
