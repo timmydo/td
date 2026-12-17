@@ -13,6 +13,9 @@ use std::{
     thread,
 };
 
+#[path = "forge_link.rs"]
+mod link;
+
 fn git(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir)
@@ -132,9 +135,16 @@ impl Drop for Stop<'_> {
     }
 }
 
-fn batch(dir: &Path, host: &Host, tip: &str, clients: usize, clone: bool) -> Duration {
+fn batch(
+    dir: &Path,
+    host: &Host,
+    tip: &str,
+    clients: usize,
+    clone: bool,
+    via: Option<u16>,
+) -> Duration {
     let tmp = td_fs::TempDir::new_in(dir, "batch").unwrap();
-    let url = format!("https://localhost:{}/", host.tls.port());
+    let url = format!("https://localhost:{}/", via.unwrap_or(host.tls.port()));
     let readers: Vec<_> = (0..clients).map(|n| tmp.join(n.to_string())).collect();
     let mut commands = Vec::new();
     for reader in &readers {
@@ -235,7 +245,42 @@ pub(super) fn extend(dir: &Path, git: impl Fn(&[&str]) -> String) {
     println!("added_mib={size}");
 }
 
-pub(super) fn compare(dir: &Path, public: &Host, tip: &str) {
+struct Endpoint {
+    host: Host,
+    relay: Option<(TcpListener, Duration)>,
+    _service: Service,
+}
+
+impl Endpoint {
+    fn start(host: &Host, socket: &Path, delay: Option<Duration>) -> Self {
+        let mut host = host.clone();
+        let relay = delay.map(|rtt| {
+            // Preserve the exact authority in the encrypted Host header.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            host.tls = SocketAddr::from(([127, 0, 0, 2], listener.local_addr().unwrap().port()));
+            (listener, rtt)
+        });
+        let service = host.gateway(socket);
+        Self {
+            host,
+            relay,
+            _service: service,
+        }
+    }
+
+    fn measure(&self, dir: &Path, tip: &str, clients: usize, clone: bool) -> Duration {
+        let run = |port| batch(dir, &self.host, tip, clients, clone, port);
+        if let Some((listener, rtt)) = &self.relay {
+            let (time, traffic) = link::via(listener, self.host.tls, *rtt, |port| run(Some(port)));
+            traffic.report(time);
+            time
+        } else {
+            run(None)
+        }
+    }
+}
+
+pub(super) fn compare(dir: &Path, public: &Host, site: &Path, tip: &str) {
     let clients = count("TD_FORGE_BENCH_CLIENTS", 2, 2);
     let rounds = count("TD_FORGE_BENCH_ROUNDS", 3, 31);
     assert_eq!(rounds % 2, 1);
@@ -260,25 +305,40 @@ pub(super) fn compare(dir: &Path, public: &Host, tip: &str) {
             }
         });
         let _stop = Stop(&path, &stop);
-        let _gateway = retail.gateway(&path);
-        for (op, clone) in [("clone", true), ("fetch", false)] {
-            let mut samples = [Vec::new(), Vec::new()];
-            for i in 0..rounds {
-                for n in [i % 2, 1 - i % 2] {
-                    let host = [&retail, public][n];
-                    let ms = batch(dir, host, tip, clients, clone).as_secs_f64() * 1000.;
-                    println!("{op} {} batch_ms={ms:.3}", ["git", "forge"][n]);
-                    samples[n].push(ms);
+        let rtts = std::env::var("TD_FORGE_BENCH_RTT_MS").ok();
+        for (index, raw) in rtts.as_deref().unwrap_or("direct").split(',').enumerate() {
+            assert!(index < 4);
+            let rtt = if raw == "direct" {
+                None
+            } else {
+                let ms: u64 = raw.parse().unwrap();
+                assert!(ms <= 500);
+                Some(Duration::from_millis(ms))
+            };
+            let endpoints = [
+                Endpoint::start(&retail, &path, rtt),
+                Endpoint::start(public, site, rtt),
+            ];
+            println!("rtt_ms={raw}");
+            for (op, clone) in [("clone", true), ("fetch", false)] {
+                let mut samples = [Vec::new(), Vec::new()];
+                for i in 0..rounds {
+                    for n in [i % 2, 1 - i % 2] {
+                        let ms =
+                            endpoints[n].measure(dir, tip, clients, clone).as_secs_f64() * 1000.;
+                        println!("{op} {} rtt_ms={raw} batch_ms={ms:.3}", ["git", "forge"][n]);
+                        samples[n].push(ms);
+                    }
                 }
+                let [git, forge] = samples.map(|mut values| {
+                    values.sort_by(f64::total_cmp);
+                    values[rounds / 2]
+                });
+                println!(
+                    "{op} rtt_ms={raw} median_batch_ms git={git:.3} forge={forge:.3} forge/git={:.2}x",
+                    forge / git
+                );
             }
-            let [git, forge] = samples.map(|mut values| {
-                values.sort_by(f64::total_cmp);
-                values[rounds / 2]
-            });
-            println!(
-                "{op} median_batch_ms git={git:.3} forge={forge:.3} forge/git={:.2}x",
-                forge / git
-            );
         }
     });
 }

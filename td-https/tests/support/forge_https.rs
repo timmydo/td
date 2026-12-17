@@ -58,6 +58,7 @@ fn run(cmd: &mut Command) -> String {
     String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
 }
 
+#[derive(Clone)]
 struct Host {
     origin: &'static str,
     http: SocketAddr,
@@ -527,10 +528,10 @@ fn exercise(format: &str, source: Option<&str>) {
         git(&["-C", "buyer", "fsck", "--strict"]);
         prior = result.to_owned();
     }
-    if source.is_some() {
-        speed::compare(dir, &public, &prior);
-    }
     drop(gateway);
+    if source.is_some() {
+        speed::compare(dir, &public, &site, &prior);
+    }
     f(&["revoke-review", "private"]);
     review.page("/", auth, "", 401);
 }

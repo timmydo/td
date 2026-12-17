@@ -2855,6 +2855,7 @@ TD_TEST_DB_SERVER="$PWD/td-db-server/target/release/td-db-server" \
 TD_TEST_FORGE_SCHEMA="$PWD/td-forge/forge.tdb" \
 TD_TEST_TRUSTED_ROOT=private TD_FORGE_BENCH_REPO="$PWD" \
 TD_FORGE_BENCH_CLIENTS=2 TD_FORGE_BENCH_ROUNDS=3 \
+TD_FORGE_BENCH_RTT_MS=0,60 \
     cargo test --release --locked --offline --manifest-path td-https/Cargo.toml \
     --test acme_protocol -- --ignored compare_https --nocapture
 ```
@@ -2883,8 +2884,24 @@ Create independent fetch destinations from the first landing and
 verify absence of the new tip before timing. Check each resulting
 main, symbolic HEAD and object connectivity afterwards. Report wall
 time and the ratio of median batch times including process startup,
-TLS and client indexing. This measures throughput on one host, with
-shared caches and no Internet latency.
+TLS and client indexing. These are local measurements with shared
+caches.
+
+Omit `TD_FORGE_BENCH_RTT_MS` for direct loopback. Supply up to four
+comma-separated profiles, each `direct` or a round trip in milliseconds
+from 0 through 500. Numeric profiles send encrypted traffic through
+the same test relay for both gateways. Use zero as a control for the
+relay overhead. The relay delays each direction by half the selected
+interval and pipelines reads with at most 16 MiB queued per direction.
+TLS still verifies the localhost certificate. Each batch reports the
+connection count, TLS bytes sent and received and aggregate received
+MiB per second over the timed command interval.
+
+The relay models propagation after TCP connection establishment.
+It does not simulate congestion control across a WAN, packet loss,
+bandwidth shaping or DNS. Backpressure, competing builds and client
+indexing affect the observed rate. Check a range of inputs and delays
+before attributing a difference to the server.
 
 ## Qualification
 
