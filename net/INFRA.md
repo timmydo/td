@@ -57,3 +57,14 @@ Only a Compute GET returning HTTP 404 with error code 404 and one
 
 On failure the applet exits nonzero with a fixed diagnostic on stderr.
 Discard stdout on failure. Reinspect state before retrying a mutation.
+
+## Certificate checks
+
+`td-net infra certificate HOST DAYS` is a separate credential-free
+operation. It accepts a DNS name and a warning horizon of 1 to 365
+days. It opens TLS on port 443, checks the server identity now and
+revalidates the presented chain at that horizon against the same roots.
+It writes a JSON receipt on success, including `valid:false` for a chain
+that fails future verification. It sends no HTTP request. Only check
+operator-selected hosts. This is an outbound connection to the named
+destination, outside the provider endpoint list above.

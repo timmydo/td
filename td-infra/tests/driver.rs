@@ -4,6 +4,19 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 
 fn helper(args: &[String]) -> ExitCode {
+    if let [op, host, days] = args {
+        assert_eq!(op, "certificate");
+        assert_eq!(std::env::vars_os().count(), 0);
+        assert!(matches!(
+            host.as_str(),
+            "code.tdlinux.org" | "review.tdlinux.org"
+        ));
+        let public = host.starts_with("code.");
+        let valid = public || days != "8";
+        let reported = if public && days == "9" { "other" } else { host };
+        println!(r#"{{"host":"{reported}","days":{days},"valid":{valid}}}"#);
+        return ExitCode::SUCCESS;
+    }
     let [provider, token, method, url, file] = args else {
         panic!("unexpected helper args")
     };
@@ -29,6 +42,29 @@ fn main() -> ExitCode {
     if let [cmd, rest @ ..] = args.as_slice() {
         if cmd == "infra" {
             return helper(rest);
+        }
+    }
+    for days in ["7", "8", "9", "0", "07", "366"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_td-infra"))
+            .args([
+                "certificates",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/forge.example.json"),
+                "--apply",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .arg(days)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), days == "7");
+        let text = std::str::from_utf8(&out.stdout).unwrap();
+        match days {
+            "7" => assert!(text.contains("\"healthy\":true")),
+            "8" => assert!(text.contains("\"valid\":false")),
+            "9" => {
+                assert!(text.contains(r#""public":{"host":"code.tdlinux.org","valid":null}"#));
+                assert!(text.contains(r#""review":{"host":"review.tdlinux.org","valid":true}"#));
+            }
+            _ => assert!(text.is_empty()),
         }
     }
     let dir = td_fs::TempDir::new("infra-driver").unwrap();

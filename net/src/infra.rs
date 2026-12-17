@@ -467,7 +467,46 @@ impl<'a> Call<'a> {
     }
 }
 
+fn check_certificate(host: &str, days: &str) -> Result<()> {
+    if host.len() > 243
+        || !host.contains('.')
+        || !host.split('.').all(label)
+        || !name(host.rsplit('.').next().ok_or(REFUSED)?)
+    {
+        return Err(REFUSED);
+    }
+    let days = days
+        .parse::<u16>()
+        .ok()
+        .filter(|v| (1..=365).contains(v))
+        .ok_or(REFUSED)?;
+    let mut bytes = [0; 256];
+    let text =
+        td_alloc::format_into(&mut bytes, format_args!("https://{host}/")).map_err(|_| REFUSED)?;
+    let url = Url::parse_within(text, 256).map_err(|_| REFUSED)?;
+    let valid = transport::certificate_valid_for(
+        &url,
+        transport::public_roots(),
+        Duration::from_secs(u64::from(days) * 86400),
+    )
+    .ok_or("TLS handshake failed")?;
+    writeln!(
+        io::stdout().lock(),
+        r#"{{"host":"{host}","days":{days},"valid":{valid}}}"#
+    )
+    .map_err(|_| "certificate report failed")
+}
+
 pub(super) fn run(args: &[String]) {
+    if let [op, host, days] = args {
+        if op == "certificate" {
+            if let Err(why) = check_certificate(host, days) {
+                eprintln!("td-net infra: {why}");
+                std::process::exit(1)
+            }
+            return;
+        }
+    }
     let result = Call::parse(args).and_then(|call| {
         let tls = transport::public_tls().map_err(|_| "TLS initialization failed")?;
         let client = Client::new(tls, crate::http::CONNECT_TIMEOUT);

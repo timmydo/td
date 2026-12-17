@@ -154,14 +154,38 @@ fn io_error(error: io::Error, during: &'static str) -> Error {
 /// `webpki_roots::TLS_SERVER_ROOTS` td-net pins. A client builds it once,
 /// so session resumption is scoped to that client.
 pub(crate) fn public_tls() -> Result<Arc<ClientConfig>, Error> {
-    let roots = rustls::RootCertStore {
+    with_roots(public_roots())
+}
+
+pub(crate) fn public_roots() -> rustls::RootCertStore {
+    rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    with_roots(roots)
+    }
+}
+
+pub(crate) fn certificate_valid_for(
+    url: &td_url::Url,
+    roots: impl Into<Arc<rustls::RootCertStore>>,
+    remaining: Duration,
+) -> Option<bool> {
+    if !url.https {
+        return None;
+    }
+    // Share the same owner that with_root_certificates takes via Into.
+    let roots = roots.into();
+    let config = with_roots(Arc::clone(&roots)).ok()?;
+    let timeout = Duration::from_secs(20);
+    let deadline = Deadline(Some(Instant::now().checked_add(timeout)?));
+    let conn = Client::new(Arc::clone(&config), timeout)
+        .connect(url, deadline, Timing::default())
+        .ok()?;
+    conn.certificate_valid_for(config, &url.destination.host, &roots, remaining)
 }
 
 /// rustls over td-tls-provider, TLS 1.2 and 1.3, trusting `roots` alone.
-pub(crate) fn with_roots(roots: rustls::RootCertStore) -> Result<Arc<ClientConfig>, Error> {
+pub(crate) fn with_roots(
+    roots: impl Into<Arc<rustls::RootCertStore>>,
+) -> Result<Arc<ClientConfig>, Error> {
     let config = ClientConfig::builder_with_provider(td_tls_provider::shared())
         .with_protocol_versions(rustls::ALL_VERSIONS)
         .map_err(|error| Error::Tls(error.to_string()))?

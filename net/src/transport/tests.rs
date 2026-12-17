@@ -301,7 +301,7 @@ fn tls_is_verified_against_the_clients_roots() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
-        for _ in 0..3 {
+        for _ in 0..5 {
             let (socket, _) = listener.accept().unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -325,8 +325,22 @@ fn tls_is_verified_against_the_clients_roots() {
             .unwrap(),
         )
         .unwrap();
-    let private = Client::new(with_roots(roots).unwrap(), Duration::from_secs(5));
+    let roots: Arc<rustls::RootCertStore> = roots.into();
     let url = format!("https://localhost:{port}/");
+    let probe = td_url::Url::parse_within(&url, 128).unwrap();
+    assert_eq!(
+        certificate_valid_for(&probe, Arc::clone(&roots), Duration::ZERO),
+        Some(true)
+    );
+    assert_eq!(
+        certificate_valid_for(
+            &probe,
+            Arc::clone(&roots),
+            Duration::from_secs(86400 * 365 * 200)
+        ),
+        Some(false)
+    );
+    let private = Client::new(with_roots(roots).unwrap(), Duration::from_secs(5));
     let response = private.get(&url, soon()).unwrap();
     assert_eq!(body_of(response).unwrap(), b"secret");
     match plain().get(&url, soon()) {

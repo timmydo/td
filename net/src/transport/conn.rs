@@ -438,6 +438,38 @@ impl Conn {
         }
     }
 
+    /// Authenticate the host now, then recheck the same certificate
+    /// chain at the alert horizon. Send no application data.
+    pub(super) fn certificate_valid_for(
+        self,
+        config: Arc<ClientConfig>,
+        host: &str,
+        roots: &rustls::RootCertStore,
+        remaining: Duration,
+    ) -> Option<bool> {
+        let algorithms = config
+            .crypto_provider()
+            .signature_verification_algorithms
+            .all;
+        let stream = handshake(self.io, config, host).ok()?;
+        let (leaf, chain) = stream.conn.peer_certificates()?.split_first()?;
+        let parsed = rustls::server::ParsedCertificate::try_from(leaf).ok()?;
+        let until = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .checked_add(remaining)?;
+        Some(
+            rustls::client::verify_server_cert_signed_by_trust_anchor(
+                &parsed,
+                roots,
+                chain,
+                rustls::pki_types::UnixTime::since_unix_epoch(until),
+                algorithms,
+            )
+            .is_ok(),
+        )
+    }
+
     /// TLS to `host` (a name, or an address literal in its brackets) over
     /// this connection, the handshake's raw operations held to its bounds
     /// as they stand.

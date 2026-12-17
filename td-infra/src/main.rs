@@ -24,9 +24,10 @@ td-infra cloud PROFILE --apply ABS_TD_NET ABS_GCP_TOKEN ACTION
             status | upload ARCHIVE | provision | publish IP ABS_CF_TOKEN
             recover-daily NAME SNAPSHOT_ID DISK_ID POLICY_ID
             snapshot TAG | recover TAG | schedule DAYS | schedule-status DAYS
+td-infra certificates PROFILE --apply ABS_TD_NET DAYS
 td-infra monitor [--apply] OPERATOR_ALIAS OBSERVER_ALIAS MIN_FREE_MIB MIN_ONLINE_SLOTS
 td-infra rehearse-vm ABSOLUTE_TD_CHECKOUT
-Plan and exchange use JSON lines locally. Cloud --apply uses HTTPS via
+Plan and exchange use JSON lines locally. Cloud and certificates use TLS with --apply via
 td-net. Admin and monitor use SSH with --apply.
 See td-infra/DESIGN.md for the transport and readiness contract.";
 
@@ -104,7 +105,9 @@ fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
         }
         ["monitor", words @ ..] => return monitor::run(words, out),
         ["rehearse-vm", root] => return rehearse(Path::new(root), out),
-        [op @ ("plan" | "exchange" | "package" | "cloud"), file, rest @ ..] => (*op, *file, rest),
+        [op @ ("plan" | "exchange" | "package" | "cloud" | "certificates"), file, rest @ ..] => {
+            (*op, *file, rest)
+        }
         _ => return Err("invalid command, see --help"),
     };
     let mut raw = [0; 4097];
@@ -149,6 +152,7 @@ fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
             )
             .map_err(|_| "output failed")
         }
+        ("certificates", ["--apply", net, days]) => cloud::certificates(&p, net, days, out),
         ("cloud", _) => cloud::run(&p, rest, out),
         ("exchange", _) => exchange::run(&p, rest, io::stdin().lock(), out, None),
         _ => Err("invalid arguments, see --help"),

@@ -147,6 +147,12 @@ impl<'a> Profile<'a> {
     pub fn bucket(&self) -> &str {
         self.bucket
     }
+    pub fn public(&self) -> &str {
+        self.public
+    }
+    pub fn review(&self) -> &str {
+        self.review
+    }
     pub fn domain(&self) -> &str {
         self.domain
     }

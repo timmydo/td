@@ -64,3 +64,21 @@ An applied sample exits zero only when `healthy` is true. Treat a
 nonzero exit, a missing line or an invalid result as an alert. Samples
 can cross independent state changes. Avoid treating a sample as
 authorization for publication, backups or failover.
+
+## Certificate renewal alerts
+
+From a machine that reaches both HTTPS listeners, run the following
+after DNS and certificate issuance. No operator or provider keys are used.
+
+```sh
+td-infra certificates PROFILE --apply /absolute/path/to/td-net 14
+```
+
+Alert on nonzero exit. Each host's `valid` is true if the server
+authenticates now and the same chain verifies 14 days out, false if it
+fails the future check, and null if the probe failed (including an
+already expired certificate). Choose a horizon from 1 through 365 days.
+This observes the certificate served to this client. It does not
+exercise login, read an ACME account or predict successful renewal.
+The helper bounds the connection and TLS exchange. Give the scheduled
+job a separate wall-clock limit including name resolution.

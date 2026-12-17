@@ -148,6 +148,51 @@ fn execute(mut command: Command, body: Option<&str>, out: &mut [u8]) -> Result<u
     result
 }
 
+fn probe(helper: &str, host: &str, days: &str) -> Option<bool> {
+    let mut cmd = Command::new(helper);
+    cmd.args(["infra", "certificate", host, days])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut buf = [0; 512];
+    let n = execute(cmd, None, &mut buf).ok()?;
+    let mut tokens = [Token::EMPTY; 10];
+    let v = parse(buf.get_mut(..n)?, &mut tokens).ok()?;
+    if v.get("host")?.as_str()? != host || v.get("days")?.as_number()? != days {
+        return None;
+    }
+    v.get("valid")?.as_bool()
+}
+
+pub(super) fn certificates(
+    p: &Profile<'_>,
+    helper: &str,
+    days: &str,
+    out: &mut impl Write,
+) -> Result<()> {
+    if !Path::new(helper).is_absolute()
+        || !matches!(days.parse::<u16>(), Ok(1..=365))
+        || !days.starts_with(|c: char| ('1'..='9').contains(&c))
+    {
+        return Err("expected absolute td-net path and 1 to 365 days");
+    }
+    let public = probe(helper, p.public(), days);
+    let review = probe(helper, p.review(), days);
+    let result = |v| match v {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "null",
+    };
+    let healthy = public == Some(true) && review == Some(true);
+    writeln!(out,r#"{{"type":"certificates","days":{days},"healthy":{healthy},"public":{{"host":"{}","valid":{}}},"review":{{"host":"{}","valid":{}}}}}"#,p.public(),result(public),p.review(),result(review)).map_err(|_|"output failed")?;
+    if healthy {
+        Ok(())
+    } else {
+        Err("certificate alert")
+    }
+}
+
 fn token_id(path: &str) -> Result<(u64, u64)> {
     let meta = std::fs::symlink_metadata(path).map_err(|_| "cannot inspect token file")?;
     if !meta.is_file() {
