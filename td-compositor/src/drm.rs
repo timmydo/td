@@ -2428,28 +2428,29 @@ impl<M: ScanoutMemory> Live<M> {
                     width: width as u16,
                     height: height as u16,
                 };
-                let mut batch = crate::gpu::Batch::new(self.arena.bytes_mut(), dst);
-                if height > crate::bar::BAR_HEIGHT
+                let arena = self.arena.bytes_mut();
+                let bytes = if height > crate::bar::BAR_HEIGHT
                     && area.y == 0
                     && usize::from(area.height) <= crate::bar::BAR_HEIGHT
                 {
                     // This slot owes only opaque bar pixels. Clip the pointer
                     // to the strip so its retained lower half blends once.
+                    let mut batch = crate::gpu::Batch::new(arena, dst);
                     batch.bar(scene, true).ok_or(Failure::Refused)?;
+                    batch.encode().ok_or(Failure::Refused)?
                 } else {
-                    let mut fg = scene
-                        .stage_clients(output.bytes_mut(), target, area, &mut |layer| {
-                            batch.stage(layer, &mut self.stats).is_some()
-                        })
-                        .ok_or(Failure::Refused)?;
-                    // Preserve the client budget. A packed batch can still
-                    // take the post-fence bar path.
-                    if fg.bar && batch.bar(scene, false).is_some() {
-                        fg.bar = false;
-                    }
+                    let (bytes, fg) = crate::gpu::Batch::compose(
+                        arena,
+                        dst,
+                        output.bytes_mut(),
+                        scene,
+                        area,
+                        &mut self.stats,
+                    )
+                    .ok_or(Failure::Refused)?;
                     foreground = Some(fg);
-                }
-                let bytes = batch.encode().ok_or(Failure::Refused)?;
+                    bytes
+                };
                 let start = Instant::now();
                 let fence = self.arena.submit_to(ctx, output, bytes);
                 crate::gpu::add_time(&mut self.stats.submit_us, start.elapsed());
@@ -5755,7 +5756,16 @@ mod tests {
                 scene.render(&mut expected, 160, 160, 640);
             }
             let arena = chain.live.as_ref().unwrap().arena.completed_bytes();
-            let start = 8192 + (after - before) as usize;
+            let title = if tick < 2 {
+                scene
+                    .tiled_placements(160, 160)
+                    .iter()
+                    .map(|p| p.band.width * p.band.height * 4)
+                    .sum::<usize>()
+            } else {
+                0
+            };
+            let start = 8192 + title + (after - before) as usize;
             let bytes = crate::bar::BAR_HEIGHT * 640;
             assert_eq!(
                 arena

@@ -6912,9 +6912,13 @@ CPU swap chain. Setup failure leaves CPU rendering available.
 
 Only a scene that allows clipped painting can split its paint.
 Use the CPU painter's placement, coverage, clip expansion and layer
-order. Draw the background and frames into the idle output, staging
-each visible crop from the compositor's packed, stable client snapshot.
-The upload budget is two page-rounded frames and at most 24 layers.
+order. Clear the repair on the GPU unless an opaque client covers it.
+Copy CPU-rasterized title bands from private staging, then fill border
+strips on the GPU, unfocused before focused. Stage each visible crop
+from the compositor's packed, stable client snapshot. The budget is two
+page-rounded frames and 24 dispatches. If decorations prevent the batch
+from fitting, discard the unsubmitted plan and retry once with CPU
+background and decoration painting on the idle slot.
 Clipped subsurfaces and popups participate in the same walk.
 One ordered batch copies opaque layers and blends premultiplied ARGB.
 The public status strip is an opaque final copy. Rasterize it into
@@ -6934,8 +6938,8 @@ runtime lock time. The budget cannot bound kernel execution or
 scheduling delays. A late job retains the upload and its output. A later paint
 can retire its fence but can never present it. After a timely signal
 and clean context query, draw any remaining foreground including
-the software pointer. Queue that framebuffer and any staged cursor together. A
-matching flip establishes the completed front. Cursor motion alone
+the software pointer. Queue that framebuffer and any staged cursor
+together. A matching flip establishes the completed front. Cursor motion alone
 keeps the same primary. A stalled commit restores the signalled
 framebuffer and cursor by modeset. A reset invalidates evidence and
 requires CPU repaint, using a black replacement for a stalled stale

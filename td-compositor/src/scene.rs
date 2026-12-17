@@ -142,7 +142,16 @@ pub(crate) struct ClientRect<'a> {
     pub size: (usize, usize),
 }
 
-type Stage<'a> = dyn FnMut(ClientRect<'_>) -> bool + 'a;
+pub(crate) enum Paint<'a> {
+    Fill(Rect, [u8; 4]),
+    Title(Placement),
+    Client(ClientRect<'a>),
+}
+
+pub(crate) struct Stage<'a> {
+    pub desktop: bool,
+    pub draw: &'a mut dyn FnMut(Paint<'_>) -> bool,
+}
 
 pub(crate) struct Foreground {
     pub bar: bool,
@@ -3896,7 +3905,7 @@ impl Scene {
     /// band is what says the window is there and is the handle a drag will
     /// take; inventing a name for it would put a word on screen no client
     /// chose.
-    fn draw_title(
+    pub(crate) fn draw_title(
         &self,
         frame: &mut [u8],
         width: usize,
@@ -4443,13 +4452,26 @@ impl Scene {
         // arithmetic rather than this function's contract. An opaque tile
         // layer later overwrites every byte of what it covers, so the
         // background under it is never seen.
-        for (y, row) in frame.chunks_mut(stride).take(height).enumerate() {
-            if !rows.contains(&y) {
-                continue;
+        if let (Some(pass), Some(area)) = (stage.as_mut().filter(|s| s.desktop), clip) {
+            // Interior damage on an opaque tile needs no clear.
+            if !covered
+                .areas
+                .iter()
+                .take(covered.count)
+                .any(|&r| holds(r, area))
+                && !(pass.draw)(Paint::Fill(area, BACKGROUND))
+            {
+                return false;
             }
-            let visible = width.saturating_mul(4).min(row.len());
-            if let Some(pixels) = row.get_mut(..visible) {
-                covered.fill_uncovered(pixels, y, columns.start..columns.end, BACKGROUND);
+        } else {
+            for (y, row) in frame.chunks_mut(stride).take(height).enumerate() {
+                if !rows.contains(&y) {
+                    continue;
+                }
+                let visible = width.saturating_mul(4).min(row.len());
+                if let Some(pixels) = row.get_mut(..visible) {
+                    covered.fill_uncovered(pixels, y, columns.start..columns.end, BACKGROUND);
+                }
             }
         }
 
@@ -4471,7 +4493,13 @@ impl Scene {
             }
             // Whether or not the client is shown: a leaf stacked away behind a
             // sibling draws nothing else, and its band says it is there.
-            self.draw_title(frame, width, height, stride, placement);
+            if let Some(pass) = stage.as_mut().filter(|s| s.desktop) {
+                if !(pass.draw)(Paint::Title(*placement)) {
+                    return false;
+                }
+            } else {
+                self.draw_title(frame, width, height, stride, placement);
+            }
         }
         // Unfocused frames first: neighbours share the divider between them,
         // and the focused colour has to win it on every side.
@@ -4496,6 +4524,12 @@ impl Scene {
                 let color = border_color(placement.focused);
                 for strip in border_strips(outline, width, height) {
                     if let Some(strip) = strip.filter(|strip| touches(Some(*strip))) {
+                        if let Some(pass) = stage.as_mut().filter(|s| s.desktop) {
+                            if !(pass.draw)(Paint::Fill(strip, color)) {
+                                return false;
+                            }
+                            continue;
+                        }
                         fill_rect(
                             frame,
                             width,
@@ -4543,12 +4577,12 @@ impl Scene {
             ) else {
                 return true;
             };
-            stage(ClientRect {
+            (stage.draw)(Paint::Client(ClientRect {
                 surface,
                 source: (visible.crop.x, visible.crop.y),
                 destination: (visible.rect.x as usize, visible.rect.y as usize),
                 size: (visible.crop.width, visible.crop.height),
-            })
+            }))
         };
         for placement in placements {
             if modal == Some(placement.key) {
@@ -10748,12 +10782,119 @@ mod tests {
     const MENU: [u8; 4] = [0x0b, 0x0c, 0x0d, 0];
     const SUBMENU: [u8; 4] = [0x1b, 0x1c, 0x1d, 0];
 
+    /// Replay the fixed dispatch arguments, including the actual offsets
+    /// and pitches sent to the GPU. No device or shader execution here.
+    #[allow(clippy::indexing_slicing)]
+    fn replay_desktop(
+        scene: &Scene,
+        frame: &mut [u8],
+        target: (usize, usize, usize),
+        damage: td_gpu::scene::Rect,
+    ) -> crate::gpu::Stats {
+        use crate::gpu::{Batch, Stats, COMPUTE_CODE};
+        let (width, height, stride) = target;
+        let output = td_gpu::Target {
+            base: COMPUTE_CODE + (64 << 20),
+            bytes: frame.len() as u64,
+            pitch: stride as u32,
+            width: width as u16,
+            height: height as u16,
+        };
+        let mut arena = vec![0; 8192 + 2 * frame.len()];
+        let mut stats = Stats::default();
+        let before = frame.to_vec();
+        let (bytes, fg) =
+            Batch::compose(&mut arena, output, frame, scene, damage, &mut stats).unwrap();
+        assert!(frame == before);
+        assert!(!fg.bar);
+        let words = arena[4096..4096 + bytes as usize].as_chunks::<4>().0;
+        let mut start = td_gpu::COMPUTE_PREAMBLE.len();
+        loop {
+            let word = |i: usize| u32::from_le_bytes(words[start + i]);
+            let address = |i| u64::from(word(i)) | (u64::from(word(i + 1)) << 32);
+            let slot = (address(2) << 8) - COMPUTE_CODE;
+            let dst = (address(18) - output.base) as usize;
+            let fill = slot == 0;
+            let len = if fill { 28 } else { 30 };
+            let row = word(len - 6) as usize * 4;
+            let pitch = word(if fill { 21 } else { 22 }) as usize;
+            assert_eq!(pitch, stride);
+            for y in 0..word(len - 3) as usize {
+                let at = dst + y * pitch;
+                let out = &mut frame[at..at + row];
+                if fill {
+                    out.as_chunks_mut::<4>().0.fill(word(20).to_le_bytes());
+                } else {
+                    let input = (address(20) - COMPUTE_CODE) as usize + y * word(23) as usize;
+                    assert!(matches!(slot, 256 | 512) && input >= 8192);
+                    composite_row(
+                        out,
+                        &arena[input..input + row],
+                        if slot == 256 {
+                            Opacity::Opaque
+                        } else {
+                            Opacity::Alpha
+                        },
+                    );
+                }
+            }
+            if word(len) != 0xc000_4600 {
+                break;
+            }
+            start += len + 10;
+        }
+        scene.finish_clients(frame, target, fg);
+        stats
+    }
+
+    #[test]
+    fn staged_windows_include_titles_and_shared_borders_in_paint_order() {
+        let mut scene = Scene::new();
+        let (w, h, stride) = (451, 257, 451 * 4 + 12);
+        for (object, title) in [(1, "td-term"), (2, "td-web")] {
+            let key = SurfaceKey { client: 1, object };
+            scene
+                .commit(key, surface([object as u8, 77, 99, 255], 178, 140))
+                .unwrap();
+            scene.set_title(key, title.into());
+        }
+        for layout in [
+            None,
+            Some(Presentation::Stacked),
+            Some(Presentation::Tabbed),
+        ] {
+            if let Some(p) = layout {
+                scene.command(Command::SetPresentation(p));
+            }
+            let mut expected = vec![0xab; h * stride];
+            let mut got = expected.clone();
+            scene.render(&mut expected, w, h, stride);
+            replay_desktop(
+                &scene,
+                &mut got,
+                (w, h, stride),
+                td_gpu::scene::Rect {
+                    x: 0,
+                    y: 0,
+                    width: w as u16,
+                    height: h as u16,
+                },
+            );
+            assert_eq!(
+                got.iter().zip(&expected).position(|(a, b)| a != b),
+                None,
+                "{layout:?}"
+            );
+        }
+    }
+
     #[test]
     fn staged_windows_and_popup_match_cpu_before_and_after_partial_damage() {
         let (mut scene, mut frame, width, height, stride, key, rect) = popup_output();
         let (_, mut expected, ..) = popup_output();
         let menu = popup_key(20);
         let target = (width, height, stride);
+        let mut gpu = frame.clone();
         for (x, y, w, h, color) in [
             (0, 0, width, height, [5, 6, 7, 128]),
             (rect.x + 5, rect.y + 7, 10, 10, [13, 2, 8, 90]),
@@ -10770,16 +10911,29 @@ mod tests {
                 height: h as u16,
             };
             let mut layers = [(0, 0, 0, 0, 0, 0); 2];
+            replay_desktop(&scene, &mut gpu, target, damage);
+            assert_eq!(gpu.iter().zip(&expected).position(|(a, b)| a != b), None);
             let mut count = 0;
             let fg = scene
-                .stage_clients(&mut frame, target, damage, &mut |layer| {
-                    let (x, y) = layer.destination;
-                    let (sx, sy) = layer.source;
-                    let (w, h) = layer.size;
-                    *layers.get_mut(count).unwrap() = (x, y, sx, sy, w, h);
-                    count += 1;
-                    true
-                })
+                .stage_clients(
+                    &mut frame,
+                    target,
+                    damage,
+                    &mut Stage {
+                        desktop: false,
+                        draw: &mut |part| {
+                            let Paint::Client(layer) = part else {
+                                return false;
+                            };
+                            let (x, y) = layer.destination;
+                            let (sx, sy) = layer.source;
+                            let (w, h) = layer.size;
+                            *layers.get_mut(count).unwrap() = (x, y, sx, sy, w, h);
+                            count += 1;
+                            true
+                        },
+                    },
+                )
                 .unwrap();
             assert_eq!(count, 2);
             for ((x, y, sx, sy, w, h), key) in layers.into_iter().zip([key, menu]) {
@@ -10813,7 +10967,15 @@ mod tests {
             // A refused stage may have painted the base. Do not use
             // that abandoned slot as the next damage test's front.
             assert!(scene
-                .stage_clients(&mut expected, target, damage, &mut |_| false)
+                .stage_clients(
+                    &mut expected,
+                    target,
+                    damage,
+                    &mut Stage {
+                        desktop: false,
+                        draw: &mut |_| false
+                    }
+                )
                 .is_none());
         }
         scene.set_attention(true);
@@ -10824,7 +10986,15 @@ mod tests {
             height: 32,
         };
         assert!(scene
-            .stage_clients(&mut frame, target, damage, &mut |_| true)
+            .stage_clients(
+                &mut frame,
+                target,
+                damage,
+                &mut Stage {
+                    desktop: true,
+                    draw: &mut |_| true
+                }
+            )
             .is_none());
     }
 

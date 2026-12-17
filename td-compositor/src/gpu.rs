@@ -499,7 +499,7 @@ impl<const N: usize> Output<N> {
 
 pub const COMPUTE_CODE: u64 = 8 << 30;
 
-/// Pack stable client crops and the public bar after the code and IB.
+/// Pack stable client crops and public text strips after the code and IB.
 pub(crate) struct Batch<'a> {
     arena: &'a mut [u8],
     used: usize,
@@ -517,6 +517,90 @@ impl<'a> Batch<'a> {
             steps: std::array::from_fn(|_| td_gpu::scene::Step::Unused),
             count: 0,
         }
+    }
+
+    /// Try a complete desktop first. If the decorations exhaust staging
+    /// or dispatch space, keep the original capacity for client layers.
+    pub fn compose(
+        arena: &mut [u8],
+        output: td_gpu::Target,
+        frame: &mut [u8],
+        scene: &crate::scene::Scene,
+        area: Rect,
+        stats: &mut Stats,
+    ) -> Option<(u32, crate::scene::Foreground)> {
+        use crate::scene::{Paint, Stage};
+        let target = (
+            usize::from(output.width),
+            usize::from(output.height),
+            output.pitch as usize,
+        );
+        for desktop in [true, false] {
+            let mut batch = Batch::new(arena, output);
+            let mut clients = false;
+            let mut decorated = false;
+            let fg = scene.stage_clients(
+                frame,
+                target,
+                area,
+                &mut Stage {
+                    desktop,
+                    draw: &mut |part| match part {
+                        Paint::Client(layer) => {
+                            clients = true;
+                            batch.stage(layer, stats).is_some()
+                        }
+                        Paint::Fill(rect, color) => {
+                            decorated = true;
+                            batch.fill(rect, color).is_some()
+                        }
+                        Paint::Title(placement) => {
+                            decorated = true;
+                            batch.title(scene, placement).is_some()
+                        }
+                    },
+                },
+            );
+            let Some(mut fg) = fg else {
+                if decorated {
+                    continue;
+                }
+                return None;
+            };
+            if !clients {
+                return None;
+            }
+            if fg.bar && batch.bar(scene, false).is_some() {
+                fg.bar = false;
+            }
+            return Some((batch.encode()?, fg));
+        }
+        None
+    }
+
+    fn title(
+        &mut self,
+        scene: &crate::scene::Scene,
+        mut placement: crate::layout::Placement,
+    ) -> Option<()> {
+        let band = &mut placement.band;
+        let (w, h) = (band.width, band.height);
+        let pixels = self.blit((band.x, band.y), (w, h), crate::buffer::Opacity::Opaque)?;
+        band.x = 0;
+        band.y = 0;
+        scene.draw_title(pixels, w, h, w * 4, &placement);
+        Some(())
+    }
+
+    fn fill(&mut self, rect: crate::layout::Rect, [b, g, r, _]: [u8; 4]) -> Option<()> {
+        let dst = self.destination((rect.x, rect.y), (rect.width, rect.height))?;
+        let job = td_gpu::Chip::Gfx1103
+            .fill(COMPUTE_CODE, dst, [r, g, b])
+            .ok()?;
+        self.program(0, job.program)?;
+        *self.steps.get_mut(self.count)? = td_gpu::scene::Step::Fill(job);
+        self.count += 1;
+        Some(())
     }
 
     pub fn stage(&mut self, layer: crate::scene::ClientRect<'_>, stats: &mut Stats) -> Option<()> {
@@ -553,10 +637,6 @@ impl<'a> Batch<'a> {
     }
 
     pub fn bar(&mut self, scene: &crate::scene::Scene, strip_only: bool) -> Option<()> {
-        // Leave an empty desktop on its CPU path.
-        if !strip_only && self.count == 0 {
-            return None;
-        }
         let width = usize::from(self.output.width);
         let rows = usize::from(self.output.height).min(crate::bar::BAR_HEIGHT);
         let pixels = self.blit((0, 0), (width, rows), crate::buffer::Opacity::Opaque)?;
@@ -564,14 +644,11 @@ impl<'a> Batch<'a> {
         Some(())
     }
 
-    fn blit(
-        &mut self,
+    fn destination(
+        &self,
         (x, y): (usize, usize),
         (w, h): (usize, usize),
-        opacity: crate::buffer::Opacity,
-    ) -> Option<&mut [u8]> {
-        use crate::buffer::Opacity;
-        use td_gpu::{scene::Step, Blit, Chip, Target};
+    ) -> Option<td_gpu::Target> {
         if w == 0
             || h == 0
             || x.checked_add(w)? > usize::from(self.output.width)
@@ -579,31 +656,41 @@ impl<'a> Batch<'a> {
         {
             return None;
         }
-        let step = self.steps.get_mut(self.count)?;
-        let row = w.checked_mul(4)?;
-        let size = row.checked_mul(h)?;
-        let end = self.used.checked_add(size)?;
-        if end > self.arena.len() {
-            return None;
-        }
         let width = u16::try_from(w).ok()?;
         let height = u16::try_from(h).ok()?;
-        let src = Target {
-            base: COMPUTE_CODE.checked_add(self.used as u64)?,
-            bytes: size as u64,
-            pitch: row as u32,
-            width,
-            height,
-        };
         let offset = (y as u64)
             .checked_mul(u64::from(self.output.pitch))?
             .checked_add((x as u64).checked_mul(4)?)?;
-        let dst = Target {
+        Some(td_gpu::Target {
             base: self.output.base.checked_add(offset)?,
             bytes: self.output.bytes.checked_sub(offset)?,
             width,
             height,
             pitch: self.output.pitch,
+        })
+    }
+
+    fn blit(
+        &mut self,
+        position: (usize, usize),
+        dimensions: (usize, usize),
+        opacity: crate::buffer::Opacity,
+    ) -> Option<&mut [u8]> {
+        use crate::buffer::Opacity;
+        use td_gpu::{scene::Step, Blit, Chip, Target};
+        let dst = self.destination(position, dimensions)?;
+        let row = u32::from(dst.width) * 4;
+        let size = (row as usize).checked_mul(usize::from(dst.height))?;
+        let end = self.used.checked_add(size)?;
+        if end > self.arena.len() {
+            return None;
+        }
+        let src = Target {
+            base: COMPUTE_CODE.checked_add(self.used as u64)?,
+            bytes: size as u64,
+            pitch: row,
+            width: dst.width,
+            height: dst.height,
         };
         let (mode, slot) = match opacity {
             Opacity::Opaque => (Blit::Copy, 256),
@@ -612,16 +699,8 @@ impl<'a> Batch<'a> {
         let job = Chip::Gfx1103
             .blit(COMPUTE_CODE + slot, src, dst, mode)
             .ok()?;
-        let start = slot as usize;
-        let code = self.arena.get_mut(start..start + 256)?;
-        let mut words = job.program.iter().copied();
-        for out in code.as_chunks_mut::<4>().0 {
-            *out = words.next().unwrap_or(0xbf9f_0000).to_le_bytes();
-        }
-        if words.next().is_some() {
-            return None;
-        }
-        *step = match mode {
+        self.program(slot as usize, job.program)?;
+        *self.steps.get_mut(self.count)? = match mode {
             Blit::Copy => Step::Copy(job),
             Blit::Over => Step::Over(job),
         };
@@ -629,6 +708,15 @@ impl<'a> Batch<'a> {
         self.used = end;
         self.count += 1;
         self.arena.get_mut(start..end)
+    }
+
+    fn program(&mut self, start: usize, program: &[u32]) -> Option<()> {
+        let code = self.arena.get_mut(start..start.checked_add(256)?)?;
+        let mut words = program.iter().copied();
+        for out in code.as_chunks_mut::<4>().0 {
+            *out = words.next().unwrap_or(0xbf9f_0000).to_le_bytes();
+        }
+        words.next().is_none().then_some(())
     }
 
     pub fn encode(self) -> Option<u32> {

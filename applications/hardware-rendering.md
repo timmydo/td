@@ -943,12 +943,13 @@ Each chip requires its own selftest, verified packet comparison and
 primary-plane checks. Only gfx1103 is enabled for live compute. The
 Framework's gfx1151 stays on CPU composition pending those checks.
 
-The live compositor stages visible linear client snapshots, copies
-opaque layers and blends premultiplied layers on the GPU. The CPU
-rasterizes the status bar for a final GPU copy. A clock tick alone
-can reuse a current slot without staging any windows. It retains
-CPU background, decoration and cursor painting, the hardware
-cursor plane and a separate CPU swap chain. Attention, lock, modal
+The live compositor fills the background and borders, copies opaque
+layers and blends premultiplied layers on the GPU. It stages visible
+linear client snapshots and CPU-rasterized titles and status bar.
+A clock tick alone can reuse a current slot without staging any
+windows. If staging or command space runs short, the CPU can paint
+the decorations. Retain the hardware cursor plane, software cursor
+and a separate CPU swap chain. Attention, lock, modal
 and unsupported scenes use the CPU. A first confirmed primary flip
 logs `TD-GPU-LIVE Gfx1103 flip=ok`. Check this separately from the
 offscreen benchmark. A session reset or ambiguous device result
