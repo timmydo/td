@@ -327,6 +327,10 @@ const PULSE: &[(&str, &str)] = &[
 
 const GPU: &[(&str, &str)] = &[
     (
+        "td-gpu/src/client.rs",
+        include_str!("../../../td-gpu/src/client.rs"),
+    ),
+    (
         "td-gpu/src/desktop.rs",
         include_str!("../../../td-gpu/src/desktop.rs"),
     ),

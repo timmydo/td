@@ -34,8 +34,8 @@ and requires a dword-aligned output span. The two ranges must be
 disjoint. These arithmetic checks cannot establish ownership, backing
 storage, permissions or physical non-aliasing. The eventual submitter
 must derive both ranges from its own live allocations and keep them
-alive until retirement. A client must never supply a program, packets,
-addresses or writable storage.
+alive until retirement. The compositor must never take a program,
+packets, addresses or writable target storage from a client.
 
 `SET_SH_REG` programs the code address in 256-byte units, resources,
 32 × 1 × 1 threads and five user words. The resource fields select
@@ -85,8 +85,8 @@ responsibility.
 ## Opaque glyph grids
 
 `Chip::glyph_grid` draws a rectangular array of equal cells with
-one color pair. It is an offscreen diagnostic kernel. It has no live
-client or device grant. Its private read-only span contains 256
+one color pair. Both the offscreen diagnostic and the client encoder
+use it. Its private read-only span contains 256
 top-left-aligned 32 × 32 A8 masks (256 KiB), a 256-word XRGB table
 indexed by coverage, then one little-endian word per cell in row order.
 Only the low byte of a cell selects a mask. The table can contain the
@@ -150,6 +150,33 @@ private KMS framebuffers. Only gfx1103 has passed all six passes,
 including the offscreen glyph grid. Keep gfx1151 on CPU
 composition until its own validation. A word comparison or a CPU
 model of the lane addresses cannot certify execution.
+
+## Client rendering
+
+`client::glyph_frame` builds a full linear XRGB8888 image in the
+application's own GPU address space. Only that image can be shared
+with a Wayland compositor through standard Linux DMA-BUF. Fonts,
+glyphs and command buffers stay in the client. There is no td drawing
+protocol. This is a command encoder only. It neither opens a device
+nor grants GPU access. Applications still present through shared
+memory without a qualified rendering and presentation path.
+
+Use a dedicated zero-initialized output object, including row padding
+and trailing pages. The caller supplies the same cell and surface
+dimensions used to produce the grid, its exact bytes in a separate
+read-only mapping and a private executable allocation. Validate all
+three spans, including the full executable reservation, before writing
+the upload. The first two 256-byte slots hold the glyph and fill code.
+Only the following indirect buffer is submitted. The upload includes
+the padded IB and excludes unused trailing storage.
+
+Draw whole cells and fill any right and bottom margins from table
+entry zero. The right margin ends where the bottom margin starts.
+Each visible pixel is written once. Leave pitch padding untouched.
+Keep mappings stable until the GPU has retired the job and keep the
+image unchanged until the compositor releases it. The test-only
+td-widgets dependency supplies real terminal grids and CPU reference
+frames to the host instruction model.
 
 ## Linear scene planning
 

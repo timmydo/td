@@ -11519,6 +11519,7 @@ mod tests {
                 "td-editor",
                 "td-editor-model",
                 "td-firstboot",
+                "td-gpu",
                 "td-install",
                 "td-jail",
                 "td-login",
@@ -11575,6 +11576,7 @@ mod tests {
         // td-mixer reads the toolkit for its panel, td-desktop for its viewer and
         // td-pdf-view for its window, with its native window case.
         // td-widgets mounts Unifont and the launcher and report filters and contributes test and clippy.
+        // td-gpu tests its client encoder against td-widgets, adding test and clippy.
         // td-mta-schema, reading td-mta's migrations, adds two on a later
         // hop, where the closure is crate-wide, and td-mta-pg2db, reading
         // td-mta-schema, two more.
@@ -11586,7 +11588,7 @@ mod tests {
         for name in binary_suites {
             assert!(crate_tests(&comp, name).any(|cmd| cmd.ends_with(" --bins")));
         }
-        assert_eq!(comp.len(), 103 + binary_suites.len() + declared, "{comp:?}");
+        assert_eq!(comp.len(), 105 + binary_suites.len() + declared, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(
@@ -11603,6 +11605,7 @@ mod tests {
                 "td-editor",
                 "td-editor-model",
                 "td-firstboot",
+                "td-gpu",
                 "td-install",
                 "td-jail",
                 "td-login",

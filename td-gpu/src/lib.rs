@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod batch;
+pub mod client;
 pub mod frames;
 pub mod scene;
 mod wave32;
@@ -205,7 +206,7 @@ impl Target {
     }
 }
 
-/// A compositor-owned linear span, starting at its top left. Pitch and length are bytes.
+/// A caller-owned linear span, starting at its top left. Pitch and length are bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct Target {
     pub base: u64,

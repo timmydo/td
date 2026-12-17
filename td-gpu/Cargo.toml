@@ -3,9 +3,12 @@ name = "td-gpu"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "GFX11 compute kernels and dispatch encoding for the td compositor"
+description = "GFX11 compute kernels and dispatch encoding for td clients and compositor"
 
 [workspace]
+
+[dev-dependencies]
+td-widgets = { path = "../td-widgets" }
 
 [package.metadata.td-gate]
 clippy-all-targets = true

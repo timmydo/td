@@ -707,3 +707,164 @@ fn whole_frames_survive_late_completion_and_reset_with_reused_fences() {
         );
     }
 }
+
+#[cfg(test)]
+mod client {
+    use super::*;
+    use td_gpu::client::{glyph_frame, WORDS};
+    use td_widgets::{
+        font,
+        vt::Terminal,
+        vt_render::{self, Palette, Snapshot},
+    };
+
+    #[test]
+    fn terminal_renders_a_complete_private_image_without_touching_padding() {
+        let font = font::pinned().unwrap();
+        let palette = Palette::pinned();
+        let mut terminal = Terminal::new(2, 7).unwrap();
+        terminal.feed(b"A\x1b[7mB\x1b[0mC\r\n\x1b[1;4mDC");
+        let (w, h) = vt_render::cell_size(&font, None);
+        let input = OUTPUT + PAGE;
+        let output = input + desktop::INPUT_WORDS as u64 * 4;
+        let mut all = storage::desktop_image(&[[CANARY; 1024]; 4]);
+        for chip in [Chip::Gfx1103, Chip::Gfx1151] {
+            for (right, bottom, ib_len) in
+                [(0, 0, 256), (1, 0, 512), (0, 1, 512), (w - 1, h - 1, 768)]
+            {
+                let (width, height) = (7 * w + right, 2 * h + bottom);
+                let pitch = width + 3;
+                let target = Target {
+                    base: output,
+                    bytes: (pitch * height * 4) as u64,
+                    pitch: (pitch * 4) as u32,
+                    width: width as u16,
+                    height: height as u16,
+                };
+                let view = Snapshot::new(&terminal, right == 0, false);
+                let mut pixels = vec![0; width * height * 4];
+                vt_render::render(&view, &palette, &font, &mut pixels, width, height).unwrap();
+                let mut data = vec![0; vt_render::glyph_grid_bytes(&view).unwrap()];
+                let grid =
+                    vt_render::glyph_grid(&view, &palette, &font, None, &mut data, (width, height))
+                        .unwrap();
+                let mut storage = [CANARY; WORDS];
+                let frame = glyph_frame(
+                    chip,
+                    BASE,
+                    input,
+                    grid.cell,
+                    grid.bytes,
+                    target,
+                    &mut storage,
+                )
+                .unwrap();
+                assert_eq!(frame.ib_bytes, ib_len);
+                assert_eq!(frame.ib, BASE + 512);
+                all[..frame.upload.len()].copy_from_slice(frame.upload);
+                for (dst, src) in all[word(input, READ)..]
+                    .iter_mut()
+                    .zip(grid.bytes.as_chunks::<4>().0)
+                {
+                    *dst = u32::from_le_bytes(*src);
+                }
+                let start = word(output, WRITE);
+                all[start..start + pitch * height].fill(CANARY);
+                let mut expected = storage::snapshot(&all);
+                for (y, row) in pixels.chunks_exact(width * 4).enumerate() {
+                    for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+                        expected[start + y * pitch + x] = u32::from_le_bytes(*pixel);
+                    }
+                }
+                let ib = word(frame.ib, FETCH);
+                assert_eq!(ib + frame.ib_bytes as usize / 4, frame.upload.len());
+                let packets = storage::snapshot(&all[ib..frame.upload.len()]);
+                assert_eq!(execute_ib(&mut all, &packets), width * height);
+                assert_eq!(all.iter().zip(expected).position(|(a, b)| *a != b), None);
+            }
+        }
+    }
+
+    #[test]
+    fn client_ranges_are_checked_before_writing_commands() {
+        let data = vec![0; 256 * 1024 + 1024 + 8];
+        let dst = Target {
+            base: BASE + 10 * PAGE,
+            bytes: 31 * 52,
+            pitch: 52,
+            width: 13,
+            height: 31,
+        };
+        let src = BASE + 20 * PAGE;
+        let mut storage = [CANARY; WORDS];
+        let mut check = |input, cell, bytes: &[u8], output| {
+            glyph_frame(
+                Chip::Gfx1103,
+                BASE,
+                input,
+                cell,
+                bytes,
+                output,
+                &mut storage,
+            )
+            .map(|_| ())
+        };
+        use td_gpu::Error::*;
+        let cell = (6, 16);
+        for invalid in [(0, 16), (6, 0), (33, 16), (6, 32), (14, 16)] {
+            assert_eq!(check(src, invalid, &data, dst), Err(Geometry));
+        }
+        assert_eq!(check(src, cell, &data[1..], dst), Err(Length));
+        assert_eq!(
+            check(src, cell, &data, Target { width: 6, ..dst }),
+            Err(Length)
+        );
+        assert_eq!(
+            check(
+                src,
+                cell,
+                &data,
+                Target {
+                    bytes: dst.bytes - 1,
+                    ..dst
+                }
+            ),
+            Err(Length)
+        );
+        assert_eq!(
+            check(src, cell, &data, Target { pitch: 48, ..dst }),
+            Err(Geometry)
+        );
+        assert_eq!(check(src + 1, cell, &data, dst), Err(Address));
+        assert_eq!(check(BASE + 512, cell, &data, dst), Err(Overlap));
+        assert_eq!(
+            check(dst.base + dst.bytes - 4, cell, &data, dst),
+            Err(Overlap)
+        );
+        assert_eq!(
+            check(
+                src,
+                cell,
+                &data,
+                Target {
+                    base: BASE + 1276,
+                    ..dst
+                }
+            ),
+            Err(Overlap)
+        );
+        assert_eq!(
+            check(
+                src,
+                cell,
+                &data,
+                Target {
+                    base: src + data.len() as u64 - 4,
+                    ..dst
+                }
+            ),
+            Err(Overlap)
+        );
+        assert!(storage.iter().all(|word| *word == CANARY));
+    }
+}

@@ -396,6 +396,7 @@ mod confinement {
             "scene.rs",
             "frames.rs",
             "batch.rs",
+            "client.rs",
             "desktop.rs",
             "tests.rs",
             "checks.rs",
@@ -422,6 +423,7 @@ mod confinement {
             (include_str!("scene.rs"), ""),
             (include_str!("frames.rs"), ""),
             (include_str!("batch.rs"), ""),
+            (include_str!("client.rs"), ""),
             (include_str!("desktop.rs"), ""),
             (include_str!("sys.rs"), ""),
         ] {
