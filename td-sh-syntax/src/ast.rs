@@ -736,6 +736,50 @@ pub fn command_field(field: &str) -> CommandField {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Operands {
+    pub protect: bool,
+    pub compound: bool,
+    pub local: bool,
+}
+
+/// Follow nested command wrappers one expanded field at a time. Only
+/// the original head can resolve to a shell function (ash DO_NOFUNC).
+#[derive(Default)]
+pub enum CommandScan {
+    #[default]
+    Head,
+    Options,
+    Wrapped,
+}
+
+impl CommandScan {
+    pub fn field(&mut self, field: &str, function: impl FnOnce() -> bool) -> Option<Operands> {
+        match self {
+            Self::Head if function() => return Some(Operands::default()),
+            Self::Options => match command_field(field) {
+                CommandField::EndOptions => {
+                    *self = Self::Wrapped;
+                    return None;
+                }
+                CommandField::Next => return None,
+                CommandField::Builtin => return Some(Operands::default()),
+                CommandField::Operand => {}
+            },
+            _ => {}
+        }
+        if field == "command" {
+            *self = Self::Options;
+            return None;
+        }
+        Some(Operands {
+            protect: is_assignment_builtin(field),
+            compound: matches!(field, "local" | "export" | "readonly"),
+            local: field == "local",
+        })
+    }
+}
+
 /// Split a literal into (substituted home, remainder). `~` and `~/...` only:
 /// `~user` needs the passwd database, which `std` does not expose, so it is left
 /// as written — which is also what POSIX says to do for an unknown user.
@@ -1008,6 +1052,30 @@ mod operand_tests {
         assert_eq!(segs.len(), 3);
         assert!(matches!(segs.last().map(|s|s.as_ref()),Some(Seg::Lit(s)) if s=="~:/home/bin"));
         Ok(())
+    }
+    #[test]
+    fn wrapped_declarations_cross_option_and_field_boundaries() {
+        let mut scan = CommandScan::default();
+        assert_eq!(scan.field("command", || false), None);
+        for field in ["-pp", "command", "--"] {
+            assert_eq!(scan.field(field, || true), None);
+        }
+        assert_eq!(
+            scan.field("local", || true),
+            Some(Operands {
+                protect: true,
+                compound: true,
+                local: true
+            })
+        );
+        assert_eq!(
+            CommandScan::default().field("command", || true),
+            Some(Operands::default())
+        );
+        assert_eq!(
+            CommandScan::Options.field("-v", || false),
+            Some(Operands::default())
+        );
     }
     #[test]
     fn only_bare_names_and_command_path_flags_are_special() {

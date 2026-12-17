@@ -8,10 +8,7 @@
 //! `x='a b'; f $x` and `f "$x"` both wrong.
 
 use crate::allocation;
-use crate::ast::{
-    compound_operand, is_assignment_builtin, CommandField, Elem, Param, ParamOp, Seg, Subscript,
-    Word,
-};
+use crate::ast::{compound_operand, CommandScan, Elem, Param, ParamOp, Seg, Subscript, Word};
 use crate::exec::{command_subst, Shell, Sig, R};
 use crate::pattern;
 use crate::{arith, exec};
@@ -36,61 +33,20 @@ pub fn expand_fields(sh: &mut Shell, w: &Word) -> R<Vec<String>> {
 pub fn expand_word_list(sh: &mut Shell, words: &[Word]) -> R<Vec<String>> {
     let mut out = Vec::new();
     for w in words {
-        out.extend(expand_fields(sh, w)?);
+        append_fields(sh, &mut out, w)?;
     }
     Ok(out)
 }
 
-/// Expand words until at least one field exists, as ash's `fill_arglist`
-/// (ash.c:8839) does. A word can expand to nothing, so "the next field" is not
-/// "the next word", and the command word cannot be resolved until one appears.
-fn fill_fields(
-    sh: &mut Shell,
-    argv: &mut Vec<String>,
-    words: &mut std::slice::Iter<'_, Word>,
-) -> R<bool> {
-    let start = argv.len();
-    for w in words.by_ref() {
-        argv.extend(expand_fields(sh, w)?);
-        if argv.len() > start {
-            return Ok(true);
-        }
+fn append_fields(sh: &mut Shell, argv: &mut Vec<String>, word: &Word) -> R<()> {
+    let fields = expand_fields(sh, word)?;
+    if argv.capacity() == 0 {
+        *argv = fields;
+        return Ok(());
     }
-    Ok(false)
-}
-
-/// Walk `command`'s options to the word it wraps, as ash's `parse_command_args`
-/// (ash.c:8857) does: `-p` clusters are consumed, `--` ends them, and a bare `-`
-/// is the operand. Any other option letter -- or running out of words -- means
-/// the `command` builtin itself runs and nothing is wrapped, so this answers
-/// `None` and the walk stops.
-fn command_operand(
-    sh: &mut Shell,
-    argv: &mut Vec<String>,
-    words: &mut std::slice::Iter<'_, Word>,
-    head: usize,
-) -> R<Option<usize>> {
-    let mut i = head;
-    loop {
-        if argv.get(i + 1).is_none() && !fill_fields(sh, argv, words)? {
-            return Ok(None);
-        }
-        i += 1;
-        let Some(field) = argv.get(i) else {
-            return Ok(None);
-        };
-        match crate::ast::command_field(field) {
-            CommandField::EndOptions => {
-                if argv.get(i + 1).is_none() && !fill_fields(sh, argv, words)? {
-                    return Ok(None);
-                }
-                return Ok(Some(i + 1));
-            }
-            CommandField::Next => {}
-            CommandField::Builtin => return Ok(None),
-            CommandField::Operand => return Ok(Some(i)),
-        }
-    }
+    allocation::reserve_vec(&sh.allowance, argv, fields.len()).map_err(exec::oom)?;
+    argv.extend(fields);
+    Ok(())
 }
 
 /// Expand a simple command's words. Identical to `expand_word_list` except for
@@ -108,39 +64,23 @@ pub fn expand_command_words(sh: &mut Shell, words: &[Word]) -> R<(Vec<String>, D
     let mut argv: Vec<String> = Vec::new();
     let mut decl = Decl::default();
     let mut words = words.iter();
-    let mut protect = false;
-    let mut compound = false;
-    if fill_fields(sh, &mut argv, &mut words)? {
-        let mut head = 0;
-        let mut nofunc = false;
-        // ash's resolution loop (ash.c:10402): follow `command` through its options
-        // to whatever it wraps, however many times it is repeated. Once one has been
-        // followed the lookup drops functions (`DO_NOFUNC`), so `command export`
-        // reaches the builtin past a function of that name -- while a function named
-        // `command` is not the builtin and stops the walk before it starts.
-        while let Some(name) = argv.get(head) {
-            if !nofunc && sh.funcs.get(name.as_str()).is_some() {
-                break;
-            }
-            if name != "command" {
-                protect = is_assignment_builtin(name);
-                compound = matches!(name.as_str(), "local" | "export" | "readonly");
-                decl.after_builtin = name == "local";
-                break;
-            }
-            match command_operand(sh, &mut argv, &mut words, head)? {
-                Some(next) => {
-                    head = next;
-                    nofunc = true;
-                }
-                // `command` is a regular builtin, not an assignment one, so running
-                // it rather than what it wraps protects nothing.
-                None => break,
+    let mut scan = CommandScan::default();
+    let mut operands = crate::ast::Operands::default();
+    // One word may yield zero or many fields. Inspect only newly expanded
+    // fields and stop expanding words as soon as the head resolves.
+    'head: for w in words.by_ref() {
+        let start = argv.len();
+        append_fields(sh, &mut argv, w)?;
+        for name in argv.get(start..).unwrap_or_default() {
+            if let Some(mode) = scan.field(name, || sh.funcs.get(name.as_str()).is_some()) {
+                operands = mode;
+                break 'head;
             }
         }
     }
+    decl.after_builtin = operands.local;
     for w in words {
-        if let Some((name, append, elems)) = compound_operand(w).filter(|_| compound) {
+        if let Some((name, append, elems)) = compound_operand(w).filter(|_| operands.compound) {
             let items = expand_compound(sh, elems)?;
             let bare = crate::allocation::string_in(&sh.allowance, name).map_err(exec::oom)?;
             let name = crate::allocation::string_in(&sh.allowance, name).map_err(exec::oom)?;
@@ -153,7 +93,7 @@ pub fn expand_command_words(sh: &mut Shell, words: &[Word]) -> R<(Vec<String>, D
             crate::allocation::push_in(&sh.allowance, &mut decl.compounds, c).map_err(exec::oom)?;
             continue;
         }
-        if protect {
+        if operands.protect {
             if let Some((prefix, tail)) = crate::ast::assignment_prefix(w) {
                 let value = assignment_value(sh, tail, w.0.get(1..).unwrap_or_default())?;
                 let arg = allocation::format_in(&sh.allowance, format_args!("{prefix}{value}"))
@@ -162,7 +102,7 @@ pub fn expand_command_words(sh: &mut Shell, words: &[Word]) -> R<(Vec<String>, D
                 continue;
             }
         }
-        argv.extend(expand_fields(sh, w)?);
+        append_fields(sh, &mut argv, w)?;
     }
     Ok((argv, decl))
 }
@@ -1006,6 +946,34 @@ impl Shell {
 mod tests {
     use super::*;
 
+    #[test]
+    fn growing_the_adopted_command_vector_refuses_without_partial_fields() {
+        let mut sh = sh_with(&[]);
+        let head = Word(vec![Seg::Lit("echo".into())]);
+        let arg = Word(vec![Seg::Lit("next".into())]);
+        let mut argv = Vec::new();
+        assert!(append_fields(&mut sh, &mut argv, &head).is_ok());
+        argv.shrink_to_fit();
+        let mut passed = false;
+        for attempts in 0..64 {
+            sh.allowance =
+                exec::ShellAllowance(Some(std::sync::Arc::new(allocation::Alloc::new(attempts))));
+            match append_fields(&mut sh, &mut argv, &arg) {
+                Err(Sig::Allocation) => assert_eq!(argv, ["echo"]),
+                Ok(()) => {
+                    assert!(attempts > 0);
+                    assert_eq!(argv, ["echo", "next"]);
+                    passed = true;
+                    break;
+                }
+                _ => panic!("unexpected operand error"),
+            }
+        }
+        assert!(passed);
+        sh.allowance = exec::ShellAllowance::default();
+        let (args, _) = expand_command_words(&mut sh, &[head, arg]).unwrap();
+        assert_eq!(args, argv);
+    }
     #[test]
     fn assignment_scratch_refuses_before_returning_a_partial_operand() {
         let value = Word(vec![
