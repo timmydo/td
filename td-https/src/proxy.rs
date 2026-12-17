@@ -1,12 +1,12 @@
 //! One HTTP/1.1 request per TLS connection. The trusted local handler
 //! receives only the fields defined by its configured SCGI profile.
-use super::{Application, Profile};
+use super::Application;
 use std::{
     io::{self, Read, Write},
     os::unix::net::UnixStream,
     time::{Duration, Instant},
 };
-use td_http::http_request::{BodyReader, Framing, HeadReader, HEAD_BYTES, QUANTUM};
+use td_http::http_request::{HeadReader, HEAD_BYTES, QUANTUM};
 
 struct Scratch<T: AsMut<[u8]>>(T);
 
@@ -43,52 +43,9 @@ fn forward(
             break part.get(progress.consumed..).ok_or_else(invalid)?;
         }
     };
-    let (head, extra) = reader.fields().map_err(|_| invalid())?;
-    let mut suffix = [0; 8];
-    let suffix =
-        td_alloc::format_into(&mut suffix, format_args!(":{port}")).map_err(|_| invalid())?;
-    let authority = head
-        .host
-        .strip_suffix(":443")
-        .or_else(|| head.host.strip_suffix(suffix))
-        .unwrap_or(head.host);
-    if !authority.eq_ignore_ascii_case(host)
-        || head.target_origin.is_some()
-        || !matches!(head.method, "GET" | "POST")
-    {
-        return Err(invalid());
-    }
-    let (path, query) = head.target.split_once('?').unwrap_or((head.target, ""));
-    let mut token = None;
-    let mut decoder = match app.profile {
-        Profile::Public | Profile::Git => BodyReader::new(head.framing, 16 << 20, 17 << 20),
-        Profile::Session { cookie } => {
-            if path != "/"
-                || !matches!(head.framing, Framing::Length(0..=1024))
-                || (head.method == "GET" && !matches!(head.framing, Framing::Length(0)))
-                || head.host.strip_suffix(":443").unwrap_or(head.host) != host
-                || extra.encoding.is_some()
-                || extra.protocol.is_some()
-                || extra.site == Some("")
-                || head.origin == Some("")
-            {
-                return Err(invalid());
-            }
-            for pair in extra.cookies.unwrap_or("").split(';').map(str::trim) {
-                let field = pair.split_once('=');
-                let name = field.map_or(pair, |(key, _)| key);
-                if name.trim() == cookie {
-                    if token.is_some() || field.is_none() || name != cookie {
-                        return Err(invalid());
-                    }
-                    token = Some(pair);
-                }
-            }
-            BodyReader::new(head.framing, 1024, 1024)
-        }
-    }
-    .map_err(|_| invalid())?;
-    if head.expect_continue {
+    let (forward, mut decoder) =
+        crate::gateway::admit(&reader, host, port, app.profile).map_err(|_| invalid())?;
+    if forward.expect_continue() {
         stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         stream.flush()?;
     }
@@ -116,32 +73,7 @@ fn forward(
     }
     let mut scratch = Scratch([0; HEAD_BYTES]);
     let buf = &mut scratch.0;
-    let content = head.content_type.unwrap_or("");
-    let method = head.method;
-    let n = body.0.len();
-    let header = match app.profile {
-        Profile::Public | Profile::Git => {
-            let (name, protocol, end) = if matches!(app.profile, Profile::Git) {
-                ("HTTP_GIT_PROTOCOL\0", extra.protocol.unwrap_or(""), "\0")
-            } else {
-                ("", "", "")
-            };
-            td_alloc::format_into(buf, format_args!(
-                "CONTENT_LENGTH\0{n}\0SCGI\x001\0REQUEST_METHOD\0{method}\0PATH_INFO\0{path}\0QUERY_STRING\0{query}\0CONTENT_TYPE\0{content}\0HTTP_CONTENT_ENCODING\0{}\0{name}{protocol}{end}",
-                extra.encoding.unwrap_or("")
-            ))
-        }
-        Profile::Session { .. } => {
-            let (name, site, end) = match extra.site {
-                Some(site) => ("HTTP_SEC_FETCH_SITE\0", site, "\0"),
-                None => ("", "", ""),
-            };
-            td_alloc::format_into(buf, format_args!(
-                "CONTENT_LENGTH\0{n}\0SCGI\x001\0REQUEST_METHOD\0{method}\0PATH_INFO\0{path}\0QUERY_STRING\0{query}\0CONTENT_TYPE\0{content}\0HTTPS\0on\0HTTP_HOST\0{host}\0HTTP_COOKIE\0{}\0HTTP_ORIGIN\0{}\0{name}{site}{end}",
-                token.unwrap_or(""), head.origin.unwrap_or("")
-            ))
-        }
-    };
+    let header = forward.header(body.0.len(), buf);
     let header = header.map_err(|_| invalid())?;
     let mut app = UnixStream::connect(app.socket)?;
     let timeout = Some(Duration::from_secs(30));

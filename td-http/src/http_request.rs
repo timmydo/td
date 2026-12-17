@@ -70,6 +70,9 @@ pub struct HeadReader<B: AsRef<[u8]> + AsMut<[u8]>> {
     gateway: bool,
 }
 impl<B: AsRef<[u8]> + AsMut<[u8]>> HeadReader<B> {
+    pub fn is_gateway(&self) -> bool {
+        self.gateway
+    }
     pub fn gateway(storage: B) -> Self {
         let mut reader = Self::new(storage);
         reader.gateway = true;

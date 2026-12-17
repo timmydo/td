@@ -18,6 +18,9 @@ pub mod reply;
 #[path = "../../td-https/src/scgi.rs"]
 pub mod scgi;
 
+#[path = "../../td-https/src/gateway.rs"]
+pub mod gateway;
+
 #[cfg(test)]
 mod tests {
     use super::request::{decode_component, Error};

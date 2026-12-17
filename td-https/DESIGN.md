@@ -21,6 +21,9 @@ profiles or choose another socket.
 | `git` | `--git-protocol` | Public requests with Git protocol negotiation |
 | `session` | `--session-cookie NAME` | Root-only forms, browser origin metadata and one named cookie |
 
+`td-http-model` also compiles the gateway's profile checks, body limits
+and SCGI field selection. The gateway owns buffering and transport.
+
 Send one SCGI/1 netstring per connection with decimal `CONTENT_LENGTH`
 first, then `SCGI=1`, `REQUEST_METHOD`, `PATH_INFO`, `QUERY_STRING` and
 `CONTENT_TYPE`. Bound the field block to 32 KiB. Never forward

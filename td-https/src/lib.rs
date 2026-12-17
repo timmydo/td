@@ -40,12 +40,9 @@ pub struct Application<'a> {
     profile: Profile<'a>,
 }
 
-#[derive(Clone, Copy)]
-enum Profile<'a> {
-    Public,
-    Git,
-    Session { cookie: &'a str },
-}
+mod gateway;
+use gateway::Profile;
+use td_http::http_request as request;
 
 impl<'a> Application<'a> {
     /// Public SCGI without browser credentials.
@@ -66,18 +63,9 @@ impl<'a> Application<'a> {
 
     /// Root-only forms with browser origin metadata and one host-only cookie.
     pub fn session(socket: &'a Path, cookie: &'a str) -> Option<Self> {
-        let suffix = cookie.strip_prefix("__Host-")?;
-        if cookie.len() > 64
-            || suffix.is_empty()
-            || !suffix
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
-            return None;
-        }
         Some(Self {
             socket,
-            profile: Profile::Session { cookie },
+            profile: gateway::session(cookie)?,
         })
     }
 }
