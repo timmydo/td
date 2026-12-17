@@ -66,6 +66,37 @@ pub(super) fn source(reply: &fetch::Reply, page: Encoding) -> Option<&str> {
     (utf8 || (page == Encoding::Windows1252 && body.is_ascii())).then_some(body)
 }
 
+enum Pin {
+    Sha256([u8; 32]),
+    Sha384([u8; 48]),
+    Sha512([u8; 64]),
+}
+
+impl Pin {
+    fn parse(value: &str) -> Option<Self> {
+        fn decode<const N: usize>(text: &str) -> Option<[u8; N]> {
+            let mut bytes = [0; N];
+            (td_encoding::from_base64_into(text.as_bytes(), &mut bytes)? == N).then_some(bytes)
+        }
+        let (algorithm, text) = value.split_once('-')?;
+        match algorithm {
+            "sha256" => Some(Self::Sha256(decode(text)?)),
+            "sha384" => Some(Self::Sha384(decode(text)?)),
+            "sha512" => Some(Self::Sha512(decode(text)?)),
+            _ => None,
+        }
+    }
+
+    fn verifies(self, body: &[u8]) -> bool {
+        use td_primitives::sha::{Digest, Sha256, Sha384, Sha512};
+        match self {
+            Self::Sha256(expected) => Sha256::digest(body) == expected,
+            Self::Sha384(expected) => Sha384::digest(body) == expected,
+            Self::Sha512(expected) => Sha512::digest(body) == expected,
+        }
+    }
+}
+
 // Classics and the entire module graph share one request counter and
 // deadline. Copy out the source before letting the slot go.
 struct Loader<'a> {
@@ -88,9 +119,11 @@ impl Loader<'_> {
         &mut self,
         url: Url,
         encoding: Encoding,
+        pin: Option<Pin>,
         supply: impl FnOnce(&Url, &str) -> bool,
     ) -> Option<bool> {
-        if self.attempts >= MAX_SOURCES || url.origin() != self.origin {
+        let foreign = url.origin() != self.origin;
+        if self.attempts >= MAX_SOURCES || !url.https || foreign != pin.is_some() {
             return None;
         }
         self.attempts += 1;
@@ -112,19 +145,27 @@ impl Loader<'_> {
             limit: MAX_SOURCE,
             deadline: Some(self.deadline),
         };
-        let loaded = fetch::subresource_bound(
+        let policy = if foreign {
+            fetch::RequestPolicy::pinned_classic(self.origin)
+        } else {
+            fetch::RequestPolicy::local(self.origin, false)
+        };
+        let (loaded, _) = fetch::subresource_request(
             &self.screen,
             self.fetcher,
             self.cookies,
             self.site,
-            false,
+            foreign,
             url,
             ask,
             &|| self.cancelled(),
-            Some(self.origin),
+            Some(policy),
         )
         .ok()?;
         let text = source(&loaded.reply, encoding)?;
+        if pin.is_some_and(|p| !p.verifies(&loaded.reply.body)) {
+            return None;
+        }
         (!self.cancelled()).then(|| supply(&loaded.url, text))
     }
 
@@ -138,7 +179,7 @@ impl Loader<'_> {
         let Ok(url) = Url::parse(url) else {
             return false;
         };
-        self.load(url, encoding, |at, text| {
+        self.load(url, encoding, None, |at, text| {
             body.clear();
             serialize(at, final_url) && body.try_push_str(text).is_ok()
         })
@@ -172,9 +213,7 @@ impl ModuleSource for Loader<'_> {
                 let Ok(url) = Url::parse(text) else {
                     return false;
                 };
-                if url.origin() != self.origin {
-                    return false;
-                }
+                // A pinned classic can have a foreign base. Check the resolved target.
                 parent = url;
                 &parent
             }
@@ -255,13 +294,24 @@ pub(super) fn gather(
     };
     if let Some(base) = base {
         while loader.attempts < MAX_SOURCES && !loader.cancelled() {
-            let Some((node, reference)) = prepared.next_source() else {
+            let Some((node, reference, integrity)) = prepared.next_with_integrity() else {
                 break;
             };
-            let Some(url) = resolve(base, reference) else {
-                continue;
+            let (url, pin) = if let Some(value) = integrity {
+                let Some(pin) = Pin::parse(value) else {
+                    continue;
+                };
+                let Ok(url) = Url::parse(reference) else {
+                    continue;
+                };
+                (url, Some(pin))
+            } else {
+                let Some(url) = resolve(base, reference) else {
+                    continue;
+                };
+                (url, None)
             };
-            if loader.load(url, encoding, |at, body| {
+            if loader.load(url, encoding, pin, |at, body| {
                 blocking::page_text(at, prepared.budget())
                     .is_ok_and(|text| prepared.supply_at(node, body, &text))
             }) == Some(false)

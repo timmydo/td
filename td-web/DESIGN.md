@@ -25,7 +25,8 @@ run. The same startup policy applies to links received through the
 portal. A site can be disabled separately with `Ctrl+Shift+J`.
 The browser admits inline classics and modules and same-origin
 HTTPS sources, including imports, async scripts and dedicated
-workers (§10, "Page scripts"). It grants Web Storage, IndexedDB,
+workers. A page may opt into pinned anonymous classics from another
+HTTPS origin (§10, "Page scripts"). It grants Web Storage, IndexedDB,
 public HTTPS Fetch with CORS and same-origin secure WebSockets.
 Page scripts and workers run
 in separate site processes through td-js, td's own interpreter
@@ -465,8 +466,10 @@ by who chose them:
   followed nor shown.
 - A parser-inserted **script source** or any of its static imports
   (§10, "Page scripts") stays on the HTTPS origin of the final
-  document at every hop. It always
-  uses `public` reach, even on a local page.
+  document at every hop except for a pinned anonymous classic,
+  which may make one CORS request to its declared HTTPS origin
+  without cookies or redirects. Both use `public` reach, even on a
+  local page.
 - A **script's request** uses HTTPS and `public` reach at every hop.
   All seven script methods can use CORS as described in §10. The broader reach
   below requires service support that is still to come. A
@@ -2288,11 +2291,24 @@ module graph for the parsed queue. It resolves script sources and
 inline static imports against the first HTML base href or the final
 document URL. An invalid base precludes external sources. An external
 module resolves its own imports against its final response URL.
-Each hop must match the document's scheme, host and effective port.
-It uses the subresource cookie rules, sends no referrer and applies
-the redirect and blocking checks to every source as a script.
-An external script with an integrity or charset attribute and any
-script created by the page make no request.
+Unpinned hops must match the document's scheme, host and effective
+port. They use the subresource cookie rules. Every source is checked
+for blocking as a script and sends no referrer. An external script
+with a charset attribute and any script created by the page make
+no request.
+
+A parser-inserted synchronous classic can name a CDN with a canonical
+absolute HTTPS URL on another origin, a bare or anonymous `crossorigin`
+attribute and an `integrity` pin. Only a single `sha256-`, `sha384-` or
+`sha512-` digest in padded standard base64 qualifies. Every enforcing
+policy must allow this source (td-js-web/DESIGN.md, "Policy-aware
+admission"). Use the public CORS GET path with the document origin,
+no cookies sent or kept, no redirects, the same script slots, deadline,
+body and attempt limits. Require the strict response checks below and
+verify the pin over all response bytes, including any UTF-8 BOM, before
+supplying source. The code runs with the document's authority. Its
+external referrer grants no import from another origin. Other
+integrity-bearing scripts make no request.
 
 On HTTPS, parser-inserted `async` external classics and `async`
 modules, including inline modules, run as later tasks. They use the
@@ -3691,8 +3707,8 @@ bound above gives them.
 Script sources count with pictures and fonts toward `PICTURE_SLOTS`.
 Each navigation worker asks for one at a time, at most four across
 the window. Each request has at most 4 MiB of response body. The
-window attempts at most 32 same-origin sources on a page, counting
-classics, module entries, all imports, async and worker sources.
+window attempts at most 32 sources on a page, counting pinned and
+same-origin classics, module entries, all imports, async and worker sources.
 The initial queue has one 30-second deadline. Each later import,
 async entry or worker source has its own 30-second deadline, including
 slot waits and any allowed redirects. The graph also has td-js-web's

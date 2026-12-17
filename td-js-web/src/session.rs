@@ -145,14 +145,29 @@ impl Prepared {
     /// Borrow one untrusted reference. An unanswered request reports an
     /// error when its turn to run comes.
     pub fn next_source(&mut self) -> Option<(NodeId, &str)> {
+        self.next_classic(false).map(|(id, src, _)| (id, src))
+    }
+
+    /// Also offer anonymous classics with untrusted integrity metadata.
+    /// The host must verify the pin over the original bytes, require CORS,
+    /// send no cookies and refuse redirects for these absolute HTTPS URLs.
+    pub fn next_with_integrity(&mut self) -> Option<(NodeId, &str, Option<&str>)> {
+        self.next_classic(true)
+    }
+
+    fn next_classic(&mut self, pinned: bool) -> Option<(NodeId, &str, Option<&str>)> {
         self.requested = None;
         while let Some(source) = self.sources.get(self.cursor) {
             self.cursor += 1;
             if let Source::Missing(node) = source {
                 let e = self.doc.node(*node)?.element()?;
                 let src = classify(e)?.src?;
+                let integrity = e.attribute("integrity");
+                if !pinned && integrity.is_some() {
+                    continue;
+                }
                 self.requested = self.cursor.checked_sub(1);
-                return Some((*node, src));
+                return Some((*node, src, integrity));
             }
         }
         None
@@ -459,9 +474,9 @@ impl Session {
     }
 
     /// Apply the enforcing response fields and all document policies
-    /// before exposing a source. The caller confines every external hop
-    /// to the document's HTTPS origin and writes a padded base64 digest
-    /// of the given UTF-8 bytes into the callback's output.
+    /// before exposing a source. Apart from pinned classics requested via
+    /// next_with_integrity, confine external hops to the document's HTTPS
+    /// origin. Write padded base64 digests of the given UTF-8 bytes.
     pub fn prepare_with_policy(
         markup: &str,
         script: &Budget,
@@ -558,13 +573,33 @@ impl Session {
                 continue;
             }
             let nonce = e.script_nonce();
-            if candidate.src.is_some()
-                && (!external
-                    || e.attribute("integrity").is_some()
-                    || e.attribute("charset").is_some()
-                    || !policies.iter().flatten().all(|p| p.external(nonce)))
-            {
-                continue;
+            if let Some(src) = candidate.src {
+                if !external || e.attribute("charset").is_some() {
+                    continue;
+                }
+                if e.attribute("integrity").is_some() {
+                    if digest.is_none()
+                        || candidate.asynchronous
+                        || candidate.kind != Kind::Classic
+                        || !e
+                            .attribute("crossorigin")
+                            .is_some_and(|s| s.is_empty() || s.eq_ignore_ascii_case("anonymous"))
+                    {
+                        continue;
+                    }
+                    let Some(at) = super::url::canonical_document(src).filter(|at| at.https) else {
+                        continue;
+                    };
+                    if !policies
+                        .iter()
+                        .flatten()
+                        .all(|p| p.pinned(nonce, at.origin()))
+                    {
+                        continue;
+                    }
+                } else if !policies.iter().flatten().all(|p| p.external(nonce)) {
+                    continue;
+                }
             }
             if (candidate.kind == Kind::Module || candidate.asynchronous) && graph.is_none() {
                 graph = Some(Graph::new(

@@ -307,3 +307,191 @@ fn a_permitted_graph_still_uses_the_script_filter_and_origin_checks() {
     );
     assert_eq!(app.current.tally.as_ref().unwrap().count(), 1);
 }
+
+const CDN: &str = "https://example.org:444/lib.js";
+const LIBRARY: &str = "document.getElementById('x').textContent='ready'";
+const CORS: (&str, &str) = ("access-control-allow-origin", "https://example.org");
+const SCRIPT_TYPE: (&str, &str) = ("content-type", JS);
+
+fn pinned(src: &str, attrs: &str, digest: &[u8]) -> String {
+    let mut out = [0; 88];
+    let n = td_encoding::base64_into(digest, &mut out).unwrap();
+    let hash = std::str::from_utf8(&out[..n]).unwrap();
+    format!(
+        "<p id=x>.</p><script src='{src}' {attrs} integrity='sha{}-{hash}'></script>",
+        digest.len() * 8
+    )
+}
+
+#[test]
+fn pinned_cdn_classics_need_a_public_anonymous_cors_response_and_a_matching_pin() {
+    use td_primitives::sha::{Digest, Sha256, Sha384, Sha512};
+    for digest in [
+        Sha256::digest(LIBRARY.as_bytes()).to_vec(),
+        Sha384::digest(LIBRARY.as_bytes()).to_vec(),
+        Sha512::digest(LIBRARY.as_bytes()).to_vec(),
+    ] {
+        let mut html = pinned(CDN, "crossorigin=anonymous defer", &digest);
+        html.push_str("<script src='/main.js'></script>");
+        let (app, table) = visit(
+            Table::default()
+                .reply(
+                    DOC,
+                    200,
+                    &[
+                        MIME,
+                        (CSP, "script-src 'self' https://example.org:444"),
+                        ("set-cookie", "page=yes; Secure; Path=/"),
+                    ],
+                    html.as_bytes(),
+                )
+                .reply(
+                    CDN,
+                    200,
+                    &[SCRIPT_TYPE, CORS, ("set-cookie", "cdn=no; Secure; Path=/")],
+                    LIBRARY.as_bytes(),
+                )
+                .page(MAIN, JS, "document.getElementById('x').textContent+='!'"),
+        );
+        assert_eq!(page_text(&app).trim(), "ready!");
+        assert_eq!(
+            table.sent(),
+            [
+                (DOC.into(), "".into()),
+                (CDN.into(), "".into()),
+                (MAIN.into(), "page=yes".into())
+            ]
+        );
+        assert_eq!(
+            table.origins.lock().unwrap().as_slice(),
+            ["https://example.org"]
+        );
+        assert!(table.reach().contains(&(CDN.into(), true)));
+    }
+}
+
+#[test]
+fn pinned_cdn_mime_integrity_and_cors_fail_closed_and_redirects_are_not_followed() {
+    use td_primitives::sha::{Digest, Sha384};
+    let html = pinned(CDN, "crossorigin", &Sha384::digest(LIBRARY.as_bytes()));
+    for (status, fields, body) in [
+        (200, vec![SCRIPT_TYPE], LIBRARY),
+        (200, vec![SCRIPT_TYPE, CORS, CORS], LIBRARY),
+        (
+            200,
+            vec![SCRIPT_TYPE, CORS],
+            "document.getElementById('x').textContent='altered'",
+        ),
+        (
+            200,
+            vec![SCRIPT_TYPE, CORS, ("content-range", "bytes 0-7/8")],
+            LIBRARY,
+        ),
+        (200, vec![("content-type", "text/plain"), CORS], LIBRARY),
+        (302, vec![SCRIPT_TYPE, CORS, ("location", MAIN)], LIBRARY),
+    ] {
+        let (app, table) = visit(
+            Table::default()
+                .reply(DOC, 200, &[MIME], html.as_bytes())
+                .reply(CDN, status, &fields, body.as_bytes())
+                .page(MAIN, JS, LIBRARY),
+        );
+        assert_eq!(table.urls(), [DOC, CDN]);
+        assert_eq!(page_text(&app).trim(), ".");
+    }
+}
+
+#[test]
+fn pinned_cdn_needs_explicit_opt_in_and_all_document_policies_before_request() {
+    use td_primitives::sha::{Digest, Sha256};
+    let digest = Sha256::digest(LIBRARY.as_bytes());
+    let yes = pinned(CDN, "crossorigin", &digest);
+    let meta = "<meta http-equiv=content-security-policy content=\"script-src 'self'\">";
+    for (html, policy) in [
+        (yes.clone(), "script-src 'self'"),
+        (yes.clone(), "script-src https://example.org"),
+        (yes.clone(), "script-src https: 'strict-dynamic'"),
+        (format!("{yes}{meta}"), "script-src https:"),
+        (yes.replace("sha256-", "sha512-"), "script-src *"),
+        (yes.replace("https://", "http://"), "script-src *"),
+        (yes.replace("sha256-", "unknown-"), "script-src *"),
+        (pinned(CDN, "", &digest), "script-src *"),
+        (
+            pinned(CDN, "crossorigin=use-credentials", &digest),
+            "script-src *",
+        ),
+        (pinned(CDN, "crossorigin=other", &digest), "script-src *"),
+        (
+            pinned(CDN, "crossorigin type=module", &digest),
+            "script-src *",
+        ),
+        (pinned(CDN, "crossorigin async", &digest), "script-src *"),
+        (
+            format!("<script crossorigin src='{CDN}'></script>"),
+            "script-src *",
+        ),
+    ] {
+        let (_, table) = visit(
+            Table::default()
+                .reply(DOC, 200, &[MIME, (CSP, policy)], html.as_bytes())
+                .reply(CDN, 200, &[SCRIPT_TYPE, CORS], LIBRARY.as_bytes()),
+        );
+        assert_eq!(table.urls(), [DOC], "{html} with {policy}");
+    }
+}
+
+#[test]
+fn pinned_cdn_obeys_script_disable_and_the_script_blocklist() {
+    use td_primitives::sha::{Digest, Sha256};
+    let url = "https://cdn.example/lib.js";
+    let html = pinned(url, "crossorigin", &Sha256::digest(LIBRARY.as_bytes()));
+    for script in [false, true] {
+        let table = Arc::new(
+            Table::default()
+                .reply(DOC, 200, &[MIME], html.as_bytes())
+                .reply(url, 200, &[SCRIPT_TYPE, CORS], LIBRARY.as_bytes()),
+        );
+        let mut app = if script {
+            blocking_app(&table, "||cdn.example/lib.js$script\n")
+        } else {
+            app_over(table.clone())
+        };
+        app.script = script;
+        app.open(DOC);
+        settle(&mut app);
+        assert_eq!(table.urls(), [DOC]);
+        assert_eq!(page_text(&app).trim(), ".");
+        if script {
+            assert_eq!(app.current.tally.as_ref().unwrap().count(), 1);
+        }
+    }
+}
+
+#[test]
+fn pinned_classics_resolve_imports_at_the_cdn_but_load_only_document_origin() {
+    use td_primitives::sha::{Digest, Sha256};
+    let js = r#"
+        const x = document.getElementById('x');
+        async function run() {
+            try { await import('./module.js'); x.textContent = 'foreign'; }
+            catch (_) { x.textContent = 'blocked'; }
+            const local = await import('https://example.org/main.js');
+            x.textContent += local.result;
+        }
+        run();
+    "#;
+    let html = pinned(CDN, "crossorigin", &Sha256::digest(js.as_bytes()));
+    let (app, table) = visit(
+        Table::default()
+            .reply(
+                DOC,
+                200,
+                &[MIME, (CSP, "script-src 'self' https://example.org:444")],
+                html.as_bytes(),
+            )
+            .reply(CDN, 200, &[SCRIPT_TYPE, CORS], js.as_bytes())
+            .page(MAIN, JS, "export const result=' and loaded'"),
+    );
+    assert_eq!(page_text(&app).trim(), "blocked and loaded");
+    assert_eq!(table.urls(), [DOC, CDN, MAIN]);
+}

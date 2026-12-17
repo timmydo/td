@@ -24,6 +24,8 @@ pub struct Policy {
 struct Rule {
     inline: bool,
     same_origin: bool,
+    any_https: bool,
+    origins: BudgetVec<BudgetString>,
     nonces: BudgetVec<BudgetString>,
     digests: BudgetVec<InlineHash>,
 }
@@ -215,6 +217,8 @@ impl Policy {
         let mut rule = Rule {
             inline: true,
             same_origin: true,
+            any_https: true,
+            origins: BudgetVec::new(b).ok()?,
             nonces: BudgetVec::new(b).ok()?,
             digests: BudgetVec::new(b).ok()?,
         };
@@ -222,7 +226,19 @@ impl Policy {
             let strict = has(list, "'strict-dynamic'");
             rule.inline = !strict && has(list, "'unsafe-inline'");
             rule.same_origin = !strict && same_origin(list);
+            rule.any_https = !strict && (has(list, "*") || has(list, "https:"));
             for expression in list.split_ascii_whitespace() {
+                if !strict && !rule.any_https && expression.starts_with("https://") {
+                    let origin = expression.strip_suffix('/').unwrap_or(expression);
+                    if !td_url::Url::parse(origin).is_ok_and(|url| url.origin() == origin) {
+                        continue;
+                    }
+                    self.keys_left = self.keys_left.checked_sub(1)?;
+                    rule.origins
+                        .try_push(BudgetString::copy(b, origin).ok()?)
+                        .ok()?;
+                    continue;
+                }
                 let Some((kind, value)) = expression
                     .strip_prefix('\'')
                     .and_then(|s| s.strip_suffix('\''))
@@ -269,6 +285,8 @@ impl Policy {
             rule.nonces
                 .sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
             rule.digests.sort_unstable();
+            rule.origins
+                .sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
         }
         self.rules.try_push(rule).ok()
     }
@@ -299,6 +317,16 @@ impl Policy {
     }
     pub(crate) fn external(&self, nonce: Option<&str>) -> bool {
         self.valid && self.rules.iter().all(|r| r.same_origin || r.nonce(nonce))
+    }
+    pub(crate) fn pinned(&self, nonce: Option<&str>, origin: &str) -> bool {
+        self.valid
+            && self.rules.iter().all(|r| {
+                r.any_https
+                    || r.nonce(nonce)
+                    || r.origins
+                        .binary_search_by(|v| v.as_str().cmp(origin))
+                        .is_ok()
+            })
     }
     pub(crate) fn inline(&self, nonce: Option<&str>, digests: &[Option<InlineHash>]) -> bool {
         self.valid

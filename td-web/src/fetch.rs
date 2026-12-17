@@ -684,6 +684,13 @@ impl<'a> RequestPolicy<'a> {
         }
     }
 
+    pub fn pinned_classic(origin: &'a str) -> Self {
+        Self {
+            cors: true,
+            ..Self::local(origin, true)
+        }
+    }
+
     pub fn script(
         origin: &'a str,
         request: &'a td_js_web::FetchRequest,

@@ -237,7 +237,8 @@ resource event and pending promise jobs, also on failure.
 
 `Session::prepare_with_policy` extends the async entry point. The
 browser passes all enforcing response fields to `script::Policy` and
-confines every request and redirect to the document's HTTPS origin.
+confines requests and redirects to the document's HTTPS origin,
+apart from anonymous pinned classic script requests below.
 The binding intersects the fields and every HTML meta policy in the
 parsed document before releasing any script reference. Other entry
 points still decline any meta policy. The host never supplies
@@ -258,6 +259,19 @@ Nonces, hashes and strict-dynamic disable unsafe-inline. Strict-dynamic
 also disables URL matches. The binding grants no transitive trust.
 An element nonce cannot by itself admit any dependency. The document
 blanks nonce values before scripts or snapshots can see them.
+
+`Prepared::next_with_integrity` can also offer an external non-async
+classic with an integrity attribute, explicit empty or anonymous
+`crossorigin`, no charset and a canonical absolute HTTPS source. It
+returns the original untrusted integrity metadata with the source.
+Each enforcing policy with an effective script list must allow that
+URL by wildcard, HTTPS scheme, complete canonical HTTPS origin (an
+optional final slash is allowed) or matching nonce. Strict-dynamic
+disables the URL matches. The host checks that the origin is foreign,
+validates the pin before making a request, requires anonymous CORS,
+forbids redirects and verifies the bytes before supplying the script
+(td-web/DESIGN.md, "Page scripts"). The original `next_source` never
+offers integrity-bearing sources.
 
 A denied element stays out of both queues. If connect-src or its
 default disallows the origin, no Fetch binding is installed. String
@@ -288,7 +302,7 @@ check `inline_style_imports`. The host restricts every hop to the
 document's HTTPS origin.
 
 The header and meta sets each admit at most 32 policies, 64 KiB of
-ASCII input and 256 nonce or digest keys. A refusal is sticky and
+ASCII input and 256 nonce, digest or HTTPS origin keys. A refusal is sticky and
 prevents the whole scripting parse from being used.
 
 ## Script elements and response types

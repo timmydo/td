@@ -252,3 +252,39 @@ fn meta_is_one_policy_with_html_whitespace_and_no_sandbox() {
     assert!(!p.external(None));
     assert!(!p.header(" ; ; "));
 }
+
+#[test]
+fn anonymous_pins_are_offered_only_to_the_integrity_aware_host() {
+    let src = "https://cdn.test/a.js";
+    let html =
+        format!("<script integrity=unverified src='{src}' crossorigin=anonymous nonce=A></script>");
+    let mut legacy = prepare(&html, &[]).unwrap();
+    assert!(legacy.next_source().is_none());
+    for field in [
+        "script-src https://cdn.test",
+        "script-src-elem https://cdn.test/; default-src 'none'",
+        "default-src https:",
+        "script-src *",
+        "script-src 'strict-dynamic' 'nonce-A'",
+    ] {
+        let mut admitted = prepare(&html, &[field]).unwrap();
+        let (_, url, metadata) = admitted.next_with_integrity().unwrap();
+        assert_eq!((url, metadata), (src, Some("unverified")));
+    }
+    for deny in [
+        "script-src 'self'",
+        "script-src https://cdn.test:123",
+        "script-src https://cdn.test/other",
+        "script-src https://cdn.test.invalid",
+        "script-src 'strict-dynamic' https://cdn.test",
+    ] {
+        assert!(prepare(&html, &["script-src https:", deny]).is_none());
+    }
+}
+
+#[test]
+fn unsupported_cdn_sources_do_not_charge_origin_keys() {
+    let field = format!("script-src 'self' {}", "https://cdn.test/path ".repeat(257));
+    let mut page = prepare("<script src='/a.js'></script>", &[&field]).unwrap();
+    assert_eq!(page.next_source().unwrap().1, "/a.js");
+}
