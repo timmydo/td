@@ -912,6 +912,9 @@ impl Session {
     /// shown the open conversation from its log.
     fn attached(&mut self) {
         self.view.attach();
+        if crate::tasks::has_unread(&self.state) == Ok(true) {
+            self.view.task_reminder();
+        }
         self.repolicy();
         self.serve(vec![Request::Redraw]);
     }
@@ -3108,7 +3111,11 @@ impl Session {
                 &self.state,
                 !desktop_active && voice.is_none(),
                 tasks.listener.accept().is_ok(),
-                |message| self.view.note(message),
+                |message| {
+                    if window.is_some() {
+                        self.view.note(message);
+                    }
+                },
             );
             if desktop_active
                 || busy

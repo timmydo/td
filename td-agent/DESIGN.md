@@ -1146,8 +1146,13 @@ On completion or a request for input the broker posts a Messages note
 with a command to check status. The note contains only status and ID.
 An interrupted turn can lack a reply, so `show` labels the last recorded
 answer as potentially older than a needs-input status.
-A detached broker retains notes for its next window while it lives.
-After broker exit the Tasks view and conversation remain authoritative.
+While detached the broker records the status without queuing a note.
+Each window attachment checks for unread tasks and posts one reminder
+if any remain, including after broker restart. Tasks and the CLI list
+mark these rows with `[new]`. Use `/tasks ack ID` or `td-agent tasks ack ID`
+to mark a result as read. Showing a result is read-only so a dropped
+connection cannot dismiss it. The model cannot acknowledge results.
+Resuming or cancelling clears the old result.
 Watches that rearm silently on WAIT produce no note.
 
 In Super+A ask to watch an app, run a goal in the background or
@@ -1160,11 +1165,13 @@ observation and new dispatch. A watch can only see changes that persist
 until its next sample, and Firefox may expose only its title.
 
 **Persistent desktop goals.** Run `td-agent tasks start "GOAL"` on the
-destination, including over SSH. `list` shows the index. `show`, `pause`,
+destination, including over SSH. `list` shows the index. `show`, `ack`, `pause`,
 `resume`, `cancel` and `remove` take a unique ID prefix of at least four
 characters. Removing an inactive task retains its conversation. The
 private desktop-tasks index holds up to 32 IDs, phases, log cursors
-and goals of up to 180 printable ASCII characters. Serialize updates
+and goals of up to 180 printable ASCII characters. A leading `+` on
+the decimal cursor marks a new completion or request for input.
+Older readers still parse the cursor. Serialize updates
 under desktop-tasks.lock and replace the index atomically.
 
 The broker runs one goal at a time on an available seat. It sends the

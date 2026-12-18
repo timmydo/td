@@ -17,6 +17,8 @@ use crate::ui::{App, Asked, Attached, Card, Request};
 /// conversation keeps them, or why not.
 pub type Pictures = BTreeMap<String, Result<Vec<u8>, String>>;
 
+const TASK_REMINDER: &str = "New desktop task results. Open /tasks to see them.";
+
 /// One change to what the window shows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum View {
@@ -226,6 +228,8 @@ impl Port {
     fn keep(&mut self, view: View) {
         match &view {
             View::GiveBack(..) | View::Restore(..) => {}
+            // Recomputed from disk by the next attachment.
+            View::Note(text) if text == TASK_REMINDER => return,
             View::Note(_) => {
                 let notes = self
                     .later
@@ -493,6 +497,13 @@ impl Port {
 
     pub fn set_share(&mut self, share: Option<(u32, u32)>) {
         self.say(View::SetShare(share));
+    }
+
+    pub fn task_reminder(&mut self) {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        if let Ok(message) = td_alloc::string_in(&admission, TASK_REMINDER) {
+            self.note(message);
+        }
     }
 
     pub fn note(&mut self, message: impl Into<String>) {
@@ -1227,6 +1238,16 @@ mod tests {
         assert!(!port.given_back_waits());
         // What a window's last request brought, as another takes over from it,
         // is the next one's.
+        port.task_reminder();
+        port.attach();
+        port.task_reminder();
+        assert_eq!(
+            port.take()
+                .iter()
+                .filter(|v| matches!(v, View::Note(text) if text == TASK_REMINDER))
+                .count(),
+            1
+        );
         port.note("while taken over");
         port.attach();
         assert!(port.take().contains(&View::Note("while taken over".into())));

@@ -63,6 +63,7 @@ impl Phase {
 struct Task {
     id: Id,
     phase: Phase,
+    unread: bool,
     cursor: u64,
     watch: Option<Watch>,
     goal: String,
@@ -93,12 +94,15 @@ fn load(root: &Path) -> Result<Vec<Task>, String> {
             Some((seq, value)) => (seq, Some(Watch::parse(value).ok_or_else(invalid)?)),
             None => (seq, None),
         };
+        // A leading plus remains a valid cursor for older readers.
+        let unread = seq.starts_with('+');
         let cursor = seq.parse().map_err(|_| invalid())?;
         let id = Id::parse_in(&A, name)
             .map_err(|_| invalid())?
             .ok_or_else(invalid)?;
         let phase = Phase::parse(status).ok_or_else(invalid)?;
         if (phase == Phase::Watching && watch.as_ref().is_none_or(|w| w.wakes >= 8))
+            || (unread && !matches!(phase, Phase::Input | Phase::Done))
             || tasks.len() >= LIMIT
             || !valid(goal)
             || tasks.iter().any(|t: &Task| t.id == id)
@@ -111,6 +115,7 @@ fn load(root: &Path) -> Result<Vec<Task>, String> {
             Task {
                 id,
                 phase,
+                unread,
                 cursor,
                 watch,
                 goal: copy(goal)?,
@@ -125,6 +130,10 @@ fn listing(tasks: &[Task], disk: bool) -> Result<String, String> {
     for t in tasks {
         write_fmt_in(&A, &mut text, format_args!("{} {} ", t.id, t.phase.name()))
             .map_err(|_| String::new())?;
+        if t.unread {
+            td_alloc::push_str_in(&A, &mut text, if disk { "+" } else { "[new] " })
+                .map_err(|_| String::new())?;
+        }
         if disk {
             write_fmt_in(&A, &mut text, format_args!("{}", t.cursor)).map_err(|_| String::new())?;
             if let Some(w) = &t.watch {
@@ -191,6 +200,11 @@ pub(crate) fn from_prompt(root: &Path, line: &str) -> Result<String, String> {
     let path = copy(root.to_str().ok_or_else(|| err("Invalid state root."))?)?;
     command(&StateDir::at(path.into()), line)
 }
+
+pub(crate) fn has_unread(state: &StateDir) -> Result<bool, String> {
+    Ok(load(state.root())?.iter().any(|t| t.unread))
+}
+
 pub(crate) fn panel(state: &StateDir, line: &str) -> Result<Vec<(String, String)>, String> {
     let mut rows = Vec::new();
     let mut add = |label: &str, text: &str| {
@@ -203,7 +217,7 @@ pub(crate) fn panel(state: &StateDir, line: &str) -> Result<Vec<(String, String)
         }
     }
     let tasks = load(state.root())?;
-    add("Desktop tasks","Esc to return to the composer. Use /tasks show ID, pause ID, resume ID, cancel ID or remove ID. Use the first four or more characters of an ID.")?;
+    add("Desktop tasks","Esc to return to the composer. Use /tasks show ID to read, ack ID to mark read, pause ID, resume ID, cancel ID or remove ID. Use the first four or more characters of an ID.")?;
     if tasks.is_empty() {
         add(
             "No desktop tasks",
@@ -211,18 +225,19 @@ pub(crate) fn panel(state: &StateDir, line: &str) -> Result<Vec<(String, String)
         )?;
     }
     for t in tasks.iter().rev() {
+        let prefix = if t.unread { "[new] " } else { "" };
         let label = match &t.watch {
             Some(w) => error_in(
                 &A,
                 format_args!(
-                    "{}   {}   {} watch   {}/8",
+                    "{prefix}{}   {}   {} watch   {}/8",
                     t.id,
                     t.phase.name(),
                     w.name(),
                     w.wakes
                 ),
             ),
-            None => error_in(&A, format_args!("{}   {}", t.id, t.phase.name())),
+            None => error_in(&A, format_args!("{prefix}{}   {}", t.id, t.phase.name())),
         };
         add(&label, &t.goal)?;
     }
@@ -294,6 +309,7 @@ pub(crate) fn command(state: &StateDir, line: &str) -> Result<String, String> {
                 id,
                 phase,
                 watch,
+                unread: false,
                 cursor: 0,
                 goal: copy(arg)?,
             },
@@ -306,7 +322,9 @@ pub(crate) fn command(state: &StateDir, line: &str) -> Result<String, String> {
     let t = tasks.get_mut(index).ok_or_else(|| err(HELP))?;
     let next = match verb {
         "show" => {
-            let mut result = error_in(&A, format_args!("{} {} {}", t.id, t.phase.name(), t.goal));
+            let mut result =
+                td_alloc::format_in(&A, format_args!("{} {} {}", t.id, t.phase.name(), t.goal))
+                    .map_err(|_| String::new())?;
             let events = store::read_log(state, &t.id)?;
             if let Some(text) = events.iter().rev().find_map(|e| match &e.kind {
                 store::Kind::Assistant {
@@ -325,6 +343,13 @@ pub(crate) fn command(state: &StateDir, line: &str) -> Result<String, String> {
             }
             return Ok(result);
         }
+        "ack" if matches!(t.phase, Phase::Done | Phase::Input) => {
+            if t.unread {
+                t.unread = false;
+                save(root, &tasks)?;
+            }
+            return copy("Marked as read.");
+        }
         "pause" if t.phase.active() => Phase::Paused,
         "resume" if matches!(t.phase, Phase::Paused | Phase::Input) => Phase::Ready,
         "cancel" if !matches!(t.phase, Phase::Done | Phase::Cancelled) => Phase::Cancelled,
@@ -340,7 +365,7 @@ pub(crate) fn command(state: &StateDir, line: &str) -> Result<String, String> {
             w.wakes = 0;
         }
     }
-    t.phase = next;
+    t.settle(next);
     save(root, &tasks)?;
     copy(next.name())
 }
@@ -418,7 +443,7 @@ impl Scheduler {
         let mut removed = false;
         for t in tasks.iter_mut().filter(|t| t.phase == Phase::Watching) {
             if let Some(phase) = unavailable(state, t) {
-                t.phase = phase;
+                t.settle(phase);
                 removed = true;
             }
         }
@@ -433,7 +458,7 @@ impl Scheduler {
                 if let Some(phase) = lease.stopping.or_else(|| unavailable(state, t)) {
                     lease.stopping = Some(phase);
                     let _ = lease.link.shutdown(std::net::Shutdown::Both);
-                    t.phase = phase;
+                    t.settle(phase);
                     checkpoint(&tasks)?;
                     self.lease = None;
                     return Ok(true);
@@ -468,7 +493,7 @@ impl Scheduler {
             return Ok(tasks.iter().any(|t| t.phase == Phase::Watching));
         };
         if let Some(phase) = unavailable(state, t) {
-            t.phase = phase;
+            t.settle(phase);
             checkpoint(&tasks)?;
             return Ok(true);
         }
@@ -480,7 +505,7 @@ impl Scheduler {
             .map_err(|_| String::new())?
             .ok_or_else(String::new)?;
         let Ok(events) = store::read_log(state, &t.id) else {
-            t.phase = Phase::Input;
+            t.settle(Phase::Input);
             checkpoint(&tasks)?;
             return Ok(true);
         };
@@ -493,7 +518,7 @@ impl Scheduler {
         }
         t.cursor = events.last().map_or(0, |e| e.seq);
         // Never claim a seat before the recovery cursor is durable.
-        t.phase = Phase::Running;
+        t.settle(Phase::Running);
         checkpoint(&tasks)?;
         if let Ok(link) = crate::screen::log::dispatch(state, &id, &question, true) {
             self.lease = Some(Lease {
@@ -503,7 +528,7 @@ impl Scheduler {
             });
         } else {
             if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
-                t.phase = Phase::Ready;
+                t.settle(Phase::Ready);
             }
             checkpoint(&tasks)?;
             self.next = Some(Instant::now() + Duration::from_secs(5));
@@ -637,6 +662,10 @@ mod tests {
         assert_eq!(task.phase, Phase::Input);
         save(root.path(), &tasks).unwrap();
         let stored = load(root.path()).unwrap();
+        let task = stored.first().unwrap();
+        assert!(task.unread);
+        command(&state, &format!("resume {}", task.id)).unwrap();
+        assert!(!has_unread(&state).unwrap());
         assert_eq!(
             stored.first().unwrap().watch.as_ref().unwrap().last,
             [9; 32]
@@ -750,7 +779,24 @@ mod tests {
             scheduler
                 .step(&state, true, |message| messages.push(message))
                 .unwrap();
-            let shown = command(&state, &format!("show {id}")).unwrap();
+            drop(scheduler);
+            let show = format!("show {id}");
+            let preview = from_prompt(state.root(), &show).unwrap();
+            assert!(command(&state, "list").unwrap().contains("[new]"));
+            assert!(panel(&state, "")
+                .unwrap()
+                .iter()
+                .any(|(label, _)| label.starts_with("[new]")));
+            assert!(has_unread(&state).unwrap());
+            let shown = command(&state, &show).unwrap();
+            assert_eq!(preview, shown);
+            assert!(has_unread(&state).unwrap());
+            let ack = format!("ack {id}");
+            assert!(from_prompt(state.root(), &ack).is_err());
+            assert!(has_unread(&state).unwrap());
+            command(&state, &ack).unwrap();
+            assert!(!has_unread(&state).unwrap());
+            assert!(!command(&state, "list").unwrap().contains("[new]"));
             if prior {
                 assert!(shown.contains("may predate this status)\nprior success"));
             }
@@ -843,6 +889,7 @@ impl Task {
             Phase::Watching if self.watch.as_ref().is_some_and(|w| w.wakes >= 8) => Phase::Input,
             other => other,
         };
+        self.unread = matches!(self.phase, Phase::Input | Phase::Done);
     }
 }
 type Group = [[u8; 32]; LIMIT];
@@ -888,7 +935,7 @@ impl Scheduler {
                 continue;
             }
             let Ok(ready) = &samples else {
-                t.phase = Phase::Input;
+                t.settle(Phase::Input);
                 changed = true;
                 continue;
             };
@@ -900,7 +947,7 @@ impl Scheduler {
             }
             w.last = digest;
             w.wakes += 1;
-            t.phase = Phase::Ready;
+            t.settle(Phase::Ready);
             changed = true;
         }
         changed
