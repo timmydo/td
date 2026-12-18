@@ -1730,6 +1730,9 @@ fn topic_checkpoint(format: &str) {
             .into_iter()
             .map(|path| {
                 let raw = fs::read(path).unwrap();
+                if raw.starts_with(b"tdcp") {
+                    return 0;
+                }
                 u32::from_be_bytes(raw.get(8..12).unwrap().try_into().unwrap())
             })
             .max()
@@ -1760,10 +1763,9 @@ fn topic_checkpoint(format: &str) {
     let copy = finish_fetch(hold_fetch(&db, root, fork), id.trim());
     let held = hold_fetch(&db, root, topic);
     let thin = hold_fetch(&db, root, fork);
-    // The next push checkpoints the series. Later pushes and fetches
-    // must no longer depend on the original root.
+    // A checkpoint stores only the 65 new entries and a manifest.
     push();
-    assert_eq!(largest(), 67);
+    assert_eq!(largest(), 65);
     git_run(
         root,
         &[
@@ -1793,7 +1795,11 @@ fn topic_checkpoint(format: &str) {
     let prior = git(root, &["rev-parse", "HEAD~3"]);
     let series = read(&["series", "repo", topic, &historical, prior.trim()]);
     assert_eq!(series.as_bytes(), git_series(root, prior.trim(), id.trim()));
-    fs::remove_file(original).unwrap();
+    let first_delta = packs(root)
+        .into_iter()
+        .find(|p| fs::read(p).unwrap().get(8..12) == Some(&1u32.to_be_bytes()[..]))
+        .unwrap();
+    fs::remove_file(first_delta).unwrap();
     let incremental = fetch_since(thin, id.trim(), initial.trim());
     assert_eq!(incremental.get(8..12).unwrap(), 64u32.to_be_bytes());
     let new = git(root, &["rev-parse", "HEAD"]);
@@ -1891,7 +1897,7 @@ fn topic_checkpoint(format: &str) {
     verify("worker", bundle.stdout);
     let root_pack = packs(root)
         .into_iter()
-        .find(|p| fs::read(p).unwrap().get(8..12) == Some(&67u32.to_be_bytes()[..]))
+        .find(|p| fs::read(p).unwrap().get(8..12) == Some(&65u32.to_be_bytes()[..]))
         .unwrap();
     let saved = fs::read(&root_pack).unwrap();
     let mut broken = saved.clone();
@@ -1918,9 +1924,13 @@ fn topic_checkpoint(format: &str) {
         git(root, &["rev-parse", "HEAD"])
     );
     git(&early, &["fsck", "--strict"]);
+    let manifest = packs(root)
+        .into_iter()
+        .find(|p| fs::read(p).unwrap().starts_with(b"tdcp"))
+        .unwrap();
     let cache = root.join("repo").join(format!(
         "verified-cuts-{}",
-        root_pack.file_name().unwrap().to_str().unwrap()
+        manifest.file_name().unwrap().to_str().unwrap()
     ));
     let mut broken = fs::read(&cache).unwrap();
     *broken.last_mut().unwrap() ^= 1;
@@ -2101,41 +2111,61 @@ fn only_acknowledge_verified_committed_pushes() {
 
     // Restoring the same tip from a full bundle must not let a held
     // sender append to the superseded series.
-    let pending = start_at(topic, Some(new.trim()));
-    git(root.path(), &["branch", "topic"]);
-    git(root.path(), &["bundle", "create", "full.bundle", topic]);
-    for (old, source) in [(new.trim(), "-"), ("-", "full.bundle")] {
-        assert!(forge(&["update-refs", "repo", topic, old, source])
-            .status()
-            .unwrap()
+    let replace = |new: &str| {
+        let pending = start_at(topic, Some(new.trim()));
+        git(root.path(), &["branch", "-f", "topic"]);
+        git(root.path(), &["bundle", "create", "full.bundle", topic]);
+        for (old, source) in [(new.trim(), "-"), ("-", "full.bundle")] {
+            assert!(forge(&["update-refs", "repo", topic, old, source])
+                .status()
+                .unwrap()
+                .success());
+        }
+        git(root.path(), &["commit", "--allow-empty", "-m", "again"]);
+        git(
+            root.path(),
+            &[
+                "bundle",
+                "create",
+                "again.bundle",
+                "refs/heads/main",
+                "^HEAD~1",
+            ],
+        );
+        let bundle = fs::read(root.join("again.bundle")).unwrap();
+        let split = bundle.windows(2).position(|w| w == b"\n\n").unwrap();
+        let next = git(root.path(), &["rev-parse", "HEAD"]);
+        let change = format!("{} {} {topic}\0 report-status", new.trim(), next.trim());
+        let advance = format!("{:04x}{change}0000", change.len() + 4);
+        let send_next = |child| send(child, &advance, bundle.get(split + 2..).unwrap());
+        let stale = send_next(pending);
+        assert!(!stale.status.success());
+        assert!(String::from_utf8_lossy(&stale.stderr).contains("Stale"));
+        assert!(stale
+            .stdout
+            .ends_with(b"ng refs/heads/topic branch update failed\n0000"));
+        assert!(send_next(start_at(topic, Some(new.trim())))
+            .status
             .success());
+    };
+    replace(&new);
+
+    // Repeat with a pending checkpoint that would retain the old seed.
+    let url = format!("file://{}/repo", root.path().display());
+    for _ in 1..64 {
+        git(root.path(), &["commit", "--allow-empty", "-m", "step"]);
+        git_run(
+            root.path(),
+            &[
+                "push",
+                r#"--receive-pack="$TD_FORGE_TEST" receive-pack refs/heads/topic"#,
+                &url,
+                "HEAD:refs/heads/topic",
+            ],
+            db.run(),
+        );
     }
-    git(root.path(), &["commit", "--allow-empty", "-m", "again"]);
-    git(
-        root.path(),
-        &[
-            "bundle",
-            "create",
-            "again.bundle",
-            "refs/heads/main",
-            "^HEAD~1",
-        ],
-    );
-    let bundle = fs::read(root.join("again.bundle")).unwrap();
-    let split = bundle.windows(2).position(|w| w == b"\n\n").unwrap();
-    let next = git(root.path(), &["rev-parse", "HEAD"]);
-    let change = format!("{} {} {topic}\0 report-status", new.trim(), next.trim());
-    let advance = format!("{:04x}{change}0000", change.len() + 4);
-    let send_next = |child| send(child, &advance, bundle.get(split + 2..).unwrap());
-    let stale = send_next(pending);
-    assert!(!stale.status.success());
-    assert!(String::from_utf8_lossy(&stale.stderr).contains("Stale"));
-    assert!(stale
-        .stdout
-        .ends_with(b"ng refs/heads/topic branch update failed\n0000"));
-    assert!(send_next(start_at(topic, Some(new.trim())))
-        .status
-        .success());
+    replace(&git(root.path(), &["rev-parse", "HEAD"]));
 }
 
 #[test]

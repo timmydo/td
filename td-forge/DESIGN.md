@@ -367,9 +367,9 @@ stores only the incoming Git pack, which may be thin. All files,
 including these increments, have rows in `external_objects` so the
 same export and copy procedure covers every revision.
 
-`branches.pack` and `events.pack` name the complete root. Series zero
-uses it alone. The first increment starts a series identified by its
-generation. A fork of a branch with increments starts an independent
+`branches.pack` and `events.pack` name a standalone pack or a checkpoint
+manifest by SHA-256. Series zero uses that root alone. The first
+increment starts a series identified by its generation. A fork of a branch with increments starts an independent
 series identified by the fork generation. In one database transaction
 copy at most 64 increment references, preserving their
 original generations. Inherited increments therefore predate their
@@ -389,11 +389,34 @@ entry count from the pinned files. Send a standalone root unchanged.
 For a full transfer of a series, check every file against its SHA-256
 while assembling its compressed entries between a version 2 pack
 header and a fresh Git trailer. Buffer this pack (up to 256 MiB)
-before sending any pack bytes. A fetch pins at most 65 files. After 64 increments
-the next advance stores a complete pack and resets the series, as does
-any replacement through `update-refs`. A checkpoint keeps the compressed
-entries in order and caches their [verified prefix boundaries](#verified-snapshot-indexes)
-for incremental fetches.
+before sending any pack bytes.
+
+After 64 increments the next advance resets the series with a
+checkpoint. Keep the original standalone pack and group 65 advances
+into one thin segment. Store segments in descending powers of two
+groups. To append a group, combine it with the trailing run of smaller
+segments as in binary addition. For example, after seven groups the
+root has the seed plus segments of four, two and one groups. The eighth
+group folds all three segments into one. Write only the resulting
+segment and a new manifest. Preserve entry order and compressed bytes
+so delta references and offsets still resolve. A replacement through
+`update-refs` starts over with a standalone pack.
+
+Encode the manifest as `tdcp`, NUL, byte 1, the number of groups as
+a big-endian u16, the seed SHA-256 and one raw segment SHA-256 per
+set bit from high to low. Require a positive count below 8,192, the
+exact length and a matching manifest digest before opening any named
+file. All members are raw packs. Never recurse into another manifest.
+With 500,000 entries, one or more per advance, 13 levels suffice.
+Pin at most 78 raw files including the seed and 64 later increments.
+The manifest itself is at most 456 bytes.
+
+Historical events keep their original packs. In one linear history
+the seed is stored once. Each subsequent entry can occur once as an
+increment and at most once at each segment level. Forks share immutable
+files by digest and can compact independently. This bounds duplication
+along one line of development. Provision for new data, divergent
+histories, reports and interrupted writes separately.
 
 ### Inspecting submitted files
 
@@ -576,7 +599,7 @@ series or the [last checkpoint](#verified-snapshot-indexes), verify
 the linear review base and reuse the exact thin fetch pack from that
 boundary. Before writing the bundle header, verify the SHA-256 of every
 included increment and, for a boundary inside the checkpoint, the
-whole checkpoint. The target supplies any omitted delta bases.
+whole newest segment. The target supplies any omitted delta bases.
 For a prefix selection, a rewrite or a missing boundary, build a
 pack from the candidate objects instead. Walk at most 65 frontiers
 from the candidate root trees, counting
@@ -650,26 +673,27 @@ extends. Keep these derived files in the operator-only repository
 directory alongside `objects-<store id>`. Protect them as trusted
 verifier output. Never accept an index from a client. Its checksum
 detects damage but anyone who can rewrite the file can forge it.
-Fetch needs only the database and raw packs. Back up and restore
+Fetch needs only the database, manifests and raw packs. Back up and restore
 the retained check reports with them.
 
 - `verified-root-<pack SHA-256>` covers a complete pack, shared by
   forks that still point to it.
 - `verified-ref-<SHA-256 of full ref name>` is one replaceable file
-  per extended branch name, covering the combined pack. A fork of an
-  extended branch normally starts cold.
-- `verified-cuts-<pack SHA-256>` covers the last checkpoint. In order
-  of advance, store 65 records, each the raw ID of the prior tip,
-  the first pack offset after its complete closure, and the count of
-  objects in that closure. Encode offset and count as big-endian u32s.
-  Finish with SHA-256 over `td-forge checkpoint 1`, NUL, the raw pack
-  SHA-256, the raw checkpoint tip ID and the records. Require this
-  binding, the exact length and strictly increasing interior offsets
-  and counts. Compute records only for a verified fast-forward from
-  the authenticated files assembled into that checkpoint. A fork
-  sharing the root may use them. A missing or damaged cache, including
-  after logical restore, leaves only the current series available for
-  negotiation. No older pack file participates.
+  per extended branch name, covering the combined pack including at
+  a checkpoint. A fork of an extended branch normally starts cold.
+- `verified-cuts-<manifest SHA-256>` covers the newest segment. In
+  order of advance, store 65 records, each the raw ID of the prior
+  tip, the first offset after its entries in this segment and the
+  count of those entries. Use big-endian u32s for offset and count.
+  The first boundary can be offset 12 and count zero. Finish with
+  SHA-256 over `td-forge checkpoint 2`, NUL, the raw manifest SHA-256,
+  the raw checkpoint tip ID and the records. Require this binding,
+  exact length and strictly increasing offsets and counts within the
+  segment. Compute records only from verified fast-forwards. For
+  public snapshots add the preceding packs' entry byte lengths to
+  translate offsets. A fork sharing the root may use the same cuts.
+  Missing or damaged records, including after logical restore, leave
+  only the current series available for negotiation.
 
 Write the private cache by atomic rename without a durability barrier.
 Concurrent readers keep their open inode. A crash may lose or tear
@@ -684,8 +708,8 @@ removed, including those left after deletion or checkpointing. The
 cache has no collection policy yet.
 
 Bind the index to the exact ordered list of immutable packs. Start
-with 32 zero bytes. For the root and each increment in order, take
-SHA-256 of the previous value, the raw SHA-256 from the database,
+with 32 zero bytes. For the seed, each segment and each increment in
+order, take SHA-256 of the previous value, the raw pack SHA-256,
 the file size as a big-endian u64, the 12-byte header and the raw
 Git trailer. Check these lengths and framing bytes on open. A hit
 does not authenticate unread entry bytes against storage decay.
@@ -760,9 +784,10 @@ Pin and size the components before allocating the pack. A matching
 trusted index establishes that this immutable series already passed
 verification. On a miss release the cache, check the raw SHA-256
 digests and verify the full old closure from the header and entries.
-Only a checkpoint needs a new Git trailer on push. At a checkpoint always
-verify all raw digests before publishing the new standalone pack.
-An indexed push can advance over damage to unrelated bytes. Schedule
+Only a checkpoint needs a new Git trailer on push. Verify the raw
+digest of each file copied into the new segment. Bind the index to
+the unchanged prefix followed by that segment. An indexed push can
+advance over damage to unrelated bytes in retained packs. Schedule
 `fsck` to detect such damage.
 Resolve new entries with
 just the old bases needed by reference deltas, following both kinds
@@ -774,7 +799,7 @@ closure by ID and type. Reaching the old tip proves reachability of
 the entire old closure. Walk every new object from the new tip.
 Merge the two ID lists, remap old positions and sort only new entries
 by offset. The receiver still reads and rewrites a complete index.
-With a matching index only a checkpoint needs the complete pack.
+With a matching index even a checkpoint can skip reading the seed body.
 
 Thin pushes can extend a delta chain across revisions. If the combined
 depth would exceed 64, retry with `git push --no-thin` to keep the new
@@ -1870,7 +1895,7 @@ and disconnect before starting the transport. Require the advertised
 main to match EXPECTED before sending any update. For an exact
 boundary in that series or its [checkpoint](#verified-snapshot-indexes),
 verify and send the same suffix as a thin fetch. An interior boundary
-requires authenticating the whole checkpoint and all later increments
+requires authenticating the whole newest segment and all later increments
 through the selected event. Omitted bases are reachable from EXPECTED.
 The original receive and landing establish the closure. For creation,
 no-thin, or a missing boundary, verify the entire landed snapshot as
@@ -2389,7 +2414,7 @@ selected by that export. The server can stay online during the copy.
 Keep the entire pair together and discard an unfinished backup.
 Agent grants, push attribution, builder policy, changes, assignments,
 advisory requests and report bindings are part of the export. Reauthorize restored
-agents and replace SSH bindings after auditing keys. The selected objects include both packs and reports.
+agents and replace SSH bindings after auditing keys. The selected objects include packs, manifests and reports.
 Empty builder lock files are local to the running endpoints and can
 be omitted from backup.
 
@@ -2435,7 +2460,7 @@ backup can predate a successful push.
 
 Size the store for the data being restored. Physical backups and log
 archives cover only td-db. Recovery to a later commit also needs every
-pack registered up to that point.
+external object registered up to that point.
 
 ### Remote logical export
 
@@ -2506,7 +2531,7 @@ sequence of old and new IDs ending at the advertised tip. Each old ID
 identifies the exact closure just before that increment. Use only this
 pinned series and its root's verified checkpoint boundaries for
 negotiation. For a match within the checkpoint, verify the entire
-pinned root against its SHA-256 and all subsequent increments, skip
+newest segment against its SHA-256 and all subsequent increments, skip
 the already held entries and subtract their count before rebuilding
 the pack. Before sending any pack bytes verify
 the raw SHA-256 of every file in the negotiated suffix, including

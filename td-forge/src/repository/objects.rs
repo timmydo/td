@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use td_git::pack::{self, Workers};
 
 mod checkpoint;
+mod segments;
 
 fn verify_root(
     admission: &(impl Reservations + Sync),
@@ -103,6 +104,8 @@ pub(super) struct Extension {
 struct Bodies(Vec<io::Take<File>>);
 
 struct Snapshot {
+    root: segments::Root,
+    retained: [u8; 32],
     prefix: [u8; 12],
     bodies: Bodies,
     width: usize,
@@ -209,7 +212,9 @@ impl Snapshot {
     }
 
     fn verify_since(&mut self, head: &Head, base: usize) -> Result<(), Failure> {
-        if self.bodies.0.len() != 1 + head.parts.len() || head.parts.is_empty() {
+        if self.bodies.0.len() != self.root.packs().len() + head.parts.len()
+            || head.parts.is_empty()
+        {
             return Err(invalid().into());
         }
         let parts = head
@@ -233,9 +238,12 @@ impl Snapshot {
         if !head.parts.is_empty() {
             self.verify_since(head, 0)?;
         }
-        let root = self.bodies.0.last_mut().ok_or_else(invalid)?;
-        let len = 12 + root.limit() as usize + self.width;
-        Objects::verify(root.get_mut(), &head.digest, len, None, &mut io::sink())
+        // Every cached cut is relative to the newest segment.
+        let digest = self.root.packs().last().ok_or_else(invalid)?;
+        self.bodies.0.truncate(head.parts.len() + 1);
+        let file = self.bodies.0.last_mut().ok_or_else(invalid)?;
+        let len = 12 + file.limit() as usize + self.width;
+        Objects::verify(file.get_mut(), digest, len, None, &mut io::sink())
     }
 
     // The files are in reverse order. Drop the root and all increments
@@ -250,7 +258,7 @@ impl Snapshot {
     ) -> Result<(), Failure> {
         let files = &mut self.bodies.0;
         let keep = base
-            .checked_add(1)
+            .checked_add(self.root.packs().len())
             .and_then(|skip| files.len().checked_sub(skip))
             .filter(|&n| n != 0)
             .ok_or_else(invalid)?;
@@ -287,8 +295,8 @@ impl Snapshot {
             count = count.checked_add(n).ok_or_else(invalid)?;
         }
         if let Some(cut) = cut {
-            let root = files.last_mut().ok_or_else(invalid)?;
             let skip = cut.offset.checked_sub(12).ok_or_else(invalid)?;
+            let root = files.last_mut().ok_or_else(invalid)?;
             let left = root
                 .limit()
                 .checked_sub(u64::from(skip))
@@ -379,9 +387,10 @@ impl Objects {
         admission: &impl Reservations,
         base: &Head,
         name: &str,
-        digest: [u8; 32],
+        snapshot: &Snapshot,
     ) -> Result<pack::CachedIndex, Failure> {
-        let slot = if base.parts.is_empty() {
+        let digest = snapshot.binding;
+        let slot = if snapshot.bodies.0.len() == 1 {
             Slot::Root(&base.digest)
         } else {
             Slot::Branch(name)
@@ -489,13 +498,21 @@ impl Objects {
         if size > limit {
             return Err(pack::Error::Limit.into());
         }
-        let mut files = td_alloc::with_capacity_in(admission, 1 + head.parts.len())
-            .map_err(pack::Error::from)?;
+        let (first, length) = self.open_pack(&head.digest)?;
+        let root = self.root_layout(&head.digest, &first, length)?;
+        let mut single = (root.packs().len() == 1).then_some((first, length));
+        let mut files =
+            td_alloc::with_capacity_in(admission, root.packs().len() + head.parts.len())
+                .map_err(pack::Error::from)?;
         let mut binding = [0; 32];
         let mut count = 0u32;
         let mut prefix = [0; 12];
-        for digest in std::iter::once(&head.digest).chain(&head.parts) {
-            let (file, raw) = self.open_pack(digest)?;
+        let mut retained = [0; 32];
+        for digest in root.packs().iter().chain(&head.parts) {
+            let (file, raw) = match single.take() {
+                Some(pair) => pair,
+                None => self.open_pack(digest)?,
+            };
             let n = (raw as usize)
                 .checked_sub(12 + width)
                 .filter(|&n| n != 0)
@@ -514,10 +531,13 @@ impl Objects {
             }
             count = count.checked_add(entries).ok_or_else(invalid)?;
             binding = bind(&binding, digest, raw, &prefix, trailer);
+            if files.len() + 1 == root.keep() {
+                retained = binding;
+            }
             td_alloc::push_in(admission, &mut files, file.take(n as u64))
                 .map_err(pack::Error::from)?;
         }
-        if !head.parts.is_empty() {
+        if files.len() > 1 {
             prefix = *b"PACK\0\0\0\x02\0\0\0\0";
             prefix
                 .last_chunk_mut::<4>()
@@ -527,6 +547,8 @@ impl Objects {
         files.reverse();
         Ok((
             Snapshot {
+                root,
+                retained,
                 prefix,
                 binding,
                 width,
@@ -587,7 +609,7 @@ impl Objects {
         let len = (size as usize)
             .checked_sub(snapshot.width)
             .ok_or_else(invalid)?;
-        if snapshot.bodies.0.len() != 1 + head.parts.len() {
+        if snapshot.bodies.0.len() != snapshot.root.packs().len() + head.parts.len() {
             return Err(invalid().into());
         }
         let mut bytes =
@@ -595,7 +617,7 @@ impl Objects {
         bytes.truncate(len);
         let mut out = bytes.as_mut_slice();
         out.write_all(&snapshot.prefix)?;
-        let digests = std::iter::once(&head.digest).chain(&head.parts);
+        let digests = snapshot.root.packs().iter().chain(&head.parts);
         for (file, digest) in snapshot.bodies.0.iter_mut().rev().zip(digests) {
             let length = file.limit() as usize;
             Self::verify(
@@ -618,7 +640,7 @@ impl Objects {
         snapshot: &mut Snapshot,
         size: u64,
     ) -> Result<Vec<u8>, Failure> {
-        if head.parts.is_empty() {
+        if snapshot.bodies.0.len() == 1 {
             let mut bytes =
                 td_alloc::filled_vec(admission, size as usize, 0).map_err(pack::Error::from)?;
             let file = snapshot.bodies.0.first_mut().ok_or_else(invalid)?;
@@ -754,7 +776,7 @@ impl Objects {
         let (mut snapshot, size) =
             timed("pin-inspect", || self.pin(admission, head, pack::MAX_PACK))?;
         let hash: fn(Format, &[u8]) -> Id = hash;
-        if let Some(cache) = self.cache(admission, head, tip.reference(), snapshot.binding)? {
+        if let Some(cache) = self.cache(admission, head, tip.reference(), &snapshot)? {
             let prefix = snapshot.prefix;
             let read = |offset, dst: &mut [u8]| snapshot.read_at(offset, dst);
             if let Some(mut reader) = timed("indexed-reader", || {
@@ -775,10 +797,10 @@ impl Objects {
         admission: &impl Reservations,
         base: &Head,
         name: &str,
-        binding: [u8; 32],
+        snapshot: &Snapshot,
     ) -> Result<Option<pack::CachedIndex>, Failure> {
         match timed("read-index", || {
-            self.read_index(admission, base, name, binding)
+            self.read_index(admission, base, name, snapshot)
         }) {
             Ok(cache) => Ok(Some(cache)),
             Err(Failure::Io(_)) => Ok(None),
@@ -804,7 +826,7 @@ impl Objects {
         let (mut snapshot, size) = timed("pin-base", || {
             self.pin(admission, &base, update.base_limit())
         })?;
-        let cache = self.cache(admission, &base, base_ref, snapshot.binding)?;
+        let cache = self.cache(admission, &base, base_ref, &snapshot)?;
         let checkpoint = base.parts.len() == MAX_INCREMENTS;
         let fast = match cache {
             Some(cache) => timed("extend-indexed", || {
@@ -820,29 +842,25 @@ impl Objects {
             None => None,
         };
         let index = match fast {
-            Some(index) if !checkpoint => index,
-            fast => {
+            Some(index) => index,
+            None => {
                 let body = timed("authenticate-base", || {
                     Self::authenticated_body(admission, &base, &mut snapshot, size)
                 })?;
-                let index = match fast {
-                    Some(index) => index,
-                    None => timed("rebuild-index", || {
-                        update.rebuild_index(admission, base.id, &body, hash)
-                    })?,
-                };
-                if checkpoint {
-                    let bytes = update.checkpoint(admission, body, hash)?;
-                    let stored = timed("store-root", || self.store_verified(tip, &bytes))?;
-                    let _ = self.save_cuts(&base, &snapshot, &stored);
-                    return Ok(Installed {
-                        branch: self.cache_root(admission, tip, &bytes, index, stored)?,
-                        index: None,
-                    });
-                }
-                index
+                timed("rebuild-index", || {
+                    update.rebuild_index(admission, base.id, &body, hash)
+                })?
             }
         };
+        if checkpoint {
+            let (branch, binding) = timed("store-checkpoint", || {
+                self.checkpoint(admission, &base, &mut snapshot, tip, incoming)
+            })?;
+            return Ok(Installed {
+                branch,
+                index: Some(index.encode(admission, &binding, Sha256::digest)?),
+            });
+        }
         let (id, mut pack) = timed("store-increment", || self.store_verified(tip, incoming))?;
         let binding = bind_pack(&snapshot.binding, &pack, incoming, snapshot.width)?;
         let encoded = timed("encode-index", || {
@@ -947,7 +965,7 @@ impl Objects {
         // A concurrent advance can replace the cache. Readers always
         // validate the binding and fall back to the immutable packs.
         Ok(self
-            .cache(admission, head, tip.reference(), snapshot.binding)?
+            .cache(admission, head, tip.reference(), &snapshot)?
             .filter(pack::CachedIndex::matches_binding)
             .map(|c| c.bytes))
     }
@@ -1013,7 +1031,7 @@ impl Objects {
             }
             .send(admission, &[], &mut out),
             Transfer::Full => {
-                if head.parts.is_empty() {
+                if snapshot.bodies.0.len() == 1 {
                     let file = snapshot.bodies.0.first_mut().ok_or_else(invalid)?.get_mut();
                     timed("verify-full", || {
                         Self::verify(file, &head.digest, size as usize, None, &mut io::sink())
@@ -1137,6 +1155,8 @@ mod tests {
         )
         .unwrap();
         let make = |size| Snapshot {
+            root: segments::Root::single([0; 32]),
+            retained: [0; 32],
             prefix: [0; 12],
             bodies: Bodies(
                 (0..3)

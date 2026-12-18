@@ -451,7 +451,7 @@ pub(super) fn update(
                 .transpose()?,
         };
     }
-    publish(admission, ready, format, Origin::Operator, edits)
+    publish(admission, ready, format, Origin::Operator, edits, None)
 }
 
 fn publish(
@@ -460,13 +460,24 @@ fn publish(
     format: Format,
     origin: Origin<'_>,
     edits: &[Edit<'_>],
+    checkpoint: Option<(&str, objects::Extension)>,
 ) -> Result<(), Failure> {
     connect(|db| {
         if ready.store_id != db.ready.store_id || ready.store_epoch != db.ready.store_epoch {
             return Err(io::Error::other("database changed during import").into());
         }
         for _ in 0..32 {
-            let (algorithm, generation, refs) = db.snapshot(|db| state(db, admission))?;
+            let (algorithm, generation, refs) = db.snapshot(|db| {
+                let state = state(db, admission)?;
+                // The transaction guards this generation, including on retries.
+                if let Some((name, prior)) = checkpoint {
+                    let head = branch(admission, db, format, name)?.ok_or(refs::Error::Stale)?;
+                    if head.digest != prior.root || head.series != prior.series {
+                        return Err(refs::Error::Stale.into());
+                    }
+                }
+                Ok(state)
+            })?;
             if algorithm != format {
                 return Err(invalid().into());
             }

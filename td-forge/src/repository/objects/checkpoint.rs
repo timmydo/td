@@ -15,22 +15,47 @@ pub(super) struct Table {
     bases: [Id; MAX_INCREMENTS + CUTS],
     used: usize,
     cuts: [Cut; CUTS],
-    root_count: u32,
+    segment_count: u32,
+    preceding: usize,
 }
 
 fn binding(digest: &[u8; 32], tip: Id, records: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"td-forge checkpoint 1\0");
+    hash.update(b"td-forge checkpoint 2\0");
     hash.update(digest);
     hash.update(tip.as_bytes());
     hash.update(records);
     hash.finalize()
 }
 
-fn entries(file: &File) -> io::Result<u32> {
+pub(super) fn count(header: &[u8]) -> io::Result<u32> {
+    Ok(u32::from_be_bytes(
+        header
+            .get(8..12)
+            .ok_or_else(invalid)?
+            .try_into()
+            .map_err(|_| invalid())?,
+    ))
+}
+
+pub(super) fn entries(file: &File) -> io::Result<u32> {
     let mut bytes = [0; 4];
     file.read_exact_at(&mut bytes, 8)?;
     Ok(u32::from_be_bytes(bytes))
+}
+
+impl Cut {
+    fn include(&mut self, file: &io::Take<File>) -> io::Result<()> {
+        self.count = self
+            .count
+            .checked_add(entries(file.get_ref())?)
+            .ok_or_else(invalid)?;
+        self.offset = self
+            .offset
+            .checked_add(u32::try_from(file.limit()).map_err(|_| invalid())?)
+            .ok_or_else(invalid)?;
+        Ok(())
+    }
 }
 
 impl Objects {
@@ -42,26 +67,26 @@ impl Objects {
     ) -> io::Result<()> {
         let mut buf = [0; LIMIT];
         let mut out = &mut buf[..];
-        let mut count = 0u32;
-        let mut offset = 12u32;
-        if base.bases.len() != MAX_INCREMENTS || snapshot.bodies.0.len() != CUTS {
+        let roots = snapshot.root.packs().len();
+        if base.bases.len() != MAX_INCREMENTS || snapshot.bodies.0.len() != MAX_INCREMENTS + roots {
             return Err(invalid());
         }
-        for (&id, file) in base
-            .bases
-            .iter()
-            .chain([&base.id])
-            .zip(snapshot.bodies.0.iter().rev())
-        {
-            count = count
-                .checked_add(entries(file.get_ref())?)
-                .ok_or_else(invalid)?;
-            offset = offset
-                .checked_add(u32::try_from(file.limit()).map_err(|_| invalid())?)
-                .ok_or_else(invalid)?;
+        let keep = snapshot.root.keep();
+        let mut files = snapshot.bodies.0.iter().rev().skip(keep);
+        let mut cut = Cut {
+            offset: 12,
+            count: 0,
+        };
+        for file in files.by_ref().take(roots - keep) {
+            cut.include(file)?;
+        }
+        for &id in base.bases.iter().chain([&base.id]) {
             out.write_all(id.as_bytes())?;
-            out.write_all(&offset.to_be_bytes())?;
-            out.write_all(&count.to_be_bytes())?;
+            out.write_all(&cut.offset.to_be_bytes())?;
+            out.write_all(&cut.count.to_be_bytes())?;
+            if let Some(file) = files.next() {
+                cut.include(file)?;
+            }
         }
         let n = LIMIT - out.len();
         let checksum = binding(&pack.digest, *tip, buf.get(..n).ok_or_else(invalid)?);
@@ -87,13 +112,30 @@ impl Objects {
         if checksum != binding(&head.digest, tip, bytes) {
             return Err(invalid());
         }
-        let root = snapshot.bodies.0.last().ok_or_else(invalid)?;
-        let root_count = entries(root.get_ref())?;
+        let roots = snapshot.root.packs().len();
+        if roots < 2 {
+            return Err(invalid());
+        }
+        let segment = snapshot
+            .bodies
+            .0
+            .get(head.parts.len())
+            .ok_or_else(invalid)?;
+        let segment_count = entries(segment.get_ref())?;
+        let preceding = snapshot
+            .bodies
+            .0
+            .iter()
+            .rev()
+            .take(roots - 1)
+            .map(|file| file.limit() as usize)
+            .sum();
         let mut table = Table {
             bases: [tip; MAX_INCREMENTS + CUTS],
             used: head.bases.len() + CUTS,
             cuts: [Cut::default(); CUTS],
-            root_count,
+            segment_count,
+            preceding,
         };
         let (current, history) = table
             .bases
@@ -101,10 +143,7 @@ impl Objects {
             .ok_or_else(invalid)?;
         current.copy_from_slice(&head.bases);
         let mut input = &bytes[..];
-        let mut last = Cut {
-            offset: 12,
-            count: 0,
-        };
+        let mut last: Option<Cut> = None;
         for (id, cut) in history.iter_mut().zip(&mut table.cuts) {
             let raw = input.get(..width).ok_or_else(invalid)?;
             *id = match tip {
@@ -117,14 +156,15 @@ impl Objects {
             cut.offset = u32::from_be_bytes(word);
             input.read_exact(&mut word)?;
             cut.count = u32::from_be_bytes(word);
-            if cut.offset <= last.offset
-                || u64::from(cut.offset) >= root.limit() + 12
-                || cut.count <= last.count
-                || cut.count >= root_count
+            if cut.offset < 12
+                || u64::from(cut.offset) >= segment.limit() + 12
+                || (cut.offset == 12) != (cut.count == 0)
+                || cut.count >= segment_count
+                || last.is_some_and(|old| cut.offset <= old.offset || cut.count <= old.count)
             {
                 return Err(invalid());
             }
-            last = *cut;
+            last = Some(*cut);
         }
         Ok(table)
     }
@@ -145,9 +185,12 @@ impl Table {
         size: usize,
         parts: &mut Vec<(Id, usize, u32)>,
     ) -> Result<(), Failure> {
-        let mut count = self.root_count;
+        let mut count = self.segment_count;
         for (&id, cut) in self.bases().iter().rev().zip(self.cuts.iter().rev()) {
-            let start = cut.offset as usize;
+            let start = self
+                .preceding
+                .checked_add(cut.offset as usize)
+                .ok_or_else(invalid)?;
             if parts.len() == MAX_INCREMENTS
                 || size.checked_sub(start).ok_or_else(invalid)?
                     > crate::snapshot::public::MAX_SUFFIX

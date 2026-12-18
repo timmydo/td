@@ -146,6 +146,10 @@ impl Offer<'_> {
             return Err(invalid().into());
         }
 
+        let previous = base.as_ref().map(|h| objects::Extension {
+            root: h.digest,
+            series: h.series,
+        });
         let installed = timed("receive-bytes", || {
             read_pack(admission, input, pack::MAX_PACK)
         })
@@ -157,13 +161,19 @@ impl Offer<'_> {
                 return Err(e);
             }
         };
+        // A checkpoint starts a new series but retains files from the old one.
+        let lease = if new.branch.1.segment.is_some() {
+            Some((advertised, previous.ok_or_else(invalid)?))
+        } else {
+            None
+        };
         let edit = Change {
             name,
             old,
             new: Some(new.branch),
         };
         let outcome = timed("publish", || {
-            publish(admission, ready, format, origin, &[edit])
+            publish(admission, ready, format, origin, &[edit], lease)
         });
         if outcome.is_ok() {
             if let Some(bytes) = new.index {
