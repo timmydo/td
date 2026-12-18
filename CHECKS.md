@@ -170,6 +170,30 @@ a skipped phase or less than a millisecond. History is best effort and
 append-only. Missing or unwritable HOME, interruptions and a host request
 at its environment limit can leave incomplete groups. No check reads it.
 
+## Cargo command timings
+
+Match the `run` in `~/.td/check-time.jsonl` to the first field in
+`~/.td/preflight-verdicts-v1/command-times`. Each tab-separated row
+records one completed command, including failures. The fields in order
+are run ID, zero-based lane, start offset in milliseconds from the
+start of Cargo workers, elapsed milliseconds, verdict code (zero for
+pass), tool access, tool milliseconds, consumer milliseconds and the
+canonical command. Starts follow any database lock wait. Commands in
+different lanes can overlap.
+
+For native compositor tests, `build` identifies the caller that built
+the tool and `lookup` includes any wait for that same build. Consumer
+time includes Cargo preparation, test execution and any fixture checks.
+Both intervals are within the command's elapsed time. A dash means the
+command did not reach the tool. Values below one millisecond round down
+to zero.
+
+Reused commands have no row. Recording is best effort under the same
+worktree hold as the scheduling estimates. Commands with tabs or line
+breaks are omitted. After the file exceeds 2 MiB, the journal keeps the
+newest complete lines fitting in 1 MiB. No scheduling or verdict decision
+uses these rows.
+
 ## Host tool placement
 
 `stage0_source` and `evaluator_source` report `local` for a worktree memo,

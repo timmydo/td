@@ -3713,7 +3713,7 @@ fn native_compositor(
     root: &Path,
     manifest: &str,
     tool: &crate::native_tests::Compositor,
-    capture: Option<(&str, &mut Vec<u8>)>,
+    capture: Option<crate::native_tests::Preflight<'_>>,
 ) -> Result<(), String> {
     let roster = discover_gate_crates(root)?;
     let krate = roster
@@ -4077,6 +4077,7 @@ fn run_cargo_groups(admission: &allocation::Alloc, root: &Path, cmds: &[String])
         cmds,
         std::env::var_os("TD_CHECK_FULL").is_none(),
         preflight_verdicts_dir().as_deref(),
+        crate::check_timing::id(),
         crate::check_memory::request_job_budget().map(|base| CargoHost {
             base,
             cpus: crate::check_memory::nproc(),
@@ -4132,6 +4133,45 @@ const DURATIONS_KEY: &str = "durations";
 
 /// Bytes the durations file is trimmed to once it holds twice this.
 const DURATIONS_BYTES: u64 = 256 << 10;
+
+/// Diagnostics for executed commands, separate from scheduling estimates
+/// and pass records. Offsets share the workers' clock across parallel lanes.
+struct Attempt {
+    lane: usize,
+    offset: std::time::Duration,
+    elapsed: std::time::Duration,
+    status: i32,
+    native: crate::native_tests::NativeTimes,
+}
+
+impl Attempt {
+    fn record(
+        &self,
+        admission: &allocation::Alloc,
+        journal: &crate::verdict_journal::Journal,
+        run: u128,
+        cmd: &str,
+    ) {
+        if cmd.contains(['\t', '\n', '\r']) {
+            return;
+        }
+        let (access, tool) = self.native.tool.unwrap_or(("-", std::time::Duration::ZERO));
+        if let Ok(row) = allocation::format_in(
+            admission,
+            format_args!(
+                "{run}\t{}\t{}\t{}\t{}\t{access}\t{}\t{}\t{cmd}",
+                self.lane,
+                self.offset.as_millis(),
+                self.elapsed.as_millis(),
+                self.status,
+                tool.as_millis(),
+                self.native.consumer.as_millis(),
+            ),
+        ) {
+            journal.record_bounded("command-times", &[row], Some(1 << 20));
+        }
+    }
+}
 
 /// A durations line.
 fn duration_line(secs: u64, cmd: &str) -> String {
@@ -4195,6 +4235,7 @@ fn run_cargo_groups_with(root: &Path, cmds: &[String], reuse: bool, shared: Opti
         cmds,
         reuse,
         shared,
+        Some(7),
         None,
     )
 }
@@ -4274,6 +4315,7 @@ fn run_cargo_groups_on(
     cmds: &[String],
     reuse: bool,
     shared: Option<&Path>,
+    run_id: Option<u128>,
     hosted: Option<CargoHost<'_>>,
 ) -> i32 {
     use crate::check_timing::{start, DbTimes, Phase};
@@ -4448,8 +4490,9 @@ fn run_cargo_groups_on(
     let compositor = crate::native_tests::Compositor::default();
     drop(setup);
     let workers = start(Phase::CargoWorkers);
+    let epoch = std::time::Instant::now();
     std::thread::scope(|scope| {
-        for _ in 0..width {
+        for lane in 0..width {
             let (next, codes, pen, groups, jobs) = (&next, &codes, &pen, &groups, &jobs);
             let (host, tree, vouchers, reused, canon, mark) =
                 (&host, &tree, &vouchers, &reused, &canon, &mark);
@@ -4485,7 +4528,8 @@ fn run_cargo_groups_on(
                             .map(|t| vec![preflight_line(t, PREFLIGHT_FAIL, &line)])
                             .unwrap_or_default();
                         mark(&failed);
-                        let ((status, output), elapsed) = time_preflight(
+                        let mut native = crate::native_tests::NativeTimes::default();
+                        let ((offset, (status, output)), elapsed) = time_preflight(
                             cmd,
                             journal,
                             db,
@@ -4493,9 +4537,31 @@ fn run_cargo_groups_on(
                                 let _held = pen.lock().unwrap_or_else(PoisonError::into_inner);
                                 println!("affected-checks: {message}");
                             },
-                            || run_cargo_captured(admission, root, cmd, &line, jobs, compositor),
+                            || {
+                                let offset = epoch.elapsed();
+                                let result = run_cargo_captured(
+                                    admission,
+                                    root,
+                                    cmd,
+                                    &line,
+                                    jobs,
+                                    compositor,
+                                    &mut native,
+                                );
+                                (offset, result)
+                            },
                         );
                         let got = cargo_status(cmd, status, &output);
+                        if let (Some(journal), Some(run)) = (timings, run_id) {
+                            Attempt {
+                                lane,
+                                offset,
+                                elapsed,
+                                status: got,
+                                native,
+                            }
+                            .record(admission, journal, run, &line);
+                        }
                         {
                             use std::io::Write;
                             let _held = pen.lock().unwrap_or_else(PoisonError::into_inner);
@@ -5188,6 +5254,7 @@ fn run_cargo_captured(
     canonical: &str,
     jobs: &str,
     compositor: &crate::native_tests::Compositor,
+    times: &mut crate::native_tests::NativeTimes,
 ) -> (i32, Vec<u8>) {
     let Some(manifest) =
         canonical.strip_prefix("td-builder gate-crates native-compositor --manifest-path ")
@@ -5200,7 +5267,11 @@ fn run_cargo_captured(
         root,
         manifest,
         compositor,
-        Some((jobs, &mut output)),
+        Some(crate::native_tests::Preflight {
+            jobs,
+            output: &mut output,
+            times,
+        }),
     ) {
         Ok(()) => (0, output),
         Err(error) => {
@@ -14884,6 +14955,7 @@ mod tests {
             &cmds,
             false,
             None,
+            None,
             Some(CargoHost {
                 base: 4 * GIB,
                 cpus: 16,
@@ -15282,6 +15354,36 @@ mod tests {
     }
 
     #[test]
+    fn command_timings_bind_a_lane_to_a_run_and_skip_invalid_fields() {
+        use std::time::Duration;
+        let root = crate::test_temp::TempDir::new("td-command-times").unwrap();
+        let journal = crate::verdict_journal::Journal::new(root.join("shared"));
+        let attempt = Attempt {
+            lane: 3,
+            offset: Duration::from_millis(13),
+            elapsed: Duration::from_millis(412),
+            status: 101,
+            native: Default::default(),
+        };
+        let run = u128::MAX;
+        for cmd in [
+            "bad\tfield",
+            "bad\nrow",
+            "bad\rrow",
+            "cargo test --frozen --workspace",
+        ] {
+            attempt.record(&allocation::Alloc::UNLIMITED, &journal, run, cmd);
+        }
+        assert_eq!(
+            journal.read_lines("command-times"),
+            [format!(
+                "{run}\t3\t13\t412\t101\t-\t0\t0\tcargo test --frozen --workspace"
+            )]
+        );
+        assert!(journal.read_lines(DURATIONS_KEY).is_empty());
+    }
+
+    #[test]
     fn native_consumers_share_one_fresh_build_per_preflight() {
         use std::fs;
         let root = crate::test_temp::TempDir::new("td-native-preflight").unwrap();
@@ -15337,6 +15439,7 @@ mod tests {
         }
         let builds = root.join("td-compositor/builds");
         let shared = root.join(".td-build-cache/shared");
+        let history = shared.join("command-times");
         preflight_git(&root, &["init", "-q"], None).unwrap();
         fs::write(
             root.join(".gitignore"),
@@ -15346,6 +15449,19 @@ mod tests {
         for expected in ["x", "xx"] {
             assert_eq!(run_cargo_groups_with(&root, &cmds, false, Some(&shared)), 0);
             assert_eq!(fs::read_to_string(&builds).unwrap(), expected);
+            let recorded = fs::read_to_string(&history).unwrap();
+            assert_eq!(recorded.lines().count(), 2 * expected.len());
+            assert_eq!(recorded.matches("\tbuild\t").count(), expected.len());
+            assert_eq!(recorded.matches("\tlookup\t").count(), expected.len());
+            for line in recorded.lines() {
+                let fields: Vec<_> = line.split('\t').collect();
+                assert_eq!(fields.len(), 9);
+                assert_eq!(fields[0], "7");
+                assert_eq!(fields[4], "0");
+                assert!(fields[8].starts_with("td-builder gate-crates native-compositor "));
+                let millis = |i: usize| fields[i].parse::<u128>().unwrap();
+                assert!(millis(6) + millis(7) <= millis(3));
+            }
             let tool = fs::read_to_string(root.join("td-first/ran")).unwrap();
             assert_eq!(
                 fs::read_to_string(root.join("td-second/ran")).unwrap(),
@@ -15359,6 +15475,7 @@ mod tests {
         if preflight_host(&root).is_some() {
             assert_eq!(run_cargo_groups_with(&root, &cmds, true, Some(&shared)), 0);
             assert_eq!(fs::read_to_string(&builds).unwrap(), "xx");
+            assert_eq!(fs::read_to_string(&history).unwrap().lines().count(), 4);
             assert!(!root.join("td-first/ran").exists());
             assert!(!root.join("td-second/ran").exists());
         }
@@ -15367,7 +15484,16 @@ mod tests {
             "compile_error!(\"broken\");",
         )
         .unwrap();
-        assert_ne!(run_cargo_groups_with(&root, &cmds, false, None), 0);
+        assert_ne!(run_cargo_groups_with(&root, &cmds, false, Some(&shared)), 0);
+        let recorded = fs::read_to_string(&history).unwrap();
+        assert_eq!(recorded.lines().count(), 6);
+        assert_eq!(recorded.matches("\tbuild\t").count(), 3);
+        assert_eq!(recorded.matches("\tlookup\t").count(), 3);
+        for line in recorded.lines().skip(4) {
+            let fields: Vec<_> = line.split('\t').collect();
+            assert_ne!(fields[4], "0");
+            assert_eq!(fields[7], "0");
+        }
         assert_eq!(fs::read_to_string(builds).unwrap(), "xxx");
         assert!(!root.join("td-first/ran").exists());
         assert!(!root.join("td-second/ran").exists());

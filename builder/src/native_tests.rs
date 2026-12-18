@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 use td_engine::allocation::{self, Alloc};
 
 type Result<T> = std::result::Result<T, String>;
@@ -434,6 +435,18 @@ fn tool_path(
     Ok(())
 }
 
+#[derive(Default)]
+pub(crate) struct NativeTimes {
+    pub tool: Option<(&'static str, Duration)>,
+    pub consumer: Duration,
+}
+
+pub(crate) struct Preflight<'a> {
+    pub jobs: &'a str,
+    pub output: &'a mut Vec<u8>,
+    pub times: &'a mut NativeTimes,
+}
+
 /// One per Cargo preflight. A failed build is also shared, never a stale tool.
 #[derive(Default)]
 pub(crate) struct Compositor(std::sync::OnceLock<Result<(Scratch, PathBuf)>>);
@@ -446,13 +459,16 @@ impl Compositor {
         manifest: &str,
         trusted: Option<&str>,
         fixture_feature: Option<&str>,
-        capture: Option<(&str, &mut Vec<u8>)>,
+        capture: Option<Preflight<'_>>,
     ) -> Result<()> {
         let root = root
             .canonicalize()
             .map_err(|e| format!("native test root: {e}"))?;
-        let run = |log| {
+        let run = |log, times: &mut NativeTimes| {
+            let mut access = "lookup";
+            let start = Instant::now();
             let tool = self.0.get_or_init(|| {
+                access = "build";
                 build_tool(
                     admission,
                     &root,
@@ -461,13 +477,22 @@ impl Compositor {
                     log,
                 )
             });
+            times.tool = Some((access, start.elapsed()));
             let (_, binary) = tool
                 .as_ref()
                 .map_err(|reason| allocation::string_in(admission, reason).unwrap_or_default())?;
-            run_consumer(&root, manifest, binary, trusted, fixture_feature, log)
+            let start = Instant::now();
+            let result = run_consumer(&root, manifest, binary, trusted, fixture_feature, log);
+            times.consumer = start.elapsed();
+            result
         };
-        let Some((jobs, output)) = capture else {
-            return run(None);
+        let Some(Preflight {
+            jobs,
+            output,
+            times,
+        }) = capture
+        else {
+            return run(None, &mut NativeTimes::default());
         };
         use std::os::unix::fs::OpenOptionsExt;
         let scratch = Scratch::directory(&root, |_, _| Ok(()))?;
@@ -479,7 +504,7 @@ impl Compositor {
             .mode(0o600)
             .open(scratch.0.join("log"))
             .map_err(|_| "cannot create native test log")?;
-        let result = run(Some(Capture { jobs, log: &log }));
+        let result = run(Some(Capture { jobs, log: &log }), times);
         // Report the original failure even if we also lost its log.
         let read = read_log(admission, &log, output);
         if read.is_err() {
