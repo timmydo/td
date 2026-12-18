@@ -1,4 +1,5 @@
-//! Private local td-db export plus the objects selected by that export.
+//! Private td-db export plus the objects selected by that export.
+mod pull;
 use crate::Result;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -10,7 +11,9 @@ use td_alloc::{format_into, push_in, Alloc};
 
 pub(super) const USAGE: &str = "\
 td-infra backup --apply DB RUN OBJECTS VAULT [--every SECONDS] [--keep COUNT]
-td-infra backup verify DB COPY";
+td-infra backup --apply DB ssh:ALIAS STORE VAULT [--every SECONDS] [--keep COUNT]
+td-infra backup verify DB COPY
+td-infra backup restore --apply DB COPY NEW SIZE";
 
 const BAD: &str = "invalid backup arguments, see td-infra/BACKUP.md";
 const IO: &str = "cannot access private backup storage";
@@ -104,7 +107,14 @@ impl Database<'_> {
         std::str::from_utf8(buf.get(..n).ok_or(FAILED)?)
             .ok()
             .and_then(|s| s.strip_suffix('\n'))
-            .filter(|s| !s.contains('\n'))
+            .and_then(|s| {
+                // Import lists the verified trees before its receipt.
+                if args.first() == Some(&"import") {
+                    s.rsplit('\n').next()
+                } else {
+                    (!s.contains('\n')).then_some(s)
+                }
+            })
             .ok_or(FAILED)
     }
 
@@ -235,6 +245,36 @@ fn files(dir: &str, objects: &str, count: u64) -> Result<()> {
     Ok(())
 }
 
+enum Source<'a> {
+    Local { run: &'a str, objects: &'a str },
+    Remote(&'a str),
+}
+
+fn source<'a>(run: &'a str, objects: &'a str, path: &str) -> Result<(&'a str, Source<'a>)> {
+    if let Some(host) = run.strip_prefix("ssh:") {
+        if crate::admin::valid_host(host) && hex(objects, 32) {
+            return Ok((objects, Source::Remote(host)));
+        }
+        return Err(BAD);
+    }
+    let store = objects
+        .rsplit('/')
+        .next()
+        .and_then(|s| s.strip_prefix("objects-"))
+        .filter(|s| hex(s, 32))
+        .ok_or(BAD)?;
+    for input in [run, objects] {
+        if !absolute(input)
+            || Path::new(path).starts_with(input)
+            || Path::new(input).starts_with(path)
+        {
+            return Err(BAD);
+        }
+    }
+    private(objects)?;
+    Ok((store, Source::Local { run, objects }))
+}
+
 struct Vault<'a> {
     db: Database<'a>,
     path: &'a str,
@@ -274,13 +314,7 @@ impl Vault<'_> {
         self.verify(copy.name(self.store, &mut [0; 160])?, &copy.digest)
     }
 
-    fn publish(
-        &self,
-        run: &str,
-        source: &str,
-        ms: u64,
-        previous: Option<Receipt>,
-    ) -> Result<CopyId> {
+    fn publish(&self, source: Source<'_>, ms: u64, previous: Option<Receipt>) -> Result<CopyId> {
         let mut stage = [0; 4096];
         let stage = join(self.path, STAGE, &mut stage)?;
         fs::DirBuilder::new()
@@ -291,15 +325,27 @@ impl Vault<'_> {
             let mut input = [0; 4096];
             let input = join(stage, "metadata.export", &mut input)?;
             let mut buf = [0; 1024];
-            self.db
-                .report(&["export", "--run", run, "--out", input], &mut buf)?;
-            let receipt = self.db.metadata(input, self.store)?;
+            let mut leaf = [0; 64];
+            let leaf =
+                format_into(&mut leaf, format_args!("objects-{}", self.store)).map_err(|_| BAD)?;
+            let mut dest = [0; 4096];
+            let dest = join(stage, leaf, &mut dest)?;
+            let receipt = match source {
+                Source::Local { run, .. } => {
+                    self.db
+                        .report(&["export", "--run", run, "--out", input], &mut buf)?;
+                    self.db.metadata(input, self.store)?
+                }
+                Source::Remote(host) => {
+                    let digest = pull::run(host, self.store, input, dest)?;
+                    self.verify(STAGE, &digest)?
+                }
+            };
             if previous.is_some_and(|p| {
                 p.commit > receipt.commit || p.commit == receipt.commit && p != receipt
             }) {
                 return Err("store history changed, use a fresh vault");
             }
-            let leaf = source.rsplit('/').next().ok_or(BAD)?;
             let copy = CopyId {
                 ms,
                 digest: receipt.digest,
@@ -307,21 +353,21 @@ impl Vault<'_> {
             let mut name = [0; 160];
             let name = copy.name(self.store, &mut name)?;
             object_path_fits(self.path, name, leaf)?;
-            let mut dest = [0; 4096];
-            let dest = join(stage, leaf, &mut dest)?;
-            self.db.report(
-                &[
-                    "copy-objects",
-                    "--in",
-                    input,
-                    "--dir",
-                    source,
-                    "--out",
-                    dest,
-                ],
-                &mut buf,
-            )?;
-            self.verify(STAGE, &receipt.digest)?;
+            if let Source::Local { objects, .. } = source {
+                self.db.report(
+                    &[
+                        "copy-objects",
+                        "--in",
+                        input,
+                        "--dir",
+                        objects,
+                        "--out",
+                        dest,
+                    ],
+                    &mut buf,
+                )?;
+                self.verify(STAGE, &receipt.digest)?;
+            }
             File::open(stage)
                 .and_then(|d| d.sync_all())
                 .map_err(|_| IO)?;
@@ -336,6 +382,95 @@ impl Vault<'_> {
         self.dir.sync_all().map_err(|_| PUBLICATION)?;
         self.check(copy)?;
         Ok(copy)
+    }
+
+    fn restore(&self, copy: &str, id: CopyId, new: &str, size: &str) -> Result<Receipt> {
+        const STAGED: &str = ".td-infra-restore";
+        let (parent, name) = new.rsplit_once('/').ok_or(BAD)?;
+        let mib = size.strip_suffix('M').ok_or(BAD)?;
+        positive(mib)?.checked_mul(1 << 20).ok_or(BAD)?;
+        if name == STAGED
+            || Path::new(new).starts_with(self.path)
+            || Path::new(self.path).starts_with(new)
+        {
+            return Err(BAD);
+        }
+        let dir = root(parent)?;
+        if Path::new(new).try_exists().map_err(|_| IO)? {
+            return Err("replacement destination exists");
+        }
+        let receipt = self.check(id)?;
+        let mut stage = [0; 4096];
+        let stage = join(parent, STAGED, &mut stage)?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(stage)
+            .map_err(|_| "cannot create restore stage, inspect destination parent")?;
+        let ready = (|| {
+            let mut export = [0; 4096];
+            let export = join(copy, "metadata.export", &mut export)?;
+            let mut leaf = [0; 64];
+            let leaf =
+                format_into(&mut leaf, format_args!("objects-{}", self.store)).map_err(|_| BAD)?;
+            object_path_fits(new, "repo", leaf)?;
+            let mut input = [0; 4096];
+            let input = join(copy, leaf, &mut input)?;
+            let mut repo = [0; 4096];
+            let repo = join(stage, "repo", &mut repo)?;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(repo)
+                .map_err(|_| IO)?;
+            let mut objects = [0; 4096];
+            let objects = join(repo, leaf, &mut objects)?;
+            let mut store = [0; 4096];
+            let store = join(stage, "db", &mut store)?;
+            let mut buf = [0; 1024];
+            self.db.report(
+                &[
+                    "copy-objects",
+                    "--in",
+                    export,
+                    "--dir",
+                    input,
+                    "--out",
+                    objects,
+                ],
+                &mut buf,
+            )?;
+            self.db.report(
+                &["verify-objects", "--in", export, "--dir", objects],
+                &mut buf,
+            )?;
+            let mut report = [0; 65536];
+            let response = self.db.report(
+                &["import", "--in", export, "--store", store, "--size", size],
+                &mut report,
+            )?;
+            let mut expected = [0; 128];
+            let expected = format_into(
+                &mut expected,
+                format_args!(
+                    "imported commit {} of store {}:",
+                    receipt.commit, self.store
+                ),
+            )
+            .map_err(|_| INVALID)?;
+            if !response.starts_with(expected) || !response.ends_with("; the barrier is set") {
+                return Err(INVALID);
+            }
+            File::open(stage)
+                .and_then(|f| f.sync_all())
+                .map_err(|_| IO)?;
+            td_fs::rename_entry(&dir, STAGED.as_ref(), &dir, name.as_ref())
+                .map_err(|_| "restore publication uncertain")
+        })();
+        if ready.is_err() {
+            let _ = fs::remove_dir_all(stage);
+        }
+        ready?;
+        dir.sync_all().map_err(|_| "restore durability uncertain")?;
+        Ok(receipt)
     }
 
     fn retire(&self, copy: CopyId) -> Result<()> {
@@ -372,6 +507,21 @@ fn policy(options: &[&str]) -> Result<(u64, usize)> {
 
 pub(super) fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     match args {
+        ["restore", "--apply", db, path, destination, size]
+            if [db, path, destination].iter().all(|p| absolute(p)) =>
+        {
+            let start = std::time::Instant::now();
+            let (dir, name) = path.rsplit_once('/').ok_or(BAD)?;
+            let (store, id) = CopyId::parse(name)?;
+            let vault = Vault {
+                db: Database(db),
+                path: dir,
+                store,
+                dir: root(dir)?,
+            };
+            let receipt = vault.restore(path, id, destination, size)?;
+            writeln!(out,r#"{{"type":"restore","copy":"{name}","commit":{},"barrier":true,"elapsed_ms":{}}}"#,receipt.commit,start.elapsed().as_millis()).map_err(|_|"output failed")
+        }
         ["verify", db, path] if absolute(db) && absolute(path) => {
             let (dir, name) = path.rsplit_once('/').ok_or(BAD)?;
             let (store, id) = CopyId::parse(name)?;
@@ -384,22 +534,9 @@ pub(super) fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
             vault.check(id)?;
             id.emit(store, "verified", 0, out)
         }
-        ["--apply", db, run, source, path, options @ ..]
-            if [db, run, source, path].iter().all(|p| absolute(p)) =>
-        {
+        ["--apply", db, run, objects, path, options @ ..] if absolute(db) && absolute(path) => {
             let (every, keep) = policy(options)?;
-            let store = source
-                .rsplit('/')
-                .next()
-                .and_then(|s| s.strip_prefix("objects-"))
-                .filter(|s| hex(s, 32))
-                .ok_or(BAD)?;
-            for input in [run, source] {
-                if Path::new(path).starts_with(input) || Path::new(input).starts_with(path) {
-                    return Err(BAD);
-                }
-            }
-            private(source)?;
+            let (store, source) = source(run, objects, path)?;
             let vault = Vault {
                 db: Database(db),
                 path,
@@ -433,7 +570,7 @@ pub(super) fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
             if items.len() == MAX {
                 return Err("backup inventory full, archive older copies first");
             }
-            let copy = vault.publish(run, source, now, previous)?;
+            let copy = vault.publish(source, now, previous)?;
             let prune = items.len().saturating_add(1).saturating_sub(keep);
             for item in items.into_iter().take(prune) {
                 vault

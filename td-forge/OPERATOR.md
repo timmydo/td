@@ -75,6 +75,12 @@ command below. For a generic suite use `worker laptop` instead of
 work-checks. Trust builders to attest to their assigned checks. Keep
 each suite on a uniform protocol.
 
+To authorize [off-host backups](../td-infra/BACKUP.md#pull-from-a-forge-over-ssh),
+add a dedicated `restrict,command="backup"` key to this list. Its holder
+can read all private data in the export, including submissions and logs.
+Keep this key only on the independent vault machine. It grants no
+approval, publication or restore action.
+
 For a ready retry, stop the old worker and inspect the job log. Replace
 its forced role with `retry laptop TICKET JOB STATE` using the exact
 ticket, job and observed state (`running` or `fail`). Reconnect with

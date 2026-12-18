@@ -2,15 +2,84 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 use std::fs;
 use std::os::unix::{fs::MetadataExt, net::UnixStream};
+use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
+#[path = "support/backup_vm.rs"]
+mod vm;
 struct Server(Child);
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+fn loopback(root: &Path, bin: &Path, db: &str, run: &str, forge: &str) -> Server {
+    for p in [root, Path::new(db), Path::new(run), Path::new(forge)] {
+        assert!(
+            p.is_absolute()
+                && p.to_str()
+                    .unwrap()
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/-._".contains(&b))
+        );
+    }
+    for key in ["server", "vault"] {
+        assert!(Command::new(bin.join("td-ssh-keygen"))
+            .current_dir(root)
+            .args(["-q", "-t", "ed25519", "-N", "", "-f", key])
+            .status()
+            .unwrap()
+            .success());
+    }
+    td_fs::private_dir(&root.join(".ssh")).unwrap();
+    let pubkey = fs::read_to_string(root.join("vault.pub")).unwrap();
+    let endpoint = format!("{forge} serve-backup {db} {run} {}/repo", root.display());
+    fs::write(
+        root.join(".ssh/authorized_keys"),
+        format!("restrict,command=\"{endpoint}\" {pubkey}"),
+    )
+    .unwrap();
+    let config = root.join("sshd_config");
+    fs::write(&config,format!("Port 0\nListenAddress 127.0.0.1\nHostKey {}/server\nAuthorizedKeysFile .ssh/authorized_keys\nPermitRootLogin no\n",root.display())).unwrap();
+    let log = root.join("sshd.log");
+    let mut daemon = Server(
+        Command::new(bin.join("td-sshd"))
+            .arg("-f")
+            .arg(config)
+            .args(["--single-user", "tester"])
+            .env("HOME", root)
+            .env("SHELL", "/bin/sh")
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    let port = loop {
+        let info = fs::read_to_string(&log).unwrap();
+        if let Some(port) = info
+            .split_once("listening on port ")
+            .and_then(|(_, tail)| tail.split_whitespace().next()?.parse::<u16>().ok())
+        {
+            break port;
+        }
+        assert!(
+            start.elapsed().as_secs() < 20 && daemon.0.try_wait().unwrap().is_none(),
+            "{info}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let server = fs::read_to_string(root.join("server.pub")).unwrap();
+    fs::write(
+        root.join("known_hosts"),
+        format!("[127.0.0.1]:{port} {server}"),
+    )
+    .unwrap();
+    fs::write(root.join(".ssh/config"),format!("Host disposable\n  HostName 127.0.0.1\n  Port {port}\n  User tester\n  IdentityFile {0}/vault\n  UserKnownHostsFile {0}/known_hosts\n  GlobalKnownHostsFile /dev/null\n",root.display())).unwrap();
+    std::os::unix::fs::symlink(bin.join("td-ssh"), root.join("ssh")).unwrap();
+    daemon
 }
 
 #[test]
@@ -51,27 +120,6 @@ fn online_export_and_restore() {
         ),
     )
     .unwrap();
-    let serve = |name: &str| {
-        let mut server = Server(
-            Command::new(&db)
-                .current_dir(&dir)
-                .env_clear()
-                .args([
-                    "serve", "--run", run, "--store", name, "--config", "db.conf",
-                ])
-                .spawn()
-                .unwrap(),
-        );
-        let start = Instant::now();
-        while UnixStream::connect(std::path::Path::new(run).join("admin/socket")).is_err() {
-            assert!(
-                server.0.try_wait().unwrap().is_none()
-                    && start.elapsed() < Duration::from_secs(120)
-            );
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        server
-    };
     let schema = std::env::var("TD_TEST_SCHEMA").unwrap();
     invoke(
         &db,
@@ -86,7 +134,15 @@ fn online_export_and_restore() {
         ],
         true,
     );
-    let mut server = serve("source.db");
+    let mut server = serve(
+        {
+            let mut cmd = Command::new(&db);
+            cmd.current_dir(&dir).env_clear();
+            cmd
+        },
+        run,
+        "source.db",
+    );
     invoke(&forge, &["init", "repo", "sha1"], true);
     invoke(
         "git",
@@ -173,48 +229,189 @@ fn online_export_and_restore() {
         .map(|v| v.unwrap().path())
         .find(|p| p.file_name().unwrap().len() == 64)
         .unwrap();
-    fs::remove_file(&source_pack).unwrap();
+    let offsite = td_fs::TempDir::new("offsite").unwrap();
+    let mut backup = third.clone();
+    if let Some(bin) = std::env::var_os("TD_TEST_BACKUP_SSH_BIN") {
+        let _daemon = loopback(dir.path(), Path::new(&bin), &db, run, &forge);
+        let remote = |cmd: &str, args: &[&str], success: bool| {
+            let result = Command::new(cmd)
+                .env_clear()
+                .env("PATH", dir.path())
+                .env("HOME", dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                result.status.success(),
+                success,
+                "{args:?}: {} {}",
+                String::from_utf8_lossy(&result.stderr),
+                fs::read_to_string(dir.join("sshd.log")).unwrap()
+            );
+            String::from_utf8(result.stdout).unwrap()
+        };
+        let store = leaf.to_str().unwrap().strip_prefix("objects-").unwrap();
+        assert_eq!(
+            remote("ssh", &["disposable", "backup-store"], true),
+            format!("{store}\n")
+        );
+        assert!(remote("ssh", &["disposable", "backup extra"], false).is_empty());
+        let pull = |id: &str, extra: &[&str], ok: bool| {
+            let mut args = vec![
+                "backup",
+                "--apply",
+                &db,
+                "ssh:disposable",
+                id,
+                offsite.to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            remote(command, &args, ok)
+        };
+        assert!(pull(&"0".repeat(32), &[], false).is_empty());
+        assert_eq!(fs::read_dir(&offsite).unwrap().count(), 0);
+        let start = Instant::now();
+        let receipt = pull(store, &[], true);
+        eprintln!(
+            "SSH export and verified offsite publication took {:?}",
+            start.elapsed()
+        );
+        let parsed = td_json::parse(receipt.trim()).unwrap();
+        assert_eq!(parsed["status"].as_str(), Some("published"));
+        backup = format!("{}/{}", offsite.display(), parsed["copy"].as_str().unwrap());
+        invoke(command, &["backup", "verify", &db, &backup], true);
+        assert!(pull(store, &["--every", "86400"], true).contains("\"current\""));
+        fs::remove_file(&source_pack).unwrap();
+        assert!(pull(store, &["--keep", "2"], false).is_empty());
+        assert_eq!(fs::read_dir(&offsite).unwrap().count(), 1);
+    } else {
+        fs::remove_file(&source_pack).unwrap();
+    }
     apply(&["--keep", "2"], false);
     assert_eq!(fs::read_dir(vault).unwrap().count(), 2);
     invoke(&db, &["stop", "--run", run], true);
     assert!(server.0.wait().unwrap().success());
-    fs::create_dir(dir.join("restore")).unwrap();
-    let input = format!("{third}/metadata.export");
-    invoke(
-        &db,
-        &[
-            "copy-objects",
-            "--in",
-            &input,
-            "--dir",
-            std::path::Path::new(&third).join(leaf).to_str().unwrap(),
-            "--out",
-            std::path::Path::new("restore").join(leaf).to_str().unwrap(),
-        ],
-        true,
-    );
-    invoke(
-        &db,
-        &[
-            "import",
-            "--in",
-            &input,
-            "--store",
-            "restore.db",
-            "--size",
-            "64M",
-        ],
-        true,
-    );
-    let mut restored = serve("restore.db");
-    invoke(&db, &["barrier", "--run", run, "--clear"], true);
-    assert_eq!(expected, invoke(&forge, &["show-ref", "restore"], true));
-    invoke(&db, &["stop", "--run", run], true);
-    assert!(restored.0.wait().unwrap().success());
+    recover(&dir, &db, &forge, command, run, &backup, &expected);
+    if let Some(kit) = std::env::var_os("TD_TEST_BACKUP_KVM") {
+        assert!(std::env::var_os("TD_TEST_BACKUP_SSH_BIN").is_some());
+        vm::boot(
+            Path::new(&kit),
+            &db,
+            &forge,
+            &backup,
+            &expected,
+            &dir.join("db.conf"),
+        );
+    }
     let copy = std::path::Path::new(&third)
         .join(leaf)
         .join(source_pack.file_name().unwrap());
     fs::write(copy, "wrong").unwrap();
     invoke(command, &["backup", "verify", &db, &third], false);
+    let rejected = dir.join("rejected");
+    invoke(
+        command,
+        &[
+            "backup",
+            "restore",
+            "--apply",
+            &db,
+            &third,
+            rejected.to_str().unwrap(),
+            "64M",
+        ],
+        false,
+    );
+    assert!(!rejected.exists());
     invoke(command, &["backup", "verify", &db, &second], true);
+}
+
+fn serve(mut cmd: Command, run: &str, name: &str) -> Server {
+    let mut server = Server(
+        cmd.args([
+            "serve", "--run", run, "--store", name, "--config", "db.conf",
+        ])
+        .spawn()
+        .unwrap(),
+    );
+    let start = Instant::now();
+    while UnixStream::connect(std::path::Path::new(run).join("admin/socket")).is_err() {
+        assert!(
+            server.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(120)
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    server
+}
+
+fn recover(
+    dir: &Path,
+    db: &str,
+    forge: &str,
+    command: &str,
+    run: &str,
+    backup: &str,
+    expected: &str,
+) {
+    use std::os::unix::process::CommandExt;
+    let user = fs::metadata(dir).unwrap();
+    assert_ne!(user.uid(), 0);
+    let child = |program: &str| {
+        let mut cmd = Command::new(program);
+        cmd.env_clear().env("TD_FORGE_RUN", run).current_dir(dir);
+        if std::process::id() == 1 {
+            cmd.uid(user.uid()).gid(user.gid());
+        }
+        cmd
+    };
+    let invoke = |program: &str, args: &[&str], ok: bool| {
+        let output = child(program).args(args).output().unwrap();
+        assert_eq!(
+            output.status.success(),
+            ok,
+            "{args:?} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let new = dir.join("replacement");
+    let restore = |from: &str, ok: bool| {
+        invoke(
+            command,
+            &[
+                "backup",
+                "restore",
+                "--apply",
+                db,
+                from,
+                new.to_str().unwrap(),
+                "64M",
+            ],
+            ok,
+        )
+    };
+    let start = Instant::now();
+    let receipt = restore(backup, true);
+    assert!(receipt.contains("\"barrier\":true"), "{receipt}");
+    eprintln!("isolated verified restore took {:?}", start.elapsed());
+    assert!(restore(backup, false).is_empty());
+    let mut restored = serve(child(db), run, "replacement/db");
+    assert!(invoke(forge, &["show-ref", "replacement/repo"], false).is_empty());
+    invoke(db, &["barrier", "--run", run, "--clear"], true);
+    assert_eq!(
+        expected,
+        invoke(forge, &["show-ref", "replacement/repo"], true)
+    );
+    let tip = expected.split_whitespace().next().unwrap();
+    invoke(
+        forge,
+        &["fsck", "replacement/repo", "refs/heads/main", tip],
+        true,
+    );
+    eprintln!(
+        "restore through barrier clear and forge fsck took {:?}",
+        start.elapsed()
+    );
+    invoke(db, &["stop", "--run", run], true);
+    assert!(restored.0.wait().unwrap().success());
 }

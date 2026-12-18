@@ -116,7 +116,13 @@ fn remove(path: &Path) -> io::Result<()> {
         // Close each directory before descending; depth consumes no handles
         // or call stack, including fixtures testing overdeep trees.
         for entry in fs::read_dir(path)? {
-            pending.push((entry?.path(), false));
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                pending.push((entry.path(), false));
+            } else {
+                // Flat object stores can contain millions of files.
+                fs::remove_file(entry.path())?;
+            }
         }
     }
     Ok(())
@@ -136,6 +142,20 @@ impl Drop for TempDir {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn cleanup_streams_flat_directories_across_multiple_batches() -> io::Result<()> {
+        let dir = TempDir::new("flat-export")?;
+        let path = dir.join("objects");
+        fs::create_dir(&path)?;
+        for id in 0..1024 {
+            fs::File::create_new(path.join(format!("{id:064x}")))?;
+        }
+        dir.cleanup()?;
+        assert!(!path.exists());
+        Ok(())
+    }
+
     #[test]
     fn drop_restores_permissions_without_following_links() {
         let outside = TempDir::new("td-temp-outside").unwrap();

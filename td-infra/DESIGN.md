@@ -409,6 +409,18 @@ boots the disk or cuts over a publisher. Keep an independent
 [logical export](../td-forge/DESIGN.md#backing-up-a-repository) as well.
 Only restore with the original writer fenced and egress blocked.
 
+The independent [vault](BACKUP.md#pull-from-a-forge-over-ssh) can pull
+a [logical export](../td-forge/DESIGN.md#remote-logical-export) with a
+dedicated SSH identity and fixed store ID. Apply the same history,
+verification, publication and retention rules as for a local source.
+Require the expected ID, bounded fields, exact framing, successful
+SSH exit and complete digest and inventory checks before publication.
+A missed deadline, extra file, stale commit or unsuccessful transfer
+cannot authorize pruning. Restore verifies a named copy, stages a new
+database and object directory as a pair and publishes them under a new
+name with td-db's restore barrier still set. Never enable a service or
+resume publication as part of restore.
+
 ## Disposable appliance rehearsal
 
 Build the host tools from a trusted tree and run with local KVM access.

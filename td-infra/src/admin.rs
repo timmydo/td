@@ -181,44 +181,34 @@ fn remaining(start: Instant, limit: Duration) -> io::Result<Duration> {
         .ok_or(io::ErrorKind::TimedOut.into())
 }
 
-fn capture(
-    mut stream: UnixStream,
-    child: &mut Child,
+struct ReplyStream {
+    socket: UnixStream,
+    start: Instant,
     limit: Duration,
-    buf: &mut [u8],
-) -> io::Result<(ExitStatus, usize)> {
-    let start = Instant::now();
-    let mut size = 0;
-    loop {
-        stream.set_read_timeout(Some(remaining(start, limit)?))?;
-        let space = buf
-            .get_mut(size..)
-            .filter(|s| !s.is_empty())
-            .ok_or(io::ErrorKind::InvalidData)?;
-        match stream.read(space) {
-            Ok(0) => break,
-            Ok(n) => size += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                return Err(io::ErrorKind::TimedOut.into())
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    wait_for_exit(child, start, limit, size)
 }
 
-fn wait_for_exit(
+impl Read for ReplyStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.socket
+            .set_read_timeout(Some(remaining(self.start, self.limit)?))?;
+        match self.socket.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(io::ErrorKind::TimedOut.into()),
+            other => other,
+        }
+    }
+}
+
+fn wait_for_exit<T>(
     child: &mut Child,
     start: Instant,
     limit: Duration,
-    size: usize,
-) -> io::Result<(ExitStatus, usize)> {
+    reply: T,
+) -> io::Result<(ExitStatus, T)> {
     // EOF alone cannot acknowledge a request. Require the SSH exit status too.
     loop {
         if let Some(status) = child.try_wait()? {
             remaining(start, limit)?;
-            return Ok((status, size));
+            return Ok((status, reply));
         }
         std::thread::sleep(remaining(start, limit)?.min(Duration::from_millis(10)));
     }
@@ -233,11 +223,34 @@ pub(super) fn exchange(cmd: Command, limit: Duration, buf: &mut [u8]) -> io::Res
 }
 
 pub(super) fn exchange_with_input(
-    mut cmd: Command,
+    cmd: Command,
     input: Stdio,
     limit: Duration,
     buf: &mut [u8],
 ) -> io::Result<(ExitStatus, usize)> {
+    streamed(cmd, input, limit, |stream| {
+        let mut size = 0;
+        loop {
+            let space = buf
+                .get_mut(size..)
+                .filter(|s| !s.is_empty())
+                .ok_or(io::ErrorKind::InvalidData)?;
+            match stream.read(space) {
+                Ok(0) => return Ok(size),
+                Ok(n) => size += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    })
+}
+
+pub(super) fn streamed<T>(
+    mut cmd: Command,
+    input: Stdio,
+    limit: Duration,
+    receive: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+) -> io::Result<(ExitStatus, T)> {
     let (reader, writer) = UnixStream::pair()?;
     let mut child = cmd
         .stdin(input)
@@ -245,7 +258,13 @@ pub(super) fn exchange_with_input(
         .stderr(Stdio::null())
         .spawn()?;
     drop(cmd);
-    let result = capture(reader, &mut child, limit, buf);
+    let start = Instant::now();
+    let mut reply = ReplyStream {
+        socket: reader,
+        start,
+        limit,
+    };
+    let result = receive(&mut reply).and_then(|out| wait_for_exit(&mut child, start, limit, out));
     if result.is_err() {
         let _ = child.kill();
         let _ = child.wait();

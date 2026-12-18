@@ -1,10 +1,10 @@
-# Local forge backups
+# Forge backups
 
-Use a private **VAULT** on independent storage and a trusted local account
-with database administration and object access. On the appliance, td-git
-owns the serving store. The operator SSH command set does not expose an
-export. This host tool installs no daemon or new privilege. A local
-supervisor can run it as that account when installed there.
+Use a private **VAULT** on independent storage. Choose a trusted
+vault account with a dedicated SSH key for a remote source, or a
+trusted local account with database administration and object access
+for a local source. The operator SSH command set has no export command.
+The backup tool runs once. No service starts automatically.
 
 Supply absolute paths without dot components, repeated separators or
 trailing slashes. Keep all paths stable, including ancestors. Use a
@@ -45,6 +45,58 @@ reports `current` without writing. The final command independently
 rechecks a copy and reports `verified`. COPY is the absolute path of
 the directory named by a receipt. Keep that name intact on transfer.
 
+## Pull from a forge over SSH
+
+Keep the vault on another machine, out of the reach of the forge,
+agents and builders. Provision a new Ed25519 key there. On the appliance
+enroll its public half with the existing [key list](../td-forge/OPERATOR.md#build-a-td-forge-disk).
+Preserve other delegated keys when replacing that list.
+
+```text
+restrict,command="backup" ssh-ed25519 BASE64
+```
+
+On another Linux host use a trusted account with access to the database
+and objects. Force the literal command
+`/absolute/td-forge serve-backup DB RUN REPO` on that key, substituting
+stable absolute paths without spaces or shell metacharacters. Use a
+private repository directory. Require a trusted SSH server that sets
+SSH_ORIGINAL_COMMAND and refuses forwarding, user-controlled startup
+and environment overrides.
+
+This key can read every submission, task and report. Keep it separate
+from operator and other roles. Removing a key blocks new connections.
+End existing sessions too before considering access revoked. No vault
+credentials or connection to the vault are needed on the forge.
+
+On the vault host pin the server key independently. Configure a trusted
+SSH alias `forge-export` with that destination, user `td-git` on the
+appliance, the dedicated identity file and `IdentitiesOnly yes`. Use
+an operator-controlled PATH and SSH configuration. Obtain the store
+ID once over this verified connection and record the 32 lowercase hex
+digits as a fixed argument in the timer's command. Recheck enrollment
+after a server change. Never refresh the pin automatically.
+
+```text
+ssh -T forge-export backup-store
+td-infra backup --apply DB ssh:forge-export STORE VAULT --every 86400 --keep 7
+```
+
+Schedule the second command hourly on the vault machine. It applies
+the local interval and retention policy. A current verified copy skips
+the connection. A due run pulls a full export over a noninteractive
+SSH connection with a one-hour deadline. Allow up to 256 GiB of data
+and 1,048,576 object files per transfer. Budget space for a complete
+additional copy on each host and account for outbound traffic. Set
+storage quotas and supervise the job including its children. Alert on
+nonzero exit and on stale or absent receipts. A source controlled by
+an attacker could supply consistent but unwanted state. Retain a
+separately protected archive outside automatic pruning.
+
+The sender serializes exports on the private `REPO/.backup` directory.
+After interruption inspect leftovers only with senders stopped. Remove
+verified disposable scratch there before trying again.
+
 ## Publication and retention
 
 The CLI takes a [logical export](../td-forge/DESIGN.md#backing-up-a-repository)
@@ -71,13 +123,37 @@ copy with `backup verify`. Inspect any `.td-infra-export` or
 before moving it aside. Keep a separately protected known-good archive.
 A restore can reuse a store ID. Start a fresh vault after restore.
 
-## Rehearsal
+## Restore on an isolated machine
+
+Keep the original vault intact. With the receiver isolated, transfer
+one complete verified COPY under its exact receipt name into a private
+vault on the replacement using trusted storage. Check the name against
+the separately retained receipt. Recheck file ownership and modes.
+Run as the intended database owner with matching binaries and schema.
+Choose a new absolute destination outside the vault, below a trusted
+private directory, and size the store in MiB to fit the export.
+
+```text
+td-infra backup verify DB COPY
+td-infra backup restore --apply DB COPY NEW 256M
+```
+
+Restore verifies the export and its inventory, copies and rechecks the
+objects, imports into a fresh database, then publishes NEW containing
+`db` and `repo` together without replacing an existing path. It reports
+the copy, source commit, set barrier and elapsed milliseconds. It never
+starts services or clears the barrier. After interruption inspect NEW
+and any sibling `.td-infra-restore` before retrying.
 
 Follow the forge's [restore procedure](../td-forge/DESIGN.md#backing-up-a-repository)
-on a fresh isolated store. Keep the original copy intact and fence
-writers before cutover. Logical backups omit host keys, certificates,
-machine configuration and unpublished state outside the database and
-its immutable inventory. Maintain whole-disk backups too.
+with the new store and a fresh run directory. Fence old writers before
+cutover. Keep the replacement offline while lifting the barrier and
+checking refs and objects. Reauthorize agents, restore trusted settings
+and reconcile mirrors separately. Logical backups omit host keys,
+certificates, machine configuration and unpublished state outside the
+database and its immutable inventory. Maintain whole-disk backups too.
+
+## Rehearsal
 
 To exercise the CLI with a disposable repository, Git and private
 database sockets from a trusted checkout, run the following after
@@ -93,3 +169,28 @@ TD_TEST_SCHEMA="$PWD/td-forge/forge.tdb" \
 TD_TEST_TRUSTED_ROOT=private \
 cargo test --frozen --manifest-path td-infra/Cargo.toml --test backup -- --ignored
 ```
+
+To include the off-host transport, add `TD_TEST_BACKUP_SSH_BIN=/bin`
+on a td test machine with td-ssh, td-ssh-keygen and td-sshd. This uses
+fresh keys and a loopback server under one account.
+
+To boot a disposable replacement too, prepare the trusted
+[td guest kit](../td-forge/OPERATOR.md#run-checks-in-disposable-td-guests)
+and run from the checkout root with KVM access.
+
+```sh
+TD_TEST_DB="$PWD/td-db-server/target/release/td-db-server" \
+TD_TEST_FORGE="$PWD/td-forge/target/release/td-forge" \
+TD_TEST_SCHEMA="$PWD/td-forge/forge.tdb" TD_TEST_BACKUP_SSH_BIN=/bin \
+TD_TEST_BACKUP_KVM="$kit" TD_TEST_TRUSTED_ROOT=private-kvm TD_RUN_CAPPED_MIB=3072 \
+cargo test --release --frozen --manifest-path td-infra/Cargo.toml \
+    --test backup -- --ignored online_export_and_restore --nocapture
+```
+
+The test stops the source, boots a fresh offline td guest with a copy
+of the remote backup, restores as an unprivileged account, checks that
+the barrier blocks the forge, then clears it in isolation and compares
+refs and runs `td-forge fsck`. The guest timing includes boot through
+shutdown and excludes staging. This exercises a small disposable
+repository and the data recovery procedure. Rehearse the complete
+appliance and its separately managed settings before a real cutover.
