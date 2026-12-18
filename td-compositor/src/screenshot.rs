@@ -1086,6 +1086,13 @@ pub(crate) struct Prompt {
 }
 
 impl Prompt {
+    pub fn first_serial(&self) -> Option<u64> {
+        self.pending
+            .as_ref()?
+            .0
+            .checked_sub(u64::try_from(self.task.as_ref()?.steps).ok()?)
+    }
+
     pub fn history_command(&self) -> bool {
         self.lease.is_none()
             && self.audio.is_empty()
@@ -1130,6 +1137,24 @@ impl Prompt {
             self.recording = None;
             self.card.review(target);
         }
+    }
+
+    pub(crate) fn interrupt_disconnected(&mut self) -> bool {
+        if !self.subscriber_lost() {
+            return false;
+        }
+        self.finish(b"Lost contact with td-agent. Ask again.");
+        true
+    }
+
+    pub(crate) fn subscriber_lost(&mut self) -> bool {
+        use std::io::{ErrorKind, Read};
+        self.receipt
+            .as_mut()
+            .is_some_and(|(_, link)| match link.read(&mut [0]) {
+                Err(e) => !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
+                Ok(_) => true,
+            })
     }
 
     pub(crate) fn lease_ended(&mut self) -> bool {
@@ -1433,7 +1458,7 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                 .speech_finished(u64::from_be_bytes(id), ok == [1]);
             return Ok(());
         }
-        [9] => {}
+        [9] | [21] => {}
         [19] => {
             let mut target = [0];
             stream.read_exact(&mut target).map_err(|_| String::new())?;
@@ -1503,7 +1528,6 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                 receive(&mut stream, &mut limits)?;
                 let mut rt = runtime.lock().map_err(|_| String::new())?;
                 let Some((serial, command)) = rt.history_request() else {
-                    stream.set_nonblocking(true).map_err(|_| String::new())?;
                     rt.watch_desktop(session, stream, limits);
                     return Ok(());
                 };
@@ -1614,22 +1638,30 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
         }
         _ => return Ok(()),
     }
-    let speech = runtime.lock().map_err(|_| String::new())?.take_speech();
-    if let Some((id, answer)) = speech {
-        crate::control::write_answer(&mut stream, &id.to_be_bytes(), deadline)?;
-        crate::control::write_answer(&mut stream, &[255; 256], deadline)?;
-        return crate::control::write_answer(&mut stream, &answer, deadline);
-    }
-    let caption = runtime.lock().map_err(|_| String::new())?.take_caption();
-    if let Some((id, pcm)) = caption {
-        crate::control::write_answer(&mut stream, &id.to_be_bytes(), deadline)?;
-        crate::control::write_answer(&mut stream, &[0; 256], deadline)?;
-        crate::control::write_answer(&mut stream, &(pcm.len() as u32).to_be_bytes(), deadline)?;
-        return crate::control::write_answer(&mut stream, &pcm, deadline);
-    }
+    let first = if request == [21] {
+        let mut bytes = [0; 8];
+        stream.read_exact(&mut bytes).map_err(|_| String::new())?;
+        Some(u64::from_be_bytes(bytes))
+    } else {
+        let speech = runtime.lock().map_err(|_| String::new())?.take_speech();
+        if let Some((id, answer)) = speech {
+            crate::control::write_answer(&mut stream, &id.to_be_bytes(), deadline)?;
+            crate::control::write_answer(&mut stream, &[255; 256], deadline)?;
+            return crate::control::write_answer(&mut stream, &answer, deadline);
+        }
+        let caption = runtime.lock().map_err(|_| String::new())?.take_caption();
+        if let Some((id, pcm)) = caption {
+            crate::control::write_answer(&mut stream, &id.to_be_bytes(), deadline)?;
+            crate::control::write_answer(&mut stream, &[0; 256], deadline)?;
+            crate::control::write_answer(&mut stream, &(pcm.len() as u32).to_be_bytes(), deadline)?;
+            return crate::control::write_answer(&mut stream, &pcm, deadline);
+        }
+        None
+    };
     let (id, question, capture, history, context, audio) = {
         let mut rt = runtime.lock().map_err(|_| String::new())?;
-        let Some((id, question, capture, history, context)) = rt.take_agent_capture() else {
+        let Some((id, question, capture, history, context)) = rt.collect_agent_capture(first)
+        else {
             return Ok(());
         };
         (id, question, capture, history, context, rt.agent_audio()?)

@@ -42,7 +42,7 @@ pub(crate) struct Receipt {
 
 pub(crate) enum Wake {
     History,
-    Turn,
+    Turn(u64),
 }
 
 impl Receipt {
@@ -53,7 +53,7 @@ impl Receipt {
         rows: &[Row],
     ) -> Option<Wake> {
         if slot.is_some() {
-            return Some(Wake::Turn);
+            return None;
         }
         let proposed = Id::random().ok()?;
         let mut socket = connect(Path::new(ENDPOINT), 17)?;
@@ -87,7 +87,7 @@ impl Receipt {
             used: 0,
             until: Instant::now() + Duration::from_secs(u64::from(limits.seconds) + 10),
         });
-        Some(Wake::Turn)
+        Some(Wake::Turn(u64::from_be_bytes(first)))
     }
 
     pub(crate) fn progress(
@@ -115,14 +115,29 @@ impl Receipt {
         slot: &mut Option<Self>,
         state: &StateDir,
         instructions: Option<&super::Instructions>,
+        on_round: impl FnOnce(u64),
     ) -> Option<Result<Row, String>> {
         let receipt = slot.as_mut()?;
+        let mut ready = false;
         while let Some(rest) = receipt
             .bytes
             .get_mut(receipt.used..)
             .filter(|b| !b.is_empty())
         {
+            // A round marker is only valid before the final flags byte.
+            let rest = if receipt.used == 0 {
+                rest.get_mut(..1)?
+            } else {
+                rest
+            };
             match receipt.socket.read(rest) {
+                Ok(1) if receipt.used == 0 && rest.first() == Some(&b'N') => {
+                    if ready {
+                        *slot = None;
+                        return Some(Err(String::new()));
+                    }
+                    ready = true;
+                }
                 Ok(0) => {
                     *slot = None;
                     return None;
@@ -130,7 +145,10 @@ impl Receipt {
                 Ok(n) => receipt.used += n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < receipt.until => {
-                    return None
+                    if ready && receipt.used == 0 {
+                        on_round(receipt.first);
+                    }
+                    return None;
                 }
                 Err(_) => {
                     *slot = None;
@@ -643,10 +661,15 @@ mod tests {
         bytes[1..33].fill(b'a');
         bytes[33..38].copy_from_slice(b"Hello");
         bytes[545..547].copy_from_slice(b"Hi");
+        sender.write_all(b"N").unwrap();
         sender.write_all(&bytes).unwrap();
-        let row = Receipt::poll(&mut Some(receipt), &state, Some(&instructions))
-            .unwrap()
-            .unwrap();
+        let mut extra = false;
+        let row = Receipt::poll(&mut Some(receipt), &state, Some(&instructions), |_| {
+            extra = true
+        })
+        .unwrap()
+        .unwrap();
+        assert!(!extra);
         let events = store::read_log(&state, &row.id).unwrap();
         assert_eq!(events.len(), 7);
         assert!(
@@ -676,12 +699,18 @@ mod tests {
             used: 0,
             until: Instant::now() + Duration::from_secs(5),
         });
+        let mut next = None;
+        sender.write_all(b"N").unwrap();
+        assert!(Receipt::poll(&mut slot, &state, None, |first| next = Some(first)).is_none());
+        assert_eq!(next, Some(1));
         sender.write_all(&[3]).unwrap();
-        assert!(Receipt::poll(&mut slot, &state, None).is_none());
+        assert!(Receipt::poll(&mut slot, &state, None, |_| next = None).is_none());
+        assert_eq!(next, Some(1));
         assert_eq!(slot.as_ref().unwrap().used, 1);
         // A concurrent Git child can briefly inherit the sender before exec.
         sender.shutdown(std::net::Shutdown::Write).unwrap();
-        assert!(Receipt::poll(&mut slot, &state, None).is_none());
+        assert!(Receipt::poll(&mut slot, &state, None, |_| next = None).is_none());
+        assert_eq!(next, Some(1));
         assert!(slot.is_none());
         assert!(state.list().0.is_empty());
     }

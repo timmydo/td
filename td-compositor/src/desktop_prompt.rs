@@ -875,6 +875,9 @@ impl Runtime {
         [rounds, hi, lo]: [u8; 3],
     ) {
         use std::io::Write;
+        if stream.set_nonblocking(true).is_err() {
+            return;
+        }
         let available = self.agent_scene_available();
         let seconds = u16::from_be_bytes([hi, lo]);
         let Some(p) = self
@@ -921,11 +924,7 @@ impl Runtime {
                 }
             }
         }
-        let Some(first) = p
-            .pending
-            .as_ref()
-            .and_then(|(id, _, _)| id.checked_sub(u64::try_from(p.task.as_ref()?.steps).ok()?))
-        else {
+        let Some(first) = p.first_serial() else {
             let _ = stream.write_all(&[0]);
             return;
         };
@@ -1031,14 +1030,26 @@ impl Runtime {
         result
     }
 
+    #[cfg(test)]
     pub(crate) fn take_agent_capture(
         &mut self,
+    ) -> Option<(u64, [u8; 256], Capture, [[u8; 768]; 3], String)> {
+        self.collect_agent_capture(None)
+    }
+
+    pub(crate) fn collect_agent_capture(
+        &mut self,
+        first: Option<u64>,
     ) -> Option<(u64, [u8; 256], Capture, [[u8; 768]; 3], String)> {
         if !self.agent_waiting() {
             return None;
         }
         let p = self.prompt_mut()?;
-        if p.history_command() {
+        if p.history_command()
+            || p.subscriber_lost()
+            || p.receipt.is_some() != first.is_some()
+            || first.is_some() && p.first_serial() != first
+        {
             return None;
         }
         let (id, _, pixels) = p.pending.as_mut()?;
@@ -1070,7 +1081,10 @@ impl Runtime {
         self.live_speech().is_some_and(|s| s.id == id && !s.pending)
     }
     pub(crate) fn agent_live(&mut self, id: u64) -> bool {
-        if self.prompt_mut().is_some_and(|p| p.lease_ended()) {
+        if self
+            .prompt_mut()
+            .is_some_and(|p| p.lease_ended() || p.subscriber_lost())
+        {
             return false;
         }
         if self

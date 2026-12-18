@@ -1154,7 +1154,12 @@ current task's final answer or status. Reply immediately with 1 to
 accept a subscriber or 0 to decline. On acceptance immediately send
 the first submission serial (big-endian u64) and the established or
 proposed ID so td-agent can match activity to the turn. Keep one subscriber for all
-rounds. On completion write a flags byte (bit 0 creates a log, bit 1
+rounds. Signal each subsequent ready round with one ASCII N on that
+socket. A lost subscriber interrupts the turn. The broker collects each
+subscribed round with opcode 21 and the first serial, using the opcode
+9 reply format. Refuse a stale serial or an unsubscribed request for a
+subscribed round. Opcode 9 still collects speech, captions and requests
+without a subscription. On completion write a flags byte (bit 0 creates a log, bit 1
 marks a successful answer), the established or proposed ID and two
 512-byte zero-padded fields for question and answer. Drop the socket on
 discard or Escape. Pausing an active task with Tab sends an interrupted

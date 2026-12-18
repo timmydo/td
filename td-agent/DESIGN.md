@@ -1021,7 +1021,11 @@ The compositor keeps a single conversation ID across submissions and
 tool rounds until the session ends. On the first result the broker
 creates a desktop log and lists it without switching the active window.
 Closing or discarding before the result drops the subscription.
-The subscription binds the first serial and conversation ID. While
+The subscription binds the first serial and conversation ID. A single
+N byte from the seat queues the next provider turn in this broker. A
+terminal record or disconnect cancels pending collection. Every
+subscribed collection supplies the first serial, including when
+reporting a model configuration or budget error. While
 that row is open, show the latest requested tool in the window.
 Store the tool name with an empty argument object and a short status
 in the conversation's ordinary call and result events. These events
@@ -1419,7 +1423,7 @@ Read the viewport again to check the result of queued input. The model gets
 a separate instruction and the request, with no general agent tools,
 other chats, workspace, classifier or automatic retry.
 
-The compositor queues the existing fixed Agent launch on submission,
+The compositor queues the fixed Agent launch on initial submission,
 reusing any outstanding launch that has yet to check in.
 Before opening a local window the installed program asks whether it
 should wake the broker, using the one-use launch indication in

@@ -2918,7 +2918,8 @@ impl Session {
         let mut last_needed = Instant::now();
         let mut next_look_at_log = Instant::now();
         let mut scheduler = crate::tasks::Scheduler::default();
-        let mut screen_requested = false;
+        use crate::screen::Pickup;
+        let mut screen_requested = None;
         let mut receipt = None;
         // Allow a replacement question while a canceled POST finishes.
         let mut workers = [None, None];
@@ -2942,10 +2943,12 @@ impl Session {
                 wake = true;
             }
             let subscribed = receipt.is_some();
+            let mut next_round = None;
             if let Some(result) = crate::screen::log::Receipt::poll(
                 &mut receipt,
                 &self.state,
                 instructions.as_deref(),
+                |first| next_round = Some(Pickup::Round(first)),
             ) {
                 match result {
                     Ok(row) => {
@@ -2962,6 +2965,9 @@ impl Session {
                 }
             }
             if subscribed && receipt.is_none() {
+                if matches!(screen_requested, Some(Pickup::Round(_))) {
+                    screen_requested = None;
+                }
                 self.view.desktop_progress(None, String::new());
             }
             if let (Some(receipt), Some(active), Some(instructions)) = (
@@ -2983,36 +2989,46 @@ impl Session {
                 }
             }
             if wake {
-                screen_requested = !matches!(
-                    crate::screen::log::Receipt::watch(
-                        &mut receipt,
-                        self.desktop_limits,
-                        &self.state,
-                        self.view.rows()
-                    ),
-                    Some(crate::screen::log::Wake::History)
-                );
-                if screen_requested
-                    && !self.models_loading
-                    && self.screen_models.find(self.screen_id()).is_none()
-                {
-                    self.models_loading = self
-                        .fetcher
-                        .as_ref()
-                        .is_some_and(|f| f.jobs.send(Job::Models(self.wanted_models())).is_ok());
+                use crate::screen::log::{Receipt, Wake};
+                match Receipt::watch(
+                    &mut receipt,
+                    self.desktop_limits,
+                    &self.state,
+                    self.view.rows(),
+                ) {
+                    Some(Wake::History) => screen_requested = None,
+                    Some(Wake::Turn(first)) => screen_requested = Some(Pickup::Round(first)),
+                    None if screen_requested.is_none() => screen_requested = Some(Pickup::Current),
+                    None => {}
                 }
             }
-            if screen_requested
-                && (!self.models_loading || self.screen_models.find(self.screen_id()).is_some())
+            screen_requested = next_round.or(screen_requested);
+            if (wake || next_round.is_some())
+                && screen_requested.is_some()
+                && !self.models_loading
+                && self.screen_models.find(self.screen_id()).is_none()
             {
+                self.models_loading = self
+                    .fetcher
+                    .as_ref()
+                    .is_some_and(|f| f.jobs.send(Job::Models(self.wanted_models())).is_ok());
+            }
+            // Settle this task's previous reservation before pricing its next round.
+            if let Some(pickup) = screen_requested.filter(|pickup| {
+                (!self.models_loading || self.screen_models.find(self.screen_id()).is_some())
+                    && !workers
+                        .iter()
+                        .flatten()
+                        .any(|worker| worker.blocks(*pickup))
+            }) {
                 if let Some(slot) = workers.iter_mut().find(|slot| slot.is_none()) {
-                    screen_requested = false;
+                    screen_requested = None;
                     if instructions.is_none() {
                         instructions =
                             crate::screen::Instructions::shared(crate::skills::dir()).ok();
                     }
                     *slot = crate::screen::Worker::start(
-                        self.state.root(),
+                        (self.state.root(), pickup),
                         instructions.as_ref(),
                         &self.client,
                         self.supervisor.screen_key(),
@@ -3111,7 +3127,7 @@ impl Session {
                 || instructions
                     .as_ref()
                     .is_some_and(|i| i.waiting(Instant::now()))
-                || screen_requested;
+                || screen_requested.is_some();
             if !desktop_active {
                 instructions = None;
             }

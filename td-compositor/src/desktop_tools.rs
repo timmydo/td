@@ -354,6 +354,12 @@ impl Runtime {
     /// The launch watch covers one app. Advance on completion and on
     /// status ticks, never from a paint that observes a new window.
     pub(super) fn advance_app_starts(&mut self) -> Result<bool, String> {
+        if self
+            .prompt_mut()
+            .is_some_and(|p| p.apps.is_some() && p.interrupt_disconnected())
+        {
+            return Ok(true);
+        }
         let Some(mut plan) = self.prompt_mut().and_then(|p| p.apps.take()) else {
             return Ok(false);
         };
@@ -472,6 +478,12 @@ impl Runtime {
     }
 
     pub(super) fn advance_desktop_task(&mut self, now: Instant) -> bool {
+        if self
+            .prompt_mut()
+            .is_some_and(|p| p.interrupt_disconnected())
+        {
+            return true;
+        }
         if self.prompt_mut().is_some_and(|p| p.lease_ended()) {
             if self.desktop.prompt.is_some() {
                 self.desktop.prompt = None;
@@ -1079,7 +1091,18 @@ impl Runtime {
         };
         let id = self.agent_serial.checked_add(1).ok_or_else(String::new)?;
         self.agent_serial = id;
-        let launched = self.wake_agent();
+        let launched = match self.prompt_mut().and_then(|p| p.receipt.as_mut()) {
+            Some((_, stream)) => {
+                if stream.write_all(b"N").is_err() {
+                    if let Some(p) = self.prompt_mut() {
+                        p.finish(b"Lost contact with td-agent. Ask again.");
+                    }
+                    return Ok(());
+                }
+                true
+            }
+            None => self.wake_agent(),
+        };
         let Some(prompt) = self.prompt_mut() else {
             return Ok(());
         };

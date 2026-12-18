@@ -10886,6 +10886,7 @@ mod tests {
             }
             client
         };
+        assert_eq!(runtime.lock().unwrap().agent_launch(), 1);
         let mut receipt = request(17, b'a', &[9, 0, 90]);
         assert!(runtime
             .lock()
@@ -10895,11 +10896,17 @@ mod tests {
             .context
             .contains("Round 1/9"));
         let mut record = [0; 1057];
+        let first = runtime.lock().unwrap().agent_serial;
+        let (server, mut client) = UnixStream::pair().unwrap();
+        client.write_all(&[21]).unwrap();
+        client.write_all(&first.to_be_bytes()).unwrap();
+        crate::screenshot::deliver(server, &runtime).unwrap();
+        let mut serial = [0; 8];
+        client.read_exact(&mut serial).unwrap();
+        assert_eq!(serial, first.to_be_bytes());
         {
             let mut rt = runtime.lock().unwrap();
-            assert_eq!(rt.agent_launch(), 1);
-            let (id, ..) = rt.take_agent_capture().unwrap();
-            rt.answer_agent(id, b"first", true).unwrap();
+            rt.answer_agent(first, b"first", true).unwrap();
             rt.screenshot(Tab).unwrap();
         }
         receipt.read_exact(&mut record).unwrap();
@@ -10923,7 +10930,10 @@ mod tests {
             let mut rt = runtime.lock().unwrap();
             assert!(rt.asking());
             assert_eq!(rt.agent_launch(), 1);
-            let (id, q, image, history, _) = rt.take_agent_capture().unwrap();
+            let next = rt.agent_serial;
+            assert!(rt.take_agent_capture().is_none());
+            assert!(rt.collect_agent_capture(Some(first)).is_none());
+            let (id, q, image, history, _) = rt.collect_agent_capture(Some(next)).unwrap();
             assert_eq!(q[0], b'b');
             assert!(image.pixels.is_empty());
             assert_eq!(&history[2][256..261], b"first");
@@ -12261,6 +12271,8 @@ mod tests {
 
     #[test]
     fn desktop_task_observes_the_result_then_answers_locally_or_in_the_viewer() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
         use ScreenshotAction::*;
         for remote in [false, true] {
             let (mut rt, frames) = recorded(remote);
@@ -12281,8 +12293,29 @@ mod tests {
             }
             assert!(queue.program().is_some());
             assert_eq!(rt.agent_launch(), 1);
-            let (first, question, original, _, context) = rt.take_agent_capture().unwrap();
+            let (server, mut subscription) = UnixStream::pair().unwrap();
+            server.set_nonblocking(true).unwrap();
+            subscription
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            rt.watch_desktop([b'a'; 32], server, [48, 4, 176]);
+            let mut ack = [0; 41];
+            subscription.read_exact(&mut ack).unwrap();
+            assert_eq!(ack[0], 1);
+            let bound = u64::from_be_bytes(ack[1..9].try_into().unwrap());
+            assert!(rt.take_agent_capture().is_none());
+            let (first, question, original, _, context) =
+                rt.collect_agent_capture(Some(bound)).unwrap();
             assert!(context.contains("Round 1/48"));
+            assert_eq!(&ack[1..9], &first.to_be_bytes());
+            let mut next = |rt: &mut Runtime| {
+                let mut marker = [0];
+                subscription.read_exact(&mut marker).unwrap();
+                assert_eq!(&marker, b"N");
+                assert!(queue.program().is_none());
+                assert!(rt.collect_agent_capture(Some(first + 1)).is_none());
+                rt.collect_agent_capture(Some(first)).unwrap()
+            };
             let peer = deferred(&mut rt, first, b"MORE OPEN news");
             assert_eq!(
                 queue.supervised(),
@@ -12296,26 +12329,20 @@ mod tests {
             assert!(!rt.advance_desktop_task(Instant::now() + Duration::from_secs(1)));
             decide(&peer, b'D', b'L');
             assert!(rt.advance_desktop_task(Instant::now() + Duration::from_secs(1)));
-            assert!(queue.program().is_some());
-            assert_eq!(rt.agent_launch(), 1);
-            let (second, goal, result, history, context) = rt.take_agent_capture().unwrap();
+            let (second, goal, result, history, context) = next(&mut rt);
             assert_ne!(first, second);
             assert_eq!(question, goal);
             assert!(original.pixels.is_empty() && result.pixels.is_empty());
             assert!(context.contains("td-news"));
             rt.tool_agent(second, b"MORE READ 1").unwrap();
-            assert!(queue.program().is_some());
-            assert_eq!(rt.agent_launch(), 1);
-            let (third, _, page, _, text) = rt.take_agent_capture().unwrap();
+            let (third, _, page, _, text) = next(&mut rt);
             assert!(page.pixels.is_empty());
             assert!(
                 text.contains("Untrusted result from td-news window 1"),
                 "{text}"
             );
             rt.tool_agent(third, b"LOOK").unwrap();
-            assert!(queue.program().is_some());
-            assert_eq!(rt.agent_launch(), 1);
-            let (second, _, image, _, shown) = rt.take_agent_capture().unwrap();
+            let (second, _, image, _, shown) = next(&mut rt);
             assert!(!image.pixels.is_empty() && shown.contains("td-news"));
             assert!(context.contains("Round 2/48\nResult done 0\n"));
             assert_eq!(history, [[0; 768]; 3]);
@@ -12334,6 +12361,50 @@ mod tests {
                 );
                 rt.detach_desktop().unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn desktop_subscriber_disconnect_stops_collection_and_pending_launches() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        use ScreenshotAction::*;
+        for launch in [false, true] {
+            let (mut rt, _) = recorded(false);
+            let queue = app_launcher(&mut rt);
+            for action in [Ask, Type(b'a'), Submit] {
+                rt.screenshot(action).unwrap();
+            }
+            assert!(queue.program().is_some());
+            assert_eq!(rt.agent_launch(), 1);
+            let (server, mut socket) = UnixStream::pair().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            rt.watch_desktop([b'a'; 32], server, [48, 4, 176]);
+            let mut ack = [0; 41];
+            socket.read_exact(&mut ack).unwrap();
+            let first = rt.agent_serial;
+            let (id, ..) = rt.collect_agent_capture(Some(first)).unwrap();
+            if launch {
+                rt.tool_agent(id, b"OPEN mail").unwrap();
+                assert!(rt.prompt_mut().unwrap().apps.is_some());
+            } else {
+                rt.tool_agent(id, b"MORE LIST").unwrap();
+                let mut marker = [0];
+                socket.read_exact(&mut marker).unwrap();
+                assert_eq!(&marker, b"N");
+            }
+            socket.shutdown(std::net::Shutdown::Both).unwrap();
+            assert!(rt.collect_agent_capture(Some(first)).is_none());
+            if launch {
+                assert!(rt.advance_app_starts().unwrap());
+            } else {
+                assert!(rt.advance_desktop_task(Instant::now()));
+            }
+            let p = rt.prompt_mut().unwrap();
+            assert!(p.pending.is_none() && p.task.is_none() && p.apps.is_none());
+            assert!(p.card.answer().starts_with(b"Lost contact"));
         }
     }
 

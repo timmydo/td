@@ -1650,8 +1650,27 @@ fn tool_command(
     Ok(gesture.unwrap_or(command))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pickup {
+    Current,
+    Round(u64),
+}
+
+impl Pickup {
+    fn open(self, endpoint: &Path) -> Option<UnixStream> {
+        match self {
+            Self::Current => connect(endpoint, 9),
+            Self::Round(first) => {
+                let mut stream = connect(endpoint, 21)?;
+                stream.write_all(&first.to_be_bytes()).ok()?;
+                Some(stream)
+            }
+        }
+    }
+}
+
 fn ask(
-    endpoint: &Path,
+    (endpoint, pickup): (&Path, Pickup),
     root: &Path,
     instructions: &Instructions,
     admission: &td_alloc::Alloc,
@@ -1659,7 +1678,7 @@ fn ask(
     base: &str,
     (key, speech): (Option<&Secret>, &crate::config::Speech),
 ) -> u64 {
-    let Some(mut stream) = connect(endpoint, 9) else {
+    let Some(mut stream) = pickup.open(endpoint) else {
         return 0;
     };
     let mut id = [0; 8];
@@ -1818,13 +1837,18 @@ fn ask(
 }
 
 pub(crate) struct Worker {
+    pickup: Pickup,
     id: Id,
     handle: std::thread::JoinHandle<u64>,
 }
 
 impl Worker {
+    pub fn blocks(&self, next: Pickup) -> bool {
+        matches!(next, Pickup::Round(_)) && next == self.pickup
+    }
+
     pub fn start(
-        root: &Path,
+        (root, pickup): (&Path, Pickup),
         instructions: Option<&td_alloc::BudgetShared<Instructions>>,
         client: &Client,
         key: Option<&Secret>,
@@ -1862,7 +1886,7 @@ impl Worker {
         let endpoint = Path::new(ENDPOINT);
         let handle = std::thread::Builder::new().spawn(move || match work {
             Ok((request, instructions)) => ask(
-                endpoint,
+                (endpoint, pickup),
                 Path::new(&root),
                 &instructions,
                 &admission,
@@ -1871,7 +1895,7 @@ impl Worker {
                 (key.as_ref(), &speech),
             ),
             Err(message) => {
-                if let Some(mut stream) = connect(endpoint, 9) {
+                if let Some(mut stream) = pickup.open(endpoint) {
                     let mut id = [0; 8];
                     if stream.read_exact(&mut id).is_ok() {
                         let mut marker = [0; 256];
@@ -1889,7 +1913,7 @@ impl Worker {
             }
         });
         match handle {
-            Ok(handle) => Some(Self { id, handle }),
+            Ok(handle) => Some(Self { pickup, id, handle }),
             Err(_) => {
                 let _ = ledger.settle(&id, 1, 0, store::now());
                 None
@@ -2521,7 +2545,15 @@ mod tests {
                         .unwrap();
                     let mut op = [0];
                     stream.read_exact(&mut op).unwrap();
-                    if op == [9] {
+                    if matches!(op, [9] | [21]) {
+                        if (1..=4).contains(&i) {
+                            assert_eq!(op, [21]);
+                            let mut first = [0; 8];
+                            stream.read_exact(&mut first).unwrap();
+                            assert_eq!(u64::from_be_bytes(first), 100);
+                        } else {
+                            assert_eq!(op, [9]);
+                        }
                         let mut frame = vec![0; 256 + 3 * 768];
                         frame[..question.len()].copy_from_slice(question.as_bytes());
                         frame.extend((context.len() as u32).to_be_bytes());
@@ -2589,7 +2621,14 @@ mod tests {
                 body: response.into_bytes(),
             }]);
             ask(
-                &socket,
+                (
+                    &socket,
+                    if (1..=4).contains(&i) {
+                        Pickup::Round(100)
+                    } else {
+                        Pickup::Current
+                    },
+                ),
                 dir,
                 &instructions,
                 &admission,
@@ -2767,7 +2806,7 @@ data: [DONE]
         };
         let instructions = Instructions::default();
         let cost = ask(
-            &socket,
+            (&socket, Pickup::Current),
             dir,
             &instructions,
             &admission,
@@ -2810,7 +2849,7 @@ data: [DONE]
                 .unwrap();
             }
             ask(
-                &socket,
+                (&socket, Pickup::Current),
                 dir,
                 &instructions,
                 &admission,
@@ -2842,7 +2881,7 @@ data: [DONE]
                 tail: Tail::End,
             }]);
             ask(
-                &socket,
+                (&socket, Pickup::Current),
                 dir,
                 &instructions,
                 &admission,
