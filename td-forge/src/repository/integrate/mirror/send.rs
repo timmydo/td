@@ -13,9 +13,8 @@ struct Source {
     head: Head,
 }
 
-fn suffix(bases: &[Id], old: Option<Id>, thin: bool) -> Option<usize> {
-    let old = old.filter(|_| thin)?;
-    bases.iter().position(|b| *b == old)
+fn thin_base(old: Option<Id>, thin: bool) -> Option<Id> {
+    old.filter(|_| thin)
 }
 
 impl Source {
@@ -24,13 +23,16 @@ impl Source {
         admission: &(impl Reservations + Sync),
         tip: Tip<'_>,
         header: &[u8],
-        suffix_start: Option<usize>,
+        base: Option<Id>,
         mut out: impl Write,
     ) -> Result<(), Failure> {
-        if let Some(i) = suffix_start {
-            return self
-                .objects
-                .send_suffix(admission, &self.head, tip, i, header, &mut out)
+        let suffix = match base {
+            Some(id) => self.objects.suffix(admission, &self.head, tip, id)?,
+            None => None,
+        };
+        if let Some(suffix) = suffix {
+            return suffix
+                .send(admission, header, &mut out)
                 .map_err(|e| match e {
                     Failure::Io(err) if err.kind() == io::ErrorKind::BrokenPipe => {
                         Failure::MirrorTransport
@@ -91,7 +93,7 @@ fn exchange(
                 admission,
                 tip,
                 header.as_bytes(),
-                suffix(&source.head.bases, old, thin),
+                thin_base(old, thin),
                 &mut output,
             )?;
             drop(output);
@@ -383,13 +385,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_pack_unless_thin_and_at_an_exact_boundary() {
+    fn full_pack_for_creation_or_no_thin() {
         let old = Id::Sha1([1; 20]);
-        let other = Id::Sha1([2; 20]);
-        assert_eq!(suffix(&[old], Some(old), false), None);
-        assert_eq!(suffix(&[other], Some(old), true), None);
-        assert_eq!(suffix(&[other, old], Some(old), true), Some(1));
-        assert_eq!(suffix(&[old], None, true), None);
+        assert_eq!(thin_base(Some(old), false), None);
+        assert_eq!(thin_base(Some(old), true), Some(old));
+        assert_eq!(thin_base(None, true), None);
     }
 
     #[test]

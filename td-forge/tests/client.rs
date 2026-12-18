@@ -1831,17 +1831,79 @@ fn topic_checkpoint(format: &str) {
     );
     let current = across(checkpoint.trim());
     assert_eq!(current.get(8..12).unwrap(), 1u32.to_be_bytes());
+    // Check a candidate spanning both an old checkpoint and a new
+    // increment against a target imported in a different pack.
+    git(root, &["branch", "base", id.trim()]);
+    let base = "refs/heads/base";
+    git(root, &["bundle", "create", "base.bundle", base]);
+    read(&["update-refs", "repo", base, "-", "base.bundle"]);
+    let revision = format!("69:{}", next.trim());
+    let candidate = || {
+        Command::new(SERVER)
+            .env("TD_FORGE_TIMINGS", "1")
+            .env("TD_FORGE_RUN", db.run())
+            .current_dir(root)
+            .args([
+                "landing-bundle",
+                "repo",
+                topic,
+                &revision,
+                base,
+                id.trim(),
+                next.trim(),
+                "A <a> 1 +0000",
+                next.trim(),
+            ])
+            .output()
+            .unwrap()
+    };
+    let bundle = candidate();
+    assert!(
+        bundle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bundle.stderr)
+    );
+    let suffix = across(id.trim());
+    assert!(bundle.stdout.ends_with(&suffix));
+    let verify = |name, bytes| {
+        let worker = root.join(name);
+        git(
+            root,
+            &["init", "--bare", &format!("--object-format={format}"), name],
+        );
+        git(
+            &worker,
+            &["fetch", "../base.bundle", &format!("{base}:{base}")],
+        );
+        fs::write(worker.join("candidate.bundle"), bytes).unwrap();
+        git(&worker, &["bundle", "verify", "candidate.bundle"]);
+        git(
+            &worker,
+            &[
+                "fetch",
+                "./candidate.bundle",
+                "refs/heads/candidate:refs/heads/candidate",
+            ],
+        );
+        assert_eq!(git(&worker, &["rev-parse", "refs/heads/candidate"]), next);
+        git(&worker, &["fsck", "--strict"]);
+    };
+    verify("worker", bundle.stdout);
     let root_pack = packs(root)
         .into_iter()
         .find(|p| fs::read(p).unwrap().get(8..12) == Some(&67u32.to_be_bytes()[..]))
         .unwrap();
     let saved = fs::read(&root_pack).unwrap();
     let mut broken = saved.clone();
-    *broken.last_mut().unwrap() ^= 1;
+    // Keep the index binding valid and damage an omitted entry.
+    *broken.get_mut(12).unwrap() ^= 1;
     fs::write(&root_pack, broken).unwrap();
     let failed = request_pack(hold_fetch(&db, root, topic), next.trim(), Some(id.trim()));
     assert!(!failed.status.success());
     assert!(!failed.stdout.windows(4).any(|w| w == b"PACK"));
+    let failed = candidate();
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("td-forge-stage verify-checkpoint "));
     assert_eq!(current, across(checkpoint.trim()));
     fs::write(&root_pack, saved).unwrap();
     // Stock Git has only the pre-checkpoint root.
@@ -1863,6 +1925,10 @@ fn topic_checkpoint(format: &str) {
     let mut broken = fs::read(&cache).unwrap();
     *broken.last_mut().unwrap() ^= 1;
     fs::write(&cache, broken).unwrap();
+    let rebuilt = candidate();
+    assert!(rebuilt.status.success());
+    assert!(!rebuilt.stdout.ends_with(&suffix));
+    verify("rebuilt", rebuilt.stdout);
     let fallback = request_pack(hold_fetch(&db, root, topic), next.trim(), Some(id.trim()));
     assert!(fallback.status.success() && fallback.stdout.windows(8).any(|w| w == b"NAK\nPACK"));
     assert_eq!(current, across(checkpoint.trim()));

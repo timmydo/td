@@ -108,6 +108,57 @@ struct Snapshot {
     binding: [u8; 32],
 }
 
+enum Boundary {
+    Series(usize),
+    Checkpoint(checkpoint::Cut),
+}
+
+impl Boundary {
+    fn at(head: &Head, table: Option<&checkpoint::Table>, i: usize) -> io::Result<Self> {
+        if i < head.bases.len() {
+            Ok(Self::Series(i))
+        } else {
+            table
+                .and_then(|table| table.cut(i - head.bases.len()))
+                .map(Self::Checkpoint)
+                .ok_or_else(invalid)
+        }
+    }
+}
+
+pub(super) struct Suffix<'a> {
+    snapshot: Snapshot,
+    head: &'a Head,
+    tip: td_git::Tip<'a>,
+    start: Boundary,
+}
+
+impl Suffix<'_> {
+    pub(super) fn send(
+        self,
+        admission: &impl Reservations,
+        header: &[u8],
+        out: &mut impl Write,
+    ) -> Result<(), Failure> {
+        let Self {
+            mut snapshot,
+            head,
+            tip,
+            start,
+        } = self;
+        match start {
+            Boundary::Series(i) => {
+                timed("verify-suffix", || snapshot.verify_since(head, i))?;
+                snapshot.send_since(admission, tip, i, header, out)
+            }
+            Boundary::Checkpoint(cut) => {
+                timed("verify-checkpoint", || snapshot.verify_checkpoint(head))?;
+                snapshot.send_entries(admission, tip, Some(cut), header, out)
+            }
+        }
+    }
+}
+
 // Include framing so a changed size or trailer cannot seed a new index.
 fn bind(
     prev: &[u8; 32],
@@ -175,6 +226,15 @@ impl Snapshot {
             Objects::verify(file.get_mut(), digest, size, None, &mut io::sink())?;
         }
         Ok(())
+    }
+
+    fn verify_checkpoint(&mut self, head: &Head) -> Result<(), Failure> {
+        if !head.parts.is_empty() {
+            self.verify_since(head, 0)?;
+        }
+        let root = self.bodies.0.last_mut().ok_or_else(invalid)?;
+        let len = 12 + root.limit() as usize + self.width;
+        Objects::verify(root.get_mut(), &head.digest, len, None, &mut io::sink())
     }
 
     // The files are in reverse order. Drop the root and all increments
@@ -890,35 +950,34 @@ impl Objects {
             .map(|c| c.bytes))
     }
 
-    pub(super) fn candidate_suffix(
+    pub(super) fn suffix<'a>(
         &self,
         admission: &impl Reservations,
-        head: &Head,
-        tip: td_git::Tip<'_>,
-        i: usize,
-        out: &mut impl Write,
-    ) -> Result<(), Failure> {
-        let base = *head.bases.get(i).ok_or_else(invalid)?;
-        let mut buf = [0; 256];
-        let header = pack::candidate_header(&mut buf, tip.format(), base, head.id)?;
-        self.send_suffix(admission, head, tip, i, header.as_bytes(), out)
-    }
-
-    pub(super) fn send_suffix(
-        &self,
-        admission: &impl Reservations,
-        head: &Head,
-        tip: td_git::Tip<'_>,
-        i: usize,
-        header: &[u8],
-        out: &mut impl Write,
-    ) -> Result<(), Failure> {
-        let (mut snapshot, size) = self.pin(admission, head, pack::MAX_PACK)?;
+        head: &'a Head,
+        tip: td_git::Tip<'a>,
+        base: Id,
+    ) -> Result<Option<Suffix<'a>>, Failure> {
+        let (snapshot, size) = self.pin(admission, head, pack::MAX_PACK)?;
         if !tip.accepts_pack(&snapshot.prefix, size) {
             return Err(invalid().into());
         }
-        timed("verify-suffix", || snapshot.verify_since(head, i))?;
-        snapshot.send_since(admission, tip, i, header, out)
+        let start = if let Some(i) = head.bases.iter().position(|&id| id == base) {
+            Boundary::Series(i)
+        } else {
+            let Ok(table) = self.read_cuts(head, &snapshot) else {
+                return Ok(None);
+            };
+            let Some(i) = table.bases().iter().position(|&id| id == base) else {
+                return Ok(None);
+            };
+            Boundary::at(head, Some(&table), i)?
+        };
+        Ok(Some(Suffix {
+            snapshot,
+            head,
+            tip,
+            start,
+        }))
     }
 
     pub fn upload(
@@ -944,25 +1003,13 @@ impl Objects {
             .map_or(head.bases.as_slice(), |table| table.bases());
         match negotiate(tip, bases, input, &mut out)? {
             Transfer::Finish => Ok(()),
-            Transfer::Since(i) if i >= head.bases.len() => {
-                let cut = checkpoint
-                    .as_ref()
-                    .and_then(|table| table.cut(i - head.bases.len()))
-                    .ok_or_else(invalid)?;
-                timed("verify-checkpoint", || {
-                    if !head.parts.is_empty() {
-                        snapshot.verify_since(head, 0)?;
-                    }
-                    let root = snapshot.bodies.0.last_mut().ok_or_else(invalid)?;
-                    let len = 12 + root.limit() as usize + snapshot.width;
-                    Self::verify(root.get_mut(), &head.digest, len, None, &mut io::sink())
-                })?;
-                snapshot.send_entries(admission, tip, Some(cut), &[], &mut out)
+            Transfer::Since(i) => Suffix {
+                snapshot,
+                head,
+                tip,
+                start: Boundary::at(head, checkpoint.as_ref(), i)?,
             }
-            Transfer::Since(i) => {
-                timed("verify-suffix", || snapshot.verify_since(head, i))?;
-                snapshot.send_since(admission, tip, i, &[], &mut out)
-            }
+            .send(admission, &[], &mut out),
             Transfer::Full => {
                 if head.parts.is_empty() {
                     let file = snapshot.bodies.0.first_mut().ok_or_else(invalid)?.get_mut();
@@ -1164,6 +1211,23 @@ mod tests {
             Err(Failure::Pack(pack::Error::Limit))
         ));
         let binding = objects.pin(&a, &head, size).ok().unwrap().0.binding;
+        let tip = td_git::Tip::from_ref(
+            Format::Sha1,
+            "0101010101010101010101010101010101010101",
+            "refs/heads/main",
+        )
+        .unwrap();
+        assert!(matches!(
+            objects.suffix(&a, &head, tip, Id::Sha1([3; 20])),
+            Ok(None)
+        ));
+        assert!(matches!(
+            objects.suffix(&a, &head, tip, Id::Sha1([2; 20])),
+            Ok(Some(Suffix {
+                start: Boundary::Series(0),
+                ..
+            }))
+        ));
         head.parts.push(save(b"extra"));
         assert_ne!(
             binding,

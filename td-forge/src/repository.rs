@@ -737,19 +737,22 @@ impl Pair<'_> {
             })
     }
 
-    fn candidate_suffix(&self, mode: &Landing<'_>, last: Id) -> Option<usize> {
+    fn candidate_suffix(
+        &self,
+        admission: &impl Reservations,
+        mode: &Landing<'_>,
+        last: Id,
+    ) -> Result<Option<objects::Suffix<'_>>, Failure> {
         let Landing::Bundle(_, expected) = mode else {
-            return None;
+            return Ok(None);
         };
         // A prefix can stop inside a push. Only the entire tip can
         // use all increments following the pinned target.
         if last != self.submission.id || *expected != last {
-            return None;
+            return Ok(None);
         }
-        self.submission
-            .bases
-            .iter()
-            .position(|&id| id == self.target.id)
+        self.objects
+            .suffix(admission, &self.submission, self.tip, self.target.id)
     }
 }
 
@@ -876,15 +879,16 @@ fn render(
     let mut commits = Vec::new();
     let mut steps = Vec::new();
     let mut bytes = Vec::new();
-    if let Some(i) = pair.candidate_suffix(&mode, last) {
-        // Release both indexes and their packs before assembling a suffix.
+    if let Some(suffix) = pair.candidate_suffix(admission, &mode, last)? {
+        // Release both readers before assembling the pinned suffix.
         let base = pair.inspect(admission, |topic, onto| Ok(topic.review_base(onto)?))?;
         if base != pair.target.id {
             return Err(invalid().into());
         }
+        let mut buf = [0; 256];
+        let header = td_git::pack::candidate_header(&mut buf, pair.tip.format(), base, last)?;
         return timed("landing-bundle-reuse", || {
-            pair.objects
-                .candidate_suffix(admission, &pair.submission, pair.tip, i, &mut out)
+            suffix.send(admission, header.as_bytes(), &mut out)
         });
     }
     pair.inspect(admission, |topic, onto| {

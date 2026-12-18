@@ -565,10 +565,12 @@ forge operator. The forge never starts a worker in these commands.
 
 Include every selected step, its new trees and blobs, skipping
 objects already reachable from the target. Do not follow gitlinks.
-For a full-tip fast-forward from a known increment boundary, verify
+For a full-tip fast-forward from an exact boundary in the current
+series or the [last checkpoint](#verified-snapshot-indexes), verify
 the linear review base and reuse the exact thin fetch pack from that
-boundary. Verify the SHA-256 of every included increment before the
-bundle header. The target supplies any omitted delta bases.
+boundary. Before writing the bundle header, verify the SHA-256 of every
+included increment and, for a boundary inside the checkpoint, the
+whole checkpoint. The target supplies any omitted delta bases.
 For a prefix selection, a rewrite or a missing boundary, build a
 pack from the candidate objects instead. Walk at most 65 frontiers
 from the candidate root trees, counting
@@ -1860,11 +1862,12 @@ entire process group. There is no built-in timeout.
 Read the historical main event and ordered pack references together
 and disconnect before starting the transport. Require the advertised
 main to match EXPECTED before sending any update. For an exact
-increment boundary, verify and send just the remaining increments
-as in a thin fetch. Their omitted bases are reachable from EXPECTED.
-The original receive and landing establish the closure. This skips
-scrubbing the omitted history. For creation, no-thin, or a missing
-boundary after a checkpoint, verify the entire landed snapshot as
+boundary in that series or its [checkpoint](#verified-snapshot-indexes),
+verify and send the same suffix as a thin fetch. An interior boundary
+requires authenticating the whole checkpoint and all later increments
+through the selected event. Omitted bases are reachable from EXPECTED.
+The original receive and landing establish the closure. For creation,
+no-thin, or a missing boundary, verify the entire landed snapshot as
 for `landed-bundle` before writing any pack bytes.
 After a positive status, start a fresh discovery and require the exact
 result. Only then acknowledge this generation and advance EXPECTED

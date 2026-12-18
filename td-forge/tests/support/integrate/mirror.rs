@@ -425,6 +425,8 @@ pub(super) fn after_checkpoint(f: &Fixture, base: &str, p: &Plan) {
     bare(f, "checkpoint", "sha1");
     f.git(&["push", "checkpoint", &format!("{base}:{MAIN}")]);
     register(f, "checkpoint", p, base);
+    // Only the last commit fits. A full checkpoint would exceed the cap.
+    f.git(&["-C", "checkpoint", "config", "receive.maxInputSize", "1024"]);
     send(f, "checkpoint", p);
 }
 
