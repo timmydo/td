@@ -11160,6 +11160,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
             }
             let _ = std::fs::create_dir_all(&scratch);
             let budget = daemon_budget();
+            let grant_limit = crate::check_memory::daemon_budget_limit().unwrap_or(0);
             let exe = match std::env::current_exe() {
                 Ok(p) => p,
                 Err(e) => {
@@ -11184,9 +11185,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                         let bytes = raw
                             .parse::<u64>()
                             .ok()
-                            .filter(|bytes| {
-                                *bytes > 0 && *bytes <= crate::check_memory::MAX_WORK_BYTES
-                            })
+                            .filter(|bytes| *bytes > 0 && *bytes <= grant_limit)
                             .ok_or_else(|| {
                                 "BUDGET request has an invalid byte grant".to_string()
                             })?;

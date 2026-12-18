@@ -784,13 +784,12 @@ fn process_tree_snapshot(root: u32) -> Vec<(u32, u64)> {
 /// What a gate body has published that it holds beyond its `granted` bytes
 /// (see `check_memory::borrow_permit`): 0 when it published nothing or
 /// nothing readable, and never more than the host pool issues beyond them.
-fn borrowed_bytes(file: &Path, granted: u64) -> u64 {
-    let pool = crate::check_memory::pool_bytes().unwrap_or(crate::check_memory::MAX_WORK_BYTES);
+fn borrowed_bytes(file: &Path, maximum: u64) -> u64 {
     std::fs::read_to_string(file)
         .ok()
         .and_then(|text| text.trim().parse::<u64>().ok())
         .unwrap_or(0)
-        .min(pool.saturating_sub(granted))
+        .min(maximum)
 }
 
 fn process_tree_rss_bytes(root: u32) -> u64 {
@@ -1168,6 +1167,9 @@ fn run_gate(
             let watchdog = (watch_rss || timeout_secs > 0).then(|| {
                 ws.spawn(|| {
                     let granted = tree_mem_mib.saturating_mul(1024 * 1024);
+                    let max_loan = crate::check_memory::pool_bytes()
+                        .unwrap_or(0)
+                        .saturating_sub(granted);
                     // Held as a DURATION compared against `elapsed`, not as an
                     // Instant: `Instant + Duration` panics when the sum is
                     // unrepresentable, and this crate may not panic — a watchdog
@@ -1191,9 +1193,9 @@ fn run_gate(
                             // Read on both sides of the walk, the larger kept: a
                             // borrowed check that ends during the walk is still in
                             // it, and its bytes must still be in the budget.
-                            let before = borrowed_bytes(&borrowed_file, granted);
+                            let before = borrowed_bytes(&borrowed_file, max_loan);
                             let rss = process_tree_rss_bytes(pgid);
-                            let borrowed = before.max(borrowed_bytes(&borrowed_file, granted));
+                            let borrowed = before.max(borrowed_bytes(&borrowed_file, max_loan));
                             if rss > granted.saturating_add(borrowed) {
                                 let borrowed_mib = borrowed / (1024 * 1024);
                                 breach_borrowed_mib

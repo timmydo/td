@@ -123,6 +123,7 @@ const STALL_BUDGET: Duration = Duration::from_secs(300);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const FEED_NO_DAEMON_ENV: &str = "TD_FEED_NO_DAEMON";
+const SCALED_POOL_ENV: &str = "TD_CHECK_HOST_SCALED_POOL";
 /// What a client sees when the host stops mid-request.
 ///
 /// A short read at a frame boundary is not a protocol error: the host
@@ -141,6 +142,20 @@ struct RunRequest {
     cwd: OsString,
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
+}
+
+impl RunRequest {
+    fn token_pool<'a>(&self, full: &'a TokenPool, legacy: &'a TokenPool) -> &'a TokenPool {
+        if self
+            .env
+            .iter()
+            .any(|(key, value)| key == SCALED_POOL_ENV && value == "1")
+        {
+            full
+        } else {
+            legacy
+        }
+    }
 }
 
 /// The nine bytes that name a request: the magic, then the kind.
@@ -640,6 +655,7 @@ fn forward_inner(args: &[String]) -> Result<u8, String> {
         args: args.iter().map(OsString::from).collect(),
         env: std::env::vars_os().collect(),
     };
+    attach_optional_field(&mut request, SCALED_POOL_ENV, 1);
     if let Some(id) = crate::check_timing::id() {
         attach_timing_id(&mut request, id);
     }
@@ -679,10 +695,13 @@ fn forward_inner(args: &[String]) -> Result<u8, String> {
     result.map_err(|e| describe_response_error(e, &runtime))
 }
 
-// A timing field must never push a valid request past the wire limits.
 fn attach_timing_id(request: &mut RunRequest, id: u128) {
+    attach_optional_field(request, crate::check_timing::ID_ENV, id);
+}
+
+// Optional fields must never push a valid request past the wire limits.
+fn attach_optional_field(request: &mut RunRequest, key: &str, value: u128) {
     use td_engine::allocation::{self, Alloc};
-    let key = crate::check_timing::ID_ENV;
     request.env.retain(|(k, _)| k != key);
     if request.env.len() >= MAX_ENVS {
         return;
@@ -701,7 +720,7 @@ fn attach_timing_id(request: &mut RunRequest, id: u128) {
     let admission = Alloc::UNLIMITED;
     if let (Ok(k), Ok(v)) = (
         allocation::string_in(&admission, key),
-        allocation::format_in(&admission, format_args!("{id}")),
+        allocation::format_in(&admission, format_args!("{value}")),
     ) {
         if bytes + 8 + k.len() + v.len() <= MAX_REQUEST_BYTES {
             let _ = allocation::push_in(&admission, &mut request.env, (k.into(), v.into()));
@@ -1385,11 +1404,11 @@ fn serve_with_budget(runtime: &Path, budget: HostBudget) -> Result<(), String> {
         let pool = pool.clone();
         let budget = budget.clone();
         let runtime = runtime.to_path_buf();
-        let token_dir = token_dir.clone();
+        let legacy = pool.clone().legacy_view();
         let worker = std::thread::Builder::new()
             .name(format!("td-check-host-{index}"))
             .stack_size(WORKER_STACK_BYTES)
-            .spawn(move || worker_loop(recv, state, pool, budget, runtime, token_dir))
+            .spawn(move || worker_loop(recv, state, pool, legacy, budget, runtime))
             .map_err(|e| format!("spawn check-host worker {index}: {e}"))?;
         workers.push(worker);
     }
@@ -1670,9 +1689,9 @@ fn worker_loop(
     recv: Arc<Mutex<std::sync::mpsc::Receiver<Job>>>,
     state: PoolState,
     pool: TokenPool,
+    legacy: TokenPool,
     budget: HostBudget,
     runtime: PathBuf,
-    token_dir: PathBuf,
 ) {
     loop {
         let next = match recv.lock() {
@@ -1710,9 +1729,10 @@ fn worker_loop(
                     });
                 match bound {
                     Ok(writer) => {
-                        if let Err(e) = run_request(
-                            stream, request, &pool, &budget, &runtime, &token_dir, &writer,
-                        ) {
+                        let selected = request.token_pool(&pool, &legacy);
+                        if let Err(e) =
+                            run_request(stream, request, selected, &budget, &runtime, &writer)
+                        {
                             eprintln!("td-builder: check host request failed: {e}");
                             let line = format!("td-builder: check host: {e}\n");
                             let _ = writer.frame(FRAME_STDERR, line.as_bytes());
@@ -1936,7 +1956,6 @@ fn run_request(
     pool: &TokenPool,
     budget: &HostBudget,
     runtime: &Path,
-    token_dir: &Path,
     writer: &Arc<FrameWriter>,
 ) -> Result<(), String> {
     stream
@@ -1998,11 +2017,8 @@ fn run_request(
     command
         .env(check_memory::HOST_CHILD_ENV, "1")
         .env(check_memory::HOST_RUNTIME_ENV, runtime)
-        .env(check_memory::TOKEN_DIR_ENV, token_dir)
-        .env(
-            check_memory::TOKEN_COUNT_ENV,
-            budget.token_count.to_string(),
-        )
+        .env(check_memory::TOKEN_DIR_ENV, pool.directory())
+        .env(check_memory::TOKEN_COUNT_ENV, pool.count().to_string())
         .env(
             check_memory::BASE_TOKENS_ENV,
             budget.base_tokens.to_string(),
@@ -4219,6 +4235,48 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn legacy_and_scaled_requests_share_locks_and_keep_a_legacy_gate_free() {
+        let dir = crate::test_temp::TempDir::new("td-mixed-pool").unwrap();
+        let mut budget = HostBudget::from_observed(128 * check_memory::GIB, &[]).unwrap();
+        // A small base and gate keep this independent of the test host's size.
+        budget.reserve_bytes = 0;
+        budget.base_tokens = 1;
+        budget.gate_tokens = 2;
+        let full = TokenPool::create(&dir, &budget).unwrap();
+        let legacy = full.clone().legacy_view();
+        let mut request = RunRequest {
+            exe: "builder".into(),
+            cwd: "/".into(),
+            args: vec!["ready".into()],
+            env: vec![],
+        };
+        let old = request.token_pool(&full, &legacy);
+        assert_eq!(old.count(), 64);
+        attach_optional_field(&mut request, SCALED_POOL_ENV, 1);
+        let new = request.token_pool(&full, &legacy);
+        assert_eq!(new.count(), 96);
+        assert!(reserved_policy_key(OsStr::new(SCALED_POOL_ENV)));
+        let _busy: Vec<_> = (0..61)
+            .map(|i| {
+                let file = std::fs::File::open(new.directory().join(format!("token-{i}"))).unwrap();
+                assert!(crate::sys::flock_try_exclusive(file.as_raw_fd()).unwrap());
+                file
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let late = || Instant::now() > deadline;
+        // Only three of the 35 free tokens are visible to the older client.
+        let _loan = new.acquire(1, 34, &late).unwrap();
+        let high = std::fs::File::open(new.directory().join("token-95")).unwrap();
+        assert!(!crate::sys::flock_try_exclusive(high.as_raw_fd()).unwrap());
+        let _base = check_memory::base_permit(old, &budget, &late).unwrap();
+        assert!(check_memory::base_permit(old, &budget, &|| true).is_err());
+        let _gate = old.acquire(budget.gate_tokens, 0, &late).unwrap();
+        assert!(old.acquire(1, 0, &|| true).is_err());
+        let _other = check_memory::base_permit(new, &budget, &late).unwrap();
     }
 
     #[test]

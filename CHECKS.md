@@ -692,6 +692,30 @@ The Google login protocol shares `net/src/infra/syntax.rs` across
 the helper and td-infra. Changes there run net-test and the same
 Cargo checks as an edit to td-infra.
 
+# Check host memory pool
+
+At startup the per-user check host sets aside one quarter of physical
+RAM (`MemTotal`), with a minimum reserve of 2 GiB. The rest funds work
+in whole 1 GiB tokens, rounded down. A 64 GiB machine has 48 tokens
+and a 128 GiB machine has 96. Each visible finite ancestor cgroup also
+limits the pool to its remaining headroom less 2 GiB. Fewer than three
+tokens cannot run a check host.
+
+The pool limits concurrent grants across worktrees. It allocates no
+RAM up front. Admission checks live available memory above the reserve,
+finite cgroup headroom and memory pressure. The host cancels work if
+available memory falls below half the physical reserve or a finite
+ancestor has less than 2 GiB left. A running host keeps its initial pool
+until it exits. A new host recomputes it when the next request arrives.
+
+Clients that support larger pools advertise this in the v2 request
+using the reserved `TD_CHECK_HOST_SCALED_POOL` field. Older clients
+and requests without room for that field use at most the first 64
+tokens, including for base admission and the space kept for a gate.
+Both views share the same token files and admission lock. The host and
+new clients take the highest available tokens first to leave low tokens
+available to older clients.
+
 # Image build parallelism
 
 `./publish` runs its image-build child, and `./update build` its

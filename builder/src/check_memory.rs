@@ -25,7 +25,6 @@ pub const GIB: u64 = 1024 * 1024 * 1024;
 // one serialized low-memory gate without weakening the 2-GiB-per-compiler-job
 // rule below. Larger hosts receive the same byte grants as before.
 pub const TOKEN_BYTES: u64 = GIB;
-pub const MAX_WORK_BYTES: u64 = 32 * GIB;
 pub const BUILD_JOB_TOKEN_BYTES: u64 = 2 * GIB;
 
 pub const HOST_CHILD_ENV: &str = "TD_CHECK_HOST_CHILD";
@@ -44,8 +43,6 @@ pub const GATE_REQUEST_LOCK_ENV: &str = "TD_CHECK_HOST_GATE_REQUEST_LOCK";
 pub const BORROWED_BYTES_FILE_ENV: &str = "TD_GATE_BORROWED_BYTES_FILE";
 
 const MIN_RESERVE_BYTES: u64 = 2 * GIB;
-const MAX_RESERVE_BYTES: u64 = 8 * GIB;
-const MAX_TOKEN_COUNT: usize = 64;
 const MEMORY_PSI_LIMIT: f64 = 10.0;
 const ADMISSION_LOCK: &str = "admission.lock";
 
@@ -58,14 +55,18 @@ pub struct HostBudget {
     pub gate_tokens: usize,
 }
 
+fn physical_memory() -> Result<u64, String> {
+    meminfo_value_bytes("MemTotal:")
+        .ok_or_else(|| "cannot read MemTotal from /proc/meminfo".to_string())
+}
+
 impl HostBudget {
     pub fn discover() -> Result<Self, String> {
         // Hosted commands are children of this coordinator, so its finite
         // ancestors are the execution envelope that matters. A submitting
         // shell's separate cgroup is deliberately not an authorization
         // boundary in this cooperative rootless design.
-        let physical = meminfo_value_bytes("MemTotal:")
-            .ok_or_else(|| "cannot read MemTotal from /proc/meminfo".to_string())?;
+        let physical = physical_memory()?;
         let mut finite_headrooms = Vec::new();
         if let Some(nodes) = current_cgroup_ancestors() {
             for node in nodes {
@@ -90,9 +91,8 @@ impl HostBudget {
     /// `pub(crate)` so a check-host test can assert that the budget it
     /// injects is one this arithmetic would actually produce.
     pub(crate) fn from_observed(physical: u64, finite_headrooms: &[u64]) -> Result<Self, String> {
-        let proportional = physical / 4;
-        let reserve_bytes = proportional.clamp(MIN_RESERVE_BYTES, MAX_RESERVE_BYTES);
-        let mut work_bytes = physical.saturating_sub(reserve_bytes).min(MAX_WORK_BYTES);
+        let reserve_bytes = (physical / 4).max(MIN_RESERVE_BYTES);
+        let mut work_bytes = physical.saturating_sub(reserve_bytes);
         // The physical-MemAvailable arm already preserves the full host
         // reserve. A nested finite envelope needs its own fixed emergency
         // margin, not a second proportional subtraction from the same work.
@@ -101,8 +101,7 @@ impl HostBudget {
             work_bytes = work_bytes.min(headroom.saturating_sub(ancestor_reserve));
         }
         let token_count = usize::try_from(work_bytes / TOKEN_BYTES)
-            .unwrap_or(MAX_TOKEN_COUNT)
-            .min(MAX_TOKEN_COUNT);
+            .map_err(|_| "memory token count does not fit this host")?;
         if token_count < 3 {
             return Err(format!(
                 "only {} MiB is available after the host reserve; hosted checks need at least three 1 GiB memory tokens",
@@ -121,9 +120,7 @@ impl HostBudget {
         };
         let gate_tokens = 8.min(token_count.saturating_sub(base_tokens)).max(2);
         Ok(Self {
-            work_bytes: u64::try_from(token_count)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(TOKEN_BYTES),
+            work_bytes: work_bytes / TOKEN_BYTES * TOKEN_BYTES,
             reserve_bytes,
             token_count,
             base_tokens,
@@ -152,6 +149,21 @@ pub struct TokenPool {
 }
 
 impl TokenPool {
+    pub fn directory(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Older v2 clients reject larger counts. Admit their base against the
+    /// same prefix they can lock so it leaves space for their first gate.
+    pub fn legacy_view(mut self) -> Self {
+        self.count = self.count.min(64);
+        self
+    }
+
     pub fn create(dir: &Path, budget: &HostBudget) -> Result<Self, String> {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("create memory-token directory {}: {e}", dir.display()))?;
@@ -186,12 +198,7 @@ impl TokenPool {
         let dir = std::env::var_os(TOKEN_DIR_ENV)
             .map(PathBuf::from)
             .ok_or_else(|| format!("hosted check is missing {TOKEN_DIR_ENV}"))?;
-        let count = parse_env_usize(TOKEN_COUNT_ENV)?;
-        if count == 0 || count > MAX_TOKEN_COUNT {
-            return Err(format!(
-                "hosted check has invalid {TOKEN_COUNT_ENV}={count}"
-            ));
-        }
+        let count = hosted_token_count()?;
         let reserve_bytes = parse_env_u64(RESERVE_BYTES_ENV)?;
         if !dir.is_dir() {
             return Err(format!(
@@ -288,7 +295,8 @@ impl TokenPool {
             }
             let mut held = Vec::with_capacity(tokens);
             let mut locked_elsewhere = 0usize;
-            for path in &paths {
+            // Leave low tokens usable by peers limited to the legacy prefix.
+            for path in paths.iter().rev() {
                 let file = OpenOptions::new()
                     .append(true)
                     .open(path)
@@ -448,7 +456,7 @@ fn borrow_reserve() -> Result<usize, String> {
 /// borrower's own request (its base and gate grants) and the reserve
 /// `borrow_permit` leaves: 0 outside the check host.
 pub fn borrowable_grants(tokens: usize) -> usize {
-    let (Ok(count), Ok(reserve)) = (parse_env_usize(TOKEN_COUNT_ENV), borrow_reserve()) else {
+    let (Ok(count), Ok(reserve)) = (hosted_token_count(), borrow_reserve()) else {
         return 0;
     };
     borrowable_grants_for(count, reserve, tokens)
@@ -461,10 +469,36 @@ fn borrowable_grants_for(count: usize, reserve: usize, tokens: usize) -> usize {
         .unwrap_or(0)
 }
 
+// The running host may have started with a different reserve policy.
+// Bound inherited counts by RAM before sizing any token arrays.
+fn hosted_token_count() -> Result<usize, String> {
+    let count = parse_env_usize(TOKEN_COUNT_ENV)?;
+    if !valid_token_count(count, physical_memory()?) {
+        return Err(format!(
+            "hosted check has invalid {TOKEN_COUNT_ENV}={count}"
+        ));
+    }
+    Ok(count)
+}
+
+fn valid_token_count(count: usize, physical: u64) -> bool {
+    count > 0 && count as u64 <= physical / TOKEN_BYTES
+}
+
 /// The most the host pool issues in all, when this is a hosted run.
 pub fn pool_bytes() -> Option<u64> {
-    let count = u64::try_from(parse_env_usize(TOKEN_COUNT_ENV).ok()?).ok()?;
-    Some(count.saturating_mul(TOKEN_BYTES))
+    Some(hosted_token_count().ok()? as u64 * TOKEN_BYTES)
+}
+
+/// A standalone daemon has no inherited pool. Bound its clients by the
+/// largest whole-token grant this machine could issue.
+pub fn daemon_budget_limit() -> Option<u64> {
+    if std::env::var_os(HOST_CHILD_ENV).is_some() {
+        return pool_bytes();
+    }
+    HostBudget::from_observed(physical_memory().ok()?, &[])
+        .ok()
+        .map(|budget| budget.work_bytes)
 }
 
 pub fn create_gate_request_lock() -> Result<PathBuf, String> {
@@ -507,10 +541,7 @@ pub fn hosted_gate_capacity() -> usize {
     if std::env::var_os(HOST_CHILD_ENV).is_none() {
         return 1;
     }
-    match (
-        parse_env_usize(TOKEN_COUNT_ENV),
-        parse_env_usize(GATE_TOKENS_ENV),
-    ) {
+    match (hosted_token_count(), parse_env_usize(GATE_TOKENS_ENV)) {
         (Ok(total), Ok(per_gate)) if per_gate > 0 => total / per_gate,
         _ => 1,
     }
@@ -845,24 +876,68 @@ mod tests {
     }
 
     #[test]
+    fn host_pool_scales_with_physical_memory_in_whole_gib() {
+        assert!(HostBudget::from_observed(4 * GIB, &[]).is_err());
+        for (gib, tokens) in [
+            (5, 3),
+            (6, 4),
+            (8, 6),
+            (16, 12),
+            (30, 22),
+            (32, 24),
+            (62, 46),
+            (64, 48),
+            (128, 96),
+            (256, 192),
+        ] {
+            let budget = HostBudget::from_observed(gib * GIB, &[]).unwrap();
+            assert_eq!(budget.token_count, tokens, "{gib} GiB host");
+            assert_eq!(budget.work_bytes, tokens as u64 * GIB);
+            assert_eq!(budget.reserve_bytes, (gib * GIB / 4).max(2 * GIB));
+        }
+    }
+
+    #[test]
+    fn inherited_pool_is_bounded_by_ram_even_above_64_tokens() {
+        let physical = 128 * GIB;
+        assert!(valid_token_count(96, physical));
+        assert!(!valid_token_count(0, physical));
+        assert!(!valid_token_count(129, physical));
+        assert!(!valid_token_count(usize::MAX, physical));
+    }
+
+    #[test]
+    fn large_pool_admits_and_releases_tokens_past_the_old_limit() {
+        let temp = crate::test_temp::TempDir::new("td-large-pool").unwrap();
+        let mut budget = HostBudget::from_observed(128 * GIB, &[]).unwrap();
+        budget.reserve_bytes = 0;
+        let pool = TokenPool::create(&temp, &budget).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let late = || std::time::Instant::now() > deadline;
+        // Only one token needs real memory headroom on the test machine.
+        let last = pool.dir.join("token-95");
+        let lock = File::open(last).unwrap();
+        assert!(crate::sys::flock_try_exclusive(lock.as_raw_fd()).unwrap());
+        assert!(pool.admit(1, 1, 95, &late).unwrap().is_none());
+        drop(lock);
+        let permit = pool.acquire(1, 95, &late).unwrap();
+        assert_eq!(permit.bytes(), GIB);
+    }
+
+    #[test]
     fn discovered_budget_keeps_a_gate_available_after_base_grants() {
-        for total in 3..=MAX_TOKEN_COUNT {
-            let base = if total >= 12 {
-                4
-            } else if total >= 6 {
-                2
-            } else {
-                1
-            };
-            let gate = 8.min(total.saturating_sub(base)).max(2);
-            assert!(base + gate <= total);
+        for total in 3..=192 {
+            let headroom = (total + 2) * GIB;
+            let budget = HostBudget::from_observed(256 * GIB, &[headroom]).unwrap();
+            assert_eq!(budget.work_bytes, total * GIB);
+            assert!(budget.base_tokens + budget.gate_tokens <= budget.token_count);
         }
     }
 
     #[test]
     fn finite_ancestor_headroom_scales_the_user_pool_without_spending_host_reserve_twice() {
         let budget = HostBudget::from_observed(64 * GIB, &[11 * GIB]).unwrap();
-        assert_eq!(budget.reserve_bytes, 8 * GIB);
+        assert_eq!(budget.reserve_bytes, 16 * GIB);
         assert_eq!(budget.work_bytes, 9 * GIB);
         assert_eq!(budget.token_count, 9);
         assert_eq!(budget.base_tokens, 2);
