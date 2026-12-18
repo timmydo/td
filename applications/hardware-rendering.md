@@ -927,15 +927,15 @@ the helper, not the compositor.
 - **Accelerated snapshots.** The paired compositor may supply its
   feedback render path before confinement. Up to two helpers can each
   open a fresh gfx1103 render file. They use read-only PRIME imports
-  for large whole frames and write the packed private result to the
+  for large single rectangles and write the packed private result to the
   same memfd (`td-dmabuf-copy/DESIGN.md`). The display file never
   imports the client plane for this path. Retry failures on a fresh
   CPU helper within the original deadline only when there can be no
   outstanding read. Otherwise disconnect without releasing the plane.
 - **How the compositor reads the result.** The compositor reads the
-  memfd with `pread` into the surface's snapshot, as it reads shm pools
-  today. That is two copies per frame beside the helper's pass through
-  a small cached buffer.
+  memfd with `pread` into the damaged area of the surface's snapshot.
+  The CPU helper writes at frame positions. The GPU helper packs the
+  rectangle from byte zero in one write.
 - **Bounds.** A copy that does not complete within its bound ends that
   client's helper. The compositor marks the client's buffer unreadable,
   respawns the helper, and disconnects a client that causes this

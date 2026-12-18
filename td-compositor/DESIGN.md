@@ -3180,18 +3180,19 @@ it draws a copy's bytes (`copier.rs`).
   retire that worker's GPU helper before its next copy. Require a lease
   and a fresh zero-timeout POLLIN on the plane. Missing readiness uses
   the CPU path. Check both dimensions and the actual allocation against
-  the helper's limits before reserving a slot. On a full aligned request
-  of 5 through 32 MiB packed size a
-  worker can replace its CPU helper with a GPU helper. Reserve at most
+  the helper's limits before reserving a slot. For one rectangle of at
+  least a million pixels in an aligned frame of 5 through 32 MiB packed
+  size, a worker can replace its CPU helper with a GPU helper. Reserve at most
   two such helpers across clients, each with one private output up to
-  32 MiB. Other workers can try again on later full requests. Partial
-  and small jobs keep using the CPU even within an accelerated helper.
+  32 MiB. Other workers can try again on later qualifying requests. Small
+  jobs and multiple rectangles use the CPU even in an accelerated helper.
   Each request explicitly selects its path. A failed accelerated helper
   is reaped and disabled for that client. Only if no complete GPU request
   was sent or the reply proves no outstanding read may a qualifying job
   retry once on a CPU helper within the original deadline, keeping its
-  lease and overwriting the whole destination. Only the final outcome
-  enters normal failure accounting. On uncertain retirement (including
+  lease and overwriting all requested pixels at frame positions. Only
+  the final outcome enters normal failure accounting. On uncertain
+  retirement (including
   a lost reply), keep the lease until client teardown and disconnect
   without releasing the plane, even if the surface is already gone.
   Neither the display file nor any KMS buffer goes to a helper.
@@ -3224,8 +3225,10 @@ it draws a copy's bytes (`copier.rs`).
   (`Runtime::prune_copies`, after every compound commit, cursor commit,
   landed paint and finished copy, and before a worker takes a job). td
   reads it only by position, since the helper's `lseek` moves the shared
-  offset; only the copied rectangles are read, so what the memfd holds
-  elsewhere never reaches a snapshot.
+  offset. The successful reply determines the layout. Read CPU rows at
+  frame positions and GPU rows consecutively from byte zero. Place both
+  at the damage coordinates in the snapshot. Bytes elsewhere in the
+  memfd, including remnants of a failed GPU attempt, are ignored.
 - **The lease.** A job holds a clone of its buffer's lease token until it
   finishes, so a replaced dmabuf is given back only once the copy reading
   it is done; the leases are looked at after every copy that finishes.

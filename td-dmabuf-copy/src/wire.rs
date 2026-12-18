@@ -50,7 +50,8 @@ pub struct CopyRect {
 
 /// One copy: the dmabuf's linear layout (`offset` to its first row,
 /// `stride` between rows) and the rectangles of it to copy into the
-/// destination, which is packed `width * 4` bytes a row.
+/// full-sized destination. CPU replies use frame coordinates. GPU replies
+/// put one packed crop at offset zero.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Request {
     pub gpu: bool,
@@ -62,21 +63,43 @@ pub struct Request {
     pub rects: [CopyRect; MAX_RECTS],
 }
 
+/// A single GPU read at the original stride, starting at the crop origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuCrop {
+    pub width: u16,
+    pub height: u16,
+    pub offset: u32,
+}
+
 impl Request {
-    /// Partial damage is cheaper to read directly. The GPU kernel
-    /// writes the entire destination and must never enlarge a request.
-    pub fn gpu_eligible(&self, plane_bytes: u64) -> bool {
-        self.width <= 8192
-            && self.height <= 8192
-            && plane_bytes.is_multiple_of(4096)
-            && (4096..=32 * 1024 * 1024).contains(&plane_bytes)
-            && matches!(self.rects(), [CopyRect { x0: 0, y0: 0, x1, y1 }]
-            if *x1 == self.width && *y1 == self.height)
-            && self
-                .destination_bytes()
-                .is_some_and(|n| (5 * 1024 * 1024..=32 * 1024 * 1024).contains(&n))
-            && self.offset.is_multiple_of(4)
-            && self.stride.is_multiple_of(4)
+    pub fn gpu_crop(&self, plane_bytes: u64) -> Option<GpuCrop> {
+        let [rect] = self.rects() else { return None };
+        if self.width > 8192
+            || self.height > 8192
+            || !plane_bytes.is_multiple_of(4096)
+            || plane_bytes > 32 * 1024 * 1024
+            || !self.offset.is_multiple_of(4)
+            || !self.stride.is_multiple_of(4)
+        {
+            return None;
+        }
+        let frame = self.destination_bytes()?;
+        self.check(plane_bytes, u64::try_from(frame).ok()?).ok()?;
+        let width = rect.x1.checked_sub(rect.x0)?;
+        let height = rect.y1.checked_sub(rect.y0)?;
+        // On the T14s, 720p broke even and the 1341x754 video crop won.
+        if frame < 5 * 1024 * 1024 || width.checked_mul(height)? < 1_000_000 {
+            return None;
+        }
+        let offset = self
+            .offset
+            .checked_add(rect.y0.checked_mul(self.stride)?)?
+            .checked_add(rect.x0.checked_mul(4)?)?;
+        Some(GpuCrop {
+            width: u16::try_from(width).ok()?,
+            height: u16::try_from(height).ok()?,
+            offset,
+        })
     }
 
     // The compositor's half: the helper only decodes.
@@ -235,7 +258,68 @@ mod tests {
     };
 
     #[test]
-    fn only_large_aligned_whole_frames_use_compute() {
+    fn a_video_crop_in_a_padded_plane_can_use_compute() {
+        let rect = CopyRect {
+            x0: 17,
+            y0: 153,
+            x1: 1358,
+            y1: 907,
+        };
+        let frame = Request {
+            width: 1916,
+            height: 1152,
+            stride: 7680,
+            offset: 4096,
+            ..request(&[rect])
+        };
+        let bytes = 4096 + 7680 * 1152;
+        assert_eq!(
+            frame.gpu_crop(bytes),
+            Some(GpuCrop {
+                width: 1341,
+                height: 754,
+                offset: 4096 + 153 * 7680 + 17 * 4
+            })
+        );
+        for bad in [
+            CopyRect { x1: 1917, ..rect },
+            CopyRect { y1: 1153, ..rect },
+            CopyRect { x0: 1359, ..rect },
+            CopyRect { y1: 154, ..rect },
+            CopyRect {
+                x1: 17 + 1280,
+                y1: 153 + 720,
+                ..rect
+            },
+        ] {
+            let mut invalid = frame;
+            invalid.rects[0] = bad;
+            assert_eq!(invalid.gpu_crop(bytes), None);
+        }
+        let mut multiple = Request { count: 2, ..frame };
+        multiple.rects[1] = CopyRect {
+            x1: 1916,
+            y1: 100,
+            ..CopyRect::default()
+        };
+        assert_eq!(multiple.check(bytes, 1916 * 1152 * 4), Ok(()));
+        assert!(multiple.gpu_crop(bytes).is_none());
+        let mut boundary = frame;
+        boundary.rects[0].x1 = 17 + 1000;
+        boundary.rects[0].y1 = 153 + 1000 - 1;
+        assert!(boundary.gpu_crop(bytes).is_none());
+        boundary.rects[0].y0 -= 1;
+        assert!(boundary.gpu_crop(bytes).is_some());
+        assert!(Request {
+            offset: u32::MAX - 3,
+            ..frame
+        }
+        .gpu_crop(bytes)
+        .is_none());
+    }
+
+    #[test]
+    fn compute_requires_aligned_storage_and_a_large_frame() {
         let mut frame = request(&[CopyRect {
             x1: 1280,
             y1: 1024,
@@ -246,19 +330,22 @@ mod tests {
         frame.stride = 5120;
         frame.gpu = true;
         assert_eq!(Request::decode(&frame.encode()), Some(frame));
-        assert!(!frame.gpu_eligible(40 * 1024 * 1024));
-        assert!(!frame.gpu_eligible(6 * 1024 * 1024 - 1));
-        assert!(frame.gpu_eligible(6 * 1024 * 1024));
-        assert!(!Request { offset: 1, ..frame }.gpu_eligible(6 * 1024 * 1024));
-        assert!(!Request {
+        assert!(frame.gpu_crop(40 * 1024 * 1024).is_none());
+        assert!(frame.gpu_crop(6 * 1024 * 1024 - 1).is_none());
+        assert!(frame.gpu_crop(6 * 1024 * 1024).is_some());
+        assert!(Request { offset: 1, ..frame }
+            .gpu_crop(6 * 1024 * 1024)
+            .is_none());
+        assert!(Request {
             stride: 5121,
             ..frame
         }
-        .gpu_eligible(6 * 1024 * 1024));
+        .gpu_crop(6 * 1024 * 1024)
+        .is_none());
         frame.rects[0].y1 -= 1;
-        assert!(!frame.gpu_eligible(6 * 1024 * 1024));
+        assert!(frame.gpu_crop(6 * 1024 * 1024).is_some());
         frame.height -= 1;
-        assert!(!frame.gpu_eligible(6 * 1024 * 1024));
+        assert!(frame.gpu_crop(6 * 1024 * 1024).is_none());
     }
 
     #[test]

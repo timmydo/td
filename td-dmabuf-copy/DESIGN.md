@@ -76,14 +76,16 @@ descriptors, or whose control data was truncated, ends the helper, as a
 peer that is not the compositor would. The compositor closing its end
 ends the helper.
 
-Only a single full-image rectangle of 5 through 32 MiB packed size,
-with word-aligned offset and stride, axes up to 8192 pixels and a plane
-of at most 32 MiB in whole 4096-byte pages,
-can use the GPU. The lower limit keeps small copies on the faster
-CPU path measured on the T14s. The worker reads via PRIME on its own
-render file, preserves all four bytes and writes the packed private
-result into the same memfd. A GPU failure ends the helper after a
-best-effort refusal. Seven permits a CPU retry. Eight means the GPU
+The GPU accepts one rectangle of at least a million pixels in a frame
+of 5 through 32 MiB packed size. Require word-aligned offset and stride,
+axes up to 8192 pixels and a plane of at most 32 MiB in whole 4096-byte
+pages. The lower limits keep small copies on the CPU based on T14s
+measurements. The worker reads via PRIME on its own render file, starting
+at the rectangle's origin with the original stride. It preserves all
+four bytes per pixel and writes just the packed rectangle starting at
+byte zero of the full-sized memfd. A CPU retry always writes at frame
+positions. A GPU failure ends the helper after a best-effort refusal.
+Seven permits a CPU retry. Eight means the GPU
 may still be reading and the client must disconnect without release.
 
 What the helper cannot check is the compositor's obligation: that the

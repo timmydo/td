@@ -109,15 +109,13 @@ fn copy(
     let destination_bytes = measured.seek(SeekFrom::End(0)).map_err(|_| Refusal::Size)?;
     request.check(dmabuf_bytes, destination_bytes)?;
     if request.gpu {
-        if !request.gpu_eligible(dmabuf_bytes) {
-            return Err(Refusal::Gpu);
-        }
+        let crop = request.gpu_crop(dmabuf_bytes).ok_or(Refusal::Gpu)?;
         let worker = gpu.take().ok_or(Refusal::Gpu)?;
         let plane = LinearPlane {
-            width: u16::try_from(request.width).map_err(|_| Refusal::Gpu)?,
-            height: u16::try_from(request.height).map_err(|_| Refusal::Gpu)?,
+            width: crop.width,
+            height: crop.height,
             pitch: request.stride,
-            offset: request.offset,
+            offset: crop.offset,
             bytes: dmabuf_bytes,
         };
         *gpu = Some(

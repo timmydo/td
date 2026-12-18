@@ -2320,7 +2320,7 @@ impl Runtime {
         &mut self,
         client: u64,
         job: crate::copier::CopyJob,
-        copied: Result<(), crate::copier::CopyFailure>,
+        copied: Result<crate::copier::CopyPath, crate::copier::CopyFailure>,
     ) {
         if copied == Err(crate::copier::CopyFailure::Unretired) {
             if let Some(copies) = self.copies.get_mut(&client) {
@@ -2343,17 +2343,17 @@ impl Runtime {
             whole,
         } = job;
         let disconnecting = self.disconnects.contains(&client);
-        let mut land = false;
+        let mut land = None;
         let mut ask = false;
         let mut disconnect = false;
         if let Some(copies) = self.copies.get_mut(&client) {
             let orphaned = &mut copies.orphaned_failures;
             match (copies.surfaces.get_mut(&key), copied) {
-                (Some(surface), Ok(())) => {
+                (Some(surface), Ok(path)) => {
                     surface.in_flight = false;
                     surface.failures = 0;
                     *orphaned = 0;
-                    land = surface.ticket == ticket;
+                    land = (surface.ticket == ticket).then_some(path);
                 }
                 (Some(surface), Err(failure)) if failure.is_clients() => {
                     surface.in_flight = false;
@@ -2383,7 +2383,7 @@ impl Runtime {
                     *orphaned = orphaned.saturating_add(1);
                     disconnect = *orphaned >= crate::copier::MAX_COPY_FAILURES;
                 }
-                (None, Ok(())) => *orphaned = 0,
+                (None, Ok(_)) => *orphaned = 0,
                 (None, Err(_)) => {}
             }
         }
@@ -2397,8 +2397,8 @@ impl Runtime {
         if ask {
             self.owe_whole_copy(key);
         }
-        if land {
-            match self.land_copy(key, &destination, &region, whole, &buffer) {
+        if let Some(path) = land {
+            match self.land_copy(key, &destination, &region, whole, &buffer, path) {
                 Ok(true) => {
                     self.td_copy_recovered(key);
                     if let Err(error) = self.copy_landed(key, &region) {
@@ -2536,6 +2536,7 @@ impl Runtime {
         region: &DamageRegion,
         whole: bool,
         buffer: &crate::buffer::DmabufBuffer,
+        path: crate::copier::CopyPath,
     ) -> Result<bool, &'static str> {
         use std::os::unix::fs::FileExt;
         let (width, height) = (buffer.width(), buffer.height());
@@ -2592,7 +2593,14 @@ impl Runtime {
                     .checked_add(length)
                     .and_then(|end| pixels.get_mut(at..end))
                     .ok_or("copy rectangle escapes the snapshot")?;
-                let position = u64::try_from(at).map_err(|_| "copy rectangle escapes")?;
+                // A CPU retry overwrites frame positions, even if a failed
+                // GPU attempt wrote some packed bytes at the beginning.
+                let position = match path {
+                    crate::copier::CopyPath::Cpu => {
+                        u64::try_from(at).map_err(|_| "copy rectangle escapes")?
+                    }
+                    crate::copier::CopyPath::Gpu => read,
+                };
                 destination
                     .read_exact_at(target, position)
                     .map_err(|_| "the copy could not be read back")?;

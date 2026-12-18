@@ -164,12 +164,14 @@ impl CopyJob {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CopyPath {
+    /// Damaged rows at their positions in a packed full image.
     Cpu,
+    /// One tightly packed damage rectangle starting at byte zero.
     Gpu,
 }
 
 /// What a worker asks of a copy: `job`'s rectangles of its dmabuf, written
-/// at their packed positions into its destination, or why not.
+/// into its destination, with the layout of the successful reply.
 pub(crate) trait Copier: Send {
     fn copy(&mut self, job: &CopyJob) -> Result<CopyPath, CopyFailure>;
 }
@@ -313,7 +315,7 @@ pub(crate) fn copy_once(
         done.elapsed(),
         copied == Ok(CopyPath::Gpu),
     );
-    runtime.finish_copy(client, job, copied.map(drop));
+    runtime.finish_copy(client, job, copied);
     Ok(Turn::Copied)
 }
 
@@ -558,7 +560,9 @@ impl<L: Launcher> Copier for ProcessCopier<L> {
         let eligible = job.gpu_allowed
             && self.render.is_some()
             && job.lease.is_some()
-            && request.gpu_eligible(job.buffer.charge().device_bytes() as u64)
+            && request
+                .gpu_crop(job.buffer.charge().device_bytes() as u64)
+                .is_some()
             && job
                 .buffer
                 .linear_plane()
@@ -822,6 +826,15 @@ mod tests {
         assert_eq!(first.copy(&large), Ok(CopyPath::Cpu));
         assert!(first.gpu.is_none());
         large.buffer = normal;
+        assert_eq!(first.copy(&large), Ok(CopyPath::Gpu));
+        large.whole = false;
+        large.region = DamageRegion::default();
+        large.region.add(DamageRect {
+            x0: 17,
+            y0: 41,
+            x1: 1358,
+            y1: 795,
+        });
         assert_eq!(first.copy(&large), Ok(CopyPath::Gpu));
         assert_eq!(first.copy(&small), Ok(CopyPath::Cpu));
         let mut second = worker(REPLY_GPU);

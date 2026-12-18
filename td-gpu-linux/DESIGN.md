@@ -69,8 +69,10 @@ probe a dedicated gfx1103 render file before accepting a client plane.
 Keep one private context and code page. Require the same linear plan
 as the diagnostic with a packed destination pitch of four bytes per
 pixel. The helper waits for the compositor's producer-fence check and
-supplies the measured plane size. Import once per job and retire the
-read-only binding and handle before accepting another. No client object
+supplies the measured plane size. For a crop it advances the source
+offset and narrows the dimensions, retaining the plane pitch and size.
+Import once per job and retire the read-only binding and handle
+before accepting another. No client object
 reaches the display file. Never export a worker object.
 
 Reuse the output and its read-only CPU mapping while base and allocation

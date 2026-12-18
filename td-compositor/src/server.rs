@@ -17621,6 +17621,62 @@ mod tests {
         fs::remove_file(framebuffer_path).unwrap();
     }
 
+    #[test]
+    fn a_packed_gpu_crop_and_cpu_retry_preserve_the_rest_of_the_snapshot() {
+        use crate::copier::{CopyPath, CopyTake};
+        use std::os::unix::fs::FileExt;
+        let (_root, mut client, runtime, _peer) = refill_fixture("copy-crop", 4, &[], &[]);
+        client
+            .dispatch(
+                request(30, 5, wire::Builder::new()).unwrap(),
+                &mut VecDeque::new(),
+            )
+            .unwrap();
+        let mut copier = crate::copier::FileCopier::default();
+        let mut expected = pixels(1, 20);
+        insert_pixel_dmabuf(&mut client, 61, 5, 4, &expected);
+        attach_surface(&mut client, 6, 61).unwrap();
+        commit_surface_request(&mut client, 6);
+        copy_turn(&runtime, &mut copier);
+        for (id, path, rect) in [
+            (62, CopyPath::Gpu, [1, 1, 4, 3]),
+            (63, CopyPath::Gpu, [0, 2, 5, 4]),
+            (64, CopyPath::Cpu, [2, 1, 4, 4]),
+        ] {
+            let frame = pixels(id as u8, 20);
+            let [x, y, right, bottom] = rect;
+            insert_pixel_dmabuf(&mut client, id, 5, 4, &frame);
+            attach_surface(&mut client, 6, id).unwrap();
+            damage_surface(
+                &mut client,
+                2,
+                [x as i32, y as i32, (right - x) as i32, (bottom - y) as i32],
+            )
+            .unwrap();
+            commit_surface_request(&mut client, 6);
+            let mut locked = runtime.lock().unwrap();
+            let CopyTake::Job(job) = locked.take_copy_job(88) else {
+                panic!("missing crop")
+            };
+            assert!(!job.whole);
+            job.destination.write_all_at(&[0xee; 80], 0).unwrap();
+            for row in y..bottom {
+                let at = 5 * row + x;
+                let out = if path == CopyPath::Gpu {
+                    (row - y) * (right - x)
+                } else {
+                    at
+                };
+                job.destination
+                    .write_all_at(&frame[4 * at..4 * (at + right - x)], (4 * out) as u64)
+                    .unwrap();
+            }
+            locked.finish_copy(88, job, Ok(path));
+            expected = patched(&expected, &frame, 5, &[rect]);
+            assert_eq!(locked.surface_bytes(CHILD), Some(expected.as_slice()));
+        }
+    }
+
     /// Later copies read only what each commit damaged into the snapshot,
     /// which shows the last copy meanwhile; commits made while a copy is
     /// pending coalesce into one copy of the newest buffer over the union
@@ -17752,10 +17808,7 @@ mod tests {
         assert!(job.whole);
         assert_eq!(job.region, DamageRegion::whole(2, 2));
         let copied = crate::copier::Copier::copy(&mut copier, &job);
-        runtime
-            .lock()
-            .unwrap()
-            .finish_copy(88, job, copied.map(drop));
+        runtime.lock().unwrap().finish_copy(88, job, copied);
         assert_eq!(runtime.lock().unwrap().copy_failures(CHILD), 0);
         assert_eq!(
             runtime.lock().unwrap().surface_bytes(CHILD),
@@ -17799,7 +17852,7 @@ mod tests {
         let mut locked = runtime.lock().unwrap();
         assert_eq!(locked.leased_bytes(88), 16, "held by the copy");
         assert!(locked.take_lease_releases(88).is_empty());
-        locked.finish_copy(88, job, Ok(()));
+        locked.finish_copy(88, job, Ok(crate::copier::CopyPath::Cpu));
         assert_eq!(locked.leased_bytes(88), 0);
         assert_eq!(
             locked
@@ -18078,10 +18131,7 @@ mod tests {
         attach_surface(&mut client, 6, 62).unwrap();
         commit_surface_request(&mut client, 6);
         let shm = [0x21u8, 0x43, 0x65, 0];
-        runtime
-            .lock()
-            .unwrap()
-            .finish_copy(88, job, copied.map(drop));
+        runtime.lock().unwrap().finish_copy(88, job, copied);
         assert_eq!(runtime.lock().unwrap().surface_bytes(CHILD), Some(&shm[..]));
 
         // Within one stream it lands: the next dmabuf's damage was drawn
@@ -18093,10 +18143,7 @@ mod tests {
         insert_pixel_dmabuf(&mut client, 63, 1, 1, &pixels(3, 1));
         attach_surface(&mut client, 6, 63).unwrap();
         commit_surface_request(&mut client, 6);
-        runtime
-            .lock()
-            .unwrap()
-            .finish_copy(88, job, copied.map(drop));
+        runtime.lock().unwrap().finish_copy(88, job, copied);
         assert_eq!(
             runtime.lock().unwrap().surface_bytes(CHILD),
             Some(pixels(2, 1).as_slice())
