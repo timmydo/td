@@ -5608,11 +5608,13 @@ mod tests {
 
     fn static_application_fixture(tag: &str) -> (crate::test_temp::TempDir, PathBuf, PathBuf) {
         let directory = test_dir(tag);
-        let _ = fs::remove_dir_all(&directory);
         let out = directory.join("out");
         let entry = out.join("files/bin/app");
         let runtime = directory.join("runtime");
         fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        for dir in ["files", "files/bin"] {
+            fs::set_permissions(out.join(dir), fs::Permissions::from_mode(0o755)).unwrap();
+        }
         fs::create_dir_all(runtime.join("files")).unwrap();
         fs::write(&entry, minimal_static_elf()).unwrap();
         fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).unwrap();
@@ -5658,7 +5660,7 @@ mod tests {
     #[test]
     fn static_application_validation_binds_entry_runtime_and_tree() {
         let (directory, out, runtime) = static_application_fixture("static-app-good");
-        assert!(validate_static_application(&out, "/app/bin/app", &runtime).is_ok());
+        validate_static_application(&out, "/app/bin/app", &runtime).unwrap();
         for entry in ["/app", "/app/../../bin/app", "/usr/bin/app"] {
             let error = validate_static_application(&out, entry, &runtime).unwrap_err();
             assert!(error.contains("application entry"), "{entry}: {error}");
@@ -5699,12 +5701,11 @@ mod tests {
         fs::write(&entry, relocatable).unwrap();
         let error = validate_static_application(&out, "/app/bin/app", &runtime).unwrap_err();
         assert!(error.contains("ET_EXEC or ET_DYN"), "{error}");
-        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]
     fn application_tree_refuses_special_bits_nodes_and_all_symlinks() {
-        let (directory, out, runtime) = static_application_fixture("static-app-metadata");
+        let (_directory, out, runtime) = static_application_fixture("static-app-metadata");
         let files = out.join("files");
         fs::set_permissions(&files, fs::Permissions::from_mode(0o2755)).unwrap();
         let error = validate_static_application(&out, "/app/bin/app", &runtime).unwrap_err();
@@ -5755,7 +5756,6 @@ mod tests {
             error.contains("is a symlink") && error.contains("regular files"),
             "{error}"
         );
-        let _ = fs::remove_dir_all(directory);
     }
 
     fn edit(from: &str, to: &str, expect: usize) -> (String, String, usize) {
