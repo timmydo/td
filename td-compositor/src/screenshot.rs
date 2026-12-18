@@ -268,112 +268,28 @@ pub(crate) struct Choices {
     pub workspace: u8,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum App {
-    Firefox,
-    Mail,
-    News,
-    Term,
-    Installed([u8; 64]),
-}
-
-impl App {
-    pub fn installed(name: &str) -> Option<Self> {
-        if !crate::authority::consent::application_name(name)
-            || matches!(name, "mail" | "news" | "term" | "firefox")
-        {
-            return None;
-        }
-        let mut bytes = [0; 64];
-        bytes
-            .get_mut(..name.len())?
-            .copy_from_slice(name.as_bytes());
-        Some(Self::Installed(bytes))
-    }
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Firefox => "firefox",
-            Self::Mail => "mail",
-            Self::News => "news",
-            Self::Term => "term",
-            Self::Installed(bytes) => {
-                std::str::from_utf8(bytes.split(|b| *b == 0).next().unwrap_or_default())
-                    .unwrap_or_default()
-            }
-        }
-    }
-
-    pub fn matches(self, id: &str) -> bool {
-        matches!(
-            (self, id),
-            (Self::Firefox, "firefox" | "org.mozilla.firefox")
-                | (Self::Mail, "td-mail")
-                | (Self::News, "td-news")
-                | (Self::Term, "td-term")
-        )
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct AppSlot {
-    pub app: App,
-    pub tile: Option<PromptTile>,
-}
+pub(crate) use td_agent_prompt::App;
 
 pub(crate) struct AppPlan {
-    pub slots: [Option<AppSlot>; 3],
-    pub workspace: u8,
-    pub destination: u8,
+    pub layout: td_agent_prompt::AppLayout<PromptTile>,
     pub until: Instant,
-    /// One supervised start at a time, until its window appears.
-    pub starting: Option<App>,
 }
 
 impl AppPlan {
     fn parse(choices: Choices, answer: &[u8]) -> Option<Self> {
-        let mut words = answer.split(|b| *b == b' ');
-        let verb = words.next()?;
-        let mut slots: [Option<AppSlot>; 3] = [None; 3];
-        for (i, word) in words.enumerate() {
-            let app = match word {
-                b"firefox" => App::Firefox,
-                b"mail" => App::Mail,
-                b"news" => App::News,
-                b"term" => App::Term,
-                [b'@', name @ ..] => App::installed(std::str::from_utf8(name).ok()?)?,
-                _ => return None,
-            };
-            if slots.iter().flatten().any(|s| s.app == app) {
-                return None;
-            }
-            let tile = choices
+        let request = td_agent_prompt::AppRequest::parse(std::str::from_utf8(answer).ok()?)?;
+        let layout = request.bind(choices.workspace, |app| {
+            choices
                 .tiles
-                .into_iter()
+                .iter()
                 .flatten()
-                .find(|t| app.matches(t.app) || t.registry == Some(app));
-            *slots.get_mut(i)? = Some(AppSlot { app, tile });
-        }
-        if !matches!(
-            (verb, slots.iter().flatten().count()),
-            (b"OPEN", 1) | (b"SPLIT", 2 | 3)
-        ) {
-            return None;
-        }
+                .copied()
+                .find(|t| app.matches(t.app) || t.registry == Some(app))
+        });
         Some(Self {
-            slots,
-            workspace: choices.workspace,
-            destination: choices.workspace,
+            layout,
             until: Instant::now() + Duration::from_secs(90),
-            starting: None,
         })
-    }
-
-    pub fn missing(&self) -> Option<App> {
-        self.slots
-            .iter()
-            .flatten()
-            .find(|s| s.tile.is_none())
-            .map(|s| s.app)
     }
 }
 

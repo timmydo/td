@@ -1306,7 +1306,11 @@ of strategy. A third identical request stops the turn before dispatch.
 Intervening tools, including deliberate waits, reset this count.
 A screen call supplies the next round's
 image and numbered windows. Pointer and desktop gestures require that view.
-Opening and arranging apps by name needs no screen. A tool requesting
+Opening and arranging apps by name needs no screen. The broker and
+seat use td-agent-prompt's shared OPEN and SPLIT grammar. Saved
+layouts use the same app names but can repeat them for separate
+windows. Launch sequencing and placement use the shared planner
+with opaque seat-validated window handles. A tool requesting
 more work returns its command in the next round's progress log.
 Ordinary text is always an answer, including text resembling a command. The compositor checks
 the command and the live desktop locally (td-compositor/DESIGN.md,

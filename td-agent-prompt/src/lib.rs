@@ -3,6 +3,8 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+mod apps;
+pub use apps::{App, AppLayout, AppRequest, AppStep};
 mod paint;
 mod watch;
 pub use paint::{Draw, Microphone, Progress, View, WAVE_LENGTH};

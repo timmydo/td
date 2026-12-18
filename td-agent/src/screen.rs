@@ -770,16 +770,7 @@ pub(crate) fn layout_valid(spec: &str) -> bool {
     for app in grid.split([',', '+']) {
         count += 1;
         firefox |= app == "firefox";
-        if !matches!(app, "term" | "mail" | "news" | "firefox")
-            && !app.strip_prefix('@').is_some_and(|s| {
-                (1..=64).contains(&s.len())
-                    && !matches!(s, "mail" | "term" | "firefox" | "news")
-                    && s.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-                    && s.bytes().all(|b| {
-                        b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b)
-                    })
-            })
-        {
+        if td_agent_prompt::App::parse(app).is_none() {
             return false;
         }
     }
@@ -1035,7 +1026,7 @@ fn desktop_command(
             if (verb == "WAIT" && more.is_empty())
                 || cmd.len() > 260
                 || !cmd.bytes().all(|b| (32..127).contains(&b))
-                || !(matches!(verb, "OPEN" | "SPLIT")
+                || !(td_agent_prompt::AppRequest::parse(cmd).is_some()
                     || observed
                         && matches!(verb, "WAIT" | "FOCUS" | "UP" | "DOWN" | "KEY" | "TYPE"))
             {
@@ -2148,6 +2139,9 @@ mod tests {
             "UP 1\\u0000",
             "LOOK",
             "MORE OPEN mail",
+            "OPEN @term",
+            "SPLIT firefox firefox",
+            "OPEN mail news",
             "CLICK 1 2 3",
         ] {
             a.calls[0].arguments = format!(r#"{{"command":"{invalid}","more":false}}"#);

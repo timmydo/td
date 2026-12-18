@@ -1026,7 +1026,11 @@ Application requests are `OPEN A`, `SPLIT A B` or
 `SPLIT A B C`, with distinct names from `firefox`, `mail`,
 `news`, `term` and installed registry names prefixed by @. A single window gets focus. A split puts A on the left,
 B on the right and optional C below B in the right column.
-The compositor requires a single visible, unparented tile for
+The shared td-agent-prompt planner parses these requests, tracks
+missing apps, selects the next launch and chooses focus or split
+placement. The compositor supplies revalidated tile handles, the
+spare workspace and live launch state. It owns the deadline and
+executes each effect. It requires a single visible, unparented tile for
 each running app. It refuses ambiguous IDs, windows on another
 workspace, fullscreen and mapped child dialogs. The Firefox IDs
 above count as the same app. No title becomes a launch argument.

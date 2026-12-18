@@ -225,92 +225,90 @@ impl Runtime {
         }
         if !self.agent_scene_available()
             || !self.scene.clear_of_popups(&tiles)
-            || layout.active_workspace() != plan.workspace
+            || layout.active_workspace() != plan.layout.workspace
             || tiles.iter().any(|t| layout.is_fullscreen(t.key))
         {
             return Err(b"Desktop changed or busy. Close menus and exit fullscreen.");
         }
-        let mut reused = 0;
-        for slot in plan.slots.iter_mut().flatten() {
-            let app = slot.app;
-            let mut matches = self.scene.mapped_app_ids().filter(|(_, id)| {
-                app.matches(id)
-                    || matches!(app, crate::screenshot::App::Installed(_))
-                        && self
-                            .launcher_row(app.name())
-                            .is_some_and(|r| r.app_id == *id)
-            });
-            let Some((key, _)) = matches.next() else {
-                if slot.tile.is_some() {
-                    return Err(b"Window closed or changed. Ask again.");
-                }
-                // launch_application borrows the starter across its repaint.
-                if app == crate::screenshot::App::Term && self.desktop.authority.is_some() {
-                    continue;
-                }
-                if (plan.starting.is_none() && self.starter.is_none())
-                    || self.launcher_row(app.name()).is_none()
-                    || self.application_installed(app.name()) != Some(Some(true))
-                {
-                    return Err(b"Cannot start every app. Check installed apps in td-software.");
-                }
-                continue;
-            };
-            let Some(tile) = tiles
-                .iter()
-                .find(|t| t.key == key && t.visible && t.rect.width >= 64 && t.rect.height >= 48)
-            else {
-                return Err(b"Show each requested window on this workspace and ask again.");
-            };
-            if matches.next().is_some()
-                || self.toplevel_parent(key).is_some()
-                || self
-                    .toplevel_parents
-                    .iter()
-                    .any(|(k, r)| r.parent == key && self.scene.is_mapped(*k))
+        let launching = plan.layout.starting().is_some();
+        plan.layout.refresh(
+            tiles.len(),
+            |app, prior| self.validate_app_window(&tiles, app, prior, launching),
+            || self.scene.spare_for_columns(),
+        )
+    }
+
+    fn validate_app_window(
+        &self,
+        tiles: &[crate::layout::Placement],
+        app: crate::screenshot::App,
+        prior: Option<crate::screenshot::PromptTile>,
+        launching: bool,
+    ) -> Result<Option<crate::screenshot::PromptTile>, &'static [u8]> {
+        if !crate::authority::consent::application_name(app.name()) {
+            return Err(b"Unknown app.");
+        }
+        let mut matches = self.scene.mapped_app_ids().filter(|(_, id)| {
+            app.matches(id)
+                || matches!(app, crate::screenshot::App::Installed(_))
+                    && self
+                        .launcher_row(app.name())
+                        .is_some_and(|r| r.app_id == *id)
+        });
+        let Some((key, _)) = matches.next() else {
+            if prior.is_some() {
+                return Err(b"Window closed or changed. Ask again.");
+            }
+            // launch_application borrows the starter across its repaint.
+            if app == crate::screenshot::App::Term && self.desktop.authority.is_some() {
+                return Ok(None);
+            }
+            if (!launching && self.starter.is_none())
+                || self.launcher_row(app.name()).is_none()
+                || self.application_installed(app.name()) != Some(Some(true))
             {
-                return Err(b"Use one window per app and close dialogs. Ask again.");
+                return Err(b"Cannot start every app. Check installed apps in td-software.");
             }
-            let surface = crate::commit::Target {
-                key,
-                generation: self.surface_generation(key),
-            };
-            // New windows resize their siblings. Only the launch phase
-            // may bind new identities or accept the resulting reflow.
-            if let Some(previous) = slot.tile {
-                if previous.surface != surface
-                    || previous.registry != self.registry_app(key)
-                    || previous.app != self.prompt_label(key).unwrap_or_default()
-                    || (plan.starting.is_none() && previous.rect != tile.rect)
-                {
-                    return Err(b"Window changed. Ask again.");
-                }
-            } else if plan.starting.is_none() {
-                return Err(b"Window appeared since the request. Ask again.");
-            }
-            slot.tile = Some(crate::screenshot::PromptTile {
-                registry: self.registry_app(key),
-                surface,
-                rect: tile.rect,
-                app: self.prompt_label(key).ok_or(b"Unknown app.".as_slice())?,
-            });
-            reused += 1;
-        }
-        // A first buffer can precede its app ID. Wait for the requested
-        // windows before counting unrelated tiles again.
-        let missing = plan.missing().is_some();
-        if plan.starting.is_some() && missing {
-            return Ok(());
-        }
-        let destination = if plan.slots.iter().flatten().count() > 1 && tiles.len() > reused {
-            self.scene
-                .spare_for_columns()
-                .ok_or(b"No empty workspace for these windows.".as_slice())?
-        } else {
-            plan.workspace
+            return Ok(None);
         };
-        plan.destination = destination;
-        Ok(())
+        let Some(tile) = tiles
+            .iter()
+            .find(|t| t.key == key && t.visible && t.rect.width >= 64 && t.rect.height >= 48)
+        else {
+            return Err(b"Show each requested window on this workspace and ask again.");
+        };
+        if matches.next().is_some()
+            || self.toplevel_parent(key).is_some()
+            || self
+                .toplevel_parents
+                .iter()
+                .any(|(k, r)| r.parent == key && self.scene.is_mapped(*k))
+        {
+            return Err(b"Use one window per app and close dialogs. Ask again.");
+        }
+        let surface = crate::commit::Target {
+            key,
+            generation: self.surface_generation(key),
+        };
+        // New windows resize their siblings. Only the launch phase
+        // may bind new identities or accept the resulting reflow.
+        if let Some(previous) = prior {
+            if previous.surface != surface
+                || previous.registry != self.registry_app(key)
+                || previous.app != self.prompt_label(key).unwrap_or_default()
+                || (!launching && previous.rect != tile.rect)
+            {
+                return Err(b"Window changed. Ask again.");
+            }
+        } else if !launching {
+            return Err(b"Window appeared since the request. Ask again.");
+        }
+        Ok(Some(crate::screenshot::PromptTile {
+            registry: self.registry_app(key),
+            surface,
+            rect: tile.rect,
+            app: self.prompt_label(key).ok_or(b"Unknown app.".as_slice())?,
+        }))
     }
 
     fn start_plan_app(&mut self, app: crate::screenshot::App) -> Result<(), String> {
@@ -361,29 +359,47 @@ impl Runtime {
         };
         let valid = self.check_app_plan(&mut plan);
         let idle = self.desktop_action_idle();
-        let waiting = plan.starting == Some(crate::screenshot::App::Term)
+        let starting = plan.layout.starting();
+        let waiting = starting == Some(crate::screenshot::App::Term)
             || self.launch.as_ref().is_some_and(|(row, pending)| {
-                plan.starting.is_some_and(|app| app.name() == row.name) && pending.blocks_start()
+                starting.is_some_and(|app| app.name() == row.name) && pending.blocks_start()
             });
         let Some(p) = self.prompt_mut().filter(|p| !p.card.paused) else {
             return Ok(false);
         };
-        if let Err(reason) = valid {
-            p.finish(reason);
-        } else if plan.starting.is_some() && plan.starting == plan.missing() {
-            if waiting {
+        use td_agent_prompt::AppStep;
+        match valid.and_then(|()| plan.layout.advance(waiting, idle)) {
+            Err(reason) => p.finish(reason),
+            Ok(AppStep::Wait) => {
                 p.apps = Some(plan);
                 return Ok(false);
             }
-            p.finish(b"App did not open. Check the launcher and try again.");
-        } else if !idle {
-            p.finish(b"Input busy. Ask again.");
-        } else if let Some(next) = plan.missing() {
-            plan.starting = Some(next);
-            p.apps = Some(plan);
-            self.start_plan_app(next)?;
-        } else {
-            self.arrange_apps(plan)?;
+            Ok(AppStep::Start(app)) => {
+                p.apps = Some(plan);
+                self.start_plan_app(app)?;
+            }
+            Ok(AppStep::Focus(tile)) => {
+                p.performed(plan.layout.workspace, b"Window focused.");
+                self.focus_surface(tile.surface.key)?;
+            }
+            Ok(AppStep::Split(dst, a, b, c)) => {
+                let (a, b) = (a.surface.key, b.surface.key);
+                let arranged = match c {
+                    Some(c) => {
+                        self.scene
+                            .arrange_columns(&self.admission, &[a, b, c.surface.key], dst)
+                    }
+                    None => self.scene.arrange_columns(&self.admission, &[a, b], dst),
+                };
+                if arranged {
+                    if let Some(p) = self.prompt_mut() {
+                        p.performed(dst, b"Windows arranged.");
+                    }
+                    self.settle(true)?;
+                } else if let Some(p) = self.prompt_mut() {
+                    p.finish(b"Could not arrange windows.");
+                }
+            }
         }
         Ok(true)
     }
@@ -395,38 +411,6 @@ impl Runtime {
             && self.desktop.physical_buttons == 0
             && self.desktop.menu_keys == [0; 4]
             && self.desktop.menu_buttons == 0
-    }
-
-    fn arrange_apps(&mut self, plan: AppPlan) -> Result<(), String> {
-        let Some(p) = self.prompt_mut() else {
-            return Ok(());
-        };
-        let destination = plan.destination;
-        let keys = plan.slots.map(|s| s?.tile.map(|t| t.surface.key));
-        let arranged = match keys {
-            [Some(key), None, None] => {
-                p.performed(destination, b"Window focused.");
-                return self.focus_surface(key);
-            }
-            [Some(a), Some(b), None] => {
-                self.scene
-                    .arrange_columns(&self.admission, &[a, b], destination)
-            }
-            [Some(a), Some(b), Some(c)] => {
-                self.scene
-                    .arrange_columns(&self.admission, &[a, b, c], destination)
-            }
-            _ => false,
-        };
-        if arranged {
-            if let Some(p) = self.prompt_mut() {
-                p.performed(destination, b"Windows arranged.");
-            }
-            self.settle(true)?;
-        } else if let Some(p) = self.prompt_mut() {
-            p.finish(b"Could not arrange windows.");
-        }
-        Ok(())
     }
 
     pub(super) fn desktop_redraw(&mut self, key: SurfaceKey) {
