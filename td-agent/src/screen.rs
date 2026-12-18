@@ -1168,6 +1168,39 @@ fn completion(
     assembled.whole()
 }
 
+const INTERRUPTED_REPLY: &str =
+    "The desktop reply was interrupted. Check the desktop before retrying.";
+
+fn desktop_answer(answer: &client::Completion) -> Result<&str, &'static str> {
+    match answer.finish.as_str() {
+        "stop" => {}
+        "length" => {
+            return Err("The model reached its output limit. Check the desktop before retrying.")
+        }
+        "content_filter" => return Err("The provider filtered the desktop reply."),
+        _ => return Err(INTERRUPTED_REPLY),
+    }
+    if let Some(text) = answer.content.as_deref().filter(|s| !s.trim().is_empty()) {
+        if text.chars().nth(512).is_some() {
+            return Err("Reply too long for the desktop prompt. Ask for a shorter summary.");
+        }
+        return Ok(text);
+    }
+    if answer.reasoning.as_deref().is_some_and(|s| !s.is_empty())
+        || answer.details.as_deref().is_some_and(|s| {
+            s.trim()
+                .strip_prefix('[')
+                .is_some_and(|items| items.trim_start() != "]")
+        })
+        || answer.usage.is_some_and(|u| u.tokens.reasoning > 0)
+    {
+        return Err(
+            "The model reasoned without giving an answer. Check the desktop before retrying.",
+        );
+    }
+    Err("The model returned an empty reply. Check the desktop before retrying.")
+}
+
 fn transcript<'a>(finish: &str, content: Option<&'a str>) -> Result<&'a str, &'static str> {
     if finish != "stop" {
         return Err("Incomplete transcription. Try a shorter request.");
@@ -1709,17 +1742,17 @@ fn ask(
     if !active() {
         return 0;
     }
-    let result = completion(
-        admission,
-        td_fetch_client::post_stream(&url, &fields, body.as_bytes(), Some(client::MAX_STREAM)),
-        |text| {
-            if text.is_empty() {
-                active()
-            } else {
-                deliver(endpoint, id, text, 7)
-            }
-        },
-    );
+    let stream =
+        td_fetch_client::post_stream(&url, &fields, body.as_bytes(), Some(client::MAX_STREAM));
+    // An error inside an accepted reply can carry its own status code.
+    let accepted = stream.as_ref().is_ok_and(|s| s.status == 200);
+    let result = completion(admission, stream, |text| {
+        if text.is_empty() {
+            active()
+        } else {
+            deliver(endpoint, id, text, 7)
+        }
+    });
     let usage = match result {
         Ok(answer) => {
             if !answer.calls.is_empty() || answer.finish == "tool_calls" {
@@ -1757,19 +1790,23 @@ fn ask(
                     }
                     Err(why) => reply(endpoint, id, why),
                 }
-            } else if let Some(text) = answer.content.as_deref().filter(|s| !s.trim().is_empty()) {
-                let _ = deliver(endpoint, id, text, 3);
             } else {
-                reply(endpoint, id, "No text answer from the model.");
+                match desktop_answer(&answer) {
+                    Ok(text) => {
+                        let _ = deliver(endpoint, id, text, 3);
+                    }
+                    Err(why) => reply(endpoint, id, why),
+                }
             }
             answer.usage
         }
         Err(e) => {
-            reply(
-                endpoint,
-                id,
-                "Could not get an answer. Check the model, key and fetch service.",
-            );
+            let why = if accepted || matches!(e, Failure::Interrupted { .. }) {
+                INTERRUPTED_REPLY
+            } else {
+                "Could not get an answer. Check the model, key and fetch service."
+            };
+            reply(endpoint, id, why);
             match e {
                 Failure::Stop { .. } | Failure::RateLimited { .. } => return 0,
                 Failure::Retryable { usage, .. } | Failure::Interrupted { usage } => usage,
@@ -1939,6 +1976,41 @@ mod tests {
         assert_eq!(&body[..10], b"m\n\x00\x00\x08\x00\x08\x00\x00\x00");
         assert!(realtime_body(&a, "m", &pcm[1..]).is_none());
     }
+    #[test]
+    fn desktop_only_completes_on_a_finished_visible_answer() {
+        let mut answer = client::Completion {
+            content: Some("Done".into()),
+            ..Default::default()
+        };
+        for (finish, expected) in [
+            ("length", "output limit"),
+            ("content_filter", "filtered"),
+            ("error", "interrupted"),
+            ("", "interrupted"),
+        ] {
+            answer.finish = finish.into();
+            assert!(desktop_answer(&answer).unwrap_err().contains(expected));
+        }
+        answer.finish = "stop".into();
+        assert_eq!(desktop_answer(&answer), Ok("Done"));
+        answer.content = Some("a".repeat(512));
+        assert_eq!(desktop_answer(&answer).unwrap().len(), 512);
+        answer.content = Some(format!("{}a", " ".repeat(512)));
+        assert!(desktop_answer(&answer).unwrap_err().contains("too long"));
+        answer.content = Some(" ".into());
+        assert!(desktop_answer(&answer).unwrap_err().contains("empty"));
+        answer.content = None;
+        answer.reasoning = Some("private".into());
+        let why = desktop_answer(&answer).unwrap_err();
+        assert!(why.contains("without giving an answer"));
+        assert!(!why.contains("private"));
+        answer.reasoning = None;
+        answer.details = Some(" [ \n ] ".into());
+        assert!(desktop_answer(&answer).unwrap_err().contains("empty"));
+        answer.details = Some(r#"[{"text":"private"}]"#.into());
+        assert_eq!(desktop_answer(&answer), Err(why));
+    }
+
     #[test]
     fn captions_accept_silence_but_never_submit_partial_or_lossy_text() {
         assert_eq!(transcript("stop", None), Ok(""));
@@ -2625,7 +2697,7 @@ data: [DONE]
                 stream.read_exact(&mut op).unwrap();
                 if op == [9] {
                     stream.write_all(&(42u64 + round).to_be_bytes()).unwrap();
-                    if round == 0 {
+                    if round == 0 || round >= 3 {
                         stream.write_all(&frame(1, 1)).unwrap();
                     } else {
                         let mut blank = vec![0; 256 + 3 * 768];
@@ -2670,8 +2742,15 @@ data: [DONE]
                     round += 1;
                 } else {
                     assert_eq!(op, [6]);
-                    assert!(text.contains("Invalid desktop tool"));
-                    break;
+                    if round == 2 {
+                        assert!(text.contains("Invalid desktop tool"));
+                    } else {
+                        assert_eq!(text, INTERRUPTED_REPLY);
+                    }
+                    if round == 5 {
+                        break;
+                    }
+                    round += 1;
                 }
             }
         });
@@ -2743,7 +2822,6 @@ data: [DONE]
                 ),
             );
         }
-        peer.join().unwrap();
         assert!(!instructions.waiting(Instant::now()));
         assert!(provider
             .requests()
@@ -2751,6 +2829,32 @@ data: [DONE]
             .unwrap()
             .text()
             .contains("News at bottom right"));
+        for chunk in [
+            r#"{"choices":[{"delta":{}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"error"}]}"#,
+            r#"{"error":{"code":502,"message":"private"}}"#,
+        ] {
+            provider.then(vec![Reply::Stream {
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                body: format!("data: {chunk}\n\ndata: [DONE]\n\n").into_bytes(),
+                frame: 7,
+                tail: Tail::End,
+            }]);
+            ask(
+                &socket,
+                dir,
+                &instructions,
+                &admission,
+                &request,
+                "https://example.invalid",
+                (
+                    Some(&Secret::new("test".into())),
+                    &crate::config::Speech::default(),
+                ),
+            );
+        }
+        peer.join().unwrap();
         desktop_layout_through_fetch(dir, &provider, &request);
         let path = dir.join("speech");
         let listener = UnixListener::bind(&path).unwrap();

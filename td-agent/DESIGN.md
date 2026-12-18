@@ -1001,6 +1001,12 @@ in the seat process for input and painting so the first key works
 before the broker wakes. The broker supplies the instruction for a
 voice request only when it receives the marker with an audio clip.
 
+A desktop text answer needs a nonblank reply with a stop finish
+that fits the 512-character prompt wire field.
+On truncation, filtering, interruption or an empty reply the broker
+returns a diagnostic. A task then waits for input. Do not expose
+private reasoning or automatically repeat earlier actions.
+
 The broker subscribes to the compositor's final result on wake.
 The compositor keeps a single conversation ID across submissions and
 tool rounds until the session ends. On the first result the broker
