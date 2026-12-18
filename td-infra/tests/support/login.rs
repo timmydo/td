@@ -15,6 +15,10 @@ pub fn helper(op: &str) -> ExitCode {
         "exchange" => {
             assert_eq!(field("client_secret"), "test-secret");
             assert_eq!(field("code_verifier").len(), 43);
+            if field("code") == "session" {
+                println!(r#"{{"access_token":"session-token"}}"#);
+                return ExitCode::SUCCESS;
+            }
             if field("code") == "broken" {
                 eprintln!("provider-private");
                 return ExitCode::FAILURE;
@@ -45,11 +49,53 @@ pub fn helper(op: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn consent(
+    child: &mut std::process::Child,
+    code: &str,
+    bootstrap: bool,
+) -> (BufReader<std::process::ChildStderr>, String, String) {
+    let mut reader = BufReader::new(child.stderr.take().unwrap());
+    let mut log = String::new();
+    for _ in 0..2 {
+        reader.read_line(&mut log).unwrap();
+    }
+    let (head, state) = log.trim_end().split_once("&state=").unwrap();
+    assert_eq!(state.len(), 43);
+    assert_eq!(
+        head.contains("&prompt=select_account%20consent&"),
+        bootstrap
+    );
+    assert!(head.contains("code_challenge_method=S256"));
+    let port = head
+        .split_once("127.0.0.1%3A")
+        .unwrap()
+        .1
+        .split_once("%2F")
+        .unwrap()
+        .0
+        .parse::<u16>()
+        .unwrap();
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(
+        socket,
+        "GET /?state={state}&code={code} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+    )
+    .unwrap();
+    let reply = std::io::read_to_string(socket).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200"));
+
+    (reader, log, reply)
+}
+
 pub fn exercise(cli: impl Fn() -> Command, dir: &Path, token: &Path, archive: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let client = dir.join("desktop.json");
     fs::write(&client,r#"{"installed":{"client_id":"123-test.apps.googleusercontent.com","client_secret":"test-secret","project_id":"td-example"}}"#).unwrap();
     fs::set_permissions(&client, fs::Permissions::from_mode(0o600)).unwrap();
+    session(&cli, dir, &client);
     let selected = || {
         let mut cmd = cli();
         cmd.args(["--context", "prod"]);
@@ -82,38 +128,7 @@ pub fn exercise(cli: impl Fn() -> Command, dir: &Path, token: &Path, archive: &P
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut reader = BufReader::new(child.stderr.take().unwrap());
-        let mut log = String::new();
-        for _ in 0..2 {
-            reader.read_line(&mut log).unwrap();
-        }
-        let (head, state) = log.trim_end().split_once("&state=").unwrap();
-        assert_eq!(state.len(), 43);
-        assert_eq!(
-            head.contains("&prompt=select_account%20consent&"),
-            bootstrap
-        );
-        assert!(head.contains("code_challenge_method=S256"));
-        let port = head
-            .split_once("127.0.0.1%3A")
-            .unwrap()
-            .1
-            .split_once("%2F")
-            .unwrap()
-            .0
-            .parse::<u16>()
-            .unwrap();
-        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        write!(
-            socket,
-            "GET /?state={state}&code={code} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
-        )
-        .unwrap();
-        let reply = std::io::read_to_string(socket).unwrap();
-        assert!(reply.starts_with("HTTP/1.1 200"));
+        let (mut reader, mut log, reply) = consent(&mut child, code, bootstrap);
         reader.read_to_string(&mut log).unwrap();
         let output = child.wait_with_output().unwrap();
         let ok = code != "broken" && !bootstrap;
@@ -157,4 +172,142 @@ pub fn exercise(cli: impl Fn() -> Command, dir: &Path, token: &Path, archive: &P
         assert!(logout.status.success());
         assert!(!token.exists());
     }
+}
+
+struct Broker(std::process::Child);
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn session(cli: &impl Fn() -> Command, dir: &Path, client: &Path) {
+    let root = dir.join("sessions");
+    let selected = || {
+        let mut c = cli();
+        c.env("TD_INFRA_HOME", &root).args(["--context", "trial"]);
+        c
+    };
+    let profile = dir.join("profile");
+    fs::write(
+        &profile,
+        include_str!("../../rehearsal.example.json").replace("git-forge-1", "td-example"),
+    )
+    .unwrap();
+    let made = cli()
+        .env("TD_INFRA_HOME", &root)
+        .args(["context", "create", "trial"])
+        .arg(profile)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let mut server = Broker(
+        selected()
+            .arg("operator-session")
+            .arg(client)
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (mut reader, mut log, _) = consent(&mut server.0, "session", true);
+    let mut ready = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert!(ready.contains(r#""lifetime_seconds":2700"#), "{ready}");
+    let endpoint = root.join("trial/.operator/session");
+    assert_eq!(
+        fs::symlink_metadata(&endpoint).unwrap().mode() & 0o777,
+        0o600
+    );
+    let request = |args: &[&str], ok: bool| {
+        let output = selected()
+            .env("TD_INFRA_NET", "/never-use-requester-helper")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), ok, "{args:?} {output:?}");
+        let result = String::from_utf8(output.stdout).unwrap()
+            + std::str::from_utf8(&output.stderr).unwrap();
+        assert!(!result.contains("session-token") && !result.contains("test-secret"));
+        result
+    };
+    assert!(request(&["operator-status"], true).contains("remaining_seconds"));
+    assert!(request(
+        &["apply", "bootstrap", "--session", "other@example.org"],
+        false
+    )
+    .contains("unauthorized"));
+    assert!(
+        request(&["apply", "forge", "teardown", "--session", "wrong"], false).contains("SHA-256")
+    );
+    let inventory = ["inventory", "forge", "--session"];
+    let original = request(&inventory, true);
+    assert!(original.contains(r#""state":"empty""#));
+    let config = root.join("trial/context.json");
+    let raw = fs::read_to_string(&config).unwrap();
+    fs::write(&config, raw.replace("192.0.2.42", "192.0.2.43")).unwrap();
+    assert!(request(&inventory, false).contains("context changed"));
+    fs::write(&config, raw).unwrap();
+    assert_eq!(request(&inventory, true), original);
+    assert!(!root.join("trial/gcp.token").exists());
+    let busy = fs::File::open(root.join("trial")).unwrap();
+    busy.try_lock().unwrap();
+    fs::write(&config, b"invalid").unwrap();
+    assert!(request(&["operator-logout"], true).contains(r#""operator":false"#));
+    drop(busy);
+    fs::write(&config, fs::read(dir.join("profile")).unwrap()).unwrap();
+    assert!(server.0.wait().unwrap().success());
+    reader.read_to_string(&mut log).unwrap();
+    assert!(!log.contains("session-token") && !log.contains("test-secret"));
+    assert!(!endpoint.exists());
+    assert!(request(&inventory, false).contains("unavailable"));
+
+    let mut granted = Broker(
+        selected()
+            .arg("operator-session")
+            .arg(client)
+            .args(["--bootstrap", "ops@example.org"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (_reader, _, _) = consent(&mut granted.0, "sample%2Ftoken", true);
+    ready.clear();
+    BufReader::new(granted.0.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert!(ready.contains("lifetime_seconds"));
+    let bootstrap = |user: &str| request(&["apply", "bootstrap", "--session", user], false);
+    assert!(bootstrap("other@example.org").contains("unauthorized"));
+    // Only the approved principal may reach the fake project lookup.
+    assert!(bootstrap("ops@example.org").contains("wrong or inactive project"));
+    request(&["operator-logout"], true);
+    assert!(granted.0.wait().unwrap().success());
+}
+
+pub fn inventory_reply(url: &str) {
+    let (status, body) = if url
+        == "https://cloudresourcemanager.googleapis.com/v1/projects/td-example"
+    {
+        (
+            200,
+            r#"{"projectId":"td-example","projectNumber":"456","lifecycleState":"ACTIVE"}"#,
+        )
+    } else if url == "https://storage.googleapis.com/storage/v1/b/td-example-test-images" {
+        (
+            200,
+            r#"{"name":"td-example-test-images","location":"US-CENTRAL1","projectNumber":"456","labels":{"td-forge":"forge-test","td-environment":"rehearsal"},"iamConfiguration":{"uniformBucketLevelAccess":{"enabled":true},"publicAccessPrevention":"enforced"}}"#,
+        )
+    } else if url.contains("maxResults=") {
+        (200, "{}")
+    } else {
+        (404, "{}")
+    };
+    println!(r#"{{"status":{status},"body":{body}}}"#);
 }

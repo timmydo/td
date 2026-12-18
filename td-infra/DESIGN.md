@@ -181,7 +181,21 @@ is used only for optional DNS checks and publication. Successful operations emit
 JSON receipt. On error, check provider state before any further writes.
 There is no automatic deletion, credential refresh or rollback.
 [Rehearsal inventory and teardown](CLEANUP.md) use a separate
-administrator session and require an explicit context. Compute
+administrator session and require an explicit context. The optional
+[foreground operator session](LOGIN.md#reuse-administrator-sign-in)
+holds a user token in process memory for up to 45 minutes of use,
+without refresh. A private mode-0600 Unix socket inside the selected
+context carries status, logout, inventory and digest-confirmed teardown.
+Only an explicit launch grant adds bootstrap for a fixed user. Trust
+root and same-UID processes. The listener owns an exclusive lock on its
+private directory and removes only its own socket on normal exit.
+Each cloud command reacquires the context lock, checks the original
+profile digest against both caller and registry and uses the same
+provider checks as a single invocation. Check elapsed and wall time
+before each helper call. Clients can supply neither a helper path nor
+a raw provider request. The delegated agent has no session commands.
+
+Compute
 descriptions include the environment, project, namespace, image
 and bucket. Older deployments without the environment marker do not
 qualify for adoption or cleanup.

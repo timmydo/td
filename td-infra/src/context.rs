@@ -7,6 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use td_alloc::format_into;
 use td_json::arena::Token;
+use td_primitives::sha::{Digest, Sha256};
 
 const BAD: &str = "invalid context name";
 const IO: &str = "cannot access private context storage";
@@ -51,7 +52,7 @@ fn home(buf: &mut [u8]) -> Result<&str> {
     Ok(root)
 }
 
-fn directory(dir: &str, write: bool) -> Result<File> {
+pub(crate) fn directory(dir: &str, write: bool) -> Result<File> {
     td_fs::check_private_dir(Path::new(dir)).map_err(|_| IO)?;
     let f = File::open(dir).map_err(|_| IO)?;
     if write {
@@ -97,11 +98,16 @@ fn current<'a>(root: &str, buf: &'a mut [u8]) -> Result<&'a str> {
     check_name(std::str::from_utf8(data).map_err(|_| BAD)?)
 }
 
-fn load<'a>(dir: &str, buf: &'a mut [u8], tokens: &'a mut [Token]) -> Result<Profile<'a>> {
+pub(crate) fn load<'a>(
+    dir: &str,
+    buf: &'a mut [u8],
+    tokens: &'a mut [Token],
+) -> Result<(Profile<'a>, [u8; 32])> {
     td_fs::check_private_dir(Path::new(dir)).map_err(|_| IO)?;
     let mut tmp = [0; MAX];
     let bytes = read(path(dir, "context.json", &mut tmp)?, buf, true)?;
-    Profile::parse(crate::parse(bytes, tokens)?)
+    let digest = Sha256::digest(bytes);
+    Ok((Profile::parse(crate::parse(bytes, tokens)?)?, digest))
 }
 
 fn each(root: &str, mut visit: impl FnMut(&str, &Profile<'_>) -> Result<()>) -> Result<()> {
@@ -115,7 +121,7 @@ fn each(root: &str, mut visit: impl FnMut(&str, &Profile<'_>) -> Result<()>) -> 
         let dir = path(root, check_name(id)?, &mut tmp)?;
         let mut bytes = [0; MAX];
         let mut tokens = [Token::EMPTY; 64];
-        visit(id, &load(dir, &mut bytes, &mut tokens)?)?;
+        visit(id, &load(dir, &mut bytes, &mut tokens)?.0)?;
     }
     Ok(())
 }
@@ -173,7 +179,7 @@ fn manage(root: &str, args: &[&str], out: &mut impl Write) -> Result<()> {
     let mut tmp = [0; MAX];
     let mut data = [0; MAX];
     let mut tokens = [Token::EMPTY; 64];
-    let p = load(path(root, id, &mut tmp)?, &mut data, &mut tokens)?;
+    let (p, _) = load(path(root, id, &mut tmp)?, &mut data, &mut tokens)?;
     if matches!(args, ["use", _]) {
         let dst = path(root, ".current", &mut tmp)?;
         td_fs::replace(Path::new(dst), id.as_bytes(), 0o600).map_err(|_| IO)?;
@@ -202,6 +208,12 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     };
     let mut tmp = [0; MAX];
     let dir = path(root, id, &mut tmp)?;
+    if explicit && words == ["operator-logout"] {
+        // Logout must reach a busy session, even if the profile is damaged.
+        td_fs::check_private_dir(Path::new(dir)).map_err(|_| IO)?;
+        drop(registry);
+        return crate::providers::gcp::operator::session::logout(dir, out);
+    }
     let write = matches!(
         words,
         ["apply" | "login" | "logout", ..] | ["agent", "--allow-provision", ..]
@@ -210,9 +222,27 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     drop(registry);
     let mut bytes = [0; MAX];
     let mut tokens = [Token::EMPTY; 64];
-    let p = load(dir, &mut bytes, &mut tokens)?;
+    let (p, digest) = load(dir, &mut bytes, &mut tokens)?;
     if write && p.environment == "production" && !explicit {
         return Err("production changes require --context NAME");
+    }
+    if matches!(
+        words,
+        ["operator-session" | "operator-status", ..]
+            | ["inventory", "forge", "--session"]
+            | ["apply", "forge", "teardown", "--session", _]
+            | ["apply", "bootstrap", "--session", _]
+    ) {
+        if !explicit {
+            return Err("operator session requires --context NAME");
+        }
+        match &p.provider {
+            Provider::Gcp(_) => {
+                return crate::providers::gcp::operator::session::run(
+                    dir, _lock, &p, digest, words, out,
+                );
+            }
+        }
     }
     if let ["agent", policy @ ..] = words {
         if !explicit {

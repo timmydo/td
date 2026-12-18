@@ -16,11 +16,15 @@ fn helper(args: &[String]) -> ExitCode {
         if op == "operator" {
             assert_eq!(std::env::vars_os().count(), 0);
             assert_eq!(host, "GET");
+            let input = std::io::read_to_string(std::io::stdin()).unwrap();
+            if input == "session-token\n" {
+                login::inventory_reply(days);
+                return ExitCode::SUCCESS;
+            }
             assert_eq!(
                 days,
                 "https://cloudresourcemanager.googleapis.com/v1/projects/td-example"
             );
-            let input = std::io::read_to_string(std::io::stdin()).unwrap();
             if input == "denied-token\n" {
                 eprintln!("provider-private");
                 println!(r#"{{"status":200,"body":{{"projectId":"provider-private"}}}}"#);

@@ -1,8 +1,11 @@
 # Close a Google Cloud rehearsal
 
-Use an administrator on the trusted operator computer. Both commands
-require fresh Google consent. They never use the deployment account
-token or accept delegated SSH commands. Use a dedicated rehearsal
+Use an administrator on the trusted operator computer. With a desktop
+client file each command asks for fresh Google consent. To sign in once,
+start an [operator session](LOGIN.md#reuse-administrator-sign-in)
+and replace the client path in both commands with `--session`.
+Neither command uses the deployment account token or accepts delegated
+SSH commands. Use a dedicated rehearsal
 context with the [bootstrap](BOOTSTRAP.md) bucket labels, uniform
 access and public access prevention. A production context cannot
 enter this workflow.

@@ -60,7 +60,10 @@ td-infra --context forge-test login /private/desktop.json
 td-infra --context forge-test preflight forge
 ```
 
-The first command requires fresh desktop consent from the administrator.
+The first command with a client path requests administrator consent.
+For repeated runs use an [operator session](LOGIN.md#reuse-administrator-sign-in)
+started with `--bootstrap operator@example.org` and substitute `--session`
+for the client path in the first command only.
 The user token passes to individual td-net helpers in private pipes and
 expires independently of any login session. Bootstrap leaves the saved
 service token alone. The second command is the operator's ordinary

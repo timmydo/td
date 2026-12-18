@@ -8,6 +8,8 @@ use crate::{
 use std::io::{self, Write};
 use td_json::arena::{Token, Value};
 
+pub(crate) mod session;
+
 pub(crate) enum Task<'a> {
     Bootstrap(&'a str),
     Cleanup(Option<&'a str>),
@@ -27,34 +29,55 @@ pub(crate) fn run(
         Task::Bootstrap(user) => bootstrap::check(p, user)?,
         Task::Cleanup(confirm) => cleanup::allowed(p, confirm)?,
     }
-    let mut net = [0; 4096];
+    if let Some(file) = client {
+        let mut net = [0; 4096];
+        let helper = context::helper(&mut net)?;
+        google::with_operator(helper, file, p.project(), |access| {
+            dispatch(
+                p,
+                task,
+                Some(Credentials {
+                    helper,
+                    access,
+                    limit: None,
+                }),
+                out,
+            )
+        })
+    } else {
+        dispatch(p, task, None, out)
+    }
+}
+
+struct Credentials<'a> {
+    helper: &'a str,
+    access: &'a str,
+    limit: Option<&'a session::Lifetime>,
+}
+
+fn dispatch(
+    p: &Profile<'_>,
+    task: Task<'_>,
+    credentials: Option<Credentials<'_>>,
+    out: &mut impl Write,
+) -> Result<()> {
     let mut reply = Reply {
         bytes: [0; 65537],
         tokens: [Token::EMPTY; 4096],
     };
-    let mut dispatch = |credentials: Option<(&str, &str)>| {
-        let mut api = Api {
-            credentials,
-            out,
-            reply: &mut reply,
-        };
-        match task {
-            Task::Bootstrap(user) => bootstrap::run(p, user, &mut api),
-            Task::Cleanup(confirm) => cleanup::run(p, confirm, &mut api),
-        }
+    let mut api = Api {
+        credentials,
+        out,
+        reply: &mut reply,
     };
-    if let Some(file) = client {
-        let helper = context::helper(&mut net)?;
-        google::with_operator(helper, file, p.project(), |access| {
-            dispatch(Some((helper, access)))
-        })
-    } else {
-        dispatch(None)
+    match task {
+        Task::Bootstrap(user) => bootstrap::run(p, user, &mut api),
+        Task::Cleanup(confirm) => cleanup::run(p, confirm, &mut api),
     }
 }
 
 pub(super) struct Api<'a> {
-    credentials: Option<(&'a str, &'a str)>,
+    credentials: Option<Credentials<'a>>,
     pub out: &'a mut dyn Write,
     reply: &'a mut Reply,
 }
@@ -131,7 +154,15 @@ impl Api<'_> {
         url: &str,
         body: Option<&str>,
     ) -> Result<Option<Value<'_>>> {
-        let v = if let Some((helper, access)) = self.credentials {
+        let v = if let Some(Credentials {
+            helper,
+            access,
+            limit,
+        }) = &self.credentials
+        {
+            if let Some(clock) = limit {
+                clock.remaining()?;
+            }
             let used = google::call(
                 helper,
                 &["operator", method, url],

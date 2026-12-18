@@ -31,6 +31,50 @@ all three steps.
    Keep its path and the helper installation under operator control.
    No service account key file is needed.
 
+## Reuse administrator sign-in
+
+For a rehearsal, start a foreground session on the trusted operator
+computer. Keep its terminal open. Select the project administrator.
+
+```sh
+td-infra --context forge-test operator-session /private/desktop-client.json
+```
+
+After the ready receipt, separate commands on the same computer can use
+this session. Review the inventory and confirm its resource IDs and
+generation against the creation records before using the digest.
+
+```sh
+td-infra --context forge-test operator-status
+td-infra --context forge-test inventory forge --session
+td-infra --context forge-test apply forge teardown --session INVENTORY_SHA256
+td-infra --context forge-test operator-logout
+```
+
+To include [bootstrap](BOOTSTRAP.md), review its plan first. Add
+`--bootstrap USER_EMAIL` when starting the session. This authorizes
+bootstrap requests for that one principal. Only this form can start a
+session on a production context. Cleanup remains rehearsal-only.
+
+The foreground process keeps the user access token in memory and
+uses the helper selected at sign-in. It accepts commands for at most
+45 minutes from the exchange, including time spent idle. Google can
+reject access earlier. Requests never extend the session. Use
+`operator-status` to check local time remaining. Each Google call checks
+the deadline. An in-flight request may finish after expiry. After a
+disconnect, failure or expiry inspect provider state before retrying.
+No command automatically reopens Google consent or retries a write.
+
+The context and socket directory must remain private and stable.
+Trust every process running as the operator, including other logins
+under that UID. They can request any enabled action. Keep deployments
+and untrusted code in different accounts. The server and helper use
+ordinary process memory. Clearing secrets on exit is best effort.
+Logout ends local use after the current command. It cannot revoke a
+token at Google. Closing the foreground process also ends reuse. A
+crash can leave a socket entry that the next session replaces.
+The deployment login and logout below are independent.
+
 ## Log in
 
 Choose the context naming that project and service account. Use the
