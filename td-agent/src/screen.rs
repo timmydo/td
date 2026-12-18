@@ -2388,6 +2388,183 @@ mod tests {
         assert!(jpeg.starts_with(&[255, 216]));
     }
 
+    // Drive the real broker and fetch client with a scripted seat and model.
+    fn desktop_layout_through_fetch(
+        dir: &Path,
+        provider: &mock_fetch::MockFetch,
+        request: &Request,
+    ) {
+        use mock_fetch::Reply;
+        use std::os::unix::net::UnixListener;
+        const APPS: &str = "1 org.mozilla.firefox x=0 y=0 width=400 height=600\n2 td-mail x=400 y=0 width=400 height=300\n3 td-news x=400 y=300 width=400 height=300\n";
+        const OUTPUT: &str = "Codex finished the build";
+        let (dispatched, events) = std::sync::mpsc::sync_channel(0);
+        let socket = dir.join("layout");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let peer = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            for (i, expected) in [
+                "MORE LIST",
+                "MORE SPLIT firefox mail news",
+                "MORE LIST",
+                "MORE TERMINAL",
+                "MORE TERM 4",
+                "Build finished",
+                "Hello",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let serial = (100 + i as u64).to_be_bytes();
+                let (round, question) = if i == 6 {
+                    (1, "hello")
+                } else {
+                    (i + 1, "Set up my desktop and check the new terminal")
+                };
+                let (status, evidence) = match i {
+                    2 | 4 => ("done", ""),
+                    5 => ("ok", OUTPUT),
+                    _ => ("ok", ""),
+                };
+                let mut context = format!(
+                    "Navigation choices\nRound {round}/8\nResult {status} {}\n{evidence}",
+                    evidence.len()
+                );
+                if matches!(i, 1 | 3..=5) {
+                    context.push_str("\nWorkspace 1, logical desktop 800x600\n");
+                    if i >= 2 {
+                        context.push_str(APPS);
+                    }
+                    if i >= 4 {
+                        context.push_str("4 td-term x=0 y=0 width=800 height=600\n");
+                    }
+                }
+                loop {
+                    assert!(Instant::now() < deadline, "waiting for {expected}");
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut op = [0];
+                    stream.read_exact(&mut op).unwrap();
+                    if op == [9] {
+                        let mut frame = vec![0; 256 + 3 * 768];
+                        frame[..question.len()].copy_from_slice(question.as_bytes());
+                        frame.extend((context.len() as u32).to_be_bytes());
+                        frame.extend(context.bytes());
+                        frame.extend([0; 12]);
+                        stream.write_all(&serial).unwrap();
+                        stream.write_all(&frame).unwrap();
+                        continue;
+                    }
+                    let mut id = [0; 8];
+                    stream.read_exact(&mut id).unwrap();
+                    assert_eq!(id, serial);
+                    if op == [4] {
+                        stream.write_all(&[1]).unwrap();
+                        continue;
+                    }
+                    let mut text = [0; 512];
+                    stream.read_exact(&mut text).unwrap();
+                    let text = std::str::from_utf8(&text).unwrap().trim_end_matches('\0');
+                    if op == [7] {
+                        assert!(expected.starts_with(text));
+                        stream.write_all(&[1]).unwrap();
+                        continue;
+                    }
+                    assert_eq!(text, *expected);
+                    assert_eq!(op, if i < 5 { [11] } else { [3] });
+                    if matches!(i, 1 | 3) {
+                        // A deferred launch advances only after the broker replies.
+                        stream.write_all(&[b'D', 0, 4]).unwrap();
+                        stream.write_all(&350u32.to_be_bytes()).unwrap();
+                        dispatched.send(i).unwrap();
+                        let mut decision = [0];
+                        stream.read_exact(&mut decision).unwrap();
+                        assert_eq!(decision, [b'C']);
+                    }
+                    break;
+                }
+            }
+        });
+        let instructions = Instructions::default();
+        let initial = provider.requests().len();
+        let admission = td_alloc::Alloc::UNLIMITED;
+        for (i, (name, args)) in [
+            ("list_windows", "{}"),
+            (
+                "desktop_action",
+                r#"{\"command\":\"SPLIT firefox mail news\",\"more\":true}"#,
+            ),
+            ("list_windows", "{}"),
+            ("new_terminal", "{}"),
+            ("td-term-read-window-text", r#"{\"window\":4}"#),
+            ("", "Build finished"),
+            ("", "Hello"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let response = if name.is_empty() {
+                r#"{"choices":[{"message":{"role":"assistant","content":"ARGS"},"finish_reason":"stop"}]}"#
+            } else {
+                r#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"NAME","arguments":"ARGS"}}]},"finish_reason":"tool_calls"}]}"#
+            }.replace("NAME",name).replace("ARGS",args);
+            provider.then(vec![Reply::Http {
+                status: 200,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: response.into_bytes(),
+            }]);
+            ask(
+                &socket,
+                dir,
+                &instructions,
+                &admission,
+                request,
+                "https://example.invalid",
+                (
+                    Some(&Secret::new("test".into())),
+                    &crate::config::Speech::default(),
+                ),
+            );
+            assert_eq!(instructions.waiting(Instant::now()), i < 5);
+            if matches!(i, 1 | 3) {
+                assert_eq!(events.recv_timeout(Duration::from_secs(2)).unwrap(), i);
+                assert!(instructions.poll(Instant::now()));
+            }
+            let requests = provider.requests();
+            assert_eq!(requests.len(), initial + i + 1);
+            let sent = td_json::parse(&requests.last().unwrap().text()).unwrap();
+            let messages = sent.get("messages").unwrap().to_string();
+            assert!(!messages.contains("image_url"));
+            assert_eq!(
+                messages.contains("Recent tools this turn"),
+                (1..=5).contains(&i)
+            );
+            assert_eq!(messages.contains(OUTPUT), i == 5);
+            if i == 1 {
+                assert!(messages.contains("No eligible windows"));
+            }
+            if i == 4 {
+                assert!(messages.contains("4 td-term x="));
+            }
+            if i == 5 {
+                assert!(messages.contains("1. list_windows - Listed visible windows."));
+                assert!(messages.contains("2. desktop_action - Dispatched."));
+                assert!(messages.contains("5. td-term-read-window-text"));
+                assert!(messages.contains("org.mozilla.firefox"));
+            }
+            if i == 6 {
+                assert!(messages.contains("hello"));
+            }
+        }
+        peer.join().unwrap();
+    }
+
     #[test]
     fn desktop_stream_through_fetch() {
         use mock_fetch::{MockFetch, Reply, Tail};
@@ -2574,6 +2751,7 @@ data: [DONE]
             .unwrap()
             .text()
             .contains("News at bottom right"));
+        desktop_layout_through_fetch(dir, &provider, &request);
         let path = dir.join("speech");
         let listener = UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
