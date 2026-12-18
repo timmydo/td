@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const PENDING: Duration = Duration::from_secs(300);
-const LIFETIME: Duration = Duration::from_secs(3600);
+const LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 type Digest32 = [u8; 32];
 
 #[derive(Clone, Copy)]
@@ -203,7 +203,7 @@ fn reply(
     finish(out, html.as_bytes())
 }
 
-const START: &str = r#"<h1>Pair this browser</h1><p>Use your operator SSH connection to allow one hour of review on this device.</p><form method="post" action="/"><button name="pair" value="start">Get pairing code</button></form>"#;
+const START: &str = r#"<h1>Pair this browser</h1><p>Pair only a trusted browser. Operator SSH approval lets you review, approve and land changes here for 24 hours.</p><form method="post" action="/"><button name="pair" value="start">Get pairing code</button></form>"#;
 const CLAIM: &str = r#"<form method="post" action="/"><button name="pair" value="claim">Continue to reviews</button></form>"#;
 
 #[derive(Default)]
@@ -352,7 +352,7 @@ fn request(
                 Ok(Some(key)) => reply(
                     stream,
                     "200 OK",
-                    r#"<h1>Browser paired</h1><p>Access expires in one hour.</p><a href="/">Open review queue</a>"#,
+                    r#"<h1>Browser paired</h1><p>Access expires in 24 hours. Sign out when you finish.</p><a href="/">Open review queue</a>"#,
                     Some((Some(key), LIFETIME)),
                 ),
                 Ok(None) => reply(
@@ -430,7 +430,9 @@ mod tests {
         assert_ne!(hash(key), hash(actual));
         assert!(!sessions.authorized(Some(hash(key)), now));
         assert!(sessions.authorized(Some(hash(actual)), now));
-        assert!(!sessions.authorized(Some(hash(actual)), now + LIFETIME));
+        let deadline = now + Duration::from_secs(86_400);
+        assert!(sessions.authorized(Some(hash(actual)), deadline - Duration::from_secs(1)));
+        assert!(!sessions.authorized(Some(hash(actual)), deadline));
         assert!(sessions.claim(Some(hash(key)), now).unwrap().is_none());
         assert!(cookie(&format!("{COOKIE}={actual}; {COOKIE}={actual}")).is_none());
         for _ in 0..sessions.pending.len() {

@@ -1186,8 +1186,10 @@ ssh operator revoke-review
 ```
 
 Use the first command to pair. Within five minutes choose **Continue
-to reviews** on the same device. Access lasts one hour. **Sign out**
-ends access on that device. Use the second command to revoke every
+to reviews** on the same device. Pair only a trusted browser. It can
+approve and land changes for 24 hours from that step. Activity does
+not extend the session. **Sign out** ends access in that browser.
+Restarting the handler or using the second command revokes every
 device and pending request. On other Linux hosts run
 `td-forge pair-review /run/td-review "$code"` or
 `td-forge revoke-review /run/td-review` as the trusted handler user.

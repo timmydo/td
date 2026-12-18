@@ -85,12 +85,15 @@ fn pair(f: &Fixture, fd: &fs::File) -> String {
         .split_once('<')
         .unwrap()
         .0;
+    assert!(start.contains("Max-Age=300\r\n"));
     let pending = cookie(&start);
     visit(fd, "", pending, "pair=claim", HOST, 403);
     f.run(&["pair-review", "gateway", code]);
     f.reject(&["pair-review", "gateway", code]);
     visit(fd, "", pending, "", HOST, 401);
     let result = visit(fd, "", pending, "pair=claim", HOST, 200);
+    assert!(result.contains("Max-Age=86400\r\n"));
+    assert!(result.contains("24 hours"));
     visit(fd, "", pending, "pair=claim", HOST, 403);
     assert_ne!(pending, cookie(&result));
     cookie(&result).to_owned()
@@ -109,6 +112,7 @@ fn paired_review_and_revoke() {
     let query = format!("ticket={}", plan.ticket);
     let anon = visit(&fd, &query, "", "", HOST, 401);
     assert!(!anon.contains(&plan.ticket));
+    assert!(anon.contains("24 hours"));
     visit(&fd, "", "", "pair=start", "other.example", 403);
     visit(&fd, "other", "", "pair=start", HOST, 400);
     let head=format!("CONTENT_LENGTH\x001\0SCGI\x001\0REQUEST_METHOD\0POST\0PATH_INFO\0/\0QUERY_STRING\0\0HTTPS\0on\0HTTP_HOST\0{HOST}\0CONTENT_TYPE\0application/x-www-form-urlencoded\0HTTP_ORIGIN\0https://{HOST}\0HTTP_SEC_FETCH_SITE\0same-origin\0");

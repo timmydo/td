@@ -2072,8 +2072,8 @@ browser consumes that approval and rotates the cookie before repository
 access. Keep only SHA-256 digests of cookies in memory. The host-only
 `__Host-td-review` cookie has Path=/, Secure, HttpOnly and SameSite=Strict.
 Allow 64 pending requests for five minutes and 16 active sessions for
-one hour, measured from creation using the monotonic clock. Expiration
-does not slide. Sign-out removes one pairing or session.
+24 hours from successful claim, measured using the monotonic clock.
+Activity does not extend access. Sign-out removes one pairing or session.
 `revoke-review RUN` and process restart clear all of them. Revocation
 applies to subsequent authorization checks. A previously admitted
 action can still finish. Do not restore a live process from a snapshot.
