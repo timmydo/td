@@ -2235,8 +2235,8 @@ fn format_output(
                 o.push('\n');
             }
         }
-        if !sel.targets.is_empty() {
-            o.push_str(&format!("  {}\n", check_command(&sel.targets)));
+        if let Some(line) = check_line(&sel.targets) {
+            o.push_str(&line);
             if let Some(scope) = check_scope(root, changed, &sel.targets) {
                 o.push_str(&format!(
                     "  recipe-checks scope: {} ({} on the command above)\n",
@@ -2324,15 +2324,23 @@ fn selects_checks_with(root: &Path, roster: &Result<Vec<GateCrate>, String>, pat
 }
 
 fn compute_selection(root: &Path, changed: &[String]) -> Selection {
-    let mut sel = Selection::default();
     // Resolved ONCE for the whole diff: the new-crate arm would otherwise
     // re-scan the tree for every unmapped path (AGENTS.md, 'Rust code': keep
     // work out of hot loops), and two scans in one run could disagree about
     // which crates exist.
     let roster = discover_gate_crates(root);
+    select_paths(root, &roster, changed.iter().map(String::as_str))
+}
+
+fn select_paths<'a>(
+    root: &Path,
+    roster: &Result<Vec<GateCrate>, String>,
+    changed: impl Iterator<Item = &'a str>,
+) -> Selection {
+    let mut sel = Selection::default();
     for p in changed {
         if !p.is_empty() {
-            map_path(root, &roster, p, &mut sel);
+            map_path(root, roster, p, &mut sel);
             if boot_path(p) {
                 sel.add_note(&format!(
                     "{p} is on the boot path: the system-level KVM oracles \
@@ -2474,8 +2482,8 @@ fn path_output(
 /// naming it makes it an EXPLICIT goal, and a `non_blocking` gate's failure reds
 /// the run only when it is explicit (`gates::explicit_goal_indices`). Collapsing
 /// the list would print a command that greens where `--run` reds.
-fn check_command(targets: &[String]) -> String {
-    format!("td-builder check {}", targets.join(" "))
+fn check_line(targets: &[String]) -> Option<String> {
+    (!targets.is_empty()).then(|| format!("  td-builder check {}\n", targets.join(" ")))
 }
 
 fn last_check_targets(output: &str) -> Vec<String> {
@@ -2491,34 +2499,33 @@ fn last_check_targets(output: &str) -> Vec<String> {
 
 fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     // Every assertion selects over this one unchanging tree.
+    let roster = discover_gate_crates(root);
+    let select = |path: &str| select_paths(root, &roster, std::iter::once(path));
     let mut memo = ReaderGraphMemo::default();
     let mut failures: Vec<String> = Vec::new();
     let mut fail = |m: String| failures.push(m);
 
-    // The printed command IS the executed one, so one predicate covers both.
-    let has_target = |memo: &mut ReaderGraphMemo, path: &str, target: &str| -> bool {
-        last_check_targets(&path_output(admission, Some(memo), root, path))
-            .iter()
-            .any(|t| t == target)
+    // Parse the same line the dry run prints. Only output assertions need
+    // to construct the Cargo command list and compute recipe scope.
+    let has_target = |path: &str, target: &str| -> bool {
+        check_line(&select(path).targets)
+            .is_some_and(|line| last_check_targets(&line).iter().any(|t| t == target))
     };
     // Preflights are not on the check-target lines at all, so a target
     // assertion cannot see them: read the selection directly.
     let selects_preflight = |path: &str, preflight: &str| -> bool {
-        compute_selection(root, &[path.to_string()])
-            .preflights
-            .iter()
-            .any(|p| p == preflight)
+        select(path).preflights.iter().any(|p| p == preflight)
     };
     macro_rules! assert_target {
         ($path:expr, $target:expr) => {
-            if !has_target(&mut memo, $path, $target) {
+            if !has_target($path, $target) {
                 fail(format!("{}: expected check target '{}'", $path, $target));
             }
         };
     }
     macro_rules! assert_runs {
         ($path:expr, $target:expr) => {
-            if !has_target(&mut memo, $path, $target) {
+            if !has_target($path, $target) {
                 fail(format!(
                     "{}: expected PER-PR (run) target '{}'",
                     $path, $target
@@ -2545,7 +2552,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     }
     macro_rules! assert_no_target {
         ($path:expr, $target:expr) => {
-            if has_target(&mut memo, $path, $target) {
+            if has_target($path, $target) {
                 fail(format!("{}: must NOT select target '{}'", $path, $target));
             }
         };
@@ -8401,6 +8408,43 @@ mod tests {
             "check.sh|builder/src/gates.rs",
             "check.sh2"
         ));
+    }
+
+    #[test]
+    fn self_test_targets_match_full_dry_runs() {
+        let root = crate::test_temp::TempDir::new("td-self-test-lines").unwrap();
+        let probe = root.join("td-probe");
+        std::fs::create_dir(&probe).unwrap();
+        std::fs::write(
+            probe.join("Cargo.toml"),
+            "[package]\nname = \"td-probe\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let roster = discover_gate_crates(&root);
+        assert!(roster.is_ok());
+        for path in [
+            "",
+            "td-probe/DESIGN.md",
+            "td-probe/src/lib.rs",
+            "td-init/src/main.rs",
+            "builder/src/main.rs",
+            "new/unmapped.file",
+        ] {
+            let selected = select_paths(&root, &roster, std::iter::once(path));
+            let output = path_output(&root, path);
+            let line = check_line(&selected.targets).unwrap_or_default();
+            assert_eq!(
+                last_check_targets(&line),
+                last_check_targets(&output),
+                "{path}"
+            );
+            assert_eq!(last_check_targets(&line), selected.targets, "{path}");
+            assert_eq!(
+                selected.preflights,
+                compute_selection(&root, &[path.into()]).preflights,
+                "{path}"
+            );
+        }
     }
 
     // DURABLE: the dispatcher's own policy, exercised over the real gate_defs +

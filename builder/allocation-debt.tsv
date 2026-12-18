@@ -3,8 +3,8 @@ builder/build.rs	allocating-conversion	13
 builder/build.rs	allocation-macro	8
 builder/build.rs	unchecked-growth-or-clone	7
 builder/src/affected.rs	allocating-constructor	1
-builder/src/affected.rs	allocating-conversion	130
-builder/src/affected.rs	allocation-macro	154
+builder/src/affected.rs	allocating-conversion	129
+builder/src/affected.rs	allocation-macro	153
 builder/src/affected.rs	heap-owner	1
 builder/src/affected.rs	unchecked-growth-or-clone	124
 builder/src/affected/source_reads.rs	allocating-conversion	13
