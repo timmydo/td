@@ -428,6 +428,12 @@ impl ApplicationSpec {
         validate_application_identity(&self.name)?;
         let flathub = flathub_app::spec_source(&self.name, self.source.as_deref(), &self.runtime)?;
         if self.permissions.dri()
+            && !(flathub.is_none()
+                && self.permissions.web_render(
+                    &self.name,
+                    &self.entry,
+                    runtime_store_name(&self.runtime).ok(),
+                ))
             && (flathub
                 .and_then(flathub_app::FlathubSource::driver)
                 .is_none()
@@ -437,7 +443,7 @@ impl ApplicationSpec {
                     .map(String::as_str)
                     != Some("1"))
         {
-            return Err("devices=dri requires the declared Flathub Firefox profile".into());
+            return Err("devices=dri requires the static td-web or Flathub Firefox profile".into());
         }
         match flathub {
             None => validate_runtime_path(&self.runtime)?,
@@ -657,6 +663,27 @@ mod tests {
         );
         assert!(!spec.to_keyfile().contains("provenance="));
         assert_eq!(ApplicationSpec::parse(&spec.to_keyfile()).unwrap(), spec);
+    }
+
+    #[test]
+    fn only_the_static_web_entry_can_request_native_rendering() {
+        let runtime = "/td/store/0123456789abcdfghijklmnpqrsvwxyz-static-runtime-1";
+        for (name, entry, allowed) in [
+            ("web", "/app/bin/td-web", true),
+            ("web", "/app/bin/other", false),
+            ("mail", "/app/bin/td-web", false),
+        ] {
+            let manifest = ApplicationDeclaration::new("static-runtime", entry)
+                .unwrap()
+                .manifest(name, "0.1", ApplicationProvenance::Source)
+                .unwrap();
+            let policy = PermissionPolicy::new().with_dri().unwrap();
+            let compiled = ApplicationSpec::compile(&manifest, runtime, policy);
+            assert_eq!(compiled.is_ok(), allowed);
+            if let Ok(spec) = compiled {
+                assert_eq!(ApplicationSpec::parse(&spec.to_keyfile()).unwrap(), spec);
+            }
+        }
     }
 
     #[test]

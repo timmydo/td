@@ -258,7 +258,8 @@ and `features` admits only `allow-devel`. `devices=tty` grants the
 fresh-terminal acquisition `applications/jail.md` specifies;
 `devices=dri` requests the conditional render-node grant described in
 `applications/hardware-rendering.md`. Only the declared Flathub Firefox
-spec may request it. A policy may request at most one device.
+spec and the source-built `web` package with entry `/app/bin/td-web`
+on `static-runtime-1` may request it. A policy may request at most one device.
 
 Filesystem keys are exactly the six `xdg-*` names `applications/jail.md`
 lists, a lexical `~/` subpath of the launching user's real home, or an

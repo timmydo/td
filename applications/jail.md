@@ -51,7 +51,7 @@ and mutable permission overrides absent. It accepts exactly optional
 `shared=network`, `sockets=wayland`, `sockets=pulseaudio`
 (`applications/audio.md`), `sockets=fetch`
 (`applications/updates.md#td-mail-and-td-news`), `devices=tty` or the
-conditional `devices=dri` for Flathub Firefox, the
+conditional `devices=dri` for Flathub Firefox or static td-web, the
 closed filesystem subset below, resource limits, and `[Session Bus
 Policy]` `own` entries, which it forwards to the broker at registration
 and does not itself act on; any other policy is refused, and the refusal
@@ -60,9 +60,10 @@ line to change. Sharing is direct access to td's network stack, not
 mediation. A shared-network launch binds td-netd's direct regular
 `/run/resolv.conf` read-only when it exists; an isolated launch never
 exposes it. Later landings fill the remaining named rows without making
-their absence a degraded launch mode. Firefox's conditional
-`devices=dri` request is the one exception. Before group assignment,
-an unsuccessful graphics probe selects the software profile.
+their absence a degraded launch mode. The conditional render request
+allows software fallback. An unsuccessful graphics probe before group
+assignment selects Firefox's software profile. The direct web wrapper
+keeps its own grant and runs on SHM without a suitable device.
 
 The bus is bound unconditionally and is deliberately not a `sockets=`
 permission. It is also the one row whose enclosing claim — that the
@@ -211,7 +212,7 @@ on a load-bearing bind is fatal, never degraded:
         cases, so it is the only form used.
         The implemented application path binds none of this. Its
         /sys holds only data-table views, each read back: the
-        security-key view, and under an effective `devices=dri` the
+        security-key view, and under Firefox's effective `devices=dri` the
         DRM discovery view (`applications/hardware-rendering.md`,
         "The render-node grant"). The latter builds a synthetic
         /sys/devices/<slot>/drm/renderDN tree. Only the seven PCI and
@@ -936,8 +937,9 @@ rules are the workspace program's and the standard program's.
 `setsockopt` is `SOL_SOCKET` with `SO_RCVTIMEO` or `SO_SNDTIMEO`, which
 td-ui's Wayland stream and the fetch client need, and `ENOPROTOOPT` for
 the rest, `SO_ATTACH_FILTER` among them. And its `ioctl` is an allowlist
-too: `FIONBIO`, and `ENOTTY` for any other. That is the one request
-whose path through the binaries any td program takes. The others they
+too. All three permit `FIONBIO`. Only the installed static web browser
+with a verified render mount also permits the ten native driver ioctls
+listed below. All other requests return `ENOTTY`. The others they
 name are behind something these jails lack or an option td never asks
 for: `TCGETS`, `TCSETSF` and `TIOCSPGRP`, in `tcgetattr`, td-secret's
 PIN terminal and `tcsetpgrp`, need the terminal none of these packages
@@ -945,6 +947,18 @@ has a grant for; `FIONREAD`, `SIOCGIFCONF` and the other `SIOCGIF*`
 requests are glibc's resolver and interface helpers, which no td program
 calls. The site launcher uses its pidfd only for termination
 and never asks for `PIDFD_GET_INFO`.
+
+The web wrapper must run as the ledger account with exactly its primary
+group and GID 983. The package requests `devices=dri` for `/app/bin/td-web`
+on `static-runtime-1`. Stage 1 binds only the selected amdgpu render node
+if eligible. Stage 2 accepts `--web-render-node dri/renderDN` only for
+the web filter with this entry, application cgroup, no terminal, no
+runtime aliases and no loader path. It verifies the exact mount and no
+sysfs or GL tree. Only then add DRM VERSION, GEM_CLOSE, PRIME_HANDLE_TO_FD
+and AMDGPU GEM_CREATE, GEM_MMAP, CTX, CS, INFO, GEM_VA and WAIT_CS to
+the ioctl allowlist. No PRIME import or KMS request is included. A site
+worker starts with its channel alone and installs the computation-only
+filter before handling any untrusted input.
 
 **How the lists are derived, and how to do it again.** Tests cannot
 supply a list: they reach what they exercise, and what they miss would

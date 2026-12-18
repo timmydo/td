@@ -55,14 +55,15 @@ pub fn recipe() -> Recipe {
     // profile data. No terminal. One bus name, under `org.td.web.*`,
     // where the portal finds td-web to hand it a link. Keep 680 MiB
     // for the existing window, page and resource terms. Allow four
-    // 160 MiB site processes and one 64 MiB transport allowance.
+    // 160 MiB site processes, 64 MiB for transport and 32 MiB for text.
     // td-web/DESIGN.md §10 and the_page_budgets_fit_the_jail own the
-    // accounting. The hard ceiling leaves another 160 MiB.
+    // accounting. The hard ceiling leaves another 128 MiB.
     let Ok(permissions) = PermissionPolicy::new()
         .with_socket(PermissionSocket::Wayland)
         .and_then(|permissions| permissions.with_socket(PermissionSocket::Fetch))
+        .and_then(PermissionPolicy::with_dri)
         .and_then(|permissions| permissions.with_session_bus(LINKS_NAMES, BusAccess::Own))
-        .and_then(|permissions| permissions.with_memory_high(1384 * 1024 * 1024))
+        .and_then(|permissions| permissions.with_memory_high(1416 * 1024 * 1024))
         .and_then(|permissions| permissions.with_memory_max(1544 * 1024 * 1024))
         .and_then(|permissions| permissions.with_pids_max(48))
         .and_then(|permissions| permissions.with_cpu_max(100_000, 100_000))
@@ -177,10 +178,11 @@ mod tests {
             .expect("permissions");
         assert!(!permissions.network());
         assert!(!permissions.terminal());
+        assert!(permissions.dri());
         assert_eq!(permissions.session_bus().count(), 1);
         assert_eq!(
             permissions.to_keyfile(),
-            "format=2\n\n[Context]\nsockets=wayland;fetch\n\n[Session Bus Policy]\norg.td.web.*=own\n\n[Resources]\nmemory-high=1451229184\nmemory-max=1619001344\npids-max=48\ncpu-max=100000 100000\n"
+            "format=2\n\n[Context]\nsockets=wayland;fetch\ndevices=dri\n\n[Session Bus Policy]\norg.td.web.*=own\n\n[Resources]\nmemory-high=1484783616\nmemory-max=1619001344\npids-max=48\ncpu-max=100000 100000\n"
         );
         let steps = recipe.steps.as_ref().expect("steps");
         for (file, dest) in [

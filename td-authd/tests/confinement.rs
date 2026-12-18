@@ -1177,6 +1177,9 @@ fn the_production_source_and_raw_boundary_are_closed() {
     // Its output is internal and cannot come from application-start.
     assert_eq!(application.matches("checked_reply(").count(), 2);
     let compact: String = application.split_whitespace().collect();
+    assert!(
+        compact.contains("fnrender_group(&self)->bool{self.name==\"web\"||self.probe.is_some()}")
+    );
     assert!(compact.contains("command.args([\"exec-service-as\",account,\"--\",\"/bin/td-jail\",\"--probe-firefox-gl\",]);"));
     let mut start = compact.split_once("pub(crate)fnstart(").unwrap().1;
     for step in [
@@ -1188,7 +1191,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
         "request.helper(uid).env_clear()",
         ".exec()",
         "Request::parse_exec(admission,rest)?",
-        "check_launch_process(admission,uid,request.probe.is_some())?",
+        "check_launch_process(admission,uid,request.render_group())?",
         "request.application(uid)?.exec()",
     ] {
         assert!(start.contains(step), "missing or misplaced {step}");
@@ -1977,7 +1980,7 @@ const RAW_FINGERPRINT: u64 = 0x586a2f9a37d9bcee;
 const GRANT_REQUESTS_FINGERPRINT: u64 = 0x0a84daa75dd3b10d;
 const GRANT_VIEWS_FINGERPRINT: u64 = 0x41716653c7aed847;
 const WORKSPACE_FINGERPRINT: u64 = 0xe7d75bf2cb9f800d;
-const APPLICATION_FINGERPRINT: u64 = 0x9e5bb7f53f8d5702;
+const APPLICATION_FINGERPRINT: u64 = 0xb63f6cf87981d326;
 
 fn fingerprint(source: &str) -> u64 {
     source.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {

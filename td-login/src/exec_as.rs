@@ -130,7 +130,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     session::enter(&session)
 }
 
-// The compositor and the post-admission Firefox wrapper have separate
+// The compositor and the post-admission browser wrappers have separate
 // grants. Neither a probe nor an arbitrary command as either user qualifies.
 fn render_launch(
     opts: &Options,
@@ -157,10 +157,10 @@ fn render_launch(
             .strip_prefix(workload_accounts::APPLICATION_ACCOUNT_PREFIX)
             == Some(uid.as_str())
         && owner == "1000"
-        && app == "firefox"
-        && workload_accounts::valid_render_probe(probe.as_bytes())
+        && ((app == "firefox" && workload_accounts::valid_render_probe(probe.as_bytes()))
+            || (app == "web" && probe == "direct"))
         && separator == "--"
-        && load()?.name(Kind::Application, account.uid) == Some("firefox"))
+        && load()?.name(Kind::Application, account.uid) == Some(app.as_str()))
 }
 
 /// The service-only sibling of `run`.
@@ -303,6 +303,39 @@ mod tests {
         service.name = "tdc1000".into();
         opts.program = "/bin/td-ctl".into();
         assert!(!grant(&opts, &service));
+    }
+
+    #[test]
+    fn only_the_web_ledger_account_gets_direct_render_access() {
+        let mut account = account();
+        account.uid = 65540;
+        account.gid = 65540;
+        let web = || Ledger::parse("td-accounts-v1\napplication\tweb\t65540\n");
+        let direct = |name, mode| {
+            parse(&argv(&[
+                "tda65540",
+                "--",
+                "/bin/td-authd",
+                "application-exec",
+                "65540",
+                "1000",
+                name,
+                mode,
+                "--",
+            ]))
+            .unwrap()
+        };
+        let opts = direct("web", "direct");
+        assert!(render_launch(&opts, &account, web).unwrap());
+        assert!(!render_launch(&opts, &account, || Ledger::parse(
+            "td-accounts-v1\napplication\tmail\t65540\n"
+        ))
+        .unwrap());
+        let probe = "a".repeat(176);
+        assert!(!render_launch(&direct("web", &probe), &account, web).unwrap());
+        for other in ["firefox", "mail", "news"] {
+            assert!(!render_launch(&direct(other, "direct"), &account, web).unwrap());
+        }
     }
 
     #[test]

@@ -560,17 +560,24 @@ own account.
 - Whether a workload's request for a directory grant is answered by
   td-portal's dialog alone or also recorded as a standing grant.
 
-### Firefox render group
+### Browser render group
 
 The human graphical session's render group (GID 983) does not cross
-the workload credential switch. Only Firefox can receive its own
-grant among workloads. The installed Firefox
+the workload credential switch. Only Firefox and the packaged td-web
+browser may receive their own grant among workloads. The installed Firefox
 permission, a successful offline probe and the ledger assignment must
 agree before the launch can use it. The probe, updater and software
 launch keep only the primary group. If eligibility changes after the
 credential switch, the jail refuses that attempt and the next request
 probes again (`applications/hardware-rendering.md`, "The render-node
 grant").
+
+For td-web the ledger's `web` wrapper receives GID 983 on direct
+launch. The static browser spec must request `devices=dri`. The jail
+exposes only the selected render node when eligible. Script workers
+inherit the account's groups but start with only their private socket,
+then deny device opens, descriptor transfer and ioctls before taking
+any page input (`td-web-content/DESIGN.md`).
 
 ### Firefox hardware security keys
 

@@ -223,6 +223,9 @@ impl Presenter for Client<Object> {
     }
 }
 
+/// Maximum CPU scratch, including the coverage ramps.
+pub const MIXED_FRAME_BYTES: usize = 32 << 20;
+
 /// An application supplies the driver. A slot's image and pitch must
 /// stay fixed from first render until discard. Return only retired images.
 pub trait TextRenderer {
@@ -334,7 +337,7 @@ impl Presenter for Accelerated<'_, '_> {
             .saturating_add(RAMP_BYTES);
         // Import and rendering failure both owe an immediate SHM commit.
         // Let the ordinary presenter acquire a matching pool file first.
-        if len > 32 << 20
+        if len > MIXED_FRAME_BYTES
             || !state.driver.supports(size)
             || !self
                 .client

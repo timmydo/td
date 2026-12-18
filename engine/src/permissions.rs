@@ -729,6 +729,14 @@ impl PermissionPolicy {
         self.device == Some(Device::Dri)
     }
 
+    /// Match the only source-built package with a native GPU driver.
+    pub fn web_render(&self, name: &str, entry: &str, runtime_output: Option<&str>) -> bool {
+        self.dri()
+            && name == "web"
+            && entry == "/app/bin/td-web"
+            && runtime_output == Some("static-runtime-1")
+    }
+
     pub fn filesystems(&self) -> impl Iterator<Item = (&str, FilesystemPermission)> {
         self.filesystems
             .iter()
@@ -752,7 +760,7 @@ impl PermissionPolicy {
     /// not say which line to change.
     ///
     /// What is honoured is shared network, Wayland, the td-audio Pulse socket,
-    /// the fetch socket, a terminal or the conditional Firefox render grant,
+    /// the fetch socket, a terminal or a conditional browser render grant,
     /// filesystem entries, resource limits, and `[Session Bus Policy]` `own` entries —
     /// the last of which the broker consults when the application asks for
     /// the name. `see` and `talk` parse and are refused here: widening what a
@@ -771,7 +779,7 @@ impl PermissionPolicy {
             sockets,
             allow_devel,
             // Stage 1 acquires the terminal or checks the conditional
-            // Firefox render grant (applications/jail.md).
+            // browser render grant (applications/jail.md).
             device: None | Some(Device::Terminal | Device::Dri),
             filesystems: _,
             session_bus,

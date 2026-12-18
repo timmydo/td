@@ -163,6 +163,7 @@ pub(crate) struct LaunchPlan {
     pub(crate) runtime_files: PathBuf,
     pub(crate) gl: Option<crate::flathub::HeldGl>,
     pub(crate) render_probe: Option<OsString>,
+    pub(crate) web_render: bool,
     pub(crate) ca_bundle: ResolvedFile,
     pub(crate) resolv_conf: Option<ResolvedFile>,
     pub(crate) timezone: Option<ResolvedTimezone>,
@@ -630,7 +631,7 @@ fn render_driver(
     if gid != uid
         || status_id(status, "Uid:")? != uid
         || status_id(status, "Gid:")? != gid
-        || !application_groups_match(status, uid, probe.is_some())
+        || !application_groups_match(status, uid, probe.is_some() || spec.web_render())
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -930,6 +931,7 @@ where
 
     Ok(LaunchPlan {
         name: name.to_string(),
+        web_render: !config.host_mode && spec.web_render(),
         render_probe,
         package_files,
         runtime_files,
@@ -1537,6 +1539,17 @@ struct ParsedSpec {
     permissions: PermissionPolicy,
 }
 
+impl ParsedSpec {
+    fn web_render(&self) -> bool {
+        self.flathub.is_none()
+            && self.permissions.web_render(
+                &self.name,
+                &self.entry,
+                runtime_output_name(&self.runtime).ok(),
+            )
+    }
+}
+
 fn parse_spec(text: &str) -> io::Result<ParsedSpec> {
     validate_text("application spec", text, MAX_APPLICATION_SPEC_BYTES)?;
     let mut lines = text.lines().peekable();
@@ -1624,11 +1637,13 @@ fn parse_spec(text: &str) -> io::Result<ParsedSpec> {
         return Err(invalid("application spec permissions are not canonical"));
     }
     if permissions.dri()
+        && !(flathub.is_none()
+            && permissions.web_render(&name, &entry, runtime_output_name(&runtime).ok()))
         && (flathub.and_then(FlathubSource::driver).is_none()
             || environment.get("LIBGL_ALWAYS_SOFTWARE").map(String::as_str) != Some("1"))
     {
         return Err(invalid(
-            "devices=dri requires the declared Flathub Firefox profile",
+            "devices=dri requires the static td-web or Flathub Firefox profile",
         ));
     }
     if let Some(unhonoured) = permissions.unhonoured_request() {
@@ -6254,6 +6269,34 @@ mod tests {
                 .nlink(),
             1
         );
+    }
+
+    #[test]
+    fn web_render_requires_the_static_entry_explicit_permission_and_own_groups() {
+        let web = "format=1\nname=web\nruntime=/td/store/0123456789abcdfghijklmnpqrsvwxyz-static-runtime-1\nentry=/app/bin/td-web\n\n[Environment]\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\nHOME=/home/td\nWAYLAND_DISPLAY=wayland-0\nXDG_RUNTIME_DIR=/run/user/1000\n\n[Context]\nsockets=wayland;fetch\ndevices=dri\n";
+        let spec = parse_spec(web).unwrap();
+        assert!(spec.web_render());
+        let identity = (65540, 65540);
+        let status =
+            "Uid: 65540 65540 65540 65540\nGid: 65540 65540 65540 65540\nGroups: 983 65540\n";
+        assert!(render_driver(&spec, identity, status, None)
+            .unwrap()
+            .is_none());
+        for groups in ["", "10 983 "] {
+            assert!(render_driver(&spec, identity, &status.replace("983 ", groups), None).is_err());
+        }
+        assert!(
+            render_driver(&spec, identity, status, Some(OsStr::new(&"a".repeat(176)))).is_err()
+        );
+        let cpu = parse_spec(&web.replace("devices=dri\n", "")).unwrap();
+        assert!(render_driver(&cpu, identity, status, None).is_err());
+        for text in [
+            web.replace("name=web", "name=mail"),
+            web.replace("td-web", "td-mail"),
+            web.replace("static-runtime-1", "empty-runtime-1"),
+        ] {
+            assert!(parse_spec(&text).is_err());
+        }
     }
 
     #[test]

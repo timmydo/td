@@ -417,8 +417,11 @@ only for `AF_UNIX` with `SOCK_STREAM` or `SOCK_SEQPACKET`,
 program; no caller does. The interpreter test runs both programs over
 the standard/workspace roster and requires those two to differ only in
 their socket rules; development has its own two-ABI interpreter oracle;
-the C kernel probe covers the standard, mail, news and web programs, and
-the workspace program's kernel behaviour is the ignored live launch
+the C kernel probe covers the standard, mail, news and software web
+programs. The interpreter also checks the web render variant, selected
+only after verification of the packaged browser's render mount. It adds
+the ten client ioctl requests in `WEB_DRM` to the web filter. The
+workspace program's kernel behaviour is the ignored live launch
 tests', which need unprivileged user namespaces: a Rust probe inside an
 instance finds a Unix socket refused, a stream pair made, a datagram
 pair refused, a child spawned on std's fork path (which makes a
@@ -438,7 +441,7 @@ supplied namespace, mount set, or BPF program. A fifteenth syscall, a ninth
 prctl operation, a second seccomp operation, a seccomp flag outside the exact
 `{0, SECCOMP_FILTER_FLAG_LOG}` set, a fourth ambient sub-operation, a third
 unshare flag set, or a compiled seccomp policy beyond the standard, workspace,
-development, mail, news and web programs is an amendment here. The mail, news
+development, mail, news and both web programs is an amendment here. The mail, news
 and web programs (`applications/jail.md#per-application-allowlists`) add
 no syscall or installation path: stage 2 installs one of them through
 the same wrapper and flags, in place of the standard program, for the

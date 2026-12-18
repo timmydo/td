@@ -377,7 +377,7 @@ row at that GID. Parsing the registry rejects a service reservation
 that would use it, including a retired one.
 Keeping it out of the account files leaves the spelling available as
 a human name and prevents static membership. The graphical session,
-the paired compositor service and the conditional Firefox launch can
+the paired compositor service, the web browser wrapper and the conditional Firefox launch can
 receive this group (`td-login/threat-model/account-database.md`).
 
 The current consumer is td-firstboot's explicit `--enroll-principals`
@@ -1779,7 +1779,9 @@ The unprivileged wrapper requires all four UID/GID columns to equal the
 selected execution UID and empty inheritable/permitted/effective/ambient
 capabilities. Every application launch requires membership in
 `td-app-UID/session`. The supplementary set must contain exactly
-the primary group plus GID 983 only for the Firefox render launch.
+the primary group plus GID 983 for the Firefox render launch and the
+ledger's direct web launch, and the primary group alone otherwise.
+The built-in td-web driver has no external runtime to probe.
 The wrapper forwards the comparison in `TD_FIREFOX_RENDER` only
 to td-jail, which checks the grant again before namespace entry.
 A diagnostic-only td-login placement failure thus

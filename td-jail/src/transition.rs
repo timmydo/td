@@ -1100,7 +1100,7 @@ where
         if cgroup_membership != NO_CGROUP_MEMBERSHIP {
             cgroup::validate_expected_membership(&cgroup_membership)?;
         }
-        let render = if loader_library_path.as_deref()
+        let mut render = if loader_library_path.as_deref()
             == Some(crate::flathub_app::FIREFOX_GL_LIBRARY_PATH)
         {
             if entry != "/app/bin/firefox"
@@ -1121,6 +1121,23 @@ where
         };
         let mut security_keys = Vec::new();
         let mut delimiter = args.next();
+        if delimiter.as_deref() == Some(OsStr::new("--web-render-node")) {
+            if entry != "/app/bin/td-web"
+                || application_filter != authority::ApplicationFilter::Web
+                || cgroup_membership == NO_CGROUP_MEMBERSHIP
+                || loader_library_path.is_some()
+                || runtime_aliases
+                || terminal
+            {
+                return Err(usage_error());
+            }
+            let device = args
+                .next()
+                .and_then(|s| s.into_string().ok())
+                .ok_or_else(usage_error)?;
+            render = Some(RenderView::native(device)?);
+            delimiter = args.next();
+        }
         while delimiter.as_deref() == Some(OsStr::new("--security-key")) {
             if entry != "/app/bin/firefox" || cgroup_membership == NO_CGROUP_MEMBERSHIP {
                 return Err(usage_error());
@@ -1387,9 +1404,14 @@ fn stage2_launch_arguments(
     out.number(resources.limits.cpu_period_usec)?;
     out.word(resources.membership)?;
     if let Some(view) = mounts.render {
-        out.word("--render-node")?;
-        out.word(&view.device)?;
-        out.word(&view.slot)?;
+        if let Some(slot) = &view.slot {
+            out.word("--render-node")?;
+            out.word(&view.device)?;
+            out.word(slot)?;
+        } else {
+            out.word("--web-render-node")?;
+            out.word(&view.device)?;
+        }
     }
     for key in mounts.security_keys {
         out.word("--security-key")?;
@@ -2706,7 +2728,8 @@ pub fn probe_firefox_gl(admission: &impl crate::allocation::Reservations) -> io:
 struct RenderView {
     device: String,
     minor: u32,
-    slot: String,
+    /// Only the Firefox GL driver needs a synthetic PCI view.
+    slot: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -2737,7 +2760,7 @@ const DRM_ATTRIBUTES: &[&str] = &["dev", "uevent"];
 
 // Every planned leaf must already have passed require_mount exactly once.
 // No other mount, including one on a parent directory, may remain.
-fn require_device_mount_counts(info: &str, render: bool, keys: usize) -> io::Result<()> {
+fn require_device_mount_counts(info: &str, render: bool, gl: bool, keys: usize) -> io::Result<()> {
     let mut sys = 0usize;
     let mut dri = 0usize;
     for line in info.lines() {
@@ -2752,7 +2775,7 @@ fn require_device_mount_counts(info: &str, render: bool, keys: usize) -> io::Res
             dri += 1;
         }
     }
-    let attributes = if render {
+    let attributes = if gl {
         PCI_ATTRIBUTES.len() + DRM_ATTRIBUTES.len()
     } else {
         0
@@ -2809,7 +2832,7 @@ impl RenderView {
         }
         for entry in fs::read_dir(devices)? {
             let name = entry?.file_name();
-            if name == self.slot.as_str() {
+            if name == self.slot.as_deref().ok_or_else(usage_error)? {
                 continue;
             }
             if !keys.iter().any(|key| {
@@ -2823,17 +2846,23 @@ impl RenderView {
     }
 
     fn parse(device: String, slot: String) -> io::Result<Self> {
+        if !crate::render_node::pci_slot(&slot) {
+            return Err(usage_error());
+        }
+        let mut view = Self::native(device)?;
+        view.slot = Some(slot);
+        Ok(view)
+    }
+
+    fn native(device: String) -> io::Result<Self> {
         let minor = device
             .strip_prefix("dri/")
             .and_then(crate::render_node::render_minor)
             .ok_or_else(usage_error)?;
-        if !crate::render_node::pci_slot(&slot) {
-            return Err(usage_error());
-        }
         Ok(Self {
             device,
             minor,
-            slot,
+            slot: None,
         })
     }
 
@@ -2844,7 +2873,7 @@ impl RenderView {
     // Only the PCI leaf is reconstructed. Its host ancestors may also
     // contain unrelated hardware, including the security-key view.
     fn sysfs(&self, prefix: &str, keys: bool, step: SysfsStep<'_>) -> io::Result<()> {
-        let slot = self.slot.as_str();
+        let slot = self.slot.as_deref().ok_or_else(usage_error)?;
         let leaf = self.leaf()?;
         let mut number = [0; 20];
         let number = drm_path(&mut number, format_args!("226:{}", self.minor))?;
@@ -3108,7 +3137,11 @@ fn prepare_mount_plan(
     }
 
     let terminal = application.is_some_and(|plan| plan.terminal);
-    if render.is_some() != application.is_some_and(|plan| plan.gl.is_some()) {
+    if render.is_some_and(|bind| bind.view.slot.is_some())
+        != application.is_some_and(|plan| plan.gl.is_some())
+        || (render.is_some_and(|bind| bind.view.slot.is_none())
+            && !application.is_some_and(|plan| plan.web_render))
+    {
         return Err(io::Error::other(
             "render node and driver must be held together",
         ));
@@ -3126,6 +3159,8 @@ fn prepare_mount_plan(
     }
     if let Some(bind) = render {
         bind.check_node(NEW_ROOT)?;
+    }
+    if let Some(bind) = render.filter(|b| b.view.slot.is_some()) {
         bind.view.sysfs(
             NEW_ROOT,
             !security_keys.is_empty(),
@@ -3250,7 +3285,7 @@ fn prepare_mount_plan(
             mount_filesystem_grant(filesystem)?;
         }
         let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
-        if let Some(bind) = render {
+        if let Some(bind) = render.filter(|b| b.view.slot.is_some()) {
             bind.view.sysfs(
                 NEW_ROOT,
                 !security_keys.is_empty(),
@@ -3677,8 +3712,9 @@ fn require_runtime_confinement() -> io::Result<()> {
 fn install_application_seccomp_filter(
     filter: authority::ApplicationFilter,
     log_denials: bool,
+    native_render: bool,
 ) -> io::Result<()> {
-    let program = seccomp::application_program(filter)?;
+    let program = seccomp::launch_program(filter, native_render)?;
     sys::set_no_new_privileges()?;
     if !sys::no_new_privileges()? {
         return Err(io::Error::new(
@@ -4643,7 +4679,9 @@ fn require_mount_plan(
         firefox_seccomp_probe,
         filesystems.unwrap_or_default(),
     )? {
-        if (!security_keys.is_empty() || render.is_some()) && path == Path::new("/") {
+        if (!security_keys.is_empty() || render.is_some_and(|v| v.slot.is_some()))
+            && path == Path::new("/")
+        {
             expected.insert(crate::text_in(&admission, format_args!("sys"))?);
         }
         let path_text = path
@@ -4672,7 +4710,8 @@ fn require_mount_plan(
         false,
         ScratchMounts::Ephemeral,
     )?;
-    if let Some(view) = render {
+    let gl = render.is_some_and(|v| v.slot.is_some());
+    if let Some(view) = render.filter(|_| gl) {
         view.sysfs("", !key_names.is_empty(), SysfsStep::Verify(&mountinfo))?;
     } else if !key_names.is_empty() {
         require_names("/sys", &["bus", "class", "devices"])?;
@@ -4724,7 +4763,7 @@ fn require_mount_plan(
     if let Some(view) = render.filter(|_| !key_leaves.is_empty()) {
         view.require_shared_devices(Path::new("/sys/devices"), &key_leaves)?;
     }
-    require_device_mount_counts(&mountinfo, render.is_some(), key_names.len())?;
+    require_device_mount_counts(&mountinfo, render.is_some(), gl, key_names.len())?;
 
     if application {
         let filesystems = filesystems.unwrap_or_default();
@@ -4733,7 +4772,6 @@ fn require_mount_plan(
             token,
             application_runtime_aliases(runtime_aliases),
         )?;
-        let gl = render.is_some();
         require_gl_mounts(&mountinfo, gl)?;
         if gl {
             gl_links(&admission, crate::flathub_app::GL_ROOT, false)?;
@@ -6555,8 +6593,10 @@ pub fn run_stage2(
         identity,
     )?;
     clear_and_require_empty_capabilities()?;
-    install_application_seccomp_filter(application_filter, firefox_seccomp_probe).map_err(
-        |error| {
+    let native_render = matches!(&action, Stage2Action::Launch(launch)
+        if launch.render.as_ref().is_some_and(|view| view.slot.is_none()));
+    install_application_seccomp_filter(application_filter, firefox_seccomp_probe, native_render)
+        .map_err(|error| {
             if host_mode {
                 io::Error::new(
                     error.kind(),
@@ -6565,8 +6605,7 @@ pub fn run_stage2(
             } else {
                 error
             }
-        },
-    )?;
+        })?;
     match action {
         Stage2Action::Workspace(_) => Err(usage_error()),
         Stage2Action::Probe => {
@@ -7335,11 +7374,18 @@ pub fn launch_application(
         crate::bus::require_accepting_endpoint(socket, FETCH_CONNECT_TIMEOUT, what)?;
     }
     let security_keys = SecurityKey::acquire(admission, &application)?;
-    let render = application
-        .gl
-        .as_ref()
-        .map(|_| RenderBind::acquire(admission))
-        .transpose()?;
+    let render = if application.web_render {
+        RenderBind::acquire(admission).ok().map(|mut bind| {
+            bind.view.slot = None;
+            bind
+        })
+    } else {
+        application
+            .gl
+            .as_ref()
+            .map(|_| RenderBind::acquire(admission))
+            .transpose()?
+    };
     let mut storage = [0; crate::workload_accounts::RENDER_PROBE_BYTES];
     let current = match (&render, &application.gl) {
         (Some(bind), Some(gl)) => {
@@ -7352,6 +7398,7 @@ pub fn launch_application(
                 &gl.files,
             )?)
         }
+        (Some(bind), None) if application.web_render && bind.view.slot.is_none() => None,
         (None, None) => None,
         _ => return Err(io::Error::other("unpaired render node and GL driver")),
     };
@@ -10496,9 +10543,13 @@ mod tests {
             sources(&pre.replace(&format!("{base}/vendor "), &format!("{base}/device "))).is_err()
         );
         let post = format!("12 1 0:3 /dri/renderD128 /dev/dri/renderD128 ro,nosuid,noexec - devtmpfs devtmpfs rw\n{}", info.replace(prefix,""));
-        require_device_mount_counts(&post, true, 0)?;
-        require_device_mount_counts("", false, 0)?;
-        assert!(require_device_mount_counts(&post, false, 0).is_err());
+        require_device_mount_counts(&post, true, true, 0)?;
+        let native_info = "1 2 3 4 /dev/dri/renderD128";
+        require_device_mount_counts(native_info, true, false, 0)?;
+        assert!(require_device_mount_counts(&post, true, false, 0).is_err());
+        assert!(require_device_mount_counts(native_info, true, true, 0).is_err());
+        require_device_mount_counts("", false, false, 0)?;
+        assert!(require_device_mount_counts(&post, false, false, 0).is_err());
         for parent in [
             "/sys",
             "/sys/devices",
@@ -10509,14 +10560,17 @@ mod tests {
             "/dev/dri/card0",
         ] {
             let extra = format!("{post}13 1 0:5 / {parent} rw - tmpfs tmpfs rw\n");
-            assert!(require_device_mount_counts(&extra, true, 0).is_err());
-            assert!(require_device_mount_counts(extra.lines().last().unwrap(), false, 0).is_err());
+            assert!(require_device_mount_counts(&extra, true, true, 0).is_err());
+            assert!(
+                require_device_mount_counts(extra.lines().last().unwrap(), false, false, 0)
+                    .is_err()
+            );
         }
         let with_key = format!(
             "{post}13 1 0:2 /devices/usb/hidraw2 /sys/devices/usb/hidraw2 ro - sysfs sysfs rw\n"
         );
-        require_device_mount_counts(&with_key, true, 1)?;
-        assert!(require_device_mount_counts(&with_key, true, 0).is_err());
+        require_device_mount_counts(&with_key, true, true, 1)?;
+        assert!(require_device_mount_counts(&with_key, true, true, 0).is_err());
         for bad in [
             info.replace(" ro,", " rw,"),
             info.replace("nodev,", ""),
@@ -11512,12 +11566,18 @@ mod tests {
             source_device: 1,
             source_inode: 2,
         }];
+        let native_env: Vec<_> = environment
+            .iter()
+            .filter(|(key, _)| key != "LD_LIBRARY_PATH")
+            .cloned()
+            .collect();
         let emit_in = |admission: &crate::allocation::Alloc,
                        keys: &[SecurityKey],
                        render: Option<&RenderView>,
                        entry: &str,
                        firefox_seccomp_probe,
                        application_filter| {
+            let native = render.is_some_and(|view| view.slot.is_none());
             stage2_launch_arguments(
                 admission,
                 &token,
@@ -11527,7 +11587,7 @@ mod tests {
                 },
                 Stage2Invocation {
                     entry,
-                    environment: &environment,
+                    environment: if native { &native_env } else { &environment },
                     arguments: &arguments,
                 },
                 Stage2MountBinding {
@@ -11541,8 +11601,8 @@ mod tests {
                     firefox_seccomp_probe,
                     application_filter,
                     fetch_socket: false,
-                    loader_library_path: Some("/app/lib:/app/lib/firefox"),
-                    runtime_aliases: true,
+                    loader_library_path: (!native).then_some("/app/lib:/app/lib/firefox"),
+                    runtime_aliases: !native,
                     terminal: false,
                     working_directory: Some(Path::new("/home/td/src/td")),
                 },
@@ -11560,6 +11620,21 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let gpu = crate::flathub_app::FIREFOX_GL_LIBRARY_PATH;
+        let native = RenderView::native("dri/renderD128".into()).unwrap();
+        let parse_native = |entry, filter| {
+            let words =
+                emit_in(&MOUNT_ADMISSION, &[], Some(&native), entry, false, filter).unwrap();
+            parse_mode(words.iter().map(OsStr::to_os_string))
+        };
+        assert!(
+            matches!(parse_native("/app/bin/td-web",authority::ApplicationFilter::Web).unwrap(),
+            Mode::Stage2 {action:Stage2Action::Launch(launch),..} if launch.render.as_ref()==Some(&native))
+        );
+        assert!(parse_native("/app/bin/td-mail", authority::ApplicationFilter::Web).is_err());
+        assert!(parse_native("/app/bin/td-web", authority::ApplicationFilter::Mail).is_err());
+        for device in ["dri/card0", "dri/renderD127", "dri/renderD128/../card0"] {
+            assert!(RenderView::native(device.into()).is_err());
+        }
         let view = RenderView::parse("dri/renderD128".into(), "0000:c3:00.0".into()).unwrap();
         let mut driver_words = emit_in(
             &MOUNT_ADMISSION,

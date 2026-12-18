@@ -49,11 +49,10 @@ The maintainer made these decisions, for these reasons:
 - **Two machines are the acceptance targets**: the ThinkPad T14s Gen 4
   AMD and the Framework Desktop ("Targets and acceptance").
 
-- **Firefox's grant may ship before GPU memory is bounded.** On both
+- **Browser grants may ship before GPU memory is bounded.** On both
   targets the GPU's memory is ordinary system RAM, and the jail's memory
   cap does not bound all of it ("Device memory").
-  - The maintainer accepted that gap for Firefox alone, so hardware
-    video need not wait on a kernel controller.
+  - The exception covers Firefox and the packaged td-web browser only.
   - Recheck the pinned kernel's accounting before extending the grant.
   - Every other application's grant waits for a bound.
 
@@ -489,11 +488,19 @@ under the same UID are not an isolation boundary. The credential rules
 are in `td-login/threat-model/account-database.md`.
 
 The terminal and an unconfined native td-web use the caller's existing
-permissions for client rendering. The packaged td-web stays on SHM
-without a render-node grant. See [the UI contract](../td-ui/DESIGN.md#the-gpu-path).
+permissions for client rendering. See [the UI contract](../td-ui/DESIGN.md#the-gpu-path).
 
-Confined workloads run under separate identities. Only the declared
-Flathub Firefox profile may request `devices=dri`. Its grant takes
+Confined workloads run under separate identities. Two profiles can
+request `devices=dri`. The source-built `web` package has the fixed
+`/app/bin/td-web` entry on `static-runtime-1`. Its wrapper receives the
+render group, and the jail binds the selected node after verifying
+its identity, ownership and mode. No eligible node means SHM. A device
+change during the mount checks refuses the launch. The native driver
+needs neither sysfs nor the GL extension. Its ten render ioctls are
+available only with that mount. Site workers have no GPU descriptors
+and their own filter denies device access before any page input.
+
+The declared Flathub Firefox profile's grant takes
 effect only when all of these hold at launch:
 
 - td-seatd's selected card (`/run/td-seat-card`) is driven by a driver
@@ -582,7 +589,7 @@ render node in its `/dev` and stays in the software profile.
   versions. Render-node visibility is the boundary.
 
 **What the grant costs.** Native graphical session programs, including
-arbitrary shell commands, and a qualified Firefox workload can submit
+arbitrary shell commands, and qualified Firefox and td-web workloads can submit
 commands, allocate buffer objects and map GPU memory through amdgpu.
 
 - **Isolation.** Each render-node file has its own GPU address space, so
@@ -1159,7 +1166,7 @@ and the resolved `recipes/src/recipes/linux-x86-64.config` lock.
   in `drivers/gpu/drm/ttm/ttm_resource.c` returns without charging
   when the manager has no region.
 
-The maintainer accepted the premise 6 exception for Firefox alone
+The premise 6 exception covers Firefox and the packaged td-web browser
 (`applications/resource-caps.md`). Every other application's grant
 waits for a bound. The compositor's `device_bytes` ceilings limit
 what a client can make td retain. A client can allocate buffers it
@@ -1277,7 +1284,7 @@ Each increment is independently landable and green:
    - It amends `td-compositor/DESIGN.md`, `td-authd/DESIGN.md` and
      `applications/jail.md` as "The render-node grant" and "Firefox"
      list, and `applications/resource-caps.md` with premise 6's
-     Firefox-only GPU-memory exception ("Device memory").
+     browser GPU-memory exception ("Device memory").
    - It first records whether the kernel bounds GPU memory ("Device
      memory").
    - It meets hardware WebRender, hardware decode and the denied path on

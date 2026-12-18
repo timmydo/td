@@ -133,11 +133,12 @@ deferring them. The shape:
   `/proc/meminfo` (`applications/packages.md#what-a-package-is`); every
   write, readback and diagnostic carries the resolved bytes.
   The bounds mirror the pinned kernel and there is no `max` spelling.
-- **Firefox render-node exception to premise 6.** If Firefox receives
+- **Browser render-node exception to premise 6.** If Firefox or td-web receives
   `devices=dri`, its CPU, process and memory controls still apply.
   The pinned kernel leaves some amdgpu buffer memory outside the
   application's cgroup charge. On the two supported APUs this uses
-  system RAM. Only Firefox may receive the grant with that gap.
+  system RAM. Only Firefox and the packaged td-web browser may receive
+  the grant with that gap. Page-script workers have no device access.
   Other applications must wait for a bound on GPU memory.
   `applications/hardware-rendering.md`, "Device memory", records the
   allocation paths and the resolved kernel configuration.

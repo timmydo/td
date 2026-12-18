@@ -372,15 +372,18 @@ mod confinement {
         let stage2 = compact_body(&transition, "fn run_stage2(");
         assert!(stage2.contains("Stage2Action::Launch(launch)=>launch.render.as_ref(),"));
         let parse = compact_body(&transition, "fn parse_stage2_action");
-        assert!(parse.contains("letrender=ifloader_library_path.as_deref()==Some(crate::flathub_app::FIREFOX_GL_LIBRARY_PATH)"));
+        assert!(parse.contains("letmutrender=ifloader_library_path.as_deref()==Some(crate::flathub_app::FIREFOX_GL_LIBRARY_PATH)"));
+        assert!(parse.contains("entry!=\"/app/bin/td-web\"||application_filter!=authority::ApplicationFilter::Web||cgroup_membership==NO_CGROUP_MEMBERSHIP||loader_library_path.is_some()||runtime_aliases||terminal"));
+        assert!(stage2.contains("launch.render.as_ref().is_some_and(|view|view.slot.is_none())"));
         assert!(parse.contains("Some(RenderView::parse(word()?,word()?)?)"));
         let readback = compact_body(&transition, "fn require_mount_plan(");
-        assert!(readback.contains("letgl=render.is_some();"));
+        assert!(readback.contains("letgl=render.is_some_and(|v|v.slot.is_some());"));
         assert!(readback.contains("SysfsStep::Verify(&mountinfo)"));
         assert!(readback
             .contains("view.require_shared_devices(Path::new(\"/sys/devices\"),&key_leaves)?"));
-        assert!(readback
-            .contains("require_device_mount_counts(&mountinfo,render.is_some(),key_names.len())?"));
+        assert!(readback.contains(
+            "require_device_mount_counts(&mountinfo,render.is_some(),gl,key_names.len())?"
+        ));
         let start = compact_body(&transition, "fn launch_application(");
         let before = |body: &str, steps: &[&str]| {
             let mut rest = body;
@@ -400,7 +403,7 @@ mod confinement {
             "let(render_probe,driver)=ifconfig.host_mode{(None,None)}else{letprobe=env::var_os(crate::workload_accounts::RENDER_PROBE_ENV);",
             "render_driver(&spec,outside_identity,&status,probe.as_deref())?;(probe,driver)};",
             "resolve_trees(name,&package,&spec,&config,outside_identity.0,driver)?",
-            "Ok(LaunchPlan{name:name.to_string(),render_probe,",
+            "Ok(LaunchPlan{name:name.to_string(),web_render:!config.host_mode&&spec.web_render(),render_probe,",
         ]);
         assert!(eligibility.contains("require_application_account(\"firefox\")?;"));
         assert!(eligibility
@@ -440,7 +443,8 @@ mod confinement {
         before(
             &plan,
             &[
-                "ifrender.is_some()!=application.is_some_and(|plan|plan.gl.is_some())",
+                "ifrender.is_some_and(|bind|bind.view.slot.is_some())!=application.is_some_and(|plan|plan.gl.is_some())",
+                "render.is_some_and(|bind|bind.view.slot.is_none())&&!application.is_some_and(|plan|plan.web_render)",
                 "bind.check_node(\"\")?",
                 "prepare_base_mounts(",
                 "bind.check_node(NEW_ROOT)?",
@@ -1750,7 +1754,7 @@ mod confinement {
         assert!(TRANSITION.contains("require_descriptor_closed(descriptor)?;"));
         assert!(TRANSITION.contains("clear_and_require_empty_capabilities()?;"));
         assert!(TRANSITION.contains(
-            "install_application_seccomp_filter(application_filter, firefox_seccomp_probe)"
+            "install_application_seccomp_filter(application_filter, firefox_seccomp_probe, native_render)"
         ));
         assert!(TRANSITION.contains("probe_pid1_lifecycle()?;"));
         // The workspace kind's stage 2 and entry add two; its entry's

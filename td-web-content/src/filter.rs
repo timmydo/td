@@ -153,6 +153,14 @@ mod tests {
     }
 
     #[test]
+    fn site_workers_cannot_open_receive_map_or_control_render_files() {
+        for nr in [2, 16, 47, 257, 299, 438, 437] {
+            assert_eq!(verdict(NATIVE, nr, 3, 0, 0), REFUSE);
+        }
+        assert_eq!(verdict(NATIVE, 9, 0, 3, 1), REFUSE);
+    }
+
+    #[test]
     fn closed_arguments() {
         for nr in [0, 1, 228, 230, 234] {
             for first in [0, 1, 2, 1234, 1235, u32::MAX] {

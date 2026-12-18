@@ -287,8 +287,8 @@ This enables ordinary terminal launches, with no consent path.
    until then. The human identity has no supplementary membership in the
    compositor group. The selected amdgpu render node alone can go to
    root and group 983, mode 0660, for the paired compositor service,
-   native graphical launches and their descendants, and a qualifying
-   Firefox launch
+   native graphical launches and their descendants, and qualifying
+   Firefox and td-web browser launches
    (`applications/hardware-rendering.md`, "The render-node grant").
    A required boot probe runs as UID 1000 without it, verifies the
    assigned metadata, and requires `EACCES` when opening each node. Missing

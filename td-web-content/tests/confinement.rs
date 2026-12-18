@@ -10,7 +10,7 @@ fn reviewed_sources() {
     assert!(!root.join("build.rs").exists());
     let src = root.join("src");
     let audited: &[(&str, u64)] = &[
-        ("filter.rs", 0xc1fac6de81530e84),
+        ("filter.rs", 0xbfa5a97c10a315e7),
         ("lib.rs", 0xb2f215779f7cefc8),
         ("sys.rs", 0x6d6373e76852eed5),
     ];

@@ -913,11 +913,39 @@ const WEB_LAUNCH: &[SockFilter] = &[
 ];
 
 pub(crate) fn application_program(filter: ApplicationFilter) -> io::Result<Vec<SockFilter>> {
+    launch_program(filter, false)
+}
+
+// td-gpu-linux's client requests. No PRIME import, modesetting or display control.
+const WEB_DRM: &[u32] = &[
+    0xc040_6400,
+    0x4008_6409,
+    0xc00c_642d,
+    0xc020_6440,
+    0xc008_6441,
+    0xc010_6442,
+    0xc018_6444,
+    0x4020_6445,
+    0x4040_6448,
+    0xc020_6449,
+];
+
+pub(crate) fn launch_program(
+    filter: ApplicationFilter,
+    native_render: bool,
+) -> io::Result<Vec<SockFilter>> {
+    if native_render && filter != ApplicationFilter::Web {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     match filter {
         ApplicationFilter::Standard => Ok(standard_program()?.instructions().to_vec()),
-        ApplicationFilter::Mail => allowlist_program(MAIL_ALLOWED, &[]),
-        ApplicationFilter::News => allowlist_program(NEWS_ALLOWED, &[]),
-        ApplicationFilter::Web => allowlist_program(WEB_ALLOWED, WEB_LAUNCH),
+        ApplicationFilter::Mail => allowlist_program(MAIL_ALLOWED, &[], &[]),
+        ApplicationFilter::News => allowlist_program(NEWS_ALLOWED, &[], &[]),
+        ApplicationFilter::Web => allowlist_program(
+            WEB_ALLOWED,
+            WEB_LAUNCH,
+            if native_render { WEB_DRM } else { &[] },
+        ),
     }
 }
 
@@ -925,7 +953,13 @@ pub(crate) fn application_program(filter: ApplicationFilter) -> io::Result<Vec<S
 // ENOTTY for an ioctl, as a descriptor without the request does. No such
 // program has a terminal grant, so tcgetattr answers as it would anyway.
 // Neither is a kill: a program must be able to report what failed.
-fn allowlist_program(extra: &[u32], launch: &[SockFilter]) -> io::Result<Vec<SockFilter>> {
+fn allowlist_program(
+    extra: &[u32],
+    launch: &[SockFilter],
+    drm: &[u32],
+) -> io::Result<Vec<SockFilter>> {
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    let skip = u8::try_from(4 + 2 * drm.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
     let mut program = vec![
         load(OFFSET_ARCH),
         jump_eq(AUDIT_ARCH_X86_64, 1, 0),
@@ -963,19 +997,34 @@ fn allowlist_program(extra: &[u32], launch: &[SockFilter]) -> io::Result<Vec<Soc
         ret(SECCOMP_RET_ALLOW),
         ret(errno(ENOPROTOOPT)),
         // ioctl requests are unsigned 32-bit values in the kernel ABI. Why this
-        // is the one request: applications/jail.md#per-application-allowlists.
-        jump_eq(SYS_IOCTL, 0, 4),
+        // is the shared request: applications/jail.md#per-application-allowlists.
+        jump_eq(SYS_IOCTL, 0, skip),
         load(OFFSET_ARG1_LOW),
         jump_eq(FIONBIO, 0, 1),
         ret(SECCOMP_RET_ALLOW),
-        ret(errno(ENOTTY)),
-        jump_eq(SYS_CLONE, 0, 5),
-        load(OFFSET_ARG0_LOW),
-        and(CLONE_NEWUSER),
-        jump_eq(0, 1, 0),
-        ret(errno(EPERM)),
-        ret(SECCOMP_RET_ALLOW),
     ];
+    for request in drm {
+        crate::allocation::extend_from_slice_in(
+            &admission,
+            &mut program,
+            &[jump_eq(*request, 0, 1), ret(SECCOMP_RET_ALLOW)],
+        )
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+    }
+    crate::allocation::extend_from_slice_in(
+        &admission,
+        &mut program,
+        &[
+            ret(errno(ENOTTY)),
+            jump_eq(SYS_CLONE, 0, 5),
+            load(OFFSET_ARG0_LOW),
+            and(CLONE_NEWUSER),
+            jump_eq(0, 1, 0),
+            ret(errno(EPERM)),
+            ret(SECCOMP_RET_ALLOW),
+        ],
+    )
+    .map_err(|_| io::ErrorKind::OutOfMemory)?;
     program.extend_from_slice(launch);
     for syscall in APPLICATION_ALLOWED.iter().chain(extra) {
         program.extend_from_slice(&[jump_eq(*syscall, 0, 1), ret(SECCOMP_RET_ALLOW)]);
@@ -1723,6 +1772,56 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn web_render_filter_adds_only_the_native_clients_requests() {
+        let plain = application_program(ApplicationFilter::Web).unwrap();
+        let render = launch_program(ApplicationFilter::Web, true).unwrap();
+        for filter in [
+            ApplicationFilter::News,
+            ApplicationFilter::Mail,
+            ApplicationFilter::Standard,
+        ] {
+            assert!(launch_program(filter, true).is_err());
+        }
+        for nr in 0..=HIGHEST_REVIEWED_SYSCALL {
+            let call = data(nr as i32);
+            assert_eq!(
+                interpret(&render, call).unwrap(),
+                interpret(&plain, call).unwrap()
+            );
+        }
+        assert_eq!(WEB_DRM.len(), 10);
+        for request in [
+            0xc040_6400u32,
+            0x4008_6409,
+            0xc00c_642d,
+            0xc020_6440,
+            0xc008_6441,
+            0xc010_6442,
+            0xc018_6444,
+            0x4020_6445,
+            0x4040_6448,
+            0xc020_6449,
+        ] {
+            let mut call = data(SYS_IOCTL as i32);
+            call.args[1] = u64::from(request);
+            assert_eq!(interpret(&plain, call).unwrap(), errno(ENOTTY));
+            assert_eq!(interpret(&render, call).unwrap(), SECCOMP_RET_ALLOW);
+        }
+        for request in [
+            0xc00c_642e,
+            0xc038_64bc,
+            0x641e,
+            0xc000_6440,
+            0x5412,
+            0xffffffff,
+        ] {
+            let mut call = data(SYS_IOCTL as i32);
+            call.args[1] = request;
+            assert_eq!(interpret(&render, call).unwrap(), errno(ENOTTY));
         }
     }
 

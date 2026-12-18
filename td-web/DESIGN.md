@@ -146,19 +146,25 @@ Its permissions keyfile grants:
 ```text
 [Context]
 sockets=wayland;fetch
+devices=dri
 
 [Session Bus Policy]
 org.td.web.*=own
 
 [Resources]
-memory-high=1451229184
+memory-high=1484783616
 memory-max=1619001344
 pids-max=48
 cpu-max=100000 100000
 ```
 
-No `shared=network`: td-web holds no network. No `[Filesystem]` grant:
-what td-web keeps between runs, its profile (§6, "The profile"), is in
+Only the browser can use the selected render device. It receives no
+display-control node and falls back to SHM on unsupported hardware.
+Site workers close all device files on exec and deny open, ioctl,
+file-backed mmap and descriptor receipt before taking page input.
+See [device memory](../applications/hardware-rendering.md#device-memory)
+for the kernel accounting gap. No `shared=network` or `[Filesystem]` grant.
+What td-web keeps between runs, its profile (§6, "The profile"), is in
 the account's own data directory, which every jail binds writable at
 `/home/td/.local/share` from the account's home
 (`applications/jail.md`, "Mount plan") and which is private to it. In
@@ -210,7 +216,8 @@ pinned faces and the blank page holds 23 MB resident at 1920x1200, 34
 MB at 2880x1800 and 47 MB at 3840x2160, the largest output td
 supports, beside its window's shared-memory buffers, 9, 20 or 32 MB
 each, of which td-ui keeps up to three: 50, 95 or 144 MB in all, §10's
-window term. `memory-high` is 1,384 MiB and `memory-max` 1,544 MiB. A test (`the_page_budgets_fit_the_jail`) holds §10's sum
+window term. Mixed rendering adds at most 32 MiB of CPU scratch.
+`memory-high` is 1,416 MiB and `memory-max` 1,544 MiB. A test (`the_page_budgets_fit_the_jail`) holds §10's sum
 at least 20 MB under `memory-high`. Measured in-process over the
 pinned faces (`app::tests::measure_window`, one frame buffer and no
 fetch client, §10's "Increments"), the costliest page td-layout
@@ -3329,7 +3336,11 @@ relayout does not fit beside it and lets the old layout go first.
 With the root's `PAGES` (not td-ui's `prose::PAGES`) that is 145 +
 13.5 + 67.1 + 33.6 + 2.62 + 4.4 + 16.9 + 6.8 + 67.1 + 335.5 ≈ 692.5 MB,
 over 20 MB below 680 MiB. The jail also allows four site processes
-of 160 MiB each and 64 MiB for the renderer's transport. Each child gets a 128 MiB
+of 160 MiB each, 64 MiB for transport and 32 MiB for mixed text scratch.
+Each of the three GPU slots holds one code page and input and output
+allocations of at most 32 MiB each. The GTT limits describe the driver's
+normal allocations and do not enforce a cgroup ceiling.
+Each child gets a 128 MiB
 allocation root, leaving 32 MiB for executable pages, two thread
 stacks and allocator overhead. The channel term covers simultaneous
 16 MiB TDS1 messages and their staging on the single render thread.
@@ -3342,7 +3353,7 @@ before script heaps and binding transfers approach their limits.
 These are planning terms under the aggregate jail limit. A child's
 512 MiB address-space limit also counts virtual mappings and does
 not guarantee a 160 MiB resident bound. The jail throttles at
-1,384 MiB and ends the workload at 1,544 MiB. A test,
+1,416 MiB and ends the workload at 1,544 MiB. A test,
 `the_page_budgets_fit_the_jail`, holds that sum at least 20 MB under
 `memory-high`, with the term ceilings summing to `PAGES` and the root's
 limit at `PAGES` and its control blocks, its terms taken from the

@@ -241,6 +241,10 @@ impl<'a> Request<'a> {
         }
         Ok(command)
     }
+
+    fn render_group(&self) -> bool {
+        self.name == "web" || self.probe.is_some()
+    }
 }
 
 struct CheckedChild(Child);
@@ -700,7 +704,7 @@ pub(crate) fn exec(
     })?;
     let uid = service_uid(admission, uid)?;
     let request = Request::parse_exec(admission, rest)?;
-    check_launch_process(admission, uid, request.probe.is_some())?;
+    check_launch_process(admission, uid, request.render_group())?;
     Err(message_in(
         admission,
         format_args!("exec application: {}", request.application(uid)?.exec()),
@@ -737,6 +741,20 @@ mod tests {
         ["1000", "mail", "direct", "--", "literal;argument"]
             .map(str::to_string)
             .to_vec()
+    }
+
+    #[test]
+    fn only_web_requires_the_group_without_a_firefox_probe() {
+        for name in ["web", "mail", "news", "firefox"] {
+            let args = ["1000", name, "direct", "--"].map(str::to_string);
+            let request = Request::parse(&UNLIMITED, &args).unwrap();
+            assert_eq!(request.render_group(), name == "web");
+            assert!(request
+                .application(65540)
+                .unwrap()
+                .get_envs()
+                .all(|(key, _)| key != RENDER_PROBE_ENV));
+        }
     }
 
     #[test]

@@ -100,7 +100,7 @@ followed by digits, is an application account's reserved form, and
   then on, and the alternative, a passwd account that can speak for a
   ledger account, is the class confusion this section refuses.
 
-The graphical session, paired compositor and a qualifying Firefox launch
+The graphical session, paired compositor and qualifying browser launches
 can receive GID 983. For the human, ordinary `exec-as` (including
 `exec-primary`) adds
 it to the existing groups for UID/GID 1000 and the fixed program
@@ -121,14 +121,20 @@ allows a separate render file for the copy helper. The compositor and
 its children inherit it. The human applications it requests start
 through the independent td-authd launcher.
 
-The only workload grant is for the ledger's Firefox application
-UID. Only `exec-service-as tdaUID -- /bin/td-authd application-exec UID
+For the ledger's Firefox application UID, only
+`exec-service-as tdaUID -- /bin/td-authd application-exec UID
 1000 firefox PROBE -- ARG...` adds it, with the same canonical UID,
 no group memberships from the tables and the exact probe format in
 `applications/jail.md`. The probe command itself receives no grant.
 The unprivileged wrapper checks the
 result, and td-jail requires the installed permission and rechecks
 the device and the driver under lease.
+
+For the ledger's web application UID require the same helper, matching
+account, UID, owner and separator with `web direct` in place of
+`firefox PROBE`. This browser uses the built-in driver. The jail
+checks the entry, runtime and explicit permission before exposing
+the device. No other workload receives this grant.
 
 The supplementary set handed to `setgroups(2)` is the user's `/etc/group`
 memberships **plus** the primary gid and any launch grant, sorted
