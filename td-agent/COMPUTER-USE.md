@@ -31,9 +31,9 @@ private screen content, voice clips or message text.
 | CU-13 | Persist goals and watch visible windows | 86b09f888, 652f523dc | — | Yes | CU-23 pending |
 | CU-14 | Restore named multi-workspace profiles | 9edc48031 | — | Yes | — |
 | CU-15 | Manage tasks from the window, Super+A and CLI | dab3db650 | — | Yes | — |
-| CU-16 | List and resume conversations in Super+A | fbbf0a294 | Passed | Yes | CU-19 pending |
-| CU-17 | Run tool rounds with one broker wake | 722115c1d | Passed | Yes | CU-19 pending |
-| CU-18 | Compare selected native windows and use Firefox Find | b9e48015b | Passed | Yes | CU-19 pending |
+| CU-16 | List and resume conversations in Super+A | fbbf0a294 | Passed | Yes | CU-19.1–2 passed |
+| CU-17 | Run tool rounds with one broker wake | 722115c1d | Passed | Yes | CU-19.3–4 passed |
+| CU-18 | Compare selected native windows and use Firefox Find | b9e48015b | Passed | Yes | CU-19.4 passed |
 
 CU-16 through CU-18 passed `td-builder ready` together and are in
 main at e90e4ea50. Remote history commands require desktop protocol 8
@@ -41,27 +41,37 @@ on the destination.
 
 ## CU-19 · T14s desktop acceptance
 
-**Pending deployment.** On 2026-12-18 the T14s booted deployment matched
-job 43 at a9d08494f, before CU-16 through CU-18. Check the running
-deployment against `td-admin status` and the job revision before testing.
-Use a matching viewer for the remote cases. Use a free workspace and
-non-sensitive examples. Restore the previous workspace when finished.
+On 2026-12-18 the T14s booted job 44 at ed5d7eb9b. The running
+deployment matched the job in `td-admin status`. This build includes
+CU-16 through CU-18 and CU-20. Tests below used the version 8 viewer
+protocol over SSH on a free workspace. F7 opens the destination card
+using ordinary viewer keys. It does not test the physical Super+A
+shortcut or the viewer microphone.
 
-- [ ] **CU-19.1** Type “Remember the word cedar for this conversation. Reply OK.”
+- [x] **CU-19.1** Type “Remember the word cedar for this conversation. Reply OK.”
   in Super+A. See OK on the card and the exchange in td-agent.
-- [ ] **CU-19.2** Close the card, use `/history` and `/resume ID` and ask for the
+- [x] **CU-19.2** Close the card, use `/history` and `/resume ID` and ask for the
   word. See cedar in the same conversation. Neither command adds a model
-  exchange.
-- [ ] **CU-19.3** Ask “Open Firefox on the left with Mail above News on the right.”
+  exchange. The saved log stayed the same size through both commands
+  and gained a second user and assistant pair after the follow-up.
+- [x] **CU-19.3** Ask “Open Firefox on the left with Mail above News on the right.”
   Check all three positions and verify a second request reuses the
-  same windows.
-- [ ] **CU-19.4** Show distinct text in Mail, News and td-term. Ask for one visible
+  same windows. The application processes and tile positions stayed
+  the same on the second request.
+- [x] **CU-19.4** Show distinct text in Mail, News and td-term. Ask for one visible
   item from each without screenshots. Verify the three correct sources
   and a `read_windows` call in activity. Check Firefox Find on a known
-  page separately using a requested browser crop.
+  page separately using a requested browser crop. The native call
+  returned two verified toolbar labels and the terminal test code.
+  Firefox highlighted the requested word on `about:mozilla` using
+  `get_window` only for images. An earlier request for a match count
+  hit an invalid call and a retry reached the model output limit.
+  The Find check covers the highlight only.
 - [ ] **CU-19.5** From the viewer microphone send two spoken turns about the same
   subject. Verify two visible answers and one destination conversation.
-  Check the second answer uses a detail from the first turn.
+  Check the second answer uses a detail from the first turn. Pending
+  a viewer with a microphone and td-audio. The SSH test client has
+  neither. Automated voice tests alone do not satisfy this case.
 
 ## CU-20 · Desktop execution policy
 
@@ -79,8 +89,8 @@ passed 68 agent and 125 compositor tests plus the shared prompt tests.
 Run `cargo test --frozen --manifest-path td-agent/Cargo.toml --lib
 desktop_policy` to exercise the execution policy without a desktop.
 The full `td-builder ready` run passed on 031df8b33. The clean rebase
-onto e90e4ea50 preserved the patch (6a5a67bcf). CU-19 remains the
-separate device check.
+onto e90e4ea50 preserved the patch (6a5a67bcf). It landed on main as
+17064feec. CU-19 records device results separately.
 
 ## CU-21 · Structured Firefox access
 

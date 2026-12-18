@@ -66,15 +66,24 @@ application focus are shared with an unlocked console.
 
 With the viewer focused, F7 opens a compact td-agent prompt on a
 supporting host. Enter sends the prompt to the remote desktop model.
-The model may request the visible remote workspace, window
-details and visible text with get_screen. Escape
-ends the session and clears its three exchanges of text context. Tab
-pauses the prompt to work in other apps. F7 resumes and Ctrl+C copies
-the answer to the remote clipboard.
+The model can list windows, read text that native apps expose and
+request an image of the visible workspace or one window. Tab pauses
+the prompt to work in other apps. F7 resumes and Ctrl+C copies the
+answer to the remote clipboard.
+
+Escape closes the card. The conversation stays in td-agent on the
+destination. On a version 8 host, open the card again and enter
+`/history` to see up to five recent desktop conversations. Enter
+`/resume ID` with the listed ID or `/resume` for the latest. The
+destination restores up to three successful exchanges. Only your next
+question starts a model request. These commands also work in the
+viewer's Super+A prompt with a version 8 connection.
 
 Enter also permits desktop actions. Each intermediate step shares
-progress. Each new picture requires another get_screen call. The host
-runs up to eight model rounds within five minutes, without confirmation.
+progress. Each new picture requires a tool request. The host defaults
+to 48 model requests or 20 minutes, whichever comes first, without
+confirmation. The destination's `desktop_rounds`, `desktop_timeout`
+and spending limits apply.
 Try “Open News and summarize the visible headlines.”
 The physical lock stays in place. Try “Focus Mail”, “Page down in
 Firefox” or “Point to search in News”. A final pointer move or left click
@@ -140,8 +149,10 @@ picture to fit the window. Both modes start the same SSH helper,
 The `td-desktop-protocol` codec uses `core` alone. Its encoders lend the
 validated fields, including the original text or pixel slice, to the
 transport in wire order. The transport owns framing, allocation and I/O.
-Version 7 adds request 13 followed by one byte, 0 to poll for a
-forwarded desktop answer and 1 to cancel. Applied means pending.
+Version 8 lets the viewer forward history commands as text in request
+11. The destination handles them locally. Version 7 adds request 13
+followed by one byte, 0 to poll for a forwarded desktop answer and 1
+to cancel. Applied means pending.
 Text carries one successful answer up to 512 bytes. Unavailable ends
 polling. Only the control stream carries these messages.
 Version 5 uses request 10 with mode byte 1 preceding 3200 to 384000
