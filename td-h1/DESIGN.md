@@ -77,8 +77,11 @@ closes. The connection is reusable only for HTTP/1.1 without
 
 ## Secure WebSocket upgrade
 
-Only `request::websocket` writes a WebSocket upgrade. Its origin-form
-GET has a fixed set of fields and fits `request::websocket_bound`.
+The origin-form upgrade GET from `request::websocket` has a fixed
+set of fields and fits `request::websocket_bound`. The separate
+`request::websocket_bearer` entry adds only one bearer credential of
+nonempty graphic ASCII for an application-selected service. Allow
+another 24 bytes plus the credential length.
 The HTTPS origin uses the same canonical authority as Host with the
 default port omitted. The caller supplies a parsed URL and the base64 key
 for 16 fresh random bytes. Only `response::websocket` takes HTTP/1.1

@@ -314,6 +314,34 @@ pub fn websocket(
     Ok(cursor.at)
 }
 
+/// The same handshake with one bearer credential for a fixed service.
+/// Allow another 24 bytes plus the token beyond `websocket_bound`.
+pub fn websocket_bearer(
+    target: &[u8],
+    host: &[u8],
+    key: &[u8; 24],
+    token: &[u8],
+    out: &mut [u8],
+) -> Result<usize, Error> {
+    if token.is_empty() || !token.iter().all(u8::is_ascii_graphic) {
+        return Err(Error::Field("invalid WebSocket credential"));
+    }
+    if websocket_bound(target, host)
+        .saturating_add(token.len())
+        .saturating_add(24)
+        > out.len()
+    {
+        return Err(Error::TooSmall);
+    }
+    let n = websocket(target, host, key, out)?;
+    let mut cursor = Cursor {
+        out,
+        at: n.checked_sub(2).ok_or(Error::TooSmall)?,
+    };
+    cursor.put(&[b"authorization: Bearer ", token, b"\r\n\r\n"])?;
+    Ok(cursor.at)
+}
+
 struct Cursor<'o> {
     out: &'o mut [u8],
     at: usize,
@@ -352,6 +380,23 @@ fn decimal(mut value: u64, digits: &mut [u8; 20]) -> &[u8] {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn live_upgrade_admits_one_visible_bearer_and_nothing_else() {
+        let key = b"dGhlIHNhbXBsZSBub25jZQ==";
+        let mut out = [b'!'; 512];
+        for token in [b"".as_slice(), b"one two", b"a\r\ncookie:foo", &[255]] {
+            assert!(websocket_bearer(b"/", b"h", key, token, &mut out).is_err());
+        }
+        let n = websocket_bound(b"/", b"h") + 24 + 4;
+        assert!(websocket_bearer(b"/", b"h", key, b"test", &mut out[..n - 1]).is_err());
+        assert_eq!(out, [b'!'; 512]);
+        assert_eq!(
+            websocket_bearer(b"/", b"h", key, b"test", &mut out[..n]).unwrap(),
+            n
+        );
+        assert!(out[..n].ends_with(b"\r\nauthorization: Bearer test\r\n\r\n"));
+    }
 
     #[test]
     fn secure_upgrade_derives_the_origin_and_forbids_extra_headers() {

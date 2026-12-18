@@ -19,6 +19,28 @@ fn pair() -> (WebSocket, UnixStream) {
 }
 
 #[test]
+fn live_handshake_has_no_caller_selected_route() {
+    for token in ["", "foreign", "sk-or-bad\nextra", "sk-or-two words"] {
+        assert_eq!(
+            WebSocket::openrouter_live(token, WAIT)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    let (client, mut service) = UnixStream::pair().unwrap();
+    service.set_read_timeout(Some(WAIT)).unwrap();
+    service.write_all(b"td-fetch 1\nforbidden\n\n").unwrap();
+    let result = WebSocket::start(client, b"td-live 1\nbearer ", b"sk-or-test", WAIT, || false);
+    assert_eq!(result.err().unwrap().kind(), ErrorKind::PermissionDenied);
+    let expected = b"td-live 1\nbearer sk-or-test\n\n";
+    let mut actual = vec![0; expected.len()];
+    service.read_exact(&mut actual).unwrap();
+    assert_eq!(&actual, expected);
+}
+
+#[test]
 fn socket_request_requires_a_matching_origin_and_one_line() {
     assert!(allowed(URL, ORIGIN));
     for url in [

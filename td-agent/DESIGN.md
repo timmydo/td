@@ -982,6 +982,28 @@ Use deltas for preview and only the completion for submission. The same
 per-request speech charge applies. Each socket ends with that segment.
 Reasoning, tools and speech output remain separate.
 
+**Checking Live support.** Run `td-agent live-check --help` offline.
+`td-agent live-check` explicitly starts one billable diagnostic with
+the normal OpenRouter key and default base URL. It ignores speech
+overrides and refuses other providers. At the
+[alpha listing](https://openrouter.ai/openai/gpt-live-1.2)'s 0.05
+credits per minute, require 0.025 credits within `max_cost_per_turn`
+for a conservative 30 seconds. As with calibration, the standalone
+command runs outside the conversation and daily ledgers. The listing
+can change. Check actual charges in OpenRouter activity.
+
+The fixed Live relay (applications/updates.md) allows 20 seconds.
+Seed a synthetic td-web lookup and send silence after `session.started`.
+Answer one [client delegation](https://developers.openai.com/api/docs/guides/live-delegation?delegation-mode=client)
+with a fixture title. Check for non-silent PCM and the title in the
+subsequent transcript. Request close on success or after nine seconds
+and allow five more seconds for final usage. Require `session.closed`
+with reason `close_requested` for success. Report duration and numeric
+cost when present. Keep credentials, events and transcript text out of
+the report. No microphone, playback, desktop tools, history, retries
+or fallback provider. This command is independent of Super+A and its
+speech settings.
+
 Look in the conversation list on the answering machine for **▣ Desktop**
 followed by your first question. Each completed exchange appends the
 question and final displayed answer or status to that conversation.

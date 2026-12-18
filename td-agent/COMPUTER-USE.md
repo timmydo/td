@@ -92,7 +92,10 @@ The full `td-builder ready` run passed on 031df8b33. The clean rebase
 onto e90e4ea50 preserved the patch (6a5a67bcf). It landed on main as
 17064feec. CU-19 records device results separately.
 
-## CU-21 · Structured Firefox access
+## CU-21 · Structured Firefox access (deferred)
+
+Keep the existing integration. Prioritize td-web and other td-ui
+applications for new desktop work.
 
 - [x] **CU-21.1a** Exercise the [developer tab host](firefox/README.md)
   and desktop tool with fixture replies. Distinguish identical titles
@@ -153,3 +156,29 @@ skipped the first TYPE because the target changed. After the model
 refreshed its observation, the successful TYPE was immediately
 followed by a crop and the answer identified one highlighted match.
 Neither successful action needed a new list call before the crop.
+
+## CU-25 · GPT-Live 1.2 through OpenRouter
+
+- [x] **CU-25.1a** Verify the public listing and WebSocket route. The
+  model-specific endpoint advertises audio and text. An anonymous
+  upgrade returned HTTP 401. Exercise `td-agent live-check` against a
+  fixture service with a synthetic td-web lookup, split transcript
+  coverage, audio, close and cost reporting. The fixture opens no app.
+- [ ] **CU-25.1b** Run one authorized check with a preview-enabled
+  OpenRouter key. Record whether client delegation, the returned title,
+  non-silent audio and final usage reach the client. Compare the charge
+  with OpenRouter activity. A failed probe alone cannot rule out support.
+- [ ] **CU-25.2** Stream viewer microphone audio and play replies in one
+  continuous session. Verify two turns without reconnecting.
+- [ ] **CU-25.3** In Super+A, interrupt playback, verify visible captions
+  and stop at the spending limit. Count session time and delegated model
+  calls separately. Keep ordinary prompts unchanged.
+- [ ] **CU-25.4** Delegate a real active-tab question in td-web and a
+  window task in a td-ui app to the existing desktop broker. Confirm
+  the results in the app and in td-agent history.
+- [ ] **CU-25.5** Repeat on the T14s over SSH with viewer audio. Verify
+  disconnect stops billing and reconnect does not repeat an action.
+
+Run the offline command test with `cargo test --frozen --manifest-path
+td-agent/Cargo.toml --features test-key-root --test live`. Use
+`td-agent live-check --help` for the billable check's scope.

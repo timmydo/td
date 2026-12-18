@@ -244,7 +244,7 @@ pub fn run(args: &[String]) {
         },
         _ => {
             eprintln!(
-                "usage: td-fetchd run --socket PATH [--workers N] [--websockets] [--allow-loopback | --allow-private-loopback] [--allow-unix PATH]... [--exit-with-parent PID]\n       td-fetchd probe PATH"
+                "usage: td-fetchd run --socket PATH [--workers N] [--websockets] [--openrouter-live] [--allow-loopback | --allow-private-loopback] [--allow-unix PATH]... [--exit-with-parent PID]\n       td-fetchd probe PATH"
             );
             2
         }
@@ -285,6 +285,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
                 );
             }
             "--websockets" => limits.websockets = true,
+            "--openrouter-live" => limits.openrouter_live = true,
             "--workers" => {
                 workers = it
                     .next()
@@ -413,6 +414,7 @@ impl Policy {
 struct Limits {
     /// Enable a separate public WSS pool for the browser.
     websockets: bool,
+    openrouter_live: bool,
     /// The client's head and body, and then each reply (or each frame).
     client: Duration,
     /// A counted exchange with the origin, whole.
@@ -427,6 +429,7 @@ struct Limits {
 
 const LIMITS: Limits = Limits {
     websockets: false,
+    openrouter_live: false,
     client: CLIENT_IO_TIMEOUT,
     origin: ORIGIN_TIMEOUT,
     idle: STREAM_IDLE,
@@ -770,9 +773,11 @@ fn handle(
     };
     let mut reader = BufReader::new(Bounded::new(stream, limits.client));
     let lead = read_line(&mut reader);
-    if matches!(&lead, Ok(Some(line)) if line == "td-websocket 1") {
-        websocket::serve(reader, writer, origins, slot, limits);
-        return;
+    if let Ok(Some(line)) = &lead {
+        if let Some(mode) = websocket::Mode::parse(line) {
+            websocket::serve(reader, writer, origins, slot, limits, mode);
+            return;
+        }
     }
     let outcome = match lead.and_then(|line| http_request(line, &mut reader)) {
         Ok(request) if request.stream => {

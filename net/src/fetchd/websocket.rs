@@ -1,4 +1,4 @@
-//! Secure WebSockets only, on a private browser service. One worker
+//! Secure WebSockets for the browser or a fixed Live service. One worker
 //! owns both byte streams and at most one message in each direction.
 #![deny(
     clippy::unwrap_used,
@@ -47,14 +47,50 @@ fn target(line: &str) -> Option<Url> {
     (text.strip_prefix(url.origin())? == url.path_and_query()).then_some(url)
 }
 
+const LIVE: &str = "https://openrouter.ai/api/alpha/realtime?model=openai/gpt-live-1.2";
+const LIVE_MAX: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    Browser,
+    Live,
+}
+
+impl Mode {
+    pub(super) fn parse(line: &str) -> Option<Self> {
+        match line {
+            "td-websocket 1" => Some(Self::Browser),
+            "td-live 1" => Some(Self::Live),
+            _ => None,
+        }
+    }
+
+    fn request(self, line: &str) -> Option<(Url, Option<&str>)> {
+        match self {
+            Self::Browser => Some((target(line)?, None)),
+            Self::Live => {
+                let token = line.strip_prefix("bearer ")?;
+                if token.len() > 4096
+                    || !token.starts_with("sk-or-")
+                    || !token.bytes().all(|b| b.is_ascii_graphic())
+                {
+                    return None;
+                }
+                Some((Url::parse_within(LIVE, MAX_URL).ok()?, Some(token)))
+            }
+        }
+    }
+}
+
 pub(super) fn serve(
     reader: BufReader<Bounded>,
     writer: UnixStream,
     origins: &Origins,
     slot: Option<Slot>,
     limits: Limits,
+    mode: Mode,
 ) {
-    relay_request(reader, writer, origins, slot, limits, open)
+    relay_request(reader, writer, origins, slot, limits, mode, open)
 }
 
 fn relay_request(
@@ -63,22 +99,25 @@ fn relay_request(
     origins: &Origins,
     slot: Option<Slot>,
     limits: Limits,
+    mode: Mode,
     connect: impl FnOnce(&Url, Instant) -> io::Result<Conn>,
 ) {
-    if !limits.websockets {
+    let enabled = match mode {
+        Mode::Browser => limits.websockets,
+        Mode::Live => limits.openrouter_live,
+    };
+    if !enabled {
         let _ = Bounded::new(writer, SEND)
             .write_all(b"td-fetch 1\nerror refused: WebSockets disabled\n\n");
         return;
     }
-    let request = read_line(&mut reader)
-        .ok()
-        .flatten()
-        .and_then(|line| target(&line));
+    let line = read_line(&mut reader).ok().flatten();
+    let request = line.as_deref().and_then(|line| mode.request(line));
     let request = request.filter(|_| {
         matches!(read_line(&mut reader), Ok(Some(s)) if s.is_empty()) && reader.buffer().is_empty()
     });
     let mut client = Bounded::new(writer, SEND);
-    let Some(url) = request else {
+    let Some((url, token)) = request else {
         let _ = client.write_all(b"td-fetch 1\nerror malformed: WebSocket request\n\n");
         return;
     };
@@ -88,7 +127,7 @@ fn relay_request(
         return;
     };
     drop(slot);
-    let _ = run(client.stream, &url, connect);
+    let _ = run(client.stream, &url, token, connect);
 }
 
 fn open(url: &Url, until: Instant) -> io::Result<Conn> {
@@ -109,6 +148,7 @@ fn open(url: &Url, until: Instant) -> io::Result<Conn> {
 fn run(
     mut client: UnixStream,
     url: &Url,
+    token: Option<&str>,
     connect: impl FnOnce(&Url, Instant) -> io::Result<Conn>,
 ) -> io::Result<()> {
     let until = Instant::now() + OPEN;
@@ -116,13 +156,22 @@ fn run(
         idle(&client, until)?;
         let mut stream = connect(url, until)?;
         idle(&client, until)?;
-        upgrade(&mut stream, url)?;
+        let deadline = token.map(|_| Instant::now() + LIVE_MAX);
+        upgrade(&mut stream, url, token)?;
         let budget = Budget::new(BUFFER_BUDGET).map_err(|_| STOP)?;
-        Ok::<_, io::Error>((stream, Packet::new(&budget)?, Packet::new(&budget)?))
+        Ok::<_, io::Error>((
+            stream,
+            Packet::new(&budget)?,
+            Packet::new(&budget)?,
+            deadline,
+        ))
     })();
     client.set_write_timeout(Some(SEND))?;
-    let (stream, mut outbound, mut inbound) = match connected {
+    let (stream, mut outbound, mut inbound, deadline) = match connected {
         Ok(ready) => ready,
+        Err(e) if token.is_some() && e.kind() == ErrorKind::PermissionDenied => {
+            return client.write_all(b"td-fetch 1\nforbidden\n\n")
+        }
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
             return client.write_all(b"td-fetch 1\nerror refused: WebSocket address policy\n\n")
         }
@@ -132,7 +181,13 @@ fn run(
     };
     client.write_all(b"td-fetch 1\nwebsocket\n\n")?;
     client.set_nonblocking(true)?;
-    relay(&mut client, stream, &mut outbound, &mut inbound)
+    relay(
+        &mut client,
+        stream,
+        &mut outbound,
+        &mut inbound,
+        deadline.unwrap_or_else(|| Instant::now() + TOTAL),
+    )
 }
 
 // Before the handshake, no client byte is in order. Check again after
@@ -168,7 +223,7 @@ fn challenge(key: &[u8; 24]) -> io::Result<[u8; 28]> {
         .map_err(|_| BAD.into())
 }
 
-fn upgrade(stream: &mut Conn, url: &Url) -> io::Result<()> {
+fn upgrade(stream: &mut Conn, url: &Url, token: Option<&str>) -> io::Result<()> {
     let mut bytes = [0u8; 16];
     random::fill(&mut bytes).map_err(|_| STOP)?;
     let key = crate::base64::encode(&bytes);
@@ -176,12 +231,23 @@ fn upgrade(stream: &mut Conn, url: &Url) -> io::Result<()> {
     let accept = challenge(key)?;
     let host = url.origin().strip_prefix("https://").ok_or(BAD)?;
     let mut head = [0u8; 16 * 1024];
-    let n = td_h1::request::websocket(
-        url.path_and_query().as_bytes(),
-        host.as_bytes(),
-        key,
-        &mut head,
-    )
+    let path = url.path_and_query().as_bytes();
+    let n = match token {
+        Some(token)
+            if url.origin() == "https://openrouter.ai"
+                && LIVE.strip_prefix(url.origin()) == Some(url.path_and_query()) =>
+        {
+            td_h1::request::websocket_bearer(
+                path,
+                host.as_bytes(),
+                key,
+                token.as_bytes(),
+                &mut head,
+            )
+        }
+        Some(_) => return Err(BAD.into()),
+        None => td_h1::request::websocket(path, host.as_bytes(), key, &mut head),
+    }
     .map_err(|_| BAD)?;
     stream.write_all(head.get(..n).ok_or(BAD)?)?;
     stream.flush()?;
@@ -198,6 +264,14 @@ fn upgrade(stream: &mut Conn, url: &Url) -> io::Result<()> {
         used = end;
         let input = head.get(..used).ok_or(BAD)?;
         if input.ends_with(b"\r\n\r\n") {
+            if token.is_some()
+                && matches!(
+                    input.get(..13),
+                    Some(b"HTTP/1.1 401 " | b"HTTP/1.1 402 " | b"HTTP/1.1 403 ")
+                )
+            {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
             if td_h1::response::websocket(input, &accept, limits) == Ok(Some(used)) {
                 return Ok(());
             }
@@ -516,10 +590,11 @@ fn relay(
     stream: Conn,
     outbound: &mut Packet,
     inbound: &mut Packet,
+    until: Instant,
 ) -> io::Result<()> {
     let mut peer = Peer {
         stream,
-        until: Instant::now() + TOTAL,
+        until,
         closing: false,
         partial: None,
     };
@@ -589,6 +664,38 @@ mod tests {
     const REQUEST: &str = "td-websocket 1\nurl wss://localhost:8443/chat\n\n";
     const OK: &[u8] = b"td-fetch 1\nwebsocket\n\n";
     const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn only_the_agent_service_can_open_the_fixed_live_route() {
+        let agent =
+            fetchd::parse_run_args(&["--socket".into(), "x".into(), "--openrouter-live".into()])
+                .unwrap()
+                .limits;
+        assert!(agent.openrouter_live && !agent.websockets);
+        let origins = Origins::new(1);
+        let valid = "td-live 1\nbearer sk-or-fixture\n\n";
+        for limits in [ACTIVE, LIMITS] {
+            assert!(ask(&origins, limits, valid).contains("disabled"));
+        }
+        assert!(ask(&origins, agent, REQUEST).contains("disabled"));
+        for bad in [
+            "url wss://other.example/",
+            "bearer other",
+            "bearer sk-or-token\nurl wss://h/",
+            "bearer sk-or-t bad",
+            "bearer sk-or-cr\r",
+        ] {
+            let reply = ask(&origins, agent, &format!("td-live 1\n{bad}\n\n"));
+            assert!(reply.contains("malformed") && !reply.contains("sk-or-"));
+        }
+        let (url, token) = Mode::Live.request("bearer sk-or-test").unwrap();
+        assert_eq!(url.origin(), "https://openrouter.ai");
+        assert_eq!(
+            url.path_and_query(),
+            "/api/alpha/realtime?model=openai/gpt-live-1.2"
+        );
+        assert_eq!(token, Some("sk-or-test"));
+    }
 
     #[test]
     fn admission_is_canonical_public_and_opt_in() {
@@ -902,14 +1009,22 @@ mod tests {
                 read_line(&mut reader).unwrap().as_deref(),
                 Some("td-websocket 1")
             );
-            relay_request(reader, writer, &origins, slot, ACTIVE, |url, until| {
-                let tls = custom_tls(include_bytes!(
-                    "../../../td-tls-provider/tests/fixtures/account-ca/ca.pem"
-                ))
-                .unwrap();
-                transport::direct_tls(url, &resolver, tls, until)
-                    .map_err(|e| io::Error::other(e.to_string()))
-            });
+            relay_request(
+                reader,
+                writer,
+                &origins,
+                slot,
+                ACTIVE,
+                Mode::Browser,
+                |url, until| {
+                    let tls = custom_tls(include_bytes!(
+                        "../../../td-tls-provider/tests/fixtures/account-ca/ca.pem"
+                    ))
+                    .unwrap();
+                    transport::direct_tls(url, &resolver, tls, until)
+                        .map_err(|e| io::Error::other(e.to_string()))
+                },
+            );
         })
     }
 

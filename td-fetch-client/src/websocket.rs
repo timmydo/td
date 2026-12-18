@@ -1,4 +1,4 @@
-//! One same-origin, secure WebSocket via the fetch service. The service
+//! A same-origin browser or fixed Live WebSocket via the fetch service. The service
 //! owns DNS, public-address policy, TLS, HTTP upgrade and wire framing.
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -82,32 +82,63 @@ impl WebSocket {
         Self::handshake(UnixStream::connect(path)?, url, timeout, cancelled)
     }
 
+    /// One OpenRouter GPT-Live diagnostic. The service fixes the
+    /// destination and model. The credential never enters a URL.
+    pub fn openrouter_live(token: &str, timeout: Duration) -> io::Result<Self> {
+        if token.len() > 4096
+            || !token.starts_with("sk-or-")
+            || !token.bytes().all(|b| b.is_ascii_graphic())
+            || timeout.is_zero()
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let path = super::socket_path().ok_or(ErrorKind::NotFound)?;
+        Self::start(
+            UnixStream::connect(path)?,
+            b"td-live 1\nbearer ",
+            token.as_bytes(),
+            timeout,
+            || false,
+        )
+    }
+
     fn handshake(
-        mut socket: UnixStream,
+        socket: UnixStream,
         url: &str,
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Self> {
+        Self::start(
+            socket,
+            b"td-websocket 1\nurl ",
+            url.as_bytes(),
+            timeout,
+            cancelled,
+        )
+    }
+
+    fn start(
+        mut socket: UnixStream,
+        prefix: &[u8],
+        value: &[u8],
         timeout: Duration,
         cancelled: impl Fn() -> bool,
     ) -> io::Result<Self> {
         let until = Instant::now()
             .checked_add(timeout)
             .ok_or(ErrorKind::InvalidInput)?;
-        for part in [b"td-websocket 1\nurl ".as_slice(), url.as_bytes(), b"\n\n"] {
+        for part in [prefix, value, b"\n\n"] {
             send(&socket, part, until, &cancelled)?;
         }
         // Never consume the start of an immediately following frame.
-        let mut remaining = OK;
         let mut response = [0; OK.len()];
+        let mut remaining = response.as_mut_slice();
         while !remaining.is_empty() {
             socket.set_read_timeout(Some(polling(until, &cancelled)?))?;
-            let out = response
-                .get_mut(..remaining.len())
-                .ok_or(ErrorKind::InvalidData)?;
-            match socket.read(out) {
+            match socket.read(remaining) {
                 Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
                 Ok(n) => {
-                    remaining = remaining
-                        .strip_prefix(out.get(..n).ok_or(ErrorKind::InvalidData)?)
-                        .ok_or(ErrorKind::InvalidData)?
+                    remaining = remaining.get_mut(n..).ok_or(ErrorKind::InvalidData)?;
                 }
                 Err(e) if retry(&e) => continue,
                 Err(e) => return Err(e),
@@ -115,6 +146,12 @@ impl WebSocket {
         }
         if cancelled() {
             return Err(ErrorKind::ConnectionAborted.into());
+        }
+        if &response == b"td-fetch 1\nforbidden\n\n" {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if response != OK {
+            return Err(ErrorKind::InvalidData.into());
         }
         Ok(Self {
             socket: Some(socket),

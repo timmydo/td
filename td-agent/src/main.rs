@@ -23,6 +23,7 @@ const USAGE: &str = "usage: td-agent [--control-socket ABSOLUTE-PATH]\n\
 \x20      td-agent review-log FILE\n\
 \x20      td-agent review-logs [DIRECTORY] [--day YYYY-MM-DD]\n\
 \x20                           [--key-fingerprint SHA256] [--billed-cost USD]\n\
+\x20      td-agent live-check\n\
 \x20      td-agent calibrate FIXTURES\n\
 \x20      td-agent --help\n\
 \n\
@@ -70,6 +71,7 @@ td-agent review --commit REV reviews a local commit from the current\n\
 directory at high effort, prepares its own read-only checkout and scratch,\n\
 and writes the report to standard output. td-agent review --help says more.\n\
 \n\
+td-agent live-check tests GPT-Live on OpenRouter (billable, see --help).\n\
 td-agent calibrate puts the classifier fixtures in FIXTURES to both of\n\
 its stages, live, and counts their false allows and escalations;\n\
 td-agent calibrate --help says more.\n";
@@ -256,6 +258,10 @@ fn main() -> ExitCode {
         Some((first, rest)) if first == "review-logs" => td_agent::review_inventory::run(rest),
         Some((first, rest)) if first == "review-log" => td_agent::review_metrics::run(rest),
         Some((first, rest)) if first == "review" => td_agent::review::run(rest),
+        Some((first, rest)) if first == "live-check" => {
+            let admission = td_alloc::Alloc::UNLIMITED;
+            td_agent::live::run(&admission, rest)
+        }
         Some((first, rest)) if first == "calibrate" => td_agent::calibrate::run(rest),
         Some((first, [])) if first == "workspace-oracle" => {
             let admission = td_alloc::Alloc::UNLIMITED;

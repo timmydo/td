@@ -926,6 +926,21 @@ td-inflate for content decoding. So:
    or TLS handshake may hold its slot until its deadline after a client
    disconnects.
 
+   **OpenRouter Live.** The primary user's service on td and the
+   td-agent host launcher enable `--openrouter-live`. This admits
+   `td-live 1`, one `bearer TOKEN` line and a blank line. Any client
+   with access to that socket can supply its own credential. The service
+   has no key store. Accept only graphic ASCII starting with `sk-or-`
+   within 4096 bytes. The daemon supplies the entire destination,
+   `wss://openrouter.ai/api/alpha/realtime?model=openai/gpt-live-1.2`.
+   Use the browser relay's public address policy, TLS, frame protocol
+   and connection slots. Add one Authorization field to this upgrade
+   alone. Address policy or HTTP 401, 402 or 403 yields
+   `td-fetch 1` and `forbidden` followed by a blank line. Never return
+   provider error bodies or follow redirects. Limit the relay to 20
+   seconds from the start of the upgrade. This option grants no
+   browser WebSocket access. See td-agent/DESIGN.md for the diagnostic.
+
    A request may carry a `public` line, with no value, for a URL that
    neither the person nor the application chose: td-agent's `web_fetch`
    (`td-agent/DESIGN.md` §12), whose model picks it, and td-web's

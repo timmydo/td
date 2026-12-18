@@ -2613,7 +2613,7 @@ fn build_desktop_td_svc_conf() -> String {
          [fetchd]\n\
          type=daemon\n\
          cgroup=session\n\
-         exec=/bin/td-login exec-primary -- /bin/td-fetchd run --socket /run/user/{ui_uid}/td-fetch/socket\n\
+         exec=/bin/td-login exec-primary -- /bin/td-fetchd run --socket /run/user/{ui_uid}/td-fetch/socket --openrouter-live\n\
          after=seat,netup\n\
          requires=seat\n\
          ready=/bin/td-login exec-primary -- /bin/td-fetchd probe /run/user/{ui_uid}/td-fetch/socket\n\
@@ -9600,7 +9600,7 @@ mod tests {
                     "/bin/sh -c 'layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {CONTROL_SOCKET} layout) && /bin/echo \"$layout\" | /bin/grep -q \"{WINDOW_RECORD}{program} title=\"'"
                 )
             );
-            assert_eq!(unit_key("fetchd", "exec"), Some(format!("/bin/td-login exec-primary -- /bin/td-fetchd run --socket /run/user/{UI_UID}/td-fetch/socket")));
+            assert_eq!(unit_key("fetchd", "exec"), Some(format!("/bin/td-login exec-primary -- /bin/td-fetchd run --socket /run/user/{UI_UID}/td-fetch/socket --openrouter-live")));
             assert_eq!(unit_key(unit, "type").as_deref(), Some("daemon"), "{unit}");
             assert_eq!(
                 unit_key(unit, "restart").as_deref(),

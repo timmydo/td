@@ -124,6 +124,7 @@ struct LaunchOptions {
     /// Give the program no display but one the session named, not the default.
     display_only_if_named: bool,
     websockets: bool,
+    openrouter_live: bool,
     /// The fetch service's `--workers`, when not its default.
     workers: Option<&'static str>,
 }
@@ -150,6 +151,7 @@ pub fn run(args: &[String]) {
                     discover_mail_unix: false,
                     display_only_if_named: false,
                     websockets: false,
+                    openrouter_live: false,
                     workers: None,
                 },
             )),
@@ -172,6 +174,7 @@ pub fn run(args: &[String]) {
                     discover_mail_unix: false,
                     display_only_if_named: false,
                     websockets: false,
+                    openrouter_live: false,
                     workers: None,
                 },
             ))
@@ -211,6 +214,7 @@ pub fn run_named(name: &str, args: &[String]) {
                     display_only_if_named: display_only_if_named(name, args),
                     workers: fetch_workers(name),
                     websockets: name == "td-web",
+                    openrouter_live: name == "td-agent",
                     ..LaunchOptions::default()
                 },
             )
@@ -501,6 +505,9 @@ fn service_command(
         }
         if options.websockets {
             command.arg("--websockets");
+        }
+        if options.openrouter_live {
+            command.arg("--openrouter-live");
         }
         for path in unix_sockets {
             command.arg("--allow-unix").arg(path.as_path());
@@ -804,6 +811,7 @@ mod tests {
             let options = LaunchOptions {
                 workers: fetch_workers(name),
                 websockets: name == "td-web",
+                openrouter_live: name == "td-agent",
                 ..LaunchOptions::default()
             };
             service_command(applet, at, options, &[])
@@ -822,7 +830,10 @@ mod tests {
         let mut web = base.to_vec();
         web.extend(["--workers", "12", "--websockets"]);
         assert_eq!(args("td-web", FETCHD.applet), web);
-        for name in ["td-mail", "td-news", "td-agent"] {
+        let mut agent = base.to_vec();
+        agent.push("--openrouter-live");
+        assert_eq!(args("td-agent", FETCHD.applet), agent);
+        for name in ["td-mail", "td-news"] {
             assert_eq!(args(name, FETCHD.applet), base, "{name}");
         }
         assert_eq!(args("td-web", EGRESSD.applet), base);
