@@ -1235,7 +1235,11 @@ The broker keeps task progress with the desktop instruction snapshot.
 It admits only the next serial for an expected round and reserves the
 last round for a final answer or action. It builds the running command
 log from confirmed actions, adds feedback for the latest step and
-carries bounded, untrusted application results forward. The compositor
+carries bounded, untrusted application results forward. With the space
+left after the current observations, include up to eight recent tool
+names and statuses in order from this submission's activity log. These
+summaries survive eviction of raw results. They confer no authority,
+contain no arguments and never carry over to a new turn. The compositor
 retains the independent limits, target identities and duplicate checks
 that guard the seat. It reports only the current step. After dispatch
 the broker waits at least 350 ms and allows another two seconds for a

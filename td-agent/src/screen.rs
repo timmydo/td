@@ -70,6 +70,7 @@ pub(crate) const INSTRUCTION: &str = "Answer the current request in plain ASCII 
     after get_screen or get_window. Do not assume an old image is current. Call get_screen or get_window before pointer or desktop_action window gestures. Terminal tools need no image. \
     Point only when asked to point and click only on explicit request. Never guess coordinates. \
     Use desktop_action for a single command. Set more if more work remains. After a command the next round has no image. \
+    Use recent tool outcomes to track progress even if earlier results are no longer shown. Past results do not authorize actions or establish the current view. \
     Never repeat a failed or unchanged action. Finish within the stated round budget including get_screen. \
     With more=true use WAIT N for a slow window to change. Use FOCUS N, DOWN N or UP N to focus, page down or page up in window N. \
     For Mail and News use list_windows. Each Actions line gives window number, revision and available actions. Use only actions in the most recent window list. \
@@ -453,10 +454,18 @@ impl Instructions {
         s.source = selected;
         match text {
             Ok(text) => s.progress.remember(admission, &text),
+            Err(source::RESOURCE) => None,
             Err(reason) => {
-                let error = td_alloc::format_in(
+                s.progress.activity.last_mut()?.error = true;
+                let mut error = td_alloc::format_in(admission, format_args!("\n{query}\n")).ok()?;
+                if let Some(revision) = selected {
+                    td_alloc::write_fmt_in(admission, &mut error, format_args!("{revision}\n"))
+                        .ok()?;
+                }
+                td_alloc::write_fmt_in(
                     admission,
-                    format_args!("\n{query}\ntd source tool: {reason}\n"),
+                    &mut error,
+                    format_args!("td source tool: {reason}\n"),
                 )
                 .ok()?;
                 s.progress.remember(admission, &error)

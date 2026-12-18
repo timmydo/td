@@ -274,6 +274,34 @@ impl Progress {
         Some(())
     }
 
+    // Share the same broker-selected statuses as the conversation log.
+    // Live observations have first claim on the context budget.
+    fn recent(&self, admission: &td_alloc::Alloc, out: &mut String, room: usize) -> Option<()> {
+        const HEADER: &str = "\nRecent tools this turn (past results only)\n";
+        let mut available = room.saturating_sub(HEADER.len());
+        let mut start = self.activity.len();
+        for step in self.activity.iter().rev().take(8) {
+            // At most two digits, ". ", " - " and a newline.
+            let Some(rest) = available.checked_sub(step.name.len() + step.result.len() + 8) else {
+                break;
+            };
+            available = rest;
+            start -= 1;
+        }
+        if start < self.activity.len() {
+            td_alloc::push_str_in(admission, out, HEADER).ok()?;
+            for (i, step) in self.activity.iter().enumerate().skip(start) {
+                td_alloc::write_fmt_in(
+                    admission,
+                    out,
+                    format_args!("{}. {} - {}\n", i + 1, step.name, step.result),
+                )
+                .ok()?;
+            }
+        }
+        Some(())
+    }
+
     // Only the compositor's fixed header can mark a step as performed.
     // Window data, including anything resembling another header, is opaque.
     pub(super) fn context(
@@ -389,17 +417,20 @@ impl Progress {
         };
         let mut rendered = td_alloc::format_in(
             admission,
-            format_args!(
-                "{prefix}{title}\n{}{feedback}{empty}{}{}",
-                self.log, self.quotes, self.evidence
-            ),
+            format_args!("{prefix}{title}\n{}{feedback}{empty}", self.log),
         )
         .ok()?;
         if result != "summary" && self.skills.available() {
             self.skills.append_index(admission, &mut rendered, 0)?;
         }
-        let space = super::MAX_CONTEXT.checked_sub(rendered.len())?;
+        let space = super::MAX_CONTEXT
+            .checked_sub(rendered.len())?
+            .checked_sub(self.quotes.len())?
+            .checked_sub(self.evidence.len())?;
         let length = windows.floor_char_boundary(space.min(windows.len()));
+        self.recent(admission, &mut rendered, space - length)?;
+        td_alloc::push_str_in(admission, &mut rendered, &self.quotes).ok()?;
+        td_alloc::push_str_in(admission, &mut rendered, &self.evidence).ok()?;
         self.offers = super::native::Offers::read(if windows.starts_with("\nWorkspace ") {
             windows.get(..length)?
         } else {
@@ -593,6 +624,50 @@ mod tests {
         for bad in ["1/2\n", "1/1\nResult summary 0\n", "1/2\nResult ok 4\nxx"] {
             let mut wire = format!("Navigation choices\nRound {bad}");
             assert!(progress.context(&admission, 1, &mut wire).is_none());
+        }
+    }
+
+    #[test]
+    fn recent_tool_results_outlive_raw_evidence_but_never_displace_live_windows() {
+        let a = td_alloc::Alloc::UNLIMITED;
+        let mut p = Progress::default();
+        let mut run = |round: u64, name: &str, error, data: &str, windows: &str| {
+            p.sent(&a, "MORE CONTINUE").unwrap();
+            p.activity.push(super::super::log::Step {
+                name: name.to_owned(),
+                result: "",
+                error,
+            });
+            let mut wire = format!(
+                "Navigation choices\nRound {round}/96\nResult ok {}\n{data}{windows}",
+                data.len()
+            );
+            p.context(&a, round, &mut wire).unwrap();
+            wire
+        };
+        run(2, "desktop_file", true, "sensitive failure", "");
+        for n in 3..=5 {
+            run(n, "read_td_source", false, &"a".repeat(4096), "");
+        }
+        let current = "\nWorkspace 1\n1 td-term\n";
+        let view = run(6, "list_windows", false, "", current);
+        assert!(!view.contains("sensitive failure"));
+        assert!(view.contains("1. desktop_file - Tool failed."));
+        assert!(view.contains("5. list_windows"));
+        assert!(view.ends_with(current));
+        for n in 7..=10 {
+            run(n, "skill", false, "", "");
+        }
+        let next = run(11, "list_apps", false, "", current);
+        assert!(!next.contains("desktop_file"));
+        assert!(next.contains("10. list_apps"));
+        for (round, size, fits) in [(12, 12100, true), (13, 12200, false)] {
+            let big = format!("{current}{}", "x".repeat(size));
+            let full = run(round, "list_windows", false, "", &big);
+            assert!(full.ends_with(&big));
+            assert!(full.len() <= super::super::MAX_CONTEXT);
+            assert_eq!(full.contains("Recent tools"), fits);
+            assert!(!full.contains("10. list_apps"));
         }
     }
 

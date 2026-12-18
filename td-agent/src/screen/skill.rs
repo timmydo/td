@@ -37,9 +37,10 @@ impl Catalog {
         admission: &td_alloc::Alloc,
         out: &mut String,
         offset: usize,
-    ) -> Option<()> {
+    ) -> Option<bool> {
         if self.index.is_empty() {
-            return td_alloc::push_str_in(admission, out, "No installed skills available.\n").ok();
+            td_alloc::push_str_in(admission, out, "No installed skills available.\n").ok()?;
+            return Some(offset == 0);
         }
         td_alloc::write_fmt_in(
             admission,
@@ -67,14 +68,15 @@ fn append_page(
     text: &str,
     offset: usize,
     next: &str,
-) -> Option<()> {
+) -> Option<bool> {
     let Some(rest) = text.get(offset..).filter(|s| !s.is_empty() || offset == 0) else {
-        return td_alloc::push_str_in(
+        td_alloc::push_str_in(
             admission,
             out,
             "Invalid skill offset. Use the suggested offset.\n",
         )
-        .ok();
+        .ok()?;
+        return Some(false);
     };
     let end = rest.floor_char_boundary(PAGE.min(rest.len()));
     td_alloc::push_str_in(admission, out, rest.get(..end)?).ok()?;
@@ -87,7 +89,7 @@ fn append_page(
         )
         .ok()?;
     }
-    Some(())
+    Some(true)
 }
 
 pub(super) struct Query<'a> {
@@ -141,13 +143,15 @@ impl super::Instructions {
                 .filter(|s| s.last == serial && s.waiting.is_some())?
                 .progress;
             let Some(name) = query.name else {
-                progress
+                let valid = progress
                     .skills
                     .append_index(admission, &mut result, query.offset)?;
+                progress.activity.last_mut()?.error = !valid;
                 progress.skills.requested = true;
                 return progress.remember(admission, &result);
             };
             if !progress.skills.listed.iter().any(|s| s.name == name) {
+                progress.activity.last_mut()?.error = true;
                 td_alloc::write_fmt_in(
                     admission,
                     &mut result,
@@ -171,7 +175,7 @@ impl super::Instructions {
         } else {
             td_alloc::push_str_in(admission, &mut result, " (body, omit file)\n").ok()?;
         }
-        match skills::read_in(admission, dir, name, query.file) {
+        let valid = match skills::read_in(admission, dir, name, query.file) {
             Ok(text) => append_page(
                 admission,
                 &mut result,
@@ -180,17 +184,21 @@ impl super::Instructions {
                 "skill with the same arguments",
             )?,
             Err(why) if why.is_empty() => return None,
-            Err(_) => td_alloc::push_str_in(
-                admission,
-                &mut result,
-                "Unavailable skill or file. Check the listed names.\n",
-            )
-            .ok()?,
-        }
+            Err(_) => {
+                td_alloc::push_str_in(
+                    admission,
+                    &mut result,
+                    "Unavailable skill or file. Check the listed names.\n",
+                )
+                .ok()?;
+                false
+            }
+        };
         let mut current = self.current.lock().ok()?;
         let s = current
             .as_mut()
             .filter(|s| s.last == serial && s.waiting.is_some())?;
+        s.progress.activity.last_mut()?.error = !valid;
         s.progress.remember(admission, &result)
     }
 }
@@ -262,6 +270,7 @@ mod tests {
                 "MORE CONTINUE"
             );
             let next = step(n + 1, n + 1);
+            assert!(next.contains("skill - Tool failed."));
             assert!(next.contains("Unavailable skill") && !next.contains("never expose"));
         }
         std::fs::remove_file(skill.join("SKILL.md")).unwrap();
@@ -333,7 +342,7 @@ mod tests {
         append_page(&a, &mut out, &text, PAGE - 1, "skill").unwrap();
         assert_eq!(out, "界end\n");
         out.clear();
-        append_page(&a, &mut out, &text, PAGE, "skill").unwrap();
+        assert!(!append_page(&a, &mut out, &text, PAGE, "skill").unwrap());
         assert!(out.contains("Invalid skill offset"));
     }
 }

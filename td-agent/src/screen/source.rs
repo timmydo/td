@@ -8,7 +8,7 @@ use std::time::Duration;
 
 const REPOSITORY: &str = "/var/lib/td-admin/repository.git";
 const UNAVAILABLE: &str = "td source unavailable on this machine. No readable local commit. Do not claim to have checked the source.";
-const RESOURCE: &str = "Could not allocate td source result.";
+pub(super) const RESOURCE: &str = "Could not allocate td source result.";
 const MAX_RESULT: usize = 4000;
 
 #[derive(Clone, Copy)]
@@ -434,16 +434,7 @@ impl Repository<'_> {
                 .and_then(boot_commit);
             *selected = self.select(boot);
         }
-        let revision = selected.ok_or(UNAVAILABLE)?;
-        match self.lookup(admission, revision, query) {
-            Err(RESOURCE) => Err(RESOURCE),
-            Err(reason) => td_alloc::format_in(
-                admission,
-                format_args!("\n{query}\n{revision}\ntd source tool: {reason}\n"),
-            )
-            .map_err(|_| RESOURCE),
-            result => result,
-        }
+        self.lookup(admission, selected.ok_or(UNAVAILABLE)?, query)
     }
 }
 
@@ -807,6 +798,7 @@ mod tests {
             "MORE CONTINUE"
         );
         let last = step(7, 3);
+        assert!(last.contains("2. read_td_source - Tool failed."));
         assert!(
             last.contains(r#"read_td_source "absent" from line 4"#)
                 && last.contains("Source path unavailable")
