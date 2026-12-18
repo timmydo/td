@@ -1,6 +1,32 @@
 //! Shared by td-net and the td-infra host CLI at the two ends of the pipe.
 pub const MAX_TOKEN: usize = 8192;
 
+// Operator helper exit code, HTTP status (if applicable), fixed diagnostic.
+// Failed helpers never supply usable stdout or free-form error text.
+pub const OPERATOR_FAILURES: &[(i32, Option<u16>, &str)] = &[
+    (30, None, "refused provider request"),
+    (31, None, "request unconfirmed, inspect state before retry"),
+    (32, None, "HTTP 403 (API disabled)"),
+    (33, None, "HTTP 403 (insufficient OAuth scope)"),
+    (34, None, "HTTP 403 (IAM permission denied)"),
+    (35, Some(200), "HTTP 200 (unverified reply)"),
+    (36, Some(201), "HTTP 201 (unverified reply)"),
+    (37, Some(204), "HTTP 204 (unverified reply)"),
+    (40, Some(400), "HTTP 400"),
+    (41, Some(401), "HTTP 401"),
+    (43, Some(403), "HTTP 403"),
+    (44, Some(404), "HTTP 404 (absence unconfirmed)"),
+    (45, Some(405), "HTTP 405"),
+    (48, Some(408), "HTTP 408"),
+    (49, Some(409), "HTTP 409"),
+    (52, Some(412), "HTTP 412"),
+    (69, Some(429), "HTTP 429"),
+    (70, Some(500), "HTTP 500"),
+    (72, Some(502), "HTTP 502"),
+    (73, Some(503), "HTTP 503"),
+    (74, Some(504), "HTTP 504"),
+];
+
 pub fn token_syntax(token: &str) -> bool {
     let unpadded = token.trim_end_matches('=');
     !unpadded.is_empty()

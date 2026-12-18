@@ -61,6 +61,51 @@ pub(super) struct Api<'a> {
 
 const BAD: &str = "unexpected Google response";
 pub(super) const IO: &str = "operator exchange failed, inspect cloud state before retry";
+
+// Never print a URL, a provider message or a child stream.
+fn operation(url: &str) -> &'static str {
+    if url.starts_with("https://serviceusage.googleapis.com/") {
+        return match url
+            .split_once('?')
+            .map_or(url, |(path, _)| path)
+            .rsplit('/')
+            .next()
+        {
+            Some("iam.googleapis.com") => "Service Usage (IAM)",
+            Some("iamcredentials.googleapis.com") => "Service Usage (IAM Credentials)",
+            Some("storage.googleapis.com") => "Service Usage (Storage)",
+            Some("compute.googleapis.com") => "Service Usage (Compute)",
+            _ => "Service Usage",
+        };
+    }
+    let policy = url.contains("IamPolicy");
+    if url.starts_with("https://cloudresourcemanager.googleapis.com/") {
+        if policy {
+            "project policy"
+        } else {
+            "project metadata"
+        }
+    } else if let Some(path) = url.strip_prefix("https://iam.googleapis.com/v1/projects/") {
+        if policy {
+            "service account policy"
+        } else if path.split('/').nth(1) == Some("roles") {
+            "custom role"
+        } else {
+            "service account"
+        }
+    } else if let Some(path) = url.strip_prefix("https://storage.googleapis.com/storage/v1/b/") {
+        match path.split(['/', '?']).nth(1) {
+            Some("iam") => "bucket policy",
+            Some("o") => "staging objects",
+            _ => "staging bucket",
+        }
+    } else if url.starts_with("https://storage.googleapis.com/storage/v1/b?") {
+        "staging bucket"
+    } else {
+        "Compute resource"
+    }
+}
+
 impl Api<'_> {
     pub fn pause(&self) {
         if self.credentials.is_some() {
@@ -84,7 +129,10 @@ impl Api<'_> {
                 ],
                 &mut self.reply.bytes,
             )
-            .map_err(|_| IO)?;
+            .map_err(|reason| {
+                eprintln!("td-infra: {method} {} failed ({reason})", operation(url));
+                IO
+            })?;
             parse(
                 self.reply.bytes.get_mut(..used).ok_or(IO)?,
                 &mut self.reply.tokens,
@@ -129,5 +177,24 @@ impl Api<'_> {
     pub fn require(&mut self, method: &str, url: &str, body: Option<&str>) -> Result<Value<'_>> {
         self.send(method, url, body)?
             .ok_or("expected Google resource missing")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::operation;
+
+    #[test]
+    fn distinguish_collection_names_from_resource_names() {
+        assert_eq!(operation("https://iam.googleapis.com/v1/projects/roles-demo/serviceAccounts/roles-test@roles-demo.iam.gserviceaccount.com"), "service account");
+        assert_eq!(
+            operation("https://iam.googleapis.com/v1/projects/roles-demo/roles"),
+            "custom role"
+        );
+        assert_eq!(
+            operation("https://storage.googleapis.com/storage/v1/b/iam"),
+            "staging bucket"
+        );
+        assert_eq!(operation("https://storage.googleapis.com/storage/v1/b/iam/iam?optionsRequestedPolicyVersion=3"), "bucket policy");
     }
 }

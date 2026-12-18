@@ -538,6 +538,18 @@ impl<'a> Call<'a> {
                 0,
             )
         };
+        if matches!(self.credential, Credential::Operator) {
+            let status = response.status;
+            if status == 403 {
+                return Err(operator::forbidden(response));
+            }
+            return reply(self.route, self.method, response, token, size, out).map_err(|why| {
+                syntax::OPERATOR_FAILURES
+                    .iter()
+                    .find(|(_, http, _)| *http == Some(status))
+                    .map_or(why, |&(_, _, label)| label)
+            });
+        }
         reply(self.route, self.method, response, token, size, out)
     }
 }
@@ -601,6 +613,14 @@ pub(super) fn run(args: &[String]) {
     if let Err(why) = result {
         // Neither a transport diagnostic nor a provider error is public.
         eprintln!("td-net infra: {why}");
+        if matches!(args, [provider, _, _] if provider == "operator") {
+            if let Some(&(code, _, _)) = syntax::OPERATOR_FAILURES
+                .iter()
+                .find(|&&(_, _, label)| label == why)
+            {
+                std::process::exit(code);
+            }
+        }
         std::process::exit(1);
     }
 }

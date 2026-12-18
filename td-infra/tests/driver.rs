@@ -20,10 +20,13 @@ fn helper(args: &[String]) -> ExitCode {
                 days,
                 "https://cloudresourcemanager.googleapis.com/v1/projects/td-example"
             );
-            assert_eq!(
-                std::io::read_to_string(std::io::stdin()).unwrap(),
-                "user-token\n"
-            );
+            let input = std::io::read_to_string(std::io::stdin()).unwrap();
+            if input == "denied-token\n" {
+                eprintln!("provider-private");
+                println!(r#"{{"status":200,"body":{{"projectId":"provider-private"}}}}"#);
+                return ExitCode::from(43);
+            }
+            assert_eq!(input, "user-token\n");
             println!(r#"{{"status":200,"body":{{"projectId":"other-project"}}}}"#);
             return ExitCode::SUCCESS;
         }

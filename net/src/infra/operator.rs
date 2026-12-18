@@ -5,6 +5,42 @@ use super::{
 };
 use std::io::Read;
 
+pub(super) fn forbidden(response: super::Response) -> &'static str {
+    const DENIED: &str = "HTTP 403";
+    if !response.delimited()
+        || response
+            .header_values("content-encoding")
+            .any(|s| !s.eq_ignore_ascii_case(b"identity"))
+    {
+        return DENIED;
+    }
+    let mut bytes = [0; 16385];
+    let mut scratch = [0; 16384];
+    let Ok((body, _)) = bounded(response.into_body(), &mut bytes, DENIED)
+        .and_then(|raw| super::object(raw, &mut scratch, DENIED))
+    else {
+        return DENIED;
+    };
+    let Some(details) = body
+        .get("error")
+        .and_then(|v| v.get("details"))
+        .and_then(Json::as_arr)
+    else {
+        return DENIED;
+    };
+    for detail in details {
+        match detail.get("reason").and_then(Json::as_str) {
+            Some("SERVICE_DISABLED") => return "HTTP 403 (API disabled)",
+            Some("ACCESS_TOKEN_SCOPE_INSUFFICIENT") => {
+                return "HTTP 403 (insufficient OAuth scope)"
+            }
+            Some("IAM_PERMISSION_DENIED") => return "HTTP 403 (IAM permission denied)",
+            _ => (),
+        }
+    }
+    DENIED
+}
+
 const MAX_BODY: usize = 49152;
 pub(super) const STORAGE: usize = MAX_TOKEN + 1 + MAX_BODY + 2;
 const SERVICES: &[&str] = &[
@@ -226,7 +262,7 @@ pub(super) fn read<'a>(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::super::{tests::with_provider, Call, Credential, UNCONFIRMED};
+    use super::super::{tests::with_provider, Call, Credential};
     use super::*;
 
     const PROJECT: &str = "https://cloudresourcemanager.googleapis.com/v1/projects/git-forge-1";
@@ -450,6 +486,22 @@ mod tests {
     }
 
     #[test]
+    fn operator_failures_expose_only_fixed_categories() {
+        let disabled =
+            r#"{"error":{"message":"private","details":[{"reason":"SERVICE_DISABLED"}]}}"#;
+        assert_eq!(
+            wire("GET", PROJECT, "", 403, disabled),
+            Err("HTTP 403 (API disabled)")
+        );
+        assert_eq!(wire("GET", PROJECT, "", 403, "private"), Err("HTTP 403"));
+        assert_eq!(wire("POST", POLICY, "", 400, "private"), Err("HTTP 400"));
+        assert_eq!(
+            wire("GET", PROJECT, "", 200, "private"),
+            Err("HTTP 200 (unverified reply)")
+        );
+    }
+
+    #[test]
     fn absence_requires_service_specific_evidence() {
         let iam = r#"{"error":{"code":404,"status":"NOT_FOUND"}}"#;
         let gcs = r#"{"error":{"code":404,"errors":[{"reason":"notFound"}]}}"#;
@@ -458,7 +510,7 @@ mod tests {
                 wire("GET", endpoint, "", 404, body).unwrap(),
                 "{\"status\":404,\"body\":{}}\n"
             );
-            assert_eq!(wire("GET", endpoint, "", 403, body), Err(UNCONFIRMED));
+            assert_eq!(wire("GET", endpoint, "", 403, body), Err("HTTP 403"));
         }
         for (method, url, body) in [
             ("GET", ACCOUNT, gcs),
@@ -472,7 +524,10 @@ mod tests {
             ("POST", POLICY, iam),
             ("DELETE", SERVER, gcs),
         ] {
-            assert_eq!(wire(method, url, "", 404, body), Err(UNCONFIRMED));
+            assert_eq!(
+                wire(method, url, "", 404, body),
+                Err("HTTP 404 (absence unconfirmed)")
+            );
         }
     }
 

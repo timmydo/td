@@ -95,6 +95,7 @@ fn nonce(buf: &mut [u8; 44]) -> Result<&str> {
 }
 
 pub(crate) fn call(helper: &str, args: &[&str], parts: &[&[u8]], out: &mut [u8]) -> Result<usize> {
+    const FAILED: &str = "helper exchange failed";
     let (reader, mut writer) = UnixStream::pair().map_err(|_| FAILED)?;
     writer.set_nonblocking(true).map_err(|_| FAILED)?;
     for part in parts {
@@ -104,7 +105,20 @@ pub(crate) fn call(helper: &str, args: &[&str], parts: &[&[u8]], out: &mut [u8])
     let mut command = Command::new(helper);
     command.env_clear().arg("infra").args(args);
     let input = Stdio::from(OwnedFd::from(reader));
-    admin::exchange_with_input(command, input, Duration::from_secs(100), out).map_err(|_| FAILED)
+    let (status, size) = admin::exchange_with_input(command, input, Duration::from_secs(100), out)
+        .map_err(|_| FAILED)?;
+    if status.success() {
+        return Ok(size);
+    }
+    if let ["operator", _, _] = args {
+        if let Some(&(_, _, label)) = syntax::OPERATOR_FAILURES
+            .iter()
+            .find(|&&(code, _, _)| Some(code) == status.code())
+        {
+            return Err(label);
+        }
+    }
+    Err(FAILED)
 }
 
 fn invoke(helper: &str, action: &str, body: &str, out: &mut [u8]) -> Result<usize> {

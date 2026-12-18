@@ -19,6 +19,10 @@ pub fn helper(op: &str) -> ExitCode {
                 eprintln!("provider-private");
                 return ExitCode::FAILURE;
             }
+            if field("code") == "denied" {
+                println!(r#"{{"access_token":"denied-token"}}"#);
+                return ExitCode::SUCCESS;
+            }
             assert_eq!(field("code"), "sample/token");
             println!(r#"{{"access_token":"user-token"}}"#);
         }
@@ -62,6 +66,7 @@ pub fn exercise(cli: impl Fn() -> Command, dir: &Path, token: &Path, archive: &P
         ("sample%2Ftoken", false),
         ("broken", false),
         ("sample%2Ftoken", true),
+        ("denied", true),
     ] {
         let mut cmd = selected();
         if bootstrap {
@@ -112,7 +117,13 @@ pub fn exercise(cli: impl Fn() -> Command, dir: &Path, token: &Path, archive: &P
         reader.read_to_string(&mut log).unwrap();
         let output = child.wait_with_output().unwrap();
         let ok = code != "broken" && !bootstrap;
-        if bootstrap {
+        if code == "denied" {
+            assert!(
+                log.contains("GET project metadata") && log.contains("HTTP 403"),
+                "{log}"
+            );
+            assert!(!log.contains("cloudresourcemanager.googleapis.com"));
+        } else if bootstrap {
             assert!(log.contains("wrong or inactive project"), "{log}");
         }
         assert_eq!(output.status.success(), ok, "{log}");
@@ -120,6 +131,7 @@ pub fn exercise(cli: impl Fn() -> Command, dir: &Path, token: &Path, archive: &P
         assert_eq!(stdout.contains(r#""login":true"#), ok);
         for secret in [
             "provider-private",
+            "denied-token",
             "test-secret",
             "sample/token",
             "user-token",

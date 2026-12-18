@@ -2,7 +2,7 @@
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 pub(super) const USAGE: &str = "\
@@ -186,7 +186,7 @@ fn capture(
     child: &mut Child,
     limit: Duration,
     buf: &mut [u8],
-) -> io::Result<usize> {
+) -> io::Result<(ExitStatus, usize)> {
     let start = Instant::now();
     let mut size = 0;
     loop {
@@ -213,23 +213,23 @@ fn wait_for_exit(
     start: Instant,
     limit: Duration,
     size: usize,
-) -> io::Result<usize> {
+) -> io::Result<(ExitStatus, usize)> {
     // EOF alone cannot acknowledge a request. Require the SSH exit status too.
     loop {
         if let Some(status) = child.try_wait()? {
             remaining(start, limit)?;
-            return if status.success() {
-                Ok(size)
-            } else {
-                Err(io::ErrorKind::ConnectionAborted.into())
-            };
+            return Ok((status, size));
         }
         std::thread::sleep(remaining(start, limit)?.min(Duration::from_millis(10)));
     }
 }
 
 pub(super) fn exchange(cmd: Command, limit: Duration, buf: &mut [u8]) -> io::Result<usize> {
-    exchange_with_input(cmd, Stdio::null(), limit, buf)
+    let (status, size) = exchange_with_input(cmd, Stdio::null(), limit, buf)?;
+    status
+        .success()
+        .then_some(size)
+        .ok_or(io::ErrorKind::ConnectionAborted.into())
 }
 
 pub(super) fn exchange_with_input(
@@ -237,7 +237,7 @@ pub(super) fn exchange_with_input(
     input: Stdio,
     limit: Duration,
     buf: &mut [u8],
-) -> io::Result<usize> {
+) -> io::Result<(ExitStatus, usize)> {
     let (reader, writer) = UnixStream::pair()?;
     let mut child = cmd
         .stdin(input)

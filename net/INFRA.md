@@ -157,3 +157,10 @@ list must contain one `notFound` reason. Compute named reads and
 Storage bucket and archive reads use the Compute missing-resource
 rule above. A confirmed absence returns `{"status":404,"body":{}}`.
 A failed write can have taken effect. Verify state before any retry.
+
+On an operator failure the helper uses a nonzero exit code from
+[`OPERATOR_FAILURES`](src/infra/syntax.rs), or 1 for a generic failure.
+This communicates common HTTP statuses and a few fixed Google 403
+categories to td-infra. A rejected 404 cannot establish absence.
+No failure code authorizes using stdout or retrying a request. Keep
+provider messages and helper streams private.

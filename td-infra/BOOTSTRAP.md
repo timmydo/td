@@ -91,6 +91,12 @@ administrator. Check ownership before reusing any existing name.
 Changes can take time to propagate and are not transactional. Stop on
 error, inspect pending operations and policies, then repeat with the
 same inputs. Only accept the final verified receipt and zero exit.
+An operator exchange failure reports the method, resource category
+and, when available, a fixed HTTP diagnostic on stderr. For a failed
+project read check that the first sign-in used the administrator and
+that Cloud Resource Manager is enabled. For a Service Usage failure
+check that API and the administrator's service permissions. Share only
+the diagnostic line. Earlier output includes a private sign-in URL.
 A successful bootstrap does not create a VM, upload an image, confirm
 quotas or prove effective permissions. Continue with the
 [qualification runbook](QUALIFY.md).
