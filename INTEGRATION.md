@@ -323,6 +323,30 @@ TD_TEST_TRUSTED_ROOT=private-kvm TD_RUN_CAPPED_MIB=12288 \
     --manifest-path td-forge/Cargo.toml --test client -- --ignored qualify_td
 ```
 
+For a cold build, also prepare a dedicated, idle
+[source snapshot](td-forge/OPERATOR.md#run-td-ready-on-connected-builders)
+for the tested revision. Use absolute paths for both inputs.
+The guests have no network access and the source files must already
+include the pinned Rust, Debian build root and zlib archives.
+
+```sh
+TD_TEST_TRUSTED_ROOT=private-kvm TD_RUN_CAPPED_MIB=12288 \
+    TD_FORGE_QUALIFY=build TD_FORGE_SSH_BIN=/bin TD_FORGE_KVM="$kit" \
+    TD_FORGE_SOURCES="$sources" cargo test --release --offline --locked \
+    --manifest-path td-forge/Cargo.toml --test client -- --ignored qualify_td --nocapture
+```
+
+This submission adds Rust tests to the updater, the builder server
+recipe and the system profile. They check variant parsing, the builder's
+seat assignment tool and its KVM boot grant. The ordinary diff selects
+the workspace and updater Cargo preflights, static recipe tests,
+evaluator, scoped recipe checks and store gates. Require fresh target
+passes for `td-update` and `td-portal-test` in the full report along
+with the release evaluator check. Allow the monitor's two hours plus
+five minutes for the full check and five minutes for its separate
+record check. The submission exercises the system definition. Building
+and booting the entire changed system remains a separate exercise.
+
 Run `native-boot-forge` separately for the appliance and whole-disk
 recovery path. Neither exercise needs production credentials or
 network access to a publisher.

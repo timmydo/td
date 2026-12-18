@@ -1,0 +1,32 @@
+td-update/src/main.rs
+
+#[test]
+fn guest_updater_distinguishes_builder_from_forge() {
+    let text = "ID=td\nVARIANT_ID=builder-server-x86-64\n";
+    let variant = profile_from_os_release(text).ok();
+    assert_eq!(variant, Some("builder-server-x86-64"));
+    let mixed = "VARIANT_ID=builder-server-x86-64\nVARIANT_ID=forge-server-x86-64\n";
+    assert!(profile_from_os_release(mixed).is_err());
+}
+---
+recipes/src/recipes/builder-server-x86-64.rs
+
+#[test]
+fn guest_builder_recipe_includes_seat_assignment() {
+    let profile = recipe();
+    assert_eq!(profile.name, "builder-server-x86-64");
+    let inputs = profile.native_inputs.unwrap_or_default();
+    assert!(inputs.iter().any(|name| name == "td-seatd"));
+    assert!(!inputs.iter().any(|name| name == "td-compositor"));
+}
+---
+recipes/src/recipes/system-x86-64.rs
+
+#[test]
+fn guest_server_boot_grants_kvm_only_on_builder() {
+    let grant = "assign-kvm 1000";
+    assert!(build_inittab(&BUILDER).contains(grant));
+    for server in [&SERVER, &FORGE] {
+        assert!(!build_inittab(server).contains(grant));
+    }
+}

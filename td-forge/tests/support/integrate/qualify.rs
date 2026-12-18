@@ -71,18 +71,22 @@ fn endpoint(f: &Fixture) -> ssh::Loopback {
     )
 }
 
-fn submit(f: &Fixture, host: &ssh::Loopback) -> String {
-    let remote = |args: &[&str]| {
-        let reply = git_command(f.scratch.path(), f.db.run())
-            .args(args)
-            .env("GIT_SSH_COMMAND", host.command("agent").join(" "))
-            .env("GIT_SSH_VARIANT", "simple")
-            .output()
+fn build_changes(f: &Fixture) {
+    // These paths describe the sample submission, not crate dependencies.
+    for entry in include_str!("qualify-build.txt")
+        .trim_end()
+        .split("\n---\n")
+    {
+        let (path, test) = entry.split_once('\n').unwrap();
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(f.scratch.join("checkout").join(path))
             .unwrap();
-        assert!(reply.status.success(), "{reply:?} {}", host.log());
-    };
-    remote(&["clone", URL, "checkout"]);
-    f.git(&["-C", "checkout", "switch", "-c", "work/topic"]);
+        writeln!(file, "{test}").unwrap();
+    }
+}
+
+fn bootstrap(f: &Fixture) {
     let mut file = fs::OpenOptions::new()
         .append(true)
         .open(f.scratch.join("checkout/tests/start.sh"))
@@ -105,7 +109,28 @@ test -s "$work/gates"
 echo "native guest builder provisioned"
 "#).unwrap();
     }
-    f.git(&["-C","checkout","commit","-m","Qualification fixture\n\nReviewed-by: agy/gemini-4-neon-high\nReview-effort: high\nChecks: synthetic review record","--","tests/start.sh"]);
+}
+
+fn submit(f: &Fixture, host: &ssh::Loopback, build: bool) -> String {
+    let remote = |args: &[&str]| {
+        let reply = git_command(f.scratch.path(), f.db.run())
+            .args(args)
+            .env("GIT_SSH_COMMAND", host.command("agent").join(" "))
+            .env("GIT_SSH_VARIANT", "simple")
+            .output()
+            .unwrap();
+        assert!(reply.status.success(), "{reply:?} {}", host.log());
+    };
+    remote(&["clone", URL, "checkout"]);
+    f.git(&["-C", "checkout", "switch", "-c", "work/topic"]);
+    if build {
+        build_changes(f);
+    } else {
+        bootstrap(f);
+    }
+    let message = "Qualification fixture\n\nReviewed-by: agy/gemini-4-neon-high\n\
+                   Review-effort: high\nChecks: synthetic review record";
+    f.git(&["-C", "checkout", "commit", "-am", message]);
     let tip = f.git(&["-C", "checkout", "rev-parse", "HEAD"]);
     remote(&["-C", "checkout", "push", "origin", "HEAD"]);
     assert_eq!(f.run(&["inbox", "repo"]), format!("4 {TOPIC} {tip}\n"));
@@ -165,18 +190,36 @@ fn enroll(f: &Fixture, host: &ssh::Loopback, name: &str, paths: &[String; 6]) ->
     schedule::Service(worker(f, name, "serve").spawn().unwrap())
 }
 
-fn check(f: &Fixture, host: &ssh::Loopback, base: &str) -> (Plan, [(String, String); 2]) {
-    let (_scratch, paths) = inputs(f);
+fn check_report(f: &Fixture, job: &str) -> Vec<u8> {
+    let out = f.command(&["check-report", "repo", job]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+fn check(
+    f: &Fixture,
+    host: &ssh::Loopback,
+    base: &str,
+    build: bool,
+) -> (Plan, [(String, String); 2]) {
+    let (_scratch, mut paths) = inputs(f);
+    if build {
+        paths[2] = std::env::var("TD_FORGE_SOURCES").unwrap();
+    }
     // Start the lower priority machine first. It also wins a tie by name.
-    let laptop = enroll(f, host, "laptop", &paths);
-    let desktop = enroll(f, host, "workstation", &paths);
+    let mut laptop = enroll(f, host, "laptop", &paths);
+    let mut desktop = enroll(f, host, "workstation", &paths);
     wait_for(|| f.run(&["builder-status", "repo"]) == "laptop 1 0\nworkstation 1 0\n");
 
     // Stall the mirror refresh after dispatch so disable reliably drains
     // a live assignment and leaves the next stage for the laptop.
     let lock = File::open(f.scratch.join("workstation/main.git")).unwrap();
     lock.lock().unwrap();
-    let pin = submit(f, host);
+    let pin = submit(f, host, build);
     let marker = f.scratch.join("workstation/.td-forge-worker/slot-1");
     wait_for(|| fs::metadata(&marker).is_ok_and(|m| m.len() == 64));
     let assigned = fs::read_to_string(marker).unwrap();
@@ -198,9 +241,12 @@ fn check(f: &Fixture, host: &ssh::Loopback, base: &str) -> (Plan, [(String, Stri
     );
     drop(lock);
     let plan = schedule::latest(f, &pin);
-    let report = |name: &str, context: &str, needle: &str| {
+    let report = |name: &str, context: &str, needle: &str, service: &mut schedule::Service| {
         let mut receipt = None;
-        wait_for_secs(300, || {
+        let long = build && context == plan.context;
+        let started = std::time::Instant::now();
+        wait_for_secs(if long { 2 * 3600 + 300 } else { 300 }, || {
+            let exited = service.0.try_wait().unwrap();
             let log = f.run(&["job-log", "repo", TOPIC, &pin, context]);
             let fields = log.split_whitespace().collect::<Vec<_>>();
             let [attempt, job, ticket, stage, state, evidence] = fields.as_slice() else {
@@ -217,18 +263,37 @@ fn check(f: &Fixture, host: &ssh::Loopback, base: &str) -> (Plan, [(String, Stri
                 }
             );
             if *state == "running" {
+                assert!(exited.is_none(), "{name} exited before reporting {job}");
+                if long {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
                 return false;
             }
-            let report = f.run(&["check-report", "repo", job]);
+            let bytes = check_report(f, job);
+            // The bounded tail can start inside a UTF-8 sequence.
+            let report = String::from_utf8_lossy(&bytes);
+            eprintln!("{name} {stage} {state} after {:?}", started.elapsed());
             assert!(
                 *state == "pass" && report.contains(needle),
                 "{log}\n{report}"
             );
             assert_eq!(
-                report.as_bytes(),
+                bytes,
                 fs::read(f.scratch.join(name).join("reports").join(evidence)).unwrap()
             );
-            if context == plan.context {
+            if long {
+                // The early Cargo output exceeds the retained tail.
+                for check in ["td-update", "td-portal-test"] {
+                    let pass = format!("================ recipe-check {check}#1: PASS (");
+                    assert!(
+                        report.lines().any(|line| line
+                            .strip_prefix(&pass)
+                            .is_some_and(|span| span.starts_with(|c: char| c.is_ascii_digit()))),
+                        "missing fresh {check} verdict\n{report}"
+                    );
+                }
+                assert!(report.contains("PASS: recipe-rs"), "{report}");
+            } else if context == plan.context {
                 assert!(report.contains("PASS: publish bootstraps"), "{report}");
                 if std::env::var_os("TD_FORGE_KVM").is_some() {
                     assert!(
@@ -242,14 +307,14 @@ fn check(f: &Fixture, host: &ssh::Loopback, base: &str) -> (Plan, [(String, Stri
         });
         receipt.unwrap()
     };
-    let full = report("workstation", &plan.context, "READY:");
+    let full = report("workstation", &plan.context, "READY:", &mut desktop);
     assert_eq!(full.0, assigned);
     expect_off(desktop);
-    let record = report("laptop", &plan.ticket, "RECORD OK:");
+    let record = report("laptop", &plan.ticket, "RECORD OK:", &mut laptop);
     assert_eq!(f.run(&["job-builder", "repo", &record.0]), "laptop 1 2\n");
     assert_eq!(
         fs::read(f.scratch.join("laptop/reports").join(&full.1)).unwrap(),
-        f.run(&["check-report", "repo", &full.0]).as_bytes()
+        check_report(f, &full.0)
     );
     assert!(worker(f, "laptop", "disable").status().unwrap().success());
     expect_off(laptop);
@@ -278,15 +343,23 @@ fn check(f: &Fixture, host: &ssh::Loopback, base: &str) -> (Plan, [(String, Stri
 }
 
 #[test]
-#[ignore = "set TD_FORGE_QUALIFY=1 and TD_FORGE_SSH_BIN on a td checkout"]
+#[ignore = "set TD_FORGE_QUALIFY=1 or build and TD_FORGE_SSH_BIN on a td checkout"]
 fn qualify_td() {
-    if std::env::var_os("TD_FORGE_QUALIFY").as_deref() != Some(std::ffi::OsStr::new("1")) {
-        return;
-    }
+    let build = match std::env::var("TD_FORGE_QUALIFY").as_deref() {
+        Ok("1") => false,
+        Ok("build") => {
+            for input in ["TD_FORGE_KVM", "TD_FORGE_SOURCES"] {
+                let path = std::path::PathBuf::from(std::env::var_os(input).unwrap_or_default());
+                assert!(path.is_absolute() && path.is_dir(), "invalid {input}");
+            }
+            true
+        }
+        _ => return,
+    };
     let mut f = Fixture::new("sha1");
     let base = seed(&f);
     let host = endpoint(&f);
-    let (plan, receipts) = check(&f, &host, &base);
+    let (plan, receipts) = check(&f, &host, &base, build);
     let publish = |f: &Fixture, name: &str, operation: &[&str], ok: bool| {
         let result = f
             .command(operation)
@@ -319,12 +392,8 @@ fn qualify_td() {
     assert_eq!(f.git(&["-C", "primary.git", "rev-parse", MAIN]), plan.tip);
     f.db.restore(f.scratch.path());
     for (job, digest) in receipts {
-        let bytes = f.command(&["check-report", "repo", &job]).output().unwrap();
-        assert!(bytes.status.success());
-        assert_eq!(
-            Id::Sha256(Sha256::digest(&bytes.stdout)).to_string(),
-            digest
-        );
+        let bytes = check_report(&f, &job);
+        assert_eq!(Id::Sha256(Sha256::digest(&bytes)).to_string(), digest);
     }
     mirror::bare(&f, "backup.git", "sha1");
     for name in ["primary", "backup"] {
