@@ -21,6 +21,7 @@ pub(super) struct Config {
     scratch: OsString,
     cache: Option<OsString>,
     kvm: Option<OsString>,
+    guest_slot: Option<u8>,
     reports: File,
     suite: [u8; 32],
 }
@@ -130,7 +131,7 @@ impl Config {
     pub(super) fn parse(
         suite: &std::ffi::OsStr,
         mut args: impl Iterator<Item = OsString>,
-        managed: bool,
+        mode: managed::Mode,
     ) -> Result<Self, Failure> {
         let (
             Some(builder),
@@ -184,7 +185,7 @@ impl Config {
             }
         }
         directory(Path::new(&scratch))?;
-        if managed {
+        if !matches!(mode, managed::Mode::Manual) {
             td_fs::check_private_dir(Path::new(&reports))?;
         }
         sandbox::vendor_present(Path::new(&sources))?;
@@ -209,6 +210,10 @@ impl Config {
             tools,
             scratch: scratch.into_os_string(),
             cache,
+            guest_slot: match mode {
+                managed::Mode::Slot(n) if kvm.is_some() => Some(n),
+                _ => None,
+            },
             kvm,
             reports: directory(Path::new(&reports))?,
             suite,
@@ -319,7 +324,7 @@ fn execute(
             reports::retain(admission, &config.reports, data)?;
         }
     }
-    let scratch = td_fs::TempDir::new_in(Path::new(&config.scratch), "forge-ready")?;
+    let scratch = managed::guests::scratch(Path::new(&config.scratch), config.guest_slot, job.id)?;
     let bundle = receive(job, scratch.path(), input, size)?;
     if config.sync {
         config.sync_base(job.against)?;
@@ -331,6 +336,9 @@ fn execute(
         record::encode(admission, job, builder, bundle, &run)?
     };
     scratch.cleanup()?;
+    if let Some(slot) = config.guest_slot {
+        managed::guests::retire(slot, Path::new(&config.scratch))?;
+    }
     let report_fields = Record::parse(&report)?;
     if report_fields.request.line != job.line
         || report_fields.builder != builder
@@ -351,7 +359,7 @@ pub(crate) fn runner(
     args: impl Iterator<Item = OsString>,
     out: impl Write,
 ) -> Result<(), Failure> {
-    let config = Config::parse(suite, args, false)?;
+    let config = Config::parse(suite, args, managed::Mode::Manual)?;
     let mut input = io::stdin().lock();
     let mut buf = [0; pull::HEADER];
     for n in 0..buf.len() {

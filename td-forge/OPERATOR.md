@@ -720,6 +720,16 @@ while disabled, using the complete ID or the displayed `unknown`.
 Acknowledgment clears only that local marker. It leaves forge verdicts
 and reports intact. Re-enable explicitly after all slots are clear.
 
+An enabled worker restarting after a managed KVM interruption cleans up
+the job's private disks and staging tree once the last local helper
+exits. The slot stays blocked. Acknowledgment also attempts cleanup
+and refuses while a helper holds the directory. Fence the previous
+worker process group before retrying. If cleanup still fails, check the
+saved scratch mount, permissions and the `guest-N` note in the private
+worker directory. Keep the profile and all scratch paths stable until
+recovery finishes. For standalone and host sandbox jobs, remove abandoned
+scratch manually only after fencing the entire process group.
+
 ### Local worker diagnostics
 
 Open **Settings → Optional services** on a desktop builder or run

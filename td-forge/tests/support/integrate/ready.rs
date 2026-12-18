@@ -1061,21 +1061,32 @@ fn expect_off(mut service: schedule::Service) {
 }
 
 fn enable(f: &Fixture, paths: &[String; 6], slots: &str) -> std::process::Output {
+    enable_guest(f, paths, slots, None)
+}
+
+fn enable_guest(
+    f: &Fixture,
+    paths: &[String; 6],
+    slots: &str,
+    kit: Option<&std::ffi::OsStr>,
+) -> std::process::Output {
     let repo = f.scratch.join("repo");
-    managed(f, "enable")
-        .args([slots, SUITE])
-        .args(paths)
-        .args([
-            "--connect",
-            SERVER,
-            "serve-ready",
-            repo.to_str().unwrap(),
-            "laptop",
-            "Scheduler <s@example.test>",
-            SUITE,
-        ])
-        .output()
-        .unwrap()
+    let mut cmd = managed(f, "enable");
+    cmd.args([slots, SUITE]).args(paths);
+    if let Some(kit) = kit {
+        cmd.arg("--kvm").arg(kit);
+    }
+    cmd.args([
+        "--connect",
+        SERVER,
+        "serve-ready",
+        repo.to_str().unwrap(),
+        "laptop",
+        "Scheduler <s@example.test>",
+        SUITE,
+    ])
+    .output()
+    .unwrap()
 }
 
 #[test]
@@ -1255,6 +1266,10 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
 }
 
 fn enrolled() -> (Fixture, TempDir) {
+    enroll_guest(None)
+}
+
+fn enroll_guest(kit: Option<&std::ffi::OsStr>) -> (Fixture, TempDir) {
     use std::os::unix::fs::PermissionsExt;
     let (f, _) = start("sha1", "candidate");
     let (guard, mut paths) = inputs(&f);
@@ -1277,9 +1292,73 @@ fn enrolled() -> (Fixture, TempDir) {
         .unwrap()
         .to_owned();
     f.run(&["set-builder", "repo", "laptop", "0", "10", "1"]);
-    assert!(enable(&f, &paths, "1").status.success());
+    let result = enable_guest(&f, &paths, "1", kit);
+    assert!(result.status.success(), "{result:?}");
 
     (f, guard)
+}
+
+#[test]
+#[ignore = "requires TD_FORGE_KVM, host Git and a private KVM test root"]
+fn managed_guest_crash_reclaims_only_after_fencing() {
+    let Some(kit) = std::env::var_os("TD_FORGE_KVM") else {
+        return;
+    };
+    for survivor in [false, true] {
+        let (f, guard) = enroll_guest(Some(&kit));
+        let state = f.scratch.join(".td-forge-worker");
+        let lock = File::open(f.scratch.join("trusted")).unwrap();
+        lock.lock().unwrap();
+        let worker = schedule::Service(managed(&f, "serve").spawn().unwrap());
+        wait_for(|| health(&f).starts_with("idle "));
+        let tip = docs(&f, true);
+        let root = guard.join("jobs".repeat(32));
+        let attempt = || {
+            fs::read_dir(&root)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.join("d/candidate.bundle").exists())
+        };
+        wait_for(|| attempt().is_some());
+        let path = attempt().unwrap();
+        let job = fs::read_to_string(state.join("slot-1")).unwrap();
+        assert_eq!(job.len(), 64);
+        let keep = root.join("unrelated");
+        fs::write(&keep, "keep").unwrap();
+        let lease = survivor.then(|| {
+            let file = File::open(&path).unwrap();
+            file.lock_shared().unwrap();
+            file
+        });
+        drop(worker);
+        drop(lock);
+        let restarted = schedule::Service(managed(&f, "serve").spawn().unwrap());
+        wait_for(|| health(&f).contains(" interrupted "));
+        assert_eq!(fs::read_to_string(state.join("slot-1")).unwrap(), job);
+        if !survivor {
+            wait_for_secs(10, || !path.exists());
+        }
+        assert!(managed(&f, "disable").status().unwrap().success());
+        expect_off(restarted);
+        let ack = || {
+            managed(&f, "acknowledge")
+                .args(["1", &job])
+                .output()
+                .unwrap()
+                .status
+        };
+        if survivor {
+            assert!(path.is_dir());
+            assert!(!ack().success());
+            assert_eq!(fs::read_to_string(state.join("slot-1")).unwrap(), job);
+            drop(lease);
+        }
+        assert!(ack().success());
+        assert!(!path.exists());
+        assert_eq!(fs::read(&keep).unwrap(), b"keep");
+        let plan = schedule::latest(&f, &format!("3:{tip}"));
+        assert!(plan.status(&f).starts_with("running "));
+    }
 }
 
 #[test]

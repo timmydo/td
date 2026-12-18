@@ -370,8 +370,7 @@ pub(crate) fn worker(
     }
     let spec = args.by_ref().take_while(|a| a != "--connect");
     let runner = if ready {
-        let mut config =
-            ready::Config::parse(suite_name, spec, !matches!(control, managed::Mode::Manual))?;
+        let mut config = ready::Config::parse(suite_name, spec, control)?;
         if daemon {
             config.enable_sync()?;
             if !matches!(control, managed::Mode::Manual) {

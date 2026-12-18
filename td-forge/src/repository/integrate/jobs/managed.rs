@@ -1,5 +1,6 @@
 //! Optional per-user supervisor for the existing outbound ready protocol.
 use super::*;
+pub(super) mod guests;
 pub(super) mod health;
 mod setup;
 use health::Event;
@@ -200,9 +201,18 @@ fn supervise() -> Result<(), Failure> {
             thread::Builder::new().spawn_scoped(scope, move || {
                 let mode = Mode::Slot(slot);
                 let result = match pending(slot) {
-                    Ok(None) => work(profile, mode),
-                    Ok(Some(_)) => {
+                    Ok(None) => guests::vacant(slot)
+                        .map_err(Failure::from)
+                        .and_then(|_| work(profile, mode)),
+                    Ok(Some(id)) => {
                         mode.event(Event::Blocked("interrupted"));
+                        if let Err(e) = guests::reclaim(slot, &id, true) {
+                            let _ = writeln!(
+                                io::stderr().lock(),
+                                "td-forge: slot {slot} guest cleanup failed ({})",
+                                e.kind()
+                            );
+                        }
                         return;
                     }
                     Err(e) => Err(e.into()),
@@ -527,6 +537,7 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
                     return Err(io::Error::other("worker assignments changed").into());
                 }
             }
+            guests::reclaim(slot, arg(&job)?.as_bytes(), false)?;
             remove(marker(slot, &mut [0; 32])?)?;
             Ok(())
         }

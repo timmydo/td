@@ -1240,6 +1240,31 @@ whole set. Settings always supplies it. Remove only that slot's marker
 and sync the directory. Preserve other slots, saved enrollment and
 reports. No command here changes a forge job or requests activation.
 
+### Recover interrupted guests
+
+For managed KVM slots, persist a private `guest-N` note after the
+assignment marker and before receiving the bundle. Bind the exact
+scratch basename, containing the job ID, and device and inode for
+the attempt and saved profile's private scratch root. Keep both
+the profile and scratch path stable, on local filesystems with advisory
+locking. An interruption before the note can leave an empty directory.
+During normal completion remove the attempt and note before reporting.
+
+While holding the enrollment lock on restart, a blocked slot can
+reclaim its recorded attempt without a forge connection. Every trusted
+host child using the directory keeps a shared lock on it through
+standard input until exit. No guest sees that descriptor. Require
+an exclusive lock before recovery. Retry a busy lock while enabled.
+Recheck the root and attempt identities under that lock. Sync the
+scratch parent before retiring the note, including after normal exit.
+A disabled worker's acknowledgment tries once before removing the
+assignment. A changed identity, malformed note or cleanup error
+requires local investigation. Keep other slots running independently.
+Never search for candidates by age or PID, clear an interruption as a
+side effect of recovery, replay work or infer a verdict. Standalone
+runners and host sandbox interruptions still require manual fencing
+and cleanup.
+
 ### Local worker diagnostics
 
 `worker summary` reports the enrollment state, configured capacity and

@@ -42,7 +42,7 @@ pub use unix_connect::{
 };
 
 mod temp_dir;
-pub use temp_dir::TempDir;
+pub use temp_dir::{remove as remove_owned_tree, TempDir};
 
 #[cfg(test)]
 mod sparse_tests {

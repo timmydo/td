@@ -63,38 +63,49 @@ pub(super) fn check_storage(scratch: &Path, inputs: [&Path; 4]) -> io::Result<()
 }
 
 fn success(cmd: &mut Command, what: &'static str) -> io::Result<()> {
-    if !cmd
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .status()?
-        .success()
-    {
+    run(cmd.stdin(Stdio::null()), what)
+}
+
+// Trusted host tools reserve stdin for the lease, including after exec.
+fn lease(dir: &Path) -> io::Result<File> {
+    let guard = directory(dir.parent().ok_or_else(invalid)?)?;
+    guard.lock_shared()?;
+    Ok(guard)
+}
+
+fn host(cmd: &mut Command, what: &'static str, dir: &Path) -> io::Result<()> {
+    run(cmd.stdin(lease(dir)?), what)
+}
+
+fn run(cmd: &mut Command, what: &'static str) -> io::Result<()> {
+    if !cmd.env_clear().stdout(Stdio::null()).status()?.success() {
         return Err(io::Error::other(what));
     }
     Ok(())
 }
 
-fn copy(source: &Path, root: &Path, name: &str) -> io::Result<()> {
+fn copy(dir: &Path, source: &Path, root: &Path, name: &str) -> io::Result<()> {
     let mut dest = [0; 4096];
     input_dir(source)?;
-    success(
+    host(
         Command::new("/bin/cp")
             .args(["-R", "-P", "--reflink=auto", "--"])
             .arg(source)
             .arg(child_path(root, name, &mut dest)?),
         "staging guest inputs",
+        dir,
     )
 }
 
-fn format_disk(root: &Path, disk: &Path, len: u64) -> io::Result<()> {
+fn format_disk(dir: &Path, root: &Path, disk: &Path, len: u64) -> io::Result<()> {
     File::create_new(disk)?.set_len(len)?;
-    success(
+    host(
         Command::new("/bin/mkfs.btrfs")
             .args(["-q", "-r"])
             .arg(root)
             .arg(disk),
         "formatting private ready disk",
+        dir,
     )
 }
 
@@ -148,12 +159,12 @@ fn build(config: &Config, dir: &Path, kit: &Path, dest: &Path) -> Result<(), Fai
     }
     File::create_new(child_path(root, "etc/os-release", &mut buf)?)?.write_all(b"ID=td\n")?;
     for name in ["bin", "lib", "td/store"] {
-        copy(child_path(kit, name, &mut buf)?, root, name)?;
+        copy(dir, child_path(kit, name, &mut buf)?, root, name)?;
     }
     std::os::unix::fs::symlink("/lib", child_path(root, "lib64", &mut buf)?)?;
     let inputs = config.inputs();
-    copy(inputs.tools, root, "toolchain")?;
-    copy(inputs.sources, root, "sources")?;
+    copy(dir, inputs.tools, root, "toolchain")?;
+    copy(dir, inputs.sources, root, "sources")?;
     fs::copy(
         std::env::current_exe()?,
         child_path(root, "tools/td-forge", &mut buf)?,
@@ -166,7 +177,7 @@ fn build(config: &Config, dir: &Path, kit: &Path, dest: &Path) -> Result<(), Fai
     let stage = child_path(dir, "image", &mut package)?;
     td_fs::private_dir(stage)?;
     let disk = child_path(stage, "system.raw", &mut buf)?;
-    format_disk(root, disk, SYSTEM)?;
+    format_disk(dir, root, disk, SYSTEM)?;
     let file = File::open(disk)?;
     file.set_permissions(fs::Permissions::from_mode(0o400))?;
     file.sync_all()?;
@@ -230,12 +241,13 @@ fn prepare(config: &Config, dir: &Path, kit: &Path) -> Result<bool, Failure> {
     verify(image)?;
     let mut target = [0; 4096];
     let clone = child_path(dir, "system.raw", &mut target)?;
-    success(
+    host(
         Command::new("/bin/cp")
             .args(["--reflink=always", "--"])
             .arg(child_path(image, "system.raw", &mut [0; 4096])?)
             .arg(clone),
         "cloning guest image (requires reflink)",
+        dir,
     )?;
     fs::set_permissions(clone, fs::Permissions::from_mode(0o600))?;
     Ok(hit)
@@ -245,14 +257,14 @@ fn stage(config: &Config, job: &Request<'_>, dir: &Path, disk: &Path) -> Result<
     let mut buf = [0; 4096];
     let root = child_path(dir, "job", &mut buf)?;
     fs::create_dir(root)?;
-    copy(config.inputs().objects, root, "objects")?;
+    copy(dir, config.inputs().objects, root, "objects")?;
     fs::rename(
         child_path(dir, "candidate.bundle", &mut [0; 4096])?,
         child_path(root, "candidate.bundle", &mut [0; 4096])?,
     )?;
     File::create_new(child_path(root, "request", &mut [0; 4096])?)?
         .write_all(job.line.as_bytes())?;
-    format_disk(root, disk, INPUT)?;
+    format_disk(dir, root, disk, INPUT)?;
     // The final region lies beyond the formatted filesystem.
     File::options()
         .write(true)
@@ -331,7 +343,7 @@ pub(super) fn check(
             "8192",
         ])
         .args(["--disk-rw", "system.raw", "--install-target", "job.raw"])
-        .stdin(Stdio::null())
+        .stdin(lease(dir)?)
         .stdout(Stdio::null())
         .spawn()?;
     wait(&mut vm, TIMEOUT)?;
@@ -453,6 +465,27 @@ pub(crate) fn guest() -> Result<ExitCode, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_surviving_child_holds_its_lease_until_timeout_reaps_it() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("guest-timeout")?;
+        let guard = directory(dir.path().parent().ok_or_else(invalid)?)?;
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(lease(dir.path())?)
+            .spawn()?;
+        let blocked = guard.try_lock();
+        let result = wait(&mut child, Duration::ZERO);
+        assert!(matches!(blocked, Err(fs::TryLockError::WouldBlock)));
+        assert!(result.is_err_and(|e| e.to_string().contains("deadline exceeded")));
+        assert!(child.try_wait()?.is_some_and(|s| !s.success()));
+        // A concurrent fork can briefly retain the lock until exec.
+        guard.lock()?;
+        drop(guard);
+        let mut crash = Command::new("false").stdin(lease(dir.path())?).spawn()?;
+        assert!(wait(&mut crash, Duration::from_secs(10)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn staging_and_enrollment_require_real_input_directories() -> io::Result<()> {

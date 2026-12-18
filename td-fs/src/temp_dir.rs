@@ -91,7 +91,10 @@ impl AsRef<std::ffi::OsStr> for TempDir {
     }
 }
 
-fn remove(path: &Path) -> io::Result<()> {
+/// Reclaim an abandoned, exclusively owned tree, restoring access on
+/// directories as needed. The caller must verify ownership and fence
+/// writers and mount changes throughout removal.
+pub fn remove(path: &Path) -> io::Result<()> {
     let mut pending = vec![(path.to_path_buf(), false)];
     while let Some((path, visited)) = pending.pop() {
         if visited {
