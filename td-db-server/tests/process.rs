@@ -1662,8 +1662,8 @@ fn the_stats_space_lines_add_up_under_uploads_and_commits() {
             let v = vec![6u8; 10];
             for n in 0..6u32 {
                 let data: Vec<u8> = (0..256u32 << 10).map(|i| (i ^ n) as u8).collect();
-                c.blob_begin(data.len() as u64, &digest(&data), 60_000)
-                    .unwrap();
+                // The parallel writer may hold space until a checkpoint.
+                begin_upload_retrying(&mut c, &data).unwrap();
                 // Slowly, so that `Stats` finds it in progress.
                 for part in data.chunks(64 << 10) {
                     c.blob_data(part).unwrap();
@@ -5522,25 +5522,26 @@ fn distinct(len: u64, n: u32) -> Vec<u8> {
         .collect()
 }
 
-/// `blob_begin` of `data`, sent again while it is `Busy`: the upload's
-/// end, or the refusal that is not `Busy`.
-fn upload_retrying(c: &mut Client<'_, Sock>, data: &[u8]) -> Result<[u8; 32], Error> {
+fn begin_upload_retrying(c: &mut Client<'_, Sock>, data: &[u8]) -> Result<(), Error> {
+    let hash = digest(data);
     let start = Instant::now();
     loop {
-        match c.blob_begin(data.len() as u64, &digest(data), 60_000) {
+        match c.blob_begin(data.len() as u64, &hash, 60_000) {
             Err(Error::Refused(Refusal::Busy)) => {
                 assert!(start.elapsed() < Duration::from_secs(30), "{}", c.message());
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(e) => return Err(e),
-            Ok(_) => {
-                for part in data.chunks(64 << 10) {
-                    c.blob_data(part)?;
-                }
-                return c.blob_end();
-            }
+            result => return result,
         }
     }
+}
+
+fn upload_retrying(c: &mut Client<'_, Sock>, data: &[u8]) -> Result<[u8; 32], Error> {
+    begin_upload_retrying(c, data)?;
+    for part in data.chunks(64 << 10) {
+        c.blob_data(part)?;
+    }
+    c.blob_end()
 }
 
 /// Link blob `id` as row `row`.
