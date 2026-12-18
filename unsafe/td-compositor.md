@@ -354,8 +354,14 @@ Failed cleanup can leave a resource until the card's last close.
 For a new private snapshot only, issue DRM_IOCTL_PRIME_HANDLE_TO_FD
 (0xc00c642d, drm.h) once with three u32 words, the new handle,
 DRM_CLOEXEC | DRM_RDWR and an invalid fd. Adopt the returned fd exactly
-once via ReceivedFd. The confined worker receives only an exclusive
-spare. Never export a framebuffer, staging, or the card itself.
+once via ReceivedFd. The confined worker writes only an exclusive
+spare. For repair it may also receive a duplicate of the completed
+front of the same surface as its source. The duplicate retains the
+export's file mode. The worker binds this source read-only on the
+GPU, never maps it on the CPU, and retires both imports before the
+client copy. The job owns the duplicate and a second reference to the
+slot reservation independently of surface teardown. Never export a
+framebuffer, staging, or the card itself.
 
 Five further amdgpu requests use `compute_ioctl` on this card only.
 It checks the encoded operand size against the initialized u64 array

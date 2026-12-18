@@ -714,6 +714,23 @@ impl Surface {
         }
     }
 
+    /// Previous writes a spare lacks, unless the new crop covers them all.
+    pub(crate) fn snapshot_repair(
+        &self,
+        version: Option<u64>,
+        written: DamageRect,
+    ) -> Option<DamageRect> {
+        let repair = version
+            .and_then(|v| self.changes_since(v))
+            .unwrap_or(DamageRect {
+                x0: 0,
+                y0: 0,
+                x1: self.width() as i64,
+                y1: self.height() as i64,
+            });
+        (!repair.is_empty() && !written.contains(&repair)).then_some(repair)
+    }
+
     /// Publish a completed image. The old front becomes the next spare.
     pub(crate) fn install_snapshot(
         &mut self,
@@ -723,18 +740,8 @@ impl Surface {
         let [rect] = region.rects() else {
             return Err("expected one GPU crop");
         };
-        let bounds = DamageRect {
-            x0: 0,
-            y0: 0,
-            x1: self.width() as i64,
-            y1: self.height() as i64,
-        };
-        let repair = image
-            .version
-            .and_then(|v| self.changes_since(v))
-            .unwrap_or(bounds);
         let mut restored = 0;
-        if !rect.contains(&repair) && !repair.is_empty() {
+        if let Some(repair) = self.snapshot_repair(image.version, *rect) {
             let old = self.linear_bytes().ok_or("missing previous GPU snapshot")?;
             restored = repair_outside(old, image.pixels_mut(), self.width(), repair, *rect)
                 .ok_or("GPU repair outside snapshot")?;

@@ -13,7 +13,9 @@
 //! asked for, bounded by `COPY_BOUND`, and killed, reaped and spawned again
 //! after a copy it did not finish.
 
-use crate::buffer::{DamageRegion, DmabufBuffer, LeaseToken, SHM_BYTES_PER_PIXEL};
+use crate::buffer::{
+    DamageRect, DamageRegion, DmabufBuffer, LeaseToken, Surface, SHM_BYTES_PER_PIXEL,
+};
 use crate::copy_wire::{CopyRect, Refusal, Request, MAX_RECTS, REPLY_GPU, REPLY_OK, REQUEST_BYTES};
 use crate::runtime::Runtime;
 use crate::scene::SurfaceKey;
@@ -123,10 +125,61 @@ pub(crate) struct CopyJob {
     pub(crate) buffer: Arc<DmabufBuffer>,
     pub(crate) lease: Option<Arc<LeaseToken>>,
     pub(crate) destination: Arc<File>,
-    pub(crate) target: Option<crate::drm::Snapshot>,
+    pub(crate) target: Option<DirectTarget>,
     pub(crate) region: DamageRegion,
     pub(crate) whole: bool,
     pub(crate) gpu_allowed: bool,
+}
+
+pub(crate) struct DirectTarget {
+    image: crate::drm::Snapshot,
+    repair: Option<Repair>,
+}
+
+struct Repair {
+    source: crate::drm::SnapshotReader,
+    version: u64,
+    rect: CopyRect,
+}
+
+fn copy_rect(rect: DamageRect) -> Option<CopyRect> {
+    Some(CopyRect {
+        x0: rect.x0.try_into().ok()?,
+        y0: rect.y0.try_into().ok()?,
+        x1: rect.x1.try_into().ok()?,
+        y1: rect.y1.try_into().ok()?,
+    })
+}
+
+impl DirectTarget {
+    pub(crate) fn prepare(
+        image: crate::drm::Snapshot,
+        surface: &Surface,
+        region: &DamageRegion,
+    ) -> Self {
+        let plan = || {
+            let [crop] = region.rects() else { return None };
+            let rect = surface.snapshot_repair(image.version, *crop)?;
+            let front = surface.gpu_snapshot()?;
+            Some(Repair {
+                source: front.reader()?,
+                version: front.version?,
+                rect: copy_rect(rect)?,
+            })
+        };
+        let repair = plan();
+        Self { image, repair }
+    }
+
+    /// Only a successful direct reply certifies both writes.
+    pub(crate) fn completed(mut self) -> (crate::drm::Snapshot, bool) {
+        if let Some(repair) = self.repair {
+            self.image.version = Some(repair.version);
+            (self.image, true)
+        } else {
+            (self.image, false)
+        }
+    }
 }
 
 impl CopyJob {
@@ -136,19 +189,13 @@ impl CopyJob {
     pub(crate) fn request(&self) -> Result<Request, CopyFailure> {
         let (_, offset, stride) = self.buffer.linear_plane().ok_or(CopyFailure::Request)?;
         let word = |value: usize| u32::try_from(value).map_err(|_| CopyFailure::Request);
-        let coordinate = |value: i64| u32::try_from(value).map_err(|_| CopyFailure::Request);
         if self.region.rects().len() > MAX_RECTS {
             return Err(CopyFailure::Request);
         }
         let mut rects = [CopyRect::default(); MAX_RECTS];
         let mut count = 0u32;
         for (slot, rect) in rects.iter_mut().zip(self.region.rects()) {
-            *slot = CopyRect {
-                x0: coordinate(rect.x0)?,
-                y0: coordinate(rect.y0)?,
-                x1: coordinate(rect.x1)?,
-                y1: coordinate(rect.y1)?,
-            };
+            *slot = copy_rect(*rect).ok_or(CopyFailure::Request)?;
             count = count.saturating_add(1);
         }
         Ok(Request {
@@ -168,7 +215,7 @@ impl CopyJob {
 pub(crate) enum CopyPath {
     /// Damaged rows at their positions in a packed full image.
     Cpu,
-    /// One tightly packed damage rectangle starting at byte zero.
+    /// A packed crop at zero, or a completed direct target including repairs.
     Gpu,
 }
 
@@ -468,6 +515,7 @@ impl<L: Launcher> ProcessCopier<L> {
     fn request(
         &mut self,
         job: &CopyJob,
+        plane: &impl AsRawFd,
         request: &Request,
         deadline: Instant,
     ) -> Result<CopyPath, CopyFailure> {
@@ -482,14 +530,17 @@ impl<L: Launcher> ProcessCopier<L> {
             self.helper = Some((process, ours));
         }
         let (_, socket) = self.helper.as_ref().ok_or(CopyFailure::Ended)?;
-        let (plane, _, _) = job.buffer.linear_plane().ok_or(CopyFailure::Request)?;
         let record = request.encode();
         // Two sends, each with one descriptor, in the request's order: the
         // helper fills one record across reads and takes descriptors in
         // the order they arrive.
         let (head, tail) = record.split_at(REQUEST_BYTES / 2);
         let destination = if request.direct {
-            &job.target.as_ref().ok_or(CopyFailure::Request)?.export
+            &job.target
+                .as_ref()
+                .ok_or(CopyFailure::Request)?
+                .image
+                .export
         } else {
             &*job.destination
         };
@@ -562,6 +613,32 @@ fn describe(reply: u8) -> &'static str {
 }
 
 impl<L: Launcher> ProcessCopier<L> {
+    fn repair(
+        &mut self,
+        job: &CopyJob,
+        request: &mut Request,
+        deadline: Instant,
+    ) -> Result<(), CopyFailure> {
+        if !request.direct {
+            return Ok(());
+        }
+        let Some(repair) = job.target.as_ref().and_then(|t| t.repair.as_ref()) else {
+            return Ok(());
+        };
+        // Refresh the spare before overwriting the overlap with fresh pixels.
+        let mut previous = *request;
+        previous.offset = 0;
+        previous.stride = request.width.checked_mul(4).ok_or(CopyFailure::Request)?;
+        *previous.rects.first_mut().ok_or(CopyFailure::Request)? = repair.rect;
+        self.request(job, &repair.source.export, &previous, deadline)?;
+        // Only the private source was read. Check the producer again.
+        if !self.eligible(job, request) {
+            request.gpu = false;
+            request.direct = false;
+        }
+        Ok(())
+    }
+
     fn eligible(&self, job: &CopyJob, request: &Request) -> bool {
         job.gpu_allowed
             && self.render.is_some()
@@ -606,7 +683,10 @@ impl<L: Launcher> Copier for ProcessCopier<L> {
         }
         request.gpu = eligible && self.gpu.is_some();
         request.direct = request.gpu && job.target.is_some();
-        let mut copied = self.request(job, &request, deadline);
+        let (plane, _, _) = job.buffer.linear_plane().ok_or(CopyFailure::Request)?;
+        let mut copied = self
+            .repair(job, &mut request, deadline)
+            .and_then(|()| self.request(job, plane, &request, deadline));
         if copied.is_err() && self.gpu.is_some() {
             // Reap before handing the same destination to a CPU helper.
             self.end();
@@ -615,7 +695,7 @@ impl<L: Launcher> Copier for ProcessCopier<L> {
             if request.gpu && copied != Err(CopyFailure::Unretired) {
                 request.gpu = false;
                 request.direct = false;
-                copied = self.request(job, &request, deadline);
+                copied = self.request(job, plane, &request, deadline);
             }
         }
         if copied.is_err() {
@@ -640,6 +720,20 @@ mod tests {
     use crate::buffer::{DamageRect, DmabufBuffer};
     use std::io::Write;
     use std::os::unix::fs::FileExt;
+
+    impl DirectTarget {
+        pub(crate) fn simulate_repair(&mut self, width: usize) -> Option<CopyRect> {
+            let repair = self.repair.as_ref()?;
+            let r = repair.rect;
+            for y in r.y0..r.y1 {
+                let at = (y as usize * width + r.x0 as usize) * 4;
+                let len = (r.x1 - r.x0) as usize * 4;
+                let row = &mut self.image.pixels_mut()[at..at + len];
+                repair.source.export.read_exact_at(row, at as u64).unwrap();
+            }
+            Some(r)
+        }
+    }
 
     /// The host tests' copier: the dmabuf's plane is a regular file, read
     /// by position and written into the destination by position, as the
@@ -760,6 +854,7 @@ mod tests {
         /// Answers each request with this byte after this long.
         Answer(u8, Duration),
         Render(u8),
+        Repair([Option<u8>; 2]),
     }
 
     /// A launcher the test owns, counting what it starts; `refuse` fails
@@ -799,6 +894,54 @@ mod tests {
             Ok(std::thread::spawn(move || {
                 let mut record = [0u8; REQUEST_BYTES];
                 match peer {
+                    Peer::Repair(replies) if render.is_some() => {
+                        let receive = |bytes: &mut [u8]| {
+                            let mut message = sys::recv_with_fds(&socket, bytes).unwrap();
+                            assert_eq!(message.count, bytes.len());
+                            assert_eq!(message.fds.len(), 1);
+                            sys::take_received(message.fds.pop().unwrap()).unwrap()
+                        };
+                        for (i, reply) in replies.into_iter().enumerate() {
+                            let (head, tail) = record.split_at_mut(REQUEST_BYTES / 2);
+                            let source = receive(head);
+                            let target = receive(tail);
+                            let r = Request::decode(&record).unwrap();
+                            assert!(r.gpu && r.direct);
+                            let mut marker = [0];
+                            if i == 0 {
+                                assert_eq!((r.offset, r.stride), (0, 6400));
+                                assert_eq!(
+                                    r.rects(),
+                                    [CopyRect {
+                                        x0: 0,
+                                        y0: 0,
+                                        x1: 1600,
+                                        y1: 900
+                                    }]
+                                );
+                                source.read_exact_at(&mut marker, 0).unwrap();
+                                assert_eq!(marker, [45]);
+                                target.write_all_at(&[67], 0).unwrap();
+                            } else {
+                                assert_eq!(r.rects().first().unwrap().x0, 17);
+                                assert_eq!(source.read_at(&mut marker, 0).unwrap(), 0);
+                                target.read_exact_at(&mut marker, 0).unwrap();
+                                assert_eq!(marker, [67]);
+                            }
+                            let Some(reply) = reply else { break };
+                            (&socket).write_all(&[reply]).unwrap();
+                            if reply != REPLY_GPU {
+                                break;
+                            }
+                        }
+                    }
+                    Peer::Repair(_) => {
+                        socket.read_exact(&mut record).unwrap();
+                        let r = Request::decode(&record).unwrap();
+                        assert!(!r.gpu && !r.direct);
+                        assert_eq!(r.rects().first().unwrap().x0, 17);
+                        socket.write_all(&[REPLY_OK]).unwrap();
+                    }
                     Peer::Render(result) => {
                         while socket.read_exact(&mut record).is_ok() {
                             let request = Request::decode(&record).unwrap();
@@ -888,13 +1031,60 @@ mod tests {
         assert_eq!(third.copy(&large), Ok(CopyPath::Cpu));
         assert_eq!(third.launcher.launched.load(Ordering::Relaxed), 1);
         drop(second);
-        large.target = Some(crate::drm::testing::snapshot(2));
+        large.target = Some(DirectTarget {
+            image: crate::drm::testing::snapshot(2),
+            repair: None,
+        });
         assert_eq!(third.copy(&large), Ok(CopyPath::Cpu));
         large.target = None;
         assert!(third.gpu.is_none() && third.render.is_none());
         assert_eq!(third.spare_size(&large), None);
         assert_eq!(third.copy(&large), Ok(CopyPath::Cpu));
         assert_eq!(third.launcher.launched.load(Ordering::Relaxed), 3);
+        let _pair = crate::drm::testing::SNAPSHOT_PAIR.lock().unwrap();
+        let ok = Some(REPLY_GPU);
+        let refused = Some(Refusal::Gpu as u8);
+        let unknown = Some(Refusal::Unretired as u8);
+        for (response, expected) in [
+            ([ok, ok], Ok(CopyPath::Gpu)),
+            ([refused, None], Ok(CopyPath::Cpu)),
+            ([unknown, None], Err(CopyFailure::Unretired)),
+            ([ok, refused], Ok(CopyPath::Cpu)),
+            ([ok, unknown], Err(CopyFailure::Unretired)),
+            ([ok, None], Err(CopyFailure::Unretired)),
+        ] {
+            let front = crate::drm::testing::snapshot(0);
+            front.export.write_all_at(&[45], 0).unwrap();
+            large.target = Some(DirectTarget {
+                image: crate::drm::testing::snapshot(2),
+                repair: Some(Repair {
+                    source: front.reader().unwrap(),
+                    rect: CopyRect {
+                        x0: 0,
+                        y0: 0,
+                        x1: 1600,
+                        y1: 900,
+                    },
+                    version: 41,
+                }),
+            });
+            let mut pair =
+                ProcessCopier::new(TestLauncher::new(Peer::Repair(response)), COPY_BOUND);
+            pair.render = Some(128);
+            assert_eq!(pair.copy(&large), expected);
+            let target = large.target.take().unwrap();
+            assert_eq!(front.pixels()[0], 45);
+            assert_eq!(target.image.version, None);
+            assert!(large.lease.is_some());
+            if expected == Ok(CopyPath::Gpu) {
+                let (image, repaired) = target.completed();
+                assert!(repaired);
+                assert_eq!(image.version, Some(41));
+                assert_eq!(image.pixels()[0], 67);
+            } else if expected == Err(CopyFailure::Unretired) {
+                assert_eq!(pair.launcher.launched.load(Ordering::Relaxed), 1);
+            }
+        }
         let mut cpu = ProcessCopier::new(
             TestLauncher::new(Peer::Answer(REPLY_GPU, Duration::ZERO)),
             COPY_BOUND,

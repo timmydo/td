@@ -2289,7 +2289,7 @@ impl Runtime {
         &mut self,
         job: &crate::copier::CopyJob,
         bytes: u64,
-    ) -> Option<crate::drm::Snapshot> {
+    ) -> Option<crate::copier::DirectTarget> {
         let state = self
             .copies
             .get_mut(&job.key.client)?
@@ -2299,7 +2299,13 @@ impl Runtime {
             return None;
         }
         let spare = state.destination.as_mut()?.spare.take();
-        self.backend.snapshot_spare(bytes, spare)
+        let surface = self.scene.surface(job.key)?;
+        let image = self.backend.snapshot_spare(bytes, spare)?;
+        Some(crate::copier::DirectTarget::prepare(
+            image,
+            surface,
+            &job.region,
+        ))
     }
 
     pub(crate) fn gpu_stats(&mut self) -> Option<crate::gpu::Stats> {
@@ -2555,7 +2561,7 @@ impl Runtime {
         key: SurfaceKey,
         region: &DamageRegion,
         buffer: &crate::buffer::DmabufBuffer,
-        image: crate::drm::Snapshot,
+        target: crate::copier::DirectTarget,
     ) -> Result<bool, &'static str> {
         let Some(surface) = self.scene.surface_mut(key) else {
             return Ok(false);
@@ -2567,6 +2573,7 @@ impl Runtime {
             return Ok(false);
         }
         let start = Instant::now();
+        let (image, repaired) = target.completed();
         let (spare, restored) = surface.install_snapshot(image, region)?;
         if let Some(destination) = self
             .copies
@@ -2578,6 +2585,7 @@ impl Runtime {
         }
         if let Some(stats) = self.backend.gpu_stats() {
             stats.direct = stats.direct.saturating_add(1);
+            stats.gpu_repairs = stats.gpu_repairs.saturating_add(u64::from(repaired));
             stats.landed = stats.landed.saturating_add(1);
             stats.read_bytes = stats.read_bytes.saturating_add(restored as u64);
             crate::gpu::add_time(&mut stats.read_us, start.elapsed());
@@ -15762,6 +15770,24 @@ mod tests {
         assert_eq!(stats.read_bytes, 40_400);
         assert_eq!(stats.upload_bytes - first, 400, "{stats}");
         assert_eq!(stats.dmabuf_reuse_bytes, first);
+
+        // A lost second reply must never publish the repaired spare or
+        // release the client plane, even after the repair itself retired.
+        let before = rt.scene.surface(key).unwrap().snapshot_version();
+        let lease = Arc::new(crate::buffer::LeaseToken);
+        let contents = rt.dmabuf_contents(key, &buffer, Some(&lease), &damage);
+        rt.apply_contents(key, Some(contents), None, None).unwrap();
+        let crate::copier::CopyTake::Job(job) = rt.take_copy_job(key.client) else {
+            panic!("missing client copy");
+        };
+        rt.finish_copy(key.client, job, Err(crate::copier::CopyFailure::Unretired));
+        assert!(rt.take_disconnect(key.client));
+        assert!(Arc::ptr_eq(
+            rt.copies[&key.client].unretired.as_ref().unwrap(),
+            &lease
+        ));
+        assert_eq!(rt.scene.surface(key).unwrap().snapshot_version(), before);
+        assert_eq!(rt.gpu_stats().unwrap().landed, stats.landed);
     }
 
     #[test]

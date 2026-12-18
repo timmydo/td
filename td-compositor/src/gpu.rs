@@ -37,6 +37,7 @@ pub(crate) struct Stats {
     pub helper_gpu: u64,
     pub direct: u64,
     pub direct_bytes: u64,
+    pub gpu_repairs: u64,
     pub helper_jobs: u64,
     pub helper_us: u64,
     pub lock_us: u64,
@@ -73,6 +74,7 @@ impl Stats {
             ("read_us", self.read_us),
             ("direct", self.direct),
             ("direct_bytes", self.direct_bytes),
+            ("gpu_repairs", self.gpu_repairs),
         ]
         .into_iter()
     }
@@ -1066,6 +1068,7 @@ mod tests {
 
     #[test]
     fn private_snapshots_repair_moving_damage_and_compose_without_staging() {
+        let _pair = crate::drm::testing::SNAPSHOT_PAIR.lock().unwrap();
         let buffer = Arc::new(DmabufBuffer::for_test(4, 5, 4096));
         let mut surface = Surface::dmabuf(buffer, None);
         let mut front = crate::drm::testing::snapshot(0);
@@ -1087,6 +1090,36 @@ mod tests {
             }
             let (old, copied) = surface.install_snapshot(spare, &damage).unwrap();
             assert_eq!(copied, repair);
+            assert_eq!(surface.linear_bytes().unwrap(), expected);
+            spare = old.unwrap();
+        }
+        // Alternate overlapping and identical crops to catch stale
+        // or misaddressed pixels.
+        for (left, value, restore) in [(1, 50, true), (1, 60, false), (2, 70, true)] {
+            let mut damage = DamageRegion::default();
+            damage.add(crate::buffer::DamageRect::from_request(left, 1, 2, 3));
+            let mut target = crate::copier::DirectTarget::prepare(spare, &surface, &damage);
+            let repaired = target.simulate_repair(4);
+            assert_eq!(repaired.is_some(), restore);
+            if let Some(rect) = repaired {
+                assert_eq!(
+                    (rect.x0, rect.y0, rect.x1, rect.y1),
+                    if left == 1 {
+                        (2, 1, 4, 4)
+                    } else {
+                        (1, 1, 3, 4)
+                    }
+                );
+            }
+            let (mut image, planned) = target.completed();
+            assert_eq!(planned, restore);
+            for row in 1..4 {
+                let offset = row * 16 + left as usize * 4;
+                expected[offset..offset + 8].fill(value);
+                image.pixels_mut()[offset..offset + 8].fill(value);
+            }
+            let (old, copied) = surface.install_snapshot(image, &damage).unwrap();
+            assert_eq!(copied, 0);
             assert_eq!(surface.linear_bytes().unwrap(), expected);
             spare = old.unwrap();
         }
@@ -1112,7 +1145,7 @@ mod tests {
             .unwrap();
         assert_eq!(stats.upload_bytes, 0);
         assert_eq!(stats.direct_bytes, 36);
-        assert_eq!(batch.saved.sources, [false, true, false, false]);
+        assert_eq!(batch.saved.sources, [true, false, false, false]);
         batch.encode().unwrap();
         let (pixels, _) = surface.snapshot_target(4, 5).unwrap();
         assert_eq!(pixels.as_deref().unwrap(), expected);

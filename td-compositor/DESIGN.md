@@ -3164,9 +3164,10 @@ consume only a completed private snapshot (`copier.rs`).
   copy is asked for, as the compositor's own account, with a cleared
   environment, standard input one end of a socket pair, standard output
   `/dev/null` and standard error the compositor's. A request goes in two
-  sends, each carrying one descriptor — the dmabuf's plane, then the
+  sends, each carrying one descriptor — the client plane or completed
+  private repair source, then the
   destination (memfd or exported spare) — and `COPY_BOUND` (1 s) is
-  one deadline for the whole request:
+  one deadline for the whole job:
   each send and the read of the one-byte reply wait at most what is left
   of it, and an interrupted read does not start it again. An answer past
   it, the helper ending, or a refusal kills and reaps the helper, which
@@ -3201,16 +3202,28 @@ consume only a completed private snapshot (`copier.rs`).
 - **Direct snapshots.** Reserve at most four private GTT images of at
   most 16 MiB each. Each occupies one read-only GPU address on the
   display file. Only request a spare after a successful packed GPU job
-  and a fresh readiness check. Export just a spare to the helper. The previous image
+  and a fresh readiness check. Only the spare may be a destination. The previous image
   stays readable until a confirmed write lands on the same stream.
   Never recycle an address or send another spare while a display job
   is late or the backend is disabled. Retain registrations through
   retirement. Drop a failed spare and use the memfd for any CPU retry.
   An unavailable slot or larger image can still use a packed GPU copy.
-  On success, repair only pixels outside the new crop where the spare
-  differs from the front. Use the previous damage bounds if the spare
-  holds that version, otherwise assume the whole image. Repeated damage
-  needs no repair. Swap the completed image into the surface, keeping
+  Determine what the spare lacks from the previous damage bounds if
+  it holds the preceding version, otherwise assume the whole image.
+  A crop covering those bounds needs no repair. Otherwise, with a
+  GPU front, pin a duplicate of its export under the runtime lock.
+  Keep the source slot reserved until both the surface and the repair
+  reader release it, even if the surface disappears during the job.
+  Outside the lock ask the same helper to copy those bounds from
+  that front into the spare, then recheck the producer and copy the
+  new crop over it. Both requests and any retry share one deadline.
+  The private input uses offset zero and the packed frame pitch.
+  Only a successful pair advances the spare to the source version
+  before landing. A failed pair never publishes the spare.
+  On landing, recheck the version against the current front. Restore
+  any outstanding pixels outside the new crop on the CPU, including
+  when the front is a CPU snapshot or the duplicate was unavailable.
+  Swap the completed image into the surface, keeping
   its predecessor as the next spare. The CPU painter can read a completed
   image directly. A return to memfd copies materializes the CPU snapshot.
 - **Failures are the client's or td's.** A helper that did not answer in
@@ -7176,12 +7189,14 @@ no client identifiers, addresses or pixels.
   `wait_us` the initial wait through the last fence check before
   queuing or falling back.
 - `helper_jobs` counts dmabuf copy attempts, including failures.
-  `helper_gpu` counts successful GPU replies. A retry is part of one job.
+  `helper_gpu` counts successful GPU jobs. A preliminary repair and
+  any retry are part of one job.
   `helper_us` measures the helper call and `lock_us` the following
   wait to regain the runtime. `landed`, `read_bytes` and `read_us`
   count successful snapshot updates, bytes read from memfds or repaired
   between GPU snapshots, and landing time. `direct` counts snapshots
-  landed in GPU storage.
+  landed in GPU storage. `gpu_repairs` counts those landed after a
+  GPU repair. The repair's elapsed time is in `helper_us`.
 
 Times are cumulative wall microseconds, truncated per measurement.
 Workers can overlap. These are neither CPU times nor a video frame

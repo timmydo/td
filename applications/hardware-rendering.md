@@ -940,7 +940,11 @@ the helper, not the compositor.
   open a fresh gfx1103 render file. They use read-only PRIME imports
   for large single rectangles. Prefer writing into a spare private
   compositor GPU image, with packed memfd output as the fallback
-  (`td-dmabuf-copy/DESIGN.md`). The display file never
+  (`td-dmabuf-copy/DESIGN.md`). To repair a stale spare the same
+  helper may first copy from the completed private image of that
+  surface with a read-only GPU binding. Both operations use the
+  same deadline and only the spare is writable by the GPU.
+  The display file never
   imports the client plane for this path. Retry failures on a fresh
   CPU helper within the original deadline only when there can be no
   outstanding read. Otherwise disconnect without releasing the plane.

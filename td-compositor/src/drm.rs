@@ -2281,17 +2281,39 @@ impl Diagnostic {
 
 // An address stays reserved across an in-flight copy, display and reuse.
 // The card retains the handle until the last display reader retires.
-static IN_USE: [std::sync::atomic::AtomicBool; 4] =
-    [const { std::sync::atomic::AtomicBool::new(false) }; 4];
+// The owner and at most one repair reader can hold a slot.
+static IN_USE: [std::sync::atomic::AtomicU8; 4] =
+    [const { std::sync::atomic::AtomicU8::new(0) }; 4];
 
 struct Reserved(usize);
+
+impl Reserved {
+    fn acquire(index: usize, holders: u8) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        IN_USE
+            .get(index)?
+            .compare_exchange(
+                holders,
+                holders.checked_add(1)?,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .ok()?;
+        Some(Self(index))
+    }
+}
 
 impl Drop for Reserved {
     fn drop(&mut self) {
         if let Some(flag) = IN_USE.get(self.0) {
-            flag.store(false, std::sync::atomic::Ordering::Release);
+            flag.fetch_sub(1, std::sync::atomic::Ordering::Release);
         }
     }
+}
+
+pub(crate) struct SnapshotReader {
+    pub(crate) export: File,
+    _slot: Reserved,
 }
 
 pub struct Snapshot {
@@ -2304,6 +2326,13 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub(crate) fn reader(&self) -> Option<SnapshotReader> {
+        Some(SnapshotReader {
+            export: self.export.try_clone().ok()?,
+            _slot: Reserved::acquire(self.slot.0, 1)?,
+        })
+    }
+
     pub(crate) fn pixels(&self) -> &[u8] {
         self.region.0.bytes()
     }
@@ -2428,10 +2457,8 @@ impl<M: ScanoutMemory> Live<M> {
                 return Some(old);
             }
         }
-        let i = IN_USE
-            .iter()
-            .position(|busy| !busy.swap(true, std::sync::atomic::Ordering::AcqRel))?;
-        let slot = Reserved(i);
+        let slot = (0..IN_USE.len()).find_map(|i| Reserved::acquire(i, 0))?;
+        let i = slot.0;
         let kept = self.snapshots.get_mut(i)?;
         *kept = None;
         let card = &**owner;
@@ -2508,7 +2535,7 @@ impl<M: ScanoutMemory> Live<M> {
             }
         }
         for (registration, busy) in self.snapshots.iter_mut().zip(&IN_USE) {
-            if !busy.load(std::sync::atomic::Ordering::Acquire) {
+            if busy.load(std::sync::atomic::Ordering::Acquire) == 0 {
                 *registration = None;
             }
         }
@@ -3963,15 +3990,17 @@ fn idle_sleep(driver: &str) -> Option<Duration> {
 /// asked, for tests of the chain and of the runtime driving it.
 #[cfg(test)]
 pub(crate) mod testing {
+    pub(crate) static SNAPSHOT_PAIR: Mutex<()> = Mutex::new(());
+
     pub(crate) fn snapshot(index: usize) -> super::Snapshot {
         let (export, region) = sys::test_snapshot();
-        assert!(!super::IN_USE[index].swap(true, std::sync::atomic::Ordering::AcqRel));
+        let slot = super::Reserved::acquire(index, 0).unwrap();
         super::Snapshot {
             region,
             card: Arc::new(export.try_clone().unwrap()),
             export,
             bytes: 4096,
-            slot: super::Reserved(index),
+            slot,
             version: None,
         }
     }
@@ -6058,7 +6087,12 @@ mod tests {
         );
         assert!(matches!(chain.queued.unwrap().buffer, Primary::Cpu(_)));
         assert!(chain.live.as_ref().unwrap().late.is_some());
+        let reader = image.reader().unwrap();
+        assert!(image.reader().is_none());
         drop(image);
+        assert!(super::Reserved::acquire(3, 0).is_none());
+        drop(reader);
+        assert!(super::Reserved::acquire(3, 0).is_some());
         let live = chain.live.as_mut().unwrap();
         assert!(live.snapshot_spare(4096, None).is_none());
         assert_eq!(live.snapshots[3].as_ref().unwrap().handle, 47);

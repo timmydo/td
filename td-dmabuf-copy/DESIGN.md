@@ -84,7 +84,11 @@ axes up to 8192 pixels and a plane of at most 32 MiB in whole 4096-byte
 pages. The lower limits keep small copies on the CPU based on T14s
 measurements. The worker reads via PRIME on its own render file, starting
 at the rectangle's origin with the original stride. It preserves all
-four bytes per pixel. For direct copies the GPU writes just the rectangle
+four bytes per pixel. For a private repair the compositor first sends
+a direct request with the completed front as read-only GPU input and
+the spare as output. Both layouts use the packed frame pitch. The
+subsequent client request overwrites any overlap in the spare.
+For direct copies the GPU writes just the rectangle
 at frame positions into the idle export and retires both imports before
 replying. Otherwise write the packed rectangle starting at byte zero
 of the full-sized memfd. A CPU retry always writes at frame
