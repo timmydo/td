@@ -64,6 +64,9 @@ pub(super) const IO: &str = "operator exchange failed, inspect cloud state befor
 
 // Never print a URL, a provider message or a child stream.
 fn operation(url: &str) -> &'static str {
+    if url.starts_with("https://serviceusage.googleapis.com/v1/operations/") {
+        return "API activation status";
+    }
     if url.starts_with("https://serviceusage.googleapis.com/") {
         return match url
             .split_once('?')
@@ -107,6 +110,12 @@ fn operation(url: &str) -> &'static str {
 }
 
 impl Api<'_> {
+    pub fn progress(&self, step: &str) {
+        if self.credentials.is_some() {
+            eprintln!("td-infra: {step}");
+        }
+    }
+
     pub fn pause(&self) {
         if self.credentials.is_some() {
             std::thread::sleep(std::time::Duration::from_secs(2));

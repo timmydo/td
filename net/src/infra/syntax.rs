@@ -12,6 +12,16 @@ pub const OPERATOR_FAILURES: &[(i32, Option<u16>, &str)] = &[
     (35, Some(200), "HTTP 200 (unverified reply)"),
     (36, Some(201), "HTTP 201 (unverified reply)"),
     (37, Some(204), "HTTP 204 (unverified reply)"),
+    (
+        38,
+        None,
+        "API activation failed, check billing and service prerequisites",
+    ),
+    (
+        39,
+        None,
+        "API activation failed, inspect Service Usage operations",
+    ),
     (40, Some(400), "HTTP 400"),
     (41, Some(401), "HTTP 401"),
     (43, Some(403), "HTTP 403"),
@@ -26,6 +36,14 @@ pub const OPERATOR_FAILURES: &[(i32, Option<u16>, &str)] = &[
     (73, Some(503), "HTTP 503"),
     (74, Some(504), "HTTP 504"),
 ];
+
+pub const ACTIVATION_FIELDS: &str = "?fields=name,done,error(code)";
+
+pub fn activation_name(name: &str) -> bool {
+    name.strip_prefix("operations/").is_some_and(|id| {
+        (1..=256).contains(&id.len()) && !matches!(id, "." | "..") && id.bytes().all(unreserved)
+    })
+}
 
 pub fn token_syntax(token: &str) -> bool {
     let unpadded = token.trim_end_matches('=');

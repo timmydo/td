@@ -40,6 +40,7 @@ enum Route<'a> {
     Compute,
     Admin,
     Enable,
+    Activation,
     Identity,
     EmptyPost,
     Staging,
@@ -371,6 +372,17 @@ fn reply(
         }
         text = "{}";
     } else {
+        if matches!(route, Route::Activation | Route::Enable) {
+            if let Some(error) = body.get("error") {
+                return Err(
+                    if matches!(error.get("code"), Some(Json::Num(value)) if value == "9") {
+                        "API activation failed, check billing and service prerequisites"
+                    } else {
+                        "API activation failed, inspect Service Usage operations"
+                    },
+                );
+            }
+        }
         if body.get("error").is_some()
             || body
                 .get("errors")
@@ -544,6 +556,9 @@ impl<'a> Call<'a> {
                 return Err(operator::forbidden(response));
             }
             return reply(self.route, self.method, response, token, size, out).map_err(|why| {
+                if why != UNCONFIRMED {
+                    return why;
+                }
                 syntax::OPERATOR_FAILURES
                     .iter()
                     .find(|(_, http, _)| *http == Some(status))

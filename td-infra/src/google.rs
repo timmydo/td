@@ -17,7 +17,7 @@ use td_primitives::{
 
 mod callback;
 #[path = "../../net/src/infra/syntax.rs"]
-mod syntax;
+pub(crate) mod syntax;
 
 const CLIENT: &str = "expected the project's private Google desktop OAuth client file";
 const FAILED: &str = "Google login failed";

@@ -204,6 +204,13 @@ pub(super) fn route<'a>(method: &str, url: &'a str) -> Option<Route<'a>> {
     if let Some(path) = url.strip_prefix("https://serviceusage.googleapis.com/v1/projects/") {
         return usage(method, path);
     }
+    if let Some(name) = url
+        .strip_prefix("https://serviceusage.googleapis.com/v1/")
+        .and_then(|s| s.strip_suffix(super::syntax::ACTIVATION_FIELDS))
+    {
+        return (method == "GET" && super::syntax::activation_name(name))
+            .then_some(Route::Activation);
+    }
     if let Some(path) = url.strip_prefix("https://iam.googleapis.com/v1/projects/") {
         return iam(method, path);
     }
@@ -286,7 +293,15 @@ mod tests {
 
     #[test]
     fn bootstrap_accepts_only_selected_services_and_endpoints() {
+        let base = "https://serviceusage.googleapis.com/v1/operations/";
+        let suffix = "?fields=name,done,error(code)";
+        for id in ["", "..", ".", "a/b", "a?x", "x%2f", "x#", "x:cancel"] {
+            assert!(!parsed("GET", &format!("{base}{id}{suffix}")));
+        }
+        assert!(!parsed("POST", &format!("{base}abc{suffix}")));
+        assert!(!parsed("GET", &format!("{base}abc")));
         for (method, url) in [
+            ("GET", format!("{base}acf.123_a-B{suffix}")),
             ("GET", PROJECT.into()),
             ("POST", format!("{PROJECT}:getIamPolicy")),
             ("POST", format!("{PROJECT}:setIamPolicy")),
@@ -487,6 +502,8 @@ mod tests {
 
     #[test]
     fn operator_failures_expose_only_fixed_categories() {
+        assert_eq!(wire("GET","https://serviceusage.googleapis.com/v1/operations/abc?fields=name,done,error(code)","",200,r#"{"done":true,"error":{"code":9,"message":"private"}}"#),
+            Err("API activation failed, check billing and service prerequisites"));
         let disabled =
             r#"{"error":{"message":"private","details":[{"reason":"SERVICE_DISABLED"}]}}"#;
         assert_eq!(

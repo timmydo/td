@@ -3,6 +3,7 @@ use super::{
     exchange::preflight::{BUCKET, COMPUTE},
     operator::{Api, IO},
 };
+use crate::google::syntax::{activation_name, ACTIVATION_FIELDS};
 use crate::profile::{field, Profile, Result};
 use std::{fmt, io::Write};
 use td_json::arena::Value;
@@ -123,6 +124,37 @@ fn enabled(api: &mut Api<'_>, parent: &str, name: &str) -> Result<bool> {
     }
 }
 
+fn activate(api: &mut Api<'_>, endpoint: &str, body: &str) -> Result<()> {
+    let reply = api.require("POST", endpoint, Some(body))?;
+    let name = field(reply, "name")?;
+    if !activation_name(name) {
+        return Err("invalid API activation operation");
+    }
+    let mut id = [0; 288];
+    let expected = render(&mut id, format_args!("{name}"))?;
+    let mut storage = [0; 512];
+    let url = render(
+        &mut storage,
+        format_args!("{USAGE}/{expected}{ACTIVATION_FIELDS}"),
+    )?;
+    for attempt in 0..120 {
+        if attempt % 10 == 0 {
+            api.progress("Waiting for Google to activate the requested APIs");
+        }
+        api.pause();
+        let v = api.require("GET", url, None)?;
+        if field(v, "name")? != expected {
+            return Err("wrong API activation operation");
+        }
+        if let Some(done) = v.get("done") {
+            if done.as_bool().ok_or("invalid API activation state")? {
+                return Ok(());
+            }
+        }
+    }
+    Err("API activation pending, inspect Service Usage before retry")
+}
+
 fn services(api: &mut Api<'_>, number: u64) -> Result<()> {
     let mut base = [0; 160];
     let parent = render(&mut base, format_args!("projects/{number}/services"))?;
@@ -145,19 +177,20 @@ fn services(api: &mut Api<'_>, number: u64) -> Result<()> {
         format_args!(r#"{{"serviceIds":{}}}"#, List(names)),
     )?;
     let endpoint = render(&mut url, format_args!("{USAGE}/{parent}:batchEnable"))?;
-    let reply = api.require("POST", endpoint, Some(body))?;
-    if field(reply, "name")?.is_empty() {
-        return Err("API enablement not acknowledged");
-    }
+    activate(api, endpoint, body)?;
     for &name in names {
+        api.progress(name);
         for attempt in 0..60 {
-            api.pause();
             if enabled(api, parent, name)? {
                 break;
             }
             if attempt == 59 {
                 return Err("API enablement pending, inspect before retry");
             }
+            if attempt % 10 == 0 {
+                api.progress("Waiting for enabled state to propagate");
+            }
+            api.pause();
         }
     }
     Ok(())
@@ -189,9 +222,11 @@ fn account(api: &mut Api<'_>, p: &Profile<'_>, url: &str, marker: &str) -> Resul
         ),
     )?;
     ensure(api, url, create, body, |v| {
+        if v.get("description").and_then(|d| d.as_str()) != Some(marker) {
+            return Err("service account description missing or different, verify ownership before granting access");
+        }
         if field(v, "projectId")? != p.project()
             || field(v, "email")? != email
-            || field(v, "description")? != marker
             || field(v, "uniqueId")?.is_empty()
             || v.get("disabled")
                 .is_some_and(|b| b.as_bool() != Some(false))
@@ -354,7 +389,9 @@ pub(super) fn run(p: &Profile<'_>, user: &str, api: &mut Api<'_>) -> Result<()> 
     let account_email = p.gcp().service_account;
     let mut a = [0; 256];
     let project_url = render(&mut a, format_args!("{CRM}/{project_id}"))?;
+    api.progress("Checking Google project access");
     let number = project(api, project_url, project_id)?;
+    api.progress("Checking required APIs");
     services(api, number)?;
     let mut b = [0; 256];
     let account_url = render(
@@ -373,7 +410,9 @@ pub(super) fn run(p: &Profile<'_>, user: &str, api: &mut Api<'_>) -> Result<()> 
             p.bucket()
         ),
     )?;
+    api.progress("Setting up the deployment service account");
     account(api, p, account_url, marker)?;
+    api.progress("Setting up the private staging bucket");
     bucket(api, p, bucket_url, number)?;
     let mut service = [0; 160];
     let service = render(&mut service, format_args!("serviceAccount:{account_email}"))?;
@@ -381,6 +420,7 @@ pub(super) fn run(p: &Profile<'_>, user: &str, api: &mut Api<'_>) -> Result<()> 
     let operator = render(&mut operator, format_args!("user:{user}"))?;
     let mut name = [0; 160];
     let mut id = [0; 64];
+    api.progress("Verifying custom roles and access policies");
     // Validate all definitions before granting access. Impersonation is last.
     for &(kind, permissions) in ROLES {
         let id = role_id(p, kind, &mut id)?;
@@ -389,6 +429,9 @@ pub(super) fn run(p: &Profile<'_>, user: &str, api: &mut Api<'_>) -> Result<()> 
     }
     // Precheck the complete policy set before the first setIamPolicy.
     for apply in [false, true] {
+        if apply {
+            api.progress("Applying and verifying IAM grants");
+        }
         for &(kind, _) in ROLES {
             let id = role_id(p, kind, &mut id)?;
             let name = render(&mut name, format_args!("projects/{project_id}/roles/{id}"))?;

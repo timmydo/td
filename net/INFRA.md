@@ -131,6 +131,10 @@ contracts. All URLs are literal HTTPS endpoints on Google APIs.
   read or write. Service Usage accepts service GET by numeric project
   number with `?fields=name,state` and [batch enable](https://docs.cloud.google.com/service-usage/docs/reference/rest/v1/services/batchEnable)
   for Compute, IAM, IAM Credentials, Storage and Resource Manager.
+  Operation polling accepts GET on `/v1/operations/ID` with exactly
+  `?fields=name,done,error(code)`. ID is one unreserved segment up
+  to 256 bytes, excluding dot segments. Operation errors fail closed
+  even when the HTTP status is 200.
 * IAM permits creating and reading service accounts and custom roles
   in a named project. Account reads and policy calls require a literal
   email address in that project. Role reads use the account-derived

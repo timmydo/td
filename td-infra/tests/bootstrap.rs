@@ -18,6 +18,9 @@ struct Cloud {
     enabled: bool,
     changes: usize,
     stale: bool,
+    polls: usize,
+    failed_activation: bool,
+    invalid_operation: bool,
 }
 impl Cloud {
     fn request(&mut self, r: &Json) -> Json {
@@ -29,6 +32,17 @@ impl Cloud {
             return ok(
                 json!({"projectId":"git-forge-1","projectNumber":"2345","lifecycleState":"ACTIVE"}),
             );
+        }
+        if url
+            == "https://serviceusage.googleapis.com/v1/operations/abc?fields=name,done,error(code)"
+        {
+            assert_eq!(method, "GET");
+            self.polls += 1;
+            if self.failed_activation {
+                return ok(json!({"name":"operations/abc","done":true,"error":{"code":9}}));
+            }
+            self.enabled = self.polls > 1;
+            return ok(json!({"name":"operations/abc","done":self.enabled}));
         }
         if let Some(path) =
             url.strip_prefix("https://serviceusage.googleapis.com/v1/projects/2345/services/")
@@ -81,7 +95,9 @@ impl Cloud {
                     "compute.googleapis.com"
                 ])
             );
-            self.enabled = true;
+            if self.invalid_operation {
+                return ok(json!({"name":"operations/../untrusted"}));
+            }
             return ok(json!({"name":"operations/abc"}));
         }
         let (path, result) = if url.ends_with("/serviceAccounts") {
@@ -129,7 +145,7 @@ impl Cloud {
         ok(result)
     }
 
-    fn run(&mut self, ok: bool, cut: Option<usize>) {
+    fn run(&mut self, ok: bool, cut: Option<usize>) -> String {
         let mut child = Command::new(BIN)
             .env_clear()
             .args(["exchange", PROFILE, "bootstrap", USER])
@@ -150,6 +166,13 @@ impl Cloud {
             }
             let reply = self.request(&r);
             if cut == Some(self.changes) {
+                if r["url"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("/services:batchEnable")
+                {
+                    self.enabled = true;
+                }
                 break;
             }
             writeln!(input, "{reply}").unwrap();
@@ -158,13 +181,53 @@ impl Cloud {
         let out = child.wait_with_output().unwrap();
         assert_eq!(out.status.success(), ok, "{out:?}");
         assert_eq!(verified, ok);
+        String::from_utf8(out.stderr).unwrap()
     }
+}
+
+#[test]
+fn failed_or_invalid_activation_stops_before_account_creation() {
+    for invalid_operation in [false, true] {
+        let mut cloud = Cloud {
+            failed_activation: true,
+            invalid_operation,
+            ..Cloud::default()
+        };
+        let why = cloud.run(false, None);
+        assert!(
+            why.contains(if invalid_operation {
+                "invalid API activation operation"
+            } else {
+                "unexpected Google response"
+            }),
+            "{why}"
+        );
+        assert_eq!(cloud.polls, usize::from(!invalid_operation));
+        assert_eq!(cloud.changes, 1);
+        assert!(cloud.resources.is_empty());
+    }
+}
+
+#[test]
+fn refuse_unmarked_service_account_before_grants() {
+    let mut cloud = Cloud::default();
+    cloud.run(false, Some(2));
+    cloud
+        .resources
+        .get_mut(ACCOUNT)
+        .unwrap()
+        .remove("description")
+        .unwrap();
+    let why = cloud.run(false, None);
+    assert!(why.contains("service account description"), "{why}");
+    assert_eq!(cloud.changes, 2);
 }
 
 #[test]
 fn grants_are_narrow_and_bootstrap_resumes_after_each_lost_reply() {
     let mut cloud = Cloud::default();
     cloud.run(true, None);
+    assert_eq!(cloud.polls, 2);
     assert_eq!(cloud.changes, 9);
     let expected = cloud.resources.clone();
     cloud.run(true, None);

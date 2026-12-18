@@ -69,10 +69,18 @@ forced agent command nor a saved service token can run bootstrap.
 
 Bootstrap checks the active project and numeric ID. It
 [enables missing services](https://docs.cloud.google.com/service-usage/docs/reference/rest/v1/services/batchEnable)
-and waits for each to report enabled. It creates the account, private
+and checks the returned [operation](https://docs.cloud.google.com/service-usage/docs/reference/rest/v1/operations/get)
+for completion before verifying each service reports enabled. It polls
+the operation up to 120 times, then each newly enabled service up to
+60 times. A failed operation stops setup before account creation.
+Live runs print progress on stderr, including periodic waiting messages.
+It creates the account, private
 regional bucket and [custom roles](https://docs.cloud.google.com/iam/docs/reference/rest/v1/projects.roles/create)
 only when absent. It verifies existing definitions and reads creations
 back before granting access. It never repairs a conflicting definition.
+If a service account with the intended email has no deployment
+description, stop and verify its ownership, keys and existing grants.
+Use a fresh account when its history is uncertain.
 
 Bootstrap checks all three policies before the first grant and reads
 each again before changing it. It refuses to add an unconditional grant
