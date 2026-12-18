@@ -448,6 +448,10 @@ impl Port {
         self.book.active()
     }
 
+    pub(crate) fn rows(&self) -> &[Row] {
+        self.book.rows()
+    }
+
     pub fn directory(&self) -> Vec<Entry> {
         self.book.directory()
     }

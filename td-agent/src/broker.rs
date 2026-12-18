@@ -2983,11 +2983,19 @@ impl Session {
                 }
             }
             if wake {
-                if receipt.is_none() {
-                    receipt = crate::screen::log::Receipt::watch(self.desktop_limits);
-                }
-                screen_requested = true;
-                if !self.models_loading && self.screen_models.find(self.screen_id()).is_none() {
+                screen_requested = !matches!(
+                    crate::screen::log::Receipt::watch(
+                        &mut receipt,
+                        self.desktop_limits,
+                        &self.state,
+                        self.view.rows()
+                    ),
+                    Some(crate::screen::log::Wake::History)
+                );
+                if screen_requested
+                    && !self.models_loading
+                    && self.screen_models.find(self.screen_id()).is_none()
+                {
                     self.models_loading = self
                         .fetcher
                         .as_ref()
@@ -3118,6 +3126,7 @@ impl Session {
                 },
             );
             if desktop_active
+                || wake
                 || busy
                 || voice.is_some()
                 || window.is_some()

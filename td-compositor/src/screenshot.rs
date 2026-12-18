@@ -1086,6 +1086,13 @@ pub(crate) struct Prompt {
 }
 
 impl Prompt {
+    pub fn history_command(&self) -> bool {
+        self.lease.is_none()
+            && self.audio.is_empty()
+            && self.task.as_ref().is_some_and(|t| t.steps == 0)
+            && td_agent_prompt::history_command(&self.card.question).is_some()
+    }
+
     pub fn new() -> Self {
         Self {
             card: Card::default(),
@@ -1442,13 +1449,36 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
         }
         [17] | [13] | [18] => {
             let mut session = [0; 32];
-            let mut receive = |mut rest: &mut [u8]| -> Result<(), String> {
+            let receive_until = |stream: &mut UnixStream,
+                                 mut rest: &mut [u8],
+                                 deadline: Instant,
+                                 pending: Option<u64>|
+             -> Result<(), String> {
                 while !rest.is_empty() {
                     if Instant::now() >= deadline {
                         return Err(String::new());
                     }
+                    if let Some(id) = pending {
+                        if runtime
+                            .lock()
+                            .map_err(|_| String::new())?
+                            .history_request()
+                            .is_none_or(|(serial, _)| serial != id)
+                        {
+                            return Err(String::new());
+                        }
+                    }
                     let n = match stream.read(rest) {
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e)
+                            if pending.is_some()
+                                && matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) =>
+                        {
+                            continue
+                        }
                         other => other.map_err(|_| String::new())?,
                     };
                     if n == 0 {
@@ -1458,7 +1488,10 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                 }
                 Ok(())
             };
-            receive(&mut session)?;
+            let receive = |stream: &mut UnixStream, rest: &mut [u8]| {
+                receive_until(stream, rest, deadline, None)
+            };
+            receive(&mut stream, &mut session)?;
             if !session
                 .iter()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
@@ -1467,18 +1500,45 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
             }
             if request == [17] {
                 let mut limits = [0; 3];
-                receive(&mut limits)?;
-                stream.set_nonblocking(true).map_err(|_| String::new())?;
-                runtime
-                    .lock()
-                    .map_err(|_| String::new())?
-                    .watch_desktop(session, stream, limits);
-                return Ok(());
+                receive(&mut stream, &mut limits)?;
+                let mut rt = runtime.lock().map_err(|_| String::new())?;
+                let Some((serial, command)) = rt.history_request() else {
+                    stream.set_nonblocking(true).map_err(|_| String::new())?;
+                    rt.watch_desktop(session, stream, limits);
+                    return Ok(());
+                };
+                drop(rt);
+                crate::control::write_answer(&mut stream, &[2], deadline)?;
+                crate::control::write_answer(&mut stream, &command, deadline)?;
+                let mut turns = [[0; 768]; 3];
+                let mut notice = [0; 512];
+                // The broker may need to replay a large conversation before answering.
+                let mut status = [0];
+                let read = (|| {
+                    let until = Instant::now() + Duration::from_secs(30);
+                    let mut read =
+                        |bytes: &mut [u8]| receive_until(&mut stream, bytes, until, Some(serial));
+                    read(&mut status)?;
+                    read(&mut session)?;
+                    read(turns.as_flattened_mut())?;
+                    read(&mut notice)
+                })();
+                if read.is_err() {
+                    session.fill(0);
+                    td_agent_prompt::display(&mut notice, b"Could not load desktop history.");
+                }
+                return runtime.lock().map_err(|_| String::new())?.show_history(
+                    serial,
+                    read.is_ok() && status == [1],
+                    session,
+                    turns,
+                    &notice,
+                );
             }
             let mut question = [0; 256];
             let mut turns = [[0; 768]; 3];
-            receive(&mut question)?;
-            receive(turns.as_flattened_mut())?;
+            receive(&mut stream, &mut question)?;
+            receive(&mut stream, turns.as_flattened_mut())?;
             let lease = if request == [18] {
                 let link = stream.try_clone().map_err(|_| String::new())?;
                 link.set_nonblocking(true).map_err(|_| String::new())?;

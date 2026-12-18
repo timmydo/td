@@ -987,6 +987,15 @@ followed by your first question. Each completed exchange appends the
 question and final displayed answer or status to that conversation.
 Press Tab to pause the overlay or Escape to close it. In the window,
 open its row and send a follow-up to bring up the prompt again.
+In Super+A, type `/history` to list the five most recent desktop
+conversations. Use `/resume` for the latest or `/resume ID` for a
+unique lowercase ID prefix of at least four characters. Archived
+conversations and entries still in Tasks are excluded. The destination
+broker reads its conversation list and restores the same three successful
+exchanges as the full window. These commands neither call the model nor
+append a turn. Only a follow-up submits the restored context. Escape
+closes the conversation. Opening Super+A again starts fresh.
+
 The window accepts up to 256 printable ASCII characters without
 attachments. Opening history never starts a request. Sending uses the
 desktop model and tools, with the last three successful text exchanges.

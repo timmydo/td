@@ -244,7 +244,7 @@ impl<T> Card<T> {
                 } else if view.hands_free {
                     "Pause to send   Speak to interrupt   Esc end"
                 } else {
-                    "Provider captions   Ctrl+H hands-free   Esc end"
+                    "Provider captions   /history   Ctrl+H hands-free"
                 },
                 accent,
             );
@@ -381,7 +381,7 @@ impl<T> Card<T> {
             line(
                 1,
                 if answer.is_empty() {
-                    "Ask a question or give a task..."
+                    "Ask a question or type /history"
                 } else if self.success {
                     "Previous answer"
                 } else {

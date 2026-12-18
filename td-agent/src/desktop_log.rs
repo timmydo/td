@@ -40,8 +40,21 @@ pub(crate) struct Receipt {
     until: Instant,
 }
 
+pub(crate) enum Wake {
+    History,
+    Turn,
+}
+
 impl Receipt {
-    pub(crate) fn watch(limits: crate::config::DesktopLimits) -> Option<Self> {
+    pub(crate) fn watch(
+        slot: &mut Option<Self>,
+        limits: crate::config::DesktopLimits,
+        state: &StateDir,
+        rows: &[Row],
+    ) -> Option<Wake> {
+        if slot.is_some() {
+            return Some(Wake::Turn);
+        }
         let proposed = Id::random().ok()?;
         let mut socket = connect(Path::new(ENDPOINT), 17)?;
         socket.write_all(proposed.as_str().as_bytes()).ok()?;
@@ -50,6 +63,13 @@ impl Receipt {
         // A caption wake must not occupy the next task's subscription.
         let mut accepted = [0];
         socket.read_exact(&mut accepted).ok()?;
+        if accepted == [2] {
+            let mut question = [0; 256];
+            if socket.read_exact(&mut question).is_ok() {
+                let _ = answer_history(&mut socket, state, rows, &question);
+            }
+            return Some(Wake::History);
+        }
         if accepted != [1] {
             return None;
         }
@@ -58,7 +78,7 @@ impl Receipt {
         socket.read_exact(&mut first).ok()?;
         socket.read_exact(&mut session).ok()?;
         socket.set_nonblocking(true).ok()?;
-        Some(Self {
+        *slot = Some(Self {
             first: u64::from_be_bytes(first),
             session,
             shown: 0,
@@ -66,7 +86,8 @@ impl Receipt {
             bytes: [0; RECORD],
             used: 0,
             until: Instant::now() + Duration::from_secs(u64::from(limits.seconds) + 10),
-        })
+        });
+        Some(Wake::Turn)
     }
 
     pub(crate) fn progress(
@@ -298,6 +319,110 @@ fn history(events: &[Event]) -> History {
     turns
 }
 
+fn answer_history(
+    socket: &mut impl Write,
+    state: &StateDir,
+    rows: &[Row],
+    question: &[u8; 256],
+) -> std::io::Result<()> {
+    let mut session = [0; 32];
+    let mut turns = [[0; 768]; 3];
+    let mut message = [0; 512];
+    let command = td_agent_prompt::history_command(question).unwrap_or_default();
+    let result = select_history(state, rows, command);
+    socket.write_all(&[u8::from(result.is_ok())])?;
+    match result {
+        Ok((selected, notice)) => {
+            if let Some((id, prior)) = selected {
+                session.copy_from_slice(id.as_str().as_bytes());
+                turns = prior;
+            }
+            td_agent_prompt::display(&mut message, notice.as_bytes());
+        }
+        Err(why) => td_agent_prompt::display(&mut message, why.as_bytes()),
+    }
+    socket.write_all(&session)?;
+    socket.write_all(turns.as_flattened())?;
+    socket.write_all(&message)
+}
+
+type Selection<'a> = (Option<(&'a Id, History)>, String);
+
+fn select_history<'a>(
+    state: &StateDir,
+    rows: &'a [Row],
+    command: &str,
+) -> Result<Selection<'a>, &'static str> {
+    let unavailable = "Could not load desktop history.";
+    let managed = crate::tasks::managed(state).map_err(|_| unavailable)?;
+    let mut recent = rows
+        .iter()
+        .filter(|r| r.desktop && !r.archived && !managed(&r.id))
+        .peekable();
+    let title = |row: &'a Row| row.title.strip_prefix("▣ Desktop · ").unwrap_or(&row.title);
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let empty = "No matching desktop conversation.";
+    if command == "/history" {
+        let mut notice = td_alloc::string_in(&admission, "Use /resume ID or /resume for latest.")
+            .map_err(|_| unavailable)?;
+        if recent.peek().is_none() {
+            return Err(empty);
+        }
+        for row in recent.take(5) {
+            let short = row.id.as_str().get(..8).ok_or(unavailable)?;
+            let id = if rows
+                .iter()
+                .any(|other| other.id != row.id && other.id.as_str().starts_with(short))
+            {
+                row.id.as_str()
+            } else {
+                short
+            };
+            td_alloc::write_fmt_in(
+                &admission,
+                &mut notice,
+                format_args!("  |  {id} {:.40}", title(row)),
+            )
+            .map_err(|_| unavailable)?;
+        }
+        return Ok((None, notice));
+    }
+    let usage = "Use /history, /resume or /resume ID (at least four characters).";
+    let row = if command == "/resume" {
+        recent.next().ok_or(empty)?
+    } else {
+        let key = command.strip_prefix("/resume ").ok_or(usage)?.trim();
+        if !(4..=32).contains(&key.len())
+            || !key.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+        {
+            return Err(usage);
+        }
+        let mut matches = recent.filter(|r| r.id.as_str().starts_with(key));
+        let row = matches.next().ok_or(empty)?;
+        if matches.next().is_some() {
+            return Err("More than one match. Use a longer ID.");
+        }
+        row
+    };
+    if state.desktop(&row.id) != Ok(true)
+        || state.archived(&row.id) != Ok(false)
+        || state.removed(&row.id) != Ok(false)
+    {
+        return Err(unavailable);
+    }
+    let prior = history(&store::read_log(state, &row.id).map_err(|_| unavailable)?);
+    let notice = td_alloc::format_in(
+        &admission,
+        format_args!(
+            "Resumed {:.8}  {:.140}  |  Type your next question.",
+            row.id.as_str(),
+            title(row)
+        ),
+    )
+    .map_err(|_| unavailable)?;
+    Ok((Some((&row.id, prior)), notice))
+}
+
 pub(crate) fn resume(state: &StateDir, id: &Id, text: &str) -> Result<(), &'static str> {
     dispatch(state, id, text, false).map(drop)
 }
@@ -359,6 +484,61 @@ mod tests {
                 result => return result,
             }
         }
+    }
+
+    #[test]
+    fn desktop_history_selection_is_local_and_skips_tasks_and_archives() {
+        let tmp = td_fs::TempDir::new("desktop-select").unwrap();
+        let state = StateDir::at(tmp.path().to_path_buf());
+        state.ensure().unwrap();
+        let mut record = [0; RECORD];
+        record[0] = 3;
+        record[1..33].fill(b'a');
+        record[33..38].copy_from_slice(b"Hello");
+        record[545..547].copy_from_slice(b"Hi");
+        let a = save(&state, &record, &[]).unwrap();
+        record[5..33].fill(b'b');
+        record[33..38].copy_from_slice(b"Other");
+        let b = save(&state, &record, &[]).unwrap();
+        let mut archived = a.clone();
+        archived.archived = true;
+        let mut chat = a.clone();
+        chat.desktop = false;
+        let task = crate::tasks::command(&state, "start managed").unwrap();
+        let mut managed = a.clone();
+        managed.id = Id::parse(task.split_whitespace().next().unwrap()).unwrap();
+        managed.title = "managed".into();
+        let rows = [chat, archived, managed, b, a];
+        let mut reply = Vec::new();
+        let mut question = [0; 256];
+        question[..8].copy_from_slice(b"/history");
+        answer_history(&mut reply, &state, &rows, &question).unwrap();
+        assert_eq!(reply.remove(0), 1);
+        assert_eq!(reply.len(), 32 + 3 * 768 + 512);
+        assert!(reply[..32 + 3 * 768].iter().all(|b| *b == 0));
+        let list = field(&reply[32 + 3 * 768..]).unwrap();
+        assert!(list.contains("aaaabbbb Other") && list.contains("aaaaaaaa Hello"));
+        assert!(!list.contains("managed"));
+        assert_eq!(list.matches("Hello").count(), 1);
+        let selected = |command| select_history(&state, &rows, command).unwrap().0.unwrap();
+        assert_eq!(selected("/resume").0, &rows[3].id);
+        assert_eq!(selected("/resume aaaaa").0, &rows[4].id);
+        for bad in ["/resume a", "/resume aaaa", "/resume zzzzz", "/resume ffff"] {
+            assert!(select_history(&state, &rows, bad).is_err());
+        }
+        question.fill(0);
+        question[..7].copy_from_slice(b"/resume");
+        reply.clear();
+        answer_history(&mut reply, &state, &rows, &question).unwrap();
+        assert_eq!(reply.remove(0), 1);
+        assert_eq!(&reply[..32], rows[3].id.as_str().as_bytes());
+        assert_eq!(&reply[32 + 1536..32 + 1541], b"Other");
+        assert_eq!(store::read_log(&state, &rows[3].id).unwrap().len(), 4);
+        state.delete(&rows[3].id).unwrap();
+        assert!(select_history(&state, &rows, "/resume aaaab").is_err());
+        reply.clear();
+        answer_history(&mut reply, &state, &rows, &question).unwrap();
+        assert_eq!(reply[0], 0);
     }
 
     #[test]

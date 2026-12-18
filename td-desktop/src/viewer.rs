@@ -60,10 +60,10 @@ fn listen_voice(updates: td_alloc::BudgetShared<SyncSender<Update>>) -> Option<(
         let [flags, a, b, c, d] = header;
         let mode = flags & 127;
         let len = u32::from_be_bytes([a, b, c, d]) as usize;
-        if !matches!(mode, 1..=3)
+        if !matches!(mode, 1..=4)
             || (mode == 3 && !td_desktop_protocol::valid_voice(len.saturating_sub(512)))
             || (mode == 1 && !td_desktop_protocol::valid_voice(len))
-            || (mode == 2 && !(1..=256).contains(&len))
+            || (matches!(mode, 2 | 4) && !(1..=256).contains(&len))
         {
             return None;
         }
@@ -98,6 +98,7 @@ fn connect(
             td_desktop_protocol::VOICE_VERSION,
             td_desktop_protocol::PROMPT_VERSION,
             td_desktop_protocol::CAPTION_VERSION,
+            td_desktop_protocol::RETURN_VERSION,
         ],
     )
     .map_err(diagnostic)?;
@@ -548,8 +549,18 @@ impl Viewer {
                         && !self
                             .link
                             .as_ref()
-                            .is_some_and(|l| l.version() >= td_desktop_protocol::VERSION))
+                            .is_some_and(|l| l.version() >= td_desktop_protocol::RETURN_VERSION))
                 {
+                    return Ok(());
+                }
+                if mode == 4
+                    && !self
+                        .link
+                        .as_ref()
+                        .is_some_and(|l| l.version() >= td_desktop_protocol::VERSION)
+                {
+                    self.client
+                        .set_title("td-desktop — update the remote host to use desktop history")?;
                     return Ok(());
                 }
                 // The local prompt owns keyboard focus until it hands us

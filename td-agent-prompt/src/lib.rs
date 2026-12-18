@@ -15,6 +15,18 @@ pub const RECORD: usize = 1 + 32 + 512 + 512;
 pub const VOICE: &str = "[Voice request]";
 pub type History = [[u8; 768]; 3];
 
+/// Reserved prompt commands never enter a provider request.
+pub fn history_command(question: &[u8; 256]) -> Option<&str> {
+    let text = core::str::from_utf8(question.split(|b| *b == 0).next()?)
+        .ok()?
+        .trim();
+    matches!(
+        text.split_ascii_whitespace().next()?,
+        "/history" | "/resume"
+    )
+    .then_some(text)
+}
+
 /// Used by both live turns and replay from the agent's conversation log.
 pub fn remember(history: &mut History, question: &[u8], answer: &[u8]) {
     let question = if question.len() > 256 {

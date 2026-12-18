@@ -2,6 +2,20 @@
 //! after checking the current seat, destination and live task.
 use super::*;
 
+fn valid_field(field: &[u8]) -> bool {
+    let text = field.split(|b| *b == 0).next().unwrap_or_default();
+    text.iter().all(|b| (32..=126).contains(b))
+        && text.iter().any(u8::is_ascii_graphic)
+        && field.iter().skip(text.len()).all(|b| *b == 0)
+}
+
+fn valid_history(history: &td_agent_prompt::History) -> bool {
+    history.iter().all(|turn| {
+        let (q, a) = turn.split_at(256);
+        turn.iter().all(|b| *b == 0) || (valid_field(q) && valid_field(a))
+    })
+}
+
 impl Runtime {
     fn copy_prompt(&mut self) -> Result<(), String> {
         self.revalidate_prompt();
@@ -735,7 +749,12 @@ impl Runtime {
                 let text = question.split(|b| *b == 0).next().unwrap_or_default();
                 let bytes = crate::allocation::copy_vec(&self.admission, text)
                     .map_err(|_| String::new())?;
-                self.forward_prompt(target, 2, bytes, None);
+                let mode = if td_agent_prompt::history_command(&question).is_some() {
+                    4
+                } else {
+                    2
+                };
+                self.forward_prompt(target, mode, bytes, None);
                 return Ok(());
             }
         }
@@ -806,6 +825,49 @@ impl Runtime {
                 .is_some_and(|(_, until, pixels)| Instant::now() < *until && pixels.is_some())
     }
 
+    pub(crate) fn history_request(&mut self) -> Option<(u64, [u8; 256])> {
+        if !self.agent_scene_available() {
+            return None;
+        }
+        let p = self.prompt_mut()?;
+        let (serial, until, Some(_)) = p.pending.as_ref()? else {
+            return None;
+        };
+        (Instant::now() < *until && p.history_command()).then_some((*serial, p.card.question))
+    }
+
+    pub(crate) fn show_history(
+        &mut self,
+        serial: u64,
+        success: bool,
+        session: [u8; 32],
+        turns: td_agent_prompt::History,
+        notice: &[u8; 512],
+    ) -> Result<(), String> {
+        if self.history_request().is_none_or(|(id, _)| id != serial) {
+            return Ok(());
+        }
+        let p = self.prompt_mut().ok_or_else(String::new)?;
+        if !valid_field(notice)
+            || (session != [0; 32]
+                && (!session.iter().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+                    || !valid_history(&turns)))
+        {
+            p.finish(b"Invalid desktop history.");
+        } else {
+            p.finish(notice);
+            if success && session != [0; 32] {
+                p.card.session = Some(session);
+                p.card.history = turns;
+            }
+            p.card.success = success;
+        }
+        if self.asking() {
+            self.repaint()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn watch_desktop(
         &mut self,
         proposed: [u8; 32],
@@ -827,6 +889,7 @@ impl Runtime {
                     && p.task.is_some()
                     && p.pending.is_some()
                     && p.receipt.is_none()
+                    && !p.history_command()
             })
         else {
             let _ = stream.write_all(&[0]);
@@ -895,22 +958,13 @@ impl Runtime {
         history: [[u8; 768]; 3],
         lease: Option<std::os::unix::net::UnixStream>,
     ) -> Result<bool, String> {
-        fn valid(field: &[u8]) -> bool {
-            let text = field.split(|b| *b == 0).next().unwrap_or_default();
-            text.iter().all(|b| (32..=126).contains(b))
-                && text.iter().any(u8::is_ascii_graphic)
-                && field.iter().skip(text.len()).all(|b| *b == 0)
-        }
         let open_only = question == [0; 256];
         let managed = lease.is_some();
         if managed && (open_only || self.prompt_mut().is_some()) {
             return Ok(false);
         }
-        if (!open_only && !valid(&question))
-            || history.iter().any(|turn| {
-                let (q, a) = turn.split_at(256);
-                turn.iter().any(|b| *b != 0) && !(valid(q) && valid(a))
-            })
+        if (!open_only && !valid_field(&question))
+            || !valid_history(&history)
             || !self.agent_capture_enabled
             || self.dragging.is_some()
             || self.scene.portal_modal().is_some()
@@ -984,6 +1038,9 @@ impl Runtime {
             return None;
         }
         let p = self.prompt_mut()?;
+        if p.history_command() {
+            return None;
+        }
         let (id, _, pixels) = p.pending.as_mut()?;
         let capture = (
             *id,

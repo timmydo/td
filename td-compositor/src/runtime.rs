@@ -10782,6 +10782,77 @@ mod tests {
     }
 
     #[test]
+    fn desktop_history_commands_bind_a_live_submission_without_model_capture() {
+        use crate::desktop_wire::{Reply, Request};
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use ScreenshotAction::*;
+        for remote in [false, true] {
+            let (mut rt, _) = recorded(remote);
+            if remote {
+                let enrolled = login(&[1, 1, 7, 7, 7, 7]).current().unwrap();
+                rt.first_paint(Some(&enrolled), None).unwrap();
+                assert!(rt.attach_desktop());
+            }
+            let queue = app_launcher(&mut rt);
+            let submit = |rt: &mut Runtime, text: &[u8]| {
+                if remote {
+                    assert_eq!(
+                        rt.desktop_input(&DESKTOP_ALLOWANCE, Request::Prompt(text))
+                            .unwrap(),
+                        Reply::Applied
+                    );
+                } else {
+                    for b in text {
+                        rt.screenshot(Type(*b)).unwrap();
+                    }
+                    rt.screenshot(Submit).unwrap();
+                }
+                assert!(queue.program().is_some());
+                assert_eq!(rt.agent_launch(), 1);
+            };
+            if !remote {
+                rt.screenshot(Ask).unwrap();
+            }
+            submit(&mut rt, b"/resume aaaa");
+            let (serial, _) = rt.history_request().unwrap();
+            assert!(rt.take_agent_capture().is_none());
+            let runtime = Mutex::new(rt);
+            let (server, mut client) = UnixStream::pair().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut prior = [[0; 768]; 3];
+            td_agent_prompt::remember(&mut prior, b"previous", b"answer");
+            let mut notice = [0; 512];
+            td_agent_prompt::display(&mut notice, b"Resumed aaaa");
+            client.write_all(&[17]).unwrap();
+            client.write_all(&[b'b'; 32]).unwrap();
+            client.write_all(&[48, 4, 176, 1]).unwrap();
+            client.write_all(&[b'a'; 32]).unwrap();
+            client.write_all(prior.as_flattened()).unwrap();
+            client.write_all(&notice).unwrap();
+            crate::screenshot::deliver(server, &runtime).unwrap();
+            let mut response = [0; 257];
+            client.read_exact(&mut response).unwrap();
+            assert_eq!(&response[..13], b"\x02/resume aaaa");
+            let mut rt = runtime.into_inner().unwrap();
+            if remote {
+                assert_eq!(rt.desktop_agent_answer(false, &mut [0; 512]), Some(true));
+            }
+            assert_eq!(rt.prompt_mut().unwrap().card.answer(), b"Resumed aaaa");
+            submit(&mut rt, b"next");
+            rt.show_history(serial, true, [b'f'; 32], [[0; 768]; 3], &notice)
+                .unwrap();
+            assert_eq!(rt.prompt_mut().unwrap().card.session, Some([b'a'; 32]));
+            let (_, question, pixels, turns, _) = rt.take_agent_capture().unwrap();
+            assert!(pixels.pixels.is_empty());
+            assert_eq!(&question[..4], b"next");
+            assert_eq!(turns, prior);
+        }
+    }
+
+    #[test]
     fn desktop_history_resumes_the_same_session_only_on_an_available_seat() {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixStream;

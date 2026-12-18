@@ -1160,6 +1160,18 @@ marks a successful answer), the established or proposed ID and two
 discard or Escape. Pausing an active task with Tab sends an interrupted
 status if subscribed. Captions alone have no subscriber.
 
+For a foreground /history or /resume submission, reply to opcode 17
+with 2 and the 256-byte command instead of subscribing. Never collect
+it as a model prompt. Wait up to 30 seconds for a success byte (1 for
+success, 0 for failure). Read a 32-byte conversation ID, three prior
+pairs in opcode 9 format and a 512-byte status, all padded with zeros.
+An all-zero ID leaves the current conversation intact. Apply the reply
+only to the same live submission after checking the seat and fields.
+The broker owns selection and log access. This exchange writes no turn.
+Mark reserved commands with local viewer mode 4. The viewer forwards
+them as text only to hosts speaking desktop protocol 8 or later.
+Version 7 continues to support the hands-free return path.
+
 Opcode 13 resumes a saved conversation from the full td-agent window.
 Any process with the primary human's authority can submit a desktop
 task this way. After the ID send a 256-byte question and three prior

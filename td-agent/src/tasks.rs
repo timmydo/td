@@ -201,6 +201,11 @@ pub(crate) fn from_prompt(root: &Path, line: &str) -> Result<String, String> {
     command(&StateDir::at(path.into()), line)
 }
 
+pub(crate) fn managed(state: &StateDir) -> Result<impl Fn(&Id) -> bool, String> {
+    let tasks = load(state.root())?;
+    Ok(move |id: &Id| tasks.iter().any(|t| t.id == *id))
+}
+
 pub(crate) fn has_unread(state: &StateDir) -> Result<bool, String> {
     Ok(load(state.root())?.iter().any(|t| t.unread))
 }

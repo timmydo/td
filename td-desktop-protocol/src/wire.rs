@@ -4,7 +4,8 @@ pub const SIZED_VERSION: u32 = 3;
 pub const VOICE_VERSION: u32 = 4;
 pub const PROMPT_VERSION: u32 = 5;
 pub const CAPTION_VERSION: u32 = 6;
-pub const VERSION: u32 = 7;
+pub const RETURN_VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 pub fn valid_prompt(text: &[u8]) -> bool {
     (1..=256).contains(&text.len())
