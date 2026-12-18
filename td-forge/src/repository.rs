@@ -272,6 +272,15 @@ enum Origin<'a> {
     Agent(ssh::Submission<'a>),
 }
 
+// Every segment is a nonempty pack. A zero length omits registration.
+fn segment_args(segment: Option<&([u8; 32], u64)>) -> Result<[Arg<'_>; 2], Failure> {
+    match segment {
+        None => Ok([Arg::Value(Bytes(&[0; 32])), Arg::Value(Uint(0))]),
+        Some((_, 0)) => Err(invalid().into()),
+        Some((digest, size)) => Ok([Arg::Value(Bytes(digest)), Arg::Value(Uint(*size))]),
+    }
+}
+
 fn commit(
     db: &mut Db<'_>,
     previous: u64,
@@ -315,7 +324,7 @@ fn commit(
             Some(id) => format_into(old, format_args!("{id}")).map_err(|_| invalid())?,
             None => "-",
         };
-        let [g, i, name, prev, tip, digest, size, root_or_received, prior, series] = fields;
+        let [g, i, name, prev, tip, digest, size, root_or_received, tail @ ..] = fields;
         *g = Arg::Value(Uint(generation));
         *i = Arg::Value(Uint(pos as u64));
         *name = Arg::Value(Text(c.name));
@@ -327,8 +336,9 @@ fn commit(
             *digest = Arg::Value(Bytes(&pack.digest));
             *size = Arg::Value(Uint(pack.size));
             if let Some(extension) = &pack.extension {
+                let [prior, series] = tail;
                 // Only receive-pack can start a series, one per generation.
-                if !received {
+                if !received || pack.segment.is_some() {
                     return Err(invalid().into());
                 }
                 *root_or_received = Arg::Value(Bytes(&extension.root));
@@ -348,10 +358,14 @@ fn commit(
                     args: fields,
                 }
             } else {
+                if !received && pack.segment.is_some() {
+                    return Err(invalid().into());
+                }
                 *root_or_received = Arg::Value(Value::Bool(received));
+                *tail = segment_args(pack.segment.as_ref())?;
                 CallIn {
                     statement: publish,
-                    args: fields.get(..8).ok_or_else(invalid)?,
+                    args: fields,
                 }
             }
         } else {
@@ -1087,6 +1101,20 @@ pub(super) fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_absent_segment_can_skip_registration() {
+        let digest = [7; 32];
+        assert!(matches!(
+            segment_args(None),
+            Ok([Arg::Value(Bytes(_)), Arg::Value(Uint(0))])
+        ));
+        assert!(segment_args(Some(&(digest, 0))).is_err());
+        assert!(matches!(
+            segment_args(Some(&(digest, 4096))),
+            Ok([Arg::Value(Bytes(id)), Arg::Value(Uint(4096))]) if id == digest
+        ));
+    }
 
     #[test]
     fn charge_blob_bytes_before_writing_a_batch_header() {

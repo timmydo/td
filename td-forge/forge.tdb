@@ -595,8 +595,13 @@ command advance(previous u64) for forge {
 }
 
 command publish(g u64, pos u8, name text(211), old text(64), tip text(64),
-                pack bytes(32), size u64, received bool) for forge {
+                pack bytes(32), size u64, received bool, segment bytes(32), segment_size u64) for forge {
     require none protection where singleton = 1 and $name = 'refs/heads/main' else stale;
+    let extra = select singleton from repository where singleton = 1 and $segment_size > 0;
+    for item in extra {
+        insert external_objects (digest, size) values ($segment, $segment_size) on conflict ignore;
+        require one external_objects where digest = $segment and size = $segment_size else wrong_size;
+    }
     insert external_objects (digest, size) values ($pack, $size) on conflict ignore;
     require one external_objects where digest = $pack and size = $size else wrong_size;
     insert branches (name, tip, pack, submission) values ($name, $tip, $pack, case when $received then $g else 0 end)
@@ -1037,7 +1042,8 @@ query landed(ticket bytes(32)) for forge {
 }
 
 command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, evidence bytes(32), g u64,
-             digest bytes(32), size u64, root bytes(32), prior u64, series u64, inherit u64) for forge {
+             digest bytes(32), size u64, root bytes(32), prior u64, series u64, inherit u64,
+             segment bytes(32), segment_size u64) for forge {
     require one approvals where ticket = $ticket and attempt = $attempt
         and evidence = $evidence else stale;
     let a = select record_attempt, record_evidence from approvals where ticket = $ticket;
@@ -1067,6 +1073,11 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
         where series = $inherit order by key limit 64;
     for part in inherited {
         insert increments (series, generation, pack) values ($series, part.generation, part.pack);
+    }
+    let extra = select singleton from repository where singleton = 1 and $segment_size > 0;
+    for item in extra {
+        insert external_objects (digest, size) values ($segment, $segment_size) on conflict ignore;
+        require one external_objects where digest = $segment and size = $segment_size else wrong_size;
     }
     let fresh = select pack from branches where name = c.topic and $inherit = 0;
     for item in fresh {

@@ -652,7 +652,7 @@ fn require_protection_before_preparing() {
 #[test]
 #[ignore = "requires host Git"]
 fn rewritten_prefix_follows_its_source_history() {
-    let (f, base) = start("sha1", "topic");
+    let (mut f, base) = start("sha1", "topic");
     let first = f.submit("one");
     let pin = format!("3:{first}");
     let onto = advance_main(&f, &base, 5);
@@ -681,6 +681,8 @@ fn rewritten_prefix_follows_its_source_history() {
     for i in 3..=65 {
         tip = f.submit(&format!("work {i}"));
     }
+    f.db.restore(f.scratch.path());
+    f.run(&["fsck", "repo", TOPIC, &tip]);
     let pin = format!("73:{tip}");
     let checkpoint = prepare(&f, &pin, &p.tip, &tip, "0");
     assert_eq!(checkpoint.source, first);
@@ -887,7 +889,7 @@ fn inherit_full_snapshot_but_keep_independent_series() {
 #[test]
 #[ignore = "requires host Git"]
 fn landing_pages_survive_main_checkpoint() {
-    let (f, mut onto) = start("sha1", "topic");
+    let (mut f, mut onto) = start("sha1", "topic");
     let mut steps = Vec::new();
     for n in 0..65 {
         f.git(&["commit", "--allow-empty", "-m", &format!("step {n}")]);
@@ -944,6 +946,7 @@ fn landing_pages_survive_main_checkpoint() {
         onto = last.clone();
     }
     let (bytes, p) = early.unwrap();
+    f.db.restore(f.scratch.path());
     assert_eq!(p.export(&f), bytes);
     assert_eq!(f.run(&["landing-log", "repo", "0"]), expected);
     assert_eq!(

@@ -354,6 +354,12 @@ selected for transfer. There is no collection yet. Budget for every distinct
 pack, even after branch deletion, and for unregistered files left by
 failed writes.
 
+The `publish` and `land` commands can register one additional immutable
+pack segment before registering the new root. A segment size of zero
+omits that step. Require the registered size to match on reuse. Commit
+both inventory entries with the ref event so a logical export either
+includes all files for that event or excludes the event.
+
 ### Pack storage
 
 A branch starts with one complete pack. Each fast-forward normally

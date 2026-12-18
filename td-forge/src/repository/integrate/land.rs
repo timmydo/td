@@ -30,11 +30,14 @@ impl Advance<'_> {
         for _ in 0..32 {
             let (_, previous) = current(db)?;
             let g = previous.checked_add(1).ok_or_else(invalid)?;
-            let (digest, size, series, inherit) = match update {
-                Update::Inherit(source) => (&self.root, 0, g, source),
+            let (digest, size, series, inherit, segment) = match update {
+                Update::Inherit(source) => (&self.root, 0, g, source, None),
                 Update::Installed(pack) => {
                     let series = if let Some(ext) = pack.extension {
-                        if self.root != ext.root || self.prior != ext.series {
+                        if self.root != ext.root
+                            || self.prior != ext.series
+                            || pack.segment.is_some()
+                        {
                             return Err(invalid().into());
                         }
                         if self.prior == 0 {
@@ -45,9 +48,10 @@ impl Advance<'_> {
                     } else {
                         0
                     };
-                    (&pack.digest, pack.size, series, 0)
+                    (&pack.digest, pack.size, series, 0, pack.segment.as_ref())
                 }
             };
+            let [segment, segment_size] = segment_args(segment)?;
             let args = [
                 ticket,
                 epoch,
@@ -61,6 +65,8 @@ impl Advance<'_> {
                 Arg::Value(Uint(self.prior)),
                 Arg::Value(Uint(series)),
                 Arg::Value(Uint(inherit)),
+                segment,
+                segment_size,
             ];
             if review::commit(
                 db,

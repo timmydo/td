@@ -91,6 +91,7 @@ pub(super) struct Pack {
     pub digest: [u8; 32],
     pub size: u64,
     pub extension: Option<Extension>,
+    pub segment: Option<([u8; 32], u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -882,6 +883,7 @@ impl Objects {
             digest,
             size: bytes.len() as u64,
             extension: None,
+            segment: None,
         };
         match timed("pack-lookup", || self.verified_size(&digest)) {
             Ok(size) if size == pack.size => {
