@@ -110,6 +110,16 @@ impl Chip {
         source: GlyphGrid,
         target: Target,
     ) -> Result<Dispatch<35>, Error> {
+        self.glyph_rows(program_va, source, target, 0)
+    }
+
+    fn glyph_rows(
+        self,
+        program_va: u64,
+        source: GlyphGrid,
+        target: Target,
+        first: u16,
+    ) -> Result<Dispatch<35>, Error> {
         let dst = target.check(program_va)?;
         let w = u32::from(source.cell_width);
         let h = u32::from(source.cell_height);
@@ -127,7 +137,8 @@ impl Chip {
             .base
             .checked_add(GlyphGrid::MASK_BYTES)
             .ok_or(Error::Address)?;
-        let cells = colors.checked_add(256 * 4).ok_or(Error::Address)?;
+        let skip = 4 * u64::from(cols) * u64::from(first);
+        let cells = colors.checked_add(256 * 4 + skip).ok_or(Error::Address)?;
         let required = cells - source.base + 4 * u64::from(cols) * u64::from(rows);
         if required > source.bytes {
             return Err(Error::Length);

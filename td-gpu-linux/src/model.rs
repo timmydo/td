@@ -843,6 +843,58 @@ mod client {
         }
     }
 
+    #[test]
+    fn redraw_reads_matching_cells_and_writes_only_complete_dirty_rows() {
+        let layout = render::layout().unwrap();
+        let word = |va, access| client_word(layout, va, access);
+        let input = word(Layout::INPUT, READ);
+        let output = word(layout.output().base, WRITE);
+        let end = output + layout.output().bytes as usize / 4;
+        let mut grid = [0; std::mem::size_of::<render::Grid>()];
+        render::prepare(&mut grid);
+        let mut all = vec![CANARY; end + 1024];
+        for chip in [Chip::Gfx1103, Chip::Gfx1151] {
+            for (damage, band) in [
+                (0..1, 0..21),
+                (420..462, 420..462),
+                (1050..1071, 1050..1071),
+            ] {
+                all.fill(CANARY);
+                let mut words = [0; WORDS];
+                let frame = layout.encode_rows(chip, &grid, damage, &mut words).unwrap();
+                all[..frame.upload.len()].copy_from_slice(frame.upload);
+                for (dst, src) in all[input..input + grid.len() / 4]
+                    .iter_mut()
+                    .zip(sys::input_words(&grid))
+                {
+                    *dst = src;
+                }
+                let mut expected = storage::snapshot(&all);
+                for (i, pixel) in expected[output..end].iter_mut().enumerate() {
+                    if band.contains(&(i / 1920)) && i % 1920 < 1910 {
+                        *pixel = render::expected(i, false);
+                    }
+                }
+                let ib = word(frame.ib, FETCH);
+                let last = word(frame.ib + u64::from(frame.ib_bytes) - 4, FETCH);
+                let packets = storage::snapshot(&all[ib..=last]);
+                assert_eq!(execute_mapped(&mut all, &packets, word), 1910 * band.len());
+                assert_eq!(all.iter().zip(expected).position(|(a, b)| *a != b), None);
+            }
+        }
+        let mut words = [CANARY; WORDS];
+        let start = 42;
+        for invalid in [0..0, start..21, 0..1072, 1050..usize::MAX] {
+            assert!(layout
+                .encode_rows(Chip::Gfx1103, &grid, invalid, &mut words)
+                .is_err());
+        }
+        assert!(layout
+            .encode_rows(Chip::Gfx1103, &grid[4..], 0..1, &mut words)
+            .is_err());
+        assert_eq!(words, [CANARY; WORDS]);
+    }
+
     fn imported_pixels(chip: Chip, image: &[u32], inverted: bool) {
         let plan = render::ImportPlan::new(chip).unwrap();
         let src = plan.source;

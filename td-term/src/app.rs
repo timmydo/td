@@ -3546,6 +3546,45 @@ mod tests {
     }
 
     #[test]
+    fn trial_repairs_an_older_slot_without_repeating_surface_damage() {
+        let (mut w, peer, params) = importing();
+        let first = 0xff00_0000;
+        let second = first + 1;
+        let height = w.cell.1;
+        w.event(message(params, 0, &[first])).unwrap();
+        w.output(b"a").unwrap();
+        w.draw().unwrap();
+        assert_eq!(w.client.presented(), Some(first));
+        let callback = w.client.frame_callback().unwrap();
+        w.event(message(callback, 0, &[0])).unwrap();
+        w.event(message(DISPLAY, 1, &[callback])).unwrap();
+        peer::drain(&peer).unwrap();
+
+        // Retain the first image while the second imports and presents.
+        w.output(b"\r\nb").unwrap();
+        w.draw().unwrap();
+        complete(&mut w);
+        let (sent, _) = peer::drain(&peer).unwrap();
+        let create = sent
+            .iter()
+            .find(|m| **m == message(m.object, 2, &[640, 320, u32::from_le_bytes(*b"XR24"), 0]))
+            .unwrap();
+        w.event(message(create.object, 0, &[second])).unwrap();
+        w.draw().unwrap();
+        assert_eq!(w.client.presented(), Some(second));
+        complete(&mut w);
+        peer::drain(&peer).unwrap();
+        w.event(message(first, 0, &[])).unwrap();
+        w.output(b"c").unwrap();
+        w.draw().unwrap();
+        assert_eq!(w.client.presented(), Some(first));
+        assert_eq!(w.trial.as_ref().unwrap().repainted, Some(0..2 * height));
+        let (sent, _) = peer::drain(&peer).unwrap();
+        let height = height as u32;
+        assert!(sent.contains(&message(SURFACE, 9, &[0, height, 640, height])));
+    }
+
+    #[test]
     fn trial_does_not_describe_to_a_replacement_global() {
         let (mut w, _peer, params) = importing();
         w.event(global(71, "td_visible_text_v1", 1)).unwrap();

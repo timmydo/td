@@ -2,6 +2,7 @@
 use super::{desktop, render, Chip, Device, Error, Image, Pass, Result, BASE, IB, PAGE, SLOT};
 use std::fs::File;
 use std::mem::size_of_val;
+use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::time::{Duration, Instant};
@@ -564,7 +565,7 @@ impl RenderNode {
     /// Fall back to software on any failure.
     pub fn render(self, layout: Layout, grid: &[u8]) -> Option<Surface> {
         let client = Client::create(self.file, self.chip, layout, FRAME_WAIT).ok()?;
-        client.draw(grid).ok()?;
+        client.draw(grid, None).ok()?;
         client.export().ok()
     }
 }
@@ -586,12 +587,14 @@ impl Surface {
 
     /// The caller must wait for compositor release before redrawing.
     /// Failure retires this surface permanently, including its DRM file.
-    pub fn redraw(self, grid: &[u8]) -> Option<Self> {
-        self.try_redraw(grid).ok()
+    /// Pass a pixel band only when the rest of this image, including
+    /// the margins, already matches the supplied complete grid.
+    pub fn redraw(self, grid: &[u8], pixels: Option<Range<usize>>) -> Option<Self> {
+        self.try_redraw(grid, pixels).ok()
     }
 
-    fn try_redraw(self, grid: &[u8]) -> Result<Self> {
-        self.client.draw(grid)?;
+    fn try_redraw(self, grid: &[u8], pixels: Option<Range<usize>>) -> Result<Self> {
+        self.client.draw(grid, pixels)?;
         Ok(self)
     }
 }
@@ -605,12 +608,12 @@ pub(super) fn client_image(
 ) -> Result<(Chip, File)> {
     let RenderNode { file, chip, .. } = open_node(path)?;
     let client = Client::create(file, chip, render::layout()?, Duration::from_secs(1))?;
-    let ib = client.upload(grid)?;
+    let ib = client.upload(grid, None)?;
     render::measure(samples, || client.submit(ib), || client.verify(grid, false))?;
     render::repaint(
         grid,
         redraws,
-        |data| client.draw(data),
+        |data| client.draw(data, None),
         |data, inverted| client.verify(data, inverted),
     )?;
     // No Wayland peer holds the export. Exercise reuse with the same
@@ -620,12 +623,12 @@ pub(super) fn client_image(
     reader.copy()?;
     reader.verify(false)?;
     render::invert(grid);
-    surface = surface.try_redraw(grid)?;
+    surface = surface.try_redraw(grid, None)?;
     surface.client.verify(grid, true)?;
     reader.copy()?;
     reader.verify(true)?;
     render::invert(grid);
-    surface = surface.try_redraw(grid)?;
+    surface = surface.try_redraw(grid, None)?;
     surface.client.verify(grid, false)?;
     let Surface { client, image } = surface;
     client.release()?;
@@ -766,9 +769,15 @@ impl Client {
             .map_err(|_| Error::Encoding)
     }
 
-    fn upload(&self, grid: &[u8]) -> Result<[u64; 4]> {
+    fn upload(&self, grid: &[u8], pixels: Option<Range<usize>>) -> Result<[u64; 4]> {
         let mut words = [0; WORDS];
-        let frame = self.encode(grid, &mut words)?;
+        let frame = match pixels {
+            Some(band) => self
+                .layout
+                .encode_rows(self.chip, grid, band, &mut words)
+                .map_err(|_| Error::Encoding)?,
+            None => self.encode(grid, &mut words)?,
+        };
         self.code.upload(
             self.queue.card.as_fd(),
             frame.upload.iter().copied().chain(std::iter::repeat(0)),
@@ -778,9 +787,9 @@ impl Client {
         Ok(descriptor(frame.ib, frame.ib_bytes))
     }
 
-    fn draw(&self, grid: &[u8]) -> Result<Duration> {
+    fn draw(&self, grid: &[u8], pixels: Option<Range<usize>>) -> Result<Duration> {
         let start = Instant::now();
-        let ib = self.upload(grid)?;
+        let ib = self.upload(grid, pixels)?;
         self.submit(ib)?;
         Ok(start.elapsed())
     }

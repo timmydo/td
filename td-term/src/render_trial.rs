@@ -1,5 +1,6 @@
 //! Optional client rendering trial. Each Wayland slot keeps its own completed image.
 use std::io::Write;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use td_gpu_linux::{Layout, RenderNode, Surface};
@@ -44,9 +45,9 @@ impl Device {
 }
 
 impl Backing {
-    fn redraw(self, grid: &[u8]) -> Option<Self> {
+    fn redraw(self, grid: &[u8], pixels: Option<Range<usize>>) -> Option<Self> {
         match self {
-            Self::Gpu(surface) => surface.redraw(grid).map(Self::Gpu),
+            Self::Gpu(surface) => surface.redraw(grid, pixels).map(Self::Gpu),
             #[cfg(test)]
             Self::Scripted(_) => Some(self),
         }
@@ -64,12 +65,28 @@ impl Backing {
 struct Image {
     surface: Backing,
     cell: (u8, u8),
+    size: Size,
+    grid: Vec<u8>,
+}
+
+impl Image {
+    fn damage(&self, grid: &vt_render::GlyphGrid<'_>, size: Size) -> Option<Range<usize>> {
+        if size != self.size {
+            return None;
+        }
+        grid.damage_since(
+            &vt_render::GlyphGrid {
+                cell: self.cell,
+                bytes: &self.grid,
+            },
+            size,
+        )
+    }
 }
 
 pub(super) struct Prepared {
     pub index: usize,
-    pub damage: Option<std::ops::Range<usize>>,
-    cell: (u8, u8),
+    pub damage: Option<Range<usize>>,
 }
 
 #[derive(Default)]
@@ -79,8 +96,9 @@ pub(super) struct Trial {
     pending: Option<usize>,
     images: [Option<Image>; BUFFERS],
     scratch: Vec<u8>,
-    committed: Vec<u8>,
-    previous: Option<(Size, (u8, u8))>,
+    previous: Option<usize>,
+    #[cfg(test)]
+    pub repainted: Option<Range<usize>>,
     times: Times,
 }
 
@@ -153,6 +171,9 @@ impl Trial {
             }
             if discard && client.discard_dmabuf(i)? {
                 *image = None;
+                if self.previous == Some(i) {
+                    self.previous = None;
+                }
             }
         }
         Ok(refresh)
@@ -202,11 +223,30 @@ impl Trial {
         ) else {
             return Ok(None);
         };
+        // Surface damage follows commits. The released slot can be older.
+        let damage = self
+            .previous
+            .and_then(|i| self.images.get(i)?.as_ref()?.damage(&grid, size));
         let Some(image) = self.images.get_mut(index) else {
             return Ok(None);
         };
         if available.is_some() {
-            let Some(surface) = image.take().and_then(|old| old.surface.redraw(grid.bytes)) else {
+            let Some(old) = image.take() else {
+                return Ok(None);
+            };
+            let pixels = if self.previous == Some(index) {
+                // The baseline is about to be overwritten. Only record()
+                // can reinstate it, after a successful Wayland commit.
+                self.previous = None;
+                damage.as_ref().map(|band| band.start..band.end)
+            } else {
+                old.damage(&grid, size)
+            };
+            #[cfg(test)]
+            {
+                self.repainted = pixels.as_ref().map(|band| band.start..band.end);
+            }
+            let Some(surface) = old.surface.redraw(grid.bytes, pixels) else {
                 client.discard_dmabuf(index)?;
                 self.disable("redraw failed");
                 return Ok(None);
@@ -214,24 +254,10 @@ impl Trial {
             *image = Some(Image {
                 surface,
                 cell: grid.cell,
+                size,
+                grid: std::mem::replace(&mut self.scratch, old.grid),
             });
-            let damage = self.previous.and_then(|(extent, cell)| {
-                if extent != size {
-                    return None;
-                }
-                grid.damage_since(
-                    &vt_render::GlyphGrid {
-                        cell,
-                        bytes: &self.committed,
-                    },
-                    size,
-                )
-            });
-            return Ok(Some(Prepared {
-                index,
-                cell: grid.cell,
-                damage,
-            }));
+            return Ok(Some(Prepared { index, damage }));
         }
 
         // The window already checked both axes against MAX_AXIS.
@@ -250,6 +276,8 @@ impl Trial {
             *image = Some(Image {
                 surface,
                 cell: grid.cell,
+                size,
+                grid: std::mem::take(&mut self.scratch),
             });
             self.pending = Some(index);
         } else {
@@ -260,11 +288,7 @@ impl Trial {
 
     pub fn record(&mut self, size: Size, gpu: Option<Prepared>, elapsed: Duration) {
         self.times.record(size, gpu.is_some(), elapsed);
-        // Damage follows commits to the surface, independent of buffer age.
-        self.previous = gpu.map(|frame| {
-            std::mem::swap(&mut self.scratch, &mut self.committed);
-            (size, frame.cell)
-        });
+        self.previous = gpu.map(|frame| frame.index);
     }
 }
 

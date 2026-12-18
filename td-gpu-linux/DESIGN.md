@@ -26,8 +26,10 @@ Wayland buffer. Import the borrowed image descriptor once per slot.
 
 Wait for compositor release before calling `Surface::redraw`. A frame
 callback alone does not return ownership. A redraw consumes the surface,
-replaces the private uploads, submits a full frame and returns the same
-image only after its fence and a clean context check. Application fence
+replaces the complete private uploads and returns the same image only
+after its fence and a clean context check. Supply a pixel band to
+repaint only the intersecting cell rows when the rest of this image
+already matches the grid. Otherwise submit a full frame. Application fence
 polling has a 16 ms budget. This cannot bound a blocking system call.
 Any failure returns no surface. Close the private file and let the kernel
 retire its resources without further submissions. Discard any associated

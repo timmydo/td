@@ -54,6 +54,29 @@ impl Layout {
         self.output
     }
 
+    /// Repaint all cells intersecting a nonempty pixel band. Supply the
+    /// full grid. Margins and all other rows must already be correct.
+    pub fn encode_rows<'a>(
+        self,
+        chip: Chip,
+        grid: &[u8],
+        pixels: core::ops::Range<usize>,
+        storage: &'a mut [u32; WORDS],
+    ) -> Result<Submission<'a>, Error> {
+        encode(
+            chip,
+            Self::EXECUTABLE,
+            Self::INPUT,
+            Grid {
+                cell: self.cell,
+                bytes: grid,
+                pixels: Some(pixels),
+            },
+            self.output,
+            storage,
+        )
+    }
+
     pub fn encode<'a>(
         self,
         chip: Chip,
@@ -116,6 +139,38 @@ pub fn glyph_frame<'a>(
     output: Target,
     storage: &'a mut [u32; WORDS],
 ) -> Result<Submission<'a>, Error> {
+    encode(
+        chip,
+        executable,
+        input,
+        Grid {
+            cell,
+            bytes: grid,
+            pixels: None,
+        },
+        output,
+        storage,
+    )
+}
+
+struct Grid<'a> {
+    cell: (u8, u8),
+    bytes: &'a [u8],
+    pixels: Option<core::ops::Range<usize>>,
+}
+
+fn encode<'a>(
+    chip: Chip,
+    executable: u64,
+    input: u64,
+    Grid {
+        cell,
+        bytes: grid,
+        pixels,
+    }: Grid<'_>,
+    output: Target,
+    storage: &'a mut [u32; WORDS],
+) -> Result<Submission<'a>, Error> {
     let (width, height, bytes) = dimensions(output.width, output.height, cell)?;
     if grid.len() as u64 != bytes {
         return Err(Error::Length);
@@ -135,7 +190,29 @@ pub fn glyph_frame<'a>(
         cell_width: cell.0,
         cell_height: cell.1,
     };
-    let job = chip.glyph_grid(
+    let (first, output) = if let Some(pixels) = pixels {
+        if pixels.is_empty() || pixels.end > usize::from(height) {
+            return Err(Error::Geometry);
+        }
+        let h = u16::from(cell.1);
+        let first = pixels.start as u16 / h;
+        let last = (pixels.end as u16).div_ceil(h);
+        let offset = u64::from(first * h) * u64::from(output.pitch);
+        (
+            first,
+            Target {
+                base: output.base.checked_add(offset).ok_or(Error::Address)?,
+                bytes: output.bytes.checked_sub(offset).ok_or(Error::Length)?,
+                width,
+                height: (last - first) * h,
+                ..output
+            },
+        )
+    } else {
+        (0, output)
+    };
+    let height = height.min(output.height);
+    let job = chip.glyph_rows(
         executable,
         source,
         Target {
@@ -143,6 +220,7 @@ pub fn glyph_frame<'a>(
             height,
             ..output
         },
+        first,
     )?;
     let (programs, commands) = storage.split_at_mut_checked(CODE).ok_or(Error::Length)?;
     programs.fill(0xbf9f_0000); // S_CODE_END

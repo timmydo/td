@@ -189,6 +189,13 @@ Each surface axis is at most 8192 pixels. Each object is at most
 the exact unpadded grid length on each upload. A change of surface
 or cell dimensions requires a new layout.
 
+For a released image, `Layout::encode_rows` takes a complete grid
+and a nonempty pixel band within the whole cells. Round the band
+outward to cell rows. Advance the cell list and destination by the
+same number of rows. Keep the mask and color table addresses fixed.
+Leave the margins and other rows untouched. The caller must know
+that those pixels already match this grid.
+
 ### Render-node diagnostic
 
 From the native graphical session, run the compositor's sibling
