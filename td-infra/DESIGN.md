@@ -34,7 +34,7 @@ files inside. Keep other data out of the registry.
 Create never overwrites or selects a context. It refuses duplicate
 buckets, conflicting DNS origins, or shared identities, images and
 overlapping disk names in the same project. This checks the local
-registry at registration. Keep the registered files immutable. It cannot
+registry at registration. Never edit registered files by hand. Creation cannot
 detect deployments managed elsewhere. Choose a new name and new resources
 for a replacement. Use the original context to operate on existing state.
 
@@ -48,7 +48,27 @@ position selects the registered context. Use `./forge` for a local
 file of that name. Bare profile paths work for local operations and
 certificate probes. Only registered contexts can use cloud credentials.
 
-The registry lock protects installation and selection. Independent
+For a private production installation omit `dns` at creation. To add
+the zone later, use its verified lowercase ID once.
+
+```sh
+td-infra context attach-dns prod cloudflare "$zone"
+td-infra --context prod plan forge
+```
+
+This local operation takes exclusive locks on the registry and named
+context. It adds only the provider and zone to the existing JSON,
+revalidates the resulting profile and checks for conflicts with other
+registrations before atomic replacement. The profile must still fit
+the 4 KiB storage limit. Rehearsals, an existing DNS configuration
+and the all-zero example ID are refused. Inspect the plan to resolve
+an interrupted command. Retain a private copy of the updated profile.
+Attachment changes the profile digest. End any operator session before
+attachment and start a new one if needed. No credential or current
+selection changes. No provider request, firewall change, DNS write or
+certificate order occurs. Verify the zone independently before use.
+
+The registry lock protects installation, DNS attachment and selection. Independent
 contexts can run concurrently. Cloud writes take an exclusive lock on
 the selected context. A conflict fails without waiting. These locks
 coordinate a single local registry. Retain one operator across hosts.

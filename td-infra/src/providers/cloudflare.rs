@@ -8,17 +8,30 @@ pub const PREFIX: &str = "https://api.cloudflare.com/client/v4/zones/";
 const SPACE: &str = "DNS request exceeds buffer";
 const IO: &str = "invalid DNS reply";
 
+fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+pub fn attachment<'a>(id: &str, buf: &'a mut [u8]) -> Result<&'a str> {
+    if !valid_id(id) || id.bytes().all(|b| b == b'0') {
+        return Err("expected a real Cloudflare zone ID");
+    }
+    format_into(
+        buf,
+        format_args!(r#""dns":{{"provider":"cloudflare","zone":"{id}"}}"#),
+    )
+    .map_err(|_| SPACE)
+}
+
 pub struct Zone<'a>(&'a str);
 impl<'a> Zone<'a> {
     pub fn parse(value: Value<'a>) -> Result<Self> {
         exact(value, 2)?;
         let id = field(value, "zone")?;
-        if field(value, "provider")? != "cloudflare"
-            || id.len() != 32
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
+        if field(value, "provider")? != "cloudflare" || !valid_id(id) {
             return Err("invalid DNS provider or zone");
         }
         Ok(Self(id))

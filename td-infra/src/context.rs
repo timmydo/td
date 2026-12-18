@@ -132,17 +132,25 @@ fn describe(out: &mut impl Write, id: &str, p: &Profile<'_>) -> Result<()> {
     }
 }
 
+// Arena parsing decodes string escapes in place. Persist the original bytes.
+fn inspect<'a>(
+    data: &[u8],
+    copy: &'a mut [u8; MAX],
+    tokens: &'a mut [Token],
+) -> Result<Profile<'a>> {
+    let bytes = copy.get_mut(..data.len()).ok_or(IO)?;
+    bytes.copy_from_slice(data);
+    Profile::parse(crate::parse(bytes, tokens)?)
+}
+
 fn create(root: &str, id: &str, source: &str, out: &mut impl Write) -> Result<()> {
     let mut tmp = [0; MAX];
     let dir = path(root, check_name(id)?, &mut tmp)?;
     let mut raw = [0; MAX];
     let data = read(source, &mut raw, false)?;
-    // Arena parsing decodes string escapes in place. Persist the original bytes.
     let mut copy = [0; MAX];
-    let bytes = copy.get_mut(..data.len()).ok_or(IO)?;
-    bytes.copy_from_slice(data);
     let mut tokens = [Token::EMPTY; 64];
-    let p = Profile::parse(crate::parse(bytes, &mut tokens)?)?;
+    let p = inspect(data, &mut copy, &mut tokens)?;
     each(root, |other, q| {
         if id == other || crate::providers::conflict(&p, q) {
             return Err("context or deployment already registered");
@@ -162,15 +170,51 @@ fn create(root: &str, id: &str, source: &str, out: &mut impl Write) -> Result<()
     describe(out, id, &p)
 }
 
+fn attach_dns(root: &str, id: &str, zone: &str, out: &mut impl Write) -> Result<()> {
+    let mut tmp = [0; MAX];
+    let dir = path(root, check_name(id)?, &mut tmp)?;
+    let _lock = directory(dir, true)?;
+    let mut file = [0; MAX];
+    let dest = path(dir, "context.json", &mut file)?;
+    let mut raw = [0; MAX];
+    let data = read(dest, &mut raw, true)?;
+    let mut next = [0; MAX];
+    let mut tokens = [Token::EMPTY; 64];
+    let old = inspect(data, &mut next, &mut tokens)?;
+    if old.environment != "production" || old.dns.is_some() {
+        return Err("expected a production context without DNS");
+    }
+    let original = std::str::from_utf8(data).map_err(|_| IO)?;
+    let prefix = original.trim_end().strip_suffix('}').ok_or(IO)?;
+    let mut field = [0; 128];
+    let field = crate::providers::cloudflare::attachment(zone, &mut field)?;
+    // Preserve the original settings byte for byte, including JSON escapes.
+    let text = format_into(&mut next, format_args!("{prefix},{field}}}\n"))
+        .map_err(|_| "profile too long to add DNS")?;
+    let profile = inspect(text.as_bytes(), &mut raw, &mut tokens)?;
+    each(root, |other, registered| {
+        if id != other && crate::providers::conflict(&profile, registered) {
+            return Err("context or deployment already registered");
+        }
+        Ok(())
+    })?;
+    td_fs::replace(Path::new(dest), text.as_bytes(), 0o600).map_err(|_| IO)?;
+    describe(out, id, &profile)
+}
+
 fn manage(root: &str, args: &[&str], out: &mut impl Write) -> Result<()> {
     let create_new = matches!(args, ["create", _, _]);
     if create_new {
         td_fs::private_dir(Path::new(root)).map_err(|_| IO)?;
     }
-    let _lock = directory(root, create_new || matches!(args, ["use", _]))?;
+    let _lock = directory(
+        root,
+        create_new || matches!(args, ["use", _] | ["attach-dns", ..]),
+    )?;
     let mut buf = [0; 48];
     let id = match args {
         ["create", id, file] => return create(root, id, file, out),
+        ["attach-dns", id, "cloudflare", zone] => return attach_dns(root, id, zone, out),
         ["list"] => return each(root, |id, p| describe(out, id, p)),
         ["use" | "show", id] => check_name(id)?,
         ["show"] => current(root, &mut buf)?,

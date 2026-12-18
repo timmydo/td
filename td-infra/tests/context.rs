@@ -368,3 +368,101 @@ fn one_private_production_vm_with_local_workers_fits_the_monthly_plan() {
         change(from, to, false);
     }
 }
+
+fn private_profile(r: &Registry) -> std::path::PathBuf {
+    let profile = r.0.join("private.json");
+    let raw = fs::read_to_string(PROD).unwrap();
+    let (head, rest) = raw.split_once("\"dns\"").unwrap();
+    let (_, tail) = rest.split_once("},").unwrap();
+    fs::write(
+        &profile,
+        format!("{head}{tail}").replace("td-example", r"td-ex\u0061mple"),
+    )
+    .unwrap();
+    profile
+}
+
+const ZONE: &str = "1234567890abcdef1234567890abcdef";
+
+#[test]
+fn attach_dns_once_without_redirecting_the_private_deployment() {
+    let r = Registry::new();
+    let profile = private_profile(&r);
+    r.call(
+        &["context", "create", "prod", profile.to_str().unwrap()],
+        true,
+    );
+    r.call(&["context", "create", "test", TEST], true);
+    r.call(&["context", "use", "test"], true);
+    let plan = ["--context", "prod", "plan", "forge"];
+    let before = r.call(&plan, true);
+    assert!(!before.contains("api.cloudflare.com"));
+    let attach = ["context", "attach-dns", "prod", "cloudflare", ZONE];
+    r.call(
+        &["context", "attach-dns", "test", "cloudflare", ZONE],
+        false,
+    );
+    r.call(&["context", "attach-dns", "prod", "other", ZONE], false);
+    for bad in [
+        "",
+        "00000000000000000000000000000000",
+        "a123",
+        "1234567890abcdef1234567890abcde\"",
+        "1234567890abcdef1234567890abcdeF",
+    ] {
+        r.call(&["context", "attach-dns", "prod", "cloudflare", bad], false);
+    }
+    for path in ["state/prod", "state"] {
+        let lock = fs::File::open(r.0.join(path)).unwrap();
+        lock.try_lock_shared().unwrap();
+        assert!(r.call(&attach, false).contains("busy"));
+    }
+    let stored = r.0.join("state/prod/context.json");
+    assert_eq!(fs::read(&stored).unwrap(), fs::read(profile).unwrap());
+    assert!(r.call(&attach, true).contains("\"dns\":true"));
+    let after = r.call(&plan, true);
+    assert!(after.contains(&format!("api.cloudflare.com/client/v4/zones/{ZONE}/")));
+    for resource in before.lines().skip(1) {
+        assert!(after.lines().any(|line| line == resource));
+    }
+    assert!(r
+        .call(&["context", "show"], true)
+        .contains("\"context\":\"test\""));
+    assert!(r.call(&attach, false).contains("without DNS"));
+    assert_eq!(r.call(&plan, true), after);
+    assert_eq!(
+        fs::metadata(&stored).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn dns_attachment_refuses_overlapping_public_names() {
+    let r = Registry::new();
+    let profile = private_profile(&r);
+    r.call(
+        &["context", "create", "private", profile.to_str().unwrap()],
+        true,
+    );
+    let other = r.0.join("other");
+    fs::write(
+        &other,
+        fs::read_to_string(PROD)
+            .unwrap()
+            .replace("td-example", "another-project"),
+    )
+    .unwrap();
+    r.call(
+        &["context", "create", "other", other.to_str().unwrap()],
+        true,
+    );
+    let err = r.call(
+        &["context", "attach-dns", "private", "cloudflare", ZONE],
+        false,
+    );
+    assert!(err.contains("already registered"));
+    assert_eq!(
+        fs::read(r.0.join("state/private/context.json")).unwrap(),
+        fs::read(profile).unwrap()
+    );
+}

@@ -21,6 +21,7 @@ mod providers;
 
 const USAGE: &str =
     "td-infra context create NAME PROFILE | context list | context show [NAME] | context use NAME
+td-infra context attach-dns NAME cloudflare ZONE_ID
 td-infra --context NAME agent [--allow-provision ABS_ARCHIVE GENERATION]
 td-infra --context NAME operator-session ABS_DESKTOP_CLIENT_JSON [--bootstrap USER_EMAIL]
 td-infra --context NAME operator-status | operator-logout

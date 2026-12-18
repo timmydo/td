@@ -60,7 +60,9 @@ Confirm the credit and its renewal independently.
    SSH address with the trusted public source range. The first profile
    allows one range. Builders and the independent backup host must be
    able to use that route, for example through a common trusted egress.
-   Replace the zero Cloudflare zone with the real ID before registration.
+   For a private start remove the entire `dns` member. Alternatively
+   supply the verified Cloudflare zone ID before registration. Never
+   register the example zone ID.
    Review the project-wide access of any trial principals and fence
    old writers. Confirm that the bucket, account, image and compute names
    are unused. Keep the rehearsal context separate.
@@ -109,7 +111,21 @@ Confirm the credit and its renewal independently.
    minimum online slots when local machines may sleep. Review the
    monthly estimate again before separately authorizing publication of
    `code.tdlinux.org` and `review.tdlinux.org`.
-6. After authorized publication verify public DNS and TCP reachability
+6. If you deferred DNS configuration, verify the Cloudflare zone ID
+   for `tdlinux.org`. Close any operator session. Add the zone to
+   the original context and inspect the plan offline.
+
+   ```sh
+   td-infra context attach-dns prod cloudflare "$zone"
+   td-infra --context prod plan forge
+   ```
+
+   Save the [updated profile](DESIGN.md#named-contexts) privately.
+   Confirm both hostnames and the unchanged provisioning resources.
+   Follow the [cloud driver](DESIGN.md#cloud-driver) for the separately
+   authorized publication.
+
+7. After authorized publication verify public DNS and TCP reachability
    on 80 and 443 for both names. The shared router can accept and close
    connections while the gateways wait. Check `ssh operator https-status`
    again. Verify both names, contacts and issuer directories. Only
