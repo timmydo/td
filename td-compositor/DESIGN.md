@@ -989,7 +989,8 @@ checks its live state (td-ui/DESIGN.md, “Widget window”).
 `CHORD N chord` and `TYPE N text` are browser gestures. Recheck the tile
 digest including the first description line before focusing. Allow
 Return, C-l, C-t, C-r, M-Left and M-Right. Allow C-PageDown and
-C-PageUp on Firefox and C-Tab and C-S-Tab on td-web. TYPE
+C-PageUp on Firefox and C-Tab and C-S-Tab on td-web. Firefox also
+allows C-f, C-g, C-S-g and Escape for in-page Find. TYPE
 accepts one line of up to 240 printable US ASCII bytes in either browser.
 Queue the complete gesture as one delivery with paired keys and
 temporary modifier changes. Delivery can race a client view change
@@ -1110,7 +1111,13 @@ sample. Drop the channel on cancellation, disconnect or invalid reply.
 LOOK requests one screen for the next round. LIST requests numbered
 windows without pixels. READ N returns a description and CROP N a
 single rectangle with its desktop origin. Check the listed tile's
-generation and placement again. Restrict gestures after a crop to
+generation and placement again. VIEWS takes two to four distinct
+digits from 1 to 8 without separators. Recheck each listed tile as
+for READ and return only visible text, at most 3600 bytes divided
+equally across the requested numbers. Strip recognized action and view
+headers and quote each excerpt on one line. Mark unavailable or truncated
+excerpts. VIEWS grants no terminal or browser input.
+Restrict gestures after a crop to
 its target. SEARCH N query sends up to 128 printable bytes to the
 selected native app's td_visible_text_v1 object on the seat queue.
 Event 0 carries the submission serial (high then low u32) and query

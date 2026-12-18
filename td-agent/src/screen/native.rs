@@ -75,6 +75,10 @@ impl Offers {
             "ADDRESS" => "C-l",
             "ENTER" => "Return",
             "NEWTAB" => "C-t",
+            "FIND" if matches!(browser, Browser::Firefox) => "C-f",
+            "FINDNEXT" if matches!(browser, Browser::Firefox) => "C-g",
+            "FINDPREV" if matches!(browser, Browser::Firefox) => "C-S-g",
+            "ESCAPE" if matches!(browser, Browser::Firefox) => "Escape",
             "BACK" => "M-Left",
             "FORWARD" => "M-Right",
             "RELOAD" => "C-r",
@@ -137,6 +141,17 @@ mod tests {
         let offers = Offers::read("Navigation choices\n1 firefox x=0\n2 td-web x=1\n3 org.mozilla.firefox x=2\n4 td-news x=3\nRound 2/4\n");
         assert_eq!(offers.chord("1 NEXTTAB"), Some((1, "C-PageDown")));
         assert_eq!(offers.chord("2 NEXTTAB"), Some((2, "C-Tab")));
+        for (name, chord) in [
+            ("FIND", "C-f"),
+            ("FINDNEXT", "C-g"),
+            ("FINDPREV", "C-S-g"),
+            ("ESCAPE", "Escape"),
+        ] {
+            assert_eq!(offers.chord(&format!("1 {name}")), Some((1, chord)));
+            assert_eq!(offers.chord(&format!("3 {name}")), Some((3, chord)));
+            assert!(offers.chord(&format!("2 {name}")).is_none());
+            assert!(offers.chord(&format!("4 {name}")).is_none());
+        }
         assert_eq!(offers.chord("2 PREVTAB"), Some((2, "C-S-Tab")));
         assert_eq!(offers.chord("3 PREVTAB"), Some((3, "C-PageUp")));
         assert_eq!(offers.chord("3 ADDRESS"), Some((3, "C-l")));

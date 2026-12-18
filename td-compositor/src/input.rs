@@ -3557,6 +3557,10 @@ impl<'a> Gesture<'a> {
             b"M-Left" => (105, MOD_ALT),
             b"C-l" => (38, MOD_CONTROL),
             b"C-t" => (20, MOD_CONTROL),
+            b"C-f" if !web => (33, MOD_CONTROL),
+            b"C-g" if !web => (34, MOD_CONTROL),
+            b"C-S-g" if !web => (34, MOD_CONTROL | MOD_SHIFT),
+            b"Escape" if !web => (1, 0),
             b"C-Tab" if web => (15, MOD_CONTROL),
             b"C-S-Tab" if web => (15, MOD_CONTROL | MOD_SHIFT),
             b"C-PageDown" if !web => (109, MOD_CONTROL),
@@ -5633,6 +5637,22 @@ mod tests {
             (
                 Gesture::browser("firefox", false, b"C-l").unwrap(),
                 vec![MOD_CONTROL],
+            ),
+            (
+                Gesture::browser("firefox", false, b"C-f").unwrap(),
+                vec![MOD_CONTROL],
+            ),
+            (
+                Gesture::browser("firefox", false, b"C-g").unwrap(),
+                vec![MOD_CONTROL],
+            ),
+            (
+                Gesture::browser("firefox", false, b"C-S-g").unwrap(),
+                vec![MOD_CONTROL | MOD_SHIFT],
+            ),
+            (
+                Gesture::browser("firefox", false, b"Escape").unwrap(),
+                vec![0],
             ),
             (
                 Gesture::browser("firefox", false, b"M-Left").unwrap(),

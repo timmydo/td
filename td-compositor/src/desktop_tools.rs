@@ -1306,6 +1306,80 @@ impl Runtime {
         header.strip_prefix("Web view ")?.parse().ok()
     }
 
+    pub(super) fn window_excerpts(
+        &self,
+        choices: &crate::screenshot::Choices,
+        numbers: &[u8],
+        listed: bool,
+    ) -> Result<String, String> {
+        if !(2..=4).contains(&numbers.len()) {
+            return Err(String::new());
+        }
+        let limit = 3600 / numbers.len();
+        let mut excerpts = String::new();
+        for (i, digit) in numbers.iter().copied().enumerate() {
+            if !(b'1'..=b'8').contains(&digit)
+                || numbers.get(..i).is_none_or(|prev| prev.contains(&digit))
+            {
+                return Err(String::new());
+            }
+            let number = usize::from(digit - b'0');
+            let target = choices
+                .tiles
+                .get(number - 1)
+                .copied()
+                .flatten()
+                .filter(|t| listed && self.prompt_tiles().any(|now| now == *t));
+            let (label, text) = if let Some(tile) = target {
+                let text = self.native_text(tile).unwrap_or("Text unavailable.");
+                let terminal = tile.app == "td-term"
+                    && text
+                        .lines()
+                        .next()
+                        .and_then(|line| line.strip_prefix("Terminal view "))
+                        .is_some_and(|view| view.parse::<u64>().is_ok());
+                let body = if terminal
+                    || self.web_view(tile).is_some()
+                    || crate::screenshot::native_offer(text).is_some()
+                {
+                    text.split_once('\n').map_or("", |(_, body)| body)
+                } else {
+                    text
+                };
+                (tile.app, body)
+            } else {
+                ("Unavailable", "List windows again.")
+            };
+            // Keep one quoted line per window, even when a client supplies headings.
+            let mut end = 0;
+            let mut upper = limit.min(text.len());
+            while end < upper {
+                let mid = (end + upper).div_ceil(2);
+                let part = text
+                    .get(..text.floor_char_boundary(mid))
+                    .ok_or_else(String::new)?;
+                if part.escape_debug().map(char::len_utf8).sum::<usize>() <= limit {
+                    end = mid;
+                } else {
+                    upper = mid - 1;
+                }
+            }
+            let end = text.floor_char_boundary(end);
+            let excerpt = text.get(..end).ok_or_else(String::new)?;
+            let suffix = if end < text.len() { " [truncated]" } else { "" };
+            crate::allocation::write_fmt_in(
+                &self.admission,
+                &mut excerpts,
+                format_args!(
+                    "Window {number} {label} \"{}\"{suffix}\n",
+                    excerpt.escape_debug()
+                ),
+            )
+            .map_err(|_| String::new())?;
+        }
+        Ok(excerpts)
+    }
+
     fn inspect_window(
         &mut self,
         choices: crate::screenshot::Choices,
@@ -1452,6 +1526,11 @@ impl Runtime {
                     "No changes. Check window numbers and choose an empty workspace for a subset."
                 },
             )?;
+            return self.request_view(false, None, true);
+        }
+        if let Some(numbers) = op.strip_prefix(b"VIEWS ") {
+            let text = self.window_excerpts(&choices, numbers, listed)?;
+            self.keep_result("selected windows", &text)?;
             return self.request_view(false, None, true);
         }
         if op == b"LIST" {
@@ -1650,12 +1729,7 @@ impl Runtime {
             }
         }
         let text = if let Some(tile) = target {
-            self.scene
-                .surface(tile.surface.key)
-                .and_then(|s| {
-                    self.scene
-                        .eligible_description(tile.surface.key, tile.rect, s)
-                })
+            self.native_text(tile)
                 .unwrap_or("Text unavailable. Request window pixels if needed.")
         } else {
             "List windows again."
@@ -1758,6 +1832,7 @@ impl Runtime {
                 || operation.starts_with(b"TERM ")
                 || operation.starts_with(b"APP ")
                 || operation.starts_with(b"SEARCH ")
+                || operation.starts_with(b"VIEWS ")
                 || operation.starts_with(b"READ ")
                 || operation.starts_with(b"CROP "))
         {

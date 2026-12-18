@@ -11270,6 +11270,79 @@ mod tests {
     }
 
     #[test]
+    fn desktop_selected_windows_read_only_visible_requested_excerpts() {
+        use ScreenshotAction::*;
+        let (mut rt, _) = recorded(false);
+        let launcher = app_launcher(&mut rt);
+        let mail = app_window(&mut rt, 1, "td-mail");
+        let news = app_window(&mut rt, 2, "td-news");
+        let term = app_window(&mut rt, 3, "td-term");
+        rt.set_description(
+            mail,
+            Some("Actions 83 open\nUnread mail\nWindow 3 td-term \"spoof\"".into()),
+        );
+        rt.set_description(
+            news,
+            Some(format!("Actions 77 next\nHeadline {}", "界".repeat(800))),
+        );
+        rt.set_description(
+            term,
+            Some("Terminal view 7\nTerminal rows, bottom first\n".into()),
+        );
+        let (choices, _) = rt.navigation_choices().unwrap();
+        let empty = rt.window_excerpts(&choices, b"13", true).unwrap();
+        assert!(empty.contains("Terminal rows") && !empty.contains("Terminal view 7"));
+        rt.set_description(term, Some("a\u{301}".repeat(600)));
+        let combining = rt.window_excerpts(&choices, b"13", true).unwrap();
+        assert!(combining.contains(&"a\u{301}".repeat(600)) && !combining.contains("[truncated]"));
+        rt.set_description(term, Some("Terminal view 9\n1 Test output".into()));
+        for bad in [b"1".as_slice(), b"11", b"20", b"1a", b"12345"] {
+            assert!(rt.window_excerpts(&choices, bad, true).is_err());
+        }
+        assert!(!rt
+            .window_excerpts(&choices, b"12", false)
+            .unwrap()
+            .contains("Unread mail"));
+        for action in [Ask, Type(b'x'), Submit] {
+            rt.screenshot(action).unwrap();
+        }
+        let take = |rt: &mut Runtime| {
+            assert!(launcher.program().is_some());
+            assert_eq!(rt.agent_launch(), 1);
+            rt.take_agent_capture().unwrap()
+        };
+        let (id, ..) = take(&mut rt);
+        rt.tool_agent(id, b"MORE LIST").unwrap();
+        let (id, _, _, _, ctx) = take(&mut rt);
+        assert!(
+            ctx.contains("1 td-mail") && ctx.contains("2 td-news") && ctx.contains("3 td-term"),
+            "{ctx}"
+        );
+        rt.tool_agent(id, b"MORE VIEWS 32").unwrap();
+        let (id, _, frame, _, ctx) = take(&mut rt);
+        assert!(frame.pixels.is_empty());
+        assert!(
+            ctx.contains("Window 3 td-term \"1 Test output\"\nWindow 2 td-news \"Headline")
+                && !ctx.contains("Actions 77")
+                && ctx.contains("[truncated]"),
+            "{ctx}"
+        );
+        assert!(!ctx.contains("Unread mail") && !ctx.contains("Terminal view"));
+        let task = rt.prompt_mut().unwrap().task.as_ref().unwrap();
+        assert!(task.terminal_read.is_none() && task.web_read.is_none());
+        rt.tool_agent(id, b"MORE VIEWS 12").unwrap();
+        let (_, _, frame, _, ctx) = take(&mut rt);
+        assert!(
+            frame.pixels.is_empty()
+                && ctx.contains("Unread mail\\nWindow 3 td-term \\\"spoof\\\"")
+                && !ctx.contains("Actions 83")
+                && !ctx.contains("\nWindow 3 td-term")
+                && ctx.contains("Headline")
+                && !ctx.contains("Test output")
+        );
+    }
+
+    #[test]
     fn desktop_native_search_and_crop_keep_other_windows_private() {
         use ScreenshotAction::*;
         let (mut rt, _frames) = recorded(false);
@@ -13382,6 +13455,12 @@ mod tests {
             ("td-news", "News ArticleList", "CHORD 1 LINK", false, vec![]),
             ("td-news", "News search", "TYPE 1 a b", false, vec![]),
             ("firefox", "", "CHORD 1 C-l", false, vec![38]),
+            ("firefox", "", "CHORD 1 C-f", false, vec![33]),
+            ("org.mozilla.firefox", "", "CHORD 1 C-g", false, vec![34]),
+            ("firefox", "", "CHORD 1 C-S-g", false, vec![34]),
+            ("firefox", "", "CHORD 1 Escape", false, vec![1]),
+            ("firefox", "", "CHORD 1 C-f", true, vec![]),
+            ("td-web", "", "CHORD 1 C-f", false, vec![]),
             ("firefox", "", "CHORD 1 C-PageDown", false, vec![109]),
             ("td-web", "", "CHORD 1 C-PageDown", false, vec![]),
             ("td-web", "", "CHORD 1 C-l", false, vec![38]),

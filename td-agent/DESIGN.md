@@ -1356,6 +1356,9 @@ Translate a model's browser KEY command to one permitted chord for
 the observed window. Use Ctrl+PageDown and Ctrl+PageUp on Firefox,
 Ctrl+Tab and Ctrl+Shift+Tab on td-web. The seat checks the chord
 against the live browser and verifies the observed tile digest.
+On Firefox only, FIND opens Find, FINDNEXT and FINDPREV move between
+matches and ESCAPE dismisses Find. Inspect the selected field before
+typing and check the result with a fresh crop or screen request.
 
 The broker discovers native actions in the numbered window list or
 the header of a full-screen observation. Each
@@ -1370,6 +1373,12 @@ a different frame revision of the same tile, for up to two seconds.
 Relist immediately when the revision changes or the target disappears.
 Mark missing or unchanged views unverified. Even a new frame requires
 checking the app to verify the effect.
+
+Use `read_windows` with two to four distinct listed numbers to compare
+visible native text in a single round. The excerpts share 3600 bytes
+equally. The broker treats them as one untrusted result. Read a single
+window again for more detail, before sending terminal input or before
+a td-web action. No implicit image accompanies an unavailable excerpt.
 
 Use `read_window` for visible text, `app_navigate` for selection, opening,
 going back or opening an original article link, and `app_search` for

@@ -355,7 +355,7 @@ impl Progress {
         };
         let lookup = matches!(
             self.command.split(' ').next(),
-            Some("LIST" | "APPS" | "READ" | "TERM" | "SEARCH")
+            Some("LIST" | "APPS" | "READ" | "VIEWS" | "TERM" | "SEARCH")
         );
         let observation = (lookup && matches!(result, "ok" | "replied")).then(|| {
             let mut hash = crate::sha256::Sha256::new();
