@@ -29,6 +29,7 @@ const MODULES: &[(&str, &str)] = &[
     ("registry", include_str!("../../../td-busd/src/registry.rs")),
     ("session", include_str!("../../../td-busd/src/session.rs")),
     ("sys", include_str!("../../../td-busd/src/sys.rs")),
+    ("tabs", include_str!("../../../td-busd/src/tabs.rs")),
     // Compiled only by the checkout's tests; staged so every declared
     // module has its source.
     ("test_temp", include_str!("../../../td-fs/src/temp_dir.rs")),
@@ -62,6 +63,11 @@ pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
     let mut steps = vec![
+        Step::WriteFile {
+            path: "{src}/org.tdlinux.tabs.json".into(),
+            content: include_str!("../../../td-busd/src/org.tdlinux.tabs.json").into(),
+            exec: false,
+        },
         Step::MkDir {
             path: "{out}/bin".into(),
         },

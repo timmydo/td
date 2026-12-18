@@ -161,6 +161,15 @@ ready=/bin/td-login exec-primary -- /bin/td-busd probe /run/td-bus/1000/bus
 ready-timeout=30
 restart=always
 
+[firefox-tabs]
+type=daemon
+cgroup=session
+exec=/bin/td-login exec-primary -- /bin/td-busd firefox-tabs
+after=busd
+requires=seat,td-firstboot
+restart=always
+log=/var/log/svc/firefox-tabs.log
+
 [portal-files]
 type=oneshot
 exec=/bin/td-authd prepare-portal-files

@@ -3652,7 +3652,7 @@ fn usable_pid(pid: i32) -> Option<u32> {
 /// Free rather than a method on `Connection` because the writer thread outlives
 /// every borrow of one: the reader owns the `Connection`, the writer owns only
 /// an `Arc<Outbox>` and the socket it hands over.
-fn write_frame(stream: &UnixStream, bytes: &[u8], fds: &[RawFd]) -> Result<(), String> {
+pub(crate) fn write_frame(stream: &UnixStream, bytes: &[u8], fds: &[RawFd]) -> Result<(), String> {
     if bytes.is_empty() {
         // The loop below is `while sent < bytes.len()`, so an empty frame
         // returns `Ok(())` without one `sendmsg` — and any descriptors handed
@@ -3720,8 +3720,15 @@ fn authenticate_probe(
     uid: u32,
     timeout: std::time::Duration,
 ) -> Result<(UnixStream, std::time::Instant, String), String> {
-    use std::io::Read;
+    authenticate_client(path, uid, timeout, false)
+}
 
+pub(crate) fn authenticate_client(
+    path: &Path,
+    uid: u32,
+    timeout: std::time::Duration,
+    descriptors: bool,
+) -> Result<(UnixStream, std::time::Instant, String), String> {
     // ONE deadline for the whole probe, and it starts HERE rather than after
     // the connect. `connect(2)` on a unix socket whose accept queue is full
     // blocks against the SENDER's `SO_SNDTIMEO`, which is unset until the
@@ -3735,6 +3742,17 @@ fn authenticate_probe(
     // nothing else did.
     let deadline = std::time::Instant::now() + timeout;
     let stream = connect_within(path, timeout)?;
+    authenticate_connected(stream, uid, timeout, deadline, descriptors)
+}
+
+fn authenticate_connected(
+    stream: UnixStream,
+    uid: u32,
+    timeout: std::time::Duration,
+    deadline: std::time::Instant,
+    descriptors: bool,
+) -> Result<(UnixStream, std::time::Instant, String), String> {
+    use std::io::Read;
     // Safe `std` on a descriptor this process owns, so nothing joins the
     // roster for it.
     stream
@@ -3787,6 +3805,19 @@ fn authenticate_probe(
     if guid.len() != GUID_LEN || !guid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(format!("the bus answered OK with a bad guid: {guid}"));
     }
+    if descriptors {
+        probe_write_all(
+            &mut stream,
+            deadline,
+            b"NEGOTIATE_UNIX_FD\r\n",
+            "negotiate descriptors",
+        )?;
+        let mut agreed = [0; b"AGREE_UNIX_FD\r\n".len()];
+        probe_read_exact(&mut stream, deadline, &mut agreed, "descriptor agreement")?;
+        if &agreed != b"AGREE_UNIX_FD\r\n" {
+            return Err("bus refused descriptor passing".into());
+        }
+    }
     probe_write_all(&mut stream, deadline, b"BEGIN\r\n", "BEGIN")?;
     Ok((stream, deadline, guid.to_string()))
 }
@@ -3801,7 +3832,7 @@ const MAX_PROBE_FRAME: usize = message::HEADER_LEN
     + 4
     + MAX_PROBE_NAMES * (4 + crate::name::MAX_NAME_LEN + 1 + 3);
 
-fn probe_read_exact(
+pub(crate) fn probe_read_exact(
     stream: &mut UnixStream,
     deadline: std::time::Instant,
     mut bytes: &mut [u8],
@@ -3883,7 +3914,10 @@ fn probe_write_all(
     Ok(())
 }
 
-fn probe_frame(stream: &mut UnixStream, deadline: std::time::Instant) -> Result<Vec<u8>, String> {
+pub(crate) fn probe_frame(
+    stream: &mut UnixStream,
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, String> {
     let mut frame = vec![0_u8; message::HEADER_LEN];
     probe_read_exact(
         stream,
@@ -3915,7 +3949,7 @@ fn probe_call(
     probe_write_all(stream, deadline, bytes, "identity-probe call")
 }
 
-fn probe_string_reply(
+pub(crate) fn probe_string_reply(
     frame: &[u8],
     serial: u32,
     destination: Option<&str>,
@@ -3982,13 +4016,13 @@ fn probe_list_names_reply(
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct ProbeCredentials {
-    uid: u32,
+pub(crate) struct ProbeCredentials {
+    pub(crate) uid: u32,
     pid: Option<u32>,
-    app_id: Option<String>,
+    pub(crate) app_id: Option<String>,
 }
 
-fn probe_credentials_reply(
+pub(crate) fn probe_credentials_reply(
     frame: &[u8],
     serial: u32,
     destination: &str,
@@ -4696,6 +4730,10 @@ mod tests {
     /// and the only one in this suite that can show it working: a sandboxed application holding its
     /// own well-known name while an unconfined peer on the same bus reaches it by that name.
     fn mixed_bus_granting(owned: &[&str]) -> (Arc<Bus>, UnixStream, UnixStream) {
+        mixed_bus_for("fixture", owned)
+    }
+
+    fn mixed_bus_for(app_id: &'static str, owned: &[&str]) -> (Arc<Bus>, UnixStream, UnixStream) {
         let owned: Vec<String> = owned.iter().map(|name| (*name).to_string()).collect();
         let (free_client, free_server) = UnixStream::pair().expect("socketpair");
         let (jailed_client, jailed_server) = UnixStream::pair().expect("socketpair");
@@ -4736,7 +4774,7 @@ mod tests {
                     &RealProcfs,
                     Registration {
                         instance: "fixture".to_string(),
-                        app_id: "fixture".to_string(),
+                        app_id: app_id.to_string(),
                         services: Vec::new(),
                         owned,
                     },
@@ -9013,6 +9051,344 @@ mod tests {
             Some("org.freedesktop.DBus.Error.AccessDenied")
         );
         assert!(!bus.holds(&app_unique, "org.freedesktop.portal.Desktop"));
+    }
+
+    fn bounded_pipe<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap()
+    }
+
+    struct ProxyStop(UnixStream);
+
+    impl Drop for ProxyStop {
+        fn drop(&mut self) {
+            let _ = self.0.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    #[test]
+    #[ignore = "pipe fixture started by the Firefox proxy test"]
+    fn native_host_fixture() {
+        if std::env::var_os("TD_TEST_FIREFOX_PIPES").is_none() {
+            return;
+        }
+        let mut frame = [0; 4];
+        std::io::stdin().read_exact(&mut frame).unwrap();
+        std::io::stderr().write_all(&frame).unwrap();
+        let _ = std::io::stdin().read(&mut frame);
+    }
+
+    fn start_fixture() -> io::Result<std::process::Child> {
+        use std::process::{Command, Stdio};
+        Command::new(std::env::current_exe()?)
+            .env("TD_TEST_FIREFOX_PIPES", "1")
+            .args([
+                "--exact",
+                "transport::tests::native_host_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    }
+
+    fn proxy_call(index: u32, method: &str) -> message::Builder<'_> {
+        message::Builder::method_call(
+            crate::wire::Endian::Little,
+            "/org/freedesktop/nativemessagingproxy",
+            Some(if method == "GetAll" {
+                "org.freedesktop.DBus.Properties"
+            } else {
+                crate::tabs::SERVICE
+            }),
+            method,
+        )
+        .destination(crate::tabs::SERVICE)
+        .serial(index)
+    }
+
+    fn start_tabs(index: u32, id: &str) -> Vec<u8> {
+        proxy_call(index, "Start")
+            .body("sssa{sv}", |w| {
+                w.string("org.tdlinux.tabs")?;
+                w.string(id)?;
+                w.string("mozilla")?;
+                w.array("{sv}", |_| Ok(()))
+            })
+            .unwrap()
+            .encode()
+            .unwrap()
+    }
+
+    fn proxy_fixture(
+        free: UnixStream,
+        uid: Option<u32>,
+        miss_disconnect: bool,
+    ) -> (ProxyStop, thread::JoinHandle<Result<String, String>>) {
+        let wait = std::time::Duration::from_secs(10);
+        let (mut connection, deadline, _) = authenticate_connected(
+            free,
+            this_uid(),
+            wait,
+            std::time::Instant::now() + wait,
+            true,
+        )
+        .unwrap();
+        let registration = crate::tabs::register(&mut connection, deadline).unwrap();
+        if miss_disconnect {
+            connection
+                .write_all(&match_call(
+                    "RemoveMatch",
+                    crate::tabs::OWNER_MATCH,
+                    u32::MAX,
+                ))
+                .unwrap();
+            loop {
+                let frame = probe_frame(&mut connection, deadline).unwrap();
+                let (m, _) = message::decode(&frame, 0).unwrap();
+                if m.kind == message::MessageType::Signal {
+                    continue;
+                }
+                assert_eq!(m.fields.reply_serial, Some(u32::MAX));
+                assert_eq!(m.kind, message::MessageType::MethodReturn);
+                break;
+            }
+        }
+        let stop = ProxyStop(connection.try_clone().unwrap());
+        (
+            stop,
+            thread::spawn(move || {
+                crate::tabs::serve_connected(connection, registration, || uid, start_fixture)
+            }),
+        )
+    }
+
+    #[test]
+    fn firefox_proxy_answers_calls_before_the_name_reply() {
+        use crate::wire::Endian::Little;
+        let (mut broker, mut client) = UnixStream::pair().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let answer = |serial| {
+            message::Builder::method_return(Little, serial)
+                .serial(serial)
+                .sender(BUS_NAME)
+                .destination(":1.42")
+        };
+        let service = crate::tabs::SERVICE;
+        for message in [
+            answer(1).body("s", |w| w.string(":1.42")).unwrap(),
+            answer(2),
+            proxy_call(10, "GetAll")
+                .sender(":1.7")
+                .body("s", |w| w.string(service))
+                .unwrap(),
+            proxy_call(11, "Start")
+                .sender(":1.7")
+                .body("sssa{sv}", |w| {
+                    w.string("org.tdlinux.tabs")?;
+                    w.string("tabs@tdlinux.org")?;
+                    w.string("mozilla")?;
+                    w.array("{sv}", |_| Ok(()))
+                })
+                .unwrap(),
+            answer(3)
+                .body("u", |w| {
+                    w.uint32(1);
+                    Ok(())
+                })
+                .unwrap(),
+        ] {
+            broker.write_all(&message.encode().unwrap()).unwrap();
+        }
+        let _registered = crate::tabs::register(&mut client, deadline).unwrap();
+        for member in ["Hello", "AddMatch", "RequestName"] {
+            let bytes = probe_frame(&mut broker, deadline).unwrap();
+            assert_eq!(
+                message::decode(&bytes, 0).unwrap().0.fields.member,
+                Some(member)
+            );
+        }
+        let version = probe_frame(&mut broker, deadline).unwrap();
+        let (reply, _) = message::decode(&version, 0).unwrap();
+        assert_eq!(reply.fields.reply_serial, Some(10));
+        assert_eq!(reply.fields.signature, Some("a{sv}"));
+        let query = probe_frame(&mut broker, deadline).unwrap();
+        let (query, _) = message::decode(&query, 0).unwrap();
+        assert_eq!(query.fields.member, Some("GetConnectionCredentials"));
+        assert_eq!(query.args()[0].as_str(), Some(":1.7"));
+    }
+
+    #[test]
+    fn firefox_proxy_only_delivers_the_three_pipes_to_the_browser() {
+        if !pidfd_available() {
+            return;
+        }
+        use crate::wire::Value;
+        let (_bus, free, jailed) = mixed_bus_for("firefox", &[]);
+        let (stop, proxy) = proxy_fixture(free, Some(this_uid()), false);
+        let (mut browser, _) = Peer::arrive_with_fds(jailed);
+        browser.send(&name_query("GetNameOwner", crate::tabs::SERVICE, 2));
+        let owner = browser.answer();
+        let (reply, _) = message::decode(&owner, 0).unwrap();
+        let unique = reply.args()[0].as_str().unwrap();
+        browser.send(
+            &proxy_call(3, "GetAll")
+                .destination(unique)
+                .body("s", |w| w.string(crate::tabs::SERVICE))
+                .unwrap()
+                .encode()
+                .unwrap(),
+        );
+        let frame = browser.answer();
+        let (version, _) = message::decode(&frame, 0).unwrap();
+        assert_eq!(version.fields.signature, Some("a{sv}"));
+        assert!(frame.windows(7).any(|s| s == b"version"));
+        browser.send(
+            &proxy_call(4, "GetManifest")
+                .destination(unique)
+                .body("ssa{sv}", |w| {
+                    w.string("org.tdlinux.tabs")?;
+                    w.string("mozilla")?;
+                    w.array("{sv}", |_| Ok(()))
+                })
+                .unwrap()
+                .encode()
+                .unwrap(),
+        );
+        let frame = browser.answer();
+        let (manifest, _) = message::decode(&frame, 0).unwrap();
+        assert!(manifest.args()[0]
+            .as_str()
+            .unwrap()
+            .contains("tabs@tdlinux.org"));
+        browser.send(&start_tabs(5, "other@tdlinux.org"));
+        assert_eq!(
+            message::decode(&browser.answer(), 0).unwrap().0.kind,
+            message::MessageType::Error
+        );
+        for round in [6, 10] {
+            browser.send(&start_tabs(round, "tabs@tdlinux.org"));
+            let (frame, pipes) = browser.frames_with_fds(1).pop().unwrap();
+            let (reply, _) = message::decode(&frame, pipes.len() as u32).unwrap();
+            assert_eq!(reply.kind, message::MessageType::MethodReturn, "{reply:?}");
+            let [Value::UnixFd(0), Value::UnixFd(1), Value::UnixFd(2), Value::ObjectPath(handle)] =
+                reply.args()
+            else {
+                panic!("unexpected host shape")
+            };
+            let [write, read, error]: [OwnedFd; 3] = pipes.try_into().unwrap();
+            let mut input = fs::File::from(write);
+            let mut output = fs::File::from(read);
+            let mut error = fs::File::from(error);
+            input.write_all(b"tabs").unwrap();
+            let close = |index, path: &str| {
+                proxy_call(index, "Close")
+                    .body("oa{sv}", |w| {
+                        w.object_path(path)?;
+                        w.array("{sv}", |_| Ok(()))
+                    })
+                    .unwrap()
+                    .encode()
+                    .unwrap()
+            };
+            browser.send(&close(round + 1, "/wrong"));
+            assert_eq!(
+                message::decode(&browser.answer(), 0).unwrap().0.kind,
+                message::MessageType::Error
+            );
+            let echoed = bounded_pipe(move || {
+                let mut echoed = [0; 4];
+                error.read_exact(&mut echoed).unwrap();
+                echoed
+            });
+            assert_eq!(&echoed, b"tabs");
+            browser.send(&start_tabs(round + 2, "tabs@tdlinux.org"));
+            assert_eq!(
+                message::decode(&browser.answer(), 0).unwrap().0.kind,
+                message::MessageType::Error
+            );
+            let assert_eof = move || {
+                let mut bytes = Vec::new();
+                output.read_to_end(&mut bytes).unwrap();
+                assert!(!bytes.is_empty());
+            };
+            if round == 6 {
+                browser.send(&close(round + 3, handle));
+                assert_eq!(
+                    message::decode(&browser.answer(), 0).unwrap().0.kind,
+                    message::MessageType::MethodReturn
+                );
+                bounded_pipe(assert_eof);
+            } else {
+                drop(browser);
+                bounded_pipe(assert_eof);
+                break;
+            }
+        }
+        drop(stop);
+        assert!(proxy.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn firefox_proxy_rejects_unsupported_frames_and_recovers_a_missed_departure() {
+        if !pidfd_available() {
+            return;
+        }
+        let (_bus, free, jailed) = mixed_bus_for("firefox", &[]);
+        let (stop, proxy) = proxy_fixture(free, Some(this_uid()), true);
+        let (mut browser, _) = Peer::arrive_with_fds(jailed);
+        let service = crate::tabs::SERVICE;
+        let spare = fs::File::open("/dev/null").unwrap();
+        browser.send_with_fd(&descriptor_call(service, 2), spare.as_raw_fd());
+        browser.send(&peer_call(service, 3, &"x".repeat(70_000)));
+        for serial in [2, 3] {
+            let frame = browser.answer();
+            let (reply, _) = message::decode(&frame, 0).unwrap();
+            assert_eq!(reply.fields.reply_serial, Some(serial));
+            assert_eq!(
+                reply.fields.error_name,
+                Some("org.freedesktop.DBus.Error.InvalidArgs")
+            );
+        }
+        browser.send(&start_tabs(4, "tabs@tdlinux.org"));
+        let (_, pipes) = browser.frames_with_fds(1).pop().unwrap();
+        let [input, output, err]: [OwnedFd; 3] = pipes.try_into().unwrap();
+        drop(browser);
+        bounded_pipe(move || {
+            let mut bytes = Vec::new();
+            fs::File::from(output).read_to_end(&mut bytes).unwrap();
+        });
+        drop((input, err, stop));
+        assert!(proxy.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn firefox_proxy_requires_both_registered_lineage_and_the_assigned_account() {
+        if !pidfd_available() {
+            return;
+        }
+        for (application, expected) in [
+            ("fixture", Some(this_uid())),
+            ("firefox", None),
+            ("firefox", Some(this_uid().wrapping_add(1))),
+        ] {
+            let (_bus, free, jailed) = mixed_bus_for(application, &[]);
+            let (stop, proxy) = proxy_fixture(free, expected, false);
+            let (mut browser, _) = Peer::arrive_with_fds(jailed);
+            browser.send(&start_tabs(2, "tabs@tdlinux.org"));
+            let response = browser.answer();
+            assert_eq!(
+                message::decode(&response, 0).unwrap().0.kind,
+                message::MessageType::Error
+            );
+            drop(stop);
+            assert!(proxy.join().unwrap().is_err());
+        }
     }
 
     /// Portal handles are ordinary object paths on one directed conversation:

@@ -1779,6 +1779,7 @@ const TD_SVC_UNITS: &[&str] = &[
     "netup",
     "network",
     "busd",
+    "firefox-tabs",
     "fetchd",
     "egressd",
     "mail-fetch",
@@ -2590,6 +2591,16 @@ fn build_desktop_td_svc_conf() -> String {
          ready=/bin/td-login exec-primary -- /bin/td-busd probe {bus_socket}\n\
          ready-timeout=30\n\
          restart=always\n\
+         \n\
+         # The Firefox native messaging proxy runs as the primary user.\n\
+         [firefox-tabs]\n\
+         type=daemon\n\
+         cgroup=session\n\
+         exec=/bin/td-login exec-primary -- /bin/td-busd firefox-tabs\n\
+         after=busd\n\
+         requires=seat,td-firstboot\n\
+         restart=always\n\
+         log=/var/log/svc/firefox-tabs.log\n\
          \n\
          # The fetch service (applications/updates.md#td-mail-and-td-news): td-fetchd's socket in a\n\
          # directory of its own under the UI user's runtime directory, which\n\
@@ -11283,6 +11294,7 @@ mod tests {
             ("netup", vec!["rootcheck"]),
             ("network", vec!["netup"]),
             ("busd", vec!["seat"]),
+            ("firefox-tabs", vec!["busd"]),
             ("fetchd", vec!["seat", "netup"]),
             ("egressd", vec!["seat", "netup"]),
             ("fetch-evidence", vec!["fetchd", "firefox-tls-setup"]),
@@ -11710,6 +11722,18 @@ mod tests {
             "readiness must be a real client completing the handshake"
         );
         assert_eq!(unit_key("busd", "cgroup").as_deref(), Some("service"));
+        assert_eq!(
+            unit_key("firefox-tabs", "exec").as_deref(),
+            Some("/bin/td-login exec-primary -- /bin/td-busd firefox-tabs")
+        );
+        assert_eq!(
+            unit_key("firefox-tabs", "requires").as_deref(),
+            Some("seat,td-firstboot")
+        );
+        assert_eq!(
+            unit_key("firefox-tabs", "cgroup").as_deref(),
+            Some("session")
+        );
         let profile = include_str!("../../../td-busd/src/session.rs");
         assert!(profile.contains(&format!(
             "pub(crate) const UID: u32 = {BROKER_RESERVED_UID};"

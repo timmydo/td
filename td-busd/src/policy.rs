@@ -124,6 +124,7 @@ pub fn may_own(caller: &Identity, name: &str) -> bool {
     }
     match caller {
         Identity::Unconfined => true,
+        Identity::Jailed { .. } if name == crate::tabs::SERVICE => false,
         Identity::Jailed { owned, .. } => owned
             .iter()
             .any(|granted| crate::app_policy::grant_covers(granted, name)),
@@ -220,6 +221,7 @@ pub fn may_see(caller: &Identity, own: Option<&str>, target: &str) -> bool {
         // unprovable peer is not a sandboxed application with a reduced
         // grant, it is a peer the broker could not place at all.
         Identity::Unknown(_) | Identity::Launcher => told_already,
+        Identity::Jailed { app_id, .. } if target == crate::tabs::SERVICE => app_id == "firefox",
         Identity::Jailed { owned, .. } => {
             told_already
                 || is_portal_name(target)
@@ -368,6 +370,23 @@ mod tests {
             instance: "firefox-1".into(),
             owned: names.iter().map(|name| (*name).to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn only_firefox_can_call_the_native_proxy_and_no_jail_can_own_it() {
+        let service = crate::tabs::SERVICE;
+        let firefox = jailed();
+        assert!(may_talk(&firefox, None, service));
+        assert!(!may_ask_credentials(&firefox, None, service));
+        assert!(!may_own(&granted(&[service]), service));
+        let other = Identity::Jailed {
+            app_id: "other".into(),
+            instance: "other-1".into(),
+            owned: vec!["org.freedesktop.*".into()],
+        };
+        assert!(!may_see(&other, None, service));
+        assert!(!may_talk(&other, None, service));
+        assert!(!may_own(&other, service));
     }
 
     #[test]

@@ -1829,13 +1829,87 @@ impl Drop for Child {
 }
 
 #[test]
+#[ignore = "parent process for the Firefox proxy crash test"]
+fn firefox_proxy_parent() {
+    let Some(home) = std::env::var_os("TD_TEST_FIREFOX_PROXY_STATE")
+        .filter(|root| Path::new(root).is_absolute())
+    else {
+        return;
+    };
+    let mut host = Command::new(PROGRAM)
+        .env_remove("HOME")
+        .env("XDG_STATE_HOME", home)
+        .args(["firefox-tabs-host", &std::process::id().to_string()])
+        .spawn()
+        .unwrap();
+    let _ = host.wait().unwrap();
+}
+
+#[test]
+fn firefox_host_releases_the_lock_if_the_proxy_dies_with_browser_input_open() {
+    let root = std::path::absolute(std::env::temp_dir()).unwrap();
+    let home = td_fs::TempDir::new_in(&root, "ff-crash").unwrap();
+    let socket = home.join("td-agent/firefox-tabs.sock");
+    let (browser, host) = UnixStream::pair().unwrap();
+    let mut proxy = Child(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "firefox_proxy_parent"])
+            .env("TD_TEST_FIREFOX_PROXY_STATE", home.path())
+            .stdin(Stdio::from(OwnedFd::from(host)))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    while td_fs::check_private_socket(&socket).is_err() {
+        assert!(Instant::now() < deadline && proxy.0.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let lock = std::fs::File::open(home.join("td-agent/firefox-tabs.lock")).unwrap();
+    assert!(matches!(
+        lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(proxy);
+    let mut replacement = Child(
+        Command::new(PROGRAM)
+            .env_remove("HOME")
+            .env("XDG_STATE_HOME", home.path())
+            .args(["firefox-tabs-host", &std::process::id().to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    // Wait for the old host to release the inherited input. A fresh
+    // connection must then receive the replacement host's greeting.
+    use std::io::Read;
+    browser.set_read_timeout(Some(TIMEOUT)).unwrap();
+    assert_eq!((&browser).read(&mut [0; 1]).unwrap(), 0);
+    loop {
+        assert!(Instant::now() < deadline && replacement.0.try_wait().unwrap().is_none());
+        if let Ok(mut client) = UnixStream::connect(&socket) {
+            client.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut marker = [0];
+            client.read_exact(&mut marker).unwrap();
+            assert_eq!(&marker, b"T");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn firefox_native_host_and_local_tab_check_share_one_private_socket() {
     use std::io::{Read, Write};
-    let home = td_fs::TempDir::new("ff").unwrap();
+    let root = std::path::absolute(std::env::temp_dir()).unwrap();
+    let home = td_fs::TempDir::new_in(&root, "ff").unwrap();
     let socket = home.join("td-agent/firefox-tabs.sock");
     let program = || {
         let mut command = Command::new(PROGRAM);
-        command.env("XDG_STATE_HOME", home.path());
+        command
+            .env_remove("HOME")
+            .env("XDG_STATE_HOME", home.path());
         command
     };
     let check = || program().args(["firefox-tabs", "6"]).output().unwrap();

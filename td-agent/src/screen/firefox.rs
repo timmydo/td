@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use td_alloc::Alloc;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
+const PARENT_CHECK: Duration = Duration::from_millis(500);
 const MAX: usize = 8192;
 const SOCKET: &[u8] = b"firefox-tabs.sock";
 const LOCK: &[u8] = b"firefox-tabs.lock";
@@ -33,8 +34,8 @@ impl Host {
         let socket = child(a, root, SOCKET)?;
         td_fs::check_private_socket_parent(&socket)?;
         let lock = crate::store::open_lock(&child(a, root, LOCK)?).map_err(|_| invalid())?;
-        // An immediate add-on reload can overlap the prior host's EOF.
-        let deadline = Instant::now() + Duration::from_millis(250);
+        // A new proxy can start before the orphan notices reparenting.
+        let deadline = Instant::now() + PARENT_CHECK * 4;
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
@@ -138,7 +139,44 @@ impl Drop for Host {
     }
 }
 
-pub fn firefox_host(admission: &Alloc, root: &Path) -> Result<(), String> {
+// Firefox keeps the host pipes even if the session proxy crashes. A
+// reparented host must give up the tab socket independently of pipe EOF.
+fn watch_firefox_proxy(admission: &Alloc, pid: &str) -> Result<(), String> {
+    fn parent() -> Option<u32> {
+        let mut buf = [0; 1024];
+        let n = fs::File::open("/proc/self/status")
+            .ok()?
+            .read(&mut buf)
+            .ok()?;
+        buf.get(..n)?
+            .split_inclusive(|b| *b == b'\n')
+            .find_map(|line| {
+                let value = line.strip_prefix(b"PPid:")?.strip_suffix(b"\n")?;
+                std::str::from_utf8(value).ok()?.trim().parse().ok()
+            })
+    }
+
+    let lost = || td_alloc::string_in(admission, "Firefox proxy unavailable.").unwrap_or_default();
+    let expected = pid
+        .parse::<u32>()
+        .ok()
+        .filter(|p| *p > 1 && Some(*p) == parent())
+        .ok_or_else(lost)?;
+    std::thread::Builder::new()
+        .spawn(move || loop {
+            std::thread::sleep(PARENT_CHECK);
+            if parent() != Some(expected) {
+                std::process::exit(1);
+            }
+        })
+        .map_err(|_| lost())?;
+    Ok(())
+}
+
+pub fn firefox_host(admission: &Alloc, root: &Path, proxy_pid: Option<&str>) -> Result<(), String> {
+    if let Some(pid) = proxy_pid {
+        watch_firefox_proxy(admission, pid)?;
+    }
     Host::bind(admission, root)
         .and_then(|host| host.relay(io::stdin(), io::stdout().lock()))
         .map_err(|_| {
@@ -384,7 +422,7 @@ mod tests {
             format!(r#"{{{catalog}"messages":[]}}"#)
         };
         assert!(!tools().contains("firefox_tabs"));
-        assert!(firefox_host(&Alloc::new(0), root).is_err());
+        assert!(firefox_host(&Alloc::new(0), root, None).is_err());
         let stale = child(&a, root, SOCKET).unwrap();
         fs::write(&stale, b"keep").unwrap();
         assert!(Host::bind(&a, root).is_err());

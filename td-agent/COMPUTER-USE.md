@@ -98,8 +98,11 @@ onto e90e4ea50 preserved the patch (6a5a67bcf). It landed on main as
   and desktop tool with fixture replies. Distinguish identical titles
   in two windows, page the list and drop canceled results. Check that
   a killed host stops advertising the tool.
-- [ ] **CU-21.1b** Connect the extension to the installed, confined
-  Firefox without sharing the user's td-agent state directory.
+- [x] **CU-21.1b** Provide the [confined Firefox transport](firefox/README.md#confined-firefox-on-td)
+  without sharing the user's td-agent state directory. Bus tests
+  exercise the registered Firefox peer, pipe delivery and teardown.
+  A local run with a simulated browser and the real host and CLI
+  returned the requested tab. Installed Firefox acceptance follows.
 - [ ] **CU-21.1c** In Super+A list tab identities, titles and addresses
   in two real Firefox windows. Verify private tabs are absent and
   activity shows `firefox_tabs` without a screenshot.

@@ -331,6 +331,47 @@ pub fn frame_len(bytes: &[u8]) -> Result<Option<usize>, MessageError> {
     Ok(Some(total))
 }
 
+fn header_fields(
+    bytes: &[u8],
+    endian: Endian,
+    limits: Limits,
+) -> Result<(Fields<'_>, usize), MessageError> {
+    // Read the array from position 12 of the whole message so its 8-aligned
+    // elements align against the message rather than against a slice.
+    let mut reader = wire::Reader::at(bytes, 12, endian);
+    let array = reader.value("a(yv)", limits)?;
+    let entries = array
+        .as_seq()
+        .ok_or(MessageError::Wire(WireError::BadSignature))?;
+    let fields = read_fields(&entries)?;
+    let fields_end = reader.position();
+    Ok((fields, fields_end))
+}
+
+/// Only for rejecting broker-stamped calls after discarding a body or
+/// ancillary data. Never dispatch a request from this partial decode.
+pub(crate) fn rejected_call(header: &[u8]) -> Result<Option<(&str, u32)>, MessageError> {
+    frame_len(header)?.ok_or(MessageError::ShortHeader)?;
+    if header.get(1) != Some(&MessageType::MethodCall.code())
+        || *header.get(2).ok_or(MessageError::ShortHeader)? & FLAG_NO_REPLY_EXPECTED != 0
+    {
+        return Ok(None);
+    }
+    let endian = endian_of(header)?;
+    let (fields, _) = header_fields(
+        header,
+        endian,
+        Limits {
+            fds: MAX_FDS_PER_MESSAGE,
+        },
+    )?;
+    let serial = read_u32(header, 8, endian)?;
+    Ok(fields
+        .sender
+        .filter(|s| name::valid_unique_name(s))
+        .map(|s| (s, serial)))
+}
+
 /// Decode one message from the front of `bytes`, returning it and the number of
 /// bytes it occupied.
 ///
@@ -360,15 +401,7 @@ pub fn decode(bytes: &[u8], received_fds: u32) -> Result<(Message<'_>, usize), M
     }
     let limits = Limits { fds: received_fds };
 
-    // Read the array from position 12 of the whole message so its 8-aligned
-    // elements align against the message rather than against a slice.
-    let mut reader = wire::Reader::at(bytes, 12, endian);
-    let array = reader.value("a(yv)", limits)?;
-    let entries = array
-        .as_seq()
-        .ok_or(MessageError::Wire(WireError::BadSignature))?;
-    let fields = read_fields(&entries)?;
-    let fields_end = reader.position();
+    let (fields, fields_end) = header_fields(bytes, endian, limits)?;
 
     // The specification requires this padding to be zero, and every other
     // padding in the codec is checked — so without this up to seven bytes of

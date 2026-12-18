@@ -294,6 +294,31 @@ caller may not SEE is reported absent instead, since an error confirming
 the name exists is the disclosure the filter is there to prevent. See the
 per-caller filter subsection later in this section.
 
+**Firefox native messaging.** Among jailed apps, only `firefox` may
+see and call `org.freedesktop.NativeMessagingProxy`. No jail may
+claim that name, even through a name grant. This is an ordinary
+user service. The primary account is trusted to provide it and can
+already read the agent's private state. The grant carries no peer
+credentials. The portal reservation below remains separate.
+
+The supervised `td-busd firefox-tabs` process runs as the primary
+user. It checks the session broker's uid, publishes version 1 and
+serves one built-in manifest. To start the fixed td-agent host it
+asks the broker for the unique sender's credentials, requiring both
+`td.AppId=firefox` and the workload ledger's Firefox uid. The browser
+enforces the add-on identity. The proxy checks the literal add-on,
+host and browser arguments but cannot distinguish code inside the
+same Firefox jail. Treat all browser replies as untrusted.
+
+The proxy accepts one pending or active start. It gives the caller
+only the three stdio pipes and a session handle. Only that connection
+can close the handle. Disconnect or loss of the bus ends the session.
+The proxy periodically checks the owner's unique name with the bus
+in case the disconnect signal was lost.
+No browser-chosen executable, filesystem path or descriptor enters
+the launch. The broker process never spawns the host. See the
+[setup and limitations](../td-agent/firefox/README.md).
+
 **Portal names are RESERVED, not merely conventional.** "Broadcasts from
 portal-owned names" is a trust statement. Were
 `org.freedesktop.portal.*` a name like any other, an *unsandboxed*
@@ -761,10 +786,9 @@ below a sandboxed one rather than differently placed.
 Below Linux 6.5 no peer can be identified at all, so every connection is
 `Unknown` and the bus routes nothing between peers. That is fail-closed
 behaving as specified rather than a degradation to be worked around, and
-it is one more reason the image pins 7.x. Nothing else —
-`applications/bus.md`'s default sandboxed policy grants the portal and
-the `org.freedesktop.DBus` subset, and the portal is how a sandbox asks
-for anything outside itself.
+it is one more reason the image pins 7.x. The default sandboxed policy
+grants the portal and the `org.freedesktop.DBus` subset. Firefox also
+has the native messaging grant described under Sandbox policy.
 
 Three consequences worth stating rather than discovering. First, the
 shipped `td-portal` makes the activation and routing substrate

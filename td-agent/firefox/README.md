@@ -1,9 +1,5 @@
 # Check Firefox tab discovery
 
-This developer setup requires a Linux Firefox and td-agent running
-under the same account with the same state directory. Packaged td
-Firefox runs in a separate jail. Leave its grants unchanged.
-
 The add-on uses [native messaging](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Native_messaging)
 and the [tabs API](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/query).
 Use a test profile. Any process with your account's access to td-agent
@@ -12,9 +8,44 @@ tool call shares the result with your model provider. Even without
 query strings or fragments, titles and URL paths can reveal private
 information. The add-on cannot click or read page content.
 
+## Confined Firefox on td
+
+Use a deployment with the `firefox-tabs` session service and a
+Firefox build that includes Mozilla's
+[Linux native messaging proxy](https://github.com/mozilla-firefox/firefox/blob/main/toolkit/components/extensions/NativeMessagingProxy.cpp).
+The service starts the host in the primary account on demand.
+Leave the jail grants unchanged. Do not install a native host or
+mount the agent's state inside Firefox.
+
+1. Copy only `manifest.json` and `tabs.js` into a fresh directory
+   under Downloads, or another directory already shared with Firefox.
+2. In the test profile's `about:config`, record the current value of
+   [`widget.use-xdg-desktop-portal.native-messaging-proxy`](https://github.com/mozilla-firefox/firefox/blob/main/modules/libpref/init/StaticPrefList.yaml#L20433-L20441)
+   and set this integer to `1`. If the preference is missing, check
+   the Firefox build for support. Creating a preference cannot install
+   the component. This [routes native messaging for the profile](https://github.com/mozilla-firefox/firefox/blob/main/toolkit/components/extensions/NativeMessaging.sys.mjs#L69-L88)
+   through the proxy, which serves only `org.tdlinux.tabs` for
+   `tabs@tdlinux.org`. Other native hosts will be unavailable.
+3. In `about:debugging` choose **This Firefox**, then **Load Temporary
+   Add-on** and select the copied `manifest.json`. Use one profile.
+4. Open a known web page in two normal windows and a private window.
+   Run `td-agent firefox-tabs` as the primary user on the td computer.
+   Verify two different window and tab IDs and no private result.
+   In Super+A ask for the Firefox tabs by ID, title and address.
+   Verify activity shows `firefox_tabs` without a screen capture.
+5. Remove the temporary add-on and restore the previous preference.
+   The CLI should report that it cannot read tabs. Reload the add-on
+   after a host or proxy restart. After a session bus restart, quit
+   Firefox completely and relaunch it to mount the new socket. Load
+   the temporary add-on again.
+
+## Same-account developer setup
+
+Use Linux Firefox and td-agent with the same account and state directory.
+
 1. From the repository root build with
    `cargo build --frozen --manifest-path td-agent/Cargo.toml`.
-2. Copy `org.tdlinux.tabs.json` into
+2. Copy [the host manifest](../../td-busd/src/org.tdlinux.tabs.json) into
    `~/.mozilla/native-messaging-hosts/` and set its `path` to the
    absolute path of the built executable, normally
    `td-agent/target/debug/td-agent` under this checkout. Follow

@@ -1365,12 +1365,19 @@ accounts, News feeds and terminal history in the selected app. Results
 are bounded excerpts. HTML search reads up to 8 KiB per part. News
 scans for up to 350 ms and Mail waits that long for account results.
 A busy or large cache may yield partial results. Server-only mail and evicted history may be
-absent. Packaged Firefox uses key gestures and pixels. There is no
-browser DOM access.
+absent. Firefox supports key gestures and pixels without an add-on.
+There is no browser DOM access.
 
-For [developer installations](firefox/README.md) sharing the user's
-account and state directory, Firefox can start td-agent as a native
-messaging host. One profile owns the private tab socket at a time.
+[Optional tab discovery](firefox/README.md) uses Firefox native
+messaging. For confined Firefox the [session proxy](../applications/bus.md#sandbox-policy)
+starts the fixed td-agent host under the primary account and passes
+three pipes to Firefox. The host gets no browser-chosen arguments.
+The host checks its parent PID against the proxy PID through procfs
+at startup and every half second. It exits on reparenting even if
+Firefox retains all the pipes.
+A developer Firefox sharing the user's account and state directory
+can start the same host directly. One profile owns the private tab
+socket at a time.
 The desktop broker offers `firefox_tabs` only with a host present.
 A model request needs an active desktop turn. The local
 `td-agent firefox-tabs [offset]` check prints the same page without

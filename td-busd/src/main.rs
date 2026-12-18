@@ -52,6 +52,7 @@ mod recorded;
 mod registry;
 mod session;
 mod sys;
+mod tabs;
 #[cfg(test)]
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-fs/src/temp_dir.rs")]
 mod test_temp;
@@ -75,7 +76,7 @@ use std::sync::Arc;
 use std::thread;
 
 fn usage() -> String {
-    "usage: td-busd selftest | run --socket PATH | run-session | probe PATH | application PATH APP_ID".into()
+    "usage: td-busd selftest | run --socket PATH | run-session | firefox-tabs | probe PATH | application PATH APP_ID".into()
 }
 
 /// How long to wait after a failed accept before trying again, and how many
@@ -313,6 +314,7 @@ fn dispatch(args: &[String]) -> Result<String, String> {
             _ => Err(format!("run needs --socket PATH\n{}", usage())),
         },
         Some("run-session") if args.len() == 1 => run(Path::new(session::SOCKET), true),
+        Some("firefox-tabs") if args.len() == 1 => tabs::serve(current_uid()?),
         Some("run-session") => Err(format!("run-session takes no arguments\n{}", usage())),
         Some("probe") if args.len() == 2 => {
             let path = Path::new(args.get(1).map(String::as_str).unwrap_or(""));
@@ -350,6 +352,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("main", include_str!("main.rs")),
     ("auth", include_str!("auth.rs")),
     ("sys", include_str!("sys.rs")),
+    ("tabs", include_str!("tabs.rs")),
     ("transport", include_str!("transport.rs")),
     ("authscript", include_str!("authscript.rs")),
     ("bus_client", include_str!("bus_client.rs")),
