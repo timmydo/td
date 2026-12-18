@@ -4613,12 +4613,10 @@ fn create_persistent_volume_layout(
     let deployment_id = crate::sha256::sha256_file(&manifest)
         .map_err(|e| format!("hash deployment manifest {}: {e}", manifest.display()))?;
     let copies: u64 = match layout {
-        VolumeLayout::Basic | VolumeLayout::Desktop { .. } | VolumeLayout::ForgeLoopback { .. } => {
-            1
-        }
+        VolumeLayout::Basic | VolumeLayout::Desktop { .. } => 1,
         // Initial/current/previous, repository, verified cache and download.
         VolumeLayout::Admin(_) => 6,
-        VolumeLayout::Transactional => 3,
+        VolumeLayout::Transactional | VolumeLayout::ForgeLoopback { .. } => 3,
         VolumeLayout::CorruptCurrent | VolumeLayout::Rollback => 2,
     };
     let mut fixture_payload_bytes = persistent_fixture_payload_bytes(deployment, copies, probes)?;
@@ -4683,10 +4681,8 @@ fn create_persistent_volume_layout(
             update::admin::stage(&fixture, &seed)?;
             deployment_id.clone()
         }
-        VolumeLayout::ForgeLoopback { .. } | VolumeLayout::Desktop { .. } | VolumeLayout::Basic => {
-            deployment_id.clone()
-        }
-        VolumeLayout::Transactional => {
+        VolumeLayout::Desktop { .. } | VolumeLayout::Basic => deployment_id.clone(),
+        VolumeLayout::Transactional | VolumeLayout::ForgeLoopback { .. } => {
             let channel = seed.join(td_boot_protocol::VOLUME_CHANNEL_DIR);
             let candidate = channel.join(td_boot_protocol::CHANNEL_CANDIDATE);
             let id = create_bootable_candidate(deployment, &candidate)?;

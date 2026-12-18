@@ -82,7 +82,12 @@ if [ -f /root/probe ]; then
     refused /root/operator "$account"
     primary 'umask 077 && /bin/cat > operator' < /root/operator
     primary 'umask 077 && /bin/cat > probe && /bin/chmod 0700 probe' < /root/probe
-    primary './probe' </dev/null
+    if [ -n "${forge_action:-}" ]; then
+        primary './probe steady' </dev/null
+        if [ "$forge_action" = rollback ]; then /root/probe rollback; fi
+    else
+        primary './probe' </dev/null
+    fi
     echo TD-FORGE-OK
 fi
 if [ -f /root/session-payload ]; then
@@ -177,6 +182,13 @@ impl Service {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Forge {
+    Recovery,
+    Readback,
+    Rollback,
+}
+
 pub(super) struct Peer {
     pub(super) public_key: String,
     pub(super) cloud: Option<&'static str>,
@@ -184,7 +196,7 @@ pub(super) struct Peer {
     initrd: PathBuf,
     session_marker: Option<&'static str>,
     admin_marker: Option<&'static str>,
-    forge: bool,
+    pub(super) forge: Option<Forge>,
 }
 
 pub(in super::super) use super::super::fixture_path as child;
@@ -328,7 +340,7 @@ impl Peer {
             initrd,
             session_marker: None,
             admin_marker: None,
-            forge: false,
+            forge: None,
         })
     }
 
@@ -409,12 +421,40 @@ impl Peer {
                 admission,
                 &[
                     file("root/operator", 0o600, &secret),
-                    file("root/probe", 0o400, &probe),
+                    file("root/probe", 0o500, &probe),
                 ],
             )?,
         )?;
-        self.forge = true;
+        self.forge = Some(Forge::Recovery);
         Ok(key)
+    }
+
+    pub(super) fn forge_rollback(
+        &mut self,
+        admission: &Alloc,
+        key: &Path,
+        current: &str,
+        previous: &str,
+    ) -> Result<(), String> {
+        let secret = fs::read(key).map_err(|e| error(admission, "read rollback key", e))?;
+        let receipt = line(
+            admission,
+            format_args!(
+                "job 1: rolled back\ncurrent {current}\nprevious {previous}\nreboot false\n"
+            ),
+        )?;
+        self.append_archive(
+            admission,
+            &super::super::fixture_archive(
+                admission,
+                &[
+                    file("root/rollback", 0o600, &secret),
+                    file("root/receipt", 0o400, receipt.as_bytes()),
+                ],
+            )?,
+        )?;
+        self.forge = Some(Forge::Rollback);
+        Ok(())
     }
 
     pub(super) fn provision_admin(
@@ -551,20 +591,25 @@ impl Peer {
         let expected =
             td_engine::allocation::format_into(&mut buffer, format_args!("TD-PEER-HOSTKEY {key}"))
                 .map_err(|_| String::new())?;
-        let (mut serial, mut child) = self.spawn(
-            admission,
-            vmm,
-            "console=ttyS0 panic=1 rdinit=/peer-init",
-            link,
-        )?;
+        let append = match self.forge {
+            Some(Forge::Readback) => {
+                "console=ttyS0 panic=1 rdinit=/peer-init forge_action=readback"
+            }
+            Some(Forge::Rollback) => {
+                "console=ttyS0 panic=1 rdinit=/peer-init forge_action=rollback"
+            }
+            _ => "console=ttyS0 panic=1 rdinit=/peer-init",
+        };
+        let (mut serial, mut child) = self.spawn(admission, vmm, append, link)?;
         let start = Instant::now();
         let timeout = super::super::boot_timeout();
         let basic = ["TD-PEER-LOGIN-OK", expected, "TD-PEER-STRANGER-REFUSED"];
         let [login, key, refusal] = basic;
-        let (stage, outcome) = if stable {
-            ("TD-FORGE-RECOVERED", "TD-FORGE-RECONCILED")
-        } else {
-            ("TD-FORGE-ENOSPC", "TD-FORGE-INTERRUPT")
+        let (stage, outcome) = match self.forge {
+            Some(Forge::Readback) => ("TD-FORGE-STEADY", "TD-FORGE-CURRENT"),
+            Some(Forge::Rollback) => ("TD-FORGE-STEADY", "TD-FORGE-ROLLED-BACK"),
+            _ if stable => ("TD-FORGE-RECOVERED", "TD-FORGE-RECONCILED"),
+            _ => ("TD-FORGE-ENOSPC", "TD-FORGE-INTERRUPT"),
         };
         let forge = [
             login,
@@ -588,7 +633,7 @@ impl Peer {
         observe(
             admission,
             &mut serial,
-            if self.forge {
+            if self.forge.is_some() {
                 &forge
             } else if self.admin_marker.is_some() {
                 &published

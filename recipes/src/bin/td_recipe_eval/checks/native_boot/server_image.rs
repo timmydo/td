@@ -426,18 +426,21 @@ pub(crate) fn run(
         .ok_or("the disk size overflows")?;
     let id = match options.format {
         Format::Iso => compose_iso(runner.admission, &inputs, account, &scratch.dir, &staged)?,
-        format => compose(
-            runner.admission,
-            &inputs,
-            &identity,
-            account,
-            Disk::Published {
-                bytes: disk_bytes,
-                format,
-            },
-            &scratch.dir,
-            &staged,
-        )?,
+        format => {
+            compose(
+                runner.admission,
+                &inputs,
+                &identity,
+                account,
+                Disk::Published {
+                    bytes: disk_bytes,
+                    format,
+                },
+                &scratch.dir,
+                &staged,
+            )?
+            .initial_id
+        }
     };
     drop(lock);
     publish(&staged, &options.out, Admitted::Absent)?;
@@ -572,7 +575,7 @@ pub(super) enum Disk<'a> {
 }
 
 /// Write the image to `out`, which must not exist, returning the
-/// deployment id. `scratch` holds the volume until it is copied in.
+/// deployment IDs. `scratch` holds the volume until it is copied in.
 pub(super) fn compose(
     admission: &Alloc,
     inputs: &ImageInputs,
@@ -581,7 +584,7 @@ pub(super) fn compose(
     disk: Disk<'_>,
     scratch: &Path,
     out: &Path,
-) -> Result<String, String> {
+) -> Result<super::VolumeFixture, String> {
     let (disk_bytes, format, layout) = match disk {
         Disk::Published { bytes, format } => (bytes, format, VolumeLayout::Basic),
         Disk::ForgeLoopback { private, public } => (
@@ -602,7 +605,7 @@ pub(super) fn compose(
     let volume = scratch.join("server-image-volume.btrfs");
     let partition_bytes = plan.volume_bytes()?;
     let volume_bytes = partition_bytes - partition_bytes % BTRFS_SECTOR_BYTES;
-    create_persistent_volume_layout(
+    let fixture = create_persistent_volume_layout(
         &inputs.deployment,
         &inputs.mkfs,
         &inputs.btrfs,
@@ -621,6 +624,9 @@ pub(super) fn compose(
     let selector = provision_selector(admission, &inputs.selector, scratch, identity)?;
     let id = crate::sha256::sha256_file(&inputs.deployment.join(protocol::MANIFEST_NAME))
         .map_err(|error| format!("hash the deployment manifest: {error}"))?;
+    if id != fixture.initial_id {
+        return Err("deployment changed during disk composition".into());
+    }
 
     let mut random = [0u8; 52];
     File::open("/dev/urandom")
@@ -681,7 +687,7 @@ pub(super) fn compose(
         let _ = fs::remove_file(out);
         return Err(error);
     }
-    Ok(id)
+    Ok(fixture)
 }
 
 /// Append the footer that makes the `disk_bytes` raw disk in `image` a

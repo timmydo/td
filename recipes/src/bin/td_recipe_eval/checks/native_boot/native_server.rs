@@ -73,7 +73,8 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
     let public = child(admission, root, "host.pub")?;
     let host = keypair(admission, &keygen, &private)?;
     // Keep the peer's single-role keys second, after a shared recovery key.
-    let recovery = keypair(admission, &keygen, &child(admission, root, "recovery")?)?;
+    let recovery_path = child(admission, root, "recovery")?;
+    let recovery = keypair(admission, &keygen, &recovery_path)?;
     let keys = |peer: &str| {
         line(
             admission,
@@ -101,7 +102,7 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
         Some("direct"),
     )?;
     let disk = child(runner.admission, root, "server.img")?;
-    let id = compose(
+    let fixture = compose(
         runner.admission,
         &inputs,
         &identity,
@@ -113,10 +114,14 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
         root,
         &disk,
     )?;
-    let selected = line(
-        runner.admission,
-        format_args!("{} {id}", protocol::SELECTED_CURRENT_MARKER),
-    )?;
+    let initial = fixture.initial_id.as_str();
+    let candidate = fixture.alternate_id.as_str();
+    if initial == candidate {
+        return Err(message(
+            admission,
+            "forge update needs a distinct candidate",
+        ));
+    }
     let partition = line(
         runner.admission,
         format_args!("TD-BOOT-VOLUME {} /dev/vda2", identity.uuid),
@@ -129,57 +134,112 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
             .map_err(|e| error(runner.admission, "copy forge recovery image", e))
     };
     copy(&vars, &fresh)?;
-    let mut fingerprint = None;
-    for marker in [TD_FIRSTBOOT_NEW_MARKER, TD_FIRSTBOOT_STABLE_MARKER] {
-        let (volume, vars) = if marker == TD_FIRSTBOOT_NEW_MARKER {
-            (&disk, &vars)
-        } else {
-            // Fence the old disk before giving its identity to a fresh VM.
-            let backup = child(runner.admission, root, "backup.img")?;
-            copy(&disk, &backup)?;
-            std::fs::remove_file(&disk)
-                .map_err(|e| error(runner.admission, "retire original forge disk", e))?;
-            copy(&backup, &replacement)?;
-            (&replacement, &fresh)
+    let boot =
+        |volume: &Path, vars: &Path, peer: &peer::Peer, marker: &str, id: &str, pending: bool| {
+            use td_engine::allocation::{extend_from_slice_in, push_in};
+            let selected = line(
+                admission,
+                format_args!("{} {id}", protocol::SELECTED_CURRENT_MARKER),
+            )?;
+            let consumed = attempt_record(admission, id, protocol::DEFAULT_BOOT_ATTEMPTS - 1)?;
+            let mut expected = Vec::new();
+            extend_from_slice_in(
+                admission,
+                &mut expected,
+                &["efi: EFI v2.7 by EDK II", &partition],
+            )
+            .map_err(|_| String::new())?;
+            if pending {
+                push_in(admission, &mut expected, consumed.as_str()).map_err(|_| String::new())?;
+            }
+            extend_from_slice_in(
+                admission,
+                &mut expected,
+                &[
+                    &selected,
+                    KEXEC,
+                    "TD-PRIMARY-PROFILE-READY grace",
+                    marker,
+                    SYSTEM_ROOT_RO_MARKER,
+                    SYSTEM_STATE_WRITABLE_MARKER,
+                    SYSTEM_BOOT_SUCCESS_MARKER,
+                    SERVER_HEALTH_STEADY_MARKER,
+                ],
+            )
+            .map_err(|_| String::new())?;
+            let machine = Machine {
+                runner,
+                vmm,
+                source: Source::Ovmf {
+                    code: &code,
+                    vars,
+                    optical: false,
+                },
+                volume,
+                seed: None,
+                metadata: None,
+                peer: Some(peer),
+            };
+            machine.boot("", &expected, End::Cut)
         };
-        let machine = Machine {
-            runner,
-            vmm,
-            source: Source::Ovmf {
-                code: &code,
-                vars,
-                optical: false,
-            },
-            volume,
-            seed: None,
-            metadata: None,
-            peer: Some(&peer),
-        };
-        let key = machine.boot(
-            "",
-            &[
-                "efi: EFI v2.7 by EDK II",
-                &partition,
-                &selected,
-                KEXEC,
-                "TD-PRIMARY-PROFILE-READY grace",
-                marker,
-                SYSTEM_ROOT_RO_MARKER,
-                SYSTEM_STATE_WRITABLE_MARKER,
-                SYSTEM_BOOT_SUCCESS_MARKER,
-                SERVER_HEALTH_STEADY_MARKER,
-            ],
-            End::Cut,
-        )?;
-        if fingerprint.is_some_and(|first| first != key) {
-            return Err(message(
-                runner.admission,
-                "forge host key changed after power loss",
-            ));
+    let key = boot(&disk, &vars, &peer, TD_FIRSTBOOT_NEW_MARKER, initial, false)?;
+    // Fence the old disk before giving its identity to a fresh VM.
+    let backup = child(admission, root, "backup.img")?;
+    copy(&disk, &backup)?;
+    std::fs::remove_file(&disk).map_err(|e| error(admission, "retire original forge disk", e))?;
+    copy(&backup, &replacement)?;
+    let stable = |peer: &peer::Peer, id: &str, pending| {
+        if boot(
+            &replacement,
+            &fresh,
+            peer,
+            TD_FIRSTBOOT_STABLE_MARKER,
+            id,
+            pending,
+        )? != key
+        {
+            return Err(message(admission, "forge host key changed across boots"));
         }
-        fingerprint = Some(key);
+        Ok(())
+    };
+    stable(&peer, initial, false)?;
+
+    // The isolated guest has no upstream Git or issuer. Exercise the
+    // installed writer against the test-only candidate in this disk.
+    let selector = provision_selector(admission, &inputs.selector, root, &identity)?;
+    let script = line(admission, format_args!(
+        "#!/bin/td-boot initramfs\nset -e\n/bin/td-boot install /dev/vda2 /volume /volume/{}/{}\nexec /bin/reboot -f\n",
+        protocol::VOLUME_CHANNEL_DIR, protocol::CHANNEL_CANDIDATE,
+    ))?;
+    let archive = super::fixture_archive(
+        admission,
+        &[td_engine::cpio::Entry {
+            name: "init",
+            mode: 0o755,
+            kind: td_engine::cpio::Kind::File(script.as_bytes()),
+        }],
+    )?;
+    super::append_selector_archive(admission, &selector, &archive)?;
+    Machine {
+        runner,
+        vmm,
+        source: Source::Linux {
+            kernel: &inputs.kernel,
+            selector: &selector,
+            btrfs: None,
+        },
+        volume: &replacement,
+        seed: None,
+        metadata: None,
+        peer: None,
     }
-    Ok(())
+    .run("", &[candidate], End::Reboot, DiskAccess::ReadWrite)?;
+    peer.forge = Some(peer::Forge::Readback);
+    stable(&peer, candidate, true)?;
+    peer.forge_rollback(admission, &recovery_path, candidate, initial)?;
+    stable(&peer, candidate, false)?;
+    peer.forge = Some(peer::Forge::Readback);
+    stable(&peer, initial, false)
 }
 
 pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
@@ -223,7 +283,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         source: Source::Linux {
             kernel: &inputs.kernel,
             selector: &selector,
-            btrfs: &inputs.btrfs,
+            btrfs: Some(&inputs.btrfs),
         },
         volume: &volume,
         seed: None,
@@ -349,7 +409,8 @@ fn published(
         },
         root,
         &disk,
-    )?;
+    )?
+    .initial_id;
     let selected = line(
         runner.admission,
         format_args!("{} {id}", protocol::SELECTED_CURRENT_MARKER),
@@ -955,7 +1016,8 @@ enum Source<'a> {
     Linux {
         kernel: &'a Path,
         selector: &'a Path,
-        btrfs: &'a Path,
+        // Only a bare filesystem can be checked directly. A forge disk is GPT.
+        btrfs: Option<&'a Path>,
     },
     Ovmf {
         code: &'a Path,
@@ -1098,7 +1160,10 @@ impl Machine<'_> {
             (End::Cut, None) => child.stop().map_err(|e| error(admission, "cut power", e))?,
             (End::Reboot, _) => child.wait_reset(admission, start, timeout)?,
         }
-        if let Source::Linux { btrfs, .. } = self.source {
+        if let Source::Linux {
+            btrfs: Some(btrfs), ..
+        } = self.source
+        {
             check_persistent_volume(btrfs, self.volume)?;
         }
         Ok(key)

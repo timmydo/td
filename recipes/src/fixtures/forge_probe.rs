@@ -1,5 +1,5 @@
-//! Disposable client for the two-boot forge oracle. Runs as the ordinary
-//! primary in the isolated VM. All submissions are generated here.
+//! Disposable client for the forge oracle. Only the diskless SSH peer
+//! gets the rollback credential. The primary account generates submissions.
 #![forbid(unsafe_code)]
 // The recipe stages this sibling. Rustfmt checks its source in td-fs.
 #[rustfmt::skip]
@@ -332,7 +332,7 @@ fn integration() -> io::Result<()> {
         let previous = git(&["-C", "checkout", "rev-parse", "HEAD"])?;
         landing(n, previous.trim())?;
     }
-    verify(false)
+    verify(Phase::Interrupt)
 }
 
 fn landing(n: usize, base: &str) -> io::Result<()> {
@@ -653,7 +653,15 @@ fn contiguous(history: &str, expected: u64) -> bool {
     last == expected
 }
 
-fn verify(recovered: bool) -> io::Result<()> {
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Interrupt,
+    Recover,
+    Steady,
+}
+
+fn verify(phase: Phase) -> io::Result<()> {
+    let recovered = phase != Phase::Interrupt;
     let result = fs::read_to_string("result")?;
     web(recovered)?;
     check(
@@ -664,6 +672,7 @@ fn verify(recovered: bool) -> io::Result<()> {
     )?;
     let queue = operator(&["queue"])?;
     check(queue.split_ascii_whitespace().next() == Some(&result))?;
+    witness("agent-policy", &operator(&["agents"])?, recovered)?;
     let log = operator(&["landing-log"])?;
     check(log.lines().count() == ROUNDS)?;
     witness("landings", &log, recovered)?;
@@ -677,8 +686,13 @@ fn verify(recovered: bool) -> io::Result<()> {
     let previous = fields.nth(4).ok_or_else(invalid)?;
     check(fields.next() == Some(&result))?;
     verify_backup(&result)?;
-    let status = operator(&["mirror-status", "backup"])?;
-    witness("sending", &status, recovered)?;
+    let status = if phase == Phase::Steady {
+        fs::read_to_string("sending")?
+    } else {
+        let status = operator(&["mirror-status", "backup"])?;
+        witness("sending", &status, recovered)?;
+        status
+    };
     let mut fields = status.split_ascii_whitespace();
     check(
         fields.next() == Some("backup")
@@ -690,9 +704,11 @@ fn verify(recovered: bool) -> io::Result<()> {
     )?;
     let attempt = fields.next().ok_or_else(invalid)?;
     let held = attempt.parse::<u64>().map_err(|_| invalid())?;
-    if recovered {
+    if phase == Phase::Recover {
         fs::remove_file("hold")?;
         operator(&["publish", "backup", ticket, &result, attempt])?;
+    }
+    if recovered {
         let clone = temp_dir::TempDir::new_in(Path::new("."), "restored")?;
         let path = clone.path().to_str().ok_or_else(invalid)?;
         git(&["clone", "td-git@127.0.0.1:td.git", path])?;
@@ -772,10 +788,45 @@ fn verify(recovered: bool) -> io::Result<()> {
         }
     }
     check(git(&["ls-remote", "td-git@127.0.0.1:td.git", "refs/heads/main"])?.starts_with(&result))?;
-    if recovered {
-        writeln!(io::stdout(), "TD-FORGE-RECONCILED")
-    } else {
-        writeln!(io::stdout(), "TD-FORGE-INTERRUPT")
+    match phase {
+        Phase::Interrupt => writeln!(io::stdout(), "TD-FORGE-INTERRUPT"),
+        Phase::Recover => writeln!(io::stdout(), "TD-FORGE-RECONCILED"),
+        Phase::Steady => writeln!(io::stdout(), "TD-FORGE-CURRENT"),
+    }
+}
+
+// Only the peer runs this verb. Its known host was checked at login.
+fn rollback() -> io::Result<()> {
+    let admin = |args: &[&str]| {
+        run(Command::new("/bin/td-ssh")
+            .args([
+                "-F",
+                "/dev/null",
+                "-oBatchMode=yes",
+                "-oIdentitiesOnly=yes",
+                "-oStrictHostKeyChecking=yes",
+                "-oUserKnownHostsFile=/run/known",
+                "-i",
+                "/root/rollback",
+                "td-admin@192.0.2.2",
+            ])
+            .args(args))
+    };
+    let expected = fs::read_to_string("/root/receipt")?;
+    check(admin(&["rollback", "--no-reboot"])? == "job 1: queued rollback\nreboot false\n")?;
+    let start = Instant::now();
+    loop {
+        let status = admin(&["status", "1"])?;
+        if status == expected {
+            return writeln!(io::stdout(), "TD-FORGE-ROLLED-BACK");
+        }
+        check(
+            matches!(
+                status.lines().next(),
+                Some("job 1: queued rollback" | "job 1: rolling back")
+            ) && start.elapsed() < Duration::from_secs(40),
+        )?;
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -827,6 +878,12 @@ fn disabled(forge: &str) -> io::Result<()> {
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        Some("rollback") => return rollback(),
+        Some("steady") => {
+            std::env::set_current_dir("/var/home/grace")?;
+            writeln!(io::stdout(), "TD-FORGE-STEADY")?;
+            return verify(Phase::Steady);
+        }
         Some("check") => return verify_bundle(&args.next().ok_or_else(invalid)?),
         Some("receive") => return receive(),
         Some("disabled") => return disabled(&args.next().ok_or_else(invalid)?),
@@ -879,7 +936,7 @@ fn main() -> io::Result<()> {
     std::env::set_current_dir("/var/home/grace")?;
     if std::path::Path::new("result").try_exists()? {
         writeln!(io::stdout(), "TD-FORGE-RECOVERED")?;
-        verify(true)
+        verify(Phase::Recover)
     } else {
         integration()
     }

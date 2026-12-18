@@ -146,6 +146,23 @@ gateways on shared ports 80 and 443 with `listen` set to `direct`.
 Require the router to run as td-route without effective capabilities,
 all four high ports closed, separate runtime permissions and operator
 revocation.
+After recovery the same disk receives a new deployment through
+`td-boot install` in a private maintenance guest. The fixture pads the
+forge initramfs and builds a new manifest, leaving the root filesystem
+unchanged. Require the expected deployment ID, one attempt consumed
+and another healthy cold boot with the counter cleared. The diskless
+peer then requests `td-admin rollback --no-reboot` over SSH and checks
+the job receipt against both IDs. Boot the original deployment again.
+Every server boot must keep the volume UUID and SSH host fingerprint.
+After recovery each boot repeats the Git clone, strict fsck, agent
+policy, landing history, mirror readback and web checks without
+retrying the interrupted publication again.
+
+This covers the deployment transaction and SSH rollback on a populated
+forge. It does not fetch trusted main, measure the resources for a cold
+source build or test an application schema change. The forge profile
+supports [source updates](td-update/ADMIN.md#source-and-build-boundary)
+with an enrolled admin key and has no signed release stream.
 The VM has an isolated network and an unreachable test issuer. This
 exercise covers listener startup and persistence. Certificate issuance
 and valid TLS requests need a separate issuer test. The guest fixture
