@@ -3045,3 +3045,37 @@ fn osc52_is_bounded_write_only_utf8_and_chunk_independent() {
     assert!(terminal.take_clipboard_write().is_none());
     assert!(terminal.row_text(0).unwrap().starts_with("OK"));
 }
+
+#[test]
+fn ascii_runs_match_single_byte_parsing() {
+    let stream = concat!(
+        " ~abcdefghi\x1b[3b\r\n\x1b[31mred text\x1b[0m",
+        "\r\x1b]133;A\x07prompt\rredraw\x1b[?7l0123456789\x1b[?7h",
+        "\x1b(0lqqk\x1b(Bascii\x1b)0\x0exqqx\x0fmore",
+        "\x1b[?1049hαβγ ASCII\x1b[?1049l\x1b]8;;https://example.org\x07link text",
+        "\x1b]8;;\x07\x7fend"
+    );
+    for columns in [1, 7, 80] {
+        for chunk in [1, 2, 7, 32, 4096] {
+            let mut fast = Terminal::new(3, columns).unwrap();
+            let mut slow = Terminal::new(3, columns).unwrap();
+            for bytes in stream
+                .as_bytes()
+                .chunks(chunk)
+                .chain([&b"\xe2"[..], b"retry ascii"])
+            {
+                for terminal in [&mut fast, &mut slow] {
+                    terminal.primary.damaged_rows.fill(false);
+                    terminal.alternate.damaged_rows.fill(false);
+                }
+                fast.feed(bytes);
+                for &byte in bytes {
+                    slow.feed_byte(byte);
+                }
+                assert_eq!(fast, slow, "columns {columns}, chunk {chunk}");
+                assert_eq!(fast.primary.extents, slow.primary.extents);
+                assert_eq!(fast.alternate.extents, slow.alternate.extents);
+            }
+        }
+    }
+}

@@ -693,10 +693,8 @@ impl Screen {
         }
     }
 
-    /// Every printed character comes through here, so the row's place in
-    /// the ring is found once and the extent takes the column without
-    /// comparing the cell: a printed blank only loosens the bound. Erases
-    /// write through `fill_segment`.
+    /// Single-cell writes and ASCII runs both extend past printed blanks.
+    /// Erases through `fill_segment` can tighten the bound.
     #[inline]
     fn set_cell(&mut self, row: usize, column: usize, cell: Cell) {
         if column >= self.columns {
@@ -2102,16 +2100,75 @@ impl Terminal {
         (text.place(row), column) == found.end
     }
 
-    pub fn feed(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.feed_byte(*byte);
+    pub fn feed(&mut self, mut bytes: &[u8]) {
+        while let Some((&byte, rest)) = bytes.split_first() {
+            if (0x20..=0x7e).contains(&byte)
+                && matches!(self.parser, ParserState::Ground)
+                && self.utf8.remaining == 0
+                && self.charset() == Charset::Ascii
+                && !self.prompt_pending
+            {
+                if let Some(tail) = self.print_ascii(bytes) {
+                    bytes = tail;
+                    continue;
+                }
+            }
+            self.feed_byte(byte);
+            bytes = rest;
         }
+    }
+
+    // One row at a time. Leave pending wraps and prompt starts to put_char.
+    fn print_ascii<'a>(&mut self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+        let attributes = self.attributes;
+        let auto_wrap = self.auto_wrap;
+        let screen = self.screen_mut();
+        if screen.pending_wrap {
+            return None;
+        }
+        let row = screen.cursor_row;
+        let column = screen.cursor_column;
+        let cells = screen.row_mut(row)?.get_mut(column..)?;
+        let mut count = 0;
+        let mut last = None;
+        for (cell, &byte) in cells.iter_mut().zip(bytes) {
+            if !(0x20..=0x7e).contains(&byte) {
+                break;
+            }
+            let scalar = char::from(byte);
+            *cell = Cell {
+                scalar,
+                attributes: Attributes {
+                    prompt: cell.attributes.prompt,
+                    ..attributes
+                },
+            };
+            last = Some(scalar);
+            count += 1;
+        }
+        let scalar = last?;
+        let end = column + count;
+        screen.set_extent(row, screen.extent(row).max(end));
+        screen.damage(row);
+        if end == screen.columns {
+            screen.cursor_column = end - 1;
+            screen.pending_wrap = auto_wrap;
+        } else {
+            screen.cursor_column = end;
+        }
+        self.last_printed = Some(scalar);
+        bytes.get(count..)
     }
 
     fn feed_byte(&mut self, byte: u8) {
         let mut pending = Some(byte);
         while let Some(current) = pending.take() {
-            let state = core::mem::replace(&mut self.parser, ParserState::Ground);
+            // Avoid moving the CSI payload on every UTF-8 byte.
+            let state = if matches!(self.parser, ParserState::Ground) {
+                ParserState::Ground
+            } else {
+                core::mem::replace(&mut self.parser, ParserState::Ground)
+            };
             match state {
                 ParserState::Ground => {
                     if matches!(current, 0x00..=0x17 | 0x19 | 0x1c..=0x1f) {
@@ -2239,9 +2296,16 @@ impl Terminal {
         }
     }
 
+    fn charset(&self) -> Charset {
+        if self.use_g1 {
+            self.g1
+        } else {
+            self.g0
+        }
+    }
+
     fn map_charset(&self, scalar: char) -> char {
-        let charset = if self.use_g1 { self.g1 } else { self.g0 };
-        if charset == Charset::Ascii {
+        if self.charset() == Charset::Ascii {
             return scalar;
         }
         match scalar {
