@@ -53,7 +53,15 @@ that operation. Focus loss or resizing clears pending input.
 
 The [desktop enrollment form](../td-forge/OPERATOR.md#enable-a-desktop-worker)
 takes a trusted local checkout, main source, new cache directory,
-builder SSH alias, slot count and suite ID. Accept printable ASCII in
+builder SSH alias, slot count, suite ID and isolation choice. For a
+disposable VM, supply the absolute path to an operator-prepared KVM
+kit outside the checkout, cache and /tmp. Review the full path before
+trusting the kit. Pass it as a literal `--kvm` argument before
+`--connect`. Only the explicit value `host` selects the host sandbox.
+There is no default or fallback on failure. The worker validates the
+kit, KVM access and scratch storage.
+
+Accept printable ASCII in
 bounded single-line entries. Ctrl+V requests text for the selected
 field. Changing fields, editing, resizing or losing focus discards
 pending paste input. The review wraps complete values across as many
@@ -77,8 +85,11 @@ Settings never enables the builder as part of setup.
 Offer **Refresh tools** or F6 on a submitted frame for a disabled,
 drained setup profile with a worker-issued refresh token. The form
 accepts a checkout, main source, fresh cache path and suite ID. Prefill
-the current suite. Show the retained slots and unchanged transport as
-read-only. Require the same explicit trust review as initial setup.
+the current suite. Show the retained slot count and mark transport and
+isolation as unchanged. The worker does not disclose the current mode
+or kit path to Settings. Refresh preserves both. Changing either
+requires CLI re-enrollment.
+Require the same explicit trust review as initial setup.
 Run `worker refresh` with the original profile token and four reviewed
 values. The worker compares the token and checks eligibility again
 under lock before running checkout code. Keep failed input editable

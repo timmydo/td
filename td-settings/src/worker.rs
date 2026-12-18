@@ -237,7 +237,7 @@ fn source(value: &str) -> bool {
     })
 }
 
-pub(super) type Fields<'a> = [&'a str; 6];
+pub(super) type Fields<'a> = [&'a str; 7];
 pub(super) type Problem = (usize, &'static str);
 
 pub(super) fn validate(fields: Fields<'_>, refresh: Option<&Refresh>) -> Result<(), Problem> {
@@ -249,7 +249,7 @@ pub(super) fn validate(fields: Fields<'_>, refresh: Option<&Refresh>) -> Result<
             return Err((i, "Use one line of printable ASCII text."));
         }
     }
-    let [root, main, dest, host, slots, suite] = fields;
+    let [root, main, dest, host, slots, suite, kit] = fields;
     if !absolute(root) {
         return Err((0, "Use an absolute path to the td checkout."));
     }
@@ -277,12 +277,24 @@ pub(super) fn validate(fields: Fields<'_>, refresh: Option<&Refresh>) -> Result<
     {
         return Err((5, "Use 64 lowercase hex digits for the suite."));
     }
+    if refresh.is_none() && kit != "host" {
+        let dir = std::path::Path::new(kit);
+        if !absolute(kit) || dir.parent().is_none() || dir.starts_with("/tmp") {
+            return Err((6, "Use an absolute kit path or type host."));
+        }
+        if [path, std::path::Path::new(root)]
+            .iter()
+            .any(|other| dir.starts_with(other) || other.starts_with(dir))
+        {
+            return Err((6, "Keep kit, cache and checkout separate."));
+        }
+    }
     Ok(())
 }
 
 pub(super) fn prepare(fields: Fields<'_>, refresh: Option<&Refresh>) -> Result<Command, Problem> {
     validate(fields, refresh)?;
-    let [root, main, dest, host, slots, suite] = fields;
+    let [root, main, dest, host, slots, suite, kit] = fields;
     if let Some(previous) = refresh {
         let token =
             std::str::from_utf8(&previous.token).map_err(|_| (0, "Read the profile again."))?;
@@ -291,12 +303,11 @@ pub(super) fn prepare(fields: Fields<'_>, refresh: Option<&Refresh>) -> Result<C
         return Ok(cmd);
     }
     let mut cmd = worker("setup-new");
+    cmd.args([slots, suite, root, main, dest]);
+    if kit != "host" {
+        cmd.args(["--kvm", kit]);
+    }
     cmd.args([
-        slots,
-        suite,
-        root,
-        main,
-        dest,
         "--connect",
         "/bin/ssh",
         "-T",
@@ -333,9 +344,10 @@ mod tests {
             "worker.example",
             "2",
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "host",
         ];
         let cmd = prepare(valid, None).ok();
-        let [root, main, dest, host, slots, suite] = valid;
+        let [root, main, dest, host, slots, suite, _] = valid;
         assert!(cmd.is_some_and(|cmd| cmd.get_program() == "/bin/td-forge"
             && cmd.get_args().eq([
                 "worker",
@@ -373,6 +385,17 @@ mod tests {
             (4, "0"),
             (4, "17"),
             (5, "abcd"),
+            (6, ""),
+            (6, "host "),
+            (6, "HOST"),
+            (6, "--connect"),
+            (6, "/home/test/kit\n--connect"),
+            (6, "/home/test/../kit"),
+            (6, "/tmp/kit"),
+            (6, "/"),
+            (6, "/builds"),
+            (6, "/builds/test/kit"),
+            (6, "/home/test/my checkout/kit"),
         ] {
             let mut fields = valid;
             if let Some(slot) = fields.get_mut(i) {

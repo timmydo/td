@@ -1355,7 +1355,53 @@ mod tests {
         }
         app.input(key("C-v"), &mut Selection);
         app.input(Input::Paste(&"a".repeat(64)), &mut Selection);
+        app.input(key("Tab"), &mut Selection);
+        app.input(key("C-v"), &mut Selection);
+        app.input(Input::Paste("host"), &mut Selection);
         app
+    }
+
+    #[test]
+    fn kvm_setup_reviews_the_complete_kit_before_launch() {
+        let mut app = populated(surface(368, 312, 1));
+        let kit = "/home/me/trusted inputs/ready/kit for KVM";
+        assert!(frame(&mut app).contains("KVM kit"));
+        app.input(key("C-a"), &mut Selection);
+        app.input(key("C-v"), &mut Selection);
+        app.input(Input::Paste(kit), &mut Selection);
+        app.input(key("Return"), &mut Selection);
+        assert!(frame(&mut app).contains("Next page"));
+        app.input(key("C-Return"), &mut Selection);
+        assert!(app.page.pending.is_none());
+        app.input(key("Return"), &mut Selection);
+        let review = frame(&mut app);
+        assert!(
+            review.contains(kit) && review.contains("Trust and prepare"),
+            "{review}"
+        );
+        app.page.prepare = |cmd, _| {
+            assert!(cmd.get_args().eq([
+                "worker",
+                "setup-new",
+                "2",
+                &"a".repeat(64),
+                "/home/me/src/td",
+                "reader:td.git",
+                "/home/me/builds/test",
+                "--kvm",
+                "/home/me/trusted inputs/ready/kit for KVM",
+                "--connect",
+                "/bin/ssh",
+                "-T",
+                "-oBatchMode=yes",
+                "my-builder",
+                "ready"
+            ]));
+            true
+        };
+        app.input(key("C-Return"), &mut Selection);
+        finish(&mut app.page);
+        assert!(frame(&mut app).contains("Enable builder"));
     }
 
     #[test]
@@ -1397,7 +1443,9 @@ mod tests {
         }
         let form = frame(&mut app);
         assert!(
-            form.contains("Keep current transport") && form.contains("Slots16"),
+            form.contains("Keep current transport")
+                && form.contains("Slots16")
+                && form.contains("Keep current isolation"),
             "{form}"
         );
         for value in ["/home/me/td", "reader:td.git", "/home/me/new"] {
@@ -1405,6 +1453,9 @@ mod tests {
             app.input(Input::Paste(value), &mut Selection);
             app.input(key("Tab"), &mut Selection);
         }
+        // Navigate across the read-only isolation field in both directions.
+        app.input(key("Tab"), &mut Selection);
+        app.input(key("S-Tab"), &mut Selection);
         app.input(key("C-a"), &mut Selection);
         app.input(key("C-v"), &mut Selection);
         app.input(Input::Paste(&"d".repeat(64)), &mut Selection);
@@ -1535,6 +1586,7 @@ mod tests {
             "Trust and prepare",
             "Setup runs code",
             "my-builder",
+            "Host sandbox only",
             "The builder stays disabled",
         ] {
             assert!(shown.contains(label), "{label} in {shown}");

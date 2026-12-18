@@ -624,18 +624,26 @@ Open **Settings** from the launcher. Under **Optional services**, choose
 **Set up builder**. Enter the checkout's absolute path, a main-only source
 such as `reader:td.git`, a new private cache path outside the checkout
 and /tmp, the builder SSH alias such as `laptop`, 1–16 slots and the
-64-digit lowercase hexadecimal suite ID. The form also accepts absolute
-main paths or simple HTTPS and SSH URLs without credentials. Use Tab to
-switch fields and Ctrl+V to paste a single line. Leave the checkout idle.
+64-digit lowercase hexadecimal suite ID. In **KVM kit**, enter the
+absolute path to the [prepared guest kit](#run-checks-in-disposable-td-guests)
+outside the checkout, cache and /tmp. Only type `host` for a suite
+that runs in the host sandbox. A missing or invalid kit stops setup.
+The form also accepts absolute main paths or simple HTTPS and SSH URLs
+without credentials. Use Tab to switch fields and Ctrl+V to paste a
+single line. Leave the checkout idle.
 
-Choose **Review setup**. Verify all values, using **Next page** when
-needed. Esc returns to editing or cancels the form. **Trust and prepare**
-or Ctrl+Return runs local checkout code under your account. Setup can
+Choose **Review setup**. Verify the isolation choice and all paths,
+using **Next page** when needed. Trust the kit as well as the checkout.
+The kit’s `td-vmm` runs on the host. Esc returns to editing or cancels
+the form. **Trust and prepare** or Ctrl+Return runs local checkout
+code under your account. Setup can
 take time and continues if you close the window. Settings uses
 `worker setup-new`, which refuses to replace a saved profile. If setup
 fails, verify that the checkout is clean, the reader can clone main and
 the destination is fresh with enough disk space. For more detail run
 the setup command below with `setup-new` in place of `setup`.
+For KVM keep `--kvm "$kit"` immediately before `--connect` on every
+retry. Check the kit and KVM access if setup fails.
 After success click **Enable builder** separately.
 
 For terminal setup or to replace a disabled profile, run the following
@@ -647,12 +655,17 @@ the source cache and checkout, without colons or parent traversals.
 Reserve `crate-vendor` for the copy from the warmed checkout.
 Configure the separate SSH alias `laptop` for the builder role.
 
+For KVM set `kit` to the absolute trusted guest kit directory.
+Only omit `--kvm "$kit"` for a host sandbox suite.
+
 ```sh
 td-forge worker setup 1 "$suite" "$PWD" "$main_url" "$HOME/builds/first" \
-    --connect /bin/ssh -T -oBatchMode=yes laptop ready
-td-forge worker summary
-td-forge worker enable
+    --kvm "$kit" --connect /bin/ssh -T -oBatchMode=yes laptop ready
 ```
+
+Only after successful setup, check `td-forge worker summary` and run
+`td-forge worker enable` separately. A failed replacement can leave the
+previous profile available to enable.
 
 Setup runs local Cargo and build scripts with your account's privileges.
 Never point it at a submission. It prepares the Rust toolchain through
@@ -671,8 +684,11 @@ checkout, main source and a new, absent cache directory. Verify the
 suite ID and edit it if the operator changed suites. Review the values
 and choose **Trust and prepare**. This rebuilds the tools, reclones main
 and warms fresh input snapshots. It keeps the local slot count and
-transport, including the builder SSH alias. Enable separately after
-success. If the saved profile changed in another window, reopen the
+transport, including the builder SSH alias. Refresh keeps the previous
+isolation mode and kit path. Settings cannot display those saved values.
+Verify the new suite permits them before refreshing. Changing either
+requires re-enrollment with the terminal setup command. Enable separately
+after success. If the saved profile changed in another window, reopen the
 form. Use the terminal setup command to change slots or transport or
 replace a manual installation with a different layout.
 
@@ -853,8 +869,8 @@ Use real directories for the kit, bin, lib, td, td/store, toolchain, Git
 objects and sources. Verify the inputs and keep the kit immutable.
 Use a new suite digest that covers them, the VM limits and execution
 policy. In the setup, manual enable or work-ready commands above put
-`--kvm "$kit"` immediately before `--connect`. Use CLI enrollment
-to select the kit. A disabled setup profile keeps it through refresh.
+`--kvm "$kit"` immediately before `--connect`. In Settings supply the same
+directory in **KVM kit**. A disabled setup profile keeps it through refresh.
 The normal desktop controls can enable, drain and inspect the worker.
 A VM failure leaves the attempt for explicit reconciliation. Check
 KVM access, the kernel and runtime, scratch space and worker limits

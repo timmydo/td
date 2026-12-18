@@ -13,6 +13,7 @@ const LABEL: &[(&str, &str)] = &[
     ("Builder SSH", "laptop"),
     ("Slots", "1 to 16"),
     ("Suite ID", "Paste 64 hex digits"),
+    ("KVM kit", "Absolute path or type host"),
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -23,7 +24,7 @@ enum ButtonId {
 
 pub(super) struct Form {
     refresh: Option<worker::Refresh>,
-    fields: [EntryModel; 6],
+    fields: [EntryModel; 7],
     focus: usize,
     review: Option<usize>,
     problem: Option<&'static str>,
@@ -37,6 +38,7 @@ impl Form {
         let mut host = EntryModel::new(255)?;
         let mut slots = EntryModel::new(2)?;
         let mut suite = EntryModel::new(64)?;
+        let mut kit = EntryModel::new(1024)?;
         if let Some(old) = &refresh {
             let mut buf = [0; 2];
             host.set_text("Keep current transport")?;
@@ -45,6 +47,7 @@ impl Form {
                     .map_err(|_| Refusal::Limit)?,
             )?;
             suite.set_text(old.suite())?;
+            kit.set_text("Keep current isolation")?;
         } else {
             slots.set_text("1")?;
         }
@@ -57,6 +60,7 @@ impl Form {
                 host,
                 slots,
                 suite,
+                kit,
             ],
             focus: 0,
             review: None,
@@ -74,12 +78,14 @@ impl Form {
         )
     }
 
-    fn fixed(&self, i: usize) -> bool {
-        self.refresh.is_some() && matches!(i, 3 | 4)
+    fn fixed(refresh: bool, i: usize) -> bool {
+        refresh && matches!(i, 3 | 4 | 6)
     }
 
     fn label(&self, i: usize, label: &'static str) -> &'static str {
-        if i == 3 && self.refresh.is_some() {
+        if i == 6 && self.refresh.is_some() {
+            "Isolation"
+        } else if i == 3 && self.refresh.is_some() {
             "Connection"
         } else {
             label
@@ -102,7 +108,7 @@ impl Form {
         self.problem = Some(if self.refresh.is_some() {
             "Refresh failed. Use a fresh cache path."
         } else {
-            "Setup failed. Check tree, reader, cache."
+            "Setup failed. Check kit, tree and reader."
         });
     }
 
@@ -239,7 +245,7 @@ impl Form {
                 if self.review.is_none() {
                     let refresh = self.refresh.is_some();
                     for (i, field) in self.fields.iter_mut().enumerate() {
-                        if refresh && matches!(i, 3 | 4) {
+                        if Self::fixed(refresh, i) {
                             continue;
                         }
                         if let Some(entry) =
@@ -286,8 +292,8 @@ impl Form {
                 ..
             } => {
                 self.focus = (self.focus + 1) % self.fields.len();
-                if self.fixed(self.focus) {
-                    self.focus = 5;
+                while Self::fixed(self.refresh.is_some(), self.focus) {
+                    self.focus = (self.focus + 1) % self.fields.len();
                 }
                 self.problem = None;
             }
@@ -296,8 +302,8 @@ impl Form {
                 ..
             } => {
                 self.focus = (self.focus + self.fields.len() - 1) % self.fields.len();
-                if self.fixed(self.focus) {
-                    self.focus = 2;
+                while Self::fixed(self.refresh.is_some(), self.focus) {
+                    self.focus = (self.focus + self.fields.len() - 1) % self.fields.len();
                 }
                 self.problem = None;
             }
@@ -394,7 +400,15 @@ impl Form {
             line(
                 0,
                 buttons - 2,
-                "Trust only a clean, idle td checkout.",
+                if self.refresh.is_none()
+                    && self.fields.last().is_some_and(|kit| kit.text() == "host")
+                {
+                    "Host sandbox only. No disposable VM."
+                } else if self.refresh.is_none() {
+                    "Trust the checkout and KVM kit."
+                } else {
+                    "Trust only a clean, idle td checkout."
+                },
                 body,
                 sink,
             );
@@ -435,7 +449,7 @@ impl Form {
                         if active { accent.bold() } else { body },
                         sink,
                     );
-                    if self.fixed(i) {
+                    if Self::fixed(self.refresh.is_some(), i) {
                         line(13, Self::row(layout, i), field.text(), body, sink);
                     } else {
                         entry.emit(field.field(hint, active, active), damage, sink);
