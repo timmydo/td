@@ -1527,8 +1527,18 @@ mod tests {
         let cache = write_fixture(&root, &fixture);
         let destination = root.join("deploy");
         let usr = root.join("usr");
-        for dir in ["bin", "lib64", "sbin", "lib/x86_64-linux-gnu/GL"] {
-            fs::create_dir_all(usr.join(dir)).unwrap();
+        for dir in [
+            "",
+            "bin",
+            "lib64",
+            "sbin",
+            "lib",
+            "lib/x86_64-linux-gnu",
+            "lib/x86_64-linux-gnu/GL",
+        ] {
+            let path = usr.join(dir);
+            fs::create_dir_all(&path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let install = || {
             materialize(
@@ -1560,6 +1570,7 @@ mod tests {
         assert!(!destination.exists());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
         fs::create_dir(usr.join("lib64")).unwrap();
+        fs::set_permissions(usr.join("lib64"), fs::Permissions::from_mode(0o755)).unwrap();
         install().unwrap();
         assert!(destination.join("lib/a/b/leaf").exists());
     }

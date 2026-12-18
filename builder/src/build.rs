@@ -5616,6 +5616,10 @@ mod tests {
             fs::set_permissions(out.join(dir), fs::Permissions::from_mode(0o755)).unwrap();
         }
         fs::create_dir_all(runtime.join("files")).unwrap();
+        // Validation requires traversal by the application uid even under umask 077.
+        for dir in [out.join("files"), out.join("files/bin")] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         fs::write(&entry, minimal_static_elf()).unwrap();
         fs::set_permissions(&entry, fs::Permissions::from_mode(0o755)).unwrap();
         (directory, out, runtime)

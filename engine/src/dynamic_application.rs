@@ -1232,6 +1232,19 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    fn fixture_dirs(root: &Path, paths: &[&str]) {
+        for path in paths {
+            let dir = root.join(path);
+            fs::create_dir_all(&dir).unwrap();
+            make_executable(&dir);
+        }
+    }
+
+    fn write_provider(path: PathBuf, bytes: impl AsRef<[u8]>) {
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
     #[test]
     fn gl_graph_closes_only_over_the_driver_and_platform() {
         use crate::elf_synth::synth_needed_elf;
@@ -1239,13 +1252,14 @@ mod tests {
         let usr = root.join("usr");
         let driver = root.join("driver");
         let mount = root.join(GL_ROOT.trim_start_matches('/'));
-        for path in ["bin", "lib64", "sbin"] {
-            fs::create_dir_all(usr.join(path)).unwrap();
-        }
-        fs::create_dir_all(&mount).unwrap();
-        fs::create_dir_all(driver.join("lib/dri")).unwrap();
+        fixture_dirs(
+            &usr,
+            &["", "bin", "lib64", "sbin", "lib", "lib/x86_64-linux-gnu"],
+        );
+        fixture_dirs(&mount, &[""]);
+        fixture_dirs(&driver, &["", "lib", "lib/dri"]);
         let check = || validate_gl_extension(&driver, &usr);
-        let elf = |path, needed: &[&str]| fs::write(path, synth_needed_elf(needed, true)).unwrap();
+        let elf = |path, needed: &[&str]| write_provider(path, synth_needed_elf(needed, true));
         let entry = driver.join("lib/dri/driver.so");
         elf(entry.clone(), &["libdriver.so"]);
         elf(driver.join("lib/libdriver.so"), &["libbase.so"]);
@@ -1287,7 +1301,7 @@ mod tests {
         elf(entry.clone(), &["wrong.so"]);
         assert!(check().unwrap_err().contains("outside the reviewed"));
         fs::remove_file(driver.join("lib/wrong.so")).unwrap();
-        fs::create_dir(driver.join("vdpau")).unwrap();
+        fixture_dirs(&driver, &["vdpau"]);
         elf(driver.join("vdpau/provider.so"), &[]);
         elf(entry.clone(), &[&format!("{GL_ROOT}/vdpau/provider.so")]);
         assert!(check().unwrap_err().contains("outside the reviewed"));
@@ -1625,9 +1639,9 @@ mod tests {
         fs::create_dir_all(app.join("share")).unwrap();
         fs::create_dir_all(usr.join("lib")).unwrap();
         fs::create_dir_all(usr.join("bin")).unwrap();
-        fs::write(app.join("share/payload.so"), b"not elf").unwrap();
-        fs::write(usr.join("lib/libok.so"), b"not elf").unwrap();
-        fs::write(usr.join("bin/tool"), b"not elf").unwrap();
+        write_provider(app.join("share/payload.so"), b"not elf");
+        write_provider(usr.join("lib/libok.so"), b"not elf");
+        write_provider(usr.join("bin/tool"), b"not elf");
         symlink("/usr/lib/libok.so", app.join("lib/libok.so")).unwrap();
         symlink("/usr/bin/tool", app.join("lib/escape.so")).unwrap();
         let namespace = Namespace {
@@ -1697,12 +1711,8 @@ mod tests {
         let runtime = root.join("runtime");
         let app = package.join("files");
         let usr = runtime.join("files");
-        fs::create_dir_all(app.join("bin")).unwrap();
-        fs::create_dir_all(app.join("lib/firefox")).unwrap();
-        fs::create_dir_all(usr.join("bin")).unwrap();
-        fs::create_dir_all(usr.join("lib")).unwrap();
-        fs::create_dir_all(usr.join("lib64")).unwrap();
-        fs::create_dir_all(usr.join("sbin")).unwrap();
+        fixture_dirs(&app, &["", "bin", "lib", "lib/firefox"]);
+        fixture_dirs(&usr, &["", "bin", "lib", "lib64", "sbin"]);
         let entry = app.join("bin/firefox");
         fs::write(&entry, b"#!/bin/bash\nexit 0\n").unwrap();
         make_executable(&entry);
@@ -1720,7 +1730,7 @@ mod tests {
         assert!(error.contains("libmissing.so"), "{error}");
         let mut wrong_role = crate::elf_synth::synth_needed_elf(&[], true);
         wrong_role[0x10..0x12].copy_from_slice(&1u16.to_le_bytes());
-        fs::write(usr.join("lib/libmissing.so"), wrong_role).unwrap();
+        write_provider(usr.join("lib/libmissing.so"), wrong_role);
         let error =
             validate_dynamic_application(&package, "/app/bin/firefox", &runtime, &paths, &[], 0)
                 .unwrap_err();
