@@ -2419,19 +2419,25 @@ A separate forced SSH key may read one online logical backup. The
 appliance role `backup` fixes all paths. On another host force
 `td-forge serve-backup DB RUN REPO` with trusted absolute arguments.
 Require the server-set SSH_ORIGINAL_COMMAND to be exactly `backup-store`
-to read the export's store ID or `backup` for the complete private pair.
-Neither request accepts arguments, reads client data, alters access
-or restores state. Every export requires the private `REPO/.backup`
+to read the export's store ID or `backup` for a negotiated transfer of
+the private pair. Neither request accepts arguments, alters access or
+restores state. Every export requires the private `REPO/.backup`
 directory locked exclusively and empty. Stage the export and only its
 verified inventory under that directory. Keep objects immutable and
 prevent collection for the entire copy. Restrict the key to a trusted
 vault account and supervise resource use.
 
-For `backup` write ASCII `td-forge backup 1` and LF, 32 lowercase
+For `backup` write ASCII `td-forge backup 2` and LF, 32 lowercase
 hex digits for the store ID and 64 for the export SHA-256. Follow with
-the export length and bytes, object count, then for each object its
-64 lowercase SHA-256 digits, byte length and bytes. Integers are
-big-endian u64. After cleaning up, write `done` and LF. Require EOF,
+the export length and bytes and the object count. Use big-endian u64
+for lengths and counts. Send up to 256 object names at a time, filling
+each batch except the last. Each name is 64 lowercase SHA-256 digits.
+Flush the names and read one binary byte per name in order. A zero
+selects reuse at the vault. For each one send the object's length and
+bytes in order before sending the next batch. Reject other flags. Only
+the server's verified stage supplies names. A vault cannot use a name
+or path of its choosing to read a file. Require request EOF after the
+last selection. After cleaning up, write `done` and LF. Require EOF,
 success status and independent [vault verification](../td-infra/BACKUP.md).
 
 ### Publication boundary

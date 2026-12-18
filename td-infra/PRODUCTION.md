@@ -38,8 +38,8 @@ The VM rate above includes a small cushion. Check the
 and [network rates](https://cloud.google.com/vpc/network-pricing)
 for the actual region and traffic destinations. The egress assumption
 uses North American pricing. Count clones, mirrors, builder traffic
-and every off-host backup. For example, a 3 GiB daily export uses
-93 GiB in 31 days. At 200 GiB total egress the estimate reaches
+and every off-host backup. Include fresh vaults, changed packs and
+daily metadata transfers. At 200 GiB total egress the estimate reaches
 $102.71. See the [full td measurements](SIZING.md) for how pack
 checkpoints affect fetches and daily exports. Measure export size
 before selecting frequency. Measure snapshot churn separately.

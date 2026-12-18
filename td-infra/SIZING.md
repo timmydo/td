@@ -1,11 +1,12 @@
 # Sizing a td forge
 
-**Budget for repeated full exports.** A fresh td backup used about
-101 MB over SSH. Just one [pack checkpoint](../td-forge/DESIGN.md#pack-storage)
-doubled that, even with no changes to source files after the first
-submission. Measure export size again as the repository grows. Reducing
-vault retention saves space at the destination but does not reduce
-the size of each transfer.
+**Separate disk use from network traffic.** A fresh td backup used
+about 101 MB over SSH. Just one [pack checkpoint](../td-forge/DESIGN.md#pack-storage)
+doubled the full copy size. Each new checkpoint still needs space in
+every subsequent copy. [Incremental SSH pulls](BACKUP.md#pull-from-a-forge-over-ssh)
+transfer each new pack once while the latest verified copy stays in
+the vault. Include export metadata, inventory and SSH framing on
+every pull. Budget for a full transfer when starting a fresh vault.
 
 ## Full history on a disposable forge
 
@@ -39,6 +40,7 @@ headers and retransmissions. Public HTTPS and cloud routing can differ.
 | 64 | 106,606,467 | 100,945,757 | 101,311,191 |
 | 65 | 210,340,330 | 201,806,983 | 202,099,919 |
 
+The backup outbound column measures full transfers to a fresh vault.
 The repo and vault columns sum logical file lengths. Add the separate
 td-db file (64 MiB here), public snapshots, staging, filesystem overhead
 and the rest of the installation. The first push stored a 1,353-byte pack and a
@@ -67,7 +69,7 @@ took a median 280 ms and 258 ms respectively, with the forge first
 each time. Push 65 took 3.44 s and 277 ms. These include SSH setup on
 a shared development host. Cloud latency will differ.
 
-## Project a month
+## Project a month of full transfers
 
 Count advances per pack series. The first-parent history contains
 2,148 commits over the 31 UTC days from November 17 through December
@@ -85,12 +87,17 @@ number of new full checkpoints so far. For one daily export, charge
 101,000,000 bytes for the initial pack and again for each checkpoint
 so far. Divide the month's sum by 2³⁰ for GiB.
 
-* Daily exports repeat the latest and older checkpoints 278 times
+* Daily exports to fresh vaults repeat the latest and older checkpoints 278 times
   in total. Including 31 copies of the initial pack gives **29.1 GiB**.
   The series ends with 33 checkpoints. Even with no further changes,
   the next 31 daily exports use
   **99.1 GiB**. With one advance per two commits the corresponding
   figures are 15.2 GiB and 49.6 GiB.
+* With one continuing vault, the initial pack and 33 checkpoints
+  transfer once each, about **3.2 GiB** in the first month. They
+  contribute zero further body bytes while unchanged. Include
+  increments and reports separately. The full-transfer figures still
+  approximate cumulative logical writes on the vault.
 * Twenty full clones a day add **58.3 GiB** per 31 days. Allow for
   full fetches after checkpoints, other branches, growing packs,
   reports, ordinary traffic and snapshot churn separately.
@@ -134,6 +141,8 @@ Use the distinct stock aliases instead of `submit` for the corresponding
 read and write commands, omitting the `/topic` suffix on stock fetches.
 Set `vault` to an empty private directory and `store` to the pinned
 store ID. Run the backup command below once before the first push.
+Use a fresh vault for each full transfer, or keep one vault and
+record the received and reused object bytes for incremental pulls.
 
 ```sh
 GIT_TRACE_PERFORMANCE=1 git -c protocol.version=0 clone -q --bare \

@@ -182,7 +182,7 @@ fn online_export_and_restore() {
         &["update-refs", "repo", "refs/heads/main", "-", "main.bundle"],
         true,
     );
-    let expected = invoke(&forge, &["show-ref", "repo"], true);
+    let mut expected = invoke(&forge, &["show-ref", "repo"], true);
     assert!(expected.contains("refs/heads/main"));
     let obj = fs::read_dir(dir.join("repo"))
         .unwrap()
@@ -281,9 +281,82 @@ fn online_export_and_restore() {
         backup = format!("{}/{}", offsite.display(), parsed["copy"].as_str().unwrap());
         invoke(command, &["backup", "verify", &db, &backup], true);
         assert!(pull(store, &["--every", "86400"], true).contains("\"current\""));
+        let prior = Path::new(&backup)
+            .join(leaf)
+            .join(source_pack.file_name().unwrap());
+        let size = fs::metadata(&prior).unwrap().len();
+        let next = pull(store, &[], true);
+        let next = td_json::parse(next.trim()).unwrap();
+        assert_eq!(next["object_bytes_received"].as_u64(), Some(0));
+        assert_eq!(next["object_bytes_reused"].as_u64(), Some(size));
+        assert_eq!(parsed["object_bytes_received"].as_u64(), Some(size));
+        assert_eq!(parsed["object_bytes_reused"].as_u64(), Some(0));
+        backup = format!("{}/{}", offsite.display(), next["copy"].as_str().unwrap());
+        let reused = Path::new(&backup)
+            .join(leaf)
+            .join(source_pack.file_name().unwrap());
+        assert_ne!(
+            fs::metadata(&prior).unwrap().ino(),
+            fs::metadata(&reused).unwrap().ino()
+        );
+        assert_eq!(fs::metadata(&reused).unwrap().nlink(), 1);
+        invoke("git", &["-C", "src", "switch", "-c", "topic"], true);
+        invoke(
+            "git",
+            &[
+                "-C",
+                "src",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "other",
+            ],
+            true,
+        );
+        invoke(
+            "git",
+            &[
+                "-C",
+                "src",
+                "bundle",
+                "create",
+                "../topic.bundle",
+                "refs/heads/topic",
+            ],
+            true,
+        );
+        invoke(
+            &forge,
+            &[
+                "update-refs",
+                "repo",
+                "refs/heads/topic",
+                "-",
+                "topic.bundle",
+            ],
+            true,
+        );
+        expected = invoke(&forge, &["show-ref", "repo"], true);
+        assert!(expected.contains("refs/heads/topic"));
+        // A damaged latest copy cannot authorize reuse or retention.
+        fs::write(&reused, "wrong").unwrap();
+        assert!(pull(store, &["--keep", "2"], false).is_empty());
+        assert_eq!(fs::read_dir(&offsite).unwrap().count(), 2);
+        fs::copy(&prior, &reused).unwrap();
+        let mixed = pull(store, &["--keep", "2"], true);
+        let mixed = td_json::parse(mixed.trim()).unwrap();
+        assert_eq!(mixed["pruned"].as_u64(), Some(1));
+        assert_eq!(mixed["object_bytes_reused"].as_u64(), Some(size));
+        assert!(mixed["object_bytes_received"].as_u64().unwrap() > 0);
+        backup = format!("{}/{}", offsite.display(), mixed["copy"].as_str().unwrap());
+        assert!(!prior.exists());
         fs::remove_file(&source_pack).unwrap();
         assert!(pull(store, &["--keep", "2"], false).is_empty());
-        assert_eq!(fs::read_dir(&offsite).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&offsite).unwrap().count(), 2);
     } else {
         fs::remove_file(&source_pack).unwrap();
     }

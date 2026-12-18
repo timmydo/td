@@ -180,12 +180,30 @@ impl CopyId {
         format_into(buf, format_args!("td-forge-{store}-{}-{digest}", self.ms)).map_err(|_| INVALID)
     }
 
-    fn emit(&self, store: &str, status: &str, pruned: usize, out: &mut impl Write) -> Result<()> {
+    fn emit(
+        &self,
+        store: &str,
+        status: &str,
+        pruned: usize,
+        transfer: Option<pull::Transfer>,
+        out: &mut impl Write,
+    ) -> Result<()> {
         let mut buf = [0; 160];
         let name = self.name(store, &mut buf)?;
+        let mut fields = [0; 128];
+        let traffic = match transfer {
+            Some(pull::Transfer { received, reused }) => format_into(
+                &mut fields,
+                format_args!(
+                    r#","object_bytes_received":{received},"object_bytes_reused":{reused}"#
+                ),
+            )
+            .map_err(|_| INVALID)?,
+            None => "",
+        };
         writeln!(
             out,
-            r#"{{"type":"backup","status":"{status}","copy":"{name}","pruned":{pruned}}}"#
+            r#"{{"type":"backup","status":"{status}","copy":"{name}","pruned":{pruned}{traffic}}}"#
         )
         .map_err(|_| "output failed")
     }
@@ -314,7 +332,12 @@ impl Vault<'_> {
         self.verify(copy.name(self.store, &mut [0; 160])?, &copy.digest)
     }
 
-    fn publish(&self, source: Source<'_>, ms: u64, previous: Option<Receipt>) -> Result<CopyId> {
+    fn publish(
+        &self,
+        source: Source<'_>,
+        ms: u64,
+        previous: Option<(CopyId, Receipt)>,
+    ) -> Result<(CopyId, Option<pull::Transfer>)> {
         let mut stage = [0; 4096];
         let stage = join(self.path, STAGE, &mut stage)?;
         fs::DirBuilder::new()
@@ -330,6 +353,7 @@ impl Vault<'_> {
                 format_into(&mut leaf, format_args!("objects-{}", self.store)).map_err(|_| BAD)?;
             let mut dest = [0; 4096];
             let dest = join(stage, leaf, &mut dest)?;
+            let mut transfer = None;
             let receipt = match source {
                 Source::Local { run, .. } => {
                     self.db
@@ -337,11 +361,21 @@ impl Vault<'_> {
                     self.db.metadata(input, self.store)?
                 }
                 Source::Remote(host) => {
-                    let digest = pull::run(host, self.store, input, dest)?;
+                    let mut path = [0; 4096];
+                    let mut prior = [0; 4096];
+                    let existing = if let Some((last, _)) = previous {
+                        let dir =
+                            join(self.path, last.name(self.store, &mut [0; 160])?, &mut path)?;
+                        Some(join(dir, leaf, &mut prior)?)
+                    } else {
+                        None
+                    };
+                    let (digest, stats) = pull::run(host, self.store, input, dest, existing)?;
+                    transfer = Some(stats);
                     self.verify(STAGE, &digest)?
                 }
             };
-            if previous.is_some_and(|p| {
+            if previous.is_some_and(|(_, p)| {
                 p.commit > receipt.commit || p.commit == receipt.commit && p != receipt
             }) {
                 return Err("store history changed, use a fresh vault");
@@ -373,15 +407,15 @@ impl Vault<'_> {
                 .map_err(|_| IO)?;
             td_fs::rename_entry(&self.dir, STAGE.as_ref(), &self.dir, name.as_ref())
                 .map_err(|_| PUBLICATION)?;
-            Ok(copy)
+            Ok((copy, transfer))
         })();
         if ready.is_err() {
             let _ = fs::remove_dir_all(stage);
         }
-        let copy = ready?;
+        let (copy, transfer) = ready?;
         self.dir.sync_all().map_err(|_| PUBLICATION)?;
         self.check(copy)?;
-        Ok(copy)
+        Ok((copy, transfer))
     }
 
     fn restore(&self, copy: &str, id: CopyId, new: &str, size: &str) -> Result<Receipt> {
@@ -532,7 +566,7 @@ pub(super) fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
                 dir: root(dir)?,
             };
             vault.check(id)?;
-            id.emit(store, "verified", 0, out)
+            id.emit(store, "verified", 0, None, out)
         }
         ["--apply", db, run, objects, path, options @ ..] if absolute(db) && absolute(path) => {
             let (every, keep) = policy(options)?;
@@ -558,26 +592,26 @@ pub(super) fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
                     .checked_sub(last.ms)
                     .ok_or("backup clock moved backwards")?;
                 if elapsed < every {
-                    return last.emit(store, "current", 0, out);
+                    return last.emit(store, "current", 0, None, out);
                 }
                 if elapsed == 0 {
                     return Err("backup already exists at this instant");
                 }
-                Some(receipt)
+                Some((last, receipt))
             } else {
                 None
             };
             if items.len() == MAX {
                 return Err("backup inventory full, archive older copies first");
             }
-            let copy = vault.publish(source, now, previous)?;
+            let (copy, transfer) = vault.publish(source, now, previous)?;
             let prune = items.len().saturating_add(1).saturating_sub(keep);
             for item in items.into_iter().take(prune) {
                 vault
                     .retire(item)
                     .map_err(|_| "copy verified but retention incomplete, inspect vault")?;
             }
-            copy.emit(store, "published", prune, out)
+            copy.emit(store, "published", prune, transfer, out)
         }
         _ => Err(BAD),
     }

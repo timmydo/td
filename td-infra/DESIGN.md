@@ -419,6 +419,13 @@ dedicated SSH identity and fixed store ID. Apply the same history,
 verification, publication and retention rules as for a local source.
 Require the expected ID, bounded fields, exact framing, successful
 SSH exit and complete digest and inventory checks before publication.
+Use [backup protocol 2](../td-forge/DESIGN.md#remote-logical-export).
+Always receive current metadata. During a pull compare each batch
+of object names with the latest verified copy under the vault lock.
+Request missing bodies and copy matching files into independent new
+inodes. Charge both sources to the size limit. The same SSH deadline
+covers both directions. Verification covers the resulting full copy
+before and after publication, independent of the previous copy.
 A missed deadline, extra file, stale commit or unsuccessful transfer
 cannot authorize pruning. Restore verifies a named copy, stages a new
 database and object directory as a pair and publishes them under a new

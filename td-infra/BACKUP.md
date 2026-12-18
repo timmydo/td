@@ -84,10 +84,25 @@ td-infra backup --apply DB ssh:forge-export STORE VAULT --every 86400 --keep 7
 
 Schedule the second command hourly on the vault machine. It applies
 the local interval and retention policy. A current verified copy skips
-the connection. A due run pulls a full export over a noninteractive
-SSH connection with a one-hour deadline. Allow up to 256 GiB of data
-and 1,048,576 object files per transfer. Budget space for a complete
-additional copy on each host and account for outbound traffic. Set
+the connection. A due run uses one noninteractive SSH connection
+with a one-hour deadline. Use matching forge and vault releases with
+[backup protocol 2](../td-forge/DESIGN.md#remote-logical-export).
+The vault must be able to send requests on SSH stdin. Leave
+`StdinNull` off. An incompatible endpoint fails the backup.
+
+The first pull transfers the full export. Later pulls still transfer
+all metadata and object names. The vault tells the pinned server which
+of those names are present in its latest verified copy and requests
+only missing bodies. A damaged latest copy stops the job. Each
+published copy has its own files and restores independently after
+retention. Server staging and verification still read all objects.
+Budget for up to 256 GiB of metadata and objects including reuse,
+1,048,576 object files and a complete additional copy on each host.
+
+SSH publication receipts report `object_bytes_received` over SSH
+and `object_bytes_reused` from the vault. These count object bodies
+only. Include metadata, inventory and transport overhead in the
+traffic budget. A new checkpoint pack transfers once in full. Set
 storage quotas and supervise the job including its children. Alert on
 nonzero exit and on stale or absent receipts. A source controlled by
 an attacker could supply consistent but unwanted state. Retain a

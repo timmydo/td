@@ -1,7 +1,7 @@
 //! One online logical backup for a separately enrolled SSH key.
 use super::{field, invalid, Command, Path, Stdio};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use td_alloc::format_into;
 
 fn hex(value: &str, len: usize) -> io::Result<&str> {
@@ -96,26 +96,90 @@ pub(crate) fn serve(db: &str, run: &str, repo: &str) -> io::Result<()> {
     )?
     .parse::<u64>()
     .map_err(|_| invalid())?;
-    out.write_all(b"td-forge backup 1\n")?;
+    out.write_all(b"td-forge backup 2\n")?;
     out.write_all(store.as_bytes())?;
     out.write_all(digest.as_bytes())?;
     send(input, &mut out)?;
     out.write_all(&count.to_be_bytes())?;
-    let mut left = count;
-    for entry in fs::read_dir(objects)? {
-        left = left.checked_sub(1).ok_or_else(invalid)?;
-        let name = entry?.file_name();
-        let key = hex(name.to_str().ok_or_else(invalid)?, 64)?;
-        out.write_all(key.as_bytes())?;
-        let mut buf = [0; 4096];
-        let member =
-            format_into(&mut buf, format_args!("{objects}/{key}")).map_err(|_| invalid())?;
-        send(member, &mut out)?;
-    }
-    if left != 0 {
-        return Err(invalid());
-    }
+    transfer(objects, count, &mut io::stdin().lock(), &mut out)?;
     stage.cleanup()?;
     out.write_all(b"done\n")?;
     out.flush()
+}
+
+const BATCH: usize = 256;
+
+fn transfer(
+    objects: &str,
+    mut left: u64,
+    requests: &mut impl Read,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let mut entries = fs::read_dir(objects)?;
+    let mut keys = [[0u8; 64]; BATCH];
+    let mut flags = [0; BATCH];
+    let mut buf = [0; 4096];
+    while left > 0 {
+        let n = left.min(BATCH as u64) as usize;
+        let keys = keys.get_mut(..n).ok_or_else(invalid)?;
+        let flags = flags.get_mut(..n).ok_or_else(invalid)?;
+        for key in keys.iter_mut() {
+            let name = entries.next().ok_or_else(invalid)??.file_name();
+            key.copy_from_slice(hex(name.to_str().ok_or_else(invalid)?, 64)?.as_bytes());
+        }
+        out.write_all(keys.as_flattened())?;
+        out.flush()?;
+        requests.read_exact(flags)?;
+        // Only pick from this verified export. The peer never sends a path.
+        for (key, &flag) in keys.iter().zip(flags.iter()) {
+            match flag {
+                0 => continue,
+                1 => {}
+                _ => return Err(invalid()),
+            }
+            let key = std::str::from_utf8(key).map_err(|_| invalid())?;
+            let member =
+                format_into(&mut buf, format_args!("{objects}/{key}")).map_err(|_| invalid())?;
+            send(member, out)?;
+        }
+        left -= n as u64;
+    }
+    out.flush()?;
+    if entries.next().is_some() || requests.read(&mut [0])? != 0 {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+
+    #[test]
+    fn require_exact_selection_and_send_only_requested_members() -> io::Result<()> {
+        let objects = td_fs::TempDir::new("backup-requests")?;
+        let dir = objects.to_str().unwrap();
+        let count = BATCH + 1;
+        for i in 0..count {
+            fs::write(objects.join(format!("{i:064x}")), b"new")?;
+        }
+        let mut requests = vec![0u8; count];
+        requests[0] = 1;
+        requests[BATCH] = 1;
+        let mut out = Vec::new();
+        transfer(dir, count as u64, &mut requests.as_slice(), &mut out)?;
+        assert_eq!(out.len(), count * 64 + 22);
+        assert_eq!(&out[BATCH * 64..BATCH * 64 + 11], b"\0\0\0\0\0\0\0\x03new");
+        assert!(out.ends_with(b"\0\0\0\0\0\0\0\x03new"));
+        for n in [0, 1, BATCH - 1, BATCH] {
+            assert!(transfer(dir, count as u64, &mut &requests[..n], &mut io::sink()).is_err());
+        }
+        requests[BATCH] = 2;
+        assert!(transfer(dir, count as u64, &mut requests.as_slice(), &mut io::sink()).is_err());
+        requests[BATCH] = 0;
+        requests.push(0);
+        assert!(transfer(dir, count as u64, &mut requests.as_slice(), &mut io::sink()).is_err());
+        Ok(())
+    }
 }

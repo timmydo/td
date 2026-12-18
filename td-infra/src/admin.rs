@@ -14,7 +14,6 @@ td-infra admin [--apply] HOST reboot";
 const MAX_REPLY: usize = 3 * 65536;
 const DEADLINE: Duration = Duration::from_secs(45);
 const SSH: &[&str] = &[
-    "-n",
     "-T",
     "-a",
     "-x",
@@ -40,7 +39,14 @@ pub(super) fn valid_host(host: &str) -> bool {
 }
 
 pub(super) fn ssh(host: &str, user: Option<&'static str>, words: &[&str]) -> Command {
+    ssh_command(host, user, words, false)
+}
+
+fn ssh_command(host: &str, user: Option<&'static str>, words: &[&str], input: bool) -> Command {
     let mut command = Command::new("ssh");
+    if !input {
+        command.arg("-n");
+    }
     command.args(SSH);
     if let Some(user) = user {
         command.args(["-l", user]);
@@ -181,7 +187,7 @@ fn remaining(start: Instant, limit: Duration) -> io::Result<Duration> {
         .ok_or(io::ErrorKind::TimedOut.into())
 }
 
-struct ReplyStream {
+pub(super) struct ReplyStream {
     socket: UnixStream,
     start: Instant,
     limit: Duration,
@@ -195,6 +201,18 @@ impl Read for ReplyStream {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(io::ErrorKind::TimedOut.into()),
             other => other,
         }
+    }
+}
+
+impl Write for ReplyStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.socket
+            .set_write_timeout(Some(remaining(self.start, self.limit)?))?;
+        self.socket.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
     }
 }
 
@@ -245,11 +263,36 @@ pub(super) fn exchange_with_input(
     })
 }
 
-pub(super) fn streamed<T>(
+pub(super) fn duplex<T>(
+    host: &str,
+    words: &[&str],
+    limit: Duration,
+    receive: impl FnOnce(&mut dyn Read, ReplyStream) -> io::Result<T>,
+) -> io::Result<(ExitStatus, T)> {
+    let (input, socket) = UnixStream::pair()?;
+    streamed(
+        ssh_command(host, None, words, true),
+        Stdio::from(OwnedFd::from(input)),
+        limit,
+        |reader| {
+            let start = reader.start;
+            receive(
+                reader,
+                ReplyStream {
+                    socket,
+                    start,
+                    limit,
+                },
+            )
+        },
+    )
+}
+
+fn streamed<T>(
     mut cmd: Command,
     input: Stdio,
     limit: Duration,
-    receive: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+    receive: impl FnOnce(&mut ReplyStream) -> io::Result<T>,
 ) -> io::Result<(ExitStatus, T)> {
     let (reader, writer) = UnixStream::pair()?;
     let mut child = cmd
