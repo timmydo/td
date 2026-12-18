@@ -1,0 +1,100 @@
+# Desktop computer use
+
+This is the acceptance checklist for Super+A. [DESIGN.md](DESIGN.md)
+defines runtime behavior. Keep IDs stable. Give new work a new ID and
+record regressions separately. Check a box only after its stated test
+passes. Keep a concrete failure or blocker next to any pending test.
+
+The implementation column identifies the change. If Git rewrites a
+commit during landing, follow its subject. Record automated results
+separately from merge status and device tests. A dash means no result
+recorded here. Hardware cases require a run on a build containing the
+change. Record the machine, build, date and result without retaining
+private screen content, voice clips or message text.
+
+## Delivered capabilities
+
+| ID | Capability | Implementation | Automated | In main | Device |
+| --- | --- | --- | --- | --- | --- |
+| CU-01 | Open Super+A for typed or spoken prompts | ef179a37e | — | Yes | — |
+| CU-02 | Request a screenshot or desktop action through a tool | baf84c95d | — | Yes | — |
+| CU-03 | Use the viewer microphone and captions over SSH | 4a55fe0c3, ef179a37e | — | Yes | — |
+| CU-04 | Launch apps and arrange a workspace | 8046beea4 | — | Yes | — |
+| CU-05 | Edit desktop instructions | 2a2af5a7c | — | Yes | — |
+| CU-06 | Reopen a desktop conversation in td-agent | 0317495b9 | — | Yes | — |
+| CU-07 | Switch speech input mode and see microphone levels | be203eb0b | — | Yes | — |
+| CU-08 | Toggle hands-free turns and interrupt speech | 46f0eb3e2 | — | Yes | CU-22 pending |
+| CU-09 | Read, watch and type in a terminal | eda4a60cd | — | Yes | — |
+| CU-10 | Search and navigate Mail and News | f3243effc, c607139c0 | — | Yes | — |
+| CU-11 | Read user skills and local td source | 0fa11f9ea, 3032ffb81 | — | Yes | — |
+| CU-12 | Supervise the broker and isolate desktop file tools | c1380ae6c | — | Yes | — |
+| CU-13 | Persist goals and watch visible windows | 86b09f888, 652f523dc | — | Yes | CU-23 pending |
+| CU-14 | Restore named multi-workspace profiles | 9edc48031 | — | Yes | — |
+| CU-15 | Manage tasks from the window, Super+A and CLI | dab3db650 | — | Yes | — |
+| CU-16 | List and resume conversations in Super+A | fbbf0a294 | Passed | Pending | CU-19 pending |
+| CU-17 | Run tool rounds with one broker wake | 722115c1d | Passed | Pending | CU-19 pending |
+| CU-18 | Compare selected native windows and use Firefox Find | b9e48015b | Passed | Pending | CU-19 pending |
+
+CU-16 through CU-18 passed `td-builder ready` together. Their clean
+rebase onto 8b136a7fe passed record validation. The remote history
+commands require desktop protocol 8 on the destination.
+
+## CU-19 · T14s desktop acceptance
+
+**Pending deployment.** On 2026-12-18 the T14s booted deployment matched
+job 43 at a9d08494f, before CU-16 through CU-18. Check the running
+deployment against `td-admin status` and the job revision before testing.
+Use a matching viewer for the remote cases. Use a free workspace and
+non-sensitive examples. Restore the previous workspace when finished.
+
+- [ ] Type “Remember the word cedar for this conversation. Reply OK.”
+  in Super+A. See OK on the card and the exchange in td-agent.
+- [ ] Close the card, use `/history` and `/resume ID` and ask for the
+  word. See cedar in the same conversation. Neither command adds a model
+  exchange.
+- [ ] Ask “Open Firefox on the left with Mail above News on the right.”
+  Check all three positions and verify a second request reuses the
+  same windows.
+- [ ] Show distinct text in Mail, News and td-term. Ask for one visible
+  item from each without screenshots. Verify the three correct sources
+  and a `read_windows` call in activity. Check Firefox Find on a known
+  page separately using a requested browser crop.
+- [ ] From the viewer microphone send two spoken turns about the same
+  subject. Verify two visible answers and one destination conversation.
+  Check the second answer uses a detail from the first turn.
+
+## CU-20 · Desktop execution policy
+
+- [ ] Have td-agent decide whether the next step continues or completes
+  the task. Test the last round and terminal summary.
+- [ ] Stop a repeated action against an unchanged target in td-agent.
+  Allow a changed target and a retry after skipped delivery.
+- [ ] Retain independent seat checks for live surfaces, input, deadlines
+  and hard limits on both local and viewer paths.
+- [ ] Run the policy tests without starting a compositor.
+
+## CU-21 · Structured Firefox access
+
+- [ ] List tab identities, titles and URLs in two browser windows.
+- [ ] Read visible text on a known page without a screenshot.
+- [ ] Select by identity when two tabs have identical titles.
+- [ ] Navigate to a URL and verify the resulting page and active tab.
+
+## CU-22 · Hands-free voice acceptance
+
+- [ ] Complete five spoken turns without keyboard input.
+- [ ] Interrupt a spoken answer. Hear playback stop and see the new turn.
+- [ ] Recover from silence or unintelligible audio without pressing Enter.
+- [ ] Repeat all three cases with the microphone and playback on the viewer.
+- [ ] Misconfigure speech in a test profile. Verify the card identifies
+  the failing operation and tells the user which setting to check.
+
+## CU-23 · Persistent task recovery acceptance
+
+- [ ] Start a goal monitoring a terminal build with a known result.
+- [ ] Disconnect the viewer. Verify the goal remains active over SSH.
+- [ ] Restart the broker. Verify the same task ID and fresh observation.
+- [ ] Reboot during a pending goal. Verify it checks current state after
+  the seat becomes available and does not blindly repeat a command.
+- [ ] Complete the goal. Verify exactly one completion notice, acknowledge
+  it and check that it stays read after reconnecting.
