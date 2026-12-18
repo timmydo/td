@@ -17,6 +17,7 @@ const REVIEW: &str = "/var/lib/td/forge-review";
 const LISTEN: &str = "/var/lib/td/forge-listen";
 const SNAPSHOT: &str = "/var/lib/td/forge-snapshots/main";
 const PUBLIC_RUN: &str = "/run/td-public";
+const PASSKEYS: &str = "/var/home/td-git/review-passkeys";
 const REVIEW_RUN: &str = "/run/td-review-web";
 
 const PUBLIC_INGRESS: &str = "/run/td-public-ingress";
@@ -194,7 +195,7 @@ fn command(role: &str, origin: &Origin<'_>, shared: bool) -> io::Result<Command>
         }
         "review-scgi" => {
             cmd = forge(role);
-            cmd.args([origin.host, "operator", REVIEW_RUN]);
+            cmd.args([origin.host, "operator", REVIEW_RUN, "--passkeys", PASSKEYS]);
         }
         _ => return Err(invalid()),
     }
@@ -429,7 +430,15 @@ mod tests {
         assert_eq!(args("public-scgi"), ["public-scgi", SNAPSHOT, PUBLIC_RUN]);
         assert_eq!(
             args("review-scgi"),
-            ["review-scgi", REPO, "forge.test", "operator", REVIEW_RUN]
+            [
+                "review-scgi",
+                REPO,
+                "forge.test",
+                "operator",
+                REVIEW_RUN,
+                "--passkeys",
+                PASSKEYS
+            ]
         );
         assert_eq!(
             args("public-https"),

@@ -68,6 +68,7 @@ dependencies = [
  "td-db-client",
  "td-db-server",
  "td-db-types",
+ "td-encoding",
  "td-fs",
  "td-git",
  "td-inflate",

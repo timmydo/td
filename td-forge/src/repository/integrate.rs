@@ -138,19 +138,31 @@ pub(crate) fn run(
         return builders::run(command, path, args, out);
     }
     if command == "review-scgi" {
-        let (Some(host), Some(actor), Some(run), None) =
-            (args.next(), args.next(), args.next(), args.next())
-        else {
+        let (Some(host), Some(actor), Some(run)) = (args.next(), args.next(), args.next()) else {
             return Err(Failure::Usage);
         };
-        return review::listen(path, arg(&host)?, arg(&actor)?, Path::new(&run));
+        let keys = match (args.next(), args.next(), args.next()) {
+            (None, None, None) => None,
+            (Some(flag), Some(dir), None) if flag == "--passkeys" => Some(dir),
+            _ => return Err(Failure::Usage),
+        };
+        return review::listen(
+            path,
+            arg(&host)?,
+            arg(&actor)?,
+            Path::new(&run),
+            keys.as_deref().map(Path::new),
+        );
     }
-    if matches!(command, "pair-review" | "revoke-review") {
+    if matches!(
+        command,
+        "pair-review" | "revoke-review" | "register-passkey" | "revoke-passkeys"
+    ) {
         let code = args.next();
-        if code.is_some() != (command == "pair-review") || args.next().is_some() {
+        if args.next().is_some() {
             return Err(Failure::Usage);
         }
-        return review::control(path, code.as_deref().map(arg).transpose()?, out);
+        return review::control(path, command, code.as_deref().map(arg).transpose()?, out);
     }
     if matches!(command, "advisor" | "set-advisor" | "serve-advisor") {
         return review::advisory::run(admission, command, path, args, out);

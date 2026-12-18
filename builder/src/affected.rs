@@ -6985,6 +6985,7 @@ const FORGE_EDGES: &[(&str, &[&str])] = &[
             "td-db-client",
             "td-db-server",
             "td-db-types",
+            "td-encoding",
             "td-fs",
             "td-git",
             "td-https", // The conservative scan sees /var/home/td-https/account.

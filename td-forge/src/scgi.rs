@@ -74,7 +74,7 @@ impl Runtime {
         Ok(runtime)
     }
 
-    fn path<'a>(&self, buf: &'a mut [u8; 128], name: &str) -> io::Result<&'a Path> {
+    pub(crate) fn path<'a>(&self, buf: &'a mut [u8; 128], name: &str) -> io::Result<&'a Path> {
         Ok(Path::new(
             format_into(
                 buf,
@@ -82,6 +82,10 @@ impl Runtime {
             )
             .map_err(|_| invalid())?,
         ))
+    }
+
+    pub(crate) fn dir(&self) -> &File {
+        &self.guard
     }
 
     fn operator(&self, create: bool) -> io::Result<Self> {

@@ -263,8 +263,11 @@ boundary. Boot with fresh UEFI variables. Verify the same host key,
 operator access, main, outstanding attempts, grants and each remote
 tip against the saved records. Check any public tip and both enabled
 certificates before restoring the corresponding port forwarding.
-Re-pair review browsers after a reboot. Audit keys changed since the snapshot
-before reopening access. If any destination is ahead or divergent,
+If review is enabled, run `ssh operator revoke-passkeys` **before**
+reopening review access. A whole-disk restore keeps the database epoch
+and can reinstate passkeys revoked after the snapshot. Audit SSH keys
+changed since the snapshot. Pair browsers or enroll trusted passkeys
+again after recovery. If any destination is ahead or divergent,
 keep it isolated and reconcile with a newer consistent backup. Never
 force it back to the snapshot. Restore egress, verify mirror readback,
 then re-enable clients and restore the intended capacities.
@@ -1195,6 +1198,47 @@ device and pending request. On other Linux hosts run
 `td-forge revoke-review /run/td-review` as the trusted handler user.
 Only the SSH operator changes builder priority and capacity in this
 deployment.
+
+#### Sign in with a passkey
+
+The td appliance offers passkeys alongside SSH pairing. On other hosts
+enable them by appending `--passkeys /srv/forge/review-passkeys` to
+`review-scgi` above. Choose an exclusive private directory under a
+trusted existing parent separate from the repository and runtime directories.
+Start the database first. Leave the option off to keep SSH pairing alone.
+
+1. Visit the private HTTPS address yourself. On the sign-in page,
+   select **Set up a passkey** and then **Create passkey**. Use a
+   trusted browser with JavaScript and a discoverable ES256 passkey
+   that requires local verification. Keep your SSH key for recovery.
+2. Check the hostname again. Within five minutes of starting setup,
+   run `ssh operator register-passkey CODE` using the 32 hex digits
+   shown on your browser. Never register a code sent by anyone else.
+   On other hosts run `td-forge register-passkey /run/td-review CODE`
+   as the handler user.
+3. Choose **Use a passkey**, then **Sign in with passkey**. Verify
+   on your device to open a 24-hour review session. Repeat this last
+   step for future sign-ins. A passkey can approve and land changes
+   as the configured integrator. Trust any service that syncs the key.
+
+Enroll up to eight keys. Keep the SSH pairing option for older browsers,
+unsupported authenticators and responses exceeding the form size limit.
+Signing out, restarting the handler and running `revoke-review` leave
+registered passkeys available for another sign-in.
+
+If a device or synced account is lost, run `ssh operator revoke-passkeys`
+immediately. On other hosts run `td-forge revoke-passkeys /run/td-review`.
+This removes **all** registered passkeys, browser sessions and pending
+requests. Delete stale keys from your authenticators and repeat setup
+for each trusted key. A lost response or sync error can leave a change
+visible. If enrollment is uncertain or revocation fails, keep the
+gateway offline until a reset succeeds and enroll again.
+
+Credentials live outside the logical backup. Stop the handler before
+a database restore. Keep the review gateway offline, start the handler
+on the recovered database and run the same reset before reopening.
+Do this also when changing the hostname or integrator. Never copy an
+older credential file back into service.
 
 #### Existing authenticated CGI gateway
 

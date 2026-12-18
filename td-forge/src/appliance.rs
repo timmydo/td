@@ -182,10 +182,12 @@ fn operator(request: &str) -> io::Result<()> {
     let op = words.next().ok_or_else(invalid)?;
     match op {
         "keys" if words.next().is_none() => keys(),
-        "pair-review" | "revoke-review" => Err(Command::new(BIN)
-            .args([op, "/run/td-review-web"])
-            .args(words)
-            .exec()),
+        "pair-review" | "revoke-review" | "register-passkey" | "revoke-passkeys" => {
+            Err(Command::new(BIN)
+                .args([op, "/run/td-review-web"])
+                .args(words)
+                .exec())
+        }
         "import" if words.next().is_none() => import(),
         "https-status" | "enable-https" => web::activation(op, words),
         "init-public" | "public-status" | "publish-public" => web::operator(op, words),

@@ -1,10 +1,13 @@
-//! Pair a browser with the fixed integrator via a separate owner-only socket.
+//! Authenticate one fixed integrator. SSH alone approves pairings and new passkeys.
 use super::*;
+mod credentials;
+mod webauthn;
 use crate::scgi::{self, Runtime, REVIEW_COOKIE as COOKIE};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use webauthn::{Passkeys, Response};
 
 const PENDING: Duration = Duration::from_secs(300);
 const LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
@@ -19,6 +22,7 @@ struct Link {
 }
 
 struct Sessions {
+    passkeys: Option<Passkeys>,
     pending: [Option<Link>; 64],
     active: [Option<Link>; 16],
 }
@@ -55,6 +59,7 @@ fn free(entries: &mut [Option<Link>], now: Instant) -> io::Result<&mut Option<Li
 impl Sessions {
     fn new() -> Self {
         Self {
+            passkeys: None,
             pending: [None; 64],
             active: [None; 16],
         }
@@ -101,7 +106,12 @@ impl Sessions {
         }) else {
             return Ok(None);
         };
-        let active = free(&mut self.active, now)?;
+        let key = Self::activate(&mut self.active, now)?;
+        *slot = None;
+        Ok(Some(key))
+    }
+    fn activate(active: &mut [Option<Link>], now: Instant) -> io::Result<Id> {
+        let active = free(active, now)?;
         let key = random()?;
         *active = Some(Link {
             hash: Sha256::digest(&key),
@@ -109,8 +119,7 @@ impl Sessions {
             code: 0,
             approved: true,
         });
-        *slot = None;
-        Ok(Some(Id::Sha256(key)))
+        Ok(Id::Sha256(key))
     }
     fn authorized(&self, hash: Option<Digest32>, now: Instant) -> bool {
         self.active
@@ -119,6 +128,9 @@ impl Sessions {
             .any(|l| hash.is_some_and(|h| td_primitives::ct::eq(&l.hash, &h)) && now < l.expires)
     }
     fn remove(&mut self, hash: Option<Digest32>) {
+        if let Some(keys) = &mut self.passkeys {
+            keys.remove(hash);
+        }
         for slot in self.pending.iter_mut().chain(&mut self.active) {
             if slot.is_some_and(|l| hash.is_some_and(|h| td_primitives::ct::eq(&l.hash, &h))) {
                 *slot = None;
@@ -135,44 +147,76 @@ fn code(s: &str) -> Option<u64> {
 
 pub(in super::super) fn control(
     run: &Path,
+    command: &str,
     request: Option<&str>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
-    if request.is_some_and(|s| code(s).is_none()) {
-        return Err(Failure::Usage);
-    }
+    let mut buffer = [0; 64];
+    let (wire, done) = match (command, request) {
+        ("pair-review", Some(s)) if code(s).is_some() => {
+            (s, "Approved browser pairing. Continue in the same browser.")
+        }
+        ("revoke-review", None) => (
+            "revoke",
+            "Revoked all browser sessions and pending requests.",
+        ),
+        ("register-passkey", Some(s)) if enrollment(s).is_some() => (
+            format_into(&mut buffer, format_args!("register {s}")).map_err(|_| invalid())?,
+            "Registered passkey. Sign in with the passkey to open reviews.",
+        ),
+        ("revoke-passkeys", None) => (
+            "reset",
+            "Revoked all passkeys, browser sessions and pending requests.",
+        ),
+        _ => return Err(Failure::Usage),
+    };
     let mut stream = Runtime::connect(run)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.write_all(request.unwrap_or("revoke").as_bytes())?;
+    stream.write_all(wire.as_bytes())?;
     stream.shutdown(Shutdown::Write)?;
     let mut reply = [0; 1];
     stream.read_exact(&mut reply)?;
     if reply != *b"+" {
         return Err(invalid().into());
     }
-    writeln!(
-        out,
-        "{}",
-        if request.is_some() {
-            "Approved browser pairing. Continue in the same browser."
-        } else {
-            "Revoked all browser sessions and pending pairings."
-        }
-    )?;
+    writeln!(out, "{done}")?;
     Ok(out.flush()?)
+}
+
+fn enrollment(s: &str) -> Option<u128> {
+    (s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| u128::from_str_radix(s, 16).ok())
+        .flatten()
 }
 
 fn authorize(mut stream: UnixStream, sessions: &Mutex<Sessions>) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    let mut bytes = [0; 17];
+    let mut bytes = [0; 64];
     let n = io::copy(&mut stream, &mut &mut bytes[..])? as usize;
     let request =
         std::str::from_utf8(bytes.get(..n).ok_or_else(invalid)?).map_err(|_| invalid())?;
     let ok = {
         let mut table = sessions.lock().map_err(|_| invalid())?;
-        if request == "revoke" {
-            *table = Sessions::new();
+        if request == "reset" && table.passkeys.is_none() {
+            return Err(invalid());
+        }
+        if matches!(request, "revoke" | "reset") {
+            table.pending.fill(None);
+            table.active.fill(None);
+            if let Some(keys) = &mut table.passkeys {
+                keys.revoke();
+                if request == "reset" {
+                    keys.store.reset()?;
+                }
+            }
             true
+        } else if let Some(code) = request.strip_prefix("register ").and_then(enrollment) {
+            table
+                .passkeys
+                .as_mut()
+                .ok_or_else(invalid)?
+                .approve(code, Instant::now())
+                .is_ok()
         } else {
             table.approve(code(request).ok_or_else(invalid)?, Instant::now())
         }
@@ -181,14 +225,24 @@ fn authorize(mut stream: UnixStream, sessions: &Mutex<Sessions>) -> io::Result<(
 }
 
 fn reply(
-    mut out: impl Write,
+    out: impl Write,
     status: &str,
     body: &str,
     set: Option<(Option<Id>, Duration)>,
 ) -> Result<(), Failure> {
-    let mut buf = [0; 4096];
-    let html=format_into(&mut buf,format_args!(r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pair browser · td-forge</title><style>body{{font:1rem/1.55 system-ui;max-width:32rem;margin:10vh auto;padding:1.5rem;color:#192e38}}small{{color:#056052;font-weight:650}}code{{display:block;background:#eff5f5;padding:1rem;overflow-wrap:anywhere}}button{{padding:.85rem 1rem;font:inherit;font-weight:600;background:#056052;color:white;border:none;border-radius:.4rem;cursor:pointer}}</style><small>td-forge / Private review</small>{body}</html>"#)).map_err(|_|invalid())?;
-    headers(&mut out, status)?;
+    screen(out, status, body, set, None)
+}
+
+fn screen(
+    mut out: impl Write,
+    status: &str,
+    body: &str,
+    set: Option<(Option<Id>, Duration)>,
+    script: Option<&str>,
+) -> Result<(), Failure> {
+    let mut buf = [0; 8192];
+    let html=format_into(&mut buf,format_args!(r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · td-forge</title><style>body{{font:1rem/1.55 system-ui;max-width:32rem;margin:10vh auto;padding:1.5rem;color:#192e38}}small{{color:#056052;font-weight:650}}code{{display:block;background:#eff5f5;padding:1rem;overflow-wrap:anywhere}}button{{padding:.85rem 1rem;font:inherit;font-weight:600;background:#056052;color:white;border:none;border-radius:.4rem;cursor:pointer}}</style><small>td-forge / Private review</small>{body}</html>"#)).map_err(|_|invalid())?;
+    page_headers(&mut out, status, script)?;
     if let Some((id, age)) = set {
         write!(out, "Set-Cookie: {COOKIE}=")?;
         if let Some(id) = id {
@@ -205,6 +259,81 @@ fn reply(
 
 const START: &str = r#"<h1>Pair this browser</h1><p>Pair only a trusted browser. Operator SSH approval lets you review, approve and land changes here for 24 hours.</p><form method="post" action="/"><button name="pair" value="start">Get pairing code</button></form>"#;
 const CLAIM: &str = r#"<form method="post" action="/"><button name="pair" value="claim">Continue to reviews</button></form>"#;
+
+const LOGIN: &str = r#"<h1>Sign in to review</h1><p>Use a trusted browser. Access to review, approve and land changes expires in 24 hours.</p><form method="post" action="/"><button name="passkey" value="signin">Use a passkey</button><h2>Operator SSH</h2><p>Pair this browser once or set up a passkey for future sign-ins.</p><button name="pair" value="start">Get pairing code</button> <button name="passkey" value="register">Set up a passkey</button></form>"#;
+const SCRIPT: &str = include_str!("sessions/passkey.js");
+
+fn passkey(
+    out: impl Write,
+    host: &str,
+    form: &str,
+    hash: Option<Digest32>,
+    sessions: &Mutex<Sessions>,
+) -> Result<(), Failure> {
+    let result = {
+        let mut table = sessions.lock().map_err(|_| invalid())?;
+        let Sessions {
+            active, passkeys, ..
+        } = &mut *table;
+        let result = passkeys
+            .as_mut()
+            .ok_or_else(invalid)
+            .and_then(|keys| keys.submit(host, form, hash, Instant::now(), active));
+        if matches!(result, Ok(Response::Prompt(_, _))) {
+            table.remove(hash);
+        }
+        result
+    };
+    let mut html = [0; 4096];
+    match result {
+        Ok(Response::Prompt(challenge, key)) => {
+            let (title, detail) = if challenge.handle.is_some() {
+                ("Create passkey","After creating a passkey, approve it with your operator SSH key. This will allow future sign-ins without SSH.")
+            } else {
+                (
+                    "Sign in with passkey",
+                    "Verify your identity on your device. Access expires in 24 hours.",
+                )
+            };
+            let mut nonce = [0; 44];
+            let nonce = webauthn::base64(&challenge.nonce, &mut nonce).ok_or_else(invalid)?;
+            let mut handle = [0; 44];
+            let handle = match challenge.handle {
+                Some(id) => webauthn::base64(&id, &mut handle).ok_or_else(invalid)?,
+                None => "",
+            };
+            let body=format_into(&mut html,format_args!(r#"<h1>{title}</h1><p>{detail}</p><form id="passkey" method="post" action="/" data-challenge="{nonce}" data-handle="{handle}"><input type="hidden" name="passkey"><button type="button">{title}</button></form><p id="status" role="status"></p><noscript>Passkeys require JavaScript.</noscript><a href="/">Back to sign-in</a><script>{SCRIPT}</script>"#)).map_err(|_|invalid())?;
+            screen(
+                out,
+                "200 OK",
+                body,
+                Some((Some(key), PENDING)),
+                Some(SCRIPT),
+            )
+        }
+        Ok(Response::Approval(code)) => {
+            let body=format_into(&mut html,format_args!(r#"<h1>Approve this passkey</h1><p>Check the address is <strong>https://{host}/</strong>. Within five minutes of starting setup, register this passkey from your own SSH client. Never approve a code from someone else.</p><code>ssh operator register-passkey {code:032x}</code><p>After approval sign in to verify the passkey.</p><form method="post" action="/"><button name="passkey" value="signin">Use a passkey</button><button name="pair" value="logout">Cancel</button></form>"#)).map_err(|_|invalid())?;
+            reply(out, "200 OK", body, None)
+        }
+        Ok(Response::SignedIn(key)) => reply(
+            out,
+            "200 OK",
+            r#"<h1>Signed in</h1><p>Access expires in 24 hours. Sign out when you finish.</p><a href="/">Open review queue</a>"#,
+            Some((Some(key), LIFETIME)),
+        ),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => respond(
+            out,
+            "503 Service Unavailable",
+            b"Session limit reached. Try again later.",
+        ),
+        Err(_) => reply(
+            out,
+            "403 Forbidden",
+            r#"<h1>Passkey unavailable</h1><p>Verify your enrollment or use SSH pairing.</p><a href="/">Back to sign-in</a>"#,
+            None,
+        ),
+    }
+}
 
 #[derive(Default)]
 struct Request<'a> {
@@ -321,10 +450,22 @@ fn request(
     let hash = cookie(r.cookies);
     let lock = || sessions.lock().map_err(|_| invalid());
     let expired = Some((None, Duration::ZERO));
+    let start = if lock()?.passkeys.is_some() {
+        LOGIN
+    } else {
+        START
+    };
     match form {
+        Some(form) if form.starts_with("passkey=") => passkey(
+            stream,
+            host,
+            form.strip_prefix("passkey=").ok_or_else(invalid)?,
+            hash,
+            sessions,
+        ),
         Some("pair=logout") => {
             lock()?.remove(hash);
-            reply(stream, "200 OK", START, expired)
+            reply(stream, "200 OK", start, expired)
         }
         Some("pair=start") => {
             let result = {
@@ -366,7 +507,7 @@ fn request(
         }
         _ => {
             if !lock()?.authorized(hash, Instant::now()) {
-                return reply(stream, "401 Unauthorized", START, None);
+                return reply(stream, "401 Unauthorized", start, None);
             }
             let admission = td_alloc::Alloc::UNLIMITED;
             dispatch(&admission, path, actor, Some(r.query), form, true, stream)
@@ -379,14 +520,21 @@ pub(in super::super) fn listen(
     host: &str,
     actor: &str,
     run: &Path,
+    keys: Option<&Path>,
 ) -> Result<(), Failure> {
     if !valid_host(host) || !valid_actor(actor) {
         return Err(Failure::Usage);
     }
     let runtime = Runtime::lock(path, run)?;
+    let mut table = Sessions::new();
+    if let Some(dir) = keys {
+        table.passkeys = Some(Passkeys::new(credentials::Store::open(
+            path, dir, host, actor,
+        )?));
+    }
     let control = runtime.control()?;
     let web = runtime.bind("review.sock")?;
-    let sessions = Mutex::new(Sessions::new());
+    let sessions = Mutex::new(table);
     std::thread::scope(|scope| {
         std::thread::Builder::new().spawn_scoped(scope, || {
             scgi::serve(

@@ -1,0 +1,236 @@
+use super::*;
+use td_primitives::ec::p256::SecretKey;
+use td_primitives::sha::{Digest, Sha256};
+
+const OPTIONS: &[&str] = &["--passkeys", "keys"];
+
+fn b64(bytes: &[u8]) -> String {
+    td_encoding::base64(bytes)
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_")
+}
+
+fn attribute(page: &str, name: &str) -> Vec<u8> {
+    let value = page
+        .split_once(&format!("data-{name}=\""))
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0;
+    td_encoding::from_base64(value).unwrap()
+}
+
+fn prompt(fd: &fs::File, action: &str) -> String {
+    let page = visit(fd, "", "", &format!("passkey={action}"), HOST, 200);
+    let script = page
+        .split_once("<script>")
+        .unwrap()
+        .1
+        .split_once("</script>")
+        .unwrap()
+        .0;
+    let digest = td_encoding::base64(&Sha256::digest(script.as_bytes()));
+    assert!(page.contains(&format!("script-src 'sha256-{digest}'")));
+    assert!(script.contains("userVerification = \"required\""));
+    assert!(page.contains("Max-Age=300\r\n"));
+    assert_eq!(attribute(&page, "challenge").len(), 32);
+    page
+}
+
+fn client(page: &str, op: &str) -> String {
+    let challenge = b64(&attribute(page, "challenge"));
+    format!(
+        r#"{{"type":"webauthn.{op}","challenge":"{challenge}","origin":"https://{HOST}","crossOrigin":false,"extra":true}}"#
+    )
+}
+
+fn authenticator(flags: u8, count: u32) -> Vec<u8> {
+    let mut auth = Sha256::digest(HOST.as_bytes()).to_vec();
+    auth.push(flags);
+    auth.extend_from_slice(&count.to_be_bytes());
+    auth
+}
+
+struct Key {
+    secret: SecretKey,
+    handle: Vec<u8>,
+    id: Vec<u8>,
+}
+
+impl Key {
+    fn propose(fd: &fs::File, number: u8) -> (Self, String) {
+        let page = prompt(fd, "register");
+        let handle = attribute(&page, "handle");
+        let secret = SecretKey::generate().unwrap();
+        let id = vec![number; if number == 2 { 320 } else { 64 }];
+        let mut auth = authenticator(0xcd, 0);
+        auth.extend_from_slice(&[0; 16]);
+        auth.extend_from_slice(&(id.len() as u16).to_be_bytes());
+        auth.extend_from_slice(&id);
+        let public = secret.public_key().unwrap();
+        auth.extend_from_slice(&[0xa5, 1, 2, 3, 0x26, 0x20, 1, 0x21, 0x58, 32]);
+        auth.extend_from_slice(public.get(1..33).unwrap());
+        auth.extend_from_slice(&[0x22, 0x58, 32]);
+        auth.extend_from_slice(public.get(33..).unwrap());
+        auth.extend_from_slice(b"\xa1\x6bcredProtect\x02");
+        let form = format!(
+            "passkey={}.{}",
+            b64(client(&page, "create").as_bytes()),
+            b64(&auth)
+        );
+        let proposal = visit(fd, "", cookie(&page), &form, HOST, 200);
+        assert!(!proposal.contains("Set-Cookie") && !proposal.contains("<script>"));
+        let code = proposal
+            .split_once("ssh operator register-passkey ")
+            .unwrap()
+            .1
+            .split_once('<')
+            .unwrap()
+            .0;
+        assert_eq!(code.len(), 32);
+        visit(fd, "", cookie(&page), "", HOST, 401);
+        (Self { secret, handle, id }, code.to_owned())
+    }
+
+    fn assertion(&self, json: &str, auth: &[u8]) -> String {
+        let mut message = auth.to_vec();
+        message.extend_from_slice(&Sha256::digest(json.as_bytes()));
+        let sig = self.secret.sign_sha256(&message).unwrap();
+        format!(
+            "passkey={}.{}.{}.{}.{}",
+            b64(json.as_bytes()),
+            b64(auth),
+            b64(&self.id),
+            b64(&self.handle),
+            b64(&sig)
+        )
+    }
+
+    fn login(&self, fd: &fs::File, count: u32, status: u16) -> String {
+        let page = prompt(fd, "signin");
+        let mut auth = authenticator(0x9d, count);
+        auth.extend_from_slice(b"\xa1\x6bcredProtect\x02");
+        let form = self.assertion(&client(&page, "get"), &auth);
+        let reply = visit(fd, "", cookie(&page), &form, HOST, status);
+        visit(fd, "", cookie(&page), &form, HOST, 403);
+        if status == 200 {
+            assert!(reply.contains("Max-Age=86400\r\n"));
+            assert_ne!(cookie(&reply), cookie(&page));
+            let queue = visit(fd, "", cookie(&reply), "", HOST, 200);
+            assert!(
+                queue.contains(USER)
+                    && !queue.contains("script-src")
+                    && !queue.contains("<script>")
+            );
+            return cookie(&reply).to_owned();
+        }
+        assert!(!reply.contains("Set-Cookie"));
+        String::new()
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn operator_enrolls_and_resets_passkeys() {
+    let (f, _) = start("sha256", "candidate");
+    let (service, fd) = configured(&f, USER, OPTIONS);
+    let start = visit(&fd, "", "", "", HOST, 401);
+    assert!(
+        start.contains("Get pairing code")
+            && start.contains("Use a passkey")
+            && !start.contains("script-src")
+    );
+    visit(&fd, "", "", "passkey=register", "other.example", 403);
+    visit(&fd, "bad", "", "passkey=signin", HOST, 400);
+    let (key, code) = Key::propose(&fd, 1);
+    let enroll = ["register-passkey", "gateway", &code];
+    f.reject(&["pair-review", "gateway", &code]);
+    f.reject(&["register-passkey", "gateway", "abc"]);
+    key.login(&fd, 0, 403);
+    assert!(!f.scratch.join("keys/credentials").exists());
+    f.run(&enroll);
+    f.reject(&enroll);
+    let file = f.scratch.join("keys/credentials");
+    assert_eq!(
+        file.metadata().unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    let session = key.login(&fd, 0, 200);
+    visit(&fd, "", &session, "pair=logout", HOST, 200);
+    visit(&fd, "", &session, "", HOST, 401);
+    let (other, code) = Key::propose(&fd, 2);
+    f.run(&["register-passkey", "gateway", &code]);
+    let session = other.login(&fd, 1, 200);
+    f.run(&["revoke-review", "gateway"]);
+    visit(&fd, "", &session, "", HOST, 401);
+    let session = key.login(&fd, 1, 200);
+    drop(service);
+    let (service, fd) = configured(&f, "bob", OPTIONS);
+    key.login(&fd, 2, 403);
+    drop(service);
+    let (_service, fd) = configured(&f, USER, OPTIONS);
+    visit(&fd, "", &session, "", HOST, 401);
+    key.login(&fd, 1, 403);
+    let (duplicate, duplicate_code) = Key::propose(&fd, 1);
+    f.reject(&["register-passkey", "gateway", &duplicate_code]);
+    duplicate.login(&fd, 2, 403);
+    let session = other.login(&fd, 2, 200);
+    let paired = pair(&f, &fd);
+    let (_, proposal) = Key::propose(&fd, 3);
+    f.run(&["revoke-passkeys", "gateway"]);
+    f.reject(&["register-passkey", "gateway", &proposal]);
+    visit(&fd, "", &session, "", HOST, 401);
+    visit(&fd, "", &paired, "", HOST, 401);
+    key.login(&fd, 3, 403);
+    other.login(&fd, 3, 403);
+    pair(&f, &fd);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn signature_user_verification_and_browser_binding() {
+    let (f, _) = start("sha256", "candidate");
+    let (_service, fd) = configured(&f, USER, OPTIONS);
+    let (key, code) = Key::propose(&fd, 1);
+    f.run(&["register-passkey", "gateway", &code]);
+    for flags in [0x09, 0x0c, 0x05, 0x15, 0x4d, 0x8d] {
+        let page = prompt(&fd, "signin");
+        let form = key.assertion(&client(&page, "get"), &authenticator(flags, 0));
+        visit(&fd, "", cookie(&page), &form, HOST, 403);
+    }
+    let auth = authenticator(0x0d, 0);
+    for (from, to) in [
+        (HOST, "other.example.org"),
+        ("false", "true"),
+        ("webauthn.get", "webauthn.create"),
+    ] {
+        let page = prompt(&fd, "signin");
+        let form = key.assertion(&client(&page, "get").replace(from, to), &auth);
+        visit(&fd, "", cookie(&page), &form, HOST, 403);
+    }
+    for field in [&key.id, &key.handle] {
+        let page = prompt(&fd, "signin");
+        let form = key
+            .assertion(&client(&page, "get"), &auth)
+            .replace(&b64(field), "AA");
+        visit(&fd, "", cookie(&page), &form, HOST, 403);
+    }
+    let page = prompt(&fd, "signin");
+    let mut wrong = auth.clone();
+    *wrong.first_mut().unwrap() ^= 1;
+    let form = key.assertion(&client(&page, "get"), &wrong);
+    visit(&fd, "", cookie(&page), &form, HOST, 403);
+    let page = prompt(&fd, "signin");
+    let form = key.assertion(&client(&page, "get"), &auth);
+    visit(&fd, "", "", &form, HOST, 403);
+    let other = prompt(&fd, "signin");
+    visit(&fd, "", cookie(&other), &form, HOST, 403);
+    let mut forgery = form.clone();
+    let at = forgery.rfind('.').unwrap() + 1;
+    forgery.replace_range(at..at + 1, "A");
+    visit(&fd, "", cookie(&page), &forgery, HOST, 403);
+    visit(&fd, "", cookie(&page), &form, HOST, 403);
+    key.login(&fd, 0, 200);
+}

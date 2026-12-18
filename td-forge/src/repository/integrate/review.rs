@@ -53,15 +53,33 @@ fn respond(mut out: impl Write, status: &str, body: &[u8]) -> Result<(), Failure
     finish(out, body)
 }
 
-fn headers(mut out: impl Write, status: &str) -> io::Result<()> {
+fn headers(out: impl Write, status: &str) -> io::Result<()> {
+    page_headers(out, status, None)
+}
+
+fn page_headers(mut out: impl Write, status: &str, script: Option<&str>) -> io::Result<()> {
     write!(out, "Status: {status}\r\n")?;
     if status.starts_with("405 ") {
         out.write_all(b"Allow: GET, POST\r\n")?;
     }
     out.write_all(concat!("Content-Type: text/html; charset=utf-8\r\n",
-        "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n",
-        "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n",
-        "Referrer-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\n").as_bytes())?;
+        "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'").as_bytes())?;
+    if let Some(script) = script {
+        let mut hash = [0; 44];
+        td_encoding::base64_into(&Sha256::digest(script.as_bytes()), &mut hash)
+            .ok_or_else(invalid)?;
+        out.write_all(b"; script-src 'sha256-")?;
+        out.write_all(&hash)?;
+        out.write_all(b"'")?;
+    }
+    out.write_all(
+        concat!(
+            "\r\n",
+            "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n",
+            "Referrer-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\n"
+        )
+        .as_bytes(),
+    )?;
     Ok(())
 }
 

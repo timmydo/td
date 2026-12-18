@@ -4,12 +4,19 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 
+#[path = "passkeys.rs"]
+mod passkeys;
+
 fn handler(f: &Fixture) -> (schedule::Service, fs::File) {
+    configured(f, USER, &[])
+}
+fn configured(f: &Fixture, actor: &str, options: &[&str]) -> (schedule::Service, fs::File) {
     let dir = f.scratch.join("gateway");
     fs::create_dir_all(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o2710)).unwrap();
     let mut child = schedule::Service(
-        f.command(&["review-scgi", "repo", HOST, USER, "gateway"])
+        f.command(&["review-scgi", "repo", HOST, actor, "gateway"])
+            .args(options)
             .spawn()
             .unwrap(),
     );

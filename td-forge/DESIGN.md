@@ -2046,7 +2046,7 @@ replace tickets or change the `queue` output format.
 
 ### Paired private review
 
-`review-scgi REPO HOST ACTOR RUN` serves one fixed private origin and
+`review-scgi REPO HOST ACTOR RUN [--passkeys DIR]` serves one fixed private origin and
 actor. HOST and ACTOR follow the CGI rules below. Give RUN the same
 ownership and mode as for a public handler, in a separate directory
 and group. Only the trusted private HTTPS gateway can reach
@@ -2082,6 +2082,68 @@ The paired interface offers the same individual review decisions and
 audit records as CGI. Builder access is read-only. A forged builder
 form is rejected before any database operation. The older operator
 CGI profile retains the explicit administration controls below.
+
+#### Passkeys for the fixed integrator
+
+`--passkeys DIR` also permits sign-in with up to eight discoverable
+ES256 credentials. SSH pairing remains available. Use one handler per
+origin and a dedicated, stable, persistent directory under trusted
+ancestors outside RUN and REPO. Require an existing parent. Create the
+directory privately if absent, sync its parent and hold the directory's
+exclusive lock for the life of the process. The handler needs the
+database and matching repository available on startup in this mode.
+
+Only same-origin, query-free form POSTs to / can begin a ceremony.
+Use `passkey=register` or `passkey=signin`. Replace any presented
+session with a five-minute pending cookie. Bind each operation and
+fresh random 32-byte challenge to the digest of that cookie. Keep
+32 slots separate from SSH pairing. Consume a challenge on the first
+passkey answer with that cookie. The challenge page has no repository
+data and permits one embedded script by SHA-256 in its content security
+policy. Only this page allows script. Use native form submission and
+keep the 1024-byte limit, even for authenticators with long IDs.
+
+The script requests a discoverable credential with user verification
+and no attestation. Give each new credential a random opaque 32-byte
+user handle. Send `passkey=` followed by dot-separated, unpadded
+base64url fields. For creation send clientDataJSON and the result of
+getAuthenticatorData(). For sign-in send clientDataJSON, authenticator
+data, raw ID, user handle and DER signature.
+
+Use the [WebAuthn limited verification algorithm](https://www.w3.org/TR/webauthn-3/#sctn-limited-verification)
+with the exact ceremony, challenge, `https://HOST` and crossOrigin false.
+Require the RP ID hash of HOST, user presence, user verification and
+consistent backup flags. Only creation can carry attested credential
+data. Accept only a canonical ES256 P-256 COSE key with both coordinates
+and validate the point. Ignore unsolicited extensions. Neither a browser
+session nor creation proves the new key is trusted. Display a fresh
+32-hex-digit code for `register-passkey RUN CODE` on the operator
+socket. Only this separate approval within the original five minutes
+can persist the candidate. It starts no session. Trust the operator's
+browser and authenticator for enrollment and local verification. No
+device provenance or hardware protection is established.
+
+For sign-in require the approved credential ID and handle, unchanged
+backup eligibility and a valid P-256 signature over the original
+authenticator data and SHA-256 of the entire clientDataJSON. Counters
+may remain zero. Otherwise require a strict increase. Persist any
+counter and backup state changes before issuing a fresh 24-hour cookie
+in the same session table as SSH pairing. Sign-out, `revoke-review`
+and restart clear the corresponding ephemeral state. They preserve
+registered passkeys. `revoke-passkeys RUN` resets the full credential
+set, all pending requests and all browser sessions. Serialize these
+operations with login. Keep an independent SSH operator key for recovery.
+
+The private 0600 file `DIR/credentials` holds a SHA-256 binding to the
+store ID, restore epoch, host and actor, then one fixed record per
+approved key and a final SHA-256 checksum. Records contain the ID digest,
+user handle, uncompressed public point, backup flags and big-endian
+32-bit counter. Trust the directory owner. The checksum only detects
+damage. Reread on use and publish by synced replacement. A failed
+directory sync can follow a visible update. The logical backup excludes
+this directory. Stop handlers before changing stores. After restore,
+reset the credential set and enroll again. Never restore an old key file
+that could reinstate a revoked key.
 
 ### Private review CGI
 
@@ -2713,7 +2775,9 @@ activation use td's fixed paths.
   `/run/td-review-web/review.sock`. The review handler runs as td-git
   and attributes decisions to `operator`. Keep the gateway trusted
   with active sessions. Only the operator SSH role can reach the
-  pairing and revocation commands over the owner-only control channel.
+  pairing, registration and revocation commands over the owner-only
+  control channel. The appliance uses `--passkeys` with
+  `/var/home/td-git/review-passkeys`. No credential is provisioned.
 * Preserve the provisioned files, service homes, snapshots and host identity
   together across deployment changes. Keep peer names, configuration and
   object formats fixed for the lifetime of a mirror binding. Stop writers
