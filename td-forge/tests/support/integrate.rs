@@ -913,6 +913,20 @@ fn landing_pages_survive_main_checkpoint() {
         if n == 64 {
             p.export(&f);
             mirror::after_checkpoint(&f, &onto, &p);
+            let suffix = fetch_since(hold_fetch(&f.db, f.scratch.path(), MAIN), last, &onto);
+            assert_eq!(suffix.get(8..12).unwrap(), 1u32.to_be_bytes());
+            f.run(&["init-public", "site"]);
+            f.run(&["publish-public", "repo", &p.ticket, last, "-", "site"]);
+            f.run(&["verify-public", "site", last]);
+            use std::process::Stdio;
+            let upload = f
+                .command(&["upload-public", "site"])
+                .env_remove("TD_FORGE_RUN")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            assert_eq!(fetch_since(upload, last, &onto), suffix);
         }
         if n == 32 {
             mirror::batch_limit(

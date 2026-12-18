@@ -1667,16 +1667,25 @@ fn finish_fetch(fetch: std::process::Child, id: &str) -> Vec<u8> {
 #[test]
 #[ignore = "requires host Git"]
 fn extend_a_topic_through_a_checkpoint() {
+    for format in ["sha1", "sha256"] {
+        topic_checkpoint(format);
+    }
+}
+
+fn topic_checkpoint(format: &str) {
     let scratch = TempDir::new("forge-series").unwrap();
     let root = scratch.path();
     let url = format!("file://{}/repo", root.display());
     let topic = "refs/heads/work/topic";
-    git(root, &["init", "--object-format=sha1", "-b", "main"]);
+    git(
+        root,
+        &["init", &format!("--object-format={format}"), "-b", "main"],
+    );
     let db = Database::start();
     assert!(Command::new(SERVER)
         .env("TD_FORGE_RUN", db.run())
         .current_dir(root)
-        .args(["init", "repo", "sha1"])
+        .args(["init", "repo", format])
         .status()
         .unwrap()
         .success());
@@ -1766,6 +1775,9 @@ fn extend_a_topic_through_a_checkpoint() {
         db.run(),
     );
     let checkpoint = git(root, &["rev-parse", "HEAD"]);
+    let newest = fetch_since(hold_fetch(&db, root, topic), checkpoint.trim(), id.trim());
+    assert_eq!(newest.get(8..12).unwrap(), 1u32.to_be_bytes());
+    let held_checkpoint = hold_fetch(&db, root, topic);
     assert_eq!(
         read(&["inbox", "repo"]),
         format!("68 {fork} {checkpoint}67 {topic} {checkpoint}")
@@ -1789,16 +1801,50 @@ fn extend_a_topic_through_a_checkpoint() {
     let old = finish_fetch(held, id.trim());
     let start = old.windows(4).position(|w| w == b"PACK").unwrap();
     assert!(copy.ends_with(old.get(start..).unwrap()));
-    let header = format!("# v2 git bundle\n{} {topic}\n\n", id.trim());
+    let header = format!(
+        "# v3 git bundle\n@object-format={format}\n{} {topic}\n\n",
+        id.trim()
+    );
     let admission = Alloc::UNLIMITED;
     Tip::from_bundle(header.as_bytes())
         .unwrap()
-        .verify_snapshot(&admission, old.get(start..).unwrap(), |_, data| {
-            Id::Sha1(sha1(data))
-        })
+        .verify_snapshot(
+            &admission,
+            old.get(start..).unwrap(),
+            |format, data| match format {
+                Format::Sha1 => Id::Sha1(sha1(data)),
+                Format::Sha256 => Id::Sha256(Sha256::digest(data)),
+            },
+        )
         .unwrap();
     push();
-    // The client has only the pre-checkpoint root. No boundary matches.
+    assert_eq!(
+        fetch_since(held_checkpoint, checkpoint.trim(), id.trim()),
+        newest
+    );
+    let next = git(root, &["rev-parse", "HEAD"]);
+    let across = |base| fetch_since(hold_fetch(&db, root, topic), next.trim(), base);
+    assert_eq!(across(id.trim()).get(8..12).unwrap(), 2u32.to_be_bytes());
+    assert_eq!(
+        across(initial.trim()).get(8..12).unwrap(),
+        66u32.to_be_bytes()
+    );
+    let current = across(checkpoint.trim());
+    assert_eq!(current.get(8..12).unwrap(), 1u32.to_be_bytes());
+    let root_pack = packs(root)
+        .into_iter()
+        .find(|p| fs::read(p).unwrap().get(8..12) == Some(&67u32.to_be_bytes()[..]))
+        .unwrap();
+    let saved = fs::read(&root_pack).unwrap();
+    let mut broken = saved.clone();
+    *broken.last_mut().unwrap() ^= 1;
+    fs::write(&root_pack, broken).unwrap();
+    let failed = request_pack(hold_fetch(&db, root, topic), next.trim(), Some(id.trim()));
+    assert!(!failed.status.success());
+    assert!(!failed.stdout.windows(4).any(|w| w == b"PACK"));
+    assert_eq!(current, across(checkpoint.trim()));
+    fs::write(&root_pack, saved).unwrap();
+    // Stock Git has only the pre-checkpoint root.
     let early = root.join("early");
     git_run(
         &early,
@@ -1810,6 +1856,17 @@ fn extend_a_topic_through_a_checkpoint() {
         git(root, &["rev-parse", "HEAD"])
     );
     git(&early, &["fsck", "--strict"]);
+    let cache = root.join("repo").join(format!(
+        "verified-cuts-{}",
+        root_pack.file_name().unwrap().to_str().unwrap()
+    ));
+    let mut broken = fs::read(&cache).unwrap();
+    *broken.last_mut().unwrap() ^= 1;
+    fs::write(&cache, broken).unwrap();
+    let fallback = request_pack(hold_fetch(&db, root, topic), next.trim(), Some(id.trim()));
+    assert!(fallback.status.success() && fallback.stdout.windows(8).any(|w| w == b"NAK\nPACK"));
+    assert_eq!(current, across(checkpoint.trim()));
+    fs::remove_file(cache).unwrap();
     git_run(
         root,
         &["clone", "--bare", "--no-local", UPLOAD_TOPIC, &url, "clone"],

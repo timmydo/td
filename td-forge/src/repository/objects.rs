@@ -9,6 +9,8 @@ use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use td_git::pack::{self, Workers};
 
+mod checkpoint;
+
 fn verify_root(
     admission: &(impl Reservations + Sync),
     tip: td_git::Tip<'_>,
@@ -69,12 +71,14 @@ pub(super) struct Installed {
 enum Slot<'a> {
     Root(&'a [u8; 32]),
     Branch(&'a str),
+    Cuts(&'a [u8; 32]),
 }
 
 impl std::fmt::Display for Slot<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Root(digest) => write!(f, "verified-root-{}", Hex(*digest)),
+            Self::Cuts(digest) => write!(f, "verified-cuts-{}", Hex(*digest)),
             Self::Branch(name) => {
                 write!(f, "verified-ref-{}", Hex(&Sha256::digest(name.as_bytes())))
             }
@@ -190,7 +194,18 @@ impl Snapshot {
             .filter(|&n| n != 0)
             .ok_or_else(invalid)?;
         files.truncate(keep);
+        self.send_entries(admission, tip, None, header, out)
+    }
 
+    fn send_entries(
+        mut self,
+        admission: &impl Reservations,
+        tip: td_git::Tip<'_>,
+        cut: Option<checkpoint::Cut>,
+        header: &[u8],
+        out: &mut impl Write,
+    ) -> Result<(), Failure> {
+        let files = &mut self.bodies.0;
         // OFS distances stay local. REF bases can be in the omitted
         // closure, an earlier increment or the original input itself.
         let mut len = 12usize;
@@ -210,7 +225,23 @@ impl Snapshot {
             let n = u32::from_be_bytes(*prefix.last_chunk().ok_or_else(invalid)?);
             count = count.checked_add(n).ok_or_else(invalid)?;
         }
-        if let [only] = files.as_mut_slice() {
+        if let Some(cut) = cut {
+            let root = files.last_mut().ok_or_else(invalid)?;
+            let skip = cut.offset.checked_sub(12).ok_or_else(invalid)?;
+            let left = root
+                .limit()
+                .checked_sub(u64::from(skip))
+                .filter(|&n| n > 0)
+                .ok_or_else(invalid)?;
+            root.get_mut()
+                .seek(io::SeekFrom::Start(u64::from(cut.offset)))?;
+            root.set_limit(left);
+            len = len.checked_sub(skip as usize).ok_or_else(invalid)?;
+            count = count
+                .checked_sub(cut.count)
+                .filter(|&n| n > 0)
+                .ok_or_else(invalid)?;
+        } else if let [only] = files.as_mut_slice() {
             only.get_mut().rewind()?;
             out.write_all(header)?;
             return Ok(copy_exact(only.get_mut(), (len + width) as u64, out)?);
@@ -294,15 +325,7 @@ impl Objects {
         } else {
             Slot::Branch(name)
         };
-        let mut buf = [0; 128];
-        let path = Path::new(
-            format_into(
-                &mut buf,
-                format_args!("/proc/self/fd/{}/{slot}", self.root.as_raw_fd()),
-            )
-            .map_err(|_| invalid())?,
-        );
-        let (mut file, meta) = td_fs::open_real_file(path, "verified index")?;
+        let (mut file, meta) = self.open_cache(slot)?;
         if meta.len() > pack::SnapshotIndex::MAX_SIZE as u64 {
             return Err(invalid().into());
         }
@@ -311,6 +334,18 @@ impl Objects {
         file.read_exact(&mut bytes)?;
         crate::require_eof(file)?;
         Ok(pack::CachedIndex { digest, bytes })
+    }
+
+    fn open_cache(&self, slot: Slot<'_>) -> io::Result<(File, fs::Metadata)> {
+        let mut buf = [0; 128];
+        let path = Path::new(
+            format_into(
+                &mut buf,
+                format_args!("/proc/self/fd/{}/{slot}", self.root.as_raw_fd()),
+            )
+            .map_err(|_| invalid())?,
+        );
+        td_fs::open_real_file(path, "verified index")
     }
 
     fn save_index(&self, slot: Slot<'_>, bytes: &[u8]) -> io::Result<()> {
@@ -473,6 +508,11 @@ impl Objects {
             file.get_ref().read_exact_at(&mut count, 8)?;
             td_alloc::push_in(admission, parts, (base, end, u32::from_be_bytes(count)))
                 .map_err(pack::Error::from)?;
+        }
+        if parts.len() == head.bases.len() && parts.len() < MAX_INCREMENTS {
+            if let Ok(checkpoint) = self.read_cuts(head, &snapshot) {
+                checkpoint.publish(admission, size as usize, parts)?;
+            }
         }
         Self::assemble(admission, head, &mut snapshot, size)
     }
@@ -733,6 +773,7 @@ impl Objects {
                 if checkpoint {
                     let bytes = update.checkpoint(admission, body, hash)?;
                     let stored = timed("store-root", || self.store_verified(tip, &bytes))?;
+                    let _ = self.save_cuts(&base, &snapshot, &stored);
                     return Ok(Installed {
                         branch: self.cache_root(admission, tip, &bytes, index, stored)?,
                         index: None,
@@ -897,8 +938,27 @@ impl Objects {
         if !tip.accepts_pack(&snapshot.prefix, size) {
             return Err(invalid().into());
         }
-        match negotiate(tip, &head.bases, input, &mut out)? {
+        let checkpoint = self.read_cuts(head, &snapshot).ok();
+        let bases = checkpoint
+            .as_ref()
+            .map_or(head.bases.as_slice(), |table| table.bases());
+        match negotiate(tip, bases, input, &mut out)? {
             Transfer::Finish => Ok(()),
+            Transfer::Since(i) if i >= head.bases.len() => {
+                let cut = checkpoint
+                    .as_ref()
+                    .and_then(|table| table.cut(i - head.bases.len()))
+                    .ok_or_else(invalid)?;
+                timed("verify-checkpoint", || {
+                    if !head.parts.is_empty() {
+                        snapshot.verify_since(head, 0)?;
+                    }
+                    let root = snapshot.bodies.0.last_mut().ok_or_else(invalid)?;
+                    let len = 12 + root.limit() as usize + snapshot.width;
+                    Self::verify(root.get_mut(), &head.digest, len, None, &mut io::sink())
+                })?;
+                snapshot.send_entries(admission, tip, Some(cut), &[], &mut out)
+            }
             Transfer::Since(i) => {
                 timed("verify-suffix", || snapshot.verify_since(head, i))?;
                 snapshot.send_since(admission, tip, i, &[], &mut out)

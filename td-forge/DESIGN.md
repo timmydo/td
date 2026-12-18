@@ -385,7 +385,9 @@ while assembling its compressed entries between a version 2 pack
 header and a fresh Git trailer. Buffer this pack (up to 256 MiB)
 before sending any pack bytes. A fetch pins at most 65 files. After 64 increments
 the next advance stores a complete pack and resets the series, as does
-any replacement through `update-refs`.
+any replacement through `update-refs`. A checkpoint keeps the compressed
+entries in order and caches their [verified prefix boundaries](#verified-snapshot-indexes)
+for incremental fetches.
 
 ### Inspecting submitted files
 
@@ -648,6 +650,18 @@ the retained check reports with them.
 - `verified-ref-<SHA-256 of full ref name>` is one replaceable file
   per extended branch name, covering the combined pack. A fork of an
   extended branch normally starts cold.
+- `verified-cuts-<pack SHA-256>` covers the last checkpoint. In order
+  of advance, store 65 records, each the raw ID of the prior tip,
+  the first pack offset after its complete closure, and the count of
+  objects in that closure. Encode offset and count as big-endian u32s.
+  Finish with SHA-256 over `td-forge checkpoint 1`, NUL, the raw pack
+  SHA-256, the raw checkpoint tip ID and the records. Require this
+  binding, the exact length and strictly increasing interior offsets
+  and counts. Compute records only for a verified fast-forward from
+  the authenticated files assembled into that checkpoint. A fork
+  sharing the root may use them. A missing or damaged cache, including
+  after logical restore, leaves only the current series available for
+  negotiation. No older pack file participates.
 
 Write the private cache by atomic rename without a durability barrier.
 Concurrent readers keep their open inode. A crash may lose or tear
@@ -1664,8 +1678,9 @@ prefix and the active Git pack trailer. Each record stores the raw base
 commit ID, the payload start and object count as big-endian u32s and
 SHA-256 of just this increment's payload. Its end is the newer start or
 the start of the pack trailer. Derive boundaries from the authenticated
-main series at the landing, keeping only suffixes within 8 MiB including
-the trailer. Check base membership, start and count against the verified
+main series at the landing and the checkpoint cache when present,
+keeping only the newest 64 suffixes within 8 MiB including the
+trailer. Check base membership, start and count against the verified
 public object table at publication and scrub. The selector and pack
 require the same trusted writer as the public head.
 
@@ -2474,12 +2489,17 @@ Only that exact tip can be requested. A fetch needs an offset-delta
 capable client because the pack is precomputed. A standalone bundle
 or snapshot always sends its complete pack.
 
-For `upload-ref` with increments, offer `thin-pack`. Join each increment
+For `upload-ref` with increments or cached checkpoint boundaries,
+offer `thin-pack`. Join each increment
 to its original advance event at position zero by generation, including
 those inherited through forks. Require the same root and an unbroken
 sequence of old and new IDs ending at the advertised tip. Each old ID
 identifies the exact closure just before that increment. Use only this
-pinned series for negotiation. Before sending any pack bytes verify
+pinned series and its root's verified checkpoint boundaries for
+negotiation. For a match within the checkpoint, verify the entire
+pinned root against its SHA-256 and all subsequent increments, skip
+the already held entries and subtract their count before rebuilding
+the pack. Before sending any pack bytes verify
 the raw SHA-256 of every file in the negotiated suffix, including
 headers and trailers. Damage to an omitted file can go undetected
 until a full fetch or scrub.
@@ -2489,9 +2509,9 @@ of these boundaries. Follow the single-ACK rules in
 [Git pack transfer](https://git-scm.com/docs/gitprotocol-pack).
 Send NAK on a flush before a match. After ACK, consume further haves
 and flushes silently and send the pack on `done`. Without a match,
-send NAK and the complete pack on `done`. Older tips before a checkpoint
-and intermediate commits within a push need this fallback unless the
-client offers another matching tip.
+send NAK and the complete pack on `done`. Tips outside the latest
+checkpoint and current series, and intermediate commits within a push,
+need this fallback unless the client offers another matching tip.
 
 Stream a single remaining increment unchanged. For several increments,
 assemble their compressed entries in order in memory within the pack
