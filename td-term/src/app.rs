@@ -2890,11 +2890,12 @@ impl App for Window {
                     out,
                 );
             };
-            let gpu = if let Some(index) = slot {
+            let gpu = if let Some(frame) = &slot {
                 self.client.present_dmabuf(
-                    index,
+                    frame.index,
                     size,
                     size,
+                    frame.damage.as_ref().map(std::slice::from_ref),
                     Some(Object::VisibleText),
                     &mut describe,
                 )?
@@ -2926,7 +2927,7 @@ impl App for Window {
                 )?;
             if presented {
                 if let (Some(trial), Some(start)) = (&mut self.trial, start) {
-                    trial.record(size, gpu, start.elapsed());
+                    trial.record(size, slot.filter(|_| gpu), start.elapsed());
                 }
                 if took {
                     self.flash = Some(clock.saturating_add(BELL_FLASH_MS));
@@ -3514,6 +3515,34 @@ mod tests {
         let mut expected = vec![0; 640 * 320 * 4];
         render::render(&snapshot, &w.palette, &w.font, &mut expected, 640, 320).unwrap();
         assert!(w.client.pixels() == expected);
+    }
+
+    #[test]
+    fn trial_damages_only_rows_changed_since_the_last_gpu_commit() {
+        let (mut w, peer, params) = importing();
+        let buffer = 0xff00_0000;
+        w.event(message(params, 0, &[buffer])).unwrap();
+        let height = w.cell.1 as u32;
+        let mut draw = |bytes: &[u8], gpu, y, rows| {
+            w.output(bytes).unwrap();
+            w.draw().unwrap();
+            assert_eq!(w.client.presented() == Some(buffer), gpu);
+            let (sent, _) = peer::drain(&peer).unwrap();
+            let damage: Vec<_> = sent
+                .iter()
+                .filter(|m| m.object == SURFACE && m.opcode == 9)
+                .map(|m| &m.payload)
+                .collect();
+            assert_eq!(damage, [&message(SURFACE, 9, &[0, y, 640, rows]).payload]);
+            complete(&mut w);
+        };
+        draw(b"a", true, 0, 320);
+        draw(b"b", true, 0, height);
+        draw(b"\r\nc", true, 0, 2 * height);
+        draw(b"d", true, height, height);
+        draw(b"\x1b[31me", false, 0, 320);
+        draw(b"\r\x1b[0m\x1b[Kf", true, 0, 320);
+        draw(b"g", true, height, height);
     }
 
     #[test]

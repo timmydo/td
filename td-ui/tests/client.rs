@@ -401,7 +401,7 @@ fn dma_feedback_import_and_release_cross_the_socket() {
     p.event(message(12, 0, &[buffer])).unwrap();
     assert!(p
         .client
-        .present_dmabuf(0, (2, 2), (2, 2), None, |_| panic!(
+        .present_dmabuf(0, (2, 2), (2, 2), None, None, |_| panic!(
             "no description requested"
         ))
         .unwrap());
@@ -428,7 +428,9 @@ fn dma_feedback_import_and_release_cross_the_socket() {
     p.event(message(buffer, 0, &[])).unwrap();
     assert!(!p
         .client
-        .present_dmabuf(0, (2, 2), (2, 2), None, |_| panic!("unavailable image"))
+        .present_dmabuf(0, (2, 2), (2, 2), None, None, |_| panic!(
+            "unavailable image"
+        ))
         .unwrap());
     assert!(p.client.discard_dmabuf(0).unwrap());
     assert_eq!(drain(&b).0, [message(buffer, 0, &[])]);

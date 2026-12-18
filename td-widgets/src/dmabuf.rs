@@ -460,12 +460,15 @@ impl<T: Tag, B: FrameBuffer> Protocol<T, B> {
 
     /// Only submit completed images. Recheck the requested extent at
     /// draw time since configure and import events can arrive in either order.
+    /// Bands describe changes from the last surface commit, across all slots.
+    #[allow(clippy::too_many_arguments)]
     pub fn present_dmabuf_in(
         &mut self,
         admission: &dyn td_alloc::Reservations,
         index: usize,
         extent: (usize, usize),
         geometry: (usize, usize),
+        bands: Option<&[core::ops::Range<usize>]>,
         description: Option<(u32, &FrameText)>,
         output: &mut impl FrameOutput<B::File>,
     ) -> Result<bool, String> {
@@ -486,7 +489,7 @@ impl<T: Tag, B: FrameBuffer> Protocol<T, B> {
         let error = |why| td_alloc::string_in(admission, why).unwrap_or_default();
         let geometry = Geometry::new(geometry.0, geometry.1).map_err(error)?;
         let callback = self.objects.allocate(Kind::Frame).map_err(error)?;
-        geometry.submit(layout, buffer, callback, None, |id, op, words| {
+        geometry.submit(layout, buffer, callback, bands, |id, op, words| {
             output.frame_request(id, op, words, None, description)
         })?;
         *slot = Slot::Busy { buffer, layout };
@@ -628,7 +631,7 @@ mod tests {
         use core::fmt::Write;
         let mut text = FrameText::default();
         text.write_str("grid").unwrap();
-        c.present_dmabuf_in(&STORAGE, 0, (2, 2), (1, 1), Some((45, &text)), peer)
+        c.present_dmabuf_in(&STORAGE, 0, (2, 2), (1, 1), None, Some((45, &text)), peer)
     }
 
     #[test]
@@ -643,7 +646,15 @@ mod tests {
             assert!(text.write_str("bad\0text").is_err());
             assert_eq!(text.write_str(&"x".repeat(len)).is_ok(), len == 4096);
             assert!(c
-                .present_dmabuf_in(&STORAGE, 0, (2, 2), (2, 2), Some((45, &text)), &mut peer)
+                .present_dmabuf_in(
+                    &STORAGE,
+                    0,
+                    (2, 2),
+                    (2, 2),
+                    None,
+                    Some((45, &text)),
+                    &mut peer
+                )
                 .unwrap());
             assert_eq!(peer.description, "x".repeat(4096));
         }
@@ -663,7 +674,7 @@ mod tests {
         assert_eq!(c.objects.get(id), Some(Kind::Retired));
         event(&mut c, &mut peer, DISPLAY, 1, Some(id)).unwrap();
         assert!(!c
-            .present_dmabuf_in(&STORAGE, 0, (3, 2), (3, 2), None, &mut peer)
+            .present_dmabuf_in(&STORAGE, 0, (3, 2), (3, 2), None, None, &mut peer)
             .unwrap());
         peer.requests.clear();
         assert!(draw(&mut c, &mut peer).unwrap());

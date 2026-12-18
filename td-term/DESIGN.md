@@ -558,9 +558,13 @@ has gone quiet. Keep busy and pending images through resize or loss of
 feedback until the toolkit permits disposal. Wait for release before
 redrawing. Replace an image when the surface or cell dimensions change.
 
-Use `td_ui::vt_render::glyph_grid` in separate reusable scratch bounded
-by the model's cell limit, plus the fixed masks and palette. Draw the
-complete grid and margins. An ineligible snapshot, such as colored
+Use `td_ui::vt_render::glyph_grid` in two reusable buffers, each bounded
+by the model's cell limit plus the fixed masks and palette. Draw the
+complete grid and margins. Compare the upload with the last committed
+GPU grid at the same extent and cell size. Send the band from the first
+changed row through the last. A shared-memory commit forgets that
+baseline. A prepared or pending image never advances it.
+An ineligible snapshot, such as colored
 output or a visual bell, takes the ordinary painter. A driver error,
 failed import or refused scratch reservation ends GPU use for this
 window. A partial Wayland write remains fatal. Both paths supply the

@@ -1933,6 +1933,10 @@ and the packed RGB body from the original XRGB storage.
   Check the image extent again before attaching it. Only a complete
   commit makes the image busy and only its release permits reuse.
   Both paths share the surface callback and bounded frame description.
+  A completed DMA-BUF may supply changed pixel rows relative to the
+  last surface commit. Use the same band validation, whole-image fallback
+  and one-row damage for unchanged pixels as for SHM. The client must
+  still supply a complete image in each attached slot.
   After an imported frame, the raster reports no pixels and the next
   SHM paint must replace the whole frame. The host owns GPU completion,
   storage and disposal. The SHM scrub operation covers only CPU storage.
@@ -5292,6 +5296,11 @@ a DMA-BUF and that rendering has finished before presentation.
 
 The terminal's `vt_render::glyph_grid` prepares bounded glyph masks,
 a coverage palette and cell indices for the client compute encoder.
+For equal surface and cell dimensions, `GlyphGrid::damage_since`
+compares the palette, indices and the masks those indices select.
+A changed palette can affect the margins and requires full damage.
+A mask change affects every cell using that slot even when the index
+is unchanged.
 The CPU raster is the pixel oracle. Applications still need to supply
 their own completed GPU images to use this presentation path.
 

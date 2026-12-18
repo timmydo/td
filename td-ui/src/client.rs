@@ -866,11 +866,14 @@ impl<T: Tag> Client<T> {
     /// Submit only after the rendering fence has completed. The callback
     /// and release are independent, just as for shared memory.
     /// Describe the frame only when the original binding is usable.
+    /// Supply pixel rows changed since the last surface commit, or None
+    /// for the entire image. Always render a complete image.
     pub fn present_dmabuf(
         &mut self,
         index: usize,
         extent: (usize, usize),
         geometry: (usize, usize),
+        bands: Option<&[std::ops::Range<usize>]>,
         tag: Option<T>,
         describe: impl FnOnce(&mut FrameText),
     ) -> Result<bool> {
@@ -891,6 +894,7 @@ impl<T: Tag> Client<T> {
             index,
             extent,
             geometry,
+            bands,
             description,
             &mut PoolOutput {
                 diagnostics: &self.pool_diagnostics,

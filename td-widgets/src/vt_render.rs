@@ -832,6 +832,65 @@ const MASK_SLOT: usize = MASK_SIDE * MASK_SIDE;
 const MASK_BYTES: usize = 256 * MASK_SLOT;
 const TABLE_BYTES: usize = 256 * 4;
 
+impl GlyphGrid<'_> {
+    /// Compare two completed grids for the same surface extent. None means
+    /// full damage. Unchanged images still request one row for frame pacing.
+    pub fn damage_since(
+        &self,
+        last: &GlyphGrid<'_>,
+        (width, height): (usize, usize),
+    ) -> Option<core::ops::Range<usize>> {
+        if self.cell != last.cell || self.bytes.len() != last.bytes.len() {
+            return None;
+        }
+        let (w, h) = (usize::from(self.cell.0), usize::from(self.cell.1));
+        let cols = width.checked_div(w)?;
+        let rows = height.checked_div(h)?;
+        let (masks, rest) = self.bytes.split_at_checked(MASK_BYTES)?;
+        let (old_masks, old_rest) = last.bytes.split_at_checked(MASK_BYTES)?;
+        let (colors, ids) = rest.split_at_checked(TABLE_BYTES)?;
+        let (old_colors, old_ids) = old_rest.split_at_checked(TABLE_BYTES)?;
+        if cols == 0
+            || rows == 0
+            || colors != old_colors
+            || ids.len() != cols.checked_mul(rows)?.checked_mul(4)?
+        {
+            return None;
+        }
+        // Moving the cursor can renumber every blank cell. Remember one
+        // matching old mask per new slot and include other aliases in damage.
+        let masks = masks.as_chunks::<MASK_SLOT>().0;
+        let old_masks = old_masks.as_chunks::<MASK_SLOT>().0;
+        let mut equal = [None; 256];
+        let mut dirty = |(&[slot, ..], &[old, ..]): (&[u8; 4], &[u8; 4])| {
+            let index = usize::from(slot);
+            let Some(known) = equal.get_mut(index) else {
+                return true;
+            };
+            if let Some(id) = *known {
+                return id != old;
+            }
+            if masks.get(index) != old_masks.get(usize::from(old)) {
+                return true;
+            }
+            *known = Some(old);
+            false
+        };
+        let mut cells = ids
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(old_ids.as_chunks::<4>().0);
+        let Some(first) = cells.position(&mut dirty) else {
+            return Some(0..1);
+        };
+        let last = cells
+            .rposition(dirty)
+            .map_or(first, |offset| first + 1 + offset);
+        Some(first / cols * h..(last / cols + 1) * h)
+    }
+}
+
 /// Exact scratch requirement for an encodable snapshot.
 pub fn glyph_grid_bytes(snapshot: &Snapshot) -> Option<usize> {
     snapshot

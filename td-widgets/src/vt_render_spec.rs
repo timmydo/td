@@ -2734,6 +2734,47 @@ fn glyph_grid_matches_reference_including_cursor_and_margins() {
 }
 
 #[test]
+fn grid_damage_tracks_mask_replacement_indices_and_margins() {
+    let size = (25, 65);
+    let indices = MASK_BYTES + TABLE_BYTES;
+    let storage = td_alloc::Alloc::UNLIMITED;
+    let mut old = td_alloc::filled_vec(&storage, indices + 3 * 4 * 4, 0u8).unwrap();
+    old[indices + 4 * 3] = 42;
+    old[indices + 4 * 11] = 42;
+    let mut new = td_alloc::copy_vec(&storage, &old).unwrap();
+    let previous = GlyphGrid {
+        cell: (8, 16),
+        bytes: &old,
+    };
+    let damage = |bytes: &[u8]| {
+        GlyphGrid {
+            cell: (8, 16),
+            bytes,
+        }
+        .damage_since(&previous, size)
+    };
+    assert_eq!(damage(&new), Some(0..1));
+    new[indices + 4 * 11] = 43;
+    assert_eq!(damage(&new), Some(0..1)); // same mask in another slot
+    new[indices + 4 * 11] = 42;
+    new[MASK_SLOT] = 1;
+    assert_eq!(damage(&new), Some(0..1)); // unused glyph
+    new[42 * MASK_SLOT] = 1;
+    assert_eq!(damage(&new), Some(16..64));
+    new[42 * MASK_SLOT] = 0;
+    new[indices + 4 * 7] = 1;
+    assert_eq!(damage(&new), Some(32..48));
+    new[MASK_BYTES] = 1;
+    assert_eq!(damage(&new), None);
+    assert_eq!(damage(&old[..indices]), None);
+    let other = GlyphGrid {
+        cell: (8, 15),
+        bytes: &old,
+    };
+    assert_eq!(other.damage_since(&previous, size), None);
+}
+
+#[test]
 fn glyph_grid_refuses_inexact_frames_and_short_storage() {
     let mut scratch =
         td_alloc::filled_vec(&td_alloc::Alloc::UNLIMITED, 256 * 1024 + 1024 + 8, 0).unwrap();

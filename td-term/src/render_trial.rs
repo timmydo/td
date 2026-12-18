@@ -66,6 +66,12 @@ struct Image {
     cell: (u8, u8),
 }
 
+pub(super) struct Prepared {
+    pub index: usize,
+    pub damage: Option<std::ops::Range<usize>>,
+    cell: (u8, u8),
+}
+
 #[derive(Default)]
 pub(super) struct Trial {
     device: Option<Device>,
@@ -73,6 +79,8 @@ pub(super) struct Trial {
     pending: Option<usize>,
     images: [Option<Image>; BUFFERS],
     scratch: Vec<u8>,
+    committed: Vec<u8>,
+    previous: Option<(Size, (u8, u8))>,
     times: Times,
 }
 
@@ -160,7 +168,7 @@ impl Trial {
         font: &Font,
         outline: Option<&mut Zoom>,
         size: Size,
-    ) -> Result<Option<usize>> {
+    ) -> Result<Option<Prepared>> {
         if !self.enabled {
             return Ok(None);
         }
@@ -207,7 +215,23 @@ impl Trial {
                 surface,
                 cell: grid.cell,
             });
-            return Ok(Some(index));
+            let damage = self.previous.and_then(|(extent, cell)| {
+                if extent != size {
+                    return None;
+                }
+                grid.damage_since(
+                    &vt_render::GlyphGrid {
+                        cell,
+                        bytes: &self.committed,
+                    },
+                    size,
+                )
+            });
+            return Ok(Some(Prepared {
+                index,
+                cell: grid.cell,
+                damage,
+            }));
         }
 
         // The window already checked both axes against MAX_AXIS.
@@ -234,8 +258,13 @@ impl Trial {
         Ok(None)
     }
 
-    pub fn record(&mut self, size: Size, gpu: bool, elapsed: Duration) {
-        self.times.record(size, gpu, elapsed);
+    pub fn record(&mut self, size: Size, gpu: Option<Prepared>, elapsed: Duration) {
+        self.times.record(size, gpu.is_some(), elapsed);
+        // Damage follows commits to the surface, independent of buffer age.
+        self.previous = gpu.map(|frame| {
+            std::mem::swap(&mut self.scratch, &mut self.committed);
+            (size, frame.cell)
+        });
     }
 }
 
