@@ -1106,22 +1106,33 @@ before offering a slot. Never retry a failed VM job on the host.
 The authenticated worker remains outside the guest. It verifies the
 claim and any prior report, hashes the trusted builder and received
 bundle, and synchronizes only the trusted main mirror. It creates a
-private sparse 64 GiB Btrfs root for each stage from the runtime,
-worker executable, builder, toolchain, trusted Git objects, source
-snapshot, exact claim and opaque candidate bundle. There is no writable
+sparse 64 GiB Btrfs root from the runtime, worker executable, builder,
+toolchain and source snapshot. A directory lock serializes publication
+and cloning in private scratch. The worker syncs the image and stamp
+and renames the directory before any reuse. The key covers the suite,
+worker and builder hashes, local input directory identities and worker
+ownership. The stamp checks the key, inode, length and change time.
+It detects accidental replacement under a trusted account. The operator
+must keep every input tree immutable and issue a new suite when any
+content changes. Nested files are not hashed on each use.
+
+Only a private writable reflink of the image is attached. A fresh
+second disk holds the trusted Git objects, exact claim and opaque
+candidate bundle in a sparse 64 GiB filesystem. There is no writable
 host share, network adapter, SSH key, worker home, prior verdict or
-reusable build output in this image. Use stable inputs containing
-only material approved for release to the job. Protect scratch like
-the private repository.
+reusable build output. Use only inputs approved for release to the job.
+Protect scratch like the private repository.
 
 Direct boot via td-vmm uses four CPUs, 8192 MiB RAM and a two-hour
 monitor deadline. PID 1 mounts the guest devices and kernel filesystems.
-It opens the separate 512 KiB result disk and runs the trusted adapter
+It mounts the second filesystem read-only and runs the trusted adapter
 as the non-root owner of the staged work directory. Inside the guest
 that adapter invokes the same Linux job sandbox, with a private log
 pipe for submitted code. The adapter writes one length-prefixed ready
-report and its SHA-256. Only after successful exit and sync does PID 1
-write the completion marker in the last sector, sync and power off.
+report and its SHA-256 to a private file. After successful exit PID 1
+unmounts the input filesystem, writes the reply into a reserved 512 KiB
+tail beyond that filesystem and syncs. It then writes the completion
+marker in the last sector, syncs and powers off.
 
 The host requires successful monitor exit, the marker, bounded frame,
 digest, valid report, identical claim, builder and bundle. It never

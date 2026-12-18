@@ -198,6 +198,9 @@ impl Config {
         {
             return Err(Failure::Usage);
         }
+        if let Some(kit) = &kvm {
+            kvm::check_storage(&scratch, [kit, &objects, &sources, &tools].map(Path::new))?;
+        }
         Ok(Self {
             sync: false,
             builder,

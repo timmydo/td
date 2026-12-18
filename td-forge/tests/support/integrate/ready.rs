@@ -353,7 +353,7 @@ RUST
     );
 }
 
-fn direct(f: &Fixture, args: &[String; 6], line: &str, bundle: &[u8]) -> std::process::Output {
+fn direct(f: &Fixture, args: &[String], line: &str, bundle: &[u8]) -> std::process::Output {
     use std::io::Write;
     use std::process::Stdio;
     let mut child = f
@@ -369,6 +369,70 @@ fn direct(f: &Fixture, args: &[String; 6], line: &str, bundle: &[u8]) -> std::pr
     input.write_all(bundle).unwrap();
     drop(input);
     child.wait_with_output().unwrap()
+}
+
+#[test]
+#[ignore = "requires td and a prepared guest kit"]
+fn reuse_ready_image() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(kit) = std::env::var("TD_FORGE_KVM") else {
+        return;
+    };
+    let (f, base) = start("sha1", "split");
+    let (_guard, mut args) = inputs(&f);
+    let scratch = Path::new(&args[4]).canonicalize().unwrap();
+    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
+    args[4] = scratch.to_str().unwrap().to_owned();
+    let mut args = Vec::from(args);
+    args.extend(["--kvm".to_owned(), kit]);
+    let tip = docs(&f, true);
+    let plan = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
+    let line = f.run(&["claim-check", "repo", SUITE]);
+    let bundle = f
+        .command(&["candidate-bundle", "repo", &plan.ticket])
+        .output()
+        .unwrap();
+    assert!(bundle.status.success());
+    let run = |claim: &str| direct(&f, &args, claim, &bundle.stdout);
+    let image = || {
+        let entries = fs::read_dir(scratch.join("guest-image"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        entries.first().unwrap().path().join("system.raw")
+    };
+    let full = run(&line);
+    let report = |result: &std::process::Output, state: &str| {
+        let log = String::from_utf8_lossy(&result.stderr);
+        eprint!("{log}");
+        assert!(result.status.success() && log.contains(state), "{result:?}");
+        let text = std::str::from_utf8(&result.stdout).unwrap();
+        let [id, verdict, digest]: [&str; 3] = text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert_eq!(verdict, "pass", "{text}");
+        f.run(&["complete-check", "repo", id, verdict, digest]);
+    };
+    report(&full, "image=built");
+    let before = image().metadata().unwrap();
+    let record = f.run(&["claim-check", "repo", SUITE]);
+    report(&run(&record), "image=reuse");
+    let after = image().metadata().unwrap();
+    assert_eq!(
+        (before.ino(), before.modified().unwrap()),
+        (after.ino(), after.modified().unwrap())
+    );
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 1);
+    fs::set_permissions(image(), fs::Permissions::from_mode(0o600)).unwrap();
+    let bad = run(&line);
+    assert!(!bad.status.success() && bad.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("changed guest image"),
+        "{bad:?}"
+    );
 }
 
 #[test]

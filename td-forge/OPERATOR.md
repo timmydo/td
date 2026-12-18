@@ -774,7 +774,22 @@ a fresh sparse 64 GiB disk. Budget additional space to stage the
 runtime, toolchain, full Git object directory and sources. Both the
 full and record checks boot new guests. This mode uses cold builds
 and cannot take `--build-cache`. Keep the worker under process group
-supervision with a quota on its scratch disk.
+supervision with a quota on its scratch disk. Scratch must be private,
+outside all input trees and support copy-on-write clones. The worker
+tests this with `cp --reflink=always` before taking work.
+
+The first job builds a read-only root image under `SCRATCH/guest-image`.
+Every job boots a writable clone and gets a separate sparse 64 GiB
+input disk plus a 512 KiB reply area. Only the used blocks take space.
+Neither the candidate nor its Git history enters the reusable image.
+Keep input trees immutable. Change the suite digest on every update.
+After draining and fencing all jobs, the operator can remove obsolete
+image directories or discard a damaged image to force a rebuild.
+The worker refuses a mismatched stamp. Worker stderr reports image
+preparation, job staging, VM and inner sandbox times in milliseconds.
+The VM time includes the sandbox. To measure a cold and warm pair,
+run the [KVM qualification command](../INTEGRATION.md#ssh-and-recovery)
+with `reuse_ready_image --nocapture` in place of `qualify_td`.
 
 On a clean td system with only public runtime inputs in `/td/store`,
 prepare a private directory outside the checkout and worker inputs.
@@ -794,7 +809,7 @@ cp -R -P --reflink=auto -- /bin /lib "$kit/"
 cp -R -P --reflink=auto -- /td/store "$kit/td/"
 ```
 
-Use real directories for the kit, bin, lib, td/store, toolchain, Git
+Use real directories for the kit, bin, lib, td, td/store, toolchain, Git
 objects and sources. Verify the inputs and keep the kit immutable.
 Use a new suite digest that covers them, the VM limits and execution
 policy. In the setup, manual enable or work-ready commands above put
