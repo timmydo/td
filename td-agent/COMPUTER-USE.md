@@ -135,6 +135,18 @@ without a list.
 - [x] Check that continued KEY and TYPE request new window numbers
   after the normal redraw delay and after the missing redraw timeout.
   Returning the list must not request an image.
-- [ ] On a build with this fix, repeat Find on a known Firefox page.
+- [x] On a build with this fix, repeat Find on a known Firefox page.
   Verify that `get_window` can follow the keyboard action directly
   without a skipped crop or a separate `list_windows` call.
+
+On 2026-12-18 the T14s booted job 45 at 76cd8d67a, including the
+fix at 86934284e. The running deployment matched the job. On the
+version 8 viewer, two attempts to send a key after only listing
+windows failed. Keyboard input requires a current image. With the
+initial Firefox crop on `about:mozilla`, activity showed
+`list_windows`, `get_window`, `desktop_action`, `get_window` and the
+answer identified the focused Find field. In a second test the seat
+skipped the first TYPE because the target changed. After the model
+refreshed its observation, the successful TYPE was immediately
+followed by a crop and the answer identified one highlighted match.
+Neither successful action needed a new list call before the crop.
