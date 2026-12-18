@@ -1423,8 +1423,29 @@ mod tests {
             .expect("restoring the soft data limit must succeed");
     }
 
+    fn isolated_probe(name: &str) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--ignored", "--nocapture"])
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("TD-SYS-PROBE-OK"),
+            "{output:?}"
+        );
+    }
+
     #[test]
     fn rlimit_data_caps_anon_mmap() {
+        // Fork alone inherits the parallel harness's writable mappings. Exec
+        // keeps its data limit but gives the probe a fresh address space.
+        isolated_probe("sys::tests::rlimit_data_mmap_probe");
+    }
+
+    #[test]
+    #[ignore = "exec-only data limit fixture"]
+    fn rlimit_data_mmap_probe() {
         // The cap is load-bearing: a child with a small RLIMIT_DATA cannot map a
         // large private-anon region, while an uncapped child can. Done in forked
         // children so the limit and the (async-signal-safe) mmap stay isolated
@@ -1472,10 +1493,18 @@ mod tests {
             1,
             "a child capped at 32 MiB RLIMIT_DATA must fail to map {BIG} bytes"
         );
+        println!("TD-SYS-PROBE-OK");
     }
 
     #[test]
     fn a_liveness_pipe_reports_eof_only_once_every_writer_is_gone() {
+        // Even a CLOEXEC writer survives a sibling's fork until exec or exit.
+        isolated_probe("sys::tests::liveness_pipe_probe");
+    }
+
+    #[test]
+    #[ignore = "exec-only pipe fixture"]
+    fn liveness_pipe_probe() {
         // The sandbox reads this ONE bit to decide whether its parent outlived
         // the fork, so both answers have to be real: an open write end must not
         // read as death (that would abort every healthy sandbox), and a closed
@@ -1504,15 +1533,13 @@ mod tests {
             "an unreadable channel must report its errno, not read as a dead parent"
         );
         close(r).expect("close");
-        // Never a descriptor that was once live: this harness runs tests in
-        // parallel threads of one process, so a freed fd number can be handed to
-        // another thread between the two calls — and closing it would break that
-        // test rather than this one.
+        // Never close a descriptor number the process could have reused.
         assert_eq!(
             close(i32::MAX).unwrap_err().raw_os_error(),
             Some(9 /* EBADF */),
             "close must reach the kernel — a stub returning Ok would pass the asserts above"
         );
+        println!("TD-SYS-PROBE-OK");
     }
 
     #[test]
