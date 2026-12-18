@@ -178,6 +178,59 @@ fn client_requires_both_readbacks_and_every_fence() {
 }
 
 #[test]
+fn client_repaints_only_after_successful_fences_and_readbacks() {
+    for (bad_draw, bad_read) in [(0, 0), (1, 0), (60, 0), (120, 0), (0, 1), (0, 2)] {
+        let mut grid = [0; std::mem::size_of::<render::Grid>()];
+        render::prepare(&mut grid);
+        let mut samples = [Duration::ZERO; SAMPLES];
+        let draws = Cell::new(0);
+        let mut reads = 0;
+        let result = render::repaint(
+            &mut grid,
+            &mut samples,
+            |data| {
+                let n = draws.get() + 1;
+                draws.set(n);
+                let index = td_gpu::GlyphGrid::MASK_BYTES as usize / 4;
+                let mask = if n % 2 == 1 { 0xffffff } else { 0 };
+                assert_eq!(
+                    sys::input_words(data).nth(index),
+                    Some(desktop::initial(index) ^ mask)
+                );
+                if n == bad_draw {
+                    return Err(Error::Fence);
+                }
+                Ok(Duration::from_micros(n as u64))
+            },
+            |_, inverted| {
+                reads += 1;
+                assert_eq!(inverted, reads == 1);
+                assert_eq!(draws.get(), if inverted { 1 } else { SAMPLES });
+                if reads == bad_read {
+                    return Err(Error::Mapping);
+                }
+                Ok(())
+            },
+        );
+        if bad_draw != 0 {
+            assert_eq!(result, Err(Error::Fence));
+            assert_eq!(draws.get(), bad_draw);
+            assert_eq!(reads, usize::from(bad_draw > 1));
+        } else if bad_read != 0 {
+            assert_eq!(result, Err(Error::Mapping));
+            assert_eq!(draws.get(), if bad_read == 1 { 1 } else { SAMPLES });
+        } else {
+            assert_eq!(result, Ok(()));
+            assert_eq!(reads, 2);
+            assert_eq!(
+                samples,
+                std::array::from_fn(|i| Duration::from_micros(i as u64 + 1))
+            );
+        }
+    }
+}
+
+#[test]
 fn packet_records_cover_exactly_the_submitted_words() {
     for chip in [Chip::Gfx1103, Chip::Gfx1151] {
         let mut image = [[0; 1024]; 4];
@@ -538,13 +591,15 @@ mod confinement {
             "letop=ifflags==0{pair(2,0)}else{pair(1,flags)}",
             "Request::Va,[u64::from(self.handle),op,address,offset,length,0,0,0",
             "self.buffer.bind(BASE+offset,offset,length,ifmap{flags}else{0})?;",
-            "code.bind(BASE,0,PAGE,2|8)?;",
-            "input.bind(render::INPUT,0,input.bytesasu64,2)?;",
-            "output.bind(render::TARGET.base,0,output.bytesasu64,2|4)?;",
+            "code.bind(Layout::EXECUTABLE,0,Layout::PAGE,2|8)?;",
+            "input.bind(Layout::INPUT,0,input.bytesasu64,2)?;",
+            "output.bind(layout.output().base,0,output.bytesasu64,2|4)?;",
             "output.upload(std::iter::repeat(0))?;",
             "letentries=[self.code.handle,self.input.handle,self.output.handle].map(u64::from);",
             "letlist=[0,pair(entries.len()asu32,8),entries.as_ptr()asu64];",
-            "render::measure(samples,||client.submit(),||client.verify(chip,grid))?;letimage=client.finish()?;",
+            "render::measure(samples,||client.submit(ib),||client.verify(grid,false))?;",
+            "render::repaint(grid,redraws,|data|client.draw(data),|data,inverted|client.verify(data,inverted),)?;letimage=client.finish()?;",
+            "letib=self.upload(grid)?;self.submit(ib)?;",
             "letfile=export_image(&self.output)?;",
             "letmutwords=[output.handle,0x80000,u32::MAX];",
             "syscall(SYS_IOCTL,[output.card.as_raw_fd()asusize,Request::Exportasusize,words.as_mut_ptr()asusize,0,0,0,]",
@@ -553,9 +608,9 @@ mod confinement {
             ".custom_flags(0x20000).open(path)",
             "meta.rdev()!=(226<<8)|u64::from(minor)",
             "if!meta.file_type().is_char_device()||!(128..192).contains(&minor)",
-            "ifbytes==0||bytes>BYTES||!bytes.is_multiple_of(PAGEasusize)",
+            "ifbytes==0||bytes>Layout::MAX_BYTESasusize||!bytes.is_multiple_of(PAGEasusize)",
             "Transfer::Upload(_)=>3,Transfer::Read(_)=>1,",
-            "letchip=client_chip(&file,minor)?;letclient=Client::create(&file,chip,grid)?;",
+            "letchip=client_chip(&file,minor)?;letclient=Client::create(&file,chip,render::layout()?)?;",
             "Request::Wait,[seq,0,u64::from(COMPUTE),pair(0,self.ctx)]",
             ".dispatch(&[u64::from(self.buffer.handle)],ib_descriptor(pass))",
             "letcommands=[pair(1,8),ib.as_ptr()asu64];",

@@ -7,6 +7,93 @@ const CODE: usize = 2 * SLOT;
 /// Two shader slots followed by the largest padded three-step IB.
 pub const WORDS: usize = CODE + 3 * SLOT;
 
+/// Layout of one client image in a fresh GPU address space. Leave a
+/// guard page between each allocation. No address comes from the grid.
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    input_bytes: u64,
+    output: Target,
+    cell: (u8, u8),
+}
+
+impl Layout {
+    pub const PAGE: u64 = 4096;
+    pub const EXECUTABLE: u64 = 1 << 32;
+    pub const INPUT: u64 = Self::EXECUTABLE + 2 * Self::PAGE;
+    pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+    pub fn new(width: u16, height: u16, cell: (u8, u8)) -> Result<Self, Error> {
+        if width > 8192 || height > 8192 {
+            return Err(Error::Geometry);
+        }
+        let (_, _, grid) = dimensions(width, height, cell)?;
+        let pitch = (u32::from(width) * 4).next_multiple_of(256);
+        let bytes = (u64::from(pitch) * u64::from(height)).next_multiple_of(Self::PAGE);
+        let input_bytes = grid.next_multiple_of(Self::PAGE);
+        if bytes > Self::MAX_BYTES || input_bytes > Self::MAX_BYTES {
+            return Err(Error::Length);
+        }
+        Ok(Self {
+            input_bytes,
+            output: Target {
+                base: Self::INPUT + input_bytes + Self::PAGE,
+                bytes,
+                pitch,
+                width,
+                height,
+            },
+            cell,
+        })
+    }
+
+    pub fn input_bytes(self) -> u64 {
+        self.input_bytes
+    }
+
+    pub fn output(self) -> Target {
+        self.output
+    }
+
+    pub fn encode<'a>(
+        self,
+        chip: Chip,
+        grid: &[u8],
+        storage: &'a mut [u32; WORDS],
+    ) -> Result<Submission<'a>, Error> {
+        glyph_frame(
+            chip,
+            Self::EXECUTABLE,
+            Self::INPUT,
+            self.cell,
+            grid,
+            self.output,
+            storage,
+        )
+    }
+}
+
+fn dimensions(
+    surface_width: u16,
+    surface_height: u16,
+    cell: (u8, u8),
+) -> Result<(u16, u16, u64), Error> {
+    let (w, h) = (u16::from(cell.0), u16::from(cell.1));
+    if !(1..=32).contains(&w) || !(1..=32).contains(&h) {
+        return Err(Error::Geometry);
+    }
+    let cols = surface_width / w;
+    let rows = surface_height / h;
+    if cols == 0 || rows == 0 {
+        return Err(Error::Geometry);
+    }
+    let cells = u64::from(cols) * u64::from(rows);
+    Ok((
+        cols * w,
+        rows * h,
+        GlyphGrid::MASK_BYTES + 256 * 4 + cells * 4,
+    ))
+}
+
 /// Upload the entire prefix at the supplied executable address. Submit
 /// only the indicated indirect buffer after both uploads are visible.
 #[derive(Debug)]
@@ -29,17 +116,7 @@ pub fn glyph_frame<'a>(
     output: Target,
     storage: &'a mut [u32; WORDS],
 ) -> Result<Submission<'a>, Error> {
-    let (w, h) = (u16::from(cell.0), u16::from(cell.1));
-    if !(1..=32).contains(&w) || !(1..=32).contains(&h) {
-        return Err(Error::Geometry);
-    }
-    let width = output.width / w * w;
-    let height = output.height / h * h;
-    if width == 0 || height == 0 {
-        return Err(Error::Geometry);
-    }
-    let cells = u64::from(width / w) * u64::from(height / h);
-    let bytes = GlyphGrid::MASK_BYTES + 256 * 4 + cells * 4;
+    let (width, height, bytes) = dimensions(output.width, output.height, cell)?;
     if grid.len() as u64 != bytes {
         return Err(Error::Length);
     }

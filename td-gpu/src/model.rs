@@ -49,9 +49,12 @@ fn pair(lo: u32, hi: u32) -> u64 {
     u64::from(lo) | (u64::from(hi) << 32)
 }
 
-type Translate = fn(u64, u32) -> usize;
-
-fn lane(memory: &mut [u32], code: &[u32], mut r: Registers, word: Translate) -> Option<usize> {
+fn lane(
+    memory: &mut [u32],
+    code: &[u32],
+    mut r: Registers,
+    word: impl Fn(u64, u32) -> usize + Copy,
+) -> Option<usize> {
     let mut pc = code.iter().copied();
     let mut store = None;
     let mut pending = [None; 8];
@@ -151,7 +154,12 @@ fn lane(memory: &mut [u32], code: &[u32], mut r: Registers, word: Translate) -> 
     panic!("missing S_ENDPGM")
 }
 
-fn dispatch(memory: &mut [u32], sh: &[Option<u32>], dimensions: &[u32], word: Translate) -> usize {
+fn dispatch(
+    memory: &mut [u32],
+    sh: &[Option<u32>],
+    dimensions: &[u32],
+    word: impl Fn(u64, u32) -> usize + Copy,
+) -> usize {
     let &[nx, ny, nz, 0x8005] = dimensions else {
         panic!("unexpected dispatch")
     };
@@ -255,7 +263,11 @@ fn execute_ib(memory: &mut [u32], packets: &[u32]) -> usize {
     execute_mapped(memory, packets, word)
 }
 
-fn execute_mapped(memory: &mut [u32], mut packets: &[u32], word: Translate) -> usize {
+fn execute_mapped(
+    memory: &mut [u32],
+    mut packets: &[u32],
+    word: impl Fn(u64, u32) -> usize + Copy,
+) -> usize {
     let mut sh = [None; 0x300];
     let mut writes = 0;
     loop {
@@ -718,7 +730,7 @@ fn whole_frames_survive_late_completion_and_reset_with_reused_fences() {
 #[cfg(test)]
 mod client {
     use super::*;
-    use td_gpu::client::{glyph_frame, WORDS};
+    use td_gpu::client::{glyph_frame, Layout, WORDS};
     use td_widgets::{
         font,
         vt::Terminal,
@@ -726,17 +738,52 @@ mod client {
     };
 
     #[test]
-    #[should_panic(expected = "unmapped client word")]
-    fn client_input_ends_at_its_last_page() {
-        client_word(render::INPUT + render::INPUT_BYTES as u64, READ);
+    fn layout_bounds_include_row_padding_and_the_whole_input() {
+        let maximum = Layout::new(8192, 1024, (8, 16)).unwrap();
+        assert_eq!(maximum.output().bytes, 32 * 1024 * 1024);
+        assert_eq!(maximum.output().pitch, 32768);
+        assert_eq!(maximum.input_bytes(), 129 * PAGE);
+        for (w, h, cell) in [
+            (0, 1, (1, 1)),
+            (8, 15, (8, 16)),
+            (8, 16, (0, 16)),
+            (8, 64, (8, 33)),
+            (8193, 1, (1, 1)),
+            (1, 8193, (1, 1)),
+            (u16::MAX, u16::MAX, (32, 32)),
+            (8192, 1025, (8, 16)),
+            (4097, 2040, (8, 16)),
+            (8192, 1024, (1, 1)),
+        ] {
+            assert!(Layout::new(w, h, cell).is_err(), "{w}x{h} {cell:?}");
+        }
+        let small = Layout::new(1, 1, (1, 1)).unwrap();
+        assert_eq!(small.output().pitch, 256);
+        assert_eq!(small.output().bytes, PAGE);
+        assert_eq!(small.input_bytes(), 65 * PAGE);
+        assert_eq!(Layout::PAGE, PAGE);
+        assert_eq!(Layout::EXECUTABLE, BASE);
+        assert_eq!(Layout::INPUT, BASE + 2 * PAGE);
+        assert_eq!(small.output().base, Layout::INPUT + 66 * PAGE);
+        let mut storage = [CANARY; WORDS];
+        let data = vec![0; small.input_bytes() as usize];
+        assert!(small.encode(Chip::Gfx1103, &data, &mut storage).is_err());
+        assert_eq!(storage, [CANARY; WORDS]);
     }
 
-    fn client_word(va: u64, access: u32) -> usize {
+    #[test]
+    #[should_panic(expected = "unmapped client word")]
+    fn client_input_ends_at_its_last_page() {
+        let layout = render::layout().unwrap();
+        client_word(layout, Layout::INPUT + layout.input_bytes(), READ);
+    }
+
+    fn client_word(layout: Layout, va: u64, access: u32) -> usize {
         assert!(va.is_multiple_of(4));
         for (base, size, allowed) in [
-            (BASE, PAGE, READ | FETCH),
-            (render::INPUT, render::INPUT_BYTES as u64, READ),
-            (render::TARGET.base, render::TARGET.bytes, READ | WRITE),
+            (Layout::EXECUTABLE, PAGE, READ | FETCH),
+            (Layout::INPUT, layout.input_bytes(), READ),
+            (layout.output().base, layout.output().bytes, READ | WRITE),
         ] {
             if (base..base + size).contains(&va) {
                 assert_eq!(allowed & access, access, "client access at {va:#x}");
@@ -749,41 +796,49 @@ mod client {
     #[test]
     fn render_node_proof_writes_only_visible_pixels_and_keeps_the_private_upload() {
         let mut grid = [0; std::mem::size_of::<render::Grid>()];
-        render::prepare(&mut grid);
-        assert_eq!(render::INPUT_BYTES, 303104);
-        assert_eq!(render::OUTPUT_BYTES, 8290304);
-        assert_eq!(render::TARGET.pitch, 7680);
-        assert_eq!(render::TARGET.bytes, render::OUTPUT_BYTES as u64);
-        let input = client_word(render::INPUT, READ);
-        let output = client_word(render::TARGET.base, WRITE);
-        let mut all = storage::desktop_image(&[[CANARY; 1024]; 4]);
+        let layout = render::layout().unwrap();
+        assert_eq!(layout.input_bytes(), 303104);
+        assert_eq!(layout.output().bytes, 8290304);
+        assert_eq!(layout.output().pitch, 7680);
+        let word = |va, access| client_word(layout, va, access);
+        let input = word(Layout::INPUT, READ);
+        let output = word(layout.output().base, WRITE);
+        let end = output + layout.output().bytes as usize / 4;
+        let mut all = vec![CANARY; end + 1024];
         for chip in [Chip::Gfx1103, Chip::Gfx1151] {
-            let mut words = [0; WORDS];
-            let frame = render::encode(chip, &grid, &mut words).unwrap();
-            assert_eq!(frame.ib, BASE + 512);
-            assert_eq!(frame.ib_bytes, 768);
+            render::prepare(&mut grid);
             all.fill(CANARY);
-            all[..frame.upload.len()].copy_from_slice(frame.upload);
-            for (dst, src) in all[input..].iter_mut().zip(render::input_words(&grid)) {
-                *dst = src;
+            all[output..end].fill(0);
+            for inverted in [false, true] {
+                if inverted {
+                    render::invert(&mut grid);
+                }
+                let mut words = [0; WORDS];
+                let frame = layout.encode(chip, &grid, &mut words).unwrap();
+                assert_eq!(frame.ib, BASE + 512);
+                assert_eq!(frame.ib_bytes, 768);
+                all[..frame.upload.len()].copy_from_slice(frame.upload);
+                let input_end = input + layout.input_bytes() as usize / 4;
+                for (dst, src) in all[input..input_end]
+                    .iter_mut()
+                    .zip(sys::input_words(&grid))
+                {
+                    *dst = src;
+                }
+                assert!(all[input + grid.len() / 4..input_end]
+                    .iter()
+                    .all(|&n| n == 0));
+                let mut expected = storage::snapshot(&all);
+                for (i, pixel) in expected[output..end].iter_mut().enumerate() {
+                    *pixel = render::expected(i, inverted);
+                }
+                let ib = word(frame.ib, FETCH);
+                let last = word(frame.ib + u64::from(frame.ib_bytes) - 4, FETCH);
+                assert_eq!(last + 1, frame.upload.len());
+                let packets = storage::snapshot(&all[ib..=last]);
+                assert_eq!(execute_mapped(&mut all, &packets, word), 1919 * 1079);
+                assert_eq!(all.iter().zip(expected).position(|(a, b)| *a != b), None);
             }
-            assert!(all[input + grid.len() / 4..input + render::INPUT_BYTES / 4]
-                .iter()
-                .all(|&n| n == 0));
-            all[output..output + render::OUTPUT_BYTES / 4].fill(0);
-            let mut expected = storage::snapshot(&all);
-            for (i, pixel) in expected[output..output + render::OUTPUT_BYTES / 4]
-                .iter_mut()
-                .enumerate()
-            {
-                *pixel = render::expected(i);
-            }
-            let ib = client_word(frame.ib, FETCH);
-            let last = client_word(frame.ib + u64::from(frame.ib_bytes) - 4, FETCH);
-            assert_eq!(last + 1, frame.upload.len());
-            let packets = storage::snapshot(&all[ib..=last]);
-            assert_eq!(execute_mapped(&mut all, &packets, client_word), 1919 * 1079);
-            assert_eq!(all.iter().zip(expected).position(|(a, b)| *a != b), None);
         }
     }
 
@@ -794,22 +849,11 @@ mod client {
         let mut terminal = Terminal::new(2, 7).unwrap();
         terminal.feed(b"A\x1b[7mB\x1b[0mC\r\n\x1b[1;4mDC");
         let (w, h) = vt_render::cell_size(&font, None);
-        let input = OUTPUT + PAGE;
-        let output = input + desktop::INPUT_WORDS as u64 * 4;
-        let mut all = storage::desktop_image(&[[CANARY; 1024]; 4]);
         for chip in [Chip::Gfx1103, Chip::Gfx1151] {
             for (right, bottom, ib_len) in
                 [(0, 0, 256), (1, 0, 512), (0, 1, 512), (w - 1, h - 1, 768)]
             {
                 let (width, height) = (7 * w + right, 2 * h + bottom);
-                let pitch = width + 3;
-                let target = Target {
-                    base: output,
-                    bytes: (pitch * height * 4) as u64,
-                    pitch: (pitch * 4) as u32,
-                    width: width as u16,
-                    height: height as u16,
-                };
                 let view = Snapshot::new(&terminal, right == 0, false);
                 let mut pixels = vec![0; width * height * 4];
                 vt_render::render(&view, &palette, &font, &mut pixels, width, height).unwrap();
@@ -818,27 +862,21 @@ mod client {
                     vt_render::glyph_grid(&view, &palette, &font, None, &mut data, (width, height))
                         .unwrap();
                 let mut storage = [CANARY; WORDS];
-                let frame = glyph_frame(
-                    chip,
-                    BASE,
-                    input,
-                    grid.cell,
-                    grid.bytes,
-                    target,
-                    &mut storage,
-                )
-                .unwrap();
+                let layout = Layout::new(width as u16, height as u16, grid.cell).unwrap();
+                let word = |va, access| client_word(layout, va, access);
+                let pitch = layout.output().pitch as usize / 4;
+                let start = word(layout.output().base, WRITE);
+                let mut all = vec![CANARY; start + layout.output().bytes as usize / 4];
+                let frame = layout.encode(chip, grid.bytes, &mut storage).unwrap();
                 assert_eq!(frame.ib_bytes, ib_len);
                 assert_eq!(frame.ib, BASE + 512);
                 all[..frame.upload.len()].copy_from_slice(frame.upload);
-                for (dst, src) in all[word(input, READ)..]
+                for (dst, src) in all[word(Layout::INPUT, READ)..]
                     .iter_mut()
                     .zip(grid.bytes.as_chunks::<4>().0)
                 {
                     *dst = u32::from_le_bytes(*src);
                 }
-                let start = word(output, WRITE);
-                all[start..start + pitch * height].fill(CANARY);
                 let mut expected = storage::snapshot(&all);
                 for (y, row) in pixels.chunks_exact(width * 4).enumerate() {
                     for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
@@ -848,7 +886,7 @@ mod client {
                 let ib = word(frame.ib, FETCH);
                 assert_eq!(ib + frame.ib_bytes as usize / 4, frame.upload.len());
                 let packets = storage::snapshot(&all[ib..frame.upload.len()]);
-                assert_eq!(execute_ib(&mut all, &packets), width * height);
+                assert_eq!(execute_mapped(&mut all, &packets, word), width * height);
                 assert_eq!(all.iter().zip(expected).position(|(a, b)| *a != b), None);
             }
         }

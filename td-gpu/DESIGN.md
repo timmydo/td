@@ -179,6 +179,15 @@ image unchanged until the compositor releases it. The test-only
 td-widgets dependency supplies real terminal grids and CPU reference
 frames to the host instruction model.
 
+`client::Layout` reserves one image per fresh GPU address space.
+Start the executable page at 4 GiB. Leave one unmapped page before
+the input and another before the output. Round the input and output
+allocations up to 4096 bytes and the row pitch up to 256 bytes.
+Each surface axis is at most 8192 pixels. Each object is at most
+32 MiB including padding. Require at least one complete cell and
+the exact unpadded grid length on each upload. A change of surface
+or cell dimensions requires a new layout.
+
 ### Render-node diagnostic
 
 From the native graphical session, run the compositor's sibling
@@ -196,11 +205,16 @@ linear XRGB8888 image with 7680-byte pitch. Each row ends with one
 unused word. The right nine columns above the bottom eight rows and
 those eight whole rows use the background color. Three independent
 GTT objects hold code and IB, input and output. The GPU has read and
-execute, read-only and read-write access respectively. Upload the
-private objects once and clear the entire output including padding.
+execute, read-only and read-write access respectively. Clear the
+entire output including padding once before drawing.
 List all three handles in every submission on compute ring zero.
 
-Submit once and verify, time 120 more submissions and verify again.
+Upload the private objects, submit once and verify, time 120 more
+submissions without uploads and verify again. Then time 120 redraws
+into the same image. Invert every RGB entry in the grid's table before
+each redraw. Verify the first inverted image and the last restored one.
+This exercises both new glyph colors in the input and new margin
+colors in the commands without clearing any previous pixels.
 Each wait uses the offscreen test's one-second budget and reset checks.
 Compare every word of the input, code and image against the CPU
 reference, including zero padding through the end of each allocation.
@@ -208,8 +222,10 @@ Any failure ends this attempt. Only then export the finished image
 through PRIME with close-on-exec, check the size, retire the mappings,
 release the objects and context, close the DRM file and verify the
 export size again. Report `TD-GPU-CLIENT` with the chip, node, geometry,
-byte count and submit-to-fence distribution. Require the final
-`TD-GPU-SELFTEST PASS`. These samples exclude uploads and readback.
+byte count and both latency distributions. `submit_to_fence` isolates
+submission and completion. `encode_to_fence` includes encoding, both
+uploads and the initial context check. Both exclude grid preparation,
+readback and export. Require the final `TD-GPU-SELFTEST PASS`.
 Wayland import, compositor release and presentation remain separate
 checks. The helper drops the export without displaying it.
 

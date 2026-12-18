@@ -4,6 +4,8 @@ use std::fs::File;
 use std::mem::size_of_val;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::time::{Duration, Instant};
+use td_gpu::client::{Layout, Submission, WORDS};
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
 compile_error!("td-gpu diagnostic requires Linux x86-64");
@@ -186,7 +188,8 @@ struct Buffer<'a> {
 
 impl<'a> Buffer<'a> {
     fn create(card: BorrowedFd<'a>, bytes: usize) -> Result<Self> {
-        if bytes == 0 || bytes > BYTES || !bytes.is_multiple_of(PAGE as usize) {
+        if bytes == 0 || bytes > Layout::MAX_BYTES as usize || !bytes.is_multiple_of(PAGE as usize)
+        {
             return Err(Error::Mapping);
         }
         let handle = ioctl(card, Request::Create, [bytes as u64, PAGE, 2, 1])? as u32;
@@ -463,8 +466,9 @@ fn client_chip(file: &File, minor: u8) -> Result<Chip> {
 
 pub(super) fn client_image(
     path: &str,
-    grid: &render::Grid,
-    samples: &mut [std::time::Duration; super::SAMPLES],
+    grid: &mut render::Grid,
+    samples: &mut [Duration; super::SAMPLES],
+    redraws: &mut [Duration; super::SAMPLES],
 ) -> Result<(Chip, File)> {
     use std::os::unix::fs::OpenOptionsExt;
     let minor = render::minor(path).ok_or(Error::Unsupported)?;
@@ -475,72 +479,107 @@ pub(super) fn client_image(
         .open(path)
         .map_err(|error| Error::OpenRenderNode(error.kind()))?;
     let chip = client_chip(&file, minor)?;
-    let client = Client::create(&file, chip, grid)?;
-    render::measure(samples, || client.submit(), || client.verify(chip, grid))?;
+    let client = Client::create(&file, chip, render::layout()?)?;
+    let ib = client.upload(grid)?;
+    render::measure(samples, || client.submit(ib), || client.verify(grid, false))?;
+    render::repaint(
+        grid,
+        redraws,
+        |data| client.draw(data),
+        |data, inverted| client.verify(data, inverted),
+    )?;
     let image = client.finish()?;
     Ok((chip, image))
 }
 
 struct Client<'a> {
+    layout: Layout,
+    chip: Chip,
     queue: Queue<'a>,
     code: Buffer<'a>,
     input: Buffer<'a>,
     output: Buffer<'a>,
-    ib: [u64; 4],
+}
+
+pub(super) fn input_words(grid: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    grid.as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .chain(std::iter::repeat(0))
 }
 
 impl<'a> Client<'a> {
-    fn create(file: &'a File, chip: Chip, grid: &render::Grid) -> Result<Self> {
+    fn create(file: &'a File, chip: Chip, layout: Layout) -> Result<Self> {
         let card = file.as_fd();
-        let mut words = [0; td_gpu::client::WORDS];
-        let frame = render::encode(chip, grid, &mut words)?;
         let queue = Queue::create(card)?;
-        let code = Buffer::create(card, PAGE as usize)?;
-        let input = Buffer::create(card, render::INPUT_BYTES)?;
-        let output = Buffer::create(card, render::OUTPUT_BYTES)?;
-        code.bind(BASE, 0, PAGE, 2 | 8)?;
-        input.bind(render::INPUT, 0, input.bytes as u64, 2)?;
-        output.bind(render::TARGET.base, 0, output.bytes as u64, 2 | 4)?;
-        code.upload(frame.upload.iter().copied().chain(std::iter::repeat(0)))?;
-        input.upload(render::input_words(grid))?;
+        let code = Buffer::create(card, Layout::PAGE as usize)?;
+        let input = Buffer::create(card, layout.input_bytes() as usize)?;
+        let output = Buffer::create(card, layout.output().bytes as usize)?;
+        code.bind(Layout::EXECUTABLE, 0, Layout::PAGE, 2 | 8)?;
+        input.bind(Layout::INPUT, 0, input.bytes as u64, 2)?;
+        output.bind(layout.output().base, 0, output.bytes as u64, 2 | 4)?;
         output.upload(std::iter::repeat(0))?;
-        let ib = descriptor(frame.ib, frame.ib_bytes);
         Ok(Self {
+            layout,
+            chip,
             queue,
             code,
             input,
             output,
-            ib,
         })
     }
 
-    fn submit(&self) -> Result<(u64, std::time::Duration)> {
+    fn encode<'b>(&self, grid: &[u8], words: &'b mut [u32; WORDS]) -> Result<Submission<'b>> {
+        self.layout
+            .encode(self.chip, grid, words)
+            .map_err(|_| Error::Encoding)
+    }
+
+    fn upload(&self, grid: &[u8]) -> Result<[u64; 4]> {
+        let mut words = [0; WORDS];
+        let frame = self.encode(grid, &mut words)?;
+        self.code
+            .upload(frame.upload.iter().copied().chain(std::iter::repeat(0)))?;
+        self.input.upload(input_words(grid))?;
+        Ok(descriptor(frame.ib, frame.ib_bytes))
+    }
+
+    fn draw(&self, grid: &[u8]) -> Result<Duration> {
+        let start = Instant::now();
+        let ib = self.upload(grid)?;
+        self.submit(ib)?;
+        Ok(start.elapsed())
+    }
+
+    fn submit(&self, ib: [u64; 4]) -> Result<(u64, Duration)> {
         let entries = [self.code.handle, self.input.handle, self.output.handle].map(u64::from);
         super::timed(
             std::time::Duration::from_secs(1),
             || self.queue.state(),
-            || self.queue.dispatch(&entries, self.ib),
+            || self.queue.dispatch(&entries, ib),
             |seq| self.queue.done(seq),
         )
     }
 
-    fn verify(&self, chip: Chip, grid: &render::Grid) -> Result<()> {
-        let mut words = [0; td_gpu::client::WORDS];
-        let frame = render::encode(chip, grid, &mut words)?;
+    fn verify(&self, grid: &[u8], inverted: bool) -> Result<()> {
+        let mut words = [0; WORDS];
+        let frame = self.encode(grid, &mut words)?;
         self.code
             .verify(frame.upload.iter().copied().chain(std::iter::repeat(0)))?;
-        self.input.verify(render::input_words(grid))?;
+        self.input.verify(input_words(grid))?;
         self.output
-            .verify((0..render::OUTPUT_BYTES / 4).map(render::expected))?;
+            .verify((0..self.output.bytes / 4).map(|i| render::expected(i, inverted)))?;
         self.queue.state()
     }
 
     fn finish(self) -> Result<File> {
         let file = export_image(&self.output)?;
         for (buffer, va) in [
-            (self.code, BASE),
-            (self.input, render::INPUT),
-            (self.output, render::TARGET.base),
+            (self.code, Layout::EXECUTABLE),
+            (self.input, Layout::INPUT),
+            (self.output, self.layout.output().base),
         ] {
             buffer.bind(va, 0, buffer.bytes as u64, 0)?;
             buffer.close()?;
@@ -561,7 +600,7 @@ mod tests {
             descriptor(BASE + 512, 768),
             [1 << 38, BASE + 512, (1 << 32) | 768, 0]
         );
-        for bytes in [0, 1, 4095, 4097, BYTES + 4096] {
+        for bytes in [0, 1, 4095, 4097, Layout::MAX_BYTES as usize + 4096] {
             assert!(matches!(
                 Buffer::create(null.as_fd(), bytes),
                 Err(Error::Mapping)

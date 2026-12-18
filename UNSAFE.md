@@ -103,6 +103,7 @@ Per crate:
 - [`td-gpu`](unsafe/td-gpu.md) keeps its encoder safe. Its offscreen
   diagnostic has one syscall instruction, bounded transfers through
   GEM mappings and one adoption of an exported image descriptor.
+  Render-node redraws reuse the private mappings only after retirement.
 - [`td-dmabuf-copy`](unsafe/td-dmabuf-copy.md), td-compositor's copy
   helper, confines itself with seccomp through one syscall instruction,
   adopts the descriptors a request carries at one site, and owns a

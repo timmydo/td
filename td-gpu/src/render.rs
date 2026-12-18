@@ -1,28 +1,14 @@
 //! Independent render-node proof with the client's command encoder.
-use super::{
-    desktop, latency, sys, Chip, Error, Pass, Result, Target, BASE, OUTPUT, PAGE, SAMPLES,
-};
+use super::{desktop, latency, sys, Error, Pass, Result, SAMPLES};
 use std::time::Duration;
-use td_gpu::{client, GlyphGrid};
+use td_gpu::{client::Layout, GlyphGrid};
 
 const GRID_BYTES: usize = GlyphGrid::MASK_BYTES as usize + 4 * (256 + 191 * 51);
 pub(super) type Grid = [u8; GRID_BYTES];
-const fn pages(bytes: usize) -> usize {
-    bytes.div_ceil(PAGE as usize) * PAGE as usize
-}
 
-pub(super) const INPUT_BYTES: usize = pages(GRID_BYTES);
-pub(super) const OUTPUT_BYTES: usize = pages(1920 * 1079 * 4);
-// Use the instruction model's input and screen addresses, with unmapped gaps.
-pub(super) const INPUT: u64 = OUTPUT + PAGE;
-pub(super) const TARGET: Target = Target {
-    base: INPUT + 4 * desktop::INPUT_WORDS as u64,
-    bytes: OUTPUT_BYTES as u64,
-    pitch: 1920 * 4,
-    width: 1919,
-    height: 1079,
-};
-const _: () = assert!(BASE + PAGE <= INPUT && INPUT + INPUT_BYTES as u64 <= TARGET.base);
+pub(super) fn layout() -> Result<Layout> {
+    Layout::new(1919, 1079, (10, 21)).map_err(|_| Error::Encoding)
+}
 
 pub(super) fn minor(path: &str) -> Option<u8> {
     let digits = path.strip_prefix("/dev/dri/renderD")?;
@@ -38,33 +24,33 @@ pub(super) fn prepare(grid: &mut Grid) {
     }
 }
 
-pub(super) fn encode<'a>(
-    chip: Chip,
-    grid: &Grid,
-    words: &'a mut [u32; client::WORDS],
-) -> Result<client::Submission<'a>> {
-    client::glyph_frame(chip, BASE, INPUT, (10, 21), grid, TARGET, words)
-        .map_err(|_| Error::Encoding)
-}
-
-pub(super) fn input_words(grid: &Grid) -> impl Iterator<Item = u32> + '_ {
-    grid.as_chunks::<4>()
+// Change every visible pixel, including the two margin fills in the IB.
+pub(super) fn invert(grid: &mut Grid) {
+    for color in grid
+        .as_chunks_mut::<4>()
         .0
-        .iter()
-        .copied()
-        .map(u32::from_le_bytes)
-        .chain(std::iter::repeat(0))
-        .take(INPUT_BYTES / 4)
+        .iter_mut()
+        .skip(GlyphGrid::MASK_BYTES as usize / 4)
+        .take(256)
+    {
+        *color = (u32::from_le_bytes(*color) ^ 0xffffff).to_le_bytes();
+    }
 }
 
-pub(super) fn expected(i: usize) -> u32 {
+pub(super) fn expected(i: usize, inverted: bool) -> u32 {
     let (x, y) = (i % 1920, i / 1920);
     if x >= 1919 || y >= 1079 {
-        0
-    } else if x >= 1910 || y >= 1071 {
+        return 0;
+    }
+    let rgb = if x >= 1910 || y >= 1071 {
         desktop::initial(GlyphGrid::MASK_BYTES as usize / 4) & 0xffffff
     } else {
         desktop::expected(desktop::INPUT_WORDS + i, Pass::Glyphs)
+    };
+    if inverted {
+        rgb ^ 0xffffff
+    } else {
+        rgb
     }
 }
 
@@ -81,17 +67,36 @@ pub(super) fn measure(
     verify()
 }
 
+pub(super) fn repaint(
+    grid: &mut Grid,
+    samples: &mut [Duration; SAMPLES],
+    mut draw: impl FnMut(&Grid) -> Result<Duration>,
+    mut verify: impl FnMut(&Grid, bool) -> Result<()>,
+) -> Result<()> {
+    const _: () = assert!(SAMPLES > 0 && SAMPLES.is_multiple_of(2));
+    for (i, time) in samples.iter_mut().enumerate() {
+        invert(grid);
+        *time = draw(grid)?;
+        if i == 0 || i + 1 == SAMPLES {
+            verify(grid, i == 0)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn run(path: &str) -> Result<()> {
     let mut grid = [0; GRID_BYTES];
     prepare(&mut grid);
     let mut samples = [Duration::ZERO; SAMPLES];
-    let (chip, image) = sys::client_image(path, &grid, &mut samples)?;
+    let mut redraws = [Duration::ZERO; SAMPLES];
+    let (chip, image) = sys::client_image(path, &mut grid, &mut samples, &mut redraws)?;
     // The exported buffer must outlive the originating DRM file.
     let bytes = image.metadata().map_err(|_| Error::Mapping)?.len();
-    if bytes != TARGET.bytes {
+    if bytes != layout()?.output().bytes {
         return Err(Error::Mapping);
     }
     let stats = latency(&mut samples)?;
-    eprintln!("TD-GPU-CLIENT {chip:?} {path} 1919x1079 XRGB8888 pitch=7680 bytes={bytes} pixels=ok export=ok samples={SAMPLES} submit_to_fence={stats:?}");
+    let redraw = latency(&mut redraws)?;
+    eprintln!("TD-GPU-CLIENT {chip:?} {path} 1919x1079 XRGB8888 pitch=7680 bytes={bytes} pixels=ok export=ok samples={SAMPLES} submit_to_fence={stats:?} encode_to_fence={redraw:?}");
     Ok(())
 }

@@ -40,10 +40,10 @@ or act on a handle that has already been freed.
 | VERSION | 0xc0406400 | 64 bytes with a live writable 16-byte name and no date or description |
 | GEM_CLOSE | 0x40086409 | 8 bytes naming one owned object |
 | PRIME_HANDLE_TO_FD | 0xc00c642d | 12 bytes for the render client's output handle, DRM_CLOEXEC and returned fd |
-| GEM_CREATE | 0xc0206440 | 32 bytes for 3229 CPU-accessible GTT pages on the card, or separate allocations of 1, 74 and 2024 pages on the render node |
+| GEM_CREATE | 0xc0206440 | 32 bytes for 3229 CPU-accessible GTT pages on the card, or one executable page and two separate allocations of up to 8192 pages each on the render node (74 and 2024 in the diagnostic) |
 | GEM_MMAP | 0xc0086441 | 8 bytes exchanging an owned handle for a mapping offset |
 | CTX | 0xc0106442 | 16 bytes for normal allocation, QUERY_STATE2 and free |
-| CS | 0xc0186444 | 24 bytes pointing to two live chunk pointers, their headers, one BO list with one or three entries and one descriptor for a fixed 256-byte or 768-byte compute IB |
+| CS | 0xc0186444 | 24 bytes pointing to two live chunk pointers, their headers, one BO list with one or three entries and one descriptor for a 256-, 512- or 768-byte compute IB |
 | INFO | 0x40206445 | 32 bytes pointing to a writable 40-byte HW_IP_INFO result for compute instance zero |
 | GEM_VA | 0x40406448 | 64 bytes for one of six fixed card ranges or three client ranges, MAP or UNMAP only |
 | WAIT_CS | 0xc0206449 | 32 bytes polling the returned fence on that context and ring zero |
@@ -74,9 +74,11 @@ the shared file. See [td-gpu](../td-gpu/DESIGN.md) for the schedule.
 ## Client export
 
 The render client maps separate code and IB (RX), glyphs (R) and
-image (RW) objects. It initializes all bytes, including zeroing unused
-storage. After checking every word and the context on the first and
-last frames, `export_image` alone adopts the fresh nonnegative descriptor
+image (RW) objects with unmapped guard pages between them. It initializes
+all bytes, including zeroing unused storage. Each redraw replaces both
+private uploads only after the last fence and a clean context check.
+After checking every word and the context on the first and last frames
+of both series, `export_image` alone adopts the fresh nonnegative descriptor
 returned by a successful PRIME call. This third scoped exception uses
 `File::from_raw_fd` once. The output handle is fixed by the caller.
 No other object is exported. No CPU mapping survives export. The file
