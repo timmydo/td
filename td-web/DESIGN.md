@@ -47,8 +47,8 @@ control socket, and that only when run on a host with one (§8,
 its profile, one bounded store in its own account's data directory
 (§6, "The profile"); it
 writes no other file but one the person saves, or bookmarks exported, into
-a Downloads the human granted it (§5, "Saving"); it has no GPU path
-(td-ui renders in software, td-ui/DESIGN.md "The GPU path"); and it is
+a Downloads the human granted it (§5, "Saving"). Its window can use
+client-side GPU text rendering (td-ui/DESIGN.md "The GPU path"). It is
 not registered as `BROWSER`, nor the OpenURI target unless a caller asks
 for it (§7).
 
@@ -57,7 +57,8 @@ for it (§7).
 td-web is a zone-one program (TRUST.md "Trust zones"): the `td-web`
 crate is a standalone `td-*` roster crate built by td's Rust toolchain
 in the Debian build root like every Cargo recipe. Its closure is `std`
-and td's own crates by path: `td-ui` for the window, `td-page` for
+and td's own crates by path: `td-ui` for the window, `td-gpu-linux`
+and its `td-gpu` encoder for optional text rendering, `td-page` for
 making, laying out and painting a page (§10) with `td-html` for
 markup's tree, `td-css` for style sheets, `td-dom` for the tree's HTML
 projection and `td-layout` for layout, `td-charset` for text in

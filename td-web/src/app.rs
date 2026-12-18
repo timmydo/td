@@ -7813,9 +7813,16 @@ fn run_window(
     static PORTAL: std::sync::OnceLock<pick::Portal> = std::sync::OnceLock::new();
     app.picker = PORTAL.get_or_init(|| pick::Portal::at(bus.as_deref()));
     app.launch(start.as_deref());
-    let ran =
-        td_ui::window::run_with_prose(&mut app, stream, std::env::temp_dir(), typeface, prose)
-            .map_err(|why| why.to_string());
+    let mut renderer = BrowserRenderer::default();
+    let ran = td_ui::window::run_with_renderer(
+        &mut app,
+        stream,
+        std::env::temp_dir(),
+        typeface,
+        prose,
+        Some(&mut renderer),
+    )
+    .map_err(|why| why.to_string());
     app.finish_saving();
     if ran.is_ok() && app.save_tabs().is_err() {
         eprintln!("td-web could not save the open tabs");
@@ -7823,9 +7830,65 @@ fn run_window(
     ran
 }
 
+#[derive(Default)]
+struct BrowserRenderer {
+    device: Option<u64>,
+    images: [Option<td_gpu_linux::Surface>; td_ui::client::BUFFERS],
+}
+
+impl BrowserRenderer {
+    fn layout((width, height): (usize, usize)) -> Option<td_gpu_linux::Layout> {
+        td_gpu_linux::Layout::text(width.try_into().ok()?, height.try_into().ok()?).ok()
+    }
+}
+
+impl td_ui::window::TextRenderer for BrowserRenderer {
+    fn discover(&mut self) -> Option<u64> {
+        self.device = Some(td_gpu_linux::RenderNode::discover()?.device());
+        self.device
+    }
+
+    fn supports(&self, size: (usize, usize)) -> bool {
+        Self::layout(size).is_some()
+    }
+
+    fn render(
+        &mut self,
+        slot: usize,
+        size: (usize, usize),
+        data: &[u8],
+    ) -> Option<(&std::fs::File, usize)> {
+        let image = self.images.get_mut(slot)?;
+        let next = match image.take() {
+            Some(previous) => previous.redraw(data, None)?,
+            None => {
+                let layout = Self::layout(size)?;
+                td_gpu_linux::RenderNode::reopen(self.device?)?.render(layout, data)?
+            }
+        };
+        *image = Some(next);
+        let current = image.as_ref()?;
+        Some((current.image(), current.layout().output().pitch as usize))
+    }
+
+    fn discard(&mut self, slot: usize) {
+        if let Some(image) = self.images.get_mut(slot) {
+            *image = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+    #[test]
+    fn text_eligibility_checks_padded_output_per_frame() {
+        use td_ui::window::TextRenderer;
+        let renderer = super::BrowserRenderer::default();
+        assert!(!renderer.supports((3841, 2160)));
+        assert!(renderer.supports((3840, 2160)));
+    }
+
     mod address;
     mod async_scripts;
     mod behind;

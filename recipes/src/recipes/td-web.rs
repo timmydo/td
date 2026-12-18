@@ -3,7 +3,8 @@ use crate::types::Recipe;
 /// td-web, td's own document browser (td-web/DESIGN.md) and the program the
 /// `web` application packages. Built as the other toolkit consumers are: a
 /// static Cargo build of its own tree with its path dependencies staged
-/// beside it (td-page, which makes, lays out and paints its pages, and
+/// beside it (td-gpu-linux and td-gpu for client text rendering,
+/// td-page, which makes, lays out and paints its pages, and
 /// td-css, td-dom, td-layout and td-svg, which it does that with;
 /// td-picture, the picture path it decodes through, and td-js-web
 /// with td-js and td-h1 for script, td-web-content for process
@@ -35,6 +36,8 @@ pub fn recipe() -> Recipe {
             "td-fetch-client",
             "td-fs",
             "td-gif",
+            "td-gpu",
+            "td-gpu-linux",
             "td-h1",
             "td-html",
             "td-jpeg",
@@ -106,6 +109,8 @@ mod tests {
                 "td-fetch-client".into(),
                 "td-fs".into(),
                 "td-gif".into(),
+                "td-gpu".into(),
+                "td-gpu-linux".into(),
                 "td-h1".into(),
                 "td-html".into(),
                 "td-jpeg".into(),
@@ -185,6 +190,8 @@ mod tests {
                 "td-font",
                 "td-fs",
                 "td-gif",
+                "td-gpu",
+                "td-gpu-linux",
                 "td-h1",
                 "td-html",
                 "td-inflate",

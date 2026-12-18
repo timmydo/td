@@ -537,7 +537,7 @@ impl Painter {
     pub fn paint_in(
         &mut self,
         admission: &dyn td_alloc::Reservations,
-        pixels: &mut [u8],
+        (pixels, table): (&mut [u8], Option<&mut [u8]>),
         frame: &Frame,
         theme: &'static crate::theme::Theme,
         keys: &mut crate::keys::Overlay,
@@ -551,6 +551,9 @@ impl Painter {
             .with_typeface(self.typeface.as_mut())
             .with_prose(self.prose.as_mut())
             .with_theme(theme);
+        if let Some(table) = table {
+            raster.defer_text(table);
+        }
         paint(&mut raster, surface)?;
         keys.emit(surface, surface.bounds(), &mut |draw| raster.draw(draw));
         Ok(())
@@ -591,7 +594,8 @@ impl Title {
     }
 }
 
-pub type PaintFrame<'a> = dyn FnMut(&mut [u8], Option<&mut FrameText>) -> Result<(), String> + 'a;
+pub type PaintFrame<'a> =
+    dyn FnMut(&mut [u8], Option<&mut FrameText>, Option<&mut [u8]>) -> Result<(), String> + 'a;
 
 /// The host lends a frame buffer only when it can attempt submission.
 pub trait Presenter {
@@ -927,8 +931,10 @@ impl View {
         } else {
             self.desktop_revision.wrapping_add(1).max(1)
         };
-        let result =
-            presenter.submit(self.frame.surface(), describe, &mut |pixels, mut text| {
+        let result = presenter.submit(
+            self.frame.surface(),
+            describe,
+            &mut |pixels, mut text, table| {
                 if let Some(out) = text.as_deref_mut().filter(|_| describe) {
                     use core::fmt::Write;
                     let actions = handler.desktop_actions();
@@ -942,13 +948,14 @@ impl View {
                 }
                 self.painter.paint_in(
                     admission,
-                    pixels,
+                    (pixels, table),
                     &self.frame,
                     theme,
                     &mut self.keys,
                     |raster, extent| handler.paint_described(raster, extent, text),
                 )
-            })?;
+            },
+        )?;
         match result {
             Submission::Presented => {
                 self.desktop_revision = revision;
@@ -1488,6 +1495,7 @@ mod tests {
                 paint(
                     &mut vec![0; surface.width * surface.height * 4],
                     describe.then_some(&mut out),
+                    None,
                 )?;
                 if describe {
                     self.requests.push(out.as_str().into());
@@ -1944,7 +1952,7 @@ mod tests {
         let mut short = [123; 4];
         let mut paints = 0;
         assert_eq!(
-            painter.paint_in(&no, &mut short, &frame, theme, &mut keys, |_, _| {
+            painter.paint_in(&no, (&mut short, None), &frame, theme, &mut keys, |_, _| {
                 paints += 1;
                 Ok(())
             }),
@@ -1954,17 +1962,29 @@ mod tests {
         assert_eq!(short, [123; 4]);
         let mut pixels = vec![0; surface.width * surface.height * 4];
         assert_eq!(
-            painter.paint_in(&no, &mut pixels, &frame, theme, &mut keys, |_, _| Err(
-                "paint".into()
-            )),
+            painter.paint_in(
+                &no,
+                (&mut pixels, None),
+                &frame,
+                theme,
+                &mut keys,
+                |_, _| Err("paint".into())
+            ),
             Err("paint".into())
         );
         assert!(pixels.iter().all(|&byte| byte == 0));
         painter
-            .paint_in(&no, &mut pixels, &frame, theme, &mut keys, |_, extent| {
-                assert_eq!(extent, surface);
-                Ok(())
-            })
+            .paint_in(
+                &no,
+                (&mut pixels, None),
+                &frame,
+                theme,
+                &mut keys,
+                |_, extent| {
+                    assert_eq!(extent, surface);
+                    Ok(())
+                },
+            )
             .unwrap();
         assert!(pixels.iter().any(|&byte| byte != 0));
     }

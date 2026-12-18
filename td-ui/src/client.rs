@@ -1018,7 +1018,7 @@ impl<T: Tag> Client<T> {
         self.present_frame(width, height, (width, height), enabled, paint)
     }
 
-    fn description_object(&mut self, tag: Option<T>) -> Result<Option<u32>> {
+    pub(crate) fn description_object(&mut self, tag: Option<T>) -> Result<Option<u32>> {
         self.protocol.globals.description_in(
             &EVENT_STORAGE,
             &mut self.protocol.objects,

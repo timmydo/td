@@ -126,8 +126,53 @@ pub fn cell_font(font: &Font) -> Result<td_font::cell::CellFont<'_, Vec<u32>>, E
     td_font::cell::CellFont::new(index, glyphs)
 }
 
+/// Private prefix for the mixed text frame accepted by td-gpu.
+pub const RAMP_BYTES: usize = 16 * 256 * 4;
+
+struct Ramps<'a> {
+    table: &'a mut [u8],
+    colors: [Option<(u32, u32)>; 16],
+}
+
+impl Ramps<'_> {
+    fn register(&mut self, style: GlyphStyle) -> Option<u8> {
+        let pair = (style.background, style.ink);
+        for (i, (slot, bytes)) in self
+            .colors
+            .iter_mut()
+            .zip(self.table.as_chunks_mut::<1024>().0.iter_mut())
+            .enumerate()
+        {
+            if slot.is_none() {
+                *slot = Some(pair);
+                for (a, out) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    out.copy_from_slice(&(mix(pair.0, pair.1, a as u8) | 0xff000000).to_le_bytes());
+                }
+            }
+            if *slot == Some(pair) {
+                return Some(i as u8);
+            }
+        }
+        None
+    }
+}
+
+/// Resolve a pending mixed frame for SHM, or a span before image blending.
+pub fn resolve_text(table: &[u8], pixels: &mut [[u8; 4]]) {
+    for pixel in pixels {
+        let [alpha, id, _, x] = *pixel;
+        if x & 128 == 0 {
+            let i = usize::from(u16::from_le_bytes([alpha, id & 15])) * 4;
+            if let Some(color) = table.get(i..i + 4) {
+                pixel.copy_from_slice(color);
+            }
+        }
+    }
+}
+
 pub struct Raster<'pixels, 'font> {
     buffer: XrgbBuffer<'pixels>,
+    ramps: Option<Ramps<'pixels>>,
     // Keep one pair per raster so alternating styles cannot churn the table.
     ramp: Option<(u32, u32, GlyphRamp)>,
     font: td_font::cell::CellFont<'font, Vec<u32>>,
@@ -151,6 +196,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
         let font = cell_font(font)?;
         Ok(Self {
             buffer: XrgbBuffer::new(pixels, surface, stride)?,
+            ramps: None,
             ramp: None,
             font,
             face: None,
@@ -158,6 +204,33 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
             cell: Metrics::new(None, surface.scale),
             theme: &SAND,
         })
+    }
+
+    pub(crate) fn defer_text(&mut self, table: &'pixels mut [u8]) {
+        self.ramps = Some(Ramps {
+            table,
+            colors: [None; 16],
+        });
+    }
+
+    fn resolve_under(&mut self, clip: Rect, rect: Rect) {
+        let Some(ramps) = &self.ramps else { return };
+        let Some(area) = clip
+            .intersection(rect)
+            .and_then(|r| r.intersection(self.buffer.surface().bounds()))
+        else {
+            return;
+        };
+        let start = area.x as usize;
+        for y in area.y..area.y + i64::from(area.height) {
+            if let Some(span) = self
+                .buffer
+                .row_mut(y as usize)
+                .and_then(|line| line.get_mut(start..start + area.width as usize))
+            {
+                resolve_text(ramps.table, span);
+            }
+        }
     }
 
     /// Executes every `Glyph` through `face` from here on: in the face's
@@ -260,6 +333,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
     /// Blends `fitted` with its top left at `rect`'s, inside `clip`: each
     /// premultiplied pixel over the buffer's, which is opaque.
     pub fn image(&mut self, clip: Rect, rect: Rect, fitted: &Fitted) {
+        self.resolve_under(clip, rect);
         self.buffer.image(clip, rect, fitted);
     }
 
@@ -268,6 +342,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
     /// `clip`: what `image` draws of `fitted.fit_exact` at that size,
     /// with no copy made.
     pub fn image_scaled(&mut self, clip: Rect, rect: Rect, fitted: &Fitted, factor: usize) {
+        self.resolve_under(clip, rect);
         self.buffer.image_scaled(clip, rect, fitted, factor);
     }
 
@@ -315,7 +390,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
                 );
                 blend(
                     &mut self.buffer,
-                    &mut self.ramp,
+                    (&mut self.ramp, self.ramps.as_mut()),
                     face.atlas().page(),
                     entry,
                     origin,
@@ -362,7 +437,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
                     let page = atlas.page();
                     return blend(
                         &mut self.buffer,
-                        &mut self.ramp,
+                        (&mut self.ramp, self.ramps.as_mut()),
                         page,
                         entry,
                         origin,
@@ -418,7 +493,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
 /// ink by the coverage, never a read of the buffer.
 fn blend(
     buffer: &mut XrgbBuffer<'_>,
-    cache: &mut Option<(u32, u32, GlyphRamp)>,
+    (cache, ramps): (&mut Option<(u32, u32, GlyphRamp)>, Option<&mut Ramps<'_>>),
     page: &[u8],
     entry: Entry,
     (x, y): (i64, i64),
@@ -434,6 +509,7 @@ fn blend(
     let Some(area) = rect.intersection(clip) else {
         return;
     };
+    let id = ramps.and_then(|r| r.register(style));
     let (paper, ink, table) = cache.get_or_insert_with(|| {
         (
             style.background,
@@ -454,9 +530,10 @@ fn blend(
             if alpha == 0 {
                 continue;
             }
-            let color = match &ramp {
-                Some(table) => table.pixel(alpha),
-                None => (mix(style.background, style.ink, alpha) | 0xff000000).to_le_bytes(),
+            let color = match (id, &ramp) {
+                (Some(index), _) => [alpha, index, 0, 0],
+                (_, Some(table)) => table.pixel(alpha),
+                _ => (mix(style.background, style.ink, alpha) | 0xff000000).to_le_bytes(),
             };
             if let Some(pixel) = line.get_mut(px as usize) {
                 *pixel = color;
@@ -498,4 +575,60 @@ const fn mix(from: u32, to: u32, alpha: u8) -> u32 {
         shift += 8;
     }
     color
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    fn mixed_text_matches_software_through_images_clips_and_ramp_exhaustion() {
+        let surface = Surface::new(256, 18, Scale::default()).unwrap();
+        let font = crate::font::pinned().unwrap();
+        let mut reference = [255; 256 * 18 * 4];
+        let mut mixed = reference;
+        let mut table = [0; RAMP_BYTES];
+        let entry = Entry {
+            x: 0,
+            y: 0,
+            left: 0,
+            top: 0,
+            width: 256,
+            height: 1,
+        };
+        let page: [u8; 256] = core::array::from_fn(|i| i as u8);
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut picture = Fitted::transparent(&admission, 1, 1).unwrap();
+        picture.bgra.copy_from_slice(&[48, 16, 0, 128]);
+        for (out, defer) in [(&mut reference, false), (&mut mixed, true)] {
+            let mut r = Raster::new(out, &font, surface, 1024).unwrap();
+            if defer {
+                r.defer_text(&mut table);
+            }
+            for row in 0..18 {
+                let style = GlyphStyle::regular(0x456712 + row as u32, 0xf1f2f3);
+                blend(
+                    &mut r.buffer,
+                    (&mut r.ramp, r.ramps.as_mut()),
+                    &page,
+                    entry,
+                    (-1, row),
+                    surface.bounds(),
+                    style,
+                );
+            }
+            let area = Rect {
+                x: 50,
+                y: 2,
+                width: 4,
+                height: 4,
+            };
+            r.image_scaled(surface.bounds(), area, &picture, 4);
+            r.image(surface.bounds(), Rect { x: 100, ..area }, &picture);
+        }
+        assert_eq!(mixed[3], 0);
+        assert_eq!(mixed[16 * 1024 + 3], 255);
+        resolve_text(&table, mixed.as_chunks_mut::<4>().0);
+        assert!(mixed == reference);
+    }
 }

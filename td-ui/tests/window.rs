@@ -609,6 +609,104 @@ fn the_window_names_the_toplevel_and_lays_the_surface_out_on_configure() {
 }
 
 #[test]
+fn renderer_import_release_and_failure_paint_each_frame_once() {
+    struct Driver {
+        file: File,
+        calls: usize,
+        discarded: bool,
+    }
+    impl td_ui::window::TextRenderer for Driver {
+        fn discover(&mut self) -> Option<u64> {
+            Some(128)
+        }
+        fn supports(&self, _: (usize, usize)) -> bool {
+            true
+        }
+        fn render(
+            &mut self,
+            slot: usize,
+            size: (usize, usize),
+            data: &[u8],
+        ) -> Option<(&File, usize)> {
+            assert_eq!((slot, size), (0, (83, 35)));
+            assert_eq!(data.len(), td_ui::raster::RAMP_BYTES + 83 * 35 * 4);
+            self.calls += 1;
+            (self.calls < 3).then_some((&self.file, 83 * 4))
+        }
+        fn discard(&mut self, slot: usize) {
+            assert_eq!(slot, 0);
+            self.discarded = true;
+        }
+    }
+    let mut driver = Driver {
+        file: backing_file(&std::env::temp_dir(), 83 * 35 * 4).unwrap(),
+        calls: 0,
+        discarded: false,
+    };
+    let mut handler = Recorder::new();
+    let (window, peer, _, _) = fixture(&mut handler);
+    let mut w = window.with_renderer(&mut driver);
+    w.event(global(70, "zwp_linux_dmabuf_v1", 4)).unwrap();
+    w.draw().unwrap();
+    let (req, _) = drain(&peer);
+    let get = req.last().unwrap();
+    let feedback = Cursor::new(&get.payload).u32().unwrap();
+    configure(&mut w, 83, 35);
+    for _ in 0..3 {
+        w.handler_mut().redraw = true;
+        w.draw().unwrap();
+        done(&mut w);
+    }
+    assert_eq!(drain(&peer).1.len(), 3);
+    let table = backing_file(&std::env::temp_dir(), 16).unwrap();
+    table.write_all_at(b"XR24", 0).unwrap();
+    peer::push_descriptor(w.client().connection(), table.into()).unwrap();
+    for (op, args) in [
+        (1, &[16][..]),
+        (2, &[8, 128, 0]),
+        (4, &[8, 128, 0]),
+        (5, &[2, 0]),
+        (6, &[0]),
+        (3, &[]),
+        (0, &[]),
+    ] {
+        w.event(message(feedback, op, args)).unwrap();
+    }
+    assert!(w.client().dmabuf_enabled());
+    w.handler_mut().redraw = true;
+    w.draw().unwrap();
+    assert_eq!(w.handler().paints(), 3, "no fallback slot, no paint");
+    let free = w.client().buffers()[0].id();
+    w.event(message(free, 0, &[])).unwrap();
+    w.draw().unwrap();
+    assert_eq!(pixel(w.client().pixels(), 83, 3, 3), BLUE);
+    let shm = w.client().presented().unwrap();
+    let (req, _) = drain(&peer);
+    let create = req
+        .iter()
+        .find(|m| m.object == get.object && m.opcode == 1)
+        .unwrap();
+    let params = Cursor::new(&create.payload).u32().unwrap();
+    let imported = 0xff00_0000;
+    w.event(message(params, 0, &[imported])).unwrap();
+    done(&mut w);
+    w.event(message(shm, 0, &[])).unwrap();
+    w.handler_mut().redraw = true;
+    w.draw().unwrap();
+    assert_eq!(w.client().presented(), Some(imported));
+    assert!(w.client().pixels().is_empty());
+    done(&mut w);
+    w.event(message(imported, 0, &[])).unwrap();
+    w.handler_mut().redraw = true;
+    w.draw().unwrap();
+    assert_eq!(pixel(w.client().pixels(), 83, 3, 3), BLUE);
+    assert_eq!(w.handler().paints(), 6);
+    drop(w);
+    assert_eq!(driver.calls, 3);
+    assert!(driver.discarded);
+}
+
+#[test]
 fn the_window_presents_the_handlers_paint_when_it_is_dirty() {
     let mut handler = Recorder::new();
     let (mut w, peer, _, _) = fixture(&mut handler);

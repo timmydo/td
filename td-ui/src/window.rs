@@ -209,7 +209,9 @@ impl Presenter for Client<Object> {
                 surface.width,
                 surface.height,
                 describe.then_some(Object::VisibleText),
-                &mut |pixels, _, text| paint(pixels, text).map(|()| crate::client::Changed::All),
+                &mut |pixels, _, text| {
+                    paint(pixels, text, None).map(|()| crate::client::Changed::All)
+                },
             )? {
                 Submission::Presented
             } else if self.frame_deferred() {
@@ -221,8 +223,185 @@ impl Presenter for Client<Object> {
     }
 }
 
+/// An application supplies the driver. A slot's image and pitch must
+/// stay fixed from first render until discard. Return only retired images.
+pub trait TextRenderer {
+    fn discover(&mut self) -> Option<u64>;
+    fn supports(&self, size: (usize, usize)) -> bool;
+    fn render(
+        &mut self,
+        slot: usize,
+        size: (usize, usize),
+        data: &[u8],
+    ) -> Option<(&std::fs::File, usize)>;
+    fn discard(&mut self, slot: usize);
+}
+
+struct Rendering<'a> {
+    driver: &'a mut dyn TextRenderer,
+    scratch: Vec<u8>,
+    started: bool,
+    disabled: bool,
+}
+
+impl Rendering<'_> {
+    fn poll(&mut self, client: &mut Client<Object>, size: (usize, usize)) -> Result<()> {
+        use crate::client::DmabufSlot as Slot;
+        if !self.started && client.bound() {
+            self.started = true;
+            self.disabled = if client.find_global("zwp_linux_dmabuf_v1", 4).is_some() {
+                match self.driver.discover() {
+                    Some(node) => !client.bind_dmabuf(node, None)?,
+                    None => true,
+                }
+            } else {
+                true
+            };
+        }
+        self.disabled |= client.dmabufs().iter().any(|s| matches!(s, Slot::Failed));
+        for i in 0..crate::client::BUFFERS {
+            let discard = match client.dmabufs().get(i) {
+                Some(Slot::Failed) => true,
+                Some(Slot::Available { layout, .. }) => {
+                    self.disabled || !client.dmabuf_enabled() || layout.extent() != size
+                }
+                _ => false,
+            };
+            if discard && client.discard_dmabuf(i)? {
+                self.driver.discard(i);
+            }
+        }
+        Ok(())
+    }
+
+    fn slot(&self, client: &Client<Object>) -> Option<(usize, bool)> {
+        use crate::client::DmabufSlot as Slot;
+        if self.disabled || !client.dmabuf_enabled() {
+            return None;
+        }
+        let slots = client.dmabufs();
+        if let Some(i) = slots
+            .iter()
+            .position(|s| matches!(s, Slot::Available { .. }))
+        {
+            return Some((i, true));
+        }
+        if slots.iter().any(|s| matches!(s, Slot::Pending(_))) {
+            return None;
+        }
+        slots
+            .iter()
+            .position(|s| matches!(s, Slot::Empty))
+            .map(|i| (i, false))
+    }
+}
+
+struct Accelerated<'a, 'b> {
+    client: &'a mut Client<Object>,
+    rendering: &'a mut Rendering<'b>,
+}
+
+impl Presenter for Accelerated<'_, '_> {
+    fn ready(&self) -> bool {
+        self.client.can_present()
+    }
+    fn title(&mut self, title: &str) -> Result<()> {
+        self.client.set_title(title)
+    }
+    fn app_id(&mut self, id: &str) -> Result<()> {
+        self.client.set_app_id(id)
+    }
+    fn commit(&mut self) -> Result<()> {
+        self.client.commit()
+    }
+
+    fn submit(
+        &mut self,
+        surface: Surface,
+        describe: bool,
+        paint: &mut td_widgets::window::PaintFrame<'_>,
+    ) -> Result<Submission> {
+        use crate::raster::{resolve_text, RAMP_BYTES};
+        let state = &mut self.rendering;
+        let size = (surface.width, surface.height);
+        let Some((index, available)) = state.slot(self.client) else {
+            return self.client.submit(surface, describe, paint);
+        };
+        let len = surface
+            .width
+            .saturating_mul(surface.height)
+            .saturating_mul(4)
+            .saturating_add(RAMP_BYTES);
+        // Import and rendering failure both owe an immediate SHM commit.
+        // Let the ordinary presenter acquire a matching pool file first.
+        if len > 32 << 20
+            || !state.driver.supports(size)
+            || !self
+                .client
+                .buffers()
+                .iter()
+                .any(|b| !b.busy() && b.size() == size)
+            || td_alloc::resize_in(&WINDOW_STORAGE, &mut state.scratch, len, 0).is_err()
+        {
+            return self.client.submit(surface, describe, paint);
+        }
+        let Some((table, pixels)) = state.scratch.split_at_mut_checked(RAMP_BYTES) else {
+            return self.client.submit(surface, describe, paint);
+        };
+        table.fill(0);
+        pixels.fill(255);
+        let tag = describe.then_some(Object::VisibleText);
+        let mut text = FrameText::default();
+        let destination = self.client.description_object(tag)?.map(|_| &mut text);
+        paint(pixels, destination, Some(table))?;
+        match state.driver.render(index, size, &state.scratch) {
+            Some(_) if available => {
+                if self
+                    .client
+                    .present_dmabuf(index, size, size, None, tag, |out| {
+                        std::mem::swap(out, &mut text)
+                    })?
+                {
+                    return Ok(Submission::Presented);
+                }
+            }
+            Some((file, pitch)) => {
+                if !self.client.import_dmabuf(index, size, pitch, file)? {
+                    state.driver.discard(index);
+                    state.disabled = true;
+                }
+            }
+            None => {
+                if !available || self.client.discard_dmabuf(index)? {
+                    state.driver.discard(index);
+                }
+                state.disabled = true;
+            }
+        }
+        // An import in flight or a failed draw still owes exactly this
+        // frame. Never replay the handler or its visible-text side effects.
+        self.client
+            .submit(surface, describe, &mut |out, description, _| {
+                let (table, pixels) = state
+                    .scratch
+                    .split_at_mut_checked(RAMP_BYTES)
+                    .ok_or_else(String::new)?;
+                resolve_text(table, pixels.as_chunks_mut::<4>().0);
+                if out.len() != pixels.len() {
+                    return Err(String::new());
+                }
+                out.copy_from_slice(pixels);
+                if let Some(dst) = description {
+                    std::mem::swap(dst, &mut text);
+                }
+                Ok(())
+            })
+    }
+}
+
 pub struct Window<'h, H: Handler> {
     session: Session<'h, H, Client<Object>, Kept>,
+    rendering: Option<Rendering<'h>>,
 }
 
 impl<'h, H: Handler> Window<'h, H> {
@@ -230,7 +409,18 @@ impl<'h, H: Handler> Window<'h, H> {
         let client = Client::new(stream, temporary)?;
         Ok(Self {
             session: Session::new_in(&WINDOW_STORAGE, handler, client, Kept::default())?,
+            rendering: None,
         })
+    }
+
+    pub fn with_renderer(mut self, driver: &'h mut dyn TextRenderer) -> Self {
+        self.rendering = Some(Rendering {
+            driver,
+            scratch: Vec::new(),
+            started: false,
+            disabled: false,
+        });
+        self
     }
 
     /// Draws the window's text in `typeface`'s outline face, fitted to the
@@ -325,7 +515,20 @@ impl<H: Handler> App for Window<'_, H> {
     }
 
     fn draw(&mut self) -> Result<()> {
-        self.session.draw()
+        let Some(rendering) = &mut self.rendering else {
+            return self.session.draw();
+        };
+        self.session
+            .draw_with(|view, storage, client, handler, theme| {
+                let surface = view.frame.surface();
+                rendering.poll(client, (surface.width, surface.height))?;
+                view.draw_in(
+                    storage,
+                    &mut Accelerated { client, rendering },
+                    handler,
+                    theme,
+                )
+            })
     }
 }
 
@@ -351,8 +554,23 @@ pub fn run_with_prose<H: Handler>(
     typeface: Option<Typeface>,
     prose: Option<Faces>,
 ) -> Result<()> {
+    run_with_renderer(handler, stream, temporary, typeface, prose, None)
+}
+
+/// Supply a client-side renderer only for windows that may use device memory.
+pub fn run_with_renderer<'a, H: Handler>(
+    handler: &'a mut H,
+    stream: UnixStream,
+    temporary: PathBuf,
+    typeface: Option<Typeface>,
+    prose: Option<Faces>,
+    renderer: Option<&'a mut dyn TextRenderer>,
+) -> Result<()> {
     let theme_path = crate::theme_file::host_path(handler.app_id());
     let mut window = Window::new(handler, stream, temporary)?;
+    if let Some(driver) = renderer {
+        window = window.with_renderer(driver);
+    }
     if let Some(typeface) = typeface {
         window = window.with_typeface(typeface);
     }

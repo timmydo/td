@@ -56,6 +56,7 @@ td-css = { path = "../td-css" }
 td-encoding = { path = "../td-encoding" }
 td-fetch-client = { path = "../td-fetch-client" }
 td-fs = { path = "../td-fs" }
+td-gpu-linux = { path = "../td-gpu-linux" }
 td-html = { path = "../td-html" }
 td-js = { path = "../td-js" }
 td-js-web = { path = "../td-js-web" }

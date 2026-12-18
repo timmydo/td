@@ -155,10 +155,26 @@ impl<'a, H: Handler, C: Host, T: Themes> Session<'a, H, C, T> {
     }
 
     pub fn draw(&mut self) -> Result<()> {
+        self.draw_with(|view, storage, client, handler, theme| {
+            view.draw_in(storage, client, handler, theme)
+        })
+    }
+
+    pub fn draw_with(
+        &mut self,
+        draw: impl FnOnce(
+            &mut View,
+            &dyn td_alloc::Reservations,
+            &mut C,
+            &mut H,
+            &'static crate::theme::Theme,
+        ) -> Result<bool>,
+    ) -> Result<()> {
         if self.client.closed() {
             return Ok(());
         }
-        if self.view.draw_in(
+        if draw(
+            &mut self.view,
             self.storage,
             &mut self.client,
             self.handler,
@@ -584,7 +600,7 @@ mod tests {
             use crate::window::Submission;
             let result = self.submission.unwrap_or(Submission::NoBuffer);
             if result != Submission::NoBuffer {
-                paint(&mut vec![0; surface.width * surface.height * 4], None)?;
+                paint(&mut vec![0; surface.width * surface.height * 4], None, None)?;
             }
             Ok(result)
         }

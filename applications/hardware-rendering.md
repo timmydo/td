@@ -488,6 +488,10 @@ Firefox, a driver extension or an environment variable. Other launches
 under the same UID are not an isolation boundary. The credential rules
 are in `td-login/threat-model/account-database.md`.
 
+The terminal and an unconfined native td-web use the caller's existing
+permissions for client rendering. The packaged td-web stays on SHM
+without a render-node grant. See [the UI contract](../td-ui/DESIGN.md#the-gpu-path).
+
 Confined workloads run under separate identities. Only the declared
 Flathub Firefox profile may request `devices=dri`. Its grant takes
 effect only when all of these hold at launch:

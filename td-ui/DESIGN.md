@@ -5301,8 +5301,28 @@ compares the palette, indices and the masks those indices select.
 A changed palette can affect the margins and requires full damage.
 A mask change affects every cell using that slot even when the index
 is unchanged.
-The CPU raster is the pixel oracle. Applications still need to supply
-their own completed GPU images to use this presentation path.
+The CPU raster is the pixel oracle. A widget window can opt in with
+`window::TextRenderer`. Its application supplies the driver and a stable
+private image per import slot. The toolkit probes once after binding
+on a connection offering DMA-BUF v4. It owns import, release and
+fallback. A callback does not release an image. Keep pending and busy
+slots through resize and feedback changes. Discard stale slots on
+release and stop using the driver on an import or rendering failure.
+The presenter sends complete frames. An unsupported size or absence of
+a released SHM buffer at that extent uses the ordinary presenter for
+that turn. It checks storage before calling the handler. A new import proceeds alongside
+SHM presentation and becomes eligible for the next paint.
+
+For these windows the painter uses at most 32 MiB of scratch including
+a 16 KiB prefix for the [mixed text format](../td-gpu/DESIGN.md#mixed-text-and-graphics).
+Keep atlas coverage and a ramp number for the first sixteen outline
+ink and background pairs. The GPU selects their final colors. Extra
+styles, bitmap glyphs, fills and pictures use literal opaque colors.
+Transparent coverage leaves previous pixels alone. Resolve a picture's
+underlying text before CPU image blending. If driver use fails after
+painting, resolve the same scratch into SHM and reuse its description
+without calling the handler again. Windows requiring pixel scrubbing
+must keep the ordinary SHM presenter.
 
 The CPU renderer retains these properties:
 

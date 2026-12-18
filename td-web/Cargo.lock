@@ -130,6 +130,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-gpu"
+version = "0.1.0"
+
+[[package]]
+name = "td-gpu-linux"
+version = "0.1.0"
+dependencies = [
+ "td-gpu",
+]
+
+[[package]]
 name = "td-h1"
 version = "0.1.0"
 
@@ -351,6 +362,7 @@ dependencies = [
  "td-encoding",
  "td-fetch-client",
  "td-fs",
+ "td-gpu-linux",
  "td-html",
  "td-jpeg",
  "td-js",
