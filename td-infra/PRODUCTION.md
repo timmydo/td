@@ -40,8 +40,10 @@ for the actual region and traffic destinations. The egress assumption
 uses North American pricing. Count clones, mirrors, builder traffic
 and every off-host backup. For example, a 3 GiB daily export uses
 93 GiB in 31 days. At 200 GiB total egress the estimate reaches
-$102.71. Measure export size before selecting frequency. Measure
-snapshot churn separately. Recovery disks, overlap with a replacement,
+$102.71. See the [full td measurements](SIZING.md) for how pack
+checkpoints affect fetches and daily exports. Measure export size
+before selecting frequency. Measure snapshot churn separately.
+Recovery disks, overlap with a replacement,
 extra images, detached addresses, taxes, local vault expenses and other
 project resources may exceed the reserve.
 
