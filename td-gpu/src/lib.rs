@@ -77,6 +77,30 @@ impl Chip {
         target: Target,
         mode: Blit,
     ) -> Result<Dispatch<30>, Error> {
+        let shader = match mode {
+            Blit::Copy => wave32::COPY,
+            Blit::Over => wave32::OVER,
+        };
+        self.transfer(program_va, source, target, shader)
+    }
+
+    /// Copy a snapshot without interpreting the high byte as padding.
+    pub fn snapshot(
+        self,
+        program_va: u64,
+        source: Target,
+        target: Target,
+    ) -> Result<Dispatch<30>, Error> {
+        self.transfer(program_va, source, target, wave32::SNAPSHOT)
+    }
+
+    fn transfer(
+        self,
+        program_va: u64,
+        source: Target,
+        target: Target,
+        shader: &'static [u32],
+    ) -> Result<Dispatch<30>, Error> {
         if (source.width, source.height) != (target.width, target.height) {
             return Err(Error::Geometry);
         }
@@ -85,10 +109,6 @@ impl Chip {
         if input.start < output.end && output.start < input.end {
             return Err(Error::Overlap);
         }
-        let shader = match mode {
-            Blit::Copy => wave32::COPY,
-            Blit::Over => wave32::OVER,
-        };
         Ok(dispatch!(
             shader,
             program_va,

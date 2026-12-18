@@ -51,3 +51,13 @@ that object through a read-only mapping and writes a private copy.
 Only the diagnostic's own completed export is eligible. No peer can
 supply a descriptor or hold the image during reuse. Verify changes
 through the same mapping across redraw and producer teardown.
+
+Use the byte-preserving snapshot program for the import. The linear
+plan takes a page-sized allocation or a multiple of one, up to 32 MiB.
+Require a word-aligned plane offset and pitch, at most 8192 pixels
+on either axis and the entire last visible row within the allocation.
+The read-only binding starts at offset zero. Advance only the shader's
+source address. Give the private copy its own 256-byte-aligned pitch,
+with the same allocation limit and a guard page between objects.
+The diagnostic supplies its own fixed image at offset zero. The host
+model also checks offset planes with nonzero alpha and unequal pitches.

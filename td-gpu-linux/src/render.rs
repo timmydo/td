@@ -1,7 +1,7 @@
 //! Independent render-node proof with the client's command encoder.
 use super::{desktop, latency, sys, Error, Pass, Result, SAMPLES};
 use std::time::Duration;
-use td_gpu::{client::Layout, scene::Step, Blit, Chip, GlyphGrid, Target};
+use td_gpu::{client::Layout, scene::Step, Chip, GlyphGrid, Target};
 
 const GRID_BYTES: usize = GlyphGrid::MASK_BYTES as usize + 4 * (256 + 191 * 51);
 pub(super) type Grid = [u8; GRID_BYTES];
@@ -56,6 +56,7 @@ pub(super) fn expected(i: usize, inverted: bool) -> u32 {
 
 /// A second GPU address space sees the completed pixels, never the grid.
 pub(super) struct ImportPlan {
+    // The whole read-only binding. Only the shader sees the plane offset.
     pub source: Target,
     pub destination: Target,
     pub code: super::Page,
@@ -65,16 +66,51 @@ impl ImportPlan {
     pub const IB: u64 = Layout::EXECUTABLE + super::SLOT;
 
     pub fn new(chip: Chip) -> Result<Self> {
+        let image = layout()?.output();
+        Self::linear(chip, image.width, image.height, image.pitch, image.bytes, 0)
+    }
+
+    pub(super) fn linear(
+        chip: Chip,
+        width: u16,
+        height: u16,
+        pitch: u32,
+        bytes: u64,
+        offset: u32,
+    ) -> Result<Self> {
+        if width > 8192
+            || height > 8192
+            || bytes > Layout::MAX_BYTES
+            || !bytes.is_multiple_of(Layout::PAGE)
+        {
+            return Err(Error::Encoding);
+        }
         let source = Target {
             base: Layout::INPUT,
-            ..layout()?.output()
+            width,
+            height,
+            pitch,
+            bytes,
         };
+        let pitch = (u32::from(width) * 4).next_multiple_of(256);
+        let bytes = (u64::from(pitch) * u64::from(height)).next_multiple_of(Layout::PAGE);
+        if bytes > Layout::MAX_BYTES {
+            return Err(Error::Encoding);
+        }
         let destination = Target {
             base: source.base + source.bytes + Layout::PAGE,
+            pitch,
+            bytes,
+            ..source
+        };
+        let offset = u64::from(offset);
+        let pixels = Target {
+            base: source.base + offset,
+            bytes: source.bytes.checked_sub(offset).ok_or(Error::Encoding)?,
             ..source
         };
         let job = chip
-            .blit(Layout::EXECUTABLE, source, destination, Blit::Copy)
+            .snapshot(Layout::EXECUTABLE, pixels, destination)
             .map_err(|_| Error::Encoding)?;
         let mut code = [0; 1024];
         let (program, commands) = code

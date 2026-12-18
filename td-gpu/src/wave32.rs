@@ -79,6 +79,7 @@ macro_rules! blit {
 }
 
 pub(super) const COPY: &[u32] = blit!(WAIT_LOADS, 0x3608_02ff, 0x00ff_ffff);
+pub(super) const SNAPSHOT: &[u32] = blit!(WAIT_LOADS, mov(4, vgpr(1)));
 
 const fn extract_args(input: u32, shift: u32) -> u32 {
     vgpr(input) | ((128 + shift) << 9) | (136 << 18)

@@ -271,8 +271,13 @@ fn transfers_match_wave32_assembly_and_separate_pitches() {
         ..SURFACE
     };
     for chip in CHIPS {
+        let snapshot = chip.snapshot(PROGRAM, source, SURFACE).unwrap();
+        assert_eq!(&snapshot.program[..12], &copy[..12]);
+        assert_eq!(snapshot.program[12], 0x7e080301); // v_mov_b32_e32 v4, v1
+        assert_eq!(&snapshot.program[13..], &copy[14..]);
         for (mode, expected) in [(Blit::Copy, copy), (Blit::Over, over)] {
             let job = chip.blit(PROGRAM, source, SURFACE, mode).unwrap();
+            assert_eq!(snapshot.commands, job.commands);
             assert_eq!(job.program, expected);
             assert!(job.program.len() <= 64);
             assert_eq!(

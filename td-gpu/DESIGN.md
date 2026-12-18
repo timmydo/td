@@ -71,7 +71,7 @@ The seven user registers hold the destination and source address
 pairs, their respective byte pitches, and width. Group IDs move to
 s7 and s8. The shader derives the row offsets in s9 and s8, masks
 the last wave before any memory access, then uses v1 and v0 for the
-source and destination offsets. Both programs fit the same 256-byte
+source and destination offsets. All programs fit the same 256-byte
 slot and minimum register allocation on both chips.
 
 Copy masks off the high byte. Over reads premultiplied ARGB8888 and
@@ -83,6 +83,12 @@ also matches the CPU for malformed premultiplied input. Both modes
 write XRGB8888 with a zero high byte. Each invocation owns its pixel.
 Ordering across invocations that touch the same pixel is the caller's
 responsibility.
+
+`Chip::snapshot` uses the same geometry, disjoint spans and register
+layout to preserve all four bytes of every pixel. The shader moves
+the loaded word to the store register after the load wait. This keeps
+the alpha of a linear ARGB8888 image intact for later composition.
+Only the final draw interprets the snapshot's format.
 
 ## Opaque glyph grids
 
