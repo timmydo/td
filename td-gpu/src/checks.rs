@@ -116,6 +116,68 @@ impl Device for &Fake {
 }
 
 #[test]
+fn client_requires_one_canonical_render_node() {
+    for (name, minor) in [
+        ("/dev/dri/renderD128", Some(128)),
+        ("/dev/dri/renderD191", Some(191)),
+        ("/dev/dri/renderD127", None),
+        ("/dev/dri/renderD192", None),
+        ("/dev/dri/renderD0128", None),
+        ("/dev/dri/renderD128/", None),
+        ("/dev/dri/renderD128/../card0", None),
+        ("/dev/dri/card0", None),
+        ("renderD128", None),
+        ("/proc/self/fd/0", None),
+    ] {
+        assert_eq!(render::minor(name), minor, "{name}");
+    }
+}
+
+#[test]
+fn client_requires_both_readbacks_and_every_fence() {
+    for (bad_submit, bad_read) in [(0, 0), (1, 0), (73, 0), (121, 0), (0, 1), (0, 2)] {
+        let mut samples = [Duration::ZERO; SAMPLES];
+        let submits = Cell::new(0);
+        let mut reads = 0;
+        let result = render::measure(
+            &mut samples,
+            || {
+                let seq = submits.get() + 1;
+                submits.set(seq);
+                if seq == bad_submit {
+                    return Err(Error::Fence);
+                }
+                Ok((seq, Duration::from_micros(seq)))
+            },
+            || {
+                reads += 1;
+                assert_eq!(submits.get(), if reads == 1 { 1 } else { 121 });
+                if reads == bad_read {
+                    return Err(Error::Mapping);
+                }
+                Ok(())
+            },
+        );
+        if bad_submit != 0 {
+            assert_eq!(result, Err(Error::Fence));
+            assert_eq!(submits.get(), bad_submit);
+            assert_eq!(reads, usize::from(bad_submit > 1));
+        } else if bad_read != 0 {
+            assert_eq!(result, Err(Error::Mapping));
+            assert_eq!(reads, bad_read);
+            assert_eq!(submits.get(), if bad_read == 1 { 1 } else { 121 });
+        } else {
+            assert_eq!(result, Ok(()));
+            assert_eq!(reads, 2);
+            assert_eq!(
+                samples,
+                std::array::from_fn(|i| Duration::from_micros(i as u64 + 2))
+            );
+        }
+    }
+}
+
+#[test]
 fn packet_records_cover_exactly_the_submitted_words() {
     for chip in [Chip::Gfx1103, Chip::Gfx1151] {
         let mut image = [[0; 1024]; 4];
@@ -397,6 +459,7 @@ mod confinement {
             "frames.rs",
             "batch.rs",
             "client.rs",
+            "render.rs",
             "desktop.rs",
             "tests.rs",
             "checks.rs",
@@ -424,13 +487,14 @@ mod confinement {
             (include_str!("frames.rs"), ""),
             (include_str!("batch.rs"), ""),
             (include_str!("client.rs"), ""),
+            (include_str!("render.rs"), ""),
             (include_str!("desktop.rs"), ""),
             (include_str!("sys.rs"), ""),
         ] {
             let code = compact(file);
             assert!(code.contains(policy));
             let allowed = if file == include_str!("sys.rs") {
-                4
+                6
             } else {
                 usize::from(!policy.is_empty())
             };
@@ -444,9 +508,12 @@ mod confinement {
         for (pattern, count) in [
             ("#[allow(unsafe_code)]fnsyscall(", 1),
             ("#[allow(unsafe_code)]fntransfer(", 1),
-            ("unsafe{", 2),
+            ("#[allow(unsafe_code)]fnexport_image(", 1),
+            ("unsafe{", 3),
+            ("from_raw_fd(", 1),
+            ("export_image(", 2),
             ("asm!", 1),
-            ("syscall(", 5),
+            ("syscall(", 6),
             ("constSYS_", 4),
             ("read_volatile(", 1),
             ("write_volatile(", 1),
@@ -456,21 +523,41 @@ mod confinement {
         }
         for required in [
             "letmutoffset=0;for(&flags,&length)inACCESS.iter().zip(LENGTHS)",
-            "for(i,word)inwords.take(BYTES/4).enumerate(){data.wrapping_add(i).write_volatile(word);}",
-            "foriin0..BYTES/4{letactual=data.wrapping_add(i).read_volatile();",
+            "letcount=self.bytes/4;",
+            "Transfer::Upload(words)=>(0..count).try_for_each(|i|{letword=words.next().ok_or(Error::Encoding)?;data.wrapping_add(i).write_volatile(word);",
+            "Transfer::Read(check)=>(0..count).try_for_each(|i|{letactual=data.wrapping_add(i).read_volatile();",
             "syscall(SYS_IOCTL,[card.as_raw_fd()asusize,opasusize,words.as_mut_ptr()asusize,0,0,0,]",
             "syscall(SYS_PRCTL,[1,9,0,0,0,0])",
-            "syscall(SYS_MMAP,[0,BYTES,prot,1,self.card.as_raw_fd()asusize,self.offset,]",
-            "syscall(SYS_MUNMAP,[addressasusize,BYTES,0,0,0,0])",
+            "syscall(SYS_MMAP,[0,self.bytes,prot,1,self.card.as_raw_fd()asusize,self.offset,]",
+            "syscall(SYS_MUNMAP,[addressasusize,self.bytes,0,0,0,0])",
             "Request::Context,[1,0]",
             "Request::Context,[4,u64::from(self.ctx)]",
             "Request::Context,[2,u64::from(self.ctx)]",
-            "Request::Create,[BYTESasu64,PAGE,2,1]",
+            "Request::Create,[bytesasu64,PAGE,2,1]",
             "Request::Info,[info.as_mut_ptr()asu64,pair(40,2),u64::from(COMPUTE),0]",
-            "letop=ifmap{pair(1,flags)}else{pair(2,0)}",
-            "Request::Va,[u64::from(self.handle),op,BASE+offset,offset,length,0,0,0,],)?;offset+=length;",
+            "letop=ifflags==0{pair(2,0)}else{pair(1,flags)}",
+            "Request::Va,[u64::from(self.handle),op,address,offset,length,0,0,0",
+            "self.buffer.bind(BASE+offset,offset,length,ifmap{flags}else{0})?;",
+            "code.bind(BASE,0,PAGE,2|8)?;",
+            "input.bind(render::INPUT,0,input.bytesasu64,2)?;",
+            "output.bind(render::TARGET.base,0,output.bytesasu64,2|4)?;",
+            "output.upload(std::iter::repeat(0))?;",
+            "letentries=[self.code.handle,self.input.handle,self.output.handle].map(u64::from);",
+            "letlist=[0,pair(entries.len()asu32,8),entries.as_ptr()asu64];",
+            "render::measure(samples,||client.submit(),||client.verify(chip,grid))?;letimage=client.finish()?;",
+            "letfile=export_image(&self.output)?;",
+            "letmutwords=[output.handle,0x80000,u32::MAX];",
+            "syscall(SYS_IOCTL,[output.card.as_raw_fd()asusize,Request::Exportasusize,words.as_mut_ptr()asusize,0,0,0,]",
+            "letfd=i32::try_from(raw).map_err(|_|Error::Mapping)?;letfile=unsafe{File::from_raw_fd(fd)};",
+            "letminor=render::minor(path).ok_or(Error::Unsupported)?;",
+            ".custom_flags(0x20000).open(path)",
+            "meta.rdev()!=(226<<8)|u64::from(minor)",
+            "if!meta.file_type().is_char_device()||!(128..192).contains(&minor)",
+            "ifbytes==0||bytes>BYTES||!bytes.is_multiple_of(PAGEasusize)",
+            "Transfer::Upload(_)=>3,Transfer::Read(_)=>1,",
+            "letchip=client_chip(&file,minor)?;letclient=Client::create(&file,chip,grid)?;",
             "Request::Wait,[seq,0,u64::from(COMPUTE),pair(0,self.ctx)]",
-            "letib=ib_descriptor(pass);",
+            ".dispatch(&[u64::from(self.buffer.handle)],ib_descriptor(pass))",
             "letcommands=[pair(1,8),ib.as_ptr()asu64];",
             "letchunks=[handles.as_ptr()asu64,commands.as_ptr()asu64];",
             "Request::Submit,[u64::from(self.ctx),2,chunks.as_ptr()asu64]",
@@ -488,6 +575,7 @@ mod confinement {
             requests.trim(),
             "Version = 0xc040_6400,
     Close = 0x4008_6409,
+    Export = 0xc00c_642d,
     Create = 0xc020_6440,
     Offset = 0xc008_6441,
     Context = 0xc010_6442,
@@ -514,6 +602,7 @@ mod confinement {
         for (request, count) in [
             ("Request::Version", 3),
             ("Request::Close", 1),
+            ("Request::Export", 2),
             ("Request::Context", 4),
             ("Request::Create", 1),
             ("Request::Offset", 1),

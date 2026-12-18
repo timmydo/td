@@ -2,7 +2,8 @@
 
 `td-gpu` contains a core-only, allocation-free encoder and a separate
 Linux offscreen diagnostic. The library forbids unsafe code. The
-diagnostic submits work on a card inherited from the compositor.
+diagnostic submits work on a card inherited from the compositor or
+on a newly opened render node for the separate client test.
 The compositor submits its own client layers on validated GPUs. The
 integration contract lives in
 [Hardware rendering](../applications/hardware-rendering.md#td-gpu-the-compositors-gpu-backend).
@@ -177,6 +178,40 @@ Keep mappings stable until the GPU has retired the job and keep the
 image unchanged until the compositor releases it. The test-only
 td-widgets dependency supplies real terminal grids and CPU reference
 frames to the host instruction model.
+
+### Render-node diagnostic
+
+From the native graphical session, run the compositor's sibling
+`td-gpu-selftest --client /dev/dri/renderDN` with the actual render
+node path. The diagnostic admits only the dedicated render minor
+range 128 through 191. It declines extended minors, which require a
+separate node-type check. The helper uses only the caller's existing device access.
+It opens its own render node, checks the DRM device and compute engine
+and creates a normal-priority context. It receives no card descriptor
+or Wayland connection and does not run the compositor's test.
+
+Use the existing diagnostic's video pattern as a 191 × 51 grid of
+10 × 21 cells. Encode it with the client path into a 1919 × 1079
+linear XRGB8888 image with 7680-byte pitch. Each row ends with one
+unused word. The right nine columns above the bottom eight rows and
+those eight whole rows use the background color. Three independent
+GTT objects hold code and IB, input and output. The GPU has read and
+execute, read-only and read-write access respectively. Upload the
+private objects once and clear the entire output including padding.
+List all three handles in every submission on compute ring zero.
+
+Submit once and verify, time 120 more submissions and verify again.
+Each wait uses the offscreen test's one-second budget and reset checks.
+Compare every word of the input, code and image against the CPU
+reference, including zero padding through the end of each allocation.
+Any failure ends this attempt. Only then export the finished image
+through PRIME with close-on-exec, check the size, retire the mappings,
+release the objects and context, close the DRM file and verify the
+export size again. Report `TD-GPU-CLIENT` with the chip, node, geometry,
+byte count and submit-to-fence distribution. Require the final
+`TD-GPU-SELFTEST PASS`. These samples exclude uploads and readback.
+Wayland import, compositor release and presentation remain separate
+checks. The helper drops the export without displaying it.
 
 ## Linear scene planning
 

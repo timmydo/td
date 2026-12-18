@@ -1,7 +1,8 @@
-//! Fixed-scene offscreen diagnostic. Only the compositor supplies the card.
+//! Fixed-scene diagnostics on the compositor's card or a private render node.
 #![deny(unsafe_code)]
 
 mod desktop;
+mod render;
 mod sys;
 
 use std::os::fd::AsFd;
@@ -28,6 +29,7 @@ const COLOR: [u8; 3] = [0x67, 0x23, 0xe1];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Error {
     Unsupported,
+    OpenRenderNode(std::io::ErrorKind),
     Encoding,
     Log,
     System(sys::Request, i32),
@@ -203,16 +205,30 @@ trait Device {
 }
 
 fn submit(device: &impl Device, pass: Pass, budget: Duration) -> Result<(u64, Duration)> {
-    device.state()?;
+    timed(
+        budget,
+        || device.state(),
+        || device.submit(pass),
+        |seq| device.done(seq),
+    )
+}
+
+fn timed(
+    budget: Duration,
+    state: impl Fn() -> Result<()>,
+    issue: impl FnOnce() -> Result<u64>,
+    poll: impl Fn(u64) -> Result<bool>,
+) -> Result<(u64, Duration)> {
+    state()?;
     let start = Instant::now();
-    let submitted = device.submit(pass);
+    let submitted = issue();
     if submitted.is_err() {
-        device.state()?;
+        state()?;
     }
     let seq = submitted?;
     loop {
-        let done = device.done(seq);
-        device.state()?;
+        let done = poll(seq);
+        state()?;
         if done? {
             break;
         }
@@ -356,6 +372,14 @@ fn execute(
 }
 
 fn run() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    if let Some(mode) = args.next() {
+        let node = args.next().ok_or(Error::Unsupported)?;
+        if mode != "--client" || args.next().is_some() {
+            return Err(Error::Unsupported);
+        }
+        return render::run(node.to_str().ok_or(Error::Unsupported)?);
+    }
     sys::watch_supervisor()?;
     let input = std::io::stdin();
     let card = input.as_fd();

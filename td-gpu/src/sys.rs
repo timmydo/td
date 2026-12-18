@@ -1,7 +1,8 @@
 //! Linux x86-64 amdgpu boundary for the fixed diagnostic (unsafe/td-gpu.md).
-use super::{desktop, Chip, Device, Error, Image, Pass, Result, BASE, IB, PAGE, SLOT};
+use super::{desktop, render, Chip, Device, Error, Image, Pass, Result, BASE, IB, PAGE, SLOT};
+use std::fs::File;
 use std::mem::size_of_val;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
 #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
@@ -17,6 +18,7 @@ const SYS_PRCTL: usize = 157;
 pub(super) enum Request {
     Version = 0xc040_6400,
     Close = 0x4008_6409,
+    Export = 0xc00c_642d,
     Create = 0xc020_6440,
     Offset = 0xc008_6441,
     Context = 0xc010_6442,
@@ -122,6 +124,10 @@ pub(super) fn probe(card: BorrowedFd<'_>) -> Result<Chip> {
     {
         return Err(Error::Unsupported);
     }
+    identify_driver(card)
+}
+
+fn identify_driver(card: BorrowedFd<'_>) -> Result<Chip> {
     let mut name = [0u8; 16];
     ioctl(
         card,
@@ -163,73 +169,85 @@ pub(super) const ACCESS: &[u32] = &[2 | 8, 2 | 8, 2, 2 | 4, 2, 2 | 4];
 const _: () = assert!(LENGTHS.len() == ACCESS.len() && BYTES == 13_225_984);
 
 pub(super) fn ib_descriptor(pass: Pass) -> [u64; 4] {
-    [
-        pair(0, 1 << 6),
-        IB + pass.offset(),
-        pair(pass.bytes() as u32, COMPUTE),
-        0,
-    ]
+    descriptor(IB + pass.offset(), pass.bytes() as u32)
 }
 
-pub(super) struct Compute<'a> {
+fn descriptor(ib: u64, bytes: u32) -> [u64; 4] {
+    // EMIT_MEM_SYNC requests the kernel acquire before the IB.
+    [pair(0, 1 << 6), ib, pair(bytes, COMPUTE), 0]
+}
+
+struct Buffer<'a> {
     card: BorrowedFd<'a>,
-    ctx: u32,
     handle: u32,
     offset: usize,
+    bytes: usize,
 }
 
-impl<'a> Compute<'a> {
-    pub(super) fn create(card: BorrowedFd<'a>) -> Result<Self> {
-        let ctx = ioctl(card, Request::Context, [1, 0])? as u32;
-        let handle = ioctl(card, Request::Create, [BYTES as u64, PAGE, 2, 1])? as u32;
+impl<'a> Buffer<'a> {
+    fn create(card: BorrowedFd<'a>, bytes: usize) -> Result<Self> {
+        if bytes == 0 || bytes > BYTES || !bytes.is_multiple_of(PAGE as usize) {
+            return Err(Error::Mapping);
+        }
+        let handle = ioctl(card, Request::Create, [bytes as u64, PAGE, 2, 1])? as u32;
         let offset = ioctl(card, Request::Offset, [u64::from(handle)])? as usize;
         if offset == 0 || !offset.is_multiple_of(PAGE as usize) {
             return Err(Error::Mapping);
         }
-        let device = Self {
+        Ok(Self {
             card,
-            ctx,
             handle,
             offset,
-        };
-        device.bind(true)?;
-        Ok(device)
+            bytes,
+        })
     }
 
-    fn bind(&self, map: bool) -> Result<()> {
-        let mut offset = 0;
-        for (&flags, &length) in ACCESS.iter().zip(LENGTHS) {
-            let op = if map { pair(1, flags) } else { pair(2, 0) };
-            ioctl(
-                self.card,
-                Request::Va,
-                [
-                    u64::from(self.handle),
-                    op,
-                    BASE + offset,
-                    offset,
-                    length,
-                    0,
-                    0,
-                    0,
-                ],
-            )?;
-            offset += length;
+    fn bind(&self, address: u64, offset: u64, length: u64, flags: u32) -> Result<()> {
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > self.bytes as u64)
+        {
+            return Err(Error::Mapping);
         }
+        let op = if flags == 0 {
+            pair(2, 0)
+        } else {
+            pair(1, flags)
+        };
+        ioctl(
+            self.card,
+            Request::Va,
+            [u64::from(self.handle), op, address, offset, length, 0, 0, 0],
+        )?;
         Ok(())
+    }
+
+    fn close(self) -> Result<()> {
+        ioctl(self.card, Request::Close, [u64::from(self.handle)])?;
+        Ok(())
+    }
+
+    fn upload(&self, mut words: impl Iterator<Item = u32>) -> Result<()> {
+        self.transfer(Transfer::Upload(&mut words))
+    }
+
+    fn verify(&self, mut expected: impl Iterator<Item = u32>) -> Result<()> {
+        self.transfer(Transfer::Read(&mut |word, actual| {
+            compare(word, expected.next().ok_or(Error::Encoding)?, actual)
+        }))
     }
 
     #[allow(unsafe_code)]
     fn transfer(&self, transfer: Transfer<'_>) -> Result<()> {
         let prot = match transfer {
             Transfer::Upload(_) => 3,
-            Transfer::Read(..) => 1,
+            Transfer::Read(_) => 1,
         };
         let address = syscall(
             SYS_MMAP,
             [
                 0,
-                BYTES,
+                self.bytes,
                 prot,
                 1,
                 self.card.as_raw_fd() as usize,
@@ -240,44 +258,24 @@ impl<'a> Compute<'a> {
             return Err(Error::Mapping);
         }
         let data = address as *mut u32;
-        let mut result = Ok(());
+        let count = self.bytes / 4;
         // SAFETY: the whole object is mapped, page aligned, with the
         // requested protections. Both loops stay within its word count.
         // The GPU is idle and no reference is formed into the mapping.
-        unsafe {
+        let result = unsafe {
             match transfer {
-                Transfer::Upload(image) => {
-                    let words = image
-                        .as_flattened()
-                        .iter()
-                        .copied()
-                        .chain((0..desktop::WORDS).map(desktop::initial));
-                    for (i, word) in words.take(BYTES / 4).enumerate() {
-                        data.wrapping_add(i).write_volatile(word);
-                    }
-                }
-                Transfer::Read(image, pass) => {
-                    let head = image.as_flattened_mut();
-                    for i in 0..BYTES / 4 {
-                        let actual = data.wrapping_add(i).read_volatile();
-                        if let Some(word) = head.get_mut(i) {
-                            *word = actual;
-                        } else {
-                            let expected = desktop::expected(i - head.len(), pass);
-                            if actual != expected {
-                                result = Err(Error::Mismatch {
-                                    word: i,
-                                    expected,
-                                    actual,
-                                });
-                                break;
-                            }
-                        }
-                    }
-                }
+                Transfer::Upload(words) => (0..count).try_for_each(|i| {
+                    let word = words.next().ok_or(Error::Encoding)?;
+                    data.wrapping_add(i).write_volatile(word);
+                    Ok(())
+                }),
+                Transfer::Read(check) => (0..count).try_for_each(|i| {
+                    let actual = data.wrapping_add(i).read_volatile();
+                    check(i, actual)
+                }),
             }
-        }
-        if syscall(SYS_MUNMAP, [address as usize, BYTES, 0, 0, 0, 0]) != 0 {
+        };
+        if syscall(SYS_MUNMAP, [address as usize, self.bytes, 0, 0, 0, 0]) != 0 {
             return Err(Error::Mapping);
         }
         result
@@ -285,11 +283,32 @@ impl<'a> Compute<'a> {
 }
 
 enum Transfer<'a> {
-    Upload(&'a Image),
-    Read(&'a mut Image, Pass),
+    Upload(&'a mut dyn Iterator<Item = u32>),
+    Read(&'a mut dyn FnMut(usize, u32) -> Result<()>),
 }
 
-impl Device for Compute<'_> {
+fn compare(word: usize, expected: u32, actual: u32) -> Result<()> {
+    if expected != actual {
+        return Err(Error::Mismatch {
+            word,
+            expected,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+struct Queue<'a> {
+    card: BorrowedFd<'a>,
+    ctx: u32,
+}
+
+impl<'a> Queue<'a> {
+    fn create(card: BorrowedFd<'a>) -> Result<Self> {
+        let ctx = ioctl(card, Request::Context, [1, 0])? as u32;
+        Ok(Self { card, ctx })
+    }
+
     fn state(&self) -> Result<()> {
         let flags = ioctl(self.card, Request::Context, [4, u64::from(self.ctx)])?;
         if flags != 0 {
@@ -298,19 +317,11 @@ impl Device for Compute<'_> {
         Ok(())
     }
 
-    fn upload(&self, image: &Image) -> Result<()> {
-        self.transfer(Transfer::Upload(image))
-    }
-    fn read(&self, image: &mut Image, pass: Pass) -> Result<()> {
-        self.transfer(Transfer::Read(image, pass))
-    }
-
-    fn submit(&self, pass: Pass) -> Result<u64> {
-        // One resident object and one compute IB. EMIT_MEM_SYNC asks the
-        // kernel to acquire memory before executing our command buffer.
-        let entry = u64::from(self.handle);
-        let list = [0, pair(1, 8), std::ptr::from_ref(&entry) as u64];
-        let ib = ib_descriptor(pass);
+    fn dispatch(&self, entries: &[u64], ib: [u64; 4]) -> Result<u64> {
+        if !matches!(entries.len(), 1 | 3) {
+            return Err(Error::Encoding);
+        }
+        let list = [0, pair(entries.len() as u32, 8), entries.as_ptr() as u64];
         let handles = [pair(6, 6), list.as_ptr() as u64];
         let commands = [pair(1, 8), ib.as_ptr() as u64];
         let chunks = [handles.as_ptr() as u64, commands.as_ptr() as u64];
@@ -337,19 +348,227 @@ impl Device for Compute<'_> {
         }
     }
 
-    // Only the successful path retires storage. A failed run cannot
-    // submit again and leaves the bounded allocation on the DRM file.
     fn release(self) -> Result<()> {
-        self.bind(false)?;
-        ioctl(self.card, Request::Close, [u64::from(self.handle)])?;
         ioctl(self.card, Request::Context, [2, u64::from(self.ctx)])?;
         Ok(())
+    }
+}
+
+pub(super) struct Compute<'a> {
+    queue: Queue<'a>,
+    buffer: Buffer<'a>,
+}
+
+impl<'a> Compute<'a> {
+    pub(super) fn create(card: BorrowedFd<'a>) -> Result<Self> {
+        let queue = Queue::create(card)?;
+        let buffer = Buffer::create(card, BYTES)?;
+        let device = Self { queue, buffer };
+        device.bind(true)?;
+        Ok(device)
+    }
+
+    fn bind(&self, map: bool) -> Result<()> {
+        let mut offset = 0;
+        for (&flags, &length) in ACCESS.iter().zip(LENGTHS) {
+            self.buffer
+                .bind(BASE + offset, offset, length, if map { flags } else { 0 })?;
+            offset += length;
+        }
+        Ok(())
+    }
+}
+
+impl Device for Compute<'_> {
+    fn state(&self) -> Result<()> {
+        self.queue.state()
+    }
+
+    fn upload(&self, image: &Image) -> Result<()> {
+        self.buffer.upload(
+            image
+                .as_flattened()
+                .iter()
+                .copied()
+                .chain((0..desktop::WORDS).map(desktop::initial)),
+        )
+    }
+    fn read(&self, image: &mut Image, pass: Pass) -> Result<()> {
+        let head = image.as_flattened_mut();
+        self.buffer.transfer(Transfer::Read(&mut |i, actual| {
+            if let Some(word) = head.get_mut(i) {
+                *word = actual;
+                Ok(())
+            } else {
+                compare(i, desktop::expected(i - head.len(), pass), actual)
+            }
+        }))
+    }
+
+    fn submit(&self, pass: Pass) -> Result<u64> {
+        self.queue
+            .dispatch(&[u64::from(self.buffer.handle)], ib_descriptor(pass))
+    }
+
+    fn done(&self, seq: u64) -> Result<bool> {
+        self.queue.done(seq)
+    }
+
+    fn release(self) -> Result<()> {
+        self.bind(false)?;
+        self.buffer.close()?;
+        self.queue.release()
+    }
+}
+
+// The only handle exported is the completed, dedicated image.
+#[allow(unsafe_code)]
+fn export_image(output: &Buffer<'_>) -> Result<File> {
+    let mut words = [output.handle, 0x80000, u32::MAX]; // DRM_CLOEXEC
+    let rc = syscall(
+        SYS_IOCTL,
+        [
+            output.card.as_raw_fd() as usize,
+            Request::Export as usize,
+            words.as_mut_ptr() as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    if rc != 0 {
+        return Err(Error::System(Request::Export, (rc as i32).saturating_neg()));
+    }
+    let [_, _, raw] = words;
+    let fd = i32::try_from(raw).map_err(|_| Error::Mapping)?;
+    // SAFETY: PRIME_HANDLE_TO_FD installed a fresh fd in this process.
+    // This is its only adoption, including when the size check fails.
+    let file = unsafe { File::from_raw_fd(fd) };
+    if file.metadata().map_err(|_| Error::Mapping)?.len() != output.bytes as u64 {
+        return Err(Error::Mapping);
+    }
+    Ok(file)
+}
+
+fn client_chip(file: &File, minor: u8) -> Result<Chip> {
+    let meta = file.metadata().map_err(|_| Error::Unsupported)?;
+    if !meta.file_type().is_char_device()
+        || !(128..192).contains(&minor)
+        || meta.rdev() != (226 << 8) | u64::from(minor)
+    {
+        return Err(Error::Unsupported);
+    }
+    identify_driver(file.as_fd())
+}
+
+pub(super) fn client_image(
+    path: &str,
+    grid: &render::Grid,
+    samples: &mut [std::time::Duration; super::SAMPLES],
+) -> Result<(Chip, File)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let minor = render::minor(path).ok_or(Error::Unsupported)?;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(0x20000) // O_NOFOLLOW
+        .open(path)
+        .map_err(|error| Error::OpenRenderNode(error.kind()))?;
+    let chip = client_chip(&file, minor)?;
+    let client = Client::create(&file, chip, grid)?;
+    render::measure(samples, || client.submit(), || client.verify(chip, grid))?;
+    let image = client.finish()?;
+    Ok((chip, image))
+}
+
+struct Client<'a> {
+    queue: Queue<'a>,
+    code: Buffer<'a>,
+    input: Buffer<'a>,
+    output: Buffer<'a>,
+    ib: [u64; 4],
+}
+
+impl<'a> Client<'a> {
+    fn create(file: &'a File, chip: Chip, grid: &render::Grid) -> Result<Self> {
+        let card = file.as_fd();
+        let mut words = [0; td_gpu::client::WORDS];
+        let frame = render::encode(chip, grid, &mut words)?;
+        let queue = Queue::create(card)?;
+        let code = Buffer::create(card, PAGE as usize)?;
+        let input = Buffer::create(card, render::INPUT_BYTES)?;
+        let output = Buffer::create(card, render::OUTPUT_BYTES)?;
+        code.bind(BASE, 0, PAGE, 2 | 8)?;
+        input.bind(render::INPUT, 0, input.bytes as u64, 2)?;
+        output.bind(render::TARGET.base, 0, output.bytes as u64, 2 | 4)?;
+        code.upload(frame.upload.iter().copied().chain(std::iter::repeat(0)))?;
+        input.upload(render::input_words(grid))?;
+        output.upload(std::iter::repeat(0))?;
+        let ib = descriptor(frame.ib, frame.ib_bytes);
+        Ok(Self {
+            queue,
+            code,
+            input,
+            output,
+            ib,
+        })
+    }
+
+    fn submit(&self) -> Result<(u64, std::time::Duration)> {
+        let entries = [self.code.handle, self.input.handle, self.output.handle].map(u64::from);
+        super::timed(
+            std::time::Duration::from_secs(1),
+            || self.queue.state(),
+            || self.queue.dispatch(&entries, self.ib),
+            |seq| self.queue.done(seq),
+        )
+    }
+
+    fn verify(&self, chip: Chip, grid: &render::Grid) -> Result<()> {
+        let mut words = [0; td_gpu::client::WORDS];
+        let frame = render::encode(chip, grid, &mut words)?;
+        self.code
+            .verify(frame.upload.iter().copied().chain(std::iter::repeat(0)))?;
+        self.input.verify(render::input_words(grid))?;
+        self.output
+            .verify((0..render::OUTPUT_BYTES / 4).map(render::expected))?;
+        self.queue.state()
+    }
+
+    fn finish(self) -> Result<File> {
+        let file = export_image(&self.output)?;
+        for (buffer, va) in [
+            (self.code, BASE),
+            (self.input, render::INPUT),
+            (self.output, render::TARGET.base),
+        ] {
+            buffer.bind(va, 0, buffer.bytes as u64, 0)?;
+            buffer.close()?;
+        }
+        self.queue.release()?;
+        Ok(file)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn no_client_ioctls_on_other_files() -> std::io::Result<()> {
+        let null = File::open("/dev/null")?;
+        assert_eq!(client_chip(&null, 128), Err(Error::Unsupported));
+        assert_eq!(
+            descriptor(BASE + 512, 768),
+            [1 << 38, BASE + 512, (1 << 32) | 768, 0]
+        );
+        for bytes in [0, 1, 4095, 4097, BYTES + 4096] {
+            assert!(matches!(
+                Buffer::create(null.as_fd(), bytes),
+                Err(Error::Mapping)
+            ));
+        }
+        Ok(())
+    }
     #[test]
     fn only_supported_compute_ring_and_discovery_ip() {
         let mut info = [11, 0, 0, 0, 32, 32, 1, 0x0b0001, 0, 0];

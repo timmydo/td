@@ -49,7 +49,9 @@ fn pair(lo: u32, hi: u32) -> u64 {
     u64::from(lo) | (u64::from(hi) << 32)
 }
 
-fn lane(memory: &mut [u32], code: &[u32], mut r: Registers) -> Option<usize> {
+type Translate = fn(u64, u32) -> usize;
+
+fn lane(memory: &mut [u32], code: &[u32], mut r: Registers, word: Translate) -> Option<usize> {
     let mut pc = code.iter().copied();
     let mut store = None;
     let mut pending = [None; 8];
@@ -149,7 +151,7 @@ fn lane(memory: &mut [u32], code: &[u32], mut r: Registers) -> Option<usize> {
     panic!("missing S_ENDPGM")
 }
 
-fn dispatch(memory: &mut [u32], sh: &[Option<u32>], dimensions: &[u32]) -> usize {
+fn dispatch(memory: &mut [u32], sh: &[Option<u32>], dimensions: &[u32], word: Translate) -> usize {
     let &[nx, ny, nz, 0x8005] = dimensions else {
         panic!("unexpected dispatch")
     };
@@ -169,6 +171,7 @@ fn dispatch(memory: &mut [u32], sh: &[Option<u32>], dimensions: &[u32]) -> usize
     let address = pair(reg(0x20c), reg(0x20d)) << 8;
     assert!((BASE..IB).contains(&address) && address.is_multiple_of(SLOT));
     let start = word(address, FETCH);
+    assert_eq!(word(address + 252, FETCH), start + 63);
     let code: [u32; 64] = memory[start..start + 64].try_into().unwrap();
     let users = ((reg(0x213) >> 1) & 31) as usize;
     let groups = if users == 12 {
@@ -201,7 +204,7 @@ fn dispatch(memory: &mut [u32], sh: &[Option<u32>], dimensions: &[u32]) -> usize
                 initial[users] = Some(x);
                 for local in 0..reg(0x207) {
                     initial[VECTOR] = Some(local);
-                    if let Some(pixel) = lane(memory, &code, initial) {
+                    if let Some(pixel) = lane(memory, &code, initial, word) {
                         assert!(!hits[pixel], "duplicate output word {pixel}");
                         hits[pixel] = true;
                     }
@@ -248,7 +251,11 @@ fn desktop_pass(memory: &Image, all: &mut [u32], pass: Pass) {
     }
 }
 
-fn execute_ib(memory: &mut [u32], mut packets: &[u32]) -> usize {
+fn execute_ib(memory: &mut [u32], packets: &[u32]) -> usize {
+    execute_mapped(memory, packets, word)
+}
+
+fn execute_mapped(memory: &mut [u32], mut packets: &[u32], word: Translate) -> usize {
     let mut sh = [None; 0x300];
     let mut writes = 0;
     loop {
@@ -265,7 +272,7 @@ fn execute_ib(memory: &mut [u32], mut packets: &[u32]) -> usize {
                 }
             }
             0xc000_1502 => {
-                writes += dispatch(memory, &sh, &packet[1..]);
+                writes += dispatch(memory, &sh, &packet[1..], word);
                 // A terminal dispatch is padded to the end of the IB.
                 if rest[0] & 0xc000_ffff == 0xc000_1000 {
                     assert_eq!(rest.len(), 2 + ((rest[0] >> 16) & 0x3fff) as usize);
@@ -717,6 +724,68 @@ mod client {
         vt::Terminal,
         vt_render::{self, Palette, Snapshot},
     };
+
+    #[test]
+    #[should_panic(expected = "unmapped client word")]
+    fn client_input_ends_at_its_last_page() {
+        client_word(render::INPUT + render::INPUT_BYTES as u64, READ);
+    }
+
+    fn client_word(va: u64, access: u32) -> usize {
+        assert!(va.is_multiple_of(4));
+        for (base, size, allowed) in [
+            (BASE, PAGE, READ | FETCH),
+            (render::INPUT, render::INPUT_BYTES as u64, READ),
+            (render::TARGET.base, render::TARGET.bytes, READ | WRITE),
+        ] {
+            if (base..base + size).contains(&va) {
+                assert_eq!(allowed & access, access, "client access at {va:#x}");
+                return ((va - BASE) / 4) as usize;
+            }
+        }
+        panic!("unmapped client word at {va:#x}");
+    }
+
+    #[test]
+    fn render_node_proof_writes_only_visible_pixels_and_keeps_the_private_upload() {
+        let mut grid = [0; std::mem::size_of::<render::Grid>()];
+        render::prepare(&mut grid);
+        assert_eq!(render::INPUT_BYTES, 303104);
+        assert_eq!(render::OUTPUT_BYTES, 8290304);
+        assert_eq!(render::TARGET.pitch, 7680);
+        assert_eq!(render::TARGET.bytes, render::OUTPUT_BYTES as u64);
+        let input = client_word(render::INPUT, READ);
+        let output = client_word(render::TARGET.base, WRITE);
+        let mut all = storage::desktop_image(&[[CANARY; 1024]; 4]);
+        for chip in [Chip::Gfx1103, Chip::Gfx1151] {
+            let mut words = [0; WORDS];
+            let frame = render::encode(chip, &grid, &mut words).unwrap();
+            assert_eq!(frame.ib, BASE + 512);
+            assert_eq!(frame.ib_bytes, 768);
+            all.fill(CANARY);
+            all[..frame.upload.len()].copy_from_slice(frame.upload);
+            for (dst, src) in all[input..].iter_mut().zip(render::input_words(&grid)) {
+                *dst = src;
+            }
+            assert!(all[input + grid.len() / 4..input + render::INPUT_BYTES / 4]
+                .iter()
+                .all(|&n| n == 0));
+            all[output..output + render::OUTPUT_BYTES / 4].fill(0);
+            let mut expected = storage::snapshot(&all);
+            for (i, pixel) in expected[output..output + render::OUTPUT_BYTES / 4]
+                .iter_mut()
+                .enumerate()
+            {
+                *pixel = render::expected(i);
+            }
+            let ib = client_word(frame.ib, FETCH);
+            let last = client_word(frame.ib + u64::from(frame.ib_bytes) - 4, FETCH);
+            assert_eq!(last + 1, frame.upload.len());
+            let packets = storage::snapshot(&all[ib..=last]);
+            assert_eq!(execute_mapped(&mut all, &packets, client_word), 1919 * 1079);
+            assert_eq!(all.iter().zip(expected).position(|(a, b)| *a != b), None);
+        }
+    }
 
     #[test]
     fn terminal_renders_a_complete_private_image_without_touching_padding() {

@@ -1,14 +1,14 @@
 # td-gpu offscreen diagnostic
 
 The encoder library forbids unsafe code. The diagnostic binary denies
-it with two function-level exceptions in `src/sys.rs`. The x86-64
+it with three function-level exceptions in `src/sys.rs`. The x86-64
 Linux instruction in `syscall` takes six integer arguments and returns
 the raw signed result. It declares rcx and r11 clobbered, permits
-memory effects and has exactly four callers by syscall number.
+memory effects and has five call sites for four syscall numbers.
 
 ## prctl (157)
 
-Before touching the card the helper sets PR_SET_PDEATHSIG (1) to
+In compositor mode, before touching the card the helper sets PR_SET_PDEATHSIG (1) to
 SIGKILL (9) for itself. It then writes two bytes to the private stdout
 pipe held by its supervisor. A supervisor lost before the signal was
 armed has closed the only reader, so the helper exits before probing.
@@ -16,15 +16,20 @@ The supervisor thread stays alive through child exit.
 
 ## ioctl (16)
 
-The diagnostic borrows stdin, a duplicate of the compositor's card.
-It checks for a primary DRM character device before VERSION and
-requires the exact amdgpu name before any driver request. An invocation
+With no arguments the diagnostic borrows stdin, a duplicate of the
+compositor's card. It checks for a primary DRM character device before
+VERSION. The separate client test opens a fresh render node read-write
+with O_NOFOLLOW. It accepts only `/dev/dri/renderDN` with decimal N
+from 128 through 191 and checks the open character device's full
+device number against major 226 and that minor. Both modes require
+the exact amdgpu name before any driver request. An invocation
 under another account acquires no new rights. No received descriptors,
 application buffers, arbitrary GPU programs or variable operand sizes
 enter this interface.
 
-Each ioctl exchanges a stack array of u64 words. The request's encoded
-size must equal the array size. Linux consumes all nested user pointers
+The shared ioctl helper exchanges stack arrays of u64 words, checking
+the encoded request size against the array. The separate PRIME call
+uses exactly three u32s. Linux consumes all nested user pointers
 during the call. The driver retains the GEM object for GPU execution.
 An interrupted query retries once with the original operands. Mutations
 fail closed on interruption because replay could duplicate a submission
@@ -33,21 +38,23 @@ or act on a handle that has already been freed.
 | Request | Number | Fixed operand and lifetime |
 | --- | --- | --- |
 | VERSION | 0xc0406400 | 64 bytes with a live writable 16-byte name and no date or description |
-| GEM_CLOSE | 0x40086409 | 8 bytes naming only the diagnostic object |
-| GEM_CREATE | 0xc0206440 | 32 bytes for 3229 CPU-accessible GTT pages |
-| GEM_MMAP | 0xc0086441 | 8 bytes exchanging their handle for a mapping offset |
+| GEM_CLOSE | 0x40086409 | 8 bytes naming one owned object |
+| PRIME_HANDLE_TO_FD | 0xc00c642d | 12 bytes for the render client's output handle, DRM_CLOEXEC and returned fd |
+| GEM_CREATE | 0xc0206440 | 32 bytes for 3229 CPU-accessible GTT pages on the card, or separate allocations of 1, 74 and 2024 pages on the render node |
+| GEM_MMAP | 0xc0086441 | 8 bytes exchanging an owned handle for a mapping offset |
 | CTX | 0xc0106442 | 16 bytes for normal allocation, QUERY_STATE2 and free |
-| CS | 0xc0186444 | 24 bytes pointing to two live chunk pointers, their headers, one BO list with a single entry and one descriptor for a fixed 256-byte or 768-byte compute IB |
+| CS | 0xc0186444 | 24 bytes pointing to two live chunk pointers, their headers, one BO list with one or three entries and one descriptor for a fixed 256-byte or 768-byte compute IB |
 | INFO | 0x40206445 | 32 bytes pointing to a writable 40-byte HW_IP_INFO result for compute instance zero |
-| GEM_VA | 0x40406448 | 64 bytes for one of six fixed ranges, MAP or UNMAP only |
+| GEM_VA | 0x40406448 | 64 bytes for one of six fixed card ranges or three client ranges, MAP or UNMAP only |
 | WAIT_CS | 0xc0206449 | 32 bytes polling the returned fence on that context and ring zero |
 
 ## mmap (9) and munmap (11)
 
-The second exception is `Compute::transfer`. It maps exactly 13,225,984
-bytes at the page-aligned GEM offset with MAP_SHARED, read-write for
+The second exception is `Buffer::transfer`. It maps the exact length
+used at creation, at the page-aligned GEM offset with MAP_SHARED, read-write for
 upload and read-only for verification. The mapping exists only inside
-that function. Raw volatile u32 accesses stay below BYTES/4 words.
+that function. Raw volatile u32 accesses stay below the mapped byte
+count divided by four. On the card the object has 13,225,984 bytes.
 The first four pages correspond to the fixed host array. The remaining
 1200 source and 2025 output pages are generated on upload and verified
 on readback without a second allocation. A mismatch still unmaps the
@@ -55,7 +62,7 @@ CPU view before returning. No Rust reference is constructed
 over device memory. The same address and byte count go to munmap before
 return. A mapping fault terminates only the diagnostic process.
 
-The object is private to the compositor's DRM file. The GPU mappings
+The card object is private to the compositor's DRM file. The GPU mappings
 grant RX for shader instructions and indirect commands, R for source
 and RW for output. Neither GPU-executable page is GPU-writable.
 Upload ends before any submission. Every verification follows a
@@ -63,6 +70,19 @@ completed fence and a clean context query. No retry, unmap of GPU
 addresses or explicit recycling follows an ambiguous submission,
 timeout or reset. One run per compositor bounds the resources left on
 the shared file. See [td-gpu](../td-gpu/DESIGN.md) for the schedule.
+
+## Client export
+
+The render client maps separate code and IB (RX), glyphs (R) and
+image (RW) objects. It initializes all bytes, including zeroing unused
+storage. After checking every word and the context on the first and
+last frames, `export_image` alone adopts the fresh nonnegative descriptor
+returned by a successful PRIME call. This third scoped exception uses
+`File::from_raw_fd` once. The output handle is fixed by the caller.
+No other object is exported. No CPU mapping survives export. The file
+owns cleanup even on a length mismatch. A failed submission ends the run
+and closes the private render file without further submissions or
+explicit GPU address reuse.
 
 The host tests pin the syscall and request roster, allowance sites,
 access flags and instruction count, and exercise refusal to read or

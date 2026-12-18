@@ -363,6 +363,10 @@ const GPU: &[(&str, &str)] = &[
         include_str!("../../../td-gpu/src/main.rs"),
     ),
     (
+        "td-gpu/src/render.rs",
+        include_str!("../../../td-gpu/src/render.rs"),
+    ),
+    (
         "td-gpu/src/sys.rs",
         include_str!("../../../td-gpu/src/sys.rs"),
     ),
