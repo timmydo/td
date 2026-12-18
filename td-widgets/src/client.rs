@@ -285,6 +285,8 @@ pub enum Kind<T> {
     Free,
     Fixed,
     Pool,
+    DmabufManager,
+    DmabufFeedback,
     DmabufParams,
     Buffer,
     Frame,
@@ -462,6 +464,8 @@ impl<T: Tag> Objects<T> {
         if !matches!(
             kind,
             Kind::Pool
+                | Kind::DmabufManager
+                | Kind::DmabufFeedback
                 | Kind::DmabufParams
                 | Kind::Buffer
                 | Kind::Frame

@@ -317,6 +317,135 @@ fn text_event(object: u32, opcode: u16, text: &str) -> Message {
         .unwrap()
 }
 
+fn dma_peer() -> (Probe, UnixStream, u32) {
+    let (mut p, b) = fixture();
+    drain(&b);
+    assert!(!p.client.bind_dmabuf(128, Some(1)).unwrap());
+    p.event(global(71, "zwp_linux_dmabuf_v1", 3)).unwrap();
+    assert!(!p.client.bind_dmabuf(128, Some(1)).unwrap());
+    p.event(global(72, "zwp_linux_dmabuf_v1", 5)).unwrap();
+    assert!(p.client.bind_dmabuf(128, Some(1)).unwrap());
+    assert!(!p.client.bind_dmabuf(128, Some(1)).unwrap());
+    assert!(!p.client.is_required(72));
+    assert!(!p.client.dmabuf_enabled());
+    let (req, rights) = drain(&b);
+    assert!(rights.is_empty());
+    let [bind, get] = req.as_slice() else {
+        panic!("bind and default feedback")
+    };
+    assert_eq!(bind_target(bind), ("zwp_linux_dmabuf_v1".into(), 4, 10));
+    assert_eq!(get, &message(10, 2, &[11]));
+    (p, b, 11)
+}
+
+fn dma_formats(p: &mut Probe, b: &UnixStream, feedback: u32, file: &File, size: u32) {
+    let mut sender = Connection::new(b.try_clone().unwrap()).unwrap();
+    let mut body = Builder::new();
+    body.u32(size);
+    sender.send(feedback, 1, body, Some(file)).unwrap();
+    p.client.connection().read_more().unwrap();
+    let event = p.client.connection().take().unwrap().unwrap();
+    assert!(p.client.needs_descriptor(&event).unwrap());
+    p.event(event).unwrap();
+    assert_eq!(p.client.descriptors(), 0);
+}
+
+fn dma_tranche(p: &mut Probe, feedback: u32, target: u32) {
+    for (op, words) in [
+        (2, &[8, 1, 0][..]),
+        (4, &[8, target, 0]),
+        (5, &[2, 0]),
+        (6, &[0]),
+        (3, &[]),
+        (0, &[]),
+    ] {
+        p.event(message(feedback, op, words)).unwrap();
+    }
+}
+
+#[test]
+fn dma_feedback_import_and_release_cross_the_socket() {
+    use std::io::Seek;
+    use td_ui::client::DmabufSlot;
+    let (mut p, b, feedback) = dma_peer();
+    let mut file = backing_file(&std::env::temp_dir(), 16).unwrap();
+    file.write_all(b"XR24").unwrap();
+    dma_formats(&mut p, &b, feedback, &file, 16);
+    assert_eq!(file.stream_position().unwrap(), 4);
+    dma_tranche(&mut p, feedback, 129);
+    assert!(!p.client.dmabuf_enabled());
+    dma_tranche(&mut p, feedback, 128);
+    assert!(p.client.dmabuf_enabled());
+    configure(&mut p, 2, 2);
+    drain(&b);
+    // The scripted compositor only needs a stand-in file with the right length.
+    assert!(!p.client.import_dmabuf(0, (2, 2), 12, &file).unwrap());
+    assert!(p.client.import_dmabuf(0, (2, 2), 8, &file).unwrap());
+    let (requests, rights) = drain(&b);
+    let [plane] = rights.as_slice() else {
+        panic!("one plane")
+    };
+    assert_eq!(
+        plane.metadata().unwrap().ino(),
+        file.metadata().unwrap().ino()
+    );
+    assert_eq!(
+        requests,
+        [
+            message(10, 1, &[12]),
+            message(12, 1, &[0, 0, 8, 0, 0]),
+            message(12, 2, &[2, 2, u32::from_le_bytes(*b"XR24"), 0])
+        ]
+    );
+    let buffer = 0xff00_0000;
+    p.event(message(12, 0, &[buffer])).unwrap();
+    assert!(p.client.present_dmabuf(0, (2, 2), (2, 2), None).unwrap());
+    assert_eq!(p.client.presented(), Some(buffer));
+    assert!(p.client.pixels().is_empty());
+    let callback = p.client.frame_callback().unwrap();
+    let (requests, rights) = drain(&b);
+    assert!(rights.is_empty());
+    assert_eq!(
+        requests,
+        [
+            message(12, 0, &[]),
+            message(XDG_SURFACE, 3, &[0, 0, 2, 2]),
+            message(SURFACE, 1, &[buffer, 0, 0]),
+            message(SURFACE, 9, &[0, 0, 2, 2]),
+            message(SURFACE, 3, &[callback]),
+            message(SURFACE, 6, &[])
+        ]
+    );
+    done(&mut p);
+    assert!(matches!(p.client.dmabufs()[0], DmabufSlot::Busy { .. }));
+    p.event(message(REGISTRY, 1, &[72])).unwrap();
+    assert!(!p.client.dmabuf_enabled());
+    p.event(message(buffer, 0, &[])).unwrap();
+    assert!(!p.client.present_dmabuf(0, (2, 2), (2, 2), None).unwrap());
+    assert!(p.client.discard_dmabuf(0).unwrap());
+    assert_eq!(drain(&b).0, [message(buffer, 0, &[])]);
+    dma_formats(&mut p, &b, feedback, &file, 16);
+    dma_tranche(&mut p, feedback, 128);
+    assert!(!p.client.dmabuf_enabled());
+    assert!(p.client.present(2, 2, &mut |_| Ok(())).unwrap());
+}
+
+#[test]
+fn dma_table_refusals_preserve_the_right_queue_and_allow_shm() {
+    for size in [0, 15, 16, 65552] {
+        let (mut p, b, feedback) = dma_peer();
+        let file = backing_file(&std::env::temp_dir(), 8).unwrap();
+        let bad = message(feedback, 1, &[16, 0]);
+        assert!(p.client.needs_descriptor(&bad).is_err());
+        assert!(p.event(bad).is_err());
+        dma_formats(&mut p, &b, feedback, &file, size);
+        dma_tranche(&mut p, feedback, 128);
+        assert!(!p.client.dmabuf_enabled());
+        configure(&mut p, 2, 2);
+        assert!(p.client.present(2, 2, &mut |_| Ok(())).unwrap());
+    }
+}
+
 /// A bound probe whose compositor advertises XRGB and one v10 seat, with
 /// its pointer and keyboard already created: `(probe, peer, seat,
 /// keyboard, pointer)`, the requests so far drained.

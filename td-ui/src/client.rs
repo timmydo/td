@@ -1,5 +1,5 @@
 //! The Wayland client td-owned programs share: the object table, the
-//! registry, one xdg toplevel surface with its SHM buffers and frame
+//! registry, one xdg toplevel surface with SHM or DMA-BUF images and a frame
 //! callback, the seat with its keyboard and pointer, the pointer image,
 //! the seat's two selections (the clipboard, and the primary selection
 //! for a consumer that asks for it), and the turn loop that drives a
@@ -24,6 +24,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use td_widgets::client::{EventStream, Events, Protocol, Request, Turns};
+use td_widgets::dmabuf;
+pub use td_widgets::dmabuf::Slot as DmabufSlot;
 use td_widgets::frames::{self, FrameBuffer};
 use td_widgets::present::{BufferState, CursorImage, CursorOutput, Presentation, Retry};
 
@@ -100,10 +102,65 @@ pub type DescribedPaint<'a> =
 pub struct Client<T: Tag> {
     connection: Connection,
     protocol: Protocol<T, Buffer>,
+    dmabuf: Option<Dmabuf>,
     temporary: PathBuf,
     pool_diagnostics: td_alloc::Alloc,
     frame_retry: PoolRetry,
     cursor_retry: PoolRetry,
+}
+
+struct Dmabuf {
+    global: u32,
+    manager: u32,
+    feedback: u32,
+    render: u64,
+    primary: Option<u64>,
+    formats: dmabuf::Feedback,
+    disabled: bool,
+}
+
+impl Dmabuf {
+    fn enabled(&self) -> bool {
+        !self.disabled && self.formats.enabled()
+    }
+
+    fn event(&mut self, message: &Message, stream: &mut Stream<'_>) -> Result<()> {
+        let table = if message.opcode == dmabuf::FORMAT_TABLE {
+            let size = td_widgets::client::event_word(&EVENT_STORAGE, message)? as usize;
+            let right = stream
+                .pop_right()
+                .ok_or_else(|| event_error("missing DMA-BUF format table"))?;
+            if self.disabled {
+                return Ok(());
+            }
+            read_formats(right, size)
+        } else {
+            None
+        };
+        if !self.disabled {
+            self.disabled =
+                !self
+                    .formats
+                    .event(message.opcode, &message.payload, table.as_deref(), |dev| {
+                        dev == self.render || self.primary == Some(dev)
+                    });
+        }
+        Ok(())
+    }
+}
+
+fn read_formats(right: OwnedFd, size: usize) -> Option<Vec<u8>> {
+    if size == 0 || size > dmabuf::TABLE_LIMIT || !size.is_multiple_of(16) {
+        return None;
+    }
+    let file = File::from(right);
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() < size as u64 {
+        return None;
+    }
+    let mut bytes = td_alloc::filled_vec(&EVENT_STORAGE, size, 0u8).ok()?;
+    file.read_exact_at(&mut bytes, 0).ok()?;
+    Some(bytes)
 }
 
 struct Stream<'a>(&'a mut Connection);
@@ -295,6 +352,7 @@ impl<T: Tag> Client<T> {
         Ok(Self {
             connection: Connection::new(stream)?,
             protocol: Protocol::new_in(&EVENT_STORAGE)?,
+            dmabuf: None,
             pool_diagnostics,
             frame_retry: PoolRetry::default(),
             cursor_retry: PoolRetry::default(),
@@ -334,11 +392,20 @@ impl<T: Tag> Client<T> {
         self.connection.descriptors()
     }
 
-    /// Whether `message` carries a right the client consumes: a keymap,
-    /// or a data source's send. The complete schema is checked here,
+    /// A keymap, data source send or DMA-BUF format table carries one
+    /// right. The complete schema is checked here,
     /// before any wait, a server offer's included; another object the
     /// table does not know is not the client's.
     pub fn needs_descriptor(&self, message: &Message) -> Result<bool> {
+        if message.opcode == dmabuf::FORMAT_TABLE
+            && self
+                .dmabuf
+                .as_ref()
+                .is_some_and(|binding| binding.feedback == message.object)
+        {
+            td_widgets::client::event_word(&EVENT_STORAGE, message)?;
+            return Ok(true);
+        }
         self.protocol.needs_descriptor_in(&EVENT_STORAGE, message)
     }
 
@@ -710,11 +777,129 @@ impl<T: Tag> Client<T> {
         self.protocol.frames.presentation.callback
     }
 
+    /// Opt in after Bound. Supply the dev_t of the client's verified
+    /// render node and, if known, the primary node of the same GPU.
+    /// A successful bind still needs a complete set of matching feedback.
+    pub fn bind_dmabuf(&mut self, render: u64, primary: Option<u64>) -> Result<bool> {
+        if !self.protocol.globals.bound() || self.dmabuf.is_some() || self.closed() {
+            return Ok(false);
+        }
+        let Some((global, _)) = self.find_global(dmabuf::INTERFACE, dmabuf::VERSION) else {
+            return Ok(false);
+        };
+        let manager = self.allocate_kind(Kind::DmabufManager)?;
+        let feedback = self.allocate_kind(Kind::DmabufFeedback)?;
+        // Optional globals do not join the list required by the connection.
+        Stream(&mut self.connection).request(Request::Bind {
+            global,
+            name: dmabuf::INTERFACE,
+            version: dmabuf::VERSION,
+            id: manager,
+        })?;
+        self.words(manager, 2, &[feedback])?;
+        self.dmabuf = Some(Dmabuf {
+            global,
+            manager,
+            feedback,
+            render,
+            primary,
+            formats: dmabuf::Feedback::default(),
+            disabled: false,
+        });
+        Ok(true)
+    }
+
+    pub fn dmabuf_enabled(&self) -> bool {
+        self.dmabuf.as_ref().is_some_and(Dmabuf::enabled)
+    }
+
+    /// Keep each backing object associated with its slot through release.
+    pub fn dmabufs(&self) -> &[DmabufSlot; BUFFERS] {
+        self.protocol.dmabufs()
+    }
+
+    /// Start asynchronous import of a dedicated linear XRGB8888 DMA-BUF.
+    /// The caller owns the GPU, its files and completion checks. A true
+    /// result queues the request. Inspect the slot after event dispatch.
+    pub fn import_dmabuf(
+        &mut self,
+        index: usize,
+        extent: (usize, usize),
+        stride: usize,
+        file: &File,
+    ) -> Result<bool> {
+        let Some(binding) = self.dmabuf.as_ref().filter(|b| b.enabled()) else {
+            return Ok(false);
+        };
+        let Ok(surface) = td_draw::Surface::new(extent.0, extent.1, Default::default()) else {
+            return Ok(false);
+        };
+        let Some(bytes) = file
+            .metadata()
+            .ok()
+            .and_then(|m| usize::try_from(m.len()).ok())
+        else {
+            return Ok(false);
+        };
+        let Some(image) = dmabuf::Image::new(surface, stride, bytes, file) else {
+            return Ok(false);
+        };
+        self.protocol.import_dmabuf_in(
+            &EVENT_STORAGE,
+            index,
+            binding.manager,
+            &binding.formats,
+            image,
+            |id, op, words, right| {
+                self.connection
+                    .words_with(&EVENT_STORAGE, id, op, words, right)
+            },
+        )
+    }
+
+    /// Pending and busy images stay live even if support is withdrawn.
+    pub fn discard_dmabuf(&mut self, index: usize) -> Result<bool> {
+        self.protocol
+            .discard_dmabuf(index, |id, op, words| self.connection.words(id, op, words))
+    }
+
+    /// Submit only after the rendering fence has completed. The callback
+    /// and release are independent, just as for shared memory.
+    pub fn present_dmabuf(
+        &mut self,
+        index: usize,
+        extent: (usize, usize),
+        geometry: (usize, usize),
+        description: Option<(T, &FrameText)>,
+    ) -> Result<bool> {
+        if !self.dmabuf_enabled()
+            || !self.can_present()
+            || !matches!(self.dmabufs().get(index), Some(DmabufSlot::Available { layout, .. }) if layout.extent() == extent)
+        {
+            return Ok(false);
+        }
+        let object = self.description_object(description.map(|(tag, _)| tag))?;
+        self.protocol.present_dmabuf_in(
+            &EVENT_STORAGE,
+            index,
+            extent,
+            geometry,
+            object.zip(description.map(|(_, text)| text)),
+            &mut PoolOutput {
+                diagnostics: &self.pool_diagnostics,
+                operation: "submit Wayland DMA-BUF",
+                connection: &mut self.connection,
+                retry: &mut self.frame_retry,
+                directory: &self.temporary,
+            },
+        )
+    }
+
     pub fn buffers(&self) -> &[Buffer] {
         self.protocol.frames.buffers()
     }
 
-    /// The bytes of the last painted frame.
+    /// The bytes of the last painted frame, empty after a DMA-BUF commit.
     pub fn pixels(&self) -> &[u8] {
         self.protocol.frames.pixels()
     }
@@ -818,13 +1003,17 @@ impl<T: Tag> Client<T> {
         tag: Option<T>,
         paint: &mut DescribedPaint<'_>,
     ) -> Result<bool> {
-        let enabled = self.protocol.globals.description_in(
+        let enabled = self.description_object(tag)?;
+        self.present_frame(width, height, (width, height), enabled, paint)
+    }
+
+    fn description_object(&mut self, tag: Option<T>) -> Result<Option<u32>> {
+        self.protocol.globals.description_in(
             &EVENT_STORAGE,
             &mut self.protocol.objects,
             tag,
             |request| Stream(&mut self.connection).request(request),
-        )?;
-        self.present_frame(width, height, (width, height), enabled, paint)
+        )
     }
 
     fn present_frame(
@@ -855,10 +1044,10 @@ impl<T: Tag> Client<T> {
         )
     }
 
-    /// Zeroes the frames kept, as a lock asks: the raster's pixels with
-    /// their spare capacity, and every buffer the compositor has released,
-    /// now; a buffer still attached is zeroed when it is released. Copies
-    /// the compositor made of a frame are its own.
+    /// Zero the CPU raster, its spare capacity and released SHM buffers
+    /// now. Attached SHM buffers are zeroed on release. The renderer
+    /// must clear or dispose of its own imported DMA-BUF images after
+    /// release. Copies the compositor made of a frame are its own.
     pub fn scrub_frames(&mut self) -> Result<()> {
         self.protocol
             .frames
@@ -872,6 +1061,14 @@ impl<T: Tag> Client<T> {
     /// the consumer's clock, the millisecond its `tick` last saw, which
     /// retimes an armed repeat when the keyboard's timing changes.
     pub fn handle(&mut self, message: &Message, now: u64) -> Result<Handled> {
+        if let Some(binding) = self
+            .dmabuf
+            .as_mut()
+            .filter(|b| b.feedback == message.object)
+        {
+            binding.event(message, &mut Stream(&mut self.connection))?;
+            return Ok(Handled::Done);
+        }
         let delivery = self.protocol.handle_in(
             &EVENT_STORAGE,
             message,
@@ -882,6 +1079,11 @@ impl<T: Tag> Client<T> {
                     .map_err(|e| e.into_message(&self.pool_diagnostics, &self.temporary))
             },
         )?;
+        if let Handled::GlobalRemoved { id, .. } = &delivery.event {
+            if let Some(binding) = self.dmabuf.as_mut().filter(|b| b.global == *id) {
+                binding.disabled = true;
+            }
+        }
         if delivery.show_cursor {
             self.show_cursor()?;
         }

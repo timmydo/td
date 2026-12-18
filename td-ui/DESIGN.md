@@ -46,7 +46,8 @@ receive, each handed out as a `File` (td-web's file chooser answer,
 td-web/DESIGN.md, "Form controls"); and the client over that connection
 (`client`): the object table with its fixed and dynamic ids, the registry
 with its budgets, the three globals every consumer binds, one toplevel
-surface with its SHM buffers and frame callback, the seat with the keyboard
+surface with SHM or imported DMA-BUF images and a shared frame callback,
+the seat with the keyboard
 and pointer its capabilities give (the keymap right consumed and compiled,
 focus, held keys, the modifier snapshot and repeat timing applied, pointer
 events decoded and the pointer image shown on enter), the clipboard's data
@@ -891,6 +892,11 @@ to `PathBuf`, handles file I/O and owns the display connection.
   each row. It reserves both buffers before painting, invalidates on a
   failed paint or presentation write, and supplies contiguous stale
   rows for each released buffer. Scrubbing includes spare pixel capacity.
+  After `Bound`, `bind_dmabuf` opts in to default v4 feedback for a
+  verified device. `dmabuf_enabled` reports whether that device and
+  explicit linear XRGB8888 are usable. `import_dmabuf` queues creation,
+  `dmabufs` exposes slot states, `present_dmabuf` commits a completed
+  image and `discard_dmabuf` frees an available or failed slot.
   The client also exposes `buffers`, `pixels`,
   `frame_callback`, and `scrub_frames`. With `retry_live_pool_writes`, after
   the first submitted frame a full pool filesystem or exhausted quota defers
@@ -932,7 +938,7 @@ to `PathBuf`, handles file I/O and owns the display connection.
   `present` attached, until another replaces it) and `focus_serial` (the
   keyboard enter's serial while the surface has focus, so one focus can be
   told from the next), `words`, `send` and `pop_descriptor` with the pending
-  `descriptors` count, `needs_descriptor` for the keymap and send rights the
+  `descriptors` count, `needs_descriptor` for keymap, format table and send rights the
   client consumes, `connection` for the schedule inputs, and `handle`, which
   takes the consumer's clock, consumes what is the client's in an event and
   returns the no_std `Handled` specialized to an owned descriptor. Its
@@ -1942,7 +1948,7 @@ and the packed RGB body from the original XRGB storage.
   `Frames::present_in` sends only backing and write failures to
   recovery. It asks the host to clear the startup deadline only
   after the surface commit succeeds.
-  The no_std `td_widgets::frames` scrubs all released buffers even on
+  The no_std `td_widgets::frames` scrubs all released SHM buffers even on
   an error, retaining the first failure. It finishes pending scrubs on
   release. `frames::zero` covers the exact file extent in positional
   writes of at most 64 KiB and stops on the first failed write. A
@@ -2005,7 +2011,8 @@ and the packed RGB body from the original XRGB storage.
 - The no_std `Protocol` owns the registry, objects, seat, surface,
   cursor image and frames for one connection. Descriptor preflight
   and dispatch use the same object and offer tables. Its internal
-  `Router` checks the server offer namespace first, then
+  DMA-BUF handler checks imported buffers and params first. The
+  `Router` then checks the server offer namespace and
   routes fixed ids and client slots. It applies seat capabilities,
   pointer events, selection changes and retirement barriers. It takes
   keymap and source send rights from one host `EventStream`, clears
@@ -2790,8 +2797,11 @@ them) and the clipboard's destination owner through exactly five status
 calls, each at one site, that the module names no terminal request,
 session call or signal mask, that no production module calls the test
 support (the client's `unconfigure` and `input_mut`), and that the client is the toolkit's one
-consumer of a received right, through the pinned keymap reader with its
-format, size and regular-file checks and the send that hands its right on.
+consumer of Wayland rights, through the pinned keymap and format table
+readers with their size and regular-file checks and the send that hands
+its right on. A socket pair checks DMA-BUF negotiation, transfer of the
+one plane descriptor, callback and release, global withdrawal and SHM
+fallback. A stand-in file exercises transport only.
 For the terminal the toolkit pins all four public reexports and the
 absence of a PTY module. Prose cache and renderer tests share one
 test-only font encoder mount in td-widgets. The widget confinement
@@ -5253,42 +5263,37 @@ mounted by path), and the image check is what realizes the pinned face.
 
 ### The GPU path
 
-"GPU-accelerated text" means this: glyphs are rasterized to coverage once
-and cached in a texture atlas, and each frame draws one textured quad per
-glyph, blended in a fragment shader. The atlas executor above is that
-model. The draw stream a `Composition` emits is the quad list (one quad per
-`Glyph`, at its cell), the page's dirty band is the texture upload, and the
-blend is the shader. The
-CPU raster is the reference backend and the pixel oracle a GPU backend is
-held to.
+Rendering belongs to the client. The compositor can import complete
+linear images through Linux DMA-BUF and composite them with `td-gpu`.
+The native graphical session can open its selected render node.
+Confined applications have separate grants. On other distributions
+the host decides access. See `applications/hardware-rendering.md`.
+The toolkit opens no device and takes no display-control descriptor.
 
-td has no GPU stack to run that model on. The compositor composites in
-software and scans out DRM dumb buffers. Clients present only through
-`wl_shm`, and `zwp_linux_dmabuf_v1` is not yet advertised. A client's
-GPU-rendered frame reaches the screen without a copy only as a dmabuf,
-which the compositor imports and then either composites on the GPU or
-scans out directly (`applications/hardware-rendering.md`). Until then, a
-GPU frame is read back into `wl_shm`, which costs more than the mask
-blend it replaces.
+The caller supplies a verified render node's device number and optionally
+its physical GPU's primary device number. Never choose a device path
+from feedback. Bind the lowest matching global once at version 4.
+Host and compositor must agree on the main device and at least one
+tranche with explicit linear XRGB8888. A complete feedback update
+replaces that decision. A withdrawn global or invalid feedback disables
+the binding for this connection. Continue draining table descriptors
+and outstanding import replies and releases. Missing support, a failed
+import or an ineligible frame permits the ordinary SHM path. A partial
+protocol send ends the connection.
 
-GPU text therefore needs, in this order:
+The format table event carries one size word and one descriptor.
+Check the schema before waiting. Read whole 16-byte records from a
+regular file, at most 64 KiB, positionally at offset zero. Check each
+dedicated output file's actual length against its stride and geometry
+before sending its descriptor. The host guarantees that the file is
+a DMA-BUF and that rendering has finished before presentation.
 
-1. **A driver td can use.** td processes never load Mesa. The compositor
-   gets `td-gpu`, a td-written amdgpu backend of fixed hand-assembled
-   compute kernels (`applications/hardware-rendering.md`). A client's
-   GPU backend for td-ui needs its own design, which may reuse
-   `td-gpu`'s encoders but not its master-descriptor context.
-2. **A render-node grant.** Applications reach the GPU only through td-jail
-   and the confinement path. GPU drivers are among the kernel's largest
-   attack surfaces, so the grant is a threat-model decision
-   (`applications/hardware-rendering.md`), not plumbing.
-3. **The compositor's GPU path.** That means dmabuf import with fence
-   polling, and GPU composition or direct scanout in its DRM backend. The compositor is where td-term's and every client's pixels
-   meet, so it is the first GPU consumer.
-4. **td-ui's GPU backend.** It sits below the same seam: the atlas page is
-   uploaded by its dirty band, and each `Glyph` becomes a quad.
+The terminal's `vt_render::glyph_grid` prepares bounded glyph masks,
+a coverage palette and cell indices for the client compute encoder.
+The CPU raster is the pixel oracle. Applications still need to supply
+their own completed GPU images to use this presentation path.
 
-Until then, the CPU path is already GPU-shaped in cost as well as form:
+The CPU renderer retains these properties:
 
 - a glyph is rasterized once per face and size;
 - a frame's text is a bounded blend per cell;
@@ -5943,9 +5948,8 @@ regressions. Those increments extend the original sequence below.
     The editor core goes first, since the other consumers lay out over
     its pane; td-term already derives its cell this way when given a
     font size.
-26. The GPU path, gated on the sign-offs "The GPU path" lists: the
-    compositor's GPU composition first, then client dmabufs, then td-ui's
-    GPU backend held to the CPU raster's oracles.
+26. Client rendering through the shared DMA-BUF presentation path,
+    with GPU pixels checked against the CPU raster's oracles.
 27. The editor core: td-editor's text bounds, model, fill planner, key
     profiles, layout, clipboard capture, dialog permits, controller and
     scene moved here as `editor` and the `editor_*` modules, with their

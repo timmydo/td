@@ -570,11 +570,8 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
     assert!(owner.contains("if !kind.is_fifo() && !kind.is_socket() {"));
     assert!(clipboard.contains("const O_NONBLOCK: usize = 0o4000;"));
     assert!(clipboard.contains("const O_ACCMODE: usize = 3;"));
-    // The client is the toolkit's one consumer of a received right, through
-    // two pops: the keymap reader's, exactly one per `wl_keyboard.keymap`,
-    // reading a regular file positionally and compiling it whole, and a
-    // source's send, either board's, handed on typed or dropped (UNSAFE.md
-    // §19).
+    // The client consumes format tables here. The no_std router below
+    // consumes keymaps and selection sends through the same FIFO.
     let client = include_str!("../src/client.rs");
     let client = client.split("#[cfg(test)]").next().unwrap();
     assert_eq!(
@@ -591,6 +588,14 @@ fn complete_raw_layer_and_its_sole_caller_are_pinned() {
     assert_eq!(client.matches("td_widgets::client::keymap_in(").count(), 1);
     assert!(client.contains("file.read_exact_at(bytes, 0)"));
     assert!(client.contains("metadata.is_file().then_some(metadata.len())"));
+    let host = compact(client);
+    assert_eq!(host.matches(".pop_right()").count(), 1);
+    assert!(host.contains("ifmessage.opcode==dmabuf::FORMAT_TABLE{letsize=td_widgets::client::event_word(&EVENT_STORAGE,message)?asusize;letright=stream.pop_right()"));
+    assert!(host.contains("ifsize==0||size>dmabuf::TABLE_LIMIT||!size.is_multiple_of(16)"));
+    assert!(host.contains("if!metadata.is_file()||metadata.len()<sizeasu64"));
+    assert!(host.contains("td_alloc::filled_vec(&EVENT_STORAGE,size,0u8).ok()?"));
+    assert!(host.contains("file.read_exact_at(&mutbytes,0).ok()?"));
+    assert_eq!(client.matches("File::from(right)").count(), 1);
     let policy = include_str!("../../td-widgets/src/client.rs")
         .split("#[cfg(test)]")
         .next()

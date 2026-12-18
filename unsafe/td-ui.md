@@ -12,7 +12,7 @@ function-scoped allowance adopts newly installed nonnegative descriptors
 into `OwnedFd`. Safe `std` owns
 connection setup, byte-only sends, timeouts, pool file creation and
 unlinking, positional pixel writes and
-keymap reads, and every close. No raw pointer or unowned received
+keymap and format table reads, and every close. No raw pointer or unowned received
 descriptor escapes the private module; the crate root denies `unsafe`,
 and the two allowances are the module's only ones. Other architectures
 are refused at compile time rather than inheriting its ABI. The rest of
@@ -97,8 +97,8 @@ rights stay in the FIFO until consumed or dropped with the connection.
 Overflow, parse failure and disconnect require connection teardown.
 The FIFO is private. The client pops one right at
 a time in arrival order, and its only other writer is the test-support
-`peer::push_descriptor`, held to the same bound. The client's two consumers,
-the keymap reader and the data source's send, are recorded below; a
+`peer::push_descriptor`, held to the same bound. The client's keymap
+reader, format table reader and data source send are recorded below. A
 consumer of the toolkit with objects of its own pops their rights through
 the client's accessor under its own contract (`unsafe/td-editor.md`
 records that the editor has none).
@@ -119,12 +119,23 @@ eight bytes.
 The only send caller is the connection's descriptor-send path. `sendmsg`
 carries exactly one borrowed `File` in a 24-byte ancillary extent,
 `cmsg_len=20`, and fixed `SOL_SOCKET`/`SCM_RIGHTS`. The caller supplies only
-the client's unlinked 0600 regular SHM backing files, or a fresh private
-endpoint a consumer's clipboard hands it. `MSG_NOSIGNAL` (0x4000) makes peer
+the client's unlinked 0600 regular SHM backing files, a dedicated
+linear DMA-BUF image lent by the renderer for the plane add request,
+or a fresh private endpoint a consumer's clipboard hands it.
+`MSG_NOSIGNAL` (0x4000) makes peer
 loss an error. The no_std `td_widgets::outbox::send` lends the right
 to the write callback until the first successful write. It retries only
 ordinary bytes after a short write. Interrupted calls transfer nothing. The complete message has one five-second write deadline, including
 retries, capped by the startup deadline while the consumer holds one.
+
+The host consumes one right through `EventStream::pop_right` for each
+format table on the bound DMA-BUF feedback object. Check the single
+size word before waiting or popping. A disabled binding drops the right
+unread. Otherwise `read_formats` requires a positive multiple of 16
+through 64 KiB and a regular file covering that extent. Use safe
+`File::from` and read the admitted bytes positionally at zero. Failure
+disables DMA-BUF. File reads share the keymap reader's latency limits.
+The client neither maps an image nor calls the GPU driver.
 
 The no_std client router consumes received rights through two calls to
 `EventStream::pop_right`. The private host adapter draws both from the
@@ -165,9 +176,9 @@ readable-only entries), but `rights.rs`'s one bounded receive, and only
 `clipboard.rs` its two status wrappers, through the destination owner
 alone, whose whole implementation is fingerprinted and whose five status
 calls are pinned each at its exact site and in its exact form, that
-the crate root denies `unsafe`, that the keymap reader and the send
-are the only pops beyond the FIFO's own accessor, the reader with its
-format, size and regular-file checks, and that the module names no
+the crate root denies `unsafe`, that the keymap and format table readers
+and the send are the only internal pops beyond the FIFO's own accessor,
+the readers with their size and regular-file checks, and that the module names no
 terminal request, session call or signal mask. Kernel tests exercise
 transfer, close-on-exec duplication, refusal cleanup and truncated
 rights, poll readiness per entry with timeout and hangup, and the
@@ -179,8 +190,9 @@ entries.
 
 No mmap, ioctl, session call, signal mask, GPU access, poll beyond the
 connection's two-entry wait, close syscall, credential call, raw
-environment-fd adoption or received-fd consumer beyond the keymap reader,
-the send hand-off and the safe receipt's caller is authorized here; the
+environment-fd adoption or received-fd consumer beyond the keymap and
+format table readers, the send hand-off and the safe receipt's caller
+is authorized here. The
 safe receipt's caller records what it does with the files in its own
 design (td-web's, "Form controls"). A fifth syscall, fourth fcntl
 command, another caller, or additional allowance amends this section
