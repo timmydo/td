@@ -50,11 +50,12 @@ framebuffer simple-framebuffer can describe nor a td driver, or when it
 has no display at all. A card that appears after assignment is not taken
 as assigned: the compositor cannot open it until the next assignment.
 The compositor names the selected card's render node to dmabuf clients
-and never opens it or joins the render group ("A dmabuf is imported").
+and keeps display composition on its own card ("A dmabuf is imported").
 Only for the selected amdgpu PCI device, seatd assigns its sole render
 node to root and the launch-only group 983, mode 0660. The human's
-graphical programs and their shell descendants get that group, as
-does Firefox when its workload qualifies
+graphical programs and their shell descendants get that group. The
+paired compositor service receives it for its copy helper, and Firefox
+receives it when its workload qualifies
 (`applications/hardware-rendering.md`, "The render-node grant").
 Seatd pins the discovered inode with O_PATH and O_NOFOLLOW, checks the
 device and ownership, changes group then mode through /proc/self/fd

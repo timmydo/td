@@ -376,8 +376,9 @@ principal checks reject that primary GID in passwd and any group
 row at that GID. Parsing the registry rejects a service reservation
 that would use it, including a retired one.
 Keeping it out of the account files leaves the spelling available as
-a human name and prevents static membership. The graphical session and
-the conditional Firefox launch described below can receive this group.
+a human name and prevents static membership. The graphical session,
+the paired compositor service and the conditional Firefox launch can
+receive this group (`td-login/threat-model/account-database.md`).
 
 The current consumer is td-firstboot's explicit `--enroll-principals`
 mode. It requires the default persistent state directory and all four

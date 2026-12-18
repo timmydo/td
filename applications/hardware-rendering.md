@@ -540,7 +540,8 @@ render node in its `/dev` and stays in the software profile.
   requires both seat assignment (`td-compositor/DESIGN.md`) and a
   request in the installed Firefox spec.
 
-  The compositor does not join `td-render`; `td-gpu` uses the card
+  The paired compositor receives `td-render` at service launch for
+  the copy helper. Display composition continues to use the card
   descriptor it already holds ("td-gpu").
 - **`/dev`.** td-jail binds the node at its own name under `/dev/dri`.
   It is one row in `device_nodes()`, so the mount, the readback and the

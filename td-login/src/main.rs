@@ -910,7 +910,7 @@ mod confinement {
         for (name, text) in sources() {
             let expected = match name.as_str() {
                 "db.rs" => 1,                // Deny static membership.
-                "exec_as.rs" => 2,           // Import and Firefox grant.
+                "exec_as.rs" => 2,           // Import and service grants.
                 "creds.rs" => 1,             // Graphical session grant.
                 "workload_accounts.rs" => 2, // Definition and group readback.
                 _ => 0,

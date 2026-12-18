@@ -100,8 +100,9 @@ followed by digits, is an application account's reserved form, and
   then on, and the alternative, a passwd account that can speak for a
   ledger account, is the class confusion this section refuses.
 
-The graphical session and a qualifying Firefox launch can receive GID
-983. For the human, ordinary `exec-as` (including `exec-primary`) adds
+The graphical session, paired compositor and a qualifying Firefox launch
+can receive GID 983. For the human, ordinary `exec-as` (including
+`exec-primary`) adds
 it to the existing groups for UID/GID 1000 and the fixed program
 `/bin/td-authd terminal-exec 1000 GENERATION HANDLE [PROGRAM [APP]]`.
 td-login checks the account, path, verb, owner and argument count.
@@ -110,6 +111,15 @@ before running a program. A terminal shell inherits the group. This
 does not change the groups assigned by console login, SSH, the notebook
 wrapper or boot probes. Only root can add the group. Repeating this
 command as an unprivileged account cannot acquire it.
+
+For the compositor, require `exec-service-as tdc1000`, service UID/GID
+993 and no supplementary memberships. Require the literal program
+`/bin/td-compositor` with leading arguments `run --card /run/td-seat-card`
+and the option pair `--terminal-authority stdin` on an argument-pair
+boundary. The compositor validates the remaining options. The grant
+allows a separate render file for the copy helper. The compositor and
+its children inherit it. The human applications it requests start
+through the independent td-authd launcher.
 
 The only workload grant is for the ledger's Firefox application
 UID. Only `exec-service-as tdaUID -- /bin/td-authd application-exec UID

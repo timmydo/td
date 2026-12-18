@@ -130,13 +130,21 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     session::enter(&session)
 }
 
-// Among services only the post-admission wrapper may carry the render group.
-// In particular the eligibility probe itself never has it.
+// The compositor and the post-admission Firefox wrapper have separate
+// grants. Neither a probe nor an arbitrary command as either user qualifies.
 fn render_launch(
     opts: &Options,
     account: &db::Account,
     load: impl FnOnce() -> Result<Ledger, String>,
 ) -> Result<bool, String> {
+    if opts.program == "/bin/td-compositor" {
+        return Ok(opts.user == "tdc1000"
+            && account.name == opts.user
+            && (account.uid, account.gid) == (993, 993)
+            && matches!(opts.args.as_slice(), [verb, flag, card, rest @ ..]
+                if verb == "run" && flag == "--card" && card == "/run/td-seat-card"
+                    && rest.as_chunks::<2>().0.iter().any(|pair| pair == &["--terminal-authority", "stdin"])));
+    }
     let [verb, uid, owner, app, probe, separator, ..] = opts.args.as_slice() else {
         return Ok(false);
     };
@@ -158,7 +166,7 @@ fn render_launch(
 /// The service-only sibling of `run`.
 ///
 /// The argv grammar and credential switch are shared. Service authorization
-/// and the conditional Firefox render grant are specific to this path.
+/// and the service render grants are specific to this path.
 pub fn run_service(args: &[String]) -> Result<u8, String> {
     let opts =
         parse(args).map_err(|e| format!("{e}\nusage: exec-service-as USER -- PROGRAM [ARG…]"))?;
@@ -242,6 +250,59 @@ mod tests {
                 Credentials::new(uid, gid, &[10])
             );
         }
+    }
+
+    #[test]
+    fn only_the_paired_compositor_service_gets_its_render_grant() {
+        let mut service = account();
+        service.name = "tdc1000".into();
+        service.uid = 993;
+        service.gid = 993;
+        let mut opts = parse(&argv(&[
+            "tdc1000",
+            "--",
+            "/bin/td-compositor",
+            "run",
+            "--card",
+            "/run/td-seat-card",
+            "--framebuffer",
+            "/dev/fb0",
+            "--input",
+            "/dev/input",
+            "--socket",
+            "/run/td-compositor/1000/wayland-0",
+            "--portal-socket",
+            "/run/td-compositor/1000/td-portal-wayland-0",
+            "--control-socket",
+            "/run/td-compositor/1000/td-control",
+            "--terminal-authority",
+            "stdin",
+        ]))
+        .unwrap();
+        let grant = |o: &Options, a: &db::Account| {
+            render_launch(o, a, || Err("unexpected ledger lookup".into())).unwrap()
+        };
+        assert!(grant(&opts, &service));
+        for i in [0, 1, 2, 13, 14] {
+            let saved = std::mem::replace(&mut opts.args[i], "other".into());
+            assert!(!grant(&opts, &service));
+            opts.args[i] = saved;
+        }
+        let flag = opts.args.remove(3);
+        assert!(!grant(&opts, &service));
+        opts.args.insert(3, flag);
+        for (uid, gid) in [(993, 992), (992, 993), (1000, 1000)] {
+            service.uid = uid;
+            service.gid = gid;
+            assert!(!grant(&opts, &service));
+        }
+        service.uid = 993;
+        service.gid = 993;
+        service.name = "other".into();
+        assert!(!grant(&opts, &service));
+        service.name = "tdc1000".into();
+        opts.program = "/bin/td-ctl".into();
+        assert!(!grant(&opts, &service));
     }
 
     #[test]

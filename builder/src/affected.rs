@@ -8815,8 +8815,8 @@ mod tests {
             out.sort_unstable();
             out
         };
-        // authd, jail and seatd name the compositor runtime directory in
-        // fixed argv, resolution tests and seat assignment.
+        // authd, jail, login and seatd name the compositor runtime directory
+        // in fixed argv, resolution tests, the render grant test and seat assignment.
         // The conservative textual edge widens checks even without a read.
         // UI consumers including taskmgr declare native-compositor-tests,
         // a tool edge (not a source read) discovered by the native runner.
@@ -8829,6 +8829,7 @@ mod tests {
                 "td-desktop-peer",
                 "td-editor",
                 "td-jail",
+                "td-login",
                 "td-mail",
                 "td-pass",
                 "td-pdf-view",
