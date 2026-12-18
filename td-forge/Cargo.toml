@@ -22,8 +22,8 @@ td-db-server = { path = "../td-db-server" }
 [package.metadata.td-gate]
 clippy-all-targets = true
 trusted-test-root = "private"
-# Concurrent client fixtures each host a database inside the same
-# capped test process. Keep all cases within the existing memory limit.
+# Limit host test threads separately from the client fixture's two
+# database slots. Each server child inherits the test data limit.
 test-args = "--include-ignored --test-threads=4"
 gate-test-args = "--bins"
 

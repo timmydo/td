@@ -1,10 +1,12 @@
-use std::fs;
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::{env, fs};
 use td_db_client::wire::{Admin, BUF};
 use td_db_server::config::Config;
 use td_db_server::file::{self, NewStore};
@@ -15,25 +17,50 @@ use td_fs::TempDir;
 #[path = "../../../td-db-server/tests/support/mod.rs"]
 mod sockets;
 
-// In-process servers share the test binary's 1 GiB memory limit.
-static SERVER: Mutex<()> = Mutex::new(());
+// Bound server memory and concurrent store writes even with more test threads.
+static FREE_SLOTS: Mutex<usize> = Mutex::new(2);
+static SLOT_AVAILABLE: Condvar = Condvar::new();
 
-pub struct Database {
-    store: TempDir,
-    run: TempDir,
-    thread: Option<thread::JoinHandle<()>>,
-    _slot: MutexGuard<'static, ()>,
+struct ServerSlot;
+
+impl ServerSlot {
+    fn acquire() -> Self {
+        let free = FREE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut free = SLOT_AVAILABLE
+            .wait_while(free, |n| *n == 0)
+            .unwrap_or_else(|e| e.into_inner());
+        *free -= 1;
+        Self
+    }
 }
 
-impl Database {
-    pub fn start() -> Self {
-        let slot = SERVER.lock().unwrap_or_else(|e| e.into_inner());
-        let store = TempDir::new("forge-db").unwrap();
-        let run = TempDir::new_in(&sockets::short_root(), "forge").unwrap();
-        let path = store.join("db");
+impl Drop for ServerSlot {
+    fn drop(&mut self) {
+        let mut free = FREE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        *free += 1;
+        SLOT_AVAILABLE.notify_one();
+    }
+}
+
+// Even two overlapping servers can exhaust the harness's data limit as
+// allocator arenas accumulate. Each child inherits the same limit.
+#[test]
+#[ignore = "private database child"]
+fn database_server() {
+    let Some(store) = env::var_os("TD_FORGE_TEST_STORE") else {
+        return;
+    };
+    let path = Path::new(&store);
+    let run = env::var_os("TD_FORGE_TEST_RUN").unwrap();
+    // A killed harness cannot run the fixture's destructor.
+    let _watch = thread::spawn(|| {
+        let _ = std::io::stdin().read(&mut [0]);
+        std::process::exit(1);
+    });
+    if env::var_os("TD_FORGE_TEST_CREATE").is_some() {
         let size = 64 << 20;
         file::create(
-            &path,
+            path,
             &NewStore {
                 size,
                 log_bytes: file::default_log(size),
@@ -41,56 +68,93 @@ impl Database {
             },
         )
         .unwrap();
-        let thread = Self::serve(path, &run);
+    }
+    let group = fs::metadata("/proc/self").unwrap().gid();
+    let config = Config::parse(&format!(
+        "connections 8\ncache-frames 2048\nmax-size 128M\nrole forge group {group} quota 8\n"
+    ))
+    .unwrap();
+    let opts = Options {
+        store: path,
+        run: Path::new(&run),
+        config,
+    };
+    // A concurrent fork during restore can hold the lock until exec.
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        match server::serve(&opts) {
+            Err(server::Fail::File(file::FileError::Locked)) if Instant::now() < until => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => {
+                assert_eq!(result.unwrap(), Exit::Stopped);
+                return;
+            }
+        }
+    }
+}
+
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // A startup or shutdown assertion can leave a live child.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub struct Database {
+    server: Option<Server>,
+    store: TempDir,
+    run: TempDir,
+    _slot: ServerSlot,
+}
+
+impl Database {
+    pub fn start() -> Self {
+        let slot = ServerSlot::acquire();
+        let store = TempDir::new("forge-db").unwrap();
+        let run = TempDir::new_in(&sockets::short_root(), "forge").unwrap();
         Self {
+            server: Some(Self::serve(&store, &run, true)),
             store,
             run,
-            thread: Some(thread),
             _slot: slot,
         }
     }
 
-    fn serve(path: std::path::PathBuf, run: &TempDir) -> thread::JoinHandle<()> {
-        let group = fs::metadata("/proc/self").unwrap().gid();
-        let config = Config::parse(&format!(
-            "connections 8\ncache-frames 2048\nmax-size 128M\nrole forge group {group} quota 8\n"
-        ))
-        .unwrap();
-        let root = run.path().to_owned();
+    fn serve(store: &Path, run: &Path, create: bool) -> Server {
+        let mut cmd = Command::new(env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "support::database_server",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("TD_FORGE_TEST_STORE", store.join("db"))
+        .env("TD_FORGE_TEST_RUN", run)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
+        if create {
+            cmd.env("TD_FORGE_TEST_CREATE", "1");
+        }
+        let mut server = Server(cmd.spawn().unwrap());
         let until = Instant::now() + Duration::from_secs(30);
-        let thread = thread::spawn(move || {
-            let opts = Options {
-                store: &path,
-                run: &root,
-                config,
-            };
-            // Another test can fork while create holds this store's lock.
-            // Its child releases inherited descriptors at exec.
-            loop {
-                match server::serve(&opts) {
-                    Err(server::Fail::File(file::FileError::Locked)) if Instant::now() < until => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    result => {
-                        assert_eq!(result.unwrap(), Exit::Stopped);
-                        break;
-                    }
-                }
-            }
-        });
         while UnixStream::connect(run.join("admin/socket")).is_err() {
             assert!(
-                !thread.is_finished() && Instant::now() < until,
+                server.0.try_wait().unwrap().is_none() && Instant::now() < until,
                 "database unavailable"
             );
             thread::sleep(Duration::from_millis(10));
         }
-        thread
+        server
     }
 
     pub fn restart(&mut self) {
         self.stop();
-        self.thread = Some(Self::serve(self.store.join("db"), &self.run));
+        self.server = Some(Self::serve(&self.store, &self.run, false));
     }
     // Rehearse a cold cutover in the disposable fixture. No cache files
     // or live database handles cross the restore.
@@ -132,7 +196,7 @@ impl Database {
             &mut |_| true,
         )
         .unwrap();
-        self.thread = Some(Self::serve(restored, &self.run));
+        self.server = Some(Self::serve(&self.store, &self.run, false));
         let denied = std::process::Command::new(super::SERVER)
             .env("TD_FORGE_RUN", self.run())
             .current_dir(root)
@@ -173,9 +237,12 @@ impl Database {
                 ),
                 Ok(admin::Reply::Status(_))
             ) {
-                let result = self.thread.take().unwrap().join();
+                let mut server = self.server.take().unwrap();
+                // Child::wait closes stdin before waiting by default.
+                let _keep_alive = server.0.stdin.take();
+                let result = server.0.wait();
                 if !thread::panicking() {
-                    result.unwrap();
+                    assert!(result.unwrap().success());
                 }
                 return;
             }
@@ -186,8 +253,25 @@ impl Database {
 
 impl Drop for Database {
     fn drop(&mut self) {
-        if self.thread.is_some() {
+        if self.server.is_some() {
             self.stop();
         }
+    }
+}
+
+#[test]
+#[ignore = "requires a trusted socket root"]
+fn database_exits_when_its_parent_pipe_closes() {
+    let mut db = Database::start();
+    let mut server = db.server.take().unwrap();
+    drop(server.0.stdin.take().unwrap());
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = server.0.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(1));
+            return;
+        }
+        assert!(Instant::now() < until, "orphaned database still running");
+        thread::sleep(Duration::from_millis(10));
     }
 }
