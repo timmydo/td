@@ -72,24 +72,18 @@ Confirm the credit and its renewal independently.
 
 3. Follow [enrollment and disk verification](PREFLIGHT.md) with real
    mirror destinations, verified host keys and both HTTPS origins.
-   **Get explicit approval of the CA terms and certificate requests
-   before provisioning.** Creation boots the machine. Both ACME
-   clients start on boot and can send orders immediately. HTTP-01
-   validation will fail while DNS or port 80 is unavailable.
-
-   For an extended private phase, arrange and verify a separate
-   outbound HTTPS denial covering this VM **before creation**. For
-   example, use a pre-existing project policy enforced at first boot.
-   Keep the SSH route available. This also blocks other HTTPS downloads.
-   The provision command installs no such policy. Without a verified
-   denial, keep testing on separate disposable origins with a local
-   issuer and reserve the production boot for a short authorized
-   cutover window. Repeated failed orders can delay issuance.
+   Build a fresh, unbooted disk with `--defer-acme` on both enrollment
+   lines. Check for `"acme":"deferred"` in the offline input receipt.
+   Creation boots the machine. An older disk or an activated snapshot
+   could start issuance immediately. The receipt cannot check this.
 
    After authorization follow [bootstrap](BOOTSTRAP.md) and the
    [cloud driver](DESIGN.md#cloud-driver) through private status.
    Leave publication closed. Do not launch the trial builder.
-4. Verify the host key and [import trusted main](../td-forge/OPERATOR.md).
+4. Verify the host key. Check `ssh operator https-status` for
+   `deferred` and the expected public and review settings. Keep
+   issuance deferred throughout private operation. Then
+   [import trusted main](../td-forge/OPERATOR.md).
    For td choose SHA-1, a reviewed suite covering the guest inputs and
    split policy. Keep agent submissions on their delegated branches.
    Use one slot per host to start. For new builder names run
@@ -112,7 +106,13 @@ Confirm the credit and its renewal independently.
    [storage, mirrors and worker availability](MONITOR.md) with zero
    minimum online slots when local machines may sleep. Review the
    monthly estimate again before separately authorizing publication of
-   `code.tdlinux.org` and `review.tdlinux.org`. After authorized
-   publication verify public DNS and HTTP routing for both names,
-   lift the temporary outbound restriction, then verify both
-   certificates and SSH-approved browser pairing.
+   `code.tdlinux.org` and `review.tdlinux.org`.
+6. After authorized publication verify public DNS and TCP reachability
+   on 80 and 443 for both names. The shared router can accept and close
+   connections while the gateways wait. Check `ssh operator https-status`
+   again. Verify both names, contacts and issuer directories. Only
+   after accepting the terms for both and authorizing the orders, use
+   [operator activation](../td-forge/OPERATOR.md#enable-https-on-the-forge-disk)
+   with that digest. Verify both certificates, HTTP-01 routing and
+   SSH-approved browser pairing. This approval survives reboot and
+   whole-disk restoration. Fence recovery copies before starting them.

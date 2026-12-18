@@ -462,7 +462,7 @@ fn client_hello(mut wire: impl Write, host: &str) -> io::Result<()> {
     wire.write_all(host.as_bytes())
 }
 
-fn web() -> io::Result<()> {
+fn web(recovered: bool) -> io::Result<()> {
     use std::net::TcpStream;
     use std::os::unix::{fs::MetadataExt, net::UnixStream};
     for (path, owner, group, mode) in [
@@ -474,6 +474,7 @@ fn web() -> io::Result<()> {
         ("/var/home/td-https", 978, 978, 0o700),
         ("/var/home/td-review-https", 979, 979, 0o700),
         ("/var/lib/td/forge-snapshots", 980, 982, 0o2750),
+        ("/var/lib/td/forge-acme", 980, 980, 0o711),
     ] {
         let attrs = fs::symlink_metadata(path)?;
         check(
@@ -488,6 +489,36 @@ fn web() -> io::Result<()> {
         "/run/td-review-ingress/http.sock",
         "/run/td-review-ingress/tls.sock",
     ];
+    let state = operator(&["https-status"])?;
+    let (first, settings) = state.split_once('\n').ok_or_else(invalid)?;
+    let (mode, digest) = first.split_once(' ').ok_or_else(invalid)?;
+    check(
+        digest.len() == 64
+            && settings
+                == concat!(
+        "public forge.example.invalid ops@example.invalid https://ca.invalid/directory\n",
+        "review review.example.invalid ops@example.invalid https://ca.invalid/directory\n"
+    ),
+    )?;
+    witness("https-digest", digest, recovered)?;
+    if !recovered {
+        check(mode == "deferred")?;
+        for (key, id) in [("agent", digest), ("operator", SUITE)] {
+            check(
+                !ssh(key, &["enable-https", id, "--accept-terms"])
+                    .output()?
+                    .status
+                    .success(),
+            )?;
+        }
+        check(operator(&["https-status"])? == state)?;
+        let table = fs::read_to_string("/proc/net/unix")?;
+        check(!listening_paths(&table).any(|path| ingress.contains(&path)))?;
+        check(operator(&["enable-https", digest, "--accept-terms"])?.starts_with("enabled "))?;
+        writeln!(io::stdout(), "TD-FORGE-HTTPS-ENABLED")?;
+    } else {
+        check(mode == "enabled")?;
+    }
     let start = Instant::now();
     loop {
         let table = fs::read_to_string("/proc/net/unix")?;
@@ -624,7 +655,7 @@ fn contiguous(history: &str, expected: u64) -> bool {
 
 fn verify(recovered: bool) -> io::Result<()> {
     let result = fs::read_to_string("result")?;
-    web()?;
+    web(recovered)?;
     check(
         operator(&["public-status"])?
             .trim_end()

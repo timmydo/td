@@ -27,12 +27,11 @@ fn fixture() -> TempDir {
         ("listen", "direct\n".into()),
         (
             "public",
-            "code.tdlinux.org ops@example.org https://ca.invalid/directory --accept-terms\n".into(),
+            "code.tdlinux.org ops@example.org https://ca.invalid/directory --defer-acme\n".into(),
         ),
         (
             "review",
-            "review.tdlinux.org ops@example.org https://ca.invalid/directory --accept-terms\n"
-                .into(),
+            "review.tdlinux.org ops@example.org https://ca.invalid/directory --defer-acme\n".into(),
         ),
     ] {
         fs::write(dir.join(file), content).unwrap();
@@ -62,7 +61,7 @@ fn public_inputs_are_checked_before_building() {
     );
     assert_eq!(
         String::from_utf8(result.stdout).unwrap().trim(),
-        r#"{"type":"preflight","machine":"forge","public":"code.tdlinux.org","review":"review.tdlinux.org","login_keys":2,"admin_keys":1,"operator_keys":1,"local_receivers":0,"disk_gib":100,"disk_checked":false}"#
+        r#"{"type":"preflight","machine":"forge","public":"code.tdlinux.org","review":"review.tdlinux.org","login_keys":2,"admin_keys":1,"operator_keys":1,"local_receivers":0,"acme":"deferred","disk_gib":100,"disk_checked":false}"#
     );
     for name in ["primary", "backup"] {
         fs::write(dir.join(name), "local sha1\n").unwrap()
@@ -120,7 +119,11 @@ fn invalid_keys_and_pins_are_refused_without_echo() {
         ("listen", "forwarded".into()),
         (
             "public",
-            "review.tdlinux.org ops@example.org https://ca.invalid/directory --accept-terms".into(),
+            "code.tdlinux.org ops@example.org https://ca.invalid/directory --accept-terms".into(),
+        ),
+        (
+            "public",
+            "review.tdlinux.org ops@example.org https://ca.invalid/directory --defer-acme".into(),
         ),
         (
             "review",
@@ -128,7 +131,7 @@ fn invalid_keys_and_pins_are_refused_without_echo() {
         ),
         (
             "public",
-            "code.tdlinux.org ops@example.org http://ca.invalid/directory --accept-terms".into(),
+            "code.tdlinux.org ops@example.org http://ca.invalid/directory --defer-acme".into(),
         ),
     ] {
         let file = dir.join(file);

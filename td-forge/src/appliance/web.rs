@@ -9,6 +9,9 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 
+mod acme;
+const APPROVAL: &str = "/var/lib/td/forge-acme/approved";
+
 const PUBLIC: &str = "/var/lib/td/forge-public";
 const REVIEW: &str = "/var/lib/td/forge-review";
 const LISTEN: &str = "/var/lib/td/forge-listen";
@@ -23,17 +26,25 @@ struct Origin<'a> {
     host: &'a str,
     email: &'a str,
     directory: &'a str,
+    deferred: bool,
 }
 
 fn parse(text: &str) -> io::Result<Origin<'_>> {
     let mut fields = text.strip_suffix('\n').ok_or_else(invalid)?.split(' ');
-    let (Some(host), Some(email), Some(directory), Some("--accept-terms"), None) = (
+    let (
+        Some(host),
+        Some(email),
+        Some(directory),
+        Some(mode @ ("--accept-terms" | "--defer-acme")),
+        None,
+    ) = (
         fields.next(),
         fields.next(),
         fields.next(),
         fields.next(),
         fields.next(),
-    ) else {
+    )
+    else {
         return Err(invalid());
     };
     if [host, email, directory]
@@ -48,6 +59,7 @@ fn parse(text: &str) -> io::Result<Origin<'_>> {
         host,
         email,
         directory,
+        deferred: mode == "--defer-acme",
     })
 }
 
@@ -189,17 +201,53 @@ fn command(role: &str, origin: &Origin<'_>, shared: bool) -> io::Result<Command>
     Ok(cmd)
 }
 
-pub(super) fn service(role: &str) -> io::Result<()> {
-    let mut a = [0; 2049];
-    let mut b = [0; 2049];
-    let public = load(PUBLIC, &mut a)?;
-    let review = load(REVIEW, &mut b)?;
+fn origins<'a>(
+    a: &'a mut [u8; 2049],
+    b: &'a mut [u8; 2049],
+) -> io::Result<(Option<Origin<'a>>, Option<Origin<'a>>)> {
+    let public = load(PUBLIC, a)?;
+    let review = load(REVIEW, b)?;
     if (public.is_none() || review.is_none()) && Path::new(LISTEN).try_exists()? {
         return Err(invalid());
     }
+    if public
+        .as_ref()
+        .or(review.as_ref())
+        .is_some_and(|o| o.deferred)
+    {
+        let dir = std::fs::symlink_metadata(Path::new(APPROVAL).parent().ok_or_else(invalid)?)?;
+        if !dir.is_dir() || dir.uid() != 980 || dir.mode() & 0o7777 != 0o711 {
+            return Err(invalid());
+        }
+    }
+    Ok((public, review))
+}
+
+pub(super) fn activation(op: &str, words: std::str::Split<'_, char>) -> io::Result<()> {
+    let mut a = [0; 2049];
+    let mut b = [0; 2049];
+    let (public, review) = origins(&mut a, &mut b)?;
+    validate(public.as_ref(), review.as_ref())?;
+    acme::request(
+        public.as_ref(),
+        review.as_ref(),
+        Path::new(APPROVAL),
+        op,
+        words,
+        &mut io::stdout().lock(),
+    )
+}
+
+pub(super) fn service(role: &str) -> io::Result<()> {
+    let mut a = [0; 2049];
+    let mut b = [0; 2049];
+    let (public, review) = origins(&mut a, &mut b)?;
     let Some(mut command) = select(role, public.as_ref(), review.as_ref())? else {
         return Ok(());
     };
+    if matches!(role, "public-https" | "review-https") {
+        acme::wait(public.as_ref(), review.as_ref(), Path::new(APPROVAL))?;
+    }
     let required = match role {
         "public-scgi" => Some("/var/lib/td/forge-snapshots/main/current"),
         "review-scgi" => Some(REPO),
@@ -213,16 +261,21 @@ pub(super) fn service(role: &str) -> io::Result<()> {
     Err(command.exec())
 }
 
+fn validate(public: Option<&Origin<'_>>, review: Option<&Origin<'_>>) -> io::Result<()> {
+    if let (Some(p), Some(r)) = (public, review) {
+        if p.host.eq_ignore_ascii_case(r.host) || p.deferred != r.deferred {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn select(
     role: &str,
     public: Option<&Origin<'_>>,
     review: Option<&Origin<'_>>,
 ) -> io::Result<Option<Command>> {
-    if let (Some(p), Some(r)) = (public, review) {
-        if p.host.eq_ignore_ascii_case(r.host) {
-            return Err(invalid());
-        }
-    }
+    validate(public, review)?;
     let selected = match role {
         "https-router" => return Ok(public.zip(review).map(|(p, r)| router(p, r, false))),
         "https-router-direct" => {
@@ -339,6 +392,13 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn deferred_origins_are_valid_enrollment() {
+        let a = parse("code.test op@test.org https://ca.test/dir --defer-acme\n").unwrap();
+        let b = parse("review.test op@test.org https://ca.test/dir --accept-terms\n").unwrap();
+        assert!(select("public-https", Some(&a), Some(&b)).is_err());
+    }
+
     #[test]
     fn fixed_origins_need_terms_and_disjoint_bindings() {
         let ok = "forge.test ops@example.org https://ca.invalid/directory --accept-terms\n";

@@ -187,6 +187,7 @@ fn operator(request: &str) -> io::Result<()> {
             .args(words)
             .exec()),
         "import" if words.next().is_none() => import(),
+        "https-status" | "enable-https" => web::activation(op, words),
         "init-public" | "public-status" | "publish-public" => web::operator(op, words),
         "publish-key" => match (words.next(), words.next()) {
             (Some(name), None) => transport::public_key(name),

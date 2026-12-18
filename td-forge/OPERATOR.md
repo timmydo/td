@@ -136,21 +136,24 @@ optionally create `profile/public`, `profile/review` or both. Each
 file has one line, with one ASCII space between fields.
 
 ```text
-HOST EMAIL DIRECTORY_URL --accept-terms
+HOST EMAIL DIRECTORY_URL --defer-acme
 ```
 
 Use distinct lowercase DNS names such as `forge.example.org` and
 `review.example.org`. Supply an operator contact email and the
 issuer's public HTTPS ACME directory URL. These are public disk
-inputs. Never put secrets in either file. Read the issuer's terms and
-include the final literal only after accepting them for that origin.
+inputs. Never put secrets in either file. Use the same last word for
+both origins. With `--defer-acme`, boot and private SSH operation
+require no CA contact. Outside td-infra, an operator who has already
+accepted the issuer's terms can substitute `--accept-terms` to
+start issuance immediately at boot.
 The composer runs the packaged static `td-https --check` offline
 for each origin before creating the volume. This verifies syntax
 only. Rehearse against staging using a separate disposable disk.
 
 For a VM with its own public IPv4 address and no port translation,
 enroll both origins and put the single word `direct` on one line in
-`profile/listen`. Allow inbound TCP 80 and 443 in the VM firewall.
+`profile/listen`. Open TCP 80 and 443 only at public cutover.
 The router takes both standard ports and leaves all four high ports
 closed. Omit `listen` to use port forwarding.
 
@@ -170,8 +173,29 @@ Keep both persistent checkpoints, `/var/home/td-https/account` and
 With both names active, ports 8081 and 8444 stay closed. Restrict
 direct access to the high ports. Advertise only routed addresses.
 Allow outbound DNS and HTTPS to the CA and check the VM clock.
-Builder machines need only their outbound SSH connection. The
-supervisor starts the enrolled gateways at boot. TLS connections
+Builder machines need only their outbound SSH connection.
+
+For deferred issuance, check `ssh operator https-status` over a
+verified connection. Expect `deferred DIGEST`, then one line per
+role with its hostname, contact and directory URL. Check every
+line against your disk inputs. The shared router can bind its ports
+while both gateway launchers wait. Neither gateway accepts requests
+or contacts the issuer yet. An immediate enrollment says `immediate`.
+
+After confirming DNS and port routing and accepting each issuer's
+terms, substitute the inspected SHA-256 digest in this command.
+
+```sh
+ssh operator enable-https "$digest" --accept-terms
+ssh operator https-status
+```
+
+Expect `enabled` and the same digest. Check status after a lost reply.
+This authorizes both enrolled gateways to start within five seconds
+and renew automatically across reboots. It leaves DNS, firewall rules
+and Git publication unchanged. Treat activation as permanent on this
+disk. Fence restored copies before boot. Status reports authorization
+only. Verify each certificate independently. TLS connections
 close until issuance succeeds. Check `/var/log/svc/public-https.log`
 and `/var/log/svc/review-https.log` for issuance and renewal.
 For a shared address check `td-svc status https-router` for a running

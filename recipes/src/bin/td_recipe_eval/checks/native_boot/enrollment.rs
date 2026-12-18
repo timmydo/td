@@ -101,16 +101,23 @@ pub(super) fn destinations(primary: &str, backup: &str, hosts: &str) -> Result<(
     Ok(())
 }
 
-pub(super) fn web_host(line: &str) -> Result<&str, &'static str> {
+pub(super) fn web_host(line: &str) -> Result<(&str, bool), &'static str> {
     let mut words = line.strip_suffix('\n').unwrap_or(line).split(' ');
-    let (Some(host), Some(email), Some(directory), Some("--accept-terms"), None) = (
+    let (
+        Some(host),
+        Some(email),
+        Some(directory),
+        Some(mode @ ("--accept-terms" | "--defer-acme")),
+        None,
+    ) = (
         words.next(),
         words.next(),
         words.next(),
         words.next(),
         words.next(),
-    ) else {
-        return Err("expected HOST EMAIL DIRECTORY_URL --accept-terms");
+    )
+    else {
+        return Err("expected HOST EMAIL DIRECTORY_URL --accept-terms|--defer-acme");
     };
     if line.len() > 2047
         || [host, email, directory]
@@ -136,5 +143,5 @@ pub(super) fn web_host(line: &str) -> Result<&str, &'static str> {
     {
         return Err("expected a lowercase hostname, contact email and public HTTPS ACME directory");
     }
-    Ok(host)
+    Ok((host, mode == "--defer-acme"))
 }

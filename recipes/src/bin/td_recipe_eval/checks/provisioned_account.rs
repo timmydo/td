@@ -181,6 +181,11 @@ impl ProvisionedAccount {
             .ok_or("enroll the operator before enabling HTTPS")?;
         let p = public.as_deref().map(web_host).transpose()?;
         let r = review.as_deref().map(web_host).transpose()?;
+        if let (Some((_, a)), Some((_, b))) = (p, r) {
+            if a != b {
+                return Err("forge origins require the same ACME mode".into());
+            }
+        }
         if p.is_some() && p == r {
             return Err("public and private forge hosts must differ".into());
         }
@@ -726,6 +731,10 @@ mod tests {
             assert!(account(&options).is_err());
         }
         fs::write(root.join("public"), public).unwrap();
+        let held = public.replace("--accept-terms", "--defer-acme");
+        let held_review = review.replace("--accept-terms", "--defer-acme");
+        fs::write(root.join("review"), &held_review).unwrap();
+        assert!(account(&options).is_err());
         fs::write(root.join("review"), public).unwrap();
         assert!(account(&options).is_err());
         for (p, r, listen) in [
@@ -734,6 +743,11 @@ mod tests {
             (None, Some(review.as_str()), None),
             (Some(public), Some(review.as_str()), None),
             (Some(public), Some(review.as_str()), Some("direct")),
+            (
+                Some(held.as_str()),
+                Some(held_review.as_str()),
+                Some("direct"),
+            ),
             (Some(public), Some(review.as_str()), Some("direct\n")),
         ] {
             for (file, content) in [("public", p), ("review", r), ("listen", listen)] {

@@ -79,7 +79,11 @@ pub(super) fn run(
         return Err("expected direct HTTPS listeners");
     }
     for (name, expected) in [("public", p.public()), ("review", p.review())] {
-        if enrollment::web_host(text(&setting(name)?)?)? != expected {
+        let input = setting(name)?;
+        let (host, true) = enrollment::web_host(text(&input)?)? else {
+            return Err("expected --defer-acme for private provisioning");
+        };
+        if host != expected {
             return Err("forge HTTPS names disagree with profile");
         }
     }
@@ -95,7 +99,7 @@ pub(super) fn run(
     if let Some(path) = raw {
         disk(Path::new(path), p.disk_gib())?;
     }
-    writeln!(out,r#"{{"type":"preflight","machine":"{}","public":"{}","review":"{}","login_keys":{logins},"admin_keys":{admins},"operator_keys":{operators},"local_receivers":{receivers},"disk_gib":{},"disk_checked":{}}}"#,p.name(),p.public(),p.review(),p.disk_gib(),raw.is_some()).map_err(|_|"output failed")
+    writeln!(out,r#"{{"type":"preflight","machine":"{}","public":"{}","review":"{}","login_keys":{logins},"admin_keys":{admins},"operator_keys":{operators},"local_receivers":{receivers},"acme":"deferred","disk_gib":{},"disk_checked":{}}}"#,p.name(),p.public(),p.review(),p.disk_gib(),raw.is_some()).map_err(|_|"output failed")
 }
 
 fn disk(path: &Path, gib: u16) -> Result<()> {

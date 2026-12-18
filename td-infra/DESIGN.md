@@ -324,7 +324,11 @@ the object before provisioning. Never reuse an image name for new bytes.
 Build with `./build-server-image --size GIB` using exactly `disk_gib`.
 The guest GPT backup header must remain at the end of the block device.
 Use a [forge disk](../td-forge/OPERATOR.md) with its own SSH public
-inputs and both DNS names configured. Require `direct` in `profile/listen`
+inputs and both DNS names configured. Enrollment preflight requires
+`--defer-acme` for both names. Verify deferred status over SSH on
+the actual guest. Cloud operations, including publish, grant no
+certificate authority. Only the separate [operator activation](../td-forge/OPERATOR.md#enable-https-on-the-forge-disk)
+allows the gateways to contact their issuers. Require `direct` in `profile/listen`
 so the dual-origin router actually accepts the two standard ports. The
 requested custom image uses
 UEFI and gVNIC. Its dedicated VPC has MTU 1500 and a single

@@ -29,7 +29,10 @@ a real enrollment directory in place of symlinks.
   its holder every role that names it.
 - Set `listen` to `direct`. Both `public` and `review` must match the
   respective hostnames in the profile and include the contact, HTTPS
-  directory URL and explicit terms flag. The image build still runs
+  directory URL and `--defer-acme`. An immediate terms flag fails
+  preflight. The `"acme":"deferred"` receipt covers those inputs.
+  Confirm the running machine with `ssh operator https-status`.
+  The image build still runs
   the deployment's `td-https --check` for the full ACME syntax.
 - Supply `primary`, `backup` and `known_hosts` with a matching Ed25519
   pin for each SSH destination. Verify pins independently. For a local

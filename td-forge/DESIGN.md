@@ -2592,6 +2592,21 @@ activation use td's fixed paths.
   run unprivileged. The runtime directories are setgid mode 2710.
   Each handler owns its directory and grants its gateway group 0660
   on the application socket.
+* Both origins must select the same issuance mode. Explicit
+  `--accept-terms` at enrollment starts the gateways on boot.
+  With `--defer-acme`, only the operator SSH command
+  `enable-https DIGEST --accept-terms` authorizes the initial startup
+  and subsequent automatic renewals. The two unprivileged gateway
+  launchers wait before executing td-https. The router and handlers
+  run independently. The router can bind ports while waiting.
+  `https-status` reports the mode or approval state and a SHA-256
+  digest over the exact following lines, one per present role in
+  public then review order, each `ROLE HOST EMAIL DIRECTORY_URL`
+  with a trailing LF. The approval is that lowercase hex digest
+  without a newline, replaced durably as `approved` (0644) inside
+  `/var/lib/td/forge-acme` (0711, td-git). Trust td-git with this
+  decision. A different enrollment cannot reuse it. Keep enrollment
+  fixed during operation. There is no live disable or CA change.
 * A single enrolled gateway listens directly on its assigned ports.
   With both names enrolled, td-route (977) runs the
   [shared address router](../td-https/DESIGN.md#shared-address) on

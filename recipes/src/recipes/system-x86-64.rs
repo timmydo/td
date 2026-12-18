@@ -3713,7 +3713,9 @@ fn build_deployment_init(sys: &SystemDef) -> String {
          /bin/td-util chown 978:977 /sysroot/run/td-public-ingress\n\
          /bin/td-util chown 979:977 /sysroot/run/td-review-ingress\n\
          /bin/td-util chmod 2710 /sysroot/run/td-public-ingress /sysroot/run/td-review-ingress\n\
-         /bin/td-util mkdir -p /sysroot/var/lib/td/forge-snapshots\n\
+         /bin/td-util mkdir -p /sysroot/var/lib/td/forge-snapshots /sysroot/var/lib/td/forge-acme\n\
+         /bin/td-util chown 980:980 /sysroot/var/lib/td/forge-acme\n\
+         /bin/td-util chmod 0711 /sysroot/var/lib/td/forge-acme\n\
          /bin/td-util chown 980:982 /sysroot/var/lib/td/forge-snapshots\n\
          /bin/td-util chmod 2750 /sysroot/var/lib/td/forge-snapshots\n",
         )
@@ -20275,6 +20277,8 @@ mod server_tests {
         assert!(init.contains("chmod 2710 /sysroot/run/td-public /sysroot/run/td-review-web"));
         assert!(init.contains("chown 980:982 /sysroot/var/lib/td/forge-snapshots"));
         assert!(init.contains("chmod 2750 /sysroot/var/lib/td/forge-snapshots"));
+        assert!(init.contains("chown 980:980 /sysroot/var/lib/td/forge-acme"));
+        assert!(init.contains("chmod 0711 /sysroot/var/lib/td/forge-acme"));
         for (name, owner) in [("td-https", "978:978"), ("td-review-https", "979:979")] {
             assert!(init.contains(&format!("chown {owner} /sysroot/var/home/{name}")));
             assert!(init.contains(&format!("chmod 0700 /sysroot/var/home/{name}")));

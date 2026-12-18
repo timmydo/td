@@ -1897,6 +1897,9 @@ of persistent SCGI handlers each require an enrollment file via
 `/var/lib/td/forge-review`. The `https-router` unit also checks
 the review file and exits successfully if the public file is absent.
 Both enrollments together enable the shared HTTP-01 and TLS listeners.
+With deferred ACME, the router can listen while each gateway launcher
+waits for the forge operator's persistent approval. Service startup
+alone establishes neither approval nor certificate availability.
 The router unit execs a fixed launcher. In direct mode this binds
 ports 80 and 443 and passes them through the service identity switch.
 The supervisor and sibling units never hold these sockets. Router

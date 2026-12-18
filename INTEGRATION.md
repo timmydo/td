@@ -119,6 +119,11 @@ That client imports main and clones with stock Git. It submits eight
 successive changes, checking the higher priority of two outbound slots
 verifies each bundle. Each round requires refusal before approval,
 explicit approval, landing and separate publication of the public tip.
+The enrolled gateways must remain dormant through those landings.
+Check refusal of delegated and mismatched certificate approvals,
+activate the synthetic origins over operator SSH, verify the
+listeners and require the same approval after cold recovery.
+This isolated network has no reachable issuer.
 
 The fixture generates a disposable host key for the server and pins
 it for an SSH backup receiver on loopback. Only this test disk carries
