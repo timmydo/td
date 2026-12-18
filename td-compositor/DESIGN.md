@@ -3147,8 +3147,10 @@ consume only a completed private snapshot (`copier.rs`).
   starter), takes a job under the runtime lock, copies with no lock held,
   and delivers under the lock (`Runtime::finish_copy`). It installs the
   completed spare or reads the copied rows by position from the memfd
-  into a CPU snapshot. A partial fallback preserves the previous pixels.
-  A whole fallback replaces them without reading the previous image.
+  into a CPU snapshot. When falling back from a GPU image, restore
+  the pixels outside the largest incoming rectangle with bulk reads
+  and publish the replacement only after the last memfd read succeeds.
+  A whole fallback replaces the image without reading it.
   The damage is repainted and the
   application readiness scan is asked of the new pixels, as a copy's
   commit asks it. It serves the client's surfaces in turn, the next after
@@ -7193,8 +7195,8 @@ no client identifiers, addresses or pixels.
   any retry are part of one job.
   `helper_us` measures the helper call and `lock_us` the following
   wait to regain the runtime. `landed`, `read_bytes` and `read_us`
-  count successful snapshot updates, bytes read from memfds or repaired
-  between GPU snapshots, and landing time. `direct` counts snapshots
+  count successful snapshot updates, memfd reads plus bytes the CPU
+  restores from earlier snapshots, and landing time. `direct` counts snapshots
   landed in GPU storage. `gpu_repairs` counts those landed after a
   GPU repair. The repair's elapsed time is in `helper_us`.
 

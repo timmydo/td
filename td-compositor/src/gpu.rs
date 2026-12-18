@@ -1147,8 +1147,10 @@ mod tests {
         assert_eq!(stats.direct_bytes, 36);
         assert_eq!(batch.saved.sources, [true, false, false, false]);
         batch.encode().unwrap();
-        let (pixels, _) = surface.snapshot_target(4, 5).unwrap();
-        assert_eq!(pixels.as_deref().unwrap(), expected);
+        assert!(surface.snapshot_target(4, 5).is_none());
+        let (pixels, restored) = surface.gpu_fallback(&DamageRegion::whole(4, 5)).unwrap();
+        assert_eq!((pixels.len(), restored), (80, 0));
+        assert_eq!(surface.take_pixels_for(4, 5).unwrap(), expected);
         assert!(surface.gpu_snapshot().is_none());
         surface
             .install_snapshot(spare, &DamageRegion::whole(4, 5))

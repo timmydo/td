@@ -2618,27 +2618,17 @@ impl Runtime {
         let materializing = surface.gpu_snapshot().is_some()
             && surface.width() == width
             && surface.height() == height;
-        if materializing && whole {
-            let bytes = surface.linear_bytes().ok_or("missing snapshot")?.len();
-            let mut pixels =
-                crate::allocation::filled_vec(&crate::allocation::Alloc::UNLIMITED, bytes, 0u8)
-                    .map_err(|_| "snapshot allocation refused")?;
-            destination
-                .read_exact_at(&mut pixels, 0)
-                .map_err(|_| "the copy could not be read back")?;
-            surface.replace_gpu_snapshot(pixels)?;
-            surface.snapshot_landed(previous, region);
-            if let Some(stats) = self.backend.gpu_stats() {
-                stats.landed = stats.landed.saturating_add(1);
-                stats.read_bytes = stats.read_bytes.saturating_add(bytes as u64);
-                crate::gpu::add_time(&mut stats.read_us, start.elapsed());
-            }
-            return Ok(true);
-        }
-        let Some((slot, bytes)) = surface.snapshot_target(width, height) else {
-            if materializing {
-                return Err("snapshot allocation refused");
-            }
+        let mut replacement = None;
+        let (slot, bytes, restored) = if materializing {
+            let (pixels, restored) = surface
+                .gpu_fallback(region)
+                .ok_or("snapshot allocation refused")?;
+            let bytes = pixels.len();
+            replacement = Some(pixels);
+            (&mut replacement, bytes, restored)
+        } else if let Some((slot, bytes)) = surface.snapshot_target(width, height) {
+            (slot, bytes, 0)
+        } else {
             return Ok(false);
         };
         let mut read = 0u64;
@@ -2700,13 +2690,16 @@ impl Runtime {
                 read = read.saturating_add(length as u64);
             }
         }
+        if let Some(pixels) = replacement {
+            surface.replace_gpu_snapshot(pixels)?;
+        }
         surface.snapshot_landed(previous, region);
         if let Some(stats) = self.backend.gpu_stats() {
             stats.landed = stats.landed.saturating_add(1);
             stats.read_bytes = stats
                 .read_bytes
                 .saturating_add(read)
-                .saturating_add(if materializing { bytes as u64 } else { 0 });
+                .saturating_add(restored as u64);
             crate::gpu::add_time(&mut stats.read_us, start.elapsed());
         }
         Ok(true)
@@ -15703,6 +15696,90 @@ mod tests {
         runtime.detach_desktop().unwrap();
         runtime.display_idle_tick(now);
         assert!(!runtime.display_asleep(), "a dropped D outlived the viewer");
+    }
+
+    #[test]
+    fn partial_fallback_retains_the_gpu_front_until_readback_succeeds() {
+        use crate::buffer::{DamageRect, DmabufBuffer};
+        use crate::copier::CopyPath;
+        use std::os::unix::fs::FileExt;
+        let _pair = crate::drm::testing::SNAPSHOT_PAIR.lock().unwrap();
+        let buffer = Arc::new(DmabufBuffer::for_test(8, 4, 4096));
+        let key = SurfaceKey {
+            client: 1,
+            object: 4,
+        };
+        let (chain, _) = crate::drm::testing::live_chain();
+        let mut runtime = Runtime::new(chain);
+        runtime
+            .register_client_resources(key.client, Arc::new(ClientResourceHighWater::default()))
+            .unwrap();
+        let contents = runtime.dmabuf_contents(key, &buffer, None, &DamageRegion::default());
+        runtime
+            .apply_contents(key, Some(contents), None, None)
+            .unwrap();
+        let mut image = crate::drm::testing::snapshot(0);
+        image.pixels_mut().fill(42);
+        runtime
+            .scene
+            .surface_mut(key)
+            .unwrap()
+            .install_snapshot(image, &DamageRegion::whole(8, 4))
+            .unwrap();
+        let mut region = DamageRegion::default();
+        region.add(DamageRect::from_request(1, 1, 6, 2));
+        let before = runtime.scene.surface(key).unwrap().snapshot_version();
+        let short = crate::copier::destination(6, 1).unwrap();
+        short.write_all_at(&[65; 24], 0).unwrap();
+        assert!(runtime
+            .land_copy(key, &short, &region, false, &buffer, CopyPath::Gpu)
+            .is_err());
+        assert!(runtime.scene.surface(key).unwrap().gpu_snapshot().is_some());
+        assert_eq!(
+            runtime.scene.surface(key).unwrap().snapshot_version(),
+            before
+        );
+        assert_eq!(
+            runtime.scene.surface(key).unwrap().linear_bytes().unwrap(),
+            &[42; 128]
+        );
+        let destination = crate::copier::destination(8, 4).unwrap();
+        destination.write_all_at(&[65; 48], 0).unwrap();
+        assert!(runtime
+            .land_copy(key, &destination, &region, false, &buffer, CopyPath::Gpu)
+            .unwrap());
+        let mut expected = [42; 128];
+        expected[36..60].fill(65);
+        expected[68..92].fill(65);
+        assert_eq!(
+            runtime.scene.surface(key).unwrap().linear_bytes().unwrap(),
+            expected
+        );
+        assert_eq!(runtime.gpu_stats().unwrap().read_bytes, 128);
+
+        // A CPU helper writes at frame offsets. Keep the gap between
+        // disjoint rectangles, even inside their bounding box.
+        let mut image = crate::drm::testing::snapshot(0);
+        image.pixels_mut().fill(42);
+        runtime
+            .scene
+            .surface_mut(key)
+            .unwrap()
+            .install_snapshot(image, &DamageRegion::whole(8, 4))
+            .unwrap();
+        region.add(DamageRect::from_request(7, 3, 1, 1));
+        destination.write_all_at(&[73; 128], 0).unwrap();
+        assert!(runtime
+            .land_copy(key, &destination, &region, false, &buffer, CopyPath::Cpu)
+            .unwrap());
+        expected[36..60].fill(73);
+        expected[68..92].fill(73);
+        expected[124..].fill(73);
+        assert_eq!(
+            runtime.scene.surface(key).unwrap().linear_bytes().unwrap(),
+            expected
+        );
+        assert_eq!(runtime.gpu_stats().unwrap().read_bytes, 128 + 80 + 52);
     }
 
     #[test]

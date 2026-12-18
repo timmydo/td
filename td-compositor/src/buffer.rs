@@ -547,6 +547,32 @@ impl Deref for HeldDmabuf {
     }
 }
 
+impl HeldDmabuf {
+    /// Use bulk reads from write-combined memory. Skip the largest
+    /// incoming rectangle without assuming anything about gaps.
+    fn retain_pixels(&self, damage: &[DamageRect]) -> Option<(Vec<u8>, usize)> {
+        let source = self.gpu.as_ref()?.pixels().get(..self.packed_bytes)?;
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        let mut pixels = crate::allocation::filled_vec(&admission, source.len(), 0u8).ok()?;
+        let Some(covered) = damage.iter().max_by_key(|r| r.area()) else {
+            pixels.copy_from_slice(source);
+            return Some((pixels, source.len()));
+        };
+        let bounds = DamageRect {
+            x0: 0,
+            y0: 0,
+            x1: self.width as i64,
+            y1: self.height as i64,
+        };
+        let restored = if covered.contains(&bounds) {
+            0
+        } else {
+            repair_outside(source, &mut pixels, self.width, bounds, *covered)?
+        };
+        Some((pixels, restored))
+    }
+}
+
 /// What a committed buffer became: a surface of its own or an in-place
 /// update with damage in buffer pixels. A dmabuf keeping its snapshot
 /// has no pixel damage until its copy lands. It lives on the
@@ -691,13 +717,10 @@ impl Surface {
         }
         match &mut self.buffer {
             SurfaceBuffer::Dmabuf(held) => {
-                if let Some(image) = held.gpu.take() {
-                    let admission = crate::allocation::Alloc::UNLIMITED;
-                    return crate::allocation::copy_vec(
-                        &admission,
-                        image.pixels().get(..held.buffer.packed_bytes)?,
-                    )
-                    .ok();
+                if held.gpu.is_some() {
+                    let (pixels, _) = held.retain_pixels(&[])?;
+                    held.gpu = None;
+                    return Some(pixels);
                 }
                 held.snapshot.take()
             }
@@ -759,7 +782,14 @@ impl Surface {
         Ok((spare, restored))
     }
 
-    /// A whole fallback can replace the front without reading its WC mapping.
+    pub(crate) fn gpu_fallback(&self, region: &DamageRegion) -> Option<(Vec<u8>, usize)> {
+        let SurfaceBuffer::Dmabuf(held) = &self.buffer else {
+            return None;
+        };
+        held.retain_pixels(region.rects())
+    }
+
+    /// Publish only after every read into the replacement has succeeded.
     pub(crate) fn replace_gpu_snapshot(&mut self, pixels: Vec<u8>) -> Result<(), &'static str> {
         let SurfaceBuffer::Dmabuf(held) = &mut self.buffer else {
             return Err("snapshot target changed");
@@ -774,25 +804,17 @@ impl Surface {
         Ok(())
     }
 
-    /// The snapshot slot of a dmabuf surface of exactly `width` by
-    /// `height`, where a landed copy is read. `None` for a copy's surface
-    /// or another geometry, which the copy no longer describes.
+    /// The CPU snapshot slot of a dmabuf with the matching geometry.
     pub(crate) fn snapshot_target(
         &mut self,
         width: usize,
         height: usize,
     ) -> Option<(&mut Option<Vec<u8>>, usize)> {
         match &mut self.buffer {
-            SurfaceBuffer::Dmabuf(held) if held.width == width && held.height == height => {
+            SurfaceBuffer::Dmabuf(held)
+                if held.gpu.is_none() && held.width == width && held.height == height =>
+            {
                 let bytes = held.buffer.packed_bytes;
-                if let Some(image) = held.gpu.as_ref() {
-                    let admission = crate::allocation::Alloc::UNLIMITED;
-                    held.snapshot = Some(
-                        crate::allocation::copy_vec(&admission, image.pixels().get(..bytes)?)
-                            .ok()?,
-                    );
-                    held.gpu = None;
-                }
                 held.version = next_version();
                 held.patch = None;
                 Some((&mut held.snapshot, bytes))
@@ -1097,7 +1119,7 @@ pub struct DamageRect {
     pub y1: i64,
 }
 
-/// Bring a spare up to date without overwriting what the GPU just drew.
+/// Restore the previous pixels except for one replacement rectangle.
 fn repair_outside(
     old: &[u8],
     spare: &mut [u8],
