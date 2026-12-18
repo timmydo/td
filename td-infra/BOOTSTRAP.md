@@ -77,7 +77,11 @@ Live runs print progress on stderr, including periodic waiting messages.
 It creates the account, private
 regional bucket and [custom roles](https://docs.cloud.google.com/iam/docs/reference/rest/v1/projects.roles/create)
 only when absent. It verifies existing definitions and reads creations
-back before granting access. It never repairs a conflicting definition.
+back before granting access. After creating an account or custom role,
+it retries a [missing IAM read](https://docs.cloud.google.com/iam/docs/retry-strategy)
+up to eight times with up to 79 seconds of total delay. It never
+repeats the creation request during that wait or repairs a conflicting
+definition.
 If a service account with the intended email has no deployment
 description, stop and verify its ownership, keys and existing grants.
 Use a fresh account when its history is uncertain.

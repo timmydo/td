@@ -117,8 +117,12 @@ impl Api<'_> {
     }
 
     pub fn pause(&self) {
+        self.wait_seconds(2);
+    }
+
+    pub fn wait_seconds(&self, seconds: u64) {
         if self.credentials.is_some() {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
         }
     }
     pub fn send(

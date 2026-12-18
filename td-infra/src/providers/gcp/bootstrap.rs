@@ -207,7 +207,20 @@ fn ensure(
         return verify(v);
     }
     verify(api.require("POST", create, Some(body))?)?;
-    verify(api.require("GET", read, None)?)
+    if !read.starts_with(IAM) {
+        return verify(api.require("GET", read, None)?);
+    }
+    // IAM reads can lag creation. Never replay the write.
+    for delay in [0, 1, 2, 4, 8, 16, 16, 16, 16] {
+        if delay != 0 {
+            api.progress("Waiting for the new IAM resource to become visible");
+            api.wait_seconds(delay);
+        }
+        if let Some(v) = api.send("GET", read, None)? {
+            return verify(v);
+        }
+    }
+    Err("created IAM resource still missing, check IAM before retrying")
 }
 
 fn account(api: &mut Api<'_>, p: &Profile<'_>, url: &str, marker: &str) -> Result<()> {

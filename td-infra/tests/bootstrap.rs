@@ -21,6 +21,8 @@ struct Cloud {
     polls: usize,
     failed_activation: bool,
     invalid_operation: bool,
+    account_lag: usize,
+    account_reads: usize,
 }
 impl Cloud {
     fn request(&mut self, r: &Json) -> Json {
@@ -76,6 +78,12 @@ impl Cloud {
             return ok(self.resources.get(url).cloned().unwrap_or(policy));
         }
         if method == "GET" {
+            if url == ACCOUNT && self.resources.contains_key(ACCOUNT) {
+                self.account_reads += 1;
+                if self.account_reads <= self.account_lag {
+                    return json!({"status":404,"body":{}});
+                }
+            }
             return self
                 .resources
                 .get(url)
@@ -183,6 +191,30 @@ impl Cloud {
         assert_eq!(verified, ok);
         String::from_utf8(out.stderr).unwrap()
     }
+}
+
+#[test]
+fn wait_for_account_visibility_without_repeating_creation() {
+    let mut cloud = Cloud {
+        account_lag: 4,
+        ..Cloud::default()
+    };
+    cloud.run(true, None);
+    assert_eq!(cloud.account_reads, 5);
+    assert_eq!(cloud.changes, 9);
+}
+
+#[test]
+fn missing_readback_stops_before_bucket_and_grants() {
+    let mut cloud = Cloud {
+        account_lag: 100,
+        ..Cloud::default()
+    };
+    let why = cloud.run(false, None);
+    assert!(why.contains("created IAM resource still missing"), "{why}");
+    assert_eq!(cloud.account_reads, 9);
+    assert_eq!(cloud.changes, 2);
+    assert_eq!(cloud.resources.len(), 1);
 }
 
 #[test]
