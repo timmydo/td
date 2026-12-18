@@ -63,18 +63,18 @@ pub struct ShmSnapshot {
     format: u32,
 }
 
-impl ShmSnapshot {
-    /// Omit the cache key permanently on exhaustion. Only uniqueness
-    /// matters here. The runtime lock serializes writes and paints.
-    fn version() -> Option<u64> {
-        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        NEXT.try_update(Relaxed, Relaxed, |id| id.checked_add(1))
-            .ok()
-    }
+/// Shared by both kinds of private snapshot. Exhaustion disables new
+/// cache entries. The runtime lock serializes writes and paints.
+fn next_version() -> Option<u64> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Relaxed, Relaxed, |id| id.checked_add(1))
+        .ok()
+}
 
+impl ShmSnapshot {
     fn pixels_mut(&mut self) -> &mut [u8] {
-        self.version = Self::version();
+        self.version = next_version();
         &mut self.pixels
     }
 
@@ -123,7 +123,7 @@ impl ShmSnapshot {
             ));
         }
         Ok(ShmSnapshot {
-            version: Self::version(),
+            version: next_version(),
             width,
             height,
             pixels,
@@ -534,6 +534,8 @@ pub struct HeldDmabuf {
     buffer: Arc<DmabufBuffer>,
     lease: Option<Arc<LeaseToken>>,
     snapshot: Option<Vec<u8>>,
+    version: Option<u64>,
+    patch: Option<(u64, DamageRect)>,
 }
 
 impl Deref for HeldDmabuf {
@@ -595,6 +597,8 @@ impl Surface {
                 buffer,
                 lease,
                 snapshot: None,
+                version: None,
+                patch: None,
             }),
             opaque_cover: false,
             description: None,
@@ -615,6 +619,8 @@ impl Surface {
             buffer: SurfaceBuffer::Dmabuf(HeldDmabuf {
                 buffer,
                 lease,
+                version: snapshot.as_ref().and_then(|_| next_version()),
+                patch: None,
                 snapshot,
             }),
             opaque_cover: false,
@@ -699,6 +705,8 @@ impl Surface {
         match &mut self.buffer {
             SurfaceBuffer::Dmabuf(held) if held.width == width && held.height == height => {
                 let bytes = held.buffer.packed_bytes;
+                held.version = next_version();
+                held.patch = None;
                 Some((&mut held.snapshot, bytes))
             }
             SurfaceBuffer::Shm(_) | SurfaceBuffer::Dmabuf(_) => None,
@@ -837,11 +845,32 @@ impl Surface {
         }
     }
 
-    pub(crate) fn shm_version(&self) -> Option<u64> {
+    pub(crate) fn snapshot_version(&self) -> Option<u64> {
         match &self.buffer {
             SurfaceBuffer::Shm(shm) => shm.version,
-            SurfaceBuffer::Dmabuf(_) => None,
+            SurfaceBuffer::Dmabuf(held) => held.version,
         }
+    }
+
+    /// Record only the writes from a successful landing. A failed read
+    /// may already have changed bytes and has no reusable predecessor.
+    pub(crate) fn snapshot_landed(&mut self, previous: Option<u64>, region: &DamageRegion) {
+        if let SurfaceBuffer::Dmabuf(held) = &mut self.buffer {
+            let bounds = region.rects().iter().copied().reduce(|a, b| a.bounding(&b));
+            held.patch = previous.zip(bounds);
+        }
+    }
+
+    /// None requires a full upload. An empty rectangle means no writes.
+    pub(crate) fn changes_since(&self, version: u64) -> Option<DamageRect> {
+        if self.snapshot_version() == Some(version) {
+            return Some(DamageRect::default());
+        }
+        let SurfaceBuffer::Dmabuf(held) = &self.buffer else {
+            return None;
+        };
+        let (before, damage) = held.patch?;
+        (before == version).then_some(damage)
     }
 
     /// The bytes the next copy of a buffer with this geometry and format

@@ -29,6 +29,7 @@ pub(crate) struct Stats {
     pub upload_bytes: u64,
     pub shm_fill_bytes: u64,
     pub shm_reuse_bytes: u64,
+    pub dmabuf_reuse_bytes: u64,
     pub dmabuf_layers: u64,
     pub upload_us: u64,
     pub submit_us: u64,
@@ -55,6 +56,7 @@ impl Stats {
             ("upload_bytes", self.upload_bytes),
             ("shm_fill_bytes", self.shm_fill_bytes),
             ("shm_reuse_bytes", self.shm_reuse_bytes),
+            ("dmabuf_reuse_bytes", self.dmabuf_reuse_bytes),
             ("dmabuf_layers", self.dmabuf_layers),
             ("upload_us", self.upload_us),
             ("submit_us", self.submit_us),
@@ -756,35 +758,68 @@ impl<'a> Batch<'a> {
         let src_stride = surface.width().checked_mul(4)?;
         // Packing advances monotonically. An exact start match proves
         // that no earlier write in this batch touched these bytes.
-        let key = surface.shm_version().map(|version| Packed {
+        let key = surface.snapshot_version().map(|version| Packed {
             version,
             start: self.used,
             source: layer.source,
             size: layer.size,
         });
-        let reuse = key.is_some() && self.previous.and_then(|p| p.0.get(self.count)) == Some(&key);
+        let changes = key.and_then(|current| {
+            let old = self.previous?.0.get(self.count)?.as_ref()?;
+            if old.start != current.start
+                || old.source != current.source
+                || old.size != current.size
+            {
+                return None;
+            }
+            surface.changes_since(old.version)
+        });
         *self.saved.0.get_mut(self.count)? = key;
         let staged = self.blit(layer.destination, layer.size, surface.opacity())?;
-        let size = staged.len();
-        if reuse {
-            stats.shm_reuse_bytes = stats.shm_reuse_bytes.saturating_add(size as u64);
+        let row = w.checked_mul(4)?;
+        let (cols, rows) = if let Some(rect) = changes {
+            let local = |v: i64, origin: usize, limit: usize| {
+                usize::try_from(v)
+                    .unwrap_or(0)
+                    .saturating_sub(origin)
+                    .min(limit)
+            };
+            (
+                local(rect.x0, sx, w)..local(rect.x1, sx, w),
+                local(rect.y0, sy, h)..local(rect.y1, sy, h),
+            )
+        } else {
+            (0..w, 0..h)
+        };
+        let uploaded = cols.len().checked_mul(4)?.checked_mul(rows.len())?;
+        let reused = staged.len().checked_sub(uploaded)? as u64;
+        if surface.is_dmabuf() {
+            stats.dmabuf_layers = stats.dmabuf_layers.saturating_add(1);
+            stats.dmabuf_reuse_bytes = stats.dmabuf_reuse_bytes.saturating_add(reused);
+        } else {
+            stats.shm_reuse_bytes = stats.shm_reuse_bytes.saturating_add(reused);
+        }
+        if uploaded == 0 {
             return Some(());
         }
-        let row = w.checked_mul(4)?;
         let started = std::time::Instant::now();
-        if src_stride == row {
-            staged.copy_from_slice(pixels.get(..size)?);
+        if src_stride == row && cols.len() == w {
+            let range = rows.start * row..rows.end * row;
+            let src = pixels.get(range.start..range.end)?;
+            staged.get_mut(range)?.copy_from_slice(src);
         } else {
-            for (i, dst) in staged.chunks_exact_mut(row).enumerate() {
-                let start = i.checked_mul(src_stride)?;
-                dst.copy_from_slice(pixels.get(start..start.checked_add(row)?)?);
+            let left = cols.start * 4;
+            let right = cols.end * 4;
+            for y in rows {
+                let offset = y.checked_mul(src_stride)?;
+                let src = pixels.get(offset.checked_add(left)?..offset.checked_add(right)?)?;
+                staged
+                    .get_mut(y * row + left..y * row + right)?
+                    .copy_from_slice(src);
             }
         }
         add_time(&mut stats.upload_us, started.elapsed());
-        stats.upload_bytes = stats.upload_bytes.saturating_add(size as u64);
-        if surface.is_dmabuf() {
-            stats.dmabuf_layers = stats.dmabuf_layers.saturating_add(1);
-        }
+        stats.upload_bytes = stats.upload_bytes.saturating_add(uploaded as u64);
         Some(())
     }
 
@@ -992,6 +1027,84 @@ mod tests {
         let other = Surface::from_shm_pixels(4, 2, vec![44; 32], SHM_XRGB8888).unwrap();
         check(&other, 1, 4, false);
         check(&surface, 1, 4, false);
+    }
+
+    #[test]
+    fn retained_dmabuf_crop_tracks_landed_snapshots_across_buffer_changes() {
+        let make = || Arc::new(DmabufBuffer::for_test(4, 5, 4096));
+        let mut surface = Surface::dmabuf_showing(make(), None, Some(vec![44; 80]));
+        let mut arena = [0; 8192 + 128];
+        let mut last = Resident::default();
+        let mut check = |surface: &Surface, x, uploaded| {
+            let width = 4 - x;
+            let row = width * 4;
+            let mut batch = Batch::new(
+                &mut arena,
+                Target {
+                    base: COMPUTE_CODE + (64 << 20),
+                    ..PRIVATE
+                },
+            );
+            batch.previous = Some(&last);
+            let mut stats = Stats::default();
+            batch
+                .stage(
+                    crate::scene::ClientRect {
+                        surface,
+                        source: (x, 1),
+                        destination: (0, 0),
+                        size: (width, 3),
+                    },
+                    &mut stats,
+                )
+                .unwrap();
+            assert_eq!(stats.upload_bytes, uploaded);
+            assert_eq!(stats.dmabuf_reuse_bytes, (3 * row) as u64 - uploaded);
+            assert_eq!(stats.dmabuf_layers, 1);
+            assert_eq!(stats.shm_reuse_bytes, 0);
+            let next = std::mem::take(&mut batch.saved);
+            batch.encode().unwrap();
+            last = next;
+            for y in 0..3 {
+                let src = (y + 1) * 16 + x * 4;
+                let dst = 8192 + y * row;
+                assert_eq!(
+                    &arena[dst..dst + row],
+                    &surface.linear_bytes().unwrap()[src..src + row]
+                );
+            }
+        };
+        check(&surface, 1, 36);
+        assert!(surface.replace_dmabuf(&make(), None));
+        check(&surface, 1, 0);
+        let write = |surface: &mut Surface, x, y, value| {
+            let before = surface.snapshot_version();
+            let (slot, _) = surface.snapshot_target(4, 5).unwrap();
+            let start = y * 16 + x * 4;
+            slot.as_mut().unwrap()[start..start + 4].fill(value);
+            let mut region = DamageRegion::default();
+            region.add(DamageRect::from_request(x as i32, y as i32, 1, 1));
+            surface.snapshot_landed(before, &region);
+        };
+        write(&mut surface, 2usize, 2usize, 99);
+        check(&surface, 1, 4);
+        write(&mut surface, 0, 3, 61);
+        check(&surface, 1, 0);
+        write(&mut surface, 1, 1, 17);
+        write(&mut surface, 2, 2, 18);
+        check(&surface, 1, 36);
+        check(&surface, 0, 48);
+        check(&surface, 0, 0);
+        let before = surface.snapshot_version();
+        let (slot, _) = surface.snapshot_target(4, 5).unwrap();
+        slot.as_mut().unwrap()[32..64].fill(77);
+        let mut region = DamageRegion::default();
+        region.add(DamageRect::from_request(0, 2, 4, 2));
+        surface.snapshot_landed(before, &region);
+        check(&surface, 0, 32);
+        // A short read may have changed bytes without completing a landing.
+        surface.snapshot_target(4, 5).unwrap().0.as_mut().unwrap()[16] = 55;
+        check(&surface, 0, 48);
     }
 
     #[test]

@@ -2522,6 +2522,7 @@ impl Runtime {
         let Some(surface) = self.scene.surface_mut(key) else {
             return Ok(false);
         };
+        let previous = surface.snapshot_version();
         let Some((slot, bytes)) = surface.snapshot_target(width, height) else {
             return Ok(false);
         };
@@ -2578,6 +2579,7 @@ impl Runtime {
                 read = read.saturating_add(length as u64);
             }
         }
+        surface.snapshot_landed(previous, region);
         if let Some(stats) = self.backend.gpu_stats() {
             stats.landed = stats.landed.saturating_add(1);
             stats.read_bytes = stats.read_bytes.saturating_add(read);
@@ -15612,16 +15614,38 @@ mod tests {
             crate::copier::copy_once(&runtime, key.client, &mut copier).unwrap(),
             crate::copier::Turn::Copied
         );
-        let mut runtime = runtime.lock().unwrap();
-        let stats = runtime.gpu_stats().unwrap();
+        let mut rt = runtime.lock().unwrap();
+        let stats = rt.gpu_stats().unwrap();
         assert_eq!(
             (stats.helper_jobs, stats.landed, stats.read_bytes),
             (1, 1, 40_000)
         );
         assert_eq!((stats.dmabuf_layers, stats.gpu_flips), (1, 0));
-        let id = runtime.frame_in_flight().unwrap();
-        runtime.output_event(OutputEvent::Presented(id)).unwrap();
-        assert_eq!(runtime.gpu_stats().unwrap().gpu_flips, 1);
+        let first = stats.upload_bytes;
+        let id = rt.frame_in_flight().unwrap();
+        rt.output_event(OutputEvent::Presented(id)).unwrap();
+        assert_eq!(rt.gpu_stats().unwrap().gpu_flips, 1);
+
+        let mut damage = DamageRegion::default();
+        damage.add(crate::buffer::DamageRect::from_request(0, 2, 100, 1));
+        let contents = rt.dmabuf_contents(key, &buffer, None, &damage);
+        rt.apply_contents(key, Some(contents), None, None).unwrap();
+        if let Some(id) = rt.frame_in_flight() {
+            rt.output_event(OutputEvent::Presented(id)).unwrap();
+        }
+        // The second output slot needs the whole old image before the
+        // new copy lands. The retained crop satisfies it without upload.
+        assert_eq!(rt.gpu_stats().unwrap().dmabuf_reuse_bytes, first);
+        drop(rt);
+        assert_eq!(
+            crate::copier::copy_once(&runtime, key.client, &mut copier).unwrap(),
+            crate::copier::Turn::Copied
+        );
+        let mut rt = runtime.lock().unwrap();
+        let stats = rt.gpu_stats().unwrap();
+        assert_eq!(stats.read_bytes, 40_400);
+        assert_eq!(stats.upload_bytes - first, 400, "{stats}");
+        assert_eq!(stats.dmabuf_reuse_bytes, first);
     }
 
     #[test]

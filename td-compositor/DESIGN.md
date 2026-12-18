@@ -7047,14 +7047,22 @@ a GPU fill. Verify every byte of that band in the private snapshot.
 Scan at most two page-rounded frames of crops. Use the unsplit copy
 on retry. This works on ordinary td-term and td-web buffers without
 granting clients device access. Client-side rasterization stays on CPU.
-The private staging object may retain packed shared-memory pixels
-between consecutive batches. Give each snapshot a process-unique
-version and replace it before lending writable bytes, even on failed
+The private staging object may retain packed pixels from shared-memory
+and landed dmabuf snapshots between consecutive batches. Give each
+private snapshot a process-unique version and replace it before
+lending writable bytes, even on failed
 refills. Exhaustion disables reuse for subsequent versions. Require
-the same dispatch index, version, source crop and packed byte offset.
+the same dispatch index, source crop and packed byte offset.
+An equal version needs no upload. For a dmabuf, remember the previous
+version and the bounding rectangle of the last successful landing.
+When that previous version is resident, repack just the intersection
+of that rectangle with the crop. Clear this history before any writable
+borrow. A failed read or a missed version requires a full crop upload.
+Changing the client buffer alone leaves the private snapshot intact.
+No client storage or fence enters staging.
 Packing only advances, so earlier writes end before a retained crop.
 Forget the previous table on a failed plan, strip-only write, whole
-repair, CPU paint or device loss. Never reuse dmabuf snapshots.
+repair, CPU paint or device loss.
 Clipped subsurfaces and popups participate in the same walk.
 One ordered batch copies opaque layers and blends premultiplied ARGB.
 The public status strip is an opaque final copy. Rasterize it into
@@ -7114,7 +7122,8 @@ no client identifiers, addresses or pixels.
   `busy` counts later paints still waiting for one of those submissions.
 - `upload_bytes` counts client pixels packed into staging in bytes.
   `shm_fill_bytes` counts bytes replaced by solid fills and
-  `shm_reuse_bytes` counts bytes reused in place. `upload_us`
+  `shm_reuse_bytes` and `dmabuf_reuse_bytes` count bytes reused in
+  place for each kind of snapshot. `upload_us`
   includes the search and packing. All include work discarded before
   submission. `dmabuf_layers`
   counts staged dmabuf crops. `submit_us` measures submission calls,
