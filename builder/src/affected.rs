@@ -6453,11 +6453,13 @@ fn crate_reader_files(root: &Path, reader: &GateCrate) -> Result<(Vec<PathBuf>, 
 fn crate_reader_scope_inputs(
     root: &Path,
     reader: &GateCrate,
+    scope: source_reads::Scope<'_>,
 ) -> Result<(String, String, bool), String> {
     let (files, manifest) = crate_reader_files(root, reader)?;
     let inactive = reader.native_fixture_feature.is_none()
         && source_reads::host_target_recipe_inactive(&manifest);
-    let (text, complete) = source_reads::consumer_inputs(root, &reader.name, files, inactive)?;
+    let (text, complete) =
+        source_reads::consumer_inputs(root, &reader.name, files, inactive, scope)?;
     Ok((text, manifest, complete))
 }
 
@@ -6699,6 +6701,14 @@ const FORGE_EDGES: &[(&str, &[&str])] = &[
     ),
 ];
 
+fn regular_source(root: &Path, path: &str) -> bool {
+    root.to_str().is_some_and(|root| {
+        let mut file = [0; 4096];
+        allocation::format_into(&mut file, format_args!("{root}/{path}"))
+            .is_ok_and(|p| Path::new(p).symlink_metadata().is_ok_and(|m| m.is_file()))
+    })
+}
+
 fn forge_only(root: &Path, changed: &[String], selected: &[String]) -> bool {
     selected.iter().any(|c| c == "td-forge")
         && selected
@@ -6710,12 +6720,7 @@ fn forge_only(root: &Path, changed: &[String], selected: &[String]) -> bool {
                     && (file.starts_with("src/") || file.starts_with("tests/"))
                     && file.ends_with(".rs")
             });
-            source
-                && root.to_str().is_some_and(|root| {
-                    let mut file = [0; 4096];
-                    allocation::format_into(&mut file, format_args!("{root}/{path}"))
-                        .is_ok_and(|p| Path::new(p).symlink_metadata().is_ok_and(|m| m.is_file()))
-                })
+            source && regular_source(root, path)
         })
 }
 
@@ -6775,8 +6780,8 @@ fn cargo_test_cmds(
 /// builder files no crate leg observes owe the workspace commands; evaluator
 /// sources owe them and the crates naming the evaluator's tree. Anything
 /// the rule does not recognise — shared recipe machinery, a crate-leg builder
-/// source, `engine/`, an unmapped path, a `..`, an empty diff — takes the whole
-/// list, so every unknown fails safe.
+/// source, shared engine code, an unmapped path, a `..`, an empty diff —
+/// takes the whole list, so every unknown fails safe.
 fn narrow_cargo_commands(
     admission: &allocation::Alloc,
     memo: Option<&mut ReaderGraphMemo>,
@@ -6797,6 +6802,16 @@ fn narrow_cargo_commands(
         }
     };
     if changed.iter().any(|p| recipe_definition(p)) && graph.recipe_definitions {
+        return Ok(all);
+    }
+    if changed
+        .iter()
+        .any(|p| CONTROL_ENGINE_SOURCES.contains(&p.as_str()))
+        && (changed
+            .iter()
+            .any(|p| CONTROL_ENGINE_SOURCES.contains(&p.as_str()) && !regular_source(root, p))
+            || control_engine_reader(root, roster)?)
+    {
         return Ok(all);
     }
     if changed.iter().any(|p| evaluator_source(p)) {
@@ -6900,6 +6915,85 @@ fn builder_workspace_only(p: &str) -> bool {
     (p.starts_with("builder/src/") || p == "builder/Cargo.toml") && !CRATE_LEG_SOURCES.contains(&p)
 }
 
+/// Control-plane modules outside the crate-leg drivers and the engine
+/// modules mounted by roster crates. Any new roster read cancels this rule.
+const CONTROL_ENGINE_SOURCES: &[&str] = &[
+    "engine/src/application_spec.rs",
+    "engine/src/debian_root.rs",
+    "engine/src/dynamic_application.rs",
+    "engine/src/local_source.rs",
+    "engine/src/ostree_deploy.rs",
+];
+
+/// Check compiled imports as well as the ordinary roster walk, but pay
+/// for this scan only when an engine exemption would actually be used.
+fn control_engine_reader(root: &Path, roster: &[GateCrate]) -> Result<bool, String> {
+    for reader in roster {
+        let (text, manifest, complete) =
+            crate_reader_scope_inputs(root, reader, source_reads::Scope::ControlEngine(roster))?;
+        if !complete
+            || may_read_control_engine(&reader.name, &text)
+            || manifest
+                .lines()
+                .map(manifest_line)
+                .any(|line| may_read_control_engine("", line))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn may_read_control_engine(reader: &str, text: &str) -> bool {
+    let quoted = joined_quoted(text);
+    if [text, quoted.as_str()].iter().any(|t| {
+        CONTROL_ENGINE_SOURCES
+            .iter()
+            .any(|path| path.rsplit('/').next().is_some_and(|name| t.contains(name)))
+    }) || source_reads::concat_matches(text, |joined| {
+        joined.ends_with("/engine") || joined == "engine" || ambiguous_engine_path(joined)
+    }) {
+        return true;
+    }
+    // Pin existing bare literals (an oracle label and two source fixtures).
+    // Another component may be joined to a runtime filename.
+    if text.contains("\"engine\"") {
+        let known = match reader {
+            "td-db" => "Oracle::Engine => \"engine\",",
+            "td-jail" => "\"td-busd\"\n                        } else {\n                            \"engine\"",
+            "td-util" => "_ => (\"engine\", *file),",
+            _ => return true,
+        };
+        if !text.contains(known) || text.matches("\"engine\"").count() != 1 {
+            return true;
+        }
+    }
+    // Review metadata stages the directory, independently of what Cargo reads.
+    (text.contains("/engine\"") && !text.trim_start().starts_with("source-inputs = "))
+        || ambiguous_engine_path(text)
+}
+
+fn ambiguous_engine_path(text: &str) -> bool {
+    if text.contains("engine\\") {
+        return true;
+    }
+    text.split("engine/").skip(1).any(|tail| {
+        let Some((path, _)) = tail.split_once('"') else {
+            return true;
+        };
+        let Some(file) = path
+            .trim_end_matches('\\')
+            .strip_prefix("src/")
+            .and_then(|p| p.strip_suffix(".rs"))
+        else {
+            return true;
+        };
+        file == "lib"
+            || file.is_empty()
+            || !file.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
 /// The flat recipe registry compiles definitions in the workspace; target
 /// builds remain covered by the separately scoped recipe-checks gate. The
 /// evaluator is a workspace binary too, and owes beyond its workspace legs
@@ -6907,6 +7001,7 @@ fn builder_workspace_only(p: &str) -> bool {
 fn workspace_only_change(p: &str) -> bool {
     p == MAIL_RESTORE_FIXTURE
         || builder_workspace_only(p)
+        || CONTROL_ENGINE_SOURCES.contains(&p)
         || recipe_definition(p)
         || evaluator_source(p)
 }
@@ -6934,8 +7029,8 @@ fn recipe_definition(p: &str) -> bool {
 
 /// The roster crates a change is confined to, in first-seen order, or None
 /// where any path is neither inside one nor workspace-only: shared recipes,
-/// `engine/`, a crate-leg builder source, an unmapped file, an empty diff,
-/// or a `..`. Refuse traversal rather than resolve it, since
+/// shared engine code, a crate-leg builder source, an unmapped file, an
+/// empty diff, or a `..`. Refuse traversal rather than resolve it, since
 /// `td-review/../td-sh/x.rs` starts with
 /// one crate and names another (git never emits one, so it is reachable only
 /// through `--path`). A workspace-only path, or the allocation debt
@@ -7020,7 +7115,10 @@ fn close_over_changed_readers(
                 };
                 if precise {
                     if !inputs.contains_key(consumer) {
-                        inputs.insert(consumer.clone(), crate_reader_scope_inputs(root, reader)?);
+                        inputs.insert(
+                            consumer.clone(),
+                            crate_reader_scope_inputs(root, reader, source_reads::Scope::Roster)?,
+                        );
                     }
                     let Some((text, manifest, complete)) = inputs.get(consumer) else {
                         return Err(format!("missing reader inputs for {consumer}"));
@@ -7091,12 +7189,12 @@ fn check_scope(root: &Path, changed: &[String], targets: &[String]) -> Option<Ve
     let (sources, rest): (Vec<&String>, Vec<&String>) =
         changed.iter().partition(|p| p.starts_with(RECIPE_SOURCES));
     let rest: Vec<String> = rest.into_iter().cloned().collect();
-    // The builder runs every recipe check, so a builder path leaves the run
+    // The builder and engine run every recipe check, so either leaves the run
     // unscoped, though its crate legs may narrow to the workspace.
     // The host login reader cannot stand in for net in a target scope.
     if rest
         .iter()
-        .any(|p| p.starts_with("builder/") || p.starts_with("net/"))
+        .any(|p| p.starts_with("builder/") || p.starts_with("engine/") || p.starts_with("net/"))
     {
         return None;
     }
@@ -11813,6 +11911,191 @@ mod tests {
     }
 
     #[test]
+    fn control_engine_source_keeps_the_evaluators_readers() {
+        let root = repo_root();
+        if discover_gate_crates(&root).is_err() {
+            return;
+        }
+        let changed = [
+            "BUILD-CACHE.md",
+            "builder/src/main.rs",
+            "builder/src/run_record.rs",
+            "builder/src/scan.rs",
+            "builder/src/seed_gc.rs",
+            "builder/src/worktree_gc.rs",
+            "engine/src/local_source.rs",
+            "recipes/src/bin/td-recipe-eval.rs",
+            "recipes/src/bin/td_recipe_eval/check_runner.rs",
+        ]
+        .map(String::from);
+        let selected = cargo_test_cmds(&root, &changed).unwrap();
+        let expected = cargo_test_cmds(&root, &["td-infra/src/preflight.rs".into()]).unwrap();
+        eprintln!(
+            "selected {} of {} commands",
+            selected.len(),
+            cargo_test_cmds_all(&root).unwrap().len()
+        );
+        assert_eq!(selected.len(), expected.len());
+        assert_eq!(selected, expected);
+    }
+
+    #[test]
+    fn control_engine_sources_narrow_only_cargo() {
+        let root = repo_root();
+        if discover_gate_crates(&root).is_err() {
+            return;
+        }
+        let workspace = cargo_test_cmds(&root, &["builder/src/main.rs".into()]).unwrap();
+        assert!(workspace
+            .iter()
+            .any(|c| c == "cargo test --frozen --workspace"));
+        assert!(workspace.iter().all(|c| cmd_manifest_crate(c).is_none()));
+        for &path in CONTROL_ENGINE_SOURCES {
+            assert!(target_included_consumers(path).is_none(), "{path}");
+            let changed = [path.to_string()];
+            let selection = compute_selection(&root, &changed);
+            assert!(
+                selection.preflights.iter().any(|p| p == "net-test"),
+                "{path}"
+            );
+            for gate in ["check-engine", "recipe-rs", "recipe-checks"] {
+                assert!(
+                    selection.targets.iter().any(|t| t == gate),
+                    "{path}: {gate}"
+                );
+            }
+            assert!(check_scope(&root, &changed, &selection.targets).is_none());
+        }
+        let sources: Vec<_> = CONTROL_ENGINE_SOURCES
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        assert_eq!(cargo_test_cmds(&root, &sources).unwrap(), workspace);
+        let mixed = [
+            "td-review/src/lib.rs".into(),
+            "engine/src/local_source.rs".into(),
+        ];
+        assert!(check_scope(&root, &mixed, &["recipe-checks".into()]).is_none());
+        assert_eq!(
+            cargo_test_cmds(&root, &mixed).unwrap(),
+            cargo_test_cmds(&root, &["td-review/src/lib.rs".into()]).unwrap()
+        );
+
+        let cleared = cleared_preflights(
+            &allocation::Alloc::UNLIMITED,
+            None,
+            &root,
+            &["engine/src/local_source.rs".into()],
+            &str::to_string,
+        )
+        .unwrap();
+        for cmd in cargo_test_cmds_all(&root).unwrap() {
+            assert_eq!(cleared.contains(&cmd), !workspace.contains(&cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn control_engine_sources_stay_out_of_indirect_imports() {
+        let root = repo_root();
+        if discover_gate_crates(&root).is_err() {
+            return;
+        }
+        // A module mounted by a crate must not pull in a control module.
+        let mut files = Vec::new();
+        collect_rs_files(&root.join("engine/src"), &mut files);
+        for file in files {
+            let path = file.strip_prefix(&root).unwrap().to_str().unwrap();
+            if path == "engine/src/lib.rs" || CONTROL_ENGINE_SOURCES.contains(&path) {
+                continue;
+            }
+            let text = strip_line_comments(&std::fs::read_to_string(&file).unwrap());
+            for source in CONTROL_ENGINE_SOURCES {
+                let module = Path::new(source).file_stem().unwrap().to_str().unwrap();
+                assert!(!text.contains(module), "{path} names {module}");
+            }
+        }
+    }
+
+    #[test]
+    fn control_engine_uncertainty_restores_all_crates() {
+        let temp = crate::test_temp::TempDir::new("td-engine-readers").unwrap();
+        let root = temp.join("fixture");
+        std::fs::create_dir_all(root.join("td-aa/src")).unwrap();
+        std::fs::create_dir_all(root.join("engine/src")).unwrap();
+        let manifest = root.join("td-aa/Cargo.toml");
+        let package = "[package]\nname = \"td-aa\"\nversion = \"0.1.0\"\n";
+        std::fs::write(&manifest, package).unwrap();
+        let reader = root.join("td-aa/src/lib.rs");
+        std::fs::write(&reader, "").unwrap();
+        let path = "engine/src/local_source.rs";
+        let source = root.join(path);
+        let all = cargo_test_cmds_all(&root).unwrap();
+        let select = || cargo_test_cmds(&root, &[path.into()]).unwrap();
+        assert_eq!(select(), all);
+        std::os::unix::fs::symlink(&reader, &source).unwrap();
+        assert_eq!(select(), all);
+        std::fs::remove_file(&source).unwrap();
+        std::fs::write(&source, "").unwrap();
+        assert!(select().len() < all.len());
+        for read in [
+            r#"include_str!("../../engine/src/local_source.rs");"#,
+            r#"concat!("../../en", "gine/src/loc", "al_source.rs");"#,
+            r#"Path::new("../../engine/src").join(name);"#,
+            r#"format!("../../engine/src/{name}.rs");"#,
+            r#"root.join("engine").join("src").join(name);"#,
+            r#"std::fs::read_dir(concat!("../en", "gine/src"));"#,
+            r#"const QUOTE: char = '"'; std::fs::read_dir(concat!("../en", "gine/src"));"#,
+            r#"include_str!(concat!("../../en", "gine/src/", "lib.rs"));"#,
+            r#"#[path = "../../engine/src/lib.rs"] mod engine;"#,
+        ] {
+            std::fs::write(&reader, read).unwrap();
+            assert_eq!(select(), all, "{read}");
+        }
+        std::fs::write(&reader, r#"include!("checks.inc");"#).unwrap();
+        std::fs::write(
+            root.join("td-aa/src/checks.inc"),
+            r#"include_str!("../../engine/src/local_source.rs");"#,
+        )
+        .unwrap();
+        assert_eq!(select(), all);
+        std::fs::write(&reader, r#"include!(concat!("checks", ".inc"));"#).unwrap();
+        assert_eq!(select(), all);
+        std::fs::write(&reader, "").unwrap();
+        std::fs::write(manifest, format!("{package}[lib]\npath = \"../{path}\"\n")).unwrap();
+        assert_eq!(select(), all);
+    }
+
+    #[test]
+    fn control_engine_scan_follows_non_rust_files_in_other_crates() {
+        let temp = crate::test_temp::TempDir::new("td-engine-imports").unwrap();
+        let root = temp.join("fixture");
+        for name in ["td-aa", "td-bb"] {
+            std::fs::create_dir_all(root.join(name).join("src")).unwrap();
+            std::fs::write(
+                root.join(name).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+            std::fs::write(root.join(name).join("src/lib.rs"), "").unwrap();
+        }
+        std::fs::write(
+            root.join("td-aa/src/lib.rs"),
+            r#"include!("../../td-bb/src/checks.inc");"#,
+        )
+        .unwrap();
+        let hidden = root.join("td-bb/src/checks.inc");
+        std::fs::write(&hidden, "").unwrap();
+        let roster = discover_gate_crates(&root).unwrap();
+        assert!(!control_engine_reader(&root, &roster).unwrap());
+        std::fs::write(
+            &hidden,
+            r#"include_str!("../../engine/src/local_source.rs");"#,
+        )
+        .unwrap();
+        assert!(control_engine_reader(&root, &roster).unwrap());
+    }
+
+    #[test]
     fn evaluator_sources_run_workspace_legs_and_their_readers() {
         let root = repo_root();
         if discover_gate_crates(&root).is_err() {
@@ -11908,6 +12191,9 @@ mod tests {
             "recipes/Cargo.lock",
             "recipes/src/catalog.rs",
             "engine/src/embed_scan.rs",
+            "engine/src/sha256.rs",
+            "engine/src/target_profile.rs",
+            "engine/src/local_source.rs.bak",
             "recipes/src/fixtures/test.rs",
             "recipes/locks/uutils/Cargo.lock",
             "recipes/src/recipes/nested/td-boot.rs",

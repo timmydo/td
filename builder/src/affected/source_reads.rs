@@ -226,10 +226,10 @@ fn split_directory(text: &str, needle: &str) -> bool {
         boundaries
             .iter()
             .any(|b| at < *b && *b < at.saturating_add(needle.len().saturating_sub(1)))
-    }) || concat_names_directory(text, needle)
+    }) || concat_matches(text, |joined| joined.contains(needle))
 }
 
-fn concat_names_directory(text: &str, needle: &str) -> bool {
+pub(super) fn concat_matches(text: &str, matches: impl Fn(&str) -> bool) -> bool {
     for tail in text.split("concat!").skip(1) {
         let mut tail = tail.trim_start();
         let close = match tail.chars().next() {
@@ -243,7 +243,7 @@ fn concat_names_directory(text: &str, needle: &str) -> bool {
         loop {
             tail = tail.trim_start();
             if tail.starts_with(close) {
-                if joined.contains(needle) {
+                if matches(&joined) {
                     return true;
                 }
                 break;
@@ -282,6 +282,35 @@ pub(super) fn host_target_recipe_inactive(manifest: &str) -> bool {
     features == ["target-recipe=[]"]
 }
 
+/// Only the engine scan can dismiss these two lint attributes and two
+/// test-data imports. Keep the original text for the filename scan.
+fn omit_non_engine_marker(path: &Path, code: &mut String) {
+    let marker = match path.to_str() {
+        Some("td-boot/src/eventlog.rs") => {
+            r#"#[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "the tests rebuild logs with its digest sizes")
+    )]"#
+        }
+        Some("td-web/src/worker.rs") => "#[cfg_attr(not(test), allow(unused_mut))]",
+        Some("td-mta/tests/format_rows.rs") => {
+            r#"include_str!(concat!("fixtures/format-v2/", $name, ".hex"))"#
+        }
+        Some("td-widgets/src/vt_render_spec.rs") => {
+            r#"include_bytes!(concat!("../spec/vt_render/", $name, ".ppm"))"#
+        }
+        _ => return,
+    };
+    if let Some(at) = code.find(marker) {
+        code.replace_range(at..at.saturating_add(marker.len()), "");
+    }
+}
+
+pub(super) enum Scope<'a> {
+    Roster,
+    ControlEngine(&'a [super::GateCrate]),
+}
+
 /// Read local literal includes with their original directories, even when
 /// they are not .rs files. Foreign roster sources have their own graph nodes;
 /// non-roster shared sources are expanded here instead.
@@ -290,6 +319,7 @@ pub(super) fn consumer_inputs(
     reader: &str,
     files: Vec<PathBuf>,
     inactive_target: bool,
+    scope: Scope<'_>,
 ) -> Result<(String, bool), String> {
     let initial = files.clone();
     let mut pending = files;
@@ -316,9 +346,14 @@ pub(super) fn consumer_inputs(
         let Ok(raw) = String::from_utf8(bytes) else {
             continue;
         };
-        let code = strip_comments(&raw);
+        let mut code = strip_comments(&raw);
         text.push_str(&code);
         text.push('\n');
+        if matches!(scope, Scope::ControlEngine(_)) {
+            if let Ok(path) = file.strip_prefix(root) {
+                omit_non_engine_marker(path, &mut code);
+            }
+        }
         if has_computed_embed(&code) || has_nested_path_attribute(&code) {
             complete = false;
         }
@@ -358,9 +393,21 @@ pub(super) fn consumer_inputs(
                 continue;
             };
             let top = path.split('/').next().unwrap_or("");
+            // The engine scan can skip only files the other crate's
+            // ordinary source walk will actually visit.
             if top != reader
                 && top.starts_with("td-")
-                && root.join(top).join("Cargo.toml").is_file()
+                && match scope {
+                    Scope::Roster => root.join(top).join("Cargo.toml").is_file(),
+                    Scope::ControlEngine(roster) => {
+                        path.ends_with(".rs")
+                            && matches!(
+                                path.split('/').nth(1),
+                                Some("src" | "tests" | "examples" | "benches")
+                            )
+                            && roster.iter().any(|c| c.name == top)
+                    }
+                }
             {
                 continue;
             }
@@ -504,12 +551,12 @@ mod tests {
         )
         .unwrap();
         let (text, complete) =
-            consumer_inputs(&root, "td-reader", vec![main.clone()], false).unwrap();
+            consumer_inputs(&root, "td-reader", vec![main.clone()], false, Scope::Roster).unwrap();
         assert!(complete);
         assert!(reads(&root, &text, "td-aa/src/private.rs"));
         std::fs::remove_file(root.join("td-reader/src/extra.inc")).unwrap();
         assert!(
-            !consumer_inputs(&root, "td-reader", vec![main], false)
+            !consumer_inputs(&root, "td-reader", vec![main], false, Scope::Roster)
                 .unwrap()
                 .1
         );
@@ -533,7 +580,8 @@ mod nested { #[path = "extra.inc"] pub mod extra; }"#,
             r#"include_str!("../../../td-aa/src/private.rs");"#,
         )
         .unwrap();
-        let (_, complete) = consumer_inputs(&root, "td-reader", vec![main.clone()], false).unwrap();
+        let (_, complete) =
+            consumer_inputs(&root, "td-reader", vec![main.clone()], false, Scope::Roster).unwrap();
         assert!(!complete);
         std::fs::write(
             &main,
@@ -542,7 +590,7 @@ mod nested { #[cfg_attr(test, path = "extra.inc")] pub mod extra; }"#,
         )
         .unwrap();
         assert!(
-            !consumer_inputs(&root, "td-reader", vec![main], false)
+            !consumer_inputs(&root, "td-reader", vec![main], false, Scope::Roster)
                 .unwrap()
                 .1
         );
@@ -565,12 +613,12 @@ mod nested { #[cfg_attr(test, path = "extra.inc")] pub mod extra; }"#,
         let file = root.join("td-aa/src/main.rs");
         std::fs::write(&file, "#[cfg_attr(feature = \"target-recipe\", path = \"generated/missing.rs\")]\nmod module;\n").unwrap();
         assert!(
-            consumer_inputs(&root, "td-aa", vec![file.clone()], true)
+            consumer_inputs(&root, "td-aa", vec![file.clone()], true, Scope::Roster)
                 .unwrap()
                 .1
         );
         assert!(
-            !consumer_inputs(&root, "td-aa", vec![file.clone()], false)
+            !consumer_inputs(&root, "td-aa", vec![file.clone()], false, Scope::Roster)
                 .unwrap()
                 .1
         );
@@ -579,7 +627,11 @@ mod nested { #[cfg_attr(test, path = "extra.inc")] pub mod extra; }"#,
             "#[cfg_attr(test, path = \"generated/missing.rs\")]\nmod module;\n",
         )
         .unwrap();
-        assert!(!consumer_inputs(&root, "td-aa", vec![file], true).unwrap().1);
+        assert!(
+            !consumer_inputs(&root, "td-aa", vec![file], true, Scope::Roster)
+                .unwrap()
+                .1
+        );
     }
 
     #[test]

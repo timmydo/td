@@ -524,6 +524,18 @@ builder path. Beside a crate the narrowed file still owes its workspace
 legs, and a builder path leaves the recipe-checks run unscoped either
 way.
 
+Five engine modules used by the control plane also owe the workspace
+Cargo legs. These are `application_spec.rs`, `debian_root.rs`,
+`dynamic_application.rs`, `local_source.rs` and `ostree_deploy.rs`
+under `engine/src/`. The list is `CONTROL_ENGINE_SOURCES`. A missing or
+symlinked changed file, a roster reference to one of these filenames,
+an ambiguous engine source path or an incomplete import scan restores
+all crate legs. The engine scan recognizes two exact lint attributes
+and two test-data imports in their owning files. Other engine
+sources still take all crate legs. Mixed changes retain the other paths'
+crate and reader checks. Engine edits still select net-test, check-engine,
+recipe-rs and unscoped recipe-checks.
+
 Recipe sources scope the same way, beside crate paths or alone. A recipe
 file reaches its own recipe and the recipes whose code names its module,
 a file a recipe embeds (a `.mk`, a patch, a fixture) reaches that recipe,
