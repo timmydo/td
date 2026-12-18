@@ -4338,9 +4338,9 @@ fn run_cargo_groups_on(
         .and(journal.as_ref())
         .and_then(|_| content_tree(root));
     let host = tree.as_ref().and_then(|_| preflight_host(root));
-    let key = host.as_deref().map(|h| {
+    let key = host.as_ref().map(|h| {
         let mut d = crate::sha256::Sha256::new();
-        d.update(h);
+        d.update(&h.full);
         crate::sha256::to_base16(&d.finalize())
     });
     let canon = canonical_preflight();
@@ -4500,6 +4500,7 @@ fn run_cargo_groups_on(
             let (order, timings, lane_grants) = (&order, &timings, &lane_grants);
             let (db, journal) = (&db, journal.as_ref());
             let compositor = &compositor;
+            let host_key = key.as_deref();
             scope.spawn(move || {
                 while let Some(&(_, i)) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Some((_, list)) = groups.get(i) else {
@@ -4508,6 +4509,7 @@ fn run_cargo_groups_on(
                     let mut code = 0;
                     let mut ran = false;
                     let mut passed: Vec<String> = Vec::new();
+                    let mut observation = None;
                     for cmd in list {
                         let line = canon(cmd);
                         if reuse {
@@ -4529,6 +4531,15 @@ fn run_cargo_groups_on(
                             .map(|t| vec![preflight_line(t, PREFLIGHT_FAIL, &line)])
                             .unwrap_or_default();
                         mark(&failed);
+                        let trial = reuse_trial::Trial::start(
+                            admission,
+                            root,
+                            cmd,
+                            *timings,
+                            run_id,
+                            tree.as_deref(),
+                            host.as_ref().zip(host_key),
+                        );
                         let mut native = crate::native_tests::NativeTimes::default();
                         let ((offset, (status, output)), elapsed) = time_preflight(
                             cmd,
@@ -4553,6 +4564,9 @@ fn run_cargo_groups_on(
                             },
                         );
                         let got = cargo_status(cmd, status, &output);
+                        if let Some(trial) = trial {
+                            observation = Some((trial, got, elapsed));
+                        }
                         if let (Some(journal), Some(run)) = (timings, run_id) {
                             Attempt {
                                 lane,
@@ -4623,8 +4637,22 @@ fn run_cargo_groups_on(
                     }
                     // The host once per group rather than per command: its
                     // probes are the expensive part of the recheck.
-                    if !passed.is_empty() && host.is_some() && preflight_host(root) == *host {
+                    let stable = !passed.is_empty()
+                        && host.as_ref().is_some_and(|initial| {
+                            preflight_host(root).is_some_and(|now| now.full == initial.full)
+                        });
+                    if stable {
                         mark(&passed);
+                    }
+                    if let (Some((trial, status, elapsed)), Some(journal)) = (observation, timings)
+                    {
+                        trial.finish(
+                            admission,
+                            journal,
+                            status,
+                            elapsed,
+                            if stable { &passed } else { &[] },
+                        );
                     }
                     if let Some(cell) = codes.get(i) {
                         *cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(code);
@@ -5086,6 +5114,11 @@ fn elf_loaded_digest(file: &std::fs::File, len: u64, buffer: &mut [u8]) -> Optio
 /// td-photo runs its decode oracles when dav1d is present on PATH.
 const PREFLIGHT_PATH_TOOLS: &[&str] = &["dav1d"];
 
+struct PreflightHost {
+    full: [u8; 32],
+    trial: [u8; 32],
+}
+
 /// What selects and configures the toolchain a cargo preflight runs, which
 /// the tree does not pin: the variables cargo and rustc read for it, every
 /// cargo config cargo merges (the repository's own is in the tree; one
@@ -5095,7 +5128,7 @@ const PREFLIGHT_PATH_TOOLS: &[&str] = &["dav1d"];
 /// what the crypto legs build with, and the `PREFLIGHT_PATH_TOOLS` found on
 /// PATH, if any. None when a required tool cannot be asked, and then
 /// nothing is reused or recorded.
-fn preflight_host(root: &Path) -> Option<Vec<u8>> {
+fn preflight_host(root: &Path) -> Option<PreflightHost> {
     // Every variable cargo or rustc may read config from (`CARGO_*`,
     // including the per-target runner and linker, and `RUST*`), but the
     // ones that set only parallelism or output, which `ready` varies per
@@ -5131,7 +5164,8 @@ fn preflight_host(root: &Path) -> Option<Vec<u8>> {
         .collect();
     vars.sort();
     let mut h = crate::sha256::Sha256::new();
-    let mut field = |name: &str, value: Option<&[u8]>| {
+    let mut trial = crate::sha256::Sha256::new();
+    let feed = |h: &mut crate::sha256::Sha256, name: &str, value: Option<&[u8]>| {
         h.update(name.as_bytes());
         match value {
             Some(v) => {
@@ -5140,6 +5174,12 @@ fn preflight_host(root: &Path) -> Option<Vec<u8>> {
                 h.update(v);
             }
             None => h.update(b"\0absent"),
+        }
+    };
+    let mut field = |name: &str, value: Option<&[u8]>| {
+        feed(&mut h, name, value);
+        if !matches!(name, "runner" | "td-builder") {
+            feed(&mut trial, name, value);
         }
     };
     field("vars", Some(&(vars.len() as u64).to_le_bytes()));
@@ -5215,7 +5255,181 @@ fn preflight_host(root: &Path) -> Option<Vec<u8>> {
         let out = probe(&rustc.to_string_lossy(), &["-vV"]);
         field("TD_RUST_HOME rustc -vV", out.as_deref());
     }
-    Some(h.finalize().to_vec())
+    Some(PreflightHost {
+        full: h.finalize(),
+        trial: trial.finalize(),
+    })
+}
+
+// A measurement only. No trial record enters the verdict journal or plan.
+mod reuse_trial {
+    use super::*;
+    use crate::verdict_journal::Journal;
+
+    const HISTORY: &str = "reuse-trial-v1";
+    const SHARED: &[&str] = &[
+        ".cargo",
+        "builder/src/run_capped.rs",
+        "builder/src/sys.rs",
+        "builder/src/test_root.rs",
+    ];
+
+    fn inputs(
+        admission: &allocation::Alloc,
+        root: &Path,
+        tree: &str,
+        name: &str,
+    ) -> Option<Vec<u8>> {
+        let mut buf = [0; 128];
+        let lock =
+            allocation::format_into(&mut buf, format_args!("{tree}:{name}/Cargo.lock")).ok()?;
+        let bytes = preflight_git(root, &["cat-file", "blob", lock], None)?;
+        let names = lock_package_names(lock, std::str::from_utf8(&bytes).ok()?).ok()?;
+        if !names.iter().any(|n| n == name) {
+            return None;
+        }
+        let query = ["ls-tree", "-z", tree, "--"];
+        let capacity = names.len().checked_add(query.len() + SHARED.len())?;
+        let mut args = allocation::with_capacity_in(admission, capacity).ok()?;
+        allocation::extend_from_slice_in(admission, &mut args, &query).ok()?;
+        allocation::extend_from_slice_in(admission, &mut args, SHARED).ok()?;
+        for package in &names {
+            if !package.starts_with("td-")
+                || !package
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            {
+                return None;
+            }
+            allocation::push_in(admission, &mut args, package.as_str()).ok()?;
+        }
+        let entries = preflight_git(root, &args, None)?;
+        let mut files = 0;
+        let mut dirs = 0;
+        for row in entries.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            if row.starts_with(b"040000 tree ") {
+                dirs += 1;
+            } else if row.starts_with(b"100644 blob ") {
+                files += 1;
+            } else {
+                return None;
+            }
+        }
+        (dirs == names.len() + 1 && files == SHARED.len() - 1).then_some(entries)
+    }
+
+    fn prediction<'a>(lines: &'a [String], key: &str, host: &str) -> (&'static str, &'a str) {
+        for line in lines.iter().rev() {
+            let mut fields = line.split('\t');
+            if fields.next() != Some(key) {
+                continue;
+            }
+            // The newest attempt wins, even if interrupted or malformed.
+            let [run, previous, tree, _name, _kind, _source, state, ms, status] =
+                std::array::from_fn(|_| fields.next().unwrap_or_default());
+            if state == "pass"
+                && status == "0"
+                && fields.next().is_none()
+                && git_object_name(previous)
+                && git_object_name(tree)
+                && run.parse::<u128>().is_ok()
+                && ms.parse::<u128>().is_ok()
+            {
+                return (if previous == host { "same" } else { "cross" }, run);
+            }
+            break;
+        }
+        ("cold", "0")
+    }
+
+    pub(super) struct Trial<'a> {
+        prefix: String,
+        cmd: &'a str,
+    }
+
+    impl<'a> Trial<'a> {
+        pub(super) fn start(
+            admission: &allocation::Alloc,
+            root: &Path,
+            cmd: &'a str,
+            journal: Option<&Journal>,
+            run: Option<u128>,
+            tree: Option<&str>,
+            host: Option<(&PreflightHost, &str)>,
+        ) -> Option<Self> {
+            let name = match cmd {
+                "cargo test --frozen --manifest-path td-js/Cargo.toml" => "td-js",
+                "cargo test --frozen --manifest-path td-js-web/Cargo.toml" => "td-js-web",
+                _ => return None,
+            };
+            let (context, full) = host?;
+            let (journal, run, tree) = (journal?, run?, tree?);
+            let mut digest = crate::sha256::Sha256::new();
+            digest.update(&context.trial);
+            digest.update(cmd.as_bytes());
+            digest.update(b"\0");
+            digest.update(&inputs(admission, root, tree, name)?);
+            let key = crate::sha256::to_base16(&digest.finalize());
+            let lines = journal.read_lines(HISTORY);
+            let (kind, source) = prediction(&lines, &key, full);
+            let prefix = allocation::format_in(
+                admission,
+                format_args!("{key}\t{run}\t{full}\t{tree}\t{name}\t{kind}\t{source}"),
+            )
+            .ok()?;
+            let row =
+                allocation::format_in(admission, format_args!("{prefix}\tstart\t0\t-")).ok()?;
+            journal.record_bounded(HISTORY, &[row], Some(256 << 10));
+            Some(Self { prefix, cmd })
+        }
+
+        pub(super) fn finish(
+            &self,
+            admission: &allocation::Alloc,
+            journal: &Journal,
+            status: i32,
+            elapsed: std::time::Duration,
+            passes: &[String],
+        ) {
+            let outcome = if status != 0 {
+                "fail"
+            } else if passes
+                .iter()
+                .any(|p| p.rsplit_once('\t').is_some_and(|(_, cmd)| cmd == self.cmd))
+            {
+                "pass"
+            } else {
+                "unstable"
+            };
+            if let Ok(row) = allocation::format_in(
+                admission,
+                format_args!(
+                    "{}\t{outcome}\t{}\t{status}",
+                    self.prefix,
+                    elapsed.as_millis()
+                ),
+            ) {
+                journal.record_bounded(HISTORY, &[row], Some(256 << 10));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::prediction;
+        #[test]
+        fn reuse_trial_does_not_look_past_a_newer_incomplete_attempt() {
+            let host = "a".repeat(64);
+            let row = format!("key\t123\t{host}\t{host}\ttd-js\tcold\t0");
+            let mut rows = vec![format!("{row}\tpass\t900\t0")];
+            assert_eq!(prediction(&rows, "key", &host), ("same", "123"));
+            for suffix in ["start\t0\t-", "unstable\t1\t0", "pass\t4\t1", "pass\t"] {
+                rows.truncate(1);
+                rows.push(format!("{row}\t{suffix}"));
+                assert_eq!(prediction(&rows, "key", &host), ("cold", "0"));
+            }
+        }
+    }
 }
 
 /// The most cargo groups a run has at once.
@@ -14128,6 +14342,108 @@ mod tests {
             full.contains("--manifest-path td-review/Cargo.toml -- --include-ignored"),
             "{full:?} lost td-review's declared test args"
         );
+    }
+
+    #[test]
+    fn reuse_trial_observes_a_cross_builder_failure_without_skipping_the_test() {
+        use std::fs;
+        let tmp = crate::test_temp::TempDir::new("reuse-trial").unwrap();
+        let root = tmp.join("repo");
+        let shared = tmp.join("shared");
+        for dir in [
+            ".cargo",
+            "target/release",
+            "builder/src",
+            "td-js/src",
+            "td-dep/src",
+        ] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        if !git_ok(&root, &["init", "-q"]) || preflight_host(&root).is_none() {
+            eprintln!("SKIP: missing git or host toolchain");
+            return;
+        }
+        fs::write(root.join(".gitignore"), "target/\nred\n").unwrap();
+        fs::write(root.join(".cargo/config.toml"), "").unwrap();
+        for file in ["sys", "test_root", "run_capped"] {
+            fs::write(root.join(format!("builder/src/{file}.rs")), "").unwrap();
+        }
+        for name in ["td-js", "td-dep"] {
+            fs::write(root.join(format!("{name}/src/lib.rs")), "").unwrap();
+            let deps = if name == "td-js" {
+                "[dependencies]\ntd-dep={path='../td-dep'}"
+            } else {
+                ""
+            };
+            let manifest = format!(
+                "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[workspace]\n{deps}\n"
+            );
+            fs::write(root.join(format!("{name}/Cargo.toml")), manifest).unwrap();
+        }
+        fs::write(
+            root.join("td-js/src/lib.rs"),
+            "#[test] fn probe(){ assert!(!std::path::Path::new(\"red\").exists()); }",
+        )
+        .unwrap();
+        fs::write(root.join("td-js/Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"td-dep\"\nversion = \"0.1.0\"\n\n\
+             [[package]]\nname = \"td-js\"\nversion = \"0.1.0\"\ndependencies = [\n \"td-dep\",\n]\n"
+        ).unwrap();
+        assert!(git_ok(&root, &["add", "."]));
+        let runner = root.join("target/release/td-builder");
+        let cmds = ["cargo test --frozen --manifest-path td-js/Cargo.toml".into()];
+        let run = |id| {
+            run_cargo_groups_on(
+                &allocation::Alloc::UNLIMITED,
+                &root,
+                &cmds,
+                true,
+                Some(&shared),
+                Some(id),
+                None,
+            )
+        };
+        let history = || fs::read_to_string(shared.join("reuse-trial-v1")).unwrap();
+        fs::write(&runner, "a").unwrap();
+        assert_eq!(run(1), 0);
+        let first = history();
+        assert!(first.contains("\tcold\t0\tpass\t"));
+        assert_eq!(run(2), 0);
+        assert_eq!(history(), first, "ordinary reuse makes no observation");
+        fs::write(&runner, "b").unwrap();
+        fs::write(root.join("td-js/red"), "").unwrap();
+        assert_ne!(run(3), 0);
+        assert!(history().contains("\tcross\t1\tfail\t"));
+        fs::remove_file(root.join("td-js/red")).unwrap();
+        assert_eq!(run(4), 0);
+        assert!(history()
+            .lines()
+            .last()
+            .unwrap()
+            .contains("\tcold\t0\tpass\t"));
+        fs::write(root.join("td-dep/src/lib.rs"), "// changed").unwrap();
+        fs::write(&runner, "c").unwrap();
+        assert_eq!(run(5), 0);
+        assert!(history()
+            .lines()
+            .last()
+            .unwrap()
+            .contains("\tcold\t0\tpass\t"));
+        fs::write(&runner, "d").unwrap();
+        assert_eq!(run(6), 0);
+        assert!(history()
+            .lines()
+            .last()
+            .unwrap()
+            .contains("\tcross\t5\tpass\t"));
+        fs::write(root.join("builder/src/run_capped.rs"), "// limit changed").unwrap();
+        fs::write(&runner, "e").unwrap();
+        assert_eq!(run(7), 0);
+        assert!(history()
+            .lines()
+            .last()
+            .unwrap()
+            .contains("\tcold\t0\tpass\t"));
     }
 
     /// A cargo command that passed on this content is not run again, across

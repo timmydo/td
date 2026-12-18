@@ -194,6 +194,34 @@ breaks are omitted. After the file exceeds 2 MiB, the journal keeps the
 newest complete lines fitting in 1 MiB. No scheduling or verdict decision
 uses these rows.
 
+### Cross-builder reuse trial
+
+The plain frozen test commands for td-js and td-js-web record predictions
+only when they actually run. Normal reuse, scheduling, failures and forced
+checks keep their rules. The trial asks whether a pass would still hold
+if the host key omitted both loaded builder binaries. It keeps the other
+host fields, exact command, Git trees for every package in the crate's
+Cargo.lock, repository `.cargo` tree and the `run_capped.rs`, `sys.rs` and
+`test_root.rs` sources in `builder/src`. This is a hypothesis. A source
+list cannot prove the runner behaved identically. Forge tests execute
+the builder directly and stay outside the trial.
+
+Read `~/.td/preflight-verdicts-v1/reuse-trial-v1` as tab-separated rows.
+The columns are trial digest, run ID, full host key, Git tree, crate,
+prediction, prior run ID (zero if absent), state, command milliseconds
+and exit code. A `start` row precedes execution. At group completion a
+verified pass gets `pass`, a nonzero exit gets `fail` and an unconfirmed
+success gets `unstable`. Only the latest matching row can supply a
+prediction and it must be a completed pass. Overlapping attempts can
+finish in either order. Missing inputs or records can leave gaps.
+The file trims to 256 KiB after exceeding 512 KiB.
+
+For completed attempts compare `cross` (prior pass under a different
+full key) with `same` and `cold` (no qualifying pass). Investigate any
+`cross` failure before considering reuse. Join run IDs with command
+timings to check overlap. Summed command milliseconds measure work
+and can exceed elapsed time.
+
 ## Host tool placement
 
 `stage0_source` and `evaluator_source` report `local` for a worktree memo,
