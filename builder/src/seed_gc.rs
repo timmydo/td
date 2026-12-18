@@ -136,7 +136,16 @@ enum Mode {
     Apply,
 }
 
-fn acquire(path: &Path, mode: Mode) -> io::Result<Option<File>> {
+struct CollectionLock(File);
+
+impl Drop for CollectionLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the open file description alive until exec.
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire(path: &Path, mode: Mode) -> io::Result<Option<CollectionLock>> {
     let f = open(path)?;
     if mode == Mode::Auto {
         match f.try_lock() {
@@ -147,7 +156,7 @@ fn acquire(path: &Path, mode: Mode) -> io::Result<Option<File>> {
     } else {
         f.lock()?;
     }
-    Ok(Some(f))
+    Ok(Some(CollectionLock(f)))
 }
 
 fn collect(admission: &Alloc, lw: &Path, mode: Mode, age: Duration) -> io::Result<Option<Report>> {
@@ -409,6 +418,18 @@ mod tests {
     }
 
     #[test]
+    fn inherited_descriptor_does_not_defer_the_next_collection() {
+        let (_root, lw, _, _) = fixture();
+        let lock = acquire(&lw.join("seed-db.commit.lock"), Mode::Auto)
+            .unwrap()
+            .unwrap();
+        let _inherited = lock.0.try_clone().unwrap();
+        assert!(run(&lw, Mode::Auto).unwrap().is_none());
+        drop(lock);
+        assert!(run(&lw, Mode::Auto).unwrap().is_some());
+    }
+
+    #[test]
     fn automatic_batches_defer_without_waiting_or_stamping_failures() {
         let (root, lw, store, dbs) = fixture();
         let stamp = lw.join("automatic-seed-gc");
@@ -423,6 +444,7 @@ mod tests {
             f.lock_shared().unwrap();
             assert!(run(&lw, Mode::Auto).unwrap().is_none());
             assert!(!stamp.exists());
+            f.unlock().unwrap();
         }
         let broken = dbs.join("broken.db");
         fs::write(&broken, "torn").unwrap();
