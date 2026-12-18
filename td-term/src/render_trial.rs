@@ -1,8 +1,8 @@
-//! Optional client rendering trial. Each Wayland slot keeps its own completed image.
+//! Client rendering. Each Wayland slot keeps its own completed image.
 use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use td_gpu_linux::{Layout, RenderNode, Surface};
 use td_ui::client::{Client, DmabufSlot as Slot, Tag, BUFFERS};
 use td_ui::font::Font;
@@ -13,7 +13,7 @@ type Result<T> = std::result::Result<T, String>;
 static STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
 enum Device {
-    Node(PathBuf, u64),
+    Node(u64),
     #[cfg(test)]
     Scripted,
 }
@@ -27,13 +27,9 @@ enum Backing {
 impl Device {
     fn render(&self, layout: Layout, bytes: &[u8]) -> Option<Backing> {
         match self {
-            Self::Node(path, expected) => {
-                let node = RenderNode::open(path.to_str()?)?;
-                if node.device() != *expected {
-                    return None;
-                }
-                node.render(layout, bytes).map(Backing::Gpu)
-            }
+            Self::Node(device) => RenderNode::reopen(*device)?
+                .render(layout, bytes)
+                .map(Backing::Gpu),
             #[cfg(test)]
             Self::Scripted => {
                 td_ui::wayland::backing_file(&std::env::temp_dir(), layout.output().bytes as usize)
@@ -100,6 +96,7 @@ pub(super) struct Trial {
     #[cfg(test)]
     pub repainted: Option<Range<usize>>,
     times: Times,
+    timed: bool,
 }
 
 impl Trial {
@@ -111,26 +108,35 @@ impl Trial {
         }
     }
 
-    pub fn start<T: Tag>(client: &mut Client<T>, path: PathBuf) -> Result<Self> {
-        let mut trial = Self::default();
-        if path != Path::new("cpu") {
-            if let Some(node) = path.to_str().and_then(RenderNode::open) {
-                if client.bind_dmabuf(node.device(), None)? {
-                    trial.device = Some(Device::Node(path, node.device()));
-                }
+    pub fn start<T: Tag>(client: &mut Client<T>, path: Option<PathBuf>) -> Result<Self> {
+        let mut trial = Self {
+            timed: path.is_some(),
+            ..Self::default()
+        };
+        let node = match path.as_deref() {
+            Some(p) if p == Path::new("cpu") => return Ok(trial),
+            Some(p) => p.to_str().and_then(RenderNode::open),
+            None if client.find_global("zwp_linux_dmabuf_v1", 4).is_some() => {
+                RenderNode::discover()
             }
-            if trial.device.is_none() {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "TD-TERM-RENDER unavailable node or DMA-BUF global, using SHM"
-                );
+            None => None,
+        };
+        if let Some(node) = node {
+            if client.bind_dmabuf(node.device(), None)? {
+                trial.device = Some(Device::Node(node.device()));
             }
+        }
+        if trial.timed && trial.device.is_none() {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "TD-TERM-RENDER unavailable node or DMA-BUF global, using SHM"
+            );
         }
         Ok(trial)
     }
 
     fn disable(&mut self, reason: &str) {
-        if self.device.take().is_some() {
+        if self.device.take().is_some() && self.timed {
             let _ = writeln!(
                 std::io::stderr().lock(),
                 "TD-TERM-RENDER {reason}, using SHM"
@@ -286,8 +292,14 @@ impl Trial {
         Ok(None)
     }
 
-    pub fn record(&mut self, size: Size, gpu: Option<Prepared>, elapsed: Duration) {
-        self.times.record(size, gpu.is_some(), elapsed);
+    pub fn start_time(&self) -> Option<Instant> {
+        self.timed.then(Instant::now)
+    }
+
+    pub fn record(&mut self, size: Size, gpu: Option<Prepared>, start: Option<Instant>) {
+        if let Some(start) = start {
+            self.times.record(size, gpu.is_some(), start.elapsed());
+        }
         self.previous = gpu.map(|frame| frame.index);
     }
 }
@@ -357,6 +369,24 @@ impl Times {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_paints_track_damage_without_timing() {
+        let mut trial = Trial::scripted();
+        assert!(trial.start_time().is_none());
+        trial.record(
+            (80, 60),
+            Some(Prepared {
+                index: 1,
+                damage: None,
+            }),
+            None,
+        );
+        assert_eq!(trial.previous, Some(1));
+        trial.record((80, 60), None, None);
+        assert_eq!(trial.previous, None);
+        assert_eq!(trial.times.gpu, None);
+    }
 
     #[test]
     fn timings_exclude_warmup_and_never_mix_paths_or_sizes() {

@@ -11,6 +11,10 @@ An application on another distribution uses that host's permissions.
 Open one `RenderNode` per reusable image. Require a canonical render
 path, the matching DRM character device, amdgpu, a compatible compute
 ring and a qualified chip. Only gfx1103 is admitted for applications.
+`discover` tries the canonical local render paths in ascending minor
+order (128 through 191) and returns the first qualified device.
+`reopen` accepts only a render device number on DRM major 226 and
+performs the same path, identity and chip checks for each new image.
 Match `device()` against compositor feedback before allocating images.
 A primary device number is usable only when the caller has independently
 matched it to that same GPU. Require explicit linear XRGB8888 support.

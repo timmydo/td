@@ -564,7 +564,30 @@ fn open_node(path: &str) -> Result<RenderNode> {
 
 const FRAME_WAIT: Duration = Duration::from_millis(16);
 
+pub(crate) fn render_path(minor: u8) -> Option<[u8; 19]> {
+    if !(128..192).contains(&minor) {
+        return None;
+    }
+    let mut path = *b"/dev/dri/renderD000";
+    *path.last_chunk_mut::<3>()? = [b'1', b'0' + minor / 10 % 10, b'0' + minor % 10];
+    Some(path)
+}
+
 impl RenderNode {
+    /// Probe only canonical local DRM render nodes, independent of feedback.
+    pub fn discover() -> Option<Self> {
+        (128..192).find_map(Self::open_minor)
+    }
+
+    fn open_minor(minor: u8) -> Option<Self> {
+        Self::open(std::str::from_utf8(&render_path(minor)?).ok()?)
+    }
+
+    /// Open a fresh file for an image of the previously selected device.
+    pub fn reopen(device: u64) -> Option<Self> {
+        Self::open_minor(u8::try_from(device.checked_sub(226 << 8)?).ok()?)
+    }
+
     /// Use the caller's permissions. Only qualified chips may present.
     pub fn open(path: &str) -> Option<Self> {
         let node = open_node(path).ok()?;

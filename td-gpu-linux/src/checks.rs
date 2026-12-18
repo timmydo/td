@@ -3,6 +3,22 @@ use super::*;
 use std::cell::{Cell, RefCell};
 use td_gpu::COMPUTE_PREAMBLE;
 
+#[test]
+fn discovery_uses_only_canonical_render_paths() {
+    for minor in 0..=255 {
+        let path = sys::render_path(minor);
+        assert_eq!(path.is_some(), (128..192).contains(&minor));
+        if let Some(bytes) = path {
+            assert_eq!(
+                render::minor(std::str::from_utf8(&bytes).unwrap()),
+                Some(minor)
+            );
+        }
+    }
+    assert!(RenderNode::reopen(0).is_none());
+    assert!(RenderNode::reopen((227 << 8) | 128).is_none());
+}
+
 #[derive(PartialEq, Eq)]
 enum Fault {
     None,

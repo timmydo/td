@@ -2814,9 +2814,10 @@ impl App for Window {
         let size = (wanted.size.width, wanted.size.height);
         // Startup and the clipboard proof require a released SHM frame.
         if self.child.is_some() && !self.proof.enabled && self.trial.is_none() {
-            if let Some(path) = self.options.render_test.take() {
-                self.trial = Some(Trial::start(&mut self.client, path)?);
-            }
+            self.trial = Some(Trial::start(
+                &mut self.client,
+                self.options.render_test.take(),
+            )?);
         }
         if let Some(trial) = &mut self.trial {
             self.desktop_frame.refresh |= trial.poll(&mut self.client, size, self.cell)?;
@@ -2864,7 +2865,7 @@ impl App for Window {
             let (palette, font, outline) = (&self.palette, &self.font, &mut self.outline);
             let painted = &mut self.painted;
             let (width, height) = size;
-            let start = self.trial.as_ref().map(|_| std::time::Instant::now());
+            let start = self.trial.as_ref().and_then(Trial::start_time);
             let slot = match &mut self.trial {
                 Some(trial) => trial.prepare(
                     &mut self.client,
@@ -2926,8 +2927,8 @@ impl App for Window {
                     },
                 )?;
             if presented {
-                if let (Some(trial), Some(start)) = (&mut self.trial, start) {
-                    trial.record(size, slot.filter(|_| gpu), start.elapsed());
+                if let Some(trial) = &mut self.trial {
+                    trial.record(size, slot.filter(|_| gpu), start);
                 }
                 if took {
                     self.flash = Some(clock.saturating_add(BELL_FLASH_MS));
@@ -3463,6 +3464,22 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_launch_without_dmabuf_stays_on_shm() {
+        let (mut w, _peer) = fixture();
+        configure(&mut w, 640, 320, true);
+        w.draw().unwrap();
+        complete(&mut w);
+        assert!(w.trial.is_none());
+        ended_child(&mut w, 0);
+        w.output(b"child output").unwrap();
+        w.draw().unwrap();
+        assert!(w.trial.as_ref().unwrap().start_time().is_none());
+        assert!(!w.client.can_present());
+        assert!(!w.client.dmabuf_enabled());
+        assert!(!w.client.pixels().is_empty());
+    }
+
+    #[test]
     fn render_trial_preserves_shm_startup_and_handles_unavailable_devices() {
         let (mut w, _peer) = fixture();
         w.options.render_test = Some("/dev/dri/card0".into());
@@ -3471,7 +3488,7 @@ mod tests {
         assert!(w.trial.is_none());
         complete(&mut w);
         assert!(w.ready());
-        w.trial = Some(Trial::start(&mut w.client, w.options.render_test.take().unwrap()).unwrap());
+        w.trial = Some(Trial::start(&mut w.client, w.options.render_test.take()).unwrap());
         w.output(b"still here").unwrap();
         w.draw().unwrap();
         assert!(!w.client.pixels().is_empty());

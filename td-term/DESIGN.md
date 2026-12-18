@@ -48,7 +48,8 @@ its terminal authority learns that a terminal it launched is up by running
 All terminal code is dependency-free Rust built by td's pinned Rust
 toolchain. It has no external toolkit, graphics library, dynamic font system,
 terminal daemon, configuration language, plugin interface, or external crate.
-By default it paints XRGB8888 into the `wl_shm` buffers td-ui's client owns.
+It starts with XRGB8888 in td-ui's `wl_shm` buffers and keeps that
+fallback when client GPU rendering is unavailable.
 
 The implementation has four separable layers:
 
@@ -538,14 +539,15 @@ state when space becomes available.
 Every glyph and decoration is clipped to the surface before pixels are
 visited, and a surface smaller than the grid renders its visible corner.
 
-### Client rendering trial
+### Client rendering
 
-Both profiles accept `--render-test cpu` or `--render-test /dev/dri/renderD128`
-before the child command. Substitute the actual render node. The first
-measures the default software path. The second tries the
-[Linux driver](../td-gpu-linux/DESIGN.md) with the caller's permissions.
-Only start a trial after child creation. Startup and the clipboard proof
-use SHM throughout. No trial runs on an ordinary launch.
+Both profiles start with SHM and keep the clipboard proof on SHM.
+After child creation, a compositor advertising Linux DMA-BUF v4 enables
+one attempt to discover a qualified render device with the caller's
+permissions through the [Linux driver](../td-gpu-linux/DESIGN.md).
+Normal launches are silent. Before the child command, `--render-test cpu`
+forces software and `--render-test /dev/dri/renderD128` selects a
+specific node. Both explicit options enable timing diagnostics.
 
 Require Linux DMA-BUF v4 feedback for the opened render device and
 explicit linear XRGB8888. A host that advertises only a primary device
