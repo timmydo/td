@@ -102,11 +102,13 @@ Budget for up to 256 GiB of metadata and objects including reuse,
 SSH publication receipts report `object_bytes_received` over SSH
 and `object_bytes_reused` from the vault. These count object bodies
 only. Include metadata, inventory and transport overhead in the
-traffic budget. A new checkpoint pack transfers once in full. Set
-storage quotas and supervise the job including its children. Alert on
-nonzero exit and on stale or absent receipts. A source controlled by
-an attacker could supply consistent but unwanted state. Retain a
-separately protected archive outside automatic pruning.
+traffic budget. A [checkpoint](SIZING.md#backup-traffic) adds a
+manifest and a segment. A merged segment transfers in full even if
+the vault holds all earlier segments. Set storage quotas and supervise
+the job including its children. Alert on nonzero exit and on stale
+or absent receipts. A source controlled by an attacker could supply
+consistent but unwanted state. Retain a separately protected archive
+outside automatic pruning.
 
 The sender serializes exports on the private `REPO/.backup` directory.
 After interruption inspect leftovers only with senders stopped. Remove
