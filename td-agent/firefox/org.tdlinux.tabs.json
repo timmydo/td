@@ -1,0 +1,7 @@
+{
+  "name": "org.tdlinux.tabs",
+  "description": "td-agent Firefox tabs",
+  "path": "/bin/td-agent",
+  "type": "stdio",
+  "allowed_extensions": ["tabs@tdlinux.org"]
+}

@@ -94,10 +94,18 @@ onto e90e4ea50 preserved the patch (6a5a67bcf). It landed on main as
 
 ## CU-21 · Structured Firefox access
 
-- [ ] List tab identities, titles and URLs in two browser windows.
-- [ ] Read visible text on a known page without a screenshot.
-- [ ] Select by identity when two tabs have identical titles.
-- [ ] Navigate to a URL and verify the resulting page and active tab.
+- [x] **CU-21.1a** Exercise the [developer tab host](firefox/README.md)
+  and desktop tool with fixture replies. Distinguish identical titles
+  in two windows, page the list and drop canceled results. Check that
+  a killed host stops advertising the tool.
+- [ ] **CU-21.1b** Connect the extension to the installed, confined
+  Firefox without sharing the user's td-agent state directory.
+- [ ] **CU-21.1c** In Super+A list tab identities, titles and addresses
+  in two real Firefox windows. Verify private tabs are absent and
+  activity shows `firefox_tabs` without a screenshot.
+- [ ] **CU-21.2** Read visible text on a known page without a screenshot.
+- [ ] **CU-21.3** Select by identity when two tabs have identical titles.
+- [ ] **CU-21.4** Navigate to a URL and verify the resulting page and active tab.
 
 ## CU-22 · Hands-free voice acceptance
 

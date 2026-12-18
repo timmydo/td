@@ -1,0 +1,12 @@
+{
+  "manifest_version": 2,
+  "name": "td-agent Firefox tabs",
+  "version": "0.1",
+  "description": "Share normal web tab titles and addresses with local td-agent on request.",
+  "browser_specific_settings": {
+    "gecko": { "id": "tabs@tdlinux.org" }
+  },
+  "incognito": "not_allowed",
+  "permissions": ["tabs", "nativeMessaging"],
+  "background": { "scripts": ["tabs.js"] }
+}

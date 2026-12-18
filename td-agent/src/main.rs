@@ -229,6 +229,18 @@ fn main() -> ExitCode {
         Some((first, rest)) if first == "tasks" => {
             state().and_then(|s| td_agent::tasks::cli(&s, &program()?, rest))
         }
+        Some((first, rest)) if first == "firefox-tabs" => {
+            let admission = td_alloc::Alloc::UNLIMITED;
+            state().and_then(|s| td_agent::firefox_tabs(&admission, s.root(), rest))
+        }
+        Some((manifest, [id]))
+            if id == "tabs@tdlinux.org"
+                && std::path::Path::new(manifest).is_absolute()
+                && std::path::Path::new(manifest).ends_with("org.tdlinux.tabs.json") =>
+        {
+            let admission = td_alloc::Alloc::UNLIMITED;
+            state().and_then(|s| td_agent::firefox_host(&admission, s.root()))
+        }
         Some((first, [])) if first == "serve" => serve(),
         Some((first, rest)) if first == "desktop-worker" => td_agent::desktop_worker::serve(rest),
         Some((first, [flag])) if first == "serve" && flag == "--stop" => {

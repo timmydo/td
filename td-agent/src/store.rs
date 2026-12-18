@@ -195,7 +195,7 @@ pub struct StateDir {
 }
 
 // Store paths can contain native, non-UTF-8 bytes. The fragments form one basename.
-fn store_child(
+pub(crate) fn store_child(
     admission: &td_alloc::Alloc,
     parent: &Path,
     parts: &[&[u8]],

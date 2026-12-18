@@ -1365,7 +1365,28 @@ accounts, News feeds and terminal history in the selected app. Results
 are bounded excerpts. HTML search reads up to 8 KiB per part. News
 scans for up to 350 ms and Mail waits that long for account results.
 A busy or large cache may yield partial results. Server-only mail and evicted history may be
-absent. Firefox uses key gestures and pixels. There is no browser DOM.
+absent. Packaged Firefox uses key gestures and pixels. There is no
+browser DOM access.
+
+For [developer installations](firefox/README.md) sharing the user's
+account and state directory, Firefox can start td-agent as a native
+messaging host. One profile owns the private tab socket at a time.
+The desktop broker offers `firefox_tabs` only with a host present.
+A model request needs an active desktop turn. The local
+`td-agent firefox-tabs [offset]` check prints the same page without
+a model. Processes with the user's filesystem authority are trusted.
+The only request to the extension is a tab list offset. No question,
+screen, history or key goes to Firefox.
+
+Each call reads at most six normal HTTP(S) tabs, including background
+tabs across windows. Skip private and hidden tabs and URLs with
+credentials. Strip URL queries and fragments. Titles and paths can
+still be sensitive. Report the browser's own window and tab IDs,
+active state per window, title and address as untrusted context for
+the current task. Activity stores the tool name and status. Text the
+model includes in its answer can enter history. No browser ID is a
+desktop window number. This interface gives no new file grants to
+the separately confined Firefox account.
 
 Translate a model's browser KEY command to one permitted chord for
 the observed window. Use Ctrl+PageDown and Ctrl+PageUp on Firefox,

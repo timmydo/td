@@ -1820,17 +1820,107 @@ fn deleting_a_conversation_just_left_ends_its_retiring_process() {
     assert_eq!(supervisor.open_id(), Some(&other));
 }
 
+struct Child(std::process::Child);
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn firefox_native_host_and_local_tab_check_share_one_private_socket() {
+    use std::io::{Read, Write};
+    let home = td_fs::TempDir::new("ff").unwrap();
+    let socket = home.join("td-agent/firefox-tabs.sock");
+    let program = || {
+        let mut command = Command::new(PROGRAM);
+        command.env("XDG_STATE_HOME", home.path());
+        command
+    };
+    let check = || program().args(["firefox-tabs", "6"]).output().unwrap();
+    assert!(!check().status.success());
+    let start = || {
+        let (browser, host) = UnixStream::pair().unwrap();
+        browser.set_read_timeout(Some(TIMEOUT)).unwrap();
+        browser.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let child = Child(
+            program()
+                .arg(home.join("org.tdlinux.tabs.json"))
+                .arg("tabs@tdlinux.org")
+                .stdin(Stdio::from(OwnedFd::from(host.try_clone().unwrap())))
+                .stdout(Stdio::from(OwnedFd::from(host)))
+                .spawn()
+                .unwrap(),
+        );
+        (browser, child)
+    };
+    let published = |child: &mut Child| {
+        let deadline = Instant::now() + TIMEOUT;
+        // A killed host can leave a well-formed socket until the new bind.
+        while td_fs::check_private_socket(&socket).is_err() || UnixStream::connect(&socket).is_err()
+        {
+            assert!(Instant::now() < deadline && child.0.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let exited = |child: &mut Child| {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let (idle, mut first) = start();
+    published(&mut first);
+    drop(idle);
+    let (mut browser, mut child) = start();
+    assert!(exited(&mut first).success());
+    published(&mut child);
+    std::thread::scope(|scope| {
+        let cli = scope.spawn(check);
+        let mut header = [0; 4];
+        browser.read_exact(&mut header).unwrap();
+        let expected = br#"{"op":"tabs","offset":6}"#;
+        assert_eq!(u32::from_ne_bytes(header) as usize, expected.len());
+        let mut request = [0; 24];
+        browser.read_exact(&mut request).unwrap();
+        assert_eq!(&request, expected);
+        let reply = br#"{"rows":[{"window":1,"tab":5,"active":true,"title":"Example","url":"https://example.org/"}],"more":false}"#;
+        browser
+            .write_all(&(reply.len() as u32).to_ne_bytes())
+            .unwrap();
+        browser.write_all(reply).unwrap();
+        let result = cli.join().unwrap();
+        assert!(result.status.success());
+        assert!(String::from_utf8(result.stdout)
+            .unwrap()
+            .contains("Window 1 tab 5 active=true"));
+    });
+    // Firefox can kill the host without giving its socket guard a chance to run.
+    drop(child);
+    assert!(socket.exists());
+    assert!(!check().status.success());
+    let (mut silent, mut last) = start();
+    published(&mut last);
+    std::thread::scope(|scope| {
+        let cli = scope.spawn(check);
+        let mut header = [0; 4];
+        silent.read_exact(&mut header).unwrap();
+        silent.write_all(&[10, 0]).unwrap();
+        assert!(!cli.join().unwrap().status.success());
+    });
+    assert!(!exited(&mut last).success());
+    assert!(!socket.exists());
+}
+
 #[test]
 fn a_sandbox_tool_host_bootstraps_long_roots_before_serving_calls() {
     use std::io::Write;
     use td_agent::host::{Call, Down as ToolDown, Up as ToolUp};
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let home = td_fs::TempDir::new("sandbox-tool-host").unwrap();
     std::fs::write(home.join("note"), "sandbox home file").unwrap();
     let (mut ours, theirs) = UnixStream::pair().unwrap();

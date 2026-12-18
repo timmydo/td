@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Firefox tab filter test</title>
+<body>Running…
+<script>
+"use strict";
+const tab = {
+  id: 1, windowId: 3, active: true, incognito: false,
+  url: "https://example.test/docs?q=secret#secret", title: "Same"
+};
+const fixture = [
+  {...tab, incognito: true}, {...tab, hidden: true},
+  {...tab, url: "about:blank"}, {...tab, url: "file:///secret"},
+  {...tab, url: "https://user:secret@example.test/"},
+  tab, {...tab, id: 2, windowId: 5},
+  {...tab, id: 3, title: "example.test/docs?q=secret#secret", url: "https://example.test/docs"},
+  {...tab, id: 4, title: tab.url},
+  {...tab, id: 5, title: "example.test/#secret"},
+  {...tab, id: 6, title: "A\nB", url: "http://dev-.test/"}, {...tab, id: 7}
+];
+let receive, reply, calls = 0;
+function check(condition, reason) {
+  if (!condition) throw new Error(reason);
+}
+const browser = {
+  runtime: {connectNative(name) {
+    check(name === "org.tdlinux.tabs", "Wrong host");
+    return {onMessage: {addListener(f) { receive = f; }}, postMessage(r) { reply = r; }};
+  }},
+  tabs: {async query(filter) {
+    check(filter.windowType === "normal", "Wrong window filter");
+    calls++;
+    return fixture;
+  }}
+};
+</script>
+<script src="tabs.js"></script>
+<script>
+async function run() {
+  check(calls === 0, "Queried on load");
+  await receive({op: "tabs", offset: 0});
+  check(!JSON.stringify(reply).includes("secret"), "Leaked private address data");
+  check(reply.rows.length === 6 && reply.more, "Bad page");
+  const [first, second] = reply.rows;
+  check(first.tab === 1 && first.window === 3 && second.tab === 2 &&
+    second.window === 5 && first.title === "Same" && second.title === "Same", "Bad IDs or labels");
+  check(first.url === "https://example.test/docs" && reply.rows[5].title === "A B", "Bad metadata");
+  check(reply.rows[5].url === "http://dev-.test/", "Lost browser-only address");
+  await receive({op: "tabs", offset: 6});
+  check(reply.rows.length === 1 && reply.rows[0].tab === 7 && !reply.more, "Bad offset");
+  await receive({op: "tabs", offset: -1});
+  await receive({op: "navigate", offset: 0});
+  check(calls === 2, "Accepted invalid request");
+}
+run().then(() => document.body.textContent = "Passed",
+           error => document.body.textContent = "Failed " + error);
+</script>
