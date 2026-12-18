@@ -599,7 +599,7 @@ impl RenderNode {
         (226 << 8) | u64::from(self.minor)
     }
 
-    /// Draw and retire a complete grid before exporting the image.
+    /// Draw and retire a complete grid or text frame before exporting the image.
     /// Fall back to software on any failure.
     pub fn render(self, layout: Layout, grid: &[u8]) -> Option<Surface> {
         let client = Client::create(self.file, self.chip, layout, FRAME_WAIT).ok()?;

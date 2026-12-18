@@ -202,6 +202,18 @@ same number of rows. Keep the mask and color table addresses fixed.
 Leave the margins and other rows untouched. The caller must know
 that those pixels already match this grid.
 
+### Mixed text and graphics
+
+`Layout::text` uses the same three guarded allocations. A 16 KiB
+prefix holds sixteen 256-entry XRGB coverage ramps. Tight little-endian
+words follow, one per pixel. Bit 31 selects literal RGB. Otherwise the
+low twelve bits index the prefix, with coverage in the low byte. The
+fixed transfer shader loads both operands, selects the low 24 bits of
+one and stores a single XRGB pixel. No input word addresses memory
+outside the prefix. The pixel offset includes its length and the
+combined input fits the 32 MiB limit. The output has its own padded
+pitch. Encode only whole frames, with exact input length.
+
 ### Render-node diagnostic
 
 From the native graphical session, run the compositor's sibling

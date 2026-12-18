@@ -63,7 +63,8 @@ const fn load(dst: u32, offset: u32, base: u32) -> [u32; 2] {
 }
 
 macro_rules! blit {
-    ($($body:expr),+) => {&{
+    ($($body:expr),+) => {blit!(@offset [] $($body),+)};
+    (@offset [$($prefix:expr),*] $($body:expr),+) => {&{
         let [x, x_args] = shift_add(7,5,vgpr(0));
         let [offset, src] = shift_add(vgpr(0),2,8);
         let [_, dst] = shift_add(vgpr(0),2,9);
@@ -71,7 +72,7 @@ macro_rules! blit {
         let [write, output] = store(0,4,0);
         [
             mul(9,8,4),mul(8,8,5),x,x_args,cmpx_gt(6,0),
-            offset|1,src,offset,dst,read,input,
+            offset|1,src,offset,dst,$($prefix,)*read,input,
             $($body),+,
             write,output,WAIT_STORES,END,
         ]
@@ -80,6 +81,24 @@ macro_rules! blit {
 
 pub(super) const COPY: &[u32] = blit!(WAIT_LOADS, 0x3608_02ff, 0x00ff_ffff);
 pub(super) const SNAPSHOT: &[u32] = blit!(WAIT_LOADS, mov(4, vgpr(1)));
+
+// The first 4096 words are 16 coverage ramps. A set high bit selects
+// literal RGB. Both reads stay inside the allocation for any input word.
+pub(super) const TEXT: &[u32] = &{
+    let [shift, args] = shift_add(vgpr(2), 2, 128);
+    let [read, ramp] = load(4, 2, 2);
+    *blit!(@offset [0x4a02_02ff, 16384]
+        WAIT_LOADS,
+        0x3604_02ff, 4095, // v2 = input & 4095
+        shift | 2, args,
+        read, ramp, WAIT_LOADS,
+        0x3206_029f, // v3 = input >> 31
+        0x1602_0303, // v1 = low24(input) * v3
+        0x4c06_0681, // v3 = 1 - v3
+        0x1608_0903, // v4 = low24(ramp) * v3
+        0x4a08_0901  // v4 += v1
+    )
+};
 
 const fn extract_args(input: u32, shift: u32) -> u32 {
     vgpr(input) | ((128 + shift) << 9) | (136 << 18)

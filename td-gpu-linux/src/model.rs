@@ -738,6 +738,55 @@ mod client {
     };
 
     #[test]
+    fn text_resolves_all_ramps_and_preserves_literals_and_padding() {
+        assert!(Layout::text(0, 1).is_err());
+        assert!(Layout::text(8192, 1024).is_err());
+        let layout = Layout::text(257, 32).unwrap();
+        let word = |va, access| client_word(layout, va, access);
+        let input = word(Layout::INPUT, READ);
+        let out = word(layout.output().base, WRITE);
+        let mut data = vec![0; 16384 + 257 * 32 * 4];
+        for (i, chunk) in data.chunks_exact_mut(4).enumerate() {
+            let value = if i < 4096 {
+                0xff000000 | (i as u32 * 317)
+            } else if i % 2 == 0 {
+                0x7fff0000 | ((i - 4096) / 2) as u32
+            } else {
+                0xff000000 | (i as u32 * 287)
+            };
+            chunk.copy_from_slice(&value.to_le_bytes());
+        }
+        for chip in [Chip::Gfx1103, Chip::Gfx1151] {
+            let mut words = [0; WORDS];
+            assert!(layout.encode(chip, &data[4..], &mut words).is_err());
+            assert!(layout.encode_rows(chip, &data, 0..1, &mut words).is_err());
+            let frame = layout.encode(chip, &data, &mut words).unwrap();
+            let mut all = vec![CANARY; out + layout.output().bytes as usize / 4 + 1024];
+            all[..frame.upload.len()].copy_from_slice(frame.upload);
+            for (dst, src) in all[input..input + data.len() / 4]
+                .iter_mut()
+                .zip(sys::input_words(&data))
+            {
+                *dst = src;
+            }
+            let mut expected = storage::snapshot(&all);
+            for i in 0..257 * 32 {
+                let v = all[input + 4096 + i];
+                let rgb = if v >> 31 == 1 {
+                    v
+                } else {
+                    all[input + (v as usize & 4095)]
+                };
+                expected[out + i / 257 * 320 + i % 257] = rgb & 0xffffff;
+            }
+            let ib = word(frame.ib, FETCH);
+            let packets = storage::snapshot(&all[ib..ib + frame.ib_bytes as usize / 4]);
+            assert_eq!(execute_mapped(&mut all, &packets, word), 257 * 32);
+            assert!(all == expected);
+        }
+    }
+
+    #[test]
     fn layout_bounds_include_row_padding_and_the_whole_input() {
         let maximum = Layout::new(8192, 1024, (8, 16)).unwrap();
         assert_eq!(maximum.output().bytes, 32 * 1024 * 1024);

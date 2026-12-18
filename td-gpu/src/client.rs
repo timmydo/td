@@ -13,7 +13,7 @@ pub const WORDS: usize = CODE + 3 * SLOT;
 pub struct Layout {
     input_bytes: u64,
     output: Target,
-    cell: (u8, u8),
+    cell: Option<(u8, u8)>,
 }
 
 impl Layout {
@@ -23,10 +23,24 @@ impl Layout {
     pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
 
     pub fn new(width: u16, height: u16, cell: (u8, u8)) -> Result<Self, Error> {
-        if width > 8192 || height > 8192 {
+        let (_, _, grid) = dimensions(width, height, cell)?;
+        Self::layout(width, height, Some(cell), grid)
+    }
+
+    /// Sixteen 256-entry XRGB ramps followed by tight coverage or literal words.
+    pub fn text(width: u16, height: u16) -> Result<Self, Error> {
+        Self::layout(
+            width,
+            height,
+            None,
+            16384 + 4 * u64::from(width) * u64::from(height),
+        )
+    }
+
+    fn layout(width: u16, height: u16, cell: Option<(u8, u8)>, grid: u64) -> Result<Self, Error> {
+        if width == 0 || height == 0 || width > 8192 || height > 8192 {
             return Err(Error::Geometry);
         }
-        let (_, _, grid) = dimensions(width, height, cell)?;
         let pitch = (u32::from(width) * 4).next_multiple_of(256);
         let bytes = (u64::from(pitch) * u64::from(height)).next_multiple_of(Self::PAGE);
         let input_bytes = grid.next_multiple_of(Self::PAGE);
@@ -68,7 +82,7 @@ impl Layout {
             Self::EXECUTABLE,
             Self::INPUT,
             Grid {
-                cell: self.cell,
+                cell: self.cell.ok_or(Error::Geometry)?,
                 bytes: grid,
                 pixels: Some(pixels),
             },
@@ -83,15 +97,50 @@ impl Layout {
         grid: &[u8],
         storage: &'a mut [u32; WORDS],
     ) -> Result<Submission<'a>, Error> {
+        let Some(cell) = self.cell else {
+            return self.encode_text(chip, grid, storage);
+        };
         glyph_frame(
             chip,
             Self::EXECUTABLE,
             Self::INPUT,
-            self.cell,
+            cell,
             grid,
             self.output,
             storage,
         )
+    }
+
+    fn encode_text<'a>(
+        self,
+        chip: Chip,
+        data: &[u8],
+        storage: &'a mut [u32; WORDS],
+    ) -> Result<Submission<'a>, Error> {
+        let pitch = u32::from(self.output.width) * 4;
+        if data.len() as u64 != 16384 + u64::from(pitch) * u64::from(self.output.height) {
+            return Err(Error::Length);
+        }
+        let input = Target {
+            base: Self::INPUT,
+            bytes: self.input_bytes,
+            pitch,
+            ..self.output
+        };
+        let job = chip.transfer(Self::EXECUTABLE, input, self.output, crate::wave32::TEXT)?;
+        let (code, commands) = storage.split_at_mut_checked(CODE).ok_or(Error::Length)?;
+        code.fill(0xbf9f_0000);
+        code.get_mut(..job.program.len())
+            .ok_or(Error::Length)?
+            .copy_from_slice(job.program);
+        let words = batch::encode(&[Step::Copy(job)], commands)
+            .map_err(|_| Error::Length)?
+            .len();
+        Ok(Submission {
+            upload: storage.get(..CODE + words).ok_or(Error::Length)?,
+            ib: Self::EXECUTABLE + CODE as u64 * 4,
+            ib_bytes: (words * 4) as u32,
+        })
     }
 }
 

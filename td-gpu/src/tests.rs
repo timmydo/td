@@ -208,6 +208,35 @@ fn last_byte_must_fit_the_vector_offset() {
 }
 
 #[test]
+fn mixed_text_matches_wave32_assembly() {
+    // LLVM 23 AMDGPU assembler for gfx1103 and gfx1151.
+    let text: &[u32] = &[
+        0x96090408, // s_mul_i32 s9, s8, s4
+        0x96080508, // s_mul_i32 s8, s8, s5
+        0xd6460000, 0x04010a07, // v_lshl_add_u32 v0, s7, 5, v0
+        0x7d980006, // v_cmpx_gt_u32_e32 s6, v0
+        0xd6460001, 0x00210500, // v_lshl_add_u32 v1, v0, 2, s8
+        0xd6460000, 0x00250500, // v_lshl_add_u32 v0, v0, 2, s9
+        0x4a0202ff, 0x00004000, // v_add_nc_u32_e32 v1, 16384, v1
+        0xdc520000, 0x01020001, // global_load_b32 v1, v1, s[2:3]
+        0xbf8903f7, // s_waitcnt vmcnt(0)
+        0x360402ff, 0x00000fff, // v_and_b32_e32 v2, 4095, v1
+        0xd6460002, 0x02010502, // v_lshl_add_u32 v2, v2, 2, 0
+        0xdc520000, 0x04020002, // global_load_b32 v4, v2, s[2:3]
+        0xbf8903f7, // s_waitcnt vmcnt(0)
+        0x3206029f, // v_lshrrev_b32_e32 v3, 31, v1
+        0x16020303, // v_mul_u32_u24_e32 v1, v3, v1
+        0x4c060681, // v_sub_nc_u32_e32 v3, 1, v3
+        0x16080903, // v_mul_u32_u24_e32 v4, v3, v4
+        0x4a080901, // v_add_nc_u32_e32 v4, v1, v4
+        0xdc6a0000, 0x00000400, // global_store_b32 v0, v4, s[0:1]
+        0xbc7c0000, // s_waitcnt_vscnt null, 0
+        0xbfb00000, // s_endpgm
+    ];
+    assert_eq!(crate::wave32::TEXT, text);
+}
+
+#[test]
 fn transfers_match_wave32_assembly_and_separate_pitches() {
     // LLVM 23 assembler on gfx1103 and gfx1151.
     let copy: &[u32] = &[

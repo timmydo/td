@@ -19,7 +19,11 @@ Match `device()` against compositor feedback before allocating images.
 A primary device number is usable only when the caller has independently
 matched it to that same GPU. Require explicit linear XRGB8888 support.
 
-`RenderNode::render` takes a checked layout and a complete glyph grid.
+`RenderNode::render` takes a checked layout and a complete glyph grid
+or a [mixed text frame](../td-gpu/DESIGN.md#mixed-text-and-graphics).
+The latter always uses whole redraws and resolves coverage in a single
+dispatch. The client retains the original pixels until submission so
+it can resolve the same colors on the CPU if needed.
 It consumes the private file, creates one normal-priority context and
 three GTT objects, and zeros the entire output. Encode commands locally.
 Never take code, addresses, handles, descriptors or command lengths from
