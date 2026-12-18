@@ -21,6 +21,7 @@ pub(super) enum Request {
     Version = 0xc040_6400,
     Close = 0x4008_6409,
     Export = 0xc00c_642d,
+    Import = 0xc00c_642e,
     Create = 0xc020_6440,
     Offset = 0xc008_6441,
     Context = 0xc010_6442,
@@ -217,22 +218,11 @@ impl Buffer {
         {
             return Err(Error::Mapping);
         }
-        let op = if flags == 0 {
-            pair(2, 0)
-        } else {
-            pair(1, flags)
-        };
-        ioctl(
-            card,
-            Request::Va,
-            [u64::from(self.handle), op, address, offset, length, 0, 0, 0],
-        )?;
-        Ok(())
+        bind_handle(card, self.handle, address, offset, length, flags)
     }
 
     fn close(self, card: BorrowedFd<'_>) -> Result<()> {
-        ioctl(card, Request::Close, [u64::from(self.handle)])?;
-        Ok(())
+        close_handle(card, self.handle)
     }
 
     fn upload(&self, card: BorrowedFd<'_>, mut words: impl Iterator<Item = u32>) -> Result<()> {
@@ -291,6 +281,32 @@ impl Buffer {
         }
         result
     }
+}
+
+fn bind_handle(
+    card: BorrowedFd<'_>,
+    handle: u32,
+    address: u64,
+    offset: u64,
+    length: u64,
+    flags: u32,
+) -> Result<()> {
+    let op = if flags == 0 {
+        pair(2, 0)
+    } else {
+        pair(1, flags)
+    };
+    ioctl(
+        card,
+        Request::Va,
+        [u64::from(handle), op, address, offset, length, 0, 0, 0],
+    )?;
+    Ok(())
+}
+
+fn close_handle(card: BorrowedFd<'_>, handle: u32) -> Result<()> {
+    ioctl(card, Request::Close, [u64::from(handle)])?;
+    Ok(())
 }
 
 enum Transfer<'a> {
@@ -361,6 +377,21 @@ impl<F: AsFd> Queue<F> {
             1 => Ok(false),
             _ => Err(Error::Fence),
         }
+    }
+
+    fn submit_image(
+        &self,
+        handles: [u32; 3],
+        ib: [u64; 4],
+        budget: Duration,
+    ) -> Result<(u64, Duration)> {
+        let entries = handles.map(u64::from);
+        super::timed(
+            budget,
+            || self.state(),
+            || self.dispatch(&entries, ib),
+            |seq| self.done(seq),
+        )
     }
 
     fn release(self) -> Result<()> {
@@ -449,15 +480,15 @@ impl Device for Compute<'_> {
     }
 }
 
-// The only handle exported is the completed, dedicated image.
-#[allow(unsafe_code)]
-fn export_image(card: BorrowedFd<'_>, output: &Buffer) -> Result<File> {
-    let mut words = [output.handle, 0x80000, u32::MAX]; // DRM_CLOEXEC
+fn prime(card: BorrowedFd<'_>, op: Request, mut words: [u32; 3]) -> Result<[u32; 3]> {
+    if !matches!(op, Request::Export | Request::Import) {
+        return Err(Error::Encoding);
+    }
     let rc = syscall(
         SYS_IOCTL,
         [
             card.as_raw_fd() as usize,
-            Request::Export as usize,
+            op as usize,
             words.as_mut_ptr() as usize,
             0,
             0,
@@ -465,9 +496,15 @@ fn export_image(card: BorrowedFd<'_>, output: &Buffer) -> Result<File> {
         ],
     );
     if rc != 0 {
-        return Err(Error::System(Request::Export, (rc as i32).saturating_neg()));
+        return Err(Error::System(op, (rc as i32).saturating_neg()));
     }
-    let [_, _, raw] = words;
+    Ok(words)
+}
+
+// The only handle exported is the completed, dedicated image.
+#[allow(unsafe_code)]
+fn export_image(card: BorrowedFd<'_>, output: &Buffer) -> Result<File> {
+    let [_, _, raw] = prime(card, Request::Export, [output.handle, 0x80000, u32::MAX])?; // DRM_CLOEXEC
     let fd = i32::try_from(raw).map_err(|_| Error::Mapping)?;
     // SAFETY: PRIME_HANDLE_TO_FD installed a fresh fd in this process.
     // This is its only adoption, including when the size check fails.
@@ -564,6 +601,7 @@ pub(super) fn client_image(
     grid: &mut render::Grid,
     samples: &mut [Duration; super::SAMPLES],
     redraws: &mut [Duration; super::SAMPLES],
+    copies: &mut [Duration; super::SAMPLES],
 ) -> Result<(Chip, File)> {
     let RenderNode { file, chip, .. } = open_node(path)?;
     let client = Client::create(file, chip, render::layout()?, Duration::from_secs(1))?;
@@ -578,14 +616,107 @@ pub(super) fn client_image(
     // No Wayland peer holds the export. Exercise reuse with the same
     // live PRIME descriptor and leave the original image in place.
     let mut surface = client.export()?;
-    for inverted in [true, false] {
-        render::invert(grid);
-        surface = surface.try_redraw(grid)?;
-        surface.client.verify(grid, inverted)?;
-    }
+    let reader = Reader::create(open_node(path)?, &surface)?;
+    reader.copy()?;
+    reader.verify(false)?;
+    render::invert(grid);
+    surface = surface.try_redraw(grid)?;
+    surface.client.verify(grid, true)?;
+    reader.copy()?;
+    reader.verify(true)?;
+    render::invert(grid);
+    surface = surface.try_redraw(grid)?;
+    surface.client.verify(grid, false)?;
     let Surface { client, image } = surface;
     client.release()?;
+    // The consumer must see the restored pixels even after producer teardown.
+    render::measure(copies, || reader.copy(), || reader.verify(false))?;
+    reader.release()?;
     Ok((chip, image))
+}
+
+// A fresh file imports one private export once. The imported handle has
+// no CPU mapping offset and can never be a Buffer::transfer destination.
+struct Reader {
+    queue: Queue<File>,
+    plan: render::ImportPlan,
+    code: Buffer,
+    source: u32,
+    output: Buffer,
+}
+
+impl Reader {
+    fn create(node: RenderNode, surface: &Surface) -> Result<Self> {
+        let producer = surface
+            .client
+            .queue
+            .card
+            .metadata()
+            .map_err(|_| Error::Unsupported)?;
+        if node.chip != surface.client.chip || node.device() != producer.rdev() {
+            return Err(Error::Unsupported);
+        }
+        let plan = render::ImportPlan::new(node.chip)?;
+        let shape = |t: td_gpu::Target| (t.width, t.height, t.pitch, t.bytes);
+        if shape(surface.layout().output()) != shape(plan.source) {
+            return Err(Error::Mapping);
+        }
+        let queue = Queue::create(node.file)?;
+        let card = queue.card.as_fd();
+        let [source, _, _] = prime(
+            card,
+            Request::Import,
+            [0, 0, surface.image.as_raw_fd() as u32],
+        )?;
+        bind_handle(card, source, plan.source.base, 0, plan.source.bytes, 2)?;
+        let code = Buffer::create(card, PAGE as usize)?;
+        code.bind(card, Layout::EXECUTABLE, 0, PAGE, 2 | 8)?;
+        code.upload(card, plan.code.iter().copied())?;
+        let target = plan.destination;
+        let output = Buffer::create(card, target.bytes as usize)?;
+        output.bind(card, target.base, 0, target.bytes, 2 | 4)?;
+        output.upload(card, std::iter::repeat(super::CANARY))?;
+        Ok(Self {
+            queue,
+            plan,
+            code,
+            source,
+            output,
+        })
+    }
+
+    fn copy(&self) -> Result<(u64, Duration)> {
+        self.queue.submit_image(
+            [self.code.handle, self.source, self.output.handle],
+            descriptor(render::ImportPlan::IB, SLOT as u32),
+            Duration::from_secs(1),
+        )
+    }
+
+    fn verify(&self, inverted: bool) -> Result<()> {
+        let card = self.queue.card.as_fd();
+        self.code.verify(card, self.plan.code.iter().copied())?;
+        self.output.verify(
+            card,
+            (0..self.output.bytes / 4).map(|i| self.plan.expected(i, inverted)),
+        )?;
+        self.queue.state()
+    }
+
+    fn release(self) -> Result<()> {
+        let card = self.queue.card.as_fd();
+        let input = self.plan.source;
+        bind_handle(card, self.source, input.base, 0, input.bytes, 0)?;
+        close_handle(card, self.source)?;
+        for (buffer, base) in [
+            (self.code, Layout::EXECUTABLE),
+            (self.output, self.plan.destination.base),
+        ] {
+            buffer.bind(card, base, 0, buffer.bytes as u64, 0)?;
+            buffer.close(card)?;
+        }
+        self.queue.release()
+    }
 }
 
 struct Client {
@@ -655,12 +786,10 @@ impl Client {
     }
 
     fn submit(&self, ib: [u64; 4]) -> Result<(u64, Duration)> {
-        let entries = [self.code.handle, self.input.handle, self.output.handle].map(u64::from);
-        super::timed(
+        self.queue.submit_image(
+            [self.code.handle, self.input.handle, self.output.handle],
+            ib,
             self.budget,
-            || self.queue.state(),
-            || self.queue.dispatch(&entries, ib),
-            |seq| self.queue.done(seq),
         )
     }
 

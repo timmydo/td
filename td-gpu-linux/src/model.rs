@@ -838,7 +838,47 @@ mod client {
                 let packets = storage::snapshot(&all[ib..=last]);
                 assert_eq!(execute_mapped(&mut all, &packets, word), 1919 * 1079);
                 assert_eq!(all.iter().zip(expected).position(|(a, b)| *a != b), None);
+                imported_pixels(chip, &all[output..end], inverted);
             }
+        }
+    }
+
+    fn imported_pixels(chip: Chip, image: &[u32], inverted: bool) {
+        let plan = render::ImportPlan::new(chip).unwrap();
+        let src = plan.source;
+        let dst = plan.destination;
+        assert_eq!(src.base, BASE + 2 * PAGE);
+        assert_eq!(src.bytes, image.len() as u64 * 4);
+        assert_eq!(dst.base, src.base + src.bytes + PAGE);
+        assert_eq!(dst.bytes, src.bytes);
+        let word = |va: u64, access| {
+            assert!(va.is_multiple_of(4));
+            for (base, size, allowed) in [
+                (BASE, PAGE, READ | FETCH),
+                (src.base, src.bytes, READ),
+                (dst.base, dst.bytes, WRITE),
+            ] {
+                if (base..base + size).contains(&va) {
+                    assert_eq!(access & allowed, access);
+                    return ((va - BASE) / 4) as usize;
+                }
+            }
+            panic!("unmapped import address {va:#x}");
+        };
+        let source = word(src.base, READ);
+        let destination = word(dst.base, WRITE);
+        let mut all = vec![CANARY; destination + image.len()];
+        all[..plan.code.len()].copy_from_slice(&plan.code);
+        all[source..source + image.len()].copy_from_slice(image);
+        let ib = word(render::ImportPlan::IB, FETCH);
+        let packets = &plan.code[ib..ib + SLOT as usize / 4];
+        assert_eq!(execute_mapped(&mut all, packets, word), 1919 * 1079);
+        assert_eq!(&all[..plan.code.len()], &plan.code);
+        assert_eq!(&all[source..source + image.len()], image);
+        for (i, pixel) in all[destination..].iter().enumerate() {
+            let padding = i % 1920 == 1919 || i >= 1920 * 1079;
+            assert_eq!(*pixel, if padding { CANARY } else { image[i] });
+            assert_eq!(*pixel, plan.expected(i, inverted));
         }
     }
 

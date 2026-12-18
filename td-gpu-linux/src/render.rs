@@ -1,7 +1,7 @@
 //! Independent render-node proof with the client's command encoder.
 use super::{desktop, latency, sys, Error, Pass, Result, SAMPLES};
 use std::time::Duration;
-use td_gpu::{client::Layout, GlyphGrid};
+use td_gpu::{client::Layout, scene::Step, Blit, Chip, GlyphGrid, Target};
 
 const GRID_BYTES: usize = GlyphGrid::MASK_BYTES as usize + 4 * (256 + 191 * 51);
 pub(super) type Grid = [u8; GRID_BYTES];
@@ -54,6 +54,61 @@ pub(super) fn expected(i: usize, inverted: bool) -> u32 {
     }
 }
 
+/// A second GPU address space sees the completed pixels, never the grid.
+pub(super) struct ImportPlan {
+    pub source: Target,
+    pub destination: Target,
+    pub code: super::Page,
+}
+
+impl ImportPlan {
+    pub const IB: u64 = Layout::EXECUTABLE + super::SLOT;
+
+    pub fn new(chip: Chip) -> Result<Self> {
+        let source = Target {
+            base: Layout::INPUT,
+            ..layout()?.output()
+        };
+        let destination = Target {
+            base: source.base + source.bytes + Layout::PAGE,
+            ..source
+        };
+        let job = chip
+            .blit(Layout::EXECUTABLE, source, destination, Blit::Copy)
+            .map_err(|_| Error::Encoding)?;
+        let mut code = [0; 1024];
+        let (program, commands) = code
+            .split_at_mut_checked(super::SLOT as usize / 4)
+            .ok_or(Error::Encoding)?;
+        program.fill(0xbf9f_0000);
+        program
+            .get_mut(..job.program.len())
+            .ok_or(Error::Encoding)?
+            .copy_from_slice(job.program);
+        let ib =
+            td_gpu::batch::encode(&[Step::Copy(job)], commands).map_err(|_| Error::Encoding)?;
+        if std::mem::size_of_val(ib) != super::SLOT as usize {
+            return Err(Error::Encoding);
+        }
+        Ok(Self {
+            source,
+            destination,
+            code,
+        })
+    }
+
+    pub fn expected(&self, index: usize, inverted: bool) -> u32 {
+        let stride = self.destination.pitch as usize / 4;
+        if index % stride >= usize::from(self.destination.width)
+            || index / stride >= usize::from(self.destination.height)
+        {
+            super::CANARY
+        } else {
+            expected(index, inverted)
+        }
+    }
+}
+
 pub(super) fn measure(
     samples: &mut [Duration; SAMPLES],
     mut submit: impl FnMut() -> Result<(u64, Duration)>,
@@ -89,7 +144,9 @@ pub(super) fn run(path: &str) -> Result<()> {
     prepare(&mut grid);
     let mut samples = [Duration::ZERO; SAMPLES];
     let mut redraws = [Duration::ZERO; SAMPLES];
-    let (chip, image) = sys::client_image(path, &mut grid, &mut samples, &mut redraws)?;
+    let mut copies = [Duration::ZERO; SAMPLES];
+    let (chip, image) =
+        sys::client_image(path, &mut grid, &mut samples, &mut redraws, &mut copies)?;
     // The exported buffer must outlive the originating DRM file.
     let bytes = image.metadata().map_err(|_| Error::Mapping)?.len();
     if bytes != layout()?.output().bytes {
@@ -97,6 +154,7 @@ pub(super) fn run(path: &str) -> Result<()> {
     }
     let stats = latency(&mut samples)?;
     let redraw = latency(&mut redraws)?;
-    eprintln!("TD-GPU-CLIENT {chip:?} {path} 1919x1079 XRGB8888 pitch=7680 bytes={bytes} pixels=ok export=ok reuse=ok samples={SAMPLES} submit_to_fence={stats:?} encode_to_fence={redraw:?}");
+    let copy = latency(&mut copies)?;
+    eprintln!("TD-GPU-CLIENT {chip:?} {path} 1919x1079 XRGB8888 pitch=7680 bytes={bytes} pixels=ok export=ok reuse=ok import=ok samples={SAMPLES} submit_to_fence={stats:?} encode_to_fence={redraw:?} copy_to_fence={copy:?}");
     Ok(())
 }

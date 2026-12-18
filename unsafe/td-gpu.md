@@ -29,8 +29,8 @@ application buffers, arbitrary GPU programs or variable operand sizes
 enter this interface.
 
 The shared ioctl helper exchanges stack arrays of u64 words, checking
-the encoded request size against the array. The separate PRIME call
-uses exactly three u32s. Linux consumes all nested user pointers
+the encoded request size against the array. The PRIME helper admits
+only export and import with exactly three u32s. Linux consumes all nested user pointers
 during the call. The driver retains the GEM object for GPU execution.
 An interrupted query retries once with the original operands. Mutations
 fail closed on interruption because replay could duplicate a submission
@@ -41,12 +41,13 @@ or act on a handle that has already been freed.
 | VERSION | 0xc0406400 | 64 bytes with a live writable 16-byte name and no date or description |
 | GEM_CLOSE | 0x40086409 | 8 bytes naming one owned object |
 | PRIME_HANDLE_TO_FD | 0xc00c642d | 12 bytes for the render client's output handle, DRM_CLOEXEC and returned fd |
-| GEM_CREATE | 0xc0206440 | 32 bytes for 3229 CPU-accessible GTT pages on the card, or one executable page and two separate allocations of up to 8192 pages each on the render node (74 and 2024 in the diagnostic) |
+| PRIME_FD_TO_HANDLE | 0xc00c642e | 12 bytes for the returned handle, zero flags and the diagnostic's live image fd on a second render file |
+| GEM_CREATE | 0xc0206440 | 32 bytes for 3229 CPU-accessible GTT pages on the card. The render producer creates one executable page and two allocations of up to 8192 pages each (74 and 2024 in the diagnostic). The diagnostic reader creates one executable page and a 2024-page destination. |
 | GEM_MMAP | 0xc0086441 | 8 bytes exchanging an owned handle for a mapping offset |
 | CTX | 0xc0106442 | 16 bytes for normal allocation, QUERY_STATE2 and free |
 | CS | 0xc0186444 | 24 bytes pointing to two live chunk pointers, their headers, one BO list with one or three entries and one descriptor for a 256-, 512- or 768-byte compute IB |
 | INFO | 0x40206445 | 32 bytes pointing to a writable 40-byte HW_IP_INFO result for compute instance zero |
-| GEM_VA | 0x40406448 | 64 bytes for one of six fixed card ranges or three client ranges, MAP or UNMAP only |
+| GEM_VA | 0x40406448 | 64 bytes for one of six fixed card ranges or three ranges per render file, MAP or UNMAP only |
 | WAIT_CS | 0xc0206449 | 32 bytes polling the returned fence on that context and ring zero |
 
 ## mmap (9) and munmap (11)
@@ -97,6 +98,23 @@ the diagnostic maps output for verification, including two redraws
 while the export is still private. Application redraws never map
 the exported image and must wait for compositor release. See
 [td-gpu-linux](../td-gpu-linux/DESIGN.md) for the caller contract.
+
+## Diagnostic import
+
+Only the render-node diagnostic passes its own completed export to
+PRIME_FD_TO_HANDLE. Check the second file's device number and chip
+against the producer and require the fixed surface layout. Use one
+import on a fresh file so a returned GEM handle has one owner even
+when PRIME would reuse an existing handle. Keep the image descriptor
+open. The consumer has no CPU mapping offset for the import. Bind
+its full size read-only in the GPU address space. A private RX page
+holds the program and IB and a private RW object holds the result.
+One unmapped page separates each pair. The imported pixels can never
+be commands. Include all three handles in the submission. Retire
+each reader before the next producer write and each writer before
+the next read. An error ends the diagnostic, leaving any uncertain
+work to file teardown. Only after successful retirement may the
+reader unbind and close its handles explicitly.
 
 The host tests pin the syscall and request roster, allowance sites,
 access flags and instruction count, and exercise refusal to read or

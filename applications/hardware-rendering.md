@@ -1098,8 +1098,10 @@ overwrite a frame on glass.
   Use the `td-gpu-selftest` binary beside the resolved `td-ctl`
   executable and pass `--client` and the actual assigned render node
   path. This test supports only render minors 128 through 191.
-  Require `TD-GPU-CLIENT` with `pixels=ok export=ok reuse=ok` and the
-  final `TD-GPU-SELFTEST PASS`. This does not queue the compositor
+  Require `TD-GPU-CLIENT` with `pixels=ok export=ok reuse=ok import=ok`
+  and the final `TD-GPU-SELFTEST PASS`. The import tests a second render
+  file on the same device with a private producer. The live compositor
+  retains its bounded copy helper. This does not queue the compositor
   test or consume its once-per-session allowance.
 
 ## Firefox

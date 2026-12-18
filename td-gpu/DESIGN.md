@@ -220,15 +220,25 @@ Each wait uses the offscreen test's one-second budget and reset checks.
 Compare every word of the input, code and image against the CPU
 reference, including zero padding through the end of each allocation.
 Any failure ends this attempt. Only then export the finished image
-through PRIME with close-on-exec and check its size. While holding
-that export privately, redraw and verify both the inverted and the
-restored image through the client surface. Retire the mappings,
-release the objects and context, close the DRM file and verify the
-export size again. Report `TD-GPU-CLIENT` with `reuse=ok`, chip, node, geometry,
-byte count and both latency distributions. `submit_to_fence` isolates
+through PRIME with close-on-exec and check its size. Import once on
+a fresh render file on the same device. Give the reader its own
+context, executable page and destination. Copy the entire visible
+image on the GPU and verify every word, including the unchanged
+destination canaries in the padding and allocation tail. Check the
+executable page too. Redraw the inverted image and verify both the
+producer and the reader. Restore and verify the producer, then retire
+its mappings, release the objects and context and close its DRM file.
+Use the existing import to copy and verify the restored pixels, time
+120 more copies and verify again. Retire the reader and check the
+export size again.
+
+Report `TD-GPU-CLIENT` with `reuse=ok import=ok`, chip, node, geometry,
+byte count and three latency distributions. `submit_to_fence` isolates
 submission and completion. `encode_to_fence` includes encoding, both
 uploads and the initial context check. Both exclude grid preparation,
-readback and export. Require the final `TD-GPU-SELFTEST PASS`.
+readback and export. `copy_to_fence` measures a GPU copy of the
+already imported image, excluding import, setup and readback.
+Require the final `TD-GPU-SELFTEST PASS`.
 Wayland import, compositor release and presentation remain separate
 checks. The helper drops the export without displaying it.
 

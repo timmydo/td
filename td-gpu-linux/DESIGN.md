@@ -43,5 +43,9 @@ the supervisor handshake. The [card test](../td-gpu/DESIGN.md#offscreen-diagnost
 and [client test](../td-gpu/DESIGN.md#render-node-diagnostic) cover
 both supported chips so a new device can be qualified offline. The
 client test shares the application driver, allows a longer fence wait
-and verifies readback before and after export. It never sends the
-descriptor to a peer.
+and verifies readback before and after export. Its second render file
+imports the same image once with PRIME_FD_TO_HANDLE. The GPU reads
+that object through a read-only mapping and writes a private copy.
+Only the diagnostic's own completed export is eligible. No peer can
+supply a descriptor or hold the image during reuse. Verify changes
+through the same mapping across redraw and producer teardown.
