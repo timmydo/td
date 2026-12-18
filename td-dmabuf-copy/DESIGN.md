@@ -76,7 +76,7 @@ descriptors, or whose control data was truncated, ends the helper, as a
 peer that is not the compositor would. The compositor closing its end
 ends the helper.
 
-The GPU accepts one rectangle of at least a million pixels in a frame
+The GPU accepts one rectangle of at least 960,000 pixels in a frame
 of 5 through 32 MiB packed size. Require word-aligned offset and stride,
 axes up to 8192 pixels and a plane of at most 32 MiB in whole 4096-byte
 pages. The lower limits keep small copies on the CPU based on T14s

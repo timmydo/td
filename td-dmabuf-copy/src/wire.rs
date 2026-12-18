@@ -87,8 +87,8 @@ impl Request {
         self.check(plane_bytes, u64::try_from(frame).ok()?).ok()?;
         let width = rect.x1.checked_sub(rect.x0)?;
         let height = rect.y1.checked_sub(rect.y0)?;
-        // On the T14s, 720p broke even and the 1341x754 video crop won.
-        if frame < 5 * 1024 * 1024 || width.checked_mul(height)? < 1_000_000 {
+        // Keep 720p on the CPU, but include Firefox's 1325x745 video crop.
+        if frame < 5 * 1024 * 1024 || width.checked_mul(height)? < 960_000 {
             return None;
         }
         let offset = self
@@ -305,8 +305,11 @@ mod tests {
         assert_eq!(multiple.check(bytes, 1916 * 1152 * 4), Ok(()));
         assert!(multiple.gpu_crop(bytes).is_none());
         let mut boundary = frame;
+        boundary.rects[0].x1 = 17 + 1325;
+        boundary.rects[0].y1 = 153 + 745;
+        assert!(boundary.gpu_crop(bytes).is_some());
         boundary.rects[0].x1 = 17 + 1000;
-        boundary.rects[0].y1 = 153 + 1000 - 1;
+        boundary.rects[0].y1 = 153 + 960 - 1;
         assert!(boundary.gpu_crop(bytes).is_none());
         boundary.rects[0].y0 -= 1;
         assert!(boundary.gpu_crop(bytes).is_some());

@@ -3181,7 +3181,7 @@ it draws a copy's bytes (`copier.rs`).
   and a fresh zero-timeout POLLIN on the plane. Missing readiness uses
   the CPU path. Check both dimensions and the actual allocation against
   the helper's limits before reserving a slot. For one rectangle of at
-  least a million pixels in an aligned frame of 5 through 32 MiB packed
+  least 960,000 pixels in an aligned frame of 5 through 32 MiB packed
   size, a worker can replace its CPU helper with a GPU helper. Reserve at most
   two such helpers across clients, each with one private output up to
   32 MiB. Other workers can try again on later qualifying requests. Small
