@@ -360,23 +360,29 @@ impl PlanGrant {
 
 pub fn plan_permit(aborted: &dyn Fn() -> bool) -> Result<PlanGrant, String> {
     let pool = TokenPool::from_env()?;
-    pool.plan_grant(
-        parse_env_usize(BASE_TOKENS_ENV)?,
-        parse_env_usize(GATE_TOKENS_ENV)?,
-        nproc(),
-        aborted,
-    )
+    let base = parse_env_usize(BASE_TOKENS_ENV)?;
+    let gate = parse_env_usize(GATE_TOKENS_ENV)?;
+    let reserve = plan_peer_reserve(base, gate, crate::check_host::placement::current());
+    pool.plan_grant(base, reserve, nproc(), aborted)
+}
+
+fn plan_peer_reserve(base: usize, gate: usize, placement: &str) -> usize {
+    // td-admin serializes jobs and drains this account's host after each one.
+    if placement == crate::check_host::placement::ADMIN_BUILD {
+        0
+    } else {
+        base.saturating_add(gate)
+    }
 }
 
 impl TokenPool {
     fn plan_grant(
         &self,
         base: usize,
-        gate: usize,
+        reserve: usize,
         cpus: usize,
         aborted: &dyn Fn() -> bool,
     ) -> Result<PlanGrant, String> {
-        let reserve = base.saturating_add(gate);
         let maximum = cpus.max(1).saturating_mul(2);
         if let Some(spare) = plan_spare_tokens(self.count, base, reserve, maximum) {
             // Like Cargo, run on the admitted base even if no loan is
@@ -389,8 +395,7 @@ impl TokenPool {
             };
             return Ok(PlanGrant { base, extra });
         }
-        // A small pool cannot fit a peer alongside this base. Keep the
-        // separate, blocking compiler grant, including on three-token hosts.
+        // The pool cannot fit the reserve or the base cannot fund a job.
         let limit = maximum.min(self.count.saturating_sub(base));
         let permit = self.acquire_range(2, limit, 0, aborted)?;
         Ok(PlanGrant {
@@ -944,11 +949,29 @@ mod tests {
     }
 
     #[test]
+    fn admin_build_can_borrow_the_peer_reserve_within_live_headroom() {
+        let budget = HostBudget::from_observed(30 * GIB, &[]).unwrap();
+        let base = budget.base_tokens;
+        let jobs = |placement, headroom| {
+            let reserve = plan_peer_reserve(base, budget.gate_tokens, placement);
+            let spare = plan_spare_tokens(budget.token_count, base, reserve, 32).unwrap();
+            let tokens = base + plan_loan_tokens(spare, headroom, base);
+            jobs_for_budget(tokens as u64 * TOKEN_BYTES, 16)
+        };
+        for shared in ["builders", "session", "unknown"] {
+            assert_eq!(jobs(shared, 22), 5);
+        }
+        assert_eq!(jobs("admin-build", 22), 11);
+        assert_eq!(jobs("admin-build", 17), 8);
+        assert_eq!(jobs("admin-build", 4), 2);
+    }
+
+    #[test]
     fn image_budget_on_one_cpu_uses_only_half_a_four_token_base() {
         let temp = crate::test_temp::TempDir::new("td-plan-one-cpu").unwrap();
         let budget = HostBudget::from_observed(64 * GIB, &[]).unwrap();
         let pool = TokenPool::create(&temp, &budget).unwrap();
-        let plan = pool.plan_grant(4, 8, 1, &|| true).unwrap();
+        let plan = pool.plan_grant(4, 12, 1, &|| true).unwrap();
         assert_eq!(plan.bytes(), BUILD_JOB_TOKEN_BYTES);
     }
 
@@ -967,14 +990,15 @@ mod tests {
         let late = || std::time::Instant::now() > deadline;
         let _base = base_permit(&pool, &budget, &late).unwrap();
         let _busy = pool.acquire(2, 0, &late).unwrap();
-        let plan = pool.plan_grant(2, 2, 8, &late).unwrap();
+        let reserve = plan_peer_reserve(2, 2, "builders");
+        let plan = pool.plan_grant(2, reserve, 8, &late).unwrap();
         assert_eq!(plan.bytes(), 2 * TOKEN_BYTES);
         let _peer = base_permit(&pool, &budget, &late).unwrap();
         let _gate = pool.acquire(2, 0, &late).unwrap();
         drop((_busy, _peer, _gate, plan));
         // The loan is optional and sibling forks can briefly retain locks.
         let wide = loop {
-            let plan = pool.plan_grant(2, 2, 8, &late).unwrap();
+            let plan = pool.plan_grant(2, reserve, 8, &late).unwrap();
             if plan.bytes() > 2 * TOKEN_BYTES {
                 break plan;
             }
@@ -1021,7 +1045,7 @@ mod tests {
             }
         };
         let peer = pool.acquire(1, 0, &|| false).unwrap();
-        let small = pool.plan_grant(1, 2, 16, &|| false).unwrap();
+        let small = pool.plan_grant(1, 3, 16, &|| false).unwrap();
         assert_eq!(small.bytes(), 2 * TOKEN_BYTES);
         drop(small);
         let plan = size(2, 3, 2);

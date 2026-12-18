@@ -1,11 +1,17 @@
-//! Move only the server, before it starts any worker threads or children.
+//! Identify the current cgroup. Only the server moves, before starting workers.
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use td_engine::allocation::{filled_vec, Alloc};
 use td_engine::workload_accounts::{builder_join_mount, BUILDER_JOIN, WORKLOAD_UIDS};
 
+pub(crate) const ADMIN_BUILD: &str = "admin-build";
+
 fn membership(text: &str, uid: u32) -> Option<&'static str> {
+    // td-update/ADMIN.md, "Source and build boundary".
+    if uid == 985 && text == "0::/system/td-admin/build\n" {
+        return Some(ADMIN_BUILD);
+    }
     if !WORKLOAD_UIDS.contains(&uid) {
         return None;
     }
@@ -97,6 +103,22 @@ mod tests {
         assert!(!join_available(path, 98304).unwrap());
         std::fs::write(path, format!("{row}{}", grants.repeat(13))).unwrap();
         assert!(join_available(path, 98304).is_err());
+    }
+
+    #[test]
+    fn admin_build_requires_its_private_account_and_exact_group() {
+        let build = "0::/system/td-admin/build\n";
+        assert_eq!(membership(build, 985), Some("admin-build"));
+        assert_eq!(membership(build, 1000), None);
+        assert_eq!(membership(build, 986), None);
+        for wrong in [
+            "0::/system/td-admin/git\n",
+            "0::/system/td-admin/build/child\n",
+            "0::/system/td-admin/build\n0::/\n",
+            "",
+        ] {
+            assert_eq!(membership(wrong, 985), None);
+        }
     }
 
     #[test]

@@ -318,8 +318,13 @@ plane under TRUST.md's build model.
 
 That build takes its compiler grant from a check host of the
 `td-admin-build` account (td-update/DESIGN.md, "Build command"), up to two
-GiB per CPU and uncoordinated with the human's own checks. The host runs
-inside the build group and is drained with it after every job. Its runtime
+GiB per CPU and uncoordinated with the human's own checks. Since only
+one job runs, the builder can borrow spare tokens without setting any
+aside for a second check under this account. It verifies both UID 985
+and the build cgroup for this exception. The host memory reserve and
+pressure checks still apply (CHECKS.md, "Image build parallelism").
+The host runs inside the build group and is drained with it after
+every job. Its runtime
 directory is `/run/user/985/td-builder` where that exists and otherwise
 `td-builder-985` under `/dev/shm` or `/tmp`. A directory of that name that
 another account owns fails the build closed rather than sharing it.

@@ -108,8 +108,9 @@ separate successes from failures. In a typical ready run read the three
 rows from the outside in.
 
 The `cgroup` field records the process's observed `session` or
-`builders` leaf under its own td workload account, or `unknown` for
-other placements or unreadable membership. At startup the check host
+`builders` leaf under its own td workload account, or `admin-build` for
+the dedicated source update worker. Other placements and unreadable
+membership give `unknown`. At startup the check host
 in a native development sandbox writes its own membership through
 `/run/td-builder-join` and verifies the move before spawning workers.
 The client stays in `session`. Compare client and host rows for the
@@ -700,13 +701,18 @@ per-user check host and claims available memory tokens before starting
 the child, hence before the evaluator takes its build-cache lock. It
 uses two GiB per compiler job, up to the available CPU count.
 
-When the pool fits two base grants and a gate and the base covers at
-least one job, the image build uses its base and borrows extra tokens
-in pairs. The loan leaves a base and a gate free for another check.
+Image builds normally reserve a base and a gate for another check.
+Only UID 985 in exactly `/system/td-admin/build` on cgroup v2 skips
+this reservation. The service runs one job at a time and gives its
+build account a private check host (td-update/ADMIN.md).
+
+When the pool fits the base and any peer reservation and the base
+covers at least one job, the image build uses its base and borrows
+extra tokens in pairs.
 The loan calculation subtracts the compiler's share of the base from
 live memory headroom before rounding down to whole jobs.
 If busy peers or memory pressure prevent lending, the build runs on
-its admitted base. On a 32 GiB pool the build can use its four GiB
+its admitted base. On a shared 32 GiB pool the build can use its four GiB
 base plus up to 16 GiB in loans for ten jobs, leaving 12 GiB free.
 Peers can still compete for that capacity.
 
