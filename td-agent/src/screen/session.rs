@@ -103,18 +103,30 @@ fn voice_turn(kind: u8, peaks: &[u8]) -> Option<u8> {
     })
 }
 
+enum After {
+    Dispatch,
+    Launch,
+    Browser,
+}
+
 pub(super) struct FollowUp {
     channel: Channel,
-    web: bool,
+    after: After,
     replied: Option<Instant>,
     terminal: Option<(Instant, [u8; 32])>,
 }
 
 impl FollowUp {
-    pub(super) fn new(socket: UnixStream, web: bool) -> Option<Self> {
+    fn new(socket: UnixStream, command: &str) -> Option<Self> {
+        let after = match command {
+            "TERMINAL" => After::Launch,
+            _ if td_agent_prompt::AppRequest::parse(command).is_some() => After::Launch,
+            _ if command.starts_with("WEB ") => After::Browser,
+            _ => After::Dispatch,
+        };
         Some(Self {
             channel: Channel::new(socket)?,
-            web,
+            after,
             replied: None,
             terminal: None,
         })
@@ -134,7 +146,7 @@ impl FollowUp {
                 let elapsed = now.saturating_duration_since(terminal.as_ref()?.0);
                 Some(if settled(text, elapsed) { b'S' } else { b'W' })
             }
-            b'Q' if self.web && data.is_empty() => {
+            b'Q' if matches!(self.after, After::Browser) && data.is_empty() => {
                 // WEB receives a reply before paint and has no native revision.
                 let since = *self.replied.get_or_insert(now);
                 Some(
@@ -153,7 +165,13 @@ impl FollowUp {
             b'D' | b'R' => {
                 let elapsed = u32::from_be_bytes(data.try_into().ok()?);
                 let delay = if kind == b'R' { 2350 } else { 350 };
-                Some(if elapsed >= delay { b'C' } else { b'W' })
+                Some(if elapsed < delay {
+                    b'W'
+                } else if matches!(self.after, After::Launch) {
+                    b'L'
+                } else {
+                    b'C'
+                })
             }
             _ => None,
         })
@@ -193,8 +211,8 @@ pub(super) struct Progress {
 }
 
 impl Progress {
-    pub(super) fn web_action(&self) -> bool {
-        self.command.starts_with("WEB ")
+    pub(super) fn follow_up(&self, stream: UnixStream) -> Option<FollowUp> {
+        FollowUp::new(stream, &self.command)
     }
 
     pub(super) fn stalled(&self, next: &str) -> bool {
@@ -202,7 +220,7 @@ impl Progress {
     }
 
     fn changes_view(&self) -> bool {
-        self.command.starts_with("APP ") || self.web_action()
+        self.command.starts_with("APP ") || self.command.starts_with("WEB ")
     }
 
     pub(super) fn sent(&mut self, admission: &td_alloc::Alloc, command: &str) -> Option<()> {
@@ -503,7 +521,7 @@ mod tests {
     fn broker_waits_for_quiet_terminal_and_action_redraws() {
         let (socket, mut seat) = UnixStream::pair().unwrap();
         seat.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut follow = FollowUp::new(socket, false).unwrap();
+        let mut follow = FollowUp::new(socket, "READ 1").unwrap();
         let now = Instant::now();
         let mut event = |at, kind, text: &[u8]| {
             seat.write_all(&[kind]).unwrap();
@@ -539,10 +557,27 @@ mod tests {
     }
 
     #[test]
+    fn desktop_launch_requests_window_numbers_after_dispatch() {
+        for command in ["OPEN news", "SPLIT firefox mail news", "TERMINAL"] {
+            let (socket, mut seat) = UnixStream::pair().unwrap();
+            seat.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut follow = FollowUp::new(socket, command).unwrap();
+            for (ms, expected) in [(349u32, b'W'), (350, b'L')] {
+                seat.write_all(&[b'D', 0, 4]).unwrap();
+                seat.write_all(&ms.to_be_bytes()).unwrap();
+                follow.poll(Instant::now()).unwrap();
+                let mut result = [0];
+                seat.read_exact(&mut result).unwrap();
+                assert_eq!(result, [expected], "{command}");
+            }
+        }
+    }
+
+    #[test]
     fn browser_receipt_allows_a_redraw_without_waiting_for_native_events() {
         let (socket, mut seat) = UnixStream::pair().unwrap();
         seat.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut follow = FollowUp::new(socket, true).unwrap();
+        let mut follow = FollowUp::new(socket, "WEB 1 back").unwrap();
         let now = Instant::now();
         for (ms, expected) in [(0, b'W'), (349, b'W'), (350, b'L')] {
             seat.write_all(&[b'Q', 0, 0]).unwrap();
@@ -557,7 +592,7 @@ mod tests {
     fn desktop_native_receipt_allows_a_redraw_before_relisting() {
         let (socket, mut seat) = UnixStream::pair().unwrap();
         seat.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        let mut follow = FollowUp::new(socket, false).unwrap();
+        let mut follow = FollowUp::new(socket, "READ 1").unwrap();
         let now = Instant::now();
         for (ms, expected) in [(0u32, b'W'), (350, b'W'), (1999, b'W'), (2000, b'L')] {
             seat.write_all(b"P\0\x04").unwrap();

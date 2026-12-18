@@ -1087,7 +1087,9 @@ Expect one ASCII decision byte within five seconds. W requests a new
 sample. Drop the channel on cancellation, disconnect or invalid reply.
 
 * For D (action) or R (awaiting redraw), send elapsed milliseconds
-  as u32. C continues without pixels. For Q (query complete or
+  as u32. C continues without window data. L requests a fresh
+  window list, which the broker chooses after app launches and
+  splits. Neither decision includes pixels. For Q (query complete or
   expired), send no data. After a native action reply, report N for a
   new revision of the same tile or X for a lost target, both empty.
   While awaiting an updated view, P carries u32 milliseconds since

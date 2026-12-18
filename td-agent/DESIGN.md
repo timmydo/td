@@ -1256,7 +1256,11 @@ contain no arguments and never carry over to a new turn. The compositor
 retains the independent limits, target identities and duplicate checks
 that guard the seat. It reports only the current step. After dispatch
 the broker waits at least 350 ms and allows another two seconds for a
-missing redraw. A search completion requests an updated window list.
+missing redraw. After a search or a continued OPEN, SPLIT or
+new_terminal, the broker requests the updated window list with the
+result. This costs no additional model call and requests no pixels.
+If a newly started terminal has not mapped yet, refresh the list
+before taking another action.
 For a terminal watch, unchanged text qualifies after six seconds or
 one second at a likely question. A visible working indicator keeps
 the watch open. Only the one final summary reaches the provider after

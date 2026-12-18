@@ -531,7 +531,7 @@ impl Runtime {
                 match link.sample(now, event, data) {
                     Ok(None) => Ok(false),
                     Ok(Some(b'C')) if !query => self.continue_action(workspace, false, event),
-                    Ok(Some(b'L')) if query => self.continue_action(workspace, true, event),
+                    Ok(Some(b'L')) => self.continue_action(workspace, true, event),
                     _ => Err(()),
                 }
             }
@@ -592,7 +592,6 @@ impl Runtime {
         } else if let Some(value) = feedback {
             task.feedback = value;
         }
-        let list = std::mem::take(&mut task.list_after_launch) || list;
         p.page = None;
         self.request_view(false, None, list).map_err(|_| ())?;
         Ok(true)
@@ -1360,7 +1359,6 @@ impl Runtime {
                 return Ok(());
             }
             task.terminal_count = Some(count);
-            task.list_after_launch = true;
             task.feedback = "done";
             p.performed(choices.workspace, b"Starting terminal.");
             return self.start_plan_app(crate::screenshot::App::Term);

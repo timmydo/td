@@ -12223,7 +12223,7 @@ mod tests {
             assert!(!rt.advance_desktop_task(Instant::now()));
             decide(&peer, b'D', b'W');
             assert!(!rt.advance_desktop_task(Instant::now() + Duration::from_secs(1)));
-            decide(&peer, b'D', b'C');
+            decide(&peer, b'D', b'L');
             assert!(rt.advance_desktop_task(Instant::now() + Duration::from_secs(1)));
             assert!(queue.program().is_some());
             assert_eq!(rt.agent_launch(), 1);
@@ -12231,8 +12231,17 @@ mod tests {
             assert_ne!(first, second);
             assert_eq!(question, goal);
             assert!(original.pixels.is_empty() && result.pixels.is_empty());
-            assert!(!context.contains("td-news"));
-            rt.tool_agent(second, b"LOOK").unwrap();
+            assert!(context.contains("td-news"));
+            rt.tool_agent(second, b"MORE READ 1").unwrap();
+            assert!(queue.program().is_some());
+            assert_eq!(rt.agent_launch(), 1);
+            let (third, _, page, _, text) = rt.take_agent_capture().unwrap();
+            assert!(page.pixels.is_empty());
+            assert!(
+                text.contains("Untrusted result from td-news window 1"),
+                "{text}"
+            );
+            rt.tool_agent(third, b"LOOK").unwrap();
             assert!(queue.program().is_some());
             assert_eq!(rt.agent_launch(), 1);
             let (second, _, image, _, shown) = rt.take_agent_capture().unwrap();
@@ -12649,18 +12658,14 @@ mod tests {
         let peer = deferred(&mut rt, id, b"MORE TERMINAL");
         assert!(queue.program().is_some());
         assert!(!rt.advance_desktop_task(Instant::now() + Duration::from_secs(1)));
-        decide(&peer, b'D', b'C');
+        decide(&peer, b'D', b'L');
         assert!(rt.advance_desktop_task(Instant::now() + Duration::from_secs(1)));
-        let (id, _, _, _, context) = rt.take_agent_capture().unwrap();
-        assert!(context.contains("Result done"), "{context}");
+        let (id, _, image, _, context) = rt.take_agent_capture().unwrap();
         assert!(
-            !rt.prompt_mut()
-                .unwrap()
-                .task
-                .as_ref()
-                .unwrap()
-                .list_after_launch
+            context.contains("Result done") && context.contains("Workspace"),
+            "{context}"
         );
+        assert!(image.pixels.is_empty());
         app_window(&mut rt, 1, "td-term");
         rt.tool_agent(id, b"MORE TERMINAL").unwrap();
         assert!(queue.program().is_none());
