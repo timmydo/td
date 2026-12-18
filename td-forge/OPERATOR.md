@@ -429,6 +429,13 @@ seconds and uses the same committer identity and suite as serve-ready.
 
 ### Offer capacity from your own machines
 
+To rehearse enrollment without changing either machine, run the
+[SSH and recovery test](../INTEGRATION.md#ssh-and-recovery) on one
+development host. It uses disposable workstation and laptop profiles
+and a loopback forge. It checks priority, draining during a full check
+and delivery of the result check to the remaining worker. All roles
+share a local Unix account. Test the deployed SSH bindings separately.
+
 Run the same outbound worker on every trusted machine. Start with
 one process per slot. The forge uses connected capacity only. Choose
 a higher number for machines to use first. Here the desktop gets up

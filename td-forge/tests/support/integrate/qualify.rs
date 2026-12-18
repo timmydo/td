@@ -1,7 +1,7 @@
 //! Opt-in qualification against a committed td tree and stock Git peers.
 use super::*;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::DirBuilderExt;
 
 const HOST: &str = "tester@127.0.0.1";
 const URL: &str = "tester@127.0.0.1:td.git";
@@ -29,6 +29,7 @@ fn seed(f: &Fixture) -> String {
     f.run(&["protect-main", "repo", &base, "0", "split", SUITE]);
     f.run(&["set-agent", "repo", "alpha", "0", TOPIC, "trusted-sha1"]);
     f.run(&["set-builder", "repo", "laptop", "0", "20", "1"]);
+    f.run(&["set-builder", "repo", "workstation", "0", "30", "1"]);
     base
 }
 
@@ -50,10 +51,20 @@ fn endpoint(f: &Fixture) -> ssh::Loopback {
         &[
             ("agent", format!("{forge} ssh {repo} td.git alpha {grant}")),
             (
-                "worker-key",
+                "laptop-key",
                 format!("{forge} serve-ready {repo} laptop 'Scheduler <s@example.test>' {SUITE}"),
             ),
-            ("reader", format!("{forge} upload-ref {MAIN} {repo}")),
+            (
+                "workstation-key",
+                format!(
+                    "{forge} serve-ready {repo} workstation 'Scheduler <s@example.test>' {SUITE}"
+                ),
+            ),
+            ("laptop-reader", format!("{forge} upload-ref {MAIN} {repo}")),
+            (
+                "workstation-reader",
+                format!("{forge} upload-ref {MAIN} {repo}"),
+            ),
             ("primary", format!("{receive} {root}/primary.git")),
             ("backup", format!("{receive} {root}/backup.git")),
         ],
@@ -88,57 +99,105 @@ fn submit(f: &Fixture, host: &ssh::Loopback) -> String {
     format!("4:{tip}")
 }
 
-fn check(
-    f: &Fixture,
-    host: &ssh::Loopback,
-    base: &str,
-    pin: &str,
-) -> (Plan, [(String, String); 2]) {
-    let (_scratch, mut paths) = inputs(f);
-    for dir in [&paths[4], &paths[5]] {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+fn worker(f: &Fixture, name: &str, op: &str) -> Command {
+    let mut cmd = f.command(&["worker", op]);
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", f.scratch.join(name));
+    cmd
+}
+
+fn summary(f: &Fixture, name: &str) -> String {
+    let result = worker(f, name, "summary").output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    String::from_utf8(result.stdout).unwrap()
+}
+
+fn enroll(f: &Fixture, host: &ssh::Loopback, name: &str, paths: &[String; 6]) -> schedule::Service {
+    let [builder, _, sources, tools, scratch, _] = paths;
+    let home = f.scratch.join(name);
+    let reports = home.join("reports");
+    let jobs = Path::new(scratch).join(name);
+    for dir in [&home, &reports, &jobs] {
+        fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
     }
-    mirror::bare(f, "trusted", "sha1");
-    f.git(&["-C", "trusted", "remote", "add", "origin", URL]);
+    let mirror = format!("{name}/main.git");
+    mirror::bare(f, &mirror, "sha1");
+    f.git(&["-C", &mirror, "remote", "add", "origin", URL]);
     f.git(&[
         "-C",
-        "trusted",
+        &mirror,
         "config",
         "core.sshCommand",
-        &host.command("reader").join(" "),
+        &host.command(&format!("{name}-reader")).join(" "),
     ]);
-    f.git(&["-C", "trusted", "config", "ssh.variant", "simple"]);
-    paths[1] = f
-        .scratch
-        .join("trusted/objects")
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let worker = |op: &str| {
-        let mut cmd = f.command(&["worker", op]);
-        cmd.env("HOME", f.scratch.path()).env_remove("TD_FORGE_RUN");
-        cmd
-    };
-    assert!(worker("enable")
-        .args(["1", SUITE])
-        .args(&paths)
+    f.git(&["-C", &mirror, "config", "ssh.variant", "simple"]);
+    assert!(worker(f, name, "enable")
+        .args(["1", SUITE, builder])
+        .arg(home.join("main.git/objects"))
+        .args([sources, tools])
+        .arg(jobs)
+        .arg(reports)
         .arg("--connect")
-        .args(host.command("worker-key"))
+        .args(host.command(&format!("{name}-key")))
         .args([HOST, "ready"])
         .status()
         .unwrap()
         .success());
-    let _service = schedule::Service(worker("serve").spawn().unwrap());
-    wait_for(|| !f.run(&["candidate-log", "repo", TOPIC, pin]).is_empty());
-    let plan = schedule::latest(f, pin);
-    let report = |context: &str, needle: &str| {
+    schedule::Service(worker(f, name, "serve").spawn().unwrap())
+}
+
+fn check(f: &Fixture, host: &ssh::Loopback, base: &str) -> (Plan, [(String, String); 2]) {
+    let (_scratch, paths) = inputs(f);
+    // Start the lower priority machine first. It also wins a tie by name.
+    let laptop = enroll(f, host, "laptop", &paths);
+    let desktop = enroll(f, host, "workstation", &paths);
+    wait_for(|| f.run(&["builder-status", "repo"]) == "laptop 1 0\nworkstation 1 0\n");
+
+    // Stall the mirror refresh after dispatch so disable reliably drains
+    // a live assignment and leaves the next stage for the laptop.
+    let lock = File::open(f.scratch.join("workstation/main.git")).unwrap();
+    lock.lock().unwrap();
+    let pin = submit(f, host);
+    let marker = f.scratch.join("workstation/.td-forge-worker/slot-1");
+    wait_for(|| fs::metadata(&marker).is_ok_and(|m| m.len() == 64));
+    let assigned = fs::read_to_string(marker).unwrap();
+    assert_eq!(
+        summary(f, "workstation"),
+        format!("running 1\nslot 1 {assigned}\n")
+    );
+    assert_eq!(
+        f.run(&["job-builder", "repo", &assigned]),
+        "workstation 1 1\n"
+    );
+    assert!(worker(f, "workstation", "disable")
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(
+        summary(f, "workstation"),
+        format!("draining 1\nslot 1 {assigned}\n")
+    );
+    drop(lock);
+    let plan = schedule::latest(f, &pin);
+    let report = |name: &str, context: &str, needle: &str| {
         let mut receipt = None;
         wait_for(|| {
-            let log = f.run(&["job-log", "repo", TOPIC, pin, context]);
+            let log = f.run(&["job-log", "repo", TOPIC, &pin, context]);
             let fields = log.split_whitespace().collect::<Vec<_>>();
-            let [_, job, _, _, state, evidence] = fields.as_slice() else {
+            let [attempt, job, ticket, stage, state, evidence] = fields.as_slice() else {
                 return false;
             };
+            assert_eq!(*attempt, "1");
+            assert_eq!(*ticket, plan.ticket);
+            assert_eq!(
+                *stage,
+                if context == plan.context {
+                    "full"
+                } else {
+                    "record"
+                }
+            );
             if *state == "running" {
                 return false;
             }
@@ -149,7 +208,7 @@ fn check(
             );
             assert_eq!(
                 report.as_bytes(),
-                fs::read(Path::new(&paths[5]).join(evidence)).unwrap()
+                fs::read(f.scratch.join(name).join("reports").join(evidence)).unwrap()
             );
             if context == plan.context {
                 assert!(report.contains("PASS: publish bootstraps"), "{report}");
@@ -159,11 +218,26 @@ fn check(
         });
         receipt.unwrap()
     };
-    let full = report(&plan.context, "READY:");
-    let record = report(&plan.ticket, "RECORD OK:");
-    assert!(worker("disable").status().unwrap().success());
-    wait_for(|| worker("status").output().unwrap().stdout == b"disabled\n");
-    assert_eq!(f.git(&["-C", "trusted", "rev-parse", MAIN]), base);
+    let full = report("workstation", &plan.context, "READY:");
+    assert_eq!(full.0, assigned);
+    expect_off(desktop);
+    let record = report("laptop", &plan.ticket, "RECORD OK:");
+    assert_eq!(f.run(&["job-builder", "repo", &record.0]), "laptop 1 2\n");
+    assert_eq!(
+        fs::read(f.scratch.join("laptop/reports").join(&full.1)).unwrap(),
+        f.run(&["check-report", "repo", &full.0]).as_bytes()
+    );
+    assert!(worker(f, "laptop", "disable").status().unwrap().success());
+    expect_off(laptop);
+    for name in ["workstation", "laptop"] {
+        assert_eq!(summary(f, name), "disabled 1\n");
+        expect_off(schedule::Service(worker(f, name, "serve").spawn().unwrap()));
+        assert_eq!(
+            f.git(&["-C", &format!("{name}/main.git"), "rev-parse", MAIN]),
+            base
+        );
+    }
+    wait_for(|| f.run(&["builder-status", "repo"]) == "laptop 0 0\nworkstation 0 0\n");
     f.reject(&plan.land());
     f.run(&[
         "approve",
@@ -188,8 +262,7 @@ fn qualify_td() {
     let mut f = Fixture::new("sha1");
     let base = seed(&f);
     let host = endpoint(&f);
-    let pin = submit(&f, &host);
-    let (plan, receipts) = check(&f, &host, &base, &pin);
+    let (plan, receipts) = check(&f, &host, &base);
     let publish = |f: &Fixture, name: &str, operation: &[&str], ok: bool| {
         let result = f
             .command(operation)

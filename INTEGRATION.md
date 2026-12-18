@@ -294,8 +294,12 @@ TD_TEST_TRUSTED_ROOT=private TD_FORGE_QUALIFY=1 TD_FORGE_SSH_BIN=/bin \
 
 The test imports the tree at HEAD into a disposable history. An agent
 clones over SSH and submits a change to `tests/start.sh` with a fixture
-review record. A separate worker process fetches trusted main with a
-reader key and runs the real bootstrap preflight in the ready sandbox.
+review record. Two managed workers use separate temporary homes, keys,
+main mirrors, scratch directories and reports on the same host. Both
+offer a slot before the push. The higher-priority workstation runs the
+real bootstrap preflight in the ready sandbox and drains on disable.
+The laptop verifies the workstation's report and runs the record check.
+Both fetch trusted main with reader keys and remain disabled on restart.
 The test compares retained full and record reports, checks refusal
 before approval, then approves and lands. One external Git receiver
 is unavailable while the other advances. A logical backup and import
