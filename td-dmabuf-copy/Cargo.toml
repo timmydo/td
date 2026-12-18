@@ -10,6 +10,9 @@ clippy-all-targets = true
 
 [workspace]
 
+[dependencies]
+td-gpu-linux = { path = "../td-gpu-linux" }
+
 [dev-dependencies]
 td-fs = { path = "../td-fs" }
 

@@ -33,8 +33,7 @@ pub(crate) fn signalled(fence: &File) -> bool {
 }
 
 /// A timeout, hangup or error must never authorize a GPU read.
-#[cfg(test)]
-pub(crate) fn ready_for_read(fence: &File) -> bool {
+pub(crate) fn ready_for_read(fence: &impl std::os::fd::AsRawFd) -> bool {
     let mut polled = [crate::sys::PollFd::readable(fence)];
     crate::sys::poll(&mut polled, 0).is_ok()
         && polled.first().is_some_and(crate::sys::PollFd::read_ready)

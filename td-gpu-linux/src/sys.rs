@@ -14,6 +14,7 @@ compile_error!("td-gpu diagnostic requires Linux x86-64");
 const SYS_MMAP: usize = 9;
 const SYS_MUNMAP: usize = 11;
 const SYS_IOCTL: usize = 16;
+const SYS_PWRITE64: usize = 18;
 const SYS_PRCTL: usize = 157;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,12 +240,7 @@ impl Buffer {
         )
     }
 
-    #[allow(unsafe_code)]
-    fn transfer(&self, card: BorrowedFd<'_>, transfer: Transfer<'_>) -> Result<()> {
-        let prot = match transfer {
-            Transfer::Upload(_) => 3,
-            Transfer::Read(_) => 1,
-        };
+    fn map(&self, card: BorrowedFd<'_>, prot: usize) -> Result<usize> {
         let address = syscall(
             SYS_MMAP,
             [
@@ -259,6 +255,23 @@ impl Buffer {
         if address <= 0 {
             return Err(Error::Mapping);
         }
+        Ok(address as usize)
+    }
+
+    fn unmap(&self, address: usize) -> Result<()> {
+        if syscall(SYS_MUNMAP, [address, self.bytes, 0, 0, 0, 0]) != 0 {
+            return Err(Error::Mapping);
+        }
+        Ok(())
+    }
+
+    #[allow(unsafe_code)]
+    fn transfer(&self, card: BorrowedFd<'_>, transfer: Transfer<'_>) -> Result<()> {
+        let prot = match transfer {
+            Transfer::Upload(_) => 3,
+            Transfer::Read(_) => 1,
+        };
+        let address = self.map(card, prot)?;
         let data = address as *mut u32;
         let count = self.bytes / 4;
         // SAFETY: the whole object is mapped, page aligned, with the
@@ -277,9 +290,7 @@ impl Buffer {
                 }),
             }
         };
-        if syscall(SYS_MUNMAP, [address as usize, self.bytes, 0, 0, 0, 0]) != 0 {
-            return Err(Error::Mapping);
-        }
+        self.unmap(address)?;
         result
     }
 }
@@ -385,12 +396,16 @@ impl<F: AsFd> Queue<F> {
         handles: [u32; 3],
         ib: [u64; 4],
         budget: Duration,
+        on_dispatch: impl FnOnce(),
     ) -> Result<(u64, Duration)> {
         let entries = handles.map(u64::from);
         super::timed(
             budget,
             || self.state(),
-            || self.dispatch(&entries, ib),
+            || {
+                on_dispatch();
+                self.dispatch(&entries, ib)
+            },
             |seq| self.done(seq),
         )
     }
@@ -666,12 +681,7 @@ impl Reader {
         }
         let queue = Queue::create(node.file)?;
         let card = queue.card.as_fd();
-        let [source, _, _] = prime(
-            card,
-            Request::Import,
-            [0, 0, surface.image.as_raw_fd() as u32],
-        )?;
-        bind_handle(card, source, plan.source.base, 0, plan.source.bytes, 2)?;
+        let source = import_plane(card, surface.image.as_fd(), &plan)?;
         let code = Buffer::create(card, PAGE as usize)?;
         code.bind(card, Layout::EXECUTABLE, 0, PAGE, 2 | 8)?;
         code.upload(card, plan.code.iter().copied())?;
@@ -693,6 +703,7 @@ impl Reader {
             [self.code.handle, self.source, self.output.handle],
             descriptor(render::ImportPlan::IB, SLOT as u32),
             Duration::from_secs(1),
+            || {},
         )
     }
 
@@ -708,9 +719,7 @@ impl Reader {
 
     fn release(self) -> Result<()> {
         let card = self.queue.card.as_fd();
-        let input = self.plan.source;
-        bind_handle(card, self.source, input.base, 0, input.bytes, 0)?;
-        close_handle(card, self.source)?;
+        retire_plane(card, self.source, &self.plan)?;
         for (buffer, base) in [
             (self.code, Layout::EXECUTABLE),
             (self.output, self.plan.destination.base),
@@ -719,6 +728,185 @@ impl Reader {
             buffer.close(card)?;
         }
         self.queue.release()
+    }
+}
+
+fn import_plane(
+    card: BorrowedFd<'_>,
+    image: BorrowedFd<'_>,
+    plan: &render::ImportPlan,
+) -> Result<u32> {
+    let [source, _, _] = prime(card, Request::Import, [0, 0, image.as_raw_fd() as u32])?;
+    bind_handle(card, source, plan.source.base, 0, plan.source.bytes, 2)?;
+    Ok(source)
+}
+
+fn retire_plane(card: BorrowedFd<'_>, source: u32, plan: &render::ImportPlan) -> Result<()> {
+    let input = plan.source;
+    bind_handle(card, source, input.base, 0, input.bytes, 0)?;
+    close_handle(card, source)
+}
+
+/// Operations permitted on the worker's private render file after setup.
+pub const SNAPSHOT_IOCTLS: &[u32] = &[
+    Request::Close as u32,
+    Request::Import as u32,
+    Request::Create as u32,
+    Request::Offset as u32,
+    Request::Context as u32,
+    Request::Submit as u32,
+    Request::Va as u32,
+    Request::Wait as u32,
+];
+
+/// One linear XRGB8888 or ARGB8888 plane. Measure the dma-buf before use.
+pub struct LinearPlane {
+    pub width: u16,
+    pub height: u16,
+    pub pitch: u32,
+    pub offset: u32,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotError {
+    /// No submission, or the read has already retired.
+    Retry,
+    /// The producer must not reuse this image.
+    Unretired,
+}
+
+/// One helper's render file. Never share a context or GPU objects with
+/// display submission. Only the private result is mapped for CPU reads.
+pub struct Snapshotter {
+    queue: Queue<File>,
+    chip: Chip,
+    code: Buffer,
+    output: Option<SnapshotOutput>,
+}
+
+struct SnapshotOutput {
+    base: u64,
+    buffer: Buffer,
+    address: usize,
+}
+
+impl SnapshotOutput {
+    fn unmap(&mut self) -> Result<()> {
+        if self.address != 0 {
+            self.buffer.unmap(std::mem::take(&mut self.address))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SnapshotOutput {
+    fn drop(&mut self) {
+        let _ = self.unmap();
+    }
+}
+
+impl Snapshotter {
+    /// Open and probe before confinement, before receiving any client fd.
+    pub fn open(path: &str) -> Option<Self> {
+        let node = RenderNode::open(path)?;
+        let queue = Queue::create(node.file).ok()?;
+        let card = queue.card.as_fd();
+        let code = Buffer::create(card, PAGE as usize).ok()?;
+        code.bind(card, Layout::EXECUTABLE, 0, PAGE, 2 | 8).ok()?;
+        Some(Self {
+            queue,
+            chip: node.chip,
+            code,
+            output: None,
+        })
+    }
+
+    /// For the helper's seccomp filter.
+    pub fn render_fd(&self) -> u32 {
+        self.queue.card.as_raw_fd() as u32
+    }
+
+    /// Only call from a disposable helper, after the producer fence.
+    /// On failure abandon this file and discard all destination writes.
+    pub fn copy(
+        mut self,
+        image: BorrowedFd<'_>,
+        plane: LinearPlane,
+        destination: BorrowedFd<'_>,
+    ) -> std::result::Result<Self, SnapshotError> {
+        let mut failure = SnapshotError::Retry;
+        self.snapshot(image, plane, destination, &mut failure)
+            .map_err(|_| failure)?;
+        Ok(self)
+    }
+
+    fn snapshot(
+        &mut self,
+        image: BorrowedFd<'_>,
+        plane: LinearPlane,
+        destination: BorrowedFd<'_>,
+        failure: &mut SnapshotError,
+    ) -> Result<()> {
+        let plan = render::ImportPlan::linear(
+            self.chip,
+            plane.width,
+            plane.height,
+            plane.pitch,
+            plane.bytes,
+            plane.offset,
+            u32::from(plane.width) * 4,
+        )?;
+        let target = plan.destination;
+        let card = self.queue.card.as_fd();
+        if !self
+            .output
+            .as_ref()
+            .is_some_and(|out| out.base == target.base && out.buffer.bytes as u64 == target.bytes)
+        {
+            if let Some(mut old) = self.output.take() {
+                old.unmap()?;
+                old.buffer
+                    .bind(card, old.base, 0, old.buffer.bytes as u64, 0)?;
+                close_handle(card, old.buffer.handle)?;
+            }
+            let output = Buffer::create(card, target.bytes as usize)?;
+            output.bind(card, target.base, 0, target.bytes, 2 | 4)?;
+            self.output = Some(SnapshotOutput {
+                base: target.base,
+                address: output.map(card, 1)?,
+                buffer: output,
+            });
+        }
+        let output = self.output.as_ref().ok_or(Error::Mapping)?;
+        self.code.upload(card, plan.code.iter().copied())?;
+        let source = import_plane(card, image, &plan)?;
+        self.queue.submit_image(
+            [self.code.handle, source, output.buffer.handle],
+            descriptor(render::ImportPlan::IB, SLOT as u32),
+            Duration::from_millis(750),
+            || *failure = SnapshotError::Unretired,
+        )?;
+        *failure = SnapshotError::Retry;
+        retire_plane(card, source, &plan)?;
+        // Only visible words, after the fence. Never borrow GEM memory.
+        let bytes = usize::from(plane.width) * 4 * usize::from(plane.height);
+        if bytes > output.buffer.bytes
+            || syscall(
+                SYS_PWRITE64,
+                [
+                    destination.as_raw_fd() as usize,
+                    output.address,
+                    bytes,
+                    0,
+                    0,
+                    0,
+                ],
+            ) != bytes as isize
+        {
+            return Err(Error::Mapping);
+        }
+        self.queue.state()
     }
 }
 
@@ -799,6 +987,7 @@ impl Client {
             [self.code.handle, self.input.handle, self.output.handle],
             ib,
             self.budget,
+            || {},
         )
     }
 

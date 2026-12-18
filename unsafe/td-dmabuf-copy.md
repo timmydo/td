@@ -24,7 +24,7 @@ module-level allowance, and its `unsafe` is this:
   helper as surplus descriptors do. `write` sends the one-byte reply.
 - `ioctl` carries one request, `DMA_BUF_IOCTL_SYNC` (0x4008_6200), with
   an 8-byte `u64` operand fixed by its two callers to read-start (1) or
-  read-end (5). The seccomp filter admits that request alone.
+  read-end (5). The CPU filter admits that request alone.
 - The mapping class, the helper's shape of it: `Mapping::read_only`
   issues `mmap` with `PROT_READ` and `MAP_SHARED` as constants, offset 0,
   the whole length the dmabuf measured, over a descriptor the request
@@ -40,6 +40,13 @@ module-level allowance, and its `unsafe` is this:
   for the 16-byte-aligned middle under a `target_feature` function. A
   fault on that memory is `SIGBUS` in this process, which is the reason
   the process exists.
+
+GPU helpers use the [td-gpu-linux boundary](td-gpu.md) for PRIME,
+submission and packed readback. The filter additionally admits the
+eight `SNAPSHOT_IOCTLS` on the pre-opened render descriptor only,
+checking both words of its number and the request. This pins a number,
+not a file description. No further receive follows render file loss.
+The GPU filter also permits nanosleep, clock_gettime and clock_nanosleep.
 
 The confinement test (`main.rs`) pins the one allowance and its module,
 the one assembly block, the seven call numbers, the protection and

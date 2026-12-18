@@ -1,11 +1,11 @@
 //! td-dmabuf-copy: the compositor's copy helper.
 //!
-//! The compositor never maps client memory. For CPU composition of a
-//! client's linear dmabuf it hands this process the dmabuf and a memfd of
-//! its own, and this process maps the dmabuf read-only, brackets the read
-//! with `DMA_BUF_IOCTL_SYNC`, copies the damaged rows into the memfd and
-//! replies. A fault on the client's memory, or a sync that waits on the
-//! client's GPU work without end, ends or stalls this process, which the
+//! The compositor never maps client memory. It sends the client
+//! plane and a private memfd to this process. A full snapshot can use
+//! the worker's private render file. The CPU path brackets mapped reads
+//! with `DMA_BUF_IOCTL_SYNC`. Both write only the requested pixels.
+//! A fault on client memory or a sync that waits indefinitely for GPU
+//! work ends or stalls this process, which the
 //! compositor bounds, kills and respawns (td-dmabuf-copy/DESIGN.md).
 //!
 //! Its standard input is its socket to the compositor; it confines itself
@@ -21,12 +21,18 @@ use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::FileExt;
 use std::process::ExitCode;
-use wire::{Refusal, Request, REPLY_OK, REQUEST_BYTES};
+use td_gpu_linux::{LinearPlane, SnapshotError, Snapshotter};
+use wire::{Refusal, Request, REPLY_GPU, REPLY_OK, REQUEST_BYTES};
 
 /// Bytes copied per pass through the stack buffer: 4096 pixels.
 const CHUNK_BYTES: usize = 16 * 1024;
 
 fn main() -> ExitCode {
+    let mut gpu = std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(|path| path.to_str())
+        .and_then(Snapshotter::open);
     let streaming = std::arch::is_x86_feature_detected!("sse4.1");
     let mut program = [sys::SockFilter {
         code: 0,
@@ -34,7 +40,8 @@ fn main() -> ExitCode {
         jf: 0,
         k: 0,
     }; filter::MAX_INSTRUCTIONS];
-    let Some(length) = filter::program(&mut program) else {
+    let Some(length) = filter::program(&mut program, gpu.as_ref().map(Snapshotter::render_fd))
+    else {
         let _ = writeln!(
             std::io::stderr(),
             "td-dmabuf-copy: seccomp program does not fit"
@@ -46,7 +53,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let stdin = std::io::stdin();
-    match serve(stdin.as_fd(), streaming) {
+    match serve(stdin.as_fd(), streaming, &mut gpu) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let _ = writeln!(std::io::stderr(), "td-dmabuf-copy: {error}");
@@ -56,7 +63,11 @@ fn main() -> ExitCode {
 }
 
 /// Answer requests until the compositor closes its end.
-fn serve(socket: BorrowedFd<'_>, streaming: bool) -> std::io::Result<()> {
+fn serve(
+    socket: BorrowedFd<'_>,
+    streaming: bool,
+    gpu: &mut Option<Snapshotter>,
+) -> std::io::Result<()> {
     let mut record = [0u8; REQUEST_BYTES];
     let mut chunk = [0u8; CHUNK_BYTES];
     loop {
@@ -70,39 +81,61 @@ fn serve(socket: BorrowedFd<'_>, streaming: bool) -> std::io::Result<()> {
                 &File::from(destination),
                 &mut chunk,
                 streaming,
+                gpu,
             ),
             _ => Err(Refusal::Request),
         };
-        sys::reply(
-            socket,
-            match outcome {
-                Ok(()) => REPLY_OK,
-                Err(refusal) => refusal as u8,
-            },
-        )?;
+        sys::reply(socket, outcome.unwrap_or_else(|refusal| refusal as u8))?;
+        if matches!(outcome, Err(Refusal::Gpu | Refusal::Unretired)) {
+            // The filter pins the render descriptor number. Never receive
+            // another descriptor after closing the device on failure.
+            return Ok(());
+        }
     }
 }
 
-/// One copy: measure both descriptors, check the request against them, map
-/// the dmabuf, and copy its rectangles between the two syncs.
+/// Check both descriptors before choosing a read path.
 fn copy(
     request: &Request,
     dmabuf: &File,
     destination: &File,
     chunk: &mut [u8],
     streaming: bool,
-) -> Result<(), Refusal> {
+    gpu: &mut Option<Snapshotter>,
+) -> Result<u8, Refusal> {
     let mut measured = dmabuf;
     let dmabuf_bytes = measured.seek(SeekFrom::End(0)).map_err(|_| Refusal::Size)?;
     let mut measured = destination;
     let destination_bytes = measured.seek(SeekFrom::End(0)).map_err(|_| Refusal::Size)?;
     request.check(dmabuf_bytes, destination_bytes)?;
+    if request.gpu {
+        if !request.gpu_eligible(dmabuf_bytes) {
+            return Err(Refusal::Gpu);
+        }
+        let worker = gpu.take().ok_or(Refusal::Gpu)?;
+        let plane = LinearPlane {
+            width: u16::try_from(request.width).map_err(|_| Refusal::Gpu)?,
+            height: u16::try_from(request.height).map_err(|_| Refusal::Gpu)?,
+            pitch: request.stride,
+            offset: request.offset,
+            bytes: dmabuf_bytes,
+        };
+        *gpu = Some(
+            worker
+                .copy(dmabuf.as_fd(), plane, destination.as_fd())
+                .map_err(|failure| match failure {
+                    SnapshotError::Retry => Refusal::Gpu,
+                    SnapshotError::Unretired => Refusal::Unretired,
+                })?,
+        );
+        return Ok(REPLY_GPU);
+    }
     let length = usize::try_from(dmabuf_bytes).map_err(|_| Refusal::Size)?;
     let mapping = sys::Mapping::read_only(dmabuf, length).map_err(|_| Refusal::Map)?;
     sys::dma_buf_sync(dmabuf, sys::SYNC_START_READ).map_err(|_| Refusal::Sync)?;
     let copied = copy_rects(request, &mapping, destination, chunk, streaming);
     let ended = sys::dma_buf_sync(dmabuf, sys::SYNC_END_READ).map_err(|_| Refusal::Sync);
-    copied.and(ended)
+    copied.and(ended).map(|()| REPLY_OK)
 }
 
 /// Each rectangle's rows from the mapping into the packed destination, in
@@ -189,6 +222,7 @@ mod tests {
         let mut all = [CopyRect::default(); MAX_RECTS];
         all[..rects.len()].copy_from_slice(rects);
         Request {
+            gpu: false,
             width,
             height,
             offset,

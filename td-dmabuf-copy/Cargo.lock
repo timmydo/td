@@ -7,8 +7,20 @@ name = "td-dmabuf-copy"
 version = "0.1.0"
 dependencies = [
  "td-fs",
+ "td-gpu-linux",
 ]
 
 [[package]]
 name = "td-fs"
 version = "0.1.0"
+
+[[package]]
+name = "td-gpu"
+version = "0.1.0"
+
+[[package]]
+name = "td-gpu-linux"
+version = "0.1.0"
+dependencies = [
+ "td-gpu",
+]

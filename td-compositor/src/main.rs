@@ -632,6 +632,19 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
     let boot_tests = dmabuf::read_boot_tests(Path::new("/proc/cmdline"));
     let dmabuf_test_mode = boot_tests.vgem;
     let feedback = dmabuf_feedback(card, dmabuf_test_mode);
+    let render = if options.terminal_authority
+        && !dmabuf_test_mode
+        && runtime.gpu_stats().is_some_and(|stats| !stats.disabled)
+    {
+        feedback.as_ref().and_then(|info| {
+            match dmabuf::major_minor(u64::from_ne_bytes(info.device())) {
+                (226, minor @ 128..=191) => Some(minor as u8),
+                _ => None,
+            }
+        })
+    } else {
+        None
+    };
     // The `dmabuf` control report is the test boot's alone, and only when
     // it names vgem's node.
     runtime.set_dmabuf_test_mode(dmabuf_test_mode && feedback.is_some());
@@ -678,7 +691,7 @@ fn run_compositor(options: RunOptions) -> Result<(), String> {
     }
     let runtime = Arc::new(Mutex::new(runtime));
     start_fence_waiter(&runtime)?;
-    start_copy_workers(&runtime)?;
+    start_copy_workers(&runtime, render)?;
     // Before the first paint, so the flip it queues has a reader: a
     // completion that arrived first would wait in the card's queue, but a
     // reader that failed to start must stop the compositor before it draws.
@@ -921,8 +934,8 @@ fn start_fence_waiter(runtime: &Arc<Mutex<Runtime>>) -> Result<(), String> {
 /// executable when its first copy is queued. An executable td cannot
 /// locate leaves dmabuf surfaces their placeholder, logged, rather than
 /// stopping the compositor.
-fn start_copy_workers(runtime: &Arc<Mutex<Runtime>>) -> Result<(), String> {
-    match copier::process_workers(runtime) {
+fn start_copy_workers(runtime: &Arc<Mutex<Runtime>>, render: Option<u8>) -> Result<(), String> {
+    match copier::process_workers(runtime, render) {
         Ok(workers) => runtime
             .lock()
             .map_err(|_| "runtime lock poisoned".to_string())?

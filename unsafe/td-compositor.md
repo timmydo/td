@@ -605,7 +605,9 @@ that slice. Every descriptor in it is one the waiter keeps alive for the
 call: its wake pipe, and an `Arc` clone of each held commit's sync file.
 An interrupted poll answers zero. `fence::signalled` asks one sync file
 with a zero timeout. The compute tests also poll a fresh sync file
-with zero timeout and require POLLIN alone for a read.
+with zero timeout and require POLLIN alone for a read. The copy worker
+polls the job's held plane directly with zero timeout and requires
+POLLIN alone before requesting GPU access.
 
 Commit and the pre-submission check export a client dmabuf's fences
 with

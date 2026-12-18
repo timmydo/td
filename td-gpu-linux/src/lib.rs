@@ -5,7 +5,7 @@ mod desktop;
 mod render;
 mod sys;
 
-pub use sys::{RenderNode, Surface};
+pub use sys::{LinearPlane, RenderNode, SnapshotError, Snapshotter, Surface, SNAPSHOT_IOCTLS};
 pub use td_gpu::client::Layout;
 
 use std::os::fd::AsFd;

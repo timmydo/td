@@ -17752,7 +17752,10 @@ mod tests {
         assert!(job.whole);
         assert_eq!(job.region, DamageRegion::whole(2, 2));
         let copied = crate::copier::Copier::copy(&mut copier, &job);
-        runtime.lock().unwrap().finish_copy(88, job, copied);
+        runtime
+            .lock()
+            .unwrap()
+            .finish_copy(88, job, copied.map(drop));
         assert_eq!(runtime.lock().unwrap().copy_failures(CHILD), 0);
         assert_eq!(
             runtime.lock().unwrap().surface_bytes(CHILD),
@@ -17813,6 +17816,35 @@ mod tests {
         assert_eq!(locked.copy_pending(CHILD), None);
         drop(locked);
         drop(runtime);
+        fs::remove_file(pool_path).unwrap();
+        fs::remove_file(framebuffer_path).unwrap();
+    }
+
+    #[test]
+    fn an_unconfirmed_read_disconnects_without_releasing_the_replaced_plane() {
+        let (mut client, _peer, runtime, framebuffer_path, pool_path, _) =
+            dmabuf_fixture("copy-unretired", 4096);
+        insert_pixel_dmabuf(&mut client, 61, 2, 2, &pixels(1, 4));
+        attach_surface(&mut client, 6, 61).unwrap();
+        commit_surface_request(&mut client, 6);
+        let crate::copier::CopyTake::Job(job) = runtime.lock().unwrap().take_copy_job(88) else {
+            panic!("a copy is pending");
+        };
+        attach_surface(&mut client, 6, 40).unwrap();
+        commit_surface_request(&mut client, 6);
+        let mut locked = runtime.lock().unwrap();
+        locked.finish_copy(88, job, Err(crate::copier::CopyFailure::Unretired));
+        assert!(locked.take_disconnect(88));
+        assert!(matches!(
+            locked.take_copy_job(88),
+            crate::copier::CopyTake::Gone
+        ));
+        assert_eq!(locked.leased_bytes(88), 16);
+        assert!(locked.take_lease_releases(88).is_empty());
+        locked.unregister_client_resources(88);
+        assert_eq!(locked.leased_bytes(88), 0);
+        assert!(locked.take_lease_releases(88).is_empty());
+        drop(locked);
         fs::remove_file(pool_path).unwrap();
         fs::remove_file(framebuffer_path).unwrap();
     }
@@ -18046,7 +18078,10 @@ mod tests {
         attach_surface(&mut client, 6, 62).unwrap();
         commit_surface_request(&mut client, 6);
         let shm = [0x21u8, 0x43, 0x65, 0];
-        runtime.lock().unwrap().finish_copy(88, job, copied);
+        runtime
+            .lock()
+            .unwrap()
+            .finish_copy(88, job, copied.map(drop));
         assert_eq!(runtime.lock().unwrap().surface_bytes(CHILD), Some(&shm[..]));
 
         // Within one stream it lands: the next dmabuf's damage was drawn
@@ -18058,7 +18093,10 @@ mod tests {
         insert_pixel_dmabuf(&mut client, 63, 1, 1, &pixels(3, 1));
         attach_surface(&mut client, 6, 63).unwrap();
         commit_surface_request(&mut client, 6);
-        runtime.lock().unwrap().finish_copy(88, job, copied);
+        runtime
+            .lock()
+            .unwrap()
+            .finish_copy(88, job, copied.map(drop));
         assert_eq!(
             runtime.lock().unwrap().surface_bytes(CHILD),
             Some(pixels(2, 1).as_slice())

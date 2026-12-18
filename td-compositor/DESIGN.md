@@ -3173,6 +3173,28 @@ it draws a copy's bytes (`copier.rs`).
   `Launcher`, which host tests stand a peer of their own in for. A
   compositor that cannot locate its own executable logs it and leaves
   dmabuf surfaces their placeholder.
+- **GPU snapshots.** At startup only the paired service with live compute
+  and real card feedback may name the advertised render path to a helper.
+  The helper opens it independently and qualifies gfx1103. Keep vgem on
+  the CPU. Recheck live compute when taking each job. When disabled,
+  retire that worker's GPU helper before its next copy. Require a lease
+  and a fresh zero-timeout POLLIN on the plane. Missing readiness uses
+  the CPU path. Check both dimensions and the actual allocation against
+  the helper's limits before reserving a slot. On a full aligned request
+  of 5 through 32 MiB packed size a
+  worker can replace its CPU helper with a GPU helper. Reserve at most
+  two such helpers across clients, each with one private output up to
+  32 MiB. Other workers can try again on later full requests. Partial
+  and small jobs keep using the CPU even within an accelerated helper.
+  Each request explicitly selects its path. A failed accelerated helper
+  is reaped and disabled for that client. Only if no complete GPU request
+  was sent or the reply proves no outstanding read may a qualifying job
+  retry once on a CPU helper within the original deadline, keeping its
+  lease and overwriting the whole destination. Only the final outcome
+  enters normal failure accounting. On uncertain retirement (including
+  a lost reply), keep the lease until client teardown and disconnect
+  without releasing the plane, even if the surface is already gone.
+  Neither the display file nor any KMS buffer goes to a helper.
 - **Failures are the client's or td's.** A helper that did not answer in
   time, ended, stopped reading or refused (`CopyFailure::is_clients`) is
   the client's buffer at fault: the surface keeps its last snapshot, its
@@ -5662,7 +5684,8 @@ The `syscall5` body carries:
   dmabuf for the commit fence waiter and pre-submission recheck;
 - poll(2), from `fence.rs` alone — the waiter's wait over held sync
   files and its wake pipe, and a zero-timeout check of a sync file when a
-  commit is submitted or delivered or before compute reads a buffer;
+  commit is submitted or delivered, or of the job's held plane before
+  requesting a GPU snapshot;
 - clock_gettime(2), fixed to CLOCK_MONOTONIC for the attention cutoff; and
 - munmap(2), for an owned dumb or amdgpu GEM mapping. The six-argument body carries
   only mmap(2), pinned to that buffer's shared read/write mapping.
@@ -7131,6 +7154,7 @@ no client identifiers, addresses or pixels.
   `wait_us` the initial wait through the last fence check before
   queuing or falling back.
 - `helper_jobs` counts dmabuf copy attempts, including failures.
+  `helper_gpu` counts successful GPU replies. A retry is part of one job.
   `helper_us` measures the helper call and `lock_us` the following
   wait to regain the runtime. `landed`, `read_bytes` and `read_us`
   count successful snapshot updates, their packed bytes and the time

@@ -732,6 +732,10 @@ pub fn recipe() -> Recipe {
                 "2021",
                 "--crate-name",
                 "td_dmabuf_copy",
+                "--extern",
+                "td_gpu_linux={src}/libtd_gpu_linux.rlib",
+                "-L",
+                "dependency={src}",
                 "-C",
                 "opt-level=s",
                 "--target",
@@ -1231,6 +1235,8 @@ mod tests {
             .iter()
             .any(|arg| arg == "{src}/td-dmabuf-copy/src/main.rs"));
         for pair in [
+            ["--extern", "td_gpu_linux={src}/libtd_gpu_linux.rlib"],
+            ["-L", "dependency={src}"],
             ["-C", "panic=abort"],
             ["-C", "target-feature=+crt-static"],
             ["--target", "x86_64-unknown-linux-gnu"],

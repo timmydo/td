@@ -61,3 +61,23 @@ source address. Give the private copy its own 256-byte-aligned pitch,
 with the same allocation limit and a guard page between objects.
 The diagnostic supplies its own fixed image at offset zero. The host
 model also checks offset planes with nonzero alpha and unequal pitches.
+
+## Copy helper
+
+`Snapshotter` is a disposable consumer for td-dmabuf-copy. Open and
+probe a dedicated gfx1103 render file before accepting a client plane.
+Keep one private context and code page. Require the same linear plan
+as the diagnostic with a packed destination pitch of four bytes per
+pixel. The helper waits for the compositor's producer-fence check and
+supplies the measured plane size. Import once per job and retire the
+read-only binding and handle before accepting another. No client object
+reaches the display file. Never export a worker object.
+
+Reuse the output and its read-only CPU mapping while base and allocation
+size agree. After a completed submission and clean context query, write
+the visible bytes to the supplied memfd at offset zero in one call.
+Allow up to 750 ms for fence polling inside the parent's one-second
+request deadline. Any error consumes the worker. Report uncertain
+retirement from dispatch after the initial context check through completion
+and a clean context query. Killing the process alone cannot establish
+that a client plane is reusable. See [the syscall contract](../unsafe/td-gpu.md).

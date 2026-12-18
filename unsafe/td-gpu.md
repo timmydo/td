@@ -5,7 +5,7 @@ denies it with three function-level exceptions in
 `td-gpu-linux/src/sys.rs`. The x86-64
 Linux instruction in `syscall` takes six integer arguments and returns
 the raw signed result. It declares rcx and r11 clobbered, permits
-memory effects and has five call sites for four syscall numbers.
+memory effects and has six call sites for five syscall numbers.
 
 ## prctl (157)
 
@@ -19,14 +19,13 @@ The supervisor thread stays alive through child exit.
 
 With no arguments the diagnostic borrows stdin, a duplicate of the
 compositor's card. It checks for a primary DRM character device before
-VERSION. Each client surface or client test opens a fresh render node read-write
+VERSION. Each client surface, copy worker or client test opens a fresh render node read-write
 with O_NOFOLLOW. It accepts only `/dev/dri/renderDN` with decimal N
 from 128 through 191 and checks the open character device's full
 device number against major 226 and that minor. Both modes require
 the exact amdgpu name before any driver request. An invocation
-under another account acquires no new rights. No received descriptors,
-application buffers, arbitrary GPU programs or variable operand sizes
-enter this interface.
+under another account acquires no new rights. Only the copy worker
+accepts received descriptors. All programs and operand sizes are fixed.
 
 The shared ioctl helper exchanges stack arrays of u64 words, checking
 the encoded request size against the array. The PRIME helper admits
@@ -41,8 +40,8 @@ or act on a handle that has already been freed.
 | VERSION | 0xc0406400 | 64 bytes with a live writable 16-byte name and no date or description |
 | GEM_CLOSE | 0x40086409 | 8 bytes naming one owned object |
 | PRIME_HANDLE_TO_FD | 0xc00c642d | 12 bytes for the render client's output handle, DRM_CLOEXEC and returned fd |
-| PRIME_FD_TO_HANDLE | 0xc00c642e | 12 bytes for the returned handle, zero flags and the diagnostic's live image fd on a second render file |
-| GEM_CREATE | 0xc0206440 | 32 bytes for 3229 CPU-accessible GTT pages on the card. The render producer creates one executable page and two allocations of up to 8192 pages each (74 and 2024 in the diagnostic). The diagnostic reader creates one executable page and a 2024-page destination. |
+| PRIME_FD_TO_HANDLE | 0xc00c642e | 12 bytes for the returned handle, zero flags and the diagnostic's live image or worker's borrowed plane fd on a separate render file |
+| GEM_CREATE | 0xc0206440 | 32 bytes for 3229 CPU-accessible GTT pages on the card. The render producer creates one executable page and two allocations of up to 8192 pages each (74 and 2024 in the diagnostic). Readers create one executable page and a destination of up to 8192 pages (2024 in the diagnostic). |
 | GEM_MMAP | 0xc0086441 | 8 bytes exchanging an owned handle for a mapping offset |
 | CTX | 0xc0106442 | 16 bytes for normal allocation, QUERY_STATE2 and free |
 | CS | 0xc0186444 | 24 bytes pointing to two live chunk pointers, their headers, one BO list with one or three entries and one descriptor for a 256-, 512- or 768-byte compute IB |
@@ -101,7 +100,7 @@ the exported image and must wait for compositor release. See
 
 ## Diagnostic import
 
-Only the render-node diagnostic passes its own completed export to
+The render-node diagnostic passes its own completed export to
 PRIME_FD_TO_HANDLE. Check the second file's device number and chip
 against the producer and require the fixed surface layout. Use one
 import on a fresh file so a returned GEM handle has one owner even
@@ -115,6 +114,26 @@ each reader before the next producer write and each writer before
 the next read. An error ends the diagnostic, leaving any uncertain
 work to file teardown. Only after successful retirement may the
 reader unbind and close its handles explicitly.
+
+## Worker import and pwrite64 (18)
+
+`Snapshotter` owns a fresh gfx1103 render file. It exports nothing.
+The helper measures the received plane, checks the complete image and
+keeps both received descriptors live throughout the copy. Import one
+plane at a time with the diagnostic's read-only GPU binding and guards.
+Never request a CPU mapping offset for that plane. Submit only locally
+encoded work. Retire the import after a signalled fence and clean
+context, then unbind and close its handle before receiving another.
+
+`SnapshotOutput` retains a shared read-only CPU mapping of the private
+GTT result across jobs. Unmap the exact address and object length on
+replacement or drop. After retirement, pass the raw address and checked
+visible byte count to pwrite64 at offset zero on the borrowed destination.
+The GPU writes packed rows. No page padding is sent and no reference
+is formed into the mapping. A short write, reset or any other failure
+consumes the worker and ends the process. The parent discards the result.
+Until submission has confirmed retirement, failure or loss of the reply
+requires disconnect without releasing the plane.
 
 The host tests pin the syscall and request roster, allowance sites,
 access flags and instruction count, and exercise refusal to read or

@@ -2182,6 +2182,9 @@ impl Runtime {
         let Some(copies) = self.copies.get_mut(&client) else {
             return CopyTake::Gone;
         };
+        if copies.unretired.is_some() {
+            return CopyTake::Gone;
+        }
         let scene = &self.scene;
         #[cfg(test)]
         let refused = &mut self.refused_destinations;
@@ -2264,6 +2267,10 @@ impl Runtime {
             surface.whole = false;
             surface.in_flight = true;
             return CopyTake::Job(CopyJob {
+                gpu_allowed: self
+                    .backend
+                    .gpu_stats()
+                    .is_some_and(|stats| !stats.disabled),
                 key,
                 ticket: surface.ticket,
                 buffer,
@@ -2282,9 +2289,10 @@ impl Runtime {
         Some(*self.backend.gpu_stats()?)
     }
 
-    pub(crate) fn record_copy_time(&mut self, helper: Duration, reacquire: Duration) {
+    pub(crate) fn record_copy_time(&mut self, helper: Duration, reacquire: Duration, gpu: bool) {
         if let Some(stats) = self.backend.gpu_stats() {
             stats.helper_jobs = stats.helper_jobs.saturating_add(1);
+            stats.helper_gpu = stats.helper_gpu.saturating_add(u64::from(gpu));
             crate::gpu::add_time(&mut stats.helper_us, helper);
             crate::gpu::add_time(&mut stats.lock_us, reacquire);
         }
@@ -2305,7 +2313,8 @@ impl Runtime {
     /// a landing td could not make (the snapshot's allocation, the read
     /// back), is td's: the next copy reads whole but waits for the
     /// surface's next commit, and nothing is counted. Each run is logged
-    /// once. Either way the copy's lease token goes and the leases are
+    /// once. An unconfirmed GPU read holds the token until disconnect.
+    /// Otherwise the copy's lease token goes and the leases are
     /// looked at, since a replaced dmabuf's lease waits for its copy.
     pub(crate) fn finish_copy(
         &mut self,
@@ -2313,7 +2322,18 @@ impl Runtime {
         job: crate::copier::CopyJob,
         copied: Result<(), crate::copier::CopyFailure>,
     ) {
+        if copied == Err(crate::copier::CopyFailure::Unretired) {
+            if let Some(copies) = self.copies.get_mut(&client) {
+                copies.unretired = job.lease;
+                eprintln!(
+                    "td-compositor: client {client} GPU read retirement unknown, disconnecting"
+                );
+                self.disconnect_client(client);
+            }
+            return;
+        }
         let crate::copier::CopyJob {
+            gpu_allowed: _,
             key,
             ticket,
             buffer,

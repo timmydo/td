@@ -3359,12 +3359,12 @@ mod tests {
         assert!(Request::parse("gpu-stats reset").is_err());
         let (chain, _) = crate::drm::testing::live_chain();
         let mut runtime = Runtime::new(chain);
-        runtime.record_copy_time(Duration::from_micros(20), Duration::from_micros(42));
+        runtime.record_copy_time(Duration::from_micros(20), Duration::from_micros(42), true);
         for _ in 0..2 {
             let Answer::Report(report) = apply(&mut runtime, Request::GpuStats).unwrap() else {
                 panic!("missing stats");
             };
-            assert!(report.contains("helper_jobs=1\nhelper_us=20\nlock_us=42\n"));
+            assert!(report.contains("helper_gpu=1\nhelper_jobs=1\nhelper_us=20\nlock_us=42\n"));
             let wire = format!("ok\n{report}");
             assert_eq!(decode_gpu_stats(wire.as_bytes()).unwrap(), report);
             assert!(decode_gpu_stats(wire.trim_end().as_bytes()).is_err());

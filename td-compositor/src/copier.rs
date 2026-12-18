@@ -1,4 +1,4 @@
-//! CPU composition of client dmabufs: the compositor's side of the copy
+//! Private snapshots of client dmabufs: the compositor's side of the copy
 //! helper (td-dmabuf-copy/DESIGN.md; applications/hardware-rendering.md,
 //! "CPU composition of GPU buffers").
 //!
@@ -14,7 +14,7 @@
 //! after a copy it did not finish.
 
 use crate::buffer::{DamageRegion, DmabufBuffer, LeaseToken, SHM_BYTES_PER_PIXEL};
-use crate::copy_wire::{CopyRect, Refusal, Request, MAX_RECTS, REPLY_OK, REQUEST_BYTES};
+use crate::copy_wire::{CopyRect, Refusal, Request, MAX_RECTS, REPLY_GPU, REPLY_OK, REQUEST_BYTES};
 use crate::runtime::Runtime;
 use crate::scene::SurfaceKey;
 use crate::sys;
@@ -26,6 +26,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -70,11 +71,14 @@ pub(crate) enum CopyFailure {
     Read(ErrorKind),
     /// The helper refused, with its reply byte.
     Refused(u8),
+    /// A submitted GPU read might outlive the helper.
+    Unretired,
 }
 
 impl fmt::Display for CopyFailure {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            CopyFailure::Unretired => out.write_str("GPU copy retirement unknown"),
             CopyFailure::Request => out.write_str("the job does not describe its dmabuf"),
             CopyFailure::Spawn(kind) => write!(out, "spawn the copy helper: {kind}"),
             CopyFailure::Send(kind) => write!(out, "send the copy request: {kind}"),
@@ -96,7 +100,8 @@ impl CopyFailure {
     /// encode are td's, and count against nobody.
     pub(crate) fn is_clients(self) -> bool {
         match self {
-            CopyFailure::Send(_)
+            CopyFailure::Unretired
+            | CopyFailure::Send(_)
             | CopyFailure::Ended
             | CopyFailure::Bound
             | CopyFailure::Read(_)
@@ -120,6 +125,7 @@ pub(crate) struct CopyJob {
     pub(crate) destination: Arc<File>,
     pub(crate) region: DamageRegion,
     pub(crate) whole: bool,
+    pub(crate) gpu_allowed: bool,
 }
 
 impl CopyJob {
@@ -145,6 +151,7 @@ impl CopyJob {
             count = count.saturating_add(1);
         }
         Ok(Request {
+            gpu: false,
             width: word(self.buffer.width())?,
             height: word(self.buffer.height())?,
             offset,
@@ -155,10 +162,16 @@ impl CopyJob {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CopyPath {
+    Cpu,
+    Gpu,
+}
+
 /// What a worker asks of a copy: `job`'s rectangles of its dmabuf, written
 /// at their packed positions into its destination, or why not.
 pub(crate) trait Copier: Send {
-    fn copy(&mut self, job: &CopyJob) -> Result<(), CopyFailure>;
+    fn copy(&mut self, job: &CopyJob) -> Result<CopyPath, CopyFailure>;
 }
 
 /// A surface's copy destination: a memfd of `width * 4 * height` bytes,
@@ -187,6 +200,8 @@ pub(crate) struct ClientCopies {
     /// copy the helper completed for any surface of the client ends:
     /// destroying a failing surface does not start its count over.
     pub(crate) orphaned_failures: u8,
+    /// Held until disconnect, even if the surface was already replaced.
+    pub(crate) unretired: Option<Arc<LeaseToken>>,
 }
 
 /// One surface's copies: at most one in flight and one pending. The entry
@@ -293,15 +308,22 @@ pub(crate) fn copy_once(
     let copied = copier.copy(&job);
     let done = Instant::now();
     let mut runtime = runtime.lock().map_err(|_| "runtime lock poisoned")?;
-    runtime.record_copy_time(done.saturating_duration_since(start), done.elapsed());
-    runtime.finish_copy(client, job, copied);
+    runtime.record_copy_time(
+        done.saturating_duration_since(start),
+        done.elapsed(),
+        copied == Ok(CopyPath::Gpu),
+    );
+    runtime.finish_copy(client, job, copied.map(drop));
     Ok(Turn::Copied)
 }
 
 /// The production workers: one thread per client running a
 /// `ProcessCopier` over the helper beside this executable. The thread
 /// holds the runtime until the client is gone.
-pub(crate) fn process_workers(runtime: &Arc<Mutex<Runtime>>) -> Result<CopyWorkers, String> {
+pub(crate) fn process_workers(
+    runtime: &Arc<Mutex<Runtime>>,
+    render: Option<u8>,
+) -> Result<CopyWorkers, String> {
     let executable = std::env::current_exe()
         .map_err(|error| format!("locate the compositor's executable: {error}"))?;
     let helper = executable
@@ -312,6 +334,7 @@ pub(crate) fn process_workers(runtime: &Arc<Mutex<Runtime>>) -> Result<CopyWorke
     Ok(Box::new(move |client, wake| {
         let runtime = weak.upgrade().ok_or("the runtime is gone")?;
         let mut copier = ProcessCopier::new(Executable(helper.clone()), COPY_BOUND);
+        copier.render = render;
         std::thread::Builder::new()
             .name(format!("td-dmabuf-copy-{client}"))
             .spawn(move || {
@@ -329,7 +352,7 @@ pub(crate) fn process_workers(runtime: &Arc<Mutex<Runtime>>) -> Result<CopyWorke
 pub(crate) trait Launcher: Send {
     type Process: Send;
     /// Start a helper whose standard input is `socket`.
-    fn launch(&mut self, socket: OwnedFd) -> std::io::Result<Self::Process>;
+    fn launch(&mut self, socket: OwnedFd, render: Option<u8>) -> std::io::Result<Self::Process>;
     /// Kill and reap it, after its socket was closed.
     fn end(process: Self::Process);
 }
@@ -343,8 +366,19 @@ pub(crate) struct Executable(PathBuf);
 impl Launcher for Executable {
     type Process = Child;
 
-    fn launch(&mut self, socket: OwnedFd) -> std::io::Result<Child> {
-        Command::new(&self.0)
+    fn launch(&mut self, socket: OwnedFd, render: Option<u8>) -> std::io::Result<Child> {
+        let mut command = Command::new(&self.0);
+        if let Some(minor) = render {
+            let mut path = *b"/dev/dri/renderD000";
+            let digits = path.last_chunk_mut::<3>().ok_or(ErrorKind::InvalidInput)?;
+            *digits = [
+                b'0' + minor / 100,
+                b'0' + minor / 10 % 10,
+                b'0' + minor % 10,
+            ];
+            command.arg(std::str::from_utf8(&path).map_err(|_| ErrorKind::InvalidInput)?);
+        }
+        command
             .env_clear()
             .stdin(Stdio::from(socket))
             .stdout(Stdio::null())
@@ -358,10 +392,31 @@ impl Launcher for Executable {
     }
 }
 
+// At most two private outputs (32 MiB each) across all client workers.
+static GPU_WORKERS: AtomicUsize = AtomicUsize::new(0);
+struct GpuSlot(u8);
+impl GpuSlot {
+    fn acquire(minor: u8) -> Option<Self> {
+        GPU_WORKERS
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < 2).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(minor))
+    }
+}
+impl Drop for GpuSlot {
+    fn drop(&mut self) {
+        GPU_WORKERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// One client's helper process and the bound on each of its copies.
 pub(crate) struct ProcessCopier<L: Launcher> {
     launcher: L,
     bound: Duration,
+    render: Option<u8>,
+    gpu: Option<GpuSlot>,
     helper: Option<(L::Process, UnixStream)>,
 }
 
@@ -370,6 +425,8 @@ impl<L: Launcher> ProcessCopier<L> {
         ProcessCopier {
             launcher,
             bound,
+            render: None,
+            gpu: None,
             helper: None,
         }
     }
@@ -394,19 +451,25 @@ impl<L: Launcher> ProcessCopier<L> {
     /// One request and its reply, all within the bound: the sends and the
     /// read each wait at most what is left of it, and an interrupted read
     /// does not start it again.
-    fn request(&mut self, job: &CopyJob) -> Result<(), CopyFailure> {
-        let deadline = Instant::now()
-            .checked_add(self.bound)
-            .ok_or(CopyFailure::Bound)?;
+    fn request(
+        &mut self,
+        job: &CopyJob,
+        request: &Request,
+        deadline: Instant,
+    ) -> Result<CopyPath, CopyFailure> {
+        Self::left(deadline)?;
         if self.helper.is_none() {
             let spawn = |error: std::io::Error| CopyFailure::Spawn(error.kind());
             let (ours, theirs) = UnixStream::pair().map_err(spawn)?;
-            let process = self.launcher.launch(OwnedFd::from(theirs)).map_err(spawn)?;
+            let process = self
+                .launcher
+                .launch(OwnedFd::from(theirs), self.gpu.as_ref().map(|slot| slot.0))
+                .map_err(spawn)?;
             self.helper = Some((process, ours));
         }
         let (_, socket) = self.helper.as_ref().ok_or(CopyFailure::Ended)?;
         let (plane, _, _) = job.buffer.linear_plane().ok_or(CopyFailure::Request)?;
-        let record = job.request()?.encode();
+        let record = request.encode();
         // Two sends, each with one descriptor, in the request's order: the
         // helper fills one record across reads and takes descriptors in
         // the order they arrive.
@@ -421,6 +484,28 @@ impl<L: Launcher> ProcessCopier<L> {
             sys::send_with_fd(socket, part, descriptor)
                 .map_err(|error| CopyFailure::Send(error.kind()))?;
         }
+        let reply = Self::reply(socket, deadline);
+        if request.gpu {
+            // Once the full record has been sent, loss of the reply
+            // cannot prove that the GPU has finished sampling the plane.
+            return match reply {
+                Ok(REPLY_GPU) => Ok(CopyPath::Gpu),
+                Ok(code)
+                    if [Refusal::Gpu, Refusal::Size, Refusal::Request]
+                        .iter()
+                        .any(|r| *r as u8 == code) =>
+                {
+                    Err(CopyFailure::Refused(code))
+                }
+                _ => Err(CopyFailure::Unretired),
+            };
+        }
+        match reply? {
+            REPLY_OK => Ok(CopyPath::Cpu),
+            refusal => Err(CopyFailure::Refused(refusal)),
+        }
+    }
+    fn reply(socket: &UnixStream, deadline: Instant) -> Result<u8, CopyFailure> {
         let mut reply = [0u8; 1];
         loop {
             socket
@@ -438,10 +523,8 @@ impl<L: Launcher> ProcessCopier<L> {
                 Err(error) => return Err(CopyFailure::Read(error.kind())),
             }
         }
-        match reply {
-            [REPLY_OK] => Ok(()),
-            [refusal] => Err(CopyFailure::Refused(refusal)),
-        }
+        let [byte] = reply;
+        Ok(byte)
     }
 }
 
@@ -453,6 +536,8 @@ fn describe(reply: u8) -> &'static str {
         (Refusal::Map, "map"),
         (Refusal::Sync, "sync"),
         (Refusal::Write, "write"),
+        (Refusal::Gpu, "GPU snapshot"),
+        (Refusal::Unretired, "GPU completion unknown"),
     ];
     NAMED
         .iter()
@@ -461,8 +546,41 @@ fn describe(reply: u8) -> &'static str {
 }
 
 impl<L: Launcher> Copier for ProcessCopier<L> {
-    fn copy(&mut self, job: &CopyJob) -> Result<(), CopyFailure> {
-        let copied = self.request(job);
+    fn copy(&mut self, job: &CopyJob) -> Result<CopyPath, CopyFailure> {
+        let mut request = job.request()?;
+        let deadline = Instant::now()
+            .checked_add(self.bound)
+            .ok_or(CopyFailure::Bound)?;
+        if !job.gpu_allowed && self.gpu.is_some() {
+            self.end();
+            self.gpu = None;
+        }
+        let eligible = job.gpu_allowed
+            && self.render.is_some()
+            && job.lease.is_some()
+            && request.gpu_eligible(job.buffer.charge().device_bytes() as u64)
+            && job
+                .buffer
+                .linear_plane()
+                .is_some_and(|(image, _, _)| crate::fence::ready_for_read(image));
+        if eligible && self.gpu.is_none() {
+            if let Some(slot) = self.render.and_then(GpuSlot::acquire) {
+                self.end();
+                self.gpu = Some(slot);
+            }
+        }
+        request.gpu = eligible && self.gpu.is_some();
+        let mut copied = self.request(job, &request, deadline);
+        if copied.is_err() && self.gpu.is_some() {
+            // Reap before handing the same destination to a CPU helper.
+            self.end();
+            self.gpu = None;
+            self.render = None;
+            if request.gpu && copied != Err(CopyFailure::Unretired) {
+                request.gpu = false;
+                copied = self.request(job, &request, deadline);
+            }
+        }
         if copied.is_err() {
             self.end();
         }
@@ -501,7 +619,7 @@ mod tests {
     }
 
     impl Copier for FileCopier {
-        fn copy(&mut self, job: &CopyJob) -> Result<(), CopyFailure> {
+        fn copy(&mut self, job: &CopyJob) -> Result<CopyPath, CopyFailure> {
             if self.unstarted > 0 {
                 self.unstarted -= 1;
                 return Err(CopyFailure::Spawn(ErrorKind::WouldBlock));
@@ -524,7 +642,7 @@ mod tests {
                 }
             }
             self.copies += 1;
-            Ok(())
+            Ok(CopyPath::Cpu)
         }
     }
 
@@ -547,6 +665,7 @@ mod tests {
             destination: Arc::new(destination(2, 2).unwrap()),
             region,
             whole: true,
+            gpu_allowed: true,
         };
         (dir, job)
     }
@@ -602,6 +721,7 @@ mod tests {
         End,
         /// Answers each request with this byte after this long.
         Answer(u8, Duration),
+        Render(u8),
     }
 
     /// A launcher the test owns, counting what it starts; `refuse` fails
@@ -625,7 +745,11 @@ mod tests {
     impl Launcher for TestLauncher {
         type Process = std::thread::JoinHandle<()>;
 
-        fn launch(&mut self, socket: OwnedFd) -> std::io::Result<Self::Process> {
+        fn launch(
+            &mut self,
+            socket: OwnedFd,
+            render: Option<u8>,
+        ) -> std::io::Result<Self::Process> {
             if self.refuse > 0 {
                 self.refuse -= 1;
                 return Err(ErrorKind::WouldBlock.into());
@@ -637,6 +761,19 @@ mod tests {
             Ok(std::thread::spawn(move || {
                 let mut record = [0u8; REQUEST_BYTES];
                 match peer {
+                    Peer::Render(result) => {
+                        while socket.read_exact(&mut record).is_ok() {
+                            let full = Request::decode(&record).unwrap().gpu;
+                            let reply = if render == Some(128) && full {
+                                result
+                            } else {
+                                REPLY_OK
+                            };
+                            if socket.write_all(&[reply]).is_err() {
+                                return;
+                            }
+                        }
+                    }
                     Peer::End => {}
                     Peer::Stall => while socket.read(&mut record).is_ok_and(|read| read > 0) {},
                     Peer::Answer(reply, after) => {
@@ -654,6 +791,66 @@ mod tests {
         fn end(process: Self::Process) {
             process.join().unwrap();
         }
+    }
+
+    #[test]
+    fn compute_is_bounded_and_retry_disables_it_for_the_client() {
+        let (_dir, small) = job(DamageRegion::whole(2, 2));
+        let mut large = CopyJob {
+            buffer: Arc::new(DmabufBuffer::for_test(
+                1600,
+                900,
+                (1600usize * 900 * 4).next_multiple_of(4096),
+            )),
+            destination: Arc::new(destination(1600, 900).unwrap()),
+            region: DamageRegion::whole(1600, 900),
+            lease: Some(Arc::new(LeaseToken)),
+            whole: true,
+            gpu_allowed: true,
+            ticket: 1,
+            key: small.key,
+        };
+        let worker = |reply| {
+            let mut copier = ProcessCopier::new(TestLauncher::new(Peer::Render(reply)), COPY_BOUND);
+            copier.render = Some(128);
+            copier
+        };
+        let mut first = worker(REPLY_GPU);
+        assert_eq!(first.copy(&small), Ok(CopyPath::Cpu));
+        let oversized = Arc::new(DmabufBuffer::for_test(1600, 900, 40 * 1024 * 1024));
+        let normal = std::mem::replace(&mut large.buffer, oversized);
+        assert_eq!(first.copy(&large), Ok(CopyPath::Cpu));
+        assert!(first.gpu.is_none());
+        large.buffer = normal;
+        assert_eq!(first.copy(&large), Ok(CopyPath::Gpu));
+        assert_eq!(first.copy(&small), Ok(CopyPath::Cpu));
+        let mut second = worker(REPLY_GPU);
+        assert_eq!(second.copy(&large), Ok(CopyPath::Gpu));
+        let mut third = worker(Refusal::Gpu as u8);
+        assert_eq!(third.copy(&large), Ok(CopyPath::Cpu));
+        assert_eq!(third.launcher.launched.load(Ordering::Relaxed), 1);
+        drop(second);
+        assert_eq!(third.copy(&large), Ok(CopyPath::Cpu));
+        assert!(third.gpu.is_none() && third.render.is_none());
+        assert_eq!(third.copy(&large), Ok(CopyPath::Cpu));
+        assert_eq!(third.launcher.launched.load(Ordering::Relaxed), 3);
+        let mut cpu = ProcessCopier::new(
+            TestLauncher::new(Peer::Answer(REPLY_GPU, Duration::ZERO)),
+            COPY_BOUND,
+        );
+        assert_eq!(cpu.copy(&large), Err(CopyFailure::Refused(REPLY_GPU)));
+        large.gpu_allowed = false;
+        assert_eq!(first.copy(&large), Ok(CopyPath::Cpu));
+        assert!(first.gpu.is_none());
+        large.gpu_allowed = true;
+        let mut uncertain = worker(Refusal::Unretired as u8);
+        assert_eq!(uncertain.copy(&large), Err(CopyFailure::Unretired));
+        assert_eq!(uncertain.launcher.launched.load(Ordering::Relaxed), 1);
+        let mut stalled =
+            ProcessCopier::new(TestLauncher::new(Peer::Stall), Duration::from_millis(100));
+        stalled.render = Some(128);
+        assert_eq!(stalled.copy(&large), Err(CopyFailure::Unretired));
+        assert_eq!(stalled.launcher.launched.load(Ordering::Relaxed), 1);
     }
 
     /// A helper that never answers is bounded, killed and reaped; one that
@@ -690,8 +887,8 @@ mod tests {
         let answer = TestLauncher::new(Peer::Answer(REPLY_OK, Duration::ZERO));
         let launched = Arc::clone(&answer.launched);
         let mut answered = ProcessCopier::new(answer, Duration::from_secs(5));
-        assert_eq!(answered.copy(&job), Ok(()));
-        assert_eq!(answered.copy(&job), Ok(()));
+        assert_eq!(answered.copy(&job), Ok(CopyPath::Cpu));
+        assert_eq!(answered.copy(&job), Ok(CopyPath::Cpu));
         assert_eq!(launched.load(std::sync::atomic::Ordering::Relaxed), 1);
         // A helper td cannot start is a failure of td's, not a panic.
         let mut busy = TestLauncher::new(Peer::Stall);

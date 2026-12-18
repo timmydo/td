@@ -1,7 +1,7 @@
 # td-dmabuf-copy
 
 td-compositor's copy helper: the process that reads a client's linear
-dmabuf for CPU composition, so that the compositor never maps client
+dmabuf into a private snapshot, so that the compositor never maps client
 memory. `applications/hardware-rendering.md`, "CPU composition of GPU
 buffers", is the plan this crate implements; this document is its
 contract. Its `unsafe` is recorded in `unsafe/td-dmabuf-copy.md`.
@@ -20,11 +20,14 @@ the compositor bounds, kills and respawns.
 The compositor spawns one helper per client with dmabuf surfaces, as the
 compositor's own account, with a cleared environment, standard input a
 Unix socket to the compositor, standard output `/dev/null` and standard
-error the compositor's. The helper confines itself before it reads
-anything: no new privileges, then a seccomp allow-list (`filter.rs`) that
+error the compositor's. With a render path argument it first opens
+a private [Snapshotter](../td-gpu-linux/DESIGN.md#copy-helper). If
+setup fails, install the CPU filter and refuse GPU requests.
+The helper confines itself before receiving any request. It applies
+no new privileges, then a seccomp allow-list (`filter.rs`) that
 kills the process on any call outside it. Sharing the compositor's
 account, that filter is its isolation: it has no network and no
-filesystem call, and reaches only the descriptors it is handed.
+filesystem call, and reaches only inherited, pre-opened or received files.
 
 The allow-list is the loop's calls and the runtime's beneath them:
 `write` (the reply), `close`, `lseek`, `pwrite64`, `munmap`,
@@ -32,7 +35,7 @@ The allow-list is the loop's calls and the runtime's beneath them:
 allocator; `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn` and
 `sigaltstack` for std's `SIGBUS` handler, its alternate stack and glibc's
 abort path.
-`ioctl` is admitted only with `DMA_BUF_IOCTL_SYNC`, `fcntl` only with
+The CPU helper admits `ioctl` only with `DMA_BUF_IOCTL_SYNC`, `fcntl` only with
 `F_GETFD` (std's debug build asks it of each descriptor it closes), and
 `mmap` only without `PROT_EXEC`; both words of a checked argument are
 compared. The x86-64 architecture is required and the x32 numbering
@@ -40,10 +43,16 @@ refused. The filter does not confine `mmap` to reading: that the
 dmabuf mapping is read-only is the source's, pinned by the confinement
 test.
 
+GPU helpers also allow clock reads and sleeps for fence polling and
+the eight [render requests](../unsafe/td-dmabuf-copy.md) on the
+pre-opened descriptor only. They exit after losing that file, before
+another receive can install a different file at its number.
+
 ## The request
 
 `wire.rs` is the one definition, mounted by path in td-compositor. A
-request is a fixed 280-byte record — `MAGIC`, width, height, offset,
+request is a fixed 280-byte record — `MAGIC` or `GPU_MAGIC` selecting
+the CPU or GPU path, width, height, offset,
 stride, a count, and sixteen rectangles — sent with exactly two
 descriptors, the dmabuf and the compositor's destination memfd. The
 destination is packed `width * 4` bytes a row, `width * height * 4` in
@@ -51,13 +60,13 @@ all, and sealed against shrinking and growing by the compositor. The
 compositor sends the record in two halves, the dmabuf with the first and
 the destination with the second; the helper fills one record across reads
 and takes descriptors in the order they arrive. The reply is one byte:
-zero, or the `Refusal` that stopped the copy.
+zero for CPU success, six for GPU success, or a `Refusal` code.
 
 For each request the helper measures both descriptors with `lseek`,
 checks the request against them (`Request::check`: a non-zero size, a
 stride no narrower than a row, every row inside the dmabuf, the
 destination exactly packed, each rectangle non-empty and inside the
-image), maps the whole dmabuf `PROT_READ`/`MAP_SHARED`, issues
+image). The CPU path maps the whole dmabuf `PROT_READ`/`MAP_SHARED`, issues
 `DMA_BUF_IOCTL_SYNC` start for reading, copies each rectangle's rows into
 the destination at their packed positions, and issues sync end. A
 descriptor that is not a dma-buf maps but refuses the sync, so it is
@@ -66,6 +75,16 @@ decode is refused as `Request`; one that carries more than two
 descriptors, or whose control data was truncated, ends the helper, as a
 peer that is not the compositor would. The compositor closing its end
 ends the helper.
+
+Only a single full-image rectangle of 5 through 32 MiB packed size,
+with word-aligned offset and stride, axes up to 8192 pixels and a plane
+of at most 32 MiB in whole 4096-byte pages,
+can use the GPU. The lower limit keeps small copies on the faster
+CPU path measured on the T14s. The worker reads via PRIME on its own
+render file, preserves all four bytes and writes the packed private
+result into the same memfd. A GPU failure ends the helper after a
+best-effort refusal. Seven permits a CPU retry. Eight means the GPU
+may still be reading and the client must disconnect without release.
 
 What the helper cannot check is the compositor's obligation: that the
 destination is sealed against resizing (its filter admits no `F_GET_SEALS`
@@ -102,6 +121,6 @@ real dma-buf, its sync and its bound run in the dmabuf boot check,
 fence to reach the bound (`applications/hardware-rendering.md`,
 "Testing").
 
-The copy is one `pwrite` per row per 16 KiB and one mapping per
+The CPU copy is one `pwrite` per row per 16 KiB and one mapping per
 request: correctness first, measured with the rest of the path
 (`applications/hardware-rendering.md`, "Measurement").

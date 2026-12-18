@@ -12175,6 +12175,7 @@ mod tests {
                 "td-compositor",
                 "td-desktop",
                 "td-desktop-peer",
+                "td-dmabuf-copy",
                 "td-dua",
                 "td-editor",
                 "td-editor-model",
@@ -12237,6 +12238,7 @@ mod tests {
         // td-pdf-view for its window, with its native window case.
         // td-widgets mounts Unifont and the launcher and report filters and contributes test and clippy.
         // td-gpu-linux tests the client encoder against td-widgets, adding test and clippy.
+        // td-dmabuf-copy uses td-gpu-linux for snapshots, adding two more.
         // td-mta-schema, reading td-mta's migrations, adds two on a later
         // hop, where the closure is crate-wide, and td-mta-pg2db, reading
         // td-mta-schema, two more.
@@ -12248,7 +12250,7 @@ mod tests {
         for name in binary_suites {
             assert!(crate_tests(&comp, name).any(|cmd| cmd.ends_with(" --bins")));
         }
-        assert_eq!(comp.len(), 105 + binary_suites.len() + declared, "{comp:?}");
+        assert_eq!(comp.len(), 107 + binary_suites.len() + declared, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
         assert_eq!(
@@ -12261,6 +12263,7 @@ mod tests {
                 "td-compositor",
                 "td-desktop",
                 "td-desktop-peer",
+                "td-dmabuf-copy",
                 "td-dua",
                 "td-editor",
                 "td-editor-model",

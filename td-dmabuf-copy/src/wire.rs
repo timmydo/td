@@ -3,16 +3,18 @@
 //!
 //! A request is a fixed `REQUEST_BYTES` record sent with exactly two
 //! descriptors: the client's dmabuf, then the compositor's destination
-//! memfd. The reply is one byte, `REPLY_OK` or a `Refusal`.
+//! memfd. The reply is one byte indicating the successful path or a refusal.
 
-/// Leads every request, so a stray byte stream is refused at once.
+/// Leads each CPU request, so a stray byte stream is refused at once.
 pub const MAGIC: u32 = 0x7464_6331;
+const GPU_MAGIC: u32 = 0x7464_6332;
 /// Rectangles one request copies: the compositor's damage roster.
 pub const MAX_RECTS: usize = 16;
 /// The record's size: six words, then the rectangles.
 pub const REQUEST_BYTES: usize = 24 + MAX_RECTS * 16;
 /// A copy that completed.
 pub const REPLY_OK: u8 = 0;
+pub const REPLY_GPU: u8 = 6;
 /// Bytes per pixel of the two formats td composites, `XRGB8888` and
 /// `ARGB8888`.
 pub const BYTES_PER_PIXEL: usize = 4;
@@ -31,6 +33,10 @@ pub enum Refusal {
     Sync = 4,
     /// The destination could not be written.
     Write = 5,
+    /// Discard this helper and retry through the CPU path.
+    Gpu = 7,
+    /// Never release a plane with a possible outstanding GPU read.
+    Unretired = 8,
 }
 
 /// A half-open rectangle of buffer pixels, `x0..x1` by `y0..y1`.
@@ -47,6 +53,7 @@ pub struct CopyRect {
 /// destination, which is packed `width * 4` bytes a row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Request {
+    pub gpu: bool,
     pub width: u32,
     pub height: u32,
     pub offset: u32,
@@ -56,12 +63,28 @@ pub struct Request {
 }
 
 impl Request {
+    /// Partial damage is cheaper to read directly. The GPU kernel
+    /// writes the entire destination and must never enlarge a request.
+    pub fn gpu_eligible(&self, plane_bytes: u64) -> bool {
+        self.width <= 8192
+            && self.height <= 8192
+            && plane_bytes.is_multiple_of(4096)
+            && (4096..=32 * 1024 * 1024).contains(&plane_bytes)
+            && matches!(self.rects(), [CopyRect { x0: 0, y0: 0, x1, y1 }]
+            if *x1 == self.width && *y1 == self.height)
+            && self
+                .destination_bytes()
+                .is_some_and(|n| (5 * 1024 * 1024..=32 * 1024 * 1024).contains(&n))
+            && self.offset.is_multiple_of(4)
+            && self.stride.is_multiple_of(4)
+    }
+
     // The compositor's half: the helper only decodes.
     #[allow(dead_code)]
     pub fn encode(&self) -> [u8; REQUEST_BYTES] {
         let mut out = [0u8; REQUEST_BYTES];
         let words = [
-            MAGIC,
+            if self.gpu { GPU_MAGIC } else { MAGIC },
             self.width,
             self.height,
             self.offset,
@@ -81,16 +104,18 @@ impl Request {
     }
 
     /// The request a record carries, or `None` for one that does not lead
-    /// with `MAGIC` or names more rectangles than it holds.
+    /// with a known magic or names more rectangles than it holds.
     pub fn decode(bytes: &[u8; REQUEST_BYTES]) -> Option<Request> {
         let mut words = bytes
             .as_chunks::<4>()
             .0
             .iter()
             .map(|word| u32::from_le_bytes(*word));
-        if words.next()? != MAGIC {
-            return None;
-        }
+        let gpu = match words.next()? {
+            MAGIC => false,
+            GPU_MAGIC => true,
+            _ => return None,
+        };
         let (width, height, offset, stride, count) = (
             words.next()?,
             words.next()?,
@@ -111,6 +136,7 @@ impl Request {
             };
         }
         Some(Request {
+            gpu,
             width,
             height,
             offset,
@@ -191,6 +217,7 @@ mod tests {
             *slot = *rect;
         }
         Request {
+            gpu: false,
             width: 4,
             height: 3,
             offset: 8,
@@ -206,6 +233,33 @@ mod tests {
         x1: 4,
         y1: 3,
     };
+
+    #[test]
+    fn only_large_aligned_whole_frames_use_compute() {
+        let mut frame = request(&[CopyRect {
+            x1: 1280,
+            y1: 1024,
+            ..WHOLE
+        }]);
+        frame.width = 1280;
+        frame.height = 1024;
+        frame.stride = 5120;
+        frame.gpu = true;
+        assert_eq!(Request::decode(&frame.encode()), Some(frame));
+        assert!(!frame.gpu_eligible(40 * 1024 * 1024));
+        assert!(!frame.gpu_eligible(6 * 1024 * 1024 - 1));
+        assert!(frame.gpu_eligible(6 * 1024 * 1024));
+        assert!(!Request { offset: 1, ..frame }.gpu_eligible(6 * 1024 * 1024));
+        assert!(!Request {
+            stride: 5121,
+            ..frame
+        }
+        .gpu_eligible(6 * 1024 * 1024));
+        frame.rects[0].y1 -= 1;
+        assert!(!frame.gpu_eligible(6 * 1024 * 1024));
+        frame.height -= 1;
+        assert!(!frame.gpu_eligible(6 * 1024 * 1024));
+    }
 
     #[test]
     fn a_request_survives_its_own_encoding() {

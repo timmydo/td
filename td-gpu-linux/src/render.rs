@@ -67,7 +67,15 @@ impl ImportPlan {
 
     pub fn new(chip: Chip) -> Result<Self> {
         let image = layout()?.output();
-        Self::linear(chip, image.width, image.height, image.pitch, image.bytes, 0)
+        Self::linear(
+            chip,
+            image.width,
+            image.height,
+            image.pitch,
+            image.bytes,
+            0,
+            image.pitch,
+        )
     }
 
     pub(super) fn linear(
@@ -77,6 +85,7 @@ impl ImportPlan {
         pitch: u32,
         bytes: u64,
         offset: u32,
+        destination_pitch: u32,
     ) -> Result<Self> {
         if width > 8192
             || height > 8192
@@ -92,7 +101,7 @@ impl ImportPlan {
             pitch,
             bytes,
         };
-        let pitch = (u32::from(width) * 4).next_multiple_of(256);
+        let pitch = destination_pitch;
         let bytes = (u64::from(pitch) * u64::from(height)).next_multiple_of(Layout::PAGE);
         if bytes > Layout::MAX_BYTES {
             return Err(Error::Encoding);

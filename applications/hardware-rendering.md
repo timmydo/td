@@ -735,8 +735,9 @@ keeps one reference-counted handle per dmabuf.
   has finished: the paint that renders the scene without it is on glass
   (for KMS, the flip that replaced it has completed), the `td-gpu`
   submission that sampled it has signalled, and the copy helper's copy
-  is done. The first and the last are built; the `td-gpu` one arrives
-  with `td-gpu`.
+  is done. A GPU copy helper replies successfully only after retirement.
+  If completion is uncertain, keep the lease until disconnect and send
+  no release for that buffer.
 - `give_back_buffer` decides every release on the client's dispatch
   thread; a lease's is sent by the client's configure worker with the
   same serial check, since the dispatch thread may be blocked on a
@@ -913,16 +914,24 @@ the helper, not the compositor.
 - **Who runs it.** The compositor spawns one helper per client that has
   dmabuf surfaces. It runs as the compositor's own account with no
   capability. Since it shares that account, its isolation is its seccomp
-  allow-list alone: no network and no filesystem, only the descriptors
-  it is handed. The compositor reaps it and
+  allow-list alone. After setup it has no network or filesystem access
+  beyond its open and received descriptors. The compositor reaps it and
   respawns it. No new account or supervisor is needed, and one client's
   stalled copy delays only that client.
 - **What it does.** For each copy it receives the dmabuf and a
   compositor-owned memfd sealed against shrinking and growing (not
-  against writing, which the copy needs). It maps the dmabuf read-only
+  against writing, which the copy needs). The CPU path maps the dmabuf read-only
   (`PROT_READ`, `MAP_SHARED`), brackets the read with
   `DMA_BUF_IOCTL_SYNC` start and end, and copies the damaged rows into
   the memfd. It reports completion on its socket.
+- **Accelerated snapshots.** The paired compositor may supply its
+  feedback render path before confinement. Up to two helpers can each
+  open a fresh gfx1103 render file. They use read-only PRIME imports
+  for large whole frames and write the packed private result to the
+  same memfd (`td-dmabuf-copy/DESIGN.md`). The display file never
+  imports the client plane for this path. Retry failures on a fresh
+  CPU helper within the original deadline only when there can be no
+  outstanding read. Otherwise disconnect without releasing the plane.
 - **How the compositor reads the result.** The compositor reads the
   memfd with `pread` into the surface's snapshot, as it reads shm pools
   today. That is two copies per frame beside the helper's pass through

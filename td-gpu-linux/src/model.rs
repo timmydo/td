@@ -898,7 +898,15 @@ mod client {
     #[test]
     fn snapshot_checks_the_entire_read_before_encoding() {
         let plan = |w, h, pitch, len, start| {
-            render::ImportPlan::linear(Chip::Gfx1103, w, h, pitch, len, start)
+            render::ImportPlan::linear(
+                Chip::Gfx1103,
+                w,
+                h,
+                pitch,
+                len,
+                start,
+                (u32::from(w) * 4).next_multiple_of(256),
+            )
         };
         assert!(plan(33, 3, 160, PAGE, 4096 - 452).is_ok());
         for (w, h, pitch, len, start) in [
@@ -923,42 +931,43 @@ mod client {
     #[test]
     fn snapshot_preserves_alpha_across_independent_pitches_and_plane_offset() {
         for chip in [Chip::Gfx1103, Chip::Gfx1151] {
-            let plan = render::ImportPlan::linear(chip, 33, 3, 160, PAGE, 12).unwrap();
-            let dst = plan.destination;
-            assert_eq!(dst.pitch, 256);
-            let word = |va: u64, access: u32| {
-                assert!(va.is_multiple_of(4));
-                let index = ((va - BASE) / 4) as usize;
-                match access {
-                    FETCH => assert!(index < 1024),
-                    READ => {
-                        let i = index - (2048 + 3);
-                        assert!(i / 40 < 3 && i % 40 < 33);
+            for pitch in [132, 256] {
+                let plan = render::ImportPlan::linear(chip, 33, 3, 160, PAGE, 12, pitch).unwrap();
+                let dst = plan.destination;
+                assert_eq!(dst.pitch, pitch);
+                let word = |va: u64, access: u32| {
+                    assert!(va.is_multiple_of(4));
+                    let index = ((va - BASE) / 4) as usize;
+                    match access {
+                        FETCH => assert!(index < 1024),
+                        READ => {
+                            let i = index - (2048 + 3);
+                            assert!(i / 40 < 3 && i % 40 < 33);
+                        }
+                        WRITE => assert!((dst.base..dst.base + dst.bytes).contains(&va)),
+                        _ => panic!(),
                     }
-                    WRITE => assert!((dst.base..dst.base + dst.bytes).contains(&va)),
-                    _ => panic!(),
+                    index
+                };
+                let output = word(dst.base, WRITE);
+                let mut memory = vec![CANARY; output + 1024];
+                memory[..1024].copy_from_slice(&plan.code);
+                for i in 0..99 {
+                    memory[2051 + i / 33 * 40 + i % 33] = ((i * 31) as u32) << 24 | 0x123456;
                 }
-                index
-            };
-            let output = word(dst.base, WRITE);
-            let mut memory = vec![CANARY; output + 1024];
-            memory[..1024].copy_from_slice(&plan.code);
-            for i in 0..99 {
-                memory[2051 + i / 33 * 40 + i % 33] = ((i * 31) as u32) << 24 | 0x123456;
+                let mut expected = storage::snapshot(&memory);
+                for y in 0..3 {
+                    let row = output + y * (pitch as usize / 4);
+                    let start = 2051 + y * 40;
+                    expected[row..row + 33].copy_from_slice(&memory[start..start + 33]);
+                }
+                let ib = word(render::ImportPlan::IB, FETCH);
+                let packets = &plan.code[ib..ib + SLOT as usize / 4];
+                assert_eq!(execute_mapped(&mut memory, packets, word), 99);
+                assert_eq!(memory.iter().zip(expected).position(|(a, b)| *a != b), None);
             }
-            let mut expected = storage::snapshot(&memory);
-            for y in 0..3 {
-                let row = output + y * 64;
-                let start = 2051 + y * 40;
-                expected[row..row + 33].copy_from_slice(&memory[start..start + 33]);
-            }
-            let ib = word(render::ImportPlan::IB, FETCH);
-            let packets = &plan.code[ib..ib + SLOT as usize / 4];
-            assert_eq!(execute_mapped(&mut memory, packets, word), 99);
-            assert_eq!(memory.iter().zip(expected).position(|(a, b)| *a != b), None);
         }
     }
-
     fn imported_pixels(chip: Chip, image: &[u32], inverted: bool) {
         let plan = render::ImportPlan::new(chip).unwrap();
         let src = plan.source;

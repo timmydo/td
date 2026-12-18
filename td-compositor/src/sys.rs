@@ -743,7 +743,6 @@ impl PollFd {
         self.revents != 0
     }
 
-    #[cfg(test)]
     pub fn read_ready(&self) -> bool {
         self.revents == POLLIN
     }

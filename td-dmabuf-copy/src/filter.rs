@@ -1,7 +1,7 @@
 //! The helper's seccomp allow-list. The helper shares the compositor's
 //! account, so this filter is its isolation (applications/hardware-rendering.md,
-//! "CPU composition of GPU buffers"): no network, no filesystem, only the
-//! descriptors it is handed. Anything else kills the process.
+//! "CPU composition of GPU buffers"): no network, no filesystem, only
+//! inherited, pre-opened and received descriptors. Anything else kills the process.
 
 use crate::sys::SockFilter;
 
@@ -16,10 +16,12 @@ const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
-/// `struct seccomp_data` offsets: the number, the architecture, and the low
-/// and high words of the second and the low word of the third argument.
+/// `struct seccomp_data` offsets: the number, the architecture, both words of
+/// the first two arguments and the low word of the third.
 const NR: u32 = 0;
 const ARCH: u32 = 4;
+const ARG0_LOW: u32 = 16;
+const ARG0_HIGH: u32 = 20;
 const ARG1_LOW: u32 = 24;
 const ARG1_HIGH: u32 = 28;
 const ARG2_LOW: u32 = 32;
@@ -28,7 +30,7 @@ pub(crate) const SYS_IOCTL: u32 = 16;
 pub(crate) const SYS_MMAP: u32 = 9;
 const PROT_EXEC: u32 = 4;
 
-/// The one request `ioctl` may carry.
+/// The CPU path's only ioctl.
 pub(crate) const DMA_BUF_IOCTL_SYNC: u32 = 0x4008_6200;
 
 /// `fcntl`'s one command: std's debug build asks it of a descriptor it
@@ -59,9 +61,8 @@ pub(crate) const ALLOWED: &[u32] = &[
     231, // exit_group
 ];
 
-/// The longest program: four fixed instructions, three jumps by argument,
-/// one per allowed call, the default, the three argument checks (four,
-/// four and three instructions) and the two returns.
+// Fence polling uses Instant and short sleeps in GPU helpers only.
+const CLOCKS: &[u32] = &[35, 228, 230];
 pub(crate) const MAX_INSTRUCTIONS: usize = 64;
 
 fn statement(code: u16, k: u32) -> SockFilter {
@@ -92,20 +93,32 @@ fn jump(code: u16, k: u32, jt: usize, jf: usize) -> Option<SockFilter> {
 ///         jeq mmap ? MMAP : next
 ///         jeq <allowed> ? ALLOW : next   (each)
 ///         ret KILL
-/// IOCTL:  ld arg1 low;  jeq SYNC ? next : KILL
-///         ld arg1 high; jeq 0 ? ALLOW : KILL
+/// IOCTL:  ld arg1 high; jeq 0 ? next : KILL
+///         ld arg1 low;  jeq SYNC ? ALLOW : GPU or KILL
+/// GPU:    check exact request and both words of the render fd
 /// FCNTL:  ld arg1 low;  jeq F_GETFD ? next : KILL
 ///         ld arg1 high; jeq 0 ? ALLOW : KILL
 /// MMAP:   ld arg2 low;  and PROT_EXEC;  jeq 0 ? ALLOW : KILL
 /// ALLOW:  ret ALLOW
 /// KILL:   ret KILL_PROCESS
 /// ```
-pub(crate) fn program(out: &mut [SockFilter; MAX_INSTRUCTIONS]) -> Option<usize> {
+pub(crate) fn program(
+    out: &mut [SockFilter; MAX_INSTRUCTIONS],
+    render: Option<u32>,
+) -> Option<usize> {
     // Positions, by index.
     let first_allowed = 7;
-    let default_kill = first_allowed + ALLOWED.len();
+    let clocks = if render.is_some() { CLOCKS } else { &[] };
+    let requests = if render.is_some() {
+        td_gpu_linux::SNAPSHOT_IOCTLS
+    } else {
+        &[]
+    };
+    let default_kill = first_allowed + ALLOWED.len() + clocks.len();
     let ioctl = default_kill + 1;
-    let fcntl = ioctl + 4;
+    let gpu = ioctl + 4;
+    let check_fd = gpu + requests.len() + 1;
+    let fcntl = if render.is_some() { check_fd + 4 } else { gpu };
     let mmap = fcntl + 4;
     let allow = mmap + 3;
     let kill = allow + 1;
@@ -124,7 +137,7 @@ pub(crate) fn program(out: &mut [SockFilter; MAX_INSTRUCTIONS]) -> Option<usize>
     set(4, jump(BPF_JEQ_K, SYS_IOCTL, to(4, ioctl)?, 0))?;
     set(5, jump(BPF_JEQ_K, SYS_FCNTL, to(5, fcntl)?, 0))?;
     set(6, jump(BPF_JEQ_K, SYS_MMAP, to(6, mmap)?, 0))?;
-    for (index, nr) in ALLOWED.iter().enumerate() {
+    for (index, nr) in ALLOWED.iter().chain(clocks).enumerate() {
         let at = first_allowed + index;
         set(at, jump(BPF_JEQ_K, *nr, to(at, allow)?, 0))?;
     }
@@ -132,11 +145,30 @@ pub(crate) fn program(out: &mut [SockFilter; MAX_INSTRUCTIONS]) -> Option<usize>
         default_kill,
         Some(statement(BPF_RET_K, SECCOMP_RET_KILL_PROCESS)),
     )?;
-    // The second argument, both words, equal to one value.
-    for (start, value) in [(ioctl, DMA_BUF_IOCTL_SYNC), (fcntl, F_GETFD)] {
-        set(start, Some(statement(BPF_LD_W_ABS, ARG1_LOW)))?;
+    set(ioctl, Some(statement(BPF_LD_W_ABS, ARG1_HIGH)))?;
+    set(ioctl + 1, jump(BPF_JEQ_K, 0, 0, to(ioctl + 1, kill)?))?;
+    set(ioctl + 2, Some(statement(BPF_LD_W_ABS, ARG1_LOW)))?;
+    let miss = if render.is_some() { gpu } else { kill };
+    set(
+        ioctl + 3,
+        jump(
+            BPF_JEQ_K,
+            DMA_BUF_IOCTL_SYNC,
+            to(ioctl + 3, allow)?,
+            to(ioctl + 3, miss)?,
+        ),
+    )?;
+    for (i, op) in requests.iter().enumerate() {
+        let at = gpu + i;
+        set(at, jump(BPF_JEQ_K, *op, to(at, check_fd)?, 0))?;
+    }
+    // The instruction before check_fd stays KILL for an unknown request.
+    let checks = [(fcntl, F_GETFD, ARG1_LOW, ARG1_HIGH)];
+    let fd = render.map(|number| (check_fd, number, ARG0_LOW, ARG0_HIGH));
+    for (start, value, low, high) in checks.into_iter().chain(fd) {
+        set(start, Some(statement(BPF_LD_W_ABS, low)))?;
         set(start + 1, jump(BPF_JEQ_K, value, 0, to(start + 1, kill)?))?;
-        set(start + 2, Some(statement(BPF_LD_W_ABS, ARG1_HIGH)))?;
+        set(start + 2, Some(statement(BPF_LD_W_ABS, high)))?;
         set(
             start + 3,
             jump(BPF_JEQ_K, 0, to(start + 3, allow)?, to(start + 3, kill)?),
@@ -201,9 +233,51 @@ mod tests {
     }
 
     #[test]
+    fn gpu_requests_are_scoped_to_the_preopened_render_file() {
+        let mut out = [statement(0, 0); MAX_INSTRUCTIONS];
+        let allowed = &[
+            0x40086409, 0xc00c642e, 0xc0206440, 0xc0086441, 0xc0106442, 0xc0186444, 0x40406448,
+            0xc0206449,
+        ];
+        assert_eq!(td_gpu_linux::SNAPSHOT_IOCTLS, allowed);
+        for render in [None, Some(7)] {
+            let len = program(&mut out, render).unwrap();
+            let code = &out[..len];
+            for nr in 0..=500 {
+                let ok = ALLOWED.contains(&nr)
+                    || nr == SYS_MMAP
+                    || (render.is_some() && [35, 228, 230].contains(&nr));
+                assert_eq!(
+                    decide(code, &call(nr, [0; 6])) == SECCOMP_RET_ALLOW,
+                    ok,
+                    "{nr}"
+                );
+            }
+            for &op in allowed {
+                for fd in [0u64, 6, 7, 8, 7 | 1 << 32] {
+                    for request in [
+                        u64::from(op),
+                        u64::from(op) | 1 << 32,
+                        0xc00c642d,
+                        0xc0406400,
+                        0x40206445,
+                    ] {
+                        let ok = render.is_some() && fd == 7 && request == u64::from(op);
+                        assert_eq!(
+                            decide(code, &call(SYS_IOCTL, [fd, request, 0, 0, 0, 0]))
+                                == SECCOMP_RET_ALLOW,
+                            ok
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_filter_admits_its_roster_and_kills_everything_else() {
         let mut out = [statement(0, 0); MAX_INSTRUCTIONS];
-        let length = program(&mut out).unwrap();
+        let length = program(&mut out, None).unwrap();
         let program = &out[..length];
         // Every number, bare: exactly the roster, and mmap without
         // protection bits, are admitted.
