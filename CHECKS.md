@@ -723,8 +723,22 @@ process tree. Requests and loans share the existing admission and
 memory-pressure checks. The wrapper is recorded for `td-builder stop` in
 its checkout.
 
-Kernel `make -j{jobs}` and recipe Cargo jobs use that grant, which the
-evaluator passes through its cleared environment. A nested wrapper reuses an inherited grant.
+The evaluator passes the grant through its cleared environment.
+`build-plan --auto` shares the compiler jobs among independent recipes.
+Ready steps split the free jobs, aiming for two or more jobs per recipe
+when possible. Each worker passes only its share to Cargo and
+`make -j{jobs}`. The kernel runs alone with the full grant. A single
+job keeps the plan serial.
+
+Cache hits finish in the coordinator. Concurrent misses use separate
+processes with their own scratch directories. The coordinator emits
+each `STEP` after staging succeeds and releases its jobs for reuse.
+Consumers wait for every producer, including native and payload inputs.
+Only transitive producers supply recipe output databases, in plan order.
+On failure the coordinator stops scheduling and waits for the other
+workers before returning.
+
+A nested wrapper reuses an inherited grant.
 Lower-level build-plan commands acquire no further memory while holding cache locks. The publisher
 releases its build grant before optional checks, signing or uploads.
 This allocation is per user, like the check host; it does not coordinate

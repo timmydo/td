@@ -62,6 +62,7 @@ mod lock;
 mod main_integration;
 mod nar;
 mod oci;
+mod plan;
 mod ready;
 mod repo;
 mod run_capped;
@@ -4944,30 +4945,6 @@ fn timing_on() -> bool {
     *ON.get_or_init(|| matches!(std::env::var("TD_TIMING"), Ok(v) if v != "0" && !v.is_empty()))
 }
 
-/// RAII stopwatch: prints `[timing] LABEL <ms>` on drop when `TD_TIMING` is set, so a
-/// scope's wall time is reported whichever way it exits (early return, `?`, or fall-through).
-struct Timed {
-    label: String,
-    start: std::time::Instant,
-}
-impl Drop for Timed {
-    fn drop(&mut self) {
-        if timing_on() {
-            eprintln!(
-                "[timing] {} {}ms",
-                self.label,
-                self.start.elapsed().as_millis()
-            );
-        }
-    }
-}
-fn timed(label: impl Into<String>) -> Timed {
-    Timed {
-        label: label.into(),
-        start: std::time::Instant::now(),
-    }
-}
-
 /// build-recipe: build a TS-authored recipe with NO Guile and NO guix-daemon in the
 /// path. Reads the recipe JSON (produced Guile-free by ts-eval), resolves EVERY input
 /// from LOCK (`NAME <path>`, no specification->package) — the source is keyed
@@ -5007,7 +4984,8 @@ fn build_recipe(
     builder_store: Option<(&str, &str, &str)>,
     td_store: Option<&Path>,
     persist: Option<(&str, &str)>,
-) -> Result<Vec<OutputReg>, String> {
+    worker: Option<plan::Worker<'_>>,
+) -> Result<plan::Build, String> {
     // A td-OWNED builder (optional, bootstrap brick 2): the drv's `builder` is a stage0
     // td-builder td placed at `canonical` (store-add-builder), restored under store_dir,
     // refs in db — a binary guix never produced. The on-disk tree is the canonical
@@ -5171,7 +5149,7 @@ fn build_recipe(
             }
         }
         println!("CACHE=hit");
-        return Ok(regs);
+        return Ok(plan::Build::Ready(regs));
     }
     // PERSISTENT-STORE skip (opt-in, TD_PERSIST_STORE/TD_PERSIST_DB): an incremental
     // store that survives ACROSS invocations (the /td/store the loop builds into). If
@@ -5215,7 +5193,7 @@ fn build_recipe(
                 // it the sidecar was absent for almost every step of a real climb.
                 write_step_receipt_sidecar(scratch, &expect, &regs);
                 println!("CACHE=persist");
-                return Ok(regs);
+                return Ok(plan::Build::Ready(regs));
             }
         }
     } else {
@@ -5237,43 +5215,55 @@ fn build_recipe(
                 .to_string(),
         );
     }
-    eprintln!("td-builder: build-recipe: assembled {drv_path}");
-    // A miss builds from its declared inputs alone. The build namespace mounts
-    // all of SCRATCH/newstore, and a SCRATCH kept across runs (`td shell`'s
-    // cache) still holds the realization this one replaces, which would be
-    // there to use undeclared.
-    // Through the scratch remover: a build may leave a directory without
-    // owner write, which a plain recursive remove cannot empty.
-    crate::sandbox::remove_scratch_tree(&scratch.join("newstore"))
-        .map_err(|e| format!("clear {}/newstore: {e}", scratch.display()))?;
-    // td realizes it (no guix-daemon). With a td-owned source store, the source is
-    // staged from td's own store + closure read from the td DB (no daemon interning);
-    // with a td-owned builder, the drv's builder is staged from td's store + its
-    // closure spans the builder DB ∪ the seed DB (no guix-built builder, brick 2);
-    // td_store carries any td-BUILT deps (build-plan) for the multi-db closure's staging.
-    let regs = realize_drv(
-        &drv_file.to_string_lossy(),
-        seed_store_dirs,
-        seed_canonical_prefix,
-        extra_dbs,
-        scratch,
-        &src_overrides,
-        builder_override.as_ref(),
-        td_store,
-    )?;
-    // PERSISTENT-STORE build-into: commit the freshly-built output(s) into the
-    // incremental store so a LATER invocation reads them back (the skip above) —
-    // build-into / read-back across builds, no daemon.
-    if let Some((ps, pd)) = persist {
-        commit_scratch_to_store(scratch, ps, Path::new(pd))?;
-        eprintln!(
-            "td-builder: build-recipe: committed {} output(s) into the persistent store {ps}",
-            regs.len()
-        );
+    let realize = || {
+        eprintln!("td-builder: build-recipe: assembled {drv_path}");
+        // A miss builds from its declared inputs alone. The build namespace mounts
+        // all of SCRATCH/newstore, and a SCRATCH kept across runs (`td shell`'s
+        // cache) still holds the realization this one replaces, which would be
+        // there to use undeclared.
+        // Through the scratch remover: a build may leave a directory without
+        // owner write, which a plain recursive remove cannot empty.
+        crate::sandbox::remove_scratch_tree(&scratch.join("newstore"))
+            .map_err(|e| format!("clear {}/newstore: {e}", scratch.display()))?;
+        // td realizes it (no guix-daemon). With a td-owned source store, the source is
+        // staged from td's own store + closure read from the td DB (no daemon interning);
+        // with a td-owned builder, the drv's builder is staged from td's store + its
+        // closure spans the builder DB ∪ the seed DB (no guix-built builder, brick 2);
+        // td_store carries any td-BUILT deps (build-plan) for the multi-db closure's staging.
+        let regs = realize_drv(
+            &drv_file.to_string_lossy(),
+            seed_store_dirs,
+            seed_canonical_prefix,
+            extra_dbs,
+            scratch,
+            &src_overrides,
+            builder_override.as_ref(),
+            td_store,
+        )?;
+        // PERSISTENT-STORE build-into: commit the freshly-built output(s) into the
+        // incremental store so a LATER invocation reads them back (the skip above) —
+        // build-into / read-back across builds, no daemon.
+        if let Some((ps, pd)) = persist {
+            commit_scratch_to_store(scratch, ps, Path::new(pd))?;
+            eprintln!(
+                "td-builder: build-recipe: committed {} output(s) into the persistent store {ps}",
+                regs.len()
+            );
+        }
+        drop(build_claim);
+        println!("CACHE=miss");
+        Ok(regs)
+    };
+    if let Some(worker) = worker {
+        let output = parsed
+            .outputs
+            .into_iter()
+            .next()
+            .ok_or("recipe has no output")?;
+        worker.start(output.path, scratch, realize)
+    } else {
+        realize().map(plan::Build::Ready)
     }
-    drop(build_claim);
-    println!("CACHE=miss");
-    Ok(regs)
 }
 
 /// Assemble a recipe's `.drv` with NO Guile and NO realize. Parses RECIPE-JSON, resolves
@@ -6804,7 +6794,7 @@ fn provision_auto_vendor(
     )))
 }
 
-/// build-plan: realize a TOPO-ordered chain of recipes where a downstream step
+/// Realize independent recipes concurrently. Each downstream step
 /// consumes an UPSTREAM step's td-BUILT output instead of a guix store path. This
 /// is the edge the per-package locks could not express: `recipe-checks` builds
 /// grep's own derivation Guile-free but still links GUIX's pcre2; here grep links
@@ -6818,7 +6808,7 @@ fn provision_auto_vendor(
 /// recipe's `name`), a `seed`/`source` must pass `auto_seed_provenance` against
 /// the plan's seed store, and anything else is rejected. The recipe is built with
 /// `build_recipe` under STRICT PROVENANCE: the closure spans SEED-DB (the interned
-/// seeds' registrations) ∪ every prior step's `td.db`, and every staged item must
+/// seeds' registrations) and its producers' databases. Every staged item must
 /// be vouched for by one of those dbs and NAR-hash-match it at the sandbox staging
 /// boundary. The output of each step is copied into the shared TD-STORE and its
 /// store path recorded for downstream steps.
@@ -6832,7 +6822,6 @@ fn build_plan(
     persist: Option<(&str, &str)>,
     local_seed_db: Option<&str>,
 ) -> Result<(), String> {
-    use std::collections::BTreeMap;
     let plan =
         std::fs::read_to_string(plan_file).map_err(|e| format!("read plan {plan_file}: {e}"))?;
     std::fs::create_dir_all(scratch).map_err(|e| e.to_string())?;
@@ -6844,7 +6833,7 @@ fn build_plan(
     let tdstore = scratch.join("tdstore");
     std::fs::create_dir_all(&tdstore).map_err(|e| e.to_string())?;
 
-    // recipe name -> its (single) output store path; and each step's td.db, fed
+    // The plan records each step's output store path and feeds its td.db
     // into the closure of later steps so a td-built dep resolves. The db set is
     // SEEDED with the plan's seed db (the registrations `store-add-recursive`
     // wrote when the seeds were interned), typed `AuditedSeed`; each step's
@@ -6872,7 +6861,7 @@ fn build_plan(
     if let Some(db) = local_seed_db {
         authenticate_local_seed_db(db, Path::new(seed_store), scratch)?;
     }
-    let mut built: BTreeMap<String, String> = BTreeMap::new();
+    let mut steps = Vec::new();
     // The keyed db follows the same rule: a graph that interns no pinned seed
     // (one built wholly in the build root from local sources) leaves it
     // unwritten, and an absent entry would red the first step that reads it.
@@ -6883,7 +6872,6 @@ fn build_plan(
     {
         td_dbs.push((db.to_string(), sandbox::InputOrigin::AuditedSeed));
     }
-    let mut build_root_admitted = false;
     let store_prefix = store::store_dir();
 
     for raw in plan.lines() {
@@ -6908,32 +6896,52 @@ fn build_plan(
             .get("name")
             .and_then(json::Json::as_str)
             .ok_or_else(|| format!("recipe {recipe_json}: no name"))?;
-        let step_scratch = scratch.join(name);
-        std::fs::create_dir_all(&step_scratch).map_err(|e| e.to_string())?;
+        let src_key = format!("{name}-source");
+        let lock_text = std::fs::read_to_string(lock_file)
+            .map_err(|e| format!("read lock {lock_file}: {e}"))?;
+        let entries = lock::parse(&lock_text, &src_key)?;
+        plan::add(
+            &mut steps,
+            name,
+            recipe_text,
+            entries,
+            scratch.join(name),
+            src_key,
+        )?;
+    }
+    let fixed_dbs = td_dbs.len();
+    let start = |step: &plan::Step, prior: &[plan::Step], jobs: Option<usize>| {
+        let name = step.name.as_str();
+        let recipe_text = &step.recipe;
+        let alist = json::parse(recipe_text).map_err(|_| "invalid recipe JSON")?;
+        let step_scratch = &step.scratch;
+        std::fs::create_dir_all(step_scratch).map_err(|e| e.to_string())?;
+        let src_key = &step.source_key;
+        td_dbs.truncate(fixed_dbs);
         // A build-root step's root is vouched by its own db beside the seed db,
-        // authenticated against the compiled lock and typed BuildRoot — admitted
-        // once, by the first step that declares it.
-        if alist.get("buildRoot").is_some() && !build_root_admitted {
+        // authenticated against the compiled lock and typed BuildRoot.
+        if alist.get("buildRoot").is_some() {
             let db = build_root::db_path(Path::new(seed_db), &build_root::lock()?)?;
             build_root::authenticate_db(&db, Path::new(seed_store))?;
             td_dbs.push((
                 db.to_string_lossy().into_owned(),
                 sandbox::InputOrigin::BuildRoot,
             ));
-            build_root_admitted = true;
         }
-        // Whole-step wall clock (TD_TIMING): the per-rung total the user sees ticking by, so a
-        // recipe {name} phase breakdown can be compared against its step {name} total.
-        let _step_t = timed(format!("step {name}"));
-
-        // Substitute td-recipe-output entries with the producing step's output.
-        let src_key = format!("{name}-source");
-        let lock_text = std::fs::read_to_string(lock_file)
-            .map_err(|e| format!("read lock {lock_file}: {e}"))?;
-        let entries = lock::parse(&lock_text, &src_key)?;
+        for &index in &step.ancestors {
+            let producer = prior.get(index).ok_or("missing producer")?;
+            td_dbs.push((
+                producer
+                    .scratch
+                    .join("td.db")
+                    .to_string_lossy()
+                    .into_owned(),
+                sandbox::InputOrigin::RecipeOutput,
+            ));
+        }
         let mut resolved = String::new();
         let mut substituted: Vec<String> = Vec::new();
-        for e in &entries {
+        for e in &step.entries {
             // Class-typed provenance gate (re #469): a td-recipe-output MUST be an
             // earlier step's build; a seed/source MUST be a canonical store item
             // interned in the plan's seed store; nothing else is admissible. This
@@ -6942,18 +6950,18 @@ fn build_plan(
             // channel that can type arbitrary host paths as seeds.
             let path = match e.class {
                 lock::Class::TdRecipeOutput => {
-                    let p = built.get(&e.name).ok_or_else(|| {
+                    let p = plan::output(prior, &e.name).ok_or_else(|| {
                         format!("step `{name}': lock entry `{}' is td-recipe-output but no earlier step built it (plan out of topo order?)", e.name)
                     })?;
                     substituted.push(format!("{}={}", e.name, p));
-                    p.clone()
+                    p
                 }
                 lock::Class::Seed | lock::Class::Source => {
                     // Digest-gate by the SOURCE KEY, not the lock entry name (see
                     // seed_gate_key): the recipe's own source entry is named
                     // `{name}-source` but pinned under its `sourceInput` key, which may
                     // be a shared seed.
-                    let gate_key = seed_gate_key(&e.name, &src_key, &alist);
+                    let gate_key = seed_gate_key(&e.name, src_key, &alist);
                     auto_seed_provenance(
                         &store_prefix,
                         Path::new(seed_store),
@@ -6962,7 +6970,7 @@ fn build_plan(
                         &e.path,
                         scratch,
                     )?;
-                    e.path.clone()
+                    e.path.as_str()
                 }
                 lock::Class::Crate => {
                     return Err(format!(
@@ -6991,19 +6999,18 @@ fn build_plan(
         // vendor tree and handed to build_recipe as the typed vendor tree (TD_VENDOR_DIR) —
         // NOT a lock line, so the crate-class reject above stays intact (re #469/#547).
         // None for every other step ⇒ the vendor channel is unchanged for the gnu corpus.
-        let vendor_owned = provision_auto_vendor(&alist, name, &step_scratch)?;
+        let vendor_owned = provision_auto_vendor(&alist, name, step_scratch)?;
         let vendor_arg = vendor_owned
             .as_ref()
             .map(|(c, s, d)| (c.as_str(), s.as_str(), d.as_str()));
 
-        // Closure content-scans the ladder's interned-seed store (seeds) + reads every prior
-        // step's td.db (td deps, whose bytes live in the shared td-store, outside the seed dir).
+        // Dependency dbs track outputs staged outside the seed directory.
         let seed_dirs = [seed_store.to_string()];
         let seed_canonical = store::store_dir();
-        let regs = build_recipe(
-            &recipe_text,
+        build_recipe(
+            recipe_text,
             &resolved_lock.to_string_lossy(),
-            &step_scratch,
+            step_scratch,
             &seed_dirs,
             &seed_canonical, // interned seeds are canonically /td/store (store-add-recursive)
             &td_dbs,
@@ -7012,46 +7019,58 @@ fn build_plan(
             builder_store, // builder_store: the td-placed stage0 (TD_BUILDER_*), or None → self
             Some(&tdstore), // td_store: stage td-built deps from the shared td-store
             persist, // persist: reuse-or-commit each rung across runs (re #469), or None → clean-room in-run store
-        )?;
-        // Single-output recipes (the gnu corpus): the dep is regs[0].
-        let out = regs
-            .first()
-            .ok_or_else(|| format!("step `{name}': build produced no output"))?;
-        let base = out
-            .store_path
-            .rsplit('/')
-            .next()
-            .ok_or_else(|| format!("step `{name}': output is not a store path"))?;
-        // Atomically stage the step's output into the per-invocation td-store so a
-        // downstream step can bind-mount it (a real dir, no symlink). This store has no
-        // persistent db, so any already-present mismatch is a real in-invocation conflict:
-        // fail closed (registered = true), never a torn-orphan recovery. HARDLINK
-        // (link=true): both trees are on the same filesystem and immutable, so sharing the
-        // inode is safe and avoids a second full byte-copy of the (possibly huge) output.
-        let physical = step_scratch.join("newstore").join(base);
-        let dest = tdstore.join(base);
-        let tc = std::time::Instant::now();
-        commit_tree_checked(&physical, &dest, &out.nar_hash, true, true)?;
-        if timing_on() {
-            eprintln!(
-                "[timing] recipe {name} tdstore-commit={}ms",
-                tc.elapsed().as_millis()
-            );
-        }
-        built.insert(name.to_string(), out.store_path.clone());
-        td_dbs.push((
-            step_scratch.join("td.db").to_string_lossy().into_owned(),
-            sandbox::InputOrigin::RecipeOutput,
-        ));
-        println!("STEP {name} {}", out.store_path);
+            jobs.map(|jobs| plan::Worker {
+                name,
+                store: &tdstore,
+                jobs,
+            }),
+        )
+    };
+    plan::run(
+        &mut steps,
+        check_memory::build_jobs(),
+        start,
+        &tdstore,
+        sys::wait_any,
+    )?;
+    eprintln!("td-builder: build-plan complete — {} step(s)", steps.len());
+    Ok(())
+}
+
+fn stage_plan_output(
+    name: &str,
+    step_scratch: &Path,
+    tdstore: &Path,
+    regs: Vec<OutputReg>,
+) -> Result<String, String> {
+    // Single-output recipes (the gnu corpus): the dep is regs[0].
+    let out = regs
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("step `{name}': build produced no output"))?;
+    let base = out
+        .store_path
+        .rsplit('/')
+        .next()
+        .ok_or_else(|| format!("step `{name}': output is not a store path"))?;
+    // Atomically stage the step's output into the per-invocation td-store so a
+    // downstream step can bind-mount it (a real dir, no symlink). This store has no
+    // persistent db, so any already-present mismatch is a real in-invocation conflict:
+    // fail closed (registered = true), never a torn-orphan recovery. HARDLINK
+    // (link=true): both trees are on the same filesystem and immutable, so sharing the
+    // inode is safe and avoids a second full byte-copy of the (possibly huge) output.
+    let physical = step_scratch.join("newstore").join(base);
+    let dest = tdstore.join(base);
+    let tc = std::time::Instant::now();
+    commit_tree_checked(&physical, &dest, &out.nar_hash, true, true)?;
+    if timing_on() {
         eprintln!(
-            "td-builder: build-plan step `{name}': out {} (staged into td-store {})",
-            out.store_path,
-            tdstore.display()
+            "[timing] recipe {name} tdstore-commit={}ms",
+            tc.elapsed().as_millis()
         );
     }
-    eprintln!("td-builder: build-plan complete — {} step(s)", built.len());
-    Ok(())
+
+    Ok(out.store_path)
 }
 
 /// A recipe's declared inputs — the JSON `inputs` array UNION `nativeInputs`
@@ -11595,6 +11614,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                     builder_store,
                     td_store,
                     persist,
+                    None,
                 )
                 .map(|_| ())
             };

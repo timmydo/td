@@ -131,10 +131,10 @@ builder/src/lock.rs	allocating-conversion	3
 builder/src/lock.rs	allocation-macro	2
 builder/src/lock.rs	unchecked-growth-or-clone	1
 builder/src/main.rs	allocating-constructor	13
-builder/src/main.rs	allocating-conversion	472
-builder/src/main.rs	allocation-macro	549
+builder/src/main.rs	allocating-conversion	471
+builder/src/main.rs	allocation-macro	548
 builder/src/main.rs	heap-owner	6
-builder/src/main.rs	unchecked-growth-or-clone	357
+builder/src/main.rs	unchecked-growth-or-clone	353
 builder/src/main_integration.rs	allocating-conversion	29
 builder/src/main_integration.rs	allocation-macro	30
 builder/src/main_integration.rs	unchecked-growth-or-clone	5
