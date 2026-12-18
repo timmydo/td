@@ -1,0 +1,24 @@
+{
+  "provider": "gcp",
+  "environment": "production",
+  "namespace": "forge",
+  "gcp": {
+    "project": "git-forge-1",
+    "zone": "us-central1-a",
+    "bucket": "git-forge-1-prod-images",
+    "service_account": "forge-production-ops@git-forge-1.iam.gserviceaccount.com"
+  },
+  "dns": {
+    "provider": "cloudflare",
+    "zone": "00000000000000000000000000000000"
+  },
+  "forge": {
+    "machine": "e2-standard-2",
+    "image": "forge-001",
+    "disk_gib": 100,
+    "ssh_source": "192.0.2.42/32",
+    "domain": "tdlinux.org",
+    "public": "code.tdlinux.org",
+    "review": "review.tdlinux.org"
+  }
+}

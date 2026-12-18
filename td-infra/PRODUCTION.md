@@ -1,0 +1,118 @@
+# One forge with local builders
+
+Use [production.example.json](production.example.json) for the first
+private deployment in `git-forge-1`. It requests one `e2-standard-2`
+in `us-central1-a`, a 100 GiB balanced boot disk and one static external
+IPv4 address. No cloud worker is in this plan. The machine stays
+reachable by SSH only from the configured IPv4 range until publication.
+Public and review DNS use separate names on that address.
+
+## Check the monthly target offline
+
+```sh
+td-infra plan td-infra/production.example.json
+td-infra plan td-infra/production.example.json budget td-infra/production-budget.example.json
+```
+
+The [budget file](production-budget.example.json) is an editable USD
+planning scenario. Compare local prices and projected usage before
+deployment and after changing machine size, retention or public access.
+The estimate covers 744 hours, rounds each component up to cents, and
+counts no credit, free allowance or discount.
+
+| Assumption | USD |
+|---|---:|
+| One VM at an assumed $0.07/h | 52.08 |
+| IPv4 in use at $0.005/h | 3.72 |
+| 100 GiB balanced disk | 10.20 |
+| One custom image budgeted at the full disk size | 5.14 |
+| 50 GiB of billable incremental snapshots | 2.57 |
+| 100 GiB total outbound at $0.12/GiB | 12.00 |
+| Reserve for staging, storage operations and other costs | 5.00 |
+| **Total** | **90.71** |
+
+Check [Compute pricing](https://cloud.google.com/products/compute/pricing)
+and the [Iowa E2 breakdown](https://compute.info/providers/google-cloud/e2-standard-2/).
+The VM rate above includes a small cushion. Check the
+[disk and image rates](https://cloud.google.com/compute/disks-image-pricing)
+and [network rates](https://cloud.google.com/vpc/network-pricing)
+for the actual region and traffic destinations. The egress assumption
+uses North American pricing. Count clones, mirrors, builder traffic
+and every off-host backup. For example, a 3 GiB daily export uses
+93 GiB in 31 days. At 200 GiB total egress the estimate reaches
+$102.71. Measure export size before selecting frequency. Measure
+snapshot churn separately. Recovery disks, overlap with a replacement,
+extra images, detached addresses, taxes, local vault expenses and other
+project resources may exceed the reserve.
+
+An automation must check exit status and `within_limit`. A valid
+estimate exits zero even when spending would reach or exceed the
+target. Missing rates or a machine, region or provider mismatch fail.
+The estimate never contacts a billing API or blocks cloud operations.
+Set spending alerts in the billing account and monitor actual usage.
+Confirm the credit and its renewal independently.
+
+## Prepare the private installation
+
+1. Make an operator-owned copy of the profile. Replace the documentation
+   SSH address with the trusted public source range. The first profile
+   allows one range. Builders and the independent backup host must be
+   able to use that route, for example through a common trusted egress.
+   Replace the zero Cloudflare zone with the real ID before registration.
+   Review the project-wide access of any trial principals and fence
+   old writers. Confirm that the bucket, account, image and compute names
+   are unused. Keep the rehearsal context separate.
+2. Register once and review the two offline plans from the named context.
+
+   ```sh
+   td-infra context create prod /absolute/path/to/production.json
+   td-infra --context prod plan forge budget td-infra/production-budget.example.json
+   td-infra --context prod plan forge
+   ```
+
+3. Follow [enrollment and disk verification](PREFLIGHT.md) with real
+   mirror destinations, verified host keys and both HTTPS origins.
+   **Get explicit approval of the CA terms and certificate requests
+   before provisioning.** Creation boots the machine. Both ACME
+   clients start on boot and can send orders immediately. HTTP-01
+   validation will fail while DNS or port 80 is unavailable.
+
+   For an extended private phase, arrange and verify a separate
+   outbound HTTPS denial covering this VM **before creation**. For
+   example, use a pre-existing project policy enforced at first boot.
+   Keep the SSH route available. This also blocks other HTTPS downloads.
+   The provision command installs no such policy. Without a verified
+   denial, keep testing on separate disposable origins with a local
+   issuer and reserve the production boot for a short authorized
+   cutover window. Repeated failed orders can delay issuance.
+
+   After authorization follow [bootstrap](BOOTSTRAP.md) and the
+   [cloud driver](DESIGN.md#cloud-driver) through private status.
+   Leave publication closed. Do not launch the trial builder.
+4. Verify the host key and [import trusted main](../td-forge/OPERATOR.md).
+   For td choose SHA-1, a reviewed suite covering the guest inputs and
+   split policy. Keep agent submissions on their delegated branches.
+   Use one slot per host to start. For new builder names run
+
+   ```sh
+   ssh operator protect-main "$base" 0 split "$suite"
+   ssh operator set-builder workstation 0 30 1
+   ssh operator set-builder laptop 0 20 1
+   ssh operator builder-status
+   ```
+
+   These are initial grants. Check current versions before subsequent
+   edits. Enroll distinct reader and builder keys with the complete
+   delegation file. Use [disposable guests](../td-forge/OPERATOR.md#run-checks-in-disposable-td-guests)
+   on each enabled machine. The higher number wins among available
+   workers. A running laptop offers its slot on battery too. With both
+   offline, submissions wait. Checks never run on the forge.
+5. Verify individual approval, mirror reconciliation and an independent
+   [backup and restore](BACKUP.md) before switching writers. Monitor
+   [storage, mirrors and worker availability](MONITOR.md) with zero
+   minimum online slots when local machines may sleep. Review the
+   monthly estimate again before separately authorizing publication of
+   `code.tdlinux.org` and `review.tdlinux.org`. After authorized
+   publication verify public DNS and HTTP routing for both names,
+   lift the temporary outbound restriction, then verify both
+   certificates and SSH-approved browser pairing.

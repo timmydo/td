@@ -1,0 +1,15 @@
+{
+  "provider": "gcp",
+  "region": "us-central1",
+  "machine": "e2-standard-2",
+  "limit_cents": 10000,
+  "machine_micros_hour": 70000,
+  "ipv4_micros_hour": 5000,
+  "balanced_micros_gib_hour": 137,
+  "image_micros_gib_hour": 69,
+  "snapshot_micros_gib_hour": 69,
+  "snapshot_gib": 50,
+  "egress_cents_gib": 12,
+  "egress_gib": 100,
+  "reserve_cents": 500
+}

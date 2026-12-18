@@ -38,6 +38,8 @@ td-infra [--context NAME] apply forge [ACTION]
             recover-daily NAME SNAPSHOT_ID DISK_ID POLICY_ID
 Production changes require --context NAME. Apply without ACTION provisions the machine.
 td-infra plan PROFILE
+td-infra [--context NAME] plan forge budget ASSUMPTIONS.json
+td-infra plan PROFILE budget ASSUMPTIONS.json
 td-infra preflight PROFILE ENROLLMENT_DIR LOGIN.pub ADMIN.pub [RAW]
 td-infra package PROFILE RAW ARCHIVE.tar.gz
 td-infra exchange PROFILE preflight [dns]

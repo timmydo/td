@@ -1,6 +1,7 @@
 //! Google Compute Engine and Cloud Storage. The provider owns operation
 //! polling, resource dependencies, and its own request grammar.
 mod bootstrap;
+mod budget;
 mod cleanup;
 pub mod cloud;
 pub mod exchange;
@@ -99,6 +100,7 @@ pub fn plan(p: &Profile<'_>, out: &mut impl Write) -> Result<()> {
 pub fn run(p: &Profile<'_>, op: &str, rest: &[&str], out: &mut impl Write) -> Result<()> {
     match (op, rest) {
         ("plan", []) => plan(p, out),
+        ("plan", ["budget", file]) => budget::estimate(p, file, out),
         ("certificates", ["--apply", net, days]) => cloud::certificates(p, net, days, out),
         ("exchange", ["bootstrap", user]) => {
             operator::run(p, None, operator::Task::Bootstrap(user), out)

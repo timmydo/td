@@ -300,3 +300,71 @@ fn require_an_explicit_rehearsal_before_operator_sign_in() {
         )
         .contains("desktop OAuth"));
 }
+
+#[test]
+fn one_private_production_vm_with_local_workers_fits_the_monthly_plan() {
+    let registry = Registry::new();
+    let profile = concat!(env!("CARGO_MANIFEST_DIR"), "/production.example.json");
+    let budget = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/production-budget.example.json"
+    );
+    registry.call(&["context", "create", "trial", TEST], true);
+    registry.call(&["context", "create", "production", profile], true);
+    registry.call(&["context", "use", "trial"], true);
+    let estimate = registry.call(
+        &["--context", "production", "plan", "forge", "budget", budget],
+        true,
+    );
+    assert_eq!(
+        estimate,
+        registry.call(&["plan", profile, "budget", budget], true)
+    );
+    assert!(estimate.contains("\"total_cents\":9071"), "{estimate}");
+    assert!(estimate.contains("\"within_limit\":true"));
+    let resources = registry.call(&["--context", "production", "plan", "forge"], true);
+    let private = resources
+        .lines()
+        .filter(|r| r.contains("\"phase\":\"provision\""))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        private
+            .iter()
+            .filter(|r| r.contains("\"machineType\""))
+            .count(),
+        1
+    );
+    assert!(!private
+        .iter()
+        .any(|r| r.contains("\"443\"") || r.contains("api.cloudflare.com")));
+    assert!(resources.contains("code.tdlinux.org") && resources.contains("review.tdlinux.org"));
+
+    let path = registry.0.join("cost");
+    let cost = fs::read_to_string(budget).unwrap();
+    let change = |from: &str, to: &str, ok: bool| {
+        assert!(cost.contains(from));
+        fs::write(&path, cost.replace(from, to)).unwrap();
+        registry.call(&["plan", profile, "budget", path.to_str().unwrap()], ok)
+    };
+    for (from, to) in [
+        ("10000", "9071"),
+        ("egress_gib\": 100", "egress_gib\": 200"),
+        ("snapshot_gib\": 50", "snapshot_gib\": 500"),
+    ] {
+        let log = change(from, to, true);
+        assert!(log.contains("\"within_limit\":false"), "{log}");
+    }
+    for (from, to) in [
+        ("gcp", "other"),
+        ("e2-standard-2", "e2-medium"),
+        ("us-central1", "us-west2"),
+        ("70000", "0"),
+        ("70000", "0.1"),
+        ("70000", "4294967296"),
+        ("137", "-1"),
+        ("{", "{\"more\":1,"),
+        ("{", "{\"limit_cents\":1,"),
+    ] {
+        change(from, to, false);
+    }
+}

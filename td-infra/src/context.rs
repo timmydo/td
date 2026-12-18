@@ -75,7 +75,7 @@ pub fn check_file(meta: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-fn read<'a>(file: &str, buf: &'a mut [u8], private: bool) -> Result<&'a mut [u8]> {
+pub(crate) fn read<'a>(file: &str, buf: &'a mut [u8], private: bool) -> Result<&'a mut [u8]> {
     let (mut reader, meta) = td_fs::open_real_file(Path::new(file), "configuration")
         .map_err(|_| "cannot open configuration")?;
     if private {

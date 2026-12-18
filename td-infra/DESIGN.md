@@ -99,6 +99,26 @@ describes a fresh installation and never consults the cloud. Use the
 provider exchange or the built-in cloud driver for observed state. Consume output only after checking
 exit status. Diagnostics go to stderr.
 
+### Monthly estimate
+
+Use `td-infra plan PROFILE budget FILE` or
+`td-infra --context NAME plan forge budget FILE` to price one always-on
+forge offline. See the [local builder deployment](PRODUCTION.md).
+The caller supplies a separate bounded JSON object for the exact
+provider, region and machine. Use the keys in the
+[example](production-budget.example.json). All numbers are unsigned
+32-bit integers. Rates and limit must be positive. Hourly rates use
+millionths of a US dollar. Egress uses cents per GiB. The reserve
+and limit use cents. Supply total billable snapshot storage in GiB
+and total outbound GiB per month.
+
+Use 744 hours for the machine, one address, a balanced disk and a
+single custom image at the profile disk size, and the snapshot storage.
+Round each charge up to cents before summing. A successful command
+emits a single estimate including `within_limit`, true only for a
+total strictly below the limit. The estimate grants no authority and
+sets no spending cap.
+
 ## Project setup
 
 Follow [project bootstrap](BOOTSTRAP.md) to provision the Google
