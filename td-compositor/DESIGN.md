@@ -947,12 +947,12 @@ any wait for windows to map. When td-agent requests continuation,
 recheck the seat and expected workspace and submit progress without pixels.
 Only LOOK or CROP supplies fresh pixels. This delay allows a redraw,
 without guaranteeing the application has finished. Each step gets
-a new single-use submission. Stop before repeating a command with
-the same target digest and position on the same workspace. For
-application commands compare all listed tiles. Retain the command
-signatures only for this task. Default to
-48 rounds and 1200 seconds including waits. Reserve the final round
-for completion. For intermediate window actions, indicate whether
+a new single-use submission. The broker detects repeated actions and
+decides when to finish. Independently refuse replayed input to the
+same live target in the same state. Enforce the negotiated maximum
+on every LOOK or MORE, including inspections and broker-local tools.
+Only a final action or answer can use the last round. Default to
+48 rounds and 1200 seconds including waits. For intermediate window actions, indicate whether
 the surface updated and report the observed change
 by comparing local digests. WAIT N uses this path without sending
 input. A stale target can be inspected again after a skipped step.
@@ -1069,7 +1069,15 @@ ten-second launch indication and returns one byte (0 ordinary window,
 the indication. Opcode 9 collects a live submission once or gets EOF.
 The response starts with a u64 request number and 256 zero-padded
 question bytes. For an all-zero question the only remaining fields
-are a u32 clip length and mono PCM for captions. Otherwise follow with
+are a u32 clip length and mono PCM for captions. For desktop questions,
+send seventeen 32-byte comparison keys. The first covers the workspace
+and eligible surface identities and placements before any crop. The
+next eight cover their numbered tiles and available pixel digests,
+terminal text digests or view revisions. The last eight identify the
+corresponding surface generations independently of placement or displayed
+content. Match native input by this identity and its advertised revision.
+Missing slots are zero. Use existing observations only.
+These broker-local keys confer no authority. Follow with
 three prior question and answer pairs of 256 and 512 zero-padded bytes
 each in chronological order, unused pairs first, a u32 byte length
 and up to 20480 bytes of UTF-8 window context, a u32 clip length (zero
@@ -1108,7 +1116,8 @@ sample. Drop the channel on cancellation, disconnect or invalid reply.
   current physical seat and viewer binding before applying a decision.
   Drain and ignore any outstanding decision from a previous turn.
 
-LOOK requests one screen for the next round. LIST requests numbered
+LOOK requests one screen for the next round. Prefix inspection
+commands with MORE to request a result. LIST requests numbered
 windows without pixels. READ N returns a description and CROP N a
 single rectangle with its desktop origin. Check the listed tile's
 generation and placement again. VIEWS takes two to four distinct

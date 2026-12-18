@@ -261,6 +261,7 @@ pub(crate) struct PromptTile {
 #[derive(Clone, Copy)]
 pub(crate) struct Choices {
     pub tiles: [Option<PromptTile>; 8],
+    pub layout_key: [u8; 32],
     pub terminals: usize,
     pub revisions: [u64; 8],
     pub digests: [Option<[u8; 32]>; 8],
@@ -499,9 +500,7 @@ impl Task {
         parts: &[&[u8]],
     ) -> bool {
         let mut hash = crate::sha256::Sha256::new();
-        hash.update(&tile.surface.generation.to_be_bytes());
-        hash.update(&tile.surface.key.client.to_be_bytes());
-        hash.update(&tile.surface.key.object.to_be_bytes());
+        hash.update(&tile.surface_key());
         for part in parts {
             hash.update(part);
         }
@@ -510,55 +509,63 @@ impl Task {
             && crate::allocation::push_in(admission, &mut self.seen, signature).is_ok()
     }
 
-    pub fn record(
+    pub fn reserve_follow_up(&mut self) -> bool {
+        if !self.can_continue() {
+            return false;
+        }
+        self.steps += 1;
+        true
+    }
+
+    pub fn guard_input(
         &mut self,
         admission: &impl crate::allocation::Reservations,
-        command: &str,
         choices: &Choices,
         action: &DesktopAction,
-        more: bool,
-    ) -> Result<(), &'static [u8]> {
-        let mut hash = crate::sha256::Sha256::new();
-        hash.update(command.as_bytes());
-        hash.update(&[choices.workspace]);
-        for (tile, pixels) in choices.tiles.iter().zip(&choices.digests) {
-            if let Some(tile) = tile {
-                if matches!(action, DesktopAction::Window(target, _) if target != tile) {
-                    continue;
-                }
-                hash.update(&tile.rect.x.to_be_bytes());
-                hash.update(&tile.rect.y.to_be_bytes());
-                if let Some(digest) = pixels {
-                    hash.update(digest);
-                }
+    ) -> bool {
+        self.feedback = "done";
+        let DesktopAction::Window(target, step) = action else {
+            return true;
+        };
+        if !self.observed {
+            return false;
+        }
+        self.watch = choices
+            .tiles
+            .iter()
+            .zip(choices.digests)
+            .find_map(|(tile, digest)| {
+                (tile.as_ref() == Some(target)).then_some((*target, digest?))
+            });
+        self.redrawn = false;
+        let digest = self.watch.map(|(_, d)| d).unwrap_or_default();
+        let mut gesture = crate::sha256::Sha256::new();
+        match step {
+            Step::Wait => return true,
+            Step::Focus => gesture.update(b"focus"),
+            Step::Page { down, .. } => gesture.update(&[b'P', u8::from(*down)]),
+            Step::Keys {
+                typing, command, ..
+            } => {
+                gesture.update(&[b'K', u8::from(*typing)]);
+                gesture.update(command);
+            }
+            Step::Pointer(aim) => {
+                gesture.update(&[b'M', u8::from(aim.click)]);
+                gesture.update(&aim.x.to_be_bytes());
+                gesture.update(&aim.y.to_be_bytes());
             }
         }
-        let signature = hash.finalize();
-        if self.seen.contains(&signature) && !matches!(action, DesktopAction::Window(_, Step::Wait))
-        {
-            return Err(b"Stopped before repeating a step on an unchanged target.");
-        }
-        if more {
-            if !self.can_continue() {
-                return Err(b"Task reached its step limit. Ask again to continue.");
-            }
-            crate::allocation::push_in(admission, &mut self.seen, signature)
-                .map_err(|_| b"Could not keep task progress.".as_slice())?;
-            self.feedback = "done";
-            if let DesktopAction::Window(target, _) = action {
-                self.watch =
-                    choices
-                        .tiles
-                        .iter()
-                        .zip(choices.digests)
-                        .find_map(|(tile, digest)| {
-                            (tile.as_ref() == Some(target)).then_some((*target, digest?))
-                        });
-                self.redrawn = false;
-            }
-            self.steps += 1;
-        }
-        Ok(())
+        self.accept_input(
+            admission,
+            *target,
+            &[
+                b"gesture",
+                &target.placement_key(choices.workspace),
+                &digest,
+                &gesture.finalize(),
+            ],
+        )
     }
 }
 
@@ -657,6 +664,24 @@ impl<'a> DesktopAction<'a> {
 }
 
 impl PromptTile {
+    fn surface_key(self) -> [u8; 32] {
+        let mut key = crate::sha256::Sha256::new();
+        key.update(&self.surface.generation.to_be_bytes());
+        key.update(&self.surface.key.client.to_be_bytes());
+        key.update(&self.surface.key.object.to_be_bytes());
+        key.finalize()
+    }
+
+    pub fn placement_key(self, workspace: u8) -> [u8; 32] {
+        let mut key = crate::sha256::Sha256::new();
+        key.update(&[workspace]);
+        key.update(&self.surface_key());
+        for coord in [self.rect.x, self.rect.y, self.rect.width, self.rect.height] {
+            key.update(&coord.to_be_bytes());
+        }
+        key.finalize()
+    }
+
     // Sample the client area before the overlay and pointer are painted.
     // This is change feedback only. No pixel data leaves the frame.
     pub fn sample(&self, frame: &[u8], stride: usize) -> Option<u64> {
@@ -1091,6 +1116,35 @@ impl Prompt {
             .as_ref()?
             .0
             .checked_sub(u64::try_from(self.task.as_ref()?.steps).ok()?)
+    }
+
+    pub(crate) fn action_targets(&self) -> Option<td_agent_prompt::ActionTargets> {
+        let choices = self.choices.as_ref()?;
+        let task = self.task.as_ref()?;
+        let mut targets = td_agent_prompt::ActionTargets::default();
+        let (layout, windows) = targets.split_first_mut()?;
+        *layout = choices.layout_key;
+        let (views, surfaces) = windows.split_first_chunk_mut::<8>()?;
+        for (i, (slot, tile)) in views.iter_mut().zip(choices.tiles).enumerate() {
+            let Some(tile) = tile else { continue };
+            let identity = tile.surface_key();
+            *surfaces.get_mut(i)? = identity;
+            let mut view = crate::sha256::Sha256::new();
+            view.update(&identity);
+            if let Some(digest) = choices.digests.get(i)?.as_ref() {
+                view.update(&tile.placement_key(choices.workspace));
+                view.update(digest);
+            } else if let Some(read) = task.terminal_read.filter(|r| r.tile == tile) {
+                view.update(&read.digest);
+            } else if let Some((_, revision)) = task.web_read.filter(|(t, _)| *t == tile) {
+                view.update(&revision.to_be_bytes());
+            } else {
+                view.update(&choices.revisions.get(i)?.to_be_bytes());
+            }
+            *slot = view.finalize();
+        }
+
+        Some(targets)
     }
 
     pub fn history_command(&self) -> bool {
@@ -1658,16 +1712,25 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
         }
         None
     };
-    let (id, question, capture, history, context, audio) = {
+    let (id, question, capture, history, context, audio, targets) = {
         let mut rt = runtime.lock().map_err(|_| String::new())?;
         let Some((id, question, capture, history, context)) = rt.collect_agent_capture(first)
         else {
             return Ok(());
         };
-        (id, question, capture, history, context, rt.agent_audio()?)
+        (
+            id,
+            question,
+            capture,
+            history,
+            context,
+            rt.agent_audio()?,
+            rt.agent_targets()?,
+        )
     };
     crate::control::write_answer(&mut stream, &id.to_be_bytes(), deadline)?;
     crate::control::write_answer(&mut stream, &question, deadline)?;
+    crate::control::write_answer(&mut stream, targets.as_flattened(), deadline)?;
     crate::control::write_answer(&mut stream, history.as_flattened(), deadline)?;
     crate::control::write_answer(&mut stream, &(context.len() as u32).to_be_bytes(), deadline)?;
     crate::control::write_answer(&mut stream, context.as_bytes(), deadline)?;
@@ -1989,34 +2052,16 @@ mod tests {
     }
 
     #[test]
-    fn task_reserves_the_last_round_for_finishing() {
-        let mut task = Task::new();
-        let choices = Choices {
-            terminals: 0,
-            tiles: [None; 8],
-            revisions: [0; 8],
-            samples: [None; 8],
-            digests: [None; 8],
-            workspace: 1,
-        };
-        let admission = crate::allocation::Alloc::UNLIMITED;
-        let action = DesktopAction::parse(choices, b"OPEN news").unwrap();
-        for round in 1..task.limit {
-            task.record(
-                &admission,
-                &format!("command {round:0100}"),
-                &choices,
-                &action,
-                true,
-            )
-            .unwrap();
+    fn seat_enforces_the_negotiated_round_ceiling() {
+        for limit in [2, 48, 96] {
+            let mut task = Task::new();
+            task.limit = limit;
+            for _ in 1..limit {
+                assert!(task.reserve_follow_up());
+            }
+            assert!(!task.reserve_follow_up());
+            assert_eq!(task.steps + 1, limit);
         }
-        assert!(task
-            .record(&admission, "OPEN news", &choices, &action, true)
-            .is_err());
-        assert!(task
-            .record(&admission, "OPEN news", &choices, &action, false)
-            .is_ok());
     }
 
     #[test]

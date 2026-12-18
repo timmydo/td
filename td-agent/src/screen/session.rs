@@ -192,8 +192,19 @@ pub(crate) fn settled(text: &str, elapsed: Duration) -> bool {
     elapsed >= Duration::from_secs(if question { 1 } else { 6 })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Plan {
+    Finish,
+    Continue,
+}
+
 #[derive(Default)]
 pub(super) struct Progress {
+    pub(super) targets: td_agent_prompt::ActionTargets,
+    actions: Vec<[u8; 32]>,
+    pending: Option<[u8; 32]>,
+    closed: bool,
+    limit: Option<u64>,
     pub(super) activity: Vec<super::log::Step>,
     pub(super) offers: super::native::Offers,
     pub(super) skills: super::skill::Catalog,
@@ -217,6 +228,80 @@ impl Progress {
 
     pub(super) fn stalled(&self, next: &str) -> bool {
         self.repeated && next.strip_prefix("MORE ") == Some(self.command.as_str())
+    }
+
+    // A re-list can renumber a window. Bind the operation and its arguments
+    // to the seat's opaque target instead of the temporary number.
+    fn action_key(&self, command: &str) -> Option<[u8; 32]> {
+        let command = command
+            .strip_prefix("MORE ")
+            .unwrap_or(command)
+            .trim_ascii();
+        let (verb, rest) = command.split_once(' ')?;
+        let (layout, windows) = self.targets.split_first()?;
+        let (views, surfaces) = windows.split_first_chunk::<8>()?;
+        let (target, args) = match verb {
+            "OPEN" | "SPLIT" | "TILE" | "SWITCH" => (layout, rest),
+            "MOVE" => {
+                let (workspace, slot) = rest.split_once(' ')?;
+                (
+                    surfaces.get(slot.parse::<usize>().ok()?.checked_sub(1)?)?,
+                    workspace,
+                )
+            }
+            "APP" | "WEB" | "KEYS" | "TYPE" | "KEY" | "CLICK" | "POINT" | "UP" | "DOWN"
+            | "FOCUS" => {
+                let (slot, args) = rest.split_once(' ').unwrap_or((rest, ""));
+                let n = slot.parse::<usize>().ok()?.checked_sub(1)?;
+                // APP arguments already include the native revision.
+                (
+                    if verb == "APP" {
+                        surfaces.get(n)?
+                    } else {
+                        views.get(n)?
+                    },
+                    args,
+                )
+            }
+            _ => return None,
+        };
+        let mut digest = crate::sha256::Sha256::new();
+        digest.update(target);
+        digest.update(verb.as_bytes());
+        digest.update(b" ");
+        digest.update(args.as_bytes());
+        Some(digest.finalize())
+    }
+
+    pub(super) fn plan(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        command: &str,
+    ) -> Result<Plan, &'static str> {
+        if self.closed {
+            return Err("This desktop task has finished.");
+        }
+        if self.stalled(command) {
+            return Err("Stopped a repeated lookup with unchanged results. Try a different action or ask again after the desktop changes.");
+        }
+        let follow = command == "LOOK"
+            || command.starts_with("MORE ")
+            || super::Instructions::local_command(command);
+        let action = self.action_key(command);
+        if action.is_some_and(|key| self.actions.contains(&key)) {
+            return Err("Stopped before repeating an action on an unchanged target.");
+        }
+        if !follow {
+            self.closed = true;
+            return Ok(Plan::Finish);
+        }
+        if self.final_round {
+            return Err("Desktop task reached its step limit. Ask again to continue.");
+        }
+        self.sent(admission, command)
+            .ok_or(super::INTERRUPTED_TASK)?;
+        self.pending = action;
+        Ok(Plan::Continue)
     }
 
     fn changes_view(&self) -> bool {
@@ -338,10 +423,12 @@ impl Progress {
         let limit = limit.parse::<u64>().ok()?;
         if !(2..=96).contains(&limit)
             || !(1..=limit).contains(&round)
+            || self.limit.is_some_and(|previous| previous != limit)
             || current.parse::<u64>().ok()? != round
         {
             return None;
         }
+        self.limit = Some(limit);
         self.final_round = round == limit;
         let status = body.strip_prefix("Result ")?;
         let (header, data) = status.split_once('\n')?;
@@ -353,6 +440,10 @@ impl Progress {
         } else {
             result
         };
+        self.closed = result == "summary";
+        if let Some(key) = self.pending.take().filter(|_| result != "skipped") {
+            td_alloc::push_in(admission, &mut self.actions, key).ok()?;
+        }
         let lookup = matches!(
             self.command.split(' ').next(),
             Some("LIST" | "APPS" | "READ" | "VIEWS" | "TERM" | "SEARCH")
@@ -464,6 +555,97 @@ impl Progress {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn desktop_policy_tracks_targets_without_a_seat() {
+        let a = td_alloc::Alloc::UNLIMITED;
+        let mut progress = Progress::default();
+        let result = |p: &mut Progress, n, status: &str| {
+            let mut text = format!("Navigation choices\nRound {n}/12\nResult {status} 0\n");
+            p.context(&a, n, &mut text).unwrap();
+        };
+        result(&mut progress, 1, "ok");
+        progress.targets[1] = [1; 32];
+        assert_eq!(progress.plan(&a, "MORE KEY 1 FIND"), Ok(Plan::Continue));
+        result(&mut progress, 2, "skipped");
+        assert_eq!(progress.plan(&a, "MORE KEY 1 FIND"), Ok(Plan::Continue));
+        result(&mut progress, 3, "unchanged");
+        progress.targets.swap(1, 2);
+        assert!(progress
+            .plan(&a, "KEY 2 FIND")
+            .unwrap_err()
+            .contains("repeating"));
+        assert_eq!(progress.plan(&a, "MORE WAIT 2"), Ok(Plan::Continue));
+        result(&mut progress, 4, "unchanged");
+        assert!(progress.plan(&a, "MORE KEY 2 FIND").is_err());
+        progress.targets[2] = [2; 32];
+        assert_eq!(progress.plan(&a, "MORE KEY 2 FIND"), Ok(Plan::Continue));
+        result(&mut progress, 5, "changed");
+        assert_eq!(
+            progress.plan(&a, "MORE SPLIT firefox mail news"),
+            Ok(Plan::Continue)
+        );
+        result(&mut progress, 6, "done");
+        assert!(progress.plan(&a, "SPLIT firefox mail news").is_err());
+        progress.targets[0] = [3; 32];
+        assert_eq!(
+            progress.plan(&a, "SPLIT firefox mail news"),
+            Ok(Plan::Finish)
+        );
+        assert!(progress.plan(&a, "MORE LIST").is_err());
+    }
+
+    #[test]
+    fn desktop_policy_reserves_the_last_round_and_closes_on_summary() {
+        let a = td_alloc::Alloc::UNLIMITED;
+        for (status, command) in [("summary", "MORE WATCH 1"), ("ok", "LOOK")] {
+            let mut p = Progress::default();
+            let mut first = "Navigation choices\nRound 1/2\nResult ok 0\n".to_owned();
+            p.context(&a, 1, &mut first).unwrap();
+            assert_eq!(p.plan(&a, command), Ok(Plan::Continue));
+            let mut extended = "Navigation choices\nRound 2/9\nResult ok 0\n".to_owned();
+            assert!(p.context(&a, 2, &mut extended).is_none());
+            let mut last = format!("Navigation choices\nRound 2/2\nResult {status} 0\n");
+            p.context(&a, 2, &mut last).unwrap();
+            for more in ["LOOK", "MORE TERM 1", "LOAD", "MORE CONTINUE"] {
+                assert!(p.plan(&a, more).is_err());
+            }
+            assert_eq!(p.plan(&a, "OPEN mail").is_ok(), status == "ok");
+        }
+    }
+
+    #[test]
+    fn desktop_policy_uses_the_native_revision_across_images_and_lists() {
+        let a = td_alloc::Alloc::UNLIMITED;
+        let mut p = Progress::default();
+        p.targets[1] = [1; 32];
+        p.targets[9] = [2; 32];
+        assert_eq!(p.plan(&a, "MORE APP 1 42 open |"), Ok(Plan::Continue));
+        let mut step = "Navigation choices\nRound 2/8\nResult unverified 0\n".to_owned();
+        p.context(&a, 2, &mut step).unwrap();
+        p.targets[1] = [3; 32];
+        assert!(p.plan(&a, "MORE APP 1 42 open |").is_err());
+        assert_eq!(p.plan(&a, "MORE APP 1 43 open |"), Ok(Plan::Continue));
+    }
+
+    #[test]
+    fn desktop_policy_releases_only_skipped_actions() {
+        let a = td_alloc::Alloc::UNLIMITED;
+        for command in [
+            "MORE KEYS 2 run|enter",
+            "MORE APP 1 17 send |",
+            "MORE WEB 2 follow 1|",
+            "MORE CLICK 2 40 50",
+        ] {
+            for status in ["unverified", "timeout", "replied", "skipped"] {
+                let mut p = Progress::default();
+                assert_eq!(p.plan(&a, command), Ok(Plan::Continue));
+                let mut step = format!("Navigation choices\nRound 2/5\nResult {status} 0\n");
+                p.context(&a, 2, &mut step).unwrap();
+                assert_eq!(p.plan(&a, command).is_ok(), status == "skipped");
+            }
+        }
+    }
 
     #[test]
     fn repeated_lookups_stop_only_after_identical_results() {

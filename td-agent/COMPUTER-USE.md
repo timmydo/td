@@ -65,13 +65,20 @@ non-sensitive examples. Restore the previous workspace when finished.
 
 ## CU-20 · Desktop execution policy
 
-- [ ] Have td-agent decide whether the next step continues or completes
+- [x] Have td-agent decide whether the next step continues or completes
   the task. Test the last round and terminal summary.
-- [ ] Stop a repeated action against an unchanged target in td-agent.
+- [x] Stop a repeated action against an unchanged target in td-agent.
   Allow a changed target and a retry after skipped delivery.
-- [ ] Retain independent seat checks for live surfaces, input, deadlines
+- [x] Retain independent seat checks for live surfaces, input, deadlines
   and hard limits on both local and viewer paths.
-- [ ] Run the policy tests without starting a compositor.
+- [x] Run the policy tests without starting a compositor.
+
+The CU-20 implementation is in the change titled “Let td-agent decide
+desktop task progression and stop repeated actions”. The focused run
+passed 68 agent and 125 compositor tests plus the shared prompt tests.
+Run `cargo test --frozen --manifest-path td-agent/Cargo.toml --lib
+desktop_policy` to exercise the execution policy without a desktop.
+Landing is pending. CU-19 remains the separate device check.
 
 ## CU-21 · Structured Firefox access
 

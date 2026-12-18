@@ -1037,6 +1037,12 @@ impl Runtime {
         self.collect_agent_capture(None)
     }
 
+    pub(crate) fn agent_targets(&mut self) -> Result<td_agent_prompt::ActionTargets, String> {
+        self.prompt_mut()
+            .and_then(|p| p.action_targets())
+            .ok_or_else(String::new)
+    }
+
     pub(crate) fn collect_agent_capture(
         &mut self,
         first: Option<u64>,

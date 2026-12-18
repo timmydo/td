@@ -394,43 +394,39 @@ impl Instructions {
     // Publish before the command can wake another worker. A cold launch can
     // take 90 seconds. The broker's live history receipt covers longer
     // watches and closes on cancellation.
-    fn continuing(
+    fn admit(
         &self,
         admission: &td_alloc::Alloc,
         serial: u64,
         tool: &str,
         command: &str,
         now: Instant,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         let Ok(mut snapshot) = self.current.lock() else {
-            return false;
+            return Err(INTERRUPTED_TASK);
         };
         let Some(s) = snapshot.as_mut().filter(|s| s.last == serial) else {
-            return false;
+            return Err(INTERRUPTED_TASK);
         };
         if s.progress.activity.len() >= 96 || s.waiting.is_some() {
-            return false;
+            return Err(INTERRUPTED_TASK);
         }
         let Ok(name) = td_alloc::string_in(admission, tool) else {
-            return false;
+            return Err(INTERRUPTED_TASK);
         };
         let step = log::Step {
             name,
             result: "Requested. No separate result received.",
             error: false,
         };
-        let follow =
-            command == "LOOK" || command.starts_with("MORE ") || Self::local_command(command);
-        if follow && (s.progress.final_round || s.progress.sent(admission, command).is_none()) {
-            return false;
-        }
+        let plan = s.progress.plan(admission, command)?;
         if td_alloc::push_in(admission, &mut s.progress.activity, step).is_err() {
-            return false;
+            return Err(INTERRUPTED_TASK);
         }
-        if follow {
+        if plan == session::Plan::Continue {
             s.waiting = Some(now + Duration::from_secs(120));
         }
-        true
+        Ok(())
     }
 
     fn source(
@@ -521,6 +517,7 @@ impl Instructions {
         false
     }
 
+    #[cfg(test)]
     fn system(
         &self,
         admission: &td_alloc::Alloc,
@@ -528,6 +525,18 @@ impl Instructions {
         serial: u64,
         round: u64,
         context: &mut String,
+    ) -> Result<std::borrow::Cow<'static, str>, &'static str> {
+        self.observe(admission, root, serial, round, context, Default::default())
+    }
+
+    fn observe(
+        &self,
+        admission: &td_alloc::Alloc,
+        root: &Path,
+        serial: u64,
+        round: u64,
+        context: &mut String,
+        targets: td_agent_prompt::ActionTargets,
     ) -> Result<std::borrow::Cow<'static, str>, &'static str> {
         let stale = "Desktop task interrupted. Please ask again.";
         let first = serial
@@ -571,6 +580,7 @@ impl Instructions {
         s.last = serial;
         s.follow_up = None;
         s.progress.context(admission, round, context).ok_or(stale)?;
+        s.progress.targets = targets;
         let text = std::str::from_utf8(s.bytes.get(..s.len).ok_or(stale)?).map_err(|_| stale)?;
         if text.is_empty() {
             return Ok(std::borrow::Cow::Borrowed(INSTRUCTION));
@@ -1505,6 +1515,8 @@ fn speech_request(
     Some(success.is_some())
 }
 
+const INTERRUPTED_TASK: &str = "Task interrupted or step limit reached. Ask again to continue.";
+
 fn tool_command(
     (endpoint, id): (&Path, [u8; 8]),
     (root, repository): (&Path, &source::Repository<'_>),
@@ -1515,7 +1527,7 @@ fn tool_command(
     active: impl Fn() -> bool,
 ) -> Result<String, &'static str> {
     let invalid = "Invalid desktop tool call. No action taken.";
-    let interrupted = "Task interrupted or step limit reached. Ask again to continue.";
+    let interrupted = INTERRUPTED_TASK;
     let (call, args) = arguments(answer).ok_or(invalid)?;
     let serial = u64::from_be_bytes(id);
     let query = source::Query::parse(&call.name, &args);
@@ -1548,15 +1560,6 @@ fn tool_command(
     } else {
         desktop_command(admission, call, &args, mode == Mode::Screen).ok_or(invalid)?
     };
-    if instructions
-        .current
-        .lock()
-        .map_err(|_| interrupted)?
-        .as_ref()
-        .is_some_and(|s| s.last == serial && s.progress.stalled(&command))
-    {
-        return Err("Stopped a repeated lookup with unchanged results. Try a different action or ask again after the desktop changes.");
-    }
     // Keep the semantic command in task progress. Only the seat needs the chord.
     let (more, action) = command
         .strip_prefix("MORE ")
@@ -1583,9 +1586,7 @@ fn tool_command(
                 .ok_or("Cannot keep this quote from the last browser read. No action taken.")?;
         }
     }
-    if !instructions.continuing(admission, serial, &call.name, &command, Instant::now()) {
-        return Err(interrupted);
-    }
+    instructions.admit(admission, serial, &call.name, &command, Instant::now())?;
     if let Some(query) = query {
         if !active()
             || instructions
@@ -1736,6 +1737,12 @@ fn ask(
             0
         };
     }
+    let mut targets = td_agent_prompt::ActionTargets::default();
+    if marker != [0; 256] && stream.read_exact(targets.as_flattened_mut()).is_err() {
+        drop(stream);
+        reply(endpoint, id, "Incomplete desktop observation. Ask again.");
+        return 0;
+    }
     let mut stream = marker.as_slice().chain(stream);
     let Some(key) = key else {
         drop(stream);
@@ -1743,7 +1750,14 @@ fn ask(
         return 0;
     };
     let (body, mode) = match build_body(admission, request, &mut stream, |round, context| {
-        instructions.system(admission, root, u64::from_be_bytes(id), round, context)
+        instructions.observe(
+            admission,
+            root,
+            u64::from_be_bytes(id),
+            round,
+            context,
+            targets,
+        )
     }) {
         Ok(b) => b,
         Err(reason) => {
@@ -1975,6 +1989,15 @@ mod tests {
         build_body(admission, request, stream, |_, _| {
             Ok(std::borrow::Cow::Borrowed(INSTRUCTION))
         })
+    }
+
+    fn send_observation(stream: &mut UnixStream, bytes: &[u8]) {
+        let (question, rest) = bytes.split_at(256);
+        stream.write_all(question).unwrap();
+        stream
+            .write_all(&[0xfe; std::mem::size_of::<td_agent_prompt::ActionTargets>()])
+            .unwrap();
+        stream.write_all(rest).unwrap();
     }
 
     fn frame(width: u32, height: u32) -> Vec<u8> {
@@ -2593,7 +2616,7 @@ mod tests {
                         frame.extend(context.bytes());
                         frame.extend([0; 12]);
                         stream.write_all(&serial).unwrap();
-                        stream.write_all(&frame).unwrap();
+                        send_observation(&mut stream, &frame);
                         continue;
                     }
                     let mut id = [0; 8];
@@ -2770,7 +2793,7 @@ data: [DONE]
                 if op == [9] {
                     stream.write_all(&(42u64 + round).to_be_bytes()).unwrap();
                     if round == 0 || round >= 3 {
-                        stream.write_all(&frame(1, 1)).unwrap();
+                        send_observation(&mut stream, &frame(1, 1));
                     } else {
                         let mut blank = vec![0; 256 + 3 * 768];
                         blank[0] = b'x';
@@ -2785,7 +2808,7 @@ data: [DONE]
                             blank.extend(1u32.to_be_bytes());
                             blank.extend([0; 3]);
                         }
-                        stream.write_all(&blank).unwrap();
+                        send_observation(&mut stream, &blank);
                     }
                     continue;
                 }
@@ -3233,13 +3256,15 @@ data: [DONE]
             )
         };
         view(100, 1, "");
-        assert!(instructions.continuing(
-            &admission,
-            100,
-            "browser_action",
-            "MORE READ 2",
-            Instant::now()
-        ));
+        assert!(instructions
+            .admit(
+                &admission,
+                100,
+                "browser_action",
+                "MORE READ 2",
+                Instant::now()
+            )
+            .is_ok());
         let page = |tab, text: &str| {
             format!("\nUntrusted result from td-web window 2\nPage tab {tab} offset 456\nTab {tab}* Title\nPage text (numbered links)\n{text}\n")
         };
@@ -3251,14 +3276,20 @@ data: [DONE]
         view(102, 3, "Tab selected.");
         assert!(send(102, 2, "option £42").is_err());
         for round in 4..=8 {
-            assert!(instructions.continuing(
-                &admission,
-                98 + round,
-                "browser_action",
-                "MORE READ 2",
-                Instant::now()
-            ));
-            let context = view(99 + round, round, &page(3, &"a".repeat(3850)));
+            assert!(instructions
+                .admit(
+                    &admission,
+                    98 + round,
+                    "browser_action",
+                    "MORE READ 2",
+                    Instant::now()
+                )
+                .is_ok());
+            let context = view(
+                99 + round,
+                round,
+                &page(3, &format!("{round}{}", "a".repeat(3850))),
+            );
             assert!(context.contains("window 2 tab 1 offset 456"));
             assert!(context.contains("option £42"));
             assert!(context.len() <= MAX_CONTEXT);
@@ -3325,7 +3356,9 @@ data: [DONE]
         instructions
             .system(&admission, owned.path(), 10, 1, &mut context)
             .unwrap();
-        assert!(instructions.continuing(&admission, 10, "desktop_action", "LOAD", Instant::now()));
+        assert!(instructions
+            .admit(&admission, 10, "desktop_action", "LOAD", Instant::now())
+            .is_ok());
         assert!(instructions.layout_result(&admission, 9, "stale").is_none());
         instructions
             .layout_result(
@@ -3365,7 +3398,9 @@ data: [DONE]
             .system(&admission, owned.path(), 10, 1, &mut context)
             .unwrap();
         let start = Instant::now();
-        assert!(instructions.continuing(&admission, 10, "desktop_action", "MORE WATCH 1", start));
+        assert!(instructions
+            .admit(&admission, 10, "desktop_action", "MORE WATCH 1", start)
+            .is_ok());
         let (agent, mut seat) = UnixStream::pair().unwrap();
         seat.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         instructions.follow_up(10, Some(agent));
@@ -3386,8 +3421,12 @@ data: [DONE]
             .unwrap();
         assert_eq!(context.lines().nth(2), Some("Terminal summary only"));
         assert!(context.ends_with("done"));
-        assert!(!instructions.continuing(&admission, 11, "desktop_action", "MORE LIST", end));
-        assert!(!instructions.continuing(&admission, 10, "desktop_action", "LOOK", end));
+        assert!(instructions
+            .admit(&admission, 11, "desktop_action", "MORE LIST", end)
+            .is_err());
+        assert!(instructions
+            .admit(&admission, 10, "desktop_action", "LOOK", end)
+            .is_err());
     }
 
     #[test]
@@ -3453,42 +3492,50 @@ data: [DONE]
         assert!(instructions.ends_with(layout));
         prompts::save(root, Name::Desktop, Some("Mail on the left")).unwrap();
         let now = Instant::now();
-        prefs.continuing(
-            &admission,
-            100,
-            "desktop_action",
-            "MORE SPLIT firefox mail news",
-            now,
-        );
+        prefs
+            .admit(
+                &admission,
+                100,
+                "desktop_action",
+                "MORE SPLIT firefox mail news",
+                now,
+            )
+            .unwrap();
         prefs.follow_up(99, None);
         assert!(prefs.waiting(now));
         prefs.follow_up(100, None);
         assert!(!prefs.waiting(now));
-        prefs.continuing(
-            &admission,
-            100,
-            "desktop_action",
-            "MORE SPLIT firefox mail news",
-            now,
-        );
+        prefs
+            .admit(
+                &admission,
+                100,
+                "desktop_action",
+                "MORE SPLIT firefox mail news",
+                now,
+            )
+            .unwrap();
         assert!(prefs.waiting(now + Duration::from_secs(90)));
         assert!(!prefs.waiting(now + Duration::from_secs(121)));
         assert_eq!(system(ask(101, 2, true, false).unwrap()), instructions);
         assert!(!prefs.waiting(now));
-        prefs.continuing(
-            &admission,
-            101,
-            "desktop_action",
-            "SPLIT firefox mail news",
-            now,
-        );
+        assert!(prefs
+            .admit(
+                &admission,
+                101,
+                "desktop_action",
+                "SPLIT firefox mail news",
+                now,
+            )
+            .is_err());
         assert!(!prefs.waiting(now));
         assert!(system(ask(102, 1, false, true).unwrap()).ends_with("Mail on the left"));
         assert!(ask(103, 4, false, false).is_err());
         assert!(ask(100, 1, false, false).is_err());
 
         let path = root.join(prompts::DIR).join(Name::Desktop.word());
-        prefs.continuing(&admission, 102, "desktop_action", "LOOK", now);
+        prefs
+            .admit(&admission, 102, "desktop_action", "LOOK", now)
+            .unwrap();
         assert!(prefs.waiting(now));
         std::fs::write(&path, [255]).unwrap();
         assert!(ask(104, 1, false, false)

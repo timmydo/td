@@ -199,9 +199,17 @@ impl Runtime {
                 .ok()?;
             }
         }
+        let workspace = self.scene.layout().active_workspace();
+        // A later crop limits gestures but does not change the workspace.
+        let mut layout = crate::sha256::Sha256::new();
+        layout.update(&[workspace]);
+        for tile in choices.iter().flatten() {
+            layout.update(&tile.placement_key(workspace));
+        }
         Some((
             crate::screenshot::Choices {
                 tiles: choices,
+                layout_key: layout.finalize(),
                 terminals: self
                     .scene
                     .mapped_app_ids()
@@ -210,7 +218,7 @@ impl Runtime {
                 revisions,
                 samples: [None; 8],
                 digests: [None; 8],
-                workspace: self.scene.layout().active_workspace(),
+                workspace,
             },
             text,
         ))
@@ -636,6 +644,9 @@ impl Runtime {
             return Ok(());
         }
         let Some(mut action) = DesktopAction::parse(choices, command) else {
+            if more.is_some() {
+                return self.inspect_window(choices, command);
+            }
             if let Some(p) = self.prompt_mut() {
                 p.finish(b"No action taken. Try a window, app or layout.");
             }
@@ -653,11 +664,9 @@ impl Runtime {
             if let DesktopAction::Apps(plan) = &mut action {
                 plan.until = plan.until.min(task.until);
             }
-            let label = std::str::from_utf8(command).unwrap_or_default();
-            let recorded = task.record(&self.admission, label, &choices, &action, more.is_some());
-            if let Err(reason) = recorded {
+            if !task.guard_input(&self.admission, &choices, &action) {
                 if let Some(p) = self.prompt_mut() {
-                    p.finish(reason);
+                    p.finish(b"Stopped before repeated or unobserved input. Ask again.");
                 }
                 return Ok(());
             }
@@ -678,6 +687,12 @@ impl Runtime {
             DesktopAction::Window(target, step) => (target, step),
         };
         if !self.prompt_tiles().any(|now| now == target) {
+            if matches!(step, crate::screenshot::Step::Wait) {
+                if let Some(p) = self.prompt_mut() {
+                    p.finish(b"Window changed or unavailable. Ask again.");
+                }
+                return Ok(());
+            }
             self.skipped_step(
                 choices.workspace,
                 b"Window changed or unavailable. Ask again.",
@@ -1584,6 +1599,9 @@ impl Runtime {
             let Some((_, view)) =
                 current.filter(|c| Some(*c) == read && self.desktop_action_idle())
             else {
+                if let Some(task) = self.prompt_mut().and_then(|p| p.task.as_mut()) {
+                    task.feedback = "skipped";
+                }
                 self.keep_result(
                     "browser",
                     "Action skipped. Read the available browser window again.",
@@ -1801,57 +1819,28 @@ impl Runtime {
         if !operation.starts_with(b"KEYS ") {
             task.terminal_read = None;
         }
-        if command.starts_with(b"MORE ")
-            || operation.starts_with(b"WATCH ")
-            || operation.starts_with(b"KEYS ")
-            || operation.starts_with(b"WEB ")
-            || operation.starts_with(b"SEARCH ")
-        {
-            let Ok(link) = crate::screenshot::Link::new(stream) else {
-                p.finish(b"Desktop connection lost.");
-                return Ok(());
-            };
-            task.follow_up = Some(link);
-        }
+        let more = command.starts_with(b"MORE ");
+        let look = command == b"LOOK";
         let result = if task.summarizing {
             p.finish(b"Terminal status changed. Ask again for details.");
             Ok(())
         } else if p.card.paused || choices.workspace != workspace || Instant::now() >= task.until {
             p.finish(b"Desktop changed or task expired.");
             Ok(())
-        } else if task.can_continue()
-            && (operation == b"APPS"
-                || operation == b"TERMINAL"
-                || operation.starts_with(b"MOVE ")
-                || operation.starts_with(b"TILE ")
-                || operation.starts_with(b"SWITCH ")
-                || operation == b"LIST"
-                || operation.starts_with(b"WATCH ")
-                || operation.starts_with(b"KEYS ")
-                || operation.starts_with(b"WEB ")
-                || operation.starts_with(b"TERM ")
-                || operation.starts_with(b"APP ")
-                || operation.starts_with(b"SEARCH ")
-                || operation.starts_with(b"VIEWS ")
-                || operation.starts_with(b"READ ")
-                || operation.starts_with(b"CROP "))
-        {
-            task.steps += 1;
-            self.inspect_window(choices, operation)
-        } else if command == b"MORE CONTINUE" && task.can_continue() {
-            task.steps += 1;
-            self.submit_prompt(false)
-        } else if command == b"LOOK" && !task.observed && task.can_continue() {
-            task.steps += 1;
-            self.submit_prompt(true)
-        } else if task.observed
-            || operation.starts_with(b"OPEN ")
-            || operation.starts_with(b"SPLIT ")
-        {
-            self.run_desktop_action(choices, answer)
-        } else {
+        } else if (look && task.observed) || ((more || look) && !task.reserve_follow_up()) {
             p.finish(b"Screen unavailable or step limit reached.");
             Ok(())
+        } else if look || command == b"MORE CONTINUE" {
+            self.submit_prompt(look)
+        } else {
+            if more {
+                let Ok(link) = crate::screenshot::Link::new(stream) else {
+                    p.finish(b"Desktop connection lost.");
+                    return Ok(());
+                };
+                task.follow_up = Some(link);
+            }
+            self.run_desktop_action(choices, answer)
         };
         if result.is_err() {
             if let Some(p) = self.prompt_mut().filter(|p| p.task.is_some()) {

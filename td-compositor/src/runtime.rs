@@ -11018,7 +11018,12 @@ mod tests {
         assert_eq!(fetch(1), [1]);
         let first = fetch(9);
         assert_eq!(first[8], b'a');
-        let body = &first[2572..];
+        let start = 8
+            + 256
+            + std::mem::size_of::<td_agent_prompt::ActionTargets>()
+            + std::mem::size_of::<td_agent_prompt::History>()
+            + 4;
+        let body = &first[start..];
         assert!(!String::from_utf8_lossy(body).contains("Firefox"));
         assert_eq!(&body[body.len() - 12..], &[0; 12]);
         let (server, mut client) = UnixStream::pair().unwrap();
@@ -11035,8 +11040,9 @@ mod tests {
         assert_eq!(fetch(1), [1]);
         let response = fetch(9);
         assert_eq!(response[8], b'a');
-        let end = 2572 + u32::from_be_bytes(response[2568..2572].try_into().unwrap()) as usize;
-        assert!(std::str::from_utf8(&response[2572..end])
+        let end =
+            start + u32::from_be_bytes(response[start - 4..start].try_into().unwrap()) as usize;
+        assert!(std::str::from_utf8(&response[start..end])
             .unwrap()
             .contains("Firefox"));
         assert_eq!(&response[end..end + 4], &[0; 4]);
@@ -11265,6 +11271,8 @@ mod tests {
                 decide(&peer, b'Q', b'L');
                 assert!(rt.advance_desktop_task(Instant::now()));
                 assert!(take(&mut rt).1.contains("Opening link"));
+            } else if case != "spaces" {
+                assert!(take(&mut rt).1.contains("Result skipped"), "{case}");
             }
         }
     }
@@ -11389,14 +11397,55 @@ mod tests {
         );
         rt.tool_agent(id, b"MORE LIST").unwrap();
         let (id, ..) = take(&mut rt);
+        let listed = rt.agent_targets().unwrap();
         rt.tool_agent(id, b"MORE CROP 2").unwrap();
         let (_, _, frame, _, ctx) = take(&mut rt);
+        let cropped = rt.agent_targets().unwrap();
+        assert_eq!(listed[0], cropped[0]);
+        assert_eq!(cropped[1], [0; 32]);
+        assert_eq!(cropped[9], [0; 32]);
+        assert_eq!(listed[10], cropped[10]);
+        assert_ne!(listed[2], cropped[2]);
         let r = rt.prompt_tiles().find(|t| t.app == "td-term").unwrap().rect;
         assert_eq!(
             (frame.width, frame.height, frame.pixels.len()),
             (r.width, r.height, r.width * r.height * 4)
         );
         assert!(!ctx.contains("private mail"));
+    }
+
+    #[test]
+    fn desktop_replay_guard_uses_the_surface_after_renumbering() {
+        use crate::screenshot::{DesktopAction, Task};
+        let (mut rt, _) = recorded(false);
+        let _launcher = app_launcher(&mut rt);
+        app_window(&mut rt, 1, "td-news");
+        let (mut choices, _) = rt.navigation_choices().unwrap();
+        let mut task = Task::new();
+        task.observed = true;
+        choices.digests[0] = Some([1; 32]);
+        let focus = DesktopAction::parse(choices, b"FOCUS 1").unwrap();
+        assert!(task.guard_input(&rt.admission, &choices, &focus));
+        choices.tiles.swap(0, 1);
+        choices.digests.swap(0, 1);
+        let again = DesktopAction::parse(choices, b"FOCUS 2").unwrap();
+        assert!(!task.guard_input(&rt.admission, &choices, &again));
+        choices.digests[1] = Some([2; 32]);
+        assert!(task.guard_input(&rt.admission, &choices, &again));
+
+        let mut p = crate::screenshot::Prompt::new();
+        p.task = Some(task);
+        p.choices = Some(choices);
+        let before = p.action_targets().unwrap();
+        choices.workspace = 2;
+        choices.tiles[1].as_mut().unwrap().rect.x += 1;
+        p.choices = Some(choices);
+        let moved = p.action_targets().unwrap();
+        assert_eq!(before[10], moved[10]);
+        assert_ne!(before[2], moved[2]);
+        choices.tiles[1].as_mut().unwrap().surface.generation += 1;
+        p.choices = Some(choices);
+        assert_ne!(moved[10], p.action_targets().unwrap()[10]);
     }
 
     #[test]

@@ -1258,16 +1258,30 @@ an unchanged target stops the task. The conversation records the
 question, tool activity and final text or status.
 
 The broker keeps task progress with the desktop instruction snapshot.
-It admits only the next serial for an expected round and reserves the
-last round for a final answer or action. It builds the running command
+It admits only the next serial for an expected round, fixes the round
+limit at the first observation and reserves the last round for a final
+answer or action. A terminal summary closes tool admission. The broker
+decides whether a command finishes the task or requests another round
+before sending it to the seat. It builds the running command
 log from confirmed actions, adds feedback for the latest step and
 carries bounded, untrusted application results forward. With the space
 left after the current observations, include up to eight recent tool
 names and statuses in order from this submission's activity log. These
 summaries survive eviction of raw results. They confer no authority,
-contain no arguments and never carry over to a new turn. The compositor
-retains the independent limits, target identities and duplicate checks
-that guard the seat. It reports only the current step. After dispatch
+contain no arguments and never carry over to a new turn.
+
+For each desktop observation the broker receives opaque comparison
+keys for the layout and the numbered windows. They never enter a
+provider request, log or saved conversation. Compare a window action
+by its verb, arguments and target key so a change in list numbering
+alone cannot permit a repeat. For native actions use the surface key
+and advertised revision across screenshots and lists. Use the surface
+key for workspace moves. Compare app and workspace plans against
+the layout. WAIT and requests for another terminal can repeat.
+Discard a pending signature when the seat reports skipped delivery.
+Retain it for an uncertain outcome, including timeout. The seat keeps
+independent limits and guards against repeated input to live surfaces.
+After dispatch
 the broker waits at least 350 ms and allows another two seconds for a
 missing redraw. After a search or a continued OPEN, SPLIT or
 new_terminal, the broker requests the updated window list with the

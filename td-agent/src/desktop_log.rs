@@ -624,13 +624,15 @@ mod tests {
         instructions
             .system(&admission, state.root(), 17, 1, &mut first)
             .unwrap();
-        assert!(instructions.continuing(
-            &admission,
-            17,
-            "app_search",
-            "MORE APP 1 42 search private-query|",
-            Instant::now()
-        ));
+        assert!(instructions
+            .admit(
+                &admission,
+                17,
+                "app_search",
+                "MORE APP 1 42 search private-query|",
+                Instant::now()
+            )
+            .is_ok());
         let (socket, mut sender) = UnixStream::pair().unwrap();
         let mut receipt = Receipt {
             first: 17,

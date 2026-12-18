@@ -15,6 +15,9 @@ pub const RECORD: usize = 1 + 32 + 512 + 512;
 pub const VOICE: &str = "[Voice request]";
 pub type History = [[u8; 768]; 3];
 
+/// Broker-local keys for the workspace layout, eight views and eight native surfaces.
+pub type ActionTargets = [[u8; 32]; 1 + 8 + 8];
+
 /// Reserved prompt commands never enter a provider request.
 pub fn history_command(question: &[u8; 256]) -> Option<&str> {
     let text = core::str::from_utf8(question.split(|b| *b == 0).next()?)
