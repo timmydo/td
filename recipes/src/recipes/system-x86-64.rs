@@ -861,6 +861,11 @@ const SERVER: SystemDef = SystemDef {
     ..SYSTEM
 };
 
+const BUILDER: SystemDef = SystemDef {
+    stem: "builder-server-x86-64",
+    ..SERVER
+};
+
 const FORGE: SystemDef = SystemDef {
     stem: "forge-server-x86-64",
     users: &[
@@ -925,6 +930,10 @@ const FORGE: SystemDef = SystemDef {
 };
 
 impl SystemDef {
+    fn hosts_kvm(&self) -> bool {
+        self.desktop() || self.stem == BUILDER.stem
+    }
+
     fn forge(&self) -> bool {
         self.stem == FORGE.stem
     }
@@ -1641,7 +1650,11 @@ fn build_inittab(sys: &SystemDef) -> String {
          ::sysinit:/bin/devpts\n\
          {kvm}\
          ::respawn:/bin/td-svc run -f {TD_SVC_CONF}{press}\n",
-        kvm = if sys.desktop() { kvm } else { format_args!("") },
+        kvm = if sys.hosts_kvm() {
+            kvm
+        } else {
+            format_args!("")
+        },
         press = ctrl_alt_del_option(sys)
     )
 }
@@ -6334,10 +6347,14 @@ fn collect_root_steps(
             target: "{in:td-vm-guest}/bin/td-vm-ssh".into(),
             link: "{root}/real-root/bin/td-vm-ssh".into(),
         })?;
+    }
+    if sys.hosts_kvm() {
         add(Step::CopyTree {
             from: "{in:td-seatd}".into(),
             dest: "{root}/real-root{in:td-seatd}".into(),
         })?;
+    }
+    if sys.desktop() {
         add(Step::CopyTree {
             from: "{in:td-audio}".into(),
             dest: "{root}/real-root{in:td-audio}".into(),
@@ -6595,11 +6612,13 @@ fn collect_root_steps(
         target: "{in:td-jail}/bin/td-jail".into(),
         link: "{root}/real-root/bin/td-jail".into(),
     })?;
-    if sys.desktop() {
+    if sys.hosts_kvm() {
         add(Step::Symlink {
             target: "{in:td-seatd}/bin/td-seatd".into(),
             link: "{root}/real-root/bin/td-seatd".into(),
         })?;
+    }
+    if sys.desktop() {
         add(Step::Symlink {
             target: "{in:td-audio}/bin/td-audio".into(),
             link: "{root}/real-root/bin/td-audio".into(),
@@ -6880,7 +6899,7 @@ fn collect_root_steps(
 /// `native-boot-system` oracle; this only moves the cheaply-decidable half earlier.
 fn render_shape_check(sys: &SystemDef, server_absent_bin: &str) -> String {
     let immutable = immutable_etc(sys);
-    profile_sections(sys.profile, "selector='{out}/boot/selector-initramfs.cpio'; selector_manifest='{out}/boot/manifest'; init='{out}/deployment/initramfs.cpio'; root='{root}/real-root'; disk='{out}/deployment/root.erofs'; manifest='{out}/deployment/manifest'; tu='{in:td-util}/bin/td-util'; \
+    profile_sections(sys, "selector='{out}/boot/selector-initramfs.cpio'; selector_manifest='{out}/boot/manifest'; init='{out}/deployment/initramfs.cpio'; root='{root}/real-root'; disk='{out}/deployment/root.erofs'; manifest='{out}/deployment/manifest'; tu='{in:td-util}/bin/td-util'; \
      for archive in \"$selector\" \"$init\"; do \
          sz=$(wc -c < \"$archive\"); \
          [ \"$sz\" -ge 65536 ] || { echo \"initramfs $archive: implausibly small ($sz bytes) - the static shell alone is larger\" >&2; exit 1; }; \
@@ -7055,12 +7074,13 @@ fn render_shape_check(sys: &SystemDef, server_absent_bin: &str) -> String {
      case \"$netrow\" in *';assembly-boundary=1'*) : ;; *) echo 'root tree: deployment profiler object index omits the td-net assembly boundary' >&2; exit 1;; esac; \
      [ \"$(readlink \"$root/bin/td-jail\" 2>/dev/null)\" = \"{in:td-jail}/bin/td-jail\" ] || { echo 'root tree: /bin/td-jail is not a symlink to the staged confinement boundary' >&2; exit 1; }; \
      tdj=\"{root}/real-root{in:td-jail}/bin/td-jail\"; { [ -f \"$tdj\" ] && [ -x \"$tdj\" ]; } || { echo 'root tree: td-jail is not packed and executable, so the running-kernel transition oracle cannot run' >&2; exit 1; }; \
-     @DESKTOP{@\
+     @KVM{@\
+     [ \"$(readlink \"$root/bin/td-seatd\" 2>/dev/null)\" = \"{in:td-seatd}/bin/td-seatd\" ] || { echo 'root tree: /bin/td-seatd is not a symlink to the staged single-user seat assigner' >&2; exit 1; }; \
+     seat=\"{root}/real-root{in:td-seatd}/bin/td-seatd\"; { [ -f \"$seat\" ] && [ -x \"$seat\" ]; } || { echo 'root tree: td-seatd is not packed and executable' >&2; exit 1; }; \
+     @}KVM@@DESKTOP{@\
      printf '%s\\n' \"$init_list\" | grep -q -x -F lib/firmware/ath11k/WCN6855/hw2.0/amss.bin || { echo 'deployment initramfs: the device firmware is missing' >&2; exit 1; }; \
      [ \"$(readlink \"$root/lib/firmware\" 2>/dev/null)\" = \"{in:device-firmware}/lib/firmware\" ] || { echo 'root tree: /lib/firmware does not name the device firmware' >&2; exit 1; }; \
      [ -f \"{root}/real-root{in:device-firmware}/lib/firmware/ath11k/WCN6855/hw2.0/amss.bin\" ] || { echo 'root tree: the device firmware is not packed' >&2; exit 1; }; \
-     [ \"$(readlink \"$root/bin/td-seatd\" 2>/dev/null)\" = \"{in:td-seatd}/bin/td-seatd\" ] || { echo 'root tree: /bin/td-seatd is not a symlink to the staged single-user seat assigner' >&2; exit 1; }; \
-     seat=\"{root}/real-root{in:td-seatd}/bin/td-seatd\"; { [ -f \"$seat\" ] && [ -x \"$seat\" ]; } || { echo 'root tree: td-seatd is not packed and executable' >&2; exit 1; }; \
      [ \"$(readlink \"$root/bin/td-audio\" 2>/dev/null)\" = \"{in:td-audio}/bin/td-audio\" ] || { echo 'root tree: /bin/td-audio is not a symlink to the staged audio daemon' >&2; exit 1; }; \
      audio=\"{root}/real-root{in:td-audio}/bin/td-audio\"; { [ -f \"$audio\" ] && [ -x \"$audio\" ]; } || { echo 'root tree: td-audio is not packed and executable' >&2; exit 1; }; \
      [ \"$(readlink \"$root/bin/td-compositor\" 2>/dev/null)\" = \"{in:td-compositor}/bin/td-compositor\" ] || { echo 'root tree: /bin/td-compositor is not a symlink to the staged software Wayland compositor' >&2; exit 1; }; \
@@ -7329,27 +7349,26 @@ const DESKTOP_OPEN: &str = "@DESKTOP{@";
 const DESKTOP_CLOSE: &str = "@}DESKTOP@";
 const SERVER_OPEN: &str = "@SERVER{@";
 const SERVER_CLOSE: &str = "@}SERVER@";
+const KVM_OPEN: &str = "@KVM{@";
+const KVM_CLOSE: &str = "@}KVM@";
 
-/// `text` with `profile`'s marked sections kept and the other profile's
-/// removed, markers and all. Sections do not nest. An unmatched marker is
+/// Keep the selected sections in a single pass over the template.
+/// Sections do not nest. An unmatched marker is
 /// left in place, where the shell reads it as a command that does not exist,
 /// so a malformed table fails the build rather than checking less.
-fn profile_sections(profile: Profile, text: &str) -> String {
-    let (keep, drop) = match profile {
-        Profile::Desktop => ((DESKTOP_OPEN, DESKTOP_CLOSE), (SERVER_OPEN, SERVER_CLOSE)),
-        Profile::Server => ((SERVER_OPEN, SERVER_CLOSE), (DESKTOP_OPEN, DESKTOP_CLOSE)),
-    };
+fn profile_sections(sys: &SystemDef, text: &str) -> String {
+    let sections = [
+        (DESKTOP_OPEN, DESKTOP_CLOSE, sys.desktop()),
+        (SERVER_OPEN, SERVER_CLOSE, !sys.desktop()),
+        (KVM_OPEN, KVM_CLOSE, sys.hosts_kvm()),
+    ];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    loop {
-        let next_keep = rest.find(keep.0);
-        let next_drop = rest.find(drop.0);
-        let (at, (open, close), kept) = match (next_keep, next_drop) {
-            (Some(k), Some(d)) if k < d => (k, keep, true),
-            (Some(k), None) => (k, keep, true),
-            (_, Some(d)) => (d, drop, false),
-            (None, None) => break,
-        };
+    while let Some((at, (open, close, kept))) = sections
+        .into_iter()
+        .filter_map(|section| Some((rest.find(section.0)?, section)))
+        .min_by_key(|(at, _)| *at)
+    {
         let body_start = at + open.len();
         let Some(body_len) = rest.get(body_start..).and_then(|body| body.find(close)) else {
             break;
@@ -7430,11 +7449,16 @@ pub(super) fn server_recipe() -> Recipe {
     system_recipe(&allocation::Alloc::UNLIMITED, &SERVER)
 }
 
+pub(super) fn builder_recipe() -> Recipe {
+    let admission = allocation::Alloc::UNLIMITED;
+    system_recipe(&admission, &BUILDER)
+}
+
 pub(super) fn forge_recipe() -> Recipe {
     system_recipe(&allocation::Alloc::UNLIMITED, &FORGE)
 }
 
-/// The packages only the desktop packs: the session substrate, the td-ui
+/// The desktop additions to the standard server: the session substrate, the td-ui
 /// programs, in-guest update and installation, the development VM bridge,
 /// the session authority and td-ui's faces.
 const DESKTOP_INPUTS: &[&str] = &[
@@ -7465,12 +7489,16 @@ const DESKTOP_INPUTS: &[&str] = &[
     "td-portal",
 ];
 
-/// `inputs` without `DESKTOP_INPUTS` unless `sys` is the desktop.
+/// Only KVM hosts need the seat assigner.
 fn profile_inputs(sys: &SystemDef, inputs: &[&'static str]) -> Vec<&'static str> {
     inputs
         .iter()
         .copied()
-        .filter(|input| sys.desktop() || !DESKTOP_INPUTS.contains(input))
+        .filter(|input| {
+            sys.desktop()
+                || !DESKTOP_INPUTS.contains(input)
+                || (*input == "td-seatd" && sys.hosts_kvm())
+        })
         .chain((sys.desktop() || sys.forge()).then_some("td-forge"))
         .chain(sys.forge().then_some("td-db-server"))
         .chain(sys.forge().then_some("td-https"))
@@ -7927,7 +7955,7 @@ mod tests {
     #[test]
     fn root_skeleton_modes_are_independent_of_the_builders_umask() {
         const ROOT: &str = "{root}/real-root";
-        for sys in [&SYSTEM, &SERVER, &FORGE] {
+        for sys in [&SYSTEM, &SERVER, &BUILDER, &FORGE] {
             let steps = system_recipe(&TEST_ALLOC, sys).steps.unwrap();
             let mut expected = vec![ROOT];
             let mut normalized = false;
@@ -14606,7 +14634,7 @@ mod tests {
         // The image's own file keeps naming no build.
         assert!(!build_os_release(&SYSTEM).contains("BUILD_ID"));
         assert!(!build_os_release(&SYSTEM).contains("VERSION"));
-        for sys in [&SYSTEM, &SERVER] {
+        for sys in [&SYSTEM, &SERVER, &BUILDER, &FORGE] {
             let variant = format!("VARIANT_ID={}", sys.stem);
             assert!(build_os_release(sys).lines().any(|line| line == variant));
         }
@@ -19955,17 +19983,26 @@ mod server_tests {
 
     #[test]
     fn profile_sections_keep_one_profile_and_strip_every_marker() {
-        let text = "a; @DESKTOP{@d; @}DESKTOP@b; @SERVER{@s; @}SERVER@c";
-        assert_eq!(profile_sections(Profile::Desktop, text), "a; d; b; c");
-        assert_eq!(profile_sections(Profile::Server, text), "a; b; s; c");
+        let text = "a; @DESKTOP{@d; @}DESKTOP@b; @SERVER{@s; @}SERVER@@KVM{@k; @}KVM@c";
+        assert_eq!(profile_sections(&SYSTEM, text), "a; d; b; k; c");
+        assert_eq!(profile_sections(&SERVER, text), "a; b; s; c");
+        assert_eq!(profile_sections(&BUILDER, text), "a; b; s; k; c");
+        assert_eq!(profile_sections(&FORGE, text), "a; b; s; c");
         // An unmatched marker stays where the shell will refuse to run it.
         assert_eq!(
-            profile_sections(Profile::Server, "a; @DESKTOP{@b"),
+            profile_sections(&SERVER, "a; @DESKTOP{@b"),
             "a; @DESKTOP{@b"
         );
-        for sys in [&SYSTEM, &SERVER] {
+        for sys in [&SYSTEM, &SERVER, &BUILDER, &FORGE] {
             let check = shape_check(&TEST_ALLOC, sys);
-            for marker in [DESKTOP_OPEN, DESKTOP_CLOSE, SERVER_OPEN, SERVER_CLOSE] {
+            for marker in [
+                DESKTOP_OPEN,
+                DESKTOP_CLOSE,
+                SERVER_OPEN,
+                SERVER_CLOSE,
+                KVM_OPEN,
+                KVM_CLOSE,
+            ] {
                 assert!(!check.contains(marker), "{:?}: {marker}", sys.profile);
             }
             let placeholder = check.split('@').skip(1).step_by(2).find(|word| {
@@ -20117,7 +20154,7 @@ mod server_tests {
     /// desktop that do not depend on a seat or a console login.
     #[test]
     fn the_servers_accounts_are_self_consistent() {
-        for sys in [&SERVER, &FORGE] {
+        for sys in [&SERVER, &BUILDER, &FORGE] {
             let users = sys.users;
             for user in users {
                 for (what, same) in [
@@ -20181,6 +20218,41 @@ mod server_tests {
     }
 
     #[test]
+    fn only_the_builder_server_grants_kvm_to_the_primary_account() {
+        let entry = "::sysinit:/bin/td-seatd assign-kvm 1000\n";
+        let boot = build_inittab(&BUILDER);
+        assert_eq!(boot.matches(entry).count(), 1);
+        assert_eq!(boot.replace(entry, ""), build_inittab(&SERVER));
+        assert!(boot.find("devtmpfs /dev").unwrap() < boot.find(entry).unwrap());
+        assert!(boot.find(entry).unwrap() < boot.find("::respawn:").unwrap());
+        assert_eq!(build_td_svc_conf(&BUILDER), build_td_svc_conf(&SERVER));
+        assert_eq!(build_group(&BUILDER), build_group(&SERVER));
+        assert_eq!(build_passwd(&BUILDER), build_passwd(&SERVER));
+        for sys in [&SERVER, &FORGE] {
+            assert!(!build_inittab(sys).contains("assign-kvm"));
+            assert!(!shape_check(&TEST_ALLOC, sys).contains("{in:td-seatd}"));
+        }
+        let builder = builder_recipe();
+        assert_eq!(builder.name, "builder-server-x86-64");
+        let mut inputs = builder.native_inputs.unwrap();
+        assert_eq!(inputs.iter().filter(|name| *name == "td-seatd").count(), 1);
+        inputs.retain(|name| name != "td-seatd");
+        assert_eq!(inputs, server_recipe().native_inputs.unwrap());
+        let shape = shape_check(&TEST_ALLOC, &BUILDER);
+        assert!(shape.contains("{in:td-seatd}/bin/td-seatd"));
+        assert!(!shape.contains("{in:td-compositor}"));
+        let steps = real_root_steps(&TEST_ALLOC, &BUILDER).unwrap();
+        assert!(steps
+            .iter()
+            .any(|step| matches!(step, Step::CopyTree {from,dest}
+            if from == "{in:td-seatd}" && dest == "{root}/real-root{in:td-seatd}")));
+        assert!(steps
+            .iter()
+            .any(|step| matches!(step, Step::Symlink {target,link}
+            if target == "{in:td-seatd}/bin/td-seatd" && link == "{root}/real-root/bin/td-seatd")));
+    }
+
+    #[test]
     fn only_the_forge_profile_delegates_ssh_and_runs_publishers() {
         let init = build_deployment_init(&FORGE);
         assert!(init.contains("render-primary-sshd --forge /sysroot"));
@@ -20208,7 +20280,7 @@ mod server_tests {
             assert!(init.contains(&format!("chmod 0700 /sysroot/var/home/{name}")));
         }
         assert!(profile_inputs(&FORGE, &[]).contains(&"td-https"));
-        for sys in [&SERVER, &SYSTEM] {
+        for sys in [&SERVER, &SYSTEM, &BUILDER] {
             assert!(!profile_inputs(sys, &[]).contains(&"td-https"));
             assert!(!build_passwd(sys).contains("td-https:"));
             assert!(!build_passwd(sys).contains("td-route:"));

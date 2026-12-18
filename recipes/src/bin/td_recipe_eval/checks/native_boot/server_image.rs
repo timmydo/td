@@ -30,6 +30,7 @@ use td_engine::{fat, gpt};
 use td_recipe::td_boot_protocol as protocol;
 
 pub(crate) const FORGE: &str = "forge-server-x86-64";
+const BUILDER: &str = "builder-server-x86-64";
 pub(crate) const STEM: &str = super::server::STEM;
 pub(crate) const DEFAULT_RAW_OUT: &str = "dist/td-server-x86-64.img";
 pub(crate) const DEFAULT_VHD_OUT: &str = "dist/td-server-x86-64.vhd";
@@ -50,13 +51,20 @@ const COPY_CHUNK: usize = 1024 * 1024;
 const BTRFS_SECTOR_BYTES: u64 = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum ServerProfile {
+    Standard,
+    Builder,
+    Forge(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ServerImageOptions {
     pub(crate) out: PathBuf,
     /// The primary account's name; `$USER` when not given.
     pub(crate) user: Option<String>,
     /// Public key files; the Ed25519 `~/.ssh/*.pub` when none are given.
     pub(crate) keys: Vec<PathBuf>,
-    pub(crate) forge: Option<PathBuf>,
+    profile: ServerProfile,
     pub(crate) admin_key: Option<PathBuf>,
     /// The disk's size; an ISO has none of its own.
     pub(crate) disk_gib: u64,
@@ -65,10 +73,17 @@ pub(crate) struct ServerImageOptions {
 
 impl ServerImageOptions {
     pub(crate) fn stem(&self) -> &'static str {
-        if self.forge.is_some() {
-            FORGE
-        } else {
-            STEM
+        match self.profile {
+            ServerProfile::Standard => STEM,
+            ServerProfile::Builder => BUILDER,
+            ServerProfile::Forge(_) => FORGE,
+        }
+    }
+
+    fn forge(&self) -> Option<&Path> {
+        match &self.profile {
+            ServerProfile::Forge(dir) => Some(dir),
+            _ => None,
         }
     }
 }
@@ -76,7 +91,8 @@ impl ServerImageOptions {
 pub(crate) fn usage() -> String {
     format!(
         "usage: server-image [--out FILE] [--user NAME] [--authorized-keys FILE]... \
-         [--admin-key FILE] [--forge DIR] [--size GIB] [--vhd | --iso]\n       \
+         [--admin-key FILE] [--builder | --forge DIR] [--size GIB] [--vhd | --iso]\n       \
+         --builder               grant the primary account KVM access on a persistent disk\n       \
          --forge DIR             build the persistent forge with operator.pub, primary,\n       \
          \x20                       backup and known_hosts (see td-forge/OPERATOR.md)\n       \
          --admin-key FILE        enroll Ed25519 admin keys, one per line\n       \
@@ -96,7 +112,7 @@ pub(crate) fn usage() -> String {
 }
 
 pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> {
-    let mut forge = None;
+    let mut profile = ServerProfile::Standard;
     let mut out = None;
     let mut user = None;
     let mut admin_key = None;
@@ -136,11 +152,17 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
                 }
             }
             "--authorized-keys" => keys.push(PathBuf::from(value("a file")?)),
-            "--forge" => {
-                if forge.is_some() {
-                    return Err(twice());
+            "--builder" | "--forge" => {
+                if profile != ServerProfile::Standard {
+                    return Err(
+                        "--builder and --forge are mutually exclusive and cannot repeat".into(),
+                    );
                 }
-                forge = Some(PathBuf::from(value("a directory")?));
+                profile = if argument == "--builder" {
+                    ServerProfile::Builder
+                } else {
+                    ServerProfile::Forge(PathBuf::from(value("a directory")?))
+                };
             }
             "--admin-key" => {
                 if admin_key.is_some() {
@@ -165,8 +187,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
         }
     }
     let format = format.unwrap_or(Format::Raw);
-    if forge.is_some() && format == Format::Iso {
-        return Err("--forge requires a persistent disk".into());
+    if profile != ServerProfile::Standard && format == Format::Iso {
+        return Err("--builder and --forge require a persistent disk".into());
     }
     if format == Format::Iso && disk_gib.is_some() {
         return Err("--size sizes a disk; an ISO is sized by what it carries".into());
@@ -187,7 +209,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
         user,
         keys,
         admin_key,
-        forge,
+        profile,
         disk_gib,
         format,
     })
@@ -238,8 +260,7 @@ pub(crate) fn account(options: &ServerImageOptions) -> Result<ProvisionedAccount
         .map(read_key_file)
         .transpose()?;
     let operators = options
-        .forge
-        .as_ref()
+        .forge()
         .map(|dir| {
             read_key_file(&super::fixture_path(
                 &Alloc::UNLIMITED,
@@ -256,7 +277,7 @@ pub(crate) fn account(options: &ServerImageOptions) -> Result<ProvisionedAccount
         operators.as_deref(),
         options.keys.is_empty(),
     )?;
-    if let (Some(dir), Some(operators)) = (&options.forge, operators) {
+    if let (Some(dir), Some(operators)) = (options.forge(), operators) {
         let read = |name| read_key_file(&super::fixture_path(&Alloc::UNLIMITED, dir, name)?);
         account.enroll_forge(
             &operators,
@@ -983,7 +1004,7 @@ mod tests {
                 out: PathBuf::from(DEFAULT_RAW_OUT),
                 user: None,
                 keys: Vec::new(),
-                forge: None,
+                profile: ServerProfile::Standard,
                 admin_key: None,
                 disk_gib: DEFAULT_DISK_GIB,
                 format: Format::Raw,
@@ -1008,7 +1029,7 @@ mod tests {
                 out: PathBuf::from(DEFAULT_VHD_OUT),
                 user: Some("ada".into()),
                 keys: vec![PathBuf::from("a.pub"), PathBuf::from("b.pub")],
-                forge: None,
+                profile: ServerProfile::Standard,
                 admin_key: Some(PathBuf::from("admin.pub")),
                 disk_gib: 16,
                 format: Format::Vhd,
@@ -1022,7 +1043,16 @@ mod tests {
             parse_args(&args(&["--forge", "config"])).unwrap().stem(),
             FORGE
         );
+        for options in [vec!["--builder"], vec!["--vhd", "--builder"]] {
+            let image = parse_args(&args(&options)).unwrap();
+            assert_eq!(image.stem(), "builder-server-x86-64");
+            assert!(image.forge().is_none());
+        }
         for bad in [
+            vec!["--builder", "--iso"],
+            vec!["--builder", "--builder"],
+            vec!["--builder", "--forge", "config"],
+            vec!["--forge", "config", "--builder"],
             vec!["--forge", "dir", "--iso"],
             vec!["--forge", "a", "--forge", "b"],
             vec!["--out"],

@@ -2402,6 +2402,7 @@ const BOOT_FILES: &[&str] = &[
     "recipes/src/recipes/linux-x86-64.config",
     "recipes/src/recipes/system-x86-64.rs",
     "recipes/src/recipes/server-x86-64.rs",
+    "recipes/src/recipes/builder-server-x86-64.rs",
     "recipes/src/recipes/forge-server-x86-64.rs",
     "recipes/src/recipes/td-forge-test.rs",
     "recipes/src/fixtures/forge_probe.rs",

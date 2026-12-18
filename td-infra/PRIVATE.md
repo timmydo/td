@@ -62,7 +62,11 @@ operator's lowercase primary Google email. Inspect both offline plans.
 "$t" --context forge-test plan forge
 ```
 
-Build the forge appliance and a separate plain td server for the worker.
+Build the forge appliance and a separate td builder server. Its
+[`--builder` profile](../td-svc/DESIGN.md#profiles) gives every session
+of the primary account KVM access. Use only trusted login keys, including
+any supplied through instance metadata. The builder and forge each use
+`td-admin update-from-source` for system updates.
 The second profile is only for local packaging. Never register or apply
 it as a forge. Verify its image name and disk size after substitution.
 
@@ -72,7 +76,7 @@ it as a forge. Verify its image name and disk size after substitution.
 "$t" package "$w/forge.json" "$w/forge.raw" "$w/forge-test-001.tar.gz"
 sed -e 's/forge-test-001/forge-test-builder-001/' -e 's/"disk_gib": 100/"disk_gib": 500/' "$w/forge.json" > "$w/pack.json"
 cat "$w/pack.json"
-./build-server-image --user buildops --authorized-keys "$w/worker.pub" --admin-key "$w/admin.pub" --size 500 --out "$w/worker.raw"
+./build-server-image --builder --user buildops --authorized-keys "$w/worker.pub" --admin-key "$w/admin.pub" --size 500 --out "$w/worker.raw"
 "$t" package "$w/pack.json" "$w/worker.raw" "$w/forge-test-builder-001.tar.gz"
 ```
 
@@ -205,8 +209,10 @@ Send only their public halves to the operator. Configure SSH aliases
 IP with the respective identities and pinned host key.
 
 ```sh
+grep -x VARIANT_ID=builder-server-x86-64 /etc/os-release
 grep -m1 -w vmx /proc/cpuinfo
-ls -l /dev/kvm
+ls -ln /dev/kvm
+test -c /dev/kvm && : <>/dev/kvm
 ssh-keygen -q -t ed25519 -N '' -f "$HOME/trial-reader"
 ssh-keygen -q -t ed25519 -N '' -f "$HOME/trial-builder"
 ```
@@ -263,9 +269,15 @@ cd td
 git rev-parse HEAD
 ```
 
-After checking the ID, continue in the checkout.
+After checking the ID, continue in the checkout. Test a nested boot
+as `buildops` before offering a slot. The
+[kernel probe](../INTEGRATION.md#the-integration-tier) can require
+a cold kernel build.
 
 ```sh
+cargo build --release --frozen --manifest-path td-vmm/Cargo.toml
+cargo build --release --frozen -p td-builder -p td-recipe
+target/release/td-recipe-eval native-boot-kernel "$PWD/td-vmm/target/release/td-vmm"
 cargo build --release --frozen --manifest-path td-forge/Cargo.toml
 forge="$PWD/td-forge/target/release/td-forge"
 "$forge" worker setup-new 1 "$suite" "$PWD" trial-reader:td.git "$HOME/trial-cache" --connect /bin/ssh -T -oBatchMode=yes trial-builder ready

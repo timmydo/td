@@ -2275,6 +2275,13 @@ mod tests {
         ("server-x86-64", "{root}/real-root/etc/netup"),
         ("server-x86-64", "{root}/real-root/etc/bootsuccess"),
         ("server-x86-64", "{root}/real-root/etc/healthwatch"),
+        ("builder-server-x86-64", "{root}/selector-init"),
+        ("builder-server-x86-64", "{root}/deployment-init"),
+        ("builder-server-x86-64", "{root}/real-root/etc/shutdown"),
+        ("builder-server-x86-64", "{root}/real-root/etc/rootcheck"),
+        ("builder-server-x86-64", "{root}/real-root/etc/netup"),
+        ("builder-server-x86-64", "{root}/real-root/etc/bootsuccess"),
+        ("builder-server-x86-64", "{root}/real-root/etc/healthwatch"),
         ("forge-server-x86-64", "{root}/selector-init"),
         ("forge-server-x86-64", "{root}/deployment-init"),
         ("forge-server-x86-64", "{root}/real-root/etc/shutdown"),
@@ -2894,6 +2901,7 @@ mod tests {
                     "system-x86-64"
                         | "system-secret-vm-test"
                         | "server-x86-64"
+                        | "builder-server-x86-64"
                         | "forge-server-x86-64"
                 ) && matches!(
                     path.as_str(),
@@ -2945,6 +2953,7 @@ mod tests {
             ("kexec-spike-x86-64", 1, 1),
             ("system-x86-64", 0, 1),
             ("server-x86-64", 0, 1),
+            ("builder-server-x86-64", 0, 1),
             ("forge-server-x86-64", 0, 1),
         ] {
             let recipe = recipes

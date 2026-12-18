@@ -535,8 +535,8 @@ fn initialize_official_release() -> Result<()> {
     recovery::finish(state)?;
     if !crate::present(Path::new(RELEASE_POLICY))? {
         let profile = crate::installed_profile()?;
-        // The forge is a source-only profile. No signed stream exists for it.
-        if profile == "forge-server-x86-64" {
+        // Only the standard desktop and server have signed release streams.
+        if matches!(profile, "forge-server-x86-64" | "builder-server-x86-64") {
             return Ok(());
         }
         initialize_release(state, OFFICIAL_ENDPOINT, OFFICIAL_ROOT, profile)?;

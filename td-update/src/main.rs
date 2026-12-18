@@ -357,6 +357,7 @@ fn profile_from_os_release(release: &str) -> Result<&'static str> {
     match (variants.next(), variants.next()) {
         (Some("system-x86-64"), None) => Ok("system-x86-64"),
         (Some("server-x86-64"), None) => Ok("server-x86-64"),
+        (Some("builder-server-x86-64"), None) => Ok("builder-server-x86-64"),
         (Some("forge-server-x86-64"), None) => Ok("forge-server-x86-64"),
         _ => Err("expected one supported VARIANT_ID in /etc/os-release".into()),
     }
@@ -806,6 +807,11 @@ fn main() {
             ("system-x86-64", "", "cargo\nvendor\nwarm\nbuild-run\n"),
             ("server-x86-64", "", "cargo\nvendor\nwarm\nbuild-run\n"),
             (
+                "builder-server-x86-64",
+                "",
+                "cargo\nvendor\nwarm\nbuild-run\n",
+            ),
+            (
                 "forge-server-x86-64",
                 "",
                 "cargo\nvendor\nwarm\nbuild-run\n",
@@ -905,7 +911,12 @@ fn main() {
 
     #[test]
     fn installed_variant_is_unique_and_known() {
-        for variant in ["system-x86-64", "server-x86-64", "forge-server-x86-64"] {
+        for variant in [
+            "system-x86-64",
+            "server-x86-64",
+            "forge-server-x86-64",
+            "builder-server-x86-64",
+        ] {
             let text = format!("ID=td\nVARIANT_ID={variant}\nBUILD_ID=abc\n");
             assert_eq!(profile_from_os_release(&text).unwrap(), variant);
             assert!(profile_from_os_release(&format!("{text}VARIANT_ID={variant}\n")).is_err());

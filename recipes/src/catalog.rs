@@ -848,7 +848,12 @@ mod tests {
             .collect();
         assert_eq!(naming, ["td-ssh-test"]);
         let mut reached: Vec<&str> = Vec::new();
-        let mut pending = vec!["system-x86-64", "server-x86-64", "forge-server-x86-64"];
+        let mut pending = vec![
+            "system-x86-64",
+            "server-x86-64",
+            "builder-server-x86-64",
+            "forge-server-x86-64",
+        ];
         while let Some(stem) = pending.pop() {
             if reached.contains(&stem) {
                 continue;
@@ -962,6 +967,12 @@ mod tests {
             ),
             (
                 "server-x86-64",
+                "deployment",
+                "{out}/deployment/debug-size",
+                td_engine::target_profile::DEPLOYMENT_DEBUG_CEILING_BYTES,
+            ),
+            (
+                "builder-server-x86-64",
                 "deployment",
                 "{out}/deployment/debug-size",
                 td_engine::target_profile::DEPLOYMENT_DEBUG_CEILING_BYTES,

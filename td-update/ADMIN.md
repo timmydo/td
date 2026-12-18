@@ -294,9 +294,10 @@ there is no claim of global commit ordering across that operator choice.
 The source builder warms and builds the running image's profile and
 requires its build receipt to name that same profile. The server ships
 the same administration service and dedicated build identity as the desktop.
-The opt-in forge server builds `forge-server-x86-64` and accepts only
-that profile's source build receipt. Use `update-from-source` on this
-variant. It has no signed release stream and skips publisher bootstrap.
+The opt-in forge and builder servers build `forge-server-x86-64` and
+`builder-server-x86-64` respectively. Each accepts only its own profile's
+source build receipt. Use `update-from-source` on these variants. They
+have no signed release stream and skip publisher bootstrap.
 
 The explicit `update-from-source` path owns `/var/lib/td-admin/repository.git`. It fetches exactly
 `refs/heads/main` from the compiled HTTPS URL, records its full commit ID,
