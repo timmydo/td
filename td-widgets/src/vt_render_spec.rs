@@ -3233,3 +3233,39 @@ fn coverage_span_matches_per_column_clipping() {
         }
     }
 }
+
+#[test]
+fn a_single_edit_paints_only_its_column() {
+    let mut terminal = Terminal::new(1, 3).unwrap();
+    terminal.feed(b"\x1b[?25labc");
+    let (width, height) = cell_size(face(), None);
+    let size = (3 * width, height);
+    let mut drawn = Drawn::new();
+    let mut pixels = [0; 3 * 8 * 16 * BYTES_PER_PIXEL];
+    let mut paint = |terminal: &Terminal, pixels: &mut [u8], held| {
+        render_changed(
+            &Snapshot::new(terminal, true, false),
+            palette(),
+            face(),
+            None,
+            pixels,
+            size,
+            held,
+            &mut drawn,
+        )
+        .unwrap()
+    };
+    paint(&terminal, &mut pixels, false);
+    // Poison the retained image to observe writes even to identical cells.
+    pixels.fill(0xa5);
+    terminal.feed(b"\r\x1b[CX");
+    let bands = paint(&terminal, &mut pixels, true).unwrap();
+    assert_eq!(bands.len(), 1);
+    assert_eq!(bands[0], 0..height);
+    for row in pixels.chunks_exact(size.0 * BYTES_PER_PIXEL) {
+        let span = width * BYTES_PER_PIXEL;
+        assert!(row[..span].iter().all(|&byte| byte == 0xa5));
+        assert!(row[span..2 * span].iter().any(|&byte| byte != 0xa5));
+        assert!(row[2 * span..].iter().all(|&byte| byte == 0xa5));
+    }
+}

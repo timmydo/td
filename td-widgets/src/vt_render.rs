@@ -786,13 +786,13 @@ pub fn render_with(
     for row in 0..rows {
         let surface = (width, height);
         let painted = paint_row(
-            snapshot,
+            |column| (snapshot.cell(row, column), snapshot.linked(row, column)),
             palette,
             font,
             outline.as_deref_mut(),
             pixels,
             surface,
-            columns,
+            0..columns,
             row,
         );
         if !painted {
@@ -1008,28 +1008,28 @@ pub fn glyph_grid<'a>(
     })
 }
 
-/// Paints the `columns` cells of the view's `row` that reach the surface,
+/// Paints the requested columns of the view's row,
 /// with a hovered link's rule; false when the row's origin overflows.
 #[allow(clippy::too_many_arguments)]
 fn paint_row(
-    snapshot: &Snapshot,
+    mut read: impl FnMut(usize) -> (Cell, bool),
     palette: &Palette,
     font: &Font,
     mut outline: Option<&mut Face>,
     pixels: &mut [u8],
     (width, height): (usize, usize),
-    columns: usize,
+    columns: core::ops::Range<usize>,
     row: usize,
 ) -> bool {
     let (cell_width, cell_height) = cell_size(font, outline.as_deref());
     let Some(origin_y) = row.checked_mul(cell_height) else {
         return false;
     };
-    for column in 0..columns {
+    for column in columns {
         let Some(origin_x) = column.checked_mul(cell_width) else {
             break;
         };
-        let cell = snapshot.cell(row, column);
+        let (cell, linked) = read(column);
         paint_cell(
             pixels,
             width,
@@ -1040,7 +1040,7 @@ fn paint_row(
             &cell,
             (origin_x, origin_y),
         );
-        if snapshot.linked(row, column) {
+        if linked {
             let ground = Ink::new(&cell.attributes, palette).background;
             paint_link_rule(
                 pixels,
@@ -1178,26 +1178,31 @@ pub fn render_changed_in(
     }
     let mut changed: Vec<core::ops::Range<usize>> = Vec::new();
     if !whole {
-        let moved = |row: usize| {
-            cursor != drawn.cursor
-                && (cursor.is_some_and(|(at, _, _)| at == row)
-                    || drawn.cursor.is_some_and(|(at, _, _)| at == row))
-        };
         let mut remaining = drawn.cells.as_mut_slice();
         for row in 0..rows {
             let Some((cells, rest)) = remaining.split_at_mut_checked(columns) else {
                 return Err("drawn rows do not match the grid".into());
             };
             remaining = rest;
-            let mut dirty = moved(row);
+            let mut dirty = columns..0;
+            if cursor != drawn.cursor {
+                // Restore the old cursor's cell even if its text is unchanged.
+                for (at, column, _) in [drawn.cursor, cursor].into_iter().flatten() {
+                    if at == row && column < columns {
+                        dirty.start = dirty.start.min(column);
+                        dirty.end = dirty.end.max(column + 1);
+                    }
+                }
+            }
             for (column, old) in cells.iter_mut().enumerate() {
                 let cell = (snapshot.cell(row, column), snapshot.linked(row, column));
                 if *old != cell {
                     *old = cell;
-                    dirty = true;
+                    dirty.start = dirty.start.min(column);
+                    dirty.end = dirty.end.max(column + 1);
                 }
             }
-            if !dirty {
+            if dirty.is_empty() {
                 continue;
             }
             if changed.is_empty() {
@@ -1207,16 +1212,22 @@ pub fn render_changed_in(
                     .map_err(|_| String::new())?;
             }
             paint_row(
-                snapshot,
+                |column| {
+                    cells.get(column).copied().unwrap_or_else(|| {
+                        (snapshot.cell(row, column), snapshot.linked(row, column))
+                    })
+                },
                 palette,
                 font,
                 outline.as_deref_mut(),
                 pixels,
                 (width, height),
-                columns,
+                dirty.start..dirty.end,
                 row,
             );
-            if let Some((cursor_row, column, _)) = cursor.filter(|(at, _, _)| *at == row) {
+            if let Some((cursor_row, column, _)) =
+                cursor.filter(|(at, col, _)| *at == row && dirty.contains(col))
+            {
                 paint_cursor(
                     pixels,
                     width,
