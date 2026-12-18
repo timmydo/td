@@ -1,7 +1,8 @@
-# td-gpu offscreen diagnostic
+# td-gpu-linux client images and offscreen diagnostic
 
-The encoder library forbids unsafe code. The diagnostic binary denies
-it with three function-level exceptions in `src/sys.rs`. The x86-64
+The encoder and CLI wrapper forbid unsafe code. The Linux library
+denies it with three function-level exceptions in
+`td-gpu-linux/src/sys.rs`. The x86-64
 Linux instruction in `syscall` takes six integer arguments and returns
 the raw signed result. It declares rcx and r11 clobbered, permits
 memory effects and has five call sites for four syscall numbers.
@@ -18,7 +19,7 @@ The supervisor thread stays alive through child exit.
 
 With no arguments the diagnostic borrows stdin, a duplicate of the
 compositor's card. It checks for a primary DRM character device before
-VERSION. The separate client test opens a fresh render node read-write
+VERSION. Each client surface or client test opens a fresh render node read-write
 with O_NOFOLLOW. It accepts only `/dev/dri/renderDN` with decimal N
 from 128 through 191 and checks the open character device's full
 device number against major 226 and that minor. Both modes require
@@ -60,7 +61,8 @@ The first four pages correspond to the fixed host array. The remaining
 on readback without a second allocation. A mismatch still unmaps the
 CPU view before returning. No Rust reference is constructed
 over device memory. The same address and byte count go to munmap before
-return. A mapping fault terminates only the diagnostic process.
+return. A mapping fault can terminate the calling process. The client
+maps only its own fixed-size GEM allocations, never a received image.
 
 The card object is private to the compositor's DRM file. The GPU mappings
 grant RX for shader instructions and indirect commands, R for source
@@ -77,14 +79,24 @@ The render client maps separate code and IB (RX), glyphs (R) and
 image (RW) objects with unmapped guard pages between them. It initializes
 all bytes, including zeroing unused storage. Each redraw replaces both
 private uploads only after the last fence and a clean context check.
-After checking every word and the context on the first and last frames
-of both series, `export_image` alone adopts the fresh nonnegative descriptor
+The library exports only after the first completed draw. The diagnostic
+also checks every word and the context on the first and last frames
+of both series. `export_image` alone adopts the fresh nonnegative descriptor
 returned by a successful PRIME call. This third scoped exception uses
 `File::from_raw_fd` once. The output handle is fixed by the caller.
 No other object is exported. No CPU mapping survives export. The file
 owns cleanup even on a length mismatch. A failed submission ends the run
 and closes the private render file without further submissions or
 explicit GPU address reuse.
+
+The client owns one render file per surface. The queue owns the file
+and supplies it to operations on that surface's three handles. The
+card diagnostic instead borrows the supervisor's descriptor. A redraw
+consumes the previous surface and returns it only on success. Only
+the diagnostic maps output for verification, including two redraws
+while the export is still private. Application redraws never map
+the exported image and must wait for compositor release. See
+[td-gpu-linux](../td-gpu-linux/DESIGN.md) for the caller contract.
 
 The host tests pin the syscall and request roster, allowance sites,
 access flags and instruction count, and exercise refusal to read or

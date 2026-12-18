@@ -335,8 +335,8 @@ const GPU: &[(&str, &str)] = &[
         include_str!("../../../td-gpu/src/client.rs"),
     ),
     (
-        "td-gpu/src/desktop.rs",
-        include_str!("../../../td-gpu/src/desktop.rs"),
+        "td-gpu-linux/src/desktop.rs",
+        include_str!("../../../td-gpu-linux/src/desktop.rs"),
     ),
     (
         "td-gpu/src/batch.rs",
@@ -359,16 +359,20 @@ const GPU: &[(&str, &str)] = &[
         include_str!("../../../td-gpu/src/wave32.rs"),
     ),
     (
-        "td-gpu/src/main.rs",
-        include_str!("../../../td-gpu/src/main.rs"),
+        "td-gpu-linux/src/lib.rs",
+        include_str!("../../../td-gpu-linux/src/lib.rs"),
     ),
     (
-        "td-gpu/src/render.rs",
-        include_str!("../../../td-gpu/src/render.rs"),
+        "td-gpu-linux/src/main.rs",
+        include_str!("../../../td-gpu-linux/src/main.rs"),
     ),
     (
-        "td-gpu/src/sys.rs",
-        include_str!("../../../td-gpu/src/sys.rs"),
+        "td-gpu-linux/src/render.rs",
+        include_str!("../../../td-gpu-linux/src/render.rs"),
+    ),
+    (
+        "td-gpu-linux/src/sys.rs",
+        include_str!("../../../td-gpu-linux/src/sys.rs"),
     ),
 ];
 
@@ -451,6 +455,7 @@ pub fn recipe() -> Recipe {
         "{src}/td-std/src",
         "{src}/td-dmabuf-copy/src",
         "{src}/td-gpu/src",
+        "{src}/td-gpu-linux/src",
     ] {
         steps.push(Step::MkDir {
             path: directory.into(),
@@ -669,10 +674,38 @@ pub fn recipe() -> Recipe {
             &[
                 "--edition",
                 "2021",
+                "--crate-type",
+                "rlib",
+                "--crate-name",
+                "td_gpu_linux",
+                "--extern",
+                "td_gpu={src}/libtd_gpu.rlib",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "-C",
+                "opt-level=s",
+                "-C",
+                "target-feature=+crt-static",
+                "-C",
+                "relocation-model=static",
+                "-o",
+                "{src}/libtd_gpu_linux.rlib",
+                "{src}/td-gpu-linux/src/lib.rs",
+            ],
+        )
+        .env("SOURCE_DATE_EPOCH", "1"),
+        target_rustc(
+            "{src}",
+            rustc,
+            &[
+                "--edition",
+                "2021",
                 "--crate-name",
                 "td_gpu_selftest",
                 "--extern",
-                "td_gpu={src}/libtd_gpu.rlib",
+                "td_gpu_linux={src}/libtd_gpu_linux.rlib",
+                "-L",
+                "dependency={src}",
                 "--target",
                 "x86_64-unknown-linux-gnu",
                 "-C",
@@ -685,7 +718,7 @@ pub fn recipe() -> Recipe {
                 "panic=abort",
                 "-o",
                 "{out}/bin/td-gpu-selftest",
-                "{src}/td-gpu/src/main.rs",
+                "{src}/td-gpu-linux/src/main.rs",
             ],
         )
         .env("SOURCE_DATE_EPOCH", "1"),
@@ -1100,7 +1133,8 @@ mod tests {
                         .strip_suffix(';')
                 }) {
                     if !matches!(module, "checks" | "tests" | "model") {
-                        let file = format!("td-gpu/src/{module}.rs");
+                        let (directory, _) = name.rsplit_once('/').unwrap();
+                        let file = format!("{directory}/{module}.rs");
                         assert!(GPU.iter().any(|(path, _)| *path == file));
                     }
                 }
@@ -1126,8 +1160,13 @@ mod tests {
         }
         assert!(steps.iter().any(
             |step| matches!(step,Step::Run{argv,..} if argv.iter().any(|arg|arg==path)
+            && argv.iter().any(|arg|arg=="td_gpu_linux={src}/libtd_gpu_linux.rlib")
+            && argv.iter().any(|arg|arg=="{src}/td-gpu-linux/src/main.rs"))
+        ));
+        assert!(steps.iter().skip(library + 1).any(
+            |step| matches!(step,Step::Run{argv,..} if argv.iter().any(|arg|arg=="{src}/libtd_gpu_linux.rlib")
             && argv.iter().any(|arg|arg=="td_gpu={src}/libtd_gpu.rlib")
-            && argv.iter().any(|arg|arg=="{src}/td-gpu/src/main.rs"))
+            && argv.iter().any(|arg|arg=="{src}/td-gpu-linux/src/lib.rs"))
         ));
         assert!(steps.iter().any(
             |step| matches!(step,Step::Require{paths,exec:true} if paths.iter().any(|p|p==path))

@@ -7,9 +7,6 @@ description = "GFX11 compute kernels and dispatch encoding for td clients and co
 
 [workspace]
 
-[dev-dependencies]
-td-widgets = { path = "../td-widgets" }
-
 [package.metadata.td-gate]
 clippy-all-targets = true
 

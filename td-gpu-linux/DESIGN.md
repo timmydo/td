@@ -1,0 +1,47 @@
+# Linux render-node images
+
+The [td-gpu encoder](../td-gpu/DESIGN.md#client-rendering) owns
+the programs, geometry, address layout and exact grid format. This
+library owns [Linux device access](../unsafe/td-gpu.md) on x86-64.
+It has no Wayland connection and grants no device permissions.
+An application on another distribution uses that host's permissions.
+
+## Application contract
+
+Open one `RenderNode` per reusable image. Require a canonical render
+path, the matching DRM character device, amdgpu, a compatible compute
+ring and a qualified chip. Only gfx1103 is admitted for applications.
+Match `device()` against compositor feedback before allocating images.
+A primary device number is usable only when the caller has independently
+matched it to that same GPU. Require explicit linear XRGB8888 support.
+
+`RenderNode::render` takes a checked layout and a complete glyph grid.
+It consumes the private file, creates one normal-priority context and
+three GTT objects, and zeros the entire output. Encode commands locally.
+Never take code, addresses, handles, descriptors or command lengths from
+the application. Export only the completed output with close-on-exec.
+The image starts at offset zero and its byte pitch and padded byte length
+come from `layout().output()`. Keep the surface with its imported
+Wayland buffer. Import the borrowed image descriptor once per slot.
+
+Wait for compositor release before calling `Surface::redraw`. A frame
+callback alone does not return ownership. A redraw consumes the surface,
+replaces the private uploads, submits a full frame and returns the same
+image only after its fence and a clean context check. Application fence
+polling has a 16 ms budget. This cannot bound a blocking system call.
+Any failure returns no surface. Close the private file and let the kernel
+retire its resources without further submissions. Discard any associated
+Wayland slot and fall back to shared memory. Use a fresh image after a
+resize or cell-size change. Dropping a surface closes its files. Other
+holders of the exported image can retain its contents.
+
+## Diagnostics
+
+The standalone `td-gpu-selftest` wrapper calls `diagnostic()`. Only
+this entry uses the fixed-scene tests, the inherited primary card and
+the supervisor handshake. The [card test](../td-gpu/DESIGN.md#offscreen-diagnostic)
+and [client test](../td-gpu/DESIGN.md#render-node-diagnostic) cover
+both supported chips so a new device can be qualified offline. The
+client test shares the application driver, allows a longer fence wait
+and verifies readback before and after export. It never sends the
+descriptor to a peer.

@@ -100,8 +100,8 @@ Per crate:
   instruction for three value-pinned calls that make and check a btrfs
   store file no-copy-on-write.
 - [`td-math`](unsafe/td-math.md) computes scalar square roots in SSE registers.
-- [`td-gpu`](unsafe/td-gpu.md) keeps its encoder safe. Its offscreen
-  diagnostic has one syscall instruction, bounded transfers through
+- [`td-gpu-linux`](unsafe/td-gpu.md) shares the Linux boundary between
+  client images and the offscreen diagnostic. It has one syscall instruction, bounded transfers through
   GEM mappings and one adoption of an exported image descriptor.
   Render-node redraws reuse the private mappings only after retirement.
 - [`td-dmabuf-copy`](unsafe/td-dmabuf-copy.md), td-compositor's copy
@@ -263,7 +263,7 @@ one.
 | [`td-pty`](unsafe/td-pty.md) | `ioctl(2)` with five value-pinned PTY and two termios requests, `setsid(2)` for a PTY child, `rt_sigprocmask(2)` and `rt_sigtimedwait(2)` over one compiled relay signal set; plus one scoped adoption of the slave and one scoped pre-exec hook |
 | [`td-db-server`](unsafe/td-db-server.md) | `fstatfs(2)`, and `ioctl(2)` pinned to `FS_IOC_GETFLAGS` and to `FS_IOC_SETFLAGS` adding only `FS_NOCOW_FL`, each on a borrowed store `File` |
 | [`td-math`](unsafe/td-math.md) | Scalar x86_64 SSE2 square roots |
-| [`td-gpu`](unsafe/td-gpu.md) | `prctl(2)` pinned to `PR_SET_PDEATHSIG` with `SIGKILL`, `ioctl(2)` with nine pinned requests on the inherited DRM card or a fresh render node and one additional PRIME export request on the render node, `mmap(2)` and `munmap(2)` for private GEM objects, bounded volatile transfers and one scoped descriptor adoption |
+| [`td-gpu-linux`](unsafe/td-gpu.md) | `prctl(2)` pinned to `PR_SET_PDEATHSIG` with `SIGKILL`, `ioctl(2)` with nine pinned requests on the inherited DRM card or a fresh render node and one additional PRIME export request on the render node, `mmap(2)` and `munmap(2)` for GEM objects, bounded volatile transfers and one scoped descriptor adoption |
 | [`td-dmabuf-copy`](unsafe/td-dmabuf-copy.md) | `write(2)` on its socket, `recvmsg(2)`, `mmap(2)`/`munmap(2)` pinned to a read-only shared mapping of a received dmabuf, `ioctl(2)` with one value-pinned request (`DMA_BUF_IOCTL_SYNC`), `prctl(2)` pinned to `PR_SET_NO_NEW_PRIVS`, `seccomp(2)` with one operation and no flags; plus one received-descriptor adoption, one read-only mapping that lends no slice, and SSE4.1 streaming loads through it |
 | [`td-web-content`](unsafe/td-web-content.md) | `read(2)` and `write(2)` on the inherited channel, `prctl(2)` for dumpability and no-new-privileges, `prlimit64(2)` for RLIMIT_AS, `close_range(2)` with CLOEXEC, `seccomp(2)` with one operation and no flags, `pidfd_open(2)` and `pidfd_send_signal(2)` with SIGKILL, plus a pre-exec hook and one fresh descriptor adoption |
 

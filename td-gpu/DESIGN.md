@@ -1,9 +1,10 @@
 # GFX11 compute encoding
 
-`td-gpu` contains a core-only, allocation-free encoder and a separate
-Linux offscreen diagnostic. The library forbids unsafe code. The
-diagnostic submits work on a card inherited from the compositor or
-on a newly opened render node for the separate client test.
+`td-gpu` is a core-only, allocation-free encoder that forbids unsafe
+code. [td-gpu-linux](../td-gpu-linux/DESIGN.md) owns the client
+render-node driver and the offscreen diagnostic. The diagnostic
+submits work on a card inherited from the compositor or on a newly
+opened render node for the separate client test.
 The compositor submits its own client layers on validated GPUs. The
 integration contract lives in
 [Hardware rendering](../applications/hardware-rendering.md#td-gpu-the-compositors-gpu-backend).
@@ -134,7 +135,7 @@ and mask headers, and AMD's
 [SH register addresses](https://github.com/GPUOpen-Drivers/pal/blob/dev/src/core/hw/gfxip/gfx9/chip/gfx9_plus_merged_offset.h).
 Packet and instruction words serialize little-endian.
 
-The host-only instruction model follows the IB descriptor, decodes
+The host-only instruction model in `td-gpu-linux` follows the IB descriptor, decodes
 the emitted PM4 and runs each lane of the supported Wave32 subset.
 It checks fetch, read and write permissions against the mapping table,
 checks for duplicate stores and compares all pages after each pass
@@ -219,9 +220,11 @@ Each wait uses the offscreen test's one-second budget and reset checks.
 Compare every word of the input, code and image against the CPU
 reference, including zero padding through the end of each allocation.
 Any failure ends this attempt. Only then export the finished image
-through PRIME with close-on-exec, check the size, retire the mappings,
+through PRIME with close-on-exec and check its size. While holding
+that export privately, redraw and verify both the inverted and the
+restored image through the client surface. Retire the mappings,
 release the objects and context, close the DRM file and verify the
-export size again. Report `TD-GPU-CLIENT` with the chip, node, geometry,
+export size again. Report `TD-GPU-CLIENT` with `reuse=ok`, chip, node, geometry,
 byte count and both latency distributions. `submit_to_fence` isolates
 submission and completion. `encode_to_fence` includes encoding, both
 uploads and the initial context check. Both exclude grid preparation,

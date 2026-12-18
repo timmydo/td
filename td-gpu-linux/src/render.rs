@@ -97,6 +97,6 @@ pub(super) fn run(path: &str) -> Result<()> {
     }
     let stats = latency(&mut samples)?;
     let redraw = latency(&mut redraws)?;
-    eprintln!("TD-GPU-CLIENT {chip:?} {path} 1919x1079 XRGB8888 pitch=7680 bytes={bytes} pixels=ok export=ok samples={SAMPLES} submit_to_fence={stats:?} encode_to_fence={redraw:?}");
+    eprintln!("TD-GPU-CLIENT {chip:?} {path} 1919x1079 XRGB8888 pitch=7680 bytes={bytes} pixels=ok export=ok reuse=ok samples={SAMPLES} submit_to_fence={stats:?} encode_to_fence={redraw:?}");
     Ok(())
 }

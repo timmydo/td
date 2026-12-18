@@ -1,6 +1,47 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 use super::*;
 
+#[cfg(test)]
+mod confinement {
+    #[test]
+    fn encoder_remains_closed_and_safe() {
+        extern crate std;
+        let sources = [
+            ("lib.rs", include_str!("lib.rs")),
+            ("wave32.rs", include_str!("wave32.rs")),
+            ("scene.rs", include_str!("scene.rs")),
+            ("frames.rs", include_str!("frames.rs")),
+            ("batch.rs", include_str!("batch.rs")),
+            ("client.rs", include_str!("client.rs")),
+        ];
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for file in std::fs::read_dir(directory).unwrap() {
+            let file = file.unwrap();
+            assert!(file.file_type().unwrap().is_file());
+            let name = file.file_name();
+            assert!(name == "tests.rs" || sources.iter().any(|(path, _)| name == *path));
+        }
+        for (path, file) in sources {
+            let code: std::string::String = file
+                .lines()
+                .map(|s| s.split_once("//").map_or(s, |(code, _)| code))
+                .flat_map(str::chars)
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if path == "lib.rs" {
+                assert!(code.contains("#![forbid(unsafe_code)]"));
+            }
+            assert_eq!(
+                code.matches("unsafe").count(),
+                usize::from(path == "lib.rs")
+            );
+            for forbidden in ["include!", "#[path", "/*", "cfg_attr"] {
+                assert!(!code.contains(forbidden), "{forbidden}");
+            }
+        }
+    }
+}
+
 const PROGRAM: u64 = 0x1234_5678_9a00;
 const SURFACE: Target = Target {
     base: 0x4567_89ab_c000,

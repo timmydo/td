@@ -1,4 +1,4 @@
-//! Linux x86-64 amdgpu boundary for the fixed diagnostic (unsafe/td-gpu.md).
+//! Linux x86-64 amdgpu boundary for clients and diagnostics (unsafe/td-gpu.md).
 use super::{desktop, render, Chip, Device, Error, Image, Pass, Result, BASE, IB, PAGE, SLOT};
 use std::fs::File;
 use std::mem::size_of_val;
@@ -179,15 +179,14 @@ fn descriptor(ib: u64, bytes: u32) -> [u64; 4] {
     [pair(0, 1 << 6), ib, pair(bytes, COMPUTE), 0]
 }
 
-struct Buffer<'a> {
-    card: BorrowedFd<'a>,
+struct Buffer {
     handle: u32,
     offset: usize,
     bytes: usize,
 }
 
-impl<'a> Buffer<'a> {
-    fn create(card: BorrowedFd<'a>, bytes: usize) -> Result<Self> {
+impl Buffer {
+    fn create(card: BorrowedFd<'_>, bytes: usize) -> Result<Self> {
         if bytes == 0 || bytes > Layout::MAX_BYTES as usize || !bytes.is_multiple_of(PAGE as usize)
         {
             return Err(Error::Mapping);
@@ -198,14 +197,20 @@ impl<'a> Buffer<'a> {
             return Err(Error::Mapping);
         }
         Ok(Self {
-            card,
             handle,
             offset,
             bytes,
         })
     }
 
-    fn bind(&self, address: u64, offset: u64, length: u64, flags: u32) -> Result<()> {
+    fn bind(
+        &self,
+        card: BorrowedFd<'_>,
+        address: u64,
+        offset: u64,
+        length: u64,
+        flags: u32,
+    ) -> Result<()> {
         if offset
             .checked_add(length)
             .is_none_or(|end| end > self.bytes as u64)
@@ -218,30 +223,33 @@ impl<'a> Buffer<'a> {
             pair(1, flags)
         };
         ioctl(
-            self.card,
+            card,
             Request::Va,
             [u64::from(self.handle), op, address, offset, length, 0, 0, 0],
         )?;
         Ok(())
     }
 
-    fn close(self) -> Result<()> {
-        ioctl(self.card, Request::Close, [u64::from(self.handle)])?;
+    fn close(self, card: BorrowedFd<'_>) -> Result<()> {
+        ioctl(card, Request::Close, [u64::from(self.handle)])?;
         Ok(())
     }
 
-    fn upload(&self, mut words: impl Iterator<Item = u32>) -> Result<()> {
-        self.transfer(Transfer::Upload(&mut words))
+    fn upload(&self, card: BorrowedFd<'_>, mut words: impl Iterator<Item = u32>) -> Result<()> {
+        self.transfer(card, Transfer::Upload(&mut words))
     }
 
-    fn verify(&self, mut expected: impl Iterator<Item = u32>) -> Result<()> {
-        self.transfer(Transfer::Read(&mut |word, actual| {
-            compare(word, expected.next().ok_or(Error::Encoding)?, actual)
-        }))
+    fn verify(&self, card: BorrowedFd<'_>, mut expected: impl Iterator<Item = u32>) -> Result<()> {
+        self.transfer(
+            card,
+            Transfer::Read(&mut |word, actual| {
+                compare(word, expected.next().ok_or(Error::Encoding)?, actual)
+            }),
+        )
     }
 
     #[allow(unsafe_code)]
-    fn transfer(&self, transfer: Transfer<'_>) -> Result<()> {
+    fn transfer(&self, card: BorrowedFd<'_>, transfer: Transfer<'_>) -> Result<()> {
         let prot = match transfer {
             Transfer::Upload(_) => 3,
             Transfer::Read(_) => 1,
@@ -253,7 +261,7 @@ impl<'a> Buffer<'a> {
                 self.bytes,
                 prot,
                 1,
-                self.card.as_raw_fd() as usize,
+                card.as_raw_fd() as usize,
                 self.offset,
             ],
         );
@@ -301,19 +309,23 @@ fn compare(word: usize, expected: u32, actual: u32) -> Result<()> {
     Ok(())
 }
 
-struct Queue<'a> {
-    card: BorrowedFd<'a>,
+struct Queue<F> {
+    card: F,
     ctx: u32,
 }
 
-impl<'a> Queue<'a> {
-    fn create(card: BorrowedFd<'a>) -> Result<Self> {
-        let ctx = ioctl(card, Request::Context, [1, 0])? as u32;
+impl<F: AsFd> Queue<F> {
+    fn create(card: F) -> Result<Self> {
+        let ctx = ioctl(card.as_fd(), Request::Context, [1, 0])? as u32;
         Ok(Self { card, ctx })
     }
 
     fn state(&self) -> Result<()> {
-        let flags = ioctl(self.card, Request::Context, [4, u64::from(self.ctx)])?;
+        let flags = ioctl(
+            self.card.as_fd(),
+            Request::Context,
+            [4, u64::from(self.ctx)],
+        )?;
         if flags != 0 {
             return Err(Error::Reset(flags));
         }
@@ -329,7 +341,7 @@ impl<'a> Queue<'a> {
         let commands = [pair(1, 8), ib.as_ptr() as u64];
         let chunks = [handles.as_ptr() as u64, commands.as_ptr() as u64];
         let seq = ioctl(
-            self.card,
+            self.card.as_fd(),
             Request::Submit,
             [u64::from(self.ctx), 2, chunks.as_ptr() as u64],
         )?;
@@ -341,7 +353,7 @@ impl<'a> Queue<'a> {
 
     fn done(&self, seq: u64) -> Result<bool> {
         match ioctl(
-            self.card,
+            self.card.as_fd(),
             Request::Wait,
             [seq, 0, u64::from(COMPUTE), pair(0, self.ctx)],
         )? {
@@ -352,14 +364,18 @@ impl<'a> Queue<'a> {
     }
 
     fn release(self) -> Result<()> {
-        ioctl(self.card, Request::Context, [2, u64::from(self.ctx)])?;
+        ioctl(
+            self.card.as_fd(),
+            Request::Context,
+            [2, u64::from(self.ctx)],
+        )?;
         Ok(())
     }
 }
 
 pub(super) struct Compute<'a> {
-    queue: Queue<'a>,
-    buffer: Buffer<'a>,
+    queue: Queue<BorrowedFd<'a>>,
+    buffer: Buffer,
 }
 
 impl<'a> Compute<'a> {
@@ -374,8 +390,13 @@ impl<'a> Compute<'a> {
     fn bind(&self, map: bool) -> Result<()> {
         let mut offset = 0;
         for (&flags, &length) in ACCESS.iter().zip(LENGTHS) {
-            self.buffer
-                .bind(BASE + offset, offset, length, if map { flags } else { 0 })?;
+            self.buffer.bind(
+                self.queue.card,
+                BASE + offset,
+                offset,
+                length,
+                if map { flags } else { 0 },
+            )?;
             offset += length;
         }
         Ok(())
@@ -389,6 +410,7 @@ impl Device for Compute<'_> {
 
     fn upload(&self, image: &Image) -> Result<()> {
         self.buffer.upload(
+            self.queue.card,
             image
                 .as_flattened()
                 .iter()
@@ -398,14 +420,17 @@ impl Device for Compute<'_> {
     }
     fn read(&self, image: &mut Image, pass: Pass) -> Result<()> {
         let head = image.as_flattened_mut();
-        self.buffer.transfer(Transfer::Read(&mut |i, actual| {
-            if let Some(word) = head.get_mut(i) {
-                *word = actual;
-                Ok(())
-            } else {
-                compare(i, desktop::expected(i - head.len(), pass), actual)
-            }
-        }))
+        self.buffer.transfer(
+            self.queue.card,
+            Transfer::Read(&mut |i, actual| {
+                if let Some(word) = head.get_mut(i) {
+                    *word = actual;
+                    Ok(())
+                } else {
+                    compare(i, desktop::expected(i - head.len(), pass), actual)
+                }
+            }),
+        )
     }
 
     fn submit(&self, pass: Pass) -> Result<u64> {
@@ -419,19 +444,19 @@ impl Device for Compute<'_> {
 
     fn release(self) -> Result<()> {
         self.bind(false)?;
-        self.buffer.close()?;
+        self.buffer.close(self.queue.card)?;
         self.queue.release()
     }
 }
 
 // The only handle exported is the completed, dedicated image.
 #[allow(unsafe_code)]
-fn export_image(output: &Buffer<'_>) -> Result<File> {
+fn export_image(card: BorrowedFd<'_>, output: &Buffer) -> Result<File> {
     let mut words = [output.handle, 0x80000, u32::MAX]; // DRM_CLOEXEC
     let rc = syscall(
         SYS_IOCTL,
         [
-            output.card.as_raw_fd() as usize,
+            card.as_raw_fd() as usize,
             Request::Export as usize,
             words.as_mut_ptr() as usize,
             0,
@@ -464,12 +489,14 @@ fn client_chip(file: &File, minor: u8) -> Result<Chip> {
     identify_driver(file.as_fd())
 }
 
-pub(super) fn client_image(
-    path: &str,
-    grid: &mut render::Grid,
-    samples: &mut [Duration; super::SAMPLES],
-    redraws: &mut [Duration; super::SAMPLES],
-) -> Result<(Chip, File)> {
+/// One private render file. Open one per independently reusable surface.
+pub struct RenderNode {
+    file: File,
+    minor: u8,
+    chip: Chip,
+}
+
+fn open_node(path: &str) -> Result<RenderNode> {
     use std::os::unix::fs::OpenOptionsExt;
     let minor = render::minor(path).ok_or(Error::Unsupported)?;
     let file = File::options()
@@ -479,7 +506,67 @@ pub(super) fn client_image(
         .open(path)
         .map_err(|error| Error::OpenRenderNode(error.kind()))?;
     let chip = client_chip(&file, minor)?;
-    let client = Client::create(&file, chip, render::layout()?)?;
+    Ok(RenderNode { file, minor, chip })
+}
+
+const FRAME_WAIT: Duration = Duration::from_millis(16);
+
+impl RenderNode {
+    /// Use the caller's permissions. Only qualified chips may present.
+    pub fn open(path: &str) -> Option<Self> {
+        let node = open_node(path).ok()?;
+        (node.chip == Chip::Gfx1103).then_some(node)
+    }
+
+    /// Checked Linux dev_t for matching Wayland format feedback.
+    pub fn device(&self) -> u64 {
+        (226 << 8) | u64::from(self.minor)
+    }
+
+    /// Draw and retire a complete grid before exporting the image.
+    /// Fall back to software on any failure.
+    pub fn render(self, layout: Layout, grid: &[u8]) -> Option<Surface> {
+        let client = Client::create(self.file, self.chip, layout, FRAME_WAIT).ok()?;
+        client.draw(grid).ok()?;
+        client.export().ok()
+    }
+}
+
+/// Completed linear XRGB8888 image and its private rendering resources.
+pub struct Surface {
+    client: Client,
+    image: File,
+}
+
+impl Surface {
+    pub fn image(&self) -> &File {
+        &self.image
+    }
+
+    pub fn layout(&self) -> Layout {
+        self.client.layout
+    }
+
+    /// The caller must wait for compositor release before redrawing.
+    /// Failure retires this surface permanently, including its DRM file.
+    pub fn redraw(self, grid: &[u8]) -> Option<Self> {
+        self.try_redraw(grid).ok()
+    }
+
+    fn try_redraw(self, grid: &[u8]) -> Result<Self> {
+        self.client.draw(grid)?;
+        Ok(self)
+    }
+}
+
+pub(super) fn client_image(
+    path: &str,
+    grid: &mut render::Grid,
+    samples: &mut [Duration; super::SAMPLES],
+    redraws: &mut [Duration; super::SAMPLES],
+) -> Result<(Chip, File)> {
+    let RenderNode { file, chip, .. } = open_node(path)?;
+    let client = Client::create(file, chip, render::layout()?, Duration::from_secs(1))?;
     let ib = client.upload(grid)?;
     render::measure(samples, || client.submit(ib), || client.verify(grid, false))?;
     render::repaint(
@@ -488,17 +575,27 @@ pub(super) fn client_image(
         |data| client.draw(data),
         |data, inverted| client.verify(data, inverted),
     )?;
-    let image = client.finish()?;
+    // No Wayland peer holds the export. Exercise reuse with the same
+    // live PRIME descriptor and leave the original image in place.
+    let mut surface = client.export()?;
+    for inverted in [true, false] {
+        render::invert(grid);
+        surface = surface.try_redraw(grid)?;
+        surface.client.verify(grid, inverted)?;
+    }
+    let Surface { client, image } = surface;
+    client.release()?;
     Ok((chip, image))
 }
 
-struct Client<'a> {
+struct Client {
+    budget: Duration,
     layout: Layout,
     chip: Chip,
-    queue: Queue<'a>,
-    code: Buffer<'a>,
-    input: Buffer<'a>,
-    output: Buffer<'a>,
+    queue: Queue<File>,
+    code: Buffer,
+    input: Buffer,
+    output: Buffer,
 }
 
 pub(super) fn input_words(grid: &[u8]) -> impl Iterator<Item = u32> + '_ {
@@ -510,18 +607,19 @@ pub(super) fn input_words(grid: &[u8]) -> impl Iterator<Item = u32> + '_ {
         .chain(std::iter::repeat(0))
 }
 
-impl<'a> Client<'a> {
-    fn create(file: &'a File, chip: Chip, layout: Layout) -> Result<Self> {
-        let card = file.as_fd();
-        let queue = Queue::create(card)?;
+impl Client {
+    fn create(file: File, chip: Chip, layout: Layout, budget: Duration) -> Result<Self> {
+        let queue = Queue::create(file)?;
+        let card = queue.card.as_fd();
         let code = Buffer::create(card, Layout::PAGE as usize)?;
         let input = Buffer::create(card, layout.input_bytes() as usize)?;
         let output = Buffer::create(card, layout.output().bytes as usize)?;
-        code.bind(Layout::EXECUTABLE, 0, Layout::PAGE, 2 | 8)?;
-        input.bind(Layout::INPUT, 0, input.bytes as u64, 2)?;
-        output.bind(layout.output().base, 0, output.bytes as u64, 2 | 4)?;
-        output.upload(std::iter::repeat(0))?;
+        code.bind(card, Layout::EXECUTABLE, 0, Layout::PAGE, 2 | 8)?;
+        input.bind(card, Layout::INPUT, 0, input.bytes as u64, 2)?;
+        output.bind(card, layout.output().base, 0, output.bytes as u64, 2 | 4)?;
+        output.upload(card, std::iter::repeat(0))?;
         Ok(Self {
+            budget,
             layout,
             chip,
             queue,
@@ -540,9 +638,12 @@ impl<'a> Client<'a> {
     fn upload(&self, grid: &[u8]) -> Result<[u64; 4]> {
         let mut words = [0; WORDS];
         let frame = self.encode(grid, &mut words)?;
-        self.code
-            .upload(frame.upload.iter().copied().chain(std::iter::repeat(0)))?;
-        self.input.upload(input_words(grid))?;
+        self.code.upload(
+            self.queue.card.as_fd(),
+            frame.upload.iter().copied().chain(std::iter::repeat(0)),
+        )?;
+        self.input
+            .upload(self.queue.card.as_fd(), input_words(grid))?;
         Ok(descriptor(frame.ib, frame.ib_bytes))
     }
 
@@ -556,7 +657,7 @@ impl<'a> Client<'a> {
     fn submit(&self, ib: [u64; 4]) -> Result<(u64, Duration)> {
         let entries = [self.code.handle, self.input.handle, self.output.handle].map(u64::from);
         super::timed(
-            std::time::Duration::from_secs(1),
+            self.budget,
             || self.queue.state(),
             || self.queue.dispatch(&entries, ib),
             |seq| self.queue.done(seq),
@@ -566,26 +667,37 @@ impl<'a> Client<'a> {
     fn verify(&self, grid: &[u8], inverted: bool) -> Result<()> {
         let mut words = [0; WORDS];
         let frame = self.encode(grid, &mut words)?;
-        self.code
-            .verify(frame.upload.iter().copied().chain(std::iter::repeat(0)))?;
-        self.input.verify(input_words(grid))?;
-        self.output
-            .verify((0..self.output.bytes / 4).map(|i| render::expected(i, inverted)))?;
+        self.code.verify(
+            self.queue.card.as_fd(),
+            frame.upload.iter().copied().chain(std::iter::repeat(0)),
+        )?;
+        self.input
+            .verify(self.queue.card.as_fd(), input_words(grid))?;
+        self.output.verify(
+            self.queue.card.as_fd(),
+            (0..self.output.bytes / 4).map(|i| render::expected(i, inverted)),
+        )?;
         self.queue.state()
     }
 
-    fn finish(self) -> Result<File> {
-        let file = export_image(&self.output)?;
+    fn export(self) -> Result<Surface> {
+        let image = export_image(self.queue.card.as_fd(), &self.output)?;
+        Ok(Surface {
+            client: self,
+            image,
+        })
+    }
+
+    fn release(self) -> Result<()> {
         for (buffer, va) in [
             (self.code, Layout::EXECUTABLE),
             (self.input, Layout::INPUT),
             (self.output, self.layout.output().base),
         ] {
-            buffer.bind(va, 0, buffer.bytes as u64, 0)?;
-            buffer.close()?;
+            buffer.bind(self.queue.card.as_fd(), va, 0, buffer.bytes as u64, 0)?;
+            buffer.close(self.queue.card.as_fd())?;
         }
-        self.queue.release()?;
-        Ok(file)
+        self.queue.release()
     }
 }
 

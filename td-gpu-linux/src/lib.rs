@@ -1,9 +1,12 @@
-//! Fixed-scene diagnostics on the compositor's card or a private render node.
+//! Linux amdgpu client images and fixed-scene diagnostics.
 #![deny(unsafe_code)]
 
 mod desktop;
 mod render;
 mod sys;
+
+pub use sys::{RenderNode, Surface};
+pub use td_gpu::client::Layout;
 
 use std::os::fd::AsFd;
 use std::process::ExitCode;
@@ -401,7 +404,8 @@ fn run() -> Result<()> {
     )
 }
 
-fn main() -> ExitCode {
+/// Entry point for the standalone td-gpu-selftest executable.
+pub fn diagnostic() -> ExitCode {
     match run() {
         Ok(()) => {
             eprintln!("TD-GPU-SELFTEST PASS");
