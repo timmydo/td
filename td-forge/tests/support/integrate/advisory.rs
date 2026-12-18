@@ -143,9 +143,9 @@ fn opt_in_exact_selection_and_private_report() {
     .unwrap();
     get(&mut request(&f, &brief), 500);
     p.pass(&f, &pin, 0);
-    let approval = form(&get(&mut request(&f, &key), 200), "approve");
+    let approval = form(&get(&mut request(&f, &key), 200), "approve-land");
     post(&f, &approval, 200);
-    assert!(p.status(&f).starts_with("approved "));
+    assert!(p.status(&f).starts_with("landed "));
 }
 
 #[test]

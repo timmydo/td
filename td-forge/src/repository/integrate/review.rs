@@ -3,7 +3,7 @@ use super::*;
 mod actions;
 pub(crate) mod advisory;
 mod capacity;
-pub(super) use actions::{audit, commit};
+pub(super) use actions::{audit, commit, commit_both};
 mod diff;
 pub(super) mod feedback;
 mod history;

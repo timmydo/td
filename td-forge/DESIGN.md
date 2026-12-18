@@ -2181,11 +2181,16 @@ ticket, proposed result, state and both check states, attempts and
 evidence digests on that page. The reviewer can see all of these.
 They confer no authority by themselves.
 
-Approve only a passing result. Landing takes a second explicit POST
-from an approved ticket. Recheck current inputs on submission, then
-use the same guarded approval and landing transactions as the CLI.
-Append the fixed actor in that same transaction. Neither action
-publishes. `review-audit REPO TICKET` lists committed browser actions
+Approve only a passing result. A single explicit POST can approve
+and land the displayed selection. Keep the generation guard first,
+then apply the same guarded approval and landing commands as the CLI
+and both browser audit entries in one transaction. A failed transaction
+leaves neither an approval nor a landing. Reject standalone web
+approval. Allow a separate landing POST only for tickets with an
+existing approval. Recheck current inputs on submission and append
+the fixed actor in the same transaction as each change. No decision
+sends Git data to a peer.
+`review-audit REPO TICKET` lists committed browser actions
 as `REV ACTION ACTOR` in decision order, even after the ticket expires.
 
 Defer, request changes or reject from a current review, including

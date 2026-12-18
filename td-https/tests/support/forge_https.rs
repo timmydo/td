@@ -495,10 +495,9 @@ fn exercise(format: &str, source: Option<&str>) {
                 .page(&target, auth, "", 200)
                 .contains("Canceled by alex"));
         }
-        let approve = form(&page, "approve");
-        review.page("/", auth, &approve, 200);
-        let land = form(&review.page(&link, auth, "", 200), "land");
+        let land = form(&page, "approve-land");
         review.page("/", auth, &land, 200);
+        review.page("/", auth, &land, 409);
         let status = public.page("/", "", "", if i == 0 { 404 } else { 200 });
         assert!(!status.contains(&name));
         f(&["publish-public", "repo", ticket, result, &prior, "site"]);

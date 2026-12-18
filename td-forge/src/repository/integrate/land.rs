@@ -2,6 +2,16 @@
 use super::*;
 use td_git::pack;
 
+#[derive(Clone, Copy)]
+pub(super) enum Intent<'a> {
+    Approved(Option<&'a str>),
+    ApproveAndLand {
+        actor: &'a str,
+        full: Pass,
+        record: Pass,
+    },
+}
+
 struct Advance<'a> {
     ticket: &'a [u8; 32],
     result: &'a str,
@@ -20,7 +30,7 @@ impl Advance<'_> {
         &self,
         db: &mut Db<'_>,
         update: Update<'_>,
-        actor: Option<&str>,
+        intent: Intent<'_>,
     ) -> Result<(), Failure> {
         let epoch = db.ready.store_epoch;
         let [ticket, epoch, result, attempt, evidence] =
@@ -68,20 +78,27 @@ impl Advance<'_> {
                 segment,
                 segment_size,
             ];
-            if review::commit(
-                db,
-                self.ticket,
-                actor,
-                "land",
-                Some(CallIn {
-                    statement: advance,
-                    args: &[Arg::Value(Uint(previous))],
-                }),
-                CallIn {
-                    statement: land,
-                    args: &args,
-                },
-            )? {
+            let first = CallIn {
+                statement: advance,
+                args: &[Arg::Value(Uint(previous))],
+            };
+            let change = CallIn {
+                statement: land,
+                args: &args,
+            };
+            let committed = match intent {
+                Intent::Approved(actor) => {
+                    review::commit(db, self.ticket, actor, "land", Some(first), change)?
+                }
+                Intent::ApproveAndLand { actor, record, .. } => {
+                    let approve = CallIn {
+                        statement: db.statement("approve")?,
+                        args: &approval_args([ticket, epoch, result, attempt, evidence], &record),
+                    };
+                    review::commit_both(db, self.ticket, actor, first, approve, change)?
+                }
+            };
+            if committed {
                 return Ok(());
             }
         }
@@ -94,13 +111,19 @@ pub(super) fn run(
     path: &Path,
     token: &[u8; 32],
     result: &str,
-    actor: Option<&str>,
+    intent: Intent<'_>,
 ) -> Result<(), Failure> {
     let (ticket, selected, pass) =
         Ticket::load(admission, path, token, |db, _, revision, context, split| {
-            Checks::read(db, revision, &context, token, split)?
-                .accepted()
-                .ok_or_else(|| refs::Error::Stale.into())
+            let checks = Checks::read(db, revision, &context, token, split)?;
+            match intent {
+                Intent::Approved(_) => checks.accepted(),
+                Intent::ApproveAndLand { full, record, .. } => (checks.approval.is_none()
+                    && checks.full.matches(full)
+                    && checks.record.as_ref().is_none_or(|c| c.matches(record)))
+                .then_some(full),
+            }
+            .ok_or_else(|| refs::Error::Stale.into())
         })?;
     let pair = ticket.pair(selected)?;
     let format = pair.tip.format();
@@ -122,7 +145,7 @@ pub(super) fn run(
             {
                 return Err(refs::Error::Stale.into());
             }
-            change.commit(db, update, actor)
+            change.commit(db, update, intent)
         })
     };
     let start = pair.target.parts.len();

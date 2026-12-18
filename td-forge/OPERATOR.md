@@ -1239,9 +1239,10 @@ login, expiry and isolation with a disposable repository first.
    pass, compare the original ticket with the new result and inspect
    the new record check. Use the CLI or worker checkout for
    binary content and changes over the display limits.
-3. Choose **Approve this result** to record approval. Follow **Review
-   and land** and choose **Land on main** to advance the protected ref.
-   Publish to mirrors and the public snapshot separately.
+3. Choose **Approve and land on main** to accept the displayed commits
+   and advance main together. For a prefix, later commits stay queued.
+   If the ticket already has an approval, choose **Land on main**.
+   Publication to mirrors and the public snapshot is separate.
 4. To stop a review, open **Other decisions**. Deferring, requesting
    changes and rejecting apply to the entire submission and withdraw
    approval. They leave refs unchanged. To send saved comments, use

@@ -271,7 +271,7 @@ pub(crate) fn run(
         if command == "landed-bundle" {
             return land::bundle(admission, path, &token, id, out);
         }
-        return land::run(admission, path, &token, id, None);
+        return land::run(admission, path, &token, id, land::Intent::Approved(None));
     }
     if matches!(
         command,
@@ -320,7 +320,6 @@ pub(crate) fn run(
                 attempt: record_attempt,
                 evidence: record_evidence,
             },
-            None,
         );
     }
     if matches!(command, "prepare" | "candidate-log") {
@@ -602,35 +601,31 @@ impl Pass {
     }
 }
 
+fn approval_args<'a>(guard: [Arg<'a>; 5], record: &'a Pass) -> [Arg<'a>; 7] {
+    let [ticket, epoch, result, attempt, evidence] = guard;
+    [
+        ticket,
+        epoch,
+        result,
+        attempt,
+        evidence,
+        Arg::Value(Uint(record.attempt)),
+        Arg::Value(Bytes(&record.evidence)),
+    ]
+}
+
 fn approve(
     path: &Path,
     ticket: &[u8; 32],
     result: &str,
     full: Pass,
     record: Pass,
-    actor: Option<&str>,
 ) -> Result<(), Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         let epoch = db.ready.store_epoch;
-        let [t, h, id, n, e] = full.guard(ticket, &epoch, result);
-        let args = [
-            t,
-            h,
-            id,
-            n,
-            e,
-            Arg::Value(Uint(record.attempt)),
-            Arg::Value(Bytes(&record.evidence)),
-        ];
-        let change = CallIn {
-            statement: db.statement("approve")?,
-            args: &args,
-        };
-        if !review::commit(db, ticket, actor, "approve", None, change)? {
-            return Err(refs::Error::Stale.into());
-        }
-        Ok(())
+        let args = approval_args(full.guard(ticket, &epoch, result), &record);
+        apply(db, "approve", &args)
     })
 }
 

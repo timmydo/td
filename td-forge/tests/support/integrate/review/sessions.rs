@@ -140,18 +140,18 @@ fn paired_review_and_revoke() {
         400,
     );
     let ticket = visit(&fd, &query, &token, "", HOST, 200);
-    let approve = form(&ticket, "approve");
-    visit(&fd, "", &token, &approve, "other.example", 403);
-    visit(&fd, "", "", &approve, HOST, 401);
-    visit(&fd, "", &token, &approve, HOST, 200);
-    visit(&fd, "", &token, &approve, HOST, 409);
+    let both = form(&ticket, "approve-land");
+    visit(&fd, "", &token, &both, "other.example", 403);
+    visit(&fd, "", "", &both, HOST, 401);
+    assert!(!ticket.contains("name=\"approve\""));
     visit(&fd, "", &token, "pair=logout", HOST, 200);
     visit(&fd, "", &token, "", HOST, 401);
-    let land = form(&visit(&fd, &query, &second, "", HOST, 200), "land");
+    let land = form(&visit(&fd, &query, &second, "", HOST, 200), "approve-land");
     f.run(&["revoke-review", "gateway"]);
     visit(&fd, "", &second, &land, HOST, 401);
     let key = pair(&f, &fd);
     visit(&fd, "", &key, &land, HOST, 200);
+    visit(&fd, "", &key, &land, HOST, 409);
     let audit = f.run(&["review-audit", "repo", &plan.ticket]);
     assert!(audit.contains(" approve alex\n") && audit.contains(" land alex\n"));
     drop(service);

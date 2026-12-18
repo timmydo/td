@@ -389,7 +389,61 @@ fn post(f: &Fixture, body: &str, status: u16) -> String {
 
 #[test]
 #[ignore = "requires host Git"]
-fn approve_and_land_from_distinct_pages() {
+fn one_click_lands_only_the_displayed_checks_once() {
+    for (fmt, scope) in [
+        ("sha1", "split"),
+        ("sha256", "candidate"),
+        ("sha1", "topic"),
+    ] {
+        let (mut f, base) = start(fmt, scope);
+        let tip = f.submit("one");
+        let pin = format!("3:{tip}");
+        let p = prepare(&f, &pin, &base, &tip, "0");
+        let key = format!("ticket={}", p.ticket);
+        let page = || get(&mut request(&f, &key), 200);
+        let audit = ["review-audit", "repo", &p.ticket];
+        let before = f.run(&["ref-log", "repo"]);
+        let unchecked = page();
+        assert!(!unchecked.contains("name=\"approve-land\""));
+        post(
+            &f,
+            &form(&unchecked, "changes").replace("changes=", "approve-land="),
+            409,
+        );
+        p.pass(&f, &pin, 0);
+        if scope == "split" {
+            assert!(!page().contains("name=\"approve-land\""));
+            p.records().pass(&f, &pin, 0);
+        }
+        let html = page();
+        assert!(html.contains("Approve and land on main"));
+        let old = form(&html, "approve-land");
+        response(send(submit(&f, &old).env_remove("HTTP_ORIGIN"), &old), 403);
+        post(&f, &old.replace(&tip, &base), 409);
+        if scope == "split" {
+            p.records().pass(&f, &pin, 1);
+        } else {
+            p.pass(&f, &pin, 1);
+        }
+        post(&f, &old, 409);
+        assert_eq!(f.run(&audit), "");
+        assert_eq!(f.run(&["ref-log", "repo"]), before);
+        let now = form(&page(), "approve-land");
+        race(&f, &now);
+        f.db.restart();
+        post(&f, &now, 409);
+        assert_eq!(f.run(&audit), "3 approve alex\n3 land alex\n");
+        assert_eq!(
+            f.run(&["ref-log", "repo"]),
+            format!("{before}4 {MAIN} {base} {tip}\n")
+        );
+        assert!(p.status(&f).starts_with("landed "));
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn land_existing_cli_approval_from_the_browser() {
     for (fmt, scope) in [("sha1", "candidate"), ("sha256", "split")] {
         let (mut f, base) = start(fmt, scope);
         let tip = f.submit("one");
@@ -405,24 +459,54 @@ fn approve_and_land_from_distinct_pages() {
         }
         let html = get(&mut request(&f, &key), 200);
         assert!(!html.contains("name=\"land\""));
-        let approve = form(&html, "approve");
-        post(&f, &approve.replace("approve=", "land="), 409);
-        post(&f, &approve.replace(&p.tip, &base), 409);
-        assert!(post(&f, &approve, 200).contains(&key));
-        assert_eq!(f.run(&audit), "3 approve alex\n");
-        post(&f, &approve, 409);
+        assert!(!html.contains("name=\"approve\""));
+        let both = form(&html, "approve-land");
+        post(&f, &both.replace("approve-land=", "approve="), 400);
+        post(&f, &both.replace("approve-land=", "land="), 409);
+        if scope == "split" {
+            f.run(&[
+                "approve", "repo", &p.ticket, &tip, "1", EVIDENCE, "1", EVIDENCE,
+            ]);
+        } else {
+            p.approve(&f, "1");
+        }
+        post(&f, &both, 409);
+        assert_eq!(f.run(&audit), "");
         assert!(p.status(&f).starts_with("approved "));
         assert_eq!(f.run(&["ref-log", "repo"]), before);
         let land = form(&get(&mut request(&f, &key), 200), "land");
         assert!(post(&f, &land, 200).contains(&p.tip));
         f.db.restart();
         post(&f, &land, 409);
-        assert_eq!(f.run(&audit), "3 approve alex\n3 land alex\n");
+        assert_eq!(f.run(&audit), "3 land alex\n");
         assert!(f
             .run(&["ref-log", "repo"])
             .ends_with(&format!("4 {MAIN} {base} {}\n", p.tip)));
         assert!(get(&mut request(&f, ""), 200).contains("No submissions"));
     }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn retry_invalidates_a_saved_landing_after_cli_approval() {
+    let (f, base) = start("sha1", "split");
+    let tip = f.submit("two");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    p.pass(&f, &pin, 0);
+    p.records().pass(&f, &pin, 0);
+    f.run(&[
+        "approve", "repo", &p.ticket, &tip, "1", EVIDENCE, "1", EVIDENCE,
+    ]);
+    let key = format!("ticket={}", p.ticket);
+    let land = form(&get(&mut request(&f, &key), 200), "land");
+    let before = f.run(&["ref-log", "repo"]);
+    p.pass(&f, &pin, 1);
+    post(&f, &land, 409);
+    assert_eq!(f.run(&["ref-log", "repo"]), before);
+    assert_eq!(f.run(&["review-audit", "repo", &p.ticket]), "");
+    let history = get(&mut request(&f, &format!("history={}", p.ticket)), 200);
+    assert!(history.contains("No longer eligible") && !history.contains("Current review"));
 }
 
 #[test]
@@ -435,7 +519,7 @@ fn approval_requires_origin_and_fresh_checks() {
     let key = format!("ticket={}", p.ticket);
     p.pass(&f, &pin, 0);
     p.records().pass(&f, &pin, 0);
-    let old = form(&get(&mut request(&f, &key), 200), "approve");
+    let old = form(&get(&mut request(&f, &key), 200), "approve-land");
     for (field, value, code) in [
         ("HTTP_ORIGIN", "null", 403),
         ("HTTP_ORIGIN", "https://review.example.org.other", 403),
@@ -452,8 +536,8 @@ fn approval_requires_origin_and_fresh_checks() {
     }
     response(send(submit(&f, &old).env_remove("HTTP_ORIGIN"), &old), 403);
     for body in [
-        format!("approve={}.garbage", p.ticket),
-        format!("approve={EVIDENCE}."),
+        format!("approve-land={}.garbage", p.ticket),
+        format!("approve-land={EVIDENCE}."),
         old.replace(".pass.", ".bogus."),
         old.replace(".1.", ".01."),
         old.replace(&p.tip, "00"),
@@ -465,11 +549,11 @@ fn approval_requires_origin_and_fresh_checks() {
         );
     }
     post(&f, &format!("{old}&{old}"), 400);
-    post(&f, &old.replace("approve=", "push="), 400);
+    post(&f, &old.replace("approve-land=", "push="), 400);
     p.records().pass(&f, &pin, 1);
     post(&f, &old, 409);
     assert_eq!(f.run(&["review-audit", "repo", &p.ticket]), "");
-    let fresh = form(&get(&mut request(&f, &key), 200), "approve");
+    let fresh = form(&get(&mut request(&f, &key), 200), "approve-land");
     response(
         send(
             submit(&f, &fresh)
@@ -480,17 +564,15 @@ fn approval_requires_origin_and_fresh_checks() {
         ),
         200,
     );
-    let land = form(&get(&mut request(&f, &key), 200), "land");
-    p.pass(&f, &pin, 1);
-    post(&f, &land, 409);
+    post(&f, &fresh, 409);
     let history = get(&mut request(&f, &format!("history={}", p.ticket)), 200);
-    assert!(history.contains("No longer eligible") && !history.contains("Current review"));
+    assert!(history.contains("Landed on main") && !history.contains("Current review"));
     assert!(history.contains("Full check &middot; Attempt 1"));
     assert!(history.contains("Result check &middot; Attempt 2"));
     assert!(history.contains("<strong>Approved</strong><span>alex</span>"));
     assert_eq!(
         f.run(&["review-audit", "repo", &p.ticket]),
-        "3 approve alex\n"
+        "3 approve alex\n3 land alex\n"
     );
 }
 
@@ -554,11 +636,11 @@ fn concurrent_reviews_and_cli_interoperate() {
     let q = prepare(&f, &pin, &p.tip, &last, "1");
     q.pass(&f, &pin, 0);
     let html = get(&mut request(&f, &format!("ticket={}", q.ticket)), 200);
-    race(&f, &form(&html, "approve"));
-    f.run(&q.land());
+    race(&f, &form(&html, "approve-land"));
+    f.reject(&q.land());
     assert_eq!(
         f.run(&["review-audit", "repo", &q.ticket]),
-        "4 approve alex\n"
+        "4 approve alex\n4 land alex\n"
     );
     f.reject(&["review-audit", "repo", EVIDENCE]);
 }
@@ -584,7 +666,9 @@ fn web_dispositions_are_bound_to_the_review() {
         }
         if action == "changes" {
             let html = get(&mut request(&f, &key), 200);
-            post(&f, &form(&html, "approve"), 200);
+            f.run(&[
+                "approve", "repo", &p.ticket, &tip, "1", EVIDENCE, "1", EVIDENCE,
+            ]);
             post(&f, &form(&html, action), 409);
         }
         let body = decision();
@@ -594,14 +678,9 @@ fn web_dispositions_are_bound_to_the_review() {
             f.run(&["review-log", "repo", TOPIC, &pin]),
             format!("1 {action}\n")
         );
-        let history = if action == "changes" {
-            "3 approve alex\n"
-        } else {
-            ""
-        };
         assert_eq!(
             f.run(&["review-audit", "repo", &p.ticket]),
-            format!("{history}3 {action} alex\n")
+            format!("3 {action} alex\n")
         );
         assert_eq!(f.run(&["ref-log", "repo"]), before);
         let page = get(&mut request(&f, ""), 200);

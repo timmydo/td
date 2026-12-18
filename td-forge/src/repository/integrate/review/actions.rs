@@ -1,6 +1,41 @@
 //! A POST names one immutable result and the evidence shown on its page.
 use super::*;
 
+fn web_args<'a>(ticket: &'a [u8; 32], actor: &'a str, action: &'a str) -> [Arg<'a>; 4] {
+    let stage = if action == "approve" { 1 } else { 2 };
+    [
+        Arg::Value(Bytes(ticket)),
+        Arg::Value(Uint(stage)),
+        Arg::Value(Text(action)),
+        Arg::Value(Text(actor)),
+    ]
+}
+
+pub(in super::super) fn commit_both(
+    db: &mut Db<'_>,
+    ticket: &[u8; 32],
+    actor: &str,
+    advance: CallIn<'_>,
+    approve: CallIn<'_>,
+    land: CallIn<'_>,
+) -> Result<bool, Failure> {
+    let statement = db.statement("record_web")?;
+    // Keep the generation guard first. A failed landing must leave no approval.
+    db.txn(&[
+        advance,
+        approve,
+        land,
+        CallIn {
+            statement,
+            args: &web_args(ticket, actor, "approve"),
+        },
+        CallIn {
+            statement,
+            args: &web_args(ticket, actor, "land"),
+        },
+    ])
+}
+
 pub(in super::super) fn commit(
     db: &mut Db<'_>,
     ticket: &[u8; 32],
@@ -15,15 +50,9 @@ pub(in super::super) fn commit(
             None => db.txn(&[change]),
         };
     };
-    let stage = if action == "approve" { 1 } else { 2 };
     let audit = CallIn {
         statement: db.statement("record_web")?,
-        args: &[
-            Arg::Value(Bytes(ticket)),
-            Arg::Value(Uint(stage)),
-            Arg::Value(Text(action)),
-            Arg::Value(Text(actor)),
-        ],
+        args: &web_args(ticket, actor, action),
     };
     match advance {
         Some(first) => db.txn(&[first, change, audit]),
@@ -110,20 +139,16 @@ pub(super) fn buttons(
     };
     match state {
         "pass" => {
-            page.text(
-                "<p>Approval records your decision. Main stays unchanged until you land.</p>",
-            )?;
-            button(page, "approve", "Approve this result")?;
+            button(page, "approve-land", "Approve and land on main")?;
         }
         "approved" => {
-            page.markup(format_args!(
-                "<p>Advance main to <code>{result}</code>. Publication is separate.</p>"
-            ))?;
+            page.text("<p>Approved. Ready to land.</p>")?;
             button(page, "land", "Land on main")?;
         }
         _ => page.text("<p>Approval requires passing checks.</p>")?,
     }
-    page.text("<details><summary>Other decisions</summary><p>Close this review for the entire submission, including any unselected commits. This withdraws any approval and leaves the branch intact. These actions do not send comments.</p><div class=\"options\">")?;
+    page.text("<details><summary>Other decisions</summary>")?;
+    page.text("<p>These actions close the entire submission, including any unselected commits. They withdraw approval, leave the branch intact and do not send comments.</p><div class=\"options\">")?;
     for (name, label) in [
         ("deferred", "Defer"),
         ("changes", "Request changes"),
@@ -245,7 +270,7 @@ pub(super) fn submit(
     let (action, value) = body.split_once('=').ok_or(Failure::Usage)?;
     if !matches!(
         action,
-        "approve" | "land" | "deferred" | "changes" | "rejected" | "share"
+        "approve-land" | "land" | "deferred" | "changes" | "rejected" | "share"
     ) {
         return Err(Failure::Usage);
     }
@@ -264,20 +289,18 @@ pub(super) fn submit(
     let mut id = [0; 64];
     let result = format_into(&mut id, format_args!("{}", proposed)).map_err(|_| invalid())?;
     match (action, state) {
-        ("approve", "pass") => {
-            page.markup(format_args!("<h1>Approved</h1><p><code>{result}</code></p><a href=\"?ticket={}\">Review and land</a>",Id::Sha256(token)))?;
-            approve(
-                path,
-                &token,
-                result,
-                bound(Some(&checks.full)),
-                bound(checks.record.as_ref()),
-                Some(actor),
-            )
-        }
-        ("land", "approved") => {
-            page.markup(format_args!("<h1>Landed on main</h1><p><code>{result}</code></p><a href=\"?\">Return to queue</a>"))?;
-            land::run(page.admission, path, &token, result, Some(actor))
+        ("approve-land", "pass") | ("land", "approved") => {
+            let intent = if action == "approve-land" {
+                land::Intent::ApproveAndLand {
+                    actor,
+                    full: bound(Some(&checks.full)),
+                    record: bound(checks.record.as_ref()),
+                }
+            } else {
+                land::Intent::Approved(Some(actor))
+            };
+            page.markup(format_args!("<h1>Landed on main</h1><a href=\"?\">Return to queue</a><details><summary>Commit ID</summary><code>{result}</code></details>"))?;
+            land::run(page.admission, path, &token, result, intent)
         }
         ("changes" | "rejected" | "deferred", _) if !matches!(state, "stale" | "landed") => {
             page.markup(format_args!(
