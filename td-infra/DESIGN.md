@@ -311,6 +311,17 @@ UEFI and gVNIC. Its dedicated VPC has MTU 1500 and a single
 10.42.0.0/24 subnet. The VM requests no service accounts, a retained
 balanced boot disk, deletion protection and Secure Boot off.
 
+GCE can return an empty string for the imported raw disk URL. Accept
+only the requested URL or that explicit empty string with TAR, the
+exact deployment description (including image and bucket) and guest
+features. A fresh insert must also report the configured image target
+and one consistent ID from operation through readback. A restart relies
+on exclusive control of immutable names and the matching description.
+Readback alone cannot prove which archive GCE consumed. Require a disk
+to identify the observed image by ID. For this ordinary private subnet,
+an omitted state requires the expected gateway. Request a regional
+external address with the provider default and verify IPv4 on readback.
+
 Provision reads each named resource before issuing a create. It never
 patches or deletes. For asynchronous GCE writes wait for the operation's
 successful DONE result or stop and reconcile from the start. Readback

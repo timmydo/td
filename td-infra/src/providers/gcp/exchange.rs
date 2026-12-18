@@ -154,6 +154,31 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
         buf.read(&mut self.input)
     }
 
+    fn bind_image(&mut self, current: u64) -> Result<()> {
+        if self.image.is_some_and(|prior| prior != current) {
+            return Err(CONFLICT);
+        }
+        self.image = Some(current);
+        Ok(())
+    }
+
+    fn operation_done(
+        &mut self,
+        step: Step<'_>,
+        r: &Resource<'_>,
+        body: Value<'_>,
+    ) -> Result<bool> {
+        if step == Step::Image {
+            if field(body, "operationType")? != "insert"
+                || !resource::link(field(body, "targetLink")?, r.read)
+            {
+                return Err(CONFLICT);
+            }
+            self.bind_image(id(body, "targetId")?)?;
+        }
+        completed(body)
+    }
+
     fn create(&mut self, buf: &mut Reply, step: Step<'_>, r: &Resource<'_>) -> Result<()> {
         let reply = self.post(buf, r)?;
         if !matches!(
@@ -169,7 +194,7 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
             }
             return Ok(());
         }
-        if completed(body)? {
+        if self.operation_done(step, r, body)? {
             return Ok(());
         }
         let name = field(body, "name")?;
@@ -196,7 +221,7 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
             {
                 return Err("unconfirmed cloud operation");
             }
-            if completed(body)? {
+            if self.operation_done(step, r, body)? {
                 return Ok(());
             }
         }
@@ -207,7 +232,7 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
         let mut bytes = [0; 2048];
         let body = bytes.get_mut(..r.body.len()).ok_or(IO)?;
         body.copy_from_slice(r.body.as_bytes());
-        if !resource::matches(parse(body, &mut [Token::EMPTY; 256])?, v) {
+        if !resource::compatible(step, parse(body, &mut [Token::EMPTY; 256])?, v) {
             return Err(CONFLICT);
         }
         match step {
@@ -235,8 +260,26 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
                     return Err(CONFLICT);
                 }
             }
-            Step::Subnet if field(v, "state")? != "READY" => return Err(WAIT),
+            Step::Subnet => {
+                if v.get("state")
+                    .is_some_and(|state| state.as_str() != Some("READY"))
+                {
+                    return Err(WAIT);
+                }
+                if v.get("purpose")
+                    .is_some_and(|p| p.as_str() != Some("PRIVATE"))
+                    || ((v.get("state").is_none() || v.get("gatewayAddress").is_some())
+                        && field(v, "gatewayAddress")? != "10.42.0.1")
+                {
+                    return Err(CONFLICT);
+                }
+            }
             Step::Address => {
+                if v.get("ipVersion")
+                    .is_some_and(|version| version.as_str() != Some("IPV4"))
+                {
+                    return Err(CONFLICT);
+                }
                 let users = v.get("users").and_then(|a| a.as_array());
                 self.in_use = match field(v, "status")? {
                     "RESERVED"
@@ -284,7 +327,7 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
                         if id(v, "diskSizeGb")? != u64::from(self.profile.disk_gib()) {
                             return Err("image and requested disk sizes differ");
                         }
-                        self.image = Some(id(v, "id")?);
+                        self.bind_image(id(v, "id")?)?;
                     }
                     Step::Disk => {
                         if self.image.is_some() && self.image != Some(id(v, "sourceImageId")?) {

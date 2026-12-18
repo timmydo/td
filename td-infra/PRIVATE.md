@@ -282,7 +282,7 @@ Keep the existing origin unchanged.
 git push trial-agent:td.git HEAD:refs/heads/work/trial
 ssh trial-operator builder-status
 ssh trial-operator queue
-ssh trial-operator submission-log
+ssh trial-operator submission-log refs/heads/work/trial
 ```
 
 Use the operator machine for the SSH commands. From the queue and

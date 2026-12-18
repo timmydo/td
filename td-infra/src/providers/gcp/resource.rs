@@ -169,7 +169,7 @@ impl Step<'_> {
             Image=>format_into(&mut fields,format_args!(r#""rawDisk":{{"source":"https://storage.googleapis.com/{bucket}/{image}.tar.gz","containerType":"TAR"}},"guestOsFeatures":[{{"type":"UEFI_COMPATIBLE"}},{{"type":"GVNIC"}}]"#)),
             Network=>Ok(r#""autoCreateSubnetworks":false,"mtu":1500"#),
             Subnet=>format_into(&mut fields,format_args!(r#""network":"projects/{project}/global/networks/{n}","ipCidrRange":"10.42.0.0/24""#)),
-            Address=>Ok(r#""addressType":"EXTERNAL","networkTier":"PREMIUM","ipVersion":"IPV4""#),
+            Address=>Ok(r#""addressType":"EXTERNAL","networkTier":"PREMIUM""#),
             Ssh|Web=>{
                 let (source,ports)=if self==Ssh {(*ssh,r#""22""#)}else{("0.0.0.0/0",r#""80","443""#)};
                 format_into(&mut fields,format_args!(r#""network":"projects/{project}/global/networks/{n}","direction":"INGRESS","sourceRanges":["{source}"],"targetTags":["{n}"],"allowed":[{{"IPProtocol":"tcp","ports":[{ports}]}}]"#))
@@ -191,6 +191,54 @@ impl Step<'_> {
             body,
         })
     }
+}
+
+pub(super) fn link(url: &str, read: &str) -> bool {
+    url == read
+        || read.strip_prefix("https://compute.googleapis.com/compute/v1/") == Some(url)
+        || url
+            .strip_prefix("https://www.googleapis.com/compute/v1/")
+            .is_some_and(|path| {
+                Some(path) == read.strip_prefix("https://compute.googleapis.com/compute/v1/")
+            })
+}
+
+pub(super) fn compatible(step: Step<'_>, expected: Value<'_>, actual: Value<'_>) -> bool {
+    if step != Step::Image {
+        return matches(expected, actual);
+    }
+    if actual
+        .get("sourceType")
+        .is_some_and(|v| v.as_str() != Some("RAW"))
+        || [
+            "sourceDisk",
+            "sourceImage",
+            "sourceSnapshot",
+            "sourceDiskId",
+            "sourceImageId",
+            "sourceSnapshotId",
+        ]
+        .iter()
+        .any(|key| actual.get(key).is_some())
+    {
+        return false;
+    }
+    // GCE can return an explicitly blank import URL. Only the raw
+    // disk's source field may be blank, never the deployment marker.
+    expected.as_object().is_some_and(|mut fields| {
+        fields.all(|(key, want)| {
+            actual.get(key).is_some_and(|got| {
+                if key == "rawDisk" && got.get("source").and_then(|v| v.as_str()) == Some("") {
+                    return want.as_object().is_some_and(|mut disk| {
+                        disk.all(|(k, v)| {
+                            k == "source" || got.get(k).is_some_and(|a| matches(v, a))
+                        })
+                    });
+                }
+                matches(want, got)
+            })
+        })
+    })
 }
 
 /// Compare configured fields only. Provider-added links and metadata

@@ -71,6 +71,8 @@ fn strict_profile_refusals_emit_no_partial_plan() {
 #[derive(Default)]
 struct Fake {
     data: BTreeMap<String, Json>,
+    regional: bool,
+    image_id: Option<&'static str>,
     creates: Vec<String>,
     op_reply: Option<Json>,
     deny: Option<&'static str>,
@@ -92,6 +94,8 @@ impl Fake {
         let mut verified = false;
         let mut operation = None;
         let mut running = false;
+        let mut image_op = false;
+        let image_reply = |status: &str| json!({"status":200,"body":{"status":status,"name":"operation-1","operationType":"insert","targetLink":"https://www.googleapis.com/compute/v1/projects/td-example/global/images/forge-001","targetId":"11"}});
         for line in BufReader::new(child.stdout.take().unwrap()).lines() {
             let request = parse(&line.unwrap()).unwrap();
             assert!(!verified);
@@ -168,12 +172,20 @@ impl Fake {
                     assert_eq!(operation.as_deref(), Some(url));
                     if running {
                         running = false;
-                        json!({"status":200,"body":{"status":"RUNNING","name":"operation-1"}})
+                        if image_op {
+                            image_reply("RUNNING")
+                        } else {
+                            json!({"status":200,"body":{"status":"RUNNING","name":"operation-1"}})
+                        }
                     } else {
                         operation = None;
-                        self.op_reply.take().unwrap_or_else(
-                            || json!({"status":200,"body":{"status":"DONE","name":"operation-1"}}),
-                        )
+                        self.op_reply.take().unwrap_or_else(|| {
+                            if image_op {
+                                image_reply("DONE")
+                            } else {
+                                json!({"status":200,"body":{"status":"DONE","name":"operation-1"}})
+                            }
+                        })
                     }
                 } else if kind == "zone" {
                     json!({"status":200,"body":{"success":true,"result":{"name":"tdlinux.org","status":"active","id":"00000000000000000000000000000000"}}})
@@ -198,7 +210,11 @@ impl Fake {
                 assert!(!body.to_string().contains("$ADDRESS"));
                 match kind {
                     "image" => {
-                        body.insert("id", "11");
+                        if self.regional {
+                            body.insert("rawDisk", json!({"source":"","containerType":"TAR"}));
+                            body.insert("sourceType", "RAW");
+                        }
+                        body.insert("id", self.image_id.unwrap_or("11"));
                         body.insert("diskSizeGb", "100");
                         body.insert("status", "READY");
                     }
@@ -218,11 +234,19 @@ impl Fake {
                         body.insert("status", "READY");
                     }
                     "address" => {
+                        if self.regional {
+                            assert!(body.get("ipVersion").is_none());
+                        }
                         body.insert("status", "RESERVED");
                         body.insert("address", "198.51.100.45");
                     }
                     "subnet" => {
-                        body.insert("state", "READY");
+                        if self.regional {
+                            body.insert("gatewayAddress", "10.42.0.1");
+                            body.insert("purpose", "PRIVATE");
+                        } else {
+                            body.insert("state", "READY");
+                        }
                         body.insert("network","https://www.googleapis.com/compute/v1/projects/td-example/global/networks/forge");
                     }
                     "instance" => {
@@ -285,7 +309,12 @@ impl Fake {
                         .replace(format!("{scope}/operations/operation-1"))
                         .is_none());
                     running = true;
-                    json!({"status":200,"body":{"status":"PENDING","name":"operation-1","selfLink":"https://invalid.example"}})
+                    image_op = kind == "image";
+                    if image_op {
+                        image_reply("PENDING")
+                    } else {
+                        json!({"status":200,"body":{"status":"PENDING","name":"operation-1","selfLink":"https://invalid.example"}})
+                    }
                 }
             };
             if stop {
@@ -445,6 +474,14 @@ fn incomplete_or_failed_operations_stop_creation() {
         json!({"status":200,"body":{"name":"operation-1","status":"UNKNOWN"}}),
         json!({"status":404,"body":{}}),
     ] {
+        let mut reply = reply;
+        if reply["status"] == json!(200) {
+            let mut body = reply["body"].clone();
+            body.insert("targetId", "11");
+            body.insert("operationType", "insert");
+            body.insert("targetLink", "projects/td-example/global/images/forge-001");
+            reply.insert("body", body);
+        }
         let mut cloud = Fake {
             op_reply: Some(reply),
             ..Fake::default()
@@ -589,5 +626,68 @@ fn rehearsal_never_emits_publication_requests() {
             .unwrap();
         assert!(!reply.status.success());
         assert!(reply.stdout.is_empty());
+    }
+}
+
+#[test]
+fn regional_compute_readback_and_conflicts() {
+    let mut c = Fake {
+        regional: true,
+        ..Fake::default()
+    };
+    c.run(&["provision"], true);
+    c.run(&["status"], true);
+    c.run(&["provision"], true);
+    let original = c.data.clone();
+    for (step, key, bad) in [
+        (
+            "image",
+            "rawDisk",
+            json!({"source":"https://storage.googleapis.com/other/forge-001.tar.gz","containerType":"TAR"}),
+        ),
+        ("image", "rawDisk", json!({"source":""})),
+        ("image", "rawDisk", json!({"containerType":"TAR"})),
+        ("image", "sourceDisk", json!("other")),
+        ("image", "sourceDiskId", json!("13")),
+        ("image", "sourceSnapshotId", json!("13")),
+        ("image", "sourceImageId", json!("13")),
+        ("image", "sourceType", json!("OTHER")),
+        ("image", "description", json!("other")),
+        ("subnet", "state", json!(null)),
+        ("subnet", "purpose", json!("REGIONAL_MANAGED_PROXY")),
+        ("subnet", "gatewayAddress", json!("10.42.1.1")),
+        ("address", "ipVersion", json!("IPV6")),
+        ("address", "address", json!("2001:db8::1")),
+        ("disk", "sourceImageId", json!("97")),
+    ] {
+        c.data.get_mut(step).unwrap().insert(key, bad);
+        c.run(&["provision"], false);
+        c.data = original.clone();
+    }
+    assert_eq!(c.creates.len(), 7);
+}
+
+#[test]
+fn imported_image_must_have_the_insert_target_identity() {
+    let mut drift = Fake {
+        image_id: Some("12"),
+        ..Fake::default()
+    };
+    drift.run(&["provision"], false);
+    assert_eq!(drift.creates, ["image"]);
+    let url = "https://www.googleapis.com/compute/v1/projects/td-example/global/images/forge-001";
+    for (link, id, op) in [
+        (url, "12", "insert"),
+        ("wrong", "11", "insert"),
+        (url, "11", "delete"),
+    ] {
+        let mut c = Fake {
+            op_reply: Some(
+                json!({"status":200,"body":{"status":"DONE","name":"operation-1","operationType":op,"targetLink":link,"targetId":id}}),
+            ),
+            ..Fake::default()
+        };
+        c.run(&["provision"], false);
+        assert_eq!(c.creates, ["image"]);
     }
 }

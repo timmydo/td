@@ -3,7 +3,7 @@
 use super::{
     bootstrap, exchange,
     operator::{Api, IO},
-    resource::{self, Step, PROVISION},
+    resource::{self, link, Step, PROVISION},
 };
 use crate::{
     parse,
@@ -46,16 +46,6 @@ fn number(v: Value<'_>, key: &str) -> Result<u64> {
         return Err(DRIFT);
     }
     s.parse().map_err(|_| DRIFT)
-}
-
-fn link(url: &str, read: &str) -> bool {
-    url == read
-        || read.strip_prefix("https://compute.googleapis.com/compute/v1/") == Some(url)
-        || url
-            .strip_prefix("https://www.googleapis.com/compute/v1/")
-            .is_some_and(|path| {
-                Some(path) == read.strip_prefix("https://compute.googleapis.com/compute/v1/")
-            })
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
