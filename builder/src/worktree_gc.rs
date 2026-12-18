@@ -987,6 +987,46 @@ mod cargo_cache {
         idle: Duration,
         dry: bool,
     ) -> io::Result<u64> {
+        prune_cache(admission, target, None, now, idle, dry)
+    }
+
+    fn prune_fixtures(
+        admission: &allocation::Alloc,
+        base: &Path,
+        now: SystemTime,
+        idle: Duration,
+        dry: bool,
+    ) -> io::Result<u64> {
+        if !directory(base) {
+            return Ok(0);
+        }
+        let output = child(admission, base, crate::native_tests::FIXTURE_OUTPUT)?;
+        let mut bytes = 0u64;
+        for entry in fs::read_dir(base)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.len() == 64 && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit) {
+                bytes = bytes.saturating_add(prune_cache(
+                    admission,
+                    &entry.path(),
+                    Some(&output),
+                    now,
+                    idle,
+                    dry,
+                )?);
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn prune_cache(
+        admission: &allocation::Alloc,
+        target: &Path,
+        fixture_output: Option<&Path>,
+        now: SystemTime,
+        idle: Duration,
+        dry: bool,
+    ) -> io::Result<u64> {
         if !directory(target) {
             return Ok(0);
         }
@@ -1001,14 +1041,26 @@ mod cargo_cache {
         if !directory(&debug) {
             return Ok(0);
         }
-        let Ok(_cargo) = hold(&child(admission, &debug, ".cargo-lock")?) else {
-            return Ok(0);
-        };
         let Ok(_build) = hold(&child(admission, &debug, ".cargo-build-lock")?) else {
             return Ok(0);
         };
-        let Ok(_artifacts) = hold(&child(admission, &debug, ".cargo-artifact-lock")?) else {
-            return Ok(0);
+        // For split builds Cargo keeps both output locks in the disposable target.
+        let _outputs = if let Some(output) = fixture_output {
+            if !output
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                return Ok(0);
+            }
+            None
+        } else {
+            let Ok(cargo) = hold(&child(admission, &debug, ".cargo-lock")?) else {
+                return Ok(0);
+            };
+            let Ok(artifacts) = hold(&child(admission, &debug, ".cargo-artifact-lock")?) else {
+                return Ok(0);
+            };
+            Some((cargo, artifacts))
         };
         let mut bytes = fingerprints(admission, &debug, now, idle, dry)?;
         bytes = bytes.saturating_add(artifacts(admission, &debug, now, idle, dry)?);
@@ -1261,6 +1313,13 @@ mod cargo_cache {
                         .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
                 {
                     bytes = bytes.saturating_add(prune(admission, &path, now, idle, dry)?);
+                    let target = child(admission, &path, "target")?;
+                    if name != "net" && directory(&target) {
+                        let fixture =
+                            child(admission, &target, crate::native_tests::FIXTURE_CACHE)?;
+                        bytes = bytes
+                            .saturating_add(prune_fixtures(admission, &fixture, now, idle, dry)?);
+                    }
                 }
             }
         }
@@ -1548,6 +1607,26 @@ mod cargo_cache {
             }
             fs::write(tree.join(".gitignore"), "target/\n").unwrap();
             assert!(probe(&repo) > 0);
+            let base = krate.join("target/td-native-fixture");
+            let fixture = base.join("a".repeat(64));
+            fs::create_dir_all(&fixture).unwrap();
+            fs::write(fixture.join("CACHEDIR.TAG"), TAG).unwrap();
+            let cached = fixture.join("debug");
+            fs::rename(&debug, &cached).unwrap();
+            for lock in [".cargo-lock", ".cargo-artifact-lock"] {
+                fs::remove_file(cached.join(lock)).unwrap();
+            }
+            assert!(probe(&repo) > 0, "idle native fixture");
+            fs::create_dir(base.join("out")).unwrap();
+            assert_eq!(probe(&repo), 0, "active fixture");
+            fs::remove_dir(base.join("out")).unwrap();
+            let held = hold(&cached.join(".cargo-build-lock")).unwrap();
+            assert_eq!(probe(&repo), 0);
+            drop(held);
+            for lock in [".cargo-lock", ".cargo-artifact-lock"] {
+                fs::write(cached.join(lock), []).unwrap();
+            }
+            fs::rename(&cached, &debug).unwrap();
             assert_eq!(probe(tree), 0);
             assert_eq!(
                 scan(&admission, &repo, &row, &common, MIN_IDLE, true).unwrap(),

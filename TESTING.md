@@ -155,6 +155,15 @@ The runner removes ambient `TD_EDITOR_TEST_FILE_BARRIER` and
 `TD_EDITOR_TEST_QUEUE_BARRIER`; only the owned process fixture may give
 those scheduling endpoints to its child editor.
 
+Each crate reserves `target/td-native-fixture` for test-only builds.
+The runner creates and owns a fresh `out` target there for each invocation.
+Cargo may reuse intermediates in a sibling build directory keyed by the
+absolute cache path because a process test can embed its executable's
+path. A busy or leftover target, a redirected cache or debug directory,
+or an explicit `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` or
+`CARGO_BUILD_BUILD_DIR` selects disposable scratch for both directories.
+The compositor itself always builds fresh.
+
 # Trusted filesystem roots for permission tests
 
 The shell conformance crate selects `trusted-test-root = "shell"`.

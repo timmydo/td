@@ -185,12 +185,27 @@ fn toml_string(text: &str) -> String {
 /// Native cases mostly wait on compositor round trips, not CPU.
 const THREADS: &str = "--test-threads=8";
 
+#[derive(Clone, Copy)]
+struct Fixture<'a> {
+    feature: &'a str,
+    target: &'a Path,
+    build: &'a Path,
+}
+
+impl Fixture<'_> {
+    fn configure(self, cmd: &mut Command) {
+        cmd.args(["--features", self.feature, "--target-dir"])
+            .arg(self.target)
+            .env("CARGO_BUILD_BUILD_DIR", self.build);
+    }
+}
+
 fn test_command(
     root: &Path,
     manifest: &str,
     binary: &Path,
     trusted: Option<&str>,
-    fixture: Option<(&str, &Path, Option<&str>)>,
+    fixture: Option<(Fixture<'_>, Option<&str>)>,
 ) -> Result<Command> {
     let tool = binary
         .to_str()
@@ -219,9 +234,8 @@ fn test_command(
         cmd.args(["--config", value])
             .args(["--config", "env.TD_TEST_TRUSTED_ROOT.force=true"]);
     }
-    if let Some((feature, target, unit)) = fixture {
-        cmd.args(["--features", feature, "--target-dir"])
-            .arg(target);
+    if let Some((fixture, unit)) = fixture {
+        fixture.configure(&mut cmd);
         if let Some(unit) = unit {
             cmd.arg(unit);
         } else {
@@ -482,7 +496,15 @@ impl Compositor {
                 .as_ref()
                 .map_err(|reason| allocation::string_in(admission, reason).unwrap_or_default())?;
             let start = Instant::now();
-            let result = run_consumer(&root, manifest, binary, trusted, fixture_feature, log);
+            let result = run_consumer(
+                admission,
+                &root,
+                manifest,
+                binary,
+                trusted,
+                fixture_feature,
+                log,
+            );
             times.consumer = start.elapsed();
             result
         };
@@ -527,7 +549,66 @@ fn read_log(admission: &Alloc, log: &File, output: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const FIXTURE_CACHE: &str = "td-native-fixture";
+pub(crate) const FIXTURE_OUTPUT: &str = "out";
+
+// Keep Cargo's embedded CARGO_BIN_EXE paths valid even after a worktree move.
+fn fixture_dirs(
+    admission: &Alloc,
+    root: &Path,
+    manifest: &str,
+) -> Result<Option<(Scratch, PathBuf)>> {
+    let name = manifest
+        .strip_suffix("/Cargo.toml")
+        .ok_or("invalid native manifest")?;
+    let repo = root.to_str().ok_or("native test root must be UTF-8")?;
+    let base = allocation::format_in(
+        admission,
+        format_args!("{repo}/{name}/target/{FIXTURE_CACHE}"),
+    )
+    .map_err(|_| String::new())?;
+    let output = PathBuf::from(
+        allocation::format_in(admission, format_args!("{base}/{FIXTURE_OUTPUT}"))
+            .map_err(|_| String::new())?,
+    );
+    let mut key = crate::sha256::Sha256::new();
+    key.update(base.as_bytes());
+    let mut build =
+        allocation::format_in(admission, format_args!("{base}/")).map_err(|_| String::new())?;
+    for byte in key.finalize() {
+        allocation::write_fmt_in(admission, &mut build, format_args!("{byte:02x}"))
+            .map_err(|_| String::new())?;
+    }
+    let real_or_missing = |path: &Path| match path.symlink_metadata() {
+        Ok(meta) => meta.is_dir(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !Path::new(&build)
+        .ancestors()
+        .take_while(|p| *p != root)
+        .all(real_or_missing)
+    {
+        return Ok(None);
+    }
+    for profile in [
+        format_args!("{repo}/{name}/target/debug"),
+        format_args!("{build}/debug"),
+    ] {
+        let dir = allocation::format_in(admission, profile).map_err(|_| String::new())?;
+        if !real_or_missing(Path::new(&dir)) {
+            return Ok(None);
+        }
+    }
+    let build = PathBuf::from(build);
+    // Only use the cache while we own a newly created final output directory.
+    if std::fs::create_dir_all(&base).is_err() || std::fs::create_dir(&output).is_err() {
+        return Ok(None);
+    }
+    Ok(Some((Scratch(output), build)))
+}
+
 fn run_consumer(
+    admission: &Alloc,
     root: &Path,
     manifest: &str,
     binary: &Path,
@@ -540,34 +621,42 @@ fn run_consumer(
         capture,
     )?;
     if let Some(feature) = fixture_feature {
-        // Never replace or reuse the ordinary editor's build directory.
-        let fixture = Scratch::directory(root, |_, _| Ok(()))?;
-        let target = &fixture.0;
+        // A caller's custom output directory could itself be the fixture path.
+        let cached = if [
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+            "CARGO_BUILD_BUILD_DIR",
+        ]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+        {
+            None
+        } else {
+            fixture_dirs(admission, root, manifest)?
+        };
+        let scratch;
+        let (target, build) = if let Some((output, build)) = &cached {
+            (&output.0, build)
+        } else {
+            scratch = Scratch::directory(root, |_, _| Ok(()))?;
+            (&scratch.0, &scratch.0)
+        };
+        let fixture = Fixture {
+            feature,
+            target,
+            build,
+        };
         for unit in [Some(unit_target(root, manifest)), None] {
             run_cases_with(
-                test_command(
-                    root,
-                    manifest,
-                    binary,
-                    trusted,
-                    Some((feature, target, unit)),
-                )?,
+                test_command(root, manifest, binary, trusted, Some((fixture, unit)))?,
                 capture,
             )?;
         }
         let mut cmd = Command::new("cargo");
         cmd.current_dir(root)
-            .args([
-                "clippy",
-                "--frozen",
-                "--manifest-path",
-                manifest,
-                "--features",
-                feature,
-                "--target-dir",
-            ])
-            .arg(target)
-            .args(["--all-targets", "--", "-D", "warnings"])
+            .args(["clippy", "--frozen", "--manifest-path", manifest]);
+        fixture.configure(&mut cmd);
+        cmd.args(["--all-targets", "--", "-D", "warnings"])
             .stdin(Stdio::null());
         if let Some(capture) = capture {
             capture.configure(&mut cmd, false)?;
@@ -652,6 +741,46 @@ mod tests {
     }
 
     #[test]
+    fn fixture_cache_separates_consumers_and_rejects_redirects() {
+        let dir = crate::test_temp::TempDir::new("native-fixture-cache").unwrap();
+        let root = dir.path();
+        let manifest = "td-editor/Cargo.toml";
+        let dirs = |root, manifest| fixture_dirs(&Alloc::UNLIMITED, root, manifest).unwrap();
+        assert!(fixture_dirs(&Alloc::new(0), root, manifest)
+            .err()
+            .unwrap()
+            .is_empty());
+        let (output, build) = dirs(root, manifest).unwrap();
+        assert_eq!(
+            output.0,
+            root.join("td-editor/target/td-native-fixture/out")
+        );
+        assert_ne!(build, dirs(root, "td-agent/Cargo.toml").unwrap().1);
+        assert!(dirs(root, manifest).is_none(), "busy");
+        std::fs::write(output.0.join("binary"), []).unwrap();
+        std::fs::create_dir(&build).unwrap();
+        drop(output);
+        let (second, again) = dirs(root, manifest).unwrap();
+        assert_eq!(again, build);
+        assert!(!second.0.join("binary").exists());
+        drop(second);
+        let ordinary = root.join("td-editor/target/debug");
+        let profile = build.join("debug");
+        for (alias, actual) in [(&ordinary, &profile), (&profile, &ordinary)] {
+            std::os::unix::fs::symlink(actual, alias).unwrap();
+            assert!(dirs(root, manifest).is_none());
+            std::fs::remove_file(alias).unwrap();
+        }
+        let moved = root.join("moved");
+        std::fs::create_dir(&moved).unwrap();
+        std::fs::rename(root.join("td-editor"), moved.join("td-editor")).unwrap();
+        assert_ne!(
+            build.file_name(),
+            dirs(&moved, manifest).unwrap().1.file_name()
+        );
+    }
+
+    #[test]
     fn native_command_pins_the_tool_and_only_runs_ignored_native_cases() {
         for unit in [Some("--lib"), Some("--bins"), None] {
             let fixture = test_command(
@@ -659,7 +788,14 @@ mod tests {
                 "td-editor/Cargo.toml",
                 Path::new("/repo/tool"),
                 Some("shell"),
-                Some(("test-file-barrier", Path::new("/repo/private"), unit)),
+                Some((
+                    Fixture {
+                        feature: "test-file-barrier",
+                        target: Path::new("/repo/private"),
+                        build: Path::new("/repo/objects"),
+                    },
+                    unit,
+                )),
             )
             .unwrap();
             let args: Vec<_> = fixture
@@ -674,6 +810,10 @@ mod tests {
                     "/repo/private"
                 ]));
             assert_eq!(args.contains(&"--lib"), unit == Some("--lib"));
+            assert!(fixture
+                .get_envs()
+                .any(|(key, value)| key == "CARGO_BUILD_BUILD_DIR"
+                    && value == Some("/repo/objects".as_ref())));
             assert_eq!(args.contains(&"--bins"), unit == Some("--bins"));
             assert_eq!(
                 args.contains(&"native_compositor::fixture::"),

@@ -264,6 +264,13 @@ used by the host Cargo (.cargo-lock, .cargo-build-lock and
 lock file skips that target. Both modification and inode change times
 must be old enough.
 
+In top-level `td-*` crates the sweep also checks Cargo-tagged native
+fixture build directories at `target/td-native-fixture/<sha256>/debug`
+(`TESTING.md`). With separate build and output directories Cargo keeps
+only `.cargo-build-lock` in the build directory. The sweep requires
+that lock and skips the fixture if its disposable `out` target exists.
+The same age and artifact checks apply.
+
 - In `incremental` it takes the completed rustc session lock without
   waiting and leaves sessions with unfamiliar entries in place.
 - Before pruning artifacts it removes idle library and test fingerprints
