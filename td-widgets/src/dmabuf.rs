@@ -1,7 +1,11 @@
 //! Optional Linux DMA-BUF v4 feedback for a single client render device.
 //! Device selection, descriptor ownership and I/O stay with the host.
 
-use crate::present::Layout;
+use crate::client::{EventStream, Kind, Objects, Protocol, Request, Tag, BUFFERS};
+use crate::frames::{FrameBuffer, FrameOutput};
+use crate::present::{Geometry, Layout};
+use crate::window::FrameText;
+use td_std::string::String;
 
 pub const INTERFACE: &str = "zwp_linux_dmabuf_v1";
 pub const VERSION: u32 = 4;
@@ -279,6 +283,10 @@ impl Import {
     /// in the server id space shared with clipboard offers before use.
     /// Invalid replies end the connection. Failed imports permit SHM.
     pub fn reply(self, message: &crate::wire::Message) -> Reply {
+        self.decode_reply(message)
+    }
+
+    fn decode_reply(&self, message: &crate::wire::Message) -> Reply {
         if message.object != self.params {
             return Reply::Invalid;
         }
@@ -299,9 +307,517 @@ impl Import {
     }
 }
 
+/// The host keeps the backing object at the same index for the entire
+/// import. Only Available permits another render into an imported image.
+#[derive(Default)]
+pub enum Slot {
+    #[default]
+    Empty,
+    Pending(Import),
+    Failed,
+    Available {
+        buffer: u32,
+        layout: Layout,
+    },
+    Busy {
+        buffer: u32,
+        layout: Layout,
+    },
+}
+
+impl Slot {
+    fn owns(&self, id: u32) -> bool {
+        matches!(self, Self::Available {buffer, ..} | Self::Busy {buffer, ..} if *buffer == id)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Slots([Slot; BUFFERS]);
+
+impl Slots {
+    fn contains(&self, id: u32) -> bool {
+        self.0.iter().any(|slot| slot.owns(id))
+    }
+
+    pub(crate) fn handle_in<T: Tag>(
+        &mut self,
+        admission: &(dyn td_alloc::Reservations + Sync),
+        objects: &mut Objects<T>,
+        selections: &mut crate::selection::Selections,
+        message: &crate::wire::Message,
+        stream: &mut impl EventStream,
+    ) -> Result<bool, String> {
+        let error = |why| td_alloc::string_in(admission, why).unwrap_or_default();
+        let id = message.object;
+        if id >= crate::data::SERVER_IDS {
+            let Some(slot) = self.0.iter_mut().find(|slot| slot.owns(id)) else {
+                return Ok(false);
+            };
+            let Slot::Busy { buffer, layout } = *slot else {
+                return Err(error("unexpected DMA-BUF release"));
+            };
+            if message.opcode != 0 {
+                return Err(error("unexpected DMA-BUF event"));
+            }
+            crate::client::empty_event(admission, message)?;
+            *slot = Slot::Available { buffer, layout };
+            return Ok(true);
+        }
+        match objects.get(id) {
+            Some(Kind::DmabufParams) => {}
+            Some(Kind::DataDevice(_) | Kind::RetiredDataDevice(_)) if message.opcode == 0 => {
+                if self.contains(crate::client::event_word(admission, message)?) {
+                    return Err(error("offer reuses a live buffer id"));
+                }
+                return Ok(false);
+            }
+            _ => return Ok(false),
+        }
+        let (i, reply) = self
+            .0
+            .iter()
+            .enumerate()
+            .find_map(|(i, slot)| match slot {
+                Slot::Pending(p) if p.params() == id => Some((i, p.decode_reply(message))),
+                _ => None,
+            })
+            .ok_or_else(|| error("missing DMA-BUF import"))?;
+        let next = match reply {
+            Reply::Invalid => return Err(error("invalid DMA-BUF reply")),
+            Reply::Failed => Slot::Failed,
+            Reply::Created { buffer, layout } => {
+                if self.contains(buffer) || !selections.claim_buffer(buffer) {
+                    return Err(error("DMA-BUF reuses a live server id"));
+                }
+                Slot::Available { buffer, layout }
+            }
+        };
+        stream.request(Request::Words(id, 0, &[]))?;
+        objects.retire(id).map_err(error)?;
+        *self.0.get_mut(i).ok_or_else(String::new)? = next;
+        Ok(true)
+    }
+}
+
+impl<T: Tag, B: FrameBuffer> Protocol<T, B> {
+    pub fn dmabufs(&self) -> &[Slot; BUFFERS] {
+        &self.imports.0
+    }
+
+    /// The host binds the manager and supplies its matching feedback.
+    /// False leaves the slot and id budget untouched. As for SHM, any
+    /// transport error ends the connection, even after a partial send.
+    pub fn import_dmabuf_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        index: usize,
+        manager: u32,
+        feedback: &Feedback,
+        image: Image<'_, B::File>,
+        send: impl FnMut(u32, u16, &[u32], Option<&B::File>) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let Some(slot @ Slot::Empty) = self.imports.0.get_mut(index) else {
+            return Ok(false);
+        };
+        if self.frames.presentation.closed {
+            return Ok(false);
+        }
+        let Some(params) = feedback.import(
+            manager,
+            image,
+            || {
+                self.objects
+                    .allocate(Kind::DmabufParams)
+                    .map_err(|why| td_alloc::string_in(admission, why).unwrap_or_default())
+            },
+            send,
+        )?
+        else {
+            return Ok(false);
+        };
+        *slot = Slot::Pending(params);
+        Ok(true)
+    }
+
+    /// Discard a stale size or clear a failed import. Wait for a reply
+    /// or release before dropping a pending or attached image.
+    pub fn discard_dmabuf<E>(
+        &mut self,
+        index: usize,
+        send: impl FnOnce(u32, u16, &[u32]) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let Some(slot) = self.imports.0.get_mut(index) else {
+            return Ok(false);
+        };
+        match *slot {
+            Slot::Pending(_) | Slot::Busy { .. } => return Ok(false),
+            Slot::Available { buffer, .. } => send(buffer, 0, &[])?,
+            Slot::Empty | Slot::Failed => {}
+        }
+        *slot = Slot::Empty;
+        Ok(true)
+    }
+
+    /// Only submit completed images. Recheck the requested extent at
+    /// draw time since configure and import events can arrive in either order.
+    pub fn present_dmabuf_in(
+        &mut self,
+        admission: &dyn td_alloc::Reservations,
+        index: usize,
+        extent: (usize, usize),
+        geometry: (usize, usize),
+        description: Option<(u32, &FrameText)>,
+        output: &mut impl FrameOutput<B::File>,
+    ) -> Result<bool, String> {
+        let Some(slot) = self.imports.0.get_mut(index) else {
+            return Ok(false);
+        };
+        let Slot::Available { buffer, layout } = *slot else {
+            return Ok(false);
+        };
+        if layout.extent() != extent
+            || !self
+                .frames
+                .presentation
+                .ready(self.surface.xrgb, || output.due())
+        {
+            return Ok(false);
+        }
+        let error = |why| td_alloc::string_in(admission, why).unwrap_or_default();
+        let geometry = Geometry::new(geometry.0, geometry.1).map_err(error)?;
+        let callback = self.objects.allocate(Kind::Frame).map_err(error)?;
+        geometry.submit(layout, buffer, callback, None, |id, op, words| {
+            output.frame_request(id, op, words, None, description)
+        })?;
+        *slot = Slot::Busy { buffer, layout };
+        self.frames.imported(buffer, callback);
+        output.written();
+        output.submitted();
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    use crate::client::{Handled, DISPLAY, SURFACE, XDG_SURFACE};
+    use crate::data::{Board, SERVER_IDS};
+    use crate::frames::{Frame, FrameRequest, Output};
+    use crate::wire::Message;
+
+    type Client = Protocol<bool, Frame>;
+    static STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
+    #[derive(Default)]
+    struct Peer {
+        requests: Vec<(u32, u16, Vec<u32>)>,
+        description: String,
+        submitted: usize,
+        fail_at: Option<usize>,
+    }
+
+    impl EventStream for Peer {
+        type Right = ();
+        fn request(&mut self, request: Request<'_>) -> Result<(), String> {
+            match request {
+                Request::Words(id, op, words) => self.send(id, op, words, None),
+                _ => Err(String::new()),
+            }
+        }
+        fn pop_right(&mut self) -> Option<()> {
+            None
+        }
+        fn keymap(_: (), _: u32, _: u32) -> Result<td_keyboard::keyboard::Keymap, String> {
+            Err(String::new())
+        }
+    }
+
+    impl Output<u32> for Peer {
+        type Error = ();
+        fn due(&self) -> bool {
+            true
+        }
+        fn backing(&mut self, _: usize) -> Result<u32, ()> {
+            Ok(11)
+        }
+        fn write(&mut self, _: &u32, _: u64, rows: &[u8]) -> Result<(), ()> {
+            assert_eq!(rows.len(), 16);
+            Ok(())
+        }
+        fn written(&mut self) {}
+        fn recover(&mut self, _: &crate::present::Presentation, _: ()) -> Result<(), String> {
+            Err(String::new())
+        }
+        fn send(&mut self, id: u32, op: u16, words: &[u32], _: Option<&u32>) -> Result<(), String> {
+            if self.fail_at == Some(self.requests.len()) {
+                return Err("send".into());
+            }
+            self.requests.push((id, op, words.to_vec()));
+            Ok(())
+        }
+    }
+    impl FrameOutput<u32> for Peer {
+        fn describe(&mut self, id: u32, text: &str) -> Result<(), String> {
+            self.description = text.into();
+            self.send(id, 0, &[], None)
+        }
+        fn submitted(&mut self) {
+            self.submitted += 1;
+        }
+        fn invalid(&self, reason: &'static str) -> String {
+            reason.into()
+        }
+    }
+
+    fn event(
+        c: &mut Client,
+        peer: &mut Peer,
+        object: u32,
+        opcode: u16,
+        word: Option<u32>,
+    ) -> Result<Handled<()>, String> {
+        let message = Message {
+            object,
+            opcode,
+            payload: word.map(|w| w.to_ne_bytes().to_vec()).unwrap_or_default(),
+        };
+        assert!(!c.needs_descriptor_in(&STORAGE, &message)?);
+        Ok(c.handle_in(&STORAGE, &message, 0, peer, |_, _| {
+            Err("unexpected scrub".into())
+        })?
+        .event)
+    }
+
+    fn client() -> Client {
+        let mut c = Client::new_in(&STORAGE).unwrap();
+        c.frames.presentation.configured = true;
+        c.surface.xrgb = true;
+        c
+    }
+
+    fn import(c: &mut Client, index: usize) -> Option<u32> {
+        let mut f = Feedback::default();
+        assert!(table(&mut f, &[entry(XRGB8888, 0)]));
+        assert!(send(&mut f, 2, &dev(1)));
+        tranche(&mut f, 2, 0);
+        assert!(send(&mut f, 0, &[]));
+        let surface = td_draw::Surface::new(2, 2, Default::default()).unwrap();
+        let mut params = None;
+        let queued = c
+            .import_dmabuf_in(
+                &STORAGE,
+                index,
+                9,
+                &f,
+                Image::new(surface, 16, 4096, &45).unwrap(),
+                |id, _, words, _| {
+                    if id == 9 {
+                        params = words.first().copied();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(queued, params.is_some());
+        params
+    }
+
+    fn draw(c: &mut Client, peer: &mut Peer) -> Result<bool, String> {
+        use core::fmt::Write;
+        let mut text = FrameText::default();
+        text.write_str("grid").unwrap();
+        c.present_dmabuf_in(&STORAGE, 0, (2, 2), (1, 1), Some((45, &text)), peer)
+    }
+
+    #[test]
+    fn imported_frame_text_uses_the_same_wire_bound_as_shm() {
+        use core::fmt::Write;
+        for len in [4096, 4097] {
+            let mut c = client();
+            let mut peer = Peer::default();
+            let id = import(&mut c, 0).unwrap();
+            event(&mut c, &mut peer, id, 0, Some(SERVER_IDS)).unwrap();
+            let mut text = FrameText::default();
+            assert!(text.write_str("bad\0text").is_err());
+            assert_eq!(text.write_str(&"x".repeat(len)).is_ok(), len == 4096);
+            assert!(c
+                .present_dmabuf_in(&STORAGE, 0, (2, 2), (2, 2), Some((45, &text)), &mut peer)
+                .unwrap());
+            assert_eq!(peer.description, "x".repeat(4096));
+        }
+    }
+
+    #[test]
+    fn release_and_callback_are_independent_and_only_success_arms_them() {
+        let mut c = client();
+        let mut peer = Peer::default();
+        let id = import(&mut c, 0).unwrap();
+        assert_eq!(import(&mut c, 0), None);
+        assert!(!draw(&mut c, &mut peer).unwrap());
+        assert!(!c.discard_dmabuf(0, |_, _, _| Err(())).unwrap());
+        assert!(c.objects.delete(id).is_err());
+        event(&mut c, &mut peer, id, 0, Some(SERVER_IDS)).unwrap();
+        assert_eq!(peer.requests, [(id, 0, vec![])]);
+        assert_eq!(c.objects.get(id), Some(Kind::Retired));
+        event(&mut c, &mut peer, DISPLAY, 1, Some(id)).unwrap();
+        assert!(!c
+            .present_dmabuf_in(&STORAGE, 0, (3, 2), (3, 2), None, &mut peer)
+            .unwrap());
+        peer.requests.clear();
+        assert!(draw(&mut c, &mut peer).unwrap());
+        assert_eq!(peer.description, "grid");
+        assert_eq!(
+            peer.requests,
+            [
+                (XDG_SURFACE, 3, vec![0, 0, 1, 1]),
+                (SURFACE, 1, vec![SERVER_IDS, 0, 0]),
+                (SURFACE, 9, vec![0, 0, 2, 2]),
+                (SURFACE, 3, vec![id]),
+                (45, 0, vec![]),
+                (SURFACE, 6, vec![]),
+            ]
+        );
+        event(&mut c, &mut peer, id, 0, Some(0)).unwrap();
+        assert!(!draw(&mut c, &mut peer).unwrap());
+        assert!(!c.discard_dmabuf(0, |_, _, _| Err(())).unwrap());
+        assert!(event(&mut c, &mut peer, SERVER_IDS, 0, Some(1)).is_err());
+        assert!(event(&mut c, &mut peer, SERVER_IDS, 1, None).is_err());
+        assert!(!draw(&mut c, &mut peer).unwrap());
+        event(&mut c, &mut peer, SERVER_IDS, 0, None).unwrap();
+        assert!(event(&mut c, &mut peer, SERVER_IDS, 0, None).is_err());
+        assert!(draw(&mut c, &mut peer).unwrap());
+        event(&mut c, &mut peer, SERVER_IDS, 0, None).unwrap();
+        assert!(!draw(&mut c, &mut peer).unwrap());
+        assert_eq!(peer.submitted, 2);
+        assert!(c
+            .discard_dmabuf(0, |id, op, args| peer.send(id, op, args, None))
+            .unwrap());
+        assert_eq!(peer.requests.last(), Some(&(SERVER_IDS, 0, vec![])));
+        assert!(event(&mut c, &mut peer, SERVER_IDS, 0, None).is_err());
+    }
+
+    #[test]
+    fn failed_import_and_partial_commits_never_claim_presentation() {
+        for fail in 0..=6 {
+            let mut c = client();
+            let mut peer = Peer::default();
+            let id = import(&mut c, 0).unwrap();
+            event(&mut c, &mut peer, id, 1, None).unwrap();
+            assert!(matches!(c.dmabufs().first(), Some(Slot::Failed)));
+            assert!(!draw(&mut c, &mut peer).unwrap());
+            assert!(c.discard_dmabuf(0, |_, _, _| Err(())).unwrap());
+            let next = import(&mut c, 0).unwrap();
+            assert_ne!(id, next);
+            peer.requests.clear();
+            peer.fail_at = Some(fail);
+            let created = event(&mut c, &mut peer, next, 0, Some(SERVER_IDS));
+            if fail == 0 {
+                assert!(created.is_err());
+            } else {
+                created.unwrap();
+                assert!(draw(&mut c, &mut peer).is_err());
+            }
+            assert_eq!(peer.requests.len(), fail);
+            assert!(c.frames.presentation.callback.is_none());
+            assert!(c.frames.presentation.presented.is_none());
+            assert_eq!(peer.submitted, 0);
+        }
+    }
+
+    #[test]
+    fn shm_after_an_import_repaints_even_at_the_same_size() {
+        let mut c = client();
+        let mut peer = Peer::default();
+        let shm = |c: &mut Client, peer: &mut Peer, color: u8| {
+            assert!(c
+                .frames
+                .present_in(
+                    &STORAGE,
+                    &mut c.objects,
+                    FrameRequest {
+                        extent: (2, 2),
+                        geometry: (2, 2),
+                        xrgb: true,
+                        description: None
+                    },
+                    |pixels, held, _| {
+                        assert!(!held);
+                        pixels.fill(color);
+                        Ok(td_draw::Changed::All)
+                    },
+                    peer
+                )
+                .unwrap());
+            assert_eq!(c.frames.pixels(), &[color; 16]);
+        };
+        shm(&mut c, &mut peer, 4);
+        let callback = c.frames.presentation.callback.unwrap();
+        event(&mut c, &mut peer, callback, 0, Some(0)).unwrap();
+        event(&mut c, &mut peer, 11, 0, None).unwrap();
+        let id = import(&mut c, 0).unwrap();
+        event(&mut c, &mut peer, id, 0, Some(SERVER_IDS)).unwrap();
+        assert!(draw(&mut c, &mut peer).unwrap());
+        assert!(c.frames.pixels().is_empty());
+        let callback = c.frames.presentation.callback.unwrap();
+        event(&mut c, &mut peer, callback, 0, Some(1)).unwrap();
+        shm(&mut c, &mut peer, 7);
+        assert!(matches!(c.dmabufs().first(), Some(Slot::Busy { .. })));
+    }
+
+    #[test]
+    fn buffer_ids_share_the_namespace_with_both_boards() {
+        for board in [Board::Clipboard, Board::Primary] {
+            let mut c = client();
+            let mut peer = Peer::default();
+            let seat = c.objects.allocate(Kind::Seat).unwrap();
+            let (name, version) = board.global();
+            let mut body = crate::wire::Builder::new();
+            body.u32(7);
+            body.string(name).unwrap();
+            body.u32(version);
+            let mut bytes = body.message(2, 0).unwrap();
+            let global = crate::wire::take(&mut bytes).unwrap().unwrap();
+            c.globals.announce_in(&STORAGE, &global.payload).unwrap();
+            c.seat
+                .selections
+                .bind_in(
+                    &STORAGE,
+                    &c.globals,
+                    &mut c.objects,
+                    Some(seat),
+                    true,
+                    |_| Ok(()),
+                )
+                .unwrap();
+            let device = 12;
+            event(&mut c, &mut peer, device, 0, Some(SERVER_IDS)).unwrap();
+            let first = import(&mut c, 0).unwrap();
+            let second = import(&mut c, 1).unwrap();
+            let third = import(&mut c, 2).unwrap();
+            assert!(import(&mut c, BUFFERS).is_none());
+            event(&mut c, &mut peer, third, 0, Some(SERVER_IDS + 1)).unwrap();
+            assert!(event(&mut c, &mut peer, device, 0, Some(SERVER_IDS + 1)).is_err());
+            assert!(event(&mut c, &mut peer, second, 0, Some(SERVER_IDS + 1)).is_err());
+            assert!(event(&mut c, &mut peer, first, 0, Some(SERVER_IDS)).is_err());
+            // Retire the offer, then let the server reuse its id before sync.
+            c.seat
+                .selections
+                .release_in(&STORAGE, &mut c.objects, board, |_, _, _| Ok(()))
+                .unwrap();
+            assert_eq!(c.objects.get(16), Some(Kind::DataSync(board)));
+            event(&mut c, &mut peer, first, 0, Some(SERVER_IDS)).unwrap();
+            assert_eq!(c.seat.selections.offer_board(SERVER_IDS), None);
+            event(&mut c, &mut peer, 16, 0, Some(0)).unwrap();
+            assert!(draw(&mut c, &mut peer).unwrap());
+            assert!(event(&mut c, &mut peer, device, 0, Some(SERVER_IDS)).is_err());
+            event(&mut c, &mut peer, SERVER_IDS, 0, None).unwrap();
+            assert!(c.discard_dmabuf(0, |_, _, _| Ok::<_, ()>(())).unwrap());
+            event(&mut c, &mut peer, device, 0, Some(SERVER_IDS)).unwrap();
+            assert_eq!(c.seat.selections.offer_board(SERVER_IDS), Some(board));
+        }
+    }
 
     fn send(f: &mut Feedback, op: u16, data: &[u8]) -> bool {
         // Two DRM nodes resolved by the host to the same device.
@@ -432,7 +948,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::unwrap_used)]
     fn asynchronous_import_uses_one_linear_plane_and_server_ids() {
         use crate::wire::Message;
         let mut feedback = Feedback::default();

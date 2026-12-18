@@ -227,7 +227,8 @@ const DYNAMIC: usize = TOPLEVEL as usize + 1;
 /// The client id table. Slots wait for wl_display.delete_id before reuse.
 pub const OBJECTS: usize = 128;
 
-/// At most this many backing files stay live. A busy one is never rewritten.
+/// Each pool has this many slots, separately for SHM files and DMA-BUF
+/// imports. A busy buffer is never rewritten.
 pub const BUFFERS: usize = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -284,6 +285,7 @@ pub enum Kind<T> {
     Free,
     Fixed,
     Pool,
+    DmabufParams,
     Buffer,
     Frame,
     Retired,
@@ -460,6 +462,7 @@ impl<T: Tag> Objects<T> {
         if !matches!(
             kind,
             Kind::Pool
+                | Kind::DmabufParams
                 | Kind::Buffer
                 | Kind::Frame
                 | Kind::CursorSurface
@@ -500,7 +503,7 @@ impl<T: Tag> Objects<T> {
         let slot = self.slot(id)?;
         *slot = match *slot {
             Kind::Fixed if id == SYNC => Kind::Retired,
-            Kind::Pool | Kind::Frame => Kind::Retired,
+            Kind::Pool | Kind::Frame | Kind::DmabufParams => Kind::Retired,
             Kind::Buffer => Kind::RetiredBuffer,
             Kind::Seat => Kind::RetiredSeat,
             Kind::Keyboard => Kind::RetiredKeyboard,
@@ -1213,6 +1216,7 @@ pub trait EventStream {
 /// One display's protocol state and backing buffers. Descriptor and
 /// file types come from the host that owns the connection.
 pub struct Protocol<T: Tag, B> {
+    pub(crate) imports: crate::dmabuf::Slots,
     pub globals: Globals,
     pub objects: Objects<T>,
     pub frames: crate::frames::Frames<B>,
@@ -1230,6 +1234,7 @@ pub struct Delivery<R> {
 impl<T: Tag, B: crate::frames::FrameBuffer> Protocol<T, B> {
     pub fn new_in(admission: &dyn td_alloc::Reservations) -> Result<Self, String> {
         Ok(Self {
+            imports: Default::default(),
             globals: Globals::default(),
             objects: Objects::default(),
             frames: crate::frames::Frames::new_in(admission)?,
@@ -1288,6 +1293,18 @@ impl<T: Tag, B: crate::frames::FrameBuffer> Protocol<T, B> {
         zero: impl FnOnce(&B::File, usize) -> Result<(), String>,
     ) -> Result<Delivery<S::Right>, String> {
         use crate::frames::ReleaseError;
+        if self.imports.handle_in(
+            admission,
+            &mut self.objects,
+            &mut self.seat.selections,
+            message,
+            stream,
+        )? {
+            return Ok(Delivery {
+                event: Handled::Done,
+                show_cursor: false,
+            });
+        }
         let mut router = Router {
             globals: &mut self.globals,
             objects: &mut self.objects,

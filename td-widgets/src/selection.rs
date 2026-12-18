@@ -95,6 +95,16 @@ impl Selections {
         Some(&self.get(board)?.offers)
     }
 
+    /// A server-created wl_buffer can reuse an offer's id before the
+    /// sync covering its destructor. The old barrier must not own it.
+    pub(crate) fn claim_buffer(&mut self, id: u32) -> bool {
+        let Some(board) = self.offer_board(id) else {
+            return true;
+        };
+        self.get_mut(board)
+            .is_some_and(|d| d.offers.forget_retired(id))
+    }
+
     /// Keyboard focus loss invalidates both selections in protocol order.
     pub fn clear_in<T: Tag>(
         &mut self,

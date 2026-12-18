@@ -90,6 +90,24 @@ pub trait FrameOutput<F>: Output<F> {
     fn describe(&mut self, id: u32, text: &str) -> Result<(), String>;
     fn submitted(&mut self);
     fn invalid(&self, reason: &'static str) -> String;
+
+    /// Keep the text paired with the same commit on both presentation paths.
+    fn frame_request(
+        &mut self,
+        id: u32,
+        op: u16,
+        words: &[u32],
+        file: Option<&F>,
+        description: Option<(u32, &FrameText)>,
+    ) -> Result<(), String> {
+        if id == crate::client::SURFACE && op == 6 {
+            if let Some((object, text)) = description.filter(|(_, text)| !text.as_str().is_empty())
+            {
+                self.describe(object, text.as_str())?;
+            }
+        }
+        self.send(id, op, words, file)
+    }
 }
 
 /// The raster extent is in pixels. Window geometry uses surface units.
@@ -126,7 +144,19 @@ impl<B: FrameBuffer> Frames<B> {
         &mut self.buffers
     }
     pub fn pixels(&self) -> &[u8] {
+        if self
+            .presentation
+            .presented
+            .is_some_and(|id| id >= crate::data::SERVER_IDS)
+        {
+            return &[];
+        }
         self.repaint.pixels()
+    }
+
+    pub(crate) fn imported(&mut self, buffer: u32, callback: u32) {
+        self.repaint.invalidate();
+        self.presentation.submitted(buffer, callback);
     }
     pub fn scrub<E>(
         &mut self,
@@ -242,15 +272,8 @@ impl<B: FrameBuffer> Frames<B> {
                 &mut self.presentation,
                 geometry,
                 |id, op, words, file| {
-                    if id == crate::client::SURFACE && op == 6 {
-                        if let Some(object) = request
-                            .description
-                            .filter(|_| !self.text.as_str().is_empty())
-                        {
-                            output.describe(object, self.text.as_str())?;
-                        }
-                    }
-                    output.send(id, op, words, file)
+                    let description = request.description.map(|id| (id, &self.text));
+                    output.frame_request(id, op, words, file, description)
                 },
             )
             .map_err(FrameError::Message)?;

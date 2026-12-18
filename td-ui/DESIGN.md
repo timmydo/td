@@ -1916,7 +1916,20 @@ and the packed RGB body from the original XRGB storage.
   checks the raster extent and selects among these slots using only the
   sizes of released buffers. The no_std `frames::prepare_in` retires a
   replaced buffer before the host creates a file and preserves the order
-  of the remaining slots. At most three backing files stay live.
+  of the remaining slots. At most three SHM frame files stay live.
+  The optional DMA-BUF path in `td_widgets::client::Protocol` tracks
+  up to three additional host-owned images, including pending imports.
+  One slot holds one params object until the compositor replies. Destroy
+  params on either valid reply and keep its id retired until delete_id.
+  A failed import permits SHM fallback. A created buffer shares the
+  server id space with both selection protocols. Its id may replace
+  a retired offer before the sync covering that offer returns.
+  Check the image extent again before attaching it. Only a complete
+  commit makes the image busy and only its release permits reuse.
+  Both paths share the surface callback and bounded frame description.
+  After an imported frame, the raster reports no pixels and the next
+  SHM paint must replace the whole frame. The host owns GPU completion,
+  storage and disposal. The SHM scrub operation covers only CPU storage.
   The no_std `td_widgets::present::Layout` supplies the pool size, stride
   and pixel format for both XRGB frames and the ARGB cursor. Only the SHM
   pool creation request borrows the file. The no_std publisher reserves

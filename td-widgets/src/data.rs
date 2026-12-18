@@ -506,6 +506,14 @@ impl Offers {
         self.get(self.selection?)
     }
 
+    pub(crate) fn forget_retired(&mut self, id: u32) -> bool {
+        if self.get(id).is_some_and(|offer| !offer.retired) {
+            return false;
+        }
+        self.entries.retain(|entry| entry.id != id);
+        true
+    }
+
     /// Both boards share the server id space. Move a retired id only
     /// after admission, so a failed transfer leaves both boards intact.
     pub fn register_in(
