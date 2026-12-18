@@ -106,7 +106,7 @@ pub(super) fn problem(
 
 fn evidence(page: &mut Page<'_, impl Reservations>, name: &str, pass: Pass) -> Render {
     page.markup(format_args!(
-        "<p>{name} &middot; Attempt {}<br><code>{}</code></p>",
+        "<details><summary>{name} &middot; Attempt {}</summary><code>{}</code></details>",
         pass.attempt,
         Id::Sha256(pass.evidence)
     ))
@@ -133,20 +133,23 @@ fn render(
     page.text("<h1>Decision history</h1>")?;
     db.query("ticket", &args, |row| {
         page.text("<h2>")?;
-        page.review_text(text(&row, 0)?.as_bytes(), false)?;
-        page.markup(format_args!("</h2><p>Revision {revision}</p><dl>"))?;
+        branch(page, text(&row, 0)?)?;
+        page.markup(format_args!(
+            "</h2><details><summary>Revision {revision} details</summary><dl>"
+        ))?;
         for (n, name) in [
+            (0, "Branch"),
             (1, "Submitted tip"),
             (2, "Through"),
             (3, "Previous main"),
             (4, "Proposed result"),
         ] {
             page.markup(format_args!("<dt>{name}</dt><dd><code>"))?;
-            page.escape(text(&row, n)?.as_bytes(), false)?;
+            page.review_text(text(&row, n)?.as_bytes(), false)?;
             page.text("</code></dd>")?;
         }
         page.markup(format_args!(
-            "<dt>Ticket</dt><dd><code>{}</code></dd></dl>",
+            "<dt>Ticket</dt><dd><code>{}</code></dd></dl></details>",
             Id::Sha256(*token)
         ))?;
         Ok(())

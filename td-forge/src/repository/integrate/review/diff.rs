@@ -125,10 +125,26 @@ impl<'a> Change<'a> {
             "<article id=\"change{step}-{file}\"><div><a href=\"?ticket={key}&amp;step={step}&amp;file={file}\"><bdi>"
         ))?;
         page.review_text(self.path, false)?;
-        page.markup(format_args!(
-            "</bdi></a></div><small>{} &middot; {} → {}</small></article>",
-            self.status, self.old.mode, self.new.mode
-        ))
+        page.text("</bdi></a></div><small>")?;
+        self.describe(page)?;
+        page.text("</small></article>")
+    }
+
+    fn describe(&self, page: &mut Page<'_, impl Reservations>) -> Render {
+        page.text(self.status)?;
+        let kind = |mode| match mode {
+            "100644" => "regular file",
+            "100755" => "executable",
+            "120000" => "symlink",
+            "160000" => "submodule",
+            _ => "unknown type",
+        };
+        match (self.old.mode, self.new.mode) {
+            ("000000" | "100644", "100644") | ("100644", "000000") => Ok(()),
+            ("000000", mode) | (mode, "000000") => page.markup(format_args!(" · {}", kind(mode))),
+            (a, b) if a == b => page.markup(format_args!(" · {}", kind(b))),
+            (a, b) => page.markup(format_args!(" · {} → {}", kind(a), kind(b))),
+        }
     }
 
     fn preview<A: Reservations>(
@@ -140,8 +156,18 @@ impl<'a> Change<'a> {
     ) -> Result<bool, Failure> {
         page.text("<h2><bdi>")?;
         page.review_text(self.path, false)?;
-        page.markup(format_args!("</bdi></h2><p>{}</p><dl><dt>Before &middot; {}</dt><dd><code>{}</code></dd><dt>After &middot; {}</dt><dd><code>{}</code></dd></dl>",self.status,self.old.mode,self.old.id,self.new.mode,self.new.id))?;
-        if self.old.mode == "160000" || self.new.mode == "160000" {
+        page.text("</bdi></h2><p>")?;
+        self.describe(page)?;
+        page.text("</p>")?;
+        let module = self.old.mode == "160000" || self.new.mode == "160000";
+        if !module {
+            page.text("<details><summary>File details</summary>")?;
+        }
+        page.markup(format_args!("<dl><dt>Before &middot; {}</dt><dd><code>{}</code></dd><dt>After &middot; {}</dt><dd><code>{}</code></dd></dl>",self.old.mode,self.old.id,self.new.mode,self.new.id))?;
+        if !module {
+            page.text("</details>")?;
+        }
+        if module {
             page.text("<p>Submodule references are shown by ID only.</p>")?;
             if [self.old.mode, self.new.mode]
                 .into_iter()
@@ -285,6 +311,10 @@ fn file_links(
             r#"<a href="?ticket={key}&amp;step={step}&amp;file={}">Next file</a>"#,
             file + 1
         ))?;
+    } else {
+        page.markup(format_args!(
+            r#"<a href="?ticket={key}#decision">Decision</a>"#
+        ))?;
     }
     page.text("</nav>")
 }
@@ -406,13 +436,6 @@ pub(super) fn render<A: Reservations>(
         let tree = Commit::parse(ticket.format, &last.body)
             .ok_or_else(invalid)?
             .tree;
-        page.text("<details><summary>Source base and result tree</summary><dl>")?;
-        page.markup(format_args!(
-            "<dt>Source base</dt><dd><code>{base}</code></dd>"
-        ))?;
-        page.markup(format_args!(
-            "<dt>Result tree</dt><dd><code>{tree}</code></dd></dl></details>"
-        ))?;
         page.text("<h2 id=\"files\">All file changes</h2>")?;
         changes(page, &mut input, key, 0)?;
         page.markup(format_args!(
@@ -424,6 +447,13 @@ pub(super) fn render<A: Reservations>(
             heading(page, i + 1, source, commit, false)?;
             changes(page, &mut input, key, i + 1)?;
         }
+        page.text("<details><summary>Source base and result tree</summary><dl>")?;
+        page.markup(format_args!(
+            "<dt>Source base</dt><dd><code>{base}</code></dd>"
+        ))?;
+        page.markup(format_args!(
+            "<dt>Result tree</dt><dd><code>{tree}</code></dd></dl></details>"
+        ))?;
         if !input.is_empty() {
             return Err(invalid().into());
         }
@@ -444,9 +474,21 @@ fn heading(
     single: bool,
 ) -> Render {
     let tag = if single { "h2" } else { "h3" };
+    let (headers, message) = commit_parts(&commit.body)?;
     page.markup(format_args!(
-        "<{tag} id=\"commit{step}\">Commit {step}</{tag}><dl>"
+        "<{tag} id=\"commit{step}\">Commit {step}</{tag}>"
     ))?;
+    if single {
+        page.text("<details><summary>Commit message</summary>")?;
+    }
+    // HTML drops a leading line feed immediately following <pre>.
+    page.text("<pre class=\"commit\"><span>")?;
+    page.review_text(message, true)?;
+    page.text("</span></pre>")?;
+    if single {
+        page.text("</details>")?;
+    }
+    page.text("<details><summary>Commit details</summary><dl>")?;
     page.markup(format_args!(
         "<dt>Submitted</dt><dd><code>{source}</code></dd>"
     ))?;
@@ -455,8 +497,8 @@ fn heading(
         commit.id
     ))?;
     page.text("<pre class=\"commit\">")?;
-    page.review_text(&commit.body, true)?;
-    page.text("</pre>")
+    page.review_text(headers, true)?;
+    page.text("</pre></details>")
 }
 
 pub(super) const MAX_INPUT: usize = 256 << 10;
@@ -467,13 +509,21 @@ pub(super) fn fits_review(bytes: &[u8], limit: usize) -> bool {
     bytes.len() <= limit && bytes.iter().filter(|&&b| b == b'\r').count() <= limit - bytes.len()
 }
 
-fn message(body: &[u8]) -> Result<&str, Error> {
+fn commit_parts(body: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     let split = body
         .windows(2)
         .position(|pair| pair == b"\n\n")
         .ok_or(Error::Limit)?;
-    body.get(split + 2..)
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+    Ok((
+        body.get(..split).ok_or(Error::Limit)?,
+        body.get(split + 2..).ok_or(Error::Limit)?,
+    ))
+}
+
+fn message(body: &[u8]) -> Result<&str, Error> {
+    let (_, message) = commit_parts(body)?;
+    std::str::from_utf8(message)
+        .ok()
         .filter(|m| !m.contains('\0'))
         .ok_or(Error::Limit)
 }

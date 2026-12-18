@@ -2108,8 +2108,9 @@ does not implement login or session expiry itself.
 Pass empty PATH_INFO or `/`. GET with no query lists the queue,
 grouping approved, passing, failed, blocked, checking, preparing and
 previously decided submissions in that order. Jump links count each
-group. Show both check stages and attempts for eligible tickets,
-including prefixes. Displaced or decided tickets link to history only.
+group. Show the applicable check stages and mark retries for eligible
+tickets, including prefixes. Displaced or decided tickets link to
+history only.
 Actions always require opening a current ticket. GET with
 `ticket=TICKET` reads the current preparation, policy and checks
 from one database snapshot. A displaced preparation returns 409.
@@ -2243,6 +2244,13 @@ replay diff without reading blobs. Link the first eight commit subjects
 to the full records, limiting each UTF-8 excerpt to 96 bytes. File pages
 link to adjacent files in that same diff and to the originating row.
 Section jumps and file links never submit a decision.
+
+Keep the branch, selection, commit messages, file changes and check
+outcomes visible. Put full refs, object and ticket IDs, commit headers,
+policy and evidence in expandable details. Explain which checks are
+reusable and which apply to the exact result. Show file type and
+executable transitions alongside the path. Keep submodule IDs visible
+on the file page since they constitute the change.
 
 Show a line comparison for UTF-8 without NUL up to 128 KiB and
 4,096 lines on each side. Show CR, missing final LF and directional

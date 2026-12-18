@@ -8,7 +8,8 @@
 * {box-sizing:border-box}
 body {font:1rem/1.55 system-ui,sans-serif;color:var(--ink);background:var(--paper);max-width:68rem;margin:auto;padding:0 4vw 4rem;overflow-wrap:anywhere}
 header,article,.row {display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:.5rem 1rem}
-header {padding:1.1rem 0;border-bottom:1px solid var(--line)}
+header {padding:.55rem 0;border-bottom:1px solid var(--line)}
+header span {margin-left:auto;font-size:.9rem}
 header a {font-size:1.1rem;font-weight:750;letter-spacing:-.02em;text-decoration:none}
 a {color:var(--accent);text-underline-offset:.2em}
 small,dt,.muted,header span {color:var(--muted)}
@@ -21,10 +22,30 @@ article a {font-weight:650}
 .groups {display:flex;gap:.45rem;flex-wrap:wrap;margin:1.1rem 0}
 .groups a {display:flex;align-items:center;gap:.6rem;padding:.6rem .85rem;background:var(--soft);border-radius:.3rem;text-decoration:none}
 .groups b {font-size:1.1rem}
+.tools {display:flex;align-items:center;flex-wrap:wrap;gap:.15rem 1.15rem;color:var(--muted);font-size:.92rem}
+.tools a {padding:.55rem 0}
+h1 bdi {font:inherit}
+.row h1 {margin-bottom:.3rem}
+.topic {padding:.65rem 0;gap:.4rem 1rem}
+.topic>div {display:flex;flex-wrap:wrap;align-items:center;gap:0 .9rem}
+.topic>div>a bdi {font-weight:700;font-size:1rem}
+.topic details,.check details {margin:0;font-size:.9rem}
+.topic details[open],.check details[open],.check p {flex-basis:100%}
+.topic summary,.check summary {color:var(--muted)}
+.topic:hover,article[id]:hover {background:var(--soft)}
+.check {justify-content:start;padding:.5rem 0;gap:.35rem 1.25rem}
+.check .row {min-width:min(16rem,100%)}
+.check p {margin:.25rem 0}
+.check>details {margin-left:auto}
+.meta {border-top:1px solid var(--line);margin-top:1.4rem;padding-top:.45rem}
+#decision {border-top:2px solid var(--accent);margin-top:1.75rem;padding-top:.9rem;scroll-margin-top:1rem}
+#decision h2 {margin:0}
+#decision p {margin:.55rem 0 1rem}
+article[id] {padding:.5rem 0;gap:.1rem 1rem}
 .overview {padding:.85rem 1rem;border-left:.25rem solid var(--accent);background:var(--soft);margin-top:1rem}
 .overview ol {padding-left:1.8rem;margin:.55rem 0 0}
 .overview li {max-width:100%}
-.overview a {display:inline-block;padding:.45rem 0;max-width:100%}
+.overview a {display:inline-block;padding:.25rem 0;max-width:100%}
 .overview bdi {font:inherit}
 .groups a {flex-wrap:wrap;min-height:2.75rem}
 article:target {background:var(--tint)}
@@ -58,7 +79,18 @@ pre.patch {padding:.6rem 0}
 @media(prefers-color-scheme:dark){.del {background:#49271f;color:#ffdbd2}.del i{color:#ffdbd2}}
 em {font-style:normal;text-decoration:underline}
 button {color:var(--paper);background:var(--accent);border:0;border-radius:.4rem;padding:.8rem 1.2rem;cursor:pointer;font:inherit;font-weight:650}
+header button {background:transparent;color:var(--accent);font-size:.92rem;font-weight:550;padding:.65rem .25rem}
 button:hover {text-decoration:underline}
+:focus-visible {outline:.18rem solid var(--accent);outline-offset:.18rem}
+@media(max-width:39rem){
+  body {padding:0 1rem 3rem}
+  .topic>div,.check .row {width:100%}
+  .topic small {flex-basis:100%}
+  .topic summary,.check summary,.groups a {padding:.65rem .25rem}
+  .groups a {justify-content:center}
+  .overview a {padding:.55rem 0}
+  #decision button {width:100%}
+}
 .options {display:flex;gap:.7rem;flex-wrap:wrap}
 .options button {background:var(--soft);color:var(--ink);border:1px solid var(--line)}
 .comment {display:grid;gap:.7rem;max-width:42rem}

@@ -127,7 +127,6 @@ pub(super) fn buttons(
 ) -> Render {
     let mut buf = [0; 512];
     let value = binding(&mut buf, token, result, state, checks)?;
-    page.text("<h2>Your decision</h2>")?;
     if let Some(count) = drafts.filter(|n| *n > 0) {
         page.markup(format_args!(r#"<p>Share all {count} drafts with the original task. This closes review for the entire submission and withdraws approval.</p><form method="post" action="?"><button name="share" value="{count}.{value}">Send comments ({count}) and request changes</button></form>"#))?;
     }
@@ -142,7 +141,6 @@ pub(super) fn buttons(
             button(page, "approve-land", "Approve and land on main")?;
         }
         "approved" => {
-            page.text("<p>Approved. Ready to land.</p>")?;
             button(page, "land", "Land on main")?;
         }
         _ => page.text("<p>Approval requires passing checks.</p>")?,

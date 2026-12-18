@@ -65,19 +65,29 @@ pub(super) fn show(
     origin: Option<Origin>,
     passed: bool,
 ) -> Render {
+    page.text(r#"<div class="tools">"#)?;
+    summary(page, token, origin.as_ref(), passed)?;
+    page.text("</div>")?;
+    inputs(page, origin.as_ref())
+}
+
+pub(super) fn summary(
+    page: &mut Page<'_, impl Reservations>,
+    token: &[u8; 32],
+    origin: Option<&Origin>,
+    passed: bool,
+) -> Render {
     let Some(o) = origin else {
-        return page.text("<p>Manual attempt</p>");
+        return page.text("<small>Manual attempt</small>");
     };
-    if let Some((name, version, turn)) = o.assignment {
-        page.text("<p>Builder <strong>")?;
+    if let Some((name, _, _)) = &o.assignment {
+        page.text("<span>Builder <strong>")?;
         page.escape(name.as_bytes(), false)?;
-        page.markup(format_args!(
-            "</strong> &middot; Version {version} &middot; Turn {turn}</p>"
-        ))?;
+        page.text("</strong></span>")?;
     }
     if o.retained {
         page.markup(format_args!(
-            "<p><a href=\"?report={}\">View ready report and log</a></p>",
+            "<a href=\"?report={}\">View ready report and log</a>",
             o.job
         ))?;
     }
@@ -92,8 +102,21 @@ pub(super) fn show(
             Id::Sha256(o.ticket)
         ))?;
     }
+    Ok(())
+}
+
+pub(super) fn inputs(page: &mut Page<'_, impl Reservations>, origin: Option<&Origin>) -> Render {
+    let Some(o) = origin else { return Ok(()) };
+    page.text("<details><summary>Job inputs</summary>")?;
+    if let Some((name, version, turn)) = &o.assignment {
+        page.text("<p>Builder <strong>")?;
+        page.escape(name.as_bytes(), false)?;
+        page.markup(format_args!(
+            "</strong> &middot; Version {version} &middot; Turn {turn}</p>"
+        ))?;
+    }
     page.markup(format_args!(
-        "<details><summary>Job inputs</summary><dl>
+        "<dl>
         <dt>Job</dt><dd><code>{}</code></dd>
         <dt>Main</dt><dd><code>{}</code></dd>
         <dt>Result</dt><dd><code>{}</code></dd>

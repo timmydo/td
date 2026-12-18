@@ -1228,13 +1228,18 @@ login, expiry and isolation with a disposable repository first.
 
 1. Open the queue. Choose a prepared revision and check whether the
    selection covers the entire branch or just a prefix. Preparation
-   and check reporting still use the commands above.
+   and check reporting still use the commands above. **Repository details**
+   explains the active rules. In split mode a clean replay can reuse
+   the submission check. The result check still verifies the exact
+   commits proposed for main. The suite ID identifies which tools,
+   inputs and rules produced the checks.
 2. Review the change summary. Counts cover the combined diff against
    main. A commit subject opens its full record. Follow **Files** or
    **Commits** for the combined or individual changes. **Next file**
-   stays within the same diff. Check **Submission and ticket IDs** for
-   the main and result IDs. Open **Checks** and inspect the retained reports
-   against the evidence digests. Follow **View ready report and log**
+   stays within the same diff. **Decision** jumps back from the last
+   file. Open **Review details** for the main and result IDs. Under
+   **Checks**, compare retained reports to the evidence digests in
+   **Check details**. Follow **View ready report and log**
    to see the tested inputs, elapsed time and output. For a reused
    pass, compare the original ticket with the new result and inspect
    the new record check. Use the CLI or worker checkout for

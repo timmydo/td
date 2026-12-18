@@ -140,6 +140,77 @@ fn displaced_approval_is_unlinked() {
 
 #[test]
 #[ignore = "requires host Git"]
+fn identifiers_stay_out_of_the_review_path() {
+    // Ignore attributes (including links and the exact POST binding) and closed panels.
+    fn visible(html: &str) -> String {
+        let mut body = html.split_once("<main>").unwrap().1;
+        let mut shown = String::new();
+        let mut depth = 0_u32;
+        let mut summary = false;
+        while let Some((text, tail)) = body.split_once('<') {
+            if depth == 0 || (depth == 1 && summary) {
+                shown.push_str(text);
+            }
+            let (tag, rest) = tail.split_once('>').unwrap();
+            if tag == "details" || tag.starts_with("details ") {
+                depth += 1;
+            } else if tag == "/details" {
+                depth -= 1;
+            } else if tag == "summary" {
+                summary = true;
+            } else if tag == "/summary" {
+                summary = false;
+            }
+            body = rest;
+        }
+        assert_eq!(depth, 0);
+        shown
+    }
+    let (f, base) = start("sha1", "split");
+    fs::write(f.scratch.join("guide"), "draft\n").unwrap();
+    f.git(&["add", "guide"]);
+    let tip = f.submit("Make navigation faster");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    p.pass(&f, &pin, 0);
+    p.records().pass(&f, &pin, 0);
+    let queue = get(&mut request(&f, ""), 200);
+    let detail = get(&mut request(&f, &format!("ticket={}", p.ticket)), 200);
+    for html in [&queue, &detail] {
+        let shown = visible(html);
+        for id in [&base, &tip, &p.ticket, &p.context, SUITE, EVIDENCE] {
+            assert!(!shown.contains(id));
+        }
+        assert!(html.contains(SUITE) && html.contains(&base));
+        assert!(!html.contains("Policy 1 &middot; split"));
+        assert!(html.contains("exact result"));
+        assert!(!shown.contains("refs/heads/"));
+    }
+    let view = visible(&detail);
+    assert!(view.contains("Make navigation faster") && view.contains("Approve and land on main"));
+    assert!(view.contains("guide") && view.contains("Added"));
+    let tree = f.git(&["rev-parse", "HEAD^{tree}"]);
+    assert!(view.contains("Review details") && view.contains("Check details"));
+    assert!(!view.contains("100644") && !view.contains(&tree));
+    assert!(detail.contains("<pre class=\"commit\"><span>Make navigation faster"));
+    let change = get(
+        &mut request(&f, &format!("ticket={}&step=1&file=1", p.ticket)),
+        200,
+    );
+    let blob = f.git(&["rev-parse", "HEAD:guide"]);
+    assert!(change.contains(&blob) && change.contains("File details"));
+    let file = visible(&change);
+    assert!(file.contains("+draft") && file.contains("File details"));
+    assert!(change.contains(&format!(
+        r#"<a href="?ticket={}#decision">Decision</a>"#,
+        p.ticket
+    )));
+    assert!(!file.contains(&blob) && !file.contains(&tip) && !file.contains("100644"));
+    assert!(detail.contains(EVIDENCE) && detail.contains(&tip) && detail.contains(&p.context));
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn review_queue_and_ticket() {
     for format in ["sha1", "sha256"] {
         let (f, base) = start(format, "split");
@@ -169,7 +240,7 @@ fn review_queue_and_ticket() {
         let detail = get(&mut request(&f, &key), 200);
         assert!(detail.contains(EVIDENCE) && detail.contains("Awaiting result check"));
         let queue = get(&mut request(&f, ""), 200);
-        assert!(queue.contains("Full Passed #1") && queue.contains("Result Unchecked"));
+        assert!(queue.contains("Submission passed") && queue.contains("Result pending"));
         assert!(!detail.contains("?report="));
         p.records().pass(&f, &pin, 0);
         assert!(get(&mut request(&f, ""), 200).contains("Ready to approve"));
@@ -323,7 +394,26 @@ fn empty_steps_and_non_regular_files() {
     assert!(module.contains(&format!("?{key}#change2-2")));
     assert!(!module.contains("Next file"));
     assert!(module.contains("160000") && module.contains("Submodule"));
-    assert!(!module.contains("No content change"));
+    assert!(!module.contains("No content change") && !module.contains("File details"));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn executable_transitions_remain_visible_on_mode_only_changes() {
+    let (f, base) = start("sha1", "topic");
+    fs::write(f.scratch.join("tool"), "script\n").unwrap();
+    f.git(&["add", "--chmod=-x", "tool"]);
+    f.git(&["commit", "-m", "add tool"]);
+    f.git(&["update-index", "--chmod=+x", "tool"]);
+    let tip = f.submit("make executable");
+    let p = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
+    let key = format!("ticket={}", p.ticket);
+    let page = get(&mut request(&f, &key), 200);
+    assert!(page.contains("1 newly executable") && page.contains("Added · executable"));
+    let change = "Modified · regular file → executable";
+    assert!(page.contains(change));
+    let file = get(&mut request(&f, &format!("{key}&step=2&file=1")), 200);
+    assert!(file.contains(change) && file.contains("No content change."));
 }
 
 #[test]

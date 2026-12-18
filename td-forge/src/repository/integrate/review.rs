@@ -283,25 +283,39 @@ fn status_of(item: &queue::Item) -> (&'static str, &'static str) {
     (group, state)
 }
 
-fn steps(page: &mut Page<'_, impl Reservations>, checks: &Checks) -> Render {
+fn steps(page: &mut Page<'_, impl Reservations>, scope: Scope, checks: &Checks) -> Render {
     for (stage, check) in [
-        ("Full", Some(&checks.full)),
-        ("Result", checks.record.as_ref()),
+        (
+            if matches!(scope, Scope::Candidate) {
+                "Result"
+            } else {
+                "Submission"
+            },
+            Some(&checks.full),
+        ),
+        (" &middot; Result", checks.record.as_ref()),
     ] {
         if let Some(check) = check {
             let state = match check.state {
-                "pass" => "Passed",
-                "fail" => "Failed",
-                "running" => "Running",
-                _ => "Unchecked",
+                "pass" => "passed",
+                "fail" => "failed",
+                "running" => "running",
+                _ => "pending",
             };
-            page.markup(format_args!(" &middot; {stage} {state}"))?;
-            if check.attempt != 0 {
+            page.markup(format_args!("{stage} {state}"))?;
+            if check.attempt > 1 {
                 page.markup(format_args!(" #{}", check.attempt))?;
             }
         }
     }
     Ok(())
+}
+
+fn branch(page: &mut Page<'_, impl Reservations>, name: &str) -> Render {
+    let short = name.strip_prefix("refs/heads/").unwrap_or(name);
+    page.text("<bdi>")?;
+    page.review_text(short.as_bytes(), false)?;
+    page.text("</bdi>")
 }
 
 fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Failure> {
@@ -310,15 +324,9 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Fail
             Failure::Refs(refs::Error::Stale) => Failure::Io(invalid()),
             other => other,
         })?;
-    page.text("<div class=\"row\"><h1>Review queue</h1><a href=\"?\">Refresh</a></div><p><a href=\"?mirrors=\">Publication status</a> &middot; <a href=\"?builders\">Builders</a></p>")?;
-    page.markup(format_args!(
-        "<p>Main &middot; <code>{}</code></p>",
-        queue.main
-    ))?;
-    policy_info(page, &queue.policy)?;
+    page.text(r#"<div class="row"><h1>Review queue</h1><nav class="tools"><a href="?builders">Builders</a><a href="?mirrors=">Publication status</a><a href="?">Refresh</a></nav></div>"#)?;
     if queue.items.is_empty() {
         page.text("<p>No submissions.</p>")?;
-        return Ok(());
     }
     page.text(r#"<nav class="groups" aria-label="Submissions by status">"#)?;
     for &(group, heading) in GROUPS {
@@ -346,7 +354,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Fail
                 shown = true;
             }
             let prepared = item.prepared.as_ref();
-            page.text("<article><div>")?;
+            page.text(r#"<article class="topic"><div>"#)?;
             let link = prepared.filter(|_| {
                 item.blocked.is_none()
                     && !matches!(state, "stale" | "landed")
@@ -358,7 +366,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Fail
                     Id::Sha256(p.ticket)
                 ))?;
             }
-            page.review_text(item.name.as_bytes(), false)?;
+            branch(page, &item.name)?;
             if link.is_some() {
                 page.text("</a>")?;
             }
@@ -368,31 +376,41 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Fail
                 ""
             };
             page.markup(format_args!(
-                "<br><small>Revision {}{partial}",
+                r#"<details><summary>Revision {}{partial}</summary><code>"#,
                 item.revision
             ))?;
+            page.review_text(item.name.as_bytes(), false)?;
+            page.markup(format_args!("<br>{}</code></details><small>", item.tip))?;
             if let Some(p) = link {
-                steps(page, &p.checks)?;
+                steps(page, queue.policy.scope, &p.checks)?;
             } else if let Some(p) = prepared {
                 page.markup(format_args!(
-                    r#" &middot; <a href="?history={}">Decision history</a>"#,
+                    r#"<a href="?history={}">Decision history</a>"#,
                     Id::Sha256(p.ticket)
                 ))?;
             }
-            page.markup(format_args!("</small><br><code>{}</code></div>", item.tip))?;
+            page.text("</small></div>")?;
             badge(page, state)?;
             page.text("</article>")?;
         }
     }
-    Ok(())
+    page.markup(format_args!(
+        r#"<details class="meta"><summary>Repository details</summary><p>Main <code>{}</code></p>"#,
+        queue.main
+    ))?;
+    policy_info(page, &queue.policy)?;
+    Ok(page.text("</details>")?)
 }
 
 fn policy_info(page: &mut Page<'_, impl Reservations>, policy: &Policy) -> Render {
+    let scope = match policy.scope {
+        Scope::Topic => "The submission must pass its checks. A clean replay can reuse a passing check.",
+        Scope::Candidate => "Checks run on the exact result proposed for main.",
+        Scope::Split => "The submission must pass its checks. A clean replay can reuse that pass, but the exact result proposed for main is always checked separately.",
+    };
     page.markup(format_args!(
-        "<details><summary>Policy {} &middot; {}</summary>Suite <code>{}</code></details>",
-        policy.version,
-        policy.scope.name(),
-        Id::Sha256(policy.suite)
+        "<p>{scope}</p><dl><dt>Rule version</dt><dd>{}</dd><dt>Check mode</dt><dd>{}</dd><dt>Check suite ID</dt><dd><code>{}</code></dd></dl><small>The suite ID identifies the tools, inputs and rules used for these checks.</small>",
+        policy.version, policy.scope.name(), Id::Sha256(policy.suite)
     ))
 }
 
@@ -409,21 +427,20 @@ fn check_info(
     } else {
         label(check.state)
     };
-    page.markup(format_args!("<article><div><strong>{heading}</strong><br><small>{state} &middot; Attempt {}</small></div></article>",check.attempt))?;
-    page.markup(format_args!(
-        "<details><summary>Check key</summary><code>{}</code></details>",
-        Id::Sha256(*key)
-    ))?;
+    page.markup(format_args!(r#"<article class="check"><div class="row"><strong>{heading}</strong><span>{state}</span></div>"#))?;
     if check.attempt > 0 {
-        origin::show(page, token, source, check.state == "pass")?;
+        origin::summary(page, token, source.as_ref(), check.state == "pass")?;
     }
+    page.markup(format_args!("<details><summary>Check details</summary><dl><dt>Attempt</dt><dd>{}</dd><dt>Check key</dt><dd><code>{}</code></dd>",check.attempt, Id::Sha256(*key)))?;
     if let Some(evidence) = check.evidence {
         page.markup(format_args!(
-            "<p>Evidence <code>{}</code></p>",
+            "<dt>Evidence</dt><dd><code>{}</code></dd>",
             Id::Sha256(evidence)
         ))?;
     }
-    Ok(())
+    page.text("</dl>")?;
+    origin::inputs(page, source.as_ref())?;
+    page.text("</details></article>")
 }
 
 fn handoff(
@@ -558,28 +575,19 @@ fn detail(
                 Ok((revision, context, checks, state, policy, full, record))
             },
         )?;
-    page.text("<h1>")?;
-    page.review_text(ticket.topic.as_bytes(), false)?;
+    page.text(r#"<div class="row"><h1>"#)?;
+    branch(page, &ticket.topic)?;
     page.text("</h1>")?;
     badge(page, state)?;
+    page.text("</div>")?;
     let selection = if Some(ticket.through) == Id::from_hex(ticket.format, &ticket.tip) {
         "Full submission"
     } else {
         "Prefix only"
     };
     page.markup(format_args!(
-        "<p>Revision {revision} &middot; {selection}</p>
-        <details><summary>Submission and ticket IDs</summary>
-        <dl><dt>Submitted tip</dt><dd><code>{}</code></dd><dt>Through</dt><dd><code>{}</code></dd>
-        <dt>Main</dt><dd><code>{}</code></dd><dt>Result</dt><dd><code>{}</code></dd>
-        <dt>Ticket</dt><dd><code>{}</code></dd></dl></details>",
-        ticket.tip,
-        ticket.through,
-        ticket.against,
-        ticket.result,
-        Id::Sha256(*token)
+        r#"<div class="tools"><span>Revision {revision} &middot; {selection}</span><a href="?history={}">Decision history</a></div>"#,Id::Sha256(*token)
     ))?;
-    history::link(page, Id::Sha256(*token))?;
     if drafts.is_some() {
         page.text(r##"<p><a href="#handoff">Resume task</a></p>"##)?;
     }
@@ -589,7 +597,6 @@ fn detail(
     }
     diff::render(page, &ticket, selected, Id::Sha256(*token), None, None)?;
     page.text("<h2 id=\"checks\">Checks</h2>")?;
-    policy_info(page, &policy)?;
     check_info(
         page,
         if matches!(policy.scope, Scope::Candidate) {
@@ -610,10 +617,21 @@ fn detail(
     }
     page.add(&notes.body)?;
     page.markup(format_args!(
-        "<p id=\"decision\">{selection} &middot; Result <code>{}</code></p>",
-        ticket.result
+        r#"<section id="decision"><h2>Your decision</h2><p>{selection} &middot; "#
     ))?;
+    branch(page, &ticket.topic)?;
+    page.text(" → main</p>")?;
     actions::buttons(page, token, ticket.result, state, &checks, drafts)?;
+    page.text(r#"</section><details class="meta"><summary>Review details</summary><dl><dt>Branch</dt><dd><code>"#)?;
+    page.review_text(ticket.topic.as_bytes(), false)?;
+    page.markup(format_args!(
+        "</code></dd><dt>Submitted tip</dt><dd><code>{}</code></dd><dt>Through</dt><dd><code>{}</code></dd>
+        <dt>Main</dt><dd><code>{}</code></dd><dt>Result</dt><dd><code>{}</code></dd>
+        <dt>Ticket</dt><dd><code>{}</code></dd></dl>",
+        ticket.tip, ticket.through, ticket.against, ticket.result, Id::Sha256(*token)
+    ))?;
+    policy_info(page, &policy)?;
+    page.text("</details>")?;
     Ok(())
 }
 
