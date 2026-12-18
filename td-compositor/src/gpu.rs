@@ -35,6 +35,8 @@ pub(crate) struct Stats {
     pub submit_us: u64,
     pub wait_us: u64,
     pub helper_gpu: u64,
+    pub direct: u64,
+    pub direct_bytes: u64,
     pub helper_jobs: u64,
     pub helper_us: u64,
     pub lock_us: u64,
@@ -69,6 +71,8 @@ impl Stats {
             ("landed", self.landed),
             ("read_bytes", self.read_bytes),
             ("read_us", self.read_us),
+            ("direct", self.direct),
+            ("direct_bytes", self.direct_bytes),
         ]
         .into_iter()
     }
@@ -579,7 +583,10 @@ struct Packed {
 /// Describes only the immediately preceding contents of this private
 /// staging object. No client memory or buffer lifetime is retained.
 #[derive(Default)]
-pub(crate) struct Resident([Option<Packed>; STEPS]);
+pub(crate) struct Resident {
+    packed: [Option<Packed>; STEPS],
+    pub sources: [bool; 4],
+}
 
 /// Pack stable client crops and public text strips after the code and IB.
 pub(crate) struct Batch<'a> {
@@ -756,8 +763,23 @@ impl<'a> Batch<'a> {
             .checked_mul(surface.width())?
             .checked_add(sx)?
             .checked_mul(4)?;
-        let pixels = surface.linear_bytes()?.get(first..)?;
         let src_stride = surface.width().checked_mul(4)?;
+        if let Some(image) = surface.gpu_snapshot() {
+            let (slot, base) = image.location()?;
+            let dst = self.destination(layer.destination, layer.size)?;
+            let src = td_gpu::Target {
+                base: base.checked_add(first as u64)?,
+                bytes: image.pixels().len().checked_sub(first)? as u64,
+                pitch: u32::try_from(src_stride).ok()?,
+                ..dst
+            };
+            self.transfer(src, dst, surface.opacity())?;
+            *self.saved.sources.get_mut(slot)? = true;
+            stats.dmabuf_layers = stats.dmabuf_layers.saturating_add(1);
+            stats.direct_bytes = stats.direct_bytes.saturating_add((w * h * 4) as u64);
+            return Some(());
+        }
+        let pixels = surface.linear_bytes()?.get(first..)?;
         // Packing advances monotonically. An exact start match proves
         // that no earlier write in this batch touched these bytes.
         let key = surface.snapshot_version().map(|version| Packed {
@@ -767,7 +789,7 @@ impl<'a> Batch<'a> {
             size: layer.size,
         });
         let changes = key.and_then(|current| {
-            let old = self.previous?.0.get(self.count)?.as_ref()?;
+            let old = self.previous?.packed.get(self.count)?.as_ref()?;
             if old.start != current.start
                 || old.source != current.source
                 || old.size != current.size
@@ -776,7 +798,7 @@ impl<'a> Batch<'a> {
             }
             surface.changes_since(old.version)
         });
-        *self.saved.0.get_mut(self.count)? = key;
+        *self.saved.packed.get_mut(self.count)? = key;
         let staged = self.blit(layer.destination, layer.size, surface.opacity())?;
         let row = w.checked_mul(4)?;
         let (cols, rows) = if let Some(rect) = changes {
@@ -865,8 +887,7 @@ impl<'a> Batch<'a> {
         dimensions: (usize, usize),
         opacity: crate::buffer::Opacity,
     ) -> Option<&mut [u8]> {
-        use crate::buffer::Opacity;
-        use td_gpu::{scene::Step, Blit, Chip, Target};
+        use td_gpu::Target;
         let dst = self.destination(position, dimensions)?;
         let row = u32::from(dst.width) * 4;
         let size = (row as usize).checked_mul(usize::from(dst.height))?;
@@ -881,6 +902,20 @@ impl<'a> Batch<'a> {
             width: dst.width,
             height: dst.height,
         };
+        self.transfer(src, dst, opacity)?;
+        let start = self.used;
+        self.used = end;
+        self.arena.get_mut(start..end)
+    }
+
+    fn transfer(
+        &mut self,
+        src: td_gpu::Target,
+        dst: td_gpu::Target,
+        opacity: crate::buffer::Opacity,
+    ) -> Option<()> {
+        use crate::buffer::Opacity;
+        use td_gpu::{scene::Step, Blit, Chip};
         let (mode, slot) = match opacity {
             Opacity::Opaque => (Blit::Copy, 256),
             Opacity::Alpha => (Blit::Over, 512),
@@ -893,10 +928,8 @@ impl<'a> Batch<'a> {
             Blit::Copy => Step::Copy(job),
             Blit::Over => Step::Over(job),
         };
-        let start = self.used;
-        self.used = end;
         self.count += 1;
-        self.arena.get_mut(start..end)
+        Some(())
     }
 
     fn program(&mut self, start: usize, program: &[u32]) -> Option<()> {
@@ -1029,6 +1062,69 @@ mod tests {
         let other = Surface::from_shm_pixels(4, 2, vec![44; 32], SHM_XRGB8888).unwrap();
         check(&other, 1, 4, false);
         check(&surface, 1, 4, false);
+    }
+
+    #[test]
+    fn private_snapshots_repair_moving_damage_and_compose_without_staging() {
+        let buffer = Arc::new(DmabufBuffer::for_test(4, 5, 4096));
+        let mut surface = Surface::dmabuf(buffer, None);
+        let mut front = crate::drm::testing::snapshot(0);
+        front.pixels_mut().fill(7);
+        assert!(surface
+            .install_snapshot(front, &DamageRegion::whole(4, 5))
+            .unwrap()
+            .0
+            .is_none());
+        let mut spare = crate::drm::testing::snapshot(1);
+        let mut expected = [7; 80];
+        for (left, value, repair) in [(1, 20, 56), (1, 30, 0), (2, 40, 12)] {
+            let mut damage = DamageRegion::default();
+            damage.add(crate::buffer::DamageRect::from_request(left, 1, 2, 3));
+            for row in 1..4 {
+                let offset = row * 16 + left as usize * 4;
+                expected[offset..offset + 8].fill(value);
+                spare.pixels_mut()[offset..offset + 8].fill(value);
+            }
+            let (old, copied) = surface.install_snapshot(spare, &damage).unwrap();
+            assert_eq!(copied, repair);
+            assert_eq!(surface.linear_bytes().unwrap(), expected);
+            spare = old.unwrap();
+        }
+        let mut arena = [0; 8192];
+        let mut batch = Batch::new(
+            &mut arena,
+            Target {
+                base: COMPUTE_CODE + (64 << 20),
+                ..PRIVATE
+            },
+        );
+        let mut stats = Stats::default();
+        batch
+            .stage(
+                crate::scene::ClientRect {
+                    surface: &surface,
+                    source: (1, 1),
+                    destination: (0, 0),
+                    size: (3, 3),
+                },
+                &mut stats,
+            )
+            .unwrap();
+        assert_eq!(stats.upload_bytes, 0);
+        assert_eq!(stats.direct_bytes, 36);
+        assert_eq!(batch.saved.sources, [false, true, false, false]);
+        batch.encode().unwrap();
+        let (pixels, _) = surface.snapshot_target(4, 5).unwrap();
+        assert_eq!(pixels.as_deref().unwrap(), expected);
+        assert!(surface.gpu_snapshot().is_none());
+        surface
+            .install_snapshot(spare, &DamageRegion::whole(4, 5))
+            .unwrap();
+        assert!(surface.replace_gpu_snapshot(vec![22; 79]).is_err());
+        assert!(surface.gpu_snapshot().is_some());
+        surface.replace_gpu_snapshot(vec![22; 80]).unwrap();
+        assert_eq!(surface.linear_bytes().unwrap(), &[22; 80]);
+        assert!(surface.gpu_snapshot().is_none());
     }
 
     #[test]

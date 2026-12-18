@@ -3107,12 +3107,10 @@ replaces — is given back at once there, even while a lease holds it for
 another surface. The protocol leaves release undefined for a buffer
 attached to several surfaces; td answers each attachment on its own.
 
-**A dmabuf is composited on the CPU.** This is
-`applications/hardware-rendering.md`'s "CPU composition of GPU buffers":
-td never maps a client's dmabuf; the copy helper, `td-dmabuf-copy`
-(`td-dmabuf-copy/DESIGN.md`), copies it into a memfd td owns, and td reads
-that by position into the surface's snapshot, which the renderer draws as
-it draws a copy's bytes (`copier.rs`).
+**Private dmabuf snapshots.** The compositor never maps a client's
+dmabuf. The copy helper (`td-dmabuf-copy/DESIGN.md`) writes into a
+private spare GPU image or a memfd the compositor owns. Both renderers
+consume only a completed private snapshot (`copier.rs`).
 
 - **Queueing.** Where a dmabuf enters the scene — a tile, popup or
   subsurface step (`Runtime::dmabuf_contents`), a role-less commit landing
@@ -3147,9 +3145,11 @@ it draws a copy's bytes (`copier.rs`).
 - **The worker.** One thread per client with dmabuf surfaces, started
   when its first copy is queued (`Runtime::set_copy_workers` holds the
   starter), takes a job under the runtime lock, copies with no lock held,
-  and delivers under the lock (`Runtime::finish_copy`): the copied rows
-  are read from the memfd into the snapshot — a snapshot allocated for a
-  whole copy if the surface has none — that damage is repainted, and the
+  and delivers under the lock (`Runtime::finish_copy`). It installs the
+  completed spare or reads the copied rows by position from the memfd
+  into a CPU snapshot. A partial fallback preserves the previous pixels.
+  A whole fallback replaces them without reading the previous image.
+  The damage is repainted and the
   application readiness scan is asked of the new pixels, as a copy's
   commit asks it. It serves the client's surfaces in turn, the next after
   the last one served; a surface it cannot serve (its memfd refused, its
@@ -3165,7 +3165,8 @@ it draws a copy's bytes (`copier.rs`).
   environment, standard input one end of a socket pair, standard output
   `/dev/null` and standard error the compositor's. A request goes in two
   sends, each carrying one descriptor — the dmabuf's plane, then the
-  memfd — and `COPY_BOUND` (1 s) is one deadline for the whole request:
+  destination (memfd or exported spare) — and `COPY_BOUND` (1 s) is
+  one deadline for the whole request:
   each send and the read of the one-byte reply wait at most what is left
   of it, and an interrupted read does not start it again. An answer past
   it, the helper ending, or a refusal kills and reaps the helper, which
@@ -3186,7 +3187,8 @@ it draws a copy's bytes (`copier.rs`).
   two such helpers across clients, each with one private output up to
   32 MiB. Other workers can try again on later qualifying requests. Small
   jobs and multiple rectangles use the CPU even in an accelerated helper.
-  Each request explicitly selects its path. A failed accelerated helper
+  Prefer a private GPU destination when available. Each request explicitly
+  selects its path. A failed accelerated helper
   is reaped and disabled for that client. Only if no complete GPU request
   was sent or the reply proves no outstanding read may a qualifying job
   retry once on a CPU helper within the original deadline, keeping its
@@ -3196,6 +3198,21 @@ it draws a copy's bytes (`copier.rs`).
   a lost reply), keep the lease until client teardown and disconnect
   without releasing the plane, even if the surface is already gone.
   Neither the display file nor any KMS buffer goes to a helper.
+- **Direct snapshots.** Reserve at most four private GTT images of at
+  most 16 MiB each. Each occupies one read-only GPU address on the
+  display file. Only request a spare after a successful packed GPU job
+  and a fresh readiness check. Export just a spare to the helper. The previous image
+  stays readable until a confirmed write lands on the same stream.
+  Never recycle an address or send another spare while a display job
+  is late or the backend is disabled. Retain registrations through
+  retirement. Drop a failed spare and use the memfd for any CPU retry.
+  An unavailable slot or larger image can still use a packed GPU copy.
+  On success, repair only pixels outside the new crop where the spare
+  differs from the front. Use the previous damage bounds if the spare
+  holds that version, otherwise assume the whole image. Repeated damage
+  needs no repair. Swap the completed image into the surface, keeping
+  its predecessor as the next spare. The CPU painter can read a completed
+  image directly. A return to memfd copies materializes the CPU snapshot.
 - **Failures are the client's or td's.** A helper that did not answer in
   time, ended, stopped reading or refused (`CopyFailure::is_clients`) is
   the client's buffer at fault: the surface keeps its last snapshot, its
@@ -3233,10 +3250,9 @@ it draws a copy's bytes (`copier.rs`).
   finishes, so a replaced dmabuf is given back only once the copy reading
   it is done; the leases are looked at after every copy that finishes.
 - **Cost.** The snapshot and the memfd are td's memory, charged as above.
-- **Measurement.** A landing reads its rectangles back and, for a first
-  or whole copy, the whole image under the runtime lock, as a refill of a
-  copy does; what that costs per frame at native resolution belongs to
-  `applications/hardware-rendering.md`'s "Measurement".
+- **Measurement.** Memfd landings read their rectangles under the runtime
+  lock. Direct landings count only the bytes restored outside the crop
+  as readback. See `applications/hardware-rendering.md`'s "Measurement".
 
 **Holdings are counted, not capped.** `fits` discards `shm_held` and
 `dmabuf_held`, deliberately. Every copy is released at commit, so a client's
@@ -6932,7 +6948,7 @@ client's commits held on a fence and run of expired fences, whether its
 own surface shows a client dmabuf, that dmabuf's landed copy's middle
 pixel as `rrggbb` (`none` before a copy lands), and its app id, last and
 cleaned as `layout` cleans it. It is the state the dmabuf boot check reads
-("A dmabuf is composited on the CPU"), so the check asks the compositor
+("Private dmabuf snapshots"), so the check asks the compositor
 what it holds rather than looking at the screen. A sampled pixel is a
 window's content, which the control channel has no business telling, so
 only the dmabuf test boot answers `dmabuf` — the compositor in its test
@@ -7063,8 +7079,10 @@ Only a scene that allows clipped painting can split its paint.
 Use the CPU painter's placement, coverage, clip expansion and layer
 order. Clear the repair on the GPU unless an opaque client covers it.
 Copy CPU-rasterized title bands from private staging, then fill border
-strips on the GPU, unfocused before focused. Stage each visible crop
-from the compositor's packed, stable client snapshot. The budget is two
+strips on the GPU, unfocused before focused. Read a visible crop directly
+from a completed private GPU snapshot at its original frame pitch, adding
+its handle to the batch. Stage other crops from stable CPU snapshots.
+The staging budget is two
 page-rounded frames and 24 dispatches. If decorations prevent the batch
 from fitting, discard the unsubmitted plan and retry once with CPU
 background and decoration painting on the idle slot.
@@ -7153,15 +7171,17 @@ no client identifiers, addresses or pixels.
   place for each kind of snapshot. `upload_us`
   includes the search and packing. All include work discarded before
   submission. `dmabuf_layers`
-  counts staged dmabuf crops. `submit_us` measures submission calls,
+  counts staged and direct dmabuf crops. `direct_bytes` counts the latter
+  in bytes. `submit_us` measures submission calls,
   `wait_us` the initial wait through the last fence check before
   queuing or falling back.
 - `helper_jobs` counts dmabuf copy attempts, including failures.
   `helper_gpu` counts successful GPU replies. A retry is part of one job.
   `helper_us` measures the helper call and `lock_us` the following
   wait to regain the runtime. `landed`, `read_bytes` and `read_us`
-  count successful snapshot updates, their packed bytes and the time
-  to prepare and read them.
+  count successful snapshot updates, bytes read from memfds or repaired
+  between GPU snapshots, and landing time. `direct` counts snapshots
+  landed in GPU storage.
 
 Times are cumulative wall microseconds, truncated per measurement.
 Workers can overlap. These are neither CPU times nor a video frame

@@ -8,6 +8,7 @@
 /// Leads each CPU request, so a stray byte stream is refused at once.
 pub const MAGIC: u32 = 0x7464_6331;
 const GPU_MAGIC: u32 = 0x7464_6332;
+const DIRECT_MAGIC: u32 = 0x7464_6333;
 /// Rectangles one request copies: the compositor's damage roster.
 pub const MAX_RECTS: usize = 16;
 /// The record's size: six words, then the rectangles.
@@ -51,10 +52,12 @@ pub struct CopyRect {
 /// One copy: the dmabuf's linear layout (`offset` to its first row,
 /// `stride` between rows) and the rectangles of it to copy into the
 /// full-sized destination. CPU replies use frame coordinates. GPU replies
-/// put one packed crop at offset zero.
+/// put one packed crop at offset zero or write it at frame coordinates
+/// in a private GPU allocation when direct is set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Request {
     pub gpu: bool,
+    pub direct: bool,
     pub width: u32,
     pub height: u32,
     pub offset: u32,
@@ -72,6 +75,20 @@ pub struct GpuCrop {
 }
 
 impl Request {
+    /// Page-rounded size and byte origin for the private GPU export.
+    pub fn placement(&self) -> Option<(u64, u32)> {
+        let [rect] = self.rects() else { return None };
+        let size = u64::try_from(self.destination_bytes()?)
+            .ok()?
+            .checked_next_multiple_of(4096)?;
+        let offset = rect
+            .y0
+            .checked_mul(self.width)?
+            .checked_add(rect.x0)?
+            .checked_mul(4)?;
+        Some((size, offset))
+    }
+
     pub fn gpu_crop(&self, plane_bytes: u64) -> Option<GpuCrop> {
         let [rect] = self.rects() else { return None };
         if self.width > 8192
@@ -107,7 +124,13 @@ impl Request {
     pub fn encode(&self) -> [u8; REQUEST_BYTES] {
         let mut out = [0u8; REQUEST_BYTES];
         let words = [
-            if self.gpu { GPU_MAGIC } else { MAGIC },
+            if !self.gpu {
+                MAGIC
+            } else if self.direct {
+                DIRECT_MAGIC
+            } else {
+                GPU_MAGIC
+            },
             self.width,
             self.height,
             self.offset,
@@ -134,9 +157,10 @@ impl Request {
             .0
             .iter()
             .map(|word| u32::from_le_bytes(*word));
-        let gpu = match words.next()? {
-            MAGIC => false,
-            GPU_MAGIC => true,
+        let (gpu, direct) = match words.next()? {
+            MAGIC => (false, false),
+            GPU_MAGIC => (true, false),
+            DIRECT_MAGIC => (true, true),
             _ => return None,
         };
         let (width, height, offset, stride, count) = (
@@ -160,6 +184,7 @@ impl Request {
         }
         Some(Request {
             gpu,
+            direct,
             width,
             height,
             offset,
@@ -241,6 +266,7 @@ mod tests {
         }
         Request {
             gpu: false,
+            direct: false,
             width: 4,
             height: 3,
             offset: 8,
@@ -273,6 +299,19 @@ mod tests {
             ..request(&[rect])
         };
         let bytes = 4096 + 7680 * 1152;
+        let direct = Request {
+            gpu: true,
+            direct: true,
+            ..frame
+        };
+        assert_eq!(Request::decode(&direct.encode()), Some(direct));
+        assert_eq!(
+            direct.placement(),
+            Some((
+                (1916u64 * 1152 * 4).next_multiple_of(4096),
+                (153 * 1916 + 17) * 4
+            ))
+        );
         assert_eq!(
             frame.gpu_crop(bytes),
             Some(GpuCrop {

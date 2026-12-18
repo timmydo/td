@@ -1908,11 +1908,18 @@ fn syscall6(
     }"#;
         let send_impl = r#"#[allow(unsafe_code)]
 unsafe impl Send for MappedRegion {}"#;
-        assert_eq!(occurrences(SYS, "#[allow(unsafe_code)]"), 6);
+        assert_eq!(occurrences(SYS, "#[allow(unsafe_code)]"), 7);
         assert_eq!(occurrences(SYS, "unsafe {"), 5);
-        assert_eq!(occurrences(SYS, "unsafe impl"), 1);
+        assert_eq!(occurrences(SYS, "unsafe impl"), 2);
         assert_eq!(occurrences(SYS, send_impl), 1);
-        assert!(!SYS.contains("impl Sync"));
+        assert_eq!(
+            occurrences(
+                SYS,
+                "#[allow(unsafe_code)]\nunsafe impl Sync for SnapshotMapping {}"
+            ),
+            1
+        );
+        assert!(!SYS.contains("impl Sync for MappedRegion"));
         assert_eq!(occurrences(SYS, "core::arch::asm!"), 2);
         assert_eq!(occurrences(SYS, syscall_body), 1);
         assert_eq!(occurrences(SYS, syscall6_body), 1);
@@ -2000,7 +2007,8 @@ unsafe impl Send for MappedRegion {}"#;
         // destination and the dmabuf format table, both made by `memfd`)
         // are the other descriptors `ReceivedFd` adopts, through the same
         // `into_file`.
-        assert_eq!(production(SYS).matches("ReceivedFd::adopt(").count(), 3);
+        assert_eq!(production(SYS).matches("ReceivedFd::adopt(").count(), 4);
+        assert!(SYS.contains("ReceivedFd::adopt(i32::try_from(raw).ok()?)\n            .ok()?\n            .into_file()"));
         assert_eq!(
             production(SYS)
                 .matches("Ok(ReceivedFd::adopt(export.fd)?.into_file())")
@@ -2177,7 +2185,7 @@ unsafe impl Send for MappedRegion {}"#;
     }
 
     /// `ioctl(2)`'s request number chooses the operation, so the roster is the
-    /// confinement: these thirty-four values and one allow-list.
+    /// confinement: these thirty-five values and one allow-list.
     ///
     /// Four DRM numbers READ a card. `DROP_MASTER` releases authority that
     /// opening a primary node granted without being asked, and `SET_MASTER`
@@ -2197,7 +2205,7 @@ unsafe impl Send for MappedRegion {}"#;
     /// landing that grows the roster hands the role to something it does not
     /// issue.
     #[test]
-    fn the_ioctl_surface_is_thirty_four_pinned_requests() {
+    fn the_ioctl_surface_is_thirty_five_pinned_requests() {
         // The fence export: its value, its one fixed flag, its operand, and
         // the one call, through `ioctl_checked`; and `poll`'s one call over
         // the caller's slice and its length, each descriptor asked POLLIN.
@@ -2244,6 +2252,9 @@ unsafe impl Send for MappedRegion {}"#;
             "const DRM_IOCTL_AMDGPU_CTX: usize = 0xc010_6442;",
             "const DRM_IOCTL_AMDGPU_GEM_CREATE: usize = 0xc020_6440;",
             "const DRM_IOCTL_GEM_CLOSE: usize = 0x4008_6409;",
+            "const DRM_IOCTL_PRIME_HANDLE_TO_FD: usize = 0xc00c_642d;",
+            "let mut prime = [handle, 0x80000 | 2, u32::MAX];",
+            "DRM_IOCTL_PRIME_HANDLE_TO_FD,\n        prime.as_mut_ptr() as usize,",
             "const DRM_IOCTL_AMDGPU_INFO: usize = 0x4020_6445;",
             "const DRM_IOCTL_AMDGPU_GEM_MMAP: usize = 0xc008_6441;",
             "const DRM_IOCTL_AMDGPU_GEM_VA: usize = 0x4040_6448;",
@@ -2327,7 +2338,7 @@ unsafe impl Send for MappedRegion {}"#;
             assert!(!production(SYS).contains(number), "{number}");
         }
         assert_eq!(occurrences(SYS, "const EVIOCGABS"), 2);
-        assert_eq!(occurrences(SYS, "const DRM_IOCTL_"), 30);
+        assert_eq!(occurrences(SYS, "const DRM_IOCTL_"), 31);
         // The legacy modeset, flip and cursor requests and `SETPLANE`, which
         // overlay placement would add, are not DECLARED, and none of their
         // numbers appears at all. The declaration is the thing to forbid
@@ -2396,6 +2407,7 @@ unsafe impl Send for MappedRegion {}"#;
             | DRM_IOCTL_AMDGPU_CTX
             | DRM_IOCTL_AMDGPU_GEM_CREATE
             | DRM_IOCTL_GEM_CLOSE
+            | DRM_IOCTL_PRIME_HANDLE_TO_FD
             | DRM_IOCTL_AMDGPU_INFO
             | DRM_IOCTL_AMDGPU_GEM_MMAP
             | DRM_IOCTL_AMDGPU_GEM_VA
@@ -2432,7 +2444,7 @@ unsafe impl Send for MappedRegion {}"#;
         // This is the assertion that stops a second `syscall5(SYS_IOCTL, ..)`
         // growing beside the roster instead of behind it.
         // GEM creation and close use the same entry without retry.
-        assert_eq!(occurrences(production_sys, "ioctl_checked("), 9);
+        assert_eq!(occurrences(production_sys, "ioctl_checked("), 10);
         assert_eq!(occurrences(production_sys, "compute_ioctl("), 5);
         assert_eq!(occurrences(production_sys, "map_owned("), 3);
         for operand in [
@@ -2445,8 +2457,9 @@ unsafe impl Send for MappedRegion {}"#;
             "COMPUTE_INPUT if bytes <= 32 << 20 => (8192, 2),",
             "COMPUTE_FIRST | COMPUTE_SECOND if bytes <= 16 << 20 => (0, 2 | 4),",
             "DRM_IOCTL_AMDGPU_GEM_VA,\n        [\n            u64::from(handle),\n            1 | (flags << 32),\n            base,\n            offset,\n            bytes,\n            0,\n            0,\n            0,",
-            "let entries = [u64::from(input), u64::from(output)];",
-            "let list = [0, (8u64 << 32) | 2, entries.as_ptr() as u64];",
+            "_ if SNAPSHOTS.contains(&base) && bytes <= 16 << 20 => (0, 2),",
+            "let mut entries = [u64::from(input), u64::from(output), 0, 0, 0, 0];",
+            "let list = [0, (8u64 << 32) | count as u64, entries.as_ptr() as u64];",
             "let ib = [1u64 << 38, COMPUTE_IB, (1u64 << 32) | u64::from(bytes), 0];",
             "let handles = [(6u64 << 32) | 6, list.as_ptr() as u64];",
             "let commands = [(8u64 << 32) | 1, ib.as_ptr() as u64];",
@@ -3196,11 +3209,15 @@ pub struct MappedRegion {
             "sys::drm_amdgpu_ctx(card, sys::AmdgpuCtx::Allocate)",
             "sys::drm_compute_done(card, ctx, job.fence())",
             "sys::drm_amdgpu_ctx(card, sys::AmdgpuCtx::Query2(ctx))",
-            "sys::drm_compute_submit(card, ctx, input.handle, output.registration.handle, bytes)",
+            "sys::drm_compute_submit(\n            card,\n            ctx,\n            input.handle,\n            output.registration.handle,\n            bytes,\n            sources,",
+            "sys::drm_amdgpu_output(card, bytes).ok()?",
+            "sys::drm_map_compute(card, handle, bytes).ok()?",
+            "sys::drm_compute_bind(card, handle, base, bytes).ok()?",
+            "sys::drm_snapshot_export(card, handle)?",
         ] {
             assert!(drm.contains(call), "drm.rs no longer spells `{call}`");
         }
-        // Forty-nine calls including eleven for live compute, reset setup and polling, diagnostic
+        // Fifty-three calls including private snapshots, live compute, reset setup and polling, diagnostic
         // GEM creation and close, and the primary test. Nine are discovery's and
         // the open's: `drop_master` once in `open_card`; `drm_resources`,
         // `drm_connector` and `drm_encoder` read twice for two different
@@ -3218,7 +3235,7 @@ pub struct MappedRegion {
         // the unwind a property of field order rather than of a path some
         // early return can miss. Plane discovery adds seven reads and the
         // property lookup two, and the cursor plane's two extents two.
-        assert_eq!(occurrences(drm, "sys::drm_"), 49);
+        assert_eq!(occurrences(drm, "sys::drm_"), 53);
         // `drm_add_fb` is pinned by COUNT as well as by spelling, because it
         // is the worst of these to get wrong: four bare `u32`s in a row, so
         // swapping width for height, or pitch for handle, type-checks, passes

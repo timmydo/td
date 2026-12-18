@@ -841,6 +841,60 @@ impl Snapshotter {
         Ok(self)
     }
 
+    /// Fill only the damage in an idle, compositor-owned PRIME export.
+    /// Never use the producer's plane as the writable destination.
+    pub fn copy_into(
+        mut self,
+        image: BorrowedFd<'_>,
+        plane: LinearPlane,
+        destination: BorrowedFd<'_>,
+        placement: super::Placement,
+    ) -> std::result::Result<Self, SnapshotError> {
+        let mut failure = SnapshotError::Retry;
+        let submit = || -> Result<()> {
+            let plan = render::ImportPlan::placed(self.chip, plane, placement)?;
+            let target = plan.destination;
+            // The packed fallback may retain a binding at target.base.
+            self.release_output()?;
+            let card = self.queue.card.as_fd();
+            self.code.upload(card, plan.code.iter().copied())?;
+            let source = import_plane(card, image, &plan)?;
+            let [out, _, _] = prime(
+                card,
+                Request::Import,
+                [0, 0, destination.as_raw_fd() as u32],
+            )?;
+            if out == source || out == self.code.handle {
+                return Err(Error::Mapping);
+            }
+            bind_handle(card, out, target.base, 0, target.bytes, 2 | 4)?;
+            self.queue.submit_image(
+                [self.code.handle, source, out],
+                descriptor(render::ImportPlan::IB, SLOT as u32),
+                Duration::from_millis(750),
+                || failure = SnapshotError::Unretired,
+            )?;
+            failure = SnapshotError::Retry;
+            bind_handle(card, out, target.base, 0, target.bytes, 0)?;
+            close_handle(card, out)?;
+            retire_plane(card, source, &plan)?;
+            self.queue.state()
+        };
+        submit().map_err(|_| failure)?;
+        Ok(self)
+    }
+
+    fn release_output(&mut self) -> Result<()> {
+        let card = self.queue.card.as_fd();
+        if let Some(mut old) = self.output.take() {
+            old.unmap()?;
+            old.buffer
+                .bind(card, old.base, 0, old.buffer.bytes as u64, 0)?;
+            close_handle(card, old.buffer.handle)?;
+        }
+        Ok(())
+    }
+
     fn snapshot(
         &mut self,
         image: BorrowedFd<'_>,
@@ -858,18 +912,13 @@ impl Snapshotter {
             u32::from(plane.width) * 4,
         )?;
         let target = plan.destination;
-        let card = self.queue.card.as_fd();
         if !self
             .output
             .as_ref()
             .is_some_and(|out| out.base == target.base && out.buffer.bytes as u64 == target.bytes)
         {
-            if let Some(mut old) = self.output.take() {
-                old.unmap()?;
-                old.buffer
-                    .bind(card, old.base, 0, old.buffer.bytes as u64, 0)?;
-                close_handle(card, old.buffer.handle)?;
-            }
+            self.release_output()?;
+            let card = self.queue.card.as_fd();
             let output = Buffer::create(card, target.bytes as usize)?;
             output.bind(card, target.base, 0, target.bytes, 2 | 4)?;
             self.output = Some(SnapshotOutput {
@@ -879,6 +928,7 @@ impl Snapshotter {
             });
         }
         let output = self.output.as_ref().ok_or(Error::Mapping)?;
+        let card = self.queue.card.as_fd();
         self.code.upload(card, plan.code.iter().copied())?;
         let source = import_plane(card, image, &plan)?;
         self.queue.submit_image(

@@ -75,7 +75,14 @@ Import once per job and retire the read-only binding and handle
 before accepting another. No client object
 reaches the display file. Never export a worker object.
 
-Reuse the output and its read-only CPU mapping while base and allocation
+For direct copies use a separate compositor-owned spare as the destination.
+Bind it read/write on the worker at a guarded address distinct from the
+producer. Check the output pitch, offset and last visible byte, reject
+aliased handles, and unbind and close both imports after completion.
+Drop a cached packed output before using its address for an import.
+The worker never maps the spare on the CPU.
+
+For packed copies reuse the output and its read-only CPU mapping while base and allocation
 size agree. After a completed submission and clean context query, write
 the visible bytes to the supplied memfd at offset zero in one call.
 Allow up to 750 ms for fence polling inside the parent's one-second

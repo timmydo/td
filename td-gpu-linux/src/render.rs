@@ -87,6 +87,37 @@ impl ImportPlan {
         offset: u32,
         destination_pitch: u32,
     ) -> Result<Self> {
+        let bytes_out =
+            (u64::from(destination_pitch) * u64::from(height)).next_multiple_of(Layout::PAGE);
+        Self::placed(
+            chip,
+            super::LinearPlane {
+                width,
+                height,
+                pitch,
+                bytes,
+                offset,
+            },
+            super::Placement {
+                pitch: destination_pitch,
+                offset: 0,
+                bytes: bytes_out,
+            },
+        )
+    }
+
+    pub(super) fn placed(
+        chip: Chip,
+        input: super::LinearPlane,
+        output: super::Placement,
+    ) -> Result<Self> {
+        let super::LinearPlane {
+            width,
+            height,
+            pitch,
+            bytes,
+            offset,
+        } = input;
         if width > 8192
             || height > 8192
             || bytes > Layout::MAX_BYTES
@@ -101,9 +132,12 @@ impl ImportPlan {
             pitch,
             bytes,
         };
-        let pitch = destination_pitch;
-        let bytes = (u64::from(pitch) * u64::from(height)).next_multiple_of(Layout::PAGE);
-        if bytes > Layout::MAX_BYTES {
+        let super::Placement {
+            pitch,
+            bytes,
+            offset: start,
+        } = output;
+        if bytes > Layout::MAX_BYTES || !bytes.is_multiple_of(Layout::PAGE) {
             return Err(Error::Encoding);
         }
         let destination = Target {
@@ -118,8 +152,16 @@ impl ImportPlan {
             bytes: source.bytes.checked_sub(offset).ok_or(Error::Encoding)?,
             ..source
         };
+        let written = Target {
+            base: destination.base + u64::from(start),
+            bytes: destination
+                .bytes
+                .checked_sub(u64::from(start))
+                .ok_or(Error::Encoding)?,
+            ..destination
+        };
         let job = chip
-            .snapshot(Layout::EXECUTABLE, pixels, destination)
+            .snapshot(Layout::EXECUTABLE, pixels, written)
             .map_err(|_| Error::Encoding)?;
         let mut code = [0; 1024];
         let (program, commands) = code

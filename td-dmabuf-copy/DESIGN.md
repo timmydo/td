@@ -51,12 +51,14 @@ another receive can install a different file at its number.
 ## The request
 
 `wire.rs` is the one definition, mounted by path in td-compositor. A
-request is a fixed 280-byte record — `MAGIC` or `GPU_MAGIC` selecting
-the CPU or GPU path, width, height, offset,
+request is a fixed 280-byte record — `MAGIC`, `GPU_MAGIC` or
+`DIRECT_MAGIC` selecting CPU, packed GPU or direct GPU, width, height, offset,
 stride, a count, and sixteen rectangles — sent with exactly two
-descriptors, the dmabuf and the compositor's destination memfd. The
+descriptors, the dmabuf and the compositor's destination. The usual
 destination is packed `width * 4` bytes a row, `width * height * 4` in
-all, and sealed against shrinking and growing by the compositor. The
+all, in a memfd sealed against shrinking and growing by the compositor.
+The direct path instead receives a private PRIME export of exactly the
+same packed size rounded up to whole 4096-byte pages. The
 compositor sends the record in two halves, the dmabuf with the first and
 the destination with the second; the helper fills one record across reads
 and takes descriptors in the order they arrive. The reply is one byte:
@@ -82,8 +84,10 @@ axes up to 8192 pixels and a plane of at most 32 MiB in whole 4096-byte
 pages. The lower limits keep small copies on the CPU based on T14s
 measurements. The worker reads via PRIME on its own render file, starting
 at the rectangle's origin with the original stride. It preserves all
-four bytes per pixel and writes just the packed rectangle starting at
-byte zero of the full-sized memfd. A CPU retry always writes at frame
+four bytes per pixel. For direct copies the GPU writes just the rectangle
+at frame positions into the idle export and retires both imports before
+replying. Otherwise write the packed rectangle starting at byte zero
+of the full-sized memfd. A CPU retry always writes at frame
 positions. A GPU failure ends the helper after a best-effort refusal.
 Seven permits a CPU retry. Eight means the GPU
 may still be reading and the client must disconnect without release.
@@ -92,8 +96,8 @@ What the helper cannot check is the compositor's obligation: that the
 destination is sealed against resizing (its filter admits no `F_GET_SEALS`
 to read them), and that the compositor reads it only by position, since
 measuring with `lseek` moves both descriptors' shared file offsets. The
-compositor meets both (`td-compositor/DESIGN.md`, "A dmabuf is composited
-on the CPU"), and bounds each request, killing and respawning a helper that
+compositor meets both (`td-compositor/DESIGN.md`, "Private dmabuf
+snapshots"), and bounds each request, killing and respawning a helper that
 does not answer.
 
 ## Reading write-combined memory

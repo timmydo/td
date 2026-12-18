@@ -534,6 +534,7 @@ pub struct HeldDmabuf {
     buffer: Arc<DmabufBuffer>,
     lease: Option<Arc<LeaseToken>>,
     snapshot: Option<Vec<u8>>,
+    gpu: Option<crate::drm::Snapshot>,
     version: Option<u64>,
     patch: Option<(u64, DamageRect)>,
 }
@@ -597,6 +598,7 @@ impl Surface {
                 buffer,
                 lease,
                 snapshot: None,
+                gpu: None,
                 version: None,
                 patch: None,
             }),
@@ -620,6 +622,7 @@ impl Surface {
                 buffer,
                 lease,
                 version: snapshot.as_ref().and_then(|_| next_version()),
+                gpu: None,
                 patch: None,
                 snapshot,
             }),
@@ -649,7 +652,7 @@ impl Surface {
     pub(crate) fn has_snapshot(&self) -> bool {
         match &self.buffer {
             SurfaceBuffer::Shm(_) => false,
-            SurfaceBuffer::Dmabuf(held) => held.snapshot.is_some(),
+            SurfaceBuffer::Dmabuf(held) => held.snapshot.is_some() || held.gpu.is_some(),
         }
     }
 
@@ -663,7 +666,7 @@ impl Surface {
         let SurfaceBuffer::Dmabuf(held) = &mut self.buffer else {
             return false;
         };
-        if held.snapshot.is_none()
+        if (held.snapshot.is_none() && held.gpu.is_none())
             || held.width != buffer.width
             || held.height != buffer.height
             || held.fourcc != buffer.fourcc
@@ -687,11 +690,81 @@ impl Surface {
             return None;
         }
         match &mut self.buffer {
-            SurfaceBuffer::Dmabuf(held) => held.snapshot.take(),
+            SurfaceBuffer::Dmabuf(held) => {
+                if let Some(image) = held.gpu.take() {
+                    let admission = crate::allocation::Alloc::UNLIMITED;
+                    return crate::allocation::copy_vec(
+                        &admission,
+                        image.pixels().get(..held.buffer.packed_bytes)?,
+                    )
+                    .ok();
+                }
+                held.snapshot.take()
+            }
             SurfaceBuffer::Shm(shm) => {
                 crate::allocation::copy_vec(&crate::allocation::Alloc::UNLIMITED, &shm.pixels).ok()
             }
         }
+    }
+
+    pub(crate) fn gpu_snapshot(&self) -> Option<&crate::drm::Snapshot> {
+        match &self.buffer {
+            SurfaceBuffer::Dmabuf(held) => held.gpu.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Publish a completed image. The old front becomes the next spare.
+    pub(crate) fn install_snapshot(
+        &mut self,
+        mut image: crate::drm::Snapshot,
+        region: &DamageRegion,
+    ) -> Result<(Option<crate::drm::Snapshot>, usize), &'static str> {
+        let [rect] = region.rects() else {
+            return Err("expected one GPU crop");
+        };
+        let bounds = DamageRect {
+            x0: 0,
+            y0: 0,
+            x1: self.width() as i64,
+            y1: self.height() as i64,
+        };
+        let repair = image
+            .version
+            .and_then(|v| self.changes_since(v))
+            .unwrap_or(bounds);
+        let mut restored = 0;
+        if !rect.contains(&repair) && !repair.is_empty() {
+            let old = self.linear_bytes().ok_or("missing previous GPU snapshot")?;
+            restored = repair_outside(old, image.pixels_mut(), self.width(), repair, *rect)
+                .ok_or("GPU repair outside snapshot")?;
+        }
+        let SurfaceBuffer::Dmabuf(held) = &mut self.buffer else {
+            return Err("snapshot target changed");
+        };
+        let previous = held.version;
+        held.version = next_version();
+        image.version = held.version;
+        held.snapshot = None;
+        let spare = held.gpu.take();
+        held.gpu = Some(image);
+        self.snapshot_landed(previous, region);
+        Ok((spare, restored))
+    }
+
+    /// A whole fallback can replace the front without reading its WC mapping.
+    pub(crate) fn replace_gpu_snapshot(&mut self, pixels: Vec<u8>) -> Result<(), &'static str> {
+        let SurfaceBuffer::Dmabuf(held) = &mut self.buffer else {
+            return Err("snapshot target changed");
+        };
+        if held.gpu.is_none() || pixels.len() != held.buffer.packed_bytes {
+            return Err("snapshot geometry changed");
+        }
+        held.snapshot = Some(pixels);
+        held.gpu = None;
+        held.version = next_version();
+        held.patch = None;
+        Ok(())
     }
 
     /// The snapshot slot of a dmabuf surface of exactly `width` by
@@ -705,6 +778,14 @@ impl Surface {
         match &mut self.buffer {
             SurfaceBuffer::Dmabuf(held) if held.width == width && held.height == height => {
                 let bytes = held.buffer.packed_bytes;
+                if let Some(image) = held.gpu.as_ref() {
+                    let admission = crate::allocation::Alloc::UNLIMITED;
+                    held.snapshot = Some(
+                        crate::allocation::copy_vec(&admission, image.pixels().get(..bytes)?)
+                            .ok()?,
+                    );
+                    held.gpu = None;
+                }
                 held.version = next_version();
                 held.patch = None;
                 Some((&mut held.snapshot, bytes))
@@ -841,7 +922,10 @@ impl Surface {
     pub fn linear_bytes(&self) -> Option<&[u8]> {
         match &self.buffer {
             SurfaceBuffer::Shm(shm) => Some(&shm.pixels),
-            SurfaceBuffer::Dmabuf(dmabuf) => dmabuf.snapshot.as_deref(),
+            SurfaceBuffer::Dmabuf(dmabuf) => match &dmabuf.gpu {
+                Some(image) => image.pixels().get(..dmabuf.buffer.packed_bytes),
+                None => dmabuf.snapshot.as_deref(),
+            },
         }
     }
 
@@ -1004,6 +1088,39 @@ pub struct DamageRect {
     pub y0: i64,
     pub x1: i64,
     pub y1: i64,
+}
+
+/// Bring a spare up to date without overwriting what the GPU just drew.
+fn repair_outside(
+    old: &[u8],
+    spare: &mut [u8],
+    width: usize,
+    repair: DamageRect,
+    written: DamageRect,
+) -> Option<usize> {
+    let mut copied = 0;
+    for y in repair.y0..repair.y1 {
+        let split = if (written.y0..written.y1).contains(&y) {
+            (
+                written.x0.max(repair.x0).min(repair.x1),
+                written.x1.max(repair.x0).min(repair.x1),
+            )
+        } else {
+            (repair.x1, repair.x1)
+        };
+        let row = usize::try_from(y).ok()?.checked_mul(width)?;
+        let at = |x| row.checked_add(usize::try_from(x).ok()?)?.checked_mul(4);
+        for segment in [repair.x0..split.0, split.1..repair.x1] {
+            if !segment.is_empty() {
+                let range = at(segment.start)?..at(segment.end)?;
+                copied += range.len();
+                spare
+                    .get_mut(range.start..range.end)?
+                    .copy_from_slice(old.get(range)?);
+            }
+        }
+    }
+    Some(copied)
 }
 
 impl DamageRect {

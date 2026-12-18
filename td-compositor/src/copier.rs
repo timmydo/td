@@ -123,6 +123,7 @@ pub(crate) struct CopyJob {
     pub(crate) buffer: Arc<DmabufBuffer>,
     pub(crate) lease: Option<Arc<LeaseToken>>,
     pub(crate) destination: Arc<File>,
+    pub(crate) target: Option<crate::drm::Snapshot>,
     pub(crate) region: DamageRegion,
     pub(crate) whole: bool,
     pub(crate) gpu_allowed: bool,
@@ -152,6 +153,7 @@ impl CopyJob {
         }
         Ok(Request {
             gpu: false,
+            direct: false,
             width: word(self.buffer.width())?,
             height: word(self.buffer.height())?,
             offset,
@@ -173,6 +175,9 @@ pub(crate) enum CopyPath {
 /// What a worker asks of a copy: `job`'s rectangles of its dmabuf, written
 /// into its destination, with the layout of the successful reply.
 pub(crate) trait Copier: Send {
+    fn spare_size(&self, _job: &CopyJob) -> Option<u64> {
+        None
+    }
     fn copy(&mut self, job: &CopyJob) -> Result<CopyPath, CopyFailure>;
 }
 
@@ -245,6 +250,7 @@ impl SurfaceCopy {
 }
 
 pub(crate) struct Destination {
+    pub(crate) spare: Option<crate::drm::Snapshot>,
     pub(crate) file: Arc<File>,
     pub(crate) width: usize,
     pub(crate) height: usize,
@@ -301,11 +307,17 @@ pub(crate) fn copy_once(
         .lock()
         .map_err(|_| "runtime lock poisoned")?
         .take_copy_job(client);
-    let job = match taken {
+    let mut job = match taken {
         CopyTake::Job(job) => job,
         CopyTake::Idle => return Ok(Turn::Idle),
         CopyTake::Gone => return Ok(Turn::Gone),
     };
+    if let Some(bytes) = copier.spare_size(&job) {
+        job.target = runtime
+            .lock()
+            .map_err(|_| "runtime lock poisoned")?
+            .copy_spare(&job, bytes);
+    }
     let start = Instant::now();
     let copied = copier.copy(&job);
     let done = Instant::now();
@@ -476,10 +488,12 @@ impl<L: Launcher> ProcessCopier<L> {
         // helper fills one record across reads and takes descriptors in
         // the order they arrive.
         let (head, tail) = record.split_at(REQUEST_BYTES / 2);
-        for (part, descriptor) in [
-            (head, plane.as_raw_fd()),
-            (tail, job.destination.as_raw_fd()),
-        ] {
+        let destination = if request.direct {
+            &job.target.as_ref().ok_or(CopyFailure::Request)?.export
+        } else {
+            &*job.destination
+        };
+        for (part, descriptor) in [(head, plane.as_raw_fd()), (tail, destination.as_raw_fd())] {
             socket
                 .set_write_timeout(Some(Self::left(deadline)?))
                 .map_err(|error| CopyFailure::Send(error.kind()))?;
@@ -547,7 +561,33 @@ fn describe(reply: u8) -> &'static str {
         .map_or("unknown", |(_, name)| name)
 }
 
+impl<L: Launcher> ProcessCopier<L> {
+    fn eligible(&self, job: &CopyJob, request: &Request) -> bool {
+        job.gpu_allowed
+            && self.render.is_some()
+            && job.lease.is_some()
+            && request
+                .gpu_crop(job.buffer.charge().device_bytes() as u64)
+                .is_some()
+            && job
+                .buffer
+                .linear_plane()
+                .is_some_and(|(image, _, _)| crate::fence::ready_for_read(image))
+    }
+}
+
 impl<L: Launcher> Copier for ProcessCopier<L> {
+    // The first packed job qualifies the helper. Never allocate a spare
+    // for a CPU worker. Recheck the producer fence before sending.
+    fn spare_size(&self, job: &CopyJob) -> Option<u64> {
+        self.gpu.as_ref()?;
+        let request = job.request().ok()?;
+        if !self.eligible(job, &request) {
+            return None;
+        }
+        Some(request.placement()?.0)
+    }
+
     fn copy(&mut self, job: &CopyJob) -> Result<CopyPath, CopyFailure> {
         let mut request = job.request()?;
         let deadline = Instant::now()
@@ -557,16 +597,7 @@ impl<L: Launcher> Copier for ProcessCopier<L> {
             self.end();
             self.gpu = None;
         }
-        let eligible = job.gpu_allowed
-            && self.render.is_some()
-            && job.lease.is_some()
-            && request
-                .gpu_crop(job.buffer.charge().device_bytes() as u64)
-                .is_some()
-            && job
-                .buffer
-                .linear_plane()
-                .is_some_and(|(image, _, _)| crate::fence::ready_for_read(image));
+        let eligible = self.eligible(job, &request);
         if eligible && self.gpu.is_none() {
             if let Some(slot) = self.render.and_then(GpuSlot::acquire) {
                 self.end();
@@ -574,6 +605,7 @@ impl<L: Launcher> Copier for ProcessCopier<L> {
             }
         }
         request.gpu = eligible && self.gpu.is_some();
+        request.direct = request.gpu && job.target.is_some();
         let mut copied = self.request(job, &request, deadline);
         if copied.is_err() && self.gpu.is_some() {
             // Reap before handing the same destination to a CPU helper.
@@ -582,6 +614,7 @@ impl<L: Launcher> Copier for ProcessCopier<L> {
             self.render = None;
             if request.gpu && copied != Err(CopyFailure::Unretired) {
                 request.gpu = false;
+                request.direct = false;
                 copied = self.request(job, &request, deadline);
             }
         }
@@ -667,6 +700,7 @@ mod tests {
             buffer: Arc::new(buffer),
             lease: None,
             destination: Arc::new(destination(2, 2).unwrap()),
+            target: None,
             region,
             whole: true,
             gpu_allowed: true,
@@ -767,7 +801,11 @@ mod tests {
                 match peer {
                     Peer::Render(result) => {
                         while socket.read_exact(&mut record).is_ok() {
-                            let full = Request::decode(&record).unwrap().gpu;
+                            let request = Request::decode(&record).unwrap();
+                            let full = request.gpu;
+                            if render.is_none() && request.direct {
+                                return;
+                            }
                             let reply = if render == Some(128) && full {
                                 result
                             } else {
@@ -807,6 +845,7 @@ mod tests {
                 (1600usize * 900 * 4).next_multiple_of(4096),
             )),
             destination: Arc::new(destination(1600, 900).unwrap()),
+            target: None,
             region: DamageRegion::whole(1600, 900),
             lease: Some(Arc::new(LeaseToken)),
             whole: true,
@@ -820,6 +859,7 @@ mod tests {
             copier
         };
         let mut first = worker(REPLY_GPU);
+        assert_eq!(first.spare_size(&large), None);
         assert_eq!(first.copy(&small), Ok(CopyPath::Cpu));
         let oversized = Arc::new(DmabufBuffer::for_test(1600, 900, 40 * 1024 * 1024));
         let normal = std::mem::replace(&mut large.buffer, oversized);
@@ -827,6 +867,11 @@ mod tests {
         assert!(first.gpu.is_none());
         large.buffer = normal;
         assert_eq!(first.copy(&large), Ok(CopyPath::Gpu));
+        assert_eq!(
+            first.spare_size(&large),
+            Some((1600u64 * 900 * 4).next_multiple_of(4096))
+        );
+        assert_eq!(first.spare_size(&small), None);
         large.whole = false;
         large.region = DamageRegion::default();
         large.region.add(DamageRect {
@@ -843,8 +888,11 @@ mod tests {
         assert_eq!(third.copy(&large), Ok(CopyPath::Cpu));
         assert_eq!(third.launcher.launched.load(Ordering::Relaxed), 1);
         drop(second);
+        large.target = Some(crate::drm::testing::snapshot(2));
         assert_eq!(third.copy(&large), Ok(CopyPath::Cpu));
+        large.target = None;
         assert!(third.gpu.is_none() && third.render.is_none());
+        assert_eq!(third.spare_size(&large), None);
         assert_eq!(third.copy(&large), Ok(CopyPath::Cpu));
         assert_eq!(third.launcher.launched.load(Ordering::Relaxed), 3);
         let mut cpu = ProcessCopier::new(

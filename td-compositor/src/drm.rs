@@ -1545,6 +1545,9 @@ impl Registered for Registration {
 /// Private display storage. Only the live renderer uses the staging
 /// object's submission methods, always with a distinct output object.
 pub trait ScanoutMemory: Registered {
+    fn card(&self) -> Option<&Card> {
+        None
+    }
     fn bytes_mut(&mut self) -> &mut [u8];
     fn completed_bytes(&self) -> &[u8];
     fn submit_to(
@@ -1552,11 +1555,15 @@ pub trait ScanoutMemory: Registered {
         ctx: u32,
         output: &Self,
         bytes: u32,
+        sources: [u32; 4],
     ) -> Result<u64, td_gpu::frames::Failure>;
     fn poll_job(&self, ctx: u32, job: ComputeJob) -> td_gpu::frames::Poll;
 }
 
 impl ScanoutMemory for ScanoutBuffer {
+    fn card(&self) -> Option<&Card> {
+        Some(&self.registration.card)
+    }
     fn bytes_mut(&mut self) -> &mut [u8] {
         self.region.bytes_mut()
     }
@@ -1570,6 +1577,7 @@ impl ScanoutMemory for ScanoutBuffer {
         ctx: u32,
         output: &Self,
         bytes: u32,
+        sources: [u32; 4],
     ) -> Result<u64, td_gpu::frames::Failure> {
         use td_gpu::frames::Failure;
         let input = &self.registration;
@@ -1577,8 +1585,15 @@ impl ScanoutMemory for ScanoutBuffer {
         if sys::drm_amdgpu_ctx(card, sys::AmdgpuCtx::Query2(ctx)) != Ok(0) {
             return Err(Failure::Uncertain);
         }
-        sys::drm_compute_submit(card, ctx, input.handle, output.registration.handle, bytes)
-            .map_err(|_| Failure::Uncertain)
+        sys::drm_compute_submit(
+            card,
+            ctx,
+            input.handle,
+            output.registration.handle,
+            bytes,
+            sources,
+        )
+        .map_err(|_| Failure::Uncertain)
     }
 
     fn poll_job(&self, ctx: u32, job: ComputeJob) -> td_gpu::frames::Poll {
@@ -2264,9 +2279,47 @@ impl Diagnostic {
     }
 }
 
+// An address stays reserved across an in-flight copy, display and reuse.
+// The card retains the handle until the last display reader retires.
+static IN_USE: [std::sync::atomic::AtomicBool; 4] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 4];
+
+struct Reserved(usize);
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        if let Some(flag) = IN_USE.get(self.0) {
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+pub struct Snapshot {
+    region: sys::SnapshotMapping,
+    pub(crate) export: File,
+    pub(crate) version: Option<u64>,
+    card: Card,
+    bytes: u64,
+    slot: Reserved,
+}
+
+impl Snapshot {
+    pub(crate) fn pixels(&self) -> &[u8] {
+        self.region.0.bytes()
+    }
+    pub(crate) fn pixels_mut(&mut self) -> &mut [u8] {
+        self.region.0.bytes_mut()
+    }
+    pub(crate) fn location(&self) -> Option<(usize, u64)> {
+        let i = self.slot.0;
+        Some((i, *sys::SNAPSHOTS.get(i)?))
+    }
+}
+
 /// All three objects are private to the compositor. The two outputs
 /// alternate. No display request or GPU address names a client buffer.
 struct Live<M> {
+    snapshots: [Option<Registration>; 4],
     pair: ComputePair<M>,
     arena: M,
     resident: crate::gpu::Resident,
@@ -2342,6 +2395,7 @@ impl Live<ScanoutBuffer> {
         let ctx = sys::drm_amdgpu_ctx(card, sys::AmdgpuCtx::Allocate)
             .map_err(|err| refused("allocate compute context", err))?;
         Ok(Some(Self {
+            snapshots: std::array::from_fn(|_| None),
             pair,
             arena: ScanoutBuffer {
                 region,
@@ -2364,6 +2418,45 @@ impl Live<ScanoutBuffer> {
 }
 
 impl<M: ScanoutMemory> Live<M> {
+    fn snapshot_spare(&mut self, bytes: u64, spare: Option<Snapshot>) -> Option<Snapshot> {
+        if self.disabled || self.late.is_some() || bytes > 16 << 20 {
+            return None;
+        }
+        let owner = self.arena.card()?;
+        if let Some(old) = spare {
+            if bytes == old.bytes && Arc::ptr_eq(&old.card, owner) {
+                return Some(old);
+            }
+        }
+        let i = IN_USE
+            .iter()
+            .position(|busy| !busy.swap(true, std::sync::atomic::Ordering::AcqRel))?;
+        let slot = Reserved(i);
+        let kept = self.snapshots.get_mut(i)?;
+        *kept = None;
+        let card = &**owner;
+        let base = *sys::SNAPSHOTS.get(i)?;
+        let handle = sys::drm_amdgpu_output(card, bytes).ok()?;
+        let registration = Registration {
+            card: Arc::clone(owner),
+            handle,
+            release: Release::Gem,
+            fb_id: 0,
+        };
+        let region = sys::drm_map_compute(card, handle, bytes).ok()?;
+        sys::drm_compute_bind(card, handle, base, bytes).ok()?;
+        let export = sys::drm_snapshot_export(card, handle)?;
+        *kept = Some(registration);
+        Some(Snapshot {
+            region: sys::SnapshotMapping(region),
+            export,
+            version: None,
+            card: Arc::clone(owner),
+            bytes,
+            slot,
+        })
+    }
+
     fn disable(&mut self, reason: &str) {
         if !self.disabled {
             eprintln!("TD-GPU-LIVE disabled {reason}");
@@ -2414,6 +2507,11 @@ impl<M: ScanoutMemory> Live<M> {
                 }
             }
         }
+        for (registration, busy) in self.snapshots.iter_mut().zip(&IN_USE) {
+            if !busy.load(std::sync::atomic::Ordering::Acquire) {
+                *registration = None;
+            }
+        }
         if !scene.clip_allowed() {
             return None;
         }
@@ -2460,7 +2558,17 @@ impl<M: ScanoutMemory> Live<M> {
                     bytes
                 };
                 let start = Instant::now();
-                let fence = self.arena.submit_to(ctx, output, bytes);
+                let mut sources = [0; 4];
+                for ((dest, registered), used) in sources
+                    .iter_mut()
+                    .zip(&self.snapshots)
+                    .zip(self.resident.sources)
+                {
+                    if used {
+                        *dest = registered.as_ref().ok_or(Failure::Refused)?.handle;
+                    }
+                }
+                let fence = self.arena.submit_to(ctx, output, bytes, sources);
                 crate::gpu::add_time(&mut self.stats.submit_us, start.elapsed());
                 fence
             };
@@ -2810,6 +2918,10 @@ fn refuses_the_plane(failure: sys::DrmFailure) -> bool {
 }
 
 impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for SwapChain<C, M> {
+    fn snapshot_spare(&mut self, bytes: u64, spare: Option<Snapshot>) -> Option<Snapshot> {
+        self.live.as_mut()?.snapshot_spare(bytes, spare)
+    }
+
     fn gpu_stats(&mut self) -> Option<&mut crate::gpu::Stats> {
         Some(&mut self.live.as_mut()?.stats)
     }
@@ -3851,6 +3963,19 @@ fn idle_sleep(driver: &str) -> Option<Duration> {
 /// asked, for tests of the chain and of the runtime driving it.
 #[cfg(test)]
 pub(crate) mod testing {
+    pub(crate) fn snapshot(index: usize) -> super::Snapshot {
+        let (export, region) = sys::test_snapshot();
+        assert!(!super::IN_USE[index].swap(true, std::sync::atomic::Ordering::AcqRel));
+        super::Snapshot {
+            region,
+            card: Arc::new(export.try_clone().unwrap()),
+            export,
+            bytes: 4096,
+            slot: super::Reserved(index),
+            version: None,
+        }
+    }
+
     use super::{CursorState, Registered, ScanoutCrtc, ScanoutMemory, SwapChain};
     use crate::output::{
         CursorPlaneSize, Output, OutputDimensions, OutputId, OutputScale, OutputTransform,
@@ -3998,6 +4123,7 @@ pub(crate) mod testing {
             _ctx: u32,
             output: &Self,
             bytes: u32,
+            _sources: [u32; 4],
         ) -> Result<u64, td_gpu::frames::Failure> {
             assert_eq!(self.fb_id, 0);
             assert!(bytes > 0 && bytes <= 4096 && bytes.is_multiple_of(256));
@@ -4024,6 +4150,7 @@ pub(crate) mod testing {
         let (mut chain, log) = chain_with_cursor(160, 160, 4);
         let bytes = 160 * 160 * 4;
         chain.live = Some(super::Live {
+            snapshots: std::array::from_fn(|_| None),
             pair: super::ComputePair {
                 first: memory(61, bytes),
                 second: memory(62, bytes),
@@ -5916,6 +6043,14 @@ mod tests {
     fn live_late_work_falls_back_and_reset_pins_the_black_replacement() {
         let (mut chain, log) = testing::live_chain();
         let scene = client_scene();
+        let image = testing::snapshot(3);
+        let card = image.card.clone();
+        chain.live.as_mut().unwrap().snapshots[3] = Some(super::Registration {
+            card: card.clone(),
+            handle: 47,
+            release: super::Release::Gem,
+            fb_id: 0,
+        });
         chain.live.as_mut().unwrap().ctx = 1;
         assert_eq!(
             chain.paint(&scene, Damage::Whole).unwrap(),
@@ -5923,6 +6058,11 @@ mod tests {
         );
         assert!(matches!(chain.queued.unwrap().buffer, Primary::Cpu(_)));
         assert!(chain.live.as_ref().unwrap().late.is_some());
+        drop(image);
+        let live = chain.live.as_mut().unwrap();
+        assert!(live.snapshot_spare(4096, None).is_none());
+        assert_eq!(live.snapshots[3].as_ref().unwrap().handle, 47);
+        assert_eq!(std::sync::Arc::strong_count(&card), 2);
         let stats = chain.gpu_stats().unwrap();
         assert_eq!((stats.submitted, stats.late, stats.fallback), (1, 1, 1));
         assert_eq!((stats.queued, stats.gpu_flips, stats.cpu_flips), (0, 0, 0));
@@ -5935,6 +6075,13 @@ mod tests {
         );
         let stats = chain.gpu_stats().unwrap();
         assert_eq!((stats.busy, stats.fallback, stats.cpu_flips), (1, 2, 1));
+        assert_eq!(
+            chain.live.as_ref().unwrap().snapshots[3]
+                .as_ref()
+                .unwrap()
+                .handle,
+            47
+        );
         chain.frame_presented(busy).unwrap();
         chain.live.as_mut().unwrap().ctx = 0;
         let id = busy.next();

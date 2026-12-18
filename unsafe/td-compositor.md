@@ -351,6 +351,12 @@ Both handle operations use `ioctl_checked` directly, once each, so an
 ambiguous result cannot replay a mutation on the shared descriptor.
 Failed cleanup can leave a resource until the card's last close.
 
+For a new private snapshot only, issue DRM_IOCTL_PRIME_HANDLE_TO_FD
+(0xc00c642d, drm.h) once with three u32 words, the new handle,
+DRM_CLOEXEC | DRM_RDWR and an invalid fd. Adopt the returned fd exactly
+once via ReceivedFd. The confined worker receives only an exclusive
+spare. Never export a framebuffer, staging, or the card itself.
+
 Five further amdgpu requests use `compute_ioctl` on this card only.
 It checks the encoded operand size against the initialized u64 array
 and issues exactly once. The same Linux UAPI header defines each.
@@ -367,11 +373,14 @@ and issues exactly once. The same Linux UAPI header defines each.
   map two pages read/execute for the fixed shaders and IB. Immediately
   above, map the rest of the same object read-only for up to 32 MiB of
   copied input. Map two separate objects of up to 16 MiB each at 64 and
-  96 MiB above the base, read/write. No pixel mapping is executable.
+  96 MiB above the base, read/write. At 128, 160, 192 and 224 MiB above
+  the base allow one private read-only snapshot each up to 16 MiB.
+  No pixel mapping is executable.
   The diagnostic at 4 GiB cannot replace these mappings.
 - `CS` (0xc018_6444) has a 24-byte operand naming two stack-resident
-  chunks. BO_HANDLES has a 24-byte list of two 8-byte entries, staging
-  and the selected output at priority zero. IB has one 32-byte
+  chunks. BO_HANDLES has a 24-byte list of two to six distinct 8-byte
+  entries, staging, the selected output and up to four completed private
+  snapshots at priority zero. IB has one 32-byte
   descriptor for the second page at compute instance and ring zero,
   EMIT_MEM_SYNC and a nonempty 256-byte multiple up to 4096 bytes.
   The headers, pointer array, entries and descriptors remain live
@@ -422,7 +431,7 @@ rather than believed, since the kernel copies a connector's mode and encoder
 arrays all-or-nothing.
 
 The request roster is enforced in code, not only in a test — one
-allow-list refuses anything outside the thirty-four before any entry
+allow-list refuses anything outside the thirty-five before any entry
 point issues the syscall. Received Wayland descriptors preserve the
 exact open-file description installed by SCM_RIGHTS. Reopening a regular
 file checks inode permissions again and can fail across the
@@ -543,8 +552,11 @@ mapping, and a class nobody named is a class somebody adds quietly.
   is the crate's ONE `core::slice::from_raw_parts_mut`, and the
   confinement test pins that count. The single `from_raw_parts` in
   `bytes` lends completed scanout for the same lifetime. The runtime
-  owns all access. No CPU borrow survives submission, and none starts
-  on a submitted object until the job retires. Sequentially consistent
+  owns all access. No CPU borrow of writable output survives submission
+  or starts before retirement. A completed snapshot used as read-only
+  input may also be read by the CPU during a late display job. Its
+  registration stays pinned and no writer can reuse it until retirement.
+  Sequentially consistent
   fences order WC writes before GPU submission and KMS presentation.
 - Confinement tests pin the allow count, both syscall numbers, the
   single owning module, the single construction site, and the length.
@@ -568,8 +580,12 @@ region type already holds. It is the sole owner of one process-wide
 mapping that is not tied to a thread. Its bytes are reached only through
 borrows of the guard, so moving the owner moves the only way in.
 `munmap` from any thread unmaps the same pair. The confinement test
-pins the impl by its exact text, the allowance count at six and the
-absence of `Sync`. Each buffer has its own guard.
+pins the impl by its exact text and the allowance count at seven.
+Only the SnapshotMapping wrapper adds Sync. Shared surfaces expose
+immutable bytes after a confirmed worker fence and context check.
+The next writer holds the spare exclusively, outside the scene, with
+no pending display reads. Failed writes are never published. Each
+buffer has its own guard.
 
 `mmap(2)` takes six arguments and the `syscall5` body five, so
 `syscall6` is a second `core::arch::asm!` body rather than a widened

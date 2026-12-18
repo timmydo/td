@@ -196,6 +196,7 @@ const DRM_IOCTL_GET_CAP: usize = 0xc010_640c;
 const DRM_IOCTL_AMDGPU_CTX: usize = 0xc010_6442;
 const DRM_IOCTL_AMDGPU_GEM_CREATE: usize = 0xc020_6440;
 const DRM_IOCTL_GEM_CLOSE: usize = 0x4008_6409;
+const DRM_IOCTL_PRIME_HANDLE_TO_FD: usize = 0xc00c_642d;
 const DRM_IOCTL_AMDGPU_INFO: usize = 0x4020_6445;
 const DRM_IOCTL_AMDGPU_GEM_MMAP: usize = 0xc008_6441;
 const DRM_IOCTL_AMDGPU_GEM_VA: usize = 0x4040_6448;
@@ -538,6 +539,7 @@ fn ioctl_checked(
             | DRM_IOCTL_AMDGPU_CTX
             | DRM_IOCTL_AMDGPU_GEM_CREATE
             | DRM_IOCTL_GEM_CLOSE
+            | DRM_IOCTL_PRIME_HANDLE_TO_FD
             | DRM_IOCTL_AMDGPU_INFO
             | DRM_IOCTL_AMDGPU_GEM_MMAP
             | DRM_IOCTL_AMDGPU_GEM_VA
@@ -1234,6 +1236,14 @@ impl Drop for MappedRegion {
 // `Sync`: no shared access across threads is needed.
 #[allow(unsafe_code)]
 unsafe impl Send for MappedRegion {}
+
+/// Only a completed, compositor-owned snapshot can enter a shared surface.
+pub struct SnapshotMapping(pub MappedRegion);
+
+// SAFETY: shared borrows only read completed bytes. A new writer needs
+// sole ownership of a spare, held out of the scene through retirement.
+#[allow(unsafe_code)]
+unsafe impl Sync for SnapshotMapping {}
 
 /// Allocate one dumb buffer on this card.
 pub fn drm_create_dumb(
@@ -2601,6 +2611,33 @@ pub const COMPUTE_IB: u64 = COMPUTE_CODE + 4096;
 pub const COMPUTE_INPUT: u64 = COMPUTE_IB + 4096;
 pub const COMPUTE_FIRST: u64 = COMPUTE_CODE + (64 << 20);
 pub const COMPUTE_SECOND: u64 = COMPUTE_CODE + (96 << 20);
+pub const SNAPSHOTS: [u64; 4] = [
+    COMPUTE_CODE + (128 << 20),
+    COMPUTE_CODE + (160 << 20),
+    COMPUTE_CODE + (192 << 20),
+    COMPUTE_CODE + (224 << 20),
+];
+
+/// Only for a new snapshot. Never export staging or a scanout buffer.
+pub fn drm_snapshot_export(card: &impl AsRawFd, handle: u32) -> Option<File> {
+    let mut prime = [handle, 0x80000 | 2, u32::MAX]; // DRM_CLOEXEC | DRM_RDWR
+    let result = ioctl_checked(
+        card.as_raw_fd(),
+        DRM_IOCTL_PRIME_HANDLE_TO_FD,
+        prime.as_mut_ptr() as usize,
+        "PRIME_HANDLE_TO_FD",
+    )
+    .ok()?;
+    let [_, _, raw] = prime;
+    if result != 0 {
+        return None;
+    }
+    Some(
+        ReceivedFd::adopt(i32::try_from(raw).ok()?)
+            .ok()?
+            .into_file(),
+    )
+}
 
 pub fn drm_compute_bind(
     card: &impl AsRawFd,
@@ -2618,6 +2655,7 @@ pub fn drm_compute_bind(
         COMPUTE_CODE if bytes == 8192 => (0, 2 | 8),
         COMPUTE_INPUT if bytes <= 32 << 20 => (8192, 2),
         COMPUTE_FIRST | COMPUTE_SECOND if bytes <= 16 << 20 => (0, 2 | 4),
+        _ if SNAPSHOTS.contains(&base) && bytes <= 16 << 20 => (0, 2),
         _ => return Err(invalid),
     };
     compute_ioctl(
@@ -2644,6 +2682,7 @@ pub fn drm_compute_submit(
     input: u32,
     output: u32,
     bytes: u32,
+    sources: [u32; 4],
 ) -> Result<u64, DrmFailure> {
     let invalid = DrmFailure::Refused {
         operation: "AMDGPU_CS",
@@ -2651,8 +2690,16 @@ pub fn drm_compute_submit(
     if bytes == 0 || bytes > 4096 || !bytes.is_multiple_of(256) || input == output {
         return Err(invalid);
     }
-    let entries = [u64::from(input), u64::from(output)];
-    let list = [0, (8u64 << 32) | 2, entries.as_ptr() as u64];
+    let mut entries = [u64::from(input), u64::from(output), 0, 0, 0, 0];
+    let mut count = 2;
+    for handle in sources.into_iter().filter(|h| *h != 0) {
+        if entries.contains(&u64::from(handle)) {
+            return Err(invalid);
+        }
+        *entries.get_mut(count).ok_or(invalid)? = u64::from(handle);
+        count += 1;
+    }
+    let list = [0, (8u64 << 32) | count as u64, entries.as_ptr() as u64];
     let ib = [1u64 << 38, COMPUTE_IB, (1u64 << 32) | u64::from(bytes), 0];
     let handles = [(6u64 << 32) | 6, list.as_ptr() as u64];
     let commands = [(8u64 << 32) | 1, ib.as_ptr() as u64];
@@ -2767,8 +2814,17 @@ impl Drop for ReceivedFd {
 }
 
 #[cfg(test)]
+pub(crate) use tests::test_snapshot;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(crate) fn test_snapshot() -> (File, SnapshotMapping) {
+        let file = sealed_memfd(4096).unwrap();
+        let region = map_owned(file.as_raw_fd(), 0, 4096).unwrap();
+        (file, SnapshotMapping(region))
+    }
 
     impl DrmProperty {
         /// A property as the kernel would describe it, for discovery's tests.
@@ -3074,6 +3130,7 @@ mod tests {
             DRM_IOCTL_AMDGPU_CTX,
             DRM_IOCTL_AMDGPU_GEM_CREATE,
             DRM_IOCTL_GEM_CLOSE,
+            DRM_IOCTL_PRIME_HANDLE_TO_FD,
             DRM_IOCTL_AMDGPU_INFO,
             DRM_IOCTL_AMDGPU_GEM_MMAP,
             DRM_IOCTL_AMDGPU_GEM_VA,
@@ -3196,6 +3253,10 @@ mod tests {
             (DRM_IOCTL_AMDGPU_CTX, std::mem::size_of::<DrmAmdgpuCtx>()),
             (DRM_IOCTL_AMDGPU_GEM_CREATE, std::mem::size_of::<[u64; 4]>()),
             (DRM_IOCTL_GEM_CLOSE, std::mem::size_of::<[u32; 2]>()),
+            (
+                DRM_IOCTL_PRIME_HANDLE_TO_FD,
+                std::mem::size_of::<[u32; 3]>(),
+            ),
             (DRM_IOCTL_AMDGPU_INFO, std::mem::size_of::<[u64; 4]>()),
             (DRM_IOCTL_AMDGPU_GEM_MMAP, std::mem::size_of::<[u64; 1]>()),
             (DRM_IOCTL_AMDGPU_GEM_VA, std::mem::size_of::<[u64; 8]>()),
@@ -3270,7 +3331,7 @@ mod tests {
         assert!(!drm_compute_supported(&null));
         for bytes in [0, 255, 257, 4352] {
             assert!(matches!(
-                drm_compute_submit(&null, 1, 2, 3, bytes),
+                drm_compute_submit(&null, 1, 2, 3, bytes, [0; 4]),
                 Err(DrmFailure::Refused { .. })
             ));
         }

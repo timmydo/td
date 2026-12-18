@@ -2237,6 +2237,7 @@ impl Runtime {
                     Ok(file) => {
                         let file = Arc::new(file);
                         surface.destination = Some(Destination {
+                            spare: None,
                             file: Arc::clone(&file),
                             width,
                             height,
@@ -2266,7 +2267,8 @@ impl Runtime {
             }
             surface.whole = false;
             surface.in_flight = true;
-            return CopyTake::Job(CopyJob {
+            let job = CopyJob {
+                target: None,
                 gpu_allowed: self
                     .backend
                     .gpu_stats()
@@ -2278,8 +2280,26 @@ impl Runtime {
                 destination,
                 region,
                 whole,
-            });
+            };
+            return CopyTake::Job(job);
         }
+    }
+
+    pub(crate) fn copy_spare(
+        &mut self,
+        job: &crate::copier::CopyJob,
+        bytes: u64,
+    ) -> Option<crate::drm::Snapshot> {
+        let state = self
+            .copies
+            .get_mut(&job.key.client)?
+            .surfaces
+            .get_mut(&job.key)?;
+        if state.ticket != job.ticket {
+            return None;
+        }
+        let spare = state.destination.as_mut()?.spare.take();
+        self.backend.snapshot_spare(bytes, spare)
     }
 
     pub(crate) fn gpu_stats(&mut self) -> Option<crate::gpu::Stats> {
@@ -2334,6 +2354,7 @@ impl Runtime {
         }
         let crate::copier::CopyJob {
             gpu_allowed: _,
+            target,
             key,
             ticket,
             buffer,
@@ -2398,7 +2419,13 @@ impl Runtime {
             self.owe_whole_copy(key);
         }
         if let Some(path) = land {
-            match self.land_copy(key, &destination, &region, whole, &buffer, path) {
+            let landed = match (path, target) {
+                (crate::copier::CopyPath::Gpu, Some(image)) => {
+                    self.land_gpu(key, &region, &buffer, image)
+                }
+                _ => self.land_copy(key, &destination, &region, whole, &buffer, path),
+            };
+            match landed {
                 Ok(true) => {
                     self.td_copy_recovered(key);
                     if let Err(error) = self.copy_landed(key, &region) {
@@ -2523,6 +2550,41 @@ impl Runtime {
         self.wake_copy_worker(key.client);
     }
 
+    fn land_gpu(
+        &mut self,
+        key: SurfaceKey,
+        region: &DamageRegion,
+        buffer: &crate::buffer::DmabufBuffer,
+        image: crate::drm::Snapshot,
+    ) -> Result<bool, &'static str> {
+        let Some(surface) = self.scene.surface_mut(key) else {
+            return Ok(false);
+        };
+        if !surface.is_dmabuf()
+            || surface.width() != buffer.width()
+            || surface.height() != buffer.height()
+        {
+            return Ok(false);
+        }
+        let start = Instant::now();
+        let (spare, restored) = surface.install_snapshot(image, region)?;
+        if let Some(destination) = self
+            .copies
+            .get_mut(&key.client)
+            .and_then(|c| c.surfaces.get_mut(&key))
+            .and_then(|s| s.destination.as_mut())
+        {
+            destination.spare = spare;
+        }
+        if let Some(stats) = self.backend.gpu_stats() {
+            stats.direct = stats.direct.saturating_add(1);
+            stats.landed = stats.landed.saturating_add(1);
+            stats.read_bytes = stats.read_bytes.saturating_add(restored as u64);
+            crate::gpu::add_time(&mut stats.read_us, start.elapsed());
+        }
+        Ok(true)
+    }
+
     /// Read a finished copy's `region` from `destination` into the
     /// snapshot of the surface `key` shows, by position, when it is a
     /// dmabuf of `buffer`'s geometry. Answers whether it landed. A surface
@@ -2544,10 +2606,33 @@ impl Runtime {
             return Ok(false);
         };
         let previous = surface.snapshot_version();
+        let start = Instant::now();
+        let materializing = surface.gpu_snapshot().is_some()
+            && surface.width() == width
+            && surface.height() == height;
+        if materializing && whole {
+            let bytes = surface.linear_bytes().ok_or("missing snapshot")?.len();
+            let mut pixels =
+                crate::allocation::filled_vec(&crate::allocation::Alloc::UNLIMITED, bytes, 0u8)
+                    .map_err(|_| "snapshot allocation refused")?;
+            destination
+                .read_exact_at(&mut pixels, 0)
+                .map_err(|_| "the copy could not be read back")?;
+            surface.replace_gpu_snapshot(pixels)?;
+            surface.snapshot_landed(previous, region);
+            if let Some(stats) = self.backend.gpu_stats() {
+                stats.landed = stats.landed.saturating_add(1);
+                stats.read_bytes = stats.read_bytes.saturating_add(bytes as u64);
+                crate::gpu::add_time(&mut stats.read_us, start.elapsed());
+            }
+            return Ok(true);
+        }
         let Some((slot, bytes)) = surface.snapshot_target(width, height) else {
+            if materializing {
+                return Err("snapshot allocation refused");
+            }
             return Ok(false);
         };
-        let start = Instant::now();
         let mut read = 0u64;
         if slot.is_none() {
             if !whole {
@@ -2610,7 +2695,10 @@ impl Runtime {
         surface.snapshot_landed(previous, region);
         if let Some(stats) = self.backend.gpu_stats() {
             stats.landed = stats.landed.saturating_add(1);
-            stats.read_bytes = stats.read_bytes.saturating_add(read);
+            stats.read_bytes = stats
+                .read_bytes
+                .saturating_add(read)
+                .saturating_add(if materializing { bytes as u64 } else { 0 });
             crate::gpu::add_time(&mut stats.read_us, start.elapsed());
         }
         Ok(true)

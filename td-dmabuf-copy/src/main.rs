@@ -107,9 +107,24 @@ fn copy(
     let dmabuf_bytes = measured.seek(SeekFrom::End(0)).map_err(|_| Refusal::Size)?;
     let mut measured = destination;
     let destination_bytes = measured.seek(SeekFrom::End(0)).map_err(|_| Refusal::Size)?;
-    request.check(dmabuf_bytes, destination_bytes)?;
+    if !request.direct {
+        request.check(dmabuf_bytes, destination_bytes)?;
+    }
     if request.gpu {
         let crop = request.gpu_crop(dmabuf_bytes).ok_or(Refusal::Gpu)?;
+        let placement = if request.direct {
+            let (bytes, offset) = request.placement().ok_or(Refusal::Gpu)?;
+            if destination_bytes != bytes {
+                return Err(Refusal::Size);
+            }
+            Some(td_gpu_linux::Placement {
+                pitch: request.width * 4,
+                bytes,
+                offset,
+            })
+        } else {
+            None
+        };
         let worker = gpu.take().ok_or(Refusal::Gpu)?;
         let plane = LinearPlane {
             width: crop.width,
@@ -118,14 +133,14 @@ fn copy(
             offset: crop.offset,
             bytes: dmabuf_bytes,
         };
-        *gpu = Some(
-            worker
-                .copy(dmabuf.as_fd(), plane, destination.as_fd())
-                .map_err(|failure| match failure {
-                    SnapshotError::Retry => Refusal::Gpu,
-                    SnapshotError::Unretired => Refusal::Unretired,
-                })?,
-        );
+        let result = match placement {
+            Some(target) => worker.copy_into(dmabuf.as_fd(), plane, destination.as_fd(), target),
+            None => worker.copy(dmabuf.as_fd(), plane, destination.as_fd()),
+        };
+        *gpu = Some(result.map_err(|failure| match failure {
+            SnapshotError::Retry => Refusal::Gpu,
+            SnapshotError::Unretired => Refusal::Unretired,
+        })?);
         return Ok(REPLY_GPU);
     }
     let length = usize::try_from(dmabuf_bytes).map_err(|_| Refusal::Size)?;
@@ -221,6 +236,7 @@ mod tests {
         all[..rects.len()].copy_from_slice(rects);
         Request {
             gpu: false,
+            direct: false,
             width,
             height,
             offset,

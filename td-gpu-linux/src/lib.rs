@@ -8,6 +8,14 @@ mod sys;
 pub use sys::{LinearPlane, RenderNode, SnapshotError, Snapshotter, Surface, SNAPSHOT_IOCTLS};
 pub use td_gpu::client::Layout;
 
+/// A rectangle at a byte offset in a private snapshot allocation.
+#[derive(Clone, Copy)]
+pub struct Placement {
+    pub pitch: u32,
+    pub offset: u32,
+    pub bytes: u64,
+}
+
 use std::os::fd::AsFd;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};

@@ -125,7 +125,14 @@ Never request a CPU mapping offset for that plane. Submit only locally
 encoded work. Retire the import after a signalled fence and clean
 context, then unbind and close its handle before receiving another.
 
-`SnapshotOutput` retains a shared read-only CPU mapping of the private
+For a direct copy the compositor supplies a second PRIME descriptor
+for a private idle snapshot. Import that destination on the same worker
+and reject a handle equal to the input or code. Bind the measured
+page-rounded object read/write at the guarded output address. The
+shader writes at the crop offset and full destination stride. Retire
+and close both imports before success. No CPU map or pwrite is involved.
+
+For a packed copy `SnapshotOutput` retains a shared read-only CPU mapping of the private
 GTT result across jobs. Unmap the exact address and object length on
 replacement or drop. After retirement, pass the raw address and checked
 visible byte count to pwrite64 at offset zero on the borrowed destination.

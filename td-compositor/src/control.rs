@@ -108,7 +108,7 @@ pub enum Request {
     ResumeState,
     /// Report, per window, what its own surface shows of a client dmabuf
     /// and what its client holds on fences: the state the dmabuf boot
-    /// check reads (`DESIGN.md`, "A dmabuf is composited on the CPU").
+    /// check reads (`DESIGN.md`, "Private dmabuf snapshots").
     Dmabuf,
     GpuSelftest,
     GpuStats,

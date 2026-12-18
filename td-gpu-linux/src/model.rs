@@ -931,8 +931,23 @@ mod client {
     #[test]
     fn snapshot_preserves_alpha_across_independent_pitches_and_plane_offset() {
         for chip in [Chip::Gfx1103, Chip::Gfx1151] {
-            for pitch in [132, 256] {
-                let plan = render::ImportPlan::linear(chip, 33, 3, 160, PAGE, 12, pitch).unwrap();
+            for (pitch, offset) in [(132, 0), (256, 0), (256, 268)] {
+                let plan = render::ImportPlan::placed(
+                    chip,
+                    LinearPlane {
+                        width: 33,
+                        height: 3,
+                        pitch: 160,
+                        bytes: PAGE,
+                        offset: 12,
+                    },
+                    Placement {
+                        pitch,
+                        offset,
+                        bytes: PAGE,
+                    },
+                )
+                .unwrap();
                 let dst = plan.destination;
                 assert_eq!(dst.pitch, pitch);
                 let word = |va: u64, access: u32| {
@@ -957,7 +972,7 @@ mod client {
                 }
                 let mut expected = storage::snapshot(&memory);
                 for y in 0..3 {
-                    let row = output + y * (pitch as usize / 4);
+                    let row = output + offset as usize / 4 + y * (pitch as usize / 4);
                     let start = 2051 + y * 40;
                     expected[row..row + 33].copy_from_slice(&memory[start..start + 33]);
                 }

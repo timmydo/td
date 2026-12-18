@@ -484,6 +484,14 @@ impl std::fmt::Display for CursorFault {
 
 /// Scanout, behind one interface.
 pub trait OutputBackend {
+    fn snapshot_spare(
+        &mut self,
+        _bytes: u64,
+        _spare: Option<crate::drm::Snapshot>,
+    ) -> Option<crate::drm::Snapshot> {
+        None
+    }
+
     /// Present only when the live compute backend was initialized.
     fn gpu_stats(&mut self) -> Option<&mut crate::gpu::Stats> {
         None
