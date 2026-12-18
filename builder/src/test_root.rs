@@ -19,12 +19,13 @@ pub fn enabled(value: Option<&std::ffi::OsStr>) -> io::Result<bool> {
                 || value == "mail"
                 || value == "https"
                 || value == "shell"
-                || value == "kvm" =>
+                || value == "kvm"
+                || value == "private-kvm" =>
         {
             Ok(true)
         }
         Some(_) => Err(io::Error::other(
-            "TD_TEST_TRUSTED_ROOT must be absent or 1, private, mail, https, shell, or kvm",
+            "TD_TEST_TRUSTED_ROOT must be absent or 1, private, mail, https, shell, kvm, or private-kvm",
         )),
     }
 }
@@ -227,6 +228,7 @@ pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
     fs::create_dir(&temporary)?;
     fs::set_permissions(&temporary, fs::Permissions::from_mode(0o1777))?;
     let mode = std::env::var_os(ENV);
+    let private_kvm = mode.as_deref() == Some("private-kvm".as_ref());
     let mail = mode.as_deref() == Some("mail".as_ref());
     let https = mode.as_deref() == Some("https".as_ref());
     let helpers = if (mail || https) && program.starts_with("/tmp") {
@@ -263,7 +265,7 @@ pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
         env.push((key, value));
     }
     let mut child_args = vec!["test-root-child".into()];
-    if mail || https || mode.as_deref() == Some("private".as_ref()) {
+    if mail || https || private_kvm || mode.as_deref() == Some("private".as_ref()) {
         child_args.push("--private-directories".into());
     }
     child_args.push(text(&program)?);
@@ -279,7 +281,7 @@ pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
         Some(&env),
         &[],
         &scratch.0,
-        mode.as_deref() == Some("kvm".as_ref()),
+        private_kvm || mode.as_deref() == Some("kvm".as_ref()),
     )
 }
 
@@ -347,6 +349,7 @@ mod tests {
         assert!(enabled(Some("https".as_ref())).unwrap());
         assert!(enabled(Some("shell".as_ref())).unwrap());
         assert!(enabled(Some("kvm".as_ref())).unwrap());
+        assert!(enabled(Some("private-kvm".as_ref())).unwrap());
         for value in ["", "0", "true", "yes"] {
             assert!(enabled(Some(value.as_ref())).is_err());
         }

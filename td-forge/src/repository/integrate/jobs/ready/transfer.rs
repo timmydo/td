@@ -38,7 +38,7 @@ fn load(
     Ok(data)
 }
 
-fn send(mut out: impl Write, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn send(mut out: impl Write, bytes: &[u8]) -> io::Result<()> {
     out.write_all(
         &u32::try_from(bytes.len())
             .map_err(|_| invalid())?
@@ -47,7 +47,10 @@ fn send(mut out: impl Write, bytes: &[u8]) -> io::Result<()> {
     out.write_all(bytes)
 }
 
-fn receive(admission: &impl Reservations, mut input: impl Read) -> Result<Vec<u8>, Failure> {
+pub(super) fn receive(
+    admission: &impl Reservations,
+    mut input: impl Read,
+) -> Result<Vec<u8>, Failure> {
     let mut buf = [0; 4];
     input.read_exact(&mut buf)?;
     let size = u32::from_be_bytes(buf) as usize;

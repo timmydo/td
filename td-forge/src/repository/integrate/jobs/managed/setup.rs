@@ -134,6 +134,7 @@ pub(super) struct Plan<'a> {
     origin: &'a str,
     dest: &'a Path,
     transport: &'a str,
+    kit: Option<&'a str>,
 }
 
 /// A setup profile has one private input tree and no external build cache.
@@ -144,11 +145,21 @@ pub(super) struct Saved<'a> {
     slots: &'a str,
     dest: &'a Path,
     transport: &'a str,
+    kit: Option<&'a str>,
+}
+
+fn split_kit(head: &str) -> Option<(&str, Option<&str>)> {
+    let Some((prefix, kit)) = head.split_once("\n--kvm\n") else {
+        return Some((head, None));
+    };
+    (Path::new(kit).is_absolute() && kit.len() <= 1024 && !kit.contains(['\r', '\n', '\0']))
+        .then_some((prefix, Some(kit)))
 }
 
 pub(super) fn saved(data: &[u8]) -> Option<Saved<'_>> {
     let text = std::str::from_utf8(data).ok()?;
     let (head, transport) = text.split_once("\n--connect\n")?;
+    let (head, kit) = split_kit(head)?;
     let mut lines = head.lines();
     let slots = lines.next()?;
     slot_number(slots).ok()?;
@@ -169,6 +180,7 @@ pub(super) fn saved(data: &[u8]) -> Option<Saved<'_>> {
         suite,
         slots,
         dest,
+        kit,
         transport,
     })
 }
@@ -184,7 +196,7 @@ pub(super) fn refresh<'a>(
     if Id::Sha256(checks::digest(token)?) != old.token {
         return Err(io::Error::other("saved profile changed").into());
     }
-    let next = validated(old.slots, rest, old.transport)?;
+    let next = validated(old.slots, rest, old.transport, old.kit)?;
     let mut buf = [0; 4096];
     let mut child = |root: &Path, part: &str| resolved(ready::child_path(root, part, &mut buf)?);
     let writes = [
@@ -227,11 +239,17 @@ pub(super) fn refresh<'a>(
 pub(super) fn plan(data: &[u8]) -> Result<Plan<'_>, Failure> {
     let text = std::str::from_utf8(data).map_err(|_| invalid())?;
     let (head, transport) = text.split_once("\n--connect\n").ok_or(Failure::Usage)?;
+    let (head, kit) = split_kit(head).ok_or(Failure::Usage)?;
     let (slots, rest) = head.split_once('\n').ok_or(Failure::Usage)?;
-    validated(slots, rest, transport)
+    validated(slots, rest, transport, kit)
 }
 
-fn validated<'a>(slots: &'a str, rest: &'a str, transport: &'a str) -> Result<Plan<'a>, Failure> {
+fn validated<'a>(
+    slots: &'a str,
+    rest: &'a str,
+    transport: &'a str,
+    kit: Option<&'a str>,
+) -> Result<Plan<'a>, Failure> {
     let mut fields = rest.lines();
     let (Some(suite), Some(root), Some(origin), Some(dest), None) = (
         fields.next(),
@@ -264,12 +282,16 @@ fn validated<'a>(slots: &'a str, rest: &'a str, transport: &'a str) -> Result<Pl
         return Err(Failure::Usage);
     }
     executable(Path::new(program))?;
+    if let Some(path) = kit {
+        ready::validate_kit(Path::new(path))?;
+    }
     Ok(Plan {
         slots,
         suite,
         root,
         origin,
         dest,
+        kit,
         transport,
     })
 }
@@ -281,6 +303,7 @@ pub(super) fn prepare(home: &Path, plan: Plan<'_>, out: &mut [u8; MAX]) -> Resul
         root,
         origin,
         dest,
+        kit,
         transport,
     } = plan;
     let target = resolved(dest)?;
@@ -344,8 +367,12 @@ pub(super) fn prepare(home: &Path, plan: Plan<'_>, out: &mut [u8; MAX]) -> Resul
         )?;
         writeln!(
             tail,
-            "{prefix}/sources\n{sysroot}\n{prefix}/scratch\n{prefix}/reports\n--connect"
+            "{prefix}/sources\n{sysroot}\n{prefix}/scratch\n{prefix}/reports"
         )?;
+        if let Some(path) = kit {
+            writeln!(tail, "--kvm\n{path}")?;
+        }
+        writeln!(tail, "--connect")?;
         for word in transport.lines() {
             writeln!(tail, "{word}")?;
         }
@@ -427,4 +454,18 @@ pub(super) fn prepare(home: &Path, plan: Plan<'_>, out: &mut [u8; MAX]) -> Resul
     fs::rename(stage, inputs)?;
     guard.sync_all()?;
     Ok(size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refresh_keeps_the_vm_and_transport() {
+        let data=format!("1\n{}\n/w/inputs/td-builder\n/w/inputs/main.git/objects\n/w/inputs/sources\n/tools\n/w/inputs/scratch\n/w/inputs/reports\n--kvm\n/kit\n--connect\n/bin/ssh\nworker\n","a".repeat(64));
+        assert!(saved(data.as_bytes())
+            .is_some_and(|p| p.kit == Some("/kit") && p.transport == "/bin/ssh\nworker\n"));
+        for bad in ["relative", "", "/kit\nextra", "/kit\n--kvm\n/other"] {
+            assert!(saved(data.replace("/kit", bad).as_bytes()).is_none());
+        }
+    }
 }

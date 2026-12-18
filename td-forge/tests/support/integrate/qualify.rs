@@ -92,6 +92,19 @@ fn submit(f: &Fixture, host: &ssh::Loopback) -> String {
         "\n# Exercise the real bootstrap preflight in the disposable repository."
     )
     .unwrap();
+    if std::env::var_os("TD_FORGE_KVM").is_some() {
+        file.write_all(br#"
+grep -qx ID=td /etc/os-release
+test ! -e /usr
+test ! -e /dev/kvm
+printf '%s\n' 'fn main() { println!("native guest toolchain ok"); }' > "$work/probe.rs"
+/toolchain/bin/rustc --target x86_64-unknown-linux-gnu -C linker=/bin/cc "$work/probe.rs" -o "$work/probe"
+"$work/probe"
+(cd "$root" && /tools/td-builder check list-gates > "$work/gates")
+test -s "$work/gates"
+echo "native guest builder provisioned"
+"#).unwrap();
+    }
     f.git(&["-C","checkout","commit","-m","Qualification fixture\n\nReviewed-by: agy/gemini-4-neon-high\nReview-effort: high\nChecks: synthetic review record","--","tests/start.sh"]);
     let tip = f.git(&["-C", "checkout", "rev-parse", "HEAD"]);
     remote(&["-C", "checkout", "push", "origin", "HEAD"]);
@@ -138,6 +151,11 @@ fn enroll(f: &Fixture, host: &ssh::Loopback, name: &str, paths: &[String; 6]) ->
         .args([sources, tools])
         .arg(jobs)
         .arg(reports)
+        .args(
+            std::env::var_os("TD_FORGE_KVM")
+                .into_iter()
+                .flat_map(|path| ["--kvm".into(), path])
+        )
         .arg("--connect")
         .args(host.command(&format!("{name}-key")))
         .args([HOST, "ready"])
@@ -182,7 +200,7 @@ fn check(f: &Fixture, host: &ssh::Loopback, base: &str) -> (Plan, [(String, Stri
     let plan = schedule::latest(f, &pin);
     let report = |name: &str, context: &str, needle: &str| {
         let mut receipt = None;
-        wait_for(|| {
+        wait_for_secs(300, || {
             let log = f.run(&["job-log", "repo", TOPIC, &pin, context]);
             let fields = log.split_whitespace().collect::<Vec<_>>();
             let [attempt, job, ticket, stage, state, evidence] = fields.as_slice() else {
@@ -212,6 +230,12 @@ fn check(f: &Fixture, host: &ssh::Loopback, base: &str) -> (Plan, [(String, Stri
             );
             if context == plan.context {
                 assert!(report.contains("PASS: publish bootstraps"), "{report}");
+                if std::env::var_os("TD_FORGE_KVM").is_some() {
+                    assert!(
+                        report.contains("native guest builder provisioned"),
+                        "{report}"
+                    );
+                }
             }
             receipt = Some(((*job).to_owned(), (*evidence).to_owned()));
             true

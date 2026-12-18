@@ -6,11 +6,10 @@ DNS, public HTTP and service account keys out of this exercise. Both
 machines have external addresses with SSH restricted to the operator.
 The builder connects to the forge over the internal network.
 
-Today's worker runs submitted code in a Linux
-sandbox on the builder kernel. Use only a trusted test submission.
-Enabling nested virtualization prepares for disposable KVM guests.
-It does not put jobs inside them. Keep the local submission gate in place
-until the remote path is qualified and the repository workflow changes.
+Use only a trusted test submission. Select disposable guests explicitly
+on the worker. Enabling nested virtualization alone leaves the worker
+in host sandbox mode. Keep the local submission gate in place until
+the remote path is qualified and the repository workflow changes.
 
 ## Prepare locally
 
@@ -280,7 +279,15 @@ cargo build --release --frozen -p td-builder -p td-recipe
 target/release/td-recipe-eval native-boot-kernel "$PWD/td-vmm/target/release/td-vmm"
 cargo build --release --frozen --manifest-path td-forge/Cargo.toml
 forge="$PWD/td-forge/target/release/td-forge"
-"$forge" worker setup-new 1 "$suite" "$PWD" trial-reader:td.git "$HOME/trial-cache" --connect /bin/ssh -T -oBatchMode=yes trial-builder ready
+```
+
+Prepare the [guest kit](../td-forge/OPERATOR.md#run-checks-in-disposable-td-guests)
+with the verified td kernel and set `kit` to its absolute path. Include
+the selected kit and VM execution limits in the suite definition on
+the forge and worker. Continue as the same user.
+
+```sh
+"$forge" worker setup-new 1 "$suite" "$PWD" trial-reader:td.git "$HOME/trial-cache" --kvm "$kit" --connect /bin/ssh -T -oBatchMode=yes trial-builder ready
 "$forge" worker enable
 "$forge" worker serve
 ```

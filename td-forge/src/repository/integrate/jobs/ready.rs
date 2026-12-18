@@ -1,5 +1,8 @@
 //! Optional td policy adapter. Git, build tools and caches stay on the worker.
 use super::*;
+mod kvm;
+pub(super) use kvm::validate as validate_kit;
+pub(crate) use kvm::{guest, init};
 mod record;
 mod sandbox;
 mod transfer;
@@ -17,11 +20,30 @@ pub(super) struct Config {
     tools: OsString,
     scratch: OsString,
     cache: Option<OsString>,
+    kvm: Option<OsString>,
     reports: File,
     suite: [u8; 32],
 }
 
+struct Inputs<'a> {
+    builder: &'a Path,
+    objects: &'a Path,
+    sources: &'a Path,
+    tools: &'a Path,
+    cache: Option<&'a Path>,
+}
+
 impl Config {
+    fn inputs(&self) -> Inputs<'_> {
+        Inputs {
+            builder: Path::new(&self.builder),
+            objects: Path::new(&self.objects),
+            sources: Path::new(&self.sources),
+            tools: Path::new(&self.tools),
+            cache: self.cache.as_deref().map(Path::new),
+        }
+    }
+
     pub(super) fn check_tools(&self) -> Result<(), Failure> {
         managed::executable(Path::new(&self.builder))?;
         for name in ["bin/rustc", "bin/cargo"] {
@@ -135,25 +157,33 @@ impl Config {
                 return Err(Failure::Usage);
             }
         }
-        let cache = match option {
-            None => None,
-            Some(flag) if flag == "--build-cache" => {
-                let path = args.next().ok_or(Failure::Usage)?;
-                if args.next().is_some()
-                    || !Path::new(&path).is_absolute()
-                    || arg(&path)?.len() > 1024
-                {
-                    return Err(Failure::Usage);
-                }
-                sandbox::mount_cache(Path::new(&path), |_, _| {})?;
-                Some(path)
+        let (cache, kvm) = if let Some(flag) = option {
+            let path = args.next().ok_or(Failure::Usage)?;
+            if args.next().is_some() || !Path::new(&path).is_absolute() || arg(&path)?.len() > 1024
+            {
+                return Err(Failure::Usage);
             }
-            _ => return Err(Failure::Usage),
+            if flag == "--kvm" {
+                kvm::validate(Path::new(&path))?;
+                (None, Some(path))
+            } else if flag == "--build-cache" {
+                sandbox::mount_cache(Path::new(&path), |_, _| {})?;
+                (Some(path), None)
+            } else {
+                return Err(Failure::Usage);
+            }
+        } else {
+            (None, None)
         };
         let suite = checks::digest(arg(suite)?)?;
-        for dir in [&objects, &sources, &tools, &scratch] {
-            directory(Path::new(dir))?;
+        for dir in [&objects, &sources, &tools] {
+            if kvm.is_some() {
+                kvm::input_dir(Path::new(dir))?;
+            } else {
+                directory(Path::new(dir))?;
+            }
         }
+        directory(Path::new(&scratch))?;
         if managed {
             td_fs::check_private_dir(Path::new(&reports))?;
         }
@@ -176,6 +206,7 @@ impl Config {
             tools,
             scratch: scratch.into_os_string(),
             cache,
+            kvm,
             reports: directory(Path::new(&reports))?,
             suite,
         })
@@ -290,12 +321,23 @@ fn execute(
     if config.sync {
         config.sync_base(job.against)?;
     }
-    let run = sandbox::check(admission, config, scratch.path(), job)?;
+    let report = if let Some(dir) = &config.kvm {
+        kvm::check(admission, config, scratch.path(), job, Path::new(dir))?
+    } else {
+        let run = sandbox::check(admission, config.inputs(), scratch.path(), job)?;
+        record::encode(admission, job, builder, bundle, &run)?
+    };
     scratch.cleanup()?;
-    let report = record::encode(admission, job, builder, bundle, &run)?;
+    let report_fields = Record::parse(&report)?;
+    if report_fields.request.line != job.line
+        || report_fields.builder != builder
+        || report_fields.bundle != bundle
+    {
+        return Err(invalid().into());
+    }
     let evidence = reports::retain(admission, &config.reports, &report)?;
     Ok(bridge::Report {
-        verdict: run.verdict,
+        verdict: report_fields.verdict,
         evidence,
     })
 }

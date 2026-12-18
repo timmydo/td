@@ -766,6 +766,48 @@ those paths. The worker discards the checkout and writable build
 outputs. Never seed it with unchecked verdicts or a writable shared
 target directory. See the [isolation contract](DESIGN.md#optional-ready-runner).
 
+### Run checks in disposable td guests
+
+Use a dedicated td builder or an enrolled td desktop with KVM access.
+Start with one slot. Each job gets four virtual CPUs, 8 GiB RAM and
+a fresh sparse 64 GiB disk. Budget additional space to stage the
+runtime, toolchain, full Git object directory and sources. Both the
+full and record checks boot new guests. This mode uses cold builds
+and cannot take `--build-cache`. Keep the worker under process group
+supervision with a quota on its scratch disk.
+
+On a clean td system with only public runtime inputs in `/td/store`,
+prepare a private directory outside the checkout and worker inputs.
+Use the td kernel from a trusted x86-64 server deployment for
+`kernel`. It must support direct virtio block and Btrfs root boot.
+The worker and builder must run against this runtime. Do not copy
+a foreign host's system directories or a store with private data.
+
+```sh
+umask 077
+kit="$HOME/ready-guest"
+mkdir "$kit" && mkdir "$kit/td"
+cargo build --release --frozen --manifest-path td-vmm/Cargo.toml
+cp td-vmm/target/release/td-vmm "$kit/"
+cp "$kernel" "$kit/bzImage"
+cp -R -P --reflink=auto -- /bin /lib "$kit/"
+cp -R -P --reflink=auto -- /td/store "$kit/td/"
+```
+
+Use real directories for the kit, bin, lib, td/store, toolchain, Git
+objects and sources. Verify the inputs and keep the kit immutable.
+Use a new suite digest that covers them, the VM limits and execution
+policy. In the setup, manual enable or work-ready commands above put
+`--kvm "$kit"` immediately before `--connect`. Use CLI enrollment
+to select the kit. A disabled setup profile keeps it through refresh.
+The normal desktop controls can enable, drain and inspect the worker.
+A VM failure leaves the attempt for explicit reconciliation. Check
+KVM access, the kernel and runtime, scratch space and worker limits
+before retrying. Run the [local qualification](../INTEGRATION.md#ssh-and-recovery)
+before accepting a real submission.
+
+### Reuse a build snapshot on the host
+
 For reusable build outputs add `--build-cache "$snapshot"` immediately
 before `--connect`. Prepare the snapshot from a separate trusted
 main build with matching tools. Stop writers and collection on

@@ -190,7 +190,10 @@ all shared write bits use the explicit `TD_TEST_TRUSTED_ROOT=private` mode.
 That mode makes only the disposable namespace root mode 0755 and its `/tmp`
 mode 0700, after checking both belong to the non-root caller. The native
 PostgreSQL mail fixtures use this mode for protected connection files and
-service directories. Host directory permissions remain unchanged. An internal
+service directories. Host directory permissions remain unchanged.
+For the explicit forge VM qualification, `private-kvm` combines these
+private directories with the same pinned KVM device as `kvm`. Ordinary
+private-root tests keep no KVM access. An internal
 builder supervisor
 is namespace PID 1 and starts the test as an ordinary child, preserving its
 default signal dispositions. The extra user/mount/PID namespaces are nested

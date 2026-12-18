@@ -88,7 +88,7 @@ pub(super) struct Run {
 
 pub(super) fn check(
     admission: &impl Reservations,
-    config: &Config,
+    config: Inputs<'_>,
     dir: &Path,
     request: &Request<'_>,
 ) -> Result<Run, Failure> {
@@ -105,14 +105,14 @@ pub(super) fn check(
         meta.uid(),
         meta.gid()
     )?;
-    let mut cmd = Command::new(&config.builder);
+    let mut cmd = Command::new(config.builder);
     cmd.current_dir(dir)
         .env_clear()
         .stdin(Stdio::null())
         .args(["host-sandbox", "--job-cwd"]);
     crate::job_runtime::configure(&mut cmd)?;
-    if let Some(cache) = config.cache.as_deref().filter(|_| request.prior.is_none()) {
-        mount_cache(Path::new(cache), |path, dest| {
+    if let Some(cache) = config.cache.filter(|_| request.prior.is_none()) {
+        mount_cache(cache, |path, dest| {
             cmd.arg("--store-item-at").arg(path).arg(dest);
         })?;
     }
@@ -120,19 +120,19 @@ pub(super) fn check(
         .arg(passwd)
         .arg("/etc/passwd")
         .arg("--store-item-at")
-        .arg(&config.builder)
+        .arg(config.builder)
         .arg(BUILDER)
         .arg("--store-item-at")
         .arg(std::env::current_exe()?)
         .arg("/tools/td-forge")
         .arg("--store-item-at")
-        .arg(&config.objects)
+        .arg(config.objects)
         .arg("/base")
         .arg("--store-item-at")
-        .arg(&config.sources)
+        .arg(config.sources)
         .arg("/sources")
         .arg("--store-item-at")
-        .arg(&config.tools)
+        .arg(config.tools)
         .arg("/toolchain")
         .args(["--", "/tools/td-forge", "ready-child"]);
 

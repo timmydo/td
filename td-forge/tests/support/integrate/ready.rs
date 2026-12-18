@@ -674,10 +674,13 @@ fn reject_wrong_bundle_report_and_retry() {
     f.reject(&["complete-check", "repo", id, "pass", &proof]);
 }
 
-fn wait_for(mut predicate: impl FnMut() -> bool) {
+fn wait_for(predicate: impl FnMut() -> bool) {
+    wait_for_secs(60, predicate)
+}
+fn wait_for_secs(secs: u64, mut predicate: impl FnMut() -> bool) {
     let start = std::time::Instant::now();
     while !predicate() {
-        assert!(start.elapsed().as_secs() < 60, "worker timeout");
+        assert!(start.elapsed().as_secs() < secs, "worker timeout");
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }

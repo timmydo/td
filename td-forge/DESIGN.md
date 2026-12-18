@@ -1012,7 +1012,7 @@ its sockets, publish keys and other submissions away from the worker.
 
 ### Optional ready runner
 
-`ready-runner SUITE BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR]`
+`ready-runner SUITE BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR | --kvm DIR]`
 implements the check transport for candidate and split policies.
 The operator supplies fixed absolute paths to a private worker running
 as an unprivileged development account. Use a trusted, stable td-builder
@@ -1094,6 +1094,47 @@ also require the original main, result and tree. Across tickets the
 forge supplies the original pass only for a clean replay under the
 same check context. A standalone deployment shares the trusted
 report directory between workers. Keep it private and back it up.
+
+### Disposable td guests
+
+Select `--kvm DIR` on a Linux worker with a dedicated
+[td runtime](OPERATOR.md#run-checks-in-disposable-td-guests). Use a
+distinct suite covering the guest kernel, monitor, runtime, worker,
+resource limits and cold build policy. Validate the local configuration
+before offering a slot. Never retry a failed VM job on the host.
+
+The authenticated worker remains outside the guest. It verifies the
+claim and any prior report, hashes the trusted builder and received
+bundle, and synchronizes only the trusted main mirror. It creates a
+private sparse 64 GiB Btrfs root for each stage from the runtime,
+worker executable, builder, toolchain, trusted Git objects, source
+snapshot, exact claim and opaque candidate bundle. There is no writable
+host share, network adapter, SSH key, worker home, prior verdict or
+reusable build output in this image. Use stable inputs containing
+only material approved for release to the job. Protect scratch like
+the private repository.
+
+Direct boot via td-vmm uses four CPUs, 8192 MiB RAM and a two-hour
+monitor deadline. PID 1 mounts the guest devices and kernel filesystems.
+It opens the separate 512 KiB result disk and runs the trusted adapter
+as the non-root owner of the staged work directory. Inside the guest
+that adapter invokes the same Linux job sandbox, with a private log
+pipe for submitted code. The adapter writes one length-prefixed ready
+report and its SHA-256. Only after successful exit and sync does PID 1
+write the completion marker in the last sector, sync and power off.
+
+The host requires successful monitor exit, the marker, bounded frame,
+digest, valid report, identical claim, builder and bundle. It never
+mounts the guest filesystem. Remove both disks before retaining the
+report. A guest kernel compromise could falsify its own result. Trust
+the guest kernel, monitor and worker to attest the checks. This adds a
+boundary for host data and processes, with CPU, memory and I/O still
+shared at the machine level. Supervise the whole worker process group
+and fence interrupted instances before reclaiming scratch.
+
+Supply `--kvm DIR` before `--connect` on `worker setup` or
+`worker setup-new` to select disposable guests for both stages.
+Refresh preserves the directory. Re-enroll to switch modes or kits.
 
 ### Desktop worker
 
@@ -1236,7 +1277,7 @@ machine to a fixed `serve-ready REPO NAME IDENTITY SUITE` on
 the forge. On the builder run:
 
 ```text
-work-ready SUITE one|live|daemon BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR] --connect TRANSPORT [ARG ...]
+work-ready SUITE one|live|daemon BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR | --kvm DIR] --connect TRANSPORT [ARG ...]
 ```
 
 All modes offer a live slot until assigned. Use `one` to exit

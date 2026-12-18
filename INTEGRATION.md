@@ -307,6 +307,22 @@ restore the reports and require separate mirror reconciliation. Both
 receivers must end at the approved tip and pass stock Git's strict fsck.
 The roles use distinct keys on one disposable loopback sshd.
 
+To qualify both workers with fresh td guests, prepare the
+[trusted guest inputs](td-forge/OPERATOR.md#run-checks-in-disposable-td-guests).
+Use the combined private-root and KVM fixture and allow the VM memory
+in the per-process test limit. This is an opt-in run on a td builder.
+It leaves installed services alone. The disposable submission verifies
+the guest OS identity, compiles and runs a native Rust program and
+provisions the control plane with `td-builder check list-gates` in
+the job sandbox. Each report has a five-minute test deadline.
+
+```sh
+TD_TEST_TRUSTED_ROOT=private-kvm TD_RUN_CAPPED_MIB=12288 \
+    TD_FORGE_QUALIFY=1 TD_FORGE_SSH_BIN=/bin TD_FORGE_KVM="$kit" \
+    cargo test --release --offline --locked \
+    --manifest-path td-forge/Cargo.toml --test client -- --ignored qualify_td
+```
+
 Run `native-boot-forge` separately for the appliance and whole-disk
 recovery path. Neither exercise needs production credentials or
 network access to a publisher.
