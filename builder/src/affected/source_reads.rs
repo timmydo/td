@@ -13,7 +13,7 @@ pub(super) fn may_read_changed(
     donor: &str,
     changed: &[String],
 ) -> Result<bool, String> {
-    if has_computed_embed(&strip_comments(text)) {
+    if has_computed_embed(&strip_comments(text)) || (donor == "td-agent" && agent_directory(text)) {
         return Ok(true);
     }
     let Some(mut pending) = named_files(text, donor) else {
@@ -84,6 +84,28 @@ pub(super) fn may_read_changed(
     Ok(false)
 }
 
+// New directory components could be joined to a computed file. The
+// existing bare names describe program selections and reserved paths.
+fn agent_directory(text: &str) -> bool {
+    split_directory(text, "td-agent")
+        || text.match_indices("td-agent\"").any(|(at, _)| {
+            let Some((_, prefix)) = text.get(..at).and_then(|before| before.rsplit_once('"'))
+            else {
+                return true;
+            };
+            !matches!(
+                prefix,
+                ".local/share/"
+                    | ".config/"
+                    | "/bin/"
+                    | "/w/bin/"
+                    | "/opt/workspace/bin/"
+                    | "/td/store/a-td-agent/bin/"
+                    | "."
+            )
+        })
+}
+
 /// All directory mentions must finish as literal file paths. A directory,
 /// placeholder, escape or parent traversal cannot establish a narrow scope.
 fn named_files(text: &str, donor: &str) -> Option<Vec<String>> {
@@ -91,10 +113,15 @@ fn named_files(text: &str, donor: &str) -> Option<Vec<String>> {
     let mut files = Vec::new();
     let mut rest = text;
     while let Some(at) = rest.find(&needle) {
-        let before = rest.get(..at)?.chars().next_back();
+        let prefix = rest.get(..at)?;
+        let before = prefix.chars().next_back();
         let tail = rest.get(at..)?;
         rest = tail.get(needle.len()..)?;
-        if before.is_some_and(super::is_name_char) {
+        // A field after an escaped newline has 'n' just before the donor.
+        if before.is_some_and(super::is_name_char)
+            && !prefix.ends_with(r"\n")
+            && !prefix.ends_with(r"\t")
+        {
             continue;
         }
         let len = tail
@@ -312,6 +339,157 @@ pub(super) enum Scope<'a> {
     Workspace(&'a [super::GateCrate], &'a str),
 }
 
+/// Workspace admission data, including intentionally invalid grants.
+/// Match complete fields so a new path keeps the whole-crate edge.
+const AGENT_GRANT_FIELDS: &[&str] = &[
+    r".config/td-agent/reviews/review-1/source",
+    r".local/share/td-agent//ws/n/r.git",
+    r".local/share/td-agent/publish/n/r.git",
+    r".local/share/td-agent/store/.git/objects",
+    r".local/share/td-agent/store/github.com-x_y-0123456789abcdef.git/objects",
+    r".local/share/td-agent/store/local-x-0123456789abcdef.git/objects",
+    r".local/share/td-agent/store/repo.git/objects",
+    r".local/share/td-agent/store/s.git/objects",
+    r".local/share/td-agent/store/x.git",
+    r".local/share/td-agent/store/x.git/objects/info",
+    r".local/share/td-agent/ws",
+    r".local/share/td-agent/ws/-n/r.git",
+    r".local/share/td-agent/ws/../r.git",
+    r".local/share/td-agent/ws/n/.git",
+    r".local/share/td-agent/ws/n/a{stem}.git",
+    r".local/share/td-agent/ws/n/r",
+    r".local/share/td-agent/ws/n/r .git",
+    r".local/share/td-agent/ws/n/r.git/objects",
+    r".local/share/td-agent/ws/n/{stem}.git",
+    r".local/share/td-agent/ws/td-agent-01234567",
+    r".local/share/td-agent/ws/td-agent-01234567/td-2.git",
+    r".local/share/td-agent/ws/w-01234567/td.git",
+    r".local/share/td-agent/ws/w/r.git",
+    r".local/share/td-agent/ws/work/repo.git",
+    r".local/state/td-agent/conversations/",
+    r".local/state/td-agent/conversations/0123456789abcdef0123456789abcdef",
+    r".local/state/td-agent/conversations/0123456789abcdef0123456789abcdef/review/review.git",
+    r".local/state/td-agent/conversations/0123456789abcdef0123456789abcdef/review/review.git/config",
+    r".local/state/td-agent/conversations/0123456789abcdef0123456789abcdef/review/review.git/objects",
+    r".local/state/td-agent/jail/0123/scratch",
+    r".local/state/td-agent/jail/0123456789ABCDEF0123456789abcdef/scratch",
+    r".local/state/td-agent/jail/0123456789abcdef0123456789abcdef",
+    r".local/state/td-agent/jail/0123456789abcdef0123456789abcdef/home",
+    r".local/state/td-agent/jail/0123456789abcdef0123456789abcdef/runtime/tmp",
+    r".local/state/td-agent/jail/0123456789abcdef0123456789abcdef/scratch",
+    r".local/state/td-agent/review-runs",
+    r".local/state/td-agent/review-runs/agent-1/source",
+    r".local/state/td-agent/review-runs/review-0/source",
+    r".local/state/td-agent/review-runs/review-01/source",
+    r".local/state/td-agent/review-runs/review-1",
+    r".local/state/td-agent/review-runs/review-1/home",
+    r".local/state/td-agent/review-runs/review-1/repository.git",
+    r".local/state/td-agent/review-runs/review-1/repository.git/objects",
+    r".local/state/td-agent/review-runs/review-1/scratch",
+    r".local/state/td-agent/review-runs/review-1/source",
+    r".local/state/td-agent/review-runs/review-1/source/child",
+    r".local/state/td-agent/review-runs/review-65/source",
+    r".local/state/td-agent/review-runs/{slot}/{tree}",
+    r".local/state/td-agent/review-slots/review-1",
+    r".local/state/td-agent/reviews/source",
+    r"0\trw\t.local/share/td-agent/ws/w/r.git",
+    r"entry=/td/store/a-td-agent/bin/td-agent",
+    r"read .local/share/td-agent/store/s.git/objects",
+    r"read .local/share/td-agent/ws/w/r.git",
+    r"read=/var/home/alice/.local/share/td-agent/store/s.git/objects",
+    r"read=/var/home/alice/.local/share/td-agent/ws/w/r.git",
+    r"repository .local/share/td-agent/ws/w/r.git",
+    r"repository=/var/home/alice/.local/share/td-agent/ws/w/r.git",
+    r"worktree .local/share/td-agent/store/s.git/objects",
+    r"worktree .local/state/td-agent/jail/0123/scratch",
+    r"worktree .local/state/td-agent/jail/0123456789abcdef0123456789abcdef/scratch",
+    r"worktree=/var/home/alice/.local/share/td-agent/ws/w/r.git",
+    r"worktree=/var/home/alice/.local/state/td-agent/jail/0123456789abcdef0123456789abcdef/scratch",
+    r"write .local/share/td-agent/ws/w/r.git",
+    r"write .local/state/td-agent/jail/0123456789abcdef0123456789abcdef/scratch",
+    r"write=/var/home/alice/.local/share/td-agent/store/s.git/objects",
+    r"write=/var/home/alice/.local/share/td-agent/ws/w/r.git",
+];
+
+fn omit_agent_fixtures(path: &Path, code: &str, text: &mut String, start: usize) {
+    // Remove one occurrence per known bare program or directory name.
+    // A second use, even in the same file, must be reconsidered.
+    let program = r##"let entry = base.join("td-agent");
+        fs::write(&entry, b"#!/bin/sh\n").unwrap();"##;
+    let markers: &[&str] = match path.to_str() {
+        Some("engine/src/workload_grants.rs") => &[
+            "\"systemd\",\n    \"td-agent\",\n    \"vivaldi\",",
+            r#""applications", "keyrings", "td-agent", "td-pass""#,
+            r#"Some("share"), Some("td-agent"), Some("ws")"#,
+            r#"Some("share"), Some("td-agent"), Some("store")"#,
+            r#"Some("state"), Some("td-agent"), Some("jail")"#,
+            r#"Some("state"), Some("td-agent"), Some("review-runs")"#,
+        ],
+        Some("td-authd/tests/launch.rs") => {
+            &["\"td-dua\",\n        \"td-agent\",\n        \"td-software\","]
+        }
+        Some("td-jail/src/transition.rs") => &[
+            "name: \"td-agent\".into(),\n                    source: \"/w/bin/td-agent\".into(),",
+            r#"assert_eq!(parsed.programs, ["td-agent", "td-txt"]);"#,
+        ],
+        Some("td-jail/src/workspace.rs") => &[
+            program,
+            program,
+            program,
+            r#"for good in ["td-agent", "td-txt", "a.b_c"]"#,
+        ],
+        _ => &[],
+    };
+    for marker in markers {
+        if let Some(at) = text.get(start..).and_then(|source| source.find(marker)) {
+            if let Some(name) = marker.find("td-agent") {
+                // Keep all following byte offsets unchanged.
+                let offset = start.saturating_add(at).saturating_add(name);
+                text.replace_range(offset..offset.saturating_add("td-agent".len()), "programs");
+            }
+        }
+    }
+    if !matches!(
+        path.to_str(),
+        Some(
+            "td-authd/tests/grant_views.rs"
+                | "td-authd/tests/workspace.rs"
+                | "td-jail/src/authority.rs"
+                | "td-jail/src/workspace.rs"
+                | "engine/src/workload_grants.rs"
+        )
+    ) {
+        return;
+    }
+    // Work backwards in the selection copy. Import resolution uses the
+    // unchanged source, including the real td-agent/src/jail.rs read.
+    for (at, _) in code.rmatch_indices("td-agent/") {
+        let Some(before) = code.get(..at) else {
+            continue;
+        };
+        let Some(after) = code.get(at..) else {
+            continue;
+        };
+        let Some((_, prefix)) = before.rsplit_once('"') else {
+            continue;
+        };
+        let Some((suffix, _)) = after.split_once('"') else {
+            continue;
+        };
+        let from = at.saturating_sub(prefix.rsplit(r"\n").next().unwrap_or("").len());
+        let end = at.saturating_add(suffix.split(r"\n").next().unwrap_or("").len());
+        if code
+            .get(from..end)
+            .is_some_and(|field| AGENT_GRANT_FIELDS.contains(&field))
+        {
+            text.replace_range(
+                start.saturating_add(from)..start.saturating_add(end),
+                "grant",
+            );
+        }
+    }
+}
+
 /// Read local literal includes with their original directories, even when
 /// they are not .rs files. Foreign roster sources have their own graph nodes;
 /// non-roster shared sources are expanded here instead.
@@ -348,8 +526,14 @@ pub(super) fn consumer_inputs(
             continue;
         };
         let mut code = strip_comments(&raw);
+        let start = text.len();
         text.push_str(&code);
         text.push('\n');
+        if matches!(scope, Scope::Roster) {
+            if let Ok(path) = file.strip_prefix(root) {
+                omit_agent_fixtures(path, &code, &mut text, start);
+            }
+        }
         if matches!(scope, Scope::Workspace(..)) {
             if let Ok(path) = file.strip_prefix(root) {
                 omit_non_source_marker(path, &mut code);
@@ -443,6 +627,40 @@ mod tests {
 
     fn reads(root: &Path, text: &str, changed: &str) -> bool {
         may_read_changed(root, text, "td-aa", &[changed.to_string()]).unwrap()
+    }
+
+    #[test]
+    fn agent_fixture_paths_are_exact_and_local_to_the_grant_tests() {
+        let root = fixture();
+        let changes = ["td-agent/src/screen.rs".to_string()];
+        let reader = Path::new("td-authd/tests/workspace.rs");
+        let fixture = r#"let grant = ".local/share/td-agent/ws/w/r.git";"#;
+        let reads = |path: &Path, extra: &str| {
+            let code = format!("{fixture}\n{extra}");
+            let mut text = format!("prefix\n{code}");
+            omit_agent_fixtures(path, &code, &mut text, "prefix\n".len());
+            may_read_changed(&root, &text, "td-agent", &changes).unwrap()
+        };
+        assert!(!reads(reader, ""));
+        assert!(reads(Path::new("td-other/src/lib.rs"), ""));
+        let unchecked: Vec<_> = [
+            r#"let base = Path::new(".."); let entry = base.join("td-agent"); std::fs::read(entry.join("src/screen.rs"));"#,
+            r#"std::fs::read(Path::new(concat!("../td-agen", "t")).join("src/screen.rs"));"#,
+        ].into_iter().filter(|extra| !reads(reader, extra)).collect();
+        assert!(unchecked.is_empty(), "{unchecked:?}");
+        for extra in [
+            r#"include_str!("../../td-agent/src/screen.rs");"#,
+            r#"std::fs::read("../td-agent/src/other.rs");"#,
+            r#"std::fs::read_dir("../td-agent");"#,
+            r#"Path::new("td-agent").join(name);"#,
+            r#"let entry = base.join("td-agent").join(name);"#,
+            r#"["../td-agen", "t/src/screen.rs"].concat()"#,
+            r#"format!(".local/share/td-agent/ws/{file}")"#,
+            r#"let changed = ".local/share/td-agent/ws/w/r.git/../../../src";"#,
+            r#"let other = ".local/share/td-agent/ws/w/r.git\ntd-agent/src/other.rs";"#,
+        ] {
+            assert!(reads(reader, extra), "{extra}");
+        }
     }
 
     #[test]

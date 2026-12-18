@@ -6797,21 +6797,26 @@ fn narrow_cargo_commands(
     let Some(mut selected) = changed_roster_crates(roster, changed) else {
         return Ok(all);
     };
-    if matches!(selected.as_slice(), [only] if only == "td-compositor")
-        && changed
-            .iter()
-            .all(|p| PRIVATE_COMPOSITOR_SOURCES.contains(&p.as_str()))
-    {
-        if changed.iter().all(|p| regular_source(root, p))
-            && !compositor_source_reader(root, roster, changed)?
+    let private_compositor = selected.iter().any(|s| s == "td-compositor")
+        && changed.iter().all(|p| {
+            PRIVATE_COMPOSITOR_SOURCES.contains(&p.as_str())
+                || (p.starts_with("td-agent/src/") && p.ends_with(".rs"))
+        });
+    if private_compositor {
+        if !changed.iter().all(|p| regular_source(root, p))
+            || compositor_source_reader(root, roster, changed)?
         {
+            return Ok(all);
+        }
+        selected.retain(|s| s != "td-compositor");
+        if selected.is_empty() {
             // Only the native commands launch this checkout's compositor.
             all.retain(|cmd| {
                 matches!(cmd_manifest_crate(cmd), None | Some("td-compositor"))
                     || native_command(cmd)
             });
+            return Ok(all);
         }
-        return Ok(all);
     }
     let uncached;
     let graph = match memo {
@@ -6841,6 +6846,11 @@ fn narrow_cargo_commands(
     }
     let readers = &graph.readers;
     close_over_changed_readers(root, roster, &mut selected, readers, changed)?;
+    if private_compositor {
+        // The agent's own readers still close over the entire graph,
+        // including the compositor if the agent independently reaches it.
+        push_unique(&mut selected, "td-compositor");
+    }
     let mail = matches!(selected.as_slice(), [only] if only == "td-mta");
     let forge = forge_only(root, changed, &selected);
     if (mail && !pinned_edges(readers, "td-mta", MAIL_EDGES))
@@ -6865,7 +6875,9 @@ fn narrow_cargo_commands(
     let narrowed: Vec<String> = all
         .iter()
         .filter(|cmd| match cmd_manifest_crate(cmd) {
-            Some(c) => selected.iter().any(|s| s == c),
+            Some(c) => {
+                selected.iter().any(|s| s == c) || (private_compositor && native_command(cmd))
+            }
             None => !forge || is_format_check(cmd),
         })
         .cloned()
@@ -6991,9 +7003,11 @@ fn may_read_compositor(reader: &str, text: &str, changed: &[String]) -> bool {
     }
     let quoted = joined_quoted(text);
     if changed.iter().any(|path| {
-        path.rsplit('/')
-            .next()
-            .is_some_and(|file| text.contains(file) || quoted.contains(file))
+        path.starts_with("td-compositor/")
+            && path
+                .rsplit('/')
+                .next()
+                .is_some_and(|file| text.contains(file) || quoted.contains(file))
     }) {
         return true;
     }
@@ -12128,6 +12142,43 @@ mod tests {
     }
 
     #[test]
+    fn agent_fixture_paths_do_not_pull_in_unrelated_tests() {
+        let root = repo_root();
+        if discover_gate_crates(&root).is_err() {
+            return;
+        }
+        let all = cargo_test_cmds_all(&root).unwrap();
+        let expected: Vec<_> = all
+            .iter()
+            .filter(|cmd| matches!(cmd_manifest_crate(cmd), None | Some("td-agent")))
+            .cloned()
+            .collect();
+        let screen = "td-agent/src/screen.rs".to_string();
+        let selected = cargo_test_cmds(&root, std::slice::from_ref(&screen)).unwrap();
+        assert_eq!(selected.len(), expected.len());
+        assert_eq!(selected, expected);
+        for other in [
+            "td-agent/src/jail.rs",
+            "td-agent/Cargo.toml",
+            "td-agent/src/deleted.rs",
+        ] {
+            let mixed = cargo_test_cmds(&root, &[screen.clone(), other.into()]).unwrap();
+            assert!(crate_tests(&mixed, "td-jail").next().is_some(), "{other}");
+        }
+        let mixed = cargo_test_cmds(&root, &[screen, "td-compositor/src/bar.rs".into()]).unwrap();
+        let both: Vec<_> = all
+            .into_iter()
+            .filter(|cmd| {
+                expected.contains(cmd)
+                    || cmd_manifest_crate(cmd) == Some("td-compositor")
+                    || native_command(cmd)
+            })
+            .collect();
+        assert_eq!(mixed.len(), both.len());
+        assert_eq!(mixed, both);
+    }
+
+    #[test]
     fn private_compositor_edits_run_the_tool_and_all_native_consumers() {
         let root = repo_root();
         let Ok(roster) = discover_gate_crates(&root) else {
@@ -12808,7 +12859,7 @@ mod tests {
         }
         // An editor change also reaches the agent's file tools and their readers.
         let commands = cargo_test_cmds(&root, &paths).unwrap();
-        let mut expected = cargo_test_cmds(&root, &["td-agent/src/files.rs".into()]).unwrap();
+        let mut expected = cargo_test_cmds(&root, &["td-agent/Cargo.toml".into()]).unwrap();
         for command in gate_cmds() {
             if cmd_manifest_crate(&command) == Some("td-editor") && !expected.contains(&command) {
                 expected.push(command);

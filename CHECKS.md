@@ -557,7 +557,11 @@ Cargo reader selection distinguishes an initial source-file edit from a
 whole-crate dependency change. A reader naming shared files only through
 literal imports (including escaped source fixtures) runs only when those
 files or their resolved literal embeds change. Runtime path uses retain
-the whole-crate edge. Consumer-local `include!` inputs are followed with
+the whole-crate edge. In the workspace admission code and tests, the
+exact grant fields in `AGENT_GRANT_FIELDS` describe workload data. They
+do not read the agent sources. An edit to `td-agent/src/jail.rs` still
+selects the jail's real source import and its downstream readers.
+Consumer-local `include!` inputs are followed with
 their original file directories, including non-`.rs` files; text and
 byte includes remain data. Top-level literal `#[path]` modules are
 followed recursively; other module forms, computed paths, missing files,
@@ -586,8 +590,10 @@ every declared native compositor test. The other crates' ordinary tests
 and Clippy do not launch the changed tool. Selection checks their
 manifests and sources, including compiled imports, for reads of the
 changed implementation. A new source dependency, unrecognized compositor
-path or incomplete scan restores the full Cargo list. Edits to shared
-modules or mixed with other code use the usual reader graph. The same
+path or incomplete scan restores the full Cargo list. When mixed with
+regular Rust sources under `td-agent/src/`, this set is combined with
+the agent's normal reader closure. Edits to shared modules or other
+mixed code changes use the usual reader graph. The same
 rule applies to Cargo journal comparisons. Recipe scope is unchanged.
 
 A change confined to the forge's existing Rust sources and tests
