@@ -2,8 +2,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Source-level contracts the compiler cannot express: the crate's file
-//! inventory, that it forbids `unsafe` and declares the toolkit and td-fs
-//! as its two dependencies, that the device and raw layers are td-ui's,
+//! inventory, that it forbids `unsafe`, declares only sibling crates,
+//! and leaves raw device access to those crates,
 //! and the words td's boot oracle and units read, by value.
 
 use std::collections::BTreeSet;
@@ -24,7 +24,14 @@ fn names(dir: &str) -> BTreeSet<String> {
         .collect()
 }
 
-const SOURCES: &[&str] = &["app.rs", "job.rs", "main.rs", "ready.rs", "session.rs"];
+const SOURCES: &[&str] = &[
+    "app.rs",
+    "render_trial.rs",
+    "job.rs",
+    "main.rs",
+    "ready.rs",
+    "session.rs",
+];
 
 /// A file's production text: everything before its test module.
 fn production(name: &str) -> String {
@@ -109,16 +116,16 @@ fn the_words_units_and_the_boot_oracle_read_are_pinned() {
 }
 
 #[test]
-fn the_manifest_declares_the_toolkit_td_pty_and_td_fs_and_joins_the_gate() {
+fn the_manifest_declares_only_the_expected_siblings_and_joins_the_gate() {
     let manifest = read("Cargo.toml");
     assert!(manifest.contains("[workspace]\n"), "own workspace root");
     assert!(
         manifest.contains(
-            "\n[dependencies]\ntd-fs = { path = \"../td-fs\" }\ntd-pty = { path = \"../td-pty\" }\ntd-ui = { path = \"../td-ui\" }\n"
+            "\n[dependencies]\ntd-alloc = { path = \"../td-alloc\" }\ntd-fs = { path = \"../td-fs\" }\ntd-gpu-linux = { path = \"../td-gpu-linux\" }\ntd-pty = { path = \"../td-pty\" }\ntd-ui = { path = \"../td-ui\" }\n"
         ),
-        "td-fs, the PTY and the toolkit by path"
+        "all five dependencies by path"
     );
-    assert_eq!(manifest.matches("path =").count(), 3, "three dependencies");
+    assert_eq!(manifest.matches("path =").count(), 5);
     for table in [
         "[dev-dependencies]",
         "[build-dependencies]",
@@ -141,7 +148,9 @@ fn the_manifest_declares_the_toolkit_td_pty_and_td_fs_and_joins_the_gate() {
         assert!(manifest.contains(&format!("{lint} = \"deny\"")), "{lint}");
     }
     let lock = read("Cargo.lock");
-    assert_eq!(lock.matches("[[package]]").count(), 14);
+    assert_eq!(lock.matches("[[package]]").count(), 16);
+    assert!(lock.contains("name = \"td-gpu\""));
+    assert!(lock.contains("name = \"td-gpu-linux\""));
     assert!(lock.contains("name = \"td-widgets\""));
     assert!(lock.contains("name = \"td-keyboard\""));
     assert!(lock.contains("name = \"td-pixels\""));

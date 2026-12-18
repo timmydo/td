@@ -741,6 +741,8 @@ mod tests {
                 "td-fs",
                 "td-gif",
                 "td-git",
+                "td-gpu",
+                "td-gpu-linux",
                 "td-h1",
                 "td-h2",
                 "td-html",

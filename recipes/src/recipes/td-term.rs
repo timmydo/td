@@ -10,6 +10,7 @@ use crate::types::Recipe;
 /// td-fs, whose atomic replace installs the
 /// runtime terminfo entry and whose bounded read takes the status and
 /// passwd files, is staged too. Its lock lists only itself, td-alloc,
+/// td-gpu-linux and its encoder td-gpu,
 /// td-fs, td-pty and td-ui with td-ui's td-draw, td-keyboard, td-widgets, td-encoding, td-coverage, td-pixels, td-font, td-math and
 /// td-std, so the
 /// closure is std and the vendor set is
@@ -23,6 +24,8 @@ pub fn recipe() -> Recipe {
         .local_source_trees(&[
             "td-fs",
             "td-alloc",
+            "td-gpu",
+            "td-gpu-linux",
             "td-pty",
             "td-draw",
             "td-widgets",
@@ -59,6 +62,8 @@ mod tests {
             Some(vec![
                 "td-fs".into(),
                 "td-alloc".into(),
+                "td-gpu".into(),
+                "td-gpu-linux".into(),
                 "td-pty".into(),
                 "td-draw".into(),
                 "td-widgets".into(),

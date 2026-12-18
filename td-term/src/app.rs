@@ -19,6 +19,7 @@
 
 use crate::job;
 use crate::ready;
+use crate::render_trial::Trial;
 use crate::session;
 use std::ffi::OsString;
 use std::fs::File;
@@ -75,6 +76,7 @@ pub struct Options {
     /// The outline face's size in points (`--font-size`), or `None` for
     /// the face fitted to the bitmap face's cell.
     pub font_size: Option<f32>,
+    pub render_test: Option<PathBuf>,
 }
 
 /// What an operator sees in a title bar until the child sets its own
@@ -615,6 +617,7 @@ impl DesktopFrame {
 
 pub struct Window {
     client: Client<Object>,
+    trial: Option<Trial>,
     font: td_ui::font::Font,
     /// The cell the grid is laid on, the outline face's when there is one
     /// (`vt_render::cell_size`).
@@ -717,6 +720,7 @@ impl Window {
         let (sender, events) = sync_channel(MAX_PENDING_EVENTS);
         Ok(Self {
             client,
+            trial: None,
             font,
             cell,
             palette: render::Palette::pinned(),
@@ -2131,11 +2135,14 @@ impl Window {
     fn frame_complete(&self) -> bool {
         self.frame.as_ref().is_some_and(|frame| {
             frame.presented
-                && self
+                && (self
                     .client
                     .buffers()
                     .iter()
                     .any(|buffer| buffer.id() == frame.buffer && !buffer.busy())
+                    || self.client.dmabufs().iter().any(|slot| {
+                        matches!(slot, td_ui::client::DmabufSlot::Available { buffer, .. } if *buffer == frame.buffer)
+                    }))
         })
     }
 
@@ -2804,6 +2811,16 @@ impl App for Window {
         // Throttled on the frame in flight: only the latest state is drawn,
         // because what comes between is superseded before anything is
         // allocated for it.
+        let size = (wanted.size.width, wanted.size.height);
+        // Startup and the clipboard proof require a released SHM frame.
+        if self.child.is_some() && !self.proof.enabled && self.trial.is_none() {
+            if let Some(path) = self.options.render_test.take() {
+                self.trial = Some(Trial::start(&mut self.client, path)?);
+            }
+        }
+        if let Some(trial) = &mut self.trial {
+            self.desktop_frame.refresh |= trial.poll(&mut self.client, size, self.cell)?;
+        }
         let resize = self.adopted != Some(wanted.size);
         if self.client.can_present()
             && (self.drawn != Some(wanted) || self.stale || resize || self.desktop_frame.refresh)
@@ -2846,41 +2863,71 @@ impl App for Window {
             });
             let (palette, font, outline) = (&self.palette, &self.font, &mut self.outline);
             let painted = &mut self.painted;
-            let (width, height) = (wanted.size.width, wanted.size.height);
-            let presented = self.client.present_described(
-                width,
-                height,
-                Some(Object::VisibleText),
-                &mut |pixels, held, text| {
-                    if let Some(out) = text {
-                        let group = self
-                            .child
-                            .as_ref()
-                            .filter(|c| c.status.is_none())
-                            .and_then(|c| job::frame_group(&self.procfs, c.pid));
-                        self.desktop_frame.describe(group, out);
-                        let _ = snapshot.describe(
+            let (width, height) = size;
+            let start = self.trial.as_ref().map(|_| std::time::Instant::now());
+            let slot = match &mut self.trial {
+                Some(trial) => trial.prepare(
+                    &mut self.client,
+                    &snapshot,
+                    palette,
+                    font,
+                    outline.as_mut(),
+                    size,
+                )?,
+                _ => None,
+            };
+            let mut describe = |out: &mut td_ui::window::FrameText| {
+                let group = self
+                    .child
+                    .as_ref()
+                    .filter(|c| c.status.is_none())
+                    .and_then(|c| job::frame_group(&self.procfs, c.pid));
+                self.desktop_frame.describe(group, out);
+                let _ = snapshot.describe(
+                    palette,
+                    height / self.cell.1.max(1),
+                    width / self.cell.0.max(1),
+                    out,
+                );
+            };
+            let gpu = if let Some(index) = slot {
+                self.client.present_dmabuf(
+                    index,
+                    size,
+                    size,
+                    Some(Object::VisibleText),
+                    &mut describe,
+                )?
+            } else {
+                false
+            };
+            let presented = gpu
+                || self.client.present_described(
+                    width,
+                    height,
+                    Some(Object::VisibleText),
+                    &mut |pixels, held, text| {
+                        if let Some(out) = text {
+                            describe(out);
+                        }
+                        let outline = outline.as_mut().map(render::Zoom::face_mut);
+                        let changed = render::render_changed(
+                            &snapshot,
                             palette,
-                            height / self.cell.1.max(1),
-                            width / self.cell.0.max(1),
-                            out,
-                        );
-                    }
-                    let outline = outline.as_mut().map(render::Zoom::face_mut);
-                    let changed = render::render_changed(
-                        &snapshot,
-                        palette,
-                        font,
-                        outline,
-                        pixels,
-                        (width, height),
-                        held,
-                        painted,
-                    )?;
-                    Ok(changed.map_or(Changed::All, Changed::Rows))
-                },
-            )?;
+                            font,
+                            outline,
+                            pixels,
+                            (width, height),
+                            held,
+                            painted,
+                        )?;
+                        Ok(changed.map_or(Changed::All, Changed::Rows))
+                    },
+                )?;
             if presented {
+                if let (Some(trial), Some(start)) = (&mut self.trial, start) {
+                    trial.record(size, gpu, start.elapsed());
+                }
                 if took {
                     self.flash = Some(clock.saturating_add(BELL_FLASH_MS));
                 }
@@ -3290,6 +3337,7 @@ mod tests {
             working_directory: None,
             command: Vec::new(),
             font_size: None,
+            render_test: None,
         };
         let mut window = Window::new(ours, options, "/run/wayland-test".into()).unwrap();
         for event in [
@@ -3375,6 +3423,185 @@ mod tests {
             .flat_map(|n| format!("{n}\r\n").into_bytes())
             .collect();
         window.output(&lines).unwrap();
+    }
+
+    fn importing() -> (Window, UnixStream, u32) {
+        let (mut w, peer) = presented();
+        peer::drain(&peer).unwrap();
+        w.event(global(70, "zwp_linux_dmabuf_v1", 4)).unwrap();
+        assert!(w.client.bind_dmabuf(128, None).unwrap());
+        w.trial = Some(Trial::scripted());
+        let (bind, _) = peer::drain(&peer).unwrap();
+        let get = bind.last().unwrap();
+        let feedback = Cursor::new(&get.payload).u32().unwrap();
+        let file = backing_file(&std::env::temp_dir(), 16).unwrap();
+        file.write_all_at(b"XR24", 0).unwrap();
+        peer::push_descriptor(w.client.connection(), file.into()).unwrap();
+        for (op, args) in [
+            (1, &[16][..]),
+            (2, &[8, 128, 0]),
+            (4, &[8, 128, 0]),
+            (5, &[2, 0]),
+            (6, &[0]),
+            (3, &[]),
+            (0, &[]),
+        ] {
+            w.event(message(feedback, op, args)).unwrap();
+        }
+        assert!(w.client.dmabuf_enabled());
+        w.draw().unwrap();
+        assert!(!w.client.pixels().is_empty());
+        let (sent, _) = peer::drain(&peer).unwrap();
+        let create = sent
+            .iter()
+            .find(|m| m.object == get.object && m.opcode == 1)
+            .unwrap();
+        let params = Cursor::new(&create.payload).u32().unwrap();
+        complete(&mut w);
+        (w, peer, params)
+    }
+
+    #[test]
+    fn render_trial_preserves_shm_startup_and_handles_unavailable_devices() {
+        let (mut w, _peer) = fixture();
+        w.options.render_test = Some("/dev/dri/card0".into());
+        configure(&mut w, 640, 320, true);
+        w.draw().unwrap();
+        assert!(w.trial.is_none());
+        complete(&mut w);
+        assert!(w.ready());
+        w.trial = Some(Trial::start(&mut w.client, w.options.render_test.take().unwrap()).unwrap());
+        w.output(b"still here").unwrap();
+        w.draw().unwrap();
+        assert!(!w.client.pixels().is_empty());
+    }
+
+    #[test]
+    fn trial_redraws_the_latest_snapshot_after_import_and_falls_back_for_color() {
+        use td_ui::client::DmabufSlot;
+        let (mut w, peer, params) = importing();
+        w.output(b"waiting ").unwrap();
+        w.draw().unwrap();
+        assert!(matches!(
+            w.client.dmabufs(),
+            [DmabufSlot::Pending(_), DmabufSlot::Empty, DmabufSlot::Empty]
+        ));
+        assert!(!w.client.pixels().is_empty());
+        complete(&mut w);
+        peer::drain(&peer).unwrap();
+        w.event(global(71, "td_visible_text_v1", 1)).unwrap();
+        let buffer = 0xff00_0000;
+        w.event(message(params, 0, &[buffer])).unwrap();
+        w.output(b"done").unwrap();
+        w.draw().unwrap();
+        assert_eq!(w.client.presented(), Some(buffer));
+        assert!(w.client.pixels().is_empty());
+        assert!(!w.frame_complete());
+        let (messages, _) = peer::drain(&peer).unwrap();
+        assert!(messages
+            .iter()
+            .any(|m| m.payload.windows(12).any(|s| s == b"waiting done")));
+        complete(&mut w);
+        assert!(w.frame_complete());
+        w.output(b"!").unwrap();
+        w.draw().unwrap();
+        assert_eq!(w.client.presented(), Some(buffer));
+        complete(&mut w);
+        w.output(b"\x1b[31mred").unwrap();
+        w.draw().unwrap();
+        assert_ne!(w.client.presented(), Some(buffer));
+        let snapshot = render::Snapshot::new(w.model.as_ref().unwrap(), true, false);
+        let mut expected = vec![0; 640 * 320 * 4];
+        render::render(&snapshot, &w.palette, &w.font, &mut expected, 640, 320).unwrap();
+        assert!(w.client.pixels() == expected);
+    }
+
+    #[test]
+    fn trial_does_not_describe_to_a_replacement_global() {
+        let (mut w, _peer, params) = importing();
+        w.event(global(71, "td_visible_text_v1", 1)).unwrap();
+        w.event(message(params, 0, &[0xff00_0000])).unwrap();
+        w.draw().unwrap();
+        complete(&mut w);
+        w.event(message(td_ui::client::REGISTRY, 1, &[71])).unwrap();
+        w.event(global(72, "td_visible_text_v1", 1)).unwrap();
+        w.desktop_frame.group = Some(100);
+        let generation = w.desktop_frame.generation;
+        w.stale = true;
+        w.draw().unwrap();
+        assert_eq!(w.client.presented(), Some(0xff00_0000));
+        assert_eq!(w.desktop_frame.generation, generation);
+    }
+
+    #[test]
+    fn trial_replaces_an_import_outdated_by_a_quiet_resize() {
+        use td_ui::client::DmabufSlot;
+        let (mut w, peer, params) = importing();
+        configure(&mut w, 641, 325, true);
+        w.draw().unwrap();
+        complete(&mut w);
+        peer::drain(&peer).unwrap();
+        w.event(message(params, 0, &[0xff00_0000])).unwrap();
+        w.draw().unwrap();
+        assert!(matches!(
+            w.client.dmabufs().first(),
+            Some(DmabufSlot::Pending(_))
+        ));
+        let (sent, _) = peer::drain(&peer).unwrap();
+        assert!(sent.contains(&message(0xff00_0000, 0, &[])));
+        assert!(sent
+            .iter()
+            .any(|m| *m == message(m.object, 2, &[641, 325, u32::from_le_bytes(*b"XR24"), 0])));
+    }
+
+    #[test]
+    fn trial_does_not_recycle_busy_images_on_resize_or_feedback_loss() {
+        use td_ui::client::DmabufSlot;
+        let (mut w, _peer, params) = importing();
+        let buffer = 0xff00_0000;
+        w.event(message(params, 0, &[buffer])).unwrap();
+        w.draw().unwrap();
+        assert_eq!(w.client.presented(), Some(buffer));
+        let callback = w.client.frame_callback().unwrap();
+        w.event(message(callback, 0, &[0])).unwrap();
+        w.event(message(DISPLAY, 1, &[callback])).unwrap();
+        configure(&mut w, 641, 325, true);
+        w.draw().unwrap();
+        assert!(matches!(
+            w.client.dmabufs(),
+            [
+                DmabufSlot::Busy { .. },
+                DmabufSlot::Pending(_),
+                DmabufSlot::Empty
+            ]
+        ));
+        assert_eq!(w.client.pixels().len(), 641 * 325 * 4);
+        w.event(message(td_ui::client::REGISTRY, 1, &[70])).unwrap();
+        w.draw().unwrap();
+        assert!(matches!(
+            w.client.dmabufs().first(),
+            Some(DmabufSlot::Busy { .. })
+        ));
+        w.event(message(buffer, 0, &[])).unwrap();
+        w.draw().unwrap();
+        assert!(matches!(
+            w.client.dmabufs().first(),
+            Some(DmabufSlot::Empty)
+        ));
+    }
+
+    #[test]
+    fn trial_stops_importing_after_refusal() {
+        let (mut w, _peer, params) = importing();
+        w.event(message(params, 1, &[])).unwrap();
+        w.output(b"still typing").unwrap();
+        w.draw().unwrap();
+        assert!(!w.client.pixels().is_empty());
+        assert!(w
+            .client
+            .dmabufs()
+            .iter()
+            .all(|s| matches!(s, td_ui::client::DmabufSlot::Empty)));
     }
 
     /// The child's title (OSC 0 or 2) is sent when it changes, ahead of
@@ -5954,6 +6181,7 @@ mod tests {
             working_directory: None,
             command: Vec::new(),
             font_size: None,
+            render_test: None,
         };
         let mut window = Window::new(ours, options, "/run/wayland-test".into()).unwrap();
         for event in [

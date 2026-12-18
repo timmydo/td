@@ -2971,7 +2971,9 @@ the loop ends.
 A handler may opt into visible text with `describes_frame`. The window
 lends it a `FrameText` during `paint_described` only when the compositor
 offers td_visible_text_v1 and the key list is closed. An application
-using the client directly may call `present_described`. A successful
+using the client directly may call `present_described` or supply a
+description callback to `present_dmabuf`. Both request text only
+when the binding is usable. A successful
 paint can provide up to 4096 bytes of UTF-8 for the new surface buffer.
 The no_std registry binds the optional interface once on demand. A
 withdrawn binding stays disabled even if the server reuses its name.

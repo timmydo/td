@@ -5,6 +5,7 @@
 mod app;
 mod job;
 mod ready;
+mod render_trial;
 mod session;
 
 use std::ffi::OsString;
@@ -15,9 +16,9 @@ use td_ui::vt_terminfo as terminfo;
 
 fn usage() -> String {
     "usage: td-term [--socket PATH] [--working-directory PATH] [--font-size POINTS] \
-     [-e|--command|-- PROGRAM [ARG...]] | td-term -h|--help | \
+     [--render-test cpu|RENDER_NODE] [-e|--command|-- PROGRAM [ARG...]] | td-term -h|--help | \
      td-term run [--socket PATH] (--ready-socket|--launch-socket) PATH [--working-directory PATH] \
-     [--command PROGRAM [ARG...]] | td-term probe READY_SOCKET | td-term terminfo PATH | \
+     [--render-test cpu|RENDER_NODE] [--command PROGRAM [ARG...]] | td-term probe READY_SOCKET | td-term terminfo PATH | \
      td-term selftest"
         .into()
 }
@@ -112,6 +113,7 @@ fn parse_run(args: &[OsString], desktop: bool) -> Result<app::Options, String> {
     let mut launched = false;
     let mut working_directory = None;
     let mut font_size = None;
+    let mut render_test = None;
     let mut words = flags.iter();
     while let Some(word) = words.next() {
         let (flag, inline) = match word.split_once('=') {
@@ -139,6 +141,7 @@ fn parse_run(args: &[OsString], desktop: bool) -> Result<app::Options, String> {
                 &mut ready_socket
             }
             "--working-directory" => &mut working_directory,
+            "--render-test" => &mut render_test,
             _ => return Err(format!("unknown flag '{flag}': {}", usage())),
         };
         if slot.is_some() {
@@ -146,6 +149,13 @@ fn parse_run(args: &[OsString], desktop: bool) -> Result<app::Options, String> {
         }
         let value = value()?;
         let path = PathBuf::from(value);
+        if flag == "--render-test" {
+            if value != "cpu" && !value.starts_with("/dev/dri/renderD") {
+                return Err("--render-test requires cpu or a render node".into());
+            }
+            *slot = Some(path);
+            continue;
+        }
         if desktop {
             *slot = Some(if flag == "--working-directory" {
                 std::path::absolute(&path).map_err(|e| format!("{flag} '{value}': {e}"))?
@@ -173,6 +183,7 @@ fn parse_run(args: &[OsString], desktop: bool) -> Result<app::Options, String> {
         working_directory,
         command,
         font_size,
+        render_test,
     })
 }
 
@@ -235,6 +246,35 @@ mod tests {
 
     fn words(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn render_test_is_explicit_and_stops_at_the_child_command() {
+        let cpu = parse_run(&words(&["--render-test=cpu"]), true).unwrap();
+        assert_eq!(cpu.render_test.as_deref(), Some(Path::new("cpu")));
+        let gpu = parse_run(
+            &words(&[
+                "--render-test",
+                "/dev/dri/renderD128",
+                "--ready-socket",
+                "/run/r",
+            ]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            gpu.render_test.as_deref(),
+            Some(Path::new("/dev/dri/renderD128"))
+        );
+        let child = parse_run(&words(&["-e", "cmd", "--render-test", "cpu"]), true).unwrap();
+        assert!(child.render_test.is_none());
+        for bad in [
+            vec!["--render-test"],
+            vec!["--render-test", "/dev/dri/card0"],
+            vec!["--render-test", "cpu", "--render-test", "cpu"],
+        ] {
+            assert!(parse_run(&words(&bad), true).is_err());
+        }
     }
 
     #[test]

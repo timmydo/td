@@ -5,17 +5,13 @@ edition = "2021"
 description = "td's terminal: a Wayland window over a PTY, running td-ui's terminal model, renderer and keyboard encoder, with scrollback, a pointer selection and the clipboard; dependency-free Rust over td's shared UI toolkit"
 license = "MIT"
 
-# Own workspace root, so cargo behaves the same from the main checkout as from
-# a worktree nested under it (see the root Cargo.toml). The toolkit and td-fs,
-# whose atomic replace installs the terminfo entry and whose bounded read
-# takes the status and passwd files, and td-pty, its pseudo-terminal, are
-# the three dependencies,
-# sibling paths in the one spelling the lock guard admits (AGENTS.md 'Rust
-# code').
+# Own workspace root so cargo behaves the same in a nested worktree.
 [workspace]
 
 [dependencies]
+td-alloc = { path = "../td-alloc" }
 td-fs = { path = "../td-fs" }
+td-gpu-linux = { path = "../td-gpu-linux" }
 td-pty = { path = "../td-pty" }
 td-ui = { path = "../td-ui" }
 

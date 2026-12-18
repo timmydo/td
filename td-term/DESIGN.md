@@ -23,13 +23,13 @@ framework. It is not a foot reimplementation and does not inherit foot's
 implementation or compatibility claims.
 
 td-term is its own crate, `td-term/`, and its own static binary. Its manifest
-declares three dependencies, `td-fs = { path = "../td-fs" }`, whose
+declares five sibling dependencies. They are `td-fs`, whose
 atomic replace installs the runtime terminfo entry and whose bounded read
-takes `/proc/self/status` and `/etc/passwd`, `td-pty = { path =
-"../td-pty" }`, its pseudo-terminal, and `td-ui = { path = "../td-ui"
-}`, and its lock lists exactly td-term, td-fs, td-pty, td-ui
-and td-ui's transitive td-alloc, td-coverage, td-draw, td-keyboard, td-widgets, td-encoding, td-font, td-math, td-pixels and
-td-std siblings. It is a
+takes `/proc/self/status` and `/etc/passwd`, `td-pty` for the
+pseudo-terminal, `td-ui` for the toolkit, `td-alloc` for bounded
+scratch and `td-gpu-linux` for optional client rendering. The lock
+also includes the device-independent `td-gpu` encoder and the
+toolkit's transitive siblings. It is a
 td-ui client like td-editor or td-portal's chooser: the Wayland wire codec,
 the connection and its SCM_RIGHTS transport, the object table, the seat,
 keymap compilation, key repeat, pointer decoding, the data device, and the
@@ -37,7 +37,7 @@ clipboard's transfer owners are the toolkit's, shared with every td-owned
 graphical program rather than copied. td-term was
 once an argv[0] personality of the compositor multicall; it left so that the
 compositor carries no terminal and so that the terminal can run under a
-Wayland compositor other than td's (§7). The two now share only the sources
+Wayland compositor other than td's (§7). The two share the encoder and the sources
 td-ui and td-widgets mount from the compositor tree -- the Unifont face, the wire codec and
 the report-text predicate among them -- and the compositor treats td-term as
 it treats
@@ -46,9 +46,9 @@ its terminal authority learns that a terminal it launched is up by running
 `/bin/td-term probe SOCKET` as a subprocess (§4).
 
 All terminal code is dependency-free Rust built by td's pinned Rust
-toolchain. It has no external toolkit, GPU API, dynamic font system, terminal
-daemon, configuration language, plugin interface, or external crate. Its
-renderer is software XRGB8888 into the `wl_shm` buffers td-ui's client owns.
+toolchain. It has no external toolkit, graphics library, dynamic font system,
+terminal daemon, configuration language, plugin interface, or external crate.
+By default it paints XRGB8888 into the `wl_shm` buffers td-ui's client owns.
 
 The implementation has four separable layers:
 
@@ -525,7 +525,7 @@ palette, a scrubbed raster, and a frame that rings the bell or follows one
 are drawn whole. td-term draws only when td-ui's client can present, so
 rendering is coalesced to the latest state behind the frame in flight,
 and the buffer rules are the client's: a submitted buffer is reused or
-mutated only after its `wl_buffer.release`, at most three stay live, and a
+mutated only after its `wl_buffer.release`, at most three SHM buffers stay live, and a
 resize paints into a replacement while the old buffer waits for its
 release. The client writes frame rows into its buffers' pool files, so
 td-term makes those files in `XDG_RUNTIME_DIR` when it is absolute and a
@@ -537,6 +537,47 @@ The PTY and terminal model stay live, and td-ui retries the latest display
 state when space becomes available.
 Every glyph and decoration is clipped to the surface before pixels are
 visited, and a surface smaller than the grid renders its visible corner.
+
+### Client rendering trial
+
+Both profiles accept `--render-test cpu` or `--render-test /dev/dri/renderD128`
+before the child command. Substitute the actual render node. The first
+measures the default software path. The second tries the
+[Linux driver](../td-gpu-linux/DESIGN.md) with the caller's permissions.
+Only start a trial after child creation. Startup and the clipboard proof
+use SHM throughout. No trial runs on an ordinary launch.
+
+Require Linux DMA-BUF v4 feedback for the opened render device and
+explicit linear XRGB8888. A host that advertises only a primary device
+number falls back to SHM. Never derive a device path from feedback.
+Check the device again for each new image. Keep up to three additional
+images in the toolkit's slots, at most one awaiting import. Paint
+through SHM while waiting if no released image is available. On
+successful import, repaint from the current snapshot even if the PTY
+has gone quiet. Keep busy and pending images through resize or loss of
+feedback until the toolkit permits disposal. Wait for release before
+redrawing. Replace an image when the surface or cell dimensions change.
+
+Use `td_ui::vt_render::glyph_grid` in separate reusable scratch bounded
+by the model's cell limit, plus the fixed masks and palette. Draw the
+complete grid and margins. An ineligible snapshot, such as colored
+output or a visual bell, takes the ordinary painter. A driver error,
+failed import or refused scratch reservation ends GPU use for this
+window. A partial Wayland write remains fatal. Both paths supply the
+same visible text and share the frame callback. After a DMA-BUF commit,
+the first software frame repaints the entire surface.
+
+For comparisons, use the same font, window dimensions and paced output
+in both runs. `TD-TERM-RENDER` on stderr identifies the actual path and
+extent. Skip the first committed frame after each change of path or size.
+Report median, 95th percentile and maximum microseconds for each 120
+further consecutive commits. Measure from paint preparation through
+the commit write, including description, uploads and GPU fence waits.
+This excludes PTY parsing, callback latency and scanout. Compare the
+CPU trial with the GPU samples. SHM fallback during the GPU trial may
+also include time spent trying the GPU.
+
+### Visual bell and input
 
 C0 BEL, an atomically dropped keyboard event, or an atomically dropped reply
 sets one coalesced visual-bell bit in the model. The renderer presents that
@@ -1899,7 +1940,7 @@ terminal, and td-term's prove the program:
   within its deadline (`ready.rs`);
 - td-term's confinement tests pin its closed source inventory, that it
   forbids `unsafe` and reaches no raw layer, that its manifest declares
-  td-fs and td-ui alone and joins the gate, that what a close would end
+  the five siblings in §1 and joins the gate, that what a close would end
   is read from `/proc` with no process, signal or ioctl of td-term's
   own, and, by value, the words td's units and boot oracle read: the
   fallback title, the app id the authority probe reads, the proof token,
@@ -1944,6 +1985,7 @@ Invoked bare, or with a flag first, td-term is the desktop profile:
 
 ```text
 td-term [--socket PATH] [--working-directory PATH] [--font-size POINTS]
+        [--render-test cpu|RENDER_NODE]
         [-e|--command PROGRAM [ARG...]]
 ```
 

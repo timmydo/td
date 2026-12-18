@@ -1,0 +1,328 @@
+//! Optional client rendering trial. Each Wayland slot keeps its own completed image.
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use td_gpu_linux::{Layout, RenderNode, Surface};
+use td_ui::client::{Client, DmabufSlot as Slot, Tag, BUFFERS};
+use td_ui::font::Font;
+use td_ui::vt_render::{self, Palette, Snapshot, Zoom};
+
+type Size = (usize, usize);
+type Result<T> = std::result::Result<T, String>;
+static STORAGE: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
+enum Device {
+    Node(PathBuf, u64),
+    #[cfg(test)]
+    Scripted,
+}
+
+enum Backing {
+    Gpu(Surface),
+    #[cfg(test)]
+    Scripted(std::fs::File),
+}
+
+impl Device {
+    fn render(&self, layout: Layout, bytes: &[u8]) -> Option<Backing> {
+        match self {
+            Self::Node(path, expected) => {
+                let node = RenderNode::open(path.to_str()?)?;
+                if node.device() != *expected {
+                    return None;
+                }
+                node.render(layout, bytes).map(Backing::Gpu)
+            }
+            #[cfg(test)]
+            Self::Scripted => {
+                td_ui::wayland::backing_file(&std::env::temp_dir(), layout.output().bytes as usize)
+                    .ok()
+                    .map(Backing::Scripted)
+            }
+        }
+    }
+}
+
+impl Backing {
+    fn redraw(self, grid: &[u8]) -> Option<Self> {
+        match self {
+            Self::Gpu(surface) => surface.redraw(grid).map(Self::Gpu),
+            #[cfg(test)]
+            Self::Scripted(_) => Some(self),
+        }
+    }
+
+    fn image(&self) -> &std::fs::File {
+        match self {
+            Self::Gpu(surface) => surface.image(),
+            #[cfg(test)]
+            Self::Scripted(file) => file,
+        }
+    }
+}
+
+struct Image {
+    surface: Backing,
+    cell: (u8, u8),
+}
+
+#[derive(Default)]
+pub(super) struct Trial {
+    device: Option<Device>,
+    enabled: bool,
+    pending: Option<usize>,
+    images: [Option<Image>; BUFFERS],
+    scratch: Vec<u8>,
+    times: Times,
+}
+
+impl Trial {
+    #[cfg(test)]
+    pub fn scripted() -> Self {
+        Self {
+            device: Some(Device::Scripted),
+            ..Self::default()
+        }
+    }
+
+    pub fn start<T: Tag>(client: &mut Client<T>, path: PathBuf) -> Result<Self> {
+        let mut trial = Self::default();
+        if path != Path::new("cpu") {
+            if let Some(node) = path.to_str().and_then(RenderNode::open) {
+                if client.bind_dmabuf(node.device(), None)? {
+                    trial.device = Some(Device::Node(path, node.device()));
+                }
+            }
+            if trial.device.is_none() {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "TD-TERM-RENDER unavailable node or DMA-BUF global, using SHM"
+                );
+            }
+        }
+        Ok(trial)
+    }
+
+    fn disable(&mut self, reason: &str) {
+        if self.device.take().is_some() {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "TD-TERM-RENDER {reason}, using SHM"
+            );
+        }
+        self.enabled = false;
+    }
+
+    // Schedule a fresh snapshot once feedback or an import arrives, even
+    // when the shell has gone quiet. A callback alone never frees an image.
+    pub fn poll<T: Tag>(&mut self, client: &mut Client<T>, size: Size, cell: Size) -> Result<bool> {
+        if client
+            .dmabufs()
+            .iter()
+            .any(|slot| matches!(slot, Slot::Failed))
+        {
+            self.disable("import failed");
+        }
+        let enabled = self.device.is_some() && client.dmabuf_enabled();
+        let mut refresh = enabled != self.enabled;
+        self.enabled = enabled;
+        for (i, image) in self.images.iter_mut().enumerate() {
+            let discard = match client.dmabufs().get(i) {
+                Some(Slot::Failed) => true,
+                Some(Slot::Available { layout, .. }) => {
+                    !enabled
+                        || layout.extent() != size
+                        || !image
+                            .as_ref()
+                            .is_some_and(|b| (usize::from(b.cell.0), usize::from(b.cell.1)) == cell)
+                }
+                _ => continue,
+            };
+            if self.pending == Some(i) {
+                self.pending = None;
+                // Even a stale reply frees the one pending import for a resize.
+                refresh |= enabled;
+            }
+            if discard && client.discard_dmabuf(i)? {
+                *image = None;
+            }
+        }
+        Ok(refresh)
+    }
+
+    /// Return an available slot containing this snapshot. A new import
+    /// proceeds alongside the ordinary SHM paint for this turn.
+    pub fn prepare<T: Tag>(
+        &mut self,
+        client: &mut Client<T>,
+        snapshot: &Snapshot<'_>,
+        palette: &Palette,
+        font: &Font,
+        outline: Option<&mut Zoom>,
+        size: Size,
+    ) -> Result<Option<usize>> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        let slots = client.dmabufs();
+        let available = slots
+            .iter()
+            .position(|s| matches!(s, Slot::Available { .. }));
+        let Some(index) = available.or_else(|| {
+            if self.pending.is_some() {
+                None
+            } else {
+                slots.iter().position(|s| matches!(s, Slot::Empty))
+            }
+        }) else {
+            return Ok(None);
+        };
+        let Some(bytes) = vt_render::glyph_grid_bytes(snapshot) else {
+            return Ok(None);
+        };
+        if td_alloc::resize_in(&STORAGE, &mut self.scratch, bytes, 0).is_err() {
+            self.disable("grid reservation failed");
+            return Ok(None);
+        }
+        let Some(grid) = vt_render::glyph_grid(
+            snapshot,
+            palette,
+            font,
+            outline.map(Zoom::face_mut),
+            &mut self.scratch,
+            size,
+        ) else {
+            return Ok(None);
+        };
+        let Some(image) = self.images.get_mut(index) else {
+            return Ok(None);
+        };
+        if available.is_some() {
+            let Some(surface) = image.take().and_then(|old| old.surface.redraw(grid.bytes)) else {
+                client.discard_dmabuf(index)?;
+                self.disable("redraw failed");
+                return Ok(None);
+            };
+            *image = Some(Image {
+                surface,
+                cell: grid.cell,
+            });
+            return Ok(Some(index));
+        }
+
+        // The window already checked both axes against MAX_AXIS.
+        let Ok(layout) = Layout::new(size.0 as u16, size.1 as u16, grid.cell) else {
+            return Ok(None);
+        };
+        let Some(surface) = self
+            .device
+            .as_ref()
+            .and_then(|device| device.render(layout, grid.bytes))
+        else {
+            self.disable("initial render failed");
+            return Ok(None);
+        };
+        if client.import_dmabuf(index, size, layout.output().pitch as usize, surface.image())? {
+            *image = Some(Image {
+                surface,
+                cell: grid.cell,
+            });
+            self.pending = Some(index);
+        } else {
+            self.disable("import refused");
+        }
+        Ok(None)
+    }
+
+    pub fn record(&mut self, size: Size, gpu: bool, elapsed: Duration) {
+        self.times.record(size, gpu, elapsed);
+    }
+}
+
+const SAMPLES: usize = 120;
+
+struct Times {
+    size: Size,
+    samples: [u64; SAMPLES],
+    count: usize,
+    gpu: Option<bool>,
+}
+
+impl Default for Times {
+    fn default() -> Self {
+        Self {
+            size: (0, 0),
+            samples: [0; SAMPLES],
+            count: 0,
+            gpu: None,
+        }
+    }
+}
+
+impl Times {
+    fn record(&mut self, size: Size, gpu: bool, elapsed: Duration) {
+        let mode = if gpu { "gpu" } else { "shm" };
+        if self.gpu != Some(gpu) || self.size != size {
+            self.size = size;
+            self.gpu = Some(gpu);
+            self.count = 0;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "TD-TERM-RENDER {mode} {}x{}",
+                size.0,
+                size.1
+            );
+            return;
+        }
+        if let Some(sample) = self.samples.get_mut(self.count) {
+            *sample = elapsed.as_micros() as u64;
+            self.count += 1;
+        }
+        if self.count == SAMPLES {
+            self.samples.sort_unstable();
+            if let Some((p50, p95, max)) = self.summary() {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "TD-TERM-RENDER {mode} {}x{} samples={SAMPLES} paint_to_commit_us p50={p50} p95={p95} max={max}",
+                    size.0, size.1
+                );
+            }
+            self.count = 0;
+        }
+    }
+
+    fn summary(&self) -> Option<(u64, u64, u64)> {
+        let rank = |percent: usize| {
+            self.samples
+                .get((percent * SAMPLES).div_ceil(100).checked_sub(1)?)
+                .copied()
+        };
+        Some((rank(50)?, rank(95)?, rank(100)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timings_exclude_warmup_and_never_mix_paths_or_sizes() {
+        let mut times = Times::default();
+        let size = (641, 325);
+        for _ in 0..5 {
+            times.record(size, false, Duration::from_secs(1));
+        }
+        assert_eq!(times.count, 4);
+        times.record(size, true, Duration::from_secs(1));
+        assert_eq!(times.count, 0);
+        times.record(size, true, Duration::from_secs(1));
+        let bigger = (900, 500);
+        times.record(bigger, true, Duration::from_secs(1));
+        assert_eq!(times.count, 0);
+        for us in (1..=120).rev() {
+            times.record(bigger, true, Duration::from_micros(us));
+        }
+        assert_eq!(times.count, 0);
+        assert_eq!(times.summary(), Some((60, 114, 120)));
+    }
+}

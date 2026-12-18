@@ -865,12 +865,14 @@ impl<T: Tag> Client<T> {
 
     /// Submit only after the rendering fence has completed. The callback
     /// and release are independent, just as for shared memory.
+    /// Describe the frame only when the original binding is usable.
     pub fn present_dmabuf(
         &mut self,
         index: usize,
         extent: (usize, usize),
         geometry: (usize, usize),
-        description: Option<(T, &FrameText)>,
+        tag: Option<T>,
+        describe: impl FnOnce(&mut FrameText),
     ) -> Result<bool> {
         if !self.dmabuf_enabled()
             || !self.can_present()
@@ -878,13 +880,18 @@ impl<T: Tag> Client<T> {
         {
             return Ok(false);
         }
-        let object = self.description_object(description.map(|(tag, _)| tag))?;
+        let object = self.description_object(tag)?;
+        let mut text = FrameText::default();
+        let description = object.map(|id| {
+            describe(&mut text);
+            (id, &text)
+        });
         self.protocol.present_dmabuf_in(
             &EVENT_STORAGE,
             index,
             extent,
             geometry,
-            object.zip(description.map(|(_, text)| text)),
+            description,
             &mut PoolOutput {
                 diagnostics: &self.pool_diagnostics,
                 operation: "submit Wayland DMA-BUF",

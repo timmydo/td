@@ -399,7 +399,12 @@ fn dma_feedback_import_and_release_cross_the_socket() {
     );
     let buffer = 0xff00_0000;
     p.event(message(12, 0, &[buffer])).unwrap();
-    assert!(p.client.present_dmabuf(0, (2, 2), (2, 2), None).unwrap());
+    assert!(p
+        .client
+        .present_dmabuf(0, (2, 2), (2, 2), None, |_| panic!(
+            "no description requested"
+        ))
+        .unwrap());
     assert_eq!(p.client.presented(), Some(buffer));
     assert!(p.client.pixels().is_empty());
     let callback = p.client.frame_callback().unwrap();
@@ -421,7 +426,10 @@ fn dma_feedback_import_and_release_cross_the_socket() {
     p.event(message(REGISTRY, 1, &[72])).unwrap();
     assert!(!p.client.dmabuf_enabled());
     p.event(message(buffer, 0, &[])).unwrap();
-    assert!(!p.client.present_dmabuf(0, (2, 2), (2, 2), None).unwrap());
+    assert!(!p
+        .client
+        .present_dmabuf(0, (2, 2), (2, 2), None, |_| panic!("unavailable image"))
+        .unwrap());
     assert!(p.client.discard_dmabuf(0).unwrap());
     assert_eq!(drain(&b).0, [message(buffer, 0, &[])]);
     dma_formats(&mut p, &b, feedback, &file, 16);
