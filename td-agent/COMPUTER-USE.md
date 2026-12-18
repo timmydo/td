@@ -117,3 +117,16 @@ onto e90e4ea50 preserved the patch (6a5a67bcf). It landed on main as
   the seat becomes available and does not blindly repeat a command.
 - [ ] Complete the goal. Verify exactly one completion notice, acknowledge
   it and check that it stays read after reconnecting.
+
+## CU-24 · Refresh the window list after browser input
+
+CU-19.4 on T14s job 44 showed a skipped crop directly after Firefox
+Find. The previous window numbers expired when the broker continued
+without a list.
+
+- [x] Check that continued KEY and TYPE request new window numbers
+  after the normal redraw delay and after the missing redraw timeout.
+  Returning the list must not request an image.
+- [ ] On a build with this fix, repeat Find on a known Firefox page.
+  Verify that `get_window` can follow the keyboard action directly
+  without a skipped crop or a separate `list_windows` call.

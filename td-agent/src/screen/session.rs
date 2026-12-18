@@ -105,7 +105,7 @@ fn voice_turn(kind: u8, peaks: &[u8]) -> Option<u8> {
 
 enum After {
     Dispatch,
-    Launch,
+    ListWindows,
     Browser,
 }
 
@@ -119,8 +119,9 @@ pub(super) struct FollowUp {
 impl FollowUp {
     fn new(socket: UnixStream, command: &str) -> Option<Self> {
         let after = match command {
-            "TERMINAL" => After::Launch,
-            _ if td_agent_prompt::AppRequest::parse(command).is_some() => After::Launch,
+            "TERMINAL" => After::ListWindows,
+            _ if td_agent_prompt::AppRequest::parse(command).is_some() => After::ListWindows,
+            _ if command.starts_with("KEY ") || command.starts_with("TYPE ") => After::ListWindows,
             _ if command.starts_with("WEB ") => After::Browser,
             _ => After::Dispatch,
         };
@@ -167,7 +168,7 @@ impl FollowUp {
                 let delay = if kind == b'R' { 2350 } else { 350 };
                 Some(if elapsed < delay {
                     b'W'
-                } else if matches!(self.after, After::Launch) {
+                } else if matches!(self.after, After::ListWindows) {
                     b'L'
                 } else {
                     b'C'
@@ -739,13 +740,29 @@ mod tests {
     }
 
     #[test]
-    fn desktop_launch_requests_window_numbers_after_dispatch() {
-        for command in ["OPEN news", "SPLIT firefox mail news", "TERMINAL"] {
+    fn desktop_launch_and_browser_input_refresh_window_numbers() {
+        for command in [
+            "OPEN news",
+            "SPLIT firefox mail news",
+            "TERMINAL",
+            "KEY 2 FIND",
+            "TYPE 2 Beast",
+        ] {
             let (socket, mut seat) = UnixStream::pair().unwrap();
             seat.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-            let mut follow = FollowUp::new(socket, command).unwrap();
-            for (ms, expected) in [(349u32, b'W'), (350, b'L')] {
-                seat.write_all(&[b'D', 0, 4]).unwrap();
+            let mut progress = Progress::default();
+            let admission = td_alloc::Alloc::UNLIMITED;
+            progress
+                .sent(&admission, &format!("MORE {command}"))
+                .unwrap();
+            let mut follow = progress.follow_up(socket).unwrap();
+            for (event, ms, expected) in [
+                (b'R', 2349u32, b'W'),
+                (b'R', 2350, b'L'),
+                (b'D', 349, b'W'),
+                (b'D', 350, b'L'),
+            ] {
+                seat.write_all(&[event, 0, 4]).unwrap();
                 seat.write_all(&ms.to_be_bytes()).unwrap();
                 follow.poll(Instant::now()).unwrap();
                 let mut result = [0];

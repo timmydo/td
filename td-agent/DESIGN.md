@@ -1281,11 +1281,12 @@ the layout. WAIT and requests for another terminal can repeat.
 Discard a pending signature when the seat reports skipped delivery.
 Retain it for an uncertain outcome, including timeout. The seat keeps
 independent limits and guards against repeated input to live surfaces.
-After dispatch
-the broker waits at least 350 ms and allows another two seconds for a
-missing redraw. After a search or a continued OPEN, SPLIT or
-new_terminal, the broker requests the updated window list with the
-result. This costs no additional model call and requests no pixels.
+After dispatch the broker waits at least 350 ms and allows another
+two seconds for a missing redraw. After a search or a continued OPEN,
+SPLIT, new_terminal, KEY or TYPE, the broker requests the updated
+window list with the result. This costs no additional model call and
+requests no pixels. After browser input the model can use a fresh
+window number to request a crop. Browser gestures still need an image.
 If a newly started terminal has not mapped yet, refresh the list
 before taking another action.
 For a terminal watch, unchanged text qualifies after six seconds or

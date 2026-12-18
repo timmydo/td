@@ -87,7 +87,8 @@ pub(crate) const INSTRUCTION: &str = "Answer the current request in plain ASCII 
     Use only the requested address. Never type secrets. TYPE only in a visible focused field. \
     Both browsers also support NEWTAB, NEXTTAB, PREVTAB, RELOAD, FORWARD or BACK via KEY N NAME. \
     Firefox also supports FIND, FINDNEXT, FINDPREV and ESCAPE. Check the Find field is focused in a fresh image before TYPE. Firefox page text needs a requested image. \
-    Observe between controls. Only send messages when explicitly requested. \
+    With more true, KEY and TYPE return a fresh window list. Use its current number with get_window to verify the browser before the next gesture. \
+    Only send messages when explicitly requested. \
     For named layouts use desktop_profile show NAME, then list_apps. Only restore on request. Reuse matching windows. Switch to source workspace, list_windows and move_window to destination. \
     On each destination open missing apps, using new_terminal for additional terminals. Tile by number from the latest list. Refresh if a window is missing. Keep unrelated windows open, including them as extra columns when needed. Verify each workspace. \
     For unnamed desktop setup or restore call load_layout. Switch to its workspace, open missing apps, then tile by number from the latest list. \
