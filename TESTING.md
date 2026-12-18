@@ -239,8 +239,10 @@ A roster crate declaring `native-compositor-tests = true` in its gate
 metadata adds a native process-test command to the host Cargo preflight.
 It requires the discovered `td-compositor` crate. The command is
 attributed to the consumer for affected-check narrowing: a consumer change builds its compositor test tool. The editor file
-publisher also reaches the agent recipe and the agent's Cargo readers. For the cargo narrowing, compositor changes select
-declared native-test consumers as readers even without shared source files.
+publisher also reaches the agent recipe and the agent's Cargo readers.
+Compositor changes always select every declared native test. For changes
+confined to private compositor modules, the preflight can select just
+the native command for each consumer under the rule in `CHECKS.md`.
 
 The host preflight builds the repository's compositor offline in a fresh
 owned directory under `target/` when the first native command needs to

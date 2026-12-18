@@ -2158,11 +2158,15 @@ fn render_cargo_test(cmds: &[String]) -> String {
                         let _ = write!(o, " [also {suffix}]");
                     }
                 }
-                if cmds.iter().any(|cmd| {
-                    cmd.contains(" gate-crates native-compositor ")
-                        && cmd_manifest_crate(cmd) == Some(krate)
-                }) {
-                    o.push_str(" [native compositor tool + tests]");
+                if cmds
+                    .iter()
+                    .any(|cmd| native_command(cmd) && cmd_manifest_crate(cmd) == Some(krate))
+                {
+                    o.push_str(if crate_tests(cmds, krate).next().is_some() {
+                        " [native compositor tool + tests]"
+                    } else {
+                        " [native compositor tool + tests only]"
+                    });
                 }
             }
         }
@@ -6789,10 +6793,26 @@ fn narrow_cargo_commands(
     roster: &[GateCrate],
     changed: &[String],
 ) -> Result<Vec<String>, String> {
-    let all = cargo_test_cmds_all(admission, root)?;
+    let mut all = cargo_test_cmds_all(admission, root)?;
     let Some(mut selected) = changed_roster_crates(roster, changed) else {
         return Ok(all);
     };
+    if matches!(selected.as_slice(), [only] if only == "td-compositor")
+        && changed
+            .iter()
+            .all(|p| PRIVATE_COMPOSITOR_SOURCES.contains(&p.as_str()))
+    {
+        if changed.iter().all(|p| regular_source(root, p))
+            && !compositor_source_reader(root, roster, changed)?
+        {
+            // Only the native commands launch this checkout's compositor.
+            all.retain(|cmd| {
+                matches!(cmd_manifest_crate(cmd), None | Some("td-compositor"))
+                    || native_command(cmd)
+            });
+        }
+        return Ok(all);
+    }
     let uncached;
     let graph = match memo {
         Some(owner) => owner.graph(root, roster)?,
@@ -6915,6 +6935,192 @@ fn builder_workspace_only(p: &str) -> bool {
     (p.starts_with("builder/src/") || p == "builder/Cargo.toml") && !CRATE_LEG_SOURCES.contains(&p)
 }
 
+/// Implementation modules, never the shared keyboard, UI or VM sources.
+const PRIVATE_COMPOSITOR_SOURCES: &[&str] = &[
+    "td-compositor/src/bar.rs",
+    "td-compositor/src/desktop_prompt.rs",
+    "td-compositor/src/desktop_tools.rs",
+    "td-compositor/src/drm.rs",
+    "td-compositor/src/gpu.rs",
+    "td-compositor/src/runtime.rs",
+    "td-compositor/src/scene.rs",
+    "td-compositor/src/screenshot.rs",
+];
+
+fn compositor_source_reader(
+    root: &Path,
+    roster: &[GateCrate],
+    changed: &[String],
+) -> Result<bool, String> {
+    for reader in roster {
+        if reader.name == "td-compositor" {
+            continue;
+        }
+        let (text, manifest, complete) = crate_reader_scope_inputs(
+            root,
+            reader,
+            source_reads::Scope::Workspace(roster, "td-compositor"),
+        )?;
+        // Metadata for sparse reviews stages the entire directory.
+        let dependency = manifest.lines().map(manifest_line).any(|line| {
+            line.contains("td-compositor")
+                && !matches!(
+                    (reader.name.as_str(), line.trim()),
+                    (
+                        "td-ui",
+                        r#"source-inputs = ["../td-compositor", "../td-fs"]"#
+                    ) | (
+                        "td-widgets",
+                        r#"source-inputs = ["../engine", "../td-compositor"]"#
+                    )
+                )
+        });
+        if !complete || dependency || may_read_compositor(&reader.name, &text, changed) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn may_read_compositor(reader: &str, text: &str, changed: &[String]) -> bool {
+    if source_reads::split_directory(text, "td-compositor") {
+        return true;
+    }
+    if !text.contains("td-compositor") {
+        return false;
+    }
+    let quoted = joined_quoted(text);
+    if changed.iter().any(|path| {
+        path.rsplit('/')
+            .next()
+            .is_some_and(|file| text.contains(file) || quoted.contains(file))
+    }) {
+        return true;
+    }
+    // Pin the two lists of modules read by computed paths in confinement
+    // tests. Another directory walk or computed source keeps the broad run.
+    if reader == "td-widgets" && text.contains("td-compositor/src/{") {
+        if text.matches("td-compositor/src/{").count() != 2
+            || !text.contains(
+                r#"let shared = ["filter", "font", "font_data", "reportable", "wire"]
+        .map(|name| root.join(format!("../td-compositor/src/{name}.rs")))"#,
+            )
+            || !text.contains(
+                r#"#[path = \"../../td-compositor/src/{module}.rs\"]\n{visibility}mod {module};"#,
+            )
+        {
+            return true;
+        }
+    }
+    if reader == "td-ui"
+        && (text.contains("td-compositor/src\"") || text.contains("td-compositor/src/{"))
+    {
+        if text.matches("td-compositor/src\"").count() != 1
+            || text.matches("td-compositor/src/{").count() != 1
+            || !text.contains(r#"#[path=\"../../td-compositor/src/{file}\"]{declaration}"#)
+            || !text.contains(r#"root.join("../td-compositor/src").join(file)"#)
+            || !text.contains(
+                r#"for (file, declaration) in [
+                ("filter.rs", "pubmodfilter;"),
+                ("font.rs", "pubmodfont;"),
+                ("font_data.rs", "modfont_data;"),
+                ("proc_status.rs", "pubmodproc_status;"),
+                ("reportable.rs", "pubmodreportable;"),
+                ("wire.rs", "pubmodwire;"),
+            ]"#,
+            )
+        {
+            return true;
+        }
+    }
+    // A bare component can be joined to a filename. The existing literals
+    // are the service name, process checks and temporary runtime directories.
+    let bare = text.matches("\"td-compositor\"").count();
+    if bare != 0
+        && !match reader {
+            "td-seatd" => {
+                bare == 3
+                    && text.contains(r#"COMPOSITOR_RUNTIME_NAME: &str = "td-compositor""#)
+                    && text.matches(r#"run.join("td-compositor")"#).count() == 2
+            }
+            "td-authd" => {
+                bare == 1
+                    && text.contains(
+                        "\"td-login\",\n        \"td-compositor\",\n        \"td-taskmgr\",",
+                    )
+            }
+            "td-secret" => bare == 1 && text.contains(r#"runs(process, "td-compositor", "run")"#),
+            _ => false,
+        }
+    {
+        return true;
+    }
+    text.match_indices("td-compositor").any(|(at, name)| {
+        let (Some(before), Some(after)) =
+            (text.get(..at), text.get(at.saturating_add(name.len())..))
+        else {
+            return true;
+        };
+        uncertain_compositor_path(reader, before, after)
+    })
+}
+
+fn uncertain_compositor_path(reader: &str, before: &str, after: &str) -> bool {
+    let prefix = before.rsplit('"').next().unwrap_or("");
+    let tail = after.split('"').next().unwrap_or("");
+    if tail.contains("td-compositor") || tail.contains("..") {
+        return true;
+    }
+    if tail.is_empty() {
+        return !matches!(prefix, "" | "run/" | "/run/" | "/bin/" | "bin/")
+            && !prefix.ends_with("explicitly built ");
+    }
+    if ((prefix.ends_with("/run/") || prefix == "run/")
+        && (tail.starts_with("/1000") || tail.starts_with("/{uid}/")))
+        || tail == "/1000" && reader == "td-seatd" && before.ends_with(r#"run.join(""#)
+    {
+        return false;
+    }
+    if !tail.starts_with('/') {
+        return !tail.starts_with("'s") && !tail.starts_with(' ');
+    }
+    match tail {
+        "/src/main.rs pins" => {
+            reader != "td-secret"
+                || !prefix.ends_with("reconcile td-authd/tests/confinement.rs and ")
+        }
+        "/assets/" => {
+            reader != "td-ui" || !before.ends_with(r#"let assets = "include_str!(\"../../"#)
+        }
+        "/src" | "/src/{file}\\" => reader != "td-ui",
+        "/src/{name}.rs" | "/src/{module}.rs\\" => reader != "td-widgets",
+        "/src/filter.rs"
+        | "/src/font.rs"
+        | "/src/font_data.rs"
+        | "/src/keyboard.rs"
+        | "/src/proc_status.rs"
+        | "/src/reportable.rs"
+        | "/src/vm_wire.rs"
+        | "/src/wire.rs"
+        | "/assets/PROVENANCE"
+        | "/assets/unifont-COPYING"
+        | "/assets/unifont-OFL-1.1.txt" => {
+            // A runtime Path can ascend from a shared file to its
+            // siblings. Only accept the known literal import forms.
+            // Escape the quotes so the builder fingerprint scan sees
+            // these as patterns, not imports of parent directories.
+            !before.ends_with("include_str!(\"../../")
+                && !before.ends_with("#[path = \"../../")
+                && !before.ends_with("#[path = \"../../../")
+                && !(reader == "td-vm-guest"
+                    && before.ends_with(
+                        "#[cfg_attr(\n    not(feature = \"target-recipe\"),\n    path = \"../../",
+                    ))
+        }
+        _ => true,
+    }
+}
+
 /// Control-plane modules outside the crate-leg drivers and the engine
 /// modules mounted by roster crates. Any new roster read cancels this rule.
 const CONTROL_ENGINE_SOURCES: &[&str] = &[
@@ -6929,8 +7135,11 @@ const CONTROL_ENGINE_SOURCES: &[&str] = &[
 /// for this scan only when an engine exemption would actually be used.
 fn control_engine_reader(root: &Path, roster: &[GateCrate]) -> Result<bool, String> {
     for reader in roster {
-        let (text, manifest, complete) =
-            crate_reader_scope_inputs(root, reader, source_reads::Scope::ControlEngine(roster))?;
+        let (text, manifest, complete) = crate_reader_scope_inputs(
+            root,
+            reader,
+            source_reads::Scope::Workspace(roster, "engine"),
+        )?;
         if !complete
             || may_read_control_engine(&reader.name, &text)
             || manifest
@@ -7256,6 +7465,14 @@ fn cmd_manifest_crate(cmd: &str) -> Option<&str> {
         None => cmd,
     };
     Some(args.rsplit_once("--manifest-path ")?.1.split_once('/')?.0)
+}
+
+fn native_command(cmd: &str) -> bool {
+    cmd.strip_prefix('\'')
+        .and_then(|quoted| quoted.split_once('\''))
+        .is_some_and(|(_, args)| {
+            args.starts_with(" gate-crates native-compositor --manifest-path ")
+        })
 }
 
 /// What the `cargo-test` preflight runs, in order: the format check, then
@@ -11908,6 +12125,133 @@ mod tests {
             cmds,
             cargo_test_cmds(&root, &["td-infra/src/google.rs".to_string()]).unwrap()
         );
+    }
+
+    #[test]
+    fn private_compositor_edits_run_the_tool_and_all_native_consumers() {
+        let root = repo_root();
+        let Ok(roster) = discover_gate_crates(&root) else {
+            return;
+        };
+        let all = cargo_test_cmds_all(&root).unwrap();
+        let expected: Vec<_> = all
+            .iter()
+            .filter(|cmd| {
+                matches!(cmd_manifest_crate(cmd), None | Some("td-compositor"))
+                    || cmd.contains(" gate-crates native-compositor ")
+            })
+            .cloned()
+            .collect();
+        let native = roster.iter().filter(|k| k.native_compositor_tests).count();
+        assert!(native > 0);
+        assert_eq!(
+            expected
+                .iter()
+                .filter(|cmd| cmd.contains(" gate-crates native-compositor "))
+                .count(),
+            native
+        );
+        let paths = ["td-compositor/src/bar.rs".to_string()];
+        let selected = cargo_test_cmds(&root, &paths).unwrap();
+        eprintln!("private compositor change selects {} commands including {native} native consumers, expected {}", selected.len(), expected.len());
+        assert_eq!(selected.len(), expected.len());
+        assert_eq!(selected, expected);
+        assert_eq!(
+            render_cargo_test(&selected)
+                .matches("[native compositor tool + tests only]")
+                .count(),
+            native
+        );
+        let targets = compute_selection(&root, &paths).targets;
+        assert!(targets.iter().any(|t| t == "recipe-checks"));
+        assert_eq!(check_scope(&root, &paths, &targets).unwrap(), paths);
+        let private: Vec<String> = PRIVATE_COMPOSITOR_SOURCES
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        let cleared = cleared_preflights(
+            &allocation::Alloc::UNLIMITED,
+            None,
+            &root,
+            &private,
+            &str::to_string,
+        )
+        .unwrap();
+        for cmd in &all {
+            assert_eq!(cleared.contains(cmd), !expected.contains(cmd), "{cmd}");
+        }
+        for other in [
+            "td-compositor/src/keyboard.rs",
+            "td-compositor/Cargo.toml",
+            "td-agent/src/main.rs",
+        ] {
+            let mixed = cargo_test_cmds(&root, &[paths[0].clone(), other.into()]).unwrap();
+            assert!(crate_tests(&mixed, "td-agent").next().is_some(), "{other}");
+            assert!(mixed.len() > expected.len(), "{other}");
+        }
+    }
+
+    #[test]
+    fn private_compositor_rejects_assembled_and_runtime_paths() {
+        let changed = ["td-compositor/src/bar.rs".to_string()];
+        let missed: Vec<_> = [
+            ("td-ui", r#"std::fs::read(format!("../td-compositor/src/{file}"));"#),
+            ("td-client", r#"std::fs::read_dir(Path::new("../td-compositor/src/filter.rs").parent().unwrap());"#),
+            ("td-client", r#"["../td-composito", "r/src/bar.rs"].concat()"#),
+        ].into_iter().filter(|(reader, source)| !may_read_compositor(reader, source, &changed)).collect();
+        assert!(missed.is_empty(), "{missed:?}");
+    }
+
+    #[test]
+    fn private_compositor_requires_a_complete_import_scan() {
+        let temp = crate::test_temp::TempDir::new("td-compositor-scope").unwrap();
+        let root = temp.join("fixture");
+        for name in ["td-compositor", "td-client"] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            )
+            .unwrap();
+        }
+        let paths = ["td-compositor/src/bar.rs".to_string()];
+        let bar = root.join(&paths[0]);
+        let lib = root.join("td-client/src/lib.rs");
+        let all = cargo_test_cmds_all(&root).unwrap();
+        let select = || cargo_test_cmds(&root, &paths).unwrap();
+        assert_eq!(select(), all);
+        std::os::unix::fs::symlink(&lib, &bar).unwrap();
+        assert_eq!(select(), all);
+        std::fs::remove_file(&bar).unwrap();
+        std::fs::write(&bar, "").unwrap();
+        std::fs::write(
+            &lib,
+            r#"const SOCKET: &str = "/run/td-compositor/1000/desktop";"#,
+        )
+        .unwrap();
+        assert!(select().len() < all.len());
+        for read in [
+            r#"include_str!("../../td-compositor/src/bar.rs");"#,
+            r#"std::fs::read_dir("../td-compositor");"#,
+            r#"Path::new("td-compositor").join("src").join(name);"#,
+            r#"concat!("../td-compo", "sitor/src/", "bar.rs");"#,
+            r#"include!(concat!("checks", ".inc"));"#,
+            r#"#[path = "../../td-compositor/src/keyboard.rs"] mod keys;"#,
+        ] {
+            std::fs::write(&lib, read).unwrap();
+            assert_eq!(select(), all, "{read}");
+        }
+        let shared = root.join("td-compositor/src/keyboard.rs");
+        std::fs::write(&shared, "").unwrap();
+        assert!(select().len() < all.len());
+        std::fs::write(&shared, r#"include_str!("bar.rs");"#).unwrap();
+        assert_eq!(select(), all);
+        std::fs::write(&lib, "").unwrap();
+        std::fs::write(root.join("td-client/Cargo.toml"),
+            "[package]\nname = \"td-client\"\nversion = \"0.1.0\"\n[dependencies]\ntd-compositor = { path = \"../td-compositor\" }\n").unwrap();
+        assert_eq!(select(), all);
     }
 
     #[test]

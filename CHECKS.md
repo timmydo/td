@@ -568,8 +568,9 @@ manifest must declare only the empty `target-recipe` feature, no
 defaults or other features, and no native fixture feature may be
 selected. Roster path dependencies cannot activate features, and host
 commands enable none in this shape. Any other feature arrangement keeps
-missing paths broad. Cargo dependencies and native-tool consumers always
-retain it. Only changes to existing `.rs` files under a crate's `src/`
+missing paths broad. Cargo dependencies retain the whole-crate edge.
+Native-tool consumers retain it except for the private compositor scope
+below. Only changes to existing `.rs` files under a crate's `src/`
 or `tests/` take this narrower first hop; manifests, deletions and
 other paths retain the whole-crate closure. Once a reader is selected,
 its downstream readers run by the whole-crate rule, including a cycle
@@ -578,6 +579,16 @@ Workspace checks and recipe-check scope do not take this narrowing.
 Paths the mapping ignores, including documentation, do not broaden a
 mixed code diff. Thus a private SSH-policy edit in firstboot does not
 run consumers of its shared hostname parser.
+
+For edits confined to regular files on `PRIVATE_COMPOSITOR_SOURCES`,
+the Cargo preflight runs format, workspace and compositor checks and
+every declared native compositor test. The other crates' ordinary tests
+and Clippy do not launch the changed tool. Selection checks their
+manifests and sources, including compiled imports, for reads of the
+changed implementation. A new source dependency, unrecognized compositor
+path or incomplete scan restores the full Cargo list. Edits to shared
+modules or mixed with other code use the usual reader graph. The same
+rule applies to Cargo journal comparisons. Recipe scope is unchanged.
 
 A change confined to the forge's existing Rust sources and tests
 (`td-forge` and `td-git`)

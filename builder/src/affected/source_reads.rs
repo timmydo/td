@@ -210,7 +210,7 @@ fn conditional_paths(code: &str) -> Vec<(String, bool)> {
 
 /// Joining literals must not hide an additional donor name beside a direct
 /// import. A boundary inside the directory spelling makes its reads uncertain.
-fn split_directory(text: &str, needle: &str) -> bool {
+pub(super) fn split_directory(text: &str, needle: &str) -> bool {
     let mut joined = String::new();
     let mut boundaries = Vec::new();
     for (index, part) in text.split('"').enumerate() {
@@ -222,10 +222,11 @@ fn split_directory(text: &str, needle: &str) -> bool {
     // A program name followed by an unrelated absolute argument is not a
     // source-directory spelling. Check slash-only splits within concat!
     // expressions, while splits inside the crate name remain uncertain.
+    let name_len = needle.strip_suffix('/').unwrap_or(needle).len();
     joined.match_indices(needle).any(|(at, _)| {
         boundaries
             .iter()
-            .any(|b| at < *b && *b < at.saturating_add(needle.len().saturating_sub(1)))
+            .any(|b| at < *b && *b < at.saturating_add(name_len))
     }) || concat_matches(text, |joined| joined.contains(needle))
 }
 
@@ -282,9 +283,9 @@ pub(super) fn host_target_recipe_inactive(manifest: &str) -> bool {
     features == ["target-recipe=[]"]
 }
 
-/// Only the engine scan can dismiss these two lint attributes and two
+/// Only the workspace scans can dismiss these two lint attributes and two
 /// test-data imports. Keep the original text for the filename scan.
-fn omit_non_engine_marker(path: &Path, code: &mut String) {
+fn omit_non_source_marker(path: &Path, code: &mut String) {
     let marker = match path.to_str() {
         Some("td-boot/src/eventlog.rs") => {
             r#"#[cfg_attr(
@@ -308,7 +309,7 @@ fn omit_non_engine_marker(path: &Path, code: &mut String) {
 
 pub(super) enum Scope<'a> {
     Roster,
-    ControlEngine(&'a [super::GateCrate]),
+    Workspace(&'a [super::GateCrate], &'a str),
 }
 
 /// Read local literal includes with their original directories, even when
@@ -349,9 +350,9 @@ pub(super) fn consumer_inputs(
         let mut code = strip_comments(&raw);
         text.push_str(&code);
         text.push('\n');
-        if matches!(scope, Scope::ControlEngine(_)) {
+        if matches!(scope, Scope::Workspace(..)) {
             if let Ok(path) = file.strip_prefix(root) {
-                omit_non_engine_marker(path, &mut code);
+                omit_non_source_marker(path, &mut code);
             }
         }
         if has_computed_embed(&code) || has_nested_path_attribute(&code) {
@@ -393,14 +394,15 @@ pub(super) fn consumer_inputs(
                 continue;
             };
             let top = path.split('/').next().unwrap_or("");
-            // The engine scan can skip only files the other crate's
-            // ordinary source walk will actually visit.
+            // Workspace scans visit every crate except the donor. Always
+            // expand its imports, even inside another roster crate.
             if top != reader
                 && top.starts_with("td-")
                 && match scope {
                     Scope::Roster => root.join(top).join("Cargo.toml").is_file(),
-                    Scope::ControlEngine(roster) => {
-                        path.ends_with(".rs")
+                    Scope::Workspace(roster, donor) => {
+                        top != donor
+                            && path.ends_with(".rs")
                             && matches!(
                                 path.split('/').nth(1),
                                 Some("src" | "tests" | "examples" | "benches")
