@@ -391,20 +391,56 @@ fn head(c: &mut Client<'_, Sock>, epoch: [u8; 16], id: [u8; 16]) -> TxnHead {
     }
 }
 
+/// `calls` as one transaction under `head`'s deadline, its result
+/// dropped, sent again under a new id while it is answered `Aborted`
+/// `Deadline`. On a loaded disk a checkpoint's syncs can hold the
+/// writer's queue past a transaction's deadline, and the engine drops
+/// it unrun, or aborts it at its next call if the deadline passes as it
+/// runs (DESIGN.md section 12): either way a first send's abort applied
+/// nothing (section 16, "Protocol"). The tenth in a row, 50 s with
+/// nothing run, is returned: a writer that answers transactions but
+/// never runs them. Every other outcome is returned as it is.
+fn txn_run(
+    c: &mut Client<'_, Sock>,
+    epoch: [u8; 16],
+    tag: u8,
+    calls: &[CallIn<'_>],
+) -> Outcome<'static> {
+    let mut late = 0;
+    loop {
+        let h = head(c, epoch, op_id(tag));
+        let o = match c.txn(&h, calls) {
+            Outcome::Committed { commit_seq, .. } => Outcome::Committed {
+                commit_seq,
+                result: &[],
+            },
+            Outcome::Aborted { reason, call } => Outcome::Aborted { reason, call },
+            Outcome::Refused(r) => Outcome::Refused(r),
+            Outcome::NotSent(e) => Outcome::NotSent(e),
+            Outcome::Unknown(e) => Outcome::Unknown(e),
+        };
+        late += 1;
+        match o {
+            Outcome::Aborted {
+                reason: wire::AbortReason::Deadline,
+                ..
+            } if late < 10 => {}
+            o => return o,
+        }
+    }
+}
+
 fn put(c: &mut Client<'_, Sock>, epoch: [u8; 16], id: u32, v: u32) -> Result<u64, String> {
     let st = c.statement("put").unwrap();
     let args = [
         Arg::Value(Value::Uint(id.into())),
         Arg::Value(Value::Uint(v.into())),
     ];
-    let h = head(c, epoch, op_id(1));
-    match c.txn(
-        &h,
-        &[CallIn {
-            statement: st,
-            args: &args,
-        }],
-    ) {
+    let calls = [CallIn {
+        statement: st,
+        args: &args,
+    }];
+    match txn_run(c, epoch, 1, &calls) {
         Outcome::Committed { commit_seq, .. } => Ok(commit_seq),
         o => Err(format!("{o:?}")),
     }
@@ -1215,21 +1251,12 @@ fn busy_writer(
         let mut c = Client::new(Sock(stream), &s, &b).unwrap();
         let e = c.hello(&digest(V1.as_bytes()), "w").unwrap().store_epoch;
         let mut id = 10_000;
-        let mut late = 0;
+        // On a loaded host a put can wait out its deadline behind the
+        // admins' checkpoints, and `put` sends it again.
         while !stop.load(Ordering::Relaxed) {
-            match put(&mut c, e, id, 1) {
-                Ok(_) => {
-                    id += 1;
-                    late = 0;
-                    commits.fetch_add(1, Ordering::Relaxed);
-                }
-                // On a loaded host a put can wait out its deadline behind
-                // the admins' checkpoints, an answer the server owes it;
-                // it goes again. Ten in a row, 50 s with no commit, fails:
-                // a writer that answers puts but never runs them.
-                Err(o) if o.starts_with("Aborted { reason: Deadline") && late < 10 => late += 1,
-                Err(o) => panic!("{o}"),
-            }
+            put(&mut c, e, id, 1).unwrap();
+            id += 1;
+            commits.fetch_add(1, Ordering::Relaxed);
         }
     })
 }
@@ -1585,7 +1612,8 @@ fn space(f: &Fixture) -> std::collections::BTreeMap<&'static str, u64> {
 }
 
 /// `ROOM`'s `put` of 1000-byte rows, `rows` calls from `id` in one
-/// transaction: its outcome.
+/// transaction: its outcome, sent again while dropped past
+/// its deadline (`txn_run`).
 fn put_rows(c: &mut Client<'_, Sock>, epoch: [u8; 16], id: u32, rows: u32) -> Outcome<'static> {
     let st = c.statement("put").unwrap();
     let v = vec![5u8; 1000];
@@ -1604,17 +1632,7 @@ fn put_rows(c: &mut Client<'_, Sock>, epoch: [u8; 16], id: u32, rows: u32) -> Ou
             args: a,
         })
         .collect();
-    let h = head(c, epoch, op_id(7));
-    match c.txn(&h, &calls) {
-        Outcome::Committed { commit_seq, .. } => Outcome::Committed {
-            commit_seq,
-            result: &[],
-        },
-        Outcome::Aborted { reason, call } => Outcome::Aborted { reason, call },
-        Outcome::Refused(r) => Outcome::Refused(r),
-        Outcome::NotSent(e) => Outcome::NotSent(e),
-        Outcome::Unknown(e) => Outcome::Unknown(e),
-    }
+    txn_run(c, epoch, 7, &calls)
 }
 
 /// `Stats`'s space lines add up while uploads, some in progress and
@@ -1675,14 +1693,16 @@ fn the_stats_space_lines_add_up_under_uploads_and_commits() {
                     Arg::Value(Value::Bytes(&v)),
                     Arg::Value(Value::Blob(&id)),
                 ];
-                let h = head(&mut c, e, op_id(8));
-                let o = c.txn(
-                    &h,
-                    &[CallIn {
-                        statement: pb,
-                        args: &args,
-                    }],
-                );
+                // A transaction aborted `Deadline` leaves its ticket unspent,
+                // so `txn_run` can send it again, while the ticket lasts: its
+                // 60 s deadline from `BlobBegin` outlasts nine resends, 45 s,
+                // unless the upload itself took the rest, when the resend
+                // fails the test `Invalid`.
+                let calls = [CallIn {
+                    statement: pb,
+                    args: &args,
+                }];
+                let o = txn_run(&mut c, e, 8, &calls);
                 assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
             }
         });
@@ -2218,7 +2238,8 @@ query all() for app { select id, v from t limit 4096 scan 4096 }
 query get(id u32) for app { select id from t where id = $id }
 ";
 
-/// `rows` rows of `WIDE`, sixteen to a transaction.
+/// `rows` rows of `WIDE`, sixteen to a transaction, each committed
+/// (`txn_run` sends one dropped past its deadline again).
 fn put_wide(c: &mut Client<'_, Sock>, epoch: [u8; 16], rows: u32) {
     let st = c.statement("put").unwrap();
     let v = vec![7u8; 1000];
@@ -2238,8 +2259,7 @@ fn put_wide(c: &mut Client<'_, Sock>, epoch: [u8; 16], rows: u32) {
                 args: a,
             })
             .collect();
-        let h = head(c, epoch, op_id(2));
-        let o = c.txn(&h, &calls);
+        let o = txn_run(c, epoch, 2, &calls);
         assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
     }
 }
