@@ -722,6 +722,8 @@ fn ua_sheet_uses_the_same_pipeline_and_has_no_hidden_injection() {
         ("tr", "table-row"),
         ("td", "table-cell"),
         ("li", "list-item"),
+        ("details", "block"),
+        ("summary", "block"),
     ] {
         nodes[3].tag = tag;
         assert_eq!(

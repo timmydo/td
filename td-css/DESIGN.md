@@ -890,9 +890,11 @@ ui-rounded. Quoted names remain named families even when they spell a
 generic keyword. Unquoted identifier sequences are joined by single
 spaces; CSS-wide and generic keywords cannot be words of such a name.
 
-The embedded `HTML_UA_CSS` supplies common block elements, hidden metadata
-and script/style, body inset, paragraphs/headings/lists, monospace code
-and pre, emphasis, links and table display roles. It is an ordinary UA
+The embedded `HTML_UA_CSS` supplies common block elements, details and
+summary among them (a closed details still shows its content and its
+summary draws no disclosure marker), hidden metadata and script/style,
+body inset, paragraphs/headings/lists, monospace code and pre,
+emphasis, links and table display roles. It is an ordinary UA
 sheet parsed through the same engine, explicitly supplied by the caller;
 no hidden rules are injected. It does not replace HTML semantics or claim
 the complete HTML rendering stylesheet. Its lists follow HTML §15.3.7:

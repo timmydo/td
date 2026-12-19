@@ -6368,9 +6368,10 @@ SHA-256 in `script-src`.
 
 **Gaps that need no design decision.**
 
-- `<details>` and `<summary>` have no user-agent rules: they lay out
-  inline and a closed one shows its content. Activating a summary does
-  not toggle `open`.
+- `<details>` and `<summary>` lay out as blocks, but a closed details
+  shows its content, its summary draws no disclosure marker, and
+  activating a summary does not toggle `open`: that restyles the page
+  from a changed tree, which td-web does today only for script.
 - td-css drops rules whose selectors use `:target` or
   `:focus-visible`, and declarations using `clamp()`, `min()` or
   `max()` in a property value; it ignores `color-scheme`,

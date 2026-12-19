@@ -2,6 +2,10 @@
 html, body, address, article, aside, blockquote, dir, div, dl, dt, dd,
 fieldset, figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header,
 hr, main, menu, nav, ol, p, pre, section, ul { display: block }
+/* HTML rendering, "The details and summary elements": details is a
+   block, and so is its summary here rather than a disclosure list item,
+   whose marker td-css does not draw. */
+details, summary { display: block }
 head, title, base, link, meta, script, style, template { display: none }
 /* HTML §15.3.1, Hidden elements. */
 input[type=hidden i] { display: none !important }

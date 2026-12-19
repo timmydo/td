@@ -9297,7 +9297,9 @@ mod tests {
         let used = root.used();
         idle(&app);
         drop(app);
-        let (mut app, _root) = under(used + (64 << 10));
+        // Room for the first layout's transient peak above what it keeps,
+        // far short of the second layout's ~300 KiB.
+        let (mut app, _root) = under(used + (128 << 10));
         app.keep_reserve = 0;
         app.input(Input::Resize(surface(600)), &mut Board::default());
         assert!(app.current.relayout.as_ref().unwrap().let_go);
@@ -11625,7 +11627,9 @@ mod tests {
         assert!(app.current.laid().is_some(), "kept beside");
         relaid(&mut app);
         drop(app);
-        let (mut app, _root) = under(used + (64 << 10));
+        // Room for the first layout's transient peak above what it keeps,
+        // far short of the second layout's ~300 KiB.
+        let (mut app, _root) = under(used + (128 << 10));
         app.input(Input::Resize(surface(500)), &mut Board::default());
         assert!(app.current.relayout.as_ref().unwrap().let_go);
         assert!(app.current.laid().is_none(), "let go first");
