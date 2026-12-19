@@ -7905,6 +7905,7 @@ mod tests {
     mod document_cookie;
     mod downloads;
     mod find;
+    mod forge;
     mod icons;
     mod imports;
     mod keys;

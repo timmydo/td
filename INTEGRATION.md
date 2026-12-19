@@ -297,6 +297,33 @@ replacement and a gateway restart until operator revocation ends it.
 The other `acme_protocol` tests cover HTTP-01 issuance and renewal
 with a disposable issuer. No live CA or DNS is required.
 
+To drive td-web through the private review site, build the same two
+binaries and run its qualification with the same inputs:
+
+```sh
+TD_TEST_FORGE="$PWD/td-forge/target/release/td-forge" \
+TD_TEST_DB_SERVER="$PWD/td-db-server/target/release/td-db-server" \
+TD_TEST_FORGE_SCHEMA="$PWD/td-forge/forge.tdb" \
+TD_TEST_TRUSTED_ROOT=private TD_WEB_FORGE_QUALIFY=1 \
+    cargo test --locked --offline --manifest-path td-web/Cargo.toml \
+    --bin td-web -- --ignored qualify_forge_review_site
+```
+
+The test starts a database and `td-forge review-scgi`, assigns a task
+and pushes one submission over the forced SSH command, and prepares and
+passes it. td-web's window reaches the handler through a fetcher that
+maps each request to SCGI as td-https's session profile does, without
+TLS. It pairs by local operator command, opens the queue, ticket and a
+commit's file, saves a line comment through the keyboard, opens the
+builders, approves and lands, and signs out. It reads the page's DOM
+and text and the forge's CLI, never pixels. td-web/DESIGN.md, "The
+forge's review site", lists what this does not cover.
+
+The command sets `TD_TEST_TRUSTED_ROOT=private` although td-web's gate
+runs its suite with `1` (TESTING.md): td-db-server refuses the shared
+mode-1777 root, as under `qualify_forge_https`. The gate never runs
+this ignored test.
+
 ### SSH and recovery
 
 Run from a committed td checkout with a built release td-builder,

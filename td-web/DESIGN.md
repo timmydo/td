@@ -6334,7 +6334,10 @@ td-web is to use td-forge's private review site, served through
 td-https on its own origin (td-forge/DESIGN.md, "Paired private
 review" and "Private review CGI"; td-forge/OPERATOR.md, "Review in a
 browser"). This section is the parity inventory: what each page and
-interaction asks of a browser, and what td-web does with it.
+interaction asks of a browser, and what td-web does with it. The
+opt-in `qualify_forge_review_site` (INTEGRATION.md, "Forge
+qualification") drives the window through a real local forge: it
+pairs, browses, comments, approves and lands, and signs out.
 
 **What the site asks.** Every page is server-rendered HTML under
 `default-src 'none'; style-src 'unsafe-inline'; base-uri 'none';
