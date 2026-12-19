@@ -176,6 +176,8 @@ impl Posted {
             body: body.bytes(),
             media: body.content_type(),
             public: self.resent.public,
+            origin: body.origin(),
+            tainted: self.resent.tainted,
         })
     }
 
@@ -2630,6 +2632,7 @@ impl App {
         let request = fetch::Resent {
             context,
             public: restores && resume.is_some_and(|r| r.public),
+            tainted: false,
         };
         let refused = |app: &mut Self, url: Url, fragment: Option<String>, top, posted| {
             if restores {
@@ -3903,6 +3906,7 @@ impl App {
         let first = fetch::Resent {
             context: Context::SameSite,
             public: doc.resume.is_some_and(|request| request.public),
+            tainted: false,
         };
         self.start_save(admission, url, held, first, false);
     }
@@ -3921,6 +3925,7 @@ impl App {
                     .url
                     .as_ref()
                     .is_none_or(|source| !source.same_host(&url)),
+            tainted: false,
         };
         self.start_save(td_alloc::Alloc::UNLIMITED, url, None, first, true);
     }
@@ -5359,6 +5364,7 @@ impl App {
                 let resent = fetch::Resent {
                     context,
                     public: false,
+                    tainted: false,
                 };
                 let entry = Entry {
                     url,
@@ -14131,6 +14137,49 @@ mod tests {
         );
     }
 
+    /// A form's POST a redirect tainted names `null` when its answer is
+    /// sent again from history, as it did when first sent: a 307 from
+    /// another site back to the form's own cannot pass its origin check
+    /// by a reload.
+    #[test]
+    fn a_tainted_post_names_null_sent_again() {
+        let form = "<title>F</title><form method=post action=https://b.example/hop>\
+                    <input name=x value=1><input type=submit id=go></form>";
+        let table = Arc::new(
+            site()
+                .page("https://example.org/f", "text/html", form)
+                .reply(
+                    "POST https://b.example/hop",
+                    307,
+                    &[("location", "https://example.org/end")],
+                    b"",
+                )
+                .reply(
+                    "POST https://example.org/end",
+                    200,
+                    &[("content-type", "text/html")],
+                    b"<title>E</title>",
+                ),
+        );
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/f");
+        let at = on_control(&app, by_id(&app, "go"));
+        app.mouse(PointerPhase::Press, at, false);
+        app.mouse(PointerPhase::Release, at, false);
+        settle(&mut app);
+        assert_eq!(app.title(), "E - td-web");
+        key(&mut app, "C-r");
+        assert!(app.prompted());
+        key(&mut app, "Return");
+        settle(&mut app);
+        assert_eq!(app.title(), "E - td-web");
+        assert_eq!(
+            table.post_origins.lock().unwrap().as_slice(),
+            ["https://example.org", "null", "null"],
+            "b's 307 tainted it, and the reload sends it tainted"
+        );
+    }
+
     /// A POST form is sent, its answer not saved by fetching it again and
     /// reached again by a reload or a step only once the person says so.
     /// A GET form is sent as a link the page followed: `Enter` in a field
@@ -14266,6 +14315,11 @@ mod tests {
         assert_eq!(app.title(), "P - td-web");
         assert_eq!(posts().len(), 2);
         assert_eq!(posts()[1].1, b"x=a+b", "the same body");
+        assert_eq!(
+            table.post_origins.lock().unwrap().as_slice(),
+            ["https://example.org", "https://example.org"],
+            "each names the form's document's origin, sent again too"
+        );
         key(&mut app, "M-Left");
         settle(&mut app);
         // A password over plain http waits; another key does not send it;

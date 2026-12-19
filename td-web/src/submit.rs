@@ -39,7 +39,8 @@ const MULTIPART: &str = "multipart/form-data; boundary=";
 const MAX_MEDIA: usize = MULTIPART.len() + BOUNDARY;
 
 /// A form's POST body, at most `MAX_FORM_BODY` bytes and the bytes of
-/// the files it carries, and the content type it is sent as. Its bytes,
+/// the files it carries, the content type it is sent as, and the origin
+/// of the document whose form wrote it, its `origin` header. Its bytes,
 /// a password's or a chosen file's perhaps, are zeroed when it is
 /// dropped, best effort.
 #[derive(PartialEq, Eq)]
@@ -48,11 +49,17 @@ pub struct Body {
     media: [u8; MAX_MEDIA],
     media_len: usize,
     files: bool,
+    origin: BudgetString,
 }
 
 impl Body {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// The serialized origin of the document that sent it.
+    pub fn origin(&self) -> &str {
+        &self.origin
     }
 
     /// Whether it carries chosen files' bytes, which history does not
@@ -179,7 +186,7 @@ pub fn submission(
             submitter,
             state,
         };
-        let (body, sent) = body(&written, enctype, budget, files)?;
+        let (body, sent) = body(&written, enctype, budget, files, page.origin())?;
         let body = BudgetShared::new(budget, body).map_err(|_| Refusal::Memory)?;
         let url = match resolved {
             Some(url) => url,
@@ -250,6 +257,7 @@ fn body(
     enctype: Enctype,
     budget: &Budget,
     files: usize,
+    origin: &str,
 ) -> Result<(Body, Entries), Refusal> {
     let files = if enctype == Enctype::Multipart {
         files
@@ -310,12 +318,16 @@ fn body(
         kept
     };
     drop(out);
+    let mut sender =
+        td_alloc::BudgetString::with_capacity(budget, origin.len()).map_err(|_| Refusal::Memory)?;
+    sender.try_push_str(origin).map_err(|_| Refusal::Memory)?;
     Ok((
         Body {
             bytes,
             media,
             media_len,
             files: holds,
+            origin: sender,
         },
         entries,
     ))

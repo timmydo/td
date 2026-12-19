@@ -454,6 +454,25 @@ as many hops as any (the service is never asked to follow a POST's),
 but never from `https` to plain `http`: a form so redirected is refused,
 not sent unencrypted (a departure from WHATWG's fetch, which sends it).
 
+**Origin.** A form's POST names, in its `origin` header, the serialized
+origin of the document whose form sent it, as Fetch appends a request's
+`Origin` to a request whose method is not GET or HEAD; the GET a form
+makes or a `303` turns it into sends none. Every hop that sends the
+body again names it until a redirect between two origins, from one that
+is not the document's, taints the request (Fetch's redirect-taint);
+from then on it names `null`. A hop to plain `http` from an `https`
+document names `null` too, as the default referrer policy has it. A
+history entry's POST keeps its document's origin and whether it was
+tainted with its body, so sending it again names what the answer's
+last hop named: a third site's `307` back to the form's own site
+cannot pass that site's origin check by a reload. Departing from
+Fetch, td-web reads no `Referrer-Policy`: a page's `no-referrer` or
+`same-origin`, under which Fetch names `null` for every POST or a
+cross-origin one, does not change what td-web names. Sites refuse a
+state-changing POST without it, td-forge's review site among them
+("The forge's review site"). td-web sends no `Referer` and no Fetch
+Metadata.
+
 **Reach.** The fetch service always refuses loopback, link-local,
 multicast and unspecified destinations. td-web further splits requests
 by who chose them:
@@ -6334,20 +6353,18 @@ SHA-256 in `script-src`.
 
 | Page or interaction | Needs | td-web |
 | --- | --- | --- |
-| Sign-in and pairing (`/`) | POST forms, `Origin`, the session cookie, a 401 body | refused: form POSTs send no `Origin` |
+| Sign-in and pairing (`/`) | POST forms, `Origin`, the session cookie, a 401 body | works: pairs over SSH, keeps and sends the cookie, signs out |
 | Queue, ticket (`?ticket=`), files and commits (`&step=&file=`) | GET links, fragment jumps, flex, grid, custom properties, `<details>` | shown; see the gaps below |
-| Decisions (approve and land, land, defer, changes, reject) | named submit buttons in POST forms | refused: no `Origin` |
-| Line comments | hidden input, `select`, `type=number` and `required` text, POST | the form is filled and validated; refused: no `Origin` |
+| Decisions (approve and land, land, defer, changes, reject) | named submit buttons in POST forms | approve and land works; the others take the same form path, untested |
+| Line comments | hidden input, `select`, `type=number` and `required` text, POST | works: filled, validated and sent |
 | Builders (`?builders`), keys (`?keys`), reports, history, mirrors | GET pages | shown |
 | Live log (`?log=`) | `<meta http-equiv=refresh content=2>` | not followed (§4, "Reach"); its Refresh link works |
 | Passkeys (`passkey=register`, `passkey=signin`) | script under the hash policy, WebAuthn | no |
-| Sending comments with changes requested (`share`); advisory review consent and cancel (`brief`) | named submit buttons in POST forms | refused: no `Origin`; untested |
-| Builder edit (the CGI profile's `?builders` form; the paired site shows none) | hidden input, `type=number` with `min`, `max` and `required`, POST | refused: no `Origin`; untested |
+| Sending comments with changes requested (`share`); advisory review consent and cancel (`brief`) | named submit buttons in POST forms | untested; the form path the decisions take |
+| Builder edit (the CGI profile's `?builders` form; the paired site shows none) | hidden input, `type=number` with `min`, `max` and `required`, POST | untested; the form path line comments take |
 
 **Gaps that need no design decision.**
 
-- A form's POST sends no `Origin`, so the forge refuses every one:
-  pairing, sign-out, decisions and comments.
 - `<details>` and `<summary>` have no user-agent rules: they lay out
   inline and a closed one shows its content. Activating a summary does
   not toggle `open`.

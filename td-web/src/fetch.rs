@@ -103,13 +103,32 @@ impl Ask {
 }
 
 /// A form's POST as a navigation sends it: its body and the content type
-/// its encoding names (`submit::Body`), and whether its first hop is
-/// asked `public`, as a hop to another host was when it was first sent.
+/// its encoding names (`submit::Body`), whether its first hop is asked
+/// `public`, as a hop to another host was when it was first sent, and
+/// the serialized origin of the document whose form sent it, which each
+/// hop names in its `origin` header (DESIGN.md §4, "Origin"), unless a
+/// redirect tainted it.
 #[derive(Clone, Copy, Debug)]
 pub struct Post<'a> {
     pub body: &'a [u8],
     pub media: &'a str,
     pub public: bool,
+    pub origin: &'a str,
+    /// Whether a redirect had tainted it when first sent, so that it
+    /// names `null` sent again.
+    pub tainted: bool,
+}
+
+/// The `origin` header a navigation's POST sends to `url`: the form's
+/// document's origin, or `null` once a redirect has tainted the request
+/// or when it would go from `https` to plain `http` (Fetch, "serializing
+/// a request origin", under the default referrer policy).
+fn request_origin<'a>(origin: &'a str, tainted: bool, url: &Url) -> &'a str {
+    if tainted || (origin.starts_with("https:") && !url.https) {
+        "null"
+    } else {
+        origin
+    }
 }
 
 /// A POST's body as one hop sends it: its bytes and its content type.
@@ -125,6 +144,8 @@ pub struct Body<'a> {
 pub struct Resent {
     pub context: Context,
     pub public: bool,
+    /// A POST a redirect tainted, which names `null` sent again.
+    pub tainted: bool,
 }
 
 impl From<Context> for Resent {
@@ -132,6 +153,7 @@ impl From<Context> for Resent {
         Self {
             context,
             public: false,
+            tainted: false,
         }
     }
 }
@@ -221,10 +243,17 @@ pub trait Fetcher: Send + Sync {
         Err(Failure::Fetch)
     }
 
-    /// `body` POSTed as `media`, its content type, following no
-    /// redirect, as `get` asks.
-    fn post(&self, url: &str, ask: Ask, cookie: &str, body: Body<'_>) -> Result<Reply, String> {
-        let _ = (url, ask, cookie, body);
+    /// `body` POSTed as `media`, its content type, `origin` its `origin`
+    /// header, following no redirect, as `get` asks.
+    fn post(
+        &self,
+        url: &str,
+        ask: Ask,
+        cookie: &str,
+        origin: &str,
+        body: Body<'_>,
+    ) -> Result<Reply, String> {
+        let _ = (url, ask, cookie, origin, body);
         Err("td-web's fetcher here sends no POST".into())
     }
 }
@@ -258,6 +287,23 @@ fn script_headers<'a>(
         ],
         3 + usize::from(!media.is_empty()) + usize::from(!cookie.is_empty()),
     )
+}
+
+/// A form POST's head fields, the `cookie` last so that an empty one can
+/// be left off.
+fn form_headers<'a>(
+    accept: &'a str,
+    origin: &'a str,
+    media: &'a str,
+    cookie: &'a str,
+) -> [(&'a str, &'a str); 5] {
+    [
+        ("accept", accept),
+        ("user-agent", USER_AGENT),
+        ("origin", origin),
+        ("content-type", media),
+        ("cookie", cookie),
+    ]
 }
 
 static GET_CONNECTORS: td_fs::UnixConnectGroup =
@@ -409,13 +455,15 @@ impl Fetcher for Service {
 
     /// A form's POST: the service follows none of its redirects, and a
     /// `public` one is refused a host on the local network.
-    fn post(&self, url: &str, ask: Ask, cookie: &str, body: Body<'_>) -> Result<Reply, String> {
-        let all = [
-            ("accept", ask.accept),
-            ("user-agent", USER_AGENT),
-            ("content-type", body.media),
-            ("cookie", cookie),
-        ];
+    fn post(
+        &self,
+        url: &str,
+        ask: Ask,
+        cookie: &str,
+        origin: &str,
+        body: Body<'_>,
+    ) -> Result<Reply, String> {
+        let all = form_headers(ask.accept, origin, body.media, cookie);
         let headers = match all.split_last() {
             Some((_, without)) if cookie.is_empty() => without,
             _ => &all,
@@ -561,6 +609,8 @@ fn follow(
     let mut inherit_fragment = true;
     let mut public = first.public || post.is_some_and(|p| p.public);
     let mut context = first.context;
+    let initiator = post.map_or("", |p| p.origin);
+    let mut tainted = post.is_some_and(|p| p.tainted);
     let mut post = post.map(|p| Body {
         bytes: p.body,
         media: p.media,
@@ -609,7 +659,8 @@ fn follow(
         } else {
             let reply = match post {
                 Some(body) => {
-                    let result = fetcher.post(&url.text(), ask, cookie, body);
+                    let origin = request_origin(initiator, tainted, &url);
+                    let result = fetcher.post(&url.text(), ask, cookie, origin, body);
                     cookies.invalidate_documents();
                     result?
                 }
@@ -649,10 +700,15 @@ fn follow(
                         inherit_fragment,
                         reply,
                         off_site: false,
-                        posted: post.map(|_| Resent { context, public }),
+                        posted: post.map(|_| Resent {
+                            context,
+                            public,
+                            tainted,
+                        }),
                         resume: post.is_none().then_some(Resent {
                             context: hop,
                             public,
+                            tainted: false,
                         }),
                     },
                     stream,
@@ -707,6 +763,9 @@ fn follow(
             return Err(UNENCRYPTED.into());
         }
         public = public || !next.same_host(&url);
+        // Fetch's redirect-taint: a hop between two origins from one not
+        // the form's.
+        tainted |= next.origin() != url.origin() && initiator != url.origin();
         if !cookies::same_site(&next, &url) {
             context = Context::CrossSiteNavigation;
         }
@@ -1141,8 +1200,32 @@ pub mod tests {
         /// Each POST's content type, in order.
         pub posted_types: Mutex<Vec<String>>,
         pub origins: Mutex<Vec<String>>,
+        /// Each POST's `origin` header, in order.
+        pub post_origins: Mutex<Vec<String>>,
         pub preflights: Mutex<Vec<(String, FetchMethod, bool)>>,
         pub methods: Mutex<Vec<FetchMethod>>,
+    }
+
+    /// A form's POST puts its document's origin on the wire, the cookie
+    /// last so that an empty one is left off.
+    #[test]
+    fn a_form_post_sends_its_origin() {
+        let all = form_headers(
+            "text/html",
+            "https://example.org",
+            "application/x-www-form-urlencoded",
+            "a=1",
+        );
+        assert_eq!(
+            all,
+            [
+                ("accept", "text/html"),
+                ("user-agent", USER_AGENT),
+                ("origin", "https://example.org"),
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("cookie", "a=1"),
+            ]
+        );
     }
 
     #[test]
@@ -1375,7 +1458,7 @@ pub mod tests {
                 ScriptHop::Request { method, body } => {
                     self.methods.lock().unwrap().push(method);
                     match body {
-                        Some(body) => self.post(url, ask, cookie, body),
+                        Some(body) => self.post(url, ask, cookie, origin, body),
                         None => self.get(url, ask, cookie),
                     }
                 }
@@ -1404,7 +1487,15 @@ pub mod tests {
 
         /// A POST: kept with its body, answered by the reply for
         /// `POST url` where one is given, else as a GET of `url` is.
-        fn post(&self, url: &str, ask: Ask, cookie: &str, body: Body<'_>) -> Result<Reply, String> {
+        fn post(
+            &self,
+            url: &str,
+            ask: Ask,
+            cookie: &str,
+            origin: &str,
+            body: Body<'_>,
+        ) -> Result<Reply, String> {
+            self.post_origins.lock().unwrap().push(origin.into());
             self.posts
                 .lock()
                 .unwrap()
@@ -1547,7 +1638,14 @@ pub mod tests {
             fn get(&self, _: &str, _: Ask, _: &str) -> Result<Reply, String> {
                 Err("unexpected GET".into())
             }
-            fn post(&self, _: &str, _: Ask, _: &str, _: Body<'_>) -> Result<Reply, String> {
+            fn post(
+                &self,
+                _: &str,
+                _: Ask,
+                _: &str,
+                _: &str,
+                _: Body<'_>,
+            ) -> Result<Reply, String> {
                 assert_eq!(self.0.cache_epoch(), self.1);
                 self.2.store(true, Ordering::SeqCst);
                 Ok(Reply::default())
@@ -1567,10 +1665,116 @@ pub mod tests {
                 body: b"x",
                 media: "text/plain",
                 public: false,
+                origin: "https://a.example",
+                tainted: false,
             }),
         );
         assert_eq!(loaded.err().as_deref(), Some(STOPPED));
         assert_ne!(jar.cache_epoch(), before);
+    }
+
+    /// A form's POST names its document's origin at every hop until a
+    /// redirect between two origins, from one not the document's, taints
+    /// it, and to plain `http` from an `https` document: `null` then, as
+    /// Fetch serializes a request's origin.
+    #[test]
+    fn a_post_names_its_documents_origin_until_tainted() {
+        let table = Table::default()
+            .reply(
+                "POST https://a.example/out",
+                307,
+                &[("location", "https://b.example/hop")],
+                b"",
+            )
+            .reply(
+                "POST https://b.example/hop",
+                307,
+                &[("location", "https://c.example/end")],
+                b"",
+            )
+            .reply(
+                "POST https://c.example/end",
+                200,
+                &[("content-type", "text/html")],
+                b"<p>end",
+            )
+            .reply(
+                "POST http://d.example/plain",
+                200,
+                &[("content-type", "text/html")],
+                b"<p>plain",
+            );
+        let jar = jar();
+        for (at, origin) in [
+            ("https://a.example/out", "https://a.example"),
+            ("https://b.example/hop", "https://a.example"),
+            ("http://d.example/plain", "https://a.example"),
+            ("http://d.example/plain", "http://a.example:8080"),
+        ] {
+            navigate(
+                &Screen::NONE,
+                &table,
+                &jar,
+                url(at),
+                Context::SameSite,
+                &going,
+                Some(Post {
+                    body: b"q=1",
+                    media: "application/x-www-form-urlencoded",
+                    public: false,
+                    origin,
+                    tainted: false,
+                }),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            table.post_origins.lock().unwrap().as_slice(),
+            [
+                // From its own origin to b untainted; from b, not the
+                // document's, to c tainted.
+                "https://a.example",
+                "https://a.example",
+                "null",
+                // A cross-origin form names its document; b to c taints.
+                "https://a.example",
+                "null",
+                // To plain http from https; from http, its own.
+                "null",
+                "http://a.example:8080",
+            ]
+        );
+        // How the answer went keeps the taint, and sent again with it the
+        // POST names `null` though its own hop is untainted.
+        let post = |tainted| {
+            Some(Post {
+                body: b"q=1",
+                media: "application/x-www-form-urlencoded",
+                public: false,
+                origin: "https://a.example",
+                tainted,
+            })
+        };
+        let go = |at: &str, tainted| {
+            navigate(
+                &Screen::NONE,
+                &table,
+                &jar,
+                url(at),
+                Context::SameSite,
+                &going,
+                post(tainted),
+            )
+            .unwrap()
+        };
+        let loaded = go("https://b.example/hop", false);
+        assert_eq!(loaded.url.text(), "https://c.example/end");
+        assert!(loaded.posted.is_some_and(|p| p.tainted));
+        go("https://c.example/end", true);
+        assert_eq!(
+            table.post_origins.lock().unwrap()[7..],
+            ["https://a.example", "null", "null"]
+        );
     }
 
     /// A form's POST: its body sent; a `303`, `301` or `302` answering it
@@ -1587,6 +1791,8 @@ pub mod tests {
                 body,
                 media: "application/x-www-form-urlencoded",
                 public: false,
+                origin: "https://a.example",
+                tainted: false,
             })
         };
         let mut table = Table::default()
@@ -1668,6 +1874,7 @@ pub mod tests {
             Some(Resent {
                 context: Context::CrossSiteNavigation,
                 public: true,
+                tainted: false,
             }),
             "a 307 sent it again, to another site and host"
         );
@@ -1688,6 +1895,7 @@ pub mod tests {
             Some(Resent {
                 context: Context::SameSite,
                 public: false,
+                tainted: false,
             }),
             "a 308 on its host"
         );
@@ -1724,6 +1932,8 @@ pub mod tests {
             body: b"q=6",
             media: "application/x-www-form-urlencoded",
             public: true,
+            origin: "https://a.example",
+            tainted: false,
         });
         navigate(
             &Screen::NONE,

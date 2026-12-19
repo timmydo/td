@@ -239,6 +239,7 @@ fn restored(budget: &Budget, value: &[u8], flags: u8) -> Option<Parked> {
         resume: Some(fetch::Resent {
             context,
             public: flags & PUBLIC != 0,
+            tainted: false,
         }),
         source: false,
     };
