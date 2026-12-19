@@ -1311,7 +1311,8 @@ login, expiry and isolation with a disposable repository first.
    commits proposed for main. The suite ID identifies which tools,
    inputs and rules produced the checks.
 2. Review the change summary. Counts cover the combined diff against
-   main. A commit subject opens its full record. Follow **Files** or
+   main. Each of the first 200 commit subjects opens its full record,
+   and **more in series** jumps to the rest. Follow **Files** or
    **Commits** for the combined or individual changes. **Next file**
    stays within the same diff. **Decision** jumps back from the last
    file. Open **Review details** for the main and result IDs. Under

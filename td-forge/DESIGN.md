@@ -2233,10 +2233,14 @@ symlink or fetch a submodule.
 Summarize the selected commits and count changes by path and status
 against main. Count paths involving a symlink or submodule and those
 becoming executable, including additions. These counts use the combined
-replay diff without reading blobs. Link the first eight commit subjects
-to the full records, limiting each UTF-8 excerpt to 96 bytes. File pages
-link to adjacent files in that same diff and to the originating row.
-Section jumps and file links never submit a decision.
+replay diff without reading blobs. Link the first 200 commit subjects
+to the full records and link the 201st record for the rest. Limit each
+UTF-8 excerpt to 96 bytes and its escaped form, where a CR or
+directional control becomes a 15-byte marker, to 256 bytes, ending it
+in an ellipsis where either bound cuts it. The list then takes at most
+60 KiB of the page. File pages link to adjacent files in that same
+diff and to the originating row. Section jumps and file links never
+submit a decision.
 
 Keep the branch, selection, commit messages, file changes and check
 outcomes visible. Put full refs, object and ticket IDs, commit headers,

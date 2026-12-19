@@ -223,6 +223,33 @@ fn changes(
     Ok(())
 }
 
+// The summary links this many commit subjects; later ones are one link.
+const SERIES_LINKS: usize = 200;
+// Subject excerpts take at most this many raw and escaped bytes.
+const SUBJECT_BYTES: usize = 96;
+const SUBJECT_ESCAPED: usize = 256;
+
+/// Escape a subject excerpt, ending it with an ellipsis where either
+/// bound cuts it. Markers for CR and directional controls take 15
+/// bytes each, so the escaped bound is what keeps a row small.
+fn excerpt(page: &mut Page<'_, impl Reservations>, subject: &str) -> Render {
+    let start = page.body.len();
+    let n = subject.floor_char_boundary(SUBJECT_BYTES);
+    let mut buf = [0; 4];
+    for c in subject.get(..n).ok_or(Error::Limit)?.chars() {
+        let mark = page.body.len();
+        page.review_text(c.encode_utf8(&mut buf).as_bytes(), false)?;
+        if page.body.len() - start > SUBJECT_ESCAPED {
+            page.body.truncate(mark);
+            return page.text("…");
+        }
+    }
+    if n < subject.len() {
+        page.text("…")?;
+    }
+    Ok(())
+}
+
 fn summary(
     page: &mut Page<'_, impl Reservations>,
     mut raw: &[u8],
@@ -260,25 +287,22 @@ fn summary(
         ))?;
     }
     page.text("<ol>")?;
-    for (i, revision) in series.iter().take(8).enumerate() {
+    for (i, revision) in series.iter().take(SERIES_LINKS).enumerate() {
         page.markup(format_args!(r##"<li><a href="#commit{}"><bdi>"##, i + 1))?;
         let subject = message(&revision.body)
             .ok()
             .and_then(|m| m.split('\n').next())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("(no text subject)");
-        let n = subject.floor_char_boundary(96);
-        page.review_text(subject.get(..n).ok_or(Error::Limit)?.as_bytes(), false)?;
-        if n < subject.len() {
-            page.text("…")?;
-        }
+        excerpt(page, subject)?;
         page.text("</bdi></a></li>")?;
     }
     page.text("</ol>")?;
-    if commits > 8 {
+    if commits > SERIES_LINKS {
         page.markup(format_args!(
-            r##"<a href="#commit9">{} more in series</a>"##,
-            commits - 8
+            r##"<a href="#commit{}">{} more in series</a>"##,
+            SERIES_LINKS + 1,
+            commits - SERIES_LINKS
         ))?;
     }
     page.text(
@@ -592,13 +616,62 @@ pub(super) fn briefing(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use td_alloc::Alloc;
+    use td_git::pack::Revision;
 
     #[test]
     fn validate_only_disclosed_message_bytes() {
         assert_eq!(message(b"author \xff\n\nok\n\nbody"), Ok("ok\n\nbody"));
         assert_eq!(message(b"header\n\nbad\xff"), Err(Error::Limit));
         assert_eq!(message(b"header\n\nbad\0"), Err(Error::Limit));
+    }
+
+    fn rendered(run: impl FnOnce(&mut Page<'_, Alloc>) -> Result<(), Failure>) -> String {
+        let admission = Alloc::UNLIMITED;
+        let mut page = Page {
+            admission: &admission,
+            body: Vec::new(),
+        };
+        run(&mut page).ok().unwrap();
+        String::from_utf8(page.body).unwrap()
+    }
+
+    #[test]
+    fn subject_excerpts_bound_raw_and_escaped_bytes() {
+        let show = |s: &str| rendered(|page| Ok(excerpt(page, s)?));
+        assert_eq!(show(&"a".repeat(96)), "a".repeat(96));
+        let wide = format!("{}界end", "a".repeat(95));
+        assert_eq!(show(&wide), format!("{}…", "a".repeat(95)));
+        let marked = show(&format!("x{}", "\r".repeat(95)));
+        assert!(marked.starts_with("x<em>U+000D</em>") && marked.ends_with("</em>…"));
+        assert_eq!(marked.matches("<em>").count(), 17);
+        assert_eq!(marked.matches("</em>").count(), 17);
+        assert!(marked.len() <= SUBJECT_ESCAPED + "…".len());
+    }
+
+    #[test]
+    fn two_hundred_worst_case_subjects_fit_the_list_budget() {
+        let worst = [
+            format!("x{}", "\r".repeat(95)),
+            "\u{061c}".repeat(48),
+            "\u{202e}".repeat(32),
+            "\"".repeat(96),
+        ];
+        let series: Vec<Revision> = (0..201)
+            .map(|i| Revision {
+                id: Id::Sha1([0; 20]),
+                body: format!("tree 0\n\n{}\n\nbody", worst.get(i % 4).unwrap()).into_bytes(),
+            })
+            .collect();
+        let html = rendered(|page| summary(page, b"", &series));
+        let (_, list) = html.split_once("<ol>").unwrap();
+        let (list, rest) = list.split_once("</ol>").unwrap();
+        assert_eq!(list.matches("<li>").count(), 200);
+        assert_eq!(list.matches("…</bdi>").count(), 200);
+        assert!(list.len() <= 60 << 10, "{}", list.len());
+        assert!(rest.starts_with(r##"<a href="#commit201">1 more in series</a>"##));
     }
 }

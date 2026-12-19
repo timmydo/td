@@ -391,19 +391,32 @@ fn compact_summary_limits_subjects_and_uses_combined_modes() {
     f.git(&["add", "run"]);
     let subject = format!("{}界end", "a".repeat(95));
     f.git(&["commit", "-m", &subject]);
-    for n in 2..9 {
+    let mut two_hundred = String::new();
+    for n in 2..205 {
         f.git(&["commit", "--allow-empty", "-m", &format!("commit {n}")]);
+        if n == 200 {
+            two_hundred = f.git(&["rev-parse", "HEAD"]);
+        }
     }
     f.git(&["update-index", "--chmod=+x", "run"]);
     let tip = f.submit("Last");
-    let p = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
     let page = get(&mut request(&f, &format!("ticket={}", p.ticket)), 200);
     let (summary, rest) = page.split_once("</section>").unwrap();
-    assert!(summary.contains("9 commits · 1 file") && summary.contains("1 newly executable"));
+    assert!(summary.contains("205 commits · 1 file") && summary.contains("1 newly executable"));
     assert!(summary.contains(&format!("{}…", "a".repeat(95))));
     assert!(!summary.contains("界end") && !summary.contains("Last"));
-    assert!(summary.contains(r##"href="#commit9">1 more in series"##));
-    assert!(rest.contains("界end") && rest.contains("id=\"commit9\"") && rest.contains("Last"));
+    assert!(summary.contains(r##"href="#commit200"><bdi>commit 200</bdi>"##));
+    assert!(!summary.contains("commit 201"));
+    assert_eq!(summary.matches("<li>").count(), 200);
+    assert!(summary.contains(r##"href="#commit201">5 more in series"##));
+    assert!(rest.contains("界end") && rest.contains("id=\"commit205\"") && rest.contains("Last"));
+    let exact = prepare(&f, &pin, &base, &two_hundred, "1");
+    let page = get(&mut request(&f, &format!("ticket={}", exact.ticket)), 200);
+    let (summary, _) = page.split_once("</section>").unwrap();
+    assert!(summary.contains("200 commits") && summary.contains("<bdi>commit 200</bdi>"));
+    assert!(!summary.contains("more in series"));
 }
 
 #[test]
