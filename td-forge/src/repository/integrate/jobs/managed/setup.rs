@@ -79,6 +79,37 @@ fn absent(path: &Path) -> io::Result<()> {
     }
 }
 
+// A warm can replace an old vendor directory. A snapshot copy preserves
+// links, which could leave the offline job dependent on host paths.
+fn check_native_layout(root: &Path) -> io::Result<()> {
+    fn present(path: &Path) -> io::Result<bool> {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => Ok(true),
+            Ok(_) => Err(io::Error::other("expected a real Cargo vendor directory")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    let mut cache_buf = [0; 4096];
+    let cache = ready::child_path(root, ".td-build-cache/crate-vendor", &mut cache_buf)?;
+    if present(cache)? {
+        for name in ["td-net", "td-crypto"] {
+            let mut set_buf = [0; 4096];
+            let set = ready::child_path(cache, name, &mut set_buf)?;
+            let mut vendor_buf = [0; 4096];
+            let vendor = ready::child_path(set, "vendor", &mut vendor_buf)?;
+            if present(set)? && present(vendor)? {
+                for entry in fs::read_dir(vendor)? {
+                    if !entry?.file_type()?.is_file() {
+                        return Err(io::Error::other("expected regular Cargo vendor files"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn resolved(path: &Path) -> io::Result<std::path::PathBuf> {
     if path
         .components()
@@ -326,6 +357,7 @@ pub(super) fn prepare(home: &Path, plan: Plan<'_>, out: &mut [u8; MAX]) -> Resul
         }
     }
     clean(root)?;
+    check_native_layout(root)?;
     td_fs::private_dir(dest)?;
     let guard = directory(dest)?;
     if !lock(&guard)? {
@@ -432,7 +464,18 @@ pub(super) fn prepare(home: &Path, plan: Plan<'_>, out: &mut [u8; MAX]) -> Resul
             "warming pinned inputs",
         )?;
     }
+    run(
+        Command::new(builder)
+            .current_dir(root)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("TD_ROOT")
+            .env("TD_BUILDER_SELF", builder)
+            .args(["gate-crates", "warm-native"]),
+        "preparing native Cargo sources",
+    )?;
     clean(root)?;
+    check_native_layout(root)?;
     let mut a = [0; 4096];
     let mut b = [0; 4096];
     fs::copy(builder, ready::child_path(stage, "td-builder", &mut b)?)?;

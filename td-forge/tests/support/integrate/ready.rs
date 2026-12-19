@@ -1508,7 +1508,30 @@ fn managed_worker_trusted_setup() {
     fs::create_dir_all(root.join("builder/eval/src")).unwrap();
     fs::write(root.join(".gitignore"), "/target\n/.td-build-cache\n").unwrap();
     fs::write(root.join("builder/Cargo.toml"),"[workspace]\nmembers=['eval']\n[package]\nname='td-builder'\nversion='0.1.0'\nedition='2021'\n").unwrap();
-    fs::write(root.join("builder/src/main.rs"), "fn main(){}").unwrap();
+    fs::write(
+        root.join("builder/src/main.rs"),
+        r#"
+fn main() {
+    assert_eq!(std::env::args().skip(1).collect::<Vec<_>>(), ["gate-crates", "warm-native"]);
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "TD_ROOT"] {
+        assert!(std::env::var_os(name).is_none());
+    }
+    let base = std::path::Path::new(".td-build-cache/crate-vendor");
+    assert!(base.join("system-x86-64").is_file());
+    assert!(base.join("forge-server-x86-64").is_file());
+    if base.join("fail-warm").exists() {
+        std::process::exit(1);
+    }
+    for set in ["td-net", "td-crypto"] {
+        let vendor = base.join(set).join("vendor");
+        std::fs::create_dir_all(&vendor).unwrap();
+        std::fs::write(vendor.join(".warm-complete"), b"native").unwrap();
+        std::fs::write(vendor.join("example.crate"), b"archive").unwrap();
+    }
+}
+"#,
+    )
+    .unwrap();
     fs::write(root.join("builder/eval/Cargo.toml"),"[package]\nname='td-recipe'\nversion='0.1.0'\nedition='2021'\n[[bin]]\nname='td-recipe-eval'\npath='src/main.rs'\n").unwrap();
     fs::write(
         root.join("builder/eval/src/main.rs"),
@@ -1556,6 +1579,8 @@ fn main(){
             .arg(dest)
             .args(["--connect", SERVER])
             .env("GIT_DIR", "wrong")
+            .env("GIT_WORK_TREE", "wrong")
+            .env("TD_ROOT", "wrong")
             .env("TD_BUILDER_SELF", "wrong")
             .env("RUSTC", "wrong")
             .output()
@@ -1585,6 +1610,12 @@ fn main(){
         );
     }
     assert_eq!(fs::read(inputs.join("sources/pin")).unwrap(), b"archive");
+    let crypto = Path::new("crate-vendor").join("td-crypto");
+    let marker_path = crypto.join("vendor/.warm-complete");
+    assert_eq!(
+        fs::read(inputs.join("sources").join(&marker_path)).unwrap(),
+        b"native"
+    );
     assert_eq!(
         managed(&f, "summary").output().unwrap().stdout,
         b"disabled 2\n"
@@ -1671,6 +1702,23 @@ fn main(){
         fs::rename(&original, &redirected).unwrap();
     }
     assert!(!setup(&dest).status.success());
+    for name in [
+        Path::new("crate-vendor").join("td-net"),
+        crypto.join("vendor"),
+        crypto.join("vendor/example.crate"),
+        crypto,
+    ] {
+        let redirected = root.join(".td-build-cache").join(&name);
+        let original = f.scratch.join("original");
+        fs::rename(&redirected, &original).unwrap();
+        std::os::unix::fs::symlink(inputs.join("sources").join(&name), &redirected).unwrap();
+        let result = refresh(&next);
+        assert!(!result.status.success(), "{name:?}");
+        assert!(!next.exists());
+        assert_eq!(fs::read(&saved).unwrap(), profile);
+        fs::remove_file(&redirected).unwrap();
+        fs::rename(&original, &redirected).unwrap();
+    }
     let other = guard.join("other");
     let stale = prepare("setup-new", &other);
     assert!(!stale.status.success());
@@ -1689,6 +1737,16 @@ fn main(){
     assert!(!refresh(&guard.join("failed")).status.success());
     assert_eq!(fs::read(&saved).unwrap(), profile);
     fs::remove_dir(sources.join("crate-vendor")).unwrap();
+    fs::remove_file(root.join(".td-build-cache").join(&marker_path)).unwrap();
+    let fail = root.join(".td-build-cache/crate-vendor/fail-warm");
+    fs::write(&fail, b"").unwrap();
+    let failed = guard.join("failed-warm");
+    let rejected = refresh(&failed);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("preparing native Cargo sources"));
+    assert!(!failed.join("inputs").exists());
+    assert_eq!(fs::read(&saved).unwrap(), profile);
+    fs::remove_file(fail).unwrap();
     assert!(managed(&f, "enable").status().unwrap().success());
     assert!(!settings().contains("refresh "));
     assert!(!refresh(&next).status.success());
@@ -1703,6 +1761,10 @@ fn main(){
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(fs::read(next.join("inputs/sources/pin")).unwrap(), b"fresh");
+    assert_eq!(
+        fs::read(next.join("inputs/sources").join(marker_path)).unwrap(),
+        b"native"
+    );
     assert_eq!(fs::read(inputs.join("sources/pin")).unwrap(), b"archive");
     assert_eq!(fs::read(inputs.join("reports/keep")).unwrap(), b"old");
     assert!(settings().starts_with("disabled 2\n"));

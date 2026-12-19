@@ -604,15 +604,20 @@ path to `env`, then `PATH=/absolute/profile/bin`, then the absolute
 forge executable and `ready-runner` arguments.
 
 To prepare a fresh `sources` directory from a trusted main build,
-run the following from its warmed checkout while idle. Use only
-a dedicated trusted tree. All of these files are visible to jobs.
+run the following after warming the desktop and forge server graphs.
+Use a dedicated, idle checkout. All of these files are visible to jobs.
+The native Cargo preflights need the td-net and td-crypto vendor
+directories, even when td-https already has the same registry archives.
+Keep both vendor sets free of symbolic links.
+Stop if the builder fails to prepare or verify either set.
 Install the copy owned by the worker account. Refresh it for pin
 or lock changes before scheduling a check that needs new inputs.
 Jobs have no network and cannot repair incomplete vendor sets.
 
 ```sh
-mkdir -m 700 "$sources"
-cp -a --reflink=auto -- "$HOME/.td/sources/." "$sources/"
+"$builder" gate-crates warm-native &&
+mkdir -m 700 "$sources" &&
+cp -a --reflink=auto -- "$HOME/.td/sources/." "$sources/" &&
 cp -a --reflink=auto -- .td-build-cache/crate-vendor "$sources/"
 ```
 
@@ -673,7 +678,9 @@ previous profile available to enable.
 Setup runs local Cargo and build scripts with your account's privileges.
 Never point it at a submission. It prepares the Rust toolchain through
 the desktop launchers, builds the trusted control plane, warms the
-desktop and forge server graphs, and copies the source and vendor caches.
+desktop and forge server graphs, verifies native Cargo inputs and copies
+the source and vendor caches. The trusted checkout must support
+`td-builder gate-crates warm-native`.
 Reserve space for a private copy and keep the checkout and source cache
 idle during preparation. Cold preparation can download pinned inputs.
 Other jobs may require additional pins. Keep the selected sysroot

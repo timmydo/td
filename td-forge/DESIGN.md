@@ -1226,8 +1226,13 @@ lock before preparing any inputs. A stale form cannot replace a profile.
 A second directory lock distinguishes `preparing` from `draining`.
 Use a clean, explicitly trusted, idle td checkout. Build the host tools
 offline with its lock, warm the desktop and forge server inputs with
-the recipe evaluator, then copy the builder, source archives and vendor
-cache into a fresh private destination beside a new bare main clone.
+the recipe evaluator, then run the trusted builder's `gate-crates
+warm-native` to prepare and verify the locked td-net and td-crypto
+archives for native preflights. The td-https recipe uses a separate
+vendor directory. Before warming and before copying, require real
+directories and regular files in existing native vendor sets.
+Copy the builder, source archives and vendor cache
+into a fresh private destination beside a new bare main clone.
 Keep the installed sysroot stable. No other checkout, previous verdict
 or running build daemon enters a job. A setup failure leaves any
 previous configuration selected. Keep the separate manual enrollment

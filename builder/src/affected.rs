@@ -3754,6 +3754,19 @@ pub(crate) fn gate_crates_cli(
             Ok(code) => code,
             Err(e) => fail(&e),
         },
+        [op] if op == "warm-native" => {
+            // Bootstrapping td-feed can itself need the td-net archives.
+            crate::check_loop::warm_td_crate_closure(&root);
+            // A snapshot must stand on its own. Verify the archive bytes
+            // even when the completion markers were already current.
+            match crate::host_bin::prepare_native_vendor(&root)
+                .and_then(|_| crate::check_loop::warm_crypto_sources(&root))
+                .and_then(|()| crate::host_bin::prepare_crypto_vendor(&root))
+            {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(e) => fail(&e),
+            }
+        }
         [op] if op == crate::integration::PG2DB => {
             match crate::integration::pg2db(admission, &root) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -3941,6 +3954,7 @@ pub(crate) fn gate_crates_cli(
             eprintln!("       td-builder gate-crates pg2db-integration");
             eprintln!("       td-builder gate-crates fmt --all [--write]");
             eprintln!("       td-builder gate-crates net-test");
+            eprintln!("       td-builder gate-crates warm-native");
             eprintln!("       td-builder gate-crates names");
             eprintln!("       td-builder gate-crates crypto-cargo test|clippy|build --manifest-path CRATE/Cargo.toml");
             eprintln!(
