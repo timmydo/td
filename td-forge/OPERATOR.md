@@ -537,6 +537,10 @@ The separate ready report and its output digest remain authoritative.
 Update the forge before workers. Existing workers send only the final
 report. Upgrade the worker and refresh the trusted builder and suite
 to enable live output. Checks running earlier code may print in batches.
+For KVM, use a td-vmm with `--endpoint-dir` and `--vm-port` and a
+kernel with `CONFIG_VIRTIO_CONSOLE=y`. If you see “guest log port
+unavailable”, check the kit. The VM can finish with only its boot and
+shutdown output visible.
 
 Use the per-machine breakdown to compare full and result checks.
 The last 256 pool assignments supply the sample, including earlier

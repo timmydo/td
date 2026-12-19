@@ -101,7 +101,11 @@ fn bootstrap(f: &Fixture) {
 grep -qx ID=td /etc/os-release
 test ! -e /usr
 test ! -e /dev/kvm
-printf '%s\n' 'fn main() { println!("native guest toolchain ok"); }' > "$work/probe.rs"
+printf '%s\n' 'fn main() {
+    let line = "~".repeat(4095);
+    for _ in 0..512 { println!("{line}"); }
+    println!("native guest toolchain ok");
+}' > "$work/probe.rs"
 /toolchain/bin/rustc --target x86_64-unknown-linux-gnu -C linker=/bin/cc "$work/probe.rs" -o "$work/probe"
 "$work/probe"
 (cd "$root" && /tools/td-builder check list-gates > "$work/gates")
@@ -280,6 +284,25 @@ fn check(
                     review::get(&mut review::request(f, &format!("log={job}&offset=0")), 200);
                 assert!(boot.contains("Linux version"), "{boot}");
                 assert!(tail.contains("Power down"), "{tail}");
+                assert!(!tail.contains("output omitted"), "{tail}");
+                if !build && context == plan.context {
+                    // Read the entire burst through private review, including
+                    // page boundaries, without assuming how SSH grouped it.
+                    let mut body = String::new();
+                    let mut page = boot;
+                    for offset in (32768..=4 << 20).step_by(32768) {
+                        let (_, log) = page.rsplit_once("<code>").unwrap();
+                        body.push_str(log.split_once("</code>").unwrap().0);
+                        if !page.contains(">Later</a>") {
+                            break;
+                        }
+                        let url = format!("log={job}&offset={offset}");
+                        page = review::get(&mut review::request(f, &url), 200);
+                    }
+                    assert!(body.contains("PASS: publish bootstraps"));
+                    let burst = "~".repeat(4095);
+                    assert_eq!(body.matches(&burst).count(), 512);
+                }
             }
             // The bounded tail can start inside a UTF-8 sequence.
             let report = String::from_utf8_lossy(&bytes);
@@ -305,12 +328,13 @@ fn check(
                 }
                 assert!(report.contains("PASS: recipe-rs"), "{report}");
             } else if context == plan.context {
-                assert!(report.contains("PASS: publish bootstraps"), "{report}");
                 if std::env::var_os("TD_FORGE_KVM").is_some() {
                     assert!(
                         report.contains("native guest builder provisioned"),
                         "{report}"
                     );
+                } else {
+                    assert!(report.contains("PASS: publish bootstraps"), "{report}");
                 }
             }
             receipt = Some(((*job).to_owned(), (*evidence).to_owned()));

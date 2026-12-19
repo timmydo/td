@@ -2,7 +2,7 @@
 use super::*;
 use std::fs;
 use std::io::{Seek, SeekFrom};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -18,8 +18,9 @@ const SYSTEM: u64 = 64 << 30;
 const INPUT: u64 = 64 << 30;
 const TIMEOUT: Duration = Duration::from_secs(7200);
 const INTERVAL: Duration = Duration::from_millis(50);
-const SERIAL_LIMIT: usize = 64 << 20;
-const TRUNCATED: &[u8] = b"\ntd-forge: guest sandbox console output truncated\n";
+const LOG_LIMIT: usize = 64 << 20;
+const TRUNCATED: &[u8] = b"\ntd-forge: guest sandbox output truncated\n";
+const PORT: &str = "build.sock";
 
 pub(super) fn input_dir(path: &Path) -> io::Result<()> {
     if !path.symlink_metadata()?.is_dir() {
@@ -280,20 +281,86 @@ fn stage(config: &Config, job: &Request<'_>, dir: &Path, disk: &Path) -> Result<
 
 fn console() -> io::Result<(UnixStream, Stdio)> {
     let (reader, writer) = UnixStream::pair()?;
-    reader.set_read_timeout(Some(INTERVAL))?;
+    reader.set_read_timeout(Some(Duration::from_millis(5)))?;
     Ok((reader, Stdio::from(OwnedFd::from(writer))))
+}
+
+// The relay accepts connections before the driver opens the port, then
+// immediately closes them. Only start the guest writer after the relay
+// has actually delivered the fixed byte to the guest.
+fn connect(path: &Path) -> io::Result<UnixStream> {
+    static DIAL: td_fs::UnixConnectGroup = td_fs::UnixConnectGroup::new(4);
+    let deadline = Instant::now().checked_add(INTERVAL).ok_or_else(invalid)?;
+    let mut stream = DIAL.connect_until(td_fs::SocketPath::new(path)?, deadline)?;
+    stream.set_nonblocking(true)?;
+    stream.write_all(b"+")?;
+    Ok(stream)
+}
+
+fn drain_port(stream: &mut UnixStream, buf: &mut [u8], progress: &mut dyn FnMut(&[u8])) -> bool {
+    for _ in 0..32 {
+        match stream.read(buf) {
+            Ok(0) => return false,
+            Ok(n) => {
+                if let Some(data) = buf.get(..n) {
+                    progress(data);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return err.kind() == io::ErrorKind::WouldBlock,
+        }
+    }
+    true
+}
+
+// Poweroff can overtake the last virtio writes. Recover only a suffix
+// whose addition reproduces the digest of the complete sandbox pipe.
+fn finish_log(
+    (count, mut digest): (u64, Sha256),
+    length: u64,
+    tail: &[u8],
+    output: [u8; 32],
+    progress: &mut dyn FnMut(&[u8]),
+) {
+    // Only the in-flight truncation notice can extend a capped stream.
+    if count == (LOG_LIMIT + TRUNCATED.len()) as u64 {
+        return;
+    }
+    if let Some(suffix) = length
+        .checked_sub(count)
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|n| tail.len().checked_sub(n))
+        .and_then(|i| tail.get(i..))
+    {
+        digest.update(suffix);
+        if digest.finalize() == output {
+            if !suffix.is_empty() {
+                progress(b"\n[td-forge: final output from ready report]\n");
+                for chunk in suffix.chunks(progress::CHUNK) {
+                    progress(chunk);
+                }
+            }
+            return;
+        }
+    }
+    progress(TRUNCATED);
 }
 
 fn wait(
     child: &mut std::process::Child,
     mut serial: UnixStream,
+    socket: Option<&Path>,
     limit: Duration,
     progress: &mut dyn FnMut(&[u8]),
-) -> io::Result<()> {
+) -> io::Result<(u64, Sha256)> {
     let start = Instant::now();
+    let mut received = 0u64;
+    let mut digest = Sha256::new();
     // td-vmm flushes each UART byte. Batch short reads, including partial
     // lines, and check the same deadline for a silent or a flooding guest.
     let mut buf = [0; 16384];
+    let mut port = None;
+    let mut last_try = None;
     let mut closed = false;
     while !closed && start.elapsed() < limit {
         let batch = Instant::now();
@@ -320,12 +387,34 @@ fn wait(
         if let Some(bytes) = buf.get(..count).filter(|data| !data.is_empty()) {
             progress(bytes);
         }
+        let retry = if start.elapsed() < Duration::from_secs(10) {
+            INTERVAL
+        } else {
+            Duration::from_secs(1)
+        };
+        if port.is_none()
+            && received == 0
+            && start.elapsed() < Duration::from_secs(120)
+            && last_try.is_none_or(|t: Instant| t.elapsed() >= retry)
+        {
+            last_try = Some(Instant::now());
+            port = socket.and_then(|path| connect(path).ok());
+        }
+        if let Some(stream) = port.as_mut() {
+            if !drain_port(stream, &mut buf, &mut |chunk| {
+                digest.update(chunk);
+                received = received.saturating_add(chunk.len() as u64);
+                progress(chunk);
+            }) {
+                port = None;
+            }
+        }
     }
     drop(serial);
     // EOF alone says nothing about monitor success.
     while start.elapsed() < limit {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) if status.success() => return Ok((received, digest)),
             Ok(Some(_)) => return Err(io::Error::other("ready VM failed")),
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             Err(err) => {
@@ -380,6 +469,14 @@ pub(super) fn check(
     const CMDLINE: &str = "console=ttyS0 panic=-1 root=/dev/vda rootfstype=btrfs rw rootwait init=/tools/td-forge -- ready-vm-init";
     let boot = Instant::now();
     let (serial, output) = console()?;
+    let endpoint = directory(dir)?;
+    let id = endpoint.metadata()?;
+    let mut name = [0; 96];
+    let socket = format_into(
+        &mut name,
+        format_args!("/proc/self/fd/{}/{PORT}", endpoint.as_raw_fd()),
+    )
+    .map_err(|_| invalid())?;
     let mut vm = Command::new(child_path(kit, MONITOR, &mut [0; 4096])?)
         .current_dir(dir)
         .env_clear()
@@ -394,12 +491,18 @@ pub(super) fn check(
             "8192",
         ])
         .args(["--disk-rw", "system.raw", "--install-target", "job.raw"])
+        .args(["--endpoint-dir", "."])
+        .arg(format_into(&mut [0; 32], format_args!("{}", id.dev())).map_err(|_| invalid())?)
+        .arg(format_into(&mut [0; 32], format_args!("{}", id.ino())).map_err(|_| invalid())?)
+        .args(["--vm-port", PORT])
         .stdin(lease(dir)?)
         .stdout(output)
         .spawn()?;
-    wait(&mut vm, serial, TIMEOUT, progress)?;
+    let log = wait(&mut vm, serial, Some(Path::new(socket)), TIMEOUT, progress)?;
     let elapsed = boot.elapsed();
     let reply = read_result(admission, File::open(path)?)?;
+    let report = Record::parse(&reply)?;
+    finish_log(log, report.length, report.log, report.output, progress);
     let _ = writeln!(
         io::stderr().lock(),
         "td-forge: guest image={} image_ms={} input_ms={} vm_ms={} sandbox_ms={}",
@@ -409,9 +512,54 @@ pub(super) fn check(
             .saturating_sub(image)
             .as_millis(),
         elapsed.as_millis(),
-        Record::parse(&reply)?.millis,
+        report.millis,
     );
     Ok(reply)
+}
+
+fn open_port() -> Option<File> {
+    // Two virtio disks and one console. Linux numbers the console by
+    // device index, so check port zero on each possible device.
+    for device in 0..3 {
+        let mut buf = [0; 96];
+        let name = format_into(
+            &mut buf,
+            format_args!("/sys/class/virtio-ports/vport{device}p0/name"),
+        )
+        .ok()?;
+        let mut value = [0; 32];
+        if let Ok(mut file) = File::open(name) {
+            let n = file.read(&mut value).ok()?;
+            if value.get(..n)? == b"org.td.vm.1\n" {
+                let path = format_into(&mut buf, format_args!("/dev/vport{device}p0")).ok()?;
+                return File::options()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(0o4000) // O_NONBLOCK
+                    .open(path)
+                    .ok();
+            }
+        }
+    }
+    None
+}
+
+fn guest_port() -> Option<File> {
+    let start = Instant::now();
+    let mut port = None;
+    while start.elapsed() < Duration::from_secs(5) {
+        if port.is_none() {
+            port = open_port();
+        }
+        if let Some(file) = port.as_mut() {
+            let mut token = [0];
+            if matches!(file.read(&mut token), Ok(1)) && token == *b"+" {
+                return port;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    None
 }
 
 pub(crate) fn init() -> Result<ExitCode, Failure> {
@@ -442,13 +590,23 @@ pub(crate) fn init() -> Result<ExitCode, Failure> {
         "mounting guest inputs",
     )?;
     let mut reply = File::create_new("/reply")?;
-    // The guest root has no console node until devtmpfs is mounted.
-    let serial = File::options()
-        .write(true)
-        .custom_flags(0o400) // O_NOCTTY
-        .open("/dev/console")
+    // Keep the port open through unmount and poweroff while the monitor
+    // drains pending output. Never fall back to per-byte UART writes.
+    let port = guest_port();
+    let log = port
+        .as_ref()
+        .and_then(|f| f.try_clone().ok())
         .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
+        .unwrap_or_else(|| {
+            if let Ok(mut console) = File::options()
+                .write(true)
+                .custom_flags(0o400)
+                .open("/dev/console")
+            {
+                let _ = console.write_all(b"td-forge: guest log port unavailable\n");
+            }
+            Stdio::null()
+        });
     let status = Command::new(GUEST)
         .arg("ready-vm-guest")
         .env_clear()
@@ -457,7 +615,7 @@ pub(crate) fn init() -> Result<ExitCode, Failure> {
         .gid(meta.gid())
         .stdin(Stdio::null())
         .stdout(Stdio::from(reply.try_clone()?))
-        .stderr(serial)
+        .stderr(log)
         .status()?;
     if !status.success() {
         return Err(invalid().into());
@@ -490,27 +648,42 @@ fn hash(path: &Path) -> io::Result<[u8; 32]> {
     Ok(h.finalize())
 }
 
-// Bound UART work independently of hashing and retaining the actual log.
+fn send(out: &mut impl Write, mut bytes: &[u8]) -> io::Result<()> {
+    let start = Instant::now();
+    while !bytes.is_empty() && start.elapsed() < Duration::from_millis(250) {
+        match out.write(bytes) {
+            Ok(0) => break,
+            Ok(n) => bytes = bytes.get(n..).ok_or_else(invalid)?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1))
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if bytes.is_empty() {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::TimedOut.into())
+    }
+}
+
+// Bound virtio output independently of hashing and retaining the actual log.
 fn mirror(mut out: impl Write, limit: usize) -> impl FnMut(&[u8]) {
     let mut remaining = Some(limit);
     move |bytes| {
-        let Some(mut left) = remaining.take() else {
+        let Some(left) = remaining.take() else {
             return;
         };
-        for (i, &byte) in bytes.iter().enumerate() {
-            // The console's output processing expands LF to CRLF.
-            let cost = 1 + usize::from(byte == b'\n');
-            if cost > left {
-                if let Some(prefix) = bytes.get(..i) {
-                    let _ = out.write_all(prefix);
-                }
-                let _ = out.write_all(TRUNCATED);
-                return;
+        if bytes.len() > left {
+            if let Some(prefix) = bytes.get(..left) {
+                let _ = send(&mut out, prefix);
             }
-            left -= cost;
-        }
-        if out.write_all(bytes).is_ok() {
-            remaining = Some(left);
+            let _ = send(&mut out, TRUNCATED);
+        } else if send(&mut out, bytes).is_ok() {
+            remaining = Some(left - bytes.len());
+        } else {
+            let _ = send(&mut out, TRUNCATED);
         }
     }
 }
@@ -542,7 +715,7 @@ pub(crate) fn guest() -> Result<ExitCode, Failure> {
         inputs,
         Path::new("/work"),
         &job,
-        &mut mirror(io::stderr().lock(), SERIAL_LIMIT),
+        &mut mirror(io::stderr().lock(), LOG_LIMIT),
     )?;
     let report = record::encode(&admission, &job, builder, bundle, &run)?;
     let mut out = io::stdout().lock();
@@ -568,7 +741,7 @@ mod tests {
             .spawn()?;
         let blocked = guard.try_lock();
         let mut log = Vec::new();
-        let result = wait(&mut child, serial, INTERVAL, &mut |data| {
+        let result = wait(&mut child, serial, None, INTERVAL, &mut |data| {
             log.extend_from_slice(data)
         });
         assert!(log.ends_with(b"ready VM deadline exceeded]\n"));
@@ -583,7 +756,14 @@ mod tests {
             .stdin(lease(dir.path())?)
             .stdout(output)
             .spawn()?;
-        assert!(wait(&mut crash, serial, Duration::from_secs(10), &mut |_| {}).is_err());
+        assert!(wait(
+            &mut crash,
+            serial,
+            None,
+            Duration::from_secs(10),
+            &mut |_| {}
+        )
+        .is_err());
         Ok(())
     }
 
@@ -599,14 +779,20 @@ mod tests {
         input.write_all(first)?;
         let mut input = Some(input);
         let mut live = Vec::new();
-        wait(&mut child, serial, Duration::from_secs(10), &mut |bytes| {
-            live.extend_from_slice(bytes);
-            if live == first {
-                if let Some(mut sender) = input.take() {
-                    let _ = sender.write_all(b"\r\npower off");
+        wait(
+            &mut child,
+            serial,
+            None,
+            Duration::from_secs(10),
+            &mut |bytes| {
+                live.extend_from_slice(bytes);
+                if live == first {
+                    if let Some(mut sender) = input.take() {
+                        let _ = sender.write_all(b"\r\npower off");
+                    }
                 }
-            }
-        })?;
+            },
+        )?;
         assert_eq!(live, b"boot\r\nbuilding\x00\xff\r\npower off");
         Ok(())
     }
@@ -619,17 +805,83 @@ mod tests {
             .stdout(output)
             .stderr(Stdio::null())
             .spawn()?;
-        let result = wait(&mut child, serial, INTERVAL, &mut |_| {});
+        let result = wait(&mut child, serial, None, INTERVAL, &mut |_| {});
         assert!(result.is_err_and(|e| e.to_string().contains("deadline exceeded")));
         assert!(child.try_wait()?.is_some_and(|s| !s.success()));
         Ok(())
     }
 
     #[test]
-    fn sandbox_console_charges_line_endings_and_marks_only_the_first_loss() {
+    fn shutdown_recovers_only_the_missing_verified_suffix() {
+        let recover = |head: &[u8], tail: &[u8]| {
+            let mut hash = Sha256::new();
+            hash.update(head);
+            let mut out = Vec::new();
+            finish_log(
+                (head.len() as u64, hash),
+                6,
+                tail,
+                Sha256::digest(b"abcdef"),
+                &mut |data| out.extend_from_slice(data),
+            );
+            out
+        };
+        assert!(recover(b"abcdef", b"def").is_empty());
+        assert!(recover(b"abcd", b"def").ends_with(b"]\nef"));
+        assert_eq!(recover(b"ab", b"def"), TRUNCATED);
+        assert_eq!(recover(b"abxx", b"def"), TRUNCATED);
+        assert_eq!(recover(b"abcdefg", b"def"), TRUNCATED);
+        let mut extra = Vec::new();
+        finish_log(
+            ((LOG_LIMIT + TRUNCATED.len()) as u64, Sha256::new()),
+            LOG_LIMIT as u64 + 1,
+            b"end",
+            [0; 32],
+            &mut |data| extra.extend_from_slice(data),
+        );
+        assert!(extra.is_empty());
+    }
+
+    #[test]
+    fn port_retries_partial_writes_and_preserves_binary_packets() -> io::Result<()> {
+        #[derive(Default)]
+        struct Writer(Vec<u8>, bool);
+        impl Write for Writer {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if !std::mem::replace(&mut self.1, true) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let n = data.len().min(3);
+                self.0.extend_from_slice(data.get(..n).ok_or_else(invalid)?);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = Writer::default();
+        let payload = b"\0\xffbuild\r\n";
+        send(&mut writer, payload)?;
+        assert_eq!(writer.0, payload);
+        let (mut tx, mut rx) = UnixStream::pair()?;
+        rx.set_nonblocking(true)?;
+        let mut output = Vec::new();
+        assert!(drain_port(&mut rx, &mut [0; 4], &mut |data| output
+            .extend_from_slice(data)));
+        assert!(output.is_empty());
+        tx.write_all(payload)?;
+        drop(tx);
+        assert!(!drain_port(&mut rx, &mut [0; 4], &mut |bytes| output
+            .extend_from_slice(bytes)));
+        assert_eq!(output, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_port_preserves_line_endings_and_marks_only_the_first_loss() {
         let mut out = Vec::new();
         {
-            let mut send = mirror(&mut out, 5);
+            let mut send = mirror(&mut out, 3);
             send(b"a\n");
             send(b"b\n");
             send(b"c");

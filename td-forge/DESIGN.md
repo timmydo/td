@@ -1184,12 +1184,19 @@ unmounts the input filesystem, writes the reply into a reserved 512 KiB
 tail beyond that filesystem and syncs. It then writes the completion
 marker in the last sector, syncs and powers off.
 
-Mirror the sandbox pipe to the guest's write-only console through the
-trusted adapter. Allow 64 MiB including terminal newline expansion,
-then print an omission notice and continue hashing the complete pipe.
-Drain only that VM's serial output from boot through poweroff. Bound
-each read wait and check the monitor deadline even during a flood.
-The host worker's own stderr and the report channel stay separate.
+Drain the VM's serial console from boot through poweroff. Keep bulk
+output off that byte-at-a-time UART. Pin the job directory for td-vmm's
+private virtio port and send only a fixed start byte from the worker.
+PID 1 waits up to five seconds for the byte on the named port, then
+gives the trusted adapter a nonblocking log descriptor. No submitted
+process inherits that device. Mirror up to 64 MiB of raw sandbox
+output. Stop on persistent backpressure and try to mark truncation.
+Keep hashing the complete pipe even if the port is unavailable. Back
+off connection attempts after ten seconds and stop after two minutes.
+If poweroff overtakes the last writes, append the missing suffix from
+the report only if it completes the expected digest. Mark other gaps.
+Bound each read wait and check the monitor deadline even during a
+flood. The host worker's own stderr and the report stay separate.
 
 The host requires successful monitor exit, the marker, bounded frame,
 digest, valid report, identical claim, builder and bundle. It never
@@ -1437,8 +1444,8 @@ Protect backups like the private review service.
 
 ### Live check logs
 
-Each ready worker forwards the merged sandbox output or its disposable
-guest console over the assigned SSH stream. Request incremental Cargo
+Each ready worker forwards the merged sandbox output and, for a VM,
+its console over the assigned SSH stream. Request incremental Cargo
 and gate output with `TD_CHECK_FORGE_LIVE_LOG=1` in the ready child.
 Send big-endian u32 lengths with the high bit set followed by 1–16384
 opaque bytes. Limit each assignment to 128 MiB and 1,048,576 frames.
