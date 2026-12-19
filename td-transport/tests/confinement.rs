@@ -43,19 +43,14 @@ fn readiness_users(relative: &str, source: &str) {
             2
         }
         "src/listen.rs" => {
-            for expected in [
-                "Self::Direct(s)=>set.add_tcp_listener(s)",
-                "Self::Routed(s)=>set.add_unix_listener(s)",
-                "Self::Direct(s)=>Connected::tcp(s)",
-                "Self::Routed(s)=>Connected::unix(s)",
-            ] {
+            for expected in ["set.add_tcp_listener(&self.0)", "Connected::tcp(&self.0)"] {
                 assert!(compact.contains(expected), "{relative}: {expected}");
             }
             for (token, count) in [
                 ("PollSet", 2),
-                ("Connected", 4),
+                ("Connected", 3),
                 ("add_tcp_listener", 1),
-                ("add_unix_listener", 1),
+                ("add_unix_listener", 0),
                 ("add_connected", 0),
             ] {
                 assert_eq!(words(source, token), count, "{relative}: {token}");

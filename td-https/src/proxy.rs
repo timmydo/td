@@ -175,35 +175,29 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn public_profiles_strip_credentials_and_opt_in_to_git() {
+    fn public_profile_strips_credentials() {
         let tmp = td_fs::TempDir::new("gateway").unwrap();
         let dir = std::fs::File::open(tmp.path()).unwrap();
         let path = std::path::PathBuf::from(format!("/proc/self/fd/{}/test", dir.as_raw_fd()));
         let listener = UnixListener::bind(&path).unwrap();
-        let head=b"POST /git-upload-pack HTTP/1.1\r\nHost: git.test\r\nContent-Type: application/x-git-upload-pack-request\r\nContent-Encoding: gzip\r\nGit-Protocol: version=2\r\nCookie: private\r\nOrigin: private\r\nSec-Fetch-Site: private\r\nAuthorization: Basic private\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let head=b"POST /upload HTTP/1.1\r\nHost: public.test\r\nContent-Type: application/octet-stream\r\nContent-Encoding: gzip\r\nGit-Protocol: private\r\nCookie: private\r\nOrigin: private\r\nSec-Fetch-Site: private\r\nAuthorization: Basic private\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert!(HeadReader::new([0; HEAD_BYTES]).feed(head).is_err());
-        for (app, git) in [
-            (Application::git(&path), true),
-            (Application::public(&path), false),
-        ] {
-            let (mut peer, mut tls) = UnixStream::pair().unwrap();
-            peer.write_all(head).unwrap();
-            peer.write_all(b"2\r\nab\r\n1\r\nc\r\n0\r\n\r\n").unwrap();
-            let alloc = td_alloc::Alloc::UNLIMITED;
-            let _app = forward(&mut tls, "git.test", 443, app, &alloc).unwrap();
-            let (mut server, _) = listener.accept().unwrap();
-            let mut text = String::new();
-            server.read_to_string(&mut text).unwrap();
-            let (n, frame) = text.split_once(':').unwrap();
-            let (fields, body) = frame.split_once(',').unwrap();
-            assert_eq!(fields.len(), n.parse::<usize>().unwrap());
-            assert_eq!(body, "abc");
-            assert!(fields.starts_with("CONTENT_LENGTH\x003\0SCGI\x001\0"));
-            assert!(fields.contains("HTTP_CONTENT_ENCODING\0gzip\0"));
-            assert_eq!(fields.contains("HTTP_GIT_PROTOCOL\0"), git);
-            assert_eq!(fields.contains("version=2"), git);
-            assert!(!fields.contains("private"));
-        }
+        let (mut peer, mut tls) = UnixStream::pair().unwrap();
+        peer.write_all(head).unwrap();
+        peer.write_all(b"2\r\nab\r\n1\r\nc\r\n0\r\n\r\n").unwrap();
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        let app = Application::public(&path);
+        let _app = forward(&mut tls, "public.test", 443, app, &alloc).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let mut text = String::new();
+        server.read_to_string(&mut text).unwrap();
+        let (n, frame) = text.split_once(':').unwrap();
+        let (fields, body) = frame.split_once(',').unwrap();
+        assert_eq!(fields.len(), n.parse::<usize>().unwrap());
+        assert_eq!(body, "abc");
+        assert!(fields.starts_with("CONTENT_LENGTH\x003\0SCGI\x001\0"));
+        assert!(fields.contains("HTTP_CONTENT_ENCODING\0gzip\0"));
+        assert!(!fields.contains("private"));
     }
 
     #[test]

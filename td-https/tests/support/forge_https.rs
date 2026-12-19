@@ -16,9 +16,6 @@ use td_transport::{
     transport::TcpTransport,
 };
 
-#[path = "shared_https.rs"]
-mod shared;
-
 const REVIEW: &str = "review.example.test";
 const TOPIC: &str = "refs/heads/work/topic";
 const MAIN: &str = "refs/heads/main";
@@ -65,7 +62,6 @@ struct Host {
     tls: SocketAddr,
     checkpoint: PathBuf,
     ca: PathBuf,
-    route: Option<PathBuf>,
 }
 
 impl Host {
@@ -85,7 +81,6 @@ impl Host {
             tls: tls.local_addr().unwrap(),
             checkpoint: dir.join("state"),
             ca: dir.join("root.pem"),
-            route: None,
         }
     }
     fn rotate(&self) {
@@ -134,13 +129,7 @@ impl Host {
             ])
             .arg(&self.checkpoint)
             .arg(socket);
-        if let Some(path) = &self.route {
-            cmd.arg("--routed")
-                .arg(path)
-                .arg(self.tls.port().to_string());
-        } else {
-            cmd.args([self.http.to_string(), self.tls.to_string()]);
-        }
+        cmd.args([self.http.to_string(), self.tls.to_string()]);
         cmd.arg("--accept-terms");
         if self.origin == REVIEW {
             cmd.args(["--session-cookie", "__Host-td-review"]);

@@ -5,7 +5,6 @@ use crate::scgi::Invalid;
 #[derive(Clone, Copy)]
 pub enum Profile<'a> {
     Public,
-    Git,
     Session { cookie: &'a str },
 }
 
@@ -62,7 +61,7 @@ pub fn admit<'a, B: AsRef<[u8]> + AsMut<[u8]>>(
     let (path, query) = head.target.split_once('?').unwrap_or((head.target, ""));
     let mut token = None;
     let decoder = match profile {
-        Profile::Public | Profile::Git => BodyReader::new(head.framing, 16 << 20, 17 << 20),
+        Profile::Public => BodyReader::new(head.framing, 16 << 20, 17 << 20),
         Profile::Session { cookie } => {
             cookie_name(cookie).ok_or(Invalid)?;
             if path != "/"
@@ -122,17 +121,10 @@ impl Forward<'_> {
         let content = head.content_type.unwrap_or("");
         let method = head.method;
         match profile {
-            Profile::Public | Profile::Git => {
-                let (name, protocol, end) = if matches!(profile, Profile::Git) {
-                    ("HTTP_GIT_PROTOCOL\0", extra.protocol.unwrap_or(""), "\0")
-                } else {
-                    ("", "", "")
-                };
-                td_alloc::format_into(buf, format_args!(
-                "CONTENT_LENGTH\0{n}\0SCGI\x001\0REQUEST_METHOD\0{method}\0PATH_INFO\0{path}\0QUERY_STRING\0{query}\0CONTENT_TYPE\0{content}\0HTTP_CONTENT_ENCODING\0{}\0{name}{protocol}{end}",
+            Profile::Public => td_alloc::format_into(buf, format_args!(
+                "CONTENT_LENGTH\0{n}\0SCGI\x001\0REQUEST_METHOD\0{method}\0PATH_INFO\0{path}\0QUERY_STRING\0{query}\0CONTENT_TYPE\0{content}\0HTTP_CONTENT_ENCODING\0{}\0",
                 extra.encoding.unwrap_or("")
-            ))
-            }
+            )),
             Profile::Session { .. } => {
                 let (name, site, end) = match extra.site {
                     Some(site) => ("HTTP_SEC_FETCH_SITE\0", site, "\0"),

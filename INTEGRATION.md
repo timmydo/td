@@ -296,9 +296,6 @@ both hash formats. The paired session survives certificate
 replacement and a gateway restart until operator revocation ends it.
 The other `acme_protocol` tests cover HTTP-01 issuance and renewal
 with a disposable issuer. No live CA or DNS is required.
-The ordinary `shared_origin_issuance_isolation_and_refusal` test routes
-two local issuer challenges and verifies the resulting TLS sessions,
-unknown and ambiguous names, mismatched Host and independent shutdown.
 
 ### SSH and recovery
 

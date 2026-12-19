@@ -3,7 +3,7 @@
 Run one HTTP/1.1 application per hostname. The gateway uses
 `td-transport` for TLS I/O, socket readiness and resolution, `td-http`
 for request framing and `td-acme` for certificate orders and HTTP-01.
-It owns the certificate checkpoint, router, connection limits and
+It owns the certificate checkpoint, connection limits and
 SCGI policy. Its dependency graph includes neither mail nor the
 applications it serves. The binary runs on td or another Linux
 distribution with the appropriate loader and libc.
@@ -11,14 +11,13 @@ distribution with the appropriate loader and libc.
 ## Application profiles
 
 Each process serves one Unix socket using a profile fixed at startup.
-The caller selects one of three `Application` constructors or the
+The caller selects one of two `Application` constructors or the
 corresponding command line option. Client request fields cannot switch
 profiles or choose another socket.
 
 | Constructor | Option | Contract |
 | --- | --- | --- |
 | `public` | default | Public requests without browser credentials |
-| `git` | `--git-protocol` | Public requests with Git protocol negotiation |
 | `session` | `--session-cookie NAME` | Root-only forms, browser origin metadata and one named cookie |
 
 `td-http-model` also compiles the gateway's profile checks, body limits
@@ -29,9 +28,9 @@ first, then `SCGI=1`, `REQUEST_METHOD`, `PATH_INFO`, `QUERY_STRING` and
 `CONTENT_TYPE`. Bound the field block to 32 KiB. Never forward
 Authorization, proxy headers or a claimed identity.
 
-Both public profiles add `HTTP_CONTENT_ENCODING`. Only the Git profile
-adds `HTTP_GIT_PROTOCOL`. Absent values are empty strings. Cookies,
-Origin and Fetch Metadata stay out of both profiles.
+The public profile adds `HTTP_CONTENT_ENCODING`, an empty string when
+absent. Cookies, Origin, Fetch Metadata and Git protocol fields stay
+out of it.
 
 The session profile accepts only the root path, the exact configured
 authority with optional `:443` and bodies up to 1024 bytes without
@@ -134,63 +133,6 @@ capability to bind them. It writes diagnostics to stderr. On a
 with direct listeners, a fixed root launcher supplies them to the
 review gateway through the service identity switch.
 
-## Shared address
-
-Point two names to the same address and forward TCP 80 and 443 to
-the router's 8080 and 8443. Preserve Host and SNI. Run each
-application's handler as for direct binding. Use a separate
-unprivileged service account for the router.
-Each gateway needs its own empty runtime directory, mode 2710, owned
-by that gateway with the router's dedicated group. Recreate them on
-boot under root-owned directories without group or world write access.
-Keep each absolute path plus `/http.sock` within 107 bytes. The gateway
-locks its runtime directory and publishes `http.sock` and `tls.sock`
-with mode 0660. A private same-UID fixture may instead use a 0700
-directory and gets 0600 sockets.
-
-Run each command as the corresponding service account. Use the same
-CA terms and checkpoint requirements as for direct binding.
-
-```sh
-td-https www.example.org operator@example.org "$directory" \
-    /var/lib/td-www-https/account /run/www/app.sock \
-    --routed /run/www-ingress 443 --accept-terms
-td-https review.example.org operator@example.org "$directory" \
-    /var/lib/td-review-https/account /run/td-review/review.sock \
-    --routed /run/review-ingress 443 --accept-terms --session-cookie __Host-td-review
-td-https --route 0.0.0.0:8080 0.0.0.0:8443 \
-    www.example.org /run/www-ingress review.example.org /run/review-ingress
-```
-
-`--route-stdio` replaces `--route HTTP_BIND HTTPS_BIND`. A trusted
-launcher supplies TCP listeners on stdin and stdout. The unprivileged
-router checks for local addresses `0.0.0.0:80` and `0.0.0.0:443` in
-that order. It writes diagnostics to stderr and starts no child
-process. Neither gateway inherits the listeners.
-
-The argument after each runtime directory in `--routed` is the client
-HTTPS port for Host validation. Use 443 for private review. The router
-can reach only the gateway sockets. Keep ACME accounts, certificate
-keys and SCGI sockets inaccessible to it. Trust it with traffic
-delivery and both HTTP-01 validations. Anyone who controls the challenge
-port could authorize new certificates. TLS terminates at the gateways.
-Each checks SNI and the decrypted Host independently.
-
-HTTP-01 has eight slots, two per source prefix and at most one per
-name and prefix. Headers have a 4096-byte limit. The deadline is
-five seconds. TLS routing admits eight pending
-ClientHellos, four per prefix, with five seconds and 68 KiB including
-record framing. Route only an explicit matching DNS name. Reject unknown
-or malformed names without a fallback. Forward the original bytes.
-Each origin has a further eight independent TLS slots, four per prefix.
-The router enforces these limits on actual peers before local forwarding.
-No client address or identity is asserted to a gateway. Local sockets
-allow four concurrent dials per origin, eight total, including helpers
-still blocked after a caller times out. Each TLS
-relay buffers 16 KiB per direction with a 40-second idle and 610-second
-total limit. Shared listener or router failure affects both origins.
-Losing one gateway never reroutes its traffic to the other.
-
 ## Certificate lifecycle
 
 The gateway holds an exclusive lock on the checkpoint's parent. A
@@ -217,7 +159,7 @@ interval, with exact name selection. No private CA switch is exposed.
 
 ## Connection limits and responses
 
-`td-http-model` checks routing name selection, per-peer slot accounting
+`td-http-model` checks per-peer slot accounting
 and the same SCGI response parser as the gateway. The
 adapter owns the buffer, reads and deadline. The parser inspects only the
 head, including delimiters that straddle reads.
@@ -230,7 +172,7 @@ addresses in the IPv4 bucket. Excess connections close before the TLS
 handshake. Clients behind a shared address share that limit.
 Each connection handles one request. Require HTTP/1.1, matching SNI
 and Host, origin-form GET or POST and unambiguous framing. Bound
-headers to 32 KiB. For the public profiles, Host can include port 443
+headers to 32 KiB. For the public profile, Host can include port 443
 or the bound port. Limit their bodies to 16 MiB and total body framing
 to 17 MiB. Decode chunking before forwarding. Content coding is left
 to the application.

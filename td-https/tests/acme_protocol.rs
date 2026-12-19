@@ -929,7 +929,7 @@ fn gateway_requires_terms_and_exact_resolver_invocation() {
     for extra in [
         &["--internal-resolve", "extra"][..],
         &[],
-        &["--git-protocol"],
+        &["--accept-terms", "--git-protocol"],
         &["--accept-terms", "--unknown"],
         &["--accept-terms", "--git-protocol", "extra"],
         &["--accept-terms", "--session-cookie"],

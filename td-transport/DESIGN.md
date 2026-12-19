@@ -24,9 +24,9 @@ attempt covers at most 16 KiB. Empty slices, interrupted operations and
 would-block report pending. EOF leaves the local write half open. Abort
 and terminal failure close the stream and retain the first failure.
 TCP sets nonblocking mode and TCP_NODELAY and records the peer address.
-A direct listener supplies the actual peer. A routed Unix listener
-supplies no network identity. `PeerKey` groups IPv4-mapped addresses with
-IPv4 and groups native IPv6 peers by /64.
+The gateway listener supplies the actual peer of each client. `PeerKey`
+groups IPv4-mapped addresses with IPv4 and groups native IPv6 peers by
+/64.
 
 `TlsIo` owns one transport, one admitted `td_crypto::TlsSession` and two
 caller-reserved 18,437-byte record buffers. It retains partial wire

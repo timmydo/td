@@ -258,18 +258,12 @@ fn run_inner(
         && std::env::var_os("TD_MTA_PERF_INBOX_ONLY").as_deref() == Some(std::ffi::OsStr::new("1"));
     let mut live_fixture = None;
     let mut tddb_tools = Vec::new();
-    let gateway = name == "td-https" && action == "test";
-    if gateway || (name == "td-mta" && (action == "test" || postgres || inbox_perf)) {
+    if name == "td-mta" && (action == "test" || postgres || inbox_perf) {
         std::fs::create_dir_all(&target_dir).map_err(|e| format!("crypto fixture target: {e}"))?;
         let target = Path::new(&target_dir)
             .canonicalize()
             .map_err(|e| format!("crypto fixture target: {e}"))?;
-        if gateway {
-            // Routed endpoints check every socket ancestor. The check
-            // host maps the caller but leaves the host root unmapped.
-            cmd.env(crate::test_root::ENV, "https")
-                .env("CARGO_TARGET_DIR", &target);
-        } else if action == "test" {
+        if action == "test" {
             let mut peer = command("test", "td-crypto/Cargo.toml");
             peer.args(["--lib", "--no-run"]);
             cmd.env(

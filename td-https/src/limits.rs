@@ -13,10 +13,7 @@ pub(super) struct Permit<'a> {
 
 impl Limits {
     pub(super) fn admit(&self, address: IpAddr) -> Option<Permit<'_>> {
-        self.limited(address, PER_PEER)
-    }
-    pub(super) fn limited(&self, address: IpAddr, per_peer: usize) -> Option<Permit<'_>> {
-        let index = self.0.lock().ok()?.admit(address, per_peer)?;
+        let index = self.0.lock().ok()?.admit(address, PER_PEER)?;
         Some(Permit {
             limits: self,
             index,

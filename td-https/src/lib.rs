@@ -1,18 +1,13 @@
 //! Single-host HTTPS with ACME HTTP-01 and a local SCGI application.
 #![forbid(unsafe_code)]
-mod certificates;
-use td_http::config::values;
 mod admission;
+mod certificates;
 mod limits;
 mod proxy;
-mod routed;
-mod router;
 mod scgi;
 mod tls;
 
 pub use certificates::Account;
-pub use routed::run_routed;
-pub use router::{route, Routes};
 use std::{
     io,
     net::TcpListener,
@@ -32,7 +27,6 @@ use td_transport::{
     listen::{Client, Listener},
     readiness_sys::PollSet,
     transport::{retry_accept, TcpTransport},
-    unix_transport::UnixTransport,
 };
 
 /// Each process serves a single fixed application on its own TLS origin.
@@ -52,14 +46,6 @@ impl<'a> Application<'a> {
         Self {
             socket,
             profile: Profile::Public,
-        }
-    }
-
-    /// Public SCGI plus Git-Protocol negotiation.
-    pub fn git(socket: &'a Path) -> Self {
-        Self {
-            socket,
-            profile: Profile::Git,
         }
     }
 
@@ -155,7 +141,7 @@ fn worker(
     let (wake, _owner) = UnixStream::pair()?;
     while !control.stopped() {
         match listener.accept() {
-            Ok((Client::Direct(client), Some(ip))) => {
+            Ok((Client(client), ip)) => {
                 let Some(_permit) = limits.admit(ip) else {
                     continue;
                 };
@@ -163,12 +149,6 @@ fn worker(
                     let _ = keys.serve(io, port, name, socket, control);
                 }
             }
-            Ok((Client::Routed(client), None)) => {
-                if let Ok(io) = UnixTransport::from_stream(client) {
-                    let _ = keys.serve(io, port, name, socket, control);
-                }
-            }
-            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 let mut poll = PollSet::new(&wake);
@@ -192,26 +172,7 @@ pub fn run(
     control: &Control,
 ) -> Result<(), Error> {
     let port = https.local_addr().map_err(|_| Error::Transport)?.port();
-    serve(
-        settings,
-        state,
-        socket,
-        Listener::Direct(http),
-        Listener::Direct(https),
-        port,
-        control,
-    )
-}
-
-fn serve(
-    settings: &Settings,
-    state: &Path,
-    socket: Application<'_>,
-    http: Listener,
-    https: Listener,
-    port: u16,
-    control: &Control,
-) -> Result<(), Error> {
+    let (http, https) = (Listener(http), Listener(https));
     let [name] = settings.names.as_slice() else {
         return Err(Error::Invalid);
     };

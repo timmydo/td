@@ -46,7 +46,7 @@ pub fn run(
     current: &RwLock<Current>,
     control: &Control,
 ) -> Result<(), Error> {
-    serve(Listener::Direct(listener), current, control)
+    serve(Listener(listener), current, control)
 }
 
 pub fn serve(
@@ -72,7 +72,7 @@ pub fn serve(
                 match listener.accept() {
                     Ok((stream, address)) => {
                         let now = Instant::now();
-                        let peer = address.map(PeerKey::from);
+                        let peer = PeerKey::from(address);
                         if let Some(place) = available(&mut slots, peer, now) {
                             if stream.nonblocking().is_ok() {
                                 *place = Some(Slot::new(stream, peer, now));
@@ -117,7 +117,7 @@ fn wait(
 
 struct Slot {
     stream: Client,
-    peer: Option<PeerKey>,
+    peer: PeerKey,
     opened: Instant,
     progress: Instant,
     bytes: [u8; 4096],
@@ -133,13 +133,8 @@ enum Phase {
     Write(usize),
 }
 
-fn available(
-    slots: &mut [Option<Slot>],
-    peer: impl Into<Option<PeerKey>>,
-    now: Instant,
-) -> Option<&mut Option<Slot>> {
-    let peer = peer.into();
-    if peer.is_some() && slots.iter().flatten().any(|slot| slot.peer == peer) {
+fn available(slots: &mut [Option<Slot>], peer: PeerKey, now: Instant) -> Option<&mut Option<Slot>> {
+    if slots.iter().flatten().any(|slot| slot.peer == peer) {
         return None;
     }
     let index = slots.iter().position(Option::is_none).or_else(|| {
@@ -165,7 +160,7 @@ fn pending(error: &io::Error) -> bool {
 }
 
 impl Slot {
-    fn new(stream: Client, peer: Option<PeerKey>, now: Instant) -> Self {
+    fn new(stream: Client, peer: PeerKey, now: Instant) -> Self {
         Self {
             stream,
             peer,
@@ -317,7 +312,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
         server.set_nonblocking(true).unwrap();
-        (client, Slot::new(Client::Direct(server), Some(peer), now))
+        (client, Slot::new(Client(server), peer, now))
     }
 
     #[test]
@@ -341,7 +336,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .peer,
-            Some(first)
+            first
         );
         slots.iter_mut().flatten().next().unwrap().progress = idle;
         assert_eq!(
@@ -350,7 +345,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .peer,
-            Some(second)
+            second
         );
         assert!(available(&mut slots, second, idle).is_none());
     }
@@ -440,7 +435,7 @@ mod tests {
             expires: now + Duration::from_secs(60),
         });
         let mut slots = [const { None }; PEER_SLOTS];
-        let listener = Listener::Direct(listener);
+        let listener = Listener(listener);
         let mut clients = Vec::new();
         // Use loopback socket pairs with distinct validator identities.
         for id in 1..=8 {
@@ -480,7 +475,7 @@ mod tests {
         let control = Control::default();
         let receiver = control.wake.attach().unwrap();
         let mut slots = [const { None }; PEER_SLOTS];
-        let listener = Listener::Direct(listener);
+        let listener = Listener(listener);
         let first_retry = Instant::now() + ACCEPT_RETRY;
         wait(&listener, &slots, &receiver, first_retry).unwrap();
         assert!(Instant::now() >= first_retry);

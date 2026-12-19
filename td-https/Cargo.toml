@@ -3,7 +3,7 @@ name = "td-https"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Single-origin HTTPS to SCGI gateway and name router"
+description = "Single-origin HTTPS to SCGI gateway"
 
 [workspace]
 

@@ -1,4 +1,4 @@
-//! Single-origin HTTPS to SCGI gateway and name router. No mail or database configuration.
+//! Single-origin HTTPS to SCGI gateway. No mail or database configuration.
 #![forbid(unsafe_code)]
 use std::{
     ffi::{OsStr, OsString},
@@ -10,14 +10,13 @@ use std::{
 use td_acme::order::Settings;
 use td_https::Application;
 
-const USAGE: &str = "usage: td-https HOST EMAIL DIRECTORY_URL CHECKPOINT SOCKET (HTTP_BIND HTTPS_BIND | --inherited | --routed RUN EXTERNAL_TLS_PORT) --accept-terms [--git-protocol | --session-cookie NAME] | td-https --check HOST EMAIL DIRECTORY_URL | td-https (--route HTTP_BIND HTTPS_BIND | --route-stdio) NAME RUN NAME RUN";
+const USAGE: &str = "usage: td-https HOST EMAIL DIRECTORY_URL CHECKPOINT SOCKET (HTTP_BIND HTTPS_BIND | --inherited) --accept-terms [--session-cookie NAME] | td-https --check HOST EMAIL DIRECTORY_URL";
 
 /// Where the gateway gets its HTTP-01 and TLS listeners.
 enum Bind {
     Addresses(OsString, OsString),
     /// A trusted launcher passed 0.0.0.0:80 on stdin and 0.0.0.0:443 on stdout.
     Inherited,
-    Routed(OsString, u16),
 }
 
 fn endpoints(http: &OsStr, https: &OsStr) -> Result<(TcpListener, TcpListener), &'static str> {
@@ -47,40 +46,6 @@ fn inherited(fd: impl AsFd, port: u16) -> Result<TcpListener, &'static str> {
     Ok(listener)
 }
 
-fn route(stdio: bool, mut args: impl Iterator<Item = OsString>) -> Result<(), &'static str> {
-    let bind = if stdio {
-        None
-    } else {
-        Some((args.next().ok_or(USAGE)?, args.next().ok_or(USAGE)?))
-    };
-    let a = args.next().ok_or(USAGE)?;
-    let first = args.next().ok_or(USAGE)?;
-    let b = args.next().ok_or(USAGE)?;
-    let second = args.next().ok_or(USAGE)?;
-    if args.next().is_some() {
-        return Err(USAGE);
-    }
-    let routes = td_https::Routes::new(
-        (a.to_str().ok_or(USAGE)?, Path::new(&first)),
-        (b.to_str().ok_or(USAGE)?, Path::new(&second)),
-    )
-    .map_err(|_| "invalid or duplicate route")?;
-    let (http, https) = match bind {
-        Some((http, https)) => endpoints(&http, &https)?,
-        None => (
-            inherited(std::io::stdin(), 80)?,
-            inherited(std::io::stdout(), 443)?,
-        ),
-    };
-    td_https::route(
-        &routes,
-        http,
-        https,
-        &td_acme::challenge::Control::default(),
-    )
-    .map_err(|_| "router stopped")
-}
-
 fn run() -> Result<(), &'static str> {
     let mut args = std::env::args_os().skip(1);
     let host = args.next().ok_or(USAGE)?;
@@ -89,9 +54,6 @@ fn run() -> Result<(), &'static str> {
             return Err(USAGE);
         }
         td_transport::resolver::run_helper_and_exit();
-    }
-    if host == "--route" || host == "--route-stdio" {
-        return route(host == "--route-stdio", args);
     }
     let check = host == "--check";
     let host = if check {
@@ -126,18 +88,7 @@ fn run() -> Result<(), &'static str> {
     let bind = if first == "--inherited" {
         Bind::Inherited
     } else {
-        let second = args.next().ok_or(USAGE)?;
-        if first == "--routed" {
-            Bind::Routed(
-                second,
-                args.next()
-                    .and_then(|s| s.to_str()?.parse::<u16>().ok())
-                    .filter(|n| *n != 0)
-                    .ok_or(USAGE)?,
-            )
-        } else {
-            Bind::Addresses(first, second)
-        }
+        Bind::Addresses(first, args.next().ok_or(USAGE)?)
     };
     let state = Path::new(&state);
     let socket = Path::new(&socket);
@@ -155,7 +106,6 @@ fn run() -> Result<(), &'static str> {
     }
     let app = match (mode.as_deref(), name.as_deref()) {
         (None, None) => Application::public(socket),
-        (Some(flag), None) if flag == "--git-protocol" => Application::git(socket),
         (Some(flag), Some(name)) if flag == "--session-cookie" => {
             Application::session(socket, name.to_str().ok_or(USAGE)?).ok_or(USAGE)?
         }
@@ -164,22 +114,16 @@ fn run() -> Result<(), &'static str> {
     td_crypto::SystemEntropy::try_new().map_err(|_| "entropy unavailable")?;
     let stop = td_acme::challenge::Control::default();
     let (http, https) = match bind {
-        Bind::Routed(run, port) => {
-            return td_https::run_routed(&settings, state, app, Path::new(&run), port, &stop)
-                .map_err(stopped)
-        }
         Bind::Inherited => (
             inherited(std::io::stdin(), 80)?,
             inherited(std::io::stdout(), 443)?,
         ),
         Bind::Addresses(http, https) => endpoints(&http, &https)?,
     };
-    td_https::run(&settings, state, app, http, https, &stop).map_err(stopped)
-}
-
-fn stopped(e: td_acme::Error) -> &'static str {
-    eprintln!("td-https: {e:?}");
-    "gateway stopped"
+    td_https::run(&settings, state, app, http, https, &stop).map_err(|e| {
+        eprintln!("td-https: {e:?}");
+        "gateway stopped"
+    })
 }
 
 fn main() -> ExitCode {

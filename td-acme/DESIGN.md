@@ -22,7 +22,7 @@ current identity usable during renewal and retry while valid.
 
 ## HTTP-01
 
-`challenge::serve` accepts a dedicated TCP or routed Unix listener.
+`challenge::serve` accepts a dedicated TCP listener.
 Answer only for the current host and token before expiry. Bound the
 peer set to eight slots with a five-second lifetime each. Poll the
 listener, occupied slots and private stop receiver together. Keep

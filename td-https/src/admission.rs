@@ -1,12 +1,5 @@
-//! Fixed routing names and connection slots, independent of listeners.
+//! Connection slots, independent of listeners.
 use core::net::IpAddr;
-
-pub fn configured(host: &str) -> bool {
-    crate::values::dns_name(host).is_ok() && !host.bytes().any(|b| b.is_ascii_uppercase())
-}
-pub fn route<'a>(mut names: impl Iterator<Item = &'a str>, host: &str) -> Option<usize> {
-    names.position(|name| name.eq_ignore_ascii_case(host))
-}
 
 pub const WORKERS: usize = 8;
 pub const PER_PEER: usize = WORKERS / 2;
@@ -46,15 +39,6 @@ impl Slots {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    #[test]
-    fn no_default_route() {
-        assert!(configured("a.test"));
-        assert!(!configured("A.test"));
-        assert!(!configured("a..test"));
-        let names = ["a.test", "b.test"];
-        assert_eq!(route(names.into_iter(), "B.test"), Some(1));
-        assert_eq!(route(names.into_iter(), "other.test"), None);
-    }
     #[test]
     fn peer_prefixes_share_capacity() {
         let mut slots = Slots::default();

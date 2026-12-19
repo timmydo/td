@@ -166,4 +166,3 @@ mod sha256_oracle;
 mod leakage;
 
 mod tls_hello;
-pub use tls_hello::ClientHelloName;

@@ -1,10 +1,9 @@
-//! Common external and routed gateway sockets. Only the TCP listener
-//! owns peer admission. A routed gateway accepts no peer assertion.
+//! External gateway sockets: a TCP listener and the clients it accepts,
+//! each with its actual peer address.
 use crate::readiness_sys::{Connected, PollSet};
 use std::{
     io::{self, Read, Write},
     net::{IpAddr, TcpListener, TcpStream},
-    os::unix::net::{UnixListener, UnixStream},
 };
 
 /// The exact IPv4 address, or the IPv6 /64 one host can hold entirely.
@@ -25,68 +24,39 @@ impl From<IpAddr> for PeerKey {
     }
 }
 
-pub enum Listener {
-    Direct(TcpListener),
-    Routed(UnixListener),
-}
+pub struct Listener(pub TcpListener);
 
 impl Listener {
     pub fn nonblocking(&self) -> io::Result<()> {
-        match self {
-            Self::Direct(s) => s.set_nonblocking(true),
-            Self::Routed(s) => s.set_nonblocking(true),
-        }
+        self.0.set_nonblocking(true)
     }
 
     pub fn register<'a>(&'a self, set: &mut PollSet<'a>) -> io::Result<()> {
-        match self {
-            Self::Direct(s) => set.add_tcp_listener(s),
-            Self::Routed(s) => set.add_unix_listener(s),
-        }
+        set.add_tcp_listener(&self.0)
     }
 
-    pub fn accept(&self) -> io::Result<(Client, Option<IpAddr>)> {
-        match self {
-            Self::Direct(s) => {
-                let (socket, addr) = s.accept()?;
-                Ok((Client::Direct(socket), Some(addr.ip())))
-            }
-            Self::Routed(s) => Ok((Client::Routed(s.accept()?.0), None)),
-        }
+    pub fn accept(&self) -> io::Result<(Client, IpAddr)> {
+        let (socket, addr) = self.0.accept()?;
+        Ok((Client(socket), addr.ip()))
     }
 }
 
-pub enum Client {
-    Direct(TcpStream),
-    Routed(UnixStream),
-}
+pub struct Client(pub TcpStream);
 
 impl Client {
     pub fn nonblocking(&self) -> io::Result<()> {
-        match self {
-            Self::Direct(s) => s.set_nonblocking(true),
-            Self::Routed(s) => s.set_nonblocking(true),
-        }
+        self.0.set_nonblocking(true)
     }
 
     pub fn connected(&self) -> Connected<'_> {
-        match self {
-            Self::Direct(s) => Connected::tcp(s),
-            Self::Routed(s) => Connected::unix(s),
-        }
+        Connected::tcp(&self.0)
     }
 
     pub fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Direct(s) => s.read(bytes),
-            Self::Routed(s) => s.read(bytes),
-        }
+        self.0.read(bytes)
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Direct(s) => s.write(bytes),
-            Self::Routed(s) => s.write(bytes),
-        }
+        self.0.write(bytes)
     }
 }
