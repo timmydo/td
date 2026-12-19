@@ -1,0 +1,247 @@
+# Devboxes
+
+A devbox is a persistent td virtual machine on one of the forge's
+builders, used for interactive development. The operator creates,
+starts and stops devboxes from the forge's site and connects to a shell
+in them over SSH, from anywhere the forge is reachable. Inside a devbox
+the operator runs their own tools, including a coding agent's CLI
+installed under its provider's terms, against a headless td with td's
+toolchain. The devbox's own forge grant lets it push topics into code
+review.
+
+This document is the target contract for devboxes. Nothing here is
+built yet. "Increments" at the end orders the work. The rest of the
+forge, including check scheduling, is specified in [DESIGN.md](DESIGN.md).
+
+## The site
+
+The forge serves one private origin, `code.tdlinux.org` on the
+production forge. After sign-in, by SSH pairing or passkey (DESIGN.md,
+"Paired private review"), the page header offers two sections:
+
+- **Code review**: the queue, tickets, checks, approval, landing and
+  mirror progress the review handler already serves.
+- **Devboxes**: one row per devbox with its name, builder, state,
+  vCPUs, memory, disk size and space used, and the time of its last
+  console connection. A details view adds the guest's SSH host key
+  fingerprint, the forge grant, the commands to connect and the recent
+  lifecycle log. Forms create, start, stop, force off, resize and
+  delete a devbox.
+
+Both sections use the same session, origin, form rules and content
+security policy. Devbox forms are same-origin POSTs like review
+decisions. Deleting a devbox requires typing its name. Builders and
+advisors have no access to the Devboxes section.
+
+## Trust
+
+The operator is the only principal who manages or connects to
+devboxes. The forge holds intent: which devboxes exist, where, and
+whether they should run. The builder holds the disks and the running
+machines, and reports their state.
+
+A devbox runs code nobody reviewed, including foreign CLIs the operator
+installs and anything they fetch, with outbound internet access. Treat
+the guest as untrusted by the builder and the forge. The KVM boundary,
+the network policy below and the absence of host shares confine it.
+Nothing from inside a devbox becomes a check verdict, a target input or
+a builder input. Its pushes reach the forge only through its own
+delegated grant, as any contributor's do, and land only after review
+and checks.
+
+A builder hosts devboxes only after local opt-in. The forge cannot
+enable devboxes on a builder, raise a builder's devbox budget or name a
+path on it.
+
+## Builder enrollment and capacity
+
+Local worker enrollment gains an optional devbox budget: a private
+storage directory outside every check input and scratch tree, a vCPU
+count and a memory size. `worker settings` reports the budget, the
+storage directory's free space and each devbox's state. The forge
+receives the budget and state, never the path.
+
+A running devbox reserves its vCPUs and memory from the builder.
+Each check slot needs the KVM check guest's 4 vCPUs and 8192 MiB. The
+builder offers `min(configured slots, ⌊(budget − running devboxes) /
+slot size⌋)` check slots, evaluated on both vCPUs and memory, and
+offers no slot when either is short. Starting a devbox never
+interrupts a check in progress: a start that does not fit beside the
+checks already running is refused with the shortfall, and the operator
+retries when a check finishes. A stopped devbox reserves nothing.
+
+## The machine
+
+A devbox boots a td system built for the role: the server profile, with
+its primary account, td-sshd and `td-admin`, plus the development
+capabilities `td-vm/DESIGN.md` ("Add development capabilities to the
+existing image") requires: td's Rust toolchain and Cargo, td-builder,
+Git, td-ssh's client and key tool, td-mux, and td-sandbox with the
+`native-glibc` runtime. No graphical stack runs. No foreign agent
+payload ships in the image. The operator installs one inside a
+td-sandbox as on a td desktop (`td-sandbox/DESIGN.md`).
+
+The builder builds the devbox base image from its trusted checkout at
+the forge's current main, with the same recipe graph as any td image,
+and keeps it as an immutable template under its devbox storage
+directory. A new devbox gets a private sparse copy of the template
+(`td-vm create-native`). Only used blocks take space.
+
+Each devbox has its own persistent disk with td's installed layout, so
+it keeps `current` and `previous` deployments and boots one through its
+own boot path under td-vmm's UEFI firmware. It updates itself like any
+td machine: `td-admin update-from-source`, signed releases where
+configured, rollback and reboot. Home directories, CLI logins,
+checkouts, caches and the build store all live on that disk and survive
+stop, start and builder restarts.
+
+The disk size is chosen at creation and can grow while the devbox is
+stopped. td's builds need far more space than the 64 GiB check disk, so
+the default is a provisional 256 GiB. Revise it from the space-used
+column once real devboxes report it. The disk is sparse and td-vmm runs
+it with `--pause-on-full`: if the builder's filesystem fills, the guest
+pauses instead of losing writes, the devbox reports `nospace`, and a
+resume retries the write once space is freed (`td-vm/DESIGN.md`,
+"Headless KVM instances"). The builder refuses creation when its devbox
+storage has less free space than the template plus a fixed reserve.
+The sum of nominal sizes may exceed the free space.
+
+The default machine has 4 vCPUs and 8192 MiB. Creation and stopped
+resize accept other values within the builder's budget.
+
+### Network
+
+The guest uses td-vmm's user network with two restrictions, which
+td-vmm adds as one mode:
+
+- Outbound connections reach globally routable IPv4 destinations only.
+  Refuse loopback, RFC 1918, carrier-grade NAT, link-local, multicast
+  and reserved ranges, and the `10.0.2.2` mapping to the host's loopback.
+  The guest reaches the internet, including the provider APIs and the
+  forge's public SSH address, but not the builder, its LAN or its local
+  services. DNS still goes through the host resolver at `10.0.2.3`.
+- One inbound forward accepts connections on a private mode-0600 Unix
+  stream socket in the devbox's directory and connects each to the
+  guest's TCP port 22. Nothing listens on a host network address.
+
+### Provisioning
+
+Each devbox boots its first time with a read-only NoCloud seed
+(`td-svc/DESIGN.md`, "Instance metadata") carrying the devbox name as
+hostname and the operator's authorized SSH keys for the primary
+account. The seed carries no secret and, as instance metadata,
+authorizes ordinary login only. The builder writes it from the forge's
+create request and attaches it only on first boot.
+
+On first boot the guest generates its SSH host key and a separate
+Ed25519 key for its forge grant, and writes both public keys to the
+serial console as fixed marker lines. The builder reads them from the
+console it already drains, and forwards them to the forge with the
+creation result. The forge records the host key fingerprint, shows it
+with a ready `known_hosts` line, and creates the devbox's delegated
+agent grant for the push key (DESIGN.md, "Private Git over SSH"). The
+grant's topic is fixed per devbox. Private keys never leave the guest.
+
+The builder generates one devbox administration key and builds its
+template with that public key as the image's admin key, as
+`./build-server-image --admin-key` does for any server image
+(`td-update/ADMIN.md`, "Initial key enrollment"). The key reaches only
+the guests' `td-admin` role and can request nothing that role does not
+already admit: signed-release or trusted-main installation, status,
+rollback and reboot. The Devboxes section offers those through it. The
+private key stays in the builder's devbox storage directory.
+
+## Lifecycle
+
+States are `creating`, `stopped`, `starting`, `running`, `stopping`,
+`paused` (S3 or `nospace`), `failed` and `deleting`. The builder
+reports each transition and the space used. The forge keeps the
+latest report, the operator's intent and a bounded lifecycle log.
+
+- **Create** names the builder, devbox name (builder name syntax),
+  vCPUs, memory and disk size. The forge records the intent, the builder
+  copies the template, writes the seed and boots. The devbox is
+  `running` once the guest's keys arrive and its SSH answers through
+  the forward.
+- **Start** boots a stopped devbox if it fits the budget.
+- **Stop** requests ACPI shutdown and waits up to two minutes.
+  **Force off** cuts power (`td-vm stop --force`).
+- **Resize** changes vCPUs, memory or a larger disk on a stopped
+  devbox. The guest grows its root filesystem on the next boot.
+- **Delete** requires a stopped devbox and the typed name. It removes
+  the disk, revokes the devbox's forge grant and keeps the lifecycle
+  log. Deletion cannot be undone.
+
+The builder restarts devboxes that were running when its worker last
+stopped, in name order, while they fit the budget, and reports the
+others as stopped with the reason. A builder that is asleep or offline
+shows its devboxes as unreachable, with their last report.
+
+## Connecting
+
+Console traffic is end-to-end SSH between the operator's client and
+the guest's td-sshd. The forge and the builder relay opaque bytes and
+see no keystrokes or output.
+
+The builder keeps one outbound control session to the forge, a fixed
+`serve-devboxes REPO NAME` role bound to the builder's key like the
+ready roles. It carries create, start, stop, resize, delete and
+administration requests from the forge, and state reports and key
+deliveries from the builder, as bounded frames. The builder only acts
+on requests that name a devbox it holds or create one within its
+budget.
+
+The operator's SSH key gains `devbox-proxy NAME` on the forge. It
+generates a random 256-bit stream token, asks the devbox's builder over
+the control session to open a stream with it, and waits up to 30
+seconds. The builder dials a new outbound session to the fixed
+`devbox-stream REPO NAME TOKEN` role, connects it to the devbox's
+forward socket and relays bytes both ways. The forge pairs the two
+sessions by token, consumes the token, and relays until either side
+closes. There is no other inbound path to a builder or a guest. Bound
+concurrent streams per devbox and per builder.
+
+Configure the client once, for example in `~/.ssh/config`:
+
+```text
+Host *.devbox
+    ProxyCommand ssh td-git@code.tdlinux.org devbox-proxy %h
+```
+
+`devbox-proxy` accepts the devbox name with or without the `.devbox`
+suffix.
+
+`ssh -t alex@issue-42.devbox td-mux attach issue-42` then attaches the
+td-mux session, or `td-mux new issue-42 tools` starts one in a sandbox
+(`td-mux/DESIGN.md`). The session survives disconnects. `scp`, `rsync`
+over SSH and Git remotes work the same way. The details view prints
+these commands with the devbox's names and its `known_hosts` line.
+
+## Browser console
+
+The browser console reuses the same path with the forge as the SSH
+client. The guest authorizes a per-devbox console key held by the
+forge, restricted by a forced command to attaching td-mux sessions.
+The Devboxes section opens a terminal page that lists the guest's
+td-mux sessions and attaches one.
+
+This needs a td-written terminal emulator that handles full-screen
+interfaces, a streaming transport between the browser and the review
+handler through td-https, and a content security policy that admits
+the terminal's script by hash on that page alone. Its specification
+belongs here when that increment starts.
+
+## Increments
+
+1. td-vmm: the public-only user network mode with the inbound Unix
+   socket forward.
+2. The devbox system profile and base image recipe, with a boot check
+   that provisions from a seed, reports both keys and answers SSH
+   through the forward.
+3. Builder side: devbox budget in worker enrollment, the instance
+   manager over td-vm, slot accounting, and `worker settings` output.
+4. Forge side: the devbox registry, the `serve-devboxes` control
+   session, `devbox-proxy` and `devbox-stream`, grant creation and
+   revocation, and the Devboxes section with lifecycle forms.
+5. Administration through the builder's key: update, rollback, reboot.
+6. The browser console.

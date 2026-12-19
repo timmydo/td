@@ -3066,6 +3066,9 @@ Pull [review feedback](#review-feedback) explicitly inside the workspace
 or discuss it directly in that terminal. These logins are
 independent of the outbound check pool. The forge has no access to
 the session, and submitted revisions remain reviewable after its loss.
+[Devboxes](DEVBOXES.md) host such workspaces in persistent td virtual
+machines on the builders, managed from the forge's site and reached
+through it over end-to-end SSH.
 
 Use the provider's unmodified client and its own login flow on the
 worker. The forge never collects subscription tokens. Unattended jobs
