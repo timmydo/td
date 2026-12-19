@@ -773,7 +773,8 @@ sequence number behind each interval: a live socket acknowledges it,
 and a socket the guest has dropped (an orphaned half-close that timed
 out) answers with a reset, which frees the slot. A segment for no
 connection, other than a reset, is answered with a reset. At most 256
-connections exist; a SYN beyond that is reset.
+connections exist; a SYN beyond that is reset. The router's own SYN, for
+the inbound forward, follows "Inbound forward" below.
 
 **No ICMP.** Echo requests and other ICMP are dropped: unprivileged
 ping sockets depend on the host's `net.ipv4.ping_group_range`, and no
@@ -845,6 +846,43 @@ space, a VPN that routes global prefixes, a port forward on the host's
 gateway reached by hairpin, or a transparent proxy or destination
 rewrite applied to the account's outbound traffic. Keep such services
 off wildcard listeners or filter them on the host.
+
+## Inbound forward
+
+`--forward-ssh SOCKET`, with `--net user` or `--net public`, lets the
+host reach the guest's TCP port 22 without a host network listener.
+SOCKET is a private mode-0600 Unix stream socket, named and bound like
+the other endpoints (including under `--endpoint-dir`); its directory
+and mode are the only access control. The caller removes it after the
+VM exits.
+
+Each client becomes a connection the router opens from 10.0.2.2 to
+10.0.2.15 port 22, from a source port in 49152–65535 that no connection
+on that address pair holds, taken in rotation. The router sends a SYN
+with its MSS and resends it on the retransmission timers. A SYN lost to
+a full wire counts as sent, so a guest that never drains its queue
+still ends the attempt: after twelve timeouts (about 30 seconds while
+other senders leave the wire free; longer, still bounded, when they
+contend for it) the slot is dropped without a reset, which needs no
+send, and the client is closed. A client that hangs up sooner keeps its
+slot until then, since nothing is read from it before the guest
+answers. Until the SYN is
+acknowledged (SYN-SENT, RFC 9293) only a segment acknowledging it
+counts: a SYN-ACK synchronizes the connection and is acknowledged, a
+reset refuses the forward and closes the client, an acknowledgement of
+anything else is answered with a reset at it, and every other segment
+is dropped. From then on the connection is like an outbound one: the
+same send ring, windows, half-close, keepalive and resets, with the
+client in place of the host socket.
+
+At most 16 forwarded connections exist at once, within the 256 slots,
+and one router pass accepts at most 16 clients. A client beyond that
+share, or with no free slot or source port, is closed at once. The
+share is a cap, not a reservation: a guest that fills the table with
+its own connections, or never sends its FIN after a client leaves,
+keeps forwards out, which is no more than refusing SSH would do. The
+guest still cannot open a connection to 10.0.2.2 itself on the public
+network; it answers only the connections the router opened.
 
 ## Integration tier design
 

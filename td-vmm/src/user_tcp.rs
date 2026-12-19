@@ -1,11 +1,13 @@
 //! The user network's TCP peer: it terminates the guest's connections and
-//! relays them over host `TcpStream`s (td-vmm/DESIGN.md, "User network").
+//! relays them over host `TcpStream`s, and opens connections to the guest
+//! for the inbound forward (td-vmm/DESIGN.md, "User network", "Inbound
+//! forward").
 use crate::network::{checksum, put, word};
-use crate::user_net::{delivered, pseudo, seal, GUEST, TCP};
+use crate::user_net::{delivered, pseudo, seal, GATEWAY, GUEST, TCP};
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, SocketAddrV4, TcpStream},
-    os::unix::net::UnixDatagram,
+    os::unix::net::{UnixDatagram, UnixListener, UnixStream},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -30,6 +32,10 @@ const CONNECT_STACK: usize = 64 * 1024;
 /// How long a connection may go unheard before a keepalive asks the
 /// guest whether its socket still exists; a vanished one answers RST.
 const KEEPALIVE: Duration = Duration::from_secs(120);
+/// Concurrent connections of the inbound forward, within `CONNECTIONS`.
+const FORWARDS: usize = 16;
+/// The router's source ports toward the guest for the forward.
+const FORWARD_PORTS: std::ops::RangeInclusive<u16> = 49152..=65535;
 
 /// One checked TCP segment the guest sent.
 pub(super) struct Segment<'a> {
@@ -89,10 +95,41 @@ enum Link {
     Connecting(JoinHandle<io::Result<TcpStream>>),
     /// The guest reset while connecting: the slot waits for the thread.
     Abandoned(JoinHandle<io::Result<TcpStream>>),
-    Open(TcpStream),
+    Open(Host),
+}
+
+/// The host end of a connection: an outbound socket, or a client of the
+/// inbound forward.
+enum Host {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl Host {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+    fn shutdown_write(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.shutdown(Shutdown::Write),
+            Self::Unix(s) => s.shutdown(Shutdown::Write),
+        }
+    }
 }
 
 struct Conn {
+    /// The router opened this connection toward the guest for the inbound
+    /// forward: `syn_acked` then means the guest's SYN-ACK arrived.
+    active: bool,
     guest_port: u16,
     ip: [u8; 4],
     port: u16,
@@ -183,14 +220,25 @@ impl Conn {
             self.fin_sent = false;
         }
     }
-    fn syn_ack(
+    /// The handshake segment the router sends: a SYN toward the guest for
+    /// the forward, a SYN-ACK answering the guest's SYN otherwise.
+    fn opening(&self) -> u8 {
+        if self.active {
+            SYN
+        } else {
+            SYN | ACK
+        }
+    }
+    fn send_opening(
         &mut self,
         congested: &mut bool,
         out: &mut [u8],
         wire: &UnixDatagram,
         now: Instant,
     ) -> io::Result<()> {
-        if self.send(congested, out, wire, self.iss, SYN | ACK, true, 0)? {
+        // The router's own SYN counts even when the wire lost it: the guest
+        // may never drain, and the attempt must still end.
+        if self.send(congested, out, wire, self.iss, self.opening(), true, 0)? || self.active {
             self.arm(now);
         }
         Ok(())
@@ -214,6 +262,10 @@ pub(super) struct Tcp {
     next: usize,
     iss: u32,
     started: Instant,
+    /// The inbound forward: its listener and the guest port it reaches.
+    forward: Option<(UnixListener, u16)>,
+    /// The next source port the forward tries.
+    forward_port: u16,
 }
 
 /// Writes a TCP header from `remote` to the guest for `len` data bytes
@@ -323,7 +375,101 @@ impl Tcp {
             next: 0,
             iss: 0,
             started: Instant::now(),
+            forward: None,
+            forward_port: *FORWARD_PORTS.start(),
         })
+    }
+
+    /// Serve the inbound forward: each client of `listener` becomes a
+    /// connection the router opens to the guest's `guest_port`.
+    pub(super) fn forward(&mut self, listener: UnixListener, guest_port: u16) -> io::Result<()> {
+        listener.set_nonblocking(true)?;
+        self.forward = Some((listener, guest_port));
+        Ok(())
+    }
+
+    /// New clients of the inbound forward, each opening a connection from
+    /// the gateway to the guest; true when any arrived. A client beyond
+    /// the forward's share of the table, or with no free source port, is
+    /// closed at once.
+    fn accept(&mut self, now: Instant) -> bool {
+        let Some((listener, guest_port)) = &self.forward else {
+            return false;
+        };
+        let guest_port = *guest_port;
+        let mut busy = false;
+        for _ in 0..FORWARDS {
+            // A failed accept, such as a full descriptor table, waits for
+            // the next pass rather than stopping the router.
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            busy = true;
+            let forwarded = self.conns.iter().flatten().filter(|c| c.active).count();
+            let Some(slot) = self.conns.iter().position(Option::is_none) else {
+                continue;
+            };
+            if forwarded >= FORWARDS || stream.set_nonblocking(true).is_err() {
+                continue;
+            }
+            // The next source port no forwarded connection holds.
+            let span = usize::from(FORWARD_PORTS.end() - FORWARD_PORTS.start()) + 1;
+            let mut port = None;
+            for _ in 0..span {
+                let candidate = self.forward_port;
+                self.forward_port = if candidate == *FORWARD_PORTS.end() {
+                    *FORWARD_PORTS.start()
+                } else {
+                    candidate + 1
+                };
+                let taken =
+                    self.conns.iter().flatten().any(|c| {
+                        c.ip == GATEWAY && c.port == candidate && c.guest_port == guest_port
+                    });
+                if !taken {
+                    port = Some(candidate);
+                    break;
+                }
+            }
+            let Some(port) = port else {
+                continue;
+            };
+            let elapsed = now.saturating_duration_since(self.started).as_nanos() as u32;
+            self.iss = self.iss.wrapping_add(64_000).wrapping_add(elapsed);
+            let iss = self.iss;
+            if let Some(entry) = self.conns.get_mut(slot) {
+                *entry = Some(Conn {
+                    active: true,
+                    guest_port,
+                    ip: GATEWAY,
+                    port,
+                    link: Link::Open(Host::Unix(stream)),
+                    iss,
+                    rcv_nxt: 0,
+                    window: 0,
+                    mss: DEFAULT_MSS,
+                    una: iss.wrapping_add(1),
+                    head: 0,
+                    held: 0,
+                    sent: 0,
+                    high: 0,
+                    fin_high: false,
+                    syn_acked: false,
+                    fin_sent: false,
+                    fin_acked: false,
+                    host_eof: false,
+                    reset_pending: false,
+                    guest_fin: false,
+                    rto: RTO,
+                    deadline: None,
+                    retries: 0,
+                    rcv_window: WINDOW,
+                    reopen: None,
+                    heard: now,
+                });
+            }
+        }
+        busy
     }
 
     fn find(&self, guest_port: u16, ip: [u8; 4], port: u16) -> Option<usize> {
@@ -355,6 +501,57 @@ impl Tcp {
         let Some(conn) = entry.as_mut() else {
             return Ok(());
         };
+        // The router's SYN toward the guest is outstanding (SYN-SENT,
+        // RFC 9293): only a segment acknowledging it counts. A SYN-ACK
+        // synchronizes, a reset refuses the forward, a wrong ACK gets a
+        // reset at that acknowledgement and anything else is dropped.
+        if conn.active && !conn.syn_acked && !conn.reset_pending {
+            if seg.flags & ACK == 0 || seg.ack != conn.iss.wrapping_add(1) {
+                if seg.flags & (ACK | RST) != ACK {
+                    return Ok(());
+                }
+                let (ip, port, guest_port) = (conn.ip, conn.port, conn.guest_port);
+                return emit(
+                    &mut self.congested,
+                    out,
+                    wire,
+                    ip,
+                    port,
+                    guest_port,
+                    seg.ack,
+                    0,
+                    RST,
+                    false,
+                    0,
+                );
+            }
+            if seg.flags & RST != 0 {
+                *entry = None;
+                return Ok(());
+            }
+            if seg.flags & SYN == 0 {
+                return Ok(());
+            }
+            conn.heard = now;
+            conn.rcv_nxt = seg.seq.wrapping_add(1);
+            conn.window = seg.window;
+            conn.mss = seg.mss.unwrap_or(DEFAULT_MSS).clamp(64, MSS);
+            conn.syn_acked = true;
+            conn.retries = 0;
+            conn.rto = RTO;
+            conn.deadline = None;
+            return conn
+                .send(
+                    &mut self.congested,
+                    out,
+                    wire,
+                    conn.ack_seq(),
+                    ACK,
+                    false,
+                    0,
+                )
+                .map(|_| ());
+        }
         if seg.flags & RST != 0 {
             let open = matches!(conn.link, Link::Open(_));
             if open {
@@ -377,7 +574,7 @@ impl Tcp {
             // A repeated SYN: ignored while connecting; a lost SYN-ACK is
             // sent again.
             if matches!(conn.link, Link::Open(_)) && !conn.syn_acked {
-                return conn.syn_ack(&mut self.congested, out, wire, now);
+                return conn.send_opening(&mut self.congested, out, wire, now);
             }
             // A SYN on a synchronized connection, closing or not, gets a
             // challenge ACK, so a guest that lost its reset sends one again
@@ -527,7 +724,7 @@ impl Tcp {
                 if fin && written == fresh.len() && !conn.guest_fin {
                     conn.guest_fin = true;
                     conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
-                    let _ = stream.shutdown(Shutdown::Write);
+                    let _ = stream.shutdown_write();
                 }
             }
         }
@@ -572,6 +769,7 @@ impl Tcp {
         let iss = self.iss;
         if let Some(entry) = self.conns.get_mut(slot) {
             *entry = Some(Conn {
+                active: false,
                 guest_port: seg.sport,
                 ip: dst,
                 port: seg.dport,
@@ -663,7 +861,9 @@ impl Tcp {
         wire: &UnixDatagram,
         now: Instant,
     ) -> io::Result<bool> {
-        let mut busy = false;
+        // New forward clients take their slots before the visit, so their
+        // SYNs go out in this pass.
+        let mut busy = self.accept(now);
         // Every slot is visited, congested or not: what sends nothing (host
         // reads, reaping abandoned connects) goes on. The next pass starts
         // after the slot that filled the wire, so every occupied slot gets
@@ -741,7 +941,7 @@ impl Tcp {
         }
         // No timer until the first SYN-ACK has actually crossed the wire.
         if !conn.syn_acked && conn.deadline.is_none() {
-            conn.syn_ack(&mut self.congested, out, wire, now)?;
+            conn.send_opening(&mut self.congested, out, wire, now)?;
             return Ok(true);
         }
         // The window closed on a full host socket is offered again.
@@ -785,17 +985,29 @@ impl Tcp {
             // unacknowledged FIN alone counts toward the reset.
             let probing = conn.syn_acked && conn.window == 0 && conn.held > 0;
             // A SYN-ACK or probe lost to a full wire was never sent: it goes
-            // again next pass, with no retry spent and no backoff.
+            // again next pass, with no retry spent and no backoff. The
+            // router's own SYN is the exception (`Conn::send_opening`).
             let (retries, rto) = (conn.retries, conn.rto);
             if !probing {
                 conn.retries += 1;
                 if conn.retries >= MAX_RETRIES {
+                    // An unanswered forward never synchronized: it ends
+                    // without a send, so a full wire cannot keep it.
+                    if conn.active && !conn.syn_acked {
+                        if let Some(entry) = self.conns.get_mut(slot) {
+                            *entry = None;
+                        }
+                        return Ok(true);
+                    }
                     return self.reset(out, wire, slot).map(|()| true);
                 }
             }
             conn.rto = (conn.rto * 2).min(MAX_RTO);
             if !conn.syn_acked {
-                if conn.send(&mut self.congested, out, wire, conn.iss, SYN | ACK, true, 0)? {
+                let flags = conn.opening();
+                if conn.send(&mut self.congested, out, wire, conn.iss, flags, true, 0)?
+                    || conn.active
+                {
                     conn.arm(now);
                 } else {
                     (conn.retries, conn.rto, conn.deadline) = (retries, rto, Some(now));
@@ -935,8 +1147,8 @@ impl Tcp {
             }
             return Ok(());
         };
-        conn.link = Link::Open(stream);
-        conn.syn_ack(&mut self.congested, out, wire, now)?;
+        conn.link = Link::Open(Host::Tcp(stream));
+        conn.send_opening(&mut self.congested, out, wire, now)?;
         if let Some(entry) = self.conns.get_mut(slot) {
             *entry = Some(conn);
         }
@@ -1664,6 +1876,254 @@ mod tests {
         let (flags, seq, ack, data) = bench.recv()?;
         assert_eq!((flags, seq, ack), (ACK | PSH, iss + 1, 1003));
         assert_eq!(data.get(), b"data");
+        Ok(())
+    }
+
+    /// The router's side of the inbound forward: a listener in a private
+    /// directory, the wire, and the guest's segments back.
+    struct Forward {
+        tcp: Tcp,
+        out: [u8; 1515],
+        wire: UnixDatagram,
+        nic: UnixDatagram,
+        path: std::path::PathBuf,
+        now: Instant,
+        _root: td_fs::TempDir,
+    }
+
+    impl Forward {
+        fn new() -> io::Result<Self> {
+            let root = td_fs::TempDir::new("td-vmm-forward")?;
+            let path = root.join("ssh");
+            let (wire, nic) = UnixDatagram::pair()?;
+            let mut tcp = Tcp::new()?;
+            tcp.forward(UnixListener::bind(&path)?, 22)?;
+            Ok(Self {
+                tcp,
+                out: [0; 1515],
+                wire,
+                nic,
+                path,
+                now: Instant::now(),
+                _root: root,
+            })
+        }
+        fn client(&self) -> io::Result<UnixStream> {
+            let client = UnixStream::connect(&self.path)?;
+            client.set_read_timeout(Some(Duration::from_secs(2)))?;
+            Ok(client)
+        }
+        /// A segment from the guest's `sport` to the gateway's `dport`.
+        fn send(
+            &mut self,
+            sport: u16,
+            dport: u16,
+            seq: u32,
+            ack: u32,
+            flags: u8,
+            data: &[u8],
+        ) -> io::Result<()> {
+            let mut bytes = vec![0; 20];
+            bytes[..2].copy_from_slice(&sport.to_be_bytes());
+            bytes[2..4].copy_from_slice(&dport.to_be_bytes());
+            bytes[4..8].copy_from_slice(&seq.to_be_bytes());
+            bytes[8..12].copy_from_slice(&ack.to_be_bytes());
+            bytes[12] = 0x50;
+            bytes[13] = flags;
+            bytes[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
+            bytes.extend_from_slice(data);
+            let sum = checksum(&bytes, pseudo(GUEST, GATEWAY, TCP, bytes.len()).unwrap());
+            bytes[16..18].copy_from_slice(&sum.to_be_bytes());
+            let seg = segment(GUEST, GATEWAY, &bytes).unwrap();
+            self.tcp
+                .guest(&mut self.out, &self.wire, GATEWAY, None, &seg, self.now)
+        }
+        /// The next frame toward the guest: source port, destination port,
+        /// flags, seq, ack, data and whether it carried an MSS option.
+        fn recv(&mut self) -> io::Result<(u16, u16, u8, u32, u32, Data, bool)> {
+            let mut frame = [0; 1515];
+            let deadline = Instant::now() + Duration::from_secs(5);
+            self.nic.set_nonblocking(true)?;
+            loop {
+                match self.nic.recv(&mut frame) {
+                    Ok(n) => {
+                        let seg = segment(GATEWAY, GUEST, &frame[34..n]).unwrap();
+                        return Ok((
+                            seg.sport,
+                            seg.dport,
+                            seg.flags,
+                            seg.seq,
+                            seg.ack,
+                            Data::of(seg.data),
+                            seg.mss.is_some(),
+                        ));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "no frame");
+                        self.tcp.poll(&mut self.out, &self.wire, self.now)?;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        /// A client whose connection the guest accepted: the router's port,
+        /// its ISS and the client.
+        fn open(&mut self) -> io::Result<(u16, u32, UnixStream)> {
+            let client = self.client()?;
+            let (port, guest, flags, iss, _, _, mss) = self.recv()?;
+            assert_eq!((guest, flags, mss), (22, SYN, true));
+            self.send(22, port, 5000, iss.wrapping_add(1), SYN | ACK, &[])?;
+            let (_, _, flags, seq, ack, data, _) = self.recv()?;
+            assert_eq!((flags, seq, ack), (ACK, iss.wrapping_add(1), 5001));
+            assert_eq!(data, Data::EMPTY);
+            Ok((port, iss, client))
+        }
+    }
+
+    #[test]
+    fn a_forward_client_reaches_the_guest_both_ways_and_closes() -> io::Result<()> {
+        let mut fwd = Forward::new()?;
+        let (port, iss, mut client) = fwd.open()?;
+        assert!(FORWARD_PORTS.contains(&port));
+        // Client to guest.
+        client.write_all(b"ping")?;
+        let (_, _, flags, seq, ack, data, _) = fwd.recv()?;
+        assert_eq!((flags, seq, ack), (ACK | PSH, iss + 1, 5001));
+        assert_eq!(data.get(), b"ping");
+        fwd.send(22, port, 5001, iss + 5, ACK, &[])?;
+        // Guest to client, acknowledged once the client socket took it.
+        fwd.send(22, port, 5001, iss + 5, ACK | PSH, b"pong")?;
+        let (_, _, flags, _, ack, ..) = fwd.recv()?;
+        assert_eq!((flags, ack), (ACK, 5005));
+        let mut got = [0; 4];
+        client.read_exact(&mut got)?;
+        assert_eq!(&got, b"pong");
+        // The guest closes: the client reads the end; the client closes:
+        // the router's FIN follows, and the slot frees once acknowledged.
+        fwd.send(22, port, 5005, iss + 5, FIN | ACK, &[])?;
+        assert_eq!(fwd.recv()?.4, 5006);
+        assert_eq!(client.read(&mut got)?, 0);
+        drop(client);
+        let (_, _, flags, seq, ..) = fwd.recv()?;
+        assert_eq!((flags, seq), (FIN | ACK, iss + 5));
+        fwd.send(22, port, 5006, iss + 6, ACK, &[])?;
+        assert!(fwd.tcp.conns.iter().all(Option::is_none));
+        Ok(())
+    }
+
+    #[test]
+    fn a_guest_refusal_closes_the_client_and_stray_acks_are_reset() -> io::Result<()> {
+        let mut fwd = Forward::new()?;
+        let mut client = fwd.client()?;
+        let (port, _, flags, iss, ..) = fwd.recv()?;
+        assert_eq!(flags, SYN);
+        // A wrong acknowledgement gets a reset at it and keeps the slot;
+        // a bare reset that acknowledges nothing is ignored.
+        fwd.send(22, port, 7000, iss.wrapping_add(9), SYN | ACK, &[])?;
+        let (_, _, flags, seq, ..) = fwd.recv()?;
+        assert_eq!((flags, seq), (RST, iss.wrapping_add(9)));
+        fwd.send(22, port, 7000, 0, RST, &[])?;
+        assert!(fwd.tcp.conns.iter().any(Option::is_some));
+        // The guest's port is closed: its reset acknowledging the SYN ends
+        // the attempt and the client sees the end.
+        fwd.send(22, port, 0, iss.wrapping_add(1), RST | ACK, &[])?;
+        assert!(fwd.tcp.conns.iter().all(Option::is_none));
+        assert_eq!(client.read(&mut [0; 1])?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unanswered_syn_is_sent_again_after_the_timeout() -> io::Result<()> {
+        let mut fwd = Forward::new()?;
+        let _client = fwd.client()?;
+        let (port, _, flags, iss, ..) = fwd.recv()?;
+        assert_eq!(flags, SYN);
+        fwd.tcp.poll(&mut fwd.out, &fwd.wire, fwd.now)?;
+        assert!(fwd.nic.recv(&mut [0; 1515]).is_err());
+        fwd.now += RTO;
+        assert_eq!(fwd.recv()?, (port, 22, SYN, iss, 0, Data::EMPTY, true));
+        Ok(())
+    }
+
+    #[test]
+    fn forward_clients_beyond_their_share_are_closed_on_distinct_ports() -> io::Result<()> {
+        let mut fwd = Forward::new()?;
+        let clients = (0..=FORWARDS)
+            .map(|_| fwd.client())
+            .collect::<io::Result<Vec<_>>>()?;
+        fwd.tcp.poll(&mut fwd.out, &fwd.wire, fwd.now)?;
+        let mut ports = std::collections::BTreeSet::new();
+        for _ in 0..FORWARDS {
+            let (port, guest, flags, ..) = fwd.recv()?;
+            assert_eq!((guest, flags), (22, SYN));
+            assert!(ports.insert(port), "{port}");
+        }
+        let open = fwd.tcp.conns.iter().flatten().filter(|c| c.active).count();
+        assert_eq!(open, FORWARDS);
+        // A pass accepts at most the share, so the next takes the last
+        // client; first come, first served, it is the one closed.
+        fwd.tcp.poll(&mut fwd.out, &fwd.wire, fwd.now)?;
+        let mut last = clients.last().unwrap();
+        assert_eq!(last.read(&mut [0; 1])?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unanswered_forward_ends_after_its_retries_even_on_a_full_wire() -> io::Result<()> {
+        for full in [false, true] {
+            let mut fwd = Forward::new()?;
+            let mut client = fwd.client()?;
+            if full {
+                fwd.wire.set_nonblocking(true)?;
+                while fwd.wire.send(&[0; 1500]).is_ok() {}
+            }
+            fwd.nic.set_nonblocking(true)?;
+            let mut syns = 0;
+            for pass in 0.. {
+                assert!(pass <= MAX_RETRIES + 1, "full={full}: no end");
+                fwd.tcp.congested = false;
+                fwd.tcp.poll(&mut fwd.out, &fwd.wire, fwd.now)?;
+                if !full {
+                    while fwd.nic.recv(&mut [0; 1515]).is_ok() {
+                        syns += 1;
+                    }
+                }
+                if fwd.tcp.conns.iter().all(Option::is_none) {
+                    break;
+                }
+                fwd.now += MAX_RTO;
+            }
+            if !full {
+                assert_eq!(syns, MAX_RETRIES, "first SYN and retries");
+            }
+            assert_eq!(client.read(&mut [0; 1])?, 0, "full={full}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_synchronized_forward_answers_a_repeated_syn_ack_and_ignores_a_wrong_reset(
+    ) -> io::Result<()> {
+        let mut fwd = Forward::new()?;
+        let mut client = fwd.client()?;
+        let (port, _, _, iss, ..) = fwd.recv()?;
+        // Before synchronizing, a reset acknowledging something else is
+        // dropped without an answer.
+        fwd.send(22, port, 7000, iss.wrapping_add(5), RST | ACK, &[])?;
+        assert!(fwd.tcp.conns.iter().any(Option::is_some));
+        // The guest's SYN-ACK is answered; when that ACK is lost the guest
+        // sends it again and is acknowledged again.
+        for _ in 0..2 {
+            fwd.send(22, port, 5000, iss.wrapping_add(1), SYN | ACK, &[])?;
+            let (_, _, flags, seq, ack, ..) = fwd.recv()?;
+            assert_eq!((flags, seq, ack), (ACK, iss.wrapping_add(1), 5001));
+        }
+        fwd.send(22, port, 5001, iss.wrapping_add(1), ACK | PSH, b"up")?;
+        assert_eq!(fwd.recv()?.4, 5003);
+        let mut got = [0; 2];
+        client.read_exact(&mut got)?;
+        assert_eq!(&got, b"up");
         Ok(())
     }
 }

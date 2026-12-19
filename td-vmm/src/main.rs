@@ -132,7 +132,7 @@ fn cpu_count(text: &str) -> Option<u8> {
 fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW [--write-log NEW] | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|public|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET [--pause-on-full]] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--vm-port SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..16384] [--cpus 1..8]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW [--write-log NEW] | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|public|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--forward-ssh SOCKET] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET [--pause-on-full]] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--vm-port SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..16384] [--cpus 1..8]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -156,6 +156,7 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     let mut hotplug = None;
     let mut pointer = None;
     let mut vm_port = None;
+    let mut forward_ssh = None;
     let mut keyboard = None;
     let mut serial_input = None;
     let mut cpus = None;
@@ -256,6 +257,8 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
             keyboard = Some(path);
         } else if flag == "--pointer" && pointer.is_none() {
             pointer = Some(path);
+        } else if flag == "--forward-ssh" && forward_ssh.is_none() {
+            forward_ssh = Some(path);
         } else if flag == "--vm-port" && vm_port.is_none() {
             vm_port = Some(path);
         } else if flag == "--sound-hotplug" && hotplug.is_none() {
@@ -325,6 +328,8 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
         nic = Some(network::Nic::user(user_net::Egress { resolver, public })?);
     } else if dns.is_some() {
         return Err(invalid("--dns requires --net user or public"));
+    } else if forward_ssh.is_some() {
+        return Err(invalid("--forward-ssh requires --net user or public"));
     }
     if cloud.is_some() {
         nic.as_mut().ok_or_else(usage)?.cloud_route()?;
@@ -478,6 +483,7 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
             hotplug: endpoint(&hotplug)?,
             pointer: endpoint(&pointer)?,
             vm_port: endpoint(&vm_port)?,
+            forward_ssh: endpoint(&forward_ssh)?,
         },
         tpm,
         acpi.then_some(cpus),
@@ -675,8 +681,24 @@ mod tests {
             &["--net", "public", "--dns", "127.0.0.53"],
             &["--dns", "192.168.1.1", "--net", "public"],
             &["--net", "isolated", "--net", "public"],
+            &["--forward-ssh", "ssh"],
+            &["--net", "isolated", "--forward-ssh", "ssh"],
+            &[
+                "--net",
+                "public",
+                "--forward-ssh",
+                "a",
+                "--forward-ssh",
+                "b",
+            ],
         ] {
             assert_eq!(probe(refused), io::ErrorKind::InvalidData, "{refused:?}");
+        }
+        for accepted in [
+            &["--net", "public", "--forward-ssh", "ssh"][..],
+            &["--forward-ssh", "ssh", "--net", "user"],
+        ] {
+            assert_eq!(probe(accepted), io::ErrorKind::NotFound, "{accepted:?}");
         }
     }
 

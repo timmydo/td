@@ -6,7 +6,7 @@ use std::{
     fs::File,
     io::{self, Read},
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
-    os::unix::net::UnixDatagram,
+    os::unix::net::{UnixDatagram, UnixListener},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -14,6 +14,8 @@ use std::{
 pub(super) const GUEST: [u8; 4] = [10, 0, 2, 15];
 pub(super) const GATEWAY: [u8; 4] = [10, 0, 2, 2];
 const DNS: [u8; 4] = [10, 0, 2, 3];
+/// The guest port `--forward-ssh` reaches.
+const SSH: u16 = 22;
 const ROUTER_MAC: [u8; 6] = [0x02, 0x54, 0x44, 0, 0, 1];
 const BROADCAST_MAC: [u8; 6] = [255; 6];
 /// The largest Ethernet frame on the segment: header and a 1500-byte MTU.
@@ -265,8 +267,16 @@ pub(super) struct Router {
 }
 
 /// Runs the router on its end of the wire until the VM stops.
-pub(super) fn run(wire: UnixDatagram, egress: Egress, stopped: &AtomicBool) -> io::Result<()> {
+pub(super) fn run(
+    wire: UnixDatagram,
+    egress: Egress,
+    forward: Option<UnixListener>,
+    stopped: &AtomicBool,
+) -> io::Result<()> {
     let mut router = Router::new(wire, egress)?;
+    if let Some(listener) = forward {
+        router.tcp.forward(listener, SSH)?;
+    }
     let mut inbound = [0; FRAME + 1];
     let mut busy = false;
     while !stopped.load(Ordering::Acquire) {

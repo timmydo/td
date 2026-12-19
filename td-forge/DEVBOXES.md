@@ -9,9 +9,11 @@ installed under its provider's terms, against a headless td with td's
 toolchain. The devbox's own forge grant lets it push topics into code
 review.
 
-This document is the target contract for devboxes. Nothing here is
-built yet. "Increments" at the end orders the work. The rest of the
-forge, including check scheduling, is specified in [DESIGN.md](DESIGN.md).
+This document is the target contract for devboxes. td-vmm's public
+network and inbound forward exist; the guest image, builder and forge
+parts do not. "Increments" at the end orders the remaining work. The
+rest of the forge, including check scheduling, is specified in
+[DESIGN.md](DESIGN.md).
 
 ## The site
 
@@ -121,10 +123,10 @@ a public resolver, which the guest reaches at `10.0.2.3`, and keeps its
 own services off any address the guest could still reach as global, as
 that section requires.
 
-td-vmm adds one inbound forward for this mode: a private mode-0600
-Unix stream socket in the devbox's directory whose connections each
-reach the guest's TCP port 22. Nothing listens on a host network
-address.
+td-vmm's inbound forward (`--forward-ssh`, `td-vmm/DESIGN.md`,
+"Inbound forward") connects each client of a private mode-0600 Unix
+socket in the devbox's directory to the guest's TCP port 22. Nothing
+listens on a host network address.
 
 ### Provisioning
 
@@ -235,15 +237,13 @@ belongs here when that increment starts.
 
 ## Increments
 
-1. td-vmm: the public network mode, then its inbound Unix socket
-   forward.
-2. The devbox system profile and base image recipe, with a boot check
+1. The devbox system profile and base image recipe, with a boot check
    that provisions from a seed, reports both keys and answers SSH
    through the forward.
-3. Builder side: devbox budget in worker enrollment, the instance
+2. Builder side: devbox budget in worker enrollment, the instance
    manager over td-vm, slot accounting, and `worker settings` output.
-4. Forge side: the devbox registry, the `serve-devboxes` control
+3. Forge side: the devbox registry, the `serve-devboxes` control
    session, `devbox-proxy` and `devbox-stream`, grant creation and
    revocation, and the Devboxes section with lifecycle forms.
-5. Administration through the builder's key: update, rollback, reboot.
-6. The browser console.
+4. Administration through the builder's key: update, rollback, reboot.
+5. The browser console.

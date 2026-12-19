@@ -533,6 +533,12 @@ pub(super) fn execute(
         .transpose()?;
     let receiver = bus.receiver()?;
     let router = bus.router();
+    // The same private 0600 nonblocking listener as the VM port.
+    let forward = endpoints
+        .forward_ssh
+        .as_ref()
+        .map(crate::vm_port::listen)
+        .transpose()?;
     let vm_listener = endpoints
         .vm_port
         .as_ref()
@@ -684,7 +690,7 @@ pub(super) fn execute(
         if let Some((socket, egress)) = router {
             let stopped = &shared.stopped;
             std::thread::Builder::new().spawn_scoped(scope, move || {
-                if let Err(e) = crate::user_net::run(socket, egress, stopped) {
+                if let Err(e) = crate::user_net::run(socket, egress, forward, stopped) {
                     eprintln!("td-vmm: user network router: {e}");
                     std::process::exit(1);
                 }
