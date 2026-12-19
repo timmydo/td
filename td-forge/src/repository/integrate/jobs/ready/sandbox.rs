@@ -105,6 +105,10 @@ pub(super) fn check(
         meta.uid(),
         meta.gid()
     )?;
+    // Local HTTPS fixtures need a name even in the offline namespace.
+    let mut names = [0; 4096];
+    let hosts = child_path(dir, "hosts", &mut names)?;
+    File::create_new(hosts)?.write_all(b"127.0.0.1 localhost\n")?;
     let mut cmd = Command::new(config.builder);
     cmd.current_dir(dir)
         .env_clear()
@@ -119,6 +123,9 @@ pub(super) fn check(
     cmd.arg("--store-item-at")
         .arg(passwd)
         .arg("/etc/passwd")
+        .arg("--store-item-at")
+        .arg(hosts)
+        .arg("/etc/hosts")
         .arg("--store-item-at")
         .arg(config.builder)
         .arg(BUILDER)
@@ -256,6 +263,7 @@ pub(crate) fn child() -> Result<std::process::ExitCode, Failure> {
     drop(claim);
     fs::remove_file("claim")?;
     fs::remove_file("passwd")?;
+    fs::remove_file("hosts")?;
     fs::create_dir_all("home/.td")?;
     std::os::unix::fs::symlink("/sources", "home/.td/sources")?;
     fs::create_dir("repo")?;

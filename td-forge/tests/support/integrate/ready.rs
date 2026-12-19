@@ -263,6 +263,13 @@ fn main() {{
     let _listener=std::os::unix::net::UnixListener::bind(cwd.join(".daemon-budget-scratch/sock")).unwrap();
     assert_eq!(cwd,std::path::Path::new("/job/repo"));
     assert_eq!(std::path::Path::new("/etc/os-release").exists(),{os_release});
+    use std::net::ToSocketAddrs;
+    let addresses = ("localhost", 443).to_socket_addrs().unwrap().collect::<Vec<_>>();
+    assert!(addresses.iter().any(|a| a.ip() == std::net::Ipv4Addr::LOCALHOST));
+    assert!(addresses.iter().all(|a| a.ip().is_loopback()));
+    assert_eq!(std::fs::read("/etc/hosts").unwrap(), b"127.0.0.1 localhost\n");
+    assert!(std::fs::write("/etc/hosts", "changed").is_err());
+    assert!(!std::path::Path::new("../hosts").exists());
     assert!(!std::path::Path::new("../claim").exists());
     assert!(!std::path::Path::new("../candidate.bundle").exists());
     assert!(std::fs::read_to_string(std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".td/sources/input")).is_ok());
