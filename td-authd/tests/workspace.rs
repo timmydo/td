@@ -2484,7 +2484,9 @@ fn workspace_exec_takes_the_form_of_its_accounts_kind() {
 
 /// A deletion ends the account's processes through its delegation's
 /// `cgroup.kill` and waits, bounded, until its events say it is empty; an
-/// absent or empty delegation is written nothing.
+/// absent or empty delegation is written nothing. The deadline is read
+/// from a clock each pause advances, so the host's scheduling moves
+/// neither it nor when the processes end.
 #[test]
 fn a_deletion_ends_the_delegations_processes_within_its_deadline() {
     let temp = crate::test_temp::TempDir::new("td-workspace-cgroups").unwrap();
@@ -2498,7 +2500,8 @@ fn a_deletion_ends_the_delegations_processes_within_its_deadline() {
     fs::write(&kill, "").unwrap();
     end_processes(&UNLIMITED, cgroups, 98305, Duration::ZERO).unwrap();
     assert_eq!(fs::read_to_string(&kill).unwrap(), "");
-    // Processes that never end refuse the deletion at its deadline.
+    // Processes that never end refuse the deletion at its deadline, the
+    // host's clock's included.
     fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
     let begun = Instant::now();
     let refused =
@@ -2506,19 +2509,36 @@ fn a_deletion_ends_the_delegations_processes_within_its_deadline() {
     assert!(refused.contains("did not end"), "{refused}");
     assert!(begun.elapsed() >= Duration::from_millis(100));
     assert_eq!(fs::read_to_string(&kill).unwrap(), "1");
-    // Processes that end once killed let it go on.
-    fs::write(&kill, "").unwrap();
-    let ended = {
-        let (events, kill) = (events.clone(), kill.clone());
-        std::thread::spawn(move || {
-            while fs::read_to_string(&kill).unwrap() != "1" {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
-        })
+    // By a clock of the test's, the processes that end at the last pause
+    // before the deadline let the deletion go on, and those that end
+    // after it refuse it there.
+    let deadline = STOP_POLL * 5;
+    let by_clock = |end_at: u32| {
+        fs::write(&kill, "").unwrap();
+        fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
+        let (clock, pauses) = (Cell::new(begun), Cell::new(0u32));
+        let ended = end_processes_by(
+            &UNLIMITED,
+            cgroups,
+            98305,
+            deadline,
+            || clock.get(),
+            |pause| {
+                assert_eq!(fs::read_to_string(&kill).unwrap(), "1");
+                clock.set(clock.get() + pause);
+                pauses.set(pauses.get() + 1);
+                if pauses.get() == end_at {
+                    fs::write(&events, "populated 0\nfrozen 0\n").unwrap();
+                }
+            },
+        );
+        (ended, clock.get() - begun)
     };
-    end_processes(&UNLIMITED, cgroups, 98305, Duration::from_secs(5)).unwrap();
-    ended.join().unwrap();
+    assert_eq!(by_clock(1), (Ok(()), STOP_POLL));
+    assert_eq!(by_clock(5), (Ok(()), deadline));
+    let (refused, waited) = by_clock(6);
+    assert!(refused.unwrap_err().contains("did not end"));
+    assert_eq!(waited, deadline);
     // Events without a population are no answer.
     fs::write(&events, "frozen 0\n").unwrap();
     assert!(end_processes(&UNLIMITED, cgroups, 98305, Duration::ZERO).is_err());

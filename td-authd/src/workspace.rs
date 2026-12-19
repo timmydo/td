@@ -1870,6 +1870,27 @@ fn end_processes(
     uid: u32,
     deadline: Duration,
 ) -> Result<(), String> {
+    end_processes_by(
+        admission,
+        cgroups,
+        uid,
+        deadline,
+        Instant::now,
+        std::thread::sleep,
+    )
+}
+
+/// `end_processes`, its deadline measured by `now` and each pause between
+/// looks taken by `sleep`: a test's clock tells the deadline from its own
+/// scheduling.
+fn end_processes_by(
+    admission: &dyn allocation::Reservations,
+    cgroups: &Path,
+    uid: u32,
+    deadline: Duration,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+) -> Result<(), String> {
     let Some(directory) = delegation_of(admission, cgroups, uid)? else {
         return Ok(());
     };
@@ -1888,15 +1909,15 @@ fn end_processes(
         .map_err(|e| {
             request_message(admission, format_args!("kill the account's processes: {e}"))
         })?;
-    let until = Instant::now() + deadline;
+    let until = now() + deadline;
     while populated(admission, &directory)? {
-        if Instant::now() >= until {
+        if now() >= until {
             return Err(request_message(
                 admission,
                 format_args!("the account's processes did not end within {deadline:?}; try again"),
             ));
         }
-        std::thread::sleep(STOP_POLL);
+        sleep(STOP_POLL);
     }
     Ok(())
 }

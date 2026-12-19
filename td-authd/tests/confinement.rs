@@ -1815,7 +1815,14 @@ fn the_production_source_and_raw_boundary_are_closed() {
             ".open(fd_entry(\n            &directory,\n            Some(\"cgroup.kill\".as_ref()),",
             1,
         ),
-        ("std::thread::sleep(STOP_POLL)", 2),
+        ("std::thread::sleep(STOP_POLL)", 1),
+        // A deletion's wait has one caller, on the host's clock.
+        ("sleep(STOP_POLL)", 2),
+        ("end_processes_by(", 2),
+        (
+            "        deadline,\n        Instant::now,\n        std::thread::sleep,\n    )\n",
+            1,
+        ),
         ("crate::sys::channel_open(monitor)", 1),
         ("grant_requests::perform(", 1),
         ("application::check_process(", 2),
@@ -1979,7 +1986,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
 const RAW_FINGERPRINT: u64 = 0x586a2f9a37d9bcee;
 const GRANT_REQUESTS_FINGERPRINT: u64 = 0x0a84daa75dd3b10d;
 const GRANT_VIEWS_FINGERPRINT: u64 = 0x41716653c7aed847;
-const WORKSPACE_FINGERPRINT: u64 = 0xe7d75bf2cb9f800d;
+const WORKSPACE_FINGERPRINT: u64 = 0xb8110cb77dfe1271;
 const APPLICATION_FINGERPRINT: u64 = 0xb63f6cf87981d326;
 
 fn fingerprint(source: &str) -> u64 {
