@@ -73,7 +73,11 @@ fn visit(script: bool, status: u16, headers: &[(&str, &str)], body: &str) -> (Ap
     app.script = script;
     app.open(HERE);
     settle(&mut app);
-    relaid(&mut app);
+    // The poll that finishes navigation can also post a timer. Leave its
+    // result pending for the first input even if the renderer finishes now.
+    if app.current.relayout.is_some() || app.current.again {
+        relaid(&mut app);
+    }
     (app, table)
 }
 
