@@ -34,8 +34,14 @@ Wayland buffer. Import the borrowed image descriptor once per slot.
 
 Wait for compositor release before calling `Surface::redraw`. A frame
 callback alone does not return ownership. A redraw consumes the surface,
-replaces the complete private uploads and returns the same image only
-after its fence and a clean context check. Supply a pixel band to
+replaces the commands and returns the same image only after its fence
+and a clean context check. The caller may supply the exact previous
+input for this image. Compare complete CPU encodings in 1024-byte blocks,
+one terminal glyph mask per block. Write every differing block including
+any short final block. Unchanged input and zero page padding remain in
+the private read-only GPU input. Without a matching history, replace
+the complete input. This decision is independent of output damage.
+Supply a pixel band to
 repaint only the intersecting cell rows when the rest of this image
 already matches the grid. Otherwise submit a full frame. Application fence
 polling has a 16 ms budget. This cannot bound a blocking system call.
@@ -57,8 +63,9 @@ and verifies readback before and after export. Its second render file
 imports the same image once with PRIME_FD_TO_HANDLE. The GPU reads
 that object through a read-only mapping and writes a private copy.
 Only the diagnostic's own completed export is eligible. No peer can
-supply a descriptor or hold the image during reuse. Verify changes
-through the same mapping across redraw and producer teardown.
+supply a descriptor or hold the image during reuse. Invert and restore
+the palette using sparse input writes and verify changes through the
+same mapping across redraw and producer teardown.
 
 Use the byte-preserving snapshot program for the import. The linear
 plan takes a page-sized allocation or a multiple of one, up to 32 MiB.

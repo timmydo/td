@@ -565,7 +565,9 @@ completed grid per image. Each buffer is bounded by the model's cell
 limit plus the fixed masks and palette. Draw the complete grid and
 margins on creation or palette change. On reuse compare against that
 image's own grid and draw the band from the first changed row through
-the last. Swap the scratch buffer with the replaced grid.
+the last. Supply that image's previous grid to keep unchanged glyph
+masks, palette and index blocks in its private GPU input. Swap the
+scratch buffer with the replaced grid only after a successful draw.
 
 Compute Wayland damage separately against the last committed GPU image
 at the same extent and cell size. A shared-memory commit, disposal or

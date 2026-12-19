@@ -625,7 +625,7 @@ fn the_window_names_the_toplevel_and_lays_the_surface_out_on_configure() {
 #[test]
 fn renderer_import_release_and_failure_paint_each_frame_once() {
     struct Driver {
-        file: File,
+        files: [File; 2],
         calls: usize,
         discarded: bool,
     }
@@ -641,11 +641,17 @@ fn renderer_import_release_and_failure_paint_each_frame_once() {
             slot: usize,
             size: (usize, usize),
             data: &[u8],
+            previous: Option<&[u8]>,
         ) -> Option<(&File, usize)> {
-            assert_eq!((slot, size), (0, (83, 35)));
+            assert_eq!(previous.is_some(), matches!(self.calls, 2..=4 | 8));
+            if let Some(old) = previous {
+                assert_eq!(old == data, self.calls != 3);
+            }
+            assert_eq!(slot, usize::from(matches!(self.calls, 5 | 6)));
+            assert_eq!(size, (83, 35));
             assert_eq!(data.len(), td_ui::raster::RAMP_BYTES + 83 * 35 * 4);
             self.calls += 1;
-            (self.calls < 6).then_some((&self.file, 83 * 4))
+            (self.calls < 9).then_some((&self.files[slot], 83 * 4))
         }
         fn discard(&mut self, slot: usize) {
             assert_eq!(slot, 0);
@@ -653,7 +659,7 @@ fn renderer_import_release_and_failure_paint_each_frame_once() {
         }
     }
     let mut driver = Driver {
-        file: backing_file(&std::env::temp_dir(), 83 * 35 * 4).unwrap(),
+        files: std::array::from_fn(|_| backing_file(&std::env::temp_dir(), 83 * 35 * 4).unwrap()),
         calls: 0,
         discarded: false,
     };
@@ -729,15 +735,36 @@ fn renderer_import_release_and_failure_paint_each_frame_once() {
         assert_eq!(w.client().presented(), Some(imported));
         assert_eq!(damage(), [0, row, 83, 1]);
     }
+    // Keep slot zero busy to force a second import and SHM commit.
+    done(&mut w);
+    w.handler_mut().redraw = true;
+    w.draw().unwrap();
+    let shm = w.client().presented().unwrap();
+    let (requests, _) = drain(&peer);
+    let create = requests
+        .iter()
+        .find(|m| m.object == get.object && m.opcode == 1)
+        .unwrap();
+    let params = Cursor::new(&create.payload).u32().unwrap();
+    w.event(message(params, 0, &[imported + 1])).unwrap();
+    // Switching back can reuse surface damage but not slot one's input.
+    for (release, attached, rows) in [(shm, imported + 1, 35), (imported, imported, 1)] {
+        done(&mut w);
+        w.event(message(release, 0, &[])).unwrap();
+        w.handler_mut().redraw = true;
+        w.draw().unwrap();
+        assert_eq!(w.client().presented(), Some(attached));
+        assert_eq!(damage(), [0, 0, 83, rows]);
+    }
     done(&mut w);
     w.event(message(imported, 0, &[])).unwrap();
     w.handler_mut().redraw = true;
     w.draw().unwrap();
     assert_eq!(pixel(w.client().pixels(), 83, 3, 3), BLUE);
     assert_eq!(pixel(w.client().pixels(), 83, 4, 22), BLUE);
-    assert_eq!(w.handler().paints(), 9);
+    assert_eq!(w.handler().paints(), 12);
     drop(w);
-    assert_eq!(driver.calls, 6);
+    assert_eq!(driver.calls, 9);
     assert!(driver.discarded);
 }
 

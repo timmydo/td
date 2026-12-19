@@ -268,22 +268,32 @@ impl Buffer {
     #[allow(unsafe_code)]
     fn transfer(&self, card: BorrowedFd<'_>, transfer: Transfer<'_>) -> Result<()> {
         let prot = match transfer {
-            Transfer::Upload(_) => 3,
+            Transfer::Upload(_) | Transfer::Patch(..) => 3,
             Transfer::Read(_) => 1,
         };
         let address = self.map(card, prot)?;
         let data = address as *mut u32;
         let count = self.bytes / 4;
         // SAFETY: the whole object is mapped, page aligned, with the
-        // requested protections. Both loops stay within its word count.
+        // requested protections. Bound every write by the mapped word
+        // count, including sparse writes. The read loop uses that count.
         // The GPU is idle and no reference is formed into the mapping.
         let result = unsafe {
+            let write = |i, word| {
+                if i >= count {
+                    return Err(Error::Encoding);
+                }
+                data.wrapping_add(i).write_volatile(word);
+                Ok(())
+            };
             match transfer {
                 Transfer::Upload(words) => (0..count).try_for_each(|i| {
                     let word = words.next().ok_or(Error::Encoding)?;
-                    data.wrapping_add(i).write_volatile(word);
-                    Ok(())
+                    write(i, word)
                 }),
+                Transfer::Patch(grid, old) => {
+                    changed_words(grid, old).try_for_each(|(i, word)| write(i, word))
+                }
                 Transfer::Read(check) => (0..count).try_for_each(|i| {
                     let actual = data.wrapping_add(i).read_volatile();
                     check(i, actual)
@@ -323,6 +333,7 @@ fn close_handle(card: BorrowedFd<'_>, handle: u32) -> Result<()> {
 
 enum Transfer<'a> {
     Upload(&'a mut dyn Iterator<Item = u32>),
+    Patch(&'a [u8], &'a [u8]),
     Read(&'a mut dyn FnMut(usize, u32) -> Result<()>),
 }
 
@@ -603,7 +614,7 @@ impl RenderNode {
     /// Fall back to software on any failure.
     pub fn render(self, layout: Layout, grid: &[u8]) -> Option<Surface> {
         let client = Client::create(self.file, self.chip, layout, FRAME_WAIT).ok()?;
-        client.draw(grid, None).ok()?;
+        client.draw(grid, None, None).ok()?;
         client.export().ok()
     }
 }
@@ -627,12 +638,24 @@ impl Surface {
     /// Failure retires this surface permanently, including its DRM file.
     /// Pass a pixel band only when the rest of this image, including
     /// the margins, already matches the supplied complete grid.
-    pub fn redraw(self, grid: &[u8], pixels: Option<Range<usize>>) -> Option<Self> {
-        self.try_redraw(grid, pixels).ok()
+    /// Supply the exact last input of this image to reuse unchanged
+    /// blocks. Without it, replace the entire private input.
+    pub fn redraw(
+        self,
+        grid: &[u8],
+        pixels: Option<Range<usize>>,
+        previous: Option<&[u8]>,
+    ) -> Option<Self> {
+        self.try_redraw(grid, pixels, previous).ok()
     }
 
-    fn try_redraw(self, grid: &[u8], pixels: Option<Range<usize>>) -> Result<Self> {
-        self.client.draw(grid, pixels)?;
+    fn try_redraw(
+        self,
+        grid: &[u8],
+        pixels: Option<Range<usize>>,
+        previous: Option<&[u8]>,
+    ) -> Result<Self> {
+        self.client.draw(grid, pixels, previous)?;
         Ok(self)
     }
 }
@@ -646,12 +669,12 @@ pub(super) fn client_image(
 ) -> Result<(Chip, File)> {
     let RenderNode { file, chip, .. } = open_node(path)?;
     let client = Client::create(file, chip, render::layout()?, Duration::from_secs(1))?;
-    let ib = client.upload(grid, None)?;
+    let ib = client.upload(grid, None, None)?;
     render::measure(samples, || client.submit(ib), || client.verify(grid, false))?;
     render::repaint(
         grid,
         redraws,
-        |data| client.draw(data, None),
+        |data| client.draw(data, None, None),
         |data, inverted| client.verify(data, inverted),
     )?;
     // No Wayland peer holds the export. Exercise reuse with the same
@@ -660,13 +683,13 @@ pub(super) fn client_image(
     let reader = Reader::create(open_node(path)?, &surface)?;
     reader.copy()?;
     reader.verify(false)?;
-    render::invert(grid);
-    surface = surface.try_redraw(grid, None)?;
-    surface.client.verify(grid, true)?;
+    let mut inverted = *grid;
+    render::invert(&mut inverted);
+    surface = surface.try_redraw(&inverted, None, Some(grid))?;
+    surface.client.verify(&inverted, true)?;
     reader.copy()?;
     reader.verify(true)?;
-    render::invert(grid);
-    surface = surface.try_redraw(grid, None)?;
+    surface = surface.try_redraw(grid, None, Some(&inverted))?;
     surface.client.verify(grid, false)?;
     let Surface { client, image } = surface;
     client.release()?;
@@ -1002,6 +1025,29 @@ pub(super) fn input_words(grid: &[u8]) -> impl Iterator<Item = u32> + '_ {
         .chain(std::iter::repeat(0))
 }
 
+// A block holds one terminal glyph mask. Compare ordinary CPU slices,
+// never the write-combined mapping.
+pub(super) fn changed_words<'a>(
+    grid: &'a [u8],
+    old: &'a [u8],
+) -> impl Iterator<Item = (usize, u32)> + 'a {
+    const BLOCK: usize = 1024;
+    grid.chunks(BLOCK)
+        .enumerate()
+        .filter_map(move |(index, bytes)| {
+            let start = index * BLOCK;
+            (old.get(start..start + bytes.len()) != Some(bytes)).then_some((start / 4, bytes))
+        })
+        .flat_map(|(first, bytes)| {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .map(move |(i, word)| (first + i, u32::from_le_bytes(*word)))
+        })
+}
+
 impl Client {
     fn create(file: File, chip: Chip, layout: Layout, budget: Duration) -> Result<Self> {
         let queue = Queue::create(file)?;
@@ -1030,7 +1076,12 @@ impl Client {
             .map_err(|_| Error::Encoding)
     }
 
-    fn upload(&self, grid: &[u8], pixels: Option<Range<usize>>) -> Result<[u64; 4]> {
+    fn upload(
+        &self,
+        grid: &[u8],
+        pixels: Option<Range<usize>>,
+        previous: Option<&[u8]>,
+    ) -> Result<[u64; 4]> {
         let mut words = [0; WORDS];
         let frame = match pixels {
             Some(band) => self
@@ -1043,14 +1094,23 @@ impl Client {
             self.queue.card.as_fd(),
             frame.upload.iter().copied().chain(std::iter::repeat(0)),
         )?;
-        self.input
-            .upload(self.queue.card.as_fd(), input_words(grid))?;
+        let card = self.queue.card.as_fd();
+        if let Some(old) = previous.filter(|old| old.len() == grid.len()) {
+            self.input.transfer(card, Transfer::Patch(grid, old))?;
+        } else {
+            self.input.upload(card, input_words(grid))?;
+        }
         Ok(descriptor(frame.ib, frame.ib_bytes))
     }
 
-    fn draw(&self, grid: &[u8], pixels: Option<Range<usize>>) -> Result<Duration> {
+    fn draw(
+        &self,
+        grid: &[u8],
+        pixels: Option<Range<usize>>,
+        previous: Option<&[u8]>,
+    ) -> Result<Duration> {
         let start = Instant::now();
-        let ib = self.upload(grid, pixels)?;
+        let ib = self.upload(grid, pixels, previous)?;
         self.submit(ib)?;
         Ok(start.elapsed())
     }

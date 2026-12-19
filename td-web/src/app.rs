@@ -7857,10 +7857,11 @@ impl td_ui::window::TextRenderer for BrowserRenderer {
         slot: usize,
         size: (usize, usize),
         data: &[u8],
+        prior: Option<&[u8]>,
     ) -> Option<(&std::fs::File, usize)> {
         let image = self.images.get_mut(slot)?;
         let next = match image.take() {
-            Some(previous) => previous.redraw(data, None)?,
+            Some(previous) => previous.redraw(data, None, prior)?,
             None => {
                 let layout = Self::layout(size)?;
                 td_gpu_linux::RenderNode::reopen(self.device?)?.render(layout, data)?

@@ -41,9 +41,9 @@ impl Device {
 }
 
 impl Backing {
-    fn redraw(self, grid: &[u8], pixels: Option<Range<usize>>) -> Option<Self> {
+    fn redraw(self, grid: &[u8], pixels: Option<Range<usize>>, previous: &[u8]) -> Option<Self> {
         match self {
-            Self::Gpu(surface) => surface.redraw(grid, pixels).map(Self::Gpu),
+            Self::Gpu(surface) => surface.redraw(grid, pixels, Some(previous)).map(Self::Gpu),
             #[cfg(test)]
             Self::Scripted(_) => Some(self),
         }
@@ -252,7 +252,7 @@ impl Trial {
             {
                 self.repainted = pixels.as_ref().map(|band| band.start..band.end);
             }
-            let Some(surface) = old.surface.redraw(grid.bytes, pixels) else {
+            let Some(surface) = old.surface.redraw(grid.bytes, pixels, &old.grid) else {
                 client.discard_dmabuf(index)?;
                 self.disable("redraw failed");
                 return Ok(None);

@@ -4,6 +4,30 @@ use std::cell::{Cell, RefCell};
 use td_gpu::COMPUTE_PREAMBLE;
 
 #[test]
+fn released_input_reuses_unchanged_masks_palette_and_index_blocks() {
+    let masks = td_gpu::GlyphGrid::MASK_BYTES as usize;
+    let mut replay = [13u8; std::mem::size_of::<render::Grid>()];
+    assert_eq!(sys::changed_words(&replay, &replay).count(), 0);
+    let mut new = replay;
+    let last = new.len() - 1;
+    new[15 * 1024 + 11] = 79;
+    new[masks + 1024 + 5] = 15;
+    new[last] = 99;
+    let old = replay;
+    let mut written = 0;
+    for (i, word) in sys::changed_words(&new, &old) {
+        replay[4 * i..4 * i + 4].copy_from_slice(&word.to_le_bytes());
+        written += 4;
+    }
+    assert_eq!(written, 2 * 1024 + new.len() % 1024);
+    assert!(replay == new);
+    replay[masks] = 23;
+    assert_eq!(sys::changed_words(&replay, &new).count(), 256);
+    replay.fill(0);
+    assert_eq!(sys::changed_words(&new, &replay).count() * 4, new.len());
+}
+
+#[test]
 fn discovery_uses_only_canonical_render_paths() {
     for minor in 0..=255 {
         let path = sys::render_path(minor);
@@ -591,7 +615,10 @@ mod confinement {
         for required in [
             "letmutoffset=0;for(&flags,&length)inACCESS.iter().zip(LENGTHS)",
             "letcount=self.bytes/4;",
-            "Transfer::Upload(words)=>(0..count).try_for_each(|i|{letword=words.next().ok_or(Error::Encoding)?;data.wrapping_add(i).write_volatile(word);",
+            "letwrite=|i,word|{ifi>=count{returnErr(Error::Encoding);}data.wrapping_add(i).write_volatile(word);Ok(())};",
+            "Transfer::Upload(words)=>(0..count).try_for_each(|i|{letword=words.next().ok_or(Error::Encoding)?;write(i,word)",
+            "Transfer::Patch(grid,old)=>{changed_words(grid,old).try_for_each(|(i,word)|write(i,word))}",
+            "ifletSome(old)=previous.filter(|old|old.len()==grid.len()){self.input.transfer(card,Transfer::Patch(grid,old))?;}else{self.input.upload(card,input_words(grid))?;}",
             "Transfer::Read(check)=>(0..count).try_for_each(|i|{letactual=data.wrapping_add(i).read_volatile();",
             "syscall(SYS_PRCTL,[1,9,0,0,0,0])",
             "syscall(SYS_MMAP,[0,self.bytes,prot,1,card.as_raw_fd()asusize,self.offset,]",
@@ -613,15 +640,15 @@ mod confinement {
             "self.queue.submit_image([self.code.handle,self.input.handle,self.output.handle],ib,self.budget,||{},)",
             "letlist=[0,pair(entries.len()asu32,8),entries.as_ptr()asu64];",
             "render::measure(samples,||client.submit(ib),||client.verify(grid,false))?;",
-            "render::repaint(grid,redraws,|data|client.draw(data,None),|data,inverted|client.verify(data,inverted),)?;letmutsurface=client.export()?;",
+            "render::repaint(grid,redraws,|data|client.draw(data,None,None),|data,inverted|client.verify(data,inverted),)?;letmutsurface=client.export()?;",
             "letreader=Reader::create(open_node(path)?,&surface)?;reader.copy()?;reader.verify(false)?;",
-            "render::invert(grid);surface=surface.try_redraw(grid,None)?;surface.client.verify(grid,true)?;reader.copy()?;reader.verify(true)?;",
-            "render::invert(grid);surface=surface.try_redraw(grid,None)?;surface.client.verify(grid,false)?;letSurface{client,image}=surface;client.release()?;",
+            "letmutinverted=*grid;render::invert(&mutinverted);surface=surface.try_redraw(&inverted,None,Some(grid))?;surface.client.verify(&inverted,true)?;reader.copy()?;reader.verify(true)?;",
+            "surface=surface.try_redraw(grid,None,Some(&inverted))?;surface.client.verify(grid,false)?;letSurface{client,image}=surface;client.release()?;",
             "render::measure(copies,||reader.copy(),||reader.verify(false))?;reader.release()?;",
             "letnode=open_node(path).ok()?;(node.chip==Chip::Gfx1103).then_some(node)",
-            "letclient=Client::create(self.file,self.chip,layout,FRAME_WAIT).ok()?;client.draw(grid,None).ok()?;client.export().ok()",
-            "fntry_redraw(self,grid:&[u8],pixels:Option<Range<usize>>)->Result<Self>{self.client.draw(grid,pixels)?;Ok(self)}",
-            "letib=self.upload(grid,pixels)?;self.submit(ib)?;",
+            "letclient=Client::create(self.file,self.chip,layout,FRAME_WAIT).ok()?;client.draw(grid,None,None).ok()?;client.export().ok()",
+            "fntry_redraw(self,grid:&[u8],pixels:Option<Range<usize>>,previous:Option<&[u8]>,)->Result<Self>{self.client.draw(grid,pixels,previous)?;Ok(self)}",
+            "letib=self.upload(grid,pixels,previous)?;self.submit(ib)?;",
             "export_image(self.queue.card.as_fd(),&self.output)",
             "mutwords:[u32;3])->Result<[u32;3]>{if!matches!(op,Request::Export|Request::Import){returnErr(Error::Encoding);}",
             "let[_,_,raw]=prime(card,Request::Export,[output.handle,0x80000,u32::MAX])?;",
@@ -648,7 +675,7 @@ mod confinement {
             "meta.rdev()!=(226<<8)|u64::from(minor)",
             "if!meta.file_type().is_char_device()||!(128..192).contains(&minor)",
             "ifbytes==0||bytes>Layout::MAX_BYTESasusize||!bytes.is_multiple_of(PAGEasusize)",
-            "Transfer::Upload(_)=>3,Transfer::Read(_)=>1,",
+            "Transfer::Upload(_)|Transfer::Patch(..)=>3,Transfer::Read(_)=>1,",
             "letchip=client_chip(&file,minor)?;Ok(RenderNode{file,minor,chip})",
             "Request::Wait,[seq,0,u64::from(COMPUTE),pair(0,self.ctx)]",
             ".dispatch(&[u64::from(self.buffer.handle)],ib_descriptor(pass))",

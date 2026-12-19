@@ -77,8 +77,13 @@ the shared file. See [td-gpu](../td-gpu/DESIGN.md) for the schedule.
 
 The render client maps separate code and IB (RX), glyphs (R) and
 image (RW) objects with unmapped guard pages between them. It initializes
-all bytes, including zeroing unused storage. Each redraw replaces both
+all bytes, including zeroing unused storage. Each redraw updates
 private uploads only after the last fence and a clean context check.
+Only the private input can use sparse writes. Compare equal-length
+CPU slices after validating the current layout and input length.
+Write changed blocks by their word indices, checking each index against
+the full mapping's word count at the same volatile store as full uploads.
+No byte of the mapped input is read back to decide what changed.
 The library exports only after the first completed draw. The diagnostic
 also checks every word and the context on the first and last frames
 of both series. `export_image` alone adopts the fresh nonnegative descriptor

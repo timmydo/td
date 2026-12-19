@@ -5330,8 +5330,10 @@ for comparison with the next frame of the same size. With equal ramps,
 report the band from the first through the last differing pixel row.
 An unchanged frame damages one row for callback pacing. A changed
 ramp, resize, SHM fallback or missing baseline requires full damage.
-This limits compositor work only. Render every released image in full
-because its last use may predate the previous surface commit.
+Render every released image in full because its last use may predate
+the previous surface commit. Supply the previous encoding to the driver
+for upload comparison only when reusing that same slot. Discard its
+history with the image.
 
 The CPU renderer retains these properties:
 

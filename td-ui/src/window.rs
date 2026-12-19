@@ -228,6 +228,7 @@ pub const MIXED_FRAME_BYTES: usize = 32 << 20;
 
 /// An application supplies the driver. A slot's image and pitch must
 /// stay fixed from first render until discard. Return only retired images.
+/// When supplied, previous holds the last data rendered into this slot.
 pub trait TextRenderer {
     fn discover(&mut self) -> Option<u64>;
     fn supports(&self, size: (usize, usize)) -> bool;
@@ -236,6 +237,7 @@ pub trait TextRenderer {
         slot: usize,
         size: (usize, usize),
         data: &[u8],
+        previous: Option<&[u8]>,
     ) -> Option<(&std::fs::File, usize)>;
     fn discard(&mut self, slot: usize);
 }
@@ -250,6 +252,7 @@ struct Rendering<'a> {
 
 struct MixedFrame {
     size: (usize, usize),
+    slot: usize,
     second: bool,
 }
 
@@ -301,6 +304,9 @@ impl Rendering<'_> {
                 _ => false,
             };
             if discard && client.discard_dmabuf(i)? {
+                if self.previous.as_ref().is_some_and(|frame| frame.slot == i) {
+                    self.previous = None;
+                }
                 self.driver.discard(i);
             }
         }
@@ -400,7 +406,11 @@ impl Presenter for Accelerated<'_, '_> {
         let mut text = FrameText::default();
         let destination = self.client.description_object(tag)?.map(|_| &mut text);
         paint(pixels, destination, Some(table))?;
-        match state.driver.render(index, size, data) {
+        let prior = previous
+            .as_ref()
+            .filter(|frame| frame.slot == index)
+            .map(|_| &*old);
+        match state.driver.render(index, size, data, prior) {
             Some(_) if available => {
                 let damage = previous.and_then(|_| mixed_damage(data, old, surface.width));
                 if self.client.present_dmabuf(
@@ -411,7 +421,11 @@ impl Presenter for Accelerated<'_, '_> {
                     tag,
                     |out| std::mem::swap(out, &mut text),
                 )? {
-                    state.previous = paired.then_some(MixedFrame { size, second });
+                    state.previous = paired.then_some(MixedFrame {
+                        size,
+                        slot: index,
+                        second,
+                    });
                     return Ok(Submission::Presented);
                 }
             }
