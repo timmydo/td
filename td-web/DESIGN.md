@@ -6309,6 +6309,75 @@ cell measurement above ("Time") holds for the `:not()` sheet and
 increments 7's and 8's runs for the corpus, the slowest page made in
 0.8 s.
 
+## The forge's review site
+
+td-web is to use td-forge's private review site, served through
+td-https on its own origin (td-forge/DESIGN.md, "Paired private
+review" and "Private review CGI"; td-forge/OPERATOR.md, "Review in a
+browser"). This section is the parity inventory: what each page and
+interaction asks of a browser, and what td-web does with it.
+
+**What the site asks.** Every page is server-rendered HTML under
+`default-src 'none'; style-src 'unsafe-inline'; base-uri 'none';
+frame-ancestors 'none'; form-action 'self'`, with `nosniff`,
+`no-store` and `Referrer-Policy: same-origin`. Every state change is a
+native `application/x-www-form-urlencoded` POST of at most 1024 bytes
+to `/` or `?`, its submitter a `<button name value>`, and the forge
+refuses one without an exact `Origin: https://HOST` (a present
+`Sec-Fetch-Site` must say `same-origin`). The session is the host-only
+`__Host-td-review` cookie, `Path=/; Secure; HttpOnly; SameSite=Strict`,
+set with `Max-Age` and expired by an empty value at `Max-Age=0`. Pages
+answer `400`, `401`, `403`, `404`, `405`, `409`, `422`, `500` and `503`
+with bodies, which td-web shows (§5). Only the passkey
+challenge page carries script, one inline classic admitted by its
+SHA-256 in `script-src`.
+
+| Page or interaction | Needs | td-web |
+| --- | --- | --- |
+| Sign-in and pairing (`/`) | POST forms, `Origin`, the session cookie, a 401 body | refused: form POSTs send no `Origin` |
+| Queue, ticket (`?ticket=`), files and commits (`&step=&file=`) | GET links, fragment jumps, flex, grid, custom properties, `<details>` | shown; see the gaps below |
+| Decisions (approve and land, land, defer, changes, reject) | named submit buttons in POST forms | refused: no `Origin` |
+| Line comments | hidden input, `select`, `type=number` and `required` text, POST | the form is filled and validated; refused: no `Origin` |
+| Builders (`?builders`), keys (`?keys`), reports, history, mirrors | GET pages | shown |
+| Live log (`?log=`) | `<meta http-equiv=refresh content=2>` | not followed (§4, "Reach"); its Refresh link works |
+| Passkeys (`passkey=register`, `passkey=signin`) | script under the hash policy, WebAuthn | no |
+| Sending comments with changes requested (`share`); advisory review consent and cancel (`brief`) | named submit buttons in POST forms | refused: no `Origin`; untested |
+| Builder edit (the CGI profile's `?builders` form; the paired site shows none) | hidden input, `type=number` with `min`, `max` and `required`, POST | refused: no `Origin`; untested |
+
+**Gaps that need no design decision.**
+
+- A form's POST sends no `Origin`, so the forge refuses every one:
+  pairing, sign-out, decisions and comments.
+- `<details>` and `<summary>` have no user-agent rules: they lay out
+  inline and a closed one shows its content. Activating a summary does
+  not toggle `open`.
+- td-css drops rules whose selectors use `:target` or
+  `:focus-visible`, and declarations using `clamp()`, `min()` or
+  `max()` in a property value; it ignores `color-scheme`,
+  `user-select`, `scroll-margin-top`, `text-underline-offset` and
+  `tab-size`. `:hover` parses but never matches.
+- Activating a `<label>` does not focus or toggle its control, and a
+  `<bdi>` is not isolated.
+
+**Gaps that need the owner's decision.**
+
+- The page's `prefers-color-scheme: dark` never applies: td-page styles
+  every page light. Following td-ui's theme is a choice about how page
+  colours meet td's palette.
+- A live log's `<meta http-equiv=refresh>`: td-web follows no refresh
+  (§4, "Reach").
+- Passkeys need, in order: CSP admission that enforces `base-uri` and
+  `form-action` rather than disabling script for them
+  (td-js-web/DESIGN.md, "Policy-aware admission"); `atob` and `btoa`;
+  a writable `disabled`; a script-writable hidden input; `form.submit()`
+  after an `await`, which td-web drops today as it takes only a
+  trusted click's submission (td-js-web/DESIGN.md, "Form validation and
+  requests"); and
+  `navigator.credentials.create` and `get` over an authenticator,
+  whose backing, prompt path and relying-party binding are a design
+  decision under AGENTS.md principle 7. SSH pairing does not need
+  them.
+
 ## 11. Roadmap (not normative)
 
 What a document browser of NetSurf's or Dillo's reach needs, roughly in
