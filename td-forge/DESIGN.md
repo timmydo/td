@@ -1174,7 +1174,9 @@ reusable build output. Use only inputs approved for release to the job.
 Protect scratch like the private repository.
 
 Direct boot via td-vmm uses four CPUs, 8192 MiB RAM and a two-hour
-monitor deadline. PID 1 mounts the guest devices and kernel filesystems.
+monitor deadline. The kernel sets the guest hostname to `td-ready`
+so nested recipe tests inherit a valid name even without system startup.
+PID 1 mounts the guest devices and kernel filesystems.
 It mounts the second filesystem read-only and runs the trusted adapter
 as the non-root owner of the staged work directory. Inside the guest
 that adapter invokes the same Linux job sandbox, with a private log

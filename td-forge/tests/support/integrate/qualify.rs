@@ -99,6 +99,8 @@ fn bootstrap(f: &Fixture) {
     if std::env::var_os("TD_FORGE_KVM").is_some() {
         file.write_all(br#"
 grep -qx ID=td /etc/os-release
+grep -qx td-ready /proc/sys/kernel/hostname
+echo "guest hostname verified"
 test ! -e /usr
 test ! -e /dev/kvm
 printf '%s\n' 'fn main() {
@@ -300,6 +302,7 @@ fn check(
                         page = review::get(&mut review::request(f, &url), 200);
                     }
                     assert!(body.contains("PASS: publish bootstraps"));
+                    assert!(body.contains("guest hostname verified"), "{tail}");
                     let burst = "~".repeat(4095);
                     assert_eq!(body.matches(&burst).count(), 512);
                 }

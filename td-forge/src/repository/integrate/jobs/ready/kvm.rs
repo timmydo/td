@@ -466,7 +466,7 @@ pub(super) fn check(
     stage(config, job, dir, path)?;
     // A zero-padded empty initramfs leaves direct root mounting to Linux.
     File::create_new(child_path(dir, "empty.cpio", &mut [0; 4096])?)?.set_len(512)?;
-    const CMDLINE: &str = "console=ttyS0 panic=-1 root=/dev/vda rootfstype=btrfs rw rootwait init=/tools/td-forge -- ready-vm-init";
+    const CMDLINE: &str = "console=ttyS0 panic=-1 hostname=td-ready root=/dev/vda rootfstype=btrfs rw rootwait init=/tools/td-forge -- ready-vm-init";
     let boot = Instant::now();
     let (serial, output) = console()?;
     let endpoint = directory(dir)?;
