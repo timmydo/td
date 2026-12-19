@@ -31,6 +31,15 @@ fn event(socket: &mut UnixStream, text: &str) {
 
 #[test]
 fn one_synthetic_session_with_a_private_fixture_service() {
+    session(false);
+}
+
+#[test]
+fn credit_rejection_ends_the_check_without_retry_or_raw_diagnostics() {
+    session(true);
+}
+
+fn session(reject: bool) {
     let scratch = td_fs::TempDir::new("live").unwrap();
     let root = scratch.path().canonicalize().unwrap();
     let dir = root.join("td-agent");
@@ -94,6 +103,38 @@ fn one_synthetic_session_with_a_private_fixture_service() {
     socket.write_all(b"td-fetch 1\nwebsocket\n\n").unwrap();
     let start = receive(&mut socket);
     assert!(start.contains("td-web") && !start.contains("Cedar"));
+    assert!(td_json::parse(&start)
+        .unwrap()
+        .get("session")
+        .unwrap()
+        .get("delegation")
+        .is_none());
+    if reject {
+        event(
+            &mut socket,
+            r#"{
+            "type":"error","retryable":false,
+            "error":{"type":"invalid_request_error","message":"Check CREDITS for sk-or-fixture\n\u001b[2J"}
+        }"#,
+        );
+        drop(socket);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains("before session.started")
+                && text.contains("mentions credits")
+                && text.contains("retryable false"),
+            "{text}"
+        );
+        assert!(!text.contains("sk-or-") && !text.contains('\x1b'));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("sk-or-"));
+        assert_eq!(
+            service.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        return;
+    }
     event(&mut socket, r#"{"type":"session.started"}"#);
     let frame = td_json::parse(&receive(&mut socket)).unwrap();
     let data = frame.get("audio").unwrap().as_str().unwrap();

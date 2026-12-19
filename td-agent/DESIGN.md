@@ -990,19 +990,27 @@ overrides and refuses other providers. At the
 credits per minute, require 0.025 credits within `max_cost_per_turn`
 for a conservative 30 seconds. As with calibration, the standalone
 command runs outside the conversation and daily ledgers. The listing
-can change. Check actual charges in OpenRouter activity.
+can change. Check actual charges in OpenRouter activity. The
+[OpenRouter spend hold](https://openrouter.ai/docs/guides/overview/multimodal/realtime#spend-hold)
+can require more available credit than this short test costs.
 
 The fixed Live relay (applications/updates.md) allows 20 seconds.
 Seed a synthetic td-web lookup and send silence after `session.started`.
+Omit `session.delegation` to use the
+[Live client default](https://developers.openai.com/api/docs/guides/live-conversations).
+OpenRouter has refused an explicit client setting. Receiving audio
+before a delegation does not satisfy the reply check.
 Answer one [client delegation](https://developers.openai.com/api/docs/guides/live-delegation?delegation-mode=client)
 with a fixture title. Check for non-silent PCM and the title in the
 subsequent transcript. Request close on success or after nine seconds
 and allow five more seconds for final usage. Require `session.closed`
 with reason `close_requested` for success. Report duration and numeric
-cost when present. Keep credentials, events and transcript text out of
-the report. No microphone, playback, desktop tools, history, retries
-or fallback provider. This command is independent of Super+A and its
-speech settings.
+cost when present. A provider error ends this check immediately. Report
+whether it preceded `session.started`, known types, codes and field
+names, a boolean retry hint and whether the message mentions credits.
+Never echo raw errors, credentials, events or transcript text. No
+microphone, playback, desktop tools, history, retries or fallback provider.
+This command is independent of Super+A and its speech settings.
 
 Look in the conversation list on the answering machine for **▣ Desktop**
 followed by your first question. Each completed exchange appends the

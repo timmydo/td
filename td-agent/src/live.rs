@@ -11,13 +11,14 @@ Run one billable GPT-Live 1.2 check on OpenRouter with the configured key.
 Sends a fixed td-web question and silence. No microphone or desktop access.
 Allows 0.025 credits against max_cost_per_turn at the alpha rate of 0.05/min.
 Runs separately from conversation and day accounting. No automatic retries.";
+// GPT-Live defaults to client delegation. OpenRouter rejects an explicit
+// session.delegation, even when it names that default.
 const START: &str = r#"{
     "type":"session.start",
     "session":{
         "model":"gpt-live-1.2",
         "instructions":"This is a connectivity test. Delegate all requests for desktop information immediately to the client. Never invent a result. Say only the returned title.",
         "audio":{"format":{"type":"audio/pcm","rate":24000},"output":{"voice":"marin"}},
-        "delegation":{"type":"client"},
         "input":[
             {"type":"message","role":"developer","content":[{"type":"input_text","text":"Begin immediately by delegating the user's lookup to the client, then speak the result."}]},
             {"type":"message","role":"user","content":[{"type":"input_text","text":"What is the title of the active td-web tab?"}]}
@@ -92,11 +93,15 @@ fn write_report(report: &Report, mut out: impl Write) -> io::Result<()> {
     )?;
     writeln!(
         out,
-        "Audio after reply {}. Title in transcript {}. Closed {}.",
+        "Non-silent audio received {}. Non-silent audio after reply {}. Title in transcript {}. Closed {}.",
+        report.received_audio,
         report.audio,
         report.title(),
         report.closed
     )?;
+    if let Some(failure) = &report.failure {
+        failure.write(&mut out, report.started)?;
+    }
     if let Some(seconds) = report.seconds {
         writeln!(out, "Reported duration {seconds} seconds.")?;
     }
@@ -174,10 +179,131 @@ fn session(socket: &mut WebSocket, report: &mut Report, frame: &mut [u8], pcm: &
     Err("timed out waiting for session.closed")
 }
 
+// Only fixed labels leave the event buffer. Even error.param can echo input.
+struct Failure {
+    kind: Option<&'static str>,
+    code: Option<&'static str>,
+    param: Option<&'static str>,
+    retryable: Option<bool>,
+    mentions_credits: bool,
+}
+
+impl Failure {
+    fn read(event: td_json::arena::Value<'_>) -> Self {
+        let error = event.get("error").unwrap_or(event);
+        let field = |name| error.get(name).and_then(|v| v.as_str());
+        let known = |name, choices: &'static [&'static str]| {
+            let value = field(name)?;
+            choices.iter().copied().find(|word| *word == value)
+        };
+        Self {
+            kind: known(
+                "type",
+                &[
+                    "invalid_request_error",
+                    "server_error",
+                    "authentication_error",
+                    "permission_error",
+                    "rate_limit_error",
+                    "api_error",
+                ],
+            ),
+            code: known(
+                "code",
+                &[
+                    "session_option_ignored",
+                    "unsupported_option",
+                    "unpriced_option",
+                    "client_frame_rejected",
+                    "provider_unavailable",
+                    "relay_error",
+                    "authorization_unavailable",
+                    "server_restart",
+                    "idle_timeout",
+                    "max_session_duration",
+                    "reservation_expired",
+                    "session_limit_reached",
+                    "rate_limited",
+                    "access_revoked",
+                    "budget_exhausted",
+                    "insufficient_credits",
+                    "insufficient_quota",
+                    "model_not_found",
+                    "invalid_model",
+                    "unknown_parameter",
+                    "missing_required_parameter",
+                    "invalid_type",
+                    "invalid_value",
+                    "unsupported_value",
+                    "invalid_request_error",
+                    "server_error",
+                ],
+            ),
+            param: known(
+                "param",
+                &[
+                    "session",
+                    "model",
+                    "session.model",
+                    "session.instructions",
+                    "session.input",
+                    "session.audio",
+                    "session.audio.format",
+                    "session.audio.format.rate",
+                    "session.audio.format.type",
+                    "session.audio.output",
+                    "session.audio.output.voice",
+                    "session.delegation",
+                    "session.delegation.type",
+                    "audio",
+                    "delegation_id",
+                    "content",
+                ],
+            ),
+            retryable: error
+                .get("retryable")
+                .and_then(|v| v.as_bool())
+                .or_else(|| event.get("retryable").and_then(|v| v.as_bool())),
+            // A credit error can arrive without a recognized code or param.
+            mentions_credits: field("message").is_some_and(|text| {
+                text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|word| word.eq_ignore_ascii_case("credits"))
+            }),
+        }
+    }
+
+    fn write(&self, mut out: impl Write, started: bool) -> io::Result<()> {
+        let when = if started { "after" } else { "before" };
+        write!(out, "Provider error {when} session.started.")?;
+        for (label, value) in [
+            ("Type", self.kind),
+            ("Code", self.code),
+            ("Field", self.param),
+        ] {
+            if let Some(v) = value {
+                write!(out, " {label} {v}.")?;
+            }
+        }
+        if let Some(yes) = self.retryable {
+            write!(out, " Provider marked retryable {yes}.")?;
+        }
+        writeln!(out)?;
+        if self.mentions_credits {
+            writeln!(
+                out,
+                "Provider message mentions credits. Check OpenRouter balance, spend holds and key limits."
+            )?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Report {
+    failure: Option<Failure>,
     started: bool,
     answered: bool,
+    received_audio: bool,
     audio: bool,
     matched: usize,
     closing: bool,
@@ -212,7 +338,8 @@ impl Report {
         let kind = event.get("type").and_then(|v| v.as_str()).ok_or(BAD)?;
         match kind {
             "error" | "session.error" => {
-                return Err("provider rejected a Live event or session configuration")
+                self.failure = Some(Failure::read(event));
+                return Err("Live check stopped after provider error");
             }
             "session.started" if !self.started && !self.closing => self.started = true,
             "session.started" => return Err(BAD),
@@ -241,13 +368,16 @@ impl Report {
                 send(reply)?;
                 self.answered = true;
             }
-            "session.output_audio.delta" if self.answered && !self.audio => {
+            "session.output_audio.delta" if self.started && !self.audio => {
                 let delta = event.get("delta").and_then(|v| v.as_str()).ok_or(BAD)?;
                 let n = td_encoding::from_base64_into(delta.as_bytes(), pcm).ok_or(BAD)?;
                 if n % 2 != 0 {
                     return Err(BAD);
                 }
-                self.audio = pcm.get(..n).ok_or(BAD)?.iter().any(|&b| b != 0);
+                if pcm.get(..n).ok_or(BAD)?.iter().any(|&b| b != 0) {
+                    self.received_audio = true;
+                    self.audio = self.answered;
+                }
             }
             "session.output_transcript.delta" if self.answered => {
                 let delta = event.get("delta").and_then(|v| v.as_str()).ok_or(BAD)?;
@@ -310,13 +440,7 @@ mod tests {
     #[test]
     fn only_a_correlated_reply_followed_by_audio_and_the_fixture_title_passes() {
         let start = td_json::parse(START).unwrap();
-        assert_eq!(
-            start
-                .get_path(&["session", "delegation", "type"])
-                .unwrap()
-                .as_str(),
-            Some("client")
-        );
+        assert!(start.get("session").unwrap().get("delegation").is_none());
         assert!(!START.contains("Cedar"));
         let mut r = Report::default();
         event(&mut r, STARTED).unwrap();
@@ -326,7 +450,7 @@ mod tests {
             r#"{"type":"session.output_transcript.delta","delta":"Cedar Garden"}"#,
         )
         .unwrap();
-        assert!(!r.answered && !r.title() && !r.audio);
+        assert!(r.received_audio && !r.answered && !r.title() && !r.audio);
         r.observe(&mut ASK.as_bytes().to_vec(), &mut [], |reply| {
             let obj = td_json::parse(reply).unwrap();
             assert_eq!(obj.get("delegation_id").unwrap().as_str(), Some("item_1"));
@@ -386,6 +510,63 @@ mod tests {
             assert!(!r.answered && !r.complete());
         }
     }
+    #[test]
+    fn startup_errors_identify_the_refused_field_without_printing_provider_text() {
+        let mut r = Report::default();
+        let err = event(
+            &mut r,
+            r#"{
+            "type":"error",
+            "error":{"type":"invalid_request_error","code":"client_frame_rejected",
+                "param":"session.delegation","message":"sk-or-private\n\u001b[2J",
+                "event_id":"private","retryable":false}
+        }"#,
+        )
+        .unwrap_err();
+        let mut output = Vec::new();
+        write_report(&r, &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("before session.started"), "{text}");
+        assert!(
+            text.contains("client_frame_rejected")
+                && text.contains("session.delegation")
+                && text.contains("retryable false"),
+            "{text}"
+        );
+        assert!(!text.contains("private") && !text.contains('\x1b') && !err.contains("private"));
+    }
+
+    #[test]
+    fn invalid_model_is_reported_without_the_model_value() {
+        let mut r = Report::default();
+        let body = r#"{"type":"error","error":{"code":"invalid_model","param":"session.model","message":"private"}}"#;
+        assert!(event(&mut r, body).is_err());
+        let mut output = Vec::new();
+        write_report(&r, &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains("invalid_model") && !text.contains("private"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn unrecognized_error_fields_and_opaque_messages_are_never_echoed() {
+        let mut r = Report::default();
+        event(&mut r, STARTED).unwrap();
+        for body in [
+            r#"{"type":"session.error","error":{"type":"sk-or-private","code":"private_token","param":"session.input.private","message":"private","retryable":"private"}}"#,
+            r#"{"type":"error","message":"private"}"#,
+        ] {
+            assert!(event(&mut r, body).is_err());
+            let mut output = Vec::new();
+            write_report(&r, &mut output).unwrap();
+            let text = String::from_utf8(output).unwrap();
+            assert!(text.contains("after session.started"), "{text}");
+            assert!(!text.contains("private") && !text.contains("retryable"));
+        }
+    }
+
     #[test]
     fn failed_close_preserves_final_usage() {
         let mut r = Report {

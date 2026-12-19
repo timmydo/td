@@ -164,10 +164,18 @@ Neither successful action needed a new list call before the crop.
   upgrade returned HTTP 401. Exercise `td-agent live-check` against a
   fixture service with a synthetic td-web lookup, split transcript
   coverage, audio, close and cost reporting. The fixture opens no app.
-- [ ] **CU-25.1b** Run one authorized check with a preview-enabled
-  OpenRouter key. Record whether client delegation, the returned title,
-  non-silent audio and final usage reach the client. Compare the charge
-  with OpenRouter activity. A failed probe alone cannot rule out support.
+- [x] **CU-25.1c** Identify the field refused at startup. On 2026-12-19
+  the T14s ran job 49 (`018c69098`) with temporary diagnostic builds
+  based on `90bfef979`. The first added error reporting and identified
+  `client_frame_rejected` on `session.delegation`. The second (binary
+  SHA-256 prefix `3d012fb77e73`) omitted this field with the same
+  synthetic question and audio settings. Its error mentioned credits.
+  Both responses arrived before `session.started` with retry disabled
+  and no reported cost.
+- [ ] **CU-25.1b** With sufficient available OpenRouter credit, verify
+  `session.started`, a client delegation, the returned title, non-silent
+  audio and final usage. Compare the charge with OpenRouter activity.
+  The two failures leave client delegation support unverified.
 - [ ] **CU-25.2** Stream viewer microphone audio and play replies in one
   continuous session. Verify two turns without reconnecting.
 - [ ] **CU-25.3** In Super+A, interrupt playback, verify visible captions
