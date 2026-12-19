@@ -133,6 +133,36 @@ impl Key {
 
 #[test]
 #[ignore = "requires host Git"]
+fn private_inventory_shows_only_registered_fingerprints() {
+    let (f, _) = start("sha1", "split");
+    let (_service, fd) = configured(&f, USER, OPTIONS);
+    let session = pair(&f, &fd);
+    let keys = || visit(&fd, "keys", &session, "", HOST, 200);
+    assert!(visit(&fd, "", &session, "", HOST, 200).contains("href=\"?keys\""));
+    assert!(!visit(&fd, "keys", "", "", HOST, 401).contains("Review passkeys"));
+    visit(&fd, "keys", &session, "pair=logout", HOST, 400);
+    let (key, code) = Key::propose(&fd, 1);
+    assert!(keys().contains("No registered passkeys"));
+    f.run(&["register-passkey", "gateway", &code]);
+    let inventory = keys();
+    let point = key.secret.public_key().unwrap();
+    let digest = td_encoding::base64(&Sha256::digest(&point));
+    assert!(inventory.contains(&format!("SHA256:{}", digest.trim_end_matches('='))));
+    for value in [b64(&key.id), b64(&key.handle), b64(&point), code] {
+        assert!(!inventory.contains(&value));
+    }
+    assert!(!inventory.contains("SSH operators"));
+    assert!(
+        inventory.contains("td-forge register-passkey RUN CODE")
+            && inventory.contains("cancel pending requests")
+    );
+    f.run(&["revoke-passkeys", "gateway"]);
+    visit(&fd, "keys", &session, "", HOST, 401);
+    assert!(visit(&fd, "keys", &pair(&f, &fd), "", HOST, 200).contains("No registered passkeys"));
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn operator_enrolls_and_resets_passkeys() {
     let (f, _) = start("sha256", "candidate");
     let (service, fd) = configured(&f, USER, OPTIONS);

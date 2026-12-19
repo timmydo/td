@@ -195,7 +195,14 @@ fn command(role: &str, origin: &Origin<'_>, shared: bool) -> io::Result<Command>
         }
         "review-scgi" => {
             cmd = forge(role);
-            cmd.args([origin.host, "operator", REVIEW_RUN, "--passkeys", PASSKEYS]);
+            cmd.args([
+                origin.host,
+                "operator",
+                REVIEW_RUN,
+                "--passkeys",
+                PASSKEYS,
+                "--appliance-keys",
+            ]);
         }
         _ => return Err(invalid()),
     }
@@ -437,7 +444,8 @@ mod tests {
                 "operator",
                 REVIEW_RUN,
                 "--passkeys",
-                PASSKEYS
+                PASSKEYS,
+                "--appliance-keys"
             ]
         );
         assert_eq!(

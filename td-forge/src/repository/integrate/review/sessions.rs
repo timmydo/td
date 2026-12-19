@@ -1,6 +1,8 @@
 //! Authenticate one fixed integrator. SSH alone approves pairings and new passkeys.
 use super::*;
 mod credentials;
+mod keys;
+pub(super) use keys::inventory;
 mod webauthn;
 use crate::scgi::{self, Runtime, REVIEW_COOKIE as COOKIE};
 use std::net::Shutdown;
@@ -21,7 +23,8 @@ struct Link {
     approved: bool,
 }
 
-struct Sessions {
+pub(super) struct Sessions {
+    appliance: bool,
     passkeys: Option<Passkeys>,
     pending: [Option<Link>; 64],
     active: [Option<Link>; 16],
@@ -59,6 +62,7 @@ fn free(entries: &mut [Option<Link>], now: Instant) -> io::Result<&mut Option<Li
 impl Sessions {
     fn new() -> Self {
         Self {
+            appliance: false,
             passkeys: None,
             pending: [None; 64],
             active: [None; 16],
@@ -510,7 +514,15 @@ fn request(
                 return reply(stream, "401 Unauthorized", start, None);
             }
             let admission = td_alloc::Alloc::UNLIMITED;
-            dispatch(&admission, path, actor, Some(r.query), form, true, stream)
+            dispatch(
+                &admission,
+                path,
+                actor,
+                Some(r.query),
+                form,
+                Some(sessions),
+                stream,
+            )
         }
     }
 }
@@ -521,12 +533,14 @@ pub(in super::super) fn listen(
     actor: &str,
     run: &Path,
     keys: Option<&Path>,
+    appliance: bool,
 ) -> Result<(), Failure> {
     if !valid_host(host) || !valid_actor(actor) {
         return Err(Failure::Usage);
     }
     let runtime = Runtime::lock(path, run)?;
     let mut table = Sessions::new();
+    table.appliance = appliance;
     if let Some(dir) = keys {
         table.passkeys = Some(Passkeys::new(credentials::Store::open(
             path, dir, host, actor,

@@ -143,6 +143,12 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn fingerprints(&self) -> io::Result<[Option<Digest32>; MAX_KEYS]> {
+        Ok(self
+            .load()?
+            .map(|key| key.map(|k| Sha256::digest(&k.public))))
+    }
+
     pub(super) fn reset(&self) -> io::Result<()> {
         self.save(&[None; MAX_KEYS])
     }

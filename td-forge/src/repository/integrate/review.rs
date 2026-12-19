@@ -128,7 +128,7 @@ pub(super) fn run(
     } else {
         None
     };
-    dispatch(admission, path, actor, query.to_str(), form, false, out)
+    dispatch(admission, path, actor, query.to_str(), form, None, out)
 }
 
 fn dispatch(
@@ -137,9 +137,10 @@ fn dispatch(
     actor: &str,
     query: Option<&str>,
     form: Option<&str>,
-    paired: bool,
+    sessions: Option<&std::sync::Mutex<sessions::Sessions>>,
     out: impl Write,
 ) -> Result<(), Failure> {
+    let paired = sessions.is_some();
     let post = form.is_some();
     let mut page = Page {
         admission,
@@ -163,6 +164,8 @@ fn dispatch(
             if let Target::Ticket(key) = requested {
                 history::link(&mut page, key)?;
             }
+        } else if query == "keys" {
+            sessions::inventory(&mut page, sessions.ok_or(Failure::Usage)?)?;
         } else if query == "builders" {
             capacity::show(&mut page, path,paired)?;
         } else if let Some(id) = query.strip_prefix("brief=") {
@@ -181,7 +184,7 @@ fn dispatch(
         } else if let Some(after) = query.strip_prefix("mirrors=") {
             destinations(&mut page, path, after)?;
         } else if query.is_empty() {
-            inbox(&mut page, path)?;
+            inbox(&mut page, path, paired)?;
         } else {
             let (token, choice) = diff::parse(query)?;
             requested = Target::Ticket(Id::Sha256(token));
@@ -336,13 +339,17 @@ fn branch(page: &mut Page<'_, impl Reservations>, name: &str) -> Render {
     page.text("</bdi>")
 }
 
-fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Failure> {
+fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> Result<(), Failure> {
     let queue =
         queue::select(page.admission, path, queue::View::Blockers).map_err(|err| match err {
             Failure::Refs(refs::Error::Stale) => Failure::Io(invalid()),
             other => other,
         })?;
-    page.text(r#"<div class="row"><h1>Review queue</h1><nav class="tools"><a href="?builders">Builders</a><a href="?mirrors=">Publication status</a><a href="?">Refresh</a></nav></div>"#)?;
+    page.text(r#"<div class="row"><h1>Review queue</h1><nav class="tools">"#)?;
+    if paired {
+        page.text(r#"<a href="?keys">Keys</a>"#)?;
+    }
+    page.text(r#"<a href="?builders">Builders</a><a href="?mirrors=">Publication status</a><a href="?">Refresh</a></nav></div>"#)?;
     if queue.items.is_empty() {
         page.text("<p>No submissions.</p>")?;
     }

@@ -141,9 +141,14 @@ pub(crate) fn run(
         let (Some(host), Some(actor), Some(run)) = (args.next(), args.next(), args.next()) else {
             return Err(Failure::Usage);
         };
-        let keys = match (args.next(), args.next(), args.next()) {
-            (None, None, None) => None,
-            (Some(flag), Some(dir), None) if flag == "--passkeys" => Some(dir),
+        let (keys, appliance) = match (args.next(), args.next(), args.next(), args.next()) {
+            (None, None, None, None) => (None, false),
+            (Some(flag), Some(dir), None, None) if flag == "--passkeys" => (Some(dir), false),
+            (Some(flag), Some(dir), Some(mode), None)
+                if flag == "--passkeys" && mode == "--appliance-keys" =>
+            {
+                (Some(dir), true)
+            }
             _ => return Err(Failure::Usage),
         };
         return review::listen(
@@ -152,6 +157,7 @@ pub(crate) fn run(
             arg(&actor)?,
             Path::new(&run),
             keys.as_deref().map(Path::new),
+            appliance,
         );
     }
     if matches!(

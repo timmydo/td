@@ -2088,6 +2088,27 @@ audit records as CGI. Builder access is read-only. A forged builder
 form is rejected before any database operation. The older operator
 CGI profile retains the explicit administration controls below.
 
+#### Key inventory
+
+A signed-in review session can open `?keys` to compare fingerprints.
+Read the passkey registry under the session lock. Show only registered
+public points as SHA-256 fingerprints of their uncompressed encoding.
+Do not list user handles, credential IDs, counters, pairing codes or
+pending registrations. Keep the page read-only. The CGI handler and
+public origin have no inventory.
+
+On the td server the private service appends `--appliance-keys` after
+`--passkeys DIR`. This also shows the operator and delegated SSH lists,
+the two publishing identities, the server's public host key and the
+publisher's pinned hosts. Use fixed public files and the same forced
+role grammar as enrollment. Limit each list to 64 KiB. Display
+OpenSSH SHA-256 fingerprints of Ed25519 wire blobs, labels and roles.
+Treat comments as untrusted labels. Never display raw keys, grant
+tokens, job selectors or repository destinations. Do not open private
+keys or contact a peer. Mark unreadable or malformed sources.
+Configuration can change between reads. A listed public key alone
+does not establish that a grant is active or a remote will accept it.
+
 #### Passkeys for the fixed integrator
 
 `--passkeys DIR` also permits sign-in with up to eight discoverable

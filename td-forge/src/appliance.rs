@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 pub(super) mod backup;
+pub(crate) mod inventory;
 mod transport;
 mod web;
 
@@ -127,18 +128,11 @@ fn bindings(text: &str) -> bool {
         else {
             return false;
         };
-        let mut words = role.split(' ');
         !key.is_empty()
             && key
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
-            && match (words.next(), words.next(), words.next(), words.next()) {
-                (Some("agent"), Some(name), Some(grant), None) => atom(name) && atom(grant),
-                (Some("builder" | "worker" | "advisor"), Some(name), None, None) => atom(name),
-                (Some("reader" | "backup"), None, None, None) => true,
-                (Some("retry"), ..) => retry(role).is_some(),
-                _ => false,
-            }
+            && inventory::delegation(role).is_some()
     })
 }
 

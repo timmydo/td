@@ -1206,6 +1206,24 @@ device and pending request. On other Linux hosts run
 Only the SSH operator changes builder priority and capacity in this
 deployment.
 
+#### Check the forge's keys
+
+Open **Keys** in the private review queue. Compare a public SSH key
+with its full fingerprint using `ssh-keygen -lf KEY.pub`. Refresh the
+page after changes. The page lists registered review passkeys by
+fingerprint and excludes pending registrations. On the td forge image
+it also lists SSH operators, delegated keys, publisher keys, the
+forge host key and pinned destination hosts. Machine login and system
+administration are separate roles. A key shared with either role is
+shown for its forge role only.
+
+Use SSH to [replace the delegated key list](#build-a-td-forge-disk).
+Keep a complete operator copy. Preserve unrelated lines, test the
+replacement before removing an old key and close existing sessions.
+Compare publisher fingerprints with repository grants at each peer.
+Check host pins against a trusted console before changing them.
+No access changes are available from the inventory.
+
 #### Sign in with a passkey
 
 The td appliance offers passkeys alongside SSH pairing. On other hosts

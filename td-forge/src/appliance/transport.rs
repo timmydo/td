@@ -49,6 +49,11 @@ pub(super) fn listening(name: &str) -> bool {
         .is_ok_and(|m| m.file_type().is_socket() && m.permissions().mode() & 0o060 == 0o060)
 }
 
+pub(super) fn public_files(name: &str) -> io::Result<(&'static str, &'static str)> {
+    let p = peer(name)?;
+    Ok((p.config, p.public))
+}
+
 pub(super) fn public_key(name: &str) -> io::Result<()> {
     io::copy(
         &mut File::open(peer(name)?.public)?,
