@@ -132,6 +132,34 @@ fn private(m: &fs::Metadata) -> bool {
     m.uid() == crate::sys::getuid() && m.mode() & 0o022 == 0
 }
 
+struct PublicationLock(File);
+
+impl PublicationLock {
+    fn acquire(path: &Path) -> Option<Self> {
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(crate::nar::O_NOFOLLOW | crate::sys::O_NONBLOCK as i32)
+            .mode(0o600)
+            .open(path)
+            .ok()?;
+        let meta = lock.metadata().ok()?;
+        if !meta.is_file() || !private(&meta) {
+            return None;
+        }
+        lock.try_lock().ok()?;
+        Some(Self(lock))
+    }
+}
+
+impl Drop for PublicationLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the open file description alive until exec.
+        let _ = self.0.unlock();
+    }
+}
+
 struct Unlink<'a>(&'a Path);
 
 impl Drop for Unlink<'_> {
@@ -312,19 +340,7 @@ impl Slot {
     }
 
     fn write(&self, binary: &Path) -> Option<()> {
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(crate::nar::O_NOFOLLOW | crate::sys::O_NONBLOCK as i32)
-            .mode(0o600)
-            .open(self.path.with_extension("lock"))
-            .ok()?;
-        let meta = lock.metadata().ok()?;
-        if !meta.is_file() || !private(&meta) {
-            return None;
-        }
-        lock.try_lock().ok()?;
+        let _lock = PublicationLock::acquire(&self.path.with_extension("lock"))?;
         let tmp = self.path.with_extension("next");
         let _ = fs::remove_file(&tmp);
         let mut output = OpenOptions::new()
@@ -483,6 +499,17 @@ mod tests {
         assert_ne!(current(), Some(initial));
         fs::remove_file(&files[0]).unwrap();
         assert_eq!(current(), None);
+    }
+
+    #[test]
+    fn finished_publication_releases_the_lock_even_with_an_inherited_descriptor() {
+        let dir = TempDir::new("stage0-publish").unwrap();
+        let path = dir.join("tool.lock");
+        let writer = PublicationLock::acquire(&path).unwrap();
+        let _inherited = writer.0.try_clone().unwrap();
+        assert!(PublicationLock::acquire(&path).is_none());
+        drop(writer);
+        assert!(PublicationLock::acquire(&path).is_some());
     }
 
     #[test]
