@@ -6225,6 +6225,9 @@ mod tests {
         rt.dispatch(event);
         assert_eq!(client.join().unwrap(), "reboot requested\n");
         assert_eq!(rt.advance_shutdown(), Some(Power::Reboot));
+        // The writer syncs every line, which under I/O load can outlast the
+        // close grace on its own; time only the stop of an idle writer.
+        crate::logs::supervisor_capture().unwrap().wait_idle();
         assert!(rt.close_logs().is_empty());
         assert!(crate::logs::supervisor_capture().unwrap().is_closed());
         let log = std::fs::read_to_string(path).unwrap();
