@@ -637,8 +637,7 @@ mod tests {
         let Ok(now) = status::Status::read() else {
             return; // no /proc in this sandbox
         };
-        // Ask for exactly what this process already is: the supplementary list
-        // minus the primary gid, which `Credentials::new` folds back in.
+        // Reconstruct the session td-login would have started.
         let gid = now.gid[status::EFFECTIVE];
         let supplementary: Vec<String> = now
             .groups
@@ -646,7 +645,7 @@ mod tests {
             .filter(|g| **g != gid)
             .map(|g| g.to_string())
             .collect();
-        let ok = argv(&[
+        let session = argv(&[
             "--uid",
             &now.uid[status::EFFECTIVE].to_string(),
             "--gid",
@@ -654,15 +653,20 @@ mod tests {
             "--groups",
             &supplementary.join(","),
         ]);
-        // Only meaningful when this process's four uid columns already agree,
-        // which they do for an ordinary `cargo test` runner.
+        // A runner can clear supplementary groups when it drops privileges.
+        // The probe must reject that state, even with matching uid and gid.
         if now.uid.iter().all(|u| *u == now.uid[status::EFFECTIVE])
             && now.gid.iter().all(|g| *g == gid)
         {
-            assert_eq!(verify(&ok).unwrap(), 0);
+            if now.groups.contains(&gid) {
+                assert_eq!(verify(&session).unwrap(), 0);
+            } else {
+                let error = verify(&session).unwrap_err();
+                assert!(error.starts_with("supplementary groups are "), "{error}");
+            }
         }
         // A wrong expectation must never pass, whatever the runner is.
-        let mut wrong = ok.clone();
+        let mut wrong = session;
         wrong[1] = (now.uid[status::EFFECTIVE].wrapping_add(1)).to_string();
         assert!(verify(&wrong).is_err());
     }
