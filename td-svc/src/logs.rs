@@ -222,7 +222,22 @@ struct Queue {
     dropped: u64,
     /// Set at shutdown: finish what is queued, then close and stop.
     stopping: bool,
+    /// The writer holds lines it has taken and not finished writing.
+    #[cfg(test)]
+    busy: bool,
 }
+
+/// Record whether the writer holds a batch, for `Capture::wait_idle`.
+#[cfg(test)]
+fn set_busy(queue: &mut Queue, wake: &Condvar, busy: bool) {
+    queue.busy = busy;
+    if !busy {
+        wake.notify_all();
+    }
+}
+
+#[cfg(not(test))]
+fn set_busy(_: &mut Queue, _: &Condvar, _: bool) {}
 
 /// A service's capture: the queue, the signal, and whether the writer has
 /// finished with its file.
@@ -290,6 +305,24 @@ impl Capture {
     /// had just stopped.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// Block until the writer has written everything queued so far, or
+    /// has exited.
+    ///
+    /// Writing can take seconds under I/O load (the supervisor's file syncs
+    /// every line), so a test timing a close against a deadline waits here
+    /// first and measures only the stop. Call it before any stop. The bound
+    /// only fails a writer that never goes idle.
+    #[cfg(test)]
+    pub fn wait_idle(&self) {
+        let (_queue, waited) = self
+            .wake
+            .wait_timeout_while(lock(&self.queue), Duration::from_secs(120), |q| {
+                !q.lines.is_empty() || q.dropped > 0 || q.busy
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!waited.timed_out(), "the log writer never went idle");
     }
 }
 
@@ -562,10 +595,12 @@ fn writer(capture: &Arc<Capture>, mut output: impl FnMut(&str)) {
         let mut dropped: u64 = 0;
         let stopping;
         {
+            let mut queue = lock(&capture.queue);
+            set_busy(&mut queue, &capture.wake, false);
             // Both push and stop change this predicate under the same lock.
             let mut queue = capture
                 .wake
-                .wait_while(lock(&capture.queue), |q| {
+                .wait_while(queue, |q| {
                     q.lines.is_empty() && q.dropped == 0 && !q.stopping
                 })
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -574,6 +609,7 @@ fn writer(capture: &Arc<Capture>, mut output: impl FnMut(&str)) {
             dropped = dropped.saturating_add(queue.dropped);
             queue.dropped = 0;
             stopping = queue.stopping;
+            set_busy(&mut queue, &capture.wake, true);
         }
         for line in batch.drain(..) {
             output(&line);
@@ -590,6 +626,9 @@ fn writer(capture: &Arc<Capture>, mut output: impl FnMut(&str)) {
     // Release/Acquire, not Relaxed: this flag is what tells the shutdown the
     // file is closed, so the `close(2)` above must be visible to whoever sees it.
     capture.closed.store(true, Ordering::Release);
+    // Exited: a test waiting for the writer to go idle stops waiting.
+    #[cfg(test)]
+    set_busy(&mut lock(&capture.queue), &capture.wake, false);
 }
 
 /// Read one line, without trusting the producer to frame it.
@@ -785,6 +824,10 @@ mod tests {
         blocked.recv_timeout(limit).unwrap();
         outputs.log(format_args!("second"));
         file.enqueue(None);
+        // Everything reaches the file while the console stays blocked. The
+        // close is timed from an idle writer: three syncs under load can
+        // outlast any deadline, and they are not what this test is about.
+        file.wait_idle();
         assert!(close_all(&[file], limit).is_empty());
         outputs.record(format_args!("after close"));
         drop(release);
