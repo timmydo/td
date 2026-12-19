@@ -10908,6 +10908,63 @@ mod tests {
     }
 
     #[test]
+    fn retained_background_retries_compact_when_a_new_layer_needs_space() {
+        use crate::gpu::{Batch, Resident, Stats, COMPUTE_CODE};
+        let mut scene = Scene::new();
+        let root = SurfaceKey {
+            client: 1,
+            object: 1,
+        };
+        let child = SurfaceKey {
+            client: 1,
+            object: 2,
+        };
+        scene
+            .commit(root, surface([12, 34, 56, 0], 320, 240))
+            .unwrap();
+        let mut arena = vec![0; 8192 + 80 * 80 * 4];
+        let mut frame = vec![0; 320 * 240 * 4];
+        let output = td_gpu::Target {
+            base: COMPUTE_CODE + (64 << 20),
+            bytes: frame.len() as u64,
+            pitch: 320 * 4,
+            width: 320,
+            height: 240,
+        };
+        let mut resident = Resident::default();
+        let mut draw = |scene: &Scene, side| {
+            let mut stats = Stats::default();
+            let damage = td_gpu::scene::Rect {
+                x: 40,
+                y: 100,
+                width: side,
+                height: side,
+            };
+            Batch::compose(
+                &mut arena,
+                output,
+                &mut frame,
+                scene,
+                damage,
+                &mut stats,
+                &mut resident,
+            )
+            .unwrap();
+            stats
+        };
+        assert_eq!(draw(&scene, 80).upload_bytes, 80 * 80 * 4);
+        scene
+            .commit_subsurface(child, surface([77, 33, 99, 0], 200, 150))
+            .unwrap();
+        scene.associate_subsurface(child, root, 0, 0);
+        scene.stack_subsurfaces(root, vec![None, Some(child)]);
+        let stats = draw(&scene, 20);
+        assert_eq!(stats.shm_reuse_bytes, 20 * 20 * 4);
+        assert_eq!(stats.upload_bytes, 2 * 20 * 20 * 4);
+        assert_eq!(draw(&scene, 20).upload_bytes, 0);
+    }
+
+    #[test]
     fn staged_windows_fill_only_matching_rows_of_opaque_shm() {
         let (width, height) = (800, 480);
         let stride = width * 4;

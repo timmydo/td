@@ -7114,7 +7114,11 @@ and landed dmabuf snapshots between consecutive batches. Give each
 private snapshot a process-unique version and replace it before
 lending writable bytes, even on failed
 refills. Exhaustion disables reuse for subsequent versions. Require
-the same dispatch index, source crop and packed byte offset.
+the same packed byte offset. For unchanged shared memory a contained
+crop can use the earlier pitch and an adjusted source address, even
+when fills move the dispatch index. Reserve the entire earlier crop
+through the batch. Retry with compact packing if this prevents a fit.
+For a dmabuf also require the same dispatch index and source crop.
 An equal version needs no upload. For a dmabuf, remember the previous
 version and the bounding rectangle of the last successful landing.
 When that previous version is resident, repack just the intersection

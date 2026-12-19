@@ -582,6 +582,35 @@ struct Packed {
     size: (usize, usize),
 }
 
+impl Packed {
+    fn subcrop(self, current: Self) -> Option<(td_gpu::Target, usize)> {
+        if self.version != current.version || self.start != current.start {
+            return None;
+        }
+        let x = current.source.0.checked_sub(self.source.0)?;
+        let y = current.source.1.checked_sub(self.source.1)?;
+        if x.checked_add(current.size.0)? > self.size.0
+            || y.checked_add(current.size.1)? > self.size.1
+        {
+            return None;
+        }
+        let pitch = self.size.0.checked_mul(4)?;
+        let end = self.start.checked_add(pitch.checked_mul(self.size.1)?)?;
+        let first = self
+            .start
+            .checked_add(y.checked_mul(pitch)?)?
+            .checked_add(x.checked_mul(4)?)?;
+        let src = td_gpu::Target {
+            base: COMPUTE_CODE.checked_add(first as u64)?,
+            bytes: end.checked_sub(first)? as u64,
+            pitch: u32::try_from(pitch).ok()?,
+            width: u16::try_from(current.size.0).ok()?,
+            height: u16::try_from(current.size.1).ok()?,
+        };
+        Some((src, end))
+    }
+}
+
 /// Describes only the immediately preceding contents of this private
 /// staging object. No client memory or buffer lifetime is retained.
 #[derive(Default)]
@@ -595,6 +624,7 @@ pub(crate) struct Batch<'a> {
     arena: &'a mut [u8],
     previous: Option<&'a Resident>,
     saved: Resident,
+    padded: bool,
     used: usize,
     output: td_gpu::Target,
     steps: [td_gpu::scene::Step; STEPS],
@@ -607,6 +637,7 @@ impl<'a> Batch<'a> {
             arena,
             previous: None,
             saved: Resident::default(),
+            padded: false,
             used: 8192,
             output,
             steps: std::array::from_fn(|_| td_gpu::scene::Step::Unused),
@@ -672,7 +703,7 @@ impl<'a> Batch<'a> {
                 },
             );
             let Some(mut fg) = fg else {
-                if expanded {
+                if expanded || batch.padded {
                     continue;
                 }
                 return None;
@@ -790,17 +821,41 @@ impl<'a> Batch<'a> {
             source: layer.source,
             size: layer.size,
         });
-        let changes = key.and_then(|current| {
-            let old = self.previous?.packed.get(self.count)?.as_ref()?;
-            if old.start != current.start
-                || old.source != current.source
-                || old.size != current.size
-            {
-                return None;
+        let index = self.count;
+        let changes = if surface.is_dmabuf() {
+            key.and_then(|current| {
+                let old = self.previous?.packed.get(index)?.as_ref()?;
+                if old.start != current.start
+                    || old.source != current.source
+                    || old.size != current.size
+                {
+                    return None;
+                }
+                surface.changes_since(old.version)
+            })
+        } else {
+            if let Some((old, src, end)) = key.and_then(|current| {
+                let old = *self
+                    .previous?
+                    .packed
+                    .iter()
+                    .flatten()
+                    .find(|p| p.start == self.used)?;
+                let (src, end) = old.subcrop(current)?;
+                (end <= self.arena.len()).then_some((old, src, end))
+            }) {
+                let dst = self.destination(layer.destination, layer.size)?;
+                self.transfer(src, dst, surface.opacity())?;
+                // Reserve even the hidden rows for the next wider repair.
+                self.used = end;
+                self.padded |= old.size != layer.size;
+                *self.saved.packed.get_mut(index)? = Some(old);
+                stats.shm_reuse_bytes = stats.shm_reuse_bytes.saturating_add((w * h * 4) as u64);
+                return Some(());
             }
-            surface.changes_since(old.version)
-        });
-        *self.saved.packed.get_mut(self.count)? = key;
+            None
+        };
+        *self.saved.packed.get_mut(index)? = key;
         let staged = self.blit(layer.destination, layer.size, surface.opacity())?;
         let row = w.checked_mul(4)?;
         let (cols, rows) = if let Some(rect) = changes {
@@ -1010,7 +1065,94 @@ mod tests {
     }
 
     #[test]
-    fn resident_pixels_require_an_exact_immutable_crop_at_the_same_offset() {
+    #[allow(clippy::indexing_slicing)]
+    fn smaller_shm_repairs_keep_the_full_packed_pitch_and_extent() {
+        use crate::buffer::SHM_ARGB8888;
+        use crate::scene::ClientRect;
+        let pixels: [u8; 120] = std::array::from_fn(|i| i as u8);
+        let mut surface = Surface::from_shm_pixels(6, 5, pixels.into(), SHM_ARGB8888).unwrap();
+        let mut arena = [0; 8192 + 80];
+        let mut last = Resident::default();
+        let output = Target {
+            base: COMPUTE_CODE + (64 << 20),
+            ..PRIVATE
+        };
+        let mut check =
+            |surface: &Surface, source, size: (usize, usize), offset, pitch, uploaded, fill| {
+                let mut batch = Batch::new(&mut arena, output);
+                batch.previous = Some(&last);
+                if fill {
+                    batch
+                        .fill(
+                            crate::layout::Rect {
+                                x: 0,
+                                y: 0,
+                                width: 4,
+                                height: 4,
+                            },
+                            [0; 4],
+                        )
+                        .unwrap();
+                }
+                let mut stats = Stats::default();
+                let layer = ClientRect {
+                    surface,
+                    source,
+                    destination: (0, 0),
+                    size,
+                };
+                let dst = batch.destination(layer.destination, size).unwrap();
+                batch.stage(layer, &mut stats).unwrap();
+                assert_eq!(stats.upload_bytes, uploaded);
+                assert_eq!(
+                    stats.shm_reuse_bytes,
+                    (size.0 * size.1 * 4) as u64 - uploaded
+                );
+                let src = Target {
+                    base: COMPUTE_CODE + 8192 + offset,
+                    bytes: 80 - offset,
+                    pitch,
+                    ..dst
+                };
+                let expected = td_gpu::Chip::Gfx1103
+                    .blit(COMPUTE_CODE + 512, src, dst, Blit::Over)
+                    .unwrap();
+                let td_gpu::scene::Step::Over(job) = &batch.steps[batch.count - 1] else {
+                    panic!()
+                };
+                assert_eq!(job.commands, expected.commands);
+                let next = std::mem::take(&mut batch.saved);
+                if pitch == 16 {
+                    assert_eq!(batch.used, 8192 + 64);
+                    batch
+                        .blit((0, 0), (2, 2), crate::buffer::Opacity::Opaque)
+                        .unwrap()
+                        .fill(222);
+                }
+                batch.encode().unwrap();
+                last = next;
+                if pitch == 16 {
+                    for y in 0..4 {
+                        let packed = 8192 + 16 * y;
+                        let original = 28 + 24 * y;
+                        assert_eq!(
+                            &arena[packed..packed + 16],
+                            &pixels[original..original + 16]
+                        );
+                    }
+                }
+            };
+        check(&surface, (1, 1), (4, 4), 0, 16, 64, true);
+        check(&surface, (2, 2), (2, 2), 20, 16, 0, false);
+        check(&surface, (4, 4), (1, 1), 60, 16, 0, false);
+        check(&surface, (1, 1), (4, 4), 0, 16, 0, true);
+        check(&surface, (4, 2), (2, 2), 0, 8, 16, false);
+        surface.refill_target(6, 5, SHM_ARGB8888).unwrap().fill(99);
+        check(&surface, (5, 3), (1, 1), 0, 4, 4, false);
+    }
+
+    #[test]
+    fn resident_pixels_require_an_immutable_covering_crop_at_the_same_offset() {
         use crate::buffer::SHM_XRGB8888;
         let pixels: [u8; 32] = std::array::from_fn(|i| i as u8);
         let mut surface = Surface::from_shm_pixels(4, 2, pixels.into(), SHM_XRGB8888).unwrap();
