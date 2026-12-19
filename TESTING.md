@@ -469,3 +469,20 @@ Check the old bytes, permissions and links after a failure before
 publication. A directory sync failure after publication needs a distinct
 outcome because the new name may already be visible. The editor file
 tests exercise these stages without filling a host filesystem.
+
+# Synced fixture state on a loaded host
+
+A fixture whose server must answer within a production deadline after
+syncing its state keeps that state in a `td_fs::TempDir` under
+`/dev/shm`, a memory filesystem in the test root: on a disk filesystem a
+loaded host's writeback can hold one sync for many seconds. td-forge's
+client tests keep each database store there, whose commits must meet a
+transaction's five-second deadline. The code under test is unchanged;
+only its syncs stop waiting on the host's disk.
+
+This relies on the test root's private `/dev/shm`, the memory
+filesystem `run-capped`'s sandbox mounts for each run; a fixture run
+outside that sandbox would share the host's. td-db-server's fixtures
+keep their stores on disk instead, since its stores' syncs are what
+those tests are about: a test there sends a transaction the writer
+dropped past its deadline again, as a client does.

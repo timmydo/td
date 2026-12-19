@@ -114,7 +114,10 @@ pub struct Database {
 impl Database {
     pub fn start() -> Self {
         let slot = ServerSlot::acquire();
-        let store = TempDir::new("forge-db").unwrap();
+        // On a memory filesystem: a loaded host's disk writeback can hold a
+        // commit's sync past a transaction's five-second deadline, or the
+        // store's creation past the 30 seconds `serve` waits for it.
+        let store = TempDir::new_in(Path::new("/dev/shm"), "forge-db").unwrap();
         let run = TempDir::new_in(&sockets::short_root(), "forge").unwrap();
         Self {
             server: Some(Self::serve(&store, &run, true)),
