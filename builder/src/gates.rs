@@ -29,9 +29,8 @@
 //!
 //! Each sandbox gate body is typed Rust, run as `td-builder gate-body <name>` with
 //! cwd = repo root (gate_bodies.rs); no gate carries shell. Output is
-//! buffered per gate
-//! (`--output-sync=target`
-//! parity), first red stops new gates while running ones drain, and timing
+//! buffered per gate except in Forge's live log. First red stops new
+//! gates while running ones drain, and timing
 //! events keep the exact per-gate START/END line format the native report
 //! reducer (gate_timing.rs) reads.
 
@@ -984,6 +983,7 @@ fn run_gate(
     g: &Gate,
     root: &Path,
     log_path: &Path,
+    live: &mut Option<std::fs::File>,
     timing: Option<&Path>,
     goal_words: &str,
     mem_mib: u64,
@@ -1000,6 +1000,12 @@ fn run_gate(
         }
     };
     timing_event(timing, &g.name, "START");
+    if crate::host_bin::forge_live_log() {
+        println!("[gate-run] {}: starting", g.name);
+        // A separate open keeps the reader's cursor independent of the
+        // writers. The verdict scan still sees the complete file.
+        *live = std::fs::File::open(log_path).ok();
+    }
     // A native (typed-Rust) gate carries an empty body: run it as `<current_exe>
     // gate-body <name>` instead of `sh -c <script>` (#318 axis 3).
     let native = g.body.trim().is_empty();
@@ -1245,6 +1251,13 @@ fn run_gate(
                     }
                 })
             });
+            // Never block the watchdog on a log reader. On thread creation
+            // failure the final report still drains the unread file.
+            let follower = live.as_mut().and_then(|file| {
+                std::thread::Builder::new()
+                    .spawn_scoped(ws, || follow_gate_log(file, &stop, &mut std::io::stdout()))
+                    .ok()
+            });
             // Dropped exactly as `Child::wait` would, and before a wait that does
             // not: a gate inherits stdin today, so this is a no-op, but piping it
             // later would otherwise deadlock here rather than in `wait`.
@@ -1271,6 +1284,9 @@ fn run_gate(
                 }
             };
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(h) = &follower {
+                h.thread().unpark();
+            }
             // Wake it now rather than letting the scope wait out its interval.
             // An unpark before the park is not lost — it leaves a token the next
             // park consumes — so this cannot deadlock the join.
@@ -1472,16 +1488,48 @@ fn run_gate(
     outcome
 }
 
-/// Dump one finished gate's buffered output atomically (--output-sync=target
+fn follow_gate_log(
+    file: &mut std::fs::File,
+    stop: &std::sync::atomic::AtomicBool,
+    out: &mut impl Write,
+) {
+    use std::io::Read;
+    let mut buf = [0; 8192];
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        match file.read(&mut buf) {
+            Ok(0) => std::thread::park_timeout(Duration::from_millis(100)),
+            Ok(n) => {
+                if out
+                    .write_all(buf.get(..n).unwrap_or_default())
+                    .and_then(|_| out.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Dump one finished gate's remaining output atomically (--output-sync=target
 /// parity), with a one-line PASS/FAIL trailer. Raw bytes, not String: build
 /// logs routinely carry non-UTF-8 (compiler/tar output), and read_to_string
 /// would silently drop the WHOLE log — the one thing a red gate must not lose.
-fn print_gate_output(name: &str, log_path: &Path, outcome: Outcome, non_blocking: bool, secs: f64) {
+fn print_gate_output(
+    name: &str,
+    log_path: &Path,
+    live: Option<std::fs::File>,
+    outcome: Outcome,
+    non_blocking: bool,
+    secs: f64,
+) {
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
     // Keep target-synchronized output without allocating the entire, attacker-
     // or compiler-controlled gate log in the runner after the gate exits.
-    if let Ok(mut body) = std::fs::File::open(log_path) {
+    if let Some(mut body) = live.or_else(|| std::fs::File::open(log_path).ok()) {
         let _ = std::io::copy(&mut body, &mut lock);
     }
     let verdict = match outcome {
@@ -1815,10 +1863,12 @@ fn run_selected(set: &GateSet, selected: &HashSet<usize>, cfg: &RunCfg) -> Resul
                     .map(crate::check_memory::MemoryPermit::bytes)
                     .or_else(crate::check_memory::request_job_budget)
                     .unwrap_or(crate::check_memory::TOKEN_BYTES);
+                let mut live = None;
                 let outcome = run_gate(
                     g,
                     &cfg.root,
                     &log_path,
+                    &mut live,
                     cfg.timing_log.as_deref(),
                     &cfg.goal_words,
                     mem_mib,
@@ -1835,6 +1885,7 @@ fn run_selected(set: &GateSet, selected: &HashSet<usize>, cfg: &RunCfg) -> Resul
                 print_gate_output(
                     &g.name,
                     &log_path,
+                    live,
                     outcome,
                     g.non_blocking,
                     started.elapsed().as_secs_f64(),
@@ -2248,6 +2299,38 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn forge_live_gate_leaves_only_unread_bytes_for_the_report() -> std::io::Result<()> {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let d = tmpdir("live");
+        let path = d.join("gate.log");
+        let mut log = std::fs::File::create(&path)?;
+        let mut reader = std::fs::File::open(&path)?;
+        let (mut sink, mut source) = UnixStream::pair()?;
+        source.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let stop = AtomicBool::new(false);
+        log.write_all(b"\xffbegin")?;
+        let mut first = [0; 6];
+        let result = std::thread::scope(|scope| {
+            let task = scope.spawn(|| follow_gate_log(&mut reader, &stop, &mut sink));
+            let result = source.read_exact(&mut first);
+            stop.store(true, Ordering::Relaxed);
+            task.thread().unpark();
+            result
+        });
+        result?;
+        assert_eq!(&first, b"\xffbegin");
+        let tail = crate::check_loop::GATES_SKIPPED_SENTINEL.as_bytes();
+        log.write_all(tail)?;
+        let mut remaining = Vec::new();
+        std::io::copy(&mut reader, &mut remaining)?;
+        assert_eq!(remaining, tail);
+        assert!(passed_partially(&path));
+        Ok(())
+    }
 
     #[test]
     fn partial_coverage_survives_binary_logs_and_chunk_boundaries() {

@@ -358,6 +358,23 @@ does not recheck the content, so do not edit a worktree under a running
 runs every gate and preflight, forgetting each gate's pass and marking
 each preflight `fail` on this content before it runs.
 
+## Live job output
+
+The forge ready child sets `TD_CHECK_FORGE_LIVE_LOG=1` to forward
+Cargo, native test, provisioning, gate and recipe-check output as it
+arrives. Partial lines can arrive before the command exits and parallel
+jobs can interleave. Recipe checks opt into the evaluator's existing
+live build-plan progress. Commands that buffer their own output still release
+it in batches. The normal CLI keeps grouped output.
+
+Keep the verdict inputs independent of the displayed stream. Count
+passing workspace and evaluator tests on the command's own output.
+Scan recipe sentinels on the original streams, including across read
+boundaries. Follow gate logs with an independent reader and drain its
+unread tail at completion. Keep the complete file for the gate's
+partial-coverage check. The checkout-built runner must support the
+flag for gate output to arrive incrementally.
+
 ## Preflight lanes
 
 The preflights run as cargo groups, one per crate and one for the

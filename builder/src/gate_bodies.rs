@@ -2055,17 +2055,8 @@ enum CheckOutcome {
     HostGap,
 }
 
-/// One finished check: its verdict plus a bounded output tail, held so the
-/// whole block can be printed at once rather than interleaved with its peers'.
-///
-/// Bounded tails from both streams are captured, where stderr was teed and
-/// stdout inherited.
-/// That tee existed so a single check's progress kept streaming; with checks
-/// running concurrently, streaming is what makes the log unreadable — four
-/// builds' lines arrive interleaved with nothing saying which is which. What
-/// replaces the liveness is per-CHECK granularity: a block is printed the moment
-/// its check lands. The one thing that genuinely regresses is the LONGEST check,
-/// which is the critical path and now shows nothing until it finishes.
+/// The verdict plus a bounded tail for grouped reporting. Forge streams
+/// bytes into the gate log as read and needs no replay at completion.
 struct FinishedCheck {
     outcome: CheckOutcome,
     output: Vec<u8>,
@@ -2091,8 +2082,10 @@ fn capture_check_output(
     mut reader: impl std::io::Read,
     sentinels: &[&[u8]],
     limit: usize,
+    mut live: Option<&mut dyn std::io::Write>,
 ) -> CapturedCheckOutput {
-    let mut tail = std::collections::VecDeque::with_capacity(limit);
+    let mut tail =
+        std::collections::VecDeque::with_capacity(if live.is_some() { 0 } else { limit });
     let mut chunk = [0u8; 8192];
     let mut scan_tail = Vec::new();
     let mut truncated = false;
@@ -2106,6 +2099,7 @@ fn capture_check_output(
         .unwrap_or(0);
     loop {
         let count = match reader.read(&mut chunk) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Ok(0) | Err(_) => break,
             Ok(count) => count,
         };
@@ -2123,6 +2117,10 @@ fn capture_check_output(
             let keep = carry.min(scan.len());
             scan_tail.clear();
             scan_tail.extend_from_slice(scan.get(scan.len().saturating_sub(keep)..).unwrap_or(&[]));
+        }
+        if let Some(log) = &mut live {
+            let _ = log.write_all(bytes).and_then(|_| log.flush());
+            continue;
         }
         let overflow = tail.len().saturating_add(bytes.len()).saturating_sub(limit);
         if overflow > 0 {
@@ -2153,7 +2151,9 @@ fn report_finished_check(
 ) {
     use std::io::Write;
     let took = format!("{:.1}s", took.as_secs_f64());
-    println!("================ recipe-check {spec}#{index} ================");
+    if !crate::host_bin::forge_live_log() {
+        println!("================ recipe-check {spec}#{index} ================");
+    }
     // stdout first, so the banner cannot land after the body it introduces when
     // the two streams are captured into one file.
     let _ = std::io::stdout().flush();
@@ -2386,6 +2386,9 @@ fn run_recipe_checks_concurrently(
         let Some((spec, index)) = work.get(slot) else {
             return;
         };
+        if crate::host_bin::forge_live_log() {
+            println!("================ recipe-check {spec}#{index} ================");
+        }
         let started = std::time::Instant::now();
         let done = run_recipe_check(eval, spec, *index, eval_s, stage0_base, budget);
         let took = started.elapsed();
@@ -2538,15 +2541,8 @@ fn run_recipe_check(
         .stderr(Stdio::piped());
     let mut child = crate::spawn::past_a_busy_program(|| command.spawn())
         .map_err(|e| format!("FAIL: cannot spawn td-recipe-eval check-run {spec}: {e}"))?;
-    // CAPTURED as bounded tails, not forwarded: checks run concurrently, so
-    // writing straight to the shared streams would interleave builds' output
-    // line by line and leave no block attributable to its check.
-    //
-    // BOTH streams. A check prints its `STEP`/`PASS` progress on stdout, which was
-    // inherited here — so it went straight to the gate's stdout, past the print
-    // lock, and landed inside some other check's block. Drained on a THREAD rather
-    // than after the stderr loop, because a child that fills the pipe nobody is
-    // reading blocks forever: reading them in sequence is a deadlock, not a delay.
+    // Drain both streams concurrently even when printing live. The evaluator
+    // can fill either pipe while the other is idle.
     //
     // `Builder::spawn` (fallible) rather than `thread::spawn` (which PANICS when
     // the OS cannot create the thread), the reason check_runner.rs states for the
@@ -2557,6 +2553,7 @@ fn run_recipe_check(
     // stdout is scanned for the MEMO and DEFERRED sentinels as stderr is for
     // the host-gap one: a check that answered from its verdict memo, or that
     // a branch run left to main, says so there.
+    let live = crate::host_bin::forge_live_log();
     let stdout_reader = child.stdout.take().and_then(|out| {
         std::thread::Builder::new()
             .name("recipe-check-stdout".to_string())
@@ -2568,6 +2565,7 @@ fn run_recipe_check(
                         td_engine::exit::CHECK_DEFERRED_SENTINEL.as_bytes(),
                     ],
                     RECIPE_CHECK_OUTPUT_BYTES,
+                    live.then_some(&mut std::io::stderr()),
                 )
             })
             .ok()
@@ -2583,6 +2581,7 @@ fn run_recipe_check(
                 BufReader::new(err),
                 &[td_engine::exit::UNPROVISIONED_SENTINEL.as_bytes()],
                 RECIPE_CHECK_OUTPUT_BYTES,
+                live.then_some(&mut std::io::stderr()),
             )
         },
     );
@@ -4266,11 +4265,25 @@ mod tests {
             input.as_slice(),
             &[td_engine::exit::UNPROVISIONED_SENTINEL.as_bytes()],
             128,
+            None,
         );
         assert!(captured.truncated);
         assert!(captured.saw(0));
         assert_eq!(captured.bytes.len(), 128);
         assert!(captured.bytes.ends_with(&vec![b'y'; 64]));
+        let mut live = Vec::new();
+        let streamed = capture_check_output(
+            input.as_slice(),
+            &[td_engine::exit::UNPROVISIONED_SENTINEL.as_bytes()],
+            128,
+            Some(&mut live),
+        );
+        assert_eq!(live, input);
+        assert!(streamed.saw(0));
+        assert!(
+            !streamed.truncated && streamed.bytes.is_empty(),
+            "no replay"
+        );
 
         // Several needles, each told apart, a short one split as well as a
         // long one; one absent stays unseen.
@@ -4279,14 +4292,16 @@ mod tests {
         let mut input = vec![b'x'; 8190];
         input.extend_from_slice(deferred);
         input.extend_from_slice(&vec![b'y'; 64]);
-        let captured = capture_check_output(input.as_slice(), &[memo, deferred, b"ab"], 128);
+        let captured = capture_check_output(input.as_slice(), &[memo, deferred, b"ab"], 128, None);
         assert_eq!(captured.saw, vec![false, true, false]);
         assert!(!captured.saw(7), "an index past the needles is unseen");
         let mut input = vec![b'x'; 8191];
         input.extend_from_slice(b"ab");
-        let captured = capture_check_output(input.as_slice(), &[memo, b"ab"], 16);
+        let captured = capture_check_output(input.as_slice(), &[memo, b"ab"], 16, None);
         assert_eq!(captured.saw, vec![false, true]);
-        assert!(capture_check_output(&b"zz"[..], &[], 8).saw.is_empty());
+        assert!(capture_check_output(&b"zz"[..], &[], 8, None)
+            .saw
+            .is_empty());
     }
 
     // The pool's contract, which the verdict rests on: every work item yields

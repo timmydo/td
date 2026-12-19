@@ -2819,6 +2819,9 @@ fn read_run_frames_into(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> Result<u8, ResponseError> {
+    // A live frame may end partway through a line. The client's stdout
+    // otherwise buffers it until a later frame or process exit.
+    let live = crate::host_bin::forge_live_log();
     loop {
         let (kind, bytes) = read_frame(stream).map_err(|e| match e {
             FrameError::Closed => ResponseError::Closed,
@@ -2833,6 +2836,7 @@ fn read_run_frames_into(
         match kind {
             FRAME_STDOUT => out
                 .write_all(&bytes)
+                .and_then(|_| if live { out.flush() } else { Ok(()) })
                 .map_err(|e| ResponseError::Local(format!("write hosted stdout: {e}")))?,
             FRAME_STDERR => err
                 .write_all(&bytes)

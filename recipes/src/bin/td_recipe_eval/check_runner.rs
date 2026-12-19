@@ -142,6 +142,11 @@ pub fn cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String>
     );
     let runner =
         RecipeCheckRunner::new(admission, root, &scratch_name)?.with_allowed_builds(allowed);
+    let runner = if forge_stream_requested() {
+        runner.with_streamed_progress()
+    } else {
+        runner
+    };
     let started = std::time::Instant::now();
     // The verdict memo is consulted BEFORE the ladder lock: a memoized pass
     // needs nothing the lock guards, and not queueing behind another
@@ -2799,8 +2804,8 @@ pub(crate) struct RecipeCheckRunner<'a> {
     /// When set, `build_plan` TEES the builder's per-rung stderr to this process's
     /// stderr live instead of swallowing it until the build ends — so an operator
     /// watching a cold multi-minute ladder climb (host-side `run`/`build-run`/
-    /// `native-boot-kernel`) sees each rung land. Off for gate `check-run`, whose output the
-    /// gate captures wholesale.
+    /// `native-boot-kernel`) sees each rung land. The forge also opts in for
+    /// `check-run` to show progress inside long recipe checks.
     stream_progress: bool,
     /// Store paths this pin table's seed db vouches: `None` until first asked, then
     /// kept current as this run registers — see `db_vouches`.
@@ -4077,8 +4082,7 @@ impl<'a> RecipeCheckRunner<'a> {
             .env("TD_PERSIST_DB", path_str(&cache_db)?);
         // Host-side human commands stream the build's stdout AND stderr live so a cold
         // ladder climb is not a silent multi-minute wait; `TD_RECIPE_QUIET` reverts to the
-        // buffered path (output captured and shown on completion, not tee'd live), and gate
-        // `check-run` never streams so its captured log stays byte-identical. All paths
+        // buffered path. Ordinary gate runs keep grouped output. All paths
         // return the same (status, stdout, stderr) triple, so the file/tail/scan below is shared.
         let stream = self.stream_progress && !quiet_requested();
         // An output is a root once its STEP line says it is committed, so a build stopped
@@ -4124,7 +4128,11 @@ impl<'a> RecipeCheckRunner<'a> {
         if !status.success() {
             let base = format!(
                 "{}\nladder: build-plan --auto {target} failed",
-                tail_bytes(&stderr_bytes, 40)
+                if stream && forge_stream_requested() {
+                    String::new()
+                } else {
+                    tail_bytes(&stderr_bytes, 40)
+                }
             );
             // Scan the FULL stderr bytes, not just the 40-line tail, for the retained-seed
             // markers — a long build log could scroll the auth red out of the tail. Byte-level
@@ -6547,6 +6555,10 @@ fn with_seed_reset_hint(err: String, lw: &Path) -> String {
 /// error tail) — neither is tee'd live as the ladder climbs.
 fn quiet_requested() -> bool {
     env::var_os("TD_RECIPE_QUIET").is_some_and(|v| !v.is_empty())
+}
+
+fn forge_stream_requested() -> bool {
+    env::var_os("TD_CHECK_FORGE_LIVE_LOG").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
 /// Run `cmd`, teeing its stdout AND stderr live to this process's stdout/stderr while

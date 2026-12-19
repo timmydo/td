@@ -872,7 +872,8 @@ fn bootstrap_stage0(
     if resume_cold {
         shared::ColdBuild::invalidate(root)?;
     }
-    let build = Command::new(&cargo)
+    let mut build = Command::new(&cargo);
+    build
         .env_clear()
         .env("PATH", &bootpath)
         .env("RUSTC", &rustc)
@@ -904,8 +905,8 @@ fn bootstrap_stage0(
         .arg("--target-dir")
         .arg(work.join("target"))
         .current_dir(root)
-        .stdin(Stdio::null())
-        .output()
+        .stdin(Stdio::null());
+    let build = provisioning_output(&mut build, false)
         .map_err(|e| format!("spawn {}: {e}", cargo.display()))?;
     forward_to_stderr(&build);
     if !build.status.success() {
@@ -1331,6 +1332,22 @@ pub(crate) fn test_recipe_eval(root: &Path, base: &Path) -> Result<(), String> {
     evaluator_cargo(root, base, &ProvisionEnv::from_env(root), false).map(|_| ())
 }
 
+// Placement commands reserve stdout for the placed path. The test command
+// also needs a private copy of libtest's stdout to check the passing count.
+fn provisioning_output(cmd: &mut Command, tests: bool) -> std::io::Result<std::process::Output> {
+    if crate::host_bin::forge_live_log() {
+        let admission = td_engine::allocation::Alloc::UNLIMITED;
+        crate::host_bin::live_cargo(
+            &admission,
+            cmd.stderr(Stdio::inherit()),
+            &mut std::io::stderr(),
+            tests,
+        )
+    } else {
+        cmd.output()
+    }
+}
+
 fn evaluator_cargo(
     root: &Path,
     base: &Path,
@@ -1356,17 +1373,20 @@ fn evaluator_cargo(
         .map_err(|error| format!("create evaluator home {}: {error}", home.display()))?;
     let mut cargo = Command::new(cargo);
     let log_path = base.join("build.log");
+    let live = crate::host_bin::forge_live_log();
     if release {
-        cargo.env_clear().env("HOME", &home);
-        let log = std::fs::File::create(&log_path)
-            .map_err(|error| format!("create evaluator log {}: {error}", log_path.display()))?;
-        let stderr = log
-            .try_clone()
-            .map_err(|error| format!("clone evaluator log {}: {error}", log_path.display()))?;
         cargo
-            .args(["build", "--release"])
-            .stdout(log)
-            .stderr(stderr);
+            .env_clear()
+            .env("HOME", &home)
+            .args(["build", "--release"]);
+        if !live {
+            let log = std::fs::File::create(&log_path)
+                .map_err(|error| format!("create evaluator log {}: {error}", log_path.display()))?;
+            let stderr = log
+                .try_clone()
+                .map_err(|error| format!("clone evaluator log {}: {error}", log_path.display()))?;
+            cargo.stdout(log).stderr(stderr);
+        }
     } else {
         cargo.arg("test").stderr(Stdio::inherit());
     }
@@ -1377,7 +1397,7 @@ fn evaluator_cargo(
     };
     let separator = if suffix.is_empty() { "" } else { ":" };
     crate::sandbox::die_with_parent(&mut cargo);
-    let output = cargo
+    cargo
         .args([
             "--offline",
             "--frozen",
@@ -1400,23 +1420,27 @@ fn evaluator_cargo(
             "CARGO_BUILD_JOBS",
             crate::check_memory::build_jobs().to_string(),
         )
-        .stdin(Stdio::null())
-        .output()
+        .stdin(Stdio::null());
+    let output = provisioning_output(&mut cargo, !release)
         .map_err(|error| format!("spawn evaluator Cargo: {error}"))?;
     let status = output.status;
     if !release {
         use std::io::Write;
-        std::io::stdout()
-            .write_all(&output.stdout)
-            .map_err(|_| "cannot write evaluator test output")?;
+        if !live {
+            std::io::stdout()
+                .write_all(&output.stdout)
+                .map_err(|_| "cannot write evaluator test output")?;
+        }
         if status.success() && !crate::cargo_test_reported_nonzero_tests(&output.stdout) {
             return Err("evaluator Cargo test reported no passing tests".into());
         }
     }
     if !status.success() {
         let action = if release {
-            eprintln!("evaluator build log: {}", log_path.display());
-            report_evaluator_log_tail(&log_path);
+            if !live {
+                eprintln!("evaluator build log: {}", log_path.display());
+                report_evaluator_log_tail(&log_path);
+            }
             "build"
         } else {
             "test"

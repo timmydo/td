@@ -259,8 +259,9 @@ the native command for each consumer under the rule in `CHECKS.md`.
 The host preflight builds the repository's compositor offline in a fresh
 owned directory under `target/` when the first native command needs to
 run. Concurrent consumers wait for that build and share its result,
-including a failure. Each consumer has its own log, fixture target and
-verdict. The tool directory is removed after the lanes finish. A run
+including a failure. Each consumer has its own fixture target and
+verdict. Each also has its own log unless the forge has requested
+live output. The tool directory is removed after the lanes finish. A run
 that reuses every native verdict does no tool build. A standalone
 `td-builder gate-crates native-compositor --manifest-path CRATE/Cargo.toml`
 invocation always builds a fresh tool.
@@ -300,9 +301,13 @@ The wrapper requires successful Cargo exit and a final, exact, nonzero
 passing libtest summary from this invocation. Embedded diagnostic markers
 do not count; a later zero or malformed summary retires earlier evidence.
 This parses the test harness's output, not adversarial executable output.
-Its streamed stdout is bounded to four MiB and 64 KiB per line. Standalone
-runs inherit stderr. The host preflight captures stderr in the consumer's
-log. Direct and host-preflight invocations have no total elapsed-time
+The parser rejects stdout beyond four MiB or 64 KiB per line. Standalone
+runs inherit stderr. By default the host preflight captures stderr in
+the consumer's log. With live forge output the command inherits stderr
+and the wrapper forwards stdout before waiting for a complete line.
+This includes the read that triggers rejection if a limit is exceeded.
+The same parser checks each command separately in both modes.
+Direct and host-preflight invocations have no total elapsed-time
 limit. Hosted runs retain check-host memory/client-loss cancellation and
 descendant containment; the direct command is not automatically hosted.
 On normal completion or error the wrapper reaps its Cargo child and removes

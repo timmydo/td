@@ -11,6 +11,48 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub(crate) fn forge_live_log() -> bool {
+    std::env::var_os("TD_CHECK_FORGE_LIVE_LOG").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+/// Forward preflight bytes as they arrive. Only libtest verdicts that need
+/// the completed stdout retain a copy. The caller configures stderr.
+pub(crate) fn live_cargo(
+    admission: &td_engine::allocation::Alloc,
+    command: &mut Command,
+    log: &mut impl std::io::Write,
+    retain: bool,
+) -> std::io::Result<std::process::Output> {
+    use std::io::{ErrorKind, Read};
+    let mut child = command.stdout(Stdio::piped()).spawn()?;
+    let mut stdout = Vec::new();
+    let streamed = (|| {
+        let mut pipe = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
+        let mut buf = [0; 8192];
+        loop {
+            let n = match pipe.read(&mut buf) {
+                Ok(0) => return Ok::<_, std::io::Error>(()),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            let bytes = buf.get(..n).ok_or(ErrorKind::InvalidData)?;
+            log.write_all(bytes)?;
+            log.flush()?;
+            if retain {
+                td_engine::allocation::extend_from_slice_in(admission, &mut stdout, bytes)
+                    .map_err(|_| ErrorKind::OutOfMemory)?;
+            }
+        }
+    })();
+    let status = child.wait()?;
+    streamed?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
 // The test profile inherits dev. Keep line numbers for backtraces
 // without a full debug and incremental cache per standalone crate.
 pub(crate) fn preflight_profiles(command: &mut Command) {

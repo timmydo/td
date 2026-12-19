@@ -292,19 +292,22 @@ pub(crate) fn run_cases(cmd: Command) -> Result<()> {
     run_cases_with(cmd, None)
 }
 
-// Keep each lane's diagnostics together, but parse only libtest stdout.
+// Retain preflight settings when streaming. Only the grouped mode needs
+// a log file, and both modes parse only libtest stdout.
 #[derive(Clone, Copy)]
 struct Capture<'a> {
     jobs: &'a str,
-    log: &'a File,
+    log: Option<&'a File>,
 }
 
 impl Capture<'_> {
     fn configure(&self, cmd: &mut Command, cases: bool) -> Result<()> {
         crate::host_bin::preflight_environment(cmd, self.jobs);
+        let Some(log) = self.log else {
+            return Ok(());
+        };
         let output = || {
-            self.log
-                .try_clone()
+            log.try_clone()
                 .map_err(|_| "cannot duplicate native test log")
         };
         cmd.stderr(output()?);
@@ -312,6 +315,24 @@ impl Capture<'_> {
             cmd.stdout(output()?);
         }
         Ok(())
+    }
+}
+
+// Mirror each read before the bounded libtest parser waits for a newline.
+struct TestOutput<R, W> {
+    pipe: R,
+    live: Option<W>,
+}
+
+impl<R: Read, W: Write> Read for TestOutput<R, W> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.pipe.read(buf)?;
+        if let Some(out) = &mut self.live {
+            let chunk = buf.get(..n).ok_or(std::io::ErrorKind::InvalidData)?;
+            out.write_all(chunk)?;
+            out.flush()?;
+        }
+        Ok(n)
     }
 }
 
@@ -326,7 +347,11 @@ fn run_cases_with(mut cmd: Command, capture: Option<Capture<'_>>) -> Result<()> 
         .stdout
         .take()
         .ok_or("native cargo stdout unavailable")?;
-    let mut reader = BufReader::new(pipe);
+    let live = capture.is_some_and(|c| c.log.is_none());
+    let mut reader = BufReader::new(TestOutput {
+        pipe,
+        live: live.then(std::io::stdout),
+    });
     let mut line = Vec::new();
     let mut remaining = OUTPUT_LIMIT;
     let mut passed = None;
@@ -346,8 +371,9 @@ fn run_cases_with(mut cmd: Command, capture: Option<Capture<'_>>) -> Result<()> 
         remaining = remaining
             .checked_sub(count)
             .ok_or("native cargo output limit")?;
-        match capture {
-            Some(mut capture) => capture.log.write_all(&line),
+        match capture.and_then(|c| c.log) {
+            Some(mut log) => log.write_all(&line),
+            None if live => Ok(()),
             None => std::io::stdout().write_all(&line),
         }
         .map_err(|e| format!("native cargo log: {e}"))?;
@@ -516,6 +542,9 @@ impl Compositor {
         else {
             return run(None, &mut NativeTimes::default());
         };
+        if crate::host_bin::forge_live_log() {
+            return run(Some(Capture { jobs, log: None }), times);
+        }
         use std::os::unix::fs::OpenOptionsExt;
         let scratch = Scratch::directory(&root, |_, _| Ok(()))?;
         let mut options = File::options();
@@ -526,7 +555,13 @@ impl Compositor {
             .mode(0o600)
             .open(scratch.0.join("log"))
             .map_err(|_| "cannot create native test log")?;
-        let result = run(Some(Capture { jobs, log: &log }), times);
+        let result = run(
+            Some(Capture {
+                jobs,
+                log: Some(&log),
+            }),
+            times,
+        );
         // Report the original failure even if we also lost its log.
         let read = read_log(admission, &log, output);
         if read.is_err() {
@@ -676,16 +711,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn forge_live_native_forwards_partial_line_before_eof() -> std::io::Result<()> {
+        let mut seen = Vec::new();
+        let mut output = TestOutput {
+            pipe: b"test example ... ".as_slice(),
+            live: Some(std::io::BufWriter::new(&mut seen)),
+        };
+        let mut buf = [0; 128];
+        let n = output.read(&mut buf)?;
+        assert_eq!(n, 17);
+        assert_eq!(
+            output.live.as_ref().unwrap().get_ref().as_slice(),
+            b"test example ... "
+        );
+        Ok(())
+    }
+
+    #[test]
     fn native_capture_keeps_the_preflight_job_budget_and_profiles() {
         let log = File::create("/dev/null").unwrap();
-        for cases in [false, true] {
+        for (log, cases) in [
+            (Some(&log), false),
+            (Some(&log), true),
+            (None, false),
+            (None, true),
+        ] {
             let mut cmd = Command::new("cargo");
-            Capture {
-                jobs: "3",
-                log: &log,
-            }
-            .configure(&mut cmd, cases)
-            .unwrap();
+            Capture { jobs: "3", log }
+                .configure(&mut cmd, cases)
+                .unwrap();
             let value = |key: &str| {
                 cmd.get_envs()
                     .find(|(k, _)| *k == key)

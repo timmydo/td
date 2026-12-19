@@ -4068,7 +4068,7 @@ fn cargo_group_key(cmd: &str) -> Option<String> {
 /// noise, while every group runs to its end so one red crate does not hide
 /// another. The exit code is the first non-zero one in table order.
 ///
-/// Output is captured per command and printed whole as each finishes, on
+/// Except in Forge's live log, output is printed whole as each finishes, on
 /// stdout under a lock, so four builds cannot interleave line by line and a
 /// redirect keeps each block whole; a start line names each command as it
 /// begins so a long build is not a silent one. Each cargo gets a share of the
@@ -4603,9 +4603,11 @@ fn run_cargo_groups_on(
                                 "================ {cmd} ({}s) ================",
                                 elapsed.as_secs()
                             );
-                            let _ = out.write_all(&output);
-                            if !output.ends_with(b"\n") {
-                                let _ = writeln!(out);
+                            if !crate::host_bin::forge_live_log() {
+                                let _ = out.write_all(&output);
+                                if !output.ends_with(b"\n") {
+                                    let _ = writeln!(out);
+                                }
                             }
                             if got != status {
                                 let _ = writeln!(
@@ -4720,11 +4722,13 @@ fn run_cargo_groups_on(
     0
 }
 
+const WORKSPACE_TESTS: &str = "cargo test --frozen --workspace";
+
 /// Require positive evidence from the workspace suite before journaling it.
 /// A standalone crate can legitimately contain no tests.
 fn cargo_status(command: &str, status: i32, output: &[u8]) -> i32 {
     if status == 0
-        && command == "cargo test --frozen --workspace"
+        && command == WORKSPACE_TESTS
         && !crate::cargo_test_reported_nonzero_tests(output)
     {
         return 1;
@@ -5488,7 +5492,13 @@ fn run_cargo_captured(
     let Some(manifest) =
         canonical.strip_prefix("td-builder gate-crates native-compositor --manifest-path ")
     else {
-        return run_shell_captured(root, cmd, jobs);
+        return run_shell_captured(
+            admission,
+            root,
+            cmd,
+            jobs,
+            crate::host_bin::forge_live_log(),
+        );
     };
     let mut output = Vec::new();
     match native_compositor(
@@ -5506,7 +5516,8 @@ fn run_cargo_captured(
         Err(error) => {
             let reason = crate::install_mta::error_text(&error);
             let partial = !output.is_empty() && !output.ends_with(b"\n");
-            if error.is_empty()
+            if crate::host_bin::forge_live_log()
+                || error.is_empty()
                 || (partial && allocation::push_in(admission, &mut output, b'\n').is_err())
                 || allocation::extend_from_slice_in(admission, &mut output, reason.as_bytes())
                     .is_err()
@@ -5525,15 +5536,35 @@ fn run_cargo_captured(
 /// every diagnostic after every test. Piped, cargo sees no terminal and
 /// drops its colour, so it is asked for when the reader has one, unless the
 /// caller already decided.
-fn run_shell_captured(root: &Path, script: &str, jobs: &str) -> (i32, Vec<u8>) {
+fn run_shell_captured(
+    admission: &allocation::Alloc,
+    root: &Path,
+    script: &str,
+    jobs: &str,
+    live: bool,
+) -> (i32, Vec<u8>) {
     let mut cmd = Command::new("sh");
     crate::host_bin::preflight_environment(&mut cmd, jobs);
     cmd.arg("-c")
         .arg(format!("exec 2>&1\n{script}"))
         .current_dir(root)
         .stdin(std::process::Stdio::null());
-    match cmd.output() {
+    let result = if live {
+        crate::host_bin::live_cargo(
+            admission,
+            &mut cmd,
+            &mut std::io::stdout(),
+            script == WORKSPACE_TESTS,
+        )
+    } else {
+        cmd.output()
+    };
+    match result {
         Ok(out) => (out.status.code().unwrap_or(1), out.stdout),
+        Err(e) if live => {
+            eprintln!("could not run `{script}`: {e}");
+            (1, Vec::new())
+        }
         Err(e) => (1, format!("could not run `{script}`: {e}\n").into_bytes()),
     }
 }
@@ -7811,10 +7842,7 @@ fn native_command(cmd: &str) -> bool {
 /// written to catch after `td-install` landed guarded but uncompiled.
 fn cargo_test_cmds_all(admission: &allocation::Alloc, root: &Path) -> Result<Vec<String>, String> {
     let crates = discover_gate_crates(root)?;
-    let mut out = vec![
-        gate_command(admission, false)?,
-        "cargo test --frozen --workspace".to_string(),
-    ];
+    let mut out = vec![gate_command(admission, false)?, WORKSPACE_TESTS.to_string()];
     for k in &crates {
         let mut cmd = crate_test_command(k)?;
         if let Some(args) = &k.test_args {
@@ -11683,6 +11711,77 @@ mod tests {
     }
 
     #[test]
+    fn forge_live_cargo_forwards_before_exit_and_checks_passes() -> std::io::Result<()> {
+        let root = crate::test_temp::TempDir::new("forge-live-cargo")?;
+        let path = root.join("out");
+        let mut log = std::fs::File::create(&path)?;
+        let mut command = Command::new("sh");
+        // The child needs the partial line in the caller's log to proceed.
+        command.current_dir(&root).args([
+            "-c",
+            "exec 2>&1; printf before >&2; for i in 1 2 3 4 5 6 7 8 9 10; do \
+             if test -s out; then printf '\\ntest result: ok. 1 passed; 0 failed\\n'; exit 0; fi; \
+             sleep 0.2; done; exit 3",
+        ]);
+        let admission = allocation::Alloc::UNLIMITED;
+        let output = crate::host_bin::live_cargo(&admission, &mut command, &mut log, true)?;
+        assert!(output.status.success());
+        assert_eq!(
+            std::fs::read(&path)?,
+            b"before\ntest result: ok. 1 passed; 0 failed\n"
+        );
+        assert_eq!(cargo_status(WORKSPACE_TESTS, 0, &output.stdout), 0);
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo 'test result: ok. 0 passed; 0 failed'"]);
+        let output = crate::host_bin::live_cargo(&admission, &mut command, &mut log, true)?;
+        assert!(output.status.success());
+        assert_eq!(cargo_status(WORKSPACE_TESTS, 0, &output.stdout), 1);
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo tail; exit 7"]);
+        let output =
+            crate::host_bin::live_cargo(&allocation::Alloc::new(0), &mut command, &mut log, false)?;
+        assert_eq!(output.status.code(), Some(7));
+        assert!(output.stdout.is_empty());
+        assert!(std::fs::read(path)?.ends_with(b"tail\n"));
+        let failure =
+            crate::host_bin::live_cargo(&allocation::Alloc::new(0), &mut command, &mut log, true);
+        assert!(failure.is_err_and(|e| e.kind() == std::io::ErrorKind::OutOfMemory));
+        let mut full = std::fs::OpenOptions::new().write(true).open("/dev/full")?;
+        assert!(crate::host_bin::live_cargo(&admission, &mut command, &mut full, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn forge_live_cargo_groups_stream_once_only_when_enabled() -> std::io::Result<()> {
+        const CHILD: &str = "TD_TEST_FORGE_LOG_GROUP";
+        if std::env::var_os(CHILD).is_some() {
+            let root = crate::test_temp::TempDir::new("forge-live-group")?;
+            let cmd = "echo first; echo second >&2; exit 7";
+            assert_eq!(run_cargo_groups_with(&root, &[cmd.into()], false, None), 7);
+            return Ok(());
+        }
+        for mode in ["0", "1"] {
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "affected::tests::forge_live_cargo_groups_stream_once_only_when_enabled",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("TD_CHECK_FORGE_LIVE_LOG", mode)
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            let log = String::from_utf8_lossy(&output.stdout);
+            let body = "\nfirst\nsecond\n";
+            assert_eq!(log.matches(body).count(), 1, "{log}");
+            let before = log.split(body).next().unwrap_or_default();
+            assert_eq!(before.contains("s) ====="), mode == "0", "{log}");
+            assert!(log.contains("FAIL (exit 7)"), "{log}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cargo_status_rejects_vacuous_tests_and_propagates_failures() {
         let workspace = "cargo test --frozen --workspace";
         let pass = b"test result: ok. 1 passed; 0 failed";
@@ -15059,7 +15158,13 @@ mod tests {
                     Some(std::ffi::OsStr::new(default))
                 );
             }
-            let (code, out) = run_shell_captured(&root, &format!("printf %s \"${key}\""), "1");
+            let (code, out) = run_shell_captured(
+                &allocation::Alloc::UNLIMITED,
+                &root,
+                &format!("printf %s \"${key}\""),
+                "1",
+                false,
+            );
             assert_eq!(code, 0);
             assert_eq!(
                 out,
@@ -15193,7 +15298,13 @@ mod tests {
             0
         );
         assert_eq!(run_cargo_groups_with(&root, &[], true, None), 0);
-        let (got, out) = run_shell_captured(&root, "echo one; echo two >&2; echo three", "1");
+        let (got, out) = run_shell_captured(
+            &allocation::Alloc::UNLIMITED,
+            &root,
+            "echo one; echo two >&2; echo three",
+            "1",
+            false,
+        );
         assert_eq!(got, 0);
         assert_eq!(String::from_utf8_lossy(&out), "one\ntwo\nthree\n");
         assert_eq!(cargo_group_plan(20, 16, None), (4, 4));
