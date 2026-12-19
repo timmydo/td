@@ -259,6 +259,9 @@ pub(crate) fn account(options: &ServerImageOptions) -> Result<ProvisionedAccount
         .as_deref()
         .map(read_key_file)
         .transpose()?;
+    if let Some(dir) = options.forge() {
+        retired_public(dir)?;
+    }
     let operators = options
         .forge()
         .map(|dir| {
@@ -293,13 +296,21 @@ pub(crate) fn account(options: &ServerImageOptions) -> Result<ProvisionedAccount
                 Err(_) => Err("cannot inspect optional forge setting".into()),
             }
         };
-        account.forge_web(
-            optional("public")?,
-            optional("review")?,
-            optional("listen")?.as_deref(),
-        )?;
+        account.forge_web(optional("review")?, optional("listen")?.as_deref())?;
     }
     Ok(account)
+}
+
+/// A setting of the retired public origin is refused, not ignored.
+fn retired_public(dir: &Path) -> Result<(), String> {
+    let path = super::fixture_path(&Alloc::UNLIMITED, dir, "public")?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            Err("the forge has no public origin: remove the enrollment's public setting".into())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("cannot inspect optional forge setting".into()),
+    }
 }
 
 struct DefaultKeys {
@@ -1191,5 +1202,14 @@ mod tests {
             found.skipped[1]
         );
         assert_eq!(found.keys, format!("{ed25519}\n\n"));
+    }
+
+    #[test]
+    fn a_leftover_public_origin_setting_is_refused() {
+        let dir = crate::test_temp::TempDir::new("server-image-public").unwrap();
+        assert!(retired_public(dir.path()).is_ok());
+        fs::write(dir.path().join("public"), b"public.tdlinux.org").unwrap();
+        let error = retired_public(dir.path()).unwrap_err();
+        assert!(error.contains("no public origin"), "{error}");
     }
 }

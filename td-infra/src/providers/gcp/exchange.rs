@@ -481,11 +481,10 @@ pub(crate) fn run(
                     return Err("address changed");
                 }
                 session.zone(buf, p)?;
-                // Check both names before opening the firewall, then read again before each insert.
-                for step in [Step::Public, Step::Review] {
-                    let mut storage = Storage::EMPTY;
-                    session.inspect(buf, step, &step.resource(p, Some(address), &mut storage)?)?;
-                }
+                // Check the name before opening the firewall, then read again before the insert.
+                let mut storage = Storage::EMPTY;
+                let review = Step::Review.resource(p, Some(address), &mut storage)?;
+                session.inspect(buf, Step::Review, &review)?;
                 for &step in PUBLISH {
                     session.ensure(buf, p, step, Intent::Reconcile)?;
                 }

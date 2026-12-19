@@ -15,8 +15,6 @@ pub(super) struct Table {
     bases: [Id; MAX_INCREMENTS + CUTS],
     used: usize,
     cuts: [Cut; CUTS],
-    segment_count: u32,
-    preceding: usize,
 }
 
 fn binding(digest: &[u8; 32], tip: Id, records: &[u8]) -> [u8; 32] {
@@ -122,20 +120,10 @@ impl Objects {
             .get(head.parts.len())
             .ok_or_else(invalid)?;
         let segment_count = entries(segment.get_ref())?;
-        let preceding = snapshot
-            .bodies
-            .0
-            .iter()
-            .rev()
-            .take(roots - 1)
-            .map(|file| file.limit() as usize)
-            .sum();
         let mut table = Table {
             bases: [tip; MAX_INCREMENTS + CUTS],
             used: head.bases.len() + CUTS,
             cuts: [Cut::default(); CUTS],
-            segment_count,
-            preceding,
         };
         let (current, history) = table
             .bases
@@ -177,34 +165,5 @@ impl Table {
 
     pub(super) fn cut(&self, i: usize) -> Option<Cut> {
         self.cuts.get(i).copied()
-    }
-
-    pub(super) fn publish(
-        &self,
-        admission: &impl Reservations,
-        size: usize,
-        parts: &mut Vec<(Id, usize, u32)>,
-    ) -> Result<(), Failure> {
-        let mut count = self.segment_count;
-        for (&id, cut) in self.bases().iter().rev().zip(self.cuts.iter().rev()) {
-            let start = self
-                .preceding
-                .checked_add(cut.offset as usize)
-                .ok_or_else(invalid)?;
-            if parts.len() == MAX_INCREMENTS
-                || size.checked_sub(start).ok_or_else(invalid)?
-                    > crate::snapshot::public::MAX_SUFFIX
-            {
-                break;
-            }
-            td_alloc::push_in(
-                admission,
-                parts,
-                (id, start, count.checked_sub(cut.count).ok_or_else(invalid)?),
-            )
-            .map_err(pack::Error::from)?;
-            count = cut.count;
-        }
-        Ok(())
     }
 }

@@ -7033,7 +7033,6 @@ const FORGE_EDGES: &[(&str, &[&str])] = &[
             "td-encoding",
             "td-fs",
             "td-git",
-            "td-https", // The conservative scan sees /var/home/td-https/account.
             "td-inflate",
             "td-primitives",
         ],

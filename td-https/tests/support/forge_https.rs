@@ -144,8 +144,6 @@ impl Host {
         cmd.arg("--accept-terms");
         if self.origin == REVIEW {
             cmd.args(["--session-cookie", "__Host-td-review"]);
-        } else {
-            cmd.arg("--git-protocol");
         }
         cmd
     }
@@ -302,13 +300,11 @@ fn qualify_forge_https() {
         return;
     }
     for format in ["sha1", "sha256"] {
-        exercise(format, None);
+        exercise(format);
     }
 }
-#[path = "forge_speed.rs"]
-mod speed;
 
-fn exercise(format: &str, source: Option<&str>) {
+fn exercise(format: &str) {
     let input = |name: &str| {
         let path =
             PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("missing {name}")));
@@ -334,8 +330,6 @@ fn exercise(format: &str, source: Option<&str>) {
                 "user.name=Tester",
                 "-c",
                 "user.email=test@example.invalid",
-                "-c",
-                "protocol.version=2",
             ])
             .args(args))
     };
@@ -348,7 +342,7 @@ fn exercise(format: &str, source: Option<&str>) {
         cmd
     };
     let f = |args: &[&str]| run(&mut forge(args));
-    for name in ["run", "public", "private"] {
+    for name in ["run", "private"] {
         td_fs::private_dir(&dir.join(name)).unwrap();
     }
     let gid = fs::metadata("/proc/self").unwrap().gid();
@@ -371,54 +365,24 @@ fn exercise(format: &str, source: Option<&str>) {
         || dir.join("run/forge/socket").exists(),
     );
     git(&["init", "-b", "main", &format!("--object-format={format}")]);
-    if let Some(source) = source {
-        // Keep the checkout empty even when the history is large.
-        git(&["fetch", "--no-tags", "--", source, "HEAD"]);
-        git(&["reset", "--quiet", "--mixed", "FETCH_HEAD"]);
-        println!(
-            "input {} commits {}",
-            git(&["rev-parse", "HEAD"]),
-            git(&["rev-list", "--count", "HEAD"])
-        );
-        speed::extend(dir, git);
-    } else {
-        git(&["commit", "--allow-empty", "-m", "base"]);
-    }
+    git(&["commit", "--allow-empty", "-m", "base"]);
     let base = git(&["rev-parse", "HEAD"]);
     git(&["bundle", "create", "base.bundle", MAIN]);
-    if source.is_some() {
-        println!(
-            "base_bundle_bytes={}",
-            fs::metadata(dir.join("base.bundle")).unwrap().len()
-        );
-    }
     f(&["init", "repo", format]);
-    f(&["init-public", "site"]);
     f(&["update-refs", "repo", MAIN, "-", "base.bundle"]);
     f(&["protect-main", "repo", &base, "0", "candidate", SUITE]);
     f(&["fork-ref", "repo", MAIN, &base, TOPIC]);
     git(&["branch", "work"]);
     git(&["symbolic-ref", "HEAD", "refs/heads/work"]);
-    let mut review = Host::new(dir, REVIEW);
-    let mut public = Host::new(dir, "localhost");
-    let _router = (std::env::var("TD_FORGE_HTTPS_SHARED").as_deref() == Ok("1"))
-        .then(|| shared::pair(dir, &mut public, &mut review));
+    let review = Host::new(dir, REVIEW);
     let private = dir.join("private/review.sock");
-    let site = dir.join("public/public.sock");
     let _app = service(
         &mut forge(&["review-scgi", "repo", REVIEW, "alex", "private"]),
         || private.exists(),
     );
-    let _site = service(&mut forge(&["public-scgi", "site", "public"]), || {
-        site.exists()
-    });
-    let _private = review.gateway(&private);
-    let mut gateway = public.gateway(&site);
-    public.stalled_clients();
-    let url = format!("https://localhost:{}/", public.tls.port());
-    let ca = format!("http.sslCAInfo={}", public.ca.display());
+    let mut gateway = review.gateway(&private);
+    review.stalled_clients();
     review.page("/", "", "", 401);
-    public.page("/", "", "", 404);
     let page = review.page("/", "", "pair=start", 200);
     let code = page
         .split_once("td-forge pair-review RUN ")
@@ -438,10 +402,9 @@ fn exercise(format: &str, source: Option<&str>) {
         "vendor/reviewer-1",
         "103",
     ]);
-    let mut prior = "-".to_owned();
+    let mut prior = base.clone();
     for (i, revision) in [3, 5].into_iter().enumerate() {
         let name = format!("revision-{i}");
-        assert!(git(&["ls-tree", "HEAD", "--", &name]).is_empty());
         fs::write(dir.join(&name), "content").unwrap();
         git(&["add", "--force", "--", &name]);
         git(&["commit", "-m", &name]);
@@ -453,13 +416,12 @@ fn exercise(format: &str, source: Option<&str>) {
             &format!("file://{}/repo", dir.display()),
             &format!("HEAD:{TOPIC}"),
         ]);
-        let against = if i == 0 { &base } else { &prior };
         let row = f(&[
             "prepare",
             "repo",
             TOPIC,
             &reference,
-            against,
+            &prior,
             &topic,
             "Tester <test@example.invalid> 1760000000 +0230",
             "0",
@@ -498,39 +460,22 @@ fn exercise(format: &str, source: Option<&str>) {
         let land = form(&page, "approve-land");
         review.page("/", auth, &land, 200);
         review.page("/", auth, &land, 409);
-        let status = public.page("/", "", "", if i == 0 { 404 } else { 200 });
-        assert!(!status.contains(&name));
-        f(&["publish-public", "repo", ticket, result, &prior, "site"]);
-        assert!(public.page("/", "", "", 200).contains(&name));
+        assert!(f(&["show-ref", "repo"])
+            .lines()
+            .any(|line| line == format!("{result} {MAIN}")));
         if i == 0 {
-            git(&["-c", &ca, "clone", "--bare", &url, "buyer"]);
-            if source.is_some() {
-                git(&["clone", "--bare", "--local", "buyer", "seed"]);
-            }
+            // The session lives in the handler, so it survives a new
+            // certificate and a gateway restart.
             drop(gateway);
-            let old = fs::read(&public.ca).unwrap();
-            public.rotate();
-            assert_ne!(old, fs::read(&public.ca).unwrap());
-            gateway = public.gateway(&site);
-        } else {
-            git(&[
-                "-C",
-                "buyer",
-                "-c",
-                &ca,
-                "fetch",
-                "origin",
-                "+refs/heads/main:refs/heads/main",
-            ]);
+            let old = fs::read(&review.ca).unwrap();
+            review.rotate();
+            assert_ne!(old, fs::read(&review.ca).unwrap());
+            gateway = review.gateway(&private);
+            review.page("/", auth, "", 200);
         }
-        assert_eq!(git(&["-C", "buyer", "rev-parse", MAIN]), result);
-        git(&["-C", "buyer", "fsck", "--strict"]);
         prior = result.to_owned();
-    }
-    drop(gateway);
-    if source.is_some() {
-        speed::compare(dir, &public, &site, &prior);
     }
     f(&["revoke-review", "private"]);
     review.page("/", auth, "", 401);
+    drop(gateway);
 }

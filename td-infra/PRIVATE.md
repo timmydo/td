@@ -41,11 +41,10 @@ echo 'local sha1' > "$w/enrollment/primary"
 echo 'local sha1' > "$w/enrollment/backup"
 echo local > "$w/enrollment/known_hosts"
 echo direct > "$w/enrollment/listen"
-echo 'code.example.invalid ops@example.org https://ca.invalid/directory --defer-acme' > "$w/enrollment/public"
 echo 'review.example.invalid ops@example.org https://ca.invalid/directory --defer-acme' > "$w/enrollment/review"
 ```
 
-The issuer and hostnames are synthetic. No real terms are accepted and
+The issuer and hostname are synthetic. No real terms are accepted and
 issuance cannot succeed. Both test mirrors share the forge disk.
 
 Edit `$w/forge.json` before registration. Replace `192.0.2.42/32` with
@@ -117,8 +116,8 @@ Apply that same check separately to the worker and on its connection
 to the forge. Configure SSH alias `trial-operator` for user `td-git` on
 the forge's external IP with identity `$w/operator` and `IdentitiesOnly
 yes`. Use the appropriate absolute path in SSH configuration.
-Check `ssh trial-operator https-status` for `deferred` and the two
-synthetic origins. Leave issuance deferred for the whole rehearsal.
+Check `ssh trial-operator https-status` for `deferred` and the
+synthetic review origin. Leave issuance deferred for the whole rehearsal.
 
 ## Add one builder
 

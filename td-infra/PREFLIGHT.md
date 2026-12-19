@@ -27,8 +27,8 @@ a real enrollment directory in place of symlinks.
   combination of files. Review `login_keys`, `admin_keys` and
   `operator_keys` against your intended grants. A shared key gives
   its holder every role that names it.
-- Set `listen` to `direct`. Both `public` and `review` must match the
-  respective hostnames in the profile and include the contact, HTTPS
+- Set `listen` to `direct`. `review` must match the review hostname
+  in the profile and include the contact, HTTPS
   directory URL and `--defer-acme`. An immediate terms flag fails
   preflight. The `"acme":"deferred"` receipt covers those inputs.
   Confirm the running machine with `ssh operator https-status`.
@@ -50,4 +50,4 @@ the disk to check the public inputs alone (`"disk_checked":false`).
 The checks cannot establish which enrollment was installed in the disk,
 whether it will boot, or who controls a key, hostname or destination.
 Keep the disk private and unbooted before import. Verify guest identity,
-access, both HTTPS origins and mirror delivery before serving traffic.
+access, the review HTTPS origin and mirror delivery before serving traffic.

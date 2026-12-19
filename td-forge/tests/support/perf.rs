@@ -160,12 +160,7 @@ fn trial(
     let forge = |args: &[&str]| {
         let mut cmd = Command::new(SERVER);
         cmd.env_clear();
-        if !matches!(
-            args.first().copied(),
-            Some("init-public" | "verify-public" | "public-tree" | "public-file")
-        ) {
-            cmd.env("TD_FORGE_RUN", run);
-        }
+        cmd.env("TD_FORGE_RUN", run);
         let publishing = matches!(args.first().copied(), Some("publish" | "publish-queue"));
         if publishing || std::env::var_os("TD_FORGE_TIMINGS").is_some() {
             cmd.env("TD_FORGE_TIMINGS", "1");
@@ -760,8 +755,6 @@ fn integration_trial(
             });
             verify(&remote);
         }
-        let remote = root.join(DIRECT);
-        public_trial(root, baseline, &remote, last, None, forge, times);
         return;
     };
     let bundle = root.join("main.bundle");
@@ -827,179 +820,6 @@ fn integration_trial(
         assert!(status.starts_with(&format!("{name} current ")));
         assert!(status.contains(&format!(" {last} 0 - - 1 ")));
         verify(&remote);
-    }
-    let remote = root.join(DIRECT);
-    public_trial(root, baseline, &remote, last, Some(ticket), forge, times);
-}
-
-// Use the same clients, baseline objects and refspec on both sides.
-// Keep preparation and verification outside the measured interval.
-fn parallel_reads(
-    root: &Path,
-    baseline: &Path,
-    url: &str,
-    upload: &str,
-    last: &str,
-    times: &mut Samples,
-) {
-    let Some(raw) = std::env::var_os("TD_FORGE_BENCH_CLIENTS") else {
-        return;
-    };
-    let clients = raw.to_str().unwrap().parse::<usize>().unwrap();
-    assert!((1..=16).contains(&clients));
-    let fetch = format!("+{MAIN}:{MAIN}");
-    let version = "protocol.version=0";
-    println!("  public readers={clients} protocol=0");
-    for (op, clone) in [("clone-batch", true), ("fetch-batch", false)] {
-        let readers: Vec<_> = (0..clients)
-            .map(|i| root.join(format!("{op}-{i}")))
-            .collect();
-        if !clone {
-            for reader in &readers {
-                git(
-                    root,
-                    &[
-                        "clone",
-                        "--bare",
-                        "--local",
-                        baseline.to_str().unwrap(),
-                        reader.to_str().unwrap(),
-                    ],
-                );
-                git(reader, &["branch", "-m", "main"]);
-            }
-        }
-        let barrier = std::sync::RwLock::new(());
-        let latency = std::thread::scope(|scope| {
-            let run = |reader: &std::path::PathBuf| {
-                drop(barrier.read().unwrap());
-                let start = Instant::now();
-                if clone {
-                    git(
-                        root,
-                        &[
-                            "-c",
-                            version,
-                            "clone",
-                            "--bare",
-                            "--no-local",
-                            "--single-branch",
-                            upload,
-                            url,
-                            reader.to_str().unwrap(),
-                        ],
-                    );
-                } else {
-                    git(
-                        reader,
-                        &[
-                            "-c",
-                            version,
-                            "fetch",
-                            "--no-auto-maintenance",
-                            "--no-tags",
-                            upload,
-                            url,
-                            &fetch,
-                        ],
-                    );
-                }
-                start.elapsed()
-            };
-            times.measure(op, || {
-                let hold = barrier.write().unwrap();
-                let tasks: Vec<_> = readers
-                    .iter()
-                    .map(|reader| scope.spawn(move || run(reader)))
-                    .collect();
-                drop(hold);
-                tasks
-                    .into_iter()
-                    .map(|t| t.join().unwrap())
-                    .collect::<Vec<_>>()
-            })
-        });
-        let slowest = latency.iter().max().unwrap();
-        let elapsed = times.wall.get(op).unwrap().last().unwrap().as_secs_f64();
-        println!(
-            "    {:.1} ops/s, slowest client {:.3} ms",
-            clients as f64 / elapsed,
-            slowest.as_secs_f64() * 1000.0
-        );
-        for reader in readers {
-            assert_eq!(git(&reader, &["show-ref"]), format!("{last} {MAIN}\n"));
-            assert_eq!(git(&reader, &["symbolic-ref", "HEAD"]), format!("{MAIN}\n"));
-            git(&reader, &["fsck", "--strict"]);
-        }
-    }
-}
-
-fn public_trial(
-    root: &Path,
-    baseline: &Path,
-    remote: &Path,
-    last: &str,
-    ticket: Option<&str>,
-    forge: &impl Fn(&[&str]) -> Vec<u8>,
-    times: &mut Samples,
-) {
-    let site = root.join("site");
-    let (dest, upload) = if let Some(ticket) = ticket {
-        forge(&["init-public", "site"]);
-        times.measure("public-install", || {
-            forge(&["publish-public", "repo", ticket, last, "-", "site"])
-        });
-        forge(&["verify-public", "site", last]);
-        (
-            site.as_path(),
-            r#"--upload-pack="$TD_FORGE_TEST" upload-public"#,
-        )
-    } else {
-        (remote, "--upload-pack=git-upload-pack")
-    };
-    let url = format!("file://{}", dest.display());
-    parallel_reads(root, baseline, &url, upload, last, times);
-    times.measure("public-clone", || {
-        git(
-            root,
-            &[
-                "-c",
-                "protocol.version=0",
-                "clone",
-                "--bare",
-                "--no-local",
-                "--single-branch",
-                upload,
-                &url,
-                "reader.git",
-            ],
-        )
-    });
-    let reader = root.join("reader.git");
-    assert_eq!(git(&reader, &["show-ref"]), format!("{last} {MAIN}\n"));
-    assert_eq!(git(&reader, &["symbolic-ref", "HEAD"]), format!("{MAIN}\n"));
-    git(&reader, &["fsck", "--strict"]);
-    let tree = times.measure("public-tree", || {
-        if ticket.is_some() {
-            forge(&["public-tree", "site", last])
-        } else {
-            super::git_bytes(remote, &["ls-tree", "-z", last])
-        }
-    });
-    assert_eq!(tree, super::git_bytes(&reader, &["ls-tree", "-z", last]));
-    if let Ok(path) = std::env::var("TD_FORGE_BENCH_PATH") {
-        let spec = format!("{last}:{path}");
-        let file = times.measure("public-file", || {
-            if ticket.is_some() {
-                forge(&["public-file", "site", last, &path])
-            } else {
-                super::git_bytes(remote, &["cat-file", "blob", &spec])
-            }
-        });
-        assert_eq!(
-            file,
-            super::git_bytes(&reader, &["cat-file", "blob", &spec])
-        );
     }
 }
 
@@ -1347,10 +1167,6 @@ fn compare(full: bool) {
             if samples.len() == rounds {
                 println!("stage {op} {name} {:.3} ms", median(samples, rounds));
             }
-        }
-        if let Some(samples) = forge.wall.get_mut("public-install") {
-            let install = median(samples, rounds);
-            println!("public installation median {install:.3} ms");
         }
     });
 }

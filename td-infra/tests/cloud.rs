@@ -19,7 +19,7 @@ fn plan_is_deterministic_and_has_no_live_address() {
         .lines()
         .map(|s| parse(s).unwrap())
         .collect();
-    assert_eq!(rows.len(), 11);
+    assert_eq!(rows.len(), 10);
     assert!(rows[0]["upload"]
         .as_str()
         .unwrap()
@@ -51,8 +51,8 @@ fn strict_profile_refusals_emit_no_partial_plan() {
         ("forge-001", "other-001"),
         ("cloudflare", "other"),
         ("gcp", "other"),
-        ("review.tdlinux.org", "code.tdlinux.org"),
-        ("code.tdlinux.org", "code.nottdlinux.org"),
+        ("review.tdlinux.org", "review.nottdlinux.org"),
+        ("review.tdlinux.org", "tdlinux.org"),
         ("us-central1-a", "us-central1-az"),
         ("192.0.2.42/32", "0.0.0.0/0"),
         ("192.0.2.42/32", "192.0.2.42/24"),
@@ -106,7 +106,7 @@ impl Fake {
             assert_eq!(request["type"], json!("request"));
             let kind = request["kind"].as_str().unwrap();
             let url = request["url"].as_str().unwrap();
-            let cf = matches!(kind, "public" | "review" | "zone");
+            let cf = matches!(kind, "review" | "zone");
             self.reads.push(kind.to_owned());
             if kind == "project-permissions" {
                 assert_eq!(request["method"], json!("POST"));
@@ -190,11 +190,7 @@ impl Fake {
                 } else if kind == "zone" {
                     json!({"status":200,"body":{"success":true,"result":{"name":"tdlinux.org","status":"active","id":"00000000000000000000000000000000"}}})
                 } else if cf {
-                    assert!(url.ends_with(if kind == "public" {
-                        "?name.exact=code.tdlinux.org&per_page=5"
-                    } else {
-                        "?name.exact=review.tdlinux.org&per_page=5"
-                    }));
+                    assert!(url.ends_with("?name.exact=review.tdlinux.org&per_page=5"));
                     let records: Vec<_> = self.data.get(kind).into_iter().cloned().collect();
                     json!({"status":200,"body":{"success":true,"result_info":{"total_count":records.len()},"result":records}})
                 } else if let Some(row) = self.data.get(kind) {
@@ -260,7 +256,7 @@ impl Fake {
                         body.remove("serviceAccounts");
                         body.insert("status", "RUNNING");
                     }
-                    "public" | "review" => {
+                    "review" => {
                         assert_eq!(body["content"], json!("198.51.100.45"));
                     }
                     "schedule" => {
@@ -348,14 +344,14 @@ fn lost_replies_and_reruns_converge_without_duplicate_writes() {
     cloud.run(&["publish", "198.51.100.46"], false);
     assert_eq!(cloud.creates.len(), 7);
     let publish = ["publish", "198.51.100.45"];
-    cloud.lose_reply = Some("public");
+    cloud.lose_reply = Some("review");
     cloud.run(&publish, false);
     cloud.run(&publish, true);
     cloud.run(&publish, true);
-    assert_eq!(cloud.creates.len(), 10);
+    assert_eq!(cloud.creates.len(), 9);
     cloud
         .data
-        .get_mut("public")
+        .get_mut("review")
         .unwrap()
         .insert("proxied", true);
     cloud.run(&publish, false);
@@ -365,7 +361,7 @@ fn lost_replies_and_reruns_converge_without_duplicate_writes() {
         .unwrap()
         .insert("serviceAccounts", json!([{"email":"unexpected"}]));
     cloud.run(&provision, false);
-    assert_eq!(cloud.creates.len(), 10);
+    assert_eq!(cloud.creates.len(), 9);
 }
 
 #[test]
@@ -421,7 +417,7 @@ fn provisioning_never_restarts_a_fenced_publisher() {
         .unwrap()
         .insert("lastAttachTimestamp", "2026-12-17T01:00:00Z");
     cloud.run(&["provision"], false);
-    assert_eq!(cloud.creates.len(), 10);
+    assert_eq!(cloud.creates.len(), 9);
 }
 
 #[test]
@@ -442,7 +438,7 @@ fn size_and_pending_network_resources_block_publication() {
 }
 
 #[test]
-fn router_name_limit() {
+fn review_name_limit() {
     let dir = td_fs::TempDir::new("infra-domain").unwrap();
     let spec = dir.join("profile");
     for size in [243, 244] {
@@ -455,7 +451,7 @@ fn router_name_limit() {
         );
         let mut forge = p["forge"].clone();
         forge.insert(
-            "public",
+            "review",
             format!("{}.{}", "x".repeat(size - base.len() - 1), base),
         );
         p.insert("forge", forge);
@@ -511,9 +507,7 @@ fn fresh_project_checks_require_all_grants_and_unused_names() {
     c.run(&["preflight"], true);
     assert!(!c.reads.iter().any(|k| k == "zone"));
     c.run(&["preflight", "dns"], true);
-    assert!(c
-        .reads
-        .ends_with(&["zone".to_owned(), "public".to_owned(), "review".to_owned()]));
+    assert!(c.reads.ends_with(&["zone".to_owned(), "review".to_owned()]));
     c.data.insert("review".into(), json!({"type":"CNAME"}));
     c.run(&["preflight", "dns"], false);
     assert!(c.creates.is_empty());

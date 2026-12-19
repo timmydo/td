@@ -10,8 +10,6 @@ use td_git::pack::{self, Id, Index};
 use td_git::Tip;
 use td_primitives::sha::{Digest, Sha256};
 
-pub(crate) mod public;
-
 const HEAD: &str = "snapshot.head";
 const PACK: &str = "snapshot.pack";
 const INDEX: &str = "snapshot.idx";

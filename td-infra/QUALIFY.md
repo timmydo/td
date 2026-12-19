@@ -92,8 +92,8 @@ td-infra --context forge-test status forge
    connectivity in the guest. Import only disposable main. Follow the
    [operator drill](../td-forge/OPERATOR.md#deploy-and-replace-a-cloud-vm)
    through one authorized submission and both test mirrors. Sample
-   [health](MONITOR.md) and inspect each measurement. With synthetic
-   origins, external issuance and public service health remain untested.
+   [health](MONITOR.md) and inspect each measurement. With a synthetic
+   origin, external issuance and HTTPS service health remain untested.
 3. Save the deployment ID, fingerprints and repository tips. With
    sufficient budget, stage `td-infra admin --apply forge-admin
    update-from-source --no-reboot`. This follows trusted upstream main.

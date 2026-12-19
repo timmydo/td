@@ -93,10 +93,6 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
     account.forge_web(
         Some(message(
             runner.admission,
-            "forge.example.invalid ops@example.invalid https://ca.invalid/directory --defer-acme",
-        )),
-        Some(message(
-            runner.admission,
             "review.example.invalid ops@example.invalid https://ca.invalid/directory --defer-acme",
         )),
         Some("direct"),

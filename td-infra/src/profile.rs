@@ -23,7 +23,6 @@ pub struct Forge<'a> {
     pub disk: u16,
     pub ssh: &'a str,
     pub domain: &'a str,
-    pub public: &'a str,
     pub review: &'a str,
 }
 
@@ -114,9 +113,6 @@ impl<'a> Profile<'a> {
     pub fn image(&self) -> &str {
         self.forge.image
     }
-    pub fn public(&self) -> &str {
-        self.forge.public
-    }
     pub fn review(&self) -> &str {
         self.forge.review
     }
@@ -124,12 +120,11 @@ impl<'a> Profile<'a> {
 
 impl<'a> Forge<'a> {
     fn parse(value: Value<'a>, namespace: &str) -> Result<Self> {
-        exact(value, 7)?;
+        exact(value, 6)?;
         let machine = field(value, "machine")?;
         let image = field(value, "image")?;
         let ssh = field(value, "ssh_source")?;
         let domain = field(value, "domain")?;
-        let public = field(value, "public")?;
         let review = field(value, "review")?;
         if !name(machine, 63)
             || !name(image, 63)
@@ -148,12 +143,12 @@ impl<'a> Forge<'a> {
 
         network(ssh).ok_or("ssh_source must be an aligned IPv4 CIDR narrower than /0")?;
         if !dns(domain)
-            || public == review
-            || ![public, review]
-                .iter()
-                .all(|s| dns(s) && s.strip_suffix(domain).is_some_and(|p| p.ends_with('.')))
+            || !dns(review)
+            || !review
+                .strip_suffix(domain)
+                .is_some_and(|p| p.ends_with('.'))
         {
-            return Err("public and review must be distinct, lowercase children of domain");
+            return Err("review must be a lowercase child of domain");
         }
 
         Ok(Self {
@@ -162,7 +157,6 @@ impl<'a> Forge<'a> {
             disk,
             ssh,
             domain,
-            public,
             review,
         })
     }

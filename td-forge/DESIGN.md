@@ -19,12 +19,11 @@ working copy. A local operator can also create a repository, update
 branches together, accept [private pushes over SSH](#private-git-over-ssh) and
 serve a selected branch. The [operator walkthrough](OPERATOR.md) covers
 preparing a private submission, recording checks, approving and landing
-on protected main, publishing to independent Git destinations, and
-switching the public snapshot. The native publisher speaks receive-pack
-over an operator-supplied transport. A persistent SCGI handler or
-one-shot CGI adapter serves the public browser and Git protocol v2.
-The [td-https gateway](../td-https/DESIGN.md) supports automatic
-certificate management for public reads and, on a separate origin,
+on protected main and publishing to independent Git destinations.
+The native publisher speaks receive-pack over an operator-supplied
+transport. Those destinations distribute public history. The forge
+serves no anonymous HTTP. The [td-https gateway](../td-https/DESIGN.md)
+supplies automatic certificate management for
 [paired private review](#paired-private-review). A persistent handler
 or private CGI adapter shows the queue, checks and proposed changes.
 The integrator
@@ -689,9 +688,8 @@ the retained check reports with them.
   SHA-256 over `td-forge checkpoint 2`, NUL, the raw manifest SHA-256,
   the raw checkpoint tip ID and the records. Require this binding,
   exact length and strictly increasing offsets and counts within the
-  segment. Compute records only from verified fast-forwards. For
-  public snapshots add the preceding packs' entry byte lengths to
-  translate offsets. A fork sharing the root may use the same cuts.
+  segment. Compute records only from verified fast-forwards. A fork
+  sharing the root may use the same cuts.
   Missing or damaged records, including after logical restore, leave
   only the current series available for negotiation.
 
@@ -1726,164 +1724,6 @@ it on any error and run `import-bundle` into a fresh separate snapshot
 directory before serving it. Never serve a private candidate bundle.
 This export neither contacts a remote nor acknowledges publication.
 
-### Public main
-
-`init-public DIR` creates a dedicated empty public store under a
-trusted parent. Keep it physically separate from every private store.
-The operator owns the directory and all writes. Use a local filesystem
-with working directory sync, atomic rename and advisory file locking.
-Keep the paths stable. The directories are mode 0700 and the files
-0600 before umask. Give readers a read-only mount of this store alone
-with the owner UID mapped into the isolated reader. Each replacement
-creates a new private file. Never serve the directory as static files.
-
-Use `init-public DIR --group-read` under a dedicated mode 2750 setgid
-parent owned by the operator to initialize a store for a local reader
-group. The [td server](#td-server-profile) uses this layout.
-Stage the store beneath the opened parent and publish it with
-`td_fs::rename_entry` so even an empty existing directory survives.
-A group-readable `current` selects group publication. Require mode
-0640 on that selector, mode 2750 on the root and both slots, and
-matching UID and GID on all four. Publish as the owner. Write
-each new file privately, grant 0640 before syncing and renaming,
-and preserve those modes on every switch. The reader can see both
-slots, including a completed write before the switch. Only explicitly
-authorized public history may enter either slot.
-
-`publish-public REPO TICKET RESULT OLD DIR` selects a completed
-landing by ticket and result. It authorizes the entire reachable
-history for public distribution. OLD is the current public commit
-ID or `-` for first publication. Require an exact match and a change.
-Verify a standalone snapshot as for `landed-bundle`. Require the
-previous public commit in its verified closure. This permits skipping
-forward to a selected landing and refuses rewinds. This command
-writes only public Git data. It creates no links to private storage,
-records no mirror progress and changes no database state.
-
-The permanent directories `a` and `b` alternate as snapshot slots.
-An unpublished `current` contains a dash and LF. A published selector
-starts with the slot letter, a space, the tip hex and LF. Append up to
-64 fixed-width increment records, newest first, then SHA-256 over this
-prefix and the active Git pack trailer. Each record stores the raw base
-commit ID, the payload start and object count as big-endian u32s and
-SHA-256 of just this increment's payload. Its end is the newer start or
-the start of the pack trailer. Derive boundaries from the authenticated
-main series at the landing and the checkpoint cache when present,
-keeping only the newest 64 suffixes within 8 MiB including the
-trailer. Check base membership, start and count against the verified
-public object table at publication and scrub. The selector and pack
-require the same trusted writer as the public head.
-
-The publisher locks directory a exclusively, syncs
-the root to settle a prior interrupted switch and checks the selector
-against the active head. Write the inactive slot by synced replacements
-in the immutable snapshot format. Sync it before taking the exclusive
-root lock to replace and sync `current`. After interruption inspect
-the selected tip before retrying. A failed switch can leave a visible
-new tip of uncertain durability. Incomplete inactive files are replaced
-on the next advance. Budget space for both slots, temporary files and
-files still held open by readers.
-
-`public-status DIR` prints `-` or `FORMAT ID`. It checks selection
-and head binding only. `upload-public DIR` serves the active snapshot
-using v0. Offer thin-pack only with published boundaries. A matching
-have from a thin-capable client selects a suffix. Recheck each selected
-payload digest, then rebuild the header and Git trailer around the
-unchanged compressed bytes. Other clients receive the full snapshot.
-An empty store cannot be cloned. Both commands
-pin the active files under a shared root lock and release it before
-client I/O. A later switch can reuse the slot while the old pack
-descriptor remains readable. Neither command needs the private store
-or a database connection.
-
-`verify-public DIR EXPECTED` pins the selected pack and index for
-the exact public commit ID. Check the complete pack, verify its
-closure and recompute the entire Git v2 index. Require a byte-for-byte
-match. Success is silent. This scrub needs no private store. A new
-publication can supersede the checked files during verification.
-After damage, take the store offline and rebuild under a fresh name
-from a known good landing. Never switch directly to the other slot.
-
-`public-tree DIR EXPECTED [PATH]` writes a single directory as
-`git ls-tree -z EXPECTED:PATH`. Omit PATH for the root. Limit output
-to 16 MiB. `public-file DIR EXPECTED PATH` writes the raw blob as
-`git cat-file blob EXPECTED:PATH`. Both require the current public ID,
-pin the pack and index together, and use the literal repository path
-and lookup limits of `cat-path`. Never follow a symlink or gitlink.
-The trusted store must contain the verified closure. The reader
-checks the v2 index and all accessed entries as for `cat-object`.
-Neither command writes until lookup succeeds. Treat the bytes as
-untrusted and discard incomplete output.
-
-### Public browser
-
-`public-scgi DIR RUN` serves the same read-only routes on
-`RUN/public.sock`. Use an existing dedicated directory owned by the
-handler. Mode 0700 gives a 0600 socket. Mode 2710 selects a 0660
-socket for a separate gateway account in the directory's group.
-Trust the parent namespace and give no other account that group.
-The handler holds its lock, replaces only a
-stale socket, and runs up to four concurrent requests with 30 second
-socket inactivity limits. Each pins the published snapshot independently.
-Only the public gateway should connect. It supplies a bounded SCGI/1
-netstring (32 KiB maximum) with decimal CONTENT_LENGTH first, SCGI=1,
-REQUEST_METHOD, PATH_INFO, QUERY_STRING and optional CONTENT_TYPE,
-HTTP_CONTENT_ENCODING and HTTP_GIT_PROTOCOL. Duplicate and unknown
-fields refuse. A connection carries one request and CGI response.
-There is no process-global request environment and no private dispatcher.
-
-On a local warm release build, 1,000 sequential GETs of an unpublished
-root after 50 warmups took 469 µs median and 742 µs p95 for a fresh
-CGI process, versus 16 µs and 26 µs on a fresh connection to the
-persistent handler. Both returned 404. This measures local dispatch
-including process or socket setup, excluding TLS and network traffic.
-
-`public-cgi DIR` serves one CGI request for a fixed, read-only
-public store. For browser requests pass an empty PATH_INFO or `/`
-and the raw QUERY_STRING. Use GET without a query for the current
-root, `tree=ID` for a pinned root, and `tree=ID&path=PATH`
-or `file=ID&path=PATH` for entries. Encode bytes outside ASCII
-letters, digits and `-._~/` with percent escapes. Reject malformed
-routes. Return HTTP 409 if a link no longer identifies the active
-snapshot. Use the same pinned readers as the public CLI.
-
-Escape names and file contents as inert HTML. Render non-UTF-8 names
-with byte escapes. Show link text without following symlinks. Leave
-submodules and names beyond the path bounds unlinked. Preview UTF-8
-files without NUL up to 128 KiB. The normal Git lookup limits apply
-even to a file without a preview. Build a complete page of at most
-2 MiB before responding. The error pages carry no filesystem or
-database diagnostics.
-
-Isolate the viewer with a read-only mount of the public store and
-map its process UID to the public store owner so it can read owner-only
-files. Give it no private mounts or database access. The front
-end supplies HTTPS, time, request size, memory and concurrency limits.
-Pass no request-derived arguments and expose no files directly.
-This adapter opens no listener.
-
-### Smart HTTP for public main
-
-Mount the same CGI command at a fixed repository URL. For Git clients
-require protocol v2 (`HTTP_GIT_PROTOCOL=version=2`). Support
-`GET /info/refs?service=git-upload-pack` and `POST /git-upload-pack`
-only. Forward the path suffix as PATH_INFO and supply CONTENT_LENGTH,
-CONTENT_TYPE and any HTTP_CONTENT_ENCODING. Use identity or gzip.
-The encoded and decoded body limits are each 16 MiB. The front end
-must frame the body and limit its size before invoking CGI.
-
-Pin the current snapshot separately for each request. Discovery
-advertises ls-refs, fetch and the repository object format. List
-HEAD and main subject to ref prefixes. Reject a fetch unless every
-want matches this request's published main. Restart discovery after
-a switch. Bound requests to 1,048,576 data packets with payloads
-of at most 1,024 bytes. For thin-pack with an eligible have use the
-same suffix as v0. Without done, precede it with ACK, ready and a
-delimiter. With no match report NAK until done and then send a full
-pack. Require ofs-delta and send at most 32 KiB of pack data per
-packet in sideband channel one. No shallow, filtered, write or
-arbitrary object requests are served. Each request stands alone.
-
 ### Mirror destinations
 
 `add-mirror REPO NAME TICKET RESULT OLD -- PROGRAM [ARG ...]` registers
@@ -1993,7 +1833,7 @@ Later landings beyond the selected endpoint remain pending.
 the first page of pending protected landings for one bound destination
 at invocation. Use a timer or publish-live per destination only if every
 future landing may go there. Registration, checks, approval and
-landing never start this command. The public snapshot is separate.
+landing never start this command.
 
 Pin up to 32 landings and the current attempt in one local snapshot.
 Check the binding even when idle. Send in order with the same guards
@@ -2104,9 +1944,11 @@ replace tickets or change the `queue` output format.
 ### Paired private review
 
 `review-scgi REPO HOST ACTOR RUN [--passkeys DIR]` serves one fixed private origin and
-actor. HOST and ACTOR follow the CGI rules below. Give RUN the same
-ownership and mode as for a public handler, in a separate directory
-and group. Only the trusted private HTTPS gateway can reach
+actor. HOST and ACTOR follow the CGI rules below. Use an existing
+dedicated RUN directory owned by the handler. Mode 0700 gives a 0600
+socket. Mode 2710 gives a 0660 socket for a separate gateway account
+in the directory's group. Trust the parent namespace and give no other
+account that group. Only the trusted private HTTPS gateway can reach
 `RUN/review.sock`. It sees all private traffic and must preserve
 Origin, Fetch Metadata and cookies, enforce TLS and HOST and provide
 no other application at this origin. It gets no operator socket.
@@ -2149,8 +1991,8 @@ A signed-in review session can open `?keys` to compare fingerprints.
 Read the passkey registry under the session lock. Show only registered
 public points as SHA-256 fingerprints of their uncompressed encoding.
 Do not list user handles, credential IDs, counters, pairing codes or
-pending registrations. Keep the page read-only. The CGI handler and
-public origin have no inventory.
+pending registrations. Keep the page read-only. The CGI handler has
+no inventory.
 
 On the td server the private service appends `--appliance-keys` after
 `--passkeys DIR`. This also shows the operator and delegated SSH lists,
@@ -2234,10 +2076,10 @@ private origin. Use a fixed command, arguments and database socket
 directory. The server must authenticate every request with expiring
 sessions, enforce the repository role, set CGI variables itself and
 prevent direct invocation. Do not map client headers to identity,
-scheme or configuration. No other application, public repository
-content, proxy cache or untrusted script may share this origin.
-The handler has the operator database role. Isolate it from agents,
-workers and the public viewer. Set time, memory, size and concurrency
+scheme or configuration. No other application, anonymous content,
+proxy cache or untrusted script may share this origin.
+The handler has the operator database role. Isolate it from agents
+and workers. Set time, memory, size and concurrency
 limits at the front end.
 
 HOST is a lowercase DNS name on the default HTTPS port. ACTOR is
@@ -2459,7 +2301,7 @@ has `comment ORDINAL STEP FILE SIDE LINE BLOB PATH` and the message on
 the next line indented two spaces. PATH uses Rust ASCII byte escapes.
 Treat all output as data and discard partial output on error. Never
 interpret it as a command or write it to a terminal's input queue.
-No pull acknowledges a delivery. No public page, check report or
+No pull acknowledges a delivery. No mirror, check report or
 advisory request receives comments.
 
 The forced agent request `resume PROJECT N TICKET` reads the task
@@ -2802,64 +2644,48 @@ activation use td's fixed paths.
   A missing success record fails the attempt. Remote publication uses
   pinned SSH hosts. Local Git receivers provide a rehearsal on one disk
   and offer no protection from disk loss.
-* Optional public and review origins have distinct lowercase DNS names.
-  Each has a separate `td-https` account, certificate checkpoint,
-  HTTP-01 and TLS listeners, and persistent SCGI handler.
-  The appliance fixes the gateway profile by role, using
-  `--git-protocol` for the public snapshot and
-  `--session-cookie __Host-td-review` for private review. Omit either
-  enrollment to skip that pair at boot. The supervisor checks for
-  the corresponding provisioned file before starting either process.
-  An absent enrollment also makes a direct invocation exit cleanly.
-  The image has no default CA,
-  terms acceptance or network listener for these roles. All daemons
-  run unprivileged. The runtime directories are setgid mode 2710.
-  Each handler owns its directory and grants its gateway group 0660
-  on the application socket.
-* Both origins must select the same issuance mode. Explicit
-  `--accept-terms` at enrollment starts the gateways on boot.
+* The optional review origin has a lowercase DNS name. It has the
+  td-review-https account, a certificate checkpoint, HTTP-01 and TLS
+  listeners and the persistent `review-scgi` handler. The appliance
+  fixes the gateway profile with `--session-cookie __Host-td-review`.
+  Omit the enrollment to skip the pair at boot. The supervisor checks
+  for the provisioned file before starting either process. An absent
+  enrollment also makes a direct invocation exit cleanly. The image
+  has no default CA, terms acceptance or network listener for these
+  roles. Every daemon runs unprivileged except the fixed listener
+  launcher below. The runtime directory is setgid mode 2710. The
+  handler owns it and grants the gateway group 0660 on the
+  application socket.
+* Explicit `--accept-terms` at enrollment starts the gateway on boot.
   With `--defer-acme`, only the operator SSH command
   `enable-https DIGEST --accept-terms` authorizes the initial startup
-  and subsequent automatic renewals. The two unprivileged gateway
-  launchers wait before executing td-https. The router and handlers
-  run independently. The router can bind ports while waiting.
-  `https-status` reports the mode or approval state and a SHA-256
-  digest over the exact following lines, one per present role in
-  public then review order, each `ROLE HOST EMAIL DIRECTORY_URL`
-  with a trailing LF. The approval is that lowercase hex digest
-  without a newline, replaced durably as `approved` (0644) inside
-  `/var/lib/td/forge-acme` (0711, td-git). Trust td-git with this
-  decision. A different enrollment cannot reuse it. Keep enrollment
-  fixed during operation. There is no live disable or CA change.
-* A single enrolled gateway listens directly on its assigned ports.
-  With both names enrolled, td-route (977) runs the
-  [shared address router](../td-https/DESIGN.md#shared-address) on
-  TCP 8080 and 8443 by default. The optional `listen` profile file
-  accepts only `direct` with both names enrolled. This provisions
-  `/var/lib/td/forge-listen` containing `direct` and a newline.
-  The router unit starts with a fixed launcher. It checks the marker
-  and both enrollments are root-owned regular files without group
-  or other write access before binding IPv4 wildcard ports 80 and
-  443. The supervisor checks their common ancestors. The launcher
-  passes these listeners on stdin and stdout through `td-login
-  exec-service-as td-route`. Without the marker it invokes the same
-  identity switch without opening sockets. Only the service account
-  parses host settings or accepts connections. A failed handoff
-  stops startup without falling back to high ports.
-
-  Each gateway listens on local `http.sock` and
-  `tls.sock` in its own 2710 directory, `/run/td-public-ingress` or
-  `/run/td-review-ingress`. Group td-route can connect to those 0660
-  sockets. Trust the router with HTTP-01 validation and availability.
-  It has no access to certificate keys, application sockets or private
-  stores. Each gateway terminates TLS and enforces its own name.
-* Public HTTPS runs as td-https (978). Only td-public (982) serves
-  the selected snapshot through `/run/td-public/public.sock`.
-  The Git account writes the public data under
-  `/var/lib/td/forge-snapshots` with group td-public. Enrolling the
-  site authorizes no data. Only the operator can select a completed
-  landing with its expected prior public tip. The public pair receives
-  no permissions on private stores, handlers or publisher keys.
+  and subsequent automatic renewals. The unprivileged gateway
+  launcher waits before executing td-https. The handler runs
+  independently. `https-status` reports the mode or approval state
+  and a SHA-256 digest over the exact line
+  `review HOST EMAIL DIRECTORY_URL` with a trailing LF. The approval
+  is that lowercase hex digest without a newline, replaced durably as
+  `approved` (0644) inside `/var/lib/td/forge-acme` (0711, td-git).
+  Trust td-git with this decision. A different enrollment cannot
+  reuse it. Keep enrollment fixed during operation. There is no live
+  disable or CA change.
+* Without a listener profile the gateway binds TCP 8081 for HTTP-01
+  and 8444 for TLS itself. The optional `listen` profile file accepts
+  only `direct` and requires the review enrollment. This provisions
+  `/var/lib/td/forge-listen` containing `direct` and a newline. The
+  `review-https` unit starts as root with the fixed launcher
+  `td-forge appliance start-review-https`. It checks the marker and
+  the enrollment are root-owned regular files without group or other
+  write access before binding IPv4 wildcard ports 80 and 443. The
+  supervisor checks their common ancestors. The launcher passes these
+  listeners on stdin and stdout through `td-login exec-service-as
+  td-review-https -- /bin/td-forge appliance review-https`, which runs
+  td-https with `--inherited` in place of its two bind addresses.
+  Without the marker it invokes the same identity switch without
+  opening sockets. Only the service account parses host settings or
+  accepts connections. A failed handoff stops startup without falling
+  back to high ports. The gateway terminates TLS, enforces its name
+  and is trusted with HTTP-01 validation.
 * Private HTTPS runs as td-review-https (979). Its gateway can use
   `/run/td-review-web/review.sock`. The review handler runs as td-git
   and attributes decisions to `operator`. Keep the gateway trusted
@@ -2867,7 +2693,7 @@ activation use td's fixed paths.
   pairing, registration and revocation commands over the owner-only
   control channel. The appliance uses `--passkeys` with
   `/var/home/td-git/review-passkeys`. No credential is provisioned.
-* Preserve the provisioned files, service homes, snapshots and host identity
+* Preserve the provisioned files, service homes and host identity
   together across deployment changes. Keep peer names, configuration and
   object formats fixed for the lifetime of a mirror binding. Stop writers
   before replacing the image or restoring state. There is no migration
@@ -2903,14 +2729,15 @@ An authenticated push has three stages.
    Collection protects live snapshots, pending publications and pinned
    review revisions, including revisions displaced by a force push.
 
-Serve public browsing and smart HTTPS clone/fetch only from a separate
-published object store. It contains the closure of approved public refs.
-No alternates, object caches, search indexes or credentials cross from
-private storage. Hiding refs alone cannot isolate objects
+The forge serves no anonymous HTTP. Public history reaches readers
+through the independent Git destinations, which receive only the
+protected main the operator authorized for them
+([mirror destinations](#mirror-destinations)). Hiding refs alone
+cannot isolate objects
 ([Git namespaces](https://git-scm.com/docs/gitnamespaces#_security)).
 Escape untrusted names, messages and file bytes in every rendering.
 Serve repository content as inert data. Bound work and output for
-expensive queries and anonymous transfers.
+expensive queries and transfers.
 
 Private SSH uses a forced Git and task command with a fixed identity and
 repository lookup. The SSH server authenticates the key. The forge owns
@@ -2942,7 +2769,7 @@ Never silently resolve a conflict. Reuse eligible check evidence
 independently of approval. Preserve commit boundaries and messages.
 
 The forge's protected ref is authoritative. Its update also records
-publication work for the public store and each configured destination.
+publication work for each configured destination.
 Push the exact approved history in order. Record per-destination progress,
 retry transient failures after restart and reconcile uncertain replies
 with the destination's actual tip. Divergence stops that destination for
@@ -3182,24 +3009,6 @@ check set TD_FORGE_SSH_BIN to the absolute directory of built td-ssh,
 td-sshd and td-ssh-keygen and run the ignored private_git_over_td_sshd
 client test under an unprivileged account.
 
-Use the same final landing for `public-clone`, `public-tree` and,
-with `TD_FORGE_BENCH_PATH`, `public-file`. Compare the standalone
-public store with the bare Git destination updated by the Git push.
-Time a single-branch v0 bare clone over local pipes, a root directory
-listing and a blob read. Verify each clone with strict fsck and compare
-the exact listing and blob bytes against the clone. Report initial
-snapshot installation separately and scrub it before the comparisons.
-These timings exclude CGI and HTTP.
-
-Set `TD_FORGE_BENCH_CLIENTS` to 1 through 16 to also measure concurrent
-public reads. Start identical stock Git processes for both endpoints
-on local pipes using protocol v0. Time one batch of bare clones and
-another of fetches from independent local copies at HEAD~2. Include
-thread and process startup. Report batch wall time, operations per
-second, the slowest client and the median batch ratio across rounds.
-Check each main, symbolic HEAD and strict fsck outside the timings.
-Shared-host scheduling can dominate these short samples.
-
 Check the expected refs, the cloned and fetched
 tips and run `git fsck --strict` outside the timings.
 
@@ -3270,67 +3079,6 @@ options check for SHA-1 collisions. td-git uses plain SHA-1.
 Use these measurements to
 separate indexing cost from client packing, ref updates and storage
 of a newly received pack.
-
-### Concurrent HTTPS reads
-
-For concurrent protocol v2 HTTPS, build the release binaries from
-[forge qualification](../INTEGRATION.md#forge-qualification) and
-td-builder. Use HTTPS-capable Git with a stable, complete local
-repository. Run from the checkout root.
-
-```sh
-TD_TEST_FORGE="$PWD/td-forge/target/release/td-forge" \
-TD_TEST_DB_SERVER="$PWD/td-db-server/target/release/td-db-server" \
-TD_TEST_FORGE_SCHEMA="$PWD/td-forge/forge.tdb" \
-TD_TEST_TRUSTED_ROOT=private TD_FORGE_BENCH_REPO="$PWD" \
-TD_FORGE_BENCH_CLIENTS=2 TD_FORGE_BENCH_ROUNDS=3 \
-TD_FORGE_BENCH_RTT_MS=0,60 \
-    cargo test --release --locked --offline --manifest-path td-https/Cargo.toml \
-    --test acme_protocol -- --ignored compare_https --nocapture
-```
-
-Fetch HEAD into a private repository without checking out its files.
-Reserve the root names `revision-0` and `revision-1` for two synthetic
-landings. To enlarge the input, set `TD_FORGE_BENCH_EXTRA_MIB` to add
-up to 192 distinct, poorly compressible 1 MiB blobs under the reserved
-`forge-benchmark-data` directory before the landings. Stay within
-the verifier limits. Record the input commit, base bundle size,
-client count and competing load alongside results.
-
-Use identical direct loopback td-https gateways with fixture
-certificates. Compare public SCGI with a test adapter running stock
-`git upload-pack --stateless-rpc` per request against the verified
-bare copy of the second landing. The adapter accepts identity and
-gzip bodies with the same 16 MiB bounds as the forge. No external
-issuer or live origin is involved. Each batch releases one or two
-Git clients together. This
-leaves room in the four-connection per-address limit for a client's
-previous connection to finish closing. Alternate endpoint order between
-rounds. Set an odd count from 1 to 31, default 3. Without an input
-repository the test skips the comparison. Time complete bare
-clones and one-commit fetches separately.
-Create independent fetch destinations from the first landing and
-verify absence of the new tip before timing. Check each resulting
-main, symbolic HEAD and object connectivity afterwards. Report wall
-time and the ratio of median batch times including process startup,
-TLS and client indexing. These are local measurements with shared
-caches.
-
-Omit `TD_FORGE_BENCH_RTT_MS` for direct loopback. Supply up to four
-comma-separated profiles, each `direct` or a round trip in milliseconds
-from 0 through 500. Numeric profiles send encrypted traffic through
-the same test relay for both gateways. Use zero as a control for the
-relay overhead. The relay delays each direction by half the selected
-interval and pipelines reads with at most 16 MiB queued per direction.
-TLS still verifies the localhost certificate. Each batch reports the
-connection count, TLS bytes sent and received and aggregate received
-MiB per second over the timed command interval.
-
-The relay models propagation after TCP connection establishment.
-It does not simulate congestion control across a WAN, packet loss,
-bandwidth shaping or DNS. Backpressure, competing builds and client
-indexing affect the observed rate. Check a range of inputs and delays
-before attributing a difference to the server.
 
 ## Qualification
 

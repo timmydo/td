@@ -1,4 +1,4 @@
-//! Bounded HTML for public browsing and private review.
+//! Bounded HTML for private review.
 use td_alloc::{format_into, Reservations};
 use td_git::pack::Error;
 
@@ -7,7 +7,6 @@ pub(crate) const MAX_PAGE: usize = 2 << 20;
 pub(crate) struct Page<'a, A> {
     pub(crate) admission: &'a A,
     pub(crate) body: Vec<u8>,
-    pub(crate) tip: &'a str,
 }
 
 pub(crate) type Render = Result<(), Error>;

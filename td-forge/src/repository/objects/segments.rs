@@ -261,11 +261,11 @@ mod tests {
                 .ok()
                 .unwrap();
             assert_eq!(suffix, pack(&entries));
-            let mut parts = Vec::new();
-            let full = objects.publication(&a, &head, &mut parts).ok().unwrap();
+            let full = objects
+                .load_snapshot(&a, &head, pack::MAX_PACK)
+                .ok()
+                .unwrap();
             assert_eq!(full, pack(&expected));
-            assert_eq!(parts.len(), MAX_INCREMENTS);
-            assert_eq!(parts.first().unwrap().1, expected.len() + 11);
         }
         let path = dir.join(format!("{}", Hex(&head.digest)));
         let mut raw = fs::read(&path).unwrap();

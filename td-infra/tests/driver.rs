@@ -36,13 +36,9 @@ fn helper(args: &[String]) -> ExitCode {
         }
         assert_eq!(op, "certificate");
         assert_eq!(std::env::vars_os().count(), 0);
-        assert!(matches!(
-            host.as_str(),
-            "code.tdlinux.org" | "review.tdlinux.org"
-        ));
-        let public = host.starts_with("code.");
-        let valid = public || days != "8";
-        let reported = if public && days == "9" { "other" } else { host };
+        assert_eq!(host, "review.tdlinux.org");
+        let valid = days != "8";
+        let reported = if days == "9" { "other" } else { host };
         println!(r#"{{"host":"{reported}","days":{days},"valid":{valid}}}"#);
         return ExitCode::SUCCESS;
     }
@@ -107,8 +103,7 @@ fn main() -> ExitCode {
             "7" => assert!(text.contains("\"healthy\":true")),
             "8" => assert!(text.contains("\"valid\":false")),
             "9" => {
-                assert!(text.contains(r#""public":{"host":"code.tdlinux.org","valid":null}"#));
-                assert!(text.contains(r#""review":{"host":"review.tdlinux.org","valid":true}"#));
+                assert!(text.contains(r#""review":{"host":"review.tdlinux.org","valid":null}"#));
             }
             _ => assert!(text.is_empty()),
         }

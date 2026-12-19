@@ -106,7 +106,6 @@ mod tests {
         let mut page = Page {
             admission: &alloc,
             body: Vec::new(),
-            tip: "",
         };
         assert!(show(&mut page, &data).is_ok());
         let html = String::from_utf8_lossy(&page.body);

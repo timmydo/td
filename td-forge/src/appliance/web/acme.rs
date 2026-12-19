@@ -1,32 +1,21 @@
-//! One operator decision covers the exact set of enrolled gateway roles.
+//! One operator decision covers the exact enrolled review origin.
 use super::{invalid, Origin, INTERVAL};
 use std::fs::{self, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
-fn settings<'a>(
-    public: Option<&Origin<'_>>,
-    review: Option<&Origin<'_>>,
-    storage: &'a mut [u8; 4200],
-) -> io::Result<&'a [u8]> {
+fn settings<'a>(review: &Origin<'_>, storage: &'a mut [u8; 2100]) -> io::Result<&'a [u8]> {
     let mut dst = &mut storage[..];
-    for (role, origin) in [("public", public), ("review", review)] {
-        if let Some(Origin {
-            host,
-            email,
-            directory,
-            ..
-        }) = origin
-        {
-            writeln!(dst, "{role} {host} {email} {directory}")?;
-        }
-    }
+    let Origin {
+        host,
+        email,
+        directory,
+        ..
+    } = review;
+    writeln!(dst, "review {host} {email} {directory}")?;
     let left = dst.len();
-    storage
-        .get(..storage.len() - left)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(invalid)
+    storage.get(..storage.len() - left).ok_or_else(invalid)
 }
 
 fn digest<'a>(settings: &[u8], buf: &'a mut [u8; 64]) -> io::Result<&'a str> {
@@ -48,14 +37,10 @@ fn approved(path: &Path, expected: &str) -> io::Result<bool> {
     Ok(buf.get(..n) == Some(expected.as_bytes()))
 }
 
-pub(super) fn wait(
-    public: Option<&Origin<'_>>,
-    review: Option<&Origin<'_>>,
-    path: &Path,
-) -> io::Result<()> {
-    if public.or(review).is_some_and(|o| o.deferred) {
+pub(super) fn wait(review: &Origin<'_>, path: &Path) -> io::Result<()> {
+    if review.deferred {
         let mut buf = [0; 64];
-        let expected = digest(settings(public, review, &mut [0; 4200])?, &mut buf)?;
+        let expected = digest(settings(review, &mut [0; 2100])?, &mut buf)?;
         while !approved(path, expected)? {
             std::thread::sleep(INTERVAL);
         }
@@ -64,24 +49,24 @@ pub(super) fn wait(
 }
 
 pub(super) fn request(
-    public: Option<&Origin<'_>>,
     review: Option<&Origin<'_>>,
     path: &Path,
     op: &str,
     mut words: std::str::Split<'_, char>,
     out: &mut impl Write,
 ) -> io::Result<()> {
-    let mut lines = [0; 4200];
-    let settings = settings(public, review, &mut lines)?;
+    let review = review.ok_or_else(invalid)?;
+    let mut lines = [0; 2100];
+    let settings = settings(review, &mut lines)?;
     let mut buf = [0; 64];
     let expected = digest(settings, &mut buf)?;
-    let deferred = public.or(review).is_some_and(|o| o.deferred);
+    let deferred = review.deferred;
     let state = match (op, words.next(), words.next(), words.next()) {
         ("https-status", None, None, None) if !deferred => "immediate",
         ("https-status", None, None, None) if !approved(path, expected)? => "deferred",
         ("https-status", None, None, None) => "enabled",
         ("enable-https", Some(id), Some("--accept-terms"), None) if deferred && id == expected => {
-            // Public digest only. The gateways must be able to read it
+            // Public digest only. The gateway must be able to read it
             // even under a restrictive SSH umask.
             td_fs::replace_with(path, expected.as_bytes(), 0o600, |f| {
                 f.set_permissions(Permissions::from_mode(0o644))
@@ -101,28 +86,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_explicit_consent_for_the_current_enrollment_unlocks_gateways() -> io::Result<()> {
+    fn only_explicit_consent_for_the_current_enrollment_unlocks_the_gateway() -> io::Result<()> {
         let dir = td_fs::TempDir::new("acme-consent")?;
         let path = dir.join("approved");
-        let p = parse("code.example op@test.org https://ca.test/a --defer-acme\n")?;
         let r = parse("review.example op@test.org https://ca.test/a --defer-acme\n")?;
-        let call = |public, review, cmd: &str| {
+        let immediate = parse("review.example op@test.org https://ca.test/a --accept-terms\n")?;
+        let changed = [
+            "review.example op@test.org https://ca.test/b --defer-acme\n",
+            "review.example alt@test.org https://ca.test/a --defer-acme\n",
+            "code.example op@test.org https://ca.test/a --defer-acme\n",
+        ]
+        .map(parse);
+        let changed = changed.into_iter().collect::<io::Result<Vec<_>>>()?;
+        let call = |review, cmd: &str| {
             let mut fields = cmd.split(' ');
             let mut out = Vec::new();
-            request(
-                public,
-                review,
-                &path,
-                fields.next().unwrap(),
-                fields,
-                &mut out,
-            )?;
+            request(review, &path, fields.next().unwrap(), fields, &mut out)?;
             io::Result::Ok(String::from_utf8(out).unwrap())
         };
-        let status = || call(Some(&p), Some(&r), "https-status");
+        let status = || call(Some(&r), "https-status");
         let text = status()?;
         let (first, lines) = text.split_once('\n').unwrap();
-        assert_eq!(lines,"public code.example op@test.org https://ca.test/a\nreview review.example op@test.org https://ca.test/a\n");
+        assert_eq!(
+            lines,
+            "review review.example op@test.org https://ca.test/a\n"
+        );
         let id = first.strip_prefix("deferred ").unwrap();
         assert_eq!(id.len(), 64);
         let enable = format!("enable-https {id} --accept-terms");
@@ -133,26 +121,21 @@ mod tests {
             format!("{enable} extra"),
             "enable-https bad --accept-terms".to_owned(),
         ] {
-            assert!(call(Some(&p), Some(&r), &bad).is_err());
+            assert!(call(Some(&r), &bad).is_err());
         }
-        assert!(call(None, None, "https-status").is_err());
+        assert!(call(None, "https-status").is_err());
+        assert!(call(None, &enable).is_err());
         assert!(!path.exists());
         for _ in 0..2 {
-            assert!(call(Some(&p), Some(&r), &enable)?.starts_with("enabled "));
+            assert!(call(Some(&r), &enable)?.starts_with("enabled "));
             assert_eq!(status()?, text.replace("deferred ", "enabled "));
             assert!(approved(&path, id)?);
         }
-        let changed = parse("code.example op@test.org https://ca.test/b --defer-acme\n")?;
-        let other = parse("code.example alt@test.org https://ca.test/a --defer-acme\n")?;
-        for (a, b) in [
-            (Some(&changed), Some(&r)),
-            (Some(&other), Some(&r)),
-            (Some(&r), Some(&p)),
-            (None, Some(&r)),
-            (Some(&p), None),
-        ] {
-            assert!(call(a, b, "https-status")?.starts_with("deferred "));
-            assert!(call(a, b, &enable).is_err());
+        assert!(call(Some(&immediate), "https-status")?.starts_with(&format!("immediate {id}\n")));
+        assert!(call(Some(&immediate), &enable).is_err());
+        for changed in &changed {
+            assert!(call(Some(changed), "https-status")?.starts_with("deferred "));
+            assert!(call(Some(changed), &enable).is_err());
         }
         fs::write(&path, format!("{id}\n"))?;
         assert!(!approved(&path, id)?);

@@ -14,7 +14,6 @@
     "disk_gib": 100,
     "ssh_source": "192.0.2.42/32",
     "domain": "example.invalid",
-    "public": "code.example.invalid",
     "review": "review.example.invalid"
   }
 }

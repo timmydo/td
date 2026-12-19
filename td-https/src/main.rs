@@ -10,7 +10,15 @@ use std::{
 use td_acme::order::Settings;
 use td_https::Application;
 
-const USAGE: &str = "usage: td-https HOST EMAIL DIRECTORY_URL CHECKPOINT SOCKET (HTTP_BIND HTTPS_BIND | --routed RUN EXTERNAL_TLS_PORT) --accept-terms [--git-protocol | --session-cookie NAME] | td-https --check HOST EMAIL DIRECTORY_URL | td-https (--route HTTP_BIND HTTPS_BIND | --route-stdio) NAME RUN NAME RUN";
+const USAGE: &str = "usage: td-https HOST EMAIL DIRECTORY_URL CHECKPOINT SOCKET (HTTP_BIND HTTPS_BIND | --inherited | --routed RUN EXTERNAL_TLS_PORT) --accept-terms [--git-protocol | --session-cookie NAME] | td-https --check HOST EMAIL DIRECTORY_URL | td-https (--route HTTP_BIND HTTPS_BIND | --route-stdio) NAME RUN NAME RUN";
+
+/// Where the gateway gets its HTTP-01 and TLS listeners.
+enum Bind {
+    Addresses(OsString, OsString),
+    /// A trusted launcher passed 0.0.0.0:80 on stdin and 0.0.0.0:443 on stdout.
+    Inherited,
+    Routed(OsString, u16),
+}
 
 fn endpoints(http: &OsStr, https: &OsStr) -> Result<(TcpListener, TcpListener), &'static str> {
     let bind = |s: &OsStr| {
@@ -31,10 +39,10 @@ fn inherited(fd: impl AsFd, port: u16) -> Result<TcpListener, &'static str> {
     let fd = fd
         .as_fd()
         .try_clone_to_owned()
-        .map_err(|_| "missing router listener")?;
+        .map_err(|_| "missing inherited listener")?;
     let listener = TcpListener::from(fd);
     if listener.local_addr().ok() != Some(SocketAddr::from(([0, 0, 0, 0], port))) {
-        return Err("wrong router listener address");
+        return Err("wrong inherited listener address");
     }
     Ok(listener)
 }
@@ -115,16 +123,21 @@ fn run() -> Result<(), &'static str> {
     let state = args.next().ok_or(USAGE)?;
     let socket = args.next().ok_or(USAGE)?;
     let first = args.next().ok_or(USAGE)?;
-    let second = args.next().ok_or(USAGE)?;
-    let port = if first == "--routed" {
-        Some(
-            args.next()
-                .and_then(|s| s.to_str()?.parse::<u16>().ok())
-                .filter(|n| *n != 0)
-                .ok_or(USAGE)?,
-        )
+    let bind = if first == "--inherited" {
+        Bind::Inherited
     } else {
-        None
+        let second = args.next().ok_or(USAGE)?;
+        if first == "--routed" {
+            Bind::Routed(
+                second,
+                args.next()
+                    .and_then(|s| s.to_str()?.parse::<u16>().ok())
+                    .filter(|n| *n != 0)
+                    .ok_or(USAGE)?,
+            )
+        } else {
+            Bind::Addresses(first, second)
+        }
     };
     let state = Path::new(&state);
     let socket = Path::new(&socket);
@@ -150,16 +163,23 @@ fn run() -> Result<(), &'static str> {
     };
     td_crypto::SystemEntropy::try_new().map_err(|_| "entropy unavailable")?;
     let stop = td_acme::challenge::Control::default();
-    if let Some(port) = port {
-        td_https::run_routed(&settings, state, app, Path::new(&second), port, &stop)
-    } else {
-        let (http, https) = endpoints(&first, &second)?;
-        td_https::run(&settings, state, app, http, https, &stop)
-    }
-    .map_err(|e| {
-        eprintln!("td-https: {e:?}");
-        "gateway stopped"
-    })
+    let (http, https) = match bind {
+        Bind::Routed(run, port) => {
+            return td_https::run_routed(&settings, state, app, Path::new(&run), port, &stop)
+                .map_err(stopped)
+        }
+        Bind::Inherited => (
+            inherited(std::io::stdin(), 80)?,
+            inherited(std::io::stdout(), 443)?,
+        ),
+        Bind::Addresses(http, https) => endpoints(&http, &https)?,
+    };
+    td_https::run(&settings, state, app, http, https, &stop).map_err(stopped)
+}
+
+fn stopped(e: td_acme::Error) -> &'static str {
+    eprintln!("td-https: {e:?}");
+    "gateway stopped"
 }
 
 fn main() -> ExitCode {

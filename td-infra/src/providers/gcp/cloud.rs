@@ -216,15 +216,14 @@ pub(crate) fn certificates(
     {
         return Err("expected absolute td-net path and 1 to 365 days");
     }
-    let public = probe(helper, p.public(), days);
     let review = probe(helper, p.review(), days);
-    let result = |v| match v {
+    let result = match review {
         Some(true) => "true",
         Some(false) => "false",
         None => "null",
     };
-    let healthy = public == Some(true) && review == Some(true);
-    writeln!(out,r#"{{"type":"certificates","days":{days},"healthy":{healthy},"public":{{"host":"{}","valid":{}}},"review":{{"host":"{}","valid":{}}}}}"#,p.public(),result(public),p.review(),result(review)).map_err(|_|"output failed")?;
+    let healthy = review == Some(true);
+    writeln!(out,r#"{{"type":"certificates","days":{days},"healthy":{healthy},"review":{{"host":"{}","valid":{result}}}}}"#,p.review()).map_err(|_|"output failed")?;
     if healthy {
         Ok(())
     } else {

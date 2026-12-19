@@ -30,8 +30,6 @@ fn plan(admission: &Alloc) -> Result<(Vec<Step>, Vec<RecipeCheck>), allocation::
     let mut steps = Vec::new();
     for step in [
         Step::assert_static(&[FORGE, DATABASE, HTTPS]),
-        Step::run("{root}", &[FORGE, "init-public", "{root}/public"]),
-        Step::run("{root}", &[FORGE, "public-status", "{root}/public"]),
         Step::WriteFile {
             path: "{root}/forge.tdb".into(),
             content: include_str!("../../../td-forge/forge.tdb").into(),
@@ -96,7 +94,7 @@ fn plan(admission: &Alloc) -> Result<(Vec<Step>, Vec<RecipeCheck>), allocation::
         Step::WriteFile {
             path: "{out}/result".into(),
             content:
-                "PASS: disabled workers and web services exited, the forge opened a public store, td-db verified the private schema and td-https required explicit CA terms\n"
+                "PASS: disabled workers and web services exited, td-db verified the private schema and td-https required explicit CA terms\n"
                     .into(),
             exec: false,
         },
@@ -135,8 +133,7 @@ mod tests {
             .any(|step| matches!(step, Step::WriteFile { content, .. }
         if content == include_str!("../../../td-forge/forge.tdb"))));
         for expected in [
-            &[FORGE, "public-status", "{root}/public"][..],
-            &[DATABASE, "verify", "--store", "{root}/store"],
+            &[DATABASE, "verify", "--store", "{root}/store"][..],
             &["{out}/bin/probe", "disabled", FORGE],
             &["{out}/bin/probe", "gateway", HTTPS],
         ] {

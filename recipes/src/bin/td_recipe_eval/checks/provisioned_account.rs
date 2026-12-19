@@ -61,7 +61,6 @@ struct Forge {
     primary: String,
     backup: String,
     hosts: String,
-    public: Option<String>,
     review: Option<String>,
     direct: bool,
 }
@@ -162,7 +161,6 @@ impl ProvisionedAccount {
             primary,
             backup,
             hosts,
-            public: None,
             review: None,
             direct: false,
         });
@@ -171,7 +169,6 @@ impl ProvisionedAccount {
 
     pub(crate) fn forge_web(
         &mut self,
-        public: Option<String>,
         review: Option<String>,
         listen: Option<&str>,
     ) -> Result<(), String> {
@@ -179,34 +176,24 @@ impl ProvisionedAccount {
             .forge
             .as_mut()
             .ok_or("enroll the operator before enabling HTTPS")?;
-        let p = public.as_deref().map(web_host).transpose()?;
         let r = review.as_deref().map(web_host).transpose()?;
-        if let (Some((_, a)), Some((_, b))) = (p, r) {
-            if a != b {
-                return Err("forge origins require the same ACME mode".into());
-            }
-        }
-        if p.is_some() && p == r {
-            return Err("public and private forge hosts must differ".into());
-        }
         forge.direct = match listen {
             None => false,
-            Some("direct" | "direct\n") if p.is_some() && r.is_some() => true,
-            _ => return Err("forge listen requires 'direct' and both public and review".into()),
+            Some("direct" | "direct\n") if r.is_some() => true,
+            _ => return Err("forge listen requires 'direct' and the review origin".into()),
         };
-        forge.public = public;
         forge.review = review;
         Ok(())
     }
 
     // The static executable from this deployment owns ACME syntax.
-    // Check both origins offline before writing the persistent volume.
+    // Check the review origin offline before writing the persistent volume.
     pub(crate) fn validate_web(&self, gateway: Option<&Path>) -> Result<(), String> {
         use std::process::{Command, Stdio};
         let Some(forge) = &self.forge else {
             return Ok(());
         };
-        for line in [&forge.public, &forge.review].into_iter().flatten() {
+        if let Some(line) = &forge.review {
             let gateway = gateway.ok_or("forge image has no HTTPS gateway")?;
             let status = Command::new(gateway)
                 .env_clear()
@@ -280,9 +267,6 @@ impl ProvisionedAccount {
             write_line("@var/lib/td/forge-primary", forge.primary.trim_end())?;
             write_line("@var/lib/td/forge-backup", forge.backup.trim_end())?;
             write_line("@var/lib/td/forge-hosts", forge.hosts.trim_end())?;
-            if let Some(line) = &forge.public {
-                write_line("@var/lib/td/forge-public", line.trim_end())?;
-            }
             if let Some(line) = &forge.review {
                 write_line("@var/lib/td/forge-review", line.trim_end())?;
             }
@@ -622,14 +606,7 @@ mod tests {
     fn forge_enrollment_requires_pinned_destinations() {
         let stem = "forge-server-x86-64";
         let key = |v| format!("{KEY_TYPE} {}", blob(KEY_TYPE, &[v; 32]));
-        for user in [
-            "td-git",
-            "td-publish",
-            "td-https",
-            "td-review-https",
-            "td-route",
-            "td-public",
-        ] {
+        for user in ["td-git", "td-publish", "td-review-https"] {
             assert!(ProvisionedAccount::new(stem, user, &key(1)).is_err());
         }
         let mut account = ProvisionedAccount::new(stem, "ada", &key(1)).unwrap();
@@ -682,7 +659,7 @@ mod tests {
         let seed = crate::test_temp::TempDir::new("forge-seed").unwrap();
         fs::create_dir(seed.path().join("@var")).unwrap();
         account.stage(seed.path()).unwrap();
-        for path in ["@var/lib/td/forge-public", "@var/lib/td/forge-review"] {
+        for path in ["@var/lib/td/forge-review", "@var/lib/td/forge-listen"] {
             assert!(!seed.path().join(path).exists());
         }
         assert_eq!(
@@ -696,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn forge_web_profiles_are_opt_in_per_origin() {
+    fn forge_review_profile_is_opt_in() {
         use crate::checks::native_boot::server_image::{account, parse_args};
         let config = crate::test_temp::TempDir::new("forge-profile").unwrap();
         let root = config.path();
@@ -716,41 +693,28 @@ mod tests {
             login.to_str().unwrap().into(),
         ])
         .unwrap();
-        let public =
-            "forge.example.org ops@example.org https://ca.invalid/directory --accept-terms\n";
-        let review = public.replace("forge.example.org", "review.example.org");
+        let review =
+            "review.example.org ops@example.org https://ca.invalid/directory --accept-terms\n";
         for bad in [
-            public.replace("https://", "http://"),
-            public.replace(" --accept-terms", ""),
-            public.repeat(2),
-            public.replace("forge.", "FORGE."),
-            public.replace("ops@", "ops\n@"),
-            public.replace("ca.invalid", "user@ca.invalid"),
+            review.replace("https://", "http://"),
+            review.replace(" --accept-terms", ""),
+            review.repeat(2),
+            review.replace("review.", "REVIEW."),
+            review.replace("ops@", "ops\n@"),
+            review.replace("ca.invalid", "user@ca.invalid"),
         ] {
-            fs::write(root.join("public"), bad).unwrap();
+            fs::write(root.join("review"), bad).unwrap();
             assert!(account(&options).is_err());
         }
-        fs::write(root.join("public"), public).unwrap();
-        let held = public.replace("--accept-terms", "--defer-acme");
-        let held_review = review.replace("--accept-terms", "--defer-acme");
-        fs::write(root.join("review"), &held_review).unwrap();
-        assert!(account(&options).is_err());
-        fs::write(root.join("review"), public).unwrap();
-        assert!(account(&options).is_err());
-        for (p, r, listen) in [
-            (None, None, None),
-            (Some(public), None, None),
-            (None, Some(review.as_str()), None),
-            (Some(public), Some(review.as_str()), None),
-            (Some(public), Some(review.as_str()), Some("direct")),
-            (
-                Some(held.as_str()),
-                Some(held_review.as_str()),
-                Some("direct"),
-            ),
-            (Some(public), Some(review.as_str()), Some("direct\n")),
+        let held = review.replace("--accept-terms", "--defer-acme");
+        for (r, listen) in [
+            (None, None),
+            (Some(review), None),
+            (Some(review), Some("direct")),
+            (Some(held.as_str()), Some("direct")),
+            (Some(review), Some("direct\n")),
         ] {
-            for (file, content) in [("public", p), ("review", r), ("listen", listen)] {
+            for (file, content) in [("review", r), ("listen", listen)] {
                 let path = root.join(file);
                 if let Some(text) = content {
                     fs::write(path, text).unwrap();
@@ -761,7 +725,7 @@ mod tests {
             let seed = crate::test_temp::TempDir::new("forge-web").unwrap();
             fs::create_dir(seed.path().join("@var")).unwrap();
             let profile = account(&options).unwrap();
-            if p.is_none() && r.is_none() {
+            if r.is_none() {
                 profile.validate_web(None).unwrap();
             } else {
                 assert_eq!(
@@ -783,7 +747,6 @@ mod tests {
             }
             profile.stage(seed.path()).unwrap();
             for (name, expected) in [
-                ("@var/lib/td/forge-public", p),
                 ("@var/lib/td/forge-review", r),
                 ("@var/lib/td/forge-listen", listen.map(|_| "direct\n")),
             ] {
@@ -798,7 +761,7 @@ mod tests {
                     assert!(!file.exists());
                 }
             }
-            if p.is_none() || r.is_none() {
+            if r.is_none() {
                 fs::write(root.join("listen"), "direct").unwrap();
                 assert!(account(&options).is_err());
             }

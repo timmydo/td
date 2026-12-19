@@ -5,7 +5,7 @@ private deployment in `git-forge-1`. It requests one `e2-standard-2`
 in `us-central1-a`, a 100 GiB balanced boot disk and one static external
 IPv4 address. No cloud worker is in this plan. The machine stays
 reachable by SSH only from the configured IPv4 range until publication.
-Public and review DNS use separate names on that address.
+The review DNS name points to that address.
 
 ## Check the monthly target offline
 
@@ -75,9 +75,9 @@ Confirm the credit and its renewal independently.
    ```
 
 3. Follow [enrollment and disk verification](PREFLIGHT.md) with real
-   mirror destinations, verified host keys and both HTTPS origins.
-   Build a fresh, unbooted disk with `--defer-acme` on both enrollment
-   lines. Check for `"acme":"deferred"` in the offline input receipt.
+   mirror destinations, verified host keys and the review HTTPS origin.
+   Build a fresh, unbooted disk with `--defer-acme` on the review enrollment
+   line. Check for `"acme":"deferred"` in the offline input receipt.
    Creation boots the machine. An older disk or an activated snapshot
    could start issuance immediately. The receipt cannot check this.
 
@@ -85,7 +85,7 @@ Confirm the credit and its renewal independently.
    [cloud driver](DESIGN.md#cloud-driver) through private status.
    Leave publication closed. Do not launch the trial builder.
 4. Verify the host key. Check `ssh operator https-status` for
-   `deferred` and the expected public and review settings. Keep
+   `deferred` and the expected review settings. Keep
    issuance deferred throughout private operation. Then
    [import trusted main](../td-forge/OPERATOR.md).
    For td choose SHA-1, a reviewed suite covering the guest inputs and
@@ -110,7 +110,7 @@ Confirm the credit and its renewal independently.
    [storage, mirrors and worker availability](MONITOR.md) with zero
    minimum online slots when local machines may sleep. Review the
    monthly estimate again before separately authorizing publication of
-   `code.tdlinux.org` and `review.tdlinux.org`.
+   `review.tdlinux.org`.
 6. If you deferred DNS configuration, verify the Cloudflare zone ID
    for `tdlinux.org`. Close any operator session. Add the zone to
    the original context and inspect the plan offline.
@@ -121,16 +121,17 @@ Confirm the credit and its renewal independently.
    ```
 
    Save the [updated profile](DESIGN.md#named-contexts) privately.
-   Confirm both hostnames and the unchanged provisioning resources.
+   Confirm the hostname and the unchanged provisioning resources.
    Follow the [cloud driver](DESIGN.md#cloud-driver) for the separately
    authorized publication.
 
 7. After authorized publication verify public DNS and TCP reachability
-   on 80 and 443 for both names. The shared router can accept and close
-   connections while the gateways wait. Check `ssh operator https-status`
-   again. Verify both names, contacts and issuer directories. Only
-   after accepting the terms for both and authorizing the orders, use
+   on 80 and 443 for the review name. The gateway's launcher binds both
+   ports while the gateway waits, so connections can open without an
+   answer. Check `ssh operator https-status` again. Verify the name,
+   contact and issuer directory. Only after accepting the terms and
+   authorizing the order, use
    [operator activation](../td-forge/OPERATOR.md#enable-https-on-the-forge-disk)
-   with that digest. Verify both certificates, HTTP-01 routing and
+   with that digest. Verify the certificate, HTTP-01 responses and
    SSH-approved browser pairing. This approval survives reboot and
    whole-disk restoration. Fence recovery copies before starting them.

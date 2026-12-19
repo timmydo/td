@@ -26,10 +26,6 @@ fn fixture() -> TempDir {
         ),
         ("listen", "direct\n".into()),
         (
-            "public",
-            "code.tdlinux.org ops@example.org https://ca.invalid/directory --defer-acme\n".into(),
-        ),
-        (
             "review",
             "review.tdlinux.org ops@example.org https://ca.invalid/directory --defer-acme\n".into(),
         ),
@@ -61,7 +57,7 @@ fn public_inputs_are_checked_before_building() {
     );
     assert_eq!(
         String::from_utf8(result.stdout).unwrap().trim(),
-        r#"{"type":"preflight","machine":"forge","public":"code.tdlinux.org","review":"review.tdlinux.org","login_keys":2,"admin_keys":1,"operator_keys":1,"local_receivers":0,"acme":"deferred","disk_gib":100,"disk_checked":false}"#
+        r#"{"type":"preflight","machine":"forge","review":"review.tdlinux.org","login_keys":2,"admin_keys":1,"operator_keys":1,"local_receivers":0,"acme":"deferred","disk_gib":100,"disk_checked":false}"#
     );
     for name in ["primary", "backup"] {
         fs::write(dir.join(name), "local sha1\n").unwrap()
@@ -118,20 +114,20 @@ fn invalid_keys_and_pins_are_refused_without_echo() {
         ("backup", "git@other.example.org repo".into()),
         ("listen", "forwarded".into()),
         (
-            "public",
-            "code.tdlinux.org ops@example.org https://ca.invalid/directory --accept-terms".into(),
+            "review",
+            "review.tdlinux.org ops@example.org https://ca.invalid/directory --accept-terms".into(),
         ),
         (
-            "public",
-            "review.tdlinux.org ops@example.org https://ca.invalid/directory --defer-acme".into(),
+            "review",
+            "code.tdlinux.org ops@example.org https://ca.invalid/directory --defer-acme".into(),
         ),
         (
             "review",
             "review.tdlinux.org ops@example.org https://ca.invalid/directory".into(),
         ),
         (
-            "public",
-            "code.tdlinux.org ops@example.org http://ca.invalid/directory --defer-acme".into(),
+            "review",
+            "review.tdlinux.org ops@example.org http://ca.invalid/directory --defer-acme".into(),
         ),
     ] {
         let file = dir.join(file);
@@ -162,4 +158,15 @@ fn refuses_symlinks_and_oversize_inputs() {
     fs::remove_file(&dst).unwrap();
     fs::write(&dst, format!("{}{}", key(3), " ".repeat(65536))).unwrap();
     assert!(!check(&dir).status.success());
+}
+
+#[test]
+fn a_leftover_public_origin_setting_is_refused() {
+    let dir = fixture();
+    assert!(check(&dir).status.success());
+    let public = "public.tdlinux.org ops@example.org https://ca.invalid/directory --defer-acme";
+    fs::write(dir.join("public"), public).unwrap();
+    let out = check(&dir);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no public origin"));
 }

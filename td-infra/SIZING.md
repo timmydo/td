@@ -87,7 +87,7 @@ At 130 it was 106,636,135 bytes against 314,045,391 on the control.
 The original index and a replaceable topic index account for all
 but two 1,852-byte boundary tables. Derived indexes stay on the
 forge. The control vault copy at 130 used 302,650,877 bytes.
-Add the separate td-db file (64 MiB here), public snapshots, staging,
+Add the separate td-db file (64 MiB here), staging,
 filesystem overhead and the rest of the installation.
 
 After stopping the original services we restored the latest
@@ -118,7 +118,7 @@ fetches (65 and 130). Git timings are paired with the segmented
 forge. These measurements include SSH setup on a shared host.
 Checkpoint pushes ranged from 288 to 5,565 ms on the control and
 56 to 87 ms on the segmented forge. Even ordinary pushes occasionally
-took seconds. Public HTTPS and cloud routing may differ.
+took seconds. Wide-area latency and cloud routing may differ.
 
 ## Project a month
 
@@ -166,7 +166,7 @@ send the inventory and metadata.
 Twenty full clones a day at 101 MB each add 58.3 GiB over 31 days.
 At the [example rate](production-budget.example.json) of $0.12/GiB,
 those clones and 0.21 GiB of backup bodies cost about $7.02.
-Include fetches, mirrors, builder traffic, public reads and protocol
+Include fetches, mirrors, builder traffic, review pages and protocol
 overhead in the [100 GiB allowance](PRODUCTION.md#check-the-monthly-target-offline).
 Round the combined estimate up to whole GiB for the budget command.
 Track actual transfers and revisit the schedule and recovery window

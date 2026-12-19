@@ -1886,28 +1886,24 @@ without KVM can boot and must be checked before running guests.
 Neither the ordinary server nor the forge grants this access. The
 builder image starts no worker and cannot also select `--forge`.
 
-The optional `forge-server-x86-64` variant defines eleven daemons after
+The optional `forge-server-x86-64` variant defines eight daemons after
 sysinit. `forge-db` runs as td-git and checks the admin socket with
 `td-db-server stats`. The queue preparer and two independent publication
 loops require the database. Two receive-pack transports run as the
-service-only td-publish user. A pair of HTTPS gateways and a pair
-of persistent SCGI handlers each require an enrollment file via
-`condition-path=` after td-firstboot. The public pair checks
-`/var/lib/td/forge-public` and the review pair checks
-`/var/lib/td/forge-review`. The `https-router` unit also checks
-the review file and exits successfully if the public file is absent.
-Both enrollments together enable the shared HTTP-01 and TLS listeners.
-With deferred ACME, the router can listen while each gateway launcher
-waits for the forge operator's persistent approval. Service startup
-alone establishes neither approval nor certificate availability.
-The router unit execs a fixed launcher. In direct mode this binds
-ports 80 and 443 and passes them through the service identity switch.
-The supervisor and sibling units never hold these sockets. Router
-diagnostics still go to the unit log via stderr.
-These five units use `restart=on-failure`.
-The review handler also requires the database. Public reads use a
-separate snapshot. The six core units stay supervised independently of
-web enrollment. All eleven use leaf shutdown.
+service-only td-publish user. The review HTTPS gateway and its
+persistent SCGI handler each require the enrollment file
+`/var/lib/td/forge-review` via `condition-path=` after td-firstboot.
+With deferred ACME, the gateway launcher waits for the forge
+operator's persistent approval. Service startup alone establishes
+neither approval nor certificate availability.
+The `review-https` unit execs a fixed root launcher. In direct mode
+this binds ports 80 and 443 and passes them through the service
+identity switch to the gateway. The supervisor and sibling units never
+hold these sockets. Gateway diagnostics still go to the unit log via
+stderr. These two units use `restart=on-failure`.
+The review handler also requires the database. The six core units
+stay supervised independently of web enrollment. All eight use leaf
+shutdown.
 Boot health still depends on the server services, so an
 uninitialized repository or unreachable remote leaves SSH available.
 See [the account and storage contract](../td-forge/DESIGN.md#td-server-profile).

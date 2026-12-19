@@ -118,10 +118,11 @@ peer. The peer transfers a disposable client to the primary account.
 That client imports main and clones with stock Git. It submits eight
 successive changes, checking the higher priority of two outbound slots
 verifies each bundle. Each round requires refusal before approval,
-explicit approval, landing and separate publication of the public tip.
-The enrolled gateways must remain dormant through those landings.
+explicit approval and landing.
+The enrolled review gateway must answer no request through those
+landings.
 Check refusal of delegated and mismatched certificate approvals,
-activate the synthetic origins over operator SSH, verify the
+activate the synthetic review origin over operator SSH, verify the
 listeners and require the same approval after cold recovery.
 This isolated network has no reachable issuer.
 
@@ -141,10 +142,10 @@ and boots it with pristine firmware variables. Check the host key,
 main, receiver tip and interrupted attempt. Authorize the exact retry,
 require `uncertain` followed by `observed`, and compare both delivery
 histories with the landing log. Both boots also
-check the public tip, both HTTP-01 responders and unissued TLS
-gateways on shared ports 80 and 443 with `listen` set to `direct`.
-Require the router to run as td-route without effective capabilities,
-all four high ports closed, separate runtime permissions and operator
+check the review HTTP-01 responder and unissued TLS gateway on
+ports 80 and 443 with `listen` set to `direct`. Require the gateway
+to run as td-review-https without effective capabilities, the four
+high ports closed, separate runtime permissions and operator
 revocation.
 After recovery the same disk receives a new deployment through
 `td-boot install` in a private maintenance guest. The fixture pads the
@@ -273,8 +274,8 @@ successfully.
 
 ## Forge qualification
 
-To exercise both HTTPS origins on loopback, use a Linux host with
-HTTPS-capable Git and standard Cargo target directories.
+To exercise the review HTTPS origin on loopback, use a Linux host with
+Git and standard Cargo target directories.
 
 ```sh
 cargo build --release --locked --offline --manifest-path td-db-server/Cargo.toml
@@ -287,16 +288,14 @@ TD_TEST_TRUSTED_ROOT=private TD_FORGE_HTTPS_QUALIFY=1 \
     --test acme_protocol -- --ignored qualify_forge_https
 ```
 
-The test starts two gateways, two SCGI handlers and a database.
-It seeds local certificate checkpoints, stalls connections to check
+The test starts a review gateway, its SCGI handler and a database.
+It seeds a local certificate checkpoint, stalls connections to check
 admission and recovery, pairs a browser by local operator command,
-then approves and lands two submissions with fixture evidence. It
-verifies both hash formats, explicit snapshot release, clone and fetch
-across certificate replacement and restart, strict fsck and session
-revocation. The other `acme_protocol` tests cover HTTP-01 issuance
-and renewal with a disposable issuer. No live CA or DNS is required.
-Repeat the command with `TD_FORGE_HTTPS_SHARED=1` to exercise a router
-and two independent gateways on the same HTTP and HTTPS ports.
+then approves and lands two submissions with fixture evidence in
+both hash formats. The paired session survives certificate
+replacement and a gateway restart until operator revocation ends it.
+The other `acme_protocol` tests cover HTTP-01 issuance and renewal
+with a disposable issuer. No live CA or DNS is required.
 The ordinary `shared_origin_issuance_isolation_and_refusal` test routes
 two local issuer challenges and verifies the resulting TLS sessions,
 unknown and ambiguous names, mismatched Host and independent shutdown.

@@ -286,8 +286,6 @@ fn integration() -> io::Result<()> {
         std::thread::sleep(Duration::from_millis(250));
     }
     operator(&["init", "sha1"])?;
-    operator(&["init-public"])?;
-    check(operator(&["public-status"])? == "-\n")?;
     run(ssh("operator", &["import"]).stdin(File::open("base.bundle")?))?;
     operator(&["protect-main", base.trim(), "0", "topic", SUITE])?;
     operator(&[
@@ -339,7 +337,6 @@ fn landing(n: usize, base: &str) -> io::Result<()> {
     writeln!(File::create("checkout/README")?, "round {n}")?;
     git(&["-C", "checkout", "commit", "-am", "candidate"])?;
     let tip = git(&["-C", "checkout", "rev-parse", "HEAD"])?;
-    let public = if n == 1 { "-" } else { base };
     wait(&["builder-status"], |s| s == "high 1 0\nlow 1 0\n")?;
     git(&[
         "-C",
@@ -377,23 +374,11 @@ fn landing(n: usize, base: &str) -> io::Result<()> {
             .success(),
     )?;
     operator(&["candidate-diff", ticket])?;
-    check(
-        !ssh("operator", &["publish-public", ticket, result, public])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?
-            .success(),
-    )?;
-    let unchanged = operator(&["public-status"])?;
-    check(unchanged.split_ascii_whitespace().last() == Some(public))?;
     operator(&["approve", ticket, result, "1", EVIDENCE])?;
     if n == ROUNDS {
         fs::write("hold", result)?;
     }
     operator(&["land", ticket, result])?;
-    check(operator(&["public-status"])? == unchanged)?;
-    operator(&["publish-public", ticket, result, public])?;
-    check(operator(&["public-status"])?.trim().strip_prefix("sha1 ") == Some(result))?;
     if n == 1 {
         for name in ["primary", "backup"] {
             operator(&["add-mirror", name, ticket, result, "-"])?;
@@ -462,18 +447,29 @@ fn client_hello(mut wire: impl Write, host: &str) -> io::Result<()> {
     wire.write_all(host.as_bytes())
 }
 
+// The review-https unit's current process: the waiting launcher until
+// the operator approves issuance, then the gateway itself.
+fn gateway_process() -> io::Result<String> {
+    let status = run(Command::new("/bin/td-svc").args(["status", "review-https"]))?;
+    let pid = status
+        .split_ascii_whitespace()
+        .find_map(|s| s.strip_prefix("pid="))
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(invalid)?;
+    let mut path = [0; 32];
+    let mut dst = &mut path[..];
+    write!(dst, "/proc/{pid}/status")?;
+    let n = 32 - dst.len();
+    let path = std::str::from_utf8(path.get(..n).ok_or_else(invalid)?).map_err(|_| invalid())?;
+    fs::read_to_string(path)
+}
+
 fn web(recovered: bool) -> io::Result<()> {
     use std::net::TcpStream;
     use std::os::unix::{fs::MetadataExt, net::UnixStream};
     for (path, owner, group, mode) in [
-        ("/run/td-route", 977, 977, 0o700),
-        ("/run/td-public-ingress", 978, 977, 0o2710),
-        ("/run/td-review-ingress", 979, 977, 0o2710),
-        ("/run/td-public", 982, 978, 0o2710),
         ("/run/td-review-web", 980, 979, 0o2710),
-        ("/var/home/td-https", 978, 978, 0o700),
         ("/var/home/td-review-https", 979, 979, 0o700),
-        ("/var/lib/td/forge-snapshots", 980, 982, 0o2750),
         ("/var/lib/td/forge-acme", 980, 980, 0o711),
     ] {
         let attrs = fs::symlink_metadata(path)?;
@@ -483,24 +479,24 @@ fn web(recovered: bool) -> io::Result<()> {
         )?;
         check(matches!(fs::read_dir(path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied))?;
     }
-    let ingress = &[
-        "/run/td-public-ingress/http.sock",
-        "/run/td-public-ingress/tls.sock",
-        "/run/td-review-ingress/http.sock",
-        "/run/td-review-ingress/tls.sock",
-    ];
     let state = operator(&["https-status"])?;
     let (first, settings) = state.split_once('\n').ok_or_else(invalid)?;
     let (mode, digest) = first.split_once(' ').ok_or_else(invalid)?;
     check(
         digest.len() == 64
             && settings
-                == concat!(
-        "public forge.example.invalid ops@example.invalid https://ca.invalid/directory\n",
-        "review review.example.invalid ops@example.invalid https://ca.invalid/directory\n"
-    ),
+                == "review review.example.invalid ops@example.invalid https://ca.invalid/directory\n",
     )?;
     witness("https-digest", digest, recovered)?;
+    let identity = |process: &str| {
+        [
+            "Uid:\t979\t979\t979\t979",
+            "Gid:\t979\t979\t979\t979",
+            "CapEff:\t0000000000000000",
+        ]
+        .iter()
+        .all(|expected| process.lines().any(|line| line == *expected))
+    };
     if !recovered {
         check(mode == "deferred")?;
         for (key, id) in [("agent", digest), ("operator", SUITE)] {
@@ -512,8 +508,14 @@ fn web(recovered: bool) -> io::Result<()> {
             )?;
         }
         check(operator(&["https-status"])? == state)?;
-        let table = fs::read_to_string("/proc/net/unix")?;
-        check(!listening_paths(&table).any(|path| ingress.contains(&path)))?;
+        // The launcher holds the listeners but waits for approval.
+        let start = Instant::now();
+        while !gateway_process()
+            .is_ok_and(|p| identity(&p) && p.lines().any(|line| line == "Name:\ttd-forge"))
+        {
+            check(start.elapsed() < Duration::from_secs(20))?;
+            std::thread::sleep(Duration::from_millis(250));
+        }
         check(operator(&["enable-https", digest, "--accept-terms"])?.starts_with("enabled "))?;
         writeln!(io::stdout(), "TD-FORGE-HTTPS-ENABLED")?;
     } else {
@@ -527,30 +529,24 @@ fn web(recovered: bool) -> io::Result<()> {
         let listeners = listening_paths(&table)
             .filter(|path| path.starts_with("/proc/self/fd/") && path.ends_with("/.listener"))
             .count();
-        let routed = ingress
-            .iter()
-            .filter(|p| listening_paths(&table).any(|v| v == **p))
-            .count();
-        if listeners == 3 && routed == 4 && operator(&["revoke-review"]).is_ok() {
+        let serving =
+            gateway_process().is_ok_and(|p| p.lines().any(|line| line == "Name:\ttd-https"));
+        if listeners == 2 && serving && operator(&["revoke-review"]).is_ok() {
             break;
         }
         if start.elapsed() > Duration::from_secs(20) {
             writeln!(
                 io::stderr(),
-                "forge-probe: forge services unavailable ({listeners} SCGI and control, {routed} ingress)"
+                "forge-probe: review services unavailable ({listeners} SCGI and control, gateway {serving})"
             )?;
             return Err(invalid());
         }
         std::thread::sleep(Duration::from_millis(250));
     }
     for path in [
-        "/run/td-public/public.sock",
         "/run/td-review-web/review.sock",
         "/run/td-review-web/operator/control.sock",
-    ]
-    .into_iter()
-    .chain(ingress.iter().copied())
-    {
+    ] {
         check(
             matches!(UnixStream::connect(path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied),
         )?;
@@ -566,60 +562,26 @@ fn web(recovered: bool) -> io::Result<()> {
         _ => Err(invalid()),
     };
     let connect = |port| {
-        let start = Instant::now();
-        let stream = loop {
-            match TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)) {
-                Err(e)
-                    if e.kind() == io::ErrorKind::ConnectionRefused
-                        && start.elapsed() < Duration::from_secs(20) =>
-                {
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-                value => break value?,
-            }
-        };
+        let stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         io::Result::Ok(stream)
     };
-    for host in ["forge.example.invalid", "review.example.invalid"] {
-        writeln!(
-            io::stdout(),
-            "forge-probe: checking {host} HTTP-01 and TLS ports"
-        )?;
-        let mut listener = connect(80)?;
-        write!(listener, "GET / HTTP/1.1\r\nHost: {host}\r\n\r\n")?;
-        let mut response = [0; 12];
-        listener.read_exact(&mut response)?;
-        check(&response == b"HTTP/1.1 404")?;
-        // No issuer. This checks closure only. The loopback issuer
-        // fixture separately exercises successful TLS through the router.
-        let mut tls = connect(443)?;
-        client_hello(&mut tls, host)?;
-        expect_closed(tls)?;
-    }
-    let mut unknown = connect(80)?;
-    unknown.write_all(b"GET / HTTP/1.1\r\nHost: unknown.example.invalid\r\n\r\n")?;
-    expect_closed(unknown)?;
-    let status = run(Command::new("/bin/td-svc").args(["status", "https-router"]))?;
-    let pid = status
-        .split_ascii_whitespace()
-        .find_map(|s| s.strip_prefix("pid="))
-        .and_then(|s| s.parse::<u32>().ok())
-        .ok_or_else(invalid)?;
-    let mut path = [0; 32];
-    let mut dst = &mut path[..];
-    write!(dst, "/proc/{pid}/status")?;
-    let n = 32 - dst.len();
-    let path = std::str::from_utf8(path.get(..n).ok_or_else(invalid)?).map_err(|_| invalid())?;
-    let process = fs::read_to_string(path)?;
-    for expected in [
-        "Name:\ttd-https",
-        "Uid:\t977\t977\t977\t977",
-        "Gid:\t977\t977\t977\t977",
-        "CapEff:\t0000000000000000",
-    ] {
-        check(process.lines().any(|line| line == expected))?;
-    }
+    let host = "review.example.invalid";
+    writeln!(
+        io::stdout(),
+        "forge-probe: checking {host} HTTP-01 and TLS ports"
+    )?;
+    let mut listener = connect(80)?;
+    write!(listener, "GET / HTTP/1.1\r\nHost: {host}\r\n\r\n")?;
+    let mut response = [0; 12];
+    listener.read_exact(&mut response)?;
+    check(&response == b"HTTP/1.1 404")?;
+    // No issuer. This checks closure only. The loopback issuer
+    // fixture separately exercises successful TLS through the gateway.
+    let mut tls = connect(443)?;
+    client_hello(&mut tls, host)?;
+    expect_closed(tls)?;
+    check(identity(&gateway_process()?))?;
     writeln!(io::stdout(), "TD-FORGE-ORIGINS")
 }
 
@@ -664,12 +626,6 @@ fn verify(phase: Phase) -> io::Result<()> {
     let recovered = phase != Phase::Interrupt;
     let result = fs::read_to_string("result")?;
     web(recovered)?;
-    check(
-        operator(&["public-status"])?
-            .trim_end()
-            .strip_prefix("sha1 ")
-            == Some(result.as_str()),
-    )?;
     let queue = operator(&["queue"])?;
     check(queue.split_ascii_whitespace().next() == Some(&result))?;
     witness("agent-policy", &operator(&["agents"])?, recovered)?;
@@ -846,9 +802,6 @@ fn deliveries_cover_every_attempt_through_the_pinned_end() {
 fn disabled(forge: &str) -> io::Result<()> {
     for args in [
         ["worker", "serve"],
-        ["appliance", "https-router"],
-        ["appliance", "public-https"],
-        ["appliance", "public-scgi"],
         ["appliance", "review-https"],
         ["appliance", "review-scgi"],
     ] {
@@ -916,7 +869,7 @@ fn main() -> io::Result<()> {
                     contact,
                     directory,
                     "/account",
-                    "/public.sock",
+                    "/review.sock",
                     "127.0.0.1:8080",
                     "127.0.0.1:8443",
                 ])

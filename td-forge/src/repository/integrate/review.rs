@@ -146,7 +146,6 @@ fn dispatch(
     let mut page = Page {
         admission,
         body: Vec::new(),
-        tip: "",
     };
     let mut requested = Target::Queue;
     let result = query.ok_or(Failure::Usage).and_then(|query| {
@@ -567,7 +566,6 @@ fn detail(
     let mut notes = Page {
         admission: page.admission,
         body: Vec::new(),
-        tip: "",
     };
     let mut drafts = None;
     let (ticket, selected, (revision, context, checks, state, policy, full_origin, record_origin)) =

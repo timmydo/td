@@ -240,7 +240,6 @@ mod tests {
         let mut page = Page {
             admission: &Alloc::new(n),
             body: Vec::new(),
-            tip: "",
         };
         show(&mut page, old, new)?;
         Ok(String::from_utf8(page.body).unwrap())
@@ -324,7 +323,6 @@ mod tests {
         let mut page = Page {
             admission: &admission,
             body: Vec::new(),
-            tip: "",
         };
         page.review_text(b"before\xff\r\nafter", true).unwrap();
         page.review_text(b"x\xff\r", false).unwrap();

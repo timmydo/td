@@ -568,38 +568,6 @@ impl Objects {
         Self::assemble(admission, head, &mut snapshot, size)
     }
 
-    // Capture offsets from the same open files as the authenticated pack.
-    pub(super) fn publication(
-        &self,
-        admission: &impl Reservations,
-        head: &Head,
-        parts: &mut Vec<(Id, usize, u32)>,
-    ) -> Result<Vec<u8>, Failure> {
-        let (mut snapshot, size) = self.pin(admission, head, pack::MAX_PACK)?;
-        let mut end = (size as usize)
-            .checked_sub(snapshot.width)
-            .ok_or_else(invalid)?;
-        if head.parts.len() != head.bases.len() {
-            return Err(invalid().into());
-        }
-        for (&base, file) in head.bases.iter().rev().zip(&snapshot.bodies.0) {
-            end = end.checked_sub(file.limit() as usize).ok_or_else(invalid)?;
-            if (size as usize) - end > crate::snapshot::public::MAX_SUFFIX {
-                break;
-            }
-            let mut count = [0; 4];
-            file.get_ref().read_exact_at(&mut count, 8)?;
-            td_alloc::push_in(admission, parts, (base, end, u32::from_be_bytes(count)))
-                .map_err(pack::Error::from)?;
-        }
-        if parts.len() == head.bases.len() && parts.len() < MAX_INCREMENTS {
-            if let Ok(checkpoint) = self.read_cuts(head, &snapshot) {
-                checkpoint.publish(admission, size as usize, parts)?;
-            }
-        }
-        Self::assemble(admission, head, &mut snapshot, size)
-    }
-
     fn authenticated_body(
         admission: &impl Reservations,
         head: &Head,

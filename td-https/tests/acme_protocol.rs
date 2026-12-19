@@ -955,3 +955,33 @@ fn gateway_requires_terms_and_exact_resolver_invocation() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("usage: td-https"));
     }
 }
+
+#[test]
+fn inherited_listeners_replace_both_bindings() {
+    use std::process::{Command, Stdio};
+    let run = |extra: &[&str], stdin: Stdio| {
+        let out = Command::new(env!("CARGO_BIN_EXE_td-https"))
+            .args([
+                "localhost",
+                "operator@example.test",
+                "https://localhost/directory",
+                "/missing/state",
+                "/missing/socket",
+                "--inherited",
+            ])
+            .args(extra)
+            .stdin(stdin)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let cookie = ["--accept-terms", "--session-cookie", "__Host-td-review"];
+    assert!(run(&["127.0.0.1:1028", "--accept-terms"], Stdio::null()).contains("usage: td-https"));
+    let loopback = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stderr = run(&cookie, Stdio::from(std::os::fd::OwnedFd::from(loopback)));
+    assert!(
+        stderr.contains("wrong inherited listener address"),
+        "{stderr}"
+    );
+}

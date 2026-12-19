@@ -1,6 +1,6 @@
 # Monitor an enrolled forge
 
-Use a trusted operator machine to sample one dual-origin td forge with
+Use a trusted operator machine to sample one enrolled td forge with
 both mirrors registered. The command runs once. An external scheduler
 can collect its JSON and alert on exit failure. Check its local plan first.
 
@@ -35,13 +35,13 @@ two aliases, thresholds and observations.
 
 - `services` reports each required daemon from `/bin/td-svc status`.
   It checks sshd, td-admin, the database, preparation and mirror workers,
-  both receivers, both SCGI and HTTPS pairs and the router. Each must be
+  both receivers and the review SCGI handler and HTTPS gateway. Each must be
   ready with a PID and a zero failure counter. `ready-with-failures`
   raises an alert even while the process is running. The supervisor
   retains earlier failures across readiness until a sufficiently long
   run exits cleanly or the counter is explicitly reset. A skipped unit
-  on a machine without both web origins counts as unhealthy. This is a
-  supervisor check. Test TLS and public fetches independently.
+  on a machine without the review origin counts as unhealthy. This is a
+  supervisor check. Test TLS and sign-in independently.
 - `free_mib` comes from `/bin/df -k --output=avail /var`, rounded down.
   The first threshold sets the minimum. The example requests 8 GiB.
   A filesystem estimate cannot guarantee enough Btrfs metadata space.
@@ -67,14 +67,14 @@ authorization for publication, backups or failover.
 
 ## Certificate renewal alerts
 
-From a machine that reaches both HTTPS listeners, run the following
+From a machine that reaches the review HTTPS listener, run the following
 after DNS and certificate issuance. No operator or provider keys are used.
 
 ```sh
 td-infra certificates PROFILE --apply /absolute/path/to/td-net 14
 ```
 
-Alert on nonzero exit. Each host's `valid` is true if the server
+Alert on nonzero exit. The review host's `valid` is true if the server
 authenticates now and the same chain verifies 14 days out, false if it
 fails the future check, and null if the probe failed (including an
 already expired certificate). Choose a horizon from 1 through 365 days.

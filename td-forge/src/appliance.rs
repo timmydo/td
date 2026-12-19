@@ -184,7 +184,6 @@ fn operator(request: &str) -> io::Result<()> {
         }
         "import" if words.next().is_none() => import(),
         "https-status" | "enable-https" => web::activation(op, words),
-        "init-public" | "public-status" | "publish-public" => web::operator(op, words),
         "publish-key" => match (words.next(), words.next()) {
             (Some(name), None) => transport::public_key(name),
             _ => Err(invalid()),
@@ -314,13 +313,8 @@ pub(super) fn service(role: &str) -> io::Result<()> {
                 .exec())
         }
         "primary" | "backup" => transport::connect(role),
-        "start-router" => web::start_router(),
-        "https-router"
-        | "https-router-direct"
-        | "public-https"
-        | "review-https"
-        | "public-scgi"
-        | "review-scgi" => web::service(role),
+        "start-review-https" => web::start_review(),
+        "review-https" | "review-scgi" => web::service(role),
         "serve-primary" | "serve-backup" => {
             transport::serve(role.strip_prefix("serve-").ok_or_else(invalid)?)
         }

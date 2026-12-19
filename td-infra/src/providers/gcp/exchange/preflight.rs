@@ -122,11 +122,9 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
         }
         if dns {
             self.zone(buf, p)?;
-            for step in [Step::Public, Step::Review] {
-                let r = step.resource(p, None, &mut storage)?;
-                if observed(step, self.get(buf, r.kind, r.read)?)?.is_some() {
-                    return Err("DNS name already in use");
-                }
+            let r = Step::Review.resource(p, None, &mut storage)?;
+            if observed(Step::Review, self.get(buf, r.kind, r.read)?)?.is_some() {
+                return Err("DNS name already in use");
             }
         }
         writeln!(self.output,r#"{{"type":"verified","preflight":"fresh","project":"{project}","zone":"{zone}","machine":"{}","dns_checked":{dns}}}"#,p.name()).map_err(|_|IO)

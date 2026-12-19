@@ -337,7 +337,7 @@ fn one_private_production_vm_with_local_workers_fits_the_monthly_plan() {
     assert!(!private
         .iter()
         .any(|r| r.contains("\"443\"") || r.contains("api.cloudflare.com")));
-    assert!(resources.contains("code.tdlinux.org") && resources.contains("review.tdlinux.org"));
+    assert!(resources.contains("review.tdlinux.org"));
 
     let path = registry.0.join("cost");
     let cost = fs::read_to_string(budget).unwrap();
@@ -437,7 +437,7 @@ fn attach_dns_once_without_redirecting_the_private_deployment() {
 }
 
 #[test]
-fn dns_attachment_refuses_overlapping_public_names() {
+fn dns_attachment_refuses_overlapping_review_names() {
     let r = Registry::new();
     let profile = private_profile(&r);
     r.call(

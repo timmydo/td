@@ -181,7 +181,6 @@ mod tests {
         let mut page = Page {
             admission: &admission,
             body: Vec::new(),
-            tip: "",
         };
         let commands = format!("restrict,command=\"agent alice 2.NEVER\" {KEY}\nrestrict,command=\"backup\" {KEY}\nrestrict,command=\"builder laptop\" {KEY}\n");
         list(&mut page, Source::Delegates, Ok(List::Text(&commands))).unwrap();

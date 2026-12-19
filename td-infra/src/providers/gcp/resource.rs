@@ -19,7 +19,6 @@ pub enum Step<'a> {
     Disk,
     Instance,
     Web,
-    Public,
     Review,
     Schedule(u16),
     DailyDisk(&'a str, u64),
@@ -29,11 +28,11 @@ pub enum Step<'a> {
 use Step::*;
 
 pub const PROVISION: &[Step<'static>] = &[Image, Network, Subnet, Address, Ssh, Disk, Instance];
-pub const PUBLISH: &[Step<'static>] = &[Web, Public, Review];
+pub const PUBLISH: &[Step<'static>] = &[Web, Review];
 
 impl Step<'_> {
     pub fn dns(self) -> bool {
-        matches!(self, Public | Review)
+        self == Review
     }
     pub fn kind(self) -> &'static str {
         match self {
@@ -45,7 +44,6 @@ impl Step<'_> {
             Disk => "disk",
             Instance => "instance",
             Web => "web",
-            Public => "public",
             Review => "review",
             Schedule(_) => "schedule",
             DailyDisk(..) => "daily-disk",
@@ -72,7 +70,6 @@ impl Step<'_> {
             image,
             disk,
             ssh,
-            public,
             review,
             ..
         } = &p.forge;
@@ -111,7 +108,7 @@ impl Step<'_> {
                     .map_err(|_| SPACE)?,
                 n,
             ),
-            Public | Review => ("", if self == Public { public } else { review }),
+            Review => ("", review),
             DailyDisk(snapshot, snapshot_id) => {
                 if !name(snapshot, 63) || snapshot_id == 0 {
                     return Err("invalid scheduled snapshot");
@@ -176,7 +173,7 @@ impl Step<'_> {
             },
             Disk=>format_into(&mut fields,format_args!(r#""sourceImage":"projects/{project}/global/images/{image}","sizeGb":"{disk}","type":"projects/{project}/zones/{zone}/diskTypes/pd-balanced""#)),
             Instance=>format_into(&mut fields,format_args!(r#""machineType":"projects/{project}/zones/{zone}/machineTypes/{machine}","tags":{{"items":["{n}"]}},"disks":[{{"boot":true,"autoDelete":false,"source":"projects/{project}/zones/{zone}/disks/{n}"}}],"networkInterfaces":[{{"subnetwork":"projects/{project}/regions/{region}/subnetworks/{n}","nicType":"GVNIC","accessConfigs":[{{"type":"ONE_TO_ONE_NAT","natIP":"{}"}}]}}],"deletionProtection":true,"shieldedInstanceConfig":{{"enableSecureBoot":false}},"serviceAccounts":[]"#,address)),
-            Public|Review=>return Err("expected a Compute resource"),
+            Review=>return Err("expected a Compute resource"),
             DailyDisk(snapshot,_)=>format_into(&mut fields,format_args!(r#""sourceSnapshot":"projects/{project}/global/snapshots/{snapshot}","type":"projects/{project}/zones/{zone}/diskTypes/pd-balanced""#)),
             Schedule(days)=>format_into(&mut fields,format_args!(r#""snapshotSchedulePolicy":{{"schedule":{{"dailySchedule":{{"daysInCycle":1,"startTime":"04:00"}}}},"retentionPolicy":{{"maxRetentionDays":{days},"onSourceDiskDelete":"KEEP_AUTO_SNAPSHOTS"}}}}"#)),
             Snapshot(_)=>format_into(&mut fields,format_args!(r#""sourceDisk":"projects/{project}/zones/{zone}/disks/{n}""#)),

@@ -49,7 +49,7 @@ Use a dedicated hostname and service identity for this profile.
 
 Build from a trusted checkout with the locked dependency sources
 available locally. The second command builds the example application
-used below.
+used below, the forge's [review handler](../td-forge/DESIGN.md#paired-private-review).
 
 ```sh
 cargo build --locked --offline --release --manifest-path td-https/Cargo.toml --bin td-https
@@ -62,39 +62,44 @@ and neither requests a certificate nor accepts any terms.
 
 Install the binaries under a supervisor. The commands below assume
 they are on the service PATH. The [td forge server image](../td-forge/OPERATOR.md#enable-https-on-the-forge-disk)
-ships both binaries and can supervise each origin separately. A
-separate Linux front end can run both public processes against a
-read-only copy of the published snapshot. Never expose a private
-repository, the scheduler or the operator's SSH keys to either process.
+ships both binaries and supervises the review origin. Never expose
+the scheduler, publisher credentials or the operator's SSH keys to
+either process.
 
-Use a dedicated service identity without root privileges. Give the
-handler only the public snapshot and a writable runtime directory.
-Give the gateway its private persistent state directory and access
-to the socket. Use a stable trusted mount namespace with procfs,
-a directory for each purpose owned by the service account with mode
-0700, and an absolute socket path at most 107 bytes long. Keep the
-certificate directory outside the handler's view. For separate local
-accounts, make the socket directory mode 2710 with the gateway's
-dedicated group. A [group-readable snapshot](../td-forge/OPERATOR.md#set-up-the-store-once)
-uses the handler's own group. Use separate mount and process
-namespaces where the same numeric UID is mapped into both.
-Restart both processes after boot. The socket directory may be ephemeral.
+Use dedicated service identities without root privileges. The review
+handler needs the operator's private repository, the operator
+database role and a writable runtime directory. Give the gateway its
+private persistent state directory and access to the socket. Use a
+stable trusted mount namespace with procfs, a directory for each
+purpose owned by its service account with mode 0700, and an absolute
+socket path at most 107 bytes long. Keep the certificate directory
+outside the handler's view. For separate local accounts, make the
+socket directory mode 2710 with the gateway's dedicated group. The
+setgid bit assigns that group to the handler socket. Use separate
+mount and process namespaces where the same numeric UID is mapped
+into both. Restart both processes after boot. The socket directory
+may be ephemeral.
 
-1. Configure a single lowercase public DNS name pointing to the gateway.
-   Route TCP 80 to its HTTP-01 listener and TCP 443 to its TLS listener.
-   For the example below forward to ports 8080 and 8443 respectively.
-   Route every published address, including IPv6 if advertised. Keep
-   the original HTTP Host and TLS server name. Builders connect outbound
-   over SSH and need no public names or listeners.
+The gateway sees private traffic including the session cookie and is
+trusted for the integrity of the browser session. Keep it separate
+from the repository, SSH identities and pairing control socket.
+
+1. Configure a single lowercase public DNS name such as
+   `review.example.org` pointing to the gateway. Route TCP 80 to its
+   HTTP-01 listener and TCP 443 to its TLS listener. For the example
+   below forward to ports 8081 and 8444 respectively. Route every
+   published address, including IPv6 if advertised. Keep the original
+   HTTP Host and TLS server name. Builders connect outbound over SSH
+   and need no public names or listeners.
 2. Allow outbound DNS and HTTPS for the CA. Provide a correct system
    clock, working entropy, and a resolver environment. td-https invokes
    its own bounded resolver helper for CA connections.
-3. Start the persistent application. For the forge, publish an
-   [independent public snapshot](../td-forge/OPERATOR.md#publish-a-public-snapshot)
-   first. The hostname root serves the browser and is the Git clone URL.
+3. Create `/run/td-review` owned by the handler with mode 2710 and
+   group restricted to the gateway. Recreate it at boot. Start the
+   handler with the correct private TD_FORGE_RUN.
 
 ```sh
-td-forge public-scgi /srv/forge/public /run/forge-public
+td-forge review-scgi /srv/forge/private review.example.org alex /run/td-review
 ```
 
 4. Choose a compatible public ACME directory and a contact address.
@@ -104,59 +109,37 @@ td-forge public-scgi /srv/forge/public /run/forge-public
    by clients. For production set `directory` to the production HTTPS URL.
 
 ```sh
-td-https forge.example.org operator@example.org "$directory" \
-    /var/lib/td-https/account /run/forge-public/public.sock \
-    0.0.0.0:8080 0.0.0.0:8443 --accept-terms --git-protocol
-```
-
-5. Monitor the service log, certificate expiry and a trusted client
-   fetch. The first TLS connections close until the CA issues the
-   certificate. Port 80 answers challenges only. Once issued, open
-   `https://forge.example.org/` and run the following on a client.
-
-```sh
-git -c protocol.version=2 ls-remote https://forge.example.org/
-git -c protocol.version=2 clone --bare https://forge.example.org/ check.git
-git -C check.git fsck --strict
-```
-
-## Private review deployment
-
-Use another hostname such as `review.example.org`. Use the
-[shared address router](#shared-address) below or give the private
-gateway its own address. In the latter case forward that address's
-ports 80 and 443 to private gateway ports 8081 and 8444.
-Give it a separate service identity, checkpoint directory and
-listener pair. Authenticate the browser in the [review handler](../td-forge/DESIGN.md#paired-private-review).
-It needs the operator database role. The private gateway sees private
-traffic including the session cookie and is trusted for the integrity of
-the browser session. Keep it separate from the public service, repository,
-SSH identities and pairing control socket.
-
-Create `/run/td-review` owned by the handler with mode 2710 and group
-restricted to its private gateway. The setgid bit assigns that group to
-the handler socket. Recreate the directory at boot. Start the handler
-with the correct private TD_FORGE_RUN. Accept each issuer's terms before
-starting its gateway.
-
-```sh
-td-forge review-scgi /srv/forge/private review.example.org alex /run/td-review
 td-https review.example.org operator@example.org "$directory" \
     /var/lib/td-review-https/account /run/td-review/review.sock \
     0.0.0.0:8081 0.0.0.0:8444 --accept-terms --session-cookie __Host-td-review
 ```
 
-Open the private HTTPS origin on the standard port and follow the
-[pairing instructions](../td-forge/OPERATOR.md#pair-a-browser-over-ssh).
-Both gateways can run on one machine with distinct port mappings. The
-gateways do not select an application from the request. Never reuse
-the private hostname or route its traffic to a public service.
+5. Monitor the service log and certificate expiry. The first TLS
+   connections close until the CA issues the certificate. Port 80
+   answers challenges only. Once issued, open the origin on the
+   standard port and follow the
+   [pairing instructions](../td-forge/OPERATOR.md#pair-a-browser-over-ssh).
+
+The gateway does not select an application from the request. Never
+reuse the review hostname for another application.
+
+## Inherited listeners
+
+`--inherited` replaces `HTTP_BIND HTTPS_BIND`. A trusted launcher
+binds the ports and supplies the TCP listeners on stdin for HTTP-01
+and stdout for TLS. The gateway requires local addresses
+`0.0.0.0:80` and `0.0.0.0:443` in that order, so it needs no
+capability to bind them. It writes diagnostics to stderr. On a
+[forge disk](../td-forge/OPERATOR.md#enable-https-on-the-forge-disk)
+with direct listeners, a fixed root launcher supplies them to the
+review gateway through the service identity switch.
 
 ## Shared address
 
-Point both names to the same address and forward TCP 80 and 443 to
-the router's 8080 and 8443. Preserve Host and SNI. Keep the handlers
-as above. Use a third unprivileged service account for the router.
+Point two names to the same address and forward TCP 80 and 443 to
+the router's 8080 and 8443. Preserve Host and SNI. Run each
+application's handler as for direct binding. Use a separate
+unprivileged service account for the router.
 Each gateway needs its own empty runtime directory, mode 2710, owned
 by that gateway with the router's dedicated group. Recreate them on
 boot under root-owned directories without group or world write access.
@@ -169,23 +152,21 @@ Run each command as the corresponding service account. Use the same
 CA terms and checkpoint requirements as for direct binding.
 
 ```sh
-td-https forge.example.org operator@example.org "$directory" \
-    /var/lib/td-https/account /run/forge-public/public.sock \
-    --routed /run/forge-ingress 443 --accept-terms --git-protocol
+td-https www.example.org operator@example.org "$directory" \
+    /var/lib/td-www-https/account /run/www/app.sock \
+    --routed /run/www-ingress 443 --accept-terms
 td-https review.example.org operator@example.org "$directory" \
     /var/lib/td-review-https/account /run/td-review/review.sock \
     --routed /run/review-ingress 443 --accept-terms --session-cookie __Host-td-review
 td-https --route 0.0.0.0:8080 0.0.0.0:8443 \
-    forge.example.org /run/forge-ingress review.example.org /run/review-ingress
+    www.example.org /run/www-ingress review.example.org /run/review-ingress
 ```
 
-On a [forge disk](../td-forge/OPERATOR.md#enable-https-on-the-forge-disk)
-with direct listeners, `--route-stdio` replaces `--route HTTP_BIND
-HTTPS_BIND`. The trusted launcher supplies TCP listeners on stdin
-and stdout. The unprivileged router checks for local addresses
-`0.0.0.0:80` and `0.0.0.0:443` in that order. It writes diagnostics
-to stderr and starts no child process. Neither gateway inherits the
-listeners.
+`--route-stdio` replaces `--route HTTP_BIND HTTPS_BIND`. A trusted
+launcher supplies TCP listeners on stdin and stdout. The unprivileged
+router checks for local addresses `0.0.0.0:80` and `0.0.0.0:443` in
+that order. It writes diagnostics to stderr and starts no child
+process. Neither gateway inherits the listeners.
 
 The argument after each runtime directory in `--routed` is the client
 HTTPS port for Host validation. Use 443 for private review. The router

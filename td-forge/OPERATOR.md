@@ -24,7 +24,6 @@ of **public** inputs named `profile`.
 | `primary` | One line such as `git@github.com owner/project.git` |
 | `backup` | One line such as `git@claw1 /srv/git/project.git` |
 | `known_hosts` | One verified `host ssh-ed25519 BASE64` line per SSH host |
-| `public` | Optional [public HTTPS enrollment](#enable-https-on-the-forge-disk) |
 | `review` | Optional [private HTTPS enrollment](#enable-https-on-the-forge-disk) |
 
 Use host names resolvable by the VM and port 22. For a local rehearsal
@@ -138,59 +137,54 @@ replacing a disk.
 
 ### Enable HTTPS on the forge disk
 
-By default the appliance serves SSH only. The supervisor skips both
-the gateway and handler for each absent enrollment. Before building the disk,
-optionally create `profile/public`, `profile/review` or both. Each
-file has one line, with one ASCII space between fields.
+By default the appliance serves SSH only. Without an enrollment the
+supervisor skips both the review gateway and its handler. Before
+building the disk, optionally create `profile/review` with one line,
+with one ASCII space between fields.
 
 ```text
 HOST EMAIL DIRECTORY_URL --defer-acme
 ```
 
-Use distinct lowercase DNS names such as `forge.example.org` and
-`review.example.org`. Supply an operator contact email and the
-issuer's public HTTPS ACME directory URL. These are public disk
-inputs. Never put secrets in either file. Use the same last word for
-both origins. With `--defer-acme`, boot and private SSH operation
-require no CA contact. Outside td-infra, an operator who has already
-accepted the issuer's terms can substitute `--accept-terms` to
-start issuance immediately at boot.
+Use a lowercase DNS name such as `review.example.org`. Supply an
+operator contact email and the issuer's public HTTPS ACME directory
+URL. These are public disk inputs. Never put secrets in the file.
+With `--defer-acme`, boot and private SSH operation require no CA
+contact. Outside td-infra, an operator who has already accepted the
+issuer's terms can substitute `--accept-terms` to start issuance
+immediately at boot.
 The composer runs the packaged static `td-https --check` offline
-for each origin before creating the volume. This verifies syntax
-only. Rehearse against staging using a separate disposable disk.
+before creating the volume. This verifies syntax only. Rehearse
+against staging using a separate disposable disk.
 
 For a VM with its own public IPv4 address and no port translation,
-enroll both origins and put the single word `direct` on one line in
-`profile/listen`. Open TCP 80 and 443 only at public cutover.
-The router takes both standard ports and leaves all four high ports
-closed. Omit `listen` to use port forwarding.
+enroll the review origin and put the single word `direct` on one line
+in `profile/listen`. Open TCP 80 and 443 only at public cutover. The
+gateway takes both standard ports from its root launcher and leaves
+ports 8081 and 8444 closed. Omit `listen` to use port forwarding.
 
 | Files present | Route TCP 80 to | Route TCP 443 to |
 | --- | --- | --- |
-| `public` alone | VM port 8080 | VM port 8443 |
-| `review` alone | VM port 8081 | VM port 8444 |
-| `public` and `review` | VM port 8080 | VM port 8443 |
-| `public`, `review` and `listen` | VM port 80 | VM port 443 |
+| `review` | VM port 8081 | VM port 8444 |
+| `review` and `listen` | VM port 80 | VM port 443 |
 
-Point both names at the same public address for a dual enrollment.
-Use the VM ports above over IPv4. Preserve HTTP Host and
-TLS SNI. The [router](../td-https/DESIGN.md#shared-address) forwards
-challenges and encrypted traffic to the respective gateways.
-Keep both persistent checkpoints, `/var/home/td-https/account` and
-`/var/home/td-review-https/account`, private to their own gateways.
-With both names active, ports 8081 and 8444 stay closed. Restrict
-direct access to the high ports. Advertise only routed addresses.
-Allow outbound DNS and HTTPS to the CA and check the VM clock.
-Builder machines need only their outbound SSH connection.
+Use the VM ports above over IPv4. Preserve HTTP Host and TLS SNI.
+Keep the persistent checkpoint `/var/home/td-review-https/account`
+private to the gateway. Restrict direct access to the high ports.
+Advertise only routed addresses. Allow outbound DNS and HTTPS to the
+CA and check the VM clock. Builder machines need only their outbound
+SSH connection.
 
 For deferred issuance, check `ssh operator https-status` over a
-verified connection. Expect `deferred DIGEST`, then one line per
-role with its hostname, contact and directory URL. Check every
-line against your disk inputs. The shared router can bind its ports
-while both gateway launchers wait. Neither gateway accepts requests
-or contacts the issuer yet. An immediate enrollment says `immediate`.
+verified connection. Expect `deferred DIGEST`, then one `review`
+line with the hostname, contact and directory URL. Check it against
+your disk inputs. Until approval the gateway contacts no issuer and
+answers no request. With direct listeners it already holds ports 80
+and 443, so a connection completes its TCP handshake and waits
+unanswered; what is still queued is served once the gateway starts. An
+immediate enrollment says `immediate`.
 
-After confirming DNS and port routing and accepting each issuer's
+After confirming DNS and port routing and accepting the issuer's
 terms, substitute the inspected SHA-256 digest in this command.
 
 ```sh
@@ -199,43 +193,25 @@ ssh operator https-status
 ```
 
 Expect `enabled` and the same digest. Check status after a lost reply.
-This authorizes both enrolled gateways to start within five seconds
-and renew automatically across reboots. It leaves DNS, firewall rules
-and Git publication unchanged. Treat activation as permanent on this
-disk. Fence restored copies before boot. Status reports authorization
-only. Verify each certificate independently. TLS connections
-close until issuance succeeds. Check `/var/log/svc/public-https.log`
-and `/var/log/svc/review-https.log` for issuance and renewal.
-For a shared address check `td-svc status https-router` for a running
-PID and inspect `/var/log/svc/https-router.log`. With review alone
-the router exits successfully and can show `ready pid=-`. In that
-case the review gateway owns its ports directly.
+This authorizes the gateway to start within five seconds and renew
+automatically across reboots. It leaves DNS, firewall rules and Git
+publication unchanged. Treat activation as permanent on this disk.
+Fence restored copies before boot. Status reports authorization
+only. Verify the certificate independently. TLS connections close
+until issuance succeeds. Check `/var/log/svc/review-https.log` for
+the listener handoff, issuance and renewal.
 
 For private review, initialize the repository first. Visit the
 review URL from your device and [pair it over SSH](#pair-a-browser-over-ssh).
 On the image both the handler and the gateway are already supervised.
 After pairing, confirm the ticket and candidate before each action.
-
-For public reads, initialize the independent store once and release
-a completed landing explicitly. All reachable history becomes public.
-Verify the ticket and result from `landing-log` before publication.
-
-```sh
-ssh operator init-public
-ssh operator public-status
-ssh operator publish-public "$ticket" "$result" -
-git -c protocol.version=2 ls-remote https://forge.example.org/ refs/heads/main
-```
-
-Only the first release uses `-`. For each later release, pass the
-current public commit ID from `public-status` as the last argument.
-Confirm the reported tip via HTTPS. Automatic mirror publication
-remains independent. Until initialization the public handler waits
-for the snapshot store. For more details see [td-https](../td-https/DESIGN.md).
+Public history reaches readers through the
+[Git destinations](#publish-main-to-git-remotes). For more details see
+[td-https](../td-https/DESIGN.md).
 
 ## Deploy and replace a cloud VM
 
-1. Build a new persistent disk with the public profile above. Use
+1. Build a new persistent disk with the profile above. Use
    `--size` to budget for main, private branches, retained reports,
    backups and updates. Use `--vhd` for fixed VHD imports. Follow
    the [server disk instructions](../td-svc/DESIGN.md#cloud-images)
@@ -260,7 +236,6 @@ report current. Save their tips, the queue, landing log, builder and
 agent policy, SSH fingerprints and intended grants outside the VM.
 Stop the VM, snapshot the complete disk and retain a private off-host
 copy. Protect it like the host, publisher and TLS private keys it contains.
-Save the current public tip independently if public reads are enabled.
 Keep the previous verified backup until the new copy boots and passes
 readback. A Git mirror alone omits pending branches and review state.
 
@@ -269,8 +244,8 @@ automatic restarts. Restore to a **new disk** with client access blocked
 except for the operator, and block outbound publication at the network
 boundary. Boot with fresh UEFI variables. Verify the same host key,
 operator access, main, outstanding attempts, grants and each remote
-tip against the saved records. Check any public tip and both enabled
-certificates before restoring the corresponding port forwarding.
+tip against the saved records. Check an enabled review certificate
+before restoring the corresponding port forwarding.
 If review is enabled, run `ssh operator revoke-passkeys` **before**
 reopening review access. A whole-disk restore keeps the database epoch
 and can reinstate passkeys revoked after the snapshot. Audit SSH keys
@@ -1199,8 +1174,8 @@ remains available for a later push.
 
 ### Review in a browser
 
-Use a dedicated private HTTPS origin. Keep public browsing on a
-separate origin, process account and store. The review process needs the operator's private
+Use a dedicated private HTTPS origin with its own process account.
+The review process needs the operator's private
 repository and td-db socket. Keep publisher credentials and worker
 access separate.
 
@@ -1211,7 +1186,7 @@ Run the persistent handler under the forge identity with a fixed
 gateway socket. See the [private protocol](DESIGN.md#paired-private-review)
 for the matching SCGI fields and directory permissions. Select
 `--session-cookie __Host-td-review` on the
-[private gateway](../td-https/DESIGN.md#private-review-deployment).
+[private gateway](../td-https/DESIGN.md#deployment).
 
 ```sh
 td-forge review-scgi /srv/forge/private review.example.org alex /run/td-review
@@ -1349,7 +1324,7 @@ login, expiry and isolation with a disposable repository first.
 3. Choose **Approve and land on main** to accept the displayed commits
    and advance main together. For a prefix, later commits stay queued.
    If the ticket already has an approval, choose **Land on main**.
-   Publication to mirrors and the public snapshot is separate.
+   Publication to mirrors is separate.
 4. To stop a review, open **Other decisions**. Deferring, requesting
    changes and rejecting apply to the entire submission and withdraw
    approval. They leave refs unchanged. To send saved comments, use
@@ -1507,8 +1482,7 @@ On a transient failure the next pass resumes at the first
 unconfirmed landing. Stop the service or timer and investigate an interrupted
 send, divergence or restore. The private review queue links to
 **Publication status** for each mirror's last confirmation and
-next landing. That page reads local records only. Public snapshot
-publication remains separate.
+next landing. That page reads local records only.
 
 ### Catch up or recover
 
@@ -1544,155 +1518,10 @@ A successful probe leaves the remote untouched. If the remote is
 several landings ahead, recover a consistent backup before resuming.
 See [restore reconciliation](DESIGN.md#resuming-publication-after-restore).
 
-## Publish a public snapshot
+## Export a standalone snapshot for offline use
 
-Authorize the entire history reachable from the chosen landing,
-including messages, author information and files deleted in later
-commits. Keep the private database, submissions, check reports and
-mirror configuration out of the public service. This step has its
-own publication decision and leaves every mirror position unchanged.
-
-### Set up the store once
-
-Choose a new absolute path for `public` outside the private store.
-Use a trusted local filesystem with directory sync, atomic renames
-and advisory locks. Allow space for two full snapshots, staging
-and any packs still held by downloads in progress.
-
-```sh
-"$forge" init-public "$public"
-"$forge" public-status "$public"
-```
-
-That form creates an owner-only store. For an unprivileged service
-on the same Linux host, you may instead give a dedicated reader
-group read-only access. Prepare a separate parent directory owned by
-the publisher with that group and mode 2750, including setgid. Use a
-umask such as 0027 that preserves group read and directory traversal.
-Give the serving account that group, with no access to private state.
-Use this form **instead of** the first initialization command.
-
-```sh
-"$forge" init-public "$public" --group-read
-```
-
-Initialization stages the complete store in a private sibling
-directory before renaming it into place without replacing an existing
-entry. Use the same publisher UID for every update. If interrupted, first
-check `public-status`. Repeat initialization only for an absent
-store. Every switch preserves mode 2750 on the directories and 0640 on
-the selector, pack, head and index. Keep the group and modes intact
-on restore. Readers can see both slots, including a new snapshot
-before selection. Serve only through the public handler.
-
-### Advance and verify
-
-Read `ticket` and `result` from the private landing log. Check
-`public-status` before each publication. Set `old_public` to `-`
-for an empty store or to the exact public commit ID in the second
-field. You can skip ahead to a later landing if its history still
-contains that commit.
-
-```sh
-"$forge" landing-log "$repo"
-"$forge" public-status "$public"
-"$forge" publish-public "$repo" "$ticket" "$result" "$old_public" "$public"
-"$forge" public-status "$public"
-"$forge" verify-public "$public" "$result"
-```
-
-Expect the new ID in the status line. Verification succeeds silently
-after checking the entire selected pack and Git index. With the same
-ID, you can inspect a directory or save a file. The listing uses NUL
-terminators. Treat both outputs as untrusted bytes.
-
-```sh
-"$forge" public-tree "$public" "$result" > root.list
-"$forge" public-file "$public" "$result" "$path_in_repo" > preview
-```
-
-For a local smoke test set `consumer` to a fresh directory name.
-Use absolute paths without shell metacharacters or spaces.
-
-```sh
-git -c protocol.version=0 clone --bare --no-local \
-    --upload-pack="$forge upload-public" "file://$public" "$consumer"
-git -C "$consumer" show-ref
-git -C "$consumer" fsck --strict
-```
-
-Expect only `refs/heads/main` at `result`. After an interrupted
-publication, check the active ID before trying again. If it has
-advanced, verify that ID. If it remains at the expected old ID,
-retry the same publication. Stop if the ID is unexpected or a
-verification fails. Take a damaged store offline and rebuild it at
-a fresh path from a known good landing. Never edit the selector or
-expose the other slot directly.
-
-### Serve the browser and Git over HTTPS
-
-For a dedicated public hostname follow the
-[td-https deployment guide](../td-https/DESIGN.md). It runs
-`td-forge public-scgi DIR RUN` continuously with automatic HTTP-01
-issuance and renewal at the gateway. Use `--git-protocol` on that
-gateway to preserve Git protocol negotiation. The clone URL is the root of that
-hostname. Each enabled HTTPS origin needs DNS and inbound ports 80
-and 443. Paired review needs a separate hostname and can share the
-[public address](../td-https/DESIGN.md#shared-address). Submissions and
-builders use SSH. Builders can connect outbound without public names.
-
-#### Using an existing CGI host
-
-A Linux web server with a CGI adapter can run the release binary
-on td or another distribution. Give its isolated viewer a read-only
-mount of the public store, with the owner UID mapped so it can
-read the owner-only files. Provide procfs at `/proc`. Give it no
-access to private repositories, database sockets or publisher
-credentials. No Git executable is needed on the serving side.
-
-Before exposing this service to the Internet, test isolation from
-private data, slow downloads and exhausted workers on the actual
-host. See [qualification](DESIGN.md#qualification).
-
-Mount one fixed command such as
-`/opt/td-forge public-cgi /srv/forge/public` at a URL such as
-`https://forge.example.org/project.git`. Keep the arguments fixed
-even for queries without an equals sign. Disable static file serving
-there. Route requests to that command with the following CGI fields.
-
-| Request | CGI input |
-| --- | --- |
-| All | `REQUEST_METHOD`, raw `QUERY_STRING` and the suffix as `PATH_INFO` |
-| Browser GET | Empty suffix or `/`. Start with an empty query. |
-| Discovery GET | `/info/refs` with query `service=git-upload-pack` |
-| Fetch POST | `/git-upload-pack`, empty query, `CONTENT_TYPE`, `CONTENT_LENGTH` and the framed request body on stdin |
-
-Forward Git-Protocol as `HTTP_GIT_PROTOCOL` and Content-Encoding as
-`HTTP_CONTENT_ENCODING`. Require HTTPS and set time, concurrency,
-memory and request limits at the front end. Cap the framed POST body
-at 16 MiB. The command also caps decoded data at 16 MiB. Forward
-the CGI status, headers and body, streaming large responses.
-
-Open the URL to browse the current root. File links carry the
-displayed commit. A 409 means main moved, so return to the current
-root. To test the Git routes use another fresh destination.
-
-```sh
-git -c protocol.version=2 clone --bare https://forge.example.org/project.git public.git
-git -C public.git show-ref
-git -C public.git fsck --strict
-```
-
-The [HTTP service](DESIGN.md#smart-http-for-public-main) serves only
-public main. A client that offers a recent common base and accepts
-thin packs can receive just the missing increments. Otherwise expect
-a full snapshot. If the tip changes during negotiation, restart the
-fetch. Push and private review remain separate.
-
-### Export a standalone snapshot for offline use
-
-Check that the entire reachable history may be public. For a public
-landing, export the logged result and import it into a fresh directory.
+Check that the entire reachable history may be public. Export the
+logged result of a landing and import it into a fresh directory.
 Use an absolute path for `fresh_snapshot`.
 
 ```sh
@@ -1711,5 +1540,3 @@ git clone --bare --no-local --upload-pack="$forge upload-pack" \
 git -C "$consumer" show-ref
 git -C "$consumer" fsck --strict
 ```
-
-This export also leaves the active public store unchanged.

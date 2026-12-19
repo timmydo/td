@@ -136,7 +136,6 @@ mod tests {
         let mut page = Page {
             admission: &admission,
             body: Vec::new(),
-            tip: "",
         };
         let view = View {
             job: Id::Sha256([1; 32]),

@@ -1,4 +1,4 @@
-//! Sample the dual-origin forge with the two identities it already admits.
+//! Sample the forge with the two identities it already admits.
 use crate::{admin, Result};
 use std::io::Write;
 use std::time::Duration;
@@ -15,11 +15,8 @@ const UNITS: &[&str] = &[
     "forge-backup",
     "receive-primary",
     "receive-backup",
-    "public-scgi",
-    "public-https",
     "review-scgi",
     "review-https",
-    "https-router",
 ];
 
 struct Monitor<'a> {

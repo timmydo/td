@@ -81,7 +81,7 @@ td-infra plan td-infra/forge.example.json
 
 The [production example](forge.example.json) includes DNS. The
 [rehearsal example](rehearsal.example.json) uses git-forge-1 with
-synthetic origins. Both use documentation SSH addresses. Replace
+a synthetic origin. Both use documentation SSH addresses. Replace
 placeholders before use. Keep secrets out of these regular JSON files.
 Each fits in 4096 bytes. Duplicate and additional keys are errors.
 
@@ -93,8 +93,8 @@ Each fits in 4096 bytes. Duplicate and additional keys are errors.
   can cross namespace boundaries. Review effective permissions separately.
 * `forge` describes the deployment. Choose a machine type, an image
   starting with the namespace followed by a hyphen, a disk size and an
-  IPv4 SSH range that admits the operator and builders. Supply distinct
-  public and review hostnames under the configured domain.
+  IPv4 SSH range that admits the operator and builders. Supply the
+  review hostname under the configured domain.
 * The optional `dns` section selects Cloudflare and its zone ID. Only
   `production` can configure DNS. A `rehearsal` requires a domain ending
   in `.invalid`. Without DNS the plan omits publication, including the
@@ -160,7 +160,7 @@ and staging object create and read access using the
 The project query uses POST and changes no state. It also checks that the
 zone is up, the machine type is present, and each planned Compute name is
 free. With DNS requested, require access to the active zone and no records
-at either name. Use status for an existing machine.
+at the review name. Use status for an existing machine.
 
 These checks cannot reserve resources, detect every conditional grant,
 prove quota or billing, verify bucket privacy or establish DNS write
@@ -344,12 +344,12 @@ the object before provisioning. Never reuse an image name for new bytes.
 Build with `./build-server-image --size GIB` using exactly `disk_gib`.
 The guest GPT backup header must remain at the end of the block device.
 Use a [forge disk](../td-forge/OPERATOR.md) with its own SSH public
-inputs and both DNS names configured. Enrollment preflight requires
-`--defer-acme` for both names. Verify deferred status over SSH on
+inputs and the review DNS name configured. Enrollment preflight requires
+`--defer-acme` for that name. Verify deferred status over SSH on
 the actual guest. Cloud operations, including publish, grant no
 certificate authority. Only the separate [operator activation](../td-forge/OPERATOR.md#enable-https-on-the-forge-disk)
-allows the gateways to contact their issuers. Require `direct` in `profile/listen`
-so the dual-origin router actually accepts the two standard ports. The
+allows the gateway to contact its issuer. Require `direct` in `profile/listen`
+so the review gateway actually accepts the two standard ports. The
 requested custom image uses
 UEFI and gVNIC. Its dedicated VPC has MTU 1500 and a single
 10.42.0.0/24 subnet. The VM requests no service accounts, a retained
@@ -380,13 +380,13 @@ state only. Verify the host
 key and guest health independently before publishing.
 
 Publish requires the same observed IP, a matching active Cloudflare
-zone and an initial check of both names. It opens 80 and 443 and
-requests two DNS-only A records. Each record is checked again before
+zone and an initial check of the review name. It opens 80 and 443 and
+requests one DNS-only A record. The record is checked again before
 creation. A name with other records, ambiguous results or conflicting
 content stops the operation. This sequence is not atomic. If a reply
 is lost, inspect outstanding provider operations before restarting.
-Never blindly repeat a POST. Check DNS propagation, certificates and
-the separately authorized public Git snapshot independently.
+Never blindly repeat a POST. Check DNS propagation and certificates
+independently.
 See the [Cloudflare records API](https://developers.cloudflare.com/api/resources/dns/subresources/records/methods/create/).
 
 ## Daily disk backups
