@@ -51,8 +51,8 @@ fn strict_profile_refusals_emit_no_partial_plan() {
         ("forge-001", "other-001"),
         ("cloudflare", "other"),
         ("gcp", "other"),
-        ("review.tdlinux.org", "review.nottdlinux.org"),
-        ("review.tdlinux.org", "tdlinux.org"),
+        ("code.tdlinux.org", "code.nottdlinux.org"),
+        ("code.tdlinux.org", "tdlinux.org"),
         ("us-central1-a", "us-central1-az"),
         ("192.0.2.42/32", "0.0.0.0/0"),
         ("192.0.2.42/32", "192.0.2.42/24"),
@@ -190,7 +190,7 @@ impl Fake {
                 } else if kind == "zone" {
                     json!({"status":200,"body":{"success":true,"result":{"name":"tdlinux.org","status":"active","id":"00000000000000000000000000000000"}}})
                 } else if cf {
-                    assert!(url.ends_with("?name.exact=review.tdlinux.org&per_page=5"));
+                    assert!(url.ends_with("?name.exact=code.tdlinux.org&per_page=5"));
                     let records: Vec<_> = self.data.get(kind).into_iter().cloned().collect();
                     json!({"status":200,"body":{"success":true,"result_info":{"total_count":records.len()},"result":records}})
                 } else if let Some(row) = self.data.get(kind) {

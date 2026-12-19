@@ -337,7 +337,7 @@ fn one_private_production_vm_with_local_workers_fits_the_monthly_plan() {
     assert!(!private
         .iter()
         .any(|r| r.contains("\"443\"") || r.contains("api.cloudflare.com")));
-    assert!(resources.contains("review.tdlinux.org"));
+    assert!(resources.contains("code.tdlinux.org"));
 
     let path = registry.0.join("cost");
     let cost = fs::read_to_string(budget).unwrap();

@@ -18,6 +18,6 @@
     "disk_gib": 100,
     "ssh_source": "192.0.2.42/32",
     "domain": "tdlinux.org",
-    "review": "review.tdlinux.org"
+    "review": "code.tdlinux.org"
   }
 }

@@ -110,7 +110,7 @@ Confirm the credit and its renewal independently.
    [storage, mirrors and worker availability](MONITOR.md) with zero
    minimum online slots when local machines may sleep. Review the
    monthly estimate again before separately authorizing publication of
-   `review.tdlinux.org`.
+   `code.tdlinux.org`.
 6. If you deferred DNS configuration, verify the Cloudflare zone ID
    for `tdlinux.org`. Close any operator session. Add the zone to
    the original context and inspect the plan offline.
@@ -135,3 +135,50 @@ Confirm the credit and its renewal independently.
    with that digest. Verify the certificate, HTTP-01 responses and
    SSH-approved browser pairing. This approval survives reboot and
    whole-disk restoration. Fence recovery copies before starting them.
+
+## Move the review hostname
+
+The review hostname is a disk input and a registered profile field.
+The forge reads it from `/var/lib/td/forge-review`, written once from
+`profile/review` when the disk is built. A context accepts no edit
+other than `attach-dns`. Neither offers an in-place rename. Build a
+fresh disk whose `review` line names the new host and register a new
+context for it. Registration refuses a context that shares the old
+one's bucket or, in the same project, its service account, image or
+disk names, so choose new resources as for any replacement
+([named contexts](DESIGN.md#named-contexts)). Deploy it with steps 1
+to 3 of the
+[replacement](../td-forge/OPERATOR.md#deploy-and-replace-a-cloud-vm),
+fencing the old VM and its publishers. Do not restore a whole-disk
+snapshot of the old VM: it carries the old enrollment, and so the old
+name.
+
+The new forge starts empty. The repository, publisher grants, builder
+enrollments, pending branches, reviews, queue and landing log stay on
+the old VM. Carry them across only through a
+[logical td-db restore](../td-forge/DESIGN.md#backing-up-a-repository),
+or start the repository again from a Git mirror of main.
+
+The new name changes everything bound to the old one:
+
+- The approval digest covers the hostname. `https-status` reports
+  `deferred` with a new digest until `enable-https` approves it.
+- The certificate checkpoint records its name. A checkpoint carried
+  over for another name stops the gateway with a conflict. A fresh
+  disk starts without one.
+- Passkeys are scoped to their hostname. The handler requires the
+  origin `https://HOST` and the SHA-256 of that host as the relying
+  party ID, so no passkey made for the old name can sign in.
+- A fresh disk has no `credentials` file in
+  `/var/home/td-git/review-passkeys`, so there is nothing to revoke:
+  register each trusted passkey again. A copied file is bound to the
+  store ID, store epoch, hostname and integrator, so every read of it
+  fails as invalid and sign-in, registration and the passkey list all
+  fail. If one was copied, run `ssh operator revoke-passkeys` to
+  rewrite it empty under the new binding first.
+- Session cookies are host-only. Pair each browser again over SSH.
+
+Publish creates the new name's A record and never deletes records.
+Remove the old name's record at the DNS provider separately. The old
+VM, its disk and its static address are not deleted either; remove
+them once the new forge is serving.
