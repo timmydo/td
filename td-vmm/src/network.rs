@@ -3,7 +3,6 @@ use crate::{invalid, virtio::Descriptor};
 use std::{
     fs::File,
     io,
-    net::SocketAddrV4,
     os::unix::{fs::FileExt, net::UnixDatagram},
     time::Duration,
 };
@@ -47,8 +46,8 @@ pub(super) struct Nic {
     other: Address,
     wire: Option<UnixDatagram>,
     /// A user network's: the router's end of the wire until the router
-    /// takes it, and the host resolver.
-    user: Option<(Option<UnixDatagram>, Option<SocketAddrV4>)>,
+    /// takes it, and what the guest may reach.
+    user: Option<(Option<UnixDatagram>, crate::user_net::Egress)>,
 }
 
 impl Nic {
@@ -63,7 +62,7 @@ impl Nic {
     /// The user network's NIC: every guest frame crosses the wire to the
     /// router thread, which owns the segment (td-vmm/DESIGN.md, "User
     /// network"); `router` hands out the router's end.
-    pub(super) fn user(resolver: Option<SocketAddrV4>) -> io::Result<Self> {
+    pub(super) fn user(egress: crate::user_net::Egress) -> io::Result<Self> {
         let (wire, router) = UnixDatagram::pair()?;
         wire.set_read_timeout(Some(Duration::from_millis(100)))?;
         wire.set_write_timeout(Some(Duration::from_millis(1)))?;
@@ -79,13 +78,13 @@ impl Nic {
                 router: None,
             },
             wire: Some(wire),
-            user: Some((Some(router), resolver)),
+            user: Some((Some(router), egress)),
         })
     }
     /// Hands the router its end of the wire, once.
-    pub(super) fn router(&mut self) -> Option<(UnixDatagram, Option<SocketAddrV4>)> {
-        let (router, resolver) = self.user.as_mut()?;
-        Some((router.take()?, *resolver))
+    pub(super) fn router(&mut self) -> Option<(UnixDatagram, crate::user_net::Egress)> {
+        let (router, egress) = self.user.as_mut()?;
+        Some((router.take()?, *egress))
     }
     pub(super) fn paired(socket: UnixDatagram, client: bool) -> io::Result<Self> {
         crate::kvm::require_datagram(&socket)?;

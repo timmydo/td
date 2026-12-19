@@ -688,10 +688,11 @@ refused) when given, or else the first IPv4 `nameserver` in the host's
 nameservers are skipped. A missing file or one with no IPv4 nameserver
 starts the network with no resolver: 10.0.2.3 is then refused like any
 unlisted destination, and everything else works. `--dns` requires
-`--net user`.
+`--net user` or `--net public`; the public network takes only `--dns`
+and never reads resolv.conf ("Public network" below).
 
-Destinations map as follows; anything not listed is refused (TCP RST,
-UDP dropped):
+Destinations map as follows ("Public network" below narrows them);
+anything not listed is refused (TCP RST, UDP dropped):
 
 - 10.0.2.2 is the host's loopback: a connection to 10.0.2.2:PORT is a
   host connection to 127.0.0.1:PORT. This is the address td's VM feed
@@ -807,6 +808,43 @@ lease, resolves a public host through 10.0.2.3, reaches it over TCP,
 and Git and the jailed Firefox complete public HTTPS fetches. It needs
 the host's outbound DNS and TCP, so it is an operator command, not a
 step of `td-builder check integration`.
+
+## Public network
+
+`--net public` is the user network with three restrictions, for a guest
+that may run code nobody reviewed, such as a [devbox](../td-forge/DEVBOXES.md):
+
+- 10.0.2.2 no longer maps to the host's loopback. A connection or
+  datagram to it is refused like any unlisted destination.
+- A destination outside 10.0.2.0/24 must be globally reachable. Refuse
+  every IANA special-purpose IPv4 block that is not: 0.0.0.0/8,
+  10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+  172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24,
+  192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24 and
+  224.0.0.0/3.
+- The resolver behind 10.0.2.3 must be globally reachable too. The
+  relay does not parse DNS: it carries unparsed UDP datagrams and TCP
+  bytes to that one address and port, so a resolver on the host or its
+  LAN would give the guest a path to that service and to names only
+  the LAN resolves. The resolver is only an explicit `--dns`, which
+  must be globally reachable or the arguments are refused; public mode
+  never reads `/etc/resolv.conf`, which almost always names a loopback
+  or LAN resolver. Without `--dns` the monitor says so on stderr,
+  10.0.2.3 is refused and everything else works.
+
+DHCP and ARP work as on the user network. The check runs on the
+guest's destination address before any host socket opens, and the
+router connects only to that address, so no name or redirect chooses
+another.
+
+This keeps the guest away from the host's loopback services and its
+local networks addressed from the blocks above. It does not hide what
+the host's account reaches at an address outside them: the host's own
+public address, a LAN or cloud network numbered from ordinary unicast
+space, a VPN that routes global prefixes, a port forward on the host's
+gateway reached by hairpin, or a transparent proxy or destination
+rewrite applied to the account's outbound traffic. Keep such services
+off wildcard listeners or filter them on the host.
 
 ## Integration tier design
 
@@ -963,9 +1001,9 @@ The optional TPM state is too, beside which the monitor derives only
 `/dev/random` for a new TPM's seeds. The optional side file is an empty
 regular file the caller named, opened for appending and locked without
 following a link. With `--net user` the monitor reads
-`/etc/resolv.conf` once unless `--dns` is given, and the router thread
-and its connect threads open host TCP and UDP sockets through `std`,
-adding no raw call. Virtio, NVMe, AHCI and USB
+`/etc/resolv.conf` once unless `--dns` is given. With either router
+mode the router thread and its connect threads open host TCP and UDP
+sockets through `std`, adding no raw call. Virtio, NVMe, AHCI and USB
 storage use positioned reads and writes on the memory file. The
 playback timer serves
 the sound transmit queue, the pointer receiver serves the event queue

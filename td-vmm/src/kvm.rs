@@ -681,10 +681,10 @@ pub(super) fn execute(
         }
         // The user network's router has no guest memory, bus or IRQ: only
         // its end of the wire (td-vmm/DESIGN.md, "User network").
-        if let Some((socket, resolver)) = router {
+        if let Some((socket, egress)) = router {
             let stopped = &shared.stopped;
             std::thread::Builder::new().spawn_scoped(scope, move || {
-                if let Err(e) = crate::user_net::run(socket, resolver, stopped) {
+                if let Err(e) = crate::user_net::run(socket, egress, stopped) {
                     eprintln!("td-vmm: user network router: {e}");
                     std::process::exit(1);
                 }

@@ -111,18 +111,20 @@ resize accept other values within the builder's budget.
 
 ### Network
 
-The guest uses td-vmm's user network with two restrictions, which
-td-vmm adds as one mode:
+The guest runs on td-vmm's public network (`--net public`,
+`td-vmm/DESIGN.md`, "Public network"): outbound connections reach
+globally reachable IPv4 destinations only, never the `10.0.2.2` mapping
+to the host's loopback. The guest reaches the internet, including the
+provider APIs and the forge's public SSH address, but not the builder's
+loopback services or its LAN. The builder runs it with `--dns` naming
+a public resolver, which the guest reaches at `10.0.2.3`, and keeps its
+own services off any address the guest could still reach as global, as
+that section requires.
 
-- Outbound connections reach globally routable IPv4 destinations only.
-  Refuse loopback, RFC 1918, carrier-grade NAT, link-local, multicast
-  and reserved ranges, and the `10.0.2.2` mapping to the host's loopback.
-  The guest reaches the internet, including the provider APIs and the
-  forge's public SSH address, but not the builder, its LAN or its local
-  services. DNS still goes through the host resolver at `10.0.2.3`.
-- One inbound forward accepts connections on a private mode-0600 Unix
-  stream socket in the devbox's directory and connects each to the
-  guest's TCP port 22. Nothing listens on a host network address.
+td-vmm adds one inbound forward for this mode: a private mode-0600
+Unix stream socket in the devbox's directory whose connections each
+reach the guest's TCP port 22. Nothing listens on a host network
+address.
 
 ### Provisioning
 
@@ -233,8 +235,8 @@ belongs here when that increment starts.
 
 ## Increments
 
-1. td-vmm: the public-only user network mode with the inbound Unix
-   socket forward.
+1. td-vmm: the public network mode, then its inbound Unix socket
+   forward.
 2. The devbox system profile and base image recipe, with a boot check
    that provisions from a seed, reports both keys and answers SSH
    through the forward.

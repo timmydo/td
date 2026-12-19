@@ -75,20 +75,58 @@ pub(super) fn resolver_flag(text: &str) -> Option<SocketAddrV4> {
         .filter(|address: &SocketAddrV4| address.port() != 0)
 }
 
+/// The router's `--net` modes: `Some(public)`, or none for another NIC.
+pub(super) fn mode(name: &str) -> Option<bool> {
+    match name {
+        "user" => Some(false),
+        "public" => Some(true),
+        _ => None,
+    }
+}
+
+/// What the guest may reach through the router.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Egress {
+    pub(super) resolver: Option<SocketAddrV4>,
+    /// `--net public`: globally reachable destinations and resolver only,
+    /// and no host loopback behind the gateway.
+    pub(super) public: bool,
+}
+
+/// Whether a public-network guest may reach `ip`: an address outside every
+/// IANA special-purpose IPv4 block that is not globally reachable.
+pub(super) fn global(ip: [u8; 4]) -> bool {
+    !matches!(
+        ip,
+        [0, ..]
+            | [10, ..]
+            | [100, 64..=127, ..]
+            | [127, ..]
+            | [169, 254, ..]
+            | [172, 16..=31, ..]
+            | [192, 0, 0 | 2, _]
+            | [192, 88, 99, _]
+            | [192, 168, ..]
+            | [198, 18..=19, ..]
+            | [198, 51, 100, _]
+            | [203, 0, 113, _]
+            | [224..=255, ..]
+    )
+}
+
 /// Where a guest destination goes on the host, if anywhere.
-fn host_destination(
-    ip: [u8; 4],
-    port: u16,
-    resolver: Option<SocketAddrV4>,
-) -> Option<SocketAddrV4> {
+fn host_destination(ip: [u8; 4], port: u16, egress: Egress) -> Option<SocketAddrV4> {
     if port == 0 {
         return None;
     }
     match ip {
-        DNS if port == 53 => resolver,
-        GATEWAY => Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
+        DNS if port == 53 => egress
+            .resolver
+            .filter(|r| !egress.public || global(r.ip().octets())),
+        GATEWAY if !egress.public => Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
         [10, 0, 2, _] | [0, ..] | [127, ..] => None,
         [first, ..] if first >= 224 => None,
+        _ if egress.public && !global(ip) => None,
         _ => Some(SocketAddrV4::new(Ipv4Addr::from(ip), port)),
     }
 }
@@ -217,7 +255,7 @@ pub(super) fn delivered(wire: &UnixDatagram, frame: Option<&[u8]>) -> io::Result
 
 pub(super) struct Router {
     wire: UnixDatagram,
-    resolver: Option<SocketAddrV4>,
+    egress: Egress,
     udp: [Option<Binding>; UDP_BINDINGS],
     udp_next: usize,
     tcp_first: bool,
@@ -227,12 +265,8 @@ pub(super) struct Router {
 }
 
 /// Runs the router on its end of the wire until the VM stops.
-pub(super) fn run(
-    wire: UnixDatagram,
-    resolver: Option<SocketAddrV4>,
-    stopped: &AtomicBool,
-) -> io::Result<()> {
-    let mut router = Router::new(wire, resolver)?;
+pub(super) fn run(wire: UnixDatagram, egress: Egress, stopped: &AtomicBool) -> io::Result<()> {
+    let mut router = Router::new(wire, egress)?;
     let mut inbound = [0; FRAME + 1];
     let mut busy = false;
     while !stopped.load(Ordering::Acquire) {
@@ -283,13 +317,13 @@ pub(super) fn run(
 }
 
 impl Router {
-    fn new(wire: UnixDatagram, resolver: Option<SocketAddrV4>) -> io::Result<Self> {
+    fn new(wire: UnixDatagram, egress: Egress) -> io::Result<Self> {
         wire.set_nonblocking(false)?;
         wire.set_write_timeout(Some(Duration::from_millis(100)))?;
         wire.set_read_timeout(Some(IDLE_WAIT))?;
         Ok(Self {
             wire,
-            resolver,
+            egress,
             udp: std::array::from_fn(|_| None),
             udp_next: 0,
             tcp_first: false,
@@ -377,7 +411,7 @@ impl Router {
         if ip.src != GUEST || sport == 0 {
             return Ok(());
         }
-        let Some(host) = host_destination(ip.dst, dport, self.resolver) else {
+        let Some(host) = host_destination(ip.dst, dport, self.egress) else {
             return Ok(());
         };
         let found = self.udp.iter().position(|binding| {
@@ -459,7 +493,7 @@ impl Router {
         if ip.src != GUEST {
             return Ok(());
         }
-        let host = host_destination(ip.dst, seg.dport(), self.resolver);
+        let host = host_destination(ip.dst, seg.dport(), self.egress);
         self.tcp
             .guest(&mut self.out, &self.wire, ip.dst, host, &seg, now)
     }
@@ -566,7 +600,13 @@ mod tests {
         let (nic, end) = UnixDatagram::pair()?;
         nic.set_read_timeout(Some(Duration::from_secs(2)))?;
         Ok((
-            Router::new(end, Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 53)))?,
+            Router::new(
+                end,
+                Egress {
+                    resolver: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 53)),
+                    public: false,
+                },
+            )?,
             nic,
         ))
     }
@@ -598,13 +638,27 @@ mod tests {
     fn destinations_map_to_the_host_or_nowhere() {
         let address = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 53), 53);
         let resolver = Some(address);
-        assert_eq!(host_destination(DNS, 53, resolver), resolver);
-        assert_eq!(host_destination(DNS, 53, None), None);
-        assert_eq!(host_destination(DNS, 80, resolver), None);
-        assert_eq!(host_destination(GATEWAY, 0, resolver), None);
-        assert_eq!(host_destination([198, 51, 100, 7], 0, resolver), None);
+        let user = Egress {
+            resolver,
+            public: false,
+        };
+        assert_eq!(host_destination(DNS, 53, user), resolver);
         assert_eq!(
-            host_destination(GATEWAY, 8080, resolver),
+            host_destination(
+                DNS,
+                53,
+                Egress {
+                    resolver: None,
+                    ..user
+                }
+            ),
+            None
+        );
+        assert_eq!(host_destination(DNS, 80, user), None);
+        assert_eq!(host_destination(GATEWAY, 0, user), None);
+        assert_eq!(host_destination([198, 51, 100, 7], 0, user), None);
+        assert_eq!(
+            host_destination(GATEWAY, 8080, user),
             Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080))
         );
         for refused in [
@@ -614,12 +668,100 @@ mod tests {
             [224, 0, 0, 1],
             [255; 4],
         ] {
-            assert_eq!(host_destination(refused, 80, resolver), None, "{refused:?}");
+            assert_eq!(host_destination(refused, 80, user), None, "{refused:?}");
         }
         assert_eq!(
-            host_destination([198, 51, 100, 7], 443, resolver),
+            host_destination([198, 51, 100, 7], 443, user),
             Some(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 443))
         );
+    }
+
+    #[test]
+    fn a_public_network_reaches_global_addresses_and_the_resolver_only() {
+        // The relay carries unparsed bytes, so a resolver on the host or its
+        // LAN is refused like any other such address; a global one answers.
+        let global_resolver = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53);
+        let public = Egress {
+            resolver: Some(global_resolver),
+            public: true,
+        };
+        assert_eq!(host_destination(DNS, 53, public), Some(global_resolver));
+        assert_eq!(host_destination(DNS, 80, public), None);
+        for private in [[127, 0, 0, 53], [192, 168, 1, 1], [10, 0, 0, 2]] {
+            let resolver = Some(SocketAddrV4::new(Ipv4Addr::from(private), 53));
+            let lan = Egress { resolver, ..public };
+            assert_eq!(host_destination(DNS, 53, lan), None, "{private:?}");
+            let user = Egress {
+                resolver,
+                public: false,
+            };
+            assert_eq!(host_destination(DNS, 53, user), resolver);
+        }
+        for refused in [
+            GATEWAY,
+            [0, 255, 255, 255],
+            [10, 1, 2, 3],
+            [10, 255, 255, 255],
+            [100, 64, 0, 1],
+            [100, 127, 255, 254],
+            [127, 0, 0, 1],
+            [127, 255, 255, 254],
+            [169, 254, 169, 254],
+            [169, 254, 255, 255],
+            [172, 16, 0, 1],
+            [172, 31, 255, 254],
+            [192, 0, 0, 9],
+            [192, 0, 0, 255],
+            [192, 0, 2, 1],
+            [192, 0, 2, 255],
+            [192, 88, 99, 1],
+            [192, 88, 99, 255],
+            [192, 168, 1, 1],
+            [192, 168, 255, 255],
+            [198, 18, 0, 1],
+            [198, 19, 255, 254],
+            [198, 51, 100, 7],
+            [198, 51, 100, 255],
+            [203, 0, 113, 1],
+            [203, 0, 113, 255],
+            [224, 0, 0, 1],
+            [240, 0, 0, 1],
+            [255; 4],
+        ] {
+            assert_eq!(host_destination(refused, 22, public), None, "{refused:?}");
+        }
+        for allowed in [
+            [1, 1, 1, 1],
+            [9, 255, 255, 254],
+            [11, 0, 0, 1],
+            [126, 255, 255, 254],
+            [128, 0, 0, 1],
+            [169, 253, 255, 254],
+            [169, 255, 0, 1],
+            [192, 0, 3, 1],
+            [192, 88, 98, 1],
+            [192, 88, 100, 1],
+            [192, 167, 255, 254],
+            [198, 17, 255, 254],
+            [198, 51, 99, 1],
+            [198, 51, 101, 1],
+            [203, 0, 112, 1],
+            [100, 63, 255, 254],
+            [100, 128, 0, 1],
+            [172, 15, 255, 254],
+            [172, 32, 0, 1],
+            [192, 0, 1, 1],
+            [192, 169, 0, 1],
+            [198, 20, 0, 1],
+            [203, 0, 114, 1],
+            [223, 255, 255, 254],
+        ] {
+            assert_eq!(
+                host_destination(allowed, 443, public),
+                Some(SocketAddrV4::new(Ipv4Addr::from(allowed), 443)),
+                "{allowed:?}"
+            );
+        }
     }
 
     #[test]
@@ -754,13 +896,66 @@ mod tests {
     }
 
     #[test]
+    fn a_public_router_opens_nothing_toward_the_host_or_a_lan() -> io::Result<()> {
+        let (mut router, _nic) = router()?;
+        router.egress.public = true;
+        // The host loopback behind the gateway and a LAN address both
+        // bind nothing; a user router would have bound the gateway.
+        for dst in [GATEWAY, [192, 168, 1, 1]] {
+            router.guest(
+                &guest_frame(dst, UDP, &udp_segment(40000, 9, b"x")),
+                Instant::now(),
+            )?;
+        }
+        assert!(router.udp.iter().all(Option::is_none));
+        router.egress.public = false;
+        router.guest(
+            &guest_frame(GATEWAY, UDP, &udp_segment(40000, 9, b"x")),
+            Instant::now(),
+        )?;
+        assert!(router.udp.iter().any(Option::is_some));
+        Ok(())
+    }
+
+    #[test]
+    fn a_public_router_resets_a_tcp_syn_toward_the_host() -> io::Result<()> {
+        let (mut router, nic) = router()?;
+        router.egress.public = true;
+        // A bare SYN from 40000 to port 22, sequence 1, full window.
+        let mut syn = vec![0; 20];
+        syn[..2].copy_from_slice(&40000u16.to_be_bytes());
+        syn[2..4].copy_from_slice(&22u16.to_be_bytes());
+        syn[4..8].copy_from_slice(&1u32.to_be_bytes());
+        syn[12] = 5 << 4;
+        syn[13] = 0x02;
+        syn[14..16].copy_from_slice(&u16::MAX.to_be_bytes());
+        for dst in [GATEWAY, [192, 168, 1, 1]] {
+            router.guest(&guest_frame(dst, TCP, &syn), Instant::now())?;
+            let mut reply = [0; FRAME];
+            let n = nic.recv(&mut reply)?;
+            assert!(n >= 54, "{dst:?}");
+            // From the refused destination, a reset acknowledging the SYN.
+            assert_eq!(reply[26..30], dst);
+            assert_eq!(reply[47] & 0x14, 0x14, "{dst:?}");
+            assert_eq!(reply[42..46], 2u32.to_be_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dns_relays_to_the_resolver_and_answers_as_10_0_2_3() -> io::Result<()> {
         let resolver = UdpSocket::bind("127.0.0.1:0")?;
         resolver.set_read_timeout(Some(Duration::from_secs(2)))?;
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, resolver.local_addr()?.port());
         let (nic, end) = UnixDatagram::pair()?;
         nic.set_read_timeout(Some(Duration::from_secs(2)))?;
-        let mut router = Router::new(end, Some(address))?;
+        let mut router = Router::new(
+            end,
+            Egress {
+                resolver: Some(address),
+                public: false,
+            },
+        )?;
         // The guest asks 10.0.2.3:53; the resolver's port is the host's.
         let query = guest_frame(DNS, UDP, &udp_segment(40053, 53, b"query"));
         router.guest(&query, Instant::now())?;
@@ -905,7 +1100,10 @@ mod tests {
 
     #[test]
     fn the_user_nic_takes_the_routers_unicast_and_broadcast_only() -> io::Result<()> {
-        let mut nic = crate::network::Nic::user(None)?;
+        let mut nic = crate::network::Nic::user(Egress {
+            resolver: None,
+            public: false,
+        })?;
         let mut frame = [0; 60];
         frame[6..12].copy_from_slice(&ROUTER_MAC);
         frame[..6].copy_from_slice(&MAC);

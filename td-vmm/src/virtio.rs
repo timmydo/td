@@ -464,13 +464,10 @@ impl Bus {
         self.firmware = true;
     }
 
-    /// The user network router's end of the wire and the host resolver.
+    /// The user network router's end of the wire and what it may reach.
     pub(super) fn router(
         &mut self,
-    ) -> Option<(
-        std::os::unix::net::UnixDatagram,
-        Option<std::net::SocketAddrV4>,
-    )> {
+    ) -> Option<(std::os::unix::net::UnixDatagram, crate::user_net::Egress)> {
         for device in self.slots.iter_mut().flatten() {
             if let Backend::Network(nic) = &mut device.backend {
                 return nic.router();

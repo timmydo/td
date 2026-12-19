@@ -132,7 +132,7 @@ fn cpu_count(text: &str) -> Option<u8> {
 fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW [--write-log NEW] | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET [--pause-on-full]] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--vm-port SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..16384] [--cpus 1..8]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW [--write-log NEW] | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|public|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET [--pause-on-full]] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--vm-port SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..16384] [--cpus 1..8]",
         )
     };
     let first = args.next().ok_or_else(usage)?;
@@ -144,7 +144,7 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     let mut bus_choice = None;
     let mut sata_cdrom = false;
     let mut nic = None;
-    let mut user_net = false;
+    let mut user_net = None;
     let mut dns = None;
     let mut cloud = None;
     let mut endpoint_dir = None;
@@ -201,12 +201,16 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
                 path.as_ref(),
                 false,
             )?));
-        } else if flag == "--net" && path.to_str() == Some("user") && nic.is_none() && !user_net {
-            user_net = true;
+        } else if let Some(public) = path
+            .to_str()
+            .filter(|_| flag == "--net" && nic.is_none() && user_net.is_none())
+            .and_then(user_net::mode)
+        {
+            user_net = Some(public);
         } else if flag == "--dns" && dns.is_none() {
             let address = path.to_str().and_then(user_net::resolver_flag);
             dns = Some(address.ok_or_else(usage)?);
-        } else if flag == "--net" && nic.is_none() && !user_net {
+        } else if flag == "--net" && nic.is_none() && user_net.is_none() {
             nic = Some(match path.to_str() {
                 Some("isolated") => network::Nic::isolated(),
                 Some(role @ ("pair-server" | "pair-client")) => {
@@ -301,12 +305,26 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
             other.set_sector_size(bytes)?;
         }
     }
-    if user_net {
-        // No resolver still gives the guest everything but 10.0.2.3.
-        let resolver = dns.or_else(user_net::system_resolver);
-        nic = Some(network::Nic::user(resolver)?);
+    if let Some(public) = user_net {
+        // No resolver still gives the guest everything but 10.0.2.3. A
+        // public guest takes only an explicit, globally reachable one:
+        // resolv.conf almost always names a loopback or LAN resolver.
+        let resolver = if public {
+            if dns.is_some_and(|d| !user_net::global(d.ip().octets())) {
+                return Err(invalid(
+                    "--net public needs a globally reachable --dns resolver",
+                ));
+            }
+            if dns.is_none() {
+                eprintln!("td-vmm: --net public without --dns: the guest has no resolver");
+            }
+            dns
+        } else {
+            dns.or_else(user_net::system_resolver)
+        };
+        nic = Some(network::Nic::user(user_net::Egress { resolver, public })?);
     } else if dns.is_some() {
-        return Err(invalid("--dns requires --net user"));
+        return Err(invalid("--dns requires --net user or public"));
     }
     if cloud.is_some() {
         nic.as_mut().ok_or_else(usage)?.cloud_route()?;
@@ -625,6 +643,41 @@ mod tests {
             probe(&["--acpi", "--cut-at", "halt"]),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn the_router_modes_take_a_resolver_and_exclude_other_nics() {
+        assert_eq!(user_net::mode("user"), Some(false));
+        assert_eq!(user_net::mode("public"), Some(true));
+        for other in ["isolated", "pair-server", "feed-guest", "Public", ""] {
+            assert_eq!(user_net::mode(other), None, "{other}");
+        }
+        let probe = |options: &[&str]| {
+            // The empty kernel path stops the accepted case before KVM.
+            run(["", "", ""]
+                .into_iter()
+                .chain(options.iter().copied())
+                .map(Into::into))
+            .unwrap_err()
+            .kind()
+        };
+        for accepted in [
+            &["--net", "public"][..],
+            &["--net", "public", "--dns", "1.1.1.1"],
+            &["--dns", "1.1.1.1:53", "--net", "user"],
+        ] {
+            assert_eq!(probe(accepted), io::ErrorKind::NotFound, "{accepted:?}");
+        }
+        for refused in [
+            &["--dns", "1.1.1.1"][..],
+            &["--net", "public", "--net", "user"],
+            &["--net", "user", "--net", "isolated"],
+            &["--net", "public", "--dns", "127.0.0.53"],
+            &["--dns", "192.168.1.1", "--net", "public"],
+            &["--net", "isolated", "--net", "public"],
+        ] {
+            assert_eq!(probe(refused), io::ErrorKind::InvalidData, "{refused:?}");
+        }
     }
 
     #[test]
