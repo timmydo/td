@@ -1173,9 +1173,11 @@ host share, network adapter, SSH key, worker home, prior verdict or
 reusable build output. Use only inputs approved for release to the job.
 Protect scratch like the private repository.
 
-Direct boot via td-vmm uses four CPUs, 8192 MiB RAM and a two-hour
-monitor deadline. The kernel sets the guest hostname to `td-ready`
-so nested recipe tests inherit a valid name even without system startup.
+Direct boot via td-vmm uses four CPUs and 8192 MiB RAM. Limit monitor
+runtime to four hours for a full cold build and two hours for the
+record check with a prior report. The kernel sets the guest hostname
+to `td-ready` so nested recipe tests inherit a valid name even without
+system startup.
 PID 1 mounts the guest devices and kernel filesystems.
 It mounts the second filesystem read-only and runs the trusted adapter
 as the non-root owner of the staged work directory. Inside the guest

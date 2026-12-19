@@ -867,7 +867,10 @@ Use a dedicated td builder or an enrolled td desktop with KVM access.
 Start with one slot. Each job gets four virtual CPUs, 8 GiB RAM and
 a fresh sparse 64 GiB disk. Budget additional space to stage the
 runtime, toolchain, full Git object directory and sources. Both the
-full and record checks boot new guests. This mode uses cold builds
+full and record checks boot new guests. The monitor allows four hours
+for a full check and two hours for a record check. Include these limits
+in the suite and allow additional time for staging and report delivery
+when setting external deadlines. This mode uses cold builds
 and cannot take `--build-cache`. Keep the worker under process group
 supervision with a quota on its scratch disk. Scratch must be private,
 outside all input trees and support copy-on-write clones. The worker

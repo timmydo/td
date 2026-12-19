@@ -251,7 +251,7 @@ fn check(
         let mut receipt = None;
         let long = build && context == plan.context;
         let started = std::time::Instant::now();
-        wait_for_secs(if long { 2 * 3600 + 300 } else { 300 }, || {
+        wait_for_secs(if long { 4 * 3600 + 300 } else { 300 }, || {
             let exited = service.0.try_wait().unwrap();
             let log = f.run(&["job-log", "repo", TOPIC, &pin, context]);
             let fields = log.split_whitespace().collect::<Vec<_>>();

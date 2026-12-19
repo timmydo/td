@@ -16,7 +16,8 @@ const KERNEL: &str = "bzImage";
 const GUEST: &str = "/tools/td-forge";
 const SYSTEM: u64 = 64 << 30;
 const INPUT: u64 = 64 << 30;
-const TIMEOUT: Duration = Duration::from_secs(7200);
+const FULL_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
+const RECORD_TIMEOUT: Duration = Duration::from_secs(2 * 3600);
 const INTERVAL: Duration = Duration::from_millis(50);
 const LOG_LIMIT: usize = 64 << 20;
 const TRUNCATED: &[u8] = b"\ntd-forge: guest sandbox output truncated\n";
@@ -498,7 +499,12 @@ pub(super) fn check(
         .stdin(lease(dir)?)
         .stdout(output)
         .spawn()?;
-    let log = wait(&mut vm, serial, Some(Path::new(socket)), TIMEOUT, progress)?;
+    let timeout = if job.prior.is_some() {
+        RECORD_TIMEOUT
+    } else {
+        FULL_TIMEOUT
+    };
+    let log = wait(&mut vm, serial, Some(Path::new(socket)), timeout, progress)?;
     let elapsed = boot.elapsed();
     let reply = read_result(admission, File::open(path)?)?;
     let report = Record::parse(&reply)?;

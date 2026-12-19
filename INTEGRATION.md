@@ -364,7 +364,7 @@ seat assignment tool and its KVM boot grant. The ordinary diff selects
 the workspace and updater Cargo preflights, static recipe tests,
 evaluator, scoped recipe checks and store gates. Require fresh target
 passes for `td-update` and `td-portal-test` in the full report along
-with the release evaluator check. Allow the monitor's two hours plus
+with the release evaluator check. Allow the monitor's four hours plus
 five minutes for the full check and five minutes for its separate
 record check. The submission exercises the system definition. Building
 and booting the entire changed system remains a separate exercise.
