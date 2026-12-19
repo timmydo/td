@@ -1,13 +1,19 @@
 # Google Cloud operator login
 
+To run these commands as an agent, see
+[Run td-infra as an agent](OPERATING.md).
+
 Run login on a trusted computer with a browser that can reach the
 operator process's local network namespace. Keep the client file,
-terminal output and browser history private. Do not run td-infra in an
-agent workspace or capture a sign-in URL in a chat or build transcript.
+terminal output and browser history private. An agent running td-infra
+over SSH sees that output as the operator does
+([trade-off](OPERATING.md#the-trust-trade-off)), so keep its transcript
+private too. Do not run td-infra in an agent workspace or capture a
+sign-in URL in a chat or build transcript.
 On a td desktop the sign-in page goes to Firefox through the desktop
 portal and the URL is not printed; `--browser print`, or the default at
 a terminal without a session bus, prints it instead
-([log in](#log-in)).
+([handoff](OPERATING.md#the-sign-in-handoff)).
 
 ## Set up the project
 
@@ -73,8 +79,11 @@ No command automatically reopens Google consent or retries a write.
 The context and socket directory must remain private and stable.
 Trust every process running as the operator, including other logins
 under that UID. They can request any enabled action. Keep deployments
-and untrusted code in different accounts. The server and helper use
-ordinary process memory. Clearing secrets on exit is best effort.
+and untrusted code in different accounts. An agent operating td-infra
+over an ordinary login is one such process, trusted by the operator's
+choice, and does no untrusted build or submission work in this account
+([trade-off](OPERATING.md#the-trust-trade-off)). The server and helper
+use ordinary process memory. Clearing secrets on exit is best effort.
 Logout ends local use after the current command. It cannot revoke a
 token at Google. Closing the foreground process also ends reuse. A
 crash can leave a socket entry that the next session replaces.
@@ -89,16 +98,10 @@ matching trusted td-net executable. For a source checkout, for example,
 TD_INFRA_NET="$PWD/net/target/release/td-net" td-infra --context forge-test login /private/desktop-client.json
 ```
 
-td-infra hands the sign-in page to Firefox on this computer through the
-desktop portal's `OpenURI` on this user's session bus
-(`/run/td-bus/UID/bus`, or the `unix:path=` address in
-`DBUS_SESSION_BUS_ADDRESS`), writes the URL to no stream and prints the
-account to choose. The portal opens it only in a running Firefox; when
-it cannot, open Firefox and repeat the command. After `--context NAME`,
-`--browser desktop` requires the desktop and `--browser print` prints
-the URL for the system browser on this computer. Without either it uses
-the desktop when the session bus is present, else prints when stderr is
-a terminal, else refuses. Check the application and
+td-infra hands the sign-in page to Firefox on this computer and prints
+the account to choose ([handoff](OPERATING.md#the-sign-in-handoff)).
+With `--browser print` after the context it prints the URL instead; open
+it in the system browser on this computer. Check the application and
 select the agent Google account. The cloud-platform consent
 can grant a user token broad access within that user's IAM permissions.
 Prefer a dedicated operator identity with only the needed impersonation

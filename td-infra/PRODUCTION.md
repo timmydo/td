@@ -1,5 +1,8 @@
 # One forge with local builders
 
+To run these commands as an agent, see
+[Run td-infra as an agent](OPERATING.md).
+
 Use [production.example.json](production.example.json) for the first
 private deployment in `git-forge-1`. It requests one `e2-standard-2`
 in `us-central1-a`, a 100 GiB balanced boot disk and one static external

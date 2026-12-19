@@ -1,5 +1,8 @@
 # Prepare a Google Cloud project
 
+To run these commands as an agent, see
+[Run td-infra as an agent](OPERATING.md).
+
 Use one explicit, registered [context](DESIGN.md#named-contexts) per
 deployment. Keep the CLI, td-net and the browser on a trusted operator
 computer. No Google SDK is needed. These instructions use a disposable

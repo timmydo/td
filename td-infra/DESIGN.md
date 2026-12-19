@@ -1,6 +1,7 @@
 # td-infra
 
-td-infra is a host CLI for an agent operating a td forge. Its profile
+td-infra is a host CLI for an agent operating a td forge. To run it as
+an agent, see [Run td-infra as an agent](OPERATING.md). Its profile
 module validates inputs and renders bounded provider requests. The CLI
 owns the files, standard streams and local VM check. Build from the root
 of a trusted checkout with `cargo build --release --frozen --manifest-path
@@ -174,8 +175,11 @@ Build [td-net](../net/INFRA.md) from the same trusted checkout with
 Set `TD_INFRA_NET` to the absolute path of a trusted helper. The default
 is `/bin/td-net`. Keep the executable, registry, environment, credentials
 and archives under the operator's control throughout. Give this account
-no untrusted build or submission work. Use [desktop login](LOGIN.md)
-to install a short-lived Google bearer in `NAME/gcp.token` and place
+no untrusted build or submission work. An agent operating td-infra here
+runs as the operator and works outside untrusted builds
+([trade-off](OPERATING.md#the-trust-trade-off)). Use
+[desktop login](LOGIN.md) to install a short-lived Google bearer in
+`NAME/gcp.token` and place
 a separate Cloudflare bearer for DNS
 in `NAME/cloudflare.token` under the registry. See the token format in
 [td-net](../net/INFRA.md). Production writes require an explicit context.
@@ -241,6 +245,10 @@ and bucket. Older deployments without the environment marker do not
 qualify for adoption or cleanup.
 
 ## Delegating to an agent
+
+This section is unattended delegation, with no human present. An agent
+whose every live step the human approves holds an ordinary login
+instead ([Run td-infra as an agent](OPERATING.md)).
 
 No service is installed or started. Use a dedicated restricted SSH key
 on the operator computer to run one command per SSH session. For an
