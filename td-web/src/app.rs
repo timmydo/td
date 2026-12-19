@@ -17701,6 +17701,19 @@ mod tests {
         slots_free(&app);
     }
 
+    /// Leave the finished answer pending. Polling the window here could
+    /// install it and start a fetch before the next resize.
+    fn answered_resize(app: &mut App, width: usize) {
+        app.renderer.idle();
+        app.input(Input::Resize(surface(width)), &mut Board::default());
+        app.renderer.idle();
+        let running = app.current.relayout.as_ref().unwrap();
+        assert!(
+            matches!(*running.answer.lock().unwrap(), Some(Ok(_))),
+            "missing successful relayout for {width}"
+        );
+    }
+
     /// Choosing waits for the newest relayout asked: one for a width
     /// another overtook, though it came, chooses nothing.
     #[test]
@@ -17713,13 +17726,7 @@ mod tests {
         let mut app = app_of(table.clone(), 300);
         typed(&mut app, "example.org/d");
         pictured(&mut app);
-        app.input(Input::Resize(surface(700)), &mut Board::default());
-        until(&mut app, "the relayout for 700 did not come", |app| {
-            app.current
-                .relayout
-                .as_ref()
-                .is_some_and(|running| running.answer.lock().unwrap().is_some())
-        });
+        answered_resize(&mut app, 700);
         app.input(Input::Resize(surface(1700)), &mut Board::default());
         pictured(&mut app);
         assert_eq!(
@@ -17916,13 +17923,7 @@ mod tests {
         let mut app = app_of(table.clone(), 300);
         typed(&mut app, "example.org/r");
         pictured(&mut app);
-        app.input(Input::Resize(surface(1700)), &mut Board::default());
-        until(&mut app, "the relayout for 1700 did not come", |app| {
-            app.current
-                .relayout
-                .as_ref()
-                .is_some_and(|running| running.answer.lock().unwrap().is_some())
-        });
+        answered_resize(&mut app, 1700);
         app.input(Input::Resize(surface(700)), &mut Board::default());
         app.input(Input::Resize(surface(1700)), &mut Board::default());
         pictured(&mut app);
