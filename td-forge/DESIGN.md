@@ -1080,7 +1080,9 @@ Expose the machine's trusted system runtime (/bin, /usr, /lib, /lib64,
 /td/store, /gnu/store and /etc/os-release where present), a synthetic
 account for tools that clear HOME, a synthetic hosts file mapping only
 localhost to 127.0.0.1, the two trusted programs, base objects, toolchain
-and sources read-only. Supply only dedicated input trees.
+and sources read-only. Keep the synthetic files linked outside the job
+mount until exit so nested test roots can bind them read-only again.
+Supply only dedicated input trees.
 The job searches /toolchain/bin, /bin and /usr/bin. On Guix it then
 searches immutable store bin and sbin directories resolved from absolute
 worker PATH entries and /run/current-system/profile/bin. Include the

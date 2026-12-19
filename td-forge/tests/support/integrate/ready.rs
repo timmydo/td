@@ -256,6 +256,11 @@ fn selected_code_runs_with_only_private_writes() {
         format!(
             r#"rustc -C linker-features=-lld --crate-name probe - -o probe <<'RUST' && ./probe
 fn main() {{
+    if std::env::args().nth(1).as_deref() == Some("nested") {{
+        assert_eq!(std::fs::read("/etc/hosts").unwrap(), b"127.0.0.1 localhost\n");
+        assert!(std::fs::read_to_string("/etc/passwd").unwrap().starts_with("builder:"));
+        return;
+    }}
     assert!(std::env::var_os("TD_FORGE_RUN").is_none());
     assert_eq!(std::env::var("HOME").unwrap(), "/job/home");
     let cwd=std::env::current_dir().unwrap();
@@ -270,6 +275,15 @@ fn main() {{
     assert_eq!(std::fs::read("/etc/hosts").unwrap(), b"127.0.0.1 localhost\n");
     assert!(std::fs::write("/etc/hosts", "changed").is_err());
     assert!(!std::path::Path::new("../hosts").exists());
+    assert!(!std::path::Path::new("../passwd").exists());
+    assert!(std::fs::write("/etc/passwd", "changed").is_err());
+    // The shell test root binds individual /etc files. Use a Cargo test name
+    // so run-capped actually requests that root.
+    let nested = cwd.join("probe-0123456789abcdef");
+    std::fs::hard_link(std::env::current_exe().unwrap(), &nested).unwrap();
+    assert!(std::process::Command::new("/tools/td-builder")
+        .env("TD_TEST_TRUSTED_ROOT", "shell")
+        .arg("run-capped").arg(nested).arg("nested").status().unwrap().success());
     assert!(!std::path::Path::new("../claim").exists());
     assert!(!std::path::Path::new("../candidate.bundle").exists());
     assert!(std::fs::read_to_string(std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".td/sources/input")).is_ok());

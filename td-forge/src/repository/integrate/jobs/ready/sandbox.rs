@@ -92,8 +92,17 @@ pub(super) fn check(
     dir: &Path,
     request: &Request<'_>,
 ) -> Result<Run, Failure> {
+    // Nested test roots must be able to bind the same /etc files again.
+    // Keep their source names linked outside the writable job mount.
+    let mut work = [0; 4096];
+    let job = child_path(dir, "job", &mut work)?;
+    fs::create_dir(job)?;
+    fs::rename(
+        child_path(dir, "candidate.bundle", &mut [0; 4096])?,
+        child_path(job, "candidate.bundle", &mut [0; 4096])?,
+    )?;
     let mut request_path = [0; 4096];
-    let path = child_path(dir, "claim", &mut request_path)?;
+    let path = child_path(job, "claim", &mut request_path)?;
     File::create_new(path)?.write_all(request.line.as_bytes())?;
     // Cargo with an empty environment falls back to getpwuid.
     let mut account = [0; 4096];
@@ -110,7 +119,7 @@ pub(super) fn check(
     let hosts = child_path(dir, "hosts", &mut names)?;
     File::create_new(hosts)?.write_all(b"127.0.0.1 localhost\n")?;
     let mut cmd = Command::new(config.builder);
-    cmd.current_dir(dir)
+    cmd.current_dir(job)
         .env_clear()
         .stdin(Stdio::null())
         .args(["host-sandbox", "--job-cwd"]);
@@ -262,8 +271,6 @@ pub(crate) fn child() -> Result<std::process::ExitCode, Failure> {
     let job = Request::parse(std::str::from_utf8(data).map_err(|_| invalid())?)?;
     drop(claim);
     fs::remove_file("claim")?;
-    fs::remove_file("passwd")?;
-    fs::remove_file("hosts")?;
     fs::create_dir_all("home/.td")?;
     std::os::unix::fs::symlink("/sources", "home/.td/sources")?;
     fs::create_dir("repo")?;
