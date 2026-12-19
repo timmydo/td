@@ -259,6 +259,7 @@ pub(crate) fn run(
     p: &Profile<'_>,
     digest: [u8; 32],
     words: &[&str],
+    browser: google::Browser,
     out: &mut impl Write,
 ) -> Result<()> {
     let start = matches!(words.first(), Some(&"operator-session"));
@@ -285,7 +286,7 @@ pub(crate) fn run(
         .map_err(|_| "operator session already running")?;
     let mut net = [0; 4096];
     let helper = context::helper(&mut net)?;
-    google::with_operator(helper, client, p.project(), |access| {
+    google::with_operator(helper, client, p.project(), browser, |access| {
         let session = Session {
             dir,
             digest,

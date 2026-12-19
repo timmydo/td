@@ -41,6 +41,9 @@ mod name;
     reason = "the shared broker codec is broader than one client"
 )]
 mod wire;
+// The portal request td-infra's sign-in handoff makes too.
+#[path = "../../td-busd/src/portal_open.rs"]
+mod portal_open;
 // The shared credential-descriptor module (UNSAFE.md, td-portal,
 // UNSAFE.md, td-open): td-open sends one descriptor with OpenFile and receives
 // none.
@@ -51,10 +54,10 @@ mod wire;
 )]
 mod sys;
 
-use message::{Message, MessageType};
+use portal_open::Failure;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Write};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -62,21 +65,11 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use wire::{Endian, Value};
 
 const USAGE: &str = "usage: td-open [--with firefox|web|pdf] LINK|FILE-URL|PATH";
-/// The portal's option naming the browser (td-portal/src/open_uri.rs).
-const HANDLER_OPTION: &str = "td.handler";
-const BUS: &str = "org.freedesktop.DBus";
-const BUS_PATH: &str = "/org/freedesktop/DBus";
-const PORTAL: &str = "org.freedesktop.portal.Desktop";
-const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
-const OPEN_URI: &str = "org.freedesktop.portal.OpenURI";
-const REQUEST: &str = "org.freedesktop.portal.Request";
 const TOKEN: &str = "td_open";
-const MAX_FRAME: usize = 64 * 1024;
-const MAX_AUTH_LINE: usize = 512;
-const MAX_UNRELATED: usize = 64;
+/// Room for a remote error's name and text.
+const MAX_REFUSAL: usize = 512;
 /// The portal answers a request within 190 seconds: 20 to find a running
 /// handler, 110 for the open-with card and the start it picks, 30 for the
 /// picked handler to take its name and answer, each enforced on its
@@ -230,179 +223,9 @@ fn bus_path(address: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| "td-open needs one absolute unix:path session bus".into())
 }
 
-/// The Request object the portal exports for `unique`'s `TOKEN`.
-fn request_path(unique: &str) -> Option<String> {
-    let element = unique.strip_prefix(':')?.replace('.', "_");
-    Some(format!("{PORTAL_PATH}/request/{element}/{TOKEN}"))
-}
-
-struct Client {
-    stream: UnixStream,
-    deadline: Instant,
-    serial: u32,
-}
-
-impl Client {
-    fn remaining(&self) -> Result<Duration, String> {
-        self.deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-            .ok_or_else(|| "the portal did not answer in time".into())
-    }
-
-    /// Writes all of `bytes`, each write given only what is left of the
-    /// deadline, so a slow peer cannot stretch it.
-    fn write(&mut self, mut bytes: &[u8]) -> Result<(), String> {
-        while !bytes.is_empty() {
-            self.stream
-                .set_write_timeout(Some(self.remaining()?))
-                .map_err(|e| e.to_string())?;
-            match self.stream.write(bytes) {
-                Ok(0) => return Err("the session bus closed".into()),
-                Ok(written) => bytes = bytes.get(written..).unwrap_or_default(),
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(self.failure(&e)),
-            }
-        }
-        Ok(())
-    }
-
-    /// Fills `bytes`, each read given only what is left of the deadline.
-    fn read(&mut self, mut bytes: &mut [u8]) -> Result<(), String> {
-        while !bytes.is_empty() {
-            self.stream
-                .set_read_timeout(Some(self.remaining()?))
-                .map_err(|e| e.to_string())?;
-            match self.stream.read(bytes) {
-                Ok(0) => return Err("the session bus closed".into()),
-                Ok(read) => bytes = bytes.get_mut(read..).unwrap_or_default(),
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(self.failure(&e)),
-            }
-        }
-        Ok(())
-    }
-
-    /// `error`'s text, or the deadline's when it is why the call failed.
-    fn failure(&self, error: &std::io::Error) -> String {
-        if Instant::now() >= self.deadline {
-            "the portal did not answer in time".into()
-        } else {
-            error.to_string()
-        }
-    }
-
-    fn line(&mut self) -> Result<String, String> {
-        let mut line = Vec::new();
-        let mut byte = [0u8; 1];
-        while line.len() < MAX_AUTH_LINE {
-            self.read(&mut byte)?;
-            if byte == *b"\n" {
-                return String::from_utf8(line).map_err(|e| e.to_string());
-            }
-            line.extend_from_slice(&byte);
-        }
-        Err("oversized bus authentication line".into())
-    }
-
-    /// Authenticates as `uid`, asking for descriptor passing when this
-    /// client will send one.
-    fn authenticate(&mut self, uid: u32, descriptors: bool) -> Result<(), String> {
-        self.write(bus_client::auth_line(uid).as_bytes())?;
-        if !self.line()?.starts_with("OK ") {
-            return Err("the session bus refused authentication".into());
-        }
-        if descriptors {
-            self.write(b"NEGOTIATE_UNIX_FD\r\n")?;
-            if self.line()?.trim_end() != "AGREE_UNIX_FD" {
-                return Err("the session bus refused descriptor passing".into());
-            }
-        }
-        self.write(b"BEGIN\r\n")
-    }
-
-    /// Writes `frame` with `file`'s descriptor attached to its first bytes.
-    fn write_with(&mut self, frame: &[u8], file: &File) -> Result<(), String> {
-        self.stream
-            .set_write_timeout(Some(self.remaining()?))
-            .map_err(|e| e.to_string())?;
-        let sent = sys::send_with_fd(&self.stream, frame, file.as_raw_fd());
-        sent.map_err(|e| self.failure(&e))
-    }
-
-    fn frame(&mut self) -> Result<Vec<u8>, String> {
-        let mut head = [0u8; 16];
-        self.read(&mut head)?;
-        let total = message::frame_len(&head)
-            .map_err(|e| e.to_string())?
-            .ok_or("short bus header")?;
-        if !(16..=MAX_FRAME).contains(&total) {
-            return Err("an invalid bus frame length".into());
-        }
-        let mut bytes = head.to_vec();
-        bytes.resize(total, 0);
-        self.read(bytes.get_mut(16..).ok_or("missing bus frame tail")?)?;
-        Ok(bytes)
-    }
-
-    fn next_serial(&mut self) -> Result<u32, String> {
-        self.serial = self.serial.checked_add(1).ok_or("bus serial exhausted")?;
-        Ok(self.serial)
-    }
-
-    /// Sends one call and returns its reply frame from `sender`, skipping
-    /// up to `MAX_UNRELATED` other frames.
-    fn call(&mut self, sender: &str, call: message::Builder<'_>) -> Result<Vec<u8>, String> {
-        let serial = self.next_serial()?;
-        self.write(&call.serial(serial).encode().map_err(|e| e.to_string())?)?;
-        for _ in 0..MAX_UNRELATED {
-            let frame = self.frame()?;
-            let (reply, _) = message::decode(&frame, 0).map_err(|e| e.to_string())?;
-            if reply.fields.reply_serial != Some(serial) || reply.fields.sender != Some(sender) {
-                continue;
-            }
-            return match reply.kind {
-                MessageType::MethodReturn => Ok(frame),
-                MessageType::Error => Err(refusal(&reply)),
-                _ => Err("an invalid reply type".into()),
-            };
-        }
-        Err("too much unrelated bus traffic".into())
-    }
-
-    fn bus_call(&mut self, member: &str, argument: Option<&str>) -> Result<Vec<u8>, String> {
-        let call = message::Builder::method_call(Endian::Little, BUS_PATH, Some(BUS), member)
-            .destination(BUS);
-        let call = match argument {
-            Some(argument) => call
-                .body("s", |writer| writer.string(argument))
-                .map_err(|e| e.to_string())?,
-            None => call,
-        };
-        self.call(BUS, call)
-    }
-}
-
-/// The remote error's name and, when it carries one, its text.
-fn refusal(reply: &Message<'_>) -> String {
-    let name = reply.fields.error_name.unwrap_or("an unnamed error");
-    match reply.args() {
-        [Value::Str(text), ..] => format!("{name}: {text}"),
-        _ => name.to_string(),
-    }
-}
-
-fn one_string(frame: &[u8], signature: &str) -> Result<String, String> {
-    let (reply, _) = message::decode(frame, 0).map_err(|e| e.to_string())?;
-    match reply.args() {
-        [value] if reply.fields.signature == Some(signature) => value
-            .as_str()
-            .map(str::to_string)
-            .ok_or_else(|| "an invalid reply body".into()),
-        _ => Err("an invalid reply body".into()),
-    }
-}
-
+/// Hands `target` to the portal and waits for its answer
+/// (td-busd/src/portal_open.rs); a file's descriptor rides on the one
+/// write this program makes with one attached.
 fn open(
     bus: &Path,
     uid: u32,
@@ -410,144 +233,54 @@ fn open(
     handler: Option<&str>,
     deadline: Instant,
 ) -> Result<(), String> {
-    let stream = connect(bus, deadline)?;
-    let mut client = Client {
-        stream,
+    let request = portal_open::Request {
+        bus,
+        uid,
+        token: TOKEN,
+        handler,
         deadline,
-        serial: 0,
+        connect_thread: "td-open-connect",
     };
-    client.authenticate(uid, matches!(target, Target::File(_)))?;
-    let unique = one_string(&client.bus_call("Hello", None)?, "s")?;
-    if !name::valid_unique_name(&unique) {
-        return Err("the bus assigned an invalid name".into());
-    }
-    let portal = one_string(&client.bus_call("GetNameOwner", Some(PORTAL))?, "s")
-        .map_err(|e| format!("no desktop portal: {e}"))?;
-    if !name::valid_unique_name(&portal) {
-        return Err("the portal has an invalid name".into());
-    }
-    let path = request_path(&unique).ok_or("cannot derive the portal request")?;
-    let options = |writer: &mut wire::Writer| {
-        writer.array("{sv}", |writer| {
-            writer.dict_entry(|writer| {
-                writer.string("handle_token")?;
-                writer.variant("s", |writer| writer.string(TOKEN))
-            })?;
-            match handler {
-                Some(handler) => writer.dict_entry(|writer| {
-                    writer.string(HANDLER_OPTION)?;
-                    writer.variant("s", |writer| writer.string(handler))
-                }),
-                None => Ok(()),
-            }
-        })
+    let mut frame = [0u8; portal_open::MAX_FRAME];
+    let mut refusal = [0u8; MAX_REFUSAL];
+    let opened = match target {
+        Target::Link(link) => portal_open::open(
+            &request,
+            portal_open::Target::Link(link),
+            &mut frame,
+            &mut refusal,
+        ),
+        Target::File(file) => portal_open::open(
+            &request,
+            portal_open::Target::File(&mut |stream: &UnixStream, bytes: &[u8]| {
+                sys::send_with_fd(stream, bytes, file.as_raw_fd())
+            }),
+            &mut frame,
+            &mut refusal,
+        ),
     };
-    // The portal sends the Response to this connection directly, which the
-    // broker delivers without a match rule. It may precede the reply that
-    // names its path, so both are read in one loop.
-    let serial = client.next_serial()?;
-    match target {
-        Target::Link(link) => {
-            let call = message::Builder::method_call(
-                Endian::Little,
-                PORTAL_PATH,
-                Some(OPEN_URI),
-                "OpenURI",
-            )
-            .destination(PORTAL)
-            .serial(serial)
-            .body("ssa{sv}", |writer| {
-                writer.string("")?;
-                writer.string(link)?;
-                options(writer)
-            })
-            .map_err(|e| e.to_string())?;
-            client.write(&call.encode().map_err(|e| e.to_string())?)?;
+    opened.map_err(|failure| match failure {
+        Failure::Local(why) => why.into(),
+        Failure::Refused(used) => {
+            String::from_utf8_lossy(refusal.get(..used).unwrap_or_default()).into_owned()
         }
-        Target::File(file) => {
-            let call = message::Builder::method_call(
-                Endian::Little,
-                PORTAL_PATH,
-                Some(OPEN_URI),
-                "OpenFile",
-            )
-            .destination(PORTAL)
-            .serial(serial)
-            .unix_fds(1)
-            .body("sha{sv}", |writer| {
-                writer.string("")?;
-                writer.unix_fd(0);
-                options(writer)
-            })
-            .map_err(|e| e.to_string())?;
-            client.write_with(&call.encode().map_err(|e| e.to_string())?, file)?;
-        }
-    }
-    let mut answered = false;
-    let mut response = None;
-    for _ in 0..MAX_UNRELATED {
-        let frame = client.frame()?;
-        let (incoming, _) = message::decode(&frame, 0).map_err(|e| e.to_string())?;
-        let from_portal = incoming.fields.sender == Some(portal.as_str());
-        let from_bus = incoming.fields.sender == Some(BUS);
-        let reply = incoming.fields.reply_serial == Some(serial);
-        match incoming.kind {
-            // The bus answers for a portal that left or a call it refused.
-            MessageType::Error if reply && (from_portal || from_bus) => {
-                return Err(refusal(&incoming));
-            }
-            MessageType::MethodReturn if reply && from_portal => match incoming.args() {
-                [Value::ObjectPath(object)] if *object == path => answered = true,
-                [Value::ObjectPath(_)] => {
-                    return Err("the portal answered on another request".into())
-                }
-                _ => return Err("the portal returned no request".into()),
-            },
-            MessageType::Signal
-                if from_portal
-                    && incoming.fields.path == Some(path.as_str())
-                    && incoming.fields.interface == Some(REQUEST)
-                    && incoming.fields.member == Some("Response") =>
-            {
-                match incoming.args() {
-                    [Value::Uint32(code), Value::Array(_)] => response = Some(*code),
-                    _ => return Err("the portal sent a malformed response".into()),
-                }
-            }
-            _ => {}
-        }
-        if let (true, Some(code)) = (answered, response) {
-            return match code {
-                0 => Ok(()),
-                1 => Err("the request was cancelled".into()),
-                _ => Err("the portal could not open it in the browser".into()),
-            };
-        }
-    }
-    Err("too much unrelated bus traffic".into())
-}
-
-/// Connects to `bus` by `deadline`: a wedged broker's full backlog would
-/// otherwise hold the connect without bound. A connect still pending at
-/// the deadline is left to this process's exit.
-fn connect(bus: &Path, deadline: Instant) -> Result<UnixStream, String> {
-    let left = deadline
-        .checked_duration_since(Instant::now())
-        .unwrap_or_default();
-    bus_client::connect_within(bus, left, "td-open-connect").map_err(|error| {
-        if error.kind() == std::io::ErrorKind::TimedOut {
-            "the session bus did not answer in time".into()
-        } else {
-            format!("cannot reach the session bus: {error}")
-        }
+        Failure::Response(1) => "the request was cancelled".into(),
+        Failure::Response(_) => "the portal could not open it in the browser".into(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use std::os::unix::net::UnixListener;
     use std::thread;
+    use wire::{Endian, Value};
+
+    const BUS: &str = "org.freedesktop.DBus";
+    const PORTAL: &str = "org.freedesktop.portal.Desktop";
+    const OPEN_URI: &str = "org.freedesktop.portal.OpenURI";
+    const REQUEST: &str = "org.freedesktop.portal.Request";
 
     #[test]
     fn the_bus_is_one_absolute_unix_path() {
@@ -569,11 +302,13 @@ mod tests {
 
     #[test]
     fn the_request_path_is_the_portals_caller_derived_handle() {
+        let mut buffer = [0u8; 128];
         assert_eq!(
-            request_path(":1.42").unwrap(),
+            portal_open::request_path(":1.42", TOKEN, &mut buffer).unwrap(),
             "/org/freedesktop/portal/desktop/request/1_42/td_open"
         );
-        assert!(request_path("1.42").is_none());
+        assert!(portal_open::request_path("1.42", TOKEN, &mut buffer).is_none());
+        assert!(portal_open::request_path(":1.42", TOKEN, &mut [0u8; 16]).is_none());
     }
 
     #[test]
@@ -1051,5 +786,15 @@ mod tests {
         // Every `unsafe` in production source is the crate root's lint name.
         assert_eq!(source.matches("unsafe").count(), 1);
         assert_eq!(source.matches("unsafe_code").count(), 1);
+        // The one send is the closure handed to the shared portal request,
+        // which negotiates descriptor passing and invokes it once, for
+        // OpenFile, and reaches no raw surface itself.
+        assert_eq!(source.matches("portal_open::Target::File(").count(), 1);
+        let shared = include_str!("../../td-busd/src/portal_open.rs");
+        for absent in ["unsafe", "sys::", "from_raw_fd", "allow("] {
+            assert!(!shared.contains(absent), "portal_open.rs: {absent}");
+        }
+        assert_eq!(shared.matches("NEGOTIATE_UNIX_FD").count(), 1);
+        assert_eq!(shared.matches("send(&client.stream").count(), 1);
     }
 }

@@ -1,5 +1,6 @@
 //! A trusted operator owns this private registry. A named context is
 //! installed once. The current pointer is a convenience for local use.
+use crate::google::Browser;
 use crate::profile::{name, Profile, Provider, Result};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -250,6 +251,15 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
         ["--context", id, rest @ ..] => (check_name(id)?, true, rest),
         _ => (current(root, &mut saved)?, false, args),
     };
+    // A command that signs in to Google may say where its page opens.
+    let (browser, words) = match words {
+        ["--browser", mode, rest @ ..] if explicit => (Some(Browser::parse(mode)?), rest),
+        _ => (None, words),
+    };
+    if browser.is_some() && !signs_in(words) {
+        return Err("--browser applies only to a command that signs in to Google");
+    }
+    let browser = browser.unwrap_or(Browser::Auto);
     let mut tmp = [0; MAX];
     let dir = path(root, id, &mut tmp)?;
     if explicit && words == ["operator-logout"] {
@@ -283,7 +293,7 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
         match &p.provider {
             Provider::Gcp(_) => {
                 return crate::providers::gcp::operator::session::run(
-                    dir, _lock, &p, digest, words, out,
+                    dir, _lock, &p, digest, words, browser, out,
                 );
             }
         }
@@ -299,7 +309,9 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
             return Err("session changes require --context NAME");
         }
         return match &p.provider {
-            Provider::Gcp(_) => crate::google::session(dir, id, &p, words.get(1).copied(), out),
+            Provider::Gcp(_) => {
+                crate::google::session(dir, id, &p, words.get(1).copied(), browser, out)
+            }
         };
     }
     if let ["plan", "bootstrap", user] | ["apply", "bootstrap", _, user] = words {
@@ -311,7 +323,7 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
                 use crate::providers::gcp::operator::{self, Task};
                 match words {
                     ["apply", _, client, _] => {
-                        operator::run(&p, Some(client), Task::Bootstrap(user), out)
+                        operator::run(&p, Some((client, browser)), Task::Bootstrap(user), out)
                     }
                     _ => operator::plan(&p, user, out),
                 }
@@ -325,7 +337,8 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
         return match &p.provider {
             Provider::Gcp(_) => {
                 use crate::providers::gcp::operator::{self, Task};
-                operator::run(&p, Some(client), Task::Cleanup(words.get(4).copied()), out)
+                let confirm = Task::Cleanup(words.get(4).copied());
+                operator::run(&p, Some((client, browser)), confirm, out)
             }
         };
     }
@@ -351,6 +364,18 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     };
     match &p.provider {
         Provider::Gcp(_) => crate::providers::gcp::cloud::run(&p, dir, ops, out),
+    }
+}
+
+/// Whether `words` asks Google for consent: a login, a session's start,
+/// or a bootstrap or cleanup command given a desktop client file.
+fn signs_in(words: &[&str]) -> bool {
+    match words {
+        ["login", _] | ["operator-session", ..] => true,
+        ["apply", "bootstrap", client, _]
+        | ["inventory", "forge", client]
+        | ["apply", "forge", "teardown", client, _] => *client != "--session",
+        _ => false,
     }
 }
 

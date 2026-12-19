@@ -8915,9 +8915,10 @@ mod tests {
         // td-login is here for a test's argument string `/bin/td-busd/`, no
         // read at all: the edge only widens, and pinning it pins the rule that
         // a name is a name wherever it is spelled. td-authd includes the
-        // application policy to bind a credential to the ledger's uid, and
+        // application policy to bind a credential to the ledger's uid,
         // td-web and td-pdf-view the bus client, codec and portal intake for
-        // their link and document intakes.
+        // their link and document intakes, and td-infra the client, codec and
+        // portal request for its sign-in handoff.
         assert_eq!(
             readers_of("td-busd"),
             [
@@ -8925,6 +8926,7 @@ mod tests {
                 "td-authd",
                 "td-compositor",
                 "td-firstboot",
+                "td-infra",
                 "td-jail",
                 "td-login",
                 "td-open",
@@ -12366,6 +12368,7 @@ mod tests {
         assert_eq!(comp.len(), 107 + binary_suites.len() + declared, "{comp:?}");
         // Runtime td-vm/ spellings conservatively connect the same reader set.
         assert_eq!(vm, comp);
+        // td-infra mounts td-busd's bus client, codec and portal request.
         assert_eq!(
             names(&one("td-busd/Cargo.toml")),
             [
@@ -12382,6 +12385,7 @@ mod tests {
                 "td-editor-model",
                 "td-firstboot",
                 "td-gpu-linux",
+                "td-infra",
                 "td-install",
                 "td-jail",
                 "td-login",

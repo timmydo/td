@@ -55,7 +55,13 @@ td-pdf-view documents, runs
 td-busd's `portal_intake` over the same modules: a name under its grant,
 and each call admitted only from the present owner of
 `org.freedesktop.portal.Desktop`; td-busd does not compile that file,
-which spends a td-alloc allowance. One decoded frame
+which spends a td-alloc allowance. A caller of `.OpenURI` runs td-busd's
+`portal_open` over the same modules: td-open, a jailed application's
+opener, for links and files, and td-infra, an unconfined host operator
+program the login user runs, for the Google sign-in page it hands to
+Firefox (td-infra/LOGIN.md); td-busd does not compile it either, and
+the portal counts td-infra, which has no application, as one caller
+without one. One decoded frame
 is capped at 256 KiB. A larger broker-valid frame retains at most its bounded
 header, drains its body without allocating, and keeps the service available. A
 reply-expected method call receives `LimitsExceeded`; a call carrying

@@ -5,9 +5,9 @@ use crate::types::Recipe;
 /// (applications/updates.md#opening-links-and-attachments). It hands one link to the desktop
 /// portal's `OpenURI`, or one file's descriptor to `OpenFile`, so the applications carry no D-Bus
 /// code of their own. Built as td-news is: a static Cargo build from the checkout's `td-open/`
-/// tree, with td-busd staged beside it for the broker codec and td-secret for the shared descriptor
-/// module (UNSAFE.md, td-portal, UNSAFE.md, td-open) the crate mounts by `#[path]`, and a committed
-/// lock naming the crate alone.
+/// tree, with td-busd staged beside it for the broker codec and the portal request, and td-secret
+/// for the shared descriptor module (UNSAFE.md, td-portal, UNSAFE.md, td-open) the crate mounts by
+/// `#[path]`, and a committed lock naming the crate alone.
 pub fn recipe() -> Recipe {
     Recipe::rust("td-open", "0.1.0")
         .local_source("td-open")
@@ -58,13 +58,13 @@ mod tests {
             .lines()
             .filter_map(|line| line.strip_prefix("#[path = \""))
             .collect();
-        assert_eq!(mounts.len(), 5);
+        assert_eq!(mounts.len(), 6);
         assert_eq!(
             mounts
                 .iter()
                 .filter(|mount| mount.starts_with("../../td-busd/src/"))
                 .count(),
-            4
+            5
         );
         assert!(mounts.contains(&"../../td-secret/src/sys.rs\"]"));
     }

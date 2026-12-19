@@ -67,8 +67,10 @@ for the client path in the first command only.
 The user token passes to individual td-net helpers in private pipes and
 expires independently of any login session. Bootstrap leaves the saved
 service token alone. The second command is the operator's ordinary
-login. Select the intended Google identity at each prompt. Neither the
-forced agent command nor a saved service token can run bootstrap.
+login. At each prompt choose the identity td-infra names: the project
+administrator for bootstrap, then the agent Google account for login.
+Neither the forced agent command nor a saved service token can run
+bootstrap.
 
 Bootstrap checks the active project and numeric ID. It
 [enables missing services](https://docs.cloud.google.com/service-usage/docs/reference/rest/v1/services/batchEnable)
@@ -111,7 +113,9 @@ and, when available, a fixed HTTP diagnostic on stderr. For a failed
 project read check that the first sign-in used the administrator and
 that Cloud Resource Manager is enabled. For a Service Usage failure
 check that API and the administrator's service permissions. Share only
-the diagnostic line. Earlier output includes a private sign-in URL.
+the diagnostic line. Earlier output includes a private sign-in URL
+whenever td-infra printed one: with `--browser print`, or by default at
+a terminal without a session bus.
 A successful bootstrap does not create a VM, upload an image, confirm
 quotas or prove effective permissions. Continue with the
 [qualification runbook](QUALIFY.md).

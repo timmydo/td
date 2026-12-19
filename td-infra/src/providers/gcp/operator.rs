@@ -21,7 +21,7 @@ pub(crate) fn plan(p: &Profile<'_>, user: &str, out: &mut impl Write) -> Result<
 
 pub(crate) fn run(
     p: &Profile<'_>,
-    client: Option<&str>,
+    client: Option<(&str, google::Browser)>,
     task: Task<'_>,
     out: &mut impl Write,
 ) -> Result<()> {
@@ -29,10 +29,10 @@ pub(crate) fn run(
         Task::Bootstrap(user) => bootstrap::check(p, user)?,
         Task::Cleanup(confirm) => cleanup::allowed(p, confirm)?,
     }
-    if let Some(file) = client {
+    if let Some((file, browser)) = client {
         let mut net = [0; 4096];
         let helper = context::helper(&mut net)?;
-        google::with_operator(helper, file, p.project(), |access| {
+        google::with_operator(helper, file, p.project(), browser, |access| {
             dispatch(
                 p,
                 task,

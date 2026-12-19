@@ -8,16 +8,87 @@ use td_json::arena::{self, ParseLimits, Token, Value};
 mod admin;
 mod agent;
 mod backup;
+// The session bus client, codec and portal request td-open makes, for the
+// sign-in handoff to the desktop's browser (google/desktop.rs). Their
+// tests, compiled here too, keep their own unwrap and panic style.
+#[path = "../../td-busd/src/bus_client.rs"]
+#[cfg_attr(
+    test,
+    allow(
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used
+    )
+)]
+mod bus_client;
 mod context;
 #[path = "../../engine/src/crc32.rs"]
 #[allow(dead_code, reason = "gzip and GPT use CRC32 but not Adler32")]
 mod crc32;
 mod google;
 mod image;
+#[path = "../../td-busd/src/message.rs"]
+#[cfg_attr(
+    test,
+    allow(
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used
+    )
+)]
+#[allow(
+    dead_code,
+    reason = "the shared broker codec is broader than one client"
+)]
+mod message;
 mod monitor;
+#[path = "../../td-busd/src/name.rs"]
+#[cfg_attr(
+    test,
+    allow(
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used
+    )
+)]
+#[allow(
+    dead_code,
+    reason = "the shared broker codec is broader than one client"
+)]
+mod name;
+#[path = "../../td-busd/src/portal_open.rs"]
+#[cfg_attr(
+    test,
+    allow(
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used
+    )
+)]
+#[allow(dead_code, reason = "td-infra opens links, not files")]
+mod portal_open;
 mod preflight;
 mod profile;
 mod providers;
+#[path = "../../td-busd/src/wire.rs"]
+#[cfg_attr(
+    test,
+    allow(
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used
+    )
+)]
+#[allow(
+    dead_code,
+    reason = "the shared broker codec is broader than one client"
+)]
+mod wire;
 
 const USAGE: &str =
     "td-infra context create NAME PROFILE | context list | context show [NAME] | context use NAME
@@ -38,6 +109,11 @@ td-infra [--context NAME] apply forge [ACTION]
     ACTION: upload ARCHIVE | publish IP | snapshot TAG | recover TAG | schedule DAYS
             recover-daily NAME SNAPSHOT_ID DISK_ID POLICY_ID
 Production changes require --context NAME. Apply without ACTION provisions the machine.
+A command given ABS_DESKTOP_CLIENT_JSON signs in to Google. Put --browser desktop|print
+right after --context NAME to choose where the page opens: desktop hands it to Firefox
+through the td desktop portal and never prints the URL; print shows it here. Without
+the option: desktop when this user's td session bus is here, else print at a terminal,
+else refused.
 td-infra plan PROFILE
 td-infra [--context NAME] plan forge budget ASSUMPTIONS.json
 td-infra plan PROFILE budget ASSUMPTIONS.json

@@ -1,9 +1,10 @@
 //! What every td D-Bus client repeats before its first message: the one
 //! socket a `unix:path=` address names, a connect with a bound, and the
 //! SASL EXTERNAL opening. td-busd's probe declares this module; td-open,
-//! td-portal and td-secret compile the same file by `#[path]` beside the
-//! shared codec (applications/portals.md), as td-jail's broker client by design
-//! does not (its module doc). Std only, and no raw surface of its own.
+//! td-portal, td-secret, td-web, td-pdf-view and td-infra compile the
+//! same file by `#[path]` beside the shared codec (applications/portals.md),
+//! as td-jail's broker client by design does not (its module doc). Std
+//! only, and no raw surface of its own.
 
 use std::io;
 use std::os::unix::net::UnixStream;

@@ -16,6 +16,8 @@ use td_primitives::{
 };
 
 mod callback;
+mod desktop;
+pub(crate) use desktop::Browser;
 #[path = "../../net/src/infra/syntax.rs"]
 pub(crate) mod syntax;
 
@@ -55,6 +57,36 @@ fn read_client<'a>(path: &Path, buf: &'a mut [u8]) -> Result<&'a mut [u8]> {
 struct Client<'a> {
     id: &'a str,
     secret: &'a str,
+}
+
+/// The Google account the person should choose, as they are told.
+enum Signer<'a> {
+    /// The account bootstrap allowed to impersonate this deployment
+    /// account, for an operator login.
+    Agent(&'a str),
+    /// The project's administrator, whose own token the bootstrap,
+    /// cleanup and operator session commands use.
+    Administrator(&'a str),
+}
+
+impl std::fmt::Display for Signer<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Agent(account) => write!(
+                out,
+                "Choose the agent Google account, the one allowed to impersonate {account}."
+            ),
+            Self::Administrator(project) => {
+                write!(out, "Choose the project administrator of {project}.")
+            }
+        }
+    }
+}
+
+/// Where the sign-in page opens and whom the person should choose there.
+struct Prompt<'a> {
+    handoff: desktop::Handoff<'a>,
+    signer: Signer<'a>,
 }
 
 fn desktop_client<'a>(
@@ -136,7 +168,7 @@ fn consent<'a>(
     client: Client<'_>,
     operator: &mut impl Write,
     mut send: impl FnMut(&str, &str, &mut [u8]) -> Result<usize>,
-    privileged: bool,
+    prompt: &Prompt<'_>,
     user: &'a mut [u8],
     fields: &'a mut [Token],
 ) -> Result<&'a str> {
@@ -147,8 +179,10 @@ fn consent<'a>(
     let mut encoded = [0; 44];
     let challenge = base64url(&Sha256::digest(verifier.as_bytes()), &mut encoded)?;
     let mut code = Secret([0; 4096]);
+    let privileged = matches!(prompt.signer, Signer::Administrator(_));
     let (port, code) = callback::receive(
         operator,
+        prompt,
         client.id,
         challenge,
         state,
@@ -179,15 +213,20 @@ fn authorize(
     service_account: &str,
     token: &mut [u8],
     operator: &mut impl Write,
+    handoff: desktop::Handoff<'_>,
     mut send: impl FnMut(&str, &str, &mut [u8]) -> Result<usize>,
 ) -> Result<usize> {
     let mut user = Secret([0; MESSAGE + 1]);
     let mut records = [Token::EMPTY; 8];
+    let prompt = Prompt {
+        handoff,
+        signer: Signer::Agent(service_account),
+    };
     let access = consent(
         client,
         operator,
         &mut send,
-        false,
+        &prompt,
         &mut user.0,
         &mut records,
     )?;
@@ -232,6 +271,7 @@ pub(crate) fn session(
     id: &str,
     p: &crate::profile::Profile<'_>,
     client: Option<&str>,
+    browser: Browser,
     out: &mut impl Write,
 ) -> Result<()> {
     use crate::context;
@@ -254,6 +294,7 @@ pub(crate) fn session(
             client,
             p.project(),
             account,
+            browser,
             &mut token.0,
         )?;
         td_fs::replace(Path::new(file), token.0.get(..used).ok_or(FAILED)?, 0o600)
@@ -280,22 +321,30 @@ fn load<'a>(
     desktop_client(read_client(Path::new(file), bytes)?, records, project)
 }
 
+/// Signs the project administrator in for one consent and runs `run` with
+/// that user's own token.
 pub(crate) fn with_operator(
     helper: &str,
     client: &str,
     project: &str,
+    browser: Browser,
     run: impl FnOnce(&str) -> Result<()>,
 ) -> Result<()> {
     let mut bytes = Secret([0; MESSAGE]);
     let mut records = [Token::EMPTY; 128];
     let client = load(client, project, &mut bytes.0, &mut records)?;
+    let mut bus = [0; 4096];
+    let prompt = Prompt {
+        handoff: desktop::handoff(browser, &mut bus)?,
+        signer: Signer::Administrator(project),
+    };
     let mut user = Secret([0; MESSAGE + 1]);
     let mut fields = [Token::EMPTY; 8];
     let access = consent(
         client,
         &mut io::stderr().lock(),
         |op, body, buf| invoke(helper, op, body, buf),
-        true,
+        &prompt,
         &mut user.0,
         &mut fields,
     )?;
@@ -307,6 +356,7 @@ fn login(
     client: &str,
     project: &str,
     service_account: &str,
+    browser: Browser,
     token: &mut [u8],
 ) -> Result<usize> {
     if !Path::new(helper).is_absolute() {
@@ -315,11 +365,13 @@ fn login(
     let mut bytes = Secret([0; MESSAGE]);
     let mut records = [Token::EMPTY; 128];
     let client = load(client, project, &mut bytes.0, &mut records)?;
+    let mut bus = [0; 4096];
     authorize(
         client,
         service_account,
         token,
         &mut io::stderr().lock(),
+        desktop::handoff(browser, &mut bus)?,
         |op, body, out| invoke(helper, op, body, out),
     )
 }
@@ -453,6 +505,7 @@ mod tests {
                 account,
                 &mut token,
                 &mut browser,
+                desktop::Handoff::Print,
                 |op, request, out| {
                     calls.push(op.to_string());
                     let reply = if op == "exchange" {
@@ -503,6 +556,9 @@ mod tests {
                 .read_to_string(&mut response)
                 .unwrap();
             let prompt = std::str::from_utf8(&browser.prompt).unwrap();
+            assert!(prompt.starts_with(&format!(
+                "Choose the agent Google account, the one allowed to impersonate {account}.\n"
+            )));
             for secret in [
                 "client-secret",
                 "private-code",

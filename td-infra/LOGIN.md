@@ -2,8 +2,12 @@
 
 Run login on a trusted computer with a browser that can reach the
 operator process's local network namespace. Keep the client file,
-terminal output and browser history private. Do not log in from an
-agent workspace or capture a login URL in a chat or build transcript.
+terminal output and browser history private. Do not run td-infra in an
+agent workspace or capture a sign-in URL in a chat or build transcript.
+On a td desktop the sign-in page goes to Firefox through the desktop
+portal and the URL is not printed; `--browser print`, or the default at
+a terminal without a session bus, prints it instead
+([log in](#log-in)).
 
 ## Set up the project
 
@@ -34,7 +38,8 @@ all three steps.
 ## Reuse administrator sign-in
 
 For a rehearsal, start a foreground session on the trusted operator
-computer. Keep its terminal open. Select the project administrator.
+computer. Keep its terminal or SSH session open. Select the project
+administrator.
 
 ```sh
 td-infra --context forge-test operator-session /private/desktop-client.json
@@ -84,8 +89,17 @@ matching trusted td-net executable. For a source checkout, for example,
 TD_INFRA_NET="$PWD/net/target/release/td-net" td-infra --context forge-test login /private/desktop-client.json
 ```
 
-Open the printed URL in the system browser on this computer. Check the
-application and select your Google account. The cloud-platform consent
+td-infra hands the sign-in page to Firefox on this computer through the
+desktop portal's `OpenURI` on this user's session bus
+(`/run/td-bus/UID/bus`, or the `unix:path=` address in
+`DBUS_SESSION_BUS_ADDRESS`), writes the URL to no stream and prints the
+account to choose. The portal opens it only in a running Firefox; when
+it cannot, open Firefox and repeat the command. After `--context NAME`,
+`--browser desktop` requires the desktop and `--browser print` prints
+the URL for the system browser on this computer. Without either it uses
+the desktop when the session bus is present, else prints when stderr is
+a terminal, else refuses. Check the application and
+select the agent Google account. The cloud-platform consent
 can grant a user token broad access within that user's IAM permissions.
 Prefer a dedicated operator identity with only the needed impersonation
 rights. Check the terminal for the final outcome. Receiving a browser

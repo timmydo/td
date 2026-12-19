@@ -49,22 +49,11 @@ pub fn helper(op: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn consent(
-    child: &mut std::process::Child,
-    code: &str,
-    bootstrap: bool,
-) -> (BufReader<std::process::ChildStderr>, String, String) {
-    let mut reader = BufReader::new(child.stderr.take().unwrap());
-    let mut log = String::new();
-    for _ in 0..2 {
-        reader.read_line(&mut log).unwrap();
-    }
-    let (head, state) = log.trim_end().split_once("&state=").unwrap();
+/// Answers a sign-in `link` as the browser would after the person chose:
+/// sends `code` to the callback the link names. The callback's reply.
+pub fn answer(link: &str, code: &str) -> String {
+    let (head, state) = link.trim_end().split_once("&state=").unwrap();
     assert_eq!(state.len(), 43);
-    assert_eq!(
-        head.contains("&prompt=select_account%20consent&"),
-        bootstrap
-    );
     assert!(head.contains("code_challenge_method=S256"));
     let port = head
         .split_once("127.0.0.1%3A")
@@ -86,7 +75,44 @@ fn consent(
     .unwrap();
     let reply = std::io::read_to_string(socket).unwrap();
     assert!(reply.starts_with("HTTP/1.1 200"));
+    reply
+}
 
+/// What the person is told to choose: the project administrator for
+/// bootstrap, cleanup and operator sessions, else the agent account.
+pub fn signer(administrator: bool) -> &'static str {
+    if administrator {
+        "Choose the project administrator of td-example."
+    } else {
+        "Choose the agent Google account, the one allowed to impersonate forge-publisher@td-example.iam.gserviceaccount.com."
+    }
+}
+
+fn consent(
+    child: &mut std::process::Child,
+    code: &str,
+    bootstrap: bool,
+) -> (BufReader<std::process::ChildStderr>, String, String) {
+    let mut reader = BufReader::new(child.stderr.take().unwrap());
+    let mut log = String::new();
+    for _ in 0..3 {
+        reader.read_line(&mut log).unwrap();
+    }
+    let mut lines = log.lines();
+    assert_eq!(lines.next(), Some(signer(bootstrap)), "{log}");
+    assert_eq!(
+        lines.next(),
+        Some("Open this URL on this computer in the next five minutes. Keep it private.")
+    );
+    let link = lines.next().unwrap();
+    assert!(link.starts_with(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id=123-test.apps.googleusercontent.com&"
+    ));
+    assert_eq!(
+        link.contains("&prompt=select_account%20consent&"),
+        bootstrap
+    );
+    let reply = answer(link, code);
     (reader, log, reply)
 }
 
@@ -115,6 +141,7 @@ pub fn exercise(cli: impl Fn() -> Command, dir: &Path, token: &Path, archive: &P
         ("denied", true),
     ] {
         let mut cmd = selected();
+        cmd.args(["--browser", "print"]);
         if bootstrap {
             cmd.args(["apply", "bootstrap"])
                 .arg(&client)
@@ -204,7 +231,7 @@ fn session(cli: &impl Fn() -> Command, dir: &Path, client: &Path) {
     assert!(made.status.success(), "{made:?}");
     let mut server = Broker(
         selected()
-            .arg("operator-session")
+            .args(["--browser", "print", "operator-session"])
             .arg(client)
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
@@ -268,7 +295,7 @@ fn session(cli: &impl Fn() -> Command, dir: &Path, client: &Path) {
 
     let mut granted = Broker(
         selected()
-            .arg("operator-session")
+            .args(["--browser", "print", "operator-session"])
             .arg(client)
             .args(["--bootstrap", "ops@example.org"])
             .stdin(Stdio::null())

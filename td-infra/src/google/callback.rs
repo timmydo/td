@@ -1,6 +1,7 @@
 //! One response on a fresh IPv4 loopback listener. Neither the code
 //! nor any value supplied by a browser is echoed.
-use super::{ct, format_into, Result, Secret, MESSAGE};
+use super::desktop::{self, Handoff};
+use super::{ct, format_into, Prompt, Result, Secret, MESSAGE};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -120,6 +121,7 @@ fn request<'a>(stream: &mut TcpStream, until: Instant, buffer: &'a mut [u8]) -> 
 
 pub(super) fn receive<'a>(
     operator: &mut impl Write,
+    prompt: &Prompt<'_>,
     id: &str,
     challenge: &str,
     state: &str,
@@ -135,17 +137,33 @@ pub(super) fn receive<'a>(
     let mut host = [0; 32];
     let host = format_into(&mut host, format_args!("127.0.0.1:{port}")).map_err(|_| IO)?;
     let until = Instant::now().checked_add(LOGIN).ok_or(IO)?;
-    writeln!(
-        operator,
-        "Open this URL on this computer in the next five minutes. Keep it private."
-    )
-    .map_err(|_| IO)?;
-    let prompt = if privileged {
+    let prompt_kind = if privileged {
         "select_account%20consent"
     } else {
         "select_account"
     };
-    writeln!(operator, "https://accounts.google.com/o/oauth2/v2/auth?client_id={id}&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2F&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform&access_type=online&prompt={prompt}&code_challenge={challenge}&code_challenge_method=S256&state={state}").map_err(|_| IO)?;
+    let mut url = Secret([0; 2048]);
+    let url = format_into(&mut url.0, format_args!("https://accounts.google.com/o/oauth2/v2/auth?client_id={id}&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2F&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform&access_type=online&prompt={prompt_kind}&code_challenge={challenge}&code_challenge_method=S256&state={state}")).map_err(|_| IO)?;
+    match prompt.handoff {
+        Handoff::Print => {
+            writeln!(operator, "{}", prompt.signer).map_err(|_| IO)?;
+            writeln!(
+                operator,
+                "Open this URL on this computer in the next five minutes. Keep it private."
+            )
+            .map_err(|_| IO)?;
+            writeln!(operator, "{url}").map_err(|_| IO)?;
+        }
+        Handoff::Desktop(bus) => {
+            desktop::open(bus, url, operator)?;
+            writeln!(
+                operator,
+                "td-infra: the Google sign-in page is open in Firefox on this computer.\n{}\nApprove there within five minutes; td-infra waits for Google's answer.",
+                prompt.signer
+            )
+            .map_err(|_| IO)?;
+        }
+    }
     operator.flush().map_err(|_| IO)?;
 
     let mut buffer = Secret([0; MESSAGE]);

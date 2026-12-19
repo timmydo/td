@@ -3144,9 +3144,9 @@ td-news/src/xml.rs	allocating-constructor	1
 td-news/src/xml.rs	allocating-conversion	5
 td-news/src/xml.rs	unchecked-growth-or-clone	8
 td-open/src/main.rs	allocating-constructor	1
-td-open/src/main.rs	allocating-conversion	20
-td-open/src/main.rs	allocation-macro	7
-td-open/src/main.rs	unchecked-growth-or-clone	5
+td-open/src/main.rs	allocating-conversion	3
+td-open/src/main.rs	allocation-macro	3
+td-open/src/main.rs	unchecked-growth-or-clone	3
 td-pass/src/app/input.rs	allocating-conversion	15
 td-pass/src/app/input.rs	allocation-macro	2
 td-pass/src/app/input.rs	unchecked-growth-or-clone	16

@@ -7,6 +7,29 @@ use std::process::{Command, ExitCode};
 mod agent;
 #[path = "support/login.rs"]
 mod login;
+#[path = "../../td-busd/src/message.rs"]
+#[allow(
+    dead_code,
+    unused_imports,
+    reason = "the fake portal uses a few messages; without a harness the codec tests keep only imports"
+)]
+mod message;
+#[path = "../../td-busd/src/name.rs"]
+#[allow(
+    dead_code,
+    unused_imports,
+    reason = "the fake portal uses a few messages; without a harness the codec tests keep only imports"
+)]
+mod name;
+#[path = "support/portal.rs"]
+mod portal;
+#[path = "../../td-busd/src/wire.rs"]
+#[allow(
+    dead_code,
+    unused_imports,
+    reason = "the fake portal uses a few messages; without a harness the codec tests keep only imports"
+)]
+mod wire;
 fn helper(args: &[String]) -> ExitCode {
     if let [provider, op] = args {
         assert_eq!(provider, "google");
@@ -130,6 +153,7 @@ fn main() -> ExitCode {
     let archive = dir.join("forge-001.tar.gz");
     std::fs::write(&archive, b"abc").unwrap();
     login::exercise(cli, &dir, &token, &archive);
+    portal::exercise(cli, &dir, &token);
     agent::exercise(cli, &dir, &home);
     for (operation, receipt) in [("upload", "uploaded"), ("verify-upload", "verified-upload")] {
         for mode in ["success", "wrong", "failed", "corrupt", "absent", "encoded"] {
