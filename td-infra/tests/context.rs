@@ -167,7 +167,7 @@ fn locked_or_untrusted_state_is_refused() {
     assert!(r
         .call(&["--context", "test", "status", "forge"], false)
         .contains("busy"));
-    drop(lock);
+    lock.unlock().unwrap();
     fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
     r.call(&["context", "show", "test"], false);
     r.call(&["context", "use", "test"], false);
@@ -416,6 +416,9 @@ fn attach_dns_once_without_redirecting_the_private_deployment() {
         let lock = fs::File::open(r.0.join(path)).unwrap();
         lock.try_lock_shared().unwrap();
         assert!(r.call(&attach, false).contains("busy"));
+        // Unlock rather than drop: a child another test forks before its
+        // exec shares this open file description and its lock.
+        lock.unlock().unwrap();
     }
     let stored = r.0.join("state/prod/context.json");
     assert_eq!(fs::read(&stored).unwrap(), fs::read(profile).unwrap());

@@ -258,7 +258,7 @@ fn session(cli: &impl Fn() -> Command, dir: &Path, client: &Path) {
     busy.try_lock().unwrap();
     fs::write(&config, b"invalid").unwrap();
     assert!(request(&["operator-logout"], true).contains(r#""operator":false"#));
-    drop(busy);
+    busy.unlock().unwrap();
     fs::write(&config, fs::read(dir.join("profile")).unwrap()).unwrap();
     assert!(server.0.wait().unwrap().success());
     reader.read_to_string(&mut log).unwrap();
