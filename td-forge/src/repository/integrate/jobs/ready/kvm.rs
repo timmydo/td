@@ -2,7 +2,9 @@
 use super::*;
 use std::fs;
 use std::io::{Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -15,6 +17,9 @@ const GUEST: &str = "/tools/td-forge";
 const SYSTEM: u64 = 64 << 30;
 const INPUT: u64 = 64 << 30;
 const TIMEOUT: Duration = Duration::from_secs(7200);
+const INTERVAL: Duration = Duration::from_millis(50);
+const SERIAL_LIMIT: usize = 64 << 20;
+const TRUNCATED: &[u8] = b"\ntd-forge: guest sandbox console output truncated\n";
 
 pub(super) fn input_dir(path: &Path) -> io::Result<()> {
     if !path.symlink_metadata()?.is_dir() {
@@ -273,8 +278,51 @@ fn stage(config: &Config, job: &Request<'_>, dir: &Path, disk: &Path) -> Result<
     Ok(())
 }
 
-fn wait(child: &mut std::process::Child, limit: Duration) -> io::Result<()> {
+fn console() -> io::Result<(UnixStream, Stdio)> {
+    let (reader, writer) = UnixStream::pair()?;
+    reader.set_read_timeout(Some(INTERVAL))?;
+    Ok((reader, Stdio::from(OwnedFd::from(writer))))
+}
+
+fn wait(
+    child: &mut std::process::Child,
+    mut serial: UnixStream,
+    limit: Duration,
+    progress: &mut dyn FnMut(&[u8]),
+) -> io::Result<()> {
     let start = Instant::now();
+    // td-vmm flushes each UART byte. Batch short reads, including partial
+    // lines, and check the same deadline for a silent or a flooding guest.
+    let mut buf = [0; 16384];
+    let mut closed = false;
+    while !closed && start.elapsed() < limit {
+        let batch = Instant::now();
+        let mut count = 0;
+        while !closed && count < buf.len() && batch.elapsed() < INTERVAL {
+            let Some(room) = buf.get_mut(count..) else {
+                break;
+            };
+            match serial.read(room) {
+                Ok(0) => closed = true,
+                Ok(n) => count += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break
+                }
+                Err(_) => closed = true,
+            }
+        }
+        if let Some(bytes) = buf.get(..count).filter(|data| !data.is_empty()) {
+            progress(bytes);
+        }
+    }
+    drop(serial);
+    // EOF alone says nothing about monitor success.
     while start.elapsed() < limit {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
@@ -289,6 +337,7 @@ fn wait(child: &mut std::process::Child, limit: Duration) -> io::Result<()> {
     }
     let _ = child.kill();
     child.wait()?;
+    progress(b"\n[td-forge: ready VM deadline exceeded]\n");
     Err(io::Error::other("ready VM deadline exceeded"))
 }
 
@@ -318,6 +367,7 @@ pub(super) fn check(
     dir: &Path,
     job: &Request<'_>,
     kit: &Path,
+    progress: &mut dyn FnMut(&[u8]),
 ) -> Result<Vec<u8>, Failure> {
     let started = Instant::now();
     let hit = prepare(config, dir, kit)?;
@@ -329,6 +379,7 @@ pub(super) fn check(
     File::create_new(child_path(dir, "empty.cpio", &mut [0; 4096])?)?.set_len(512)?;
     const CMDLINE: &str = "console=ttyS0 panic=-1 root=/dev/vda rootfstype=btrfs rw rootwait init=/tools/td-forge -- ready-vm-init";
     let boot = Instant::now();
+    let (serial, output) = console()?;
     let mut vm = Command::new(child_path(kit, MONITOR, &mut [0; 4096])?)
         .current_dir(dir)
         .env_clear()
@@ -344,9 +395,9 @@ pub(super) fn check(
         ])
         .args(["--disk-rw", "system.raw", "--install-target", "job.raw"])
         .stdin(lease(dir)?)
-        .stdout(Stdio::null())
+        .stdout(output)
         .spawn()?;
-    wait(&mut vm, TIMEOUT)?;
+    wait(&mut vm, serial, TIMEOUT, progress)?;
     let elapsed = boot.elapsed();
     let reply = read_result(admission, File::open(path)?)?;
     let _ = writeln!(
@@ -391,6 +442,13 @@ pub(crate) fn init() -> Result<ExitCode, Failure> {
         "mounting guest inputs",
     )?;
     let mut reply = File::create_new("/reply")?;
+    // The guest root has no console node until devtmpfs is mounted.
+    let serial = File::options()
+        .write(true)
+        .custom_flags(0o400) // O_NOCTTY
+        .open("/dev/console")
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
     let status = Command::new(GUEST)
         .arg("ready-vm-guest")
         .env_clear()
@@ -399,6 +457,7 @@ pub(crate) fn init() -> Result<ExitCode, Failure> {
         .gid(meta.gid())
         .stdin(Stdio::null())
         .stdout(Stdio::from(reply.try_clone()?))
+        .stderr(serial)
         .status()?;
     if !status.success() {
         return Err(invalid().into());
@@ -431,6 +490,31 @@ fn hash(path: &Path) -> io::Result<[u8; 32]> {
     Ok(h.finalize())
 }
 
+// Bound UART work independently of hashing and retaining the actual log.
+fn mirror(mut out: impl Write, limit: usize) -> impl FnMut(&[u8]) {
+    let mut remaining = Some(limit);
+    move |bytes| {
+        let Some(mut left) = remaining.take() else {
+            return;
+        };
+        for (i, &byte) in bytes.iter().enumerate() {
+            // The console's output processing expands LF to CRLF.
+            let cost = 1 + usize::from(byte == b'\n');
+            if cost > left {
+                if let Some(prefix) = bytes.get(..i) {
+                    let _ = out.write_all(prefix);
+                }
+                let _ = out.write_all(TRUNCATED);
+                return;
+            }
+            left -= cost;
+        }
+        if out.write_all(bytes).is_ok() {
+            remaining = Some(left);
+        }
+    }
+}
+
 pub(crate) fn guest() -> Result<ExitCode, Failure> {
     if std::env::current_exe()? != Path::new(GUEST) {
         return Err(Failure::Usage);
@@ -453,7 +537,13 @@ pub(crate) fn guest() -> Result<ExitCode, Failure> {
     let builder = hash(inputs.builder)?;
     fs::copy("/input/candidate.bundle", "/work/candidate.bundle")?;
     let bundle = hash(Path::new("/work/candidate.bundle"))?;
-    let run = sandbox::check(&admission, inputs, Path::new("/work"), &job)?;
+    let run = sandbox::check(
+        &admission,
+        inputs,
+        Path::new("/work"),
+        &job,
+        &mut mirror(io::stderr().lock(), SERIAL_LIMIT),
+    )?;
     let report = record::encode(&admission, &job, builder, bundle, &run)?;
     let mut out = io::stdout().lock();
     transfer::send(&mut out, &report)?;
@@ -470,21 +560,84 @@ mod tests {
     fn a_surviving_child_holds_its_lease_until_timeout_reaps_it() -> io::Result<()> {
         let dir = td_fs::TempDir::new("guest-timeout")?;
         let guard = directory(dir.path().parent().ok_or_else(invalid)?)?;
+        let (serial, output) = console()?;
         let mut child = Command::new("sleep")
             .arg("30")
             .stdin(lease(dir.path())?)
+            .stdout(output)
             .spawn()?;
         let blocked = guard.try_lock();
-        let result = wait(&mut child, Duration::ZERO);
+        let mut log = Vec::new();
+        let result = wait(&mut child, serial, INTERVAL, &mut |data| {
+            log.extend_from_slice(data)
+        });
+        assert!(log.ends_with(b"ready VM deadline exceeded]\n"));
         assert!(matches!(blocked, Err(fs::TryLockError::WouldBlock)));
         assert!(result.is_err_and(|e| e.to_string().contains("deadline exceeded")));
         assert!(child.try_wait()?.is_some_and(|s| !s.success()));
         // A concurrent fork can briefly retain the lock until exec.
         guard.lock()?;
         drop(guard);
-        let mut crash = Command::new("false").stdin(lease(dir.path())?).spawn()?;
-        assert!(wait(&mut crash, Duration::from_secs(10)).is_err());
+        let (serial, output) = console()?;
+        let mut crash = Command::new("false")
+            .stdin(lease(dir.path())?)
+            .stdout(output)
+            .spawn()?;
+        assert!(wait(&mut crash, serial, Duration::from_secs(10), &mut |_| {}).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn console_streams_before_exit_and_drains_the_final_partial_line() -> io::Result<()> {
+        let (serial, output) = console()?;
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(output)
+            .spawn()?;
+        let mut input = child.stdin.take().ok_or_else(invalid)?;
+        let first = b"boot\r\nbuilding\x00\xff";
+        input.write_all(first)?;
+        let mut input = Some(input);
+        let mut live = Vec::new();
+        wait(&mut child, serial, Duration::from_secs(10), &mut |bytes| {
+            live.extend_from_slice(bytes);
+            if live == first {
+                if let Some(mut sender) = input.take() {
+                    let _ = sender.write_all(b"\r\npower off");
+                }
+            }
+        })?;
+        assert_eq!(live, b"boot\r\nbuilding\x00\xff\r\npower off");
+        Ok(())
+    }
+
+    #[test]
+    fn console_flood_cannot_extend_the_monitor_deadline() -> io::Result<()> {
+        let (serial, output) = console()?;
+        let mut child = Command::new("cat")
+            .arg("/dev/zero")
+            .stdout(output)
+            .stderr(Stdio::null())
+            .spawn()?;
+        let result = wait(&mut child, serial, INTERVAL, &mut |_| {});
+        assert!(result.is_err_and(|e| e.to_string().contains("deadline exceeded")));
+        assert!(child.try_wait()?.is_some_and(|s| !s.success()));
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_console_charges_line_endings_and_marks_only_the_first_loss() {
+        let mut out = Vec::new();
+        {
+            let mut send = mirror(&mut out, 5);
+            send(b"a\n");
+            send(b"b\n");
+            send(b"c");
+        }
+        assert_eq!(out.strip_suffix(TRUNCATED), Some(b"a\nb".as_slice()));
+        out.clear();
+        mirror(&mut out, 3)(b"a\n");
+        assert_eq!(out, b"a\n");
     }
 
     #[test]

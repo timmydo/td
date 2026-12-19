@@ -701,7 +701,7 @@ fn reject_wrong_bundle_report_and_retry() {
         .unwrap();
     let mut tx = child.stdin.take().unwrap();
     let mut rx = child.stdout.take().unwrap();
-    tx.write_all(b"td-forge check 3\n").unwrap();
+    tx.write_all(b"td-forge check 4\n").unwrap();
     tx.write_all(&[0xaa; 32]).unwrap();
     let mut frame = [0; 19];
     rx.read_exact(&mut frame).unwrap();
@@ -717,6 +717,20 @@ fn reject_wrong_bundle_report_and_retry() {
     let id = line.split_whitespace().next().unwrap();
     let mut body = vec![0; 4 + u64::from_be_bytes(len) as usize];
     rx.read_exact(&mut body).unwrap();
+    let query = format!("log={id}");
+    let output = b"before verdict\n</pre><script>bad()</script>\r\n";
+    tx.write_all(&(0x8000_0000 | output.len() as u32).to_be_bytes())
+        .unwrap();
+    tx.write_all(output).unwrap();
+    wait_for(|| {
+        let live = review::get(&mut review::request(&f, &query), 200);
+        assert!(live.contains("http-equiv=\"refresh\""));
+        assert!(!live.contains("<script>bad()"));
+        live.contains("before verdict") && live.contains("&lt;script&gt;")
+    });
+    let paused = review::get(&mut review::request(&f, &format!("{query}&offset=0")), 200);
+    assert!(paused.contains("Follow live") && !paused.contains("http-equiv=\"refresh\""));
+    f.reject(&["check-report", "repo", id]);
     let output = Id::Sha256(Sha256::digest(b""));
     let wrong = format!("td-forge ready 1\n{line}pass {SUITE} {EVIDENCE} {output} 0 1\n");
     tx.write_all(&(wrong.len() as u32).to_be_bytes()).unwrap();
@@ -724,6 +738,9 @@ fn reject_wrong_bundle_report_and_retry() {
     drop(tx);
     assert!(!child.wait().unwrap().success());
     assert!(plan.status(&f).starts_with("running "));
+    let stopped = review::get(&mut review::request(&f, &query), 200);
+    assert!(stopped.contains("Stream closed") && stopped.contains("before verdict"));
+    assert!(!stopped.contains("http-equiv=\"refresh\""));
     f.reject(&["check-report", "repo", id]);
     let pending = review::get(
         &mut review::request(&f, &format!("ticket={}", plan.ticket)),
@@ -733,6 +750,9 @@ fn reject_wrong_bundle_report_and_retry() {
     let _high = live(&f, &paths, "priority", "100");
     let (new, proof) = work(&f, &paths, "test", &[&plan.ticket, id, "running"]);
     assert_ne!(id, new);
+    let current = review::get(&mut review::request(&f, &format!("log={new}")), 200);
+    assert!(current.contains("READY:") && !current.contains("before verdict"));
+    assert_eq!(review::get(&mut review::request(&f, &query), 200), stopped);
     assert!(plan.status(&f).contains(&proof));
     let history = review::view(&f, "builders");
     assert!(history.contains("1 passed &middot; 0 failed &middot; 0 open &middot; 1 superseded"));
@@ -857,6 +877,7 @@ fn no_pool_protocol_downgrade() {
 #[test]
 #[ignore = "requires host Git and Linux host sandbox"]
 fn from_ssh_to_two_mirrors_with_a_reconnecting_builder() {
+    use std::os::unix::fs::OpenOptionsExt;
     use std::process::Stdio;
     let (mut f, base) = ssh::fixture("sha1");
     let (_guard, mut paths) = inputs(&f);
@@ -876,8 +897,18 @@ fn from_ssh_to_two_mirrors_with_a_reconnecting_builder() {
         .unwrap()
         .to_owned();
     let who = "Scheduler <s@example.test>";
+    let logs = f.scratch.join("repo/check-logs");
+    td_fs::private_dir(&logs).unwrap();
+    let partial = logs.join("0");
+    std::fs::File::options()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&partial)
+        .unwrap();
     f.reject(&["prepare-live", "repo", who, SUITE, "once"]);
     f.reject(&["prepare-live", "repo", who, &"b".repeat(64), "1"]);
+    assert!(partial.exists());
     f.reject(&[
         "publish-live",
         "repo",
@@ -893,6 +924,7 @@ fn from_ssh_to_two_mirrors_with_a_reconnecting_builder() {
             .spawn()
             .unwrap(),
     );
+    wait_for(|| !partial.exists());
     f.git(&["switch", "-c", "work/topic"]);
     fs::write(f.scratch.join("notes.md"), "Notes\n").unwrap();
     f.git(&["add", "notes.md"]);

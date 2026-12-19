@@ -85,6 +85,7 @@ pub(super) fn summary(
         page.escape(name.as_bytes(), false)?;
         page.text("</strong></span>")?;
     }
+    log::link(page, o.job)?;
     if o.retained {
         page.markup(format_args!(
             "<a href=\"?report={}\">View ready report and log</a>",

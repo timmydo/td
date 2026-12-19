@@ -111,6 +111,48 @@ fn private_gateway_and_errors() {
 
 #[test]
 #[ignore = "requires host Git"]
+fn scheduled_log_links_survive_retries_and_ticket_displacement() {
+    let (f, base) = start("sha256", "candidate");
+    let tip = f.submit("one");
+    let plan = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
+    let ticket = format!("ticket={}", plan.ticket);
+    let history = format!("history={}", plan.ticket);
+    assert!(!view(&f, &ticket).contains("?log="));
+    let id = |line: String| line.split_ascii_whitespace().next().unwrap().to_owned();
+    let first = id(f.run(&["claim-check", "repo", SUITE]));
+    let log = format!("log={first}");
+    assert!(view(&f, &ticket).contains(&format!("?{log}")));
+    get(request(&f, &log).env_remove("REMOTE_USER"), 403);
+    let absent = get(&mut request(&f, &log), 404);
+    assert!(absent.contains("No log") && !absent.contains("http-equiv"));
+    for bad in [
+        "log=/".to_owned(),
+        format!("{log}&offset=+1"),
+        format!("{log}&offset=01"),
+        format!("{log}&offset=18446744073709551616"),
+        format!("{log}&offset=1&offset=0"),
+        format!("{history}&through=0"),
+    ] {
+        get(&mut request(&f, &bad), 400);
+    }
+    let mut last = first.clone();
+    for _ in 0..32 {
+        last = id(f.run(&["retry-check", "repo", SUITE, &plan.ticket, &last, "running"]));
+    }
+    assert!(view(&f, &ticket).contains(&format!("?{history}#jobs")));
+    f.submit("two");
+    let recent = view(&f, &history);
+    assert_eq!(recent.matches("?log=").count(), 32);
+    assert!(!recent.contains(&first) && recent.contains(&last));
+    assert!(recent.contains("Open attempt") && recent.contains("Superseded"));
+    assert!(recent.contains(&format!("?{history}&amp;through=1#jobs")));
+    let old = view(&f, &format!("{history}&through=1"));
+    assert!(old.contains(&format!("?{log}")) && !old.contains(&last));
+    assert!(old.contains("Latest attempts") && !old.contains("Earlier attempts"));
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn displaced_approval_is_unlinked() {
     let (f, base) = start("sha1", "candidate");
     let first = f.submit("one");

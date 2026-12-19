@@ -270,6 +270,17 @@ fn check(
                 return false;
             }
             let bytes = check_report(f, job);
+            let tail = review::get(&mut review::request(f, &format!("log={job}")), 200);
+            assert!(
+                tail.contains("Stream closed") && tail.contains(needle),
+                "{tail}"
+            );
+            if !long && std::env::var_os("TD_FORGE_KVM").is_some() {
+                let boot =
+                    review::get(&mut review::request(f, &format!("log={job}&offset=0")), 200);
+                assert!(boot.contains("Linux version"), "{boot}");
+                assert!(tail.contains("Power down"), "{tail}");
+            }
             // The bounded tail can start inside a UTF-8 sequence.
             let report = String::from_utf8_lossy(&bytes);
             eprintln!("{name} {stage} {state} after {:?}", started.elapsed());
@@ -392,6 +403,7 @@ fn qualify_td() {
     assert_eq!(f.git(&["-C", "primary.git", "rev-parse", MAIN]), plan.tip);
     f.db.restore(f.scratch.path());
     for (job, digest) in receipts {
+        review::get(&mut review::request(&f, &format!("log={job}")), 404);
         let bytes = check_report(&f, &job);
         assert_eq!(Id::Sha256(Sha256::digest(&bytes)).to_string(), digest);
     }

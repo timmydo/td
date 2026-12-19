@@ -1184,6 +1184,13 @@ unmounts the input filesystem, writes the reply into a reserved 512 KiB
 tail beyond that filesystem and syncs. It then writes the completion
 marker in the last sector, syncs and powers off.
 
+Mirror the sandbox pipe to the guest's write-only console through the
+trusted adapter. Allow 64 MiB including terminal newline expansion,
+then print an omission notice and continue hashing the complete pipe.
+Drain only that VM's serial output from boot through poweroff. Bound
+each read wait and check the monitor deadline even during a flood.
+The host worker's own stderr and the report channel stay separate.
+
 The host requires successful monitor exit, the marker, bounded frame,
 digest, valid report, identical claim, builder and bundle. It never
 mounts the guest filesystem. Remove both disks before retaining the
@@ -1404,14 +1411,17 @@ available. Never retry an outstanding assignment implicitly. A lost
 receipt or a missing base can leave a running attempt. Require
 operator inspection before restarting a failed worker.
 
-Send `td-forge check 3` and LF with the raw suite digest. Keep the
+Send `td-forge check 4` and LF with the raw suite digest. Upgrade
+the server first. It also accepts the report-only version 3 greeting
+from installed workers. Keep the
 live protocol's challenge and assignment frames. Between claim
 and bundle insert a big-endian u32 byte length and the retained
 full report (length zero for full work). Before claiming a record
 job, resolve that exact attempt by revision and context and verify
 the retained report. Send only that prerequisite to the assigned
 worker. Verify its digest and contents independently on the worker.
-In response send a u32 length, the new report and EOF. Bound each
+In response send optional [live log frames](#live-check-logs), then
+a u32 length, the new report and EOF. Bound each
 report to 256 KiB plus 3072 bytes. Verify the exact claim, bundle
 hash, output framing, builder continuity and digest of an uncut log.
 The authenticated worker attests execution and the complete log hash.
@@ -1424,6 +1434,34 @@ mismatches. On uncertain delivery inspect the logs before retrying.
 `check-report REPO JOB` returns the verified original bytes only
 for a registered job. Never interpret raw output on a terminal.
 Protect backups like the private review service.
+
+### Live check logs
+
+Each ready worker forwards the merged sandbox output or its disposable
+guest console over the assigned SSH stream. Request incremental Cargo
+and gate output with `TD_CHECK_FORGE_LIVE_LOG=1` in the ready child.
+Send big-endian u32 lengths with the high bit set followed by 1–16384
+opaque bytes. Limit each assignment to 128 MiB and 1,048,576 frames.
+Use a bounded nonblocking pipe to a single sender. Mark dropped output
+if the transport falls behind. Only the final ordinary frame supplies
+evidence. Missing or malformed reports still require reconciliation.
+
+Keep diagnostics outside the database and immutable object directory.
+Use 128 private files under `REPO/check-logs`, each with a 40-byte
+header and the most recent 16 MiB in a ring. Reserve another 16 KiB
+per ring to stage a frame outside the last published window. Bind
+each to SHA-256 of
+the store ID, epoch and claimed job ID, followed by the big-endian u64
+stream length. A directory lock protects replacement and page reads
+against concurrent overwrites. An exclusive file lock marks an active
+writer. A closed stream alone conveys no verdict. Ignore storage
+errors while receiving evidence. Never include logs in logical backups.
+
+Expire closed logs seven days after close, using the last file write
+on an unclean exit. Enforce expiry on read. Reclaim files on admission
+and periodically in `prepare-live`. Evict the oldest inactive stream
+when full and skip capture if all slots are active. A restore changes
+the epoch and makes previous logs inaccessible.
 
 ### Persistent services
 
@@ -2218,6 +2256,14 @@ output and keep actions on the ticket page. Use `check-report` for
 all retained bytes. Manual and digest-only evidence stays external.
 Buffer the whole escaped page up to 2 MiB. Responses forbid caching,
 framing and scripts. Errors contain no database or path diagnostics.
+
+GET with `log=JOB` shows the latest 32 KiB as untrusted escaped text.
+While the stream is open request a two-second browser refresh. Append
+`&offset=N` to pause at a byte offset, clamped to the retained range.
+Link from the ticket, builder list, report and decision history. History
+can page back through scheduled attempts with `&through=N`, showing
+up to 32 attempt numbers per stage. Superseded attempts keep their
+own logs, even when they have no report.
 
 GET with `mirrors=` shows the first page of recorded publication
 progress. Append a mirror name for the next page as for `mirrors`.

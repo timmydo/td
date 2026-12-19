@@ -4,7 +4,7 @@ use managed::health::Event;
 use std::process::{Command, Stdio};
 
 pub(super) const MAGIC: &[u8] = b"td-forge check 1\n";
-pub(super) const READY: &[u8] = b"td-forge check 3\n";
+pub(super) const READY: &[u8] = b"td-forge check 4\n";
 pub(super) const LIVE: &[u8] = b"td-forge check 2\n";
 pub(super) const HEADER: usize = 2048;
 const MAX_BUNDLE: usize = td_git::pack::MAX_PACK + 512;
@@ -24,7 +24,9 @@ fn hello(input: &mut impl Read) -> io::Result<()> {
 
 pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<(), Failure> {
     let mut input = io::stdin().lock();
-    if receive::<{ MAGIC.len() }>(&mut input)? != protocol {
+    let requested = receive::<{ MAGIC.len() }>(&mut input)?;
+    // Existing workers can still return a single report during a server-first rollout.
+    if requested != protocol && !(protocol == READY && requested == *b"td-forge check 3\n") {
         return Err(invalid().into());
     }
     if receive::<32>(&mut input)? != *suite {
@@ -67,10 +69,13 @@ pub(super) fn offer(
     job: Job<'_>,
     header: &[u8],
     bundle: Vec<u8>,
-    transfer: Option<ready::Transfer>,
+    mut transfer: Option<ready::Transfer>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
     let id = Id::Sha256(job.id);
+    if let Some(t) = &mut transfer {
+        t.start_log(path, &job);
+    }
     let send = || -> io::Result<()> {
         out.write_all(MAGIC)?;
         out.write_all(&(header.len() as u16).to_be_bytes())?;
@@ -156,7 +161,7 @@ fn exchange(
     runner: &Runner,
     connection: &mut Connection,
     mut input: impl Read,
-    mut output: impl Write,
+    mut output: impl Write + Send,
 ) -> Result<Option<(Id, bridge::Report)>, Failure> {
     output.write_all(match runner {
         Runner::Ready(_) => READY,

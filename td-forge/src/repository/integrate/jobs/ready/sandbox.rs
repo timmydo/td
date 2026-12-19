@@ -91,6 +91,7 @@ pub(super) fn check(
     config: Inputs<'_>,
     dir: &Path,
     request: &Request<'_>,
+    progress: &mut dyn FnMut(&[u8]),
 ) -> Result<Run, Failure> {
     // Nested test roots must be able to bind the same /etc files again.
     // Keep their source names linked outside the writable job mount.
@@ -159,7 +160,7 @@ pub(super) fn check(
     let mut child = cmd.spawn()?;
     drop(cmd);
     let mut hash = Sha256::new();
-    let read = capture(admission, &mut reader, &mut hash);
+    let read = capture(admission, &mut reader, &mut hash, progress);
     if read.is_err() {
         let _ = child.kill();
     }
@@ -187,11 +188,13 @@ fn capture(
     admission: &impl Reservations,
     input: impl Read,
     hash: &mut Sha256,
+    progress: &mut dyn FnMut(&[u8]),
 ) -> Result<(u64, Vec<u8>), Failure> {
     let mut log = Vec::new();
     let mut offset = 0;
     let mut refused = false;
     let length = drain(input, hash, |part| {
+        progress(part);
         let count = part.len().min(record::LOG - log.len());
         let (prefix, mut rest) = part.split_at_checked(count).ok_or_else(invalid)?;
         td_alloc::extend_from_slice_in(admission, &mut log, prefix).map_err(|_| {
@@ -303,7 +306,8 @@ pub(crate) fn child() -> Result<std::process::ExitCode, Failure> {
         std::os::unix::fs::symlink(BUILDER, "repo/target/release/td-builder")?;
     }
     let mut cmd = Command::new(BUILDER);
-    cmd.env("RUSTC", "/toolchain/bin/rustc");
+    cmd.env("RUSTC", "/toolchain/bin/rustc")
+        .env("TD_CHECK_FORGE_LIVE_LOG", "1");
     cmd.current_dir("repo")
         .args(["ready", "--base", job.against]);
     if job.prior.is_some() {
@@ -364,7 +368,11 @@ mod tests {
         ] {
             let data: Vec<_> = (0..len).map(|n| (n % 251) as u8).collect();
             let mut hash = Sha256::new();
-            let result = capture(&alloc, data.as_slice(), &mut hash);
+            let mut live = Vec::new();
+            let result = capture(&alloc, data.as_slice(), &mut hash, &mut |bytes| {
+                live.extend_from_slice(bytes)
+            });
+            assert_eq!(live, data);
             assert!(result.is_ok_and(|(size, log)| size == len as u64
                 && Some(log.as_slice()) == data.get(len.saturating_sub(record::LOG)..)));
             assert_eq!(hash.finalize(), Sha256::digest(&data));

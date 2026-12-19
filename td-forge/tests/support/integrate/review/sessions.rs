@@ -119,6 +119,8 @@ fn paired_review_and_revoke() {
     let query = format!("ticket={}", plan.ticket);
     let anon = visit(&fd, &query, "", "", HOST, 401);
     assert!(!anon.contains(&plan.ticket));
+    let log = format!("log={SUITE}");
+    assert!(!visit(&fd, &log, "", "", HOST, 401).contains(SUITE));
     assert!(anon.contains("24 hours"));
     visit(&fd, "", "", "pair=start", "other.example", 403);
     visit(&fd, "other", "", "pair=start", HOST, 400);
@@ -136,6 +138,8 @@ fn paired_review_and_revoke() {
     f.reject(&["review-scgi", "repo", HOST, USER, "gateway"]);
     let token = pair(&f, &fd);
     let second = pair(&f, &fd);
+    visit(&fd, &log, &token, "", HOST, 404);
+    visit(&fd, &log, &token, "pair=logout", HOST, 400);
     let view = visit(&fd, "builders", &token, "", HOST, 200);
     assert!(view.contains("Priority 10") && !view.contains("name=\"builder\""));
     visit(
@@ -155,6 +159,7 @@ fn paired_review_and_revoke() {
     visit(&fd, "", &token, "", HOST, 401);
     let land = form(&visit(&fd, &query, &second, "", HOST, 200), "approve-land");
     f.run(&["revoke-review", "gateway"]);
+    visit(&fd, &log, &second, "", HOST, 401);
     visit(&fd, "", &second, &land, HOST, 401);
     let key = pair(&f, &fd);
     visit(&fd, "", &key, &land, HOST, 200);

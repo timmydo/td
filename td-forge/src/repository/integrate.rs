@@ -197,6 +197,7 @@ pub(crate) fn run(
         };
         let identity = arg(&who)?;
         let suite = checks::digest(arg(&suite)?)?;
+        let mut sweep = None;
         return schedule::repeat(command, arg(&seconds)?, || {
             schedule::prepare(
                 admission,
@@ -204,7 +205,12 @@ pub(crate) fn run(
                 identity,
                 schedule::Mode::Automatic(&suite),
                 &mut out,
-            )
+            )?;
+            if sweep.is_none_or(|time: std::time::Instant| time.elapsed().as_secs() >= 60) {
+                ready::expire_logs(path);
+                sweep = Some(std::time::Instant::now());
+            }
+            Ok(())
         });
     }
     if command == "prepare-queue" {

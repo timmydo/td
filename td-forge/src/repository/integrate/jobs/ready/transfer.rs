@@ -72,6 +72,7 @@ fn request(header: &[u8]) -> Result<Request<'_>, Failure> {
 pub(in crate::repository::integrate::jobs) struct Transfer {
     prior: Vec<u8>,
     bundle: [u8; 32],
+    log: Option<log::Log>,
 }
 
 impl Transfer {
@@ -134,7 +135,12 @@ impl Transfer {
         Ok(Self {
             prior,
             bundle: Sha256::digest(bundle),
+            log: None,
         })
+    }
+
+    pub fn start_log(&mut self, path: &Path, job: &Job<'_>) {
+        self.log = log::Log::begin(path, job).ok();
     }
 
     pub fn send(&self, out: impl Write) -> io::Result<()> {
@@ -153,14 +159,14 @@ impl Transfer {
     }
 
     pub fn accept(
-        &self,
+        mut self,
         admission: &impl Reservations,
         path: &Path,
         job: &Job<'_>,
         header: &[u8],
         mut input: impl Read,
     ) -> Result<(bridge::Report, u64), Failure> {
-        let data = receive(admission, &mut input)?;
+        let data = progress::receive_reply(admission, &mut input, self.log.take())?;
         crate::require_eof(input)?;
         let verdict = self.verify(header, &data)?;
         let store = Objects::open(path, &job.queue.ready.store_id, false)?;
@@ -176,21 +182,24 @@ impl Config {
         header: &[u8],
         size: usize,
         mut input: impl Read,
-        mut output: impl Write,
+        mut output: impl Write + Send,
     ) -> Result<bridge::Report, Failure> {
         let job = request(header)?;
         let prior = receive(admission, &mut input)?;
         if job.prior.is_some() == prior.is_empty() {
             return Err(invalid().into());
         }
-        let result = execute(
-            admission,
-            self,
-            &job,
-            input.take(size as u64),
-            Some(size as u64),
-            Some(&prior),
-        )?;
+        let result = progress::stream(&mut output, |progress| {
+            execute(
+                admission,
+                self,
+                &job,
+                input.take(size as u64),
+                Some(size as u64),
+                Some(&prior),
+                progress,
+            )
+        })?;
         let data = reports::load(admission, &self.reports, &result.evidence, record::LIMIT)?;
         send(&mut output, &data)?;
         output.flush()?;
@@ -219,6 +228,7 @@ mod tests {
         let transfer = Transfer {
             prior,
             bundle: [0xaa; 32],
+            log: None,
         };
         let reply = format!("td-forge ready 1\n{line}pass {sha} {sha} {output} 0 1\n");
         assert!(transfer.verify(line.as_bytes(), reply.as_bytes()).is_ok());

@@ -67,6 +67,25 @@ fn recent(page: &mut Page<'_, impl Reservations>, db: &mut Db<'_>) -> Result<(),
     })
 }
 
+pub(super) fn labels(
+    stage: &str,
+    state: &str,
+) -> Result<(&'static str, &'static str, &'static str), Failure> {
+    let stage = match stage {
+        "full" => "Full check",
+        "record" => "Result check",
+        _ => return Err(invalid().into()),
+    };
+    let (style, state) = match state {
+        "pass" => ("badge good", "Passed"),
+        "fail" => ("badge del", "Failed"),
+        "running" => ("badge", "Open attempt"),
+        "superseded" => ("badge", "Superseded"),
+        _ => return Err(invalid().into()),
+    };
+    Ok((stage, style, state))
+}
+
 fn assignment(page: &mut Page<'_, impl Reservations>, r: Row<'_>) -> Result<(), Failure> {
     let turn = number(&r, 0)?;
     let name = text(&r, 1)?;
@@ -74,20 +93,9 @@ fn assignment(page: &mut Page<'_, impl Reservations>, r: Row<'_>) -> Result<(), 
     let version = number(&r, 2)?;
     let job = Id::Sha256(bytes(&r, 3)?);
     let ticket = Id::Sha256(bytes(&r, 4)?);
-    let stage = match text(&r, 5)? {
-        "full" => "Full check",
-        "record" => "Result check",
-        _ => return Err(invalid().into()),
-    };
+    let (stage, style, state) = labels(text(&r, 5)?, text(&r, 8)?)?;
     let revision = number(&r, 6)?;
     let attempt = number(&r, 7)?;
-    let (style, state) = match text(&r, 8)? {
-        "pass" => ("badge good", "Passed"),
-        "fail" => ("badge del", "Failed"),
-        "running" => ("badge", "Open attempt"),
-        "superseded" => ("badge", "Superseded"),
-        _ => return Err(invalid().into()),
-    };
     let Some(Value::Bool(report)) = r.get(10) else {
         return Err(invalid().into());
     };
@@ -95,13 +103,13 @@ fn assignment(page: &mut Page<'_, impl Reservations>, r: Row<'_>) -> Result<(), 
     page.review_text(text(&r, 9)?.as_bytes(), false)?;
     page.markup(format_args!("</a><br><small>Revision {revision} &middot; {stage} &middot; Attempt {attempt}</small><br><code>{job}</code>"))?;
     performance::times(page, number(&r, 11)?, number(&r, 12)?, number(&r, 13)?)?;
+    page.text(r#"<div class="tools">"#)?;
+    log::link(page, job)?;
     if report {
-        page.markup(format_args!(
-            r#"<br><a href="?report={job}">Ready report</a>"#
-        ))?;
+        page.markup(format_args!(r#"<a href="?report={job}">Ready report</a>"#))?;
     }
     page.markup(format_args!(
-        r#"</div><span class="{style}">{state}</span></article>"#
+        r#"</div></div><span class="{style}">{state}</span></article>"#
     ))?;
     Ok(())
 }

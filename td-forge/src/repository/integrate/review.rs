@@ -8,6 +8,7 @@ mod diff;
 pub(super) mod feedback;
 mod history;
 mod lines;
+mod log;
 mod origin;
 mod report;
 mod sessions;
@@ -149,17 +150,28 @@ fn dispatch(
     };
     let mut requested = Target::Queue;
     let result = query.ok_or(Failure::Usage).and_then(|query| {
-        page.text(include_str!("review.html"))?;
+        if post && !query.is_empty() {
+            return Err(Failure::Usage);
+        }
+        let log = query.strip_prefix("log=")
+            .map(|s| log::View::read(admission, path, s)).transpose()?;
+        let template = include_str!("review.html");
+        if log.as_ref().is_some_and(log::View::follows) {
+            let (head, body) = template.split_once("</head>").ok_or_else(invalid)?;
+            page.text(head)?;
+            page.text(r#"<meta http-equiv="refresh" content="2"></head>"#)?;
+            page.text(body)?;
+        } else {
+            page.text(template)?;
+        }
         page.escape(actor.as_bytes(), false)?;
         page.text("</span>")?;
         if paired {
             page.text(r#"<form method="post" action="/"><button name="pair" value="logout">Sign out</button></form>"#)?;
         }
         page.text("</header><main>")?;
+        let mut status = "200 OK";
         if let Some(body) = form {
-            if !query.is_empty() {
-                return Err(Failure::Usage);
-            }
             actions::submit(&mut page, path, actor, &mut requested,body,paired)?;
             if let Target::Ticket(key) = requested {
                 history::link(&mut page, key)?;
@@ -168,6 +180,8 @@ fn dispatch(
             sessions::inventory(&mut page, sessions.ok_or(Failure::Usage)?)?;
         } else if query == "builders" {
             capacity::show(&mut page, path,paired)?;
+        } else if let Some(view) = log {
+            status = view.show(&mut page)?;
         } else if let Some(id) = query.strip_prefix("brief=") {
             let token = checks::digest(id)?;
             requested = Target::Ticket(Id::Sha256(token));
@@ -180,7 +194,7 @@ fn dispatch(
             };
             report::show(&mut page, &data)?;
         } else if let Some(id) = query.strip_prefix("history=") {
-            history::show(&mut page, path, &checks::digest(id)?)?;
+            history::show(&mut page, path, id)?;
         } else if let Some(after) = query.strip_prefix("mirrors=") {
             destinations(&mut page, path, after)?;
         } else if query.is_empty() {
@@ -191,10 +205,10 @@ fn dispatch(
             detail(&mut page, path, &token, choice)?;
         }
         page.text("</main></body></html>")?;
-        Ok(())
+        Ok(status)
     });
     match result {
-        Ok(()) => respond(out, "200 OK", &page.body),
+        Ok(status) => respond(out, status, &page.body),
         Err(Failure::Usage) => respond(out, "400 Bad Request", b"Invalid review request."),
         Err(Failure::MissingCandidate) => respond(out, "404 Not Found", b"Not found."),
         Err(Failure::Refs(refs::Error::Stale) | Failure::StaleTip | Failure::CandidateMismatch) => {
@@ -636,6 +650,12 @@ fn detail(
     )?;
     if let Some(record) = &checks.record {
         check_info(page, "Result check", record, token, token, record_origin)?;
+    }
+    if checks.full.attempt > 1 || checks.record.as_ref().is_some_and(|r| r.attempt > 1) {
+        page.markup(format_args!(
+            r#"<p><a href="?history={}#jobs">Check attempts and logs</a></p>"#,
+            Id::Sha256(*token)
+        ))?;
     }
     if let Some(advice) = advice {
         advice.link(page, token)?;

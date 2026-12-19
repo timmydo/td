@@ -521,6 +521,23 @@ logs before replacing any interrupted job. An idle disconnect frees
 its slot. A lost verdict can leave a job running in the log.
 
 Open **Builders** on the private review page to see current activity.
+Choose **Live log** there or on a ticket to follow a ready check.
+For a VM this includes its boot and shutdown console. Use **Pause**
+to read earlier output and **Follow live** to return to the tail.
+Browsers that support automatic refresh update every two seconds.
+In td-web use **Refresh**. Find previous attempts in ticket history.
+
+Logs are private, untrusted diagnostics. A closed log can mean a timeout
+or a lost connection. Check the job state and report before retrying.
+The forge keeps the last 16 MiB per attempt for seven days after close
+or until displaced by newer logs. Budget about 2 GiB for 128 attempts.
+The worker can omit output on congestion or after its streaming limit.
+The separate ready report and its output digest remain authoritative.
+
+Update the forge before workers. Existing workers send only the final
+report. Upgrade the worker and refresh the trusted builder and suite
+to enable live output. Checks running earlier code may print in batches.
+
 Use the per-machine breakdown to compare full and result checks.
 The last 256 pool assignments supply the sample, including earlier
 configurations. The 24-hour count can understate throughput on busy

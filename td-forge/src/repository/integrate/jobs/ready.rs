@@ -1,8 +1,11 @@
 //! Optional td policy adapter. Git, build tools and caches stay on the worker.
 use super::*;
 mod kvm;
+mod log;
+mod progress;
 pub(super) use kvm::validate as validate_kit;
 pub(crate) use kvm::{guest, init};
+pub(in crate::repository::integrate) use log::{expire_logs, read_log, LogPage, LOG_PAGE_BYTES};
 mod record;
 mod sandbox;
 mod transfer;
@@ -298,6 +301,7 @@ fn execute(
     input: impl Read,
     size: Option<u64>,
     prior: Option<&[u8]>,
+    progress: &mut dyn FnMut(&[u8]),
 ) -> Result<bridge::Report, Failure> {
     if job.suite != config.suite {
         return Err(refs::Error::Stale.into());
@@ -330,9 +334,16 @@ fn execute(
         config.sync_base(job.against)?;
     }
     let report = if let Some(dir) = &config.kvm {
-        kvm::check(admission, config, scratch.path(), job, Path::new(dir))?
+        kvm::check(
+            admission,
+            config,
+            scratch.path(),
+            job,
+            Path::new(dir),
+            progress,
+        )?
     } else {
-        let run = sandbox::check(admission, config.inputs(), scratch.path(), job)?;
+        let run = sandbox::check(admission, config.inputs(), scratch.path(), job, progress)?;
         record::encode(admission, job, builder, bundle, &run)?
     };
     scratch.cleanup()?;
@@ -369,7 +380,10 @@ pub(crate) fn runner(
             let line =
                 std::str::from_utf8(buf.get(..n).ok_or_else(invalid)?).map_err(|_| invalid())?;
             let job = Request::parse(line)?;
-            return Ok(execute(admission, &config, &job, input, None, None)?.send(job.id, out)?);
+            return Ok(
+                execute(admission, &config, &job, input, None, None, &mut |_| {})?
+                    .send(job.id, out)?,
+            );
         }
     }
     Err(invalid().into())

@@ -115,11 +115,16 @@ fn evidence(page: &mut Page<'_, impl Reservations>, name: &str, pass: Pass) -> R
 pub(super) fn show(
     page: &mut Page<'_, impl Reservations>,
     path: &Path,
-    token: &[u8; 32],
+    query: &str,
 ) -> Result<(), Failure> {
+    let (ticket, through) = match query.split_once("&through=") {
+        Some((ticket, n)) => (ticket, revision_number(n)?),
+        None => (query, u64::MAX),
+    };
+    let token = checks::digest(ticket)?;
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
-        db.snapshot(|db| render(db, page, token))
+        db.snapshot(|db| render(db, page, &token, through))
     })
 }
 
@@ -127,6 +132,7 @@ fn render(
     db: &mut Db<'_>,
     page: &mut Page<'_, impl Reservations>,
     token: &[u8; 32],
+    through: u64,
 ) -> Result<(), Failure> {
     let (revision, context, current, split) = eligibility(db, token)?;
     let args = [Arg::Value(Bytes(token))];
@@ -174,6 +180,7 @@ fn render(
         ))?;
         badge(page, state)?;
     }
+    jobs(db, page, revision, token, &context, &checks, through)?;
     page.text("<h2>Approval record</h2>")?;
     if let Some(a) = checks.approval {
         page.text("<p>Approved using these check results.</p>")?;
@@ -223,5 +230,79 @@ fn render(
         page.text("<p>No browser decisions.</p>")?;
     }
     page.text("<p>CLI actions have no browser identity.</p>")?;
+    Ok(())
+}
+
+fn jobs(
+    db: &mut Db<'_>,
+    page: &mut Page<'_, impl Reservations>,
+    revision: u64,
+    token: &[u8; 32],
+    context: &[u8; 32],
+    checks: &Checks,
+    through: u64,
+) -> Result<(), Failure> {
+    let latest = checks
+        .full
+        .attempt
+        .max(checks.record.as_ref().map_or(0, |r| r.attempt));
+    if latest == 0 || (latest == 1 && checks.approval.is_some()) {
+        return Ok(());
+    }
+    let ticket = Id::Sha256(*token);
+    // A 32-attempt interval fits one job_log query per stage, even after manual retries.
+    let last = latest.min(through);
+    let after = last.saturating_sub(32);
+    let mut shown = false;
+    for key in [Some(context), checks.record.as_ref().map(|_| token)]
+        .into_iter()
+        .flatten()
+    {
+        db.query(
+            "job_log",
+            &[
+                Arg::Value(Uint(revision)),
+                Arg::Value(Bytes(key)),
+                Arg::Value(Uint(after)),
+            ],
+            |row| {
+                let attempt = number(&row, 0)?;
+                if attempt > last {
+                    return Ok(());
+                }
+                if !shown {
+                    page.text(r#"<h2 id="jobs">Scheduled checks</h2>"#)?;
+                    shown = true;
+                }
+                let job = Id::Sha256(bytes(&row, 1)?);
+                let original = Id::Sha256(bytes(&row, 2)?);
+                let (stage, _, state) = capacity::labels(text(&row, 3)?, text(&row, 4)?)?;
+                page.markup(format_args!(
+                    r#"<div class="tools"><span>{stage} · Attempt {attempt} · {state}</span>"#
+                ))?;
+                log::link(page, job)?;
+                if original != ticket {
+                    page.markup(format_args!(
+                        r#"<a href="?history={original}">Original ticket</a>"#
+                    ))?;
+                }
+                page.text("</div>")?;
+                Ok(())
+            },
+        )?;
+    }
+    if !shown && latest > 1 {
+        page.text(r#"<p id="jobs">No scheduled checks in this range.</p>"#)?;
+    }
+    if after > 0 {
+        page.markup(format_args!(
+            r#"<a href="?history={ticket}&amp;through={after}#jobs">Earlier attempts</a> "#
+        ))?;
+    }
+    if last < latest {
+        page.markup(format_args!(
+            r#"<a href="?history={ticket}#jobs">Latest attempts</a>"#
+        ))?;
+    }
     Ok(())
 }

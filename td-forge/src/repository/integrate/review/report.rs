@@ -22,9 +22,11 @@ pub(super) fn show(page: &mut Page<'_, impl Reservations>, data: &[u8]) -> Resul
     page.text("<h2>")?;
     page.review_text(topic.as_bytes(), false)?;
     page.markup(format_args!(
-        "</h2><p><a href=\"?history={}\">Original ticket history</a></p>",
+        r#"</h2><nav class="tools"><a href="?history={}">Original ticket history</a>"#,
         job.ticket
     ))?;
+    log::link(page, job.id)?;
+    page.text("</nav>")?;
     if let Some((attempt, digest)) = job.prior {
         page.markup(format_args!(
             "<p>This result used full check {attempt}. Only the review records were checked again.</p>
@@ -111,6 +113,7 @@ mod tests {
         assert!(!html.contains("<script>"));
         for part in [
             "Failed",
+            &format!("?log={sha}"),
             "42 ms",
             "&lt;script&gt;",
             "\\x1b",
