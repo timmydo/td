@@ -5324,6 +5324,15 @@ painting, resolve the same scratch into SHM and reuse its description
 without calling the handler again. Windows requiring pixel scrubbing
 must keep the ordinary SHM presenter.
 
+When two complete mixed frames fit in that scratch budget, alternate
+between them. After a successful DMA-BUF commit, retain its encoding
+for comparison with the next frame of the same size. With equal ramps,
+report the band from the first through the last differing pixel row.
+An unchanged frame damages one row for callback pacing. A changed
+ramp, resize, SHM fallback or missing baseline requires full damage.
+This limits compositor work only. Render every released image in full
+because its last use may predate the previous surface commit.
+
 The CPU renderer retains these properties:
 
 - a glyph is rasterized once per face and size;

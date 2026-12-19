@@ -124,6 +124,7 @@ struct Recorder {
     show_keys: bool,
     /// Paints a prose glyph beside the corner's.
     prose: bool,
+    marker: bool,
     /// Takes the middle button's presses, as `Record::Middle`.
     middle: bool,
 }
@@ -157,6 +158,7 @@ impl Recorder {
             help_on: None,
             show_keys: false,
             prose: false,
+            marker: false,
             middle: false,
         }
     }
@@ -314,6 +316,18 @@ impl Handler for Recorder {
             .map_err(|why| why.to_string())?;
         if self.prose {
             raster.draw(prose_glyph(surface));
+        }
+        if self.marker {
+            let rect = Rect {
+                x: 4,
+                y: 22,
+                width: 2,
+                height: 1,
+            };
+            raster.draw(td_ui::raster::Draw {
+                clip: rect,
+                primitive: Primitive::Fill { rect, color: BLUE },
+            });
         }
         Ok(())
     }
@@ -631,7 +645,7 @@ fn renderer_import_release_and_failure_paint_each_frame_once() {
             assert_eq!((slot, size), (0, (83, 35)));
             assert_eq!(data.len(), td_ui::raster::RAMP_BYTES + 83 * 35 * 4);
             self.calls += 1;
-            (self.calls < 3).then_some((&self.file, 83 * 4))
+            (self.calls < 6).then_some((&self.file, 83 * 4))
         }
         fn discard(&mut self, slot: usize) {
             assert_eq!(slot, 0);
@@ -695,14 +709,35 @@ fn renderer_import_release_and_failure_paint_each_frame_once() {
     w.draw().unwrap();
     assert_eq!(w.client().presented(), Some(imported));
     assert!(w.client().pixels().is_empty());
+    let damage = || {
+        let (requests, _) = drain(&peer);
+        let request = requests
+            .iter()
+            .rev()
+            .find(|m| m.object == SURFACE && m.opcode == 9)
+            .unwrap();
+        let mut args = Cursor::new(&request.payload);
+        std::array::from_fn::<_, 4, _>(|_| args.u32().unwrap())
+    };
+    assert_eq!(damage(), [0, 0, 83, 35]);
+    for (marker, row) in [(false, 0), (true, 22), (true, 0)] {
+        done(&mut w);
+        w.event(message(imported, 0, &[])).unwrap();
+        w.handler_mut().marker = marker;
+        w.handler_mut().redraw = true;
+        w.draw().unwrap();
+        assert_eq!(w.client().presented(), Some(imported));
+        assert_eq!(damage(), [0, row, 83, 1]);
+    }
     done(&mut w);
     w.event(message(imported, 0, &[])).unwrap();
     w.handler_mut().redraw = true;
     w.draw().unwrap();
     assert_eq!(pixel(w.client().pixels(), 83, 3, 3), BLUE);
-    assert_eq!(w.handler().paints(), 6);
+    assert_eq!(pixel(w.client().pixels(), 83, 4, 22), BLUE);
+    assert_eq!(w.handler().paints(), 9);
     drop(w);
-    assert_eq!(driver.calls, 3);
+    assert_eq!(driver.calls, 6);
     assert!(driver.discarded);
 }
 

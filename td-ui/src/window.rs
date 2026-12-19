@@ -243,8 +243,38 @@ pub trait TextRenderer {
 struct Rendering<'a> {
     driver: &'a mut dyn TextRenderer,
     scratch: Vec<u8>,
+    previous: Option<MixedFrame>,
     started: bool,
     disabled: bool,
+}
+
+struct MixedFrame {
+    size: (usize, usize),
+    second: bool,
+}
+
+// Compare the last surface commit, independent of which image was released.
+fn mixed_damage(current: &[u8], previous: &[u8], width: usize) -> Option<std::ops::Range<usize>> {
+    let (table, pixels) = current.split_at_checked(crate::raster::RAMP_BYTES)?;
+    let (old_table, old) = previous.split_at_checked(crate::raster::RAMP_BYTES)?;
+    let row = width.checked_mul(4)?;
+    if row == 0
+        || pixels.is_empty()
+        || !pixels.len().is_multiple_of(row)
+        || pixels.len() != old.len()
+        || table != old_table
+    {
+        return None;
+    }
+    let mut rows = pixels.chunks_exact(row).zip(old.chunks_exact(row));
+    let Some(start) = rows.position(|(a, b)| a != b) else {
+        // Request a callback even if nothing changed.
+        return Some(0..1);
+    };
+    let end = rows
+        .rposition(|(a, b)| a != b)
+        .map_or(start + 1, |i| start + i + 2);
+    Some(start..end)
 }
 
 impl Rendering<'_> {
@@ -327,6 +357,7 @@ impl Presenter for Accelerated<'_, '_> {
         use crate::raster::{resolve_text, RAMP_BYTES};
         let state = &mut self.rendering;
         let size = (surface.width, surface.height);
+        let previous = state.previous.take().filter(|frame| frame.size == size);
         let Some((index, available)) = state.slot(self.client) else {
             return self.client.submit(surface, describe, paint);
         };
@@ -344,11 +375,23 @@ impl Presenter for Accelerated<'_, '_> {
                 .buffers()
                 .iter()
                 .any(|b| !b.busy() && b.size() == size)
-            || td_alloc::resize_in(&WINDOW_STORAGE, &mut state.scratch, len, 0).is_err()
         {
             return self.client.submit(surface, describe, paint);
         }
-        let Some((table, pixels)) = state.scratch.split_at_mut_checked(RAMP_BYTES) else {
+        // Alternate halves only when both frames fit the same scratch budget.
+        let paired = available
+            && len <= MIXED_FRAME_BYTES / 2
+            && td_alloc::resize_in(&WINDOW_STORAGE, &mut state.scratch, 2 * len, 0).is_ok();
+        if !paired && td_alloc::resize_in(&WINDOW_STORAGE, &mut state.scratch, len, 0).is_err() {
+            return self.client.submit(surface, describe, paint);
+        }
+        let previous = previous.filter(|_| paired);
+        let second = previous.as_ref().is_some_and(|frame| !frame.second);
+        let Some((first, rest)) = state.scratch.split_at_mut_checked(len) else {
+            return self.client.submit(surface, describe, paint);
+        };
+        let (data, old) = if second { (rest, first) } else { (first, rest) };
+        let Some((table, pixels)) = data.split_at_mut_checked(RAMP_BYTES) else {
             return self.client.submit(surface, describe, paint);
         };
         table.fill(0);
@@ -357,14 +400,18 @@ impl Presenter for Accelerated<'_, '_> {
         let mut text = FrameText::default();
         let destination = self.client.description_object(tag)?.map(|_| &mut text);
         paint(pixels, destination, Some(table))?;
-        match state.driver.render(index, size, &state.scratch) {
+        match state.driver.render(index, size, data) {
             Some(_) if available => {
-                if self
-                    .client
-                    .present_dmabuf(index, size, size, None, tag, |out| {
-                        std::mem::swap(out, &mut text)
-                    })?
-                {
+                let damage = previous.and_then(|_| mixed_damage(data, old, surface.width));
+                if self.client.present_dmabuf(
+                    index,
+                    size,
+                    size,
+                    damage.as_ref().map(std::slice::from_ref),
+                    tag,
+                    |out| std::mem::swap(out, &mut text),
+                )? {
+                    state.previous = paired.then_some(MixedFrame { size, second });
                     return Ok(Submission::Presented);
                 }
             }
@@ -385,8 +432,7 @@ impl Presenter for Accelerated<'_, '_> {
         // frame. Never replay the handler or its visible-text side effects.
         self.client
             .submit(surface, describe, &mut |out, description, _| {
-                let (table, pixels) = state
-                    .scratch
+                let (table, pixels) = data
                     .split_at_mut_checked(RAMP_BYTES)
                     .ok_or_else(String::new)?;
                 resolve_text(table, pixels.as_chunks_mut::<4>().0);
@@ -420,6 +466,7 @@ impl<'h, H: Handler> Window<'h, H> {
         self.rendering = Some(Rendering {
             driver,
             scratch: Vec::new(),
+            previous: None,
             started: false,
             disabled: false,
         });
@@ -590,6 +637,23 @@ mod tests {
     use crate::clipboard::PasteError;
     use std::io;
     use td_widgets::clipboard::Notice;
+
+    #[test]
+    #[allow(clippy::indexing_slicing)]
+    fn mixed_damage_bounds_changed_rows_and_invalidates_on_ramp_changes() {
+        use crate::raster::RAMP_BYTES;
+        let old = vec![0; RAMP_BYTES + 5 * 12];
+        let mut data = old.clone();
+        assert_eq!(super::mixed_damage(&data, &old, 3), Some(0..1));
+        data[RAMP_BYTES + 23] = 1;
+        assert_eq!(super::mixed_damage(&data, &old, 3), Some(1..2));
+        data[RAMP_BYTES + 36] = 2;
+        assert_eq!(super::mixed_damage(&data, &old, 3), Some(1..4));
+        data[RAMP_BYTES + 59] = 3;
+        assert_eq!(super::mixed_damage(&data, &old, 3), Some(1..5));
+        data[0] = 1;
+        assert_eq!(super::mixed_damage(&data, &old, 3), None);
+    }
 
     #[test]
     fn paste_notices_keep_static_reasons_and_numeric_io_failures() {
