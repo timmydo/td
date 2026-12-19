@@ -89,28 +89,72 @@ impl Rows for &mut [u8] {
     }
 }
 
+const MAX_CELLS: usize = 1 << 20;
+const MAX_WORK: usize = 32 << 20;
+
+/// The middle left after trimming common ends, with its comparison cost.
+struct Span<'s, 'l> {
+    prefix: usize,
+    suffix: usize,
+    a: &'s [&'l str],
+    b: &'s [&'l str],
+    cells: usize,
+    work: usize,
+}
+
+impl<'s, 'l> Span<'s, 'l> {
+    fn new(old: &'s [&'l str], new: &'s [&'l str]) -> Result<Self, Error> {
+        let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let suffix = old
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take(old.len().min(new.len()) - prefix)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let a = old.get(prefix..old.len() - suffix).ok_or(Error::Limit)?;
+        let b = new.get(prefix..new.len() - suffix).ok_or(Error::Limit)?;
+        let cells = (a.len() + 1).saturating_mul(b.len() + 1);
+        // Bound both table size and worst-case bytes compared on long lines.
+        let work = |a: &[&str], b: &[&str]| {
+            a.iter()
+                .map(|s| s.len())
+                .sum::<usize>()
+                .saturating_mul(b.len())
+        };
+        let work = work(a, b).min(work(b, a));
+        Ok(Self {
+            prefix,
+            suffix,
+            a,
+            b,
+            cells,
+            work,
+        })
+    }
+
+    fn exact(&self) -> bool {
+        self.cells <= MAX_CELLS && self.work <= MAX_WORK
+    }
+}
+
 fn compare(
     admission: &impl Reservations,
     rows: &mut impl Rows,
     old: &[&str],
     new: &[&str],
 ) -> Render {
-    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-    let suffix = old
-        .iter()
-        .rev()
-        .zip(new.iter().rev())
-        .take(old.len().min(new.len()) - prefix)
-        .take_while(|(a, b)| a == b)
-        .count();
-    let a = old.get(prefix..old.len() - suffix).ok_or(Error::Limit)?;
-    let b = new.get(prefix..new.len() - suffix).ok_or(Error::Limit)?;
+    let span = Span::new(old, new)?;
+    let exact = span.exact();
+    let Span {
+        prefix,
+        suffix,
+        a,
+        b,
+        cells,
+        ..
+    } = span;
     let width = b.len() + 1;
-    let cells = (a.len() + 1) * width;
-    // Bound both table size and worst-case bytes compared on long lines.
-    let work = |a: &[&str], b: &[&str]| a.iter().map(|s| s.len()).sum::<usize>() * b.len();
-    let bytes = work(a, b).min(work(b, a));
-    let exact = cells <= 1 << 20 && bytes <= 32 << 20;
     let mut table = Vec::new();
     if exact {
         td_alloc::resize_in(admission, &mut table, cells, 0u16)?;
@@ -167,6 +211,82 @@ fn compare(
     Ok(())
 }
 
+fn lines(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|c| **c == b'\n').count()
+        + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"))
+}
+
+// Only the length is needed, so keep one row of the table.
+fn common(admission: &impl Reservations, a: &[&str], b: &[&str]) -> Result<usize, Error> {
+    if a.is_empty() || b.is_empty() {
+        return Ok(0);
+    }
+    let mut row = Vec::new();
+    td_alloc::resize_in(admission, &mut row, b.len() + 1, 0u16)?;
+    for x in a {
+        let mut diagonal = 0;
+        for (j, y) in b.iter().enumerate() {
+            let up = score(&row, j + 1)?;
+            let value = if x == y {
+                diagonal + 1
+            } else {
+                up.max(score(&row, j)?)
+            };
+            diagonal = up;
+            *row.get_mut(j + 1).ok_or(Error::Limit)? = value;
+        }
+    }
+    score(&row, b.len()).map(usize::from)
+}
+
+/// Count the rows the file view shows as added and removed. Data that
+/// view shows as binary, over its limits or as one replacement has no
+/// count.
+pub(super) fn count(
+    admission: &impl Reservations,
+    old: &[u8],
+    new: &[u8],
+    budget: &mut stat::PageBudget,
+) -> Result<stat::Stat, Error> {
+    use stat::Stat;
+    if old == new {
+        return Ok(Stat::Lines {
+            added: 0,
+            removed: 0,
+        });
+    }
+    // The same order as the file view: its limits, then binary data.
+    if [old, new]
+        .iter()
+        .any(|b| b.len() > MAX_BYTES || lines(b) > MAX_LINES)
+    {
+        return Ok(Stat::Large);
+    }
+    let text = |bytes| {
+        std::str::from_utf8(bytes)
+            .ok()
+            .filter(|s| !s.contains('\0'))
+    };
+    let (Some(old), Some(new)) = (text(old), text(new)) else {
+        return Ok(Stat::Binary);
+    };
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    split(admission, old, &mut a)?;
+    split(admission, new, &mut b)?;
+    let span = Span::new(&a, &b)?;
+    if !span.exact() {
+        return Ok(Stat::Large);
+    }
+    if !budget.compare(span.cells, span.work) {
+        return Ok(Stat::Uncounted);
+    }
+    let same = common(admission, span.a, span.b)?;
+    Ok(Stat::Lines {
+        added: span.b.len() - same,
+        removed: span.a.len() - same,
+    })
+}
+
 pub(super) fn changed(
     admission: &impl Reservations,
     out: &mut &mut [u8],
@@ -192,12 +312,10 @@ pub(super) fn preview<'a>(
     if old == new {
         return Err("<p>No content change.</p>");
     }
-    if [old, new].iter().any(|b| {
-        b.len() > MAX_BYTES
-            || b.iter().filter(|c| **c == b'\n').count()
-                + usize::from(!b.is_empty() && !b.ends_with(b"\n"))
-                > MAX_LINES
-    }) {
+    if [old, new]
+        .iter()
+        .any(|b| b.len() > MAX_BYTES || lines(b) > MAX_LINES)
+    {
         return Err("<p>Text preview limit exceeded. Inspect this change with the CLI.</p>");
     }
     let text = |bytes| {
@@ -334,6 +452,94 @@ mod tests {
         page.review_text(b"\xff\r\n\xe2\x80\xae", true).unwrap();
         assert_eq!(page.body, b"\\xff<em>U+000D</em>\n<em>U+202E</em>");
     }
+    fn counted(old: &[u8], new: &[u8]) -> stat::Stat {
+        let admission = Alloc::UNLIMITED;
+        count(&admission, old, new, &mut stat::PageBudget::starting_now()).unwrap()
+    }
+
+    #[test]
+    fn counts_match_the_rows_the_file_view_shows() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"a\nb\nc\nd\n", b"a\nx\nc\ny\nz\n"),
+            (b"", b"one\ntwo\nthree"),
+            (b"gone\nalso gone\n", b""),
+            (b"keep\nend", b"keep\nend\n"),
+            (b"x\ny\nx\ny\nx\n", b"y\nx\ny\ny\nx\ny\n"),
+        ];
+        for (old, new) in cases {
+            let text = patch(old, new, usize::MAX).unwrap();
+            let stat = stat::Stat::Lines {
+                added: text.matches("</i>+").count(),
+                removed: text.matches("</i>-").count(),
+            };
+            assert_eq!(counted(old, new), stat, "{text}");
+        }
+        assert_eq!(
+            counted(b"same\n", b"same\n"),
+            stat::Stat::Lines {
+                added: 0,
+                removed: 0
+            }
+        );
+    }
+
+    #[test]
+    fn counts_are_bounded_per_file_and_per_page() {
+        use stat::{PageBudget, Stat};
+        for binary in [&b"a\0b"[..], b"\xff\n"] {
+            assert_eq!(counted(b"text\n", binary), Stat::Binary);
+            assert_eq!(counted(binary, b""), Stat::Binary);
+        }
+        let mut lines = b"\n".repeat(MAX_LINES);
+        assert!(matches!(counted(b"", &lines), Stat::Lines { added, .. } if added == MAX_LINES));
+        lines.push(b'!');
+        assert_eq!(counted(b"", &lines), Stat::Large);
+        assert_eq!(counted(&vec![b'a'; MAX_BYTES + 1], b""), Stat::Large);
+        // Oversized binary data is large, as the file view calls it.
+        let big = vec![0; MAX_BYTES + 1];
+        assert_eq!(counted(&big, b""), Stat::Large);
+        assert!(patch(&big, &[], usize::MAX).unwrap().contains("limit"));
+        // 1025 by 1025 distinct middle lines exceed the cell bound.
+        let side = |c| {
+            (0..1025)
+                .flat_map(|n: u32| format!("{c}{n}\n").into_bytes())
+                .collect::<Vec<u8>>()
+        };
+        assert_eq!(counted(&side('a'), &side('b')), Stat::Large);
+        let (old, new) = (side('a'), side('b'));
+        let (old, new) = (
+            old.get(..old.len() / 2).unwrap(),
+            new.get(..new.len() / 2).unwrap(),
+        );
+        assert!(matches!(counted(old, new), Stat::Lines { .. }));
+
+        let mut spent = PageBudget::starting_now();
+        assert!(spent.compare(stat::PAGE_CELLS, 0));
+        let admission = Alloc::UNLIMITED;
+        assert_eq!(
+            count(&admission, b"a\n", b"b\n", &mut spent),
+            Ok(Stat::Uncounted)
+        );
+        // An addition costs a single row of cells; the page budget still
+        // closes once spent.
+        assert_eq!(
+            count(&admission, b"", b"b\n", &mut spent),
+            Ok(Stat::Uncounted)
+        );
+        assert!(!spent.open());
+        let n = (0..64)
+            .find(|&n| {
+                count(
+                    &Alloc::new(n),
+                    b"a\nb\n",
+                    b"a\nc\n",
+                    &mut PageBudget::starting_now(),
+                ) != Err(Error::Allocation)
+            })
+            .unwrap();
+        assert!(n >= 3);
+    }
+
     #[test]
     fn text_limits_and_large_region_fallback() {
         let old = b"a\n".repeat(1024);

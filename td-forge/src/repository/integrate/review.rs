@@ -12,6 +12,7 @@ mod log;
 mod origin;
 mod report;
 mod sessions;
+mod stat;
 use crate::html::{Page, Render};
 pub(super) use sessions::{control, listen};
 use std::env;

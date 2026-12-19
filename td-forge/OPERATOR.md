@@ -1298,7 +1298,9 @@ Pass the request method and raw query, with empty `PATH_INFO` or
 ambiguous framing or duplicate headers. Pass the exact form type
 and byte count in `CONTENT_TYPE` and `CONTENT_LENGTH` and the POST
 body on stdin. Limit it to 1024 bytes. Forward CGI status, headers
-and body. Set time, concurrency and memory limits. Test the gateway's
+and body. Set time, concurrency and memory limits. Allow each request
+memory for two 64 MiB blobs: counting lines on a ticket page and
+comparing on a file page each hold a pair at once. Test the gateway's
 login, expiry and isolation with a disposable repository first.
 
 #### Make a decision
@@ -1310,10 +1312,17 @@ login, expiry and isolation with a disposable repository first.
    the submission check. The result check still verifies the exact
    commits proposed for main. The suite ID identifies which tools,
    inputs and rules produced the checks.
-2. Review the change summary. Counts cover the combined diff against
-   main. Each of the first 200 commit subjects opens its full record,
-   and **more in series** jumps to the rest. Follow **Files** or
-   **Commits** for the combined or individual changes. **Next file**
+2. Review the change summary. Counts and the line total cover the
+   combined diff against main. Each of the first 200 commit subjects
+   opens its full record, and **more in series** jumps to the rest.
+   Follow **Files** or **Commits** for the combined or individual
+   changes. Each file is a closed section showing its path and lines
+   added and removed. Expand it for the file type and **View file**.
+   `binary`, `large` and `not counted` mark a file without a line
+   count. A page stops counting lines at its time and size bounds.
+   An exact rename shows both paths, on its section and its file
+   pages. A very large page lists the remaining files of each diff
+   as one line; use the CLI for them. **Next file**
    stays within the same diff. **Decision** jumps back from the last
    file. Open **Review details** for the main and result IDs. Under
    **Checks**, compare retained reports to the evidence digests in

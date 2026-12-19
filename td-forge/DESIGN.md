@@ -2231,23 +2231,51 @@ diff. Read blobs from the two verified closures. Never follow a
 symlink or fetch a submodule.
 
 Summarize the selected commits and count changes by path and status
-against main. Count paths involving a symlink or submodule and those
-becoming executable, including additions. These counts use the combined
-replay diff without reading blobs. Link the first 200 commit subjects
-to the full records and link the 201st record for the rest. Limit each
-UTF-8 excerpt to 96 bytes and its escaped form, where a CR or
-directional control becomes a 15-byte marker, to 256 bytes, ending it
-in an ellipsis where either bound cuts it. The list then takes at most
-60 KiB of the page. File pages link to adjacent files in that same
-diff and to the originating row. Section jumps and file links never
-submit a decision.
+against main: added, modified, deleted, renamed and type changed.
+Count paths involving a symlink or submodule and those becoming
+executable, including additions. These counts use the combined replay
+diff without reading blobs. Add the combined line total described
+below. Link the first 200 commit subjects to the full records and link
+the 201st record for the rest. Limit each UTF-8 excerpt to 96 bytes
+and its escaped form, where a CR or directional control becomes a
+15-byte marker, to 256 bytes, ending it in an ellipsis where either
+bound cuts it. The list then takes at most 60 KiB of the page. File
+pages link to adjacent files in that same diff and to the originating
+row. Section jumps, file sections and file links never submit a
+decision.
 
-Keep the branch, selection, commit messages, file changes and check
-outcomes visible. Put full refs, object and ticket IDs, commit headers,
-policy and evidence in expandable details. Explain which checks are
-reusable and which apply to the exact result. Show file type and
-executable transitions alongside the path. Keep submodule IDs visible
-on the file page since they constitute the change.
+Keep the branch, selection, commit messages, changed paths with their
+stats and check outcomes visible. Put full refs, object and ticket IDs,
+commit headers, policy and evidence in expandable details. Explain
+which checks are reusable and which apply to the exact result. Keep
+submodule IDs visible on the file page since they constitute the
+change.
+
+Show each changed file of the combined diff and of every commit as a
+closed `<details>` section with no script. Its summary holds the path
+and the file's stat. The body holds the status with file type and
+executable transitions, and links the file page. The section carries
+the originating row's anchor. Each list ends with Git's `--stat`
+summary, `N files changed, X insertions(+), Y deletions(−)`. It omits
+a zero count unless both are zero and names how many large or
+uncounted files it left out of the line counts. Binary, submodule,
+large and uncounted files count as changed files with no lines.
+
+A section takes about 290 bytes of markup plus its escaped paths,
+against about 160 for a plain row. Once the page holds 1 MiB, each
+later list shows one line saying how many files it omits, and its
+total still counts them, so the commit records, checks and decision
+keep the other half of the page. A page whose other content alone
+passes 2 MiB still fails with 422.
+
+Within one diff, pair an added path with an unpaired deleted path of
+the same nonempty blob and mode, in raw order, as an exact rename.
+Never pair submodules. Pair nothing in a diff of more than 4,096
+records. A rename is one section and one changed file showing both
+paths. Its stat is `+0 −0`. It links both file pages, which keep raw
+diff numbering, and carries both anchors. Both file pages show the
+move with no line rows and accept no line comments. Renames with
+changed content remain a deletion and an addition.
 
 Show a line comparison for UTF-8 without NUL up to 128 KiB and
 4,096 lines on each side. Show CR, missing final LF and directional
@@ -2255,6 +2283,38 @@ controls explicitly. Keep common ends and align the middle by
 longest common subsequence up to 1,048,576 cells and 32 MiB of
 line comparison work. Otherwise show the entire middle as a
 replacement. Use the CLI for oversized views and binary data.
+
+A file's stat is `+X −Y`, the rows that comparison shows as added and
+removed. Labels `added`, `deleted`, `renamed` and `type changed`
+precede it where they apply. Unchanged content, including a mode-only
+change, is `+0 −0` without reading blobs. Adding, removing or moving
+a submodule shows `submodule`; a type change to or from one counts the
+file side. As on the file page, a side over the size or line limit
+shows `large`, and otherwise content that is not UTF-8 or contains
+NUL shows `binary`. A middle the comparison would show as one
+replacement also shows `large`. Counting reads both blobs whole and
+keeps one row of the comparison table. A commit list reuses the
+combined diff's count for a change with the same modes and blobs
+instead of reading them again.
+
+Count in page order, the combined diff first and then each commit.
+One page reads blobs for at most 1,024 files and admits no file once
+32 MiB of blob bytes have been read. Its comparisons spend at most
+33,554,432 cells and 256 MiB of compared bytes, and a comparison that
+does not fit the remainder is not run. Once the page has admitted 64
+files or read 1 MiB, no file is admitted two seconds after counting
+starts. A small page therefore counts every file however loaded the
+host is, and only larger pages depend on load. Once any bound is
+reached, every later file on the page that needs its blobs read shows
+`not counted`. A blob read that reaches the repository reader's own
+work limits shows `large` and ends counting the same way. A file that
+crosses the byte bound finishes, so one page reads at most 32 MiB plus
+one pair of blobs.
+
+Blob reads and their delta reconstruction are bounded only by each
+reader's own work budget and the clock. A page can hold a pair of
+blobs of up to 64 MiB each while it counts, as a file page does while
+it compares. Size the front end's memory limit for that.
 
 ### Review feedback
 
@@ -2273,10 +2333,11 @@ up to 16 drafts. Select STEP and FILE exactly as on the private file
 page. Use `old` or `new` and a positive one-based line number. Replay
 the selection and verify the result, resolve the path and both blobs
 from the selected diff, then require that line on the requested side
-of a displayable text change. Paths are at most 1024 bytes. Store the
-raw path, exact side blob ID and line. Line numbers refer to the
-proposed landing or the selected replay step. They can differ from
-lines in the submitted tree. Never read a path from the client.
+of a displayable text change; an exact rename has none. Paths are at
+most 1024 bytes. Store the raw path, exact side blob ID and line. Line
+numbers refer to the proposed landing or the selected replay step.
+They can differ from lines in the submitted tree. Never read a path
+from the client.
 
 Browser drafts post
 `comment=TICKET.PREVIOUS.STEP.FILE&side=SIDE&line=LINE&note=NOTE`

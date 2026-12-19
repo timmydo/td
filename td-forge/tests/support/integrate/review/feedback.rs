@@ -246,3 +246,27 @@ fn reject_bad_requests_before_opening_database() {
         assert!(output.stderr.starts_with(b"usage:") && !output.status.success());
     }
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn exact_renames_take_no_line_comments() {
+    let (f, base) = ssh::fixture("sha1");
+    ssh::assign(&f, &base, "Move the parser", true);
+    f.git(&["checkout", "-b", "work/topic"]);
+    fs::write(f.scratch.join("old"), "line one\n").unwrap();
+    f.git(&["add", "old"]);
+    f.git(&["commit", "-m", "one"]);
+    f.git(&["mv", "old", "new"]);
+    f.git(&["commit", "-m", "two"]);
+    ssh::git_ssh(&f, &["push", "host:td.git", "HEAD"], true);
+    let tip = f.git(&["rev-parse", "HEAD"]);
+    let p = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
+    let comment = |step: &str, file: &str, side: &str| {
+        let args = ["comment", "repo", &p.ticket, "0", step, file, side, "1"];
+        send(&mut f.command(&args), "Check this\n").status.success()
+    };
+    // The second step adds "new" as file 1 and deletes "old" as file 2.
+    assert!(!comment("2", "1", "new"));
+    assert!(!comment("2", "2", "old"));
+    assert!(comment("1", "1", "new"));
+}

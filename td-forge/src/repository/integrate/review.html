@@ -80,6 +80,17 @@ pre.patch {padding:.6rem 0}
 .del {background:#ffe9e4;color:#78220d}
 .del i {color:#78220d}
 @media(prefers-color-scheme:dark){.del {background:#49271f;color:#ffdbd2}.del i{color:#ffdbd2}}
+details.file {margin:0;padding:.3rem 0;border-top:1px solid var(--line);scroll-margin-top:.8rem}
+details.file summary {color:var(--ink)}
+details.file summary bdi {font-weight:650}
+details.file p {margin:.2rem 0 .3rem;color:var(--muted);font-size:.9rem}
+details.file:target,details.file:hover {background:var(--soft)}
+.stat {margin-left:.35rem;font-size:.88rem;color:var(--muted);white-space:nowrap}
+.stat b {font-weight:650;background:none}
+.stat .add {color:var(--accent)}
+.stat .del {color:#a3341a}
+@media(prefers-color-scheme:dark){.stat .del {color:#ffb4a3}}
+.total {color:var(--muted);font-size:.92rem;margin:.45rem 0}
 em {font-style:normal;text-decoration:underline}
 button {color:var(--paper);background:var(--accent);border:0;border-radius:.4rem;padding:.8rem 1.2rem;cursor:pointer;font:inherit;font-weight:650}
 header button {background:transparent;color:var(--accent);font-size:.92rem;font-weight:550;padding:.65rem .25rem}

@@ -1,5 +1,6 @@
 //! Only replay output selects paths and object IDs.
 use super::*;
+use stat::Stat;
 use td_git::object::{Commit, Committer};
 
 #[derive(Clone, Copy)]
@@ -50,31 +51,40 @@ impl<A: Reservations> Page<'_, A> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Side<'a> {
     mode: &'a str,
     id: &'a str,
 }
 impl Side<'_> {
+    /// The blob this side names. An absent side or a submodule has none.
+    fn blob(&self, format: Format) -> Result<Option<Id>, Failure> {
+        match self.mode {
+            "000000" | "160000" => Ok(None),
+            "100644" | "100755" | "120000" => {
+                Ok(Some(Id::from_hex(format, self.id).ok_or_else(invalid)?))
+            }
+            _ => Err(invalid().into()),
+        }
+    }
+
     fn read<A: Reservations>(
         &self,
         format: Format,
         first: &mut Reader<'_, A>,
         second: &mut Reader<'_, A>,
     ) -> Result<Vec<u8>, Failure> {
-        match self.mode {
-            "000000" | "160000" => Ok(Vec::new()),
-            "100644" | "100755" | "120000" => {
-                let id = Id::from_hex(format, self.id).ok_or_else(invalid)?;
-                match first.read_blob(id) {
-                    Err(Error::Missing) => Ok(second.read_blob(id)?),
-                    other => Ok(other?),
-                }
-            }
-            _ => Err(invalid().into()),
+        let Some(id) = self.blob(format)? else {
+            return Ok(Vec::new());
+        };
+        match first.read_blob(id) {
+            Err(Error::Missing) => Ok(second.read_blob(id)?),
+            other => Ok(other?),
         }
     }
 }
 
+#[derive(Clone, Copy)]
 struct Change<'a> {
     old: Side<'a>,
     new: Side<'a>,
@@ -114,24 +124,8 @@ impl<'a> Change<'a> {
         })
     }
 
-    fn link(
-        &self,
-        page: &mut Page<'_, impl Reservations>,
-        key: Id,
-        step: usize,
-        file: usize,
-    ) -> Render {
-        page.markup(format_args!(
-            "<article id=\"change{step}-{file}\"><div><a href=\"?ticket={key}&amp;step={step}&amp;file={file}\"><bdi>"
-        ))?;
-        page.review_text(self.path, false)?;
-        page.text("</bdi></a></div><small>")?;
-        self.describe(page)?;
-        page.text("</small></article>")
-    }
-
-    fn describe(&self, page: &mut Page<'_, impl Reservations>) -> Render {
-        page.text(self.status)?;
+    fn describe(&self, page: &mut Page<'_, impl Reservations>, status: &str) -> Render {
+        page.text(status)?;
         let kind = |mode| match mode {
             "100644" => "regular file",
             "100755" => "executable",
@@ -157,7 +151,7 @@ impl<'a> Change<'a> {
         page.text("<h2><bdi>")?;
         page.review_text(self.path, false)?;
         page.text("</bdi></h2><p>")?;
-        self.describe(page)?;
+        self.describe(page, self.status)?;
         page.text("</p>")?;
         let module = self.old.mode == "160000" || self.new.mode == "160000";
         if !module {
@@ -192,33 +186,312 @@ fn field<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Failure> {
     Ok(item)
 }
 
-fn choose<'a>(raw: &mut &'a [u8], choice: FileChoice) -> Result<Change<'a>, Failure> {
-    for n in 1..=choice.file {
-        if !raw.starts_with(b":") {
-            break;
-        }
-        let change = Change::parse(field(raw)?, field(raw)?)?;
-        if n == choice.file {
-            return Ok(change);
-        }
-    }
-    Err(Failure::Usage)
+/// The selected record of one diff, its exact rename partner if any,
+/// and whether a later record follows.
+fn select<'a>(
+    admission: &impl Reservations,
+    format: Format,
+    raw: &mut &'a [u8],
+    choice: FileChoice,
+) -> Result<(Change<'a>, Option<Change<'a>>, bool), Failure> {
+    let listing = Listing::read(admission, format, raw)?;
+    let i = choice.file.checked_sub(1).ok_or(Failure::Usage)?;
+    let change = *listing.records.get(i).ok_or(Failure::Usage)?;
+    let partner = match listing.partner.get(i).copied().flatten() {
+        Some(j) => Some(*listing.records.get(j).ok_or_else(invalid)?),
+        None => None,
+    };
+    Ok((change, partner, choice.file < listing.records.len()))
 }
 
-fn changes(
+/// Both file pages of an exact rename show the move, which agrees
+/// with the section's +0 −0 and takes no line comments.
+fn renamed(
     page: &mut Page<'_, impl Reservations>,
-    raw: &mut &[u8],
-    key: Id,
-    step: usize,
-) -> Result<(), Failure> {
-    let mut n = 0;
-    while raw.starts_with(b":") {
-        let change = Change::parse(field(raw)?, field(raw)?)?;
-        n += 1;
-        change.link(page, key, step, n)?;
+    change: Change<'_>,
+    other: Change<'_>,
+) -> Render {
+    let (from, to) = if change.status == "Added" {
+        (other, change)
+    } else {
+        (change, other)
+    };
+    page.text("<h2><bdi>")?;
+    page.review_text(from.path, false)?;
+    page.text("</bdi> → <bdi>")?;
+    page.review_text(to.path, false)?;
+    page.text("</bdi></h2><p>")?;
+    to.describe(page, "Renamed")?;
+    page.markup(format_args!(
+        "</p><details><summary>File details</summary><dl><dt>Mode</dt><dd><code>{}</code></dd><dt>Blob</dt><dd><code>{}</code></dd></dl></details>",
+        to.new.mode, to.new.id
+    ))?;
+    page.text("<p>No content change.</p>")
+}
+
+// Pair exact renames only in a diff of at most this many records.
+const RENAME_LIMIT: usize = 4096;
+// Once the page holds this much, file sections give way to one line.
+const SECTIONS_PAGE: usize = 1 << 20;
+
+/// Where counting reads blobs.
+trait Source {
+    /// Read a blob, first from the closure of the side naming it.
+    fn blob(&mut self, id: Id, new: bool) -> Result<Vec<u8>, Failure>;
+}
+
+/// The two pinned closures.
+struct Closures<'r, 't, 'o, A> {
+    topic: &'r mut Reader<'t, A>,
+    onto: &'r mut Reader<'o, A>,
+}
+
+impl<A: Reservations> Source for Closures<'_, '_, '_, A> {
+    fn blob(&mut self, id: Id, new: bool) -> Result<Vec<u8>, Failure> {
+        let first = if new {
+            self.topic.read_blob(id)
+        } else {
+            self.onto.read_blob(id)
+        };
+        match first {
+            Err(Error::Missing) if new => Ok(self.onto.read_blob(id)?),
+            Err(Error::Missing) => Ok(self.topic.read_blob(id)?),
+            other => Ok(other?),
+        }
     }
-    if n == 0 {
-        page.text("<p>No file changes.</p>")?;
+}
+
+/// A stat already counted for the combined diff, by both sides.
+#[derive(Clone, Copy)]
+struct Known<'a> {
+    key: (&'a str, &'a str, &'a str, &'a str),
+    stat: Stat,
+}
+
+fn key<'a>(change: &Change<'a>) -> (&'a str, &'a str, &'a str, &'a str) {
+    (
+        change.old.mode,
+        change.old.id,
+        change.new.mode,
+        change.new.id,
+    )
+}
+
+/// Counts one page's files under its budget. A commit that repeats a
+/// combined change reuses that count instead of reading it again.
+struct Counter<'a, S> {
+    format: Format,
+    source: S,
+    budget: stat::PageBudget,
+    known: Vec<Known<'a>>,
+}
+
+impl<'a, S: Source> Counter<'a, S> {
+    fn new(format: Format, source: S, budget: stat::PageBudget) -> Self {
+        Self {
+            format,
+            source,
+            budget,
+            known: Vec::new(),
+        }
+    }
+
+    fn measure(
+        &mut self,
+        admission: &impl Reservations,
+        change: &Change<'a>,
+    ) -> Result<Stat, Failure> {
+        let (old, new) = (change.old.blob(self.format)?, change.new.blob(self.format)?);
+        if old.is_none() && new.is_none() {
+            return Ok(Stat::Submodule);
+        }
+        if change.old.id == change.new.id {
+            return Ok(Stat::Lines {
+                added: 0,
+                removed: 0,
+            });
+        }
+        if let Ok(i) = self.known.binary_search_by_key(&key(change), |k| k.key) {
+            return Ok(self.known.get(i).ok_or_else(invalid)?.stat);
+        }
+        if !self.budget.open() {
+            return Ok(Stat::Uncounted);
+        }
+        let Some(old) = self.read(old, false)? else {
+            return Ok(Stat::Large);
+        };
+        let Some(new) = self.read(new, true)? else {
+            return Ok(Stat::Large);
+        };
+        Ok(lines::count(admission, &old, &new, &mut self.budget)?)
+    }
+
+    fn read(&mut self, id: Option<Id>, new: bool) -> Result<Option<Vec<u8>>, Failure> {
+        let Some(id) = id else {
+            return Ok(Some(Vec::new()));
+        };
+        match self.source.blob(id, new) {
+            Ok(bytes) => {
+                self.budget.charge(bytes.len());
+                Ok(Some(bytes))
+            }
+            // The readers' own work limits may be spent: count no more.
+            Err(Failure::Pack(Error::Limit)) => {
+                self.budget.close();
+                Ok(None)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Keep the combined diff's counts for the commit lists.
+    fn remember(
+        &mut self,
+        admission: &impl Reservations,
+        combined: &Listing<'a>,
+    ) -> Result<(), Failure> {
+        for entry in combined.entries() {
+            if entry.from.is_none() && entry.stat != Stat::Uncounted {
+                let known = Known {
+                    key: key(&entry.change),
+                    stat: entry.stat,
+                };
+                td_alloc::push_in(admission, &mut self.known, known).map_err(Error::from)?;
+            }
+        }
+        self.known.sort_unstable_by_key(|k| k.key);
+        Ok(())
+    }
+}
+
+/// One diff's records in raw order, with exact renames paired and
+/// each shown entry's stat.
+struct Listing<'a> {
+    records: Vec<Change<'a>>,
+    partner: Vec<Option<usize>>,
+    stats: Vec<Stat>,
+}
+
+#[derive(Clone, Copy)]
+struct Entry<'a> {
+    file: usize,
+    change: Change<'a>,
+    from: Option<(usize, Change<'a>)>,
+    stat: Stat,
+}
+
+impl<'a> Listing<'a> {
+    fn read<A: Reservations>(
+        admission: &A,
+        format: Format,
+        raw: &mut &'a [u8],
+    ) -> Result<Self, Failure> {
+        let mut records = Vec::new();
+        while raw.starts_with(b":") {
+            let change = Change::parse(field(raw)?, field(raw)?)?;
+            td_alloc::push_in(admission, &mut records, change).map_err(Error::from)?;
+        }
+        let mut partner = Vec::new();
+        td_alloc::resize_in(admission, &mut partner, records.len(), None).map_err(Error::from)?;
+        if records.len() <= RENAME_LIMIT {
+            renames(admission, format, &records, &mut partner)?;
+        }
+        let mut stats = Vec::new();
+        td_alloc::resize_in(admission, &mut stats, records.len(), Stat::Uncounted)
+            .map_err(Error::from)?;
+        Ok(Self {
+            records,
+            partner,
+            stats,
+        })
+    }
+
+    fn entry(&self, i: usize) -> Option<Entry<'a>> {
+        let change = *self.records.get(i)?;
+        let partner = self.partner.get(i).copied().flatten();
+        if partner.is_some() && change.status == "Deleted" {
+            return None;
+        }
+        let from = match partner {
+            Some(j) => Some((j + 1, *self.records.get(j)?)),
+            None => None,
+        };
+        Some(Entry {
+            file: i + 1,
+            change,
+            from,
+            stat: self.stats.get(i).copied()?,
+        })
+    }
+
+    fn entries(&self) -> impl Iterator<Item = Entry<'a>> + '_ {
+        (0..self.records.len()).filter_map(|i| self.entry(i))
+    }
+
+    /// Count lines in raw order until the page budget closes.
+    fn measure<S: Source>(
+        &mut self,
+        admission: &impl Reservations,
+        counter: &mut Counter<'a, S>,
+    ) -> Result<(), Failure> {
+        for i in 0..self.records.len() {
+            let Some(entry) = self.entry(i) else {
+                continue;
+            };
+            // An exact rename keeps the same blob.
+            let stat = if entry.from.is_some() {
+                Stat::Lines {
+                    added: 0,
+                    removed: 0,
+                }
+            } else {
+                counter.measure(admission, &entry.change)?
+            };
+            *self.stats.get_mut(i).ok_or_else(invalid)? = stat;
+        }
+        Ok(())
+    }
+}
+
+/// Pair each added path with an unpaired deleted path of the same
+/// blob and mode, in raw order, as Git's exact rename detection does.
+/// Empty blobs and submodules are never paired.
+fn renames(
+    admission: &impl Reservations,
+    format: Format,
+    records: &[Change<'_>],
+    partner: &mut [Option<usize>],
+) -> Result<(), Failure> {
+    let empty = crate::hash(format, b"blob 0\0");
+    let movable = |side: &Side<'_>| {
+        matches!(side.mode, "100644" | "100755" | "120000")
+            && Id::from_hex(format, side.id) != Some(empty)
+    };
+    let mut sources = Vec::new();
+    for (i, change) in records.iter().enumerate() {
+        if change.status == "Deleted" && movable(&change.old) {
+            td_alloc::push_in(admission, &mut sources, i).map_err(Error::from)?;
+        }
+    }
+    let key = |i: usize| records.get(i).map(|c| (c.old.id, c.old.mode));
+    sources.sort_unstable_by_key(|&i| (key(i), i));
+    for (i, change) in records.iter().enumerate() {
+        if change.status != "Added" || !movable(&change.new) {
+            continue;
+        }
+        let wanted = Some((change.new.id, change.new.mode));
+        let start = sources.partition_point(|&j| key(j) < wanted);
+        let found = sources
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|&&j| key(j) == wanted)
+            .find(|&&j| partner.get(j).is_some_and(Option::is_none))
+            .copied();
+        if let Some(j) = found {
+            *partner.get_mut(j).ok_or_else(invalid)? = Some(i);
+            *partner.get_mut(i).ok_or_else(invalid)? = Some(j);
+        }
     }
     Ok(())
 }
@@ -250,33 +523,104 @@ fn excerpt(page: &mut Page<'_, impl Reservations>, subject: &str) -> Render {
     Ok(())
 }
 
+impl Entry<'_> {
+    fn status(&self) -> &'static str {
+        if self.from.is_some() {
+            "Renamed"
+        } else {
+            self.change.status
+        }
+    }
+
+    fn show(&self, page: &mut Page<'_, impl Reservations>, key: Id, step: usize) -> Render {
+        let file = self.file;
+        page.markup(format_args!(
+            "<details class=\"file\" id=\"change{step}-{file}\"><summary>"
+        ))?;
+        if let Some((n, source)) = self.from {
+            page.markup(format_args!("<bdi id=\"change{step}-{n}\">"))?;
+            page.review_text(source.path, false)?;
+            page.text("</bdi> → ")?;
+        }
+        page.text("<bdi>")?;
+        page.review_text(self.change.path, false)?;
+        page.text("</bdi> ")?;
+        stat::badge(page, self.status(), self.stat)?;
+        page.text("</summary><p>")?;
+        self.change.describe(page, self.status())?;
+        page.markup(format_args!(
+            "</p><a href=\"?ticket={key}&amp;step={step}&amp;file={file}\">View file</a>"
+        ))?;
+        if let Some((n, _)) = self.from {
+            page.markup(format_args!(
+                " · <a href=\"?ticket={key}&amp;step={step}&amp;file={n}\">View old path</a>"
+            ))?;
+        }
+        page.text("</details>")
+    }
+}
+
+fn changes(
+    page: &mut Page<'_, impl Reservations>,
+    listing: &Listing<'_>,
+    key: Id,
+    step: usize,
+) -> Render {
+    let mut totals = stat::Totals::default();
+    let mut omitted = 0usize;
+    for entry in listing.entries() {
+        totals.add(entry.stat);
+        if omitted > 0 || page.body.len() >= SECTIONS_PAGE {
+            omitted += 1;
+        } else {
+            entry.show(page, key, step)?;
+        }
+    }
+    if omitted > 0 {
+        let s = if omitted == 1 { "" } else { "s" };
+        page.markup(format_args!(
+            "<p>{omitted} more file{s} not shown. Use the CLI.</p>"
+        ))?;
+    }
+    if totals.files == 0 {
+        page.text("<p>No file changes.</p>")
+    } else {
+        totals.show(page)
+    }
+}
+
 fn summary(
     page: &mut Page<'_, impl Reservations>,
-    mut raw: &[u8],
+    combined: &Listing<'_>,
     series: &[td_git::pack::Revision],
 ) -> Result<(), Failure> {
     let (mut added, mut modified, mut deleted, mut types) = (0usize, 0usize, 0usize, 0usize);
-    let (mut links, mut modules, mut executable) = (0usize, 0usize, 0usize);
-    while raw.starts_with(b":") {
-        let change = Change::parse(field(&mut raw)?, field(&mut raw)?)?;
-        match change.status {
+    let (mut renamed, mut links, mut modules, mut executable) = (0usize, 0usize, 0usize, 0usize);
+    let mut totals = stat::Totals::default();
+    for entry in combined.entries() {
+        match entry.status() {
             "Added" => added += 1,
             "Modified" => modified += 1,
             "Deleted" => deleted += 1,
             "Type changed" => types += 1,
+            "Renamed" => renamed += 1,
             _ => return Err(invalid().into()),
         }
-        let modes = [change.old.mode, change.new.mode];
+        totals.add(entry.stat);
+        let old = entry
+            .from
+            .map_or(entry.change.old.mode, |(_, c)| c.old.mode);
+        let modes = [old, entry.change.new.mode];
         links += usize::from(modes.contains(&"120000"));
         modules += usize::from(modes.contains(&"160000"));
-        executable += usize::from(change.old.mode != "100755" && change.new.mode == "100755");
+        executable += usize::from(old != "100755" && entry.change.new.mode == "100755");
     }
-    let files = added + modified + deleted + types;
+    let files = totals.files;
     let commits = series.len();
     let plural = |n| if n == 1 { "" } else { "s" };
     page.markup(format_args!(
         r#"<section class="overview" aria-label="Change summary"><strong>{commits} commit{} · {files} file{} against main</strong>
-        <br>{added} added · {modified} modified · {deleted} deleted · {types} type change{}"#,
+        <br>{added} added · {modified} modified · {deleted} deleted · {renamed} renamed · {types} type change{}"#,
         plural(commits), plural(files), plural(types)
     ))?;
     if links + modules + executable > 0 {
@@ -285,6 +629,9 @@ fn summary(
             plural(links),
             plural(modules)
         ))?;
+    }
+    if files != 0 {
+        totals.show(page)?;
     }
     page.text("<ol>")?;
     for (i, revision) in series.iter().take(SERIES_LINKS).enumerate() {
@@ -377,8 +724,8 @@ pub(super) fn anchor<'a>(
         if choice.step != 0 {
             original(ticket.format, &mut input)?;
         }
-        let change = choose(&mut input, choice)?;
-        if change.old.id == change.new.id || change.path.len() > path.len() {
+        let (change, partner, _) = select(admission, ticket.format, &mut input, choice)?;
+        if partner.is_some() || change.old.id == change.new.id || change.path.len() > path.len() {
             return Err(Failure::Usage);
         }
         let old = change.old.read(ticket.format, onto, topic)?;
@@ -440,15 +787,21 @@ pub(super) fn render<A: Reservations>(
             } else {
                 None
             };
-            let change = choose(&mut input, choice)?;
-            let next = input.starts_with(b":");
+            let (change, partner, next) = select(admission, ticket.format, &mut input, choice)?;
             file_links(page, key, choice, next)?;
             if let Some((source, commit)) = commit {
                 heading(page, choice.step, source, commit, true)?;
             } else {
                 page.text("<h2>Combined diff against main</h2>")?;
             }
-            if change.preview(page, ticket.format, topic, onto)? {
+            let commentable = match partner {
+                Some(other) => {
+                    renamed(page, change, other)?;
+                    false
+                }
+                None => change.preview(page, ticket.format, topic, onto)?,
+            };
+            if commentable {
                 if let Some(count) = drafts {
                     feedback::form(page, key, choice, count)?;
                 }
@@ -456,12 +809,21 @@ pub(super) fn render<A: Reservations>(
             file_links(page, key, choice, next)?;
             return Ok(());
         }
-        summary(page, input, &series)?;
+        let mut counter = Counter::new(
+            ticket.format,
+            Closures { topic, onto },
+            stat::PageBudget::starting_now(),
+        );
+        let mut combined = Listing::read(admission, ticket.format, &mut input)?;
+        combined.measure(admission, &mut counter)?;
+        counter.remember(admission, &combined)?;
+        summary(page, &combined, &series)?;
         let tree = Commit::parse(ticket.format, &last.body)
             .ok_or_else(invalid)?
             .tree;
         page.text("<h2 id=\"files\">All file changes</h2>")?;
-        changes(page, &mut input, key, 0)?;
+        changes(page, &combined, key, 0)?;
+        drop(combined);
         page.markup(format_args!(
             "<h2 id=\"series\">Commit series ({})</h2>",
             series.len()
@@ -469,7 +831,9 @@ pub(super) fn render<A: Reservations>(
         for (i, commit) in series.iter().enumerate() {
             let source = original(ticket.format, &mut input)?;
             heading(page, i + 1, source, commit, false)?;
-            changes(page, &mut input, key, i + 1)?;
+            let mut listing = Listing::read(admission, ticket.format, &mut input)?;
+            listing.measure(admission, &mut counter)?;
+            changes(page, &listing, key, i + 1)?;
         }
         page.text("<details><summary>Source base and result tree</summary><dl>")?;
         page.markup(format_args!(
@@ -666,12 +1030,363 @@ mod tests {
                 body: format!("tree 0\n\n{}\n\nbody", worst.get(i % 4).unwrap()).into_bytes(),
             })
             .collect();
-        let html = rendered(|page| summary(page, b"", &series));
+        let html = rendered(|page| {
+            let mut raw: &[u8] = b"";
+            let combined = Listing::read(page.admission, Format::Sha1, &mut raw)?;
+            summary(page, &combined, &series)
+        });
         let (_, list) = html.split_once("<ol>").unwrap();
         let (list, rest) = list.split_once("</ol>").unwrap();
         assert_eq!(list.matches("<li>").count(), 200);
         assert_eq!(list.matches("…</bdi>").count(), 200);
         assert!(list.len() <= 60 << 10, "{}", list.len());
         assert!(rest.starts_with(r##"<a href="#commit201">1 more in series</a>"##));
+    }
+
+    const EMPTY: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    const ZERO: &str = "0000000000000000000000000000000000000000";
+
+    fn record(raw: &mut Vec<u8>, status: char, mode: &str, id: &str, path: &str) {
+        let (old, new) = match status {
+            'A' => (("000000", ZERO), (mode, id)),
+            'D' => ((mode, id), ("000000", ZERO)),
+            _ => ((mode, ZERO), (mode, id)),
+        };
+        raw.extend_from_slice(
+            format!(
+                ":{} {} {} {} {status}\0{path}\0",
+                old.0, new.0, old.1, new.1
+            )
+            .as_bytes(),
+        );
+    }
+
+    fn blob(n: u8) -> String {
+        format!("{n:02x}").repeat(20)
+    }
+
+    fn pairs(raw: &[u8]) -> Vec<(usize, Option<usize>)> {
+        let admission = Alloc::UNLIMITED;
+        let mut input = raw;
+        let listing = Listing::read(&admission, Format::Sha1, &mut input)
+            .ok()
+            .unwrap();
+        assert!(input.is_empty());
+        listing
+            .entries()
+            .map(|e| (e.file, e.from.map(|(n, _)| n)))
+            .collect()
+    }
+
+    #[test]
+    fn exact_renames_pair_by_blob_and_mode() {
+        let mut raw = Vec::new();
+        record(&mut raw, 'D', "100644", &blob(1), "a");
+        record(&mut raw, 'D', "100755", &blob(2), "b");
+        record(&mut raw, 'D', "100644", EMPTY, "c");
+        record(&mut raw, 'D', "100644", &blob(3), "d");
+        record(&mut raw, 'D', "100644", &blob(3), "e");
+        record(&mut raw, 'D', "160000", &blob(4), "f");
+        record(&mut raw, 'M', "100644", &blob(5), "g");
+        record(&mut raw, 'A', "100644", &blob(2), "h");
+        record(&mut raw, 'A', "100644", &blob(3), "i");
+        record(&mut raw, 'A', "100644", EMPTY, "j");
+        record(&mut raw, 'A', "160000", &blob(4), "k");
+        record(&mut raw, 'A', "100644", &blob(1), "l");
+        assert_eq!(
+            pairs(&raw),
+            [
+                (2, None),
+                (3, None),
+                (5, None),
+                (6, None),
+                (7, None),
+                (8, None),
+                (9, Some(4)),
+                (10, None),
+                (11, None),
+                (12, Some(1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn rename_pairing_is_bounded() {
+        let mut raw = Vec::new();
+        record(&mut raw, 'D', "100644", &blob(1), "a");
+        record(&mut raw, 'A', "100644", &blob(1), "b");
+        assert_eq!(pairs(&raw), [(2, Some(1))]);
+        for n in 2..RENAME_LIMIT {
+            record(&mut raw, 'M', "100644", &blob(2), &format!("m{n}"));
+        }
+        assert_eq!(pairs(&raw).first(), Some(&(2, Some(1))));
+        record(&mut raw, 'M', "100644", &blob(2), "z");
+        assert_eq!(pairs(&raw).len(), RENAME_LIMIT + 1);
+        assert_eq!(pairs(&raw).first(), Some(&(1, None)));
+    }
+
+    #[test]
+    fn file_sections_escape_untrusted_paths_without_script() {
+        let mut raw = Vec::new();
+        record(&mut raw, 'D', "120000", &blob(1), "<old>&\"");
+        record(&mut raw, 'A', "120000", &blob(1), "new\u{202e}<script>");
+        let admission = Alloc::UNLIMITED;
+        let mut input = raw.as_slice();
+        let listing = Listing::read(&admission, Format::Sha1, &mut input)
+            .ok()
+            .unwrap();
+        let mut page = Page {
+            admission: &admission,
+            body: Vec::new(),
+        };
+        changes(&mut page, &listing, Id::Sha256([0; 32]), 3).unwrap();
+        let html = String::from_utf8(page.body).unwrap();
+        assert!(!html.contains("<script") && !html.contains("<old>"));
+        assert!(html.starts_with(r#"<details class="file" id="change3-2"><summary><bdi id="change3-1">&lt;old&gt;&amp;&quot;</bdi> → <bdi>new<em>U+202E</em>&lt;script&gt;</bdi> <span class="stat">renamed "#));
+        assert!(html.contains("</summary><p>Renamed · symlink</p>"));
+        assert!(html.contains("step=3&amp;file=2\">View file</a>"));
+        assert!(html.contains("step=3&amp;file=1\">View old path</a></details>"));
+        // Unmeasured, the stat says so rather than guessing.
+        assert!(html.contains("not counted</span>"));
+        assert_eq!(html.matches("<details").count(), 1);
+    }
+
+    fn line(raw: &mut Vec<u8>, modes: (&str, &str), ids: (&str, &str), status: char, path: &str) {
+        let line = format!(
+            ":{} {} {} {} {status}\0{path}\0",
+            modes.0, modes.1, ids.0, ids.1
+        );
+        raw.extend_from_slice(line.as_bytes());
+    }
+
+    /// Blob n holds n distinct lines; one blob may hit the reader limit.
+    struct Fake {
+        reads: usize,
+        limit: Option<Id>,
+    }
+
+    impl Source for Fake {
+        fn blob(&mut self, id: Id, _new: bool) -> Result<Vec<u8>, Failure> {
+            self.reads += 1;
+            if Some(id) == self.limit {
+                return Err(Failure::Pack(Error::Limit));
+            }
+            let n = id.as_bytes().first().copied().unwrap_or(0);
+            Ok((0..n)
+                .flat_map(|i| format!("{n}-{i}\n").into_bytes())
+                .collect())
+        }
+    }
+
+    fn later() -> stat::PageBudget {
+        stat::PageBudget::new(std::time::Instant::now() + std::time::Duration::from_secs(600))
+    }
+
+    /// Measure and render the combined list then each commit's, as a
+    /// ticket page does, returning each list's HTML and the reads.
+    fn lists(
+        raws: &[Vec<u8>],
+        limit: Option<u8>,
+        budget: stat::PageBudget,
+    ) -> (Vec<String>, usize) {
+        let admission = Alloc::UNLIMITED;
+        let limit = limit.map(|n| Id::Sha1([n; 20]));
+        let mut counter = Counter::new(Format::Sha1, Fake { reads: 0, limit }, budget);
+        let mut out = Vec::new();
+        for (step, raw) in raws.iter().enumerate() {
+            let mut input = raw.as_slice();
+            let mut listing = Listing::read(&admission, Format::Sha1, &mut input)
+                .ok()
+                .unwrap();
+            listing.measure(&admission, &mut counter).ok().unwrap();
+            if step == 0 {
+                counter.remember(&admission, &listing).ok().unwrap();
+            }
+            let mut page = Page {
+                admission: &admission,
+                body: Vec::new(),
+            };
+            changes(&mut page, &listing, Id::Sha256([0; 32]), step).unwrap();
+            out.push(String::from_utf8(page.body).unwrap());
+        }
+        (out, counter.source.reads)
+    }
+
+    fn stat_of(path: &str, stat: &str) -> String {
+        format!(r#"<bdi>{path}</bdi> <span class="stat">{stat}</span></summary>"#)
+    }
+
+    fn lines_of(added: u32, removed: u32) -> String {
+        format!(r#"<b class="add">+{added}</b> <b class="del">−{removed}</b>"#)
+    }
+
+    #[test]
+    fn counting_reads_only_what_it_must() {
+        let mut raw = Vec::new();
+        line(
+            &mut raw,
+            ("100644", "100755"),
+            (&blob(1), &blob(1)),
+            'M',
+            "mode",
+        );
+        line(
+            &mut raw,
+            ("000000", "160000"),
+            (ZERO, &blob(9)),
+            'A',
+            "module",
+        );
+        line(
+            &mut raw,
+            ("100644", "160000"),
+            (&blob(2), &blob(9)),
+            'T',
+            "swap",
+        );
+        line(
+            &mut raw,
+            ("100644", "100644"),
+            (&blob(2), &blob(3)),
+            'M',
+            "text",
+        );
+        let (html, reads) = lists(&[raw], None, later());
+        let html = html.first().unwrap();
+        assert_eq!(reads, 3);
+        for value in [
+            format!(
+                "{}<p>Modified · regular file → executable</p>",
+                stat_of("mode", &lines_of(0, 0))
+            ),
+            stat_of("module", "added submodule"),
+            format!(
+                "{}<p>Type changed · regular file → submodule</p>",
+                stat_of("swap", &format!("type changed {}", lines_of(0, 2)))
+            ),
+            stat_of("text", &lines_of(3, 2)),
+            "4 files changed, 3 insertions(+), 4 deletions(−)</p>".to_owned(),
+        ] {
+            assert!(html.contains(&value), "{value}\n{html}");
+        }
+    }
+
+    #[test]
+    fn reader_limits_and_a_closed_budget_carry_into_commit_lists() {
+        let mut combined = Vec::new();
+        line(
+            &mut combined,
+            ("100644", "100644"),
+            (&blob(4), &blob(5)),
+            'M',
+            "big",
+        );
+        line(
+            &mut combined,
+            ("100644", "100644"),
+            (&blob(2), &blob(3)),
+            'M',
+            "text",
+        );
+        line(
+            &mut combined,
+            ("100644", "100755"),
+            (&blob(1), &blob(1)),
+            'M',
+            "mode",
+        );
+        let mut first = Vec::new();
+        line(
+            &mut first,
+            ("100644", "100644"),
+            (&blob(6), &blob(7)),
+            'M',
+            "other",
+        );
+        let mut second = Vec::new();
+        line(
+            &mut second,
+            ("100644", "100644"),
+            (&blob(2), &blob(3)),
+            'M',
+            "text",
+        );
+        let (html, reads) = lists(&[combined, first, second], Some(4), later());
+        assert_eq!(reads, 1);
+        let [combined, first, second]: &[String; 3] = html.as_slice().try_into().unwrap();
+        assert!(combined.contains(&stat_of("big", "large")));
+        assert!(combined.contains(&stat_of("text", "not counted")));
+        assert!(combined.contains(&stat_of("mode", &lines_of(0, 0))));
+        assert!(combined.ends_with(
+            "3 files changed, 0 insertions(+), 0 deletions(−) · lines not counted for 2 files</p>"
+        ));
+        let one =
+            "1 file changed, 0 insertions(+), 0 deletions(−) · lines not counted for 1 file</p>";
+        assert!(first.contains(&stat_of("other", "not counted")) && first.ends_with(one));
+        assert!(second.contains(&stat_of("text", "not counted")) && second.ends_with(one));
+    }
+
+    #[test]
+    fn commit_lists_reuse_combined_counts() {
+        let mut combined = Vec::new();
+        line(
+            &mut combined,
+            ("100644", "100644"),
+            (&blob(2), &blob(3)),
+            'M',
+            "text",
+        );
+        let (html, reads) = lists(&[combined.clone(), combined], None, later());
+        assert_eq!(reads, 2);
+        for list in &html {
+            assert!(list.contains(&stat_of("text", &lines_of(3, 2))), "{list}");
+        }
+    }
+
+    #[test]
+    fn sections_give_way_to_one_line_past_their_page_share() {
+        let mut raw = Vec::new();
+        line(
+            &mut raw,
+            ("100644", "100755"),
+            (&blob(1), &blob(1)),
+            'M',
+            "a",
+        );
+        line(
+            &mut raw,
+            ("100644", "100755"),
+            (&blob(1), &blob(1)),
+            'M',
+            "b",
+        );
+        let admission = Alloc::UNLIMITED;
+        let mut input = raw.as_slice();
+        let mut listing = Listing::read(&admission, Format::Sha1, &mut input)
+            .ok()
+            .unwrap();
+        let mut counter = Counter::new(
+            Format::Sha1,
+            Fake {
+                reads: 0,
+                limit: None,
+            },
+            later(),
+        );
+        listing.measure(&admission, &mut counter).ok().unwrap();
+        for (filled, shown, rest) in [
+            (SECTIONS_PAGE, 0, "2 more files not shown"),
+            (SECTIONS_PAGE - 1, 1, "1 more file not shown"),
+        ] {
+            let mut page = Page {
+                admission: &admission,
+                body: vec![b' '; filled],
+            };
+            changes(&mut page, &listing, Id::Sha256([0; 32]), 0).unwrap();
+            let html = String::from_utf8(page.body).unwrap();
+            assert_eq!(html.matches("<details").count(), shown);
+            assert!(html.contains(&format!("<p>{rest}. Use the CLI.</p>")));
+            assert!(html.ends_with("2 files changed, 0 insertions(+), 0 deletions(−)</p>"));
+        }
     }
 }

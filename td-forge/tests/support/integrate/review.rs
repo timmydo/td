@@ -230,7 +230,7 @@ fn identifiers_stay_out_of_the_review_path() {
     }
     let view = visible(&detail);
     assert!(view.contains("Make navigation faster") && view.contains("Approve and land on main"));
-    assert!(view.contains("guide") && view.contains("Added"));
+    assert!(view.contains("guide added +1 −0"), "{view}");
     let tree = f.git(&["rev-parse", "HEAD^{tree}"]);
     assert!(view.contains("Review details") && view.contains("Check details"));
     assert!(!view.contains("100644") && !view.contains(&tree));
@@ -417,6 +417,105 @@ fn compact_summary_limits_subjects_and_uses_combined_modes() {
     let (summary, _) = page.split_once("</section>").unwrap();
     assert!(summary.contains("200 commits") && summary.contains("<bdi>commit 200</bdi>"));
     assert!(!summary.contains("more in series"));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn file_sections_show_line_stats_and_totals() {
+    let (f, base) = start("sha1", "topic");
+    let write = |path: &str, body: &[u8]| fs::write(f.scratch.join(path), body).unwrap();
+    write("text.txt", b"one\ntwo\nthree\n");
+    write("bin.dat", b"\0\x01");
+    write("old name.txt", b"moved\ncontent\n");
+    write("gone.txt", b"a\nb\nc\n");
+    write("big.txt", &b"line\n".repeat(4097));
+    write("mod", b"m\n");
+    let seeded = [
+        "text.txt",
+        "bin.dat",
+        "old name.txt",
+        "gone.txt",
+        "big.txt",
+        "mod",
+    ];
+    f.git(&[&["add"][..], &seeded].concat());
+    f.git(&["commit", "-m", "seed"]);
+    write("text.txt", b"one\nTWO\nthree\nfour\n");
+    write("bin.dat", b"\0\x02");
+    f.git(&["mv", "old name.txt", "new<name>.txt"]);
+    f.git(&["rm", "-q", "gone.txt"]);
+    f.git(&["add", "text.txt", "bin.dat"]);
+    f.git(&["update-index", "--cacheinfo", &format!("160000,{base},mod")]);
+    let tip = f.submit("edit");
+    let p = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
+    let key = format!("ticket={}", p.ticket);
+    let page = get(&mut request(&f, &key), 200);
+    assert!(!page.contains("<script") && !page.contains("<name>"));
+    let (summary, rest) = page.split_once("</section>").unwrap();
+    let combined = "5 files changed, 6 insertions(+) · lines not counted for 1 file</p>";
+    assert!(summary.contains(combined), "{summary}");
+    assert!(summary.contains("5 added · 0 modified · 0 deleted · 0 renamed"));
+    let (files, series) = rest.split_once("id=\"series\"").unwrap();
+    let (first, second) = series.split_once("id=\"commit2\"").unwrap();
+    let section = |n: &str, path: &str, stat: &str| {
+        format!(
+            r#"<details class="file" id="change{n}"><summary><bdi>{path}</bdi> <span class="stat">{stat}</span></summary>"#
+        )
+    };
+    let lines = |added: u32, removed: u32| {
+        format!(r#"<b class="add">+{added}</b> <b class="del">−{removed}</b>"#)
+    };
+    for value in [
+        section("0-1", "big.txt", "added large"),
+        section("0-2", "bin.dat", "added binary"),
+        section("0-3", "mod", "added submodule"),
+        section(
+            "0-4",
+            "new&lt;name&gt;.txt",
+            &format!("added {}", lines(2, 0)),
+        ),
+        section("0-5", "text.txt", &format!("added {}", lines(4, 0))),
+        combined.to_owned(),
+    ] {
+        assert!(files.contains(&value), "{value}\n{files}");
+    }
+    assert_eq!(files.matches("<details class=\"file\"").count(), 5);
+    assert!(first.contains(section("1-3", "gone.txt", &format!("added {}", lines(3, 0))).as_str()));
+    assert!(first.contains(section("1-4", "mod", &format!("added {}", lines(1, 0))).as_str()));
+    assert!(first.contains("6 files changed, 9 insertions(+) · lines not counted for 1 file</p>"));
+    for value in [
+        section("2-1", "bin.dat", "binary"),
+        section("2-2", "gone.txt", &format!("deleted {}", lines(0, 3))),
+        format!(
+            "{}<p>Type changed · regular file → submodule</p>",
+            section("2-3", "mod", &format!("type changed {}", lines(0, 1)))
+        ),
+        section("2-6", "text.txt", &lines(2, 1)),
+        format!(
+            r#"<details class="file" id="change2-4"><summary><bdi id="change2-5">old name.txt</bdi> → <bdi>new&lt;name&gt;.txt</bdi> <span class="stat">renamed {}</span></summary><p>Renamed</p>"#,
+            lines(0, 0)
+        ),
+        format!("?{key}&amp;step=2&amp;file=4\">View file</a>"),
+        format!("?{key}&amp;step=2&amp;file=5\">View old path</a></details>"),
+        "5 files changed, 2 insertions(+), 5 deletions(−)</p>".to_owned(),
+    ] {
+        assert!(second.contains(&value), "{value}\n{second}");
+    }
+    assert_eq!(second.matches("<details class=\"file\"").count(), 5);
+    assert!(!second.contains("<summary><bdi>old name.txt</bdi>"));
+    // Both file pages of the rename show the move, agreeing with +0 −0.
+    for n in [4, 5] {
+        let moved = get(&mut request(&f, &format!("{key}&step=2&file={n}")), 200);
+        let heading =
+            "<h2><bdi>old name.txt</bdi> → <bdi>new&lt;name&gt;.txt</bdi></h2><p>Renamed</p>";
+        assert!(moved.contains(heading), "{moved}");
+        assert!(moved.contains("<p>No content change.</p>"));
+        assert!(!moved.contains("</i>+") && !moved.contains("</i>-"));
+        assert!(moved.contains(&format!("?{key}#change2-{n}\">Back to review")));
+    }
+    let text = get(&mut request(&f, &format!("{key}&step=2&file=6")), 200);
+    assert_eq!(text.matches("</i>+").count(), 2);
+    assert_eq!(text.matches("</i>-").count(), 1);
 }
 
 #[test]
