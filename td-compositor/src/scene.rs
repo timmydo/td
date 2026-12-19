@@ -5373,6 +5373,21 @@ fn frame_span(
     frame.get_mut(start..start.checked_add(pixels.checked_mul(4)?)?)
 }
 
+// Bulk-read write-combined pixels once before inspecting alpha or blending.
+#[inline(never)]
+fn composite_gpu_row(target: &mut [u8], source: &[u8], opacity: Opacity, scratch: &mut [u8; 8192]) {
+    for (dst, src) in target
+        .chunks_mut(scratch.len())
+        .zip(source.chunks(scratch.len()))
+    {
+        let Some(cached) = scratch.get_mut(..src.len()) else {
+            return;
+        };
+        cached.copy_from_slice(src);
+        composite_row(dst, cached, opacity);
+    }
+}
+
 /// One row of surface pixels over the frame, exactly as `put_pixel` and
 /// `blend_pixel` would write them one at a time: an opaque pixel lands with
 /// a zero fourth byte, a translucent one is blended premultiplied and leaves
@@ -5621,6 +5636,7 @@ fn draw_surface(
         return;
     };
     let opacity = surface.opacity();
+    let mut scratch = surface.gpu_snapshot().map(|_| [0; 8192]);
     // The crop's first visible column, in bytes of a source row.
     let first_byte = from
         .x
@@ -5647,7 +5663,10 @@ fn draw_surface(
         let source = row.get(first_byte..last_byte).unwrap_or(&[]);
         let count = source.len() / SHM_BYTES_PER_PIXEL;
         match frame_span(frame, stride, column, target_y, count) {
-            Some(target) => composite_row(target, source, opacity),
+            Some(target) => match &mut scratch {
+                Some(row) => composite_gpu_row(target, source, opacity, row),
+                None => composite_row(target, source, opacity),
+            },
             None => {
                 for (offset, pixel) in source.as_chunks::<4>().0.iter().enumerate() {
                     let target_x = i64::try_from(column.saturating_add(offset)).unwrap_or(i64::MAX);
@@ -12991,6 +13010,23 @@ mod tests {
                         if a == 255 { 0 } else { 73 }
                     ]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_row_fallback_preserves_crops_blends_and_short_tails() {
+        let mut noise = Noise(0x5ab0_3aa7_6bfe_d421);
+        let pixels = noise.bytes(4 * 4133);
+        let mut scratch = [0; 8192];
+        for width in [0, 1, 1916, 2047, 2048, 2049, 4130] {
+            for opacity in [Opacity::Opaque, Opacity::Alpha] {
+                let mut expected = noise.bytes(pixels.len());
+                let mut actual = expected.clone();
+                let source = &pixels[4..4 + width * 4];
+                composite_row(&mut expected[8..], source, opacity);
+                composite_gpu_row(&mut actual[8..], source, opacity, &mut scratch);
+                assert_eq!(actual, expected, "{width}, {opacity:?}");
             }
         }
     }

@@ -3226,8 +3226,10 @@ consume only a completed private snapshot (`copier.rs`).
   any outstanding pixels outside the new crop on the CPU, including
   when the front is a CPU snapshot or the duplicate was unavailable.
   Swap the completed image into the surface, keeping
-  its predecessor as the next spare. The CPU painter can read a completed
-  image directly. A return to memfd copies materializes the CPU snapshot.
+  its predecessor as the next spare. For CPU painting, bulk-copy each
+  visible row of a completed image through at most 8 KiB of stack
+  scratch at a time so blending reads cached pixels. A return to memfd
+  copies materializes the CPU snapshot.
 - **Failures are the client's or td's.** A helper that did not answer in
   time, ended, stopped reading or refused (`CopyFailure::is_clients`) is
   the client's buffer at fault: the surface keeps its last snapshot, its
