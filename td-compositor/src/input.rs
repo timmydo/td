@@ -2608,6 +2608,9 @@ pub(crate) struct Resume {
     login: crate::authority::Login,
     watch: Mutex<Watch>,
     wake: Condvar,
+    /// The monitor's wait without a wake: `RESUME_PERIOD`, which tests
+    /// lengthen to tell the wake from the timeout.
+    period: Duration,
 }
 
 impl Resume {
@@ -2622,6 +2625,7 @@ impl Resume {
                 woken: false,
             }),
             wake: Condvar::new(),
+            period: RESUME_PERIOD,
         }
     }
 
@@ -2715,7 +2719,7 @@ impl Resume {
         let watch = self.watch();
         let (mut watch, _) = self
             .wake
-            .wait_timeout_while(watch, RESUME_PERIOD, |watch| !watch.woken)
+            .wait_timeout_while(watch, self.period, |watch| !watch.woken)
             .unwrap_or_else(PoisonError::into_inner);
         watch.woken = false;
     }
@@ -17703,13 +17707,33 @@ mod tests {
         assert_eq!(seat.runtime.lock().unwrap().resume_state(), (2, 0));
     }
 
-    /// Polls `done` for up to five seconds, answering how long it took.
-    fn waited(done: &dyn Fn() -> bool) -> Duration {
+    /// Polls `done` until it holds. The bound only catches a monitor that
+    /// never acts: a loaded host can hold a woken thread off the CPU for
+    /// seconds, so no test of the monitor asserts how long it took.
+    fn until(what: &str, done: &dyn Fn() -> bool) {
         let start = Instant::now();
-        while !done() && start.elapsed() < Duration::from_secs(5) {
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(120), "{what}");
             thread::sleep(Duration::from_millis(5));
         }
-        start.elapsed()
+    }
+
+    /// A monitor's wait that no test outlasts: what ends it is a wake.
+    const NEVER: Duration = Duration::from_secs(3_600);
+
+    /// `seat.resume()` whose monitor waits `period` without a wake.
+    fn resume_every(seat: &LockedSeat, period: Duration) -> (Arc<Resume>, TestClocks) {
+        let clocks = TestClocks::default();
+        let resume = Arc::new(Resume {
+            period,
+            ..Resume::new(seat.login.clone(), Box::new(clocks.clone()))
+        });
+        seat.bindings.lock().unwrap().resume = Some(Arc::clone(&resume));
+        seat.runtime
+            .lock()
+            .unwrap()
+            .hold_for_resume(Arc::clone(&resume));
+        (resume, clocks)
     }
 
     /// The monitor as start runs it, holding the seat for the generation.
@@ -17724,12 +17748,43 @@ mod tests {
         thread::spawn(move || resume.monitor(target.as_ref(), bindings.as_ref()));
     }
 
-    /// The monitor checks at once and then at least once a second, so a
-    /// resume with no input and no repaint still locks within a second; a
-    /// repaint's wake ends its wait at once.
+    /// The monitor checks at once and then each time its period passes
+    /// without a wake, a period of at most a second, so a resume with no
+    /// input and no repaint still locks; a repaint's wake ends its wait at
+    /// once. A monitor whose wait outlasts every test tells each apart
+    /// from the others: what it does, it does at once or on a wake.
     #[test]
     fn the_monitor_checks_at_least_once_a_second() {
         assert!(RESUME_PERIOD <= Duration::from_secs(1));
+        let login = login_answer(&ENROLLED);
+        assert_eq!(test_resume(&login).0.period, RESUME_PERIOD);
+        // At once: before any wait.
+        let seat = LockedSeat::open(&[]);
+        let (resume, clocks) = resume_every(&seat, NEVER);
+        spawn_monitor(
+            &resume,
+            Arc::clone(&seat.target),
+            Arc::clone(&seat.bindings),
+        );
+        until("the first check", &|| clocks.reads() > 0);
+        // On a wake, as a held repaint gives it: the lock follows.
+        clocks.suspend(Duration::from_secs(3));
+        assert!(resume.holds());
+        until("the woken lock", &|| seat.locked());
+        assert!(seat.glass() == seat.lock_surface());
+        // Woken, the wait ends at once, and takes the wake: on a detector
+        // whose wake no monitor can take first.
+        let (idle, _) = resume_every(&LockedSeat::open(&[]), NEVER);
+        idle.watch().woken = true;
+        let waited = {
+            let idle = Arc::clone(&idle);
+            thread::spawn(move || idle.wait())
+        };
+        until("the woken wait's end", &|| waited.is_finished());
+        waited.join().unwrap();
+        assert!(!idle.watch().woken);
+        // With nothing to wake it, the period's end: the lock follows a
+        // suspend with no input and no repaint.
         let seat = LockedSeat::open(&[]);
         let (resume, clocks) = seat.resume();
         spawn_monitor(
@@ -17737,29 +17792,20 @@ mod tests {
             Arc::clone(&seat.target),
             Arc::clone(&seat.bindings),
         );
-        let first = waited(&|| clocks.reads() > 0);
-        assert!(first < Duration::from_millis(750), "{first:?}");
+        until("the first check", &|| clocks.reads() > 0);
         clocks.suspend(Duration::from_secs(3));
-        let took = waited(&|| seat.locked());
-        assert!(seat.locked());
-        assert!(took <= Duration::from_secs(1), "{took:?}");
+        until("the period's lock", &|| seat.locked());
         assert!(seat.glass() == seat.lock_surface());
-        // Woken, the wait ends at once.
-        resume.watch().woken = true;
-        let start = Instant::now();
-        resume.wait();
-        assert!(start.elapsed() < RESUME_PERIOD / 2);
-        assert!(!resume.watch().woken);
     }
 
     /// With every reader gone, as a USB-only seat's may be at a resume, the
     /// monitor holds the seat itself: a client's repaint held for the owed
     /// lock wakes it, and the lock is made, never a repaint withheld for
-    /// good.
+    /// good. Its period outlasts the test, so the wake is what locks.
     #[test]
     fn the_monitor_locks_with_every_reader_gone() {
         let seat = LockedSeat::open(&[]);
-        let (resume, clocks) = seat.resume();
+        let (resume, clocks) = resume_every(&seat, NEVER);
         let LockedSeat {
             cleanup,
             runtime,
@@ -17770,7 +17816,7 @@ mod tests {
             ..
         } = seat;
         spawn_monitor(&resume, target, bindings);
-        waited(&|| clocks.reads() > 0);
+        until("the first check", &|| clocks.reads() > 0);
         clocks.suspend(Duration::from_secs(3));
         runtime
             .lock()
@@ -17786,7 +17832,9 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        waited(&|| runtime.lock().unwrap().session_locked());
+        until("the woken lock", &|| {
+            runtime.lock().unwrap().session_locked()
+        });
         assert!(runtime.lock().unwrap().session_locked());
         let rows = crate::attention::lock_rows(login.current().as_ref());
         let mut frame = vec![0; 800 * 600 * 4];

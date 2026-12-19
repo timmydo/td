@@ -9769,10 +9769,12 @@ a short one; a client's repaint held until the lock; a new window's
 focus, a key, a modifier, a button and motion withheld while the lock
 is owed; a device lost at a resume releasing its held key and button
 only once the lock is made; a refused lock staying owed and retaken
-while the reader reads on; the monitor locking within a second, its
-wake, and its lock with every reader gone; and both triggers during an
-unlock and a removal, before and after the commit. The
-desktop guest is increment 4's
+while the reader reads on; the monitor checking at once, locking when
+its half-second period ends with no input or repaint and when a held
+repaint wakes it, and its lock with every reader gone, none of these
+timed, since a loaded host can delay any thread for seconds; and both
+triggers during an unlock and a removal, before and after the commit.
+The desktop guest is increment 4's
 `login-desktop`; no oracle on the stock, unenrolled image reaches the
 locked path.
 
