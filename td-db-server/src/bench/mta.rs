@@ -357,24 +357,60 @@ impl Server {
         Ok(s)
     }
 
-    fn admin(&self) -> Result<UnixStream, Fail> {
-        let s = UnixStream::connect(self.admin.as_path())
-            .map_err(|e| Fail::Io("the admin socket", e))?;
-        s.set_read_timeout(Some(Duration::from_secs(600)))
-            .map_err(|e| Fail::Io("the admin socket", e))?;
-        Ok(s)
+    /// Admin request `kind` with `body` on a connection of its own, its
+    /// answer read as `adm::call` reads it, each read waiting at most
+    /// `wait`; and how long the admitted connection's call took. The
+    /// server frees an admin slot only once that connection's thread
+    /// sees its close, so one the harness closed a moment ago (the call
+    /// before, or the start's probe) can still hold one of the admin's
+    /// two, the longer the busier the host: the server then answers
+    /// `Busy("connections")` before reading anything, and the request
+    /// is made again on a new connection.
+    fn call(
+        &self,
+        kind: Admin,
+        body: &[u8],
+        wait: Duration,
+        buf: &mut [u8],
+        sink: &mut dyn FnMut(&[u8]),
+    ) -> Result<(Reply, Duration), Fail> {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let mut a = UnixStream::connect(self.admin.as_path())
+                .map_err(|e| Fail::Io("the admin socket", e))?;
+            a.set_read_timeout(Some(wait))
+                .map_err(|e| Fail::Io("the admin socket", e))?;
+            let t = Instant::now();
+            let r = adm::call(&mut a, kind, body, buf, sink).map_err(|e| match e {
+                adm::CallError::Io(e) => Fail::Io("an admin request", e),
+                adm::CallError::Wire => Fail::Msg("an admin request: a malformed frame"),
+            })?;
+            let took = t.elapsed();
+            match r {
+                Reply::Other(wire::Kind::Busy, n)
+                    if buf.get(..n) == Some(&b"connections"[..]) && Instant::now() < until =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                r => return Ok((r, took)),
+            }
+        }
     }
 
     /// `Stats`' value for `name`.
     fn stat(&self, budget: &Budget, name: &str) -> Result<u64, Fail> {
-        let mut a = self.admin()?;
         let mut buf = BudgetVec::filled(budget, BUF, 0u8)?;
         let mut text = td_alloc::BudgetVec::with_capacity(budget, 64 << 10)?;
         let mut full = false;
-        let r = adm::call(&mut a, Admin::Stats, &[], &mut buf, &mut |b| {
-            full |= text.try_extend_from_slice(b).is_err();
-        })
-        .map_err(|_| Fail::Msg("Stats"))?;
+        let (r, _) = self.call(
+            Admin::Stats,
+            &[],
+            Duration::from_secs(600),
+            &mut buf,
+            &mut |b| {
+                full |= text.try_extend_from_slice(b).is_err();
+            },
+        )?;
         if full || !matches!(r, Reply::Status(_)) {
             return Err(Fail::Msg("Stats"));
         }
@@ -413,20 +449,20 @@ impl Server {
     }
 
     fn end(&mut self) -> Result<(), Fail> {
+        if self.child.is_none() {
+            return Ok(());
+        }
+        let mut buf = [0u8; 4096];
+        let _ = self.call(
+            Admin::Checkpoint,
+            &[adm::STOP],
+            Duration::from_secs(60),
+            &mut buf,
+            &mut |_| {},
+        );
         let Some(child) = self.child.as_mut() else {
             return Ok(());
         };
-        if let Ok(mut a) = UnixStream::connect(self.admin.as_path()) {
-            let _ = a.set_read_timeout(Some(Duration::from_secs(60)));
-            let mut buf = [0u8; 4096];
-            let _ = adm::call(
-                &mut a,
-                Admin::Checkpoint,
-                &[adm::STOP],
-                &mut buf,
-                &mut |_| {},
-            );
-        }
         let until = Instant::now() + Duration::from_secs(60);
         loop {
             match child.try_wait() {
@@ -1549,14 +1585,17 @@ fn stream(b: &mut Bench<'_>, server: &Server) -> Result<(), Fail> {
         let mut s = Samples::new(b.budget, samples)?;
         let mut bytes = 0u64;
         for _ in 0..samples {
-            let mut a = server.admin()?;
             bytes = 0;
-            let t = Instant::now();
-            let r = adm::call(&mut a, kind, &[], &mut buf, &mut |chunk| {
-                bytes += chunk.len() as u64;
-            })
-            .map_err(|_| Fail::Msg("a backup or export"))?;
-            s.time(t.elapsed(), 1)?;
+            let (r, took) = server.call(
+                kind,
+                &[],
+                Duration::from_secs(600),
+                &mut buf,
+                &mut |chunk| {
+                    bytes += chunk.len() as u64;
+                },
+            )?;
+            s.time(took, 1)?;
             let (kind, message) = match r {
                 Reply::Status(n) => match adm::status(buf.get(..n).unwrap_or_default()) {
                     Ok(_) => continue,
