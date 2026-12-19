@@ -421,7 +421,7 @@ fn exercise(format: &str, source: Option<&str>) {
     public.page("/", "", "", 404);
     let page = review.page("/", "", "pair=start", 200);
     let code = page
-        .split_once("ssh operator pair-review ")
+        .split_once("td-forge pair-review RUN ")
         .unwrap()
         .1
         .split_once('<')

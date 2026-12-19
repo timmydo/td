@@ -1,5 +1,13 @@
 # Review and land a private submission
 
+After `init`, use `ssh td-git@review.example.org main-policy` to check
+operator access. Substitute your appliance's SSH hostname. If SSH
+uses a different address, port or identity than the review site,
+use your configured operator destination instead. In examples with
+`ssh operator`, the word `operator` stands for that whole destination.
+The next word is the command. To select a particular operator key, use
+`ssh -o IdentitiesOnly=yes -i ~/.ssh/forge-key td-git@review.example.org main-policy`.
+
 ## Build a td forge disk
 
 Skip this section for the portable Linux commands below. On td use
@@ -1186,13 +1194,13 @@ td-forge review-scgi /srv/forge/private review.example.org alex /run/td-review
 ```
 
 On your own browser check the private HTTPS address, then choose
-**Get pairing code**. From your trusted SSH client run the command
-shown on that device. Never approve someone else's code. On the td
-appliance the fixed operator role accepts the following commands.
+**Get pairing code**. Run the command shown on that device. Never
+approve someone else's code. On the td appliance use your own SSH
+client and the appliance's SSH hostname.
 
 ```sh
-ssh operator pair-review "$code"
-ssh operator revoke-review
+ssh td-git@review.example.org pair-review "$code"
+ssh td-git@review.example.org revoke-review
 ```
 
 Use the first command to pair. Within five minutes choose **Continue
@@ -1237,7 +1245,7 @@ Start the database first. Leave the option off to keep SSH pairing alone.
    trusted browser with JavaScript and a discoverable ES256 passkey
    that requires local verification. Keep your SSH key for recovery.
 2. Check the hostname again. Within five minutes of starting setup,
-   run `ssh operator register-passkey CODE` using the 32 hex digits
+   run `ssh td-git@review.example.org register-passkey CODE` using the 32 hex digits
    shown on your browser. Never register a code sent by anyone else.
    On other hosts run `td-forge register-passkey /run/td-review CODE`
    as the handler user.
@@ -1251,7 +1259,8 @@ unsupported authenticators and responses exceeding the form size limit.
 Signing out, restarting the handler and running `revoke-review` leave
 registered passkeys available for another sign-in.
 
-If a device or synced account is lost, run `ssh operator revoke-passkeys`
+If a device or synced account is lost, run
+`ssh td-git@review.example.org revoke-passkeys`
 immediately. On other hosts run `td-forge revoke-passkeys /run/td-review`.
 This removes **all** registered passkeys, browser sessions and pending
 requests. Delete stale keys from your authenticators and repeat setup

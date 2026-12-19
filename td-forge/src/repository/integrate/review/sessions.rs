@@ -267,6 +267,26 @@ const CLAIM: &str = r#"<form method="post" action="/"><button name="pair" value=
 const LOGIN: &str = r#"<h1>Sign in to review</h1><p>Use a trusted browser. Access to review, approve and land changes expires in 24 hours.</p><form method="post" action="/"><button name="passkey" value="signin">Use a passkey</button><h2>Operator SSH</h2><p>Pair this browser once or set up a passkey for future sign-ins.</p><button name="pair" value="start">Get pairing code</button> <button name="passkey" value="register">Set up a passkey</button></form>"#;
 const SCRIPT: &str = include_str!("sessions/passkey.js");
 
+fn approval<'a>(
+    buf: &'a mut [u8],
+    host: &str,
+    appliance: bool,
+    operation: &str,
+    code: std::fmt::Arguments<'_>,
+) -> io::Result<&'a str> {
+    // listen validates the configured DNS name before serving requests.
+    if appliance {
+        format_into(buf, format_args!(
+            "<p>Run this command from your own SSH client. If SSH uses a different address, substitute your configured operator destination.</p><code>ssh td-git@{host} {operation} {code}</code><p>To select an operator key, add <code>-o IdentitiesOnly=yes -i PATH_TO_KEY</code> immediately after <code>ssh</code>.</p>"
+        ))
+    } else {
+        format_into(buf, format_args!(
+            "<p>Run as the review handler user on the server. Replace RUN with the private review runtime directory.</p><code>td-forge {operation} RUN {code}</code>"
+        ))
+    }
+    .map_err(|_| invalid())
+}
+
 fn passkey(
     out: impl Write,
     host: &str,
@@ -274,7 +294,7 @@ fn passkey(
     hash: Option<Digest32>,
     sessions: &Mutex<Sessions>,
 ) -> Result<(), Failure> {
-    let result = {
+    let (result, appliance) = {
         let mut table = sessions.lock().map_err(|_| invalid())?;
         let Sessions {
             active, passkeys, ..
@@ -286,7 +306,7 @@ fn passkey(
         if matches!(result, Ok(Response::Prompt(_, _))) {
             table.remove(hash);
         }
-        result
+        (result, table.appliance)
     };
     let mut html = [0; 4096];
     match result {
@@ -316,7 +336,15 @@ fn passkey(
             )
         }
         Ok(Response::Approval(code)) => {
-            let body=format_into(&mut html,format_args!(r#"<h1>Approve this passkey</h1><p>Check the address is <strong>https://{host}/</strong>. Within five minutes of starting setup, register this passkey from your own SSH client. Never approve a code from someone else.</p><code>ssh operator register-passkey {code:032x}</code><p>After approval sign in to verify the passkey.</p><form method="post" action="/"><button name="passkey" value="signin">Use a passkey</button><button name="pair" value="logout">Cancel</button></form>"#)).map_err(|_|invalid())?;
+            let mut buf = [0; 768];
+            let command = approval(
+                &mut buf,
+                host,
+                appliance,
+                "register-passkey",
+                format_args!("{code:032x}"),
+            )?;
+            let body=format_into(&mut html,format_args!(r#"<h1>Approve this passkey</h1><p>Check the address is <strong>https://{host}/</strong>. Register this passkey within five minutes of starting setup. Never approve a code from someone else.</p>{command}<p>After approval sign in to verify the passkey.</p><form method="post" action="/"><button name="passkey" value="signin">Use a passkey</button><button name="pair" value="logout">Cancel</button></form>"#)).map_err(|_|invalid())?;
             reply(out, "200 OK", body, None)
         }
         Ok(Response::SignedIn(key)) => reply(
@@ -472,13 +500,13 @@ fn request(
             reply(stream, "200 OK", start, expired)
         }
         Some("pair=start") => {
-            let result = {
+            let (result, appliance) = {
                 let mut table = lock()?;
                 let result = table.begin(Instant::now());
                 if result.is_ok() {
                     table.remove(hash);
                 }
-                result
+                (result, table.appliance)
             };
             let Ok((code, key)) = result else {
                 return respond(
@@ -487,8 +515,16 @@ fn request(
                     b"Pairing unavailable. Try again later.",
                 );
             };
-            let mut html = [0; 1024];
-            let body=format_into(&mut html,format_args!("<h1>Approve this device</h1><p>Check the address is <strong>https://{host}/</strong>. Run this command on your own SSH client within five minutes. Never approve a code sent by someone else.</p><code>ssh operator pair-review {code:016x}</code>{CLAIM}")).map_err(|_|invalid())?;
+            let mut buf = [0; 768];
+            let command = approval(
+                &mut buf,
+                host,
+                appliance,
+                "pair-review",
+                format_args!("{code:016x}"),
+            )?;
+            let mut html = [0; 2048];
+            let body=format_into(&mut html,format_args!("<h1>Approve this device</h1><p>Check the address is <strong>https://{host}/</strong>. Pair this browser within five minutes. Never approve a code sent by someone else.</p>{command}{CLAIM}")).map_err(|_|invalid())?;
             reply(stream, "200 OK", body, Some((Some(key), PENDING)))
         }
         Some("pair=claim") => {

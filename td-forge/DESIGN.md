@@ -2073,7 +2073,10 @@ limits. Never put request fields in the process environment.
 
 Only a same-origin POST starts pairing. Give the browser a random
 256-bit cookie and display an independent random 16-hex-digit code
-for the operator to approve over SSH. `pair-review RUN CODE` authorizes
+for the operator to approve over SSH. For pairing and passkey setup
+the appliance shows the full SSH command using `td-git` and the validated
+review hostname. Standalone handlers show the local command with a
+placeholder for the private runtime directory. `pair-review RUN CODE` authorizes
 one pending request through `RUN/operator/control.sock`, an owner-only
 socket inside a private subdirectory. A separate POST from the same
 browser consumes that approval and rotates the cookie before repository

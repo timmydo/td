@@ -61,6 +61,10 @@ struct Key {
 
 impl Key {
     fn propose(fd: &fs::File, number: u8) -> (Self, String) {
+        Self::propose_using(fd, number, "td-forge register-passkey RUN ")
+    }
+
+    fn propose_using(fd: &fs::File, number: u8, command: &str) -> (Self, String) {
         let page = prompt(fd, "register");
         let handle = attribute(&page, "handle");
         let secret = SecretKey::generate().unwrap();
@@ -83,7 +87,7 @@ impl Key {
         let proposal = visit(fd, "", cookie(&page), &form, HOST, 200);
         assert!(!proposal.contains("Set-Cookie") && !proposal.contains("<script>"));
         let code = proposal
-            .split_once("ssh operator register-passkey ")
+            .split_once(command)
             .unwrap()
             .1
             .split_once('<')
@@ -159,6 +163,28 @@ fn private_inventory_shows_only_registered_fingerprints() {
     f.run(&["revoke-passkeys", "gateway"]);
     visit(&fd, "keys", &session, "", HOST, 401);
     assert!(visit(&fd, "keys", &pair(&f, &fd), "", HOST, 200).contains("No registered passkeys"));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn appliance_approval_uses_the_configured_review_host() {
+    let (f, _) = start("sha256", "candidate");
+    let (_service, fd) = configured(&f, USER, &["--passkeys", "keys", "--appliance-keys"]);
+    let page = visit(&fd, "", "", "pair=start", HOST, 200);
+    let code = page
+        .split_once("<code>ssh td-git@review.example.org pair-review ")
+        .unwrap()
+        .1
+        .split_once("</code>")
+        .unwrap()
+        .0;
+    f.run(&["pair-review", "gateway", code]);
+    let (_, code) = Key::propose_using(
+        &fd,
+        1,
+        "<code>ssh td-git@review.example.org register-passkey ",
+    );
+    f.run(&["register-passkey", "gateway", &code]);
 }
 
 #[test]

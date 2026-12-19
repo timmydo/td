@@ -86,7 +86,7 @@ fn cookie(text: &str) -> &str {
 fn pair(f: &Fixture, fd: &fs::File) -> String {
     let start = visit(fd, "", "", "pair=start", HOST, 200);
     let code = start
-        .split_once("ssh operator pair-review ")
+        .split_once("td-forge pair-review RUN ")
         .unwrap()
         .1
         .split_once('<')
