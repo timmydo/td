@@ -798,8 +798,8 @@ recipes/src/source_pins.rs	allocating-conversion	4
 recipes/src/source_watches.rs	allocation-macro	2
 recipes/src/source_watches.rs	unchecked-growth-or-clone	1
 recipes/src/types.rs	allocating-conversion	27
-recipes/src/types.rs	allocation-macro	72
-recipes/src/types.rs	unchecked-growth-or-clone	104
+recipes/src/types.rs	allocation-macro	74
+recipes/src/types.rs	unchecked-growth-or-clone	108
 td-acme/src/http.rs	direct-reservation	1
 td-acme/src/http.rs	unchecked-growth-or-clone	1
 td-acme/src/lib.rs	allocating-conversion	3

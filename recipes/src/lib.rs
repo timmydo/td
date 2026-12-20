@@ -40,6 +40,7 @@ mod source_closure;
 // (one copy for td-recipe-eval + td-builder). Re-exported so `crate::json::` /
 // `td_recipe::json::` paths are unchanged.
 pub use td_engine::json;
+pub mod service_bundle;
 pub mod shared;
 #[cfg(test)]
 pub mod permissions {

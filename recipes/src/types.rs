@@ -229,6 +229,16 @@ pub enum Step {
     AssertEfiApplication {
         path: String,
     },
+    /// Hold a service bundle recipe's output to SERVICES.md's tree: its
+    /// manifest names `service` and passes the shared validator, every
+    /// program in `bin/` is a static PIE with a build-ID-matched companion,
+    /// every program the manifest names is there, and `state_schema`, a
+    /// share file, declares the manifest's `state-version`.
+    ValidateServiceBundle {
+        root: String,
+        service: String,
+        state_schema: Option<String>,
+    },
     /// Validate the complete `files/` tree of a static seeded application.
     /// `entry` is the manifest's `/app/...` path and `runtime` is the declared
     /// payload name, not a template: the builder resolves it only through the
@@ -528,6 +538,20 @@ impl Step {
                 "assertStatic".into(),
                 Json::Obj(vec![("paths".into(), arr(paths))]),
             )]),
+            Step::ValidateServiceBundle {
+                root,
+                service,
+                state_schema,
+            } => {
+                let mut fields = vec![
+                    ("root".into(), Json::Str(root.clone())),
+                    ("service".into(), Json::Str(service.clone())),
+                ];
+                if let Some(schema) = state_schema {
+                    fields.push(("stateSchema".into(), Json::Str(schema.clone())));
+                }
+                Json::Obj(vec![("validateServiceBundle".into(), Json::Obj(fields))])
+            }
             Step::ValidateStaticApplication { entry, runtime } => Json::Obj(vec![(
                 "validateStaticApplication".into(),
                 Json::Obj(vec![
@@ -1554,6 +1578,28 @@ mod tests {
         assert_eq!(
             plain.build_root().to_json().to_canonical(),
             r#"{"buildRoot":"debian","buildSystem":"mesboot","name":"fixture","version":"1.0"}"#
+        );
+    }
+
+    /// The builder's `validateServiceBundle` arm reads these keys.
+    #[test]
+    fn the_service_bundle_step_names_its_schema_only_when_it_has_one() {
+        let step = |state_schema: Option<&str>| {
+            Step::ValidateServiceBundle {
+                root: "{out}".into(),
+                service: "forge".into(),
+                state_schema: state_schema.map(Into::into),
+            }
+            .to_json()
+            .to_canonical()
+        };
+        assert_eq!(
+            step(Some("share/forge.tdb")),
+            r#"{"validateServiceBundle":{"root":"{out}","service":"forge","stateSchema":"share/forge.tdb"}}"#
+        );
+        assert_eq!(
+            step(None),
+            r#"{"validateServiceBundle":{"root":"{out}","service":"forge"}}"#
         );
     }
 

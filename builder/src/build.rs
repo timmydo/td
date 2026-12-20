@@ -4915,6 +4915,28 @@ pub fn run_mesboot() -> Result<(), String> {
             {
                 crate::elf::assert_static(Path::new(&p)).map_err(err)?;
             }
+        } else if let Some(o) = step.get("validateServiceBundle") {
+            // SERVICES.md, "Building a bundle": the manifest, every ELF a
+            // static PIE with its companion, every program it names present,
+            // and its state-version the packaged schema's.
+            let root = ctx.expand(&field(o, "root")?).map_err(err)?;
+            let service = field(o, "service")?;
+            let schema = match o.get("stateSchema") {
+                Some(value) => Some(value.as_str().ok_or_else(|| {
+                    err("validateServiceBundle.stateSchema is not a string".into())
+                })?),
+                None => None,
+            };
+            crate::bundle_tree::check(
+                &td_engine::allocation::Alloc::UNLIMITED,
+                Path::new(&root),
+                crate::bundle_tree::Expect {
+                    service: &service,
+                    state_schema: schema,
+                },
+                crate::bundle_tree::Stage::Recipe,
+            )
+            .map_err(err)?;
         } else if let Some(o) = step.get("validateStaticApplication") {
             let entry = field(o, "entry")?;
             let runtime_name = field(o, "runtime")?;

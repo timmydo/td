@@ -1,9 +1,10 @@
 # Service bundles on the generic td server
 
 **Status: proposal, reviewed.** The owner has settled the decisions
-listed under "Decisions". Only the manifest model
-(`engine/src/service_bundle.rs`) is built, and nothing uses it yet. The
-normative documents it names (`TRUST.md`, `td-svc/DESIGN.md`,
+listed under "Decisions". The manifest model
+(`engine/src/service_bundle.rs`), the `forge-bundle` recipe and the
+`td-builder bundle` export are built ("Building a bundle"); nothing
+installs a bundle yet. The normative documents it names (`TRUST.md`, `td-svc/DESIGN.md`,
 `td-update/ADMIN.md`, `AGENTS.md`) are amended in the increments that
 build each part, not by this document.
 
@@ -60,7 +61,8 @@ setuid.
     bin/td-forge                    static PIE executables
     bin/td-db-server
     bin/td-https
-    debug/...                       debug companions, as in recipe outputs
+    lib/debug/bin/td-forge.debug    debug companions, as in recipe outputs
+    lib/debug/.td-assembly-exception
     share/forge.tdb                 data the programs read
     share/forge-db.conf
   current -> bundles/<sha256>
@@ -89,12 +91,25 @@ setuid.
   claim is the build machine's word, exactly as a source-built
   deployment's embedded commit is (`td-update/ADMIN.md`, "Job
   lifetime"). The recipe output hash is what a second builder compares
-  to confirm the build.
+  to confirm the build. The file is line-oriented printable ASCII, at
+  most 64 KiB: `format=1`, `service=`, `recipe=`, `version=`,
+  `output-nar-sha256=`, `commit=` and `tree=clean` or `tree=dirty`, in
+  that order, then one `claim=` line per line of the closure report,
+  its tabs written as spaces. `parse_provenance` in
+  `engine/src/service_bundle.rs` is the reader.
 - **Contents**: everything a running instance executes or reads, apart
   from the kernel and the few image tools the manifest names ("Image
   interface" below). The tree is root-owned. Directories are 0555,
   executables 0555 and other files 0444, and no service account can
   write any of it.
+- **Shape**: the top level holds only `manifest`, `provenance`, `bin/`,
+  `lib/` and `share/`. `bin/` holds only the executables, each named
+  as a manifest command's program may be and each a static PIE. `lib/` holds only `debug/`,
+  which holds only `bin/` (one `NAME.debug` per executable, matched by
+  build ID) and the profiler's assembly marker. `share/` holds
+  directories and non-executable, non-ELF files. The tree holds no
+  symlink, device, socket or FIFO anywhere, so nothing in it can point
+  out of it.
 - **Pointers**: `current` and `previous` are relative symlinks into
   `bundles/`. A switch writes `current.new`, renames it over `current`,
   and syncs the directory, so a reader sees either the old pointer or
@@ -150,13 +165,19 @@ built that way.
 ### Recommendation: every bundle executable is a static PIE
 
 The bundle recipe accepts an ELF only in the shape
-`assert_static_pie` already checks. It refuses a dynamic executable, a
-shared object, an interpreter path or a run path. The installer checks
-again on the target, after unpacking. Under this rule a bundle's code
-depends on the image for only three things: the kernel's system-call
-interface, the files it opens, and the image tools it executes. So an
-image and a bundle from different commits keep working together, in
-either order.
+`assert_static_pie` already checks, by `static_pie` in
+`engine/src/service_bundle.rs`, which the installer shares. It refuses
+an interpreter (`PT_INTERP`), a needed library (`DT_NEEDED`), a run path
+(`DT_RPATH` or `DT_RUNPATH`), an executable loaded at a fixed address
+(`ET_EXEC`) and a shared object (`ET_DYN` without `DF_1_PIE`), each
+with its own error naming the file. Anything but a whole x86-64 ELF64
+of the current version, with at most one dynamic segment of whole
+entries ending in `DT_NULL`, is refused as malformed. The installer
+checks again on the target, after unpacking. Under this rule a bundle's
+code depends on the image for only three things: the kernel's
+system-call interface, the files it opens, and the image tools it
+executes. So an image and a bundle from different commits keep working
+together, in either order.
 
 Static glibc keeps two edges, and both are already true of the forge's
 static programs:
@@ -309,6 +330,12 @@ exec=bin/td-forge appliance review-https
 after=netup
 restart=always
 ```
+
+The example shows every kind of stanza. The manifest the forge bundle
+ships is `recipes/src/recipes/forge-bundle.manifest`: its
+`state-version` is `forge.tdb`'s schema version, and it declares no
+`backup` or `restore` until td-forge has those commands, so a forge
+update that changes the state version needs `--forward-only`.
 
 ### What a bundle may ask for
 
@@ -466,21 +493,44 @@ place without `pre_exec` or a raw `dup2`.
 
 ### Building a bundle
 
-A bundle is a recipe. `forge-bundle` has the static `td-forge`,
-`td-db-server` and `td-https` outputs as inputs. It copies their
-`bin/` and debug companions, writes `share/`, and writes the manifest
-from a committed file (`td-forge/bundle.manifest`). Its checks run the
-shared validator: every ELF is a static PIE with a build-ID-matched
-companion, every `exec` and `ready` path exists in the tree, and
-`state-version` agrees with the packaged schema it ships. Like any
-recipe output, it is zone one.
+A bundle is a recipe, named for its service with `-bundle` appended.
+`recipes/src/service_bundle.rs` declares one from its programs (each a
+`.static_link()` recipe and the binary it installs), its manifest, its
+share files and the share file holding its state schema; a service's
+recipe file, such as `recipes/src/recipes/forge-bundle.rs`, holds only
+that declaration. `forge-bundle` has the static `td-forge`,
+`td-db-server` and `td-https` outputs as inputs. Builder-native steps
+copy each program's `bin/` entry and debug companion, write the
+assembly marker covering them, write the manifest from a committed file
+(`recipes/src/recipes/forge-bundle.manifest`, kept beside the recipe so
+that it is not part of td-forge's source tree) and write `share/`
+(`forge.tdb` and `forge-db.conf`). The tree is the output's `bundle/`
+directory, because a store output's top-level `manifest` is reserved
+for an application package's builder-written metadata.
 
-`td-builder bundle NAME [--out DIR]` builds the recipe from the
-checkout. It then assembles the bundle tree: the recipe output, plus
-`provenance` holding the commit, its cleanliness, the recipe output's
-NAR hash and the closure query's provenance claims. It writes the NAR
-as `NAME-<sha256>.nar` and prints the digest and commit. A dirty
-checkout is allowed, and `provenance` says so.
+The last step, `validateServiceBundle`, holds the tree to the bundle
+rules inside the build, so a recipe output that breaks them is never
+produced: the shape under "Bundle layout and identity", every ELF a
+static PIE with a build-ID-matched companion, the manifest parsed by
+the shared validator and naming the recipe's service, every `exec`,
+`ready`, `backup` and `restore` program present in `bin/`, and
+`state-version` equal to the schema version the packaged schema's
+`store NAME version N;` header states. Like any recipe output, it is
+zone one. The recipe's build-only check builds it.
+
+`td-builder bundle NAME [--out DIR]` builds `NAME-bundle` from the
+checkout with td-recipe-eval, as `build-run` does, and refuses a
+recipe whose closure query reports a marked foreign payload. It copies
+the output's `bundle/` tree, adds `provenance` (the commit from
+`git rev-parse HEAD`, `tree=dirty` when `git status --porcelain` lists
+anything, the output's NAR hash and the closure report), holds the
+result to the same rules again with `provenance` required, and writes
+its NAR to `DIR` (the current directory by default) as
+`NAME-<sha256>.nar`. It works in a fresh staging directory in `DIR`,
+renames the NAR into place only when complete and removes the staging
+directory whatever happens. It prints the service, the digest, the
+commit with its cleanliness, and the file. A dirty checkout is
+allowed, and `provenance` says so.
 
 Any machine that can build the graph can build a bundle: the
 development machine, a builder server, or the target itself with an
@@ -646,8 +696,9 @@ to `TRUST.md` after "td store on a foreign deployment host":
 > Debian build root and Rust toolchain as any image, so it adds no trust
 > root and no class of foreign output or code. Its ELFs are static PIEs
 > with debug companions, under the profiling contract below; a bundle
-> recipe refuses a dynamic ELF, a marked foreign payload, a build-root
-> path and a symlink leaving the tree.
+> recipe refuses an ELF that is not a static PIE, an executable or ELF
+> outside `bin/`, and any symlink or special file, and `td-builder
+> bundle` refuses a closure holding a marked foreign payload.
 >
 > - Provenance: `td-builder bundle` writes into the bundle the source
 >   commit and whether its tree was clean, the recipe output's NAR hash
@@ -707,7 +758,7 @@ Other normative text the increments amend:
 - **`td-profiler/DESIGN.md`**: bundle ELFs carry companions, but the
   image's object index does not include them, so bundle frames show as
   unresolved until an increment teaches the profiler to read a bundle's
-  `debug/`. That is a stated coverage boundary, not a gap in the
+  `lib/debug/`. That is a stated coverage boundary, not a gap in the
   producer contract.
 
 Alternatives: *signed bundles.* A separate bundle-publisher key, held
@@ -902,17 +953,25 @@ off systemd. All of that is work on a backend td-mta is leaving.
   part.
 - **The manifest and bundle model**: shared source in
   `engine/src/service_bundle.rs`, as `engine/src/workload_accounts.rs`
-  is shared today. That covers the parser and the validator, and later
-  the static-PIE check and the renderer to td-svc stanzas. It uses only
+  is shared today. That covers the parser and the validator, the
+  static-PIE check, the schema-version reader and the provenance format,
+  and later the renderer to td-svc stanzas. It uses only
   `core` and no other module, so target programs include it by path,
   and it fills caller storage without allocating. td-builder uses it at
   build time and td-update at install time, without a new crate
   dependency in the zero-dependency workspace.
 - **NAR reading**: `builder/src/nar.rs`'s reader moves into engine as
-  shared source, so td-update can unpack without td-builder.
-- **td-builder**: the `bundle` verb, beside `build`.
-- **recipes**: `forge-bundle.rs` and later `mta-bundle.rs`. The
-  committed manifests live with their services (`td-forge/bundle.manifest`).
+  shared source, so td-update can unpack without td-builder. Nothing
+  reads a bundle's NAR before the installer, so the move comes with it.
+- **td-builder**: the tree rules both stages share in
+  `builder/src/bundle_tree.rs`, run by the `validateServiceBundle` step
+  in `builder/src/build.rs`, and the host-only `bundle` verb in
+  `builder/src/bundle_export.rs`.
+- **recipes**: the declaration in `recipes/src/service_bundle.rs`, then
+  `forge-bundle.rs` and later `mta-bundle.rs`. Each committed manifest
+  lives beside its recipe (`recipes/src/recipes/forge-bundle.manifest`),
+  not in the service's source tree, which is a pinned input of its
+  program recipes and of every image holding them.
 - **td-svc**: the bundle table, the bundle rules and the `listen=` key.
 - **td-update** (td-admin): the `service-*` verbs, the installer, the
   `selection` record and the job kinds.
@@ -932,9 +991,9 @@ series), in this order:
 2. **Manifest model.** `engine/src/service_bundle.rs`: the parser and
    validator, with host tests over the forge's manifest, an mta-shaped
    one and refusal cases. Nothing uses it yet.
-3. **Bundle recipe and export.** `forge-bundle`, its checks with the
-   static-PIE check, the `td-builder bundle` verb, and the shared NAR
-   reader. A bundle can be built and inspected; nothing installs it.
+3. **Bundle recipe and export.** `forge-bundle`, its build-time
+   validation with the static-PIE check, and the `td-builder bundle`
+   verb. A bundle can be built and inspected; nothing installs it.
 4. **Service accounts.** The ledger's `service` kind with the carried
    forge rows, `service-accounts.tsv`, td-firstboot's projection and
    SSH render, and the td-login and td-authd amendments. A host test
@@ -945,9 +1004,10 @@ series), in this order:
    which needs `listen=`. Recipe tests render a fixture bundle table; the
    server boot oracle checks that an invalid table leaves the base boot
    healthy.
-6. **td-admin service verbs.** Install, update, rollback, remove,
-   status, config and logs, with staging, verification, `selection`,
-   the job rolling back by itself, and state-version handling. This
+6. **td-admin service verbs.** The shared NAR reader, then install,
+   update, rollback, remove, status, config and logs, with staging,
+   verification, `selection`, the job rolling back by itself, and
+   state-version handling. This
    increment adds the `TRUST.md` section, the AGENTS.md principle 6 and
    7 amendments with the routing line, and the `ADMIN.md` changes. An
    integration-tier KVM oracle installs a fixture bundle on a disposable

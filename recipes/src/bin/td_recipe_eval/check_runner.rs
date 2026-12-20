@@ -5537,6 +5537,10 @@ fn visit_step_templates(
             visit("substituteText.file", file, false)?;
         }
         Step::AssertEfiApplication { path } => visit("assertEfiApplication.path", path, false)?,
+        // The service name and the share file's path are literal labels.
+        Step::ValidateServiceBundle { root, .. } => {
+            visit("validateServiceBundle.root", root, false)?
+        }
         Step::AssertStatic { paths } => {
             for path in paths {
                 visit("assertStatic.paths", path, false)?;
@@ -7270,11 +7274,19 @@ mod tests {
                 },
             ),
             (
+                "validateServiceBundle.root",
+                Step::ValidateServiceBundle {
+                    root: bad(BAD),
+                    service: "forge".into(),
+                    state_schema: None,
+                },
+            ),
+            (
                 "assertEfiApplication.path",
                 Step::AssertEfiApplication { path: bad(BAD) },
             ),
         ];
-        assert_eq!(cases.len(), 34, "every expanded, non-data field is listed");
+        assert_eq!(cases.len(), 35, "every expanded, non-data field is listed");
         let mut expected: HashSet<(&'static str, bool)> =
             cases.iter().map(|(field, _)| (*field, false)).collect();
         assert_eq!(expected.len(), cases.len(), "field labels must be distinct");

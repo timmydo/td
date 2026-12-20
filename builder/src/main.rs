@@ -21,6 +21,8 @@ mod allocation_guard;
 mod build;
 mod build_daemon;
 mod build_root;
+mod bundle_export;
+mod bundle_tree;
 mod cargo_lock;
 mod check_host;
 mod check_loop;
@@ -11126,6 +11128,9 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        // td-builder bundle NAME [--out DIR] — a service bundle's NAR
+        // (SERVICES.md, "Building a bundle"; bundle_export.rs).
+        Some("bundle") => bundle_export::run(args.get(2..).unwrap_or(&[])),
         // td-builder install-fonts — the pinned outline face, verified and
         // installed under the XDG data home for td programs run on this
         // host; ./install-fonts execs this (install_fonts.rs).

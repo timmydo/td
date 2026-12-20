@@ -640,6 +640,19 @@ impl<'s, 'a> Manifest<'s, 'a> {
         self.service.first_program
     }
 
+    /// Every bundle program a command names, `bin/NAME`, repeats included.
+    pub fn programs(&self) -> impl Iterator<Item = &'a str> + 's {
+        [self.service.backup, self.service.restore]
+            .into_iter()
+            .flatten()
+            .chain(
+                self.units
+                    .iter()
+                    .flat_map(|unit| core::iter::once(unit.exec).chain(unit.ready)),
+            )
+            .map(|command| command.program())
+    }
+
     /// Refuse what the installing machine already holds.
     pub fn admit(&self, machine: &Machine<'_>) -> Result<(), Error<'a>> {
         if self.service.interface > machine.interface {
@@ -1413,6 +1426,404 @@ impl fmt::Write for Text {
         self.len = end;
         Ok(())
     }
+}
+
+// The bundle tree (SERVICES.md, "Bundle layout and identity"), relative to
+// its root.
+pub const MANIFEST: &str = "manifest";
+pub const PROVENANCE: &str = "provenance";
+pub const PROGRAMS: &str = "bin";
+pub const SHARE: &str = "share";
+/// Debug companions, as in recipe outputs: `lib/debug/bin/NAME.debug`.
+pub const COMPANIONS: &str = "lib/debug/bin";
+pub const COMPANION_SUFFIX: &str = ".debug";
+/// The profiler's coverage marker beside the companions.
+pub const ASSEMBLY_MARKER: &str = ".td-assembly-exception";
+/// A bundle's recipe is its service name and this.
+pub const RECIPE_SUFFIX: &str = "-bundle";
+/// The directory of a bundle recipe's output that holds the tree: a top-level
+/// `manifest` in a store output is reserved to application packages.
+pub const RECIPE_TREE: &str = "bundle";
+
+/// Whether `name` is a service name: lowercase letters, digits and `-`,
+/// 1 to `MAX_NAME` bytes, starting with a letter.
+pub fn is_service_name(name: &str) -> bool {
+    plain_name(name)
+}
+
+/// Whether `name` may be a program's file name below `bin/`.
+pub fn is_program_name(name: &str) -> bool {
+    program_name(name)
+}
+
+/// Why an ELF is not a static PIE (SERVICES.md, "Runtime libraries").
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ElfRefusal {
+    /// Not a 64-bit little-endian ELF, or headers outside the file.
+    Malformed,
+    /// A program interpreter: a dynamically linked program.
+    Interpreter,
+    Needed,
+    RunPath,
+    /// `ET_EXEC`: static, but loaded at a fixed address.
+    FixedAddress,
+    /// Neither an executable nor a shared object.
+    Kind(u16),
+    /// `ET_DYN` without `DF_1_PIE`.
+    SharedObject,
+}
+
+impl fmt::Display for ElfRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Malformed => f.write_str("is not a well-formed x86-64 ELF"),
+            Self::Interpreter => f.write_str(
+                "names a program interpreter (PT_INTERP), so it is dynamically linked, \
+                 not a static PIE",
+            ),
+            Self::Needed => f.write_str("needs shared libraries (DT_NEEDED), not a static PIE"),
+            Self::RunPath => {
+                f.write_str("carries a run path (DT_RPATH or DT_RUNPATH), not a static PIE")
+            }
+            Self::FixedAddress => {
+                f.write_str("is static but not position-independent (ET_EXEC), not a static PIE")
+            }
+            Self::Kind(kind) => write!(f, "is ELF type {kind}, not an executable"),
+            Self::SharedObject => {
+                f.write_str("is a shared object (ET_DYN without DF_1_PIE), not a static PIE")
+            }
+        }
+    }
+}
+
+pub fn is_elf(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x7fELF")
+}
+
+fn le<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    bytes.get(at..at.checked_add(N)?)?.try_into().ok()
+}
+
+fn le_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    le(bytes, at).map(u16::from_le_bytes)
+}
+
+fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    le(bytes, at).map(u32::from_le_bytes)
+}
+
+fn le_u64(bytes: &[u8], at: usize) -> Option<u64> {
+    le(bytes, at).map(u64::from_le_bytes)
+}
+
+fn file_range(bytes: &[u8], offset: u64, size: u64) -> Option<&[u8]> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(usize::try_from(size).ok()?)?;
+    bytes.get(start..end)
+}
+
+/// Accept `elf` only as a static position-independent executable, as the
+/// loader sees it: no `PT_INTERP`, no `DT_NEEDED`, `DT_RPATH` or
+/// `DT_RUNPATH`, `ET_DYN`, and `DF_1_PIE`, which tells a PIE from a
+/// shared object.
+pub fn static_pie(elf: &[u8]) -> Result<(), ElfRefusal> {
+    const ET_EXEC: u16 = 2;
+    const ET_DYN: u16 = 3;
+    const PT_DYNAMIC: u32 = 2;
+    const PT_INTERP: u32 = 3;
+    const PHDR: usize = 56;
+    const DT_NULL: u64 = 0;
+    const DT_NEEDED: u64 = 1;
+    const DT_RPATH: u64 = 15;
+    const DT_RUNPATH: u64 = 29;
+    const DT_FLAGS_1: u64 = 0x6fff_fffb;
+    const DF_1_PIE: u64 = 0x0800_0000;
+    const EHDR: usize = 64;
+    const EM_X86_64: u16 = 62;
+    const EV_CURRENT: u8 = 1;
+    if !is_elf(elf)
+        || elf.len() < EHDR
+        || elf.get(4) != Some(&2)
+        || elf.get(5) != Some(&1)
+        || elf.get(6) != Some(&EV_CURRENT)
+        || le_u16(elf, 0x12) != Some(EM_X86_64)
+        || le_u32(elf, 0x14) != Some(u32::from(EV_CURRENT))
+    {
+        return Err(ElfRefusal::Malformed);
+    }
+    let kind = le_u16(elf, 0x10).ok_or(ElfRefusal::Malformed)?;
+    let table = le_u64(elf, 0x20).ok_or(ElfRefusal::Malformed)?;
+    let entry_size = usize::from(le_u16(elf, 0x36).ok_or(ElfRefusal::Malformed)?);
+    let entries = usize::from(le_u16(elf, 0x38).ok_or(ElfRefusal::Malformed)?);
+    if entries != 0 && entry_size < PHDR {
+        return Err(ElfRefusal::Malformed);
+    }
+    let table = usize::try_from(table).map_err(|_| ElfRefusal::Malformed)?;
+    let mut dynamic = None;
+    for index in 0..entries {
+        let at = index
+            .checked_mul(entry_size)
+            .and_then(|offset| offset.checked_add(table))
+            .ok_or(ElfRefusal::Malformed)?;
+        let header = elf
+            .get(at..at.checked_add(PHDR).ok_or(ElfRefusal::Malformed)?)
+            .ok_or(ElfRefusal::Malformed)?;
+        let segment = le_u32(header, 0).ok_or(ElfRefusal::Malformed)?;
+        if segment == PT_INTERP {
+            return Err(ElfRefusal::Interpreter);
+        }
+        if segment == PT_DYNAMIC {
+            if dynamic.is_some() {
+                return Err(ElfRefusal::Malformed);
+            }
+            let offset = le_u64(header, 8).ok_or(ElfRefusal::Malformed)?;
+            let size = le_u64(header, 32).ok_or(ElfRefusal::Malformed)?;
+            dynamic = Some(file_range(elf, offset, size).ok_or(ElfRefusal::Malformed)?);
+        }
+    }
+    // A dynamic section is whole entries ending in DT_NULL.
+    let mut flags = 0;
+    let mut terminated = dynamic.is_none();
+    let (entries, rest) = dynamic.unwrap_or_default().as_chunks::<16>();
+    if !rest.is_empty() {
+        return Err(ElfRefusal::Malformed);
+    }
+    for entry in entries {
+        let tag = le_u64(entry, 0).ok_or(ElfRefusal::Malformed)?;
+        match tag {
+            DT_NULL => {
+                terminated = true;
+                break;
+            }
+            DT_NEEDED => return Err(ElfRefusal::Needed),
+            DT_RPATH | DT_RUNPATH => return Err(ElfRefusal::RunPath),
+            DT_FLAGS_1 => flags = le_u64(entry, 8).ok_or(ElfRefusal::Malformed)?,
+            _ => {}
+        }
+    }
+    if !terminated {
+        return Err(ElfRefusal::Malformed);
+    }
+    match kind {
+        ET_EXEC => Err(ElfRefusal::FixedAddress),
+        ET_DYN if flags & DF_1_PIE == 0 => Err(ElfRefusal::SharedObject),
+        ET_DYN => Ok(()),
+        other => Err(ElfRefusal::Kind(other)),
+    }
+}
+
+/// The version a td-db schema declares in its opening statement,
+/// `store NAME version N;`, after any blanks and `--` comments.
+pub fn schema_version(schema: &[u8]) -> Option<u64> {
+    let mut rest = schema;
+    let mut token = || -> Option<&[u8]> {
+        loop {
+            match rest {
+                [b' ' | b'\t' | b'\n', tail @ ..] => rest = tail,
+                [b'-', b'-', ..] => {
+                    let end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+                    rest = rest.get(end..)?;
+                }
+                _ => break,
+            }
+        }
+        let first = *rest.first()?;
+        let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+        let length = if first == b';' {
+            1
+        } else if word(&first) {
+            rest.iter().position(|b| !word(b)).unwrap_or(rest.len())
+        } else {
+            return None;
+        };
+        let (head, tail) = rest.split_at_checked(length)?;
+        rest = tail;
+        Some(head)
+    };
+    let name = |t: &[u8]| {
+        t.first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    };
+    if token()? != b"store" || !name(token()?) || token()? != b"version" {
+        return None;
+    }
+    let digits = core::str::from_utf8(token()?).ok()?;
+    let version = canonical(digits)?.parse::<u64>().ok().filter(|v| *v >= 1)?;
+    (token()? == b";").then_some(version)
+}
+
+/// The provenance format `Provenance` writes and reads.
+pub const PROVENANCE_FORMAT: u32 = 1;
+
+/// What `td-builder bundle` records inside the hashed tree (SERVICES.md,
+/// "Bundle layout and identity"): the source commit and whether the
+/// checkout was clean, the bundle recipe and its output's NAR hash, and
+/// the closure query's provenance claims for that output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Provenance<'a> {
+    pub service: &'a str,
+    pub recipe: &'a str,
+    pub version: &'a str,
+    /// The recipe output's NAR SHA-256, 64 lowercase hex digits.
+    pub output: &'a str,
+    /// A full git object name, lowercase hex.
+    pub commit: &'a str,
+    pub clean: bool,
+    /// `claim=` lines, each ending in a line feed; `ClaimLines` writes them.
+    pub claims: &'a str,
+}
+
+/// Why a provenance file was refused: what its line should have held.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProvenanceError {
+    pub line: u32,
+    pub expected: &'static str,
+}
+
+impl fmt::Display for ProvenanceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "provenance line {}: expected {}",
+            self.line, self.expected
+        )
+    }
+}
+
+impl fmt::Display for Provenance<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "format={PROVENANCE_FORMAT}\nservice={}\nrecipe={}\nversion={}\n\
+             output-nar-sha256={}\ncommit={}\ntree={}\n{}",
+            self.service,
+            self.recipe,
+            self.version,
+            self.output,
+            self.commit,
+            if self.clean { "clean" } else { "dirty" },
+            self.claims
+        )
+    }
+}
+
+/// The closure query's report as `claim=` lines: one per nonblank report
+/// line, its tab separators written as spaces.
+#[derive(Clone, Copy, Debug)]
+pub struct ClaimLines<'a>(pub &'a str);
+
+impl fmt::Display for ClaimLines<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for line in self.0.split('\n').filter(|line| !line.is_empty()) {
+            f.write_str("claim=")?;
+            for (index, field) in line.split('\t').enumerate() {
+                if index != 0 {
+                    f.write_str(" ")?;
+                }
+                f.write_str(field)?;
+            }
+            f.write_str("\n")?;
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Provenance<'a> {
+    /// Each claim, without its `claim=`.
+    pub fn claims(&self) -> impl Iterator<Item = &'a str> {
+        self.claims
+            .split('\n')
+            .filter_map(|line| line.strip_prefix("claim="))
+    }
+}
+
+fn lower_hex(text: &str, lengths: &[usize]) -> bool {
+    lengths.contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Parse and validate a provenance file.
+pub fn parse_provenance(text: &[u8]) -> Result<Provenance<'_>, ProvenanceError> {
+    let refuse = |line: usize, expected| ProvenanceError {
+        line: u32::try_from(line).unwrap_or(u32::MAX),
+        expected,
+    };
+    if text.len() > MAX_BYTES {
+        return Err(refuse(0, "at most 64 KiB"));
+    }
+    if text
+        .iter()
+        .any(|&b| b != b'\n' && !(b' '..=b'~').contains(&b))
+    {
+        return Err(refuse(0, "printable ASCII and line feeds"));
+    }
+    let text = core::str::from_utf8(text).map_err(|_| refuse(0, "ASCII"))?;
+    let body = text
+        .strip_suffix('\n')
+        .ok_or(refuse(0, "a final line feed"))?;
+    let mut lines = body.split('\n');
+    let mut field = |line: usize, key: &str, expected| {
+        lines
+            .next()
+            .and_then(|text| text.strip_prefix(key))
+            .and_then(|text| text.strip_prefix('='))
+            .ok_or(refuse(line, expected))
+    };
+    if field(1, "format", "format=1")? != "1" {
+        return Err(refuse(1, "format=1"));
+    }
+    let service = field(2, "service", "service=NAME")?;
+    let recipe = field(3, "recipe", "recipe=SERVICE-bundle")?;
+    let version = field(4, "version", "version=VERSION")?;
+    let output = field(5, "output-nar-sha256", "output-nar-sha256=HEX")?;
+    let commit = field(6, "commit", "commit=HEX")?;
+    let tree = field(7, "tree", "tree=clean or tree=dirty")?;
+    if !is_service_name(service) {
+        return Err(refuse(2, "a service name"));
+    }
+    let named = recipe
+        .strip_prefix(service)
+        .and_then(|rest| rest.strip_prefix(RECIPE_SUFFIX))
+        .is_some_and(str::is_empty);
+    if !named {
+        return Err(refuse(3, "the service name and -bundle"));
+    }
+    if version.is_empty() || version.contains(' ') {
+        return Err(refuse(4, "a version without spaces"));
+    }
+    if !lower_hex(output, &[64]) {
+        return Err(refuse(5, "64 lowercase hex digits"));
+    }
+    if !lower_hex(commit, &[40, 64]) {
+        return Err(refuse(6, "a full commit name in lowercase hex"));
+    }
+    let clean = match tree {
+        "clean" => true,
+        "dirty" => false,
+        _ => return Err(refuse(7, "tree=clean or tree=dirty")),
+    };
+    let claims_at = body
+        .split('\n')
+        .take(7)
+        .map(|line| line.len() + 1)
+        .sum::<usize>();
+    let claims = text.get(claims_at..).unwrap_or("");
+    for (index, line) in claims.split_terminator('\n').enumerate() {
+        if line.strip_prefix("claim=").is_none_or(str::is_empty) {
+            return Err(refuse(index.saturating_add(8), "claim=CLAIM"));
+        }
+    }
+    Ok(Provenance {
+        service,
+        recipe,
+        version,
+        output,
+        commit,
+        clean,
+        claims,
+    })
 }
 
 #[cfg(test)]
@@ -2495,6 +2906,231 @@ restart=always
                     let _ = error.to_string();
                 }
             }
+        }
+    }
+
+    #[test]
+    fn programs_are_every_command_s_program() {
+        let mut storage = Storage::new();
+        let manifest = parse(FORGE.as_bytes(), &mut storage).unwrap();
+        let programs: Vec<&str> = manifest.programs().collect();
+        // backup, restore, eight exec and one ready.
+        assert_eq!(programs.len(), 11);
+        assert!(programs.iter().all(|program| *program == "bin/td-forge"));
+        let mut storage = Storage::new();
+        let manifest = parse(MTA.as_bytes(), &mut storage).unwrap();
+        assert!(manifest
+            .programs()
+            .any(|program| program == "bin/td-db-server"));
+    }
+
+    const ET_EXEC: u16 = 2;
+    const ET_DYN: u16 = 3;
+    const DF_1_PIE: u64 = 0x0800_0000;
+
+    /// A minimal ELF64: a header, a program header table, an optional
+    /// `PT_INTERP` and a `PT_DYNAMIC` holding `dynamic` and a `DT_NULL`.
+    fn elf(kind: u16, interp: bool, dynamic: &[(u64, u64)]) -> Vec<u8> {
+        let phnum = 1 + usize::from(interp);
+        let dynamic_at = 64 + 56 * phnum;
+        let mut entries = dynamic.to_vec();
+        entries.push((0, 0));
+        let mut bytes = vec![0u8; dynamic_at + 16 * entries.len()];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[6] = 1;
+        bytes[0x12..0x14].copy_from_slice(&62u16.to_le_bytes());
+        bytes[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        bytes[0x10..0x12].copy_from_slice(&kind.to_le_bytes());
+        bytes[0x20..0x28].copy_from_slice(&64u64.to_le_bytes());
+        bytes[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        bytes[0x38..0x3a].copy_from_slice(&(phnum as u16).to_le_bytes());
+        let mut header = |index: usize, kind: u32, offset: usize, size: usize| {
+            let at = 64 + 56 * index;
+            bytes[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+            bytes[at + 8..at + 16].copy_from_slice(&(offset as u64).to_le_bytes());
+            bytes[at + 32..at + 40].copy_from_slice(&(size as u64).to_le_bytes());
+        };
+        header(0, 2, dynamic_at, 16 * entries.len());
+        if interp {
+            header(1, 3, 0, 4);
+        }
+        for (index, (tag, value)) in entries.iter().enumerate() {
+            let at = dynamic_at + 16 * index;
+            bytes[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+            bytes[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn only_a_static_pie_is_a_bundle_executable() {
+        let pie = elf(ET_DYN, false, &[(0x1e, 8), (0x6fff_fffb, DF_1_PIE | 1)]);
+        assert_eq!(static_pie(&pie), Ok(()));
+        let refused = [
+            (b"#!/bin/sh\n".to_vec(), ElfRefusal::Malformed),
+            (pie[..0x30].to_vec(), ElfRefusal::Malformed),
+            (
+                elf(ET_DYN, true, &[(0x6fff_fffb, DF_1_PIE)]),
+                ElfRefusal::Interpreter,
+            ),
+            (
+                elf(ET_DYN, false, &[(1, 1), (0x6fff_fffb, DF_1_PIE)]),
+                ElfRefusal::Needed,
+            ),
+            (
+                elf(ET_DYN, false, &[(15, 1), (0x6fff_fffb, DF_1_PIE)]),
+                ElfRefusal::RunPath,
+            ),
+            (
+                elf(ET_DYN, false, &[(29, 1), (0x6fff_fffb, DF_1_PIE)]),
+                ElfRefusal::RunPath,
+            ),
+            (elf(ET_EXEC, false, &[]), ElfRefusal::FixedAddress),
+            (elf(1, false, &[]), ElfRefusal::Kind(1)),
+            (
+                elf(ET_DYN, false, &[(0x6fff_fffb, 1)]),
+                ElfRefusal::SharedObject,
+            ),
+            (elf(ET_DYN, false, &[]), ElfRefusal::SharedObject),
+        ];
+        for (bytes, refusal) in refused {
+            assert_eq!(static_pie(&bytes), Err(refusal));
+            assert!(!refusal.to_string().is_empty());
+        }
+        // A DT_NEEDED after DT_NULL is not an entry.
+        let mut ended = elf(ET_DYN, false, &[(0x6fff_fffb, DF_1_PIE), (0, 0), (1, 1)]);
+        assert_eq!(static_pie(&ended), Ok(()));
+        // A dynamic segment past the file's end.
+        let at = 64 + 32;
+        ended[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(static_pie(&ended), Err(ElfRefusal::Malformed));
+        // Not an x86-64 ELF of the current version.
+        for (at, value) in [(6, 2u8), (0x12, 183), (0x14, 0)] {
+            let mut other = pie.clone();
+            other[at] = value;
+            assert_eq!(static_pie(&other), Err(ElfRefusal::Malformed));
+        }
+        // A dynamic segment of partial entries, or without DT_NULL.
+        let size_at = 64 + 32;
+        let size = u64::from_le_bytes(pie[size_at..size_at + 8].try_into().unwrap());
+        for size in [size - 8, size - 16] {
+            let mut cut = pie.clone();
+            cut[size_at..size_at + 8].copy_from_slice(&size.to_le_bytes());
+            assert_eq!(static_pie(&cut), Err(ElfRefusal::Malformed));
+        }
+        // Every truncation parses or refuses without panicking.
+        for end in 0..pie.len() {
+            let _ = static_pie(&pie[..end]);
+        }
+    }
+
+    #[test]
+    fn the_schema_version_is_the_store_header_s() {
+        assert_eq!(
+            schema_version(include_bytes!("../../td-forge/forge.tdb")),
+            Some(5)
+        );
+        assert_eq!(schema_version(b"store s version 12;"), Some(12));
+        assert_eq!(
+            schema_version(b"-- a comment\n\n\tstore s_1 version 7 ;\ntable"),
+            Some(7)
+        );
+        for refused in [
+            &b""[..],
+            b"store s version 0;",
+            b"store s version 07;",
+            b"store s version 7",
+            b"store 1s version 7;",
+            b"store s versions 7;",
+            b"role r; store s version 7;",
+            b"store s version -7;",
+        ] {
+            assert_eq!(schema_version(refused), None, "{refused:?}");
+        }
+    }
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    const OUTPUT: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    #[test]
+    fn provenance_round_trips_with_its_claims() {
+        let report = "members\t3\nunmarked\t3\naudited-seeds\t9\n\
+                      upstream-rust\tdist\trust-toolchain\n";
+        let claims = ClaimLines(report).to_string();
+        assert_eq!(
+            claims,
+            "claim=members 3\nclaim=unmarked 3\nclaim=audited-seeds 9\n\
+             claim=upstream-rust dist rust-toolchain\n"
+        );
+        let written = Provenance {
+            service: "forge",
+            recipe: "forge-bundle",
+            version: "0.1.0",
+            output: OUTPUT,
+            commit: COMMIT,
+            clean: false,
+            claims: &claims,
+        };
+        let text = written.to_string();
+        assert!(text.starts_with("format=1\nservice=forge\nrecipe=forge-bundle\n"));
+        assert!(text.contains("\ntree=dirty\nclaim=members 3\n"));
+        let read = parse_provenance(text.as_bytes()).unwrap();
+        assert_eq!(read, written);
+        assert_eq!(
+            read.claims().collect::<Vec<_>>(),
+            [
+                "members 3",
+                "unmarked 3",
+                "audited-seeds 9",
+                "upstream-rust dist rust-toolchain"
+            ]
+        );
+        let bare = Provenance {
+            claims: "",
+            clean: true,
+            ..written
+        };
+        assert_eq!(parse_provenance(bare.to_string().as_bytes()), Ok(bare));
+    }
+
+    #[test]
+    fn provenance_is_refused_by_line() {
+        let good = Provenance {
+            service: "forge",
+            recipe: "forge-bundle",
+            version: "0.1.0",
+            output: OUTPUT,
+            commit: COMMIT,
+            clean: true,
+            claims: "claim=members 3\n",
+        }
+        .to_string();
+        let cases: &[(&str, &str, u32)] = &[
+            ("format=1", "format=2", 1),
+            ("service=forge", "service=Forge", 2),
+            ("recipe=forge-bundle", "recipe=forge", 3),
+            ("version=0.1.0", "version=0.1 0", 4),
+            ("version=0.1.0", "version=", 4),
+            (OUTPUT, &OUTPUT[1..], 5),
+            (COMMIT, "0123456789ABCDEF0123456789ABCDEF01234567", 6),
+            ("tree=clean", "tree=maybe", 7),
+            ("claim=members 3", "claim=", 8),
+            ("claim=members 3", "members 3", 8),
+            ("tree=clean\n", "", 7),
+        ];
+        for (from, to, line) in cases {
+            let text = good.replacen(from, to, 1);
+            let error = parse_provenance(text.as_bytes()).unwrap_err();
+            assert_eq!(error.line, *line, "{text}: {error}");
+        }
+        for (text, line) in [
+            (good.trim_end().to_string(), 0),
+            (good.replacen('3', "\t", 1), 0),
+            (good.clone() + "\n", 9),
+        ] {
+            assert_eq!(parse_provenance(text.as_bytes()).unwrap_err().line, line);
         }
     }
 }
