@@ -313,8 +313,11 @@ with every grant, landing and review made since then lost. Update with
 the probe reports the store on the packaged schema. One update brings
 a store from any schema version since the first deployed one: the
 probe activates each version in between in turn, building any new
-index online first, so a large store may take a few probes. Check
-`ssh operator main-policy` and `agents` afterward.
+index online first. td-svc gives it five minutes, so a large store
+may take a while before the forge answers. A store still not current
+after that leaves `forge-db` failed and the forge services down until
+the next boot, whose probe resumes at the version the store holds.
+Check `ssh operator main-policy` and `agents` afterward.
 
 ## Deploy and replace a cloud VM
 

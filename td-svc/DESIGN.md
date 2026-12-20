@@ -1887,8 +1887,10 @@ Neither the ordinary server nor the forge grants this access. The
 builder image starts no worker and cannot also select `--forge`.
 
 The optional `forge-server-x86-64` variant defines eight daemons after
-sysinit. `forge-db` runs as td-git and checks the admin socket with
-`td-db-server stats`. The queue preparer and two independent publication
+sysinit. `forge-db` runs as td-git; its probe, `td-forge appliance
+database-ready`, migrates the store to the packaged schema within a
+300-second `ready-timeout` (td-forge/DESIGN.md, "Local branch
+transactions"). The queue preparer and two independent publication
 loops require the database. Two receive-pack transports run as the
 service-only td-publish user. The review HTTPS gateway and its
 persistent SCGI handler each require the enrollment file

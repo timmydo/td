@@ -336,6 +336,12 @@ fails while builds run, or a server restarted after any prepare, begin
 or activation, resumes at the version the store holds and redoes only
 the step it lost. The probe reports ready only once the versions
 match, after deriving td-git's delegated keys ("Delegated SSH keys").
+td-db-server runs the builds itself, and td-svc runs the probe again
+until it succeeds or the unit's `ready-timeout` of 300 seconds ends,
+cutting each run at 5 seconds: an update that crosses several versions
+on a large store waits for every version's builds within that window.
+A probe that never succeeds leaves `forge-db` failed and the services
+that require it skipped until the next boot.
 The forge client speaks only the packaged schema, so nothing runs at
 an intermediate version: a change whose data needs a one-time
 conversion keeps its own marker in the store, as the key import does.

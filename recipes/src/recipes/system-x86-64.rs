@@ -1973,12 +1973,17 @@ fn firefox_input_give_up() -> String {
 }
 
 const FORGE_UNITS: &str = "
+# The probe steps the store through every schema version it is behind,
+# retrying while td-db-server builds each version's indexes online. A
+# probe out of time leaves forge-db failed, and the forge services
+# behind it skipped, until the next boot: td-svc never probes again.
 [forge-db]
 type=daemon
 exec=/bin/td-login exec-as td-git -- /bin/td-forge appliance database
 after=hostname,td-firstboot,rootcheck,netup
 requires=td-firstboot
 ready=/bin/td-login exec-as td-git -- /bin/td-forge appliance database-ready
+ready-timeout=300
 restart=always
 stop=leaf
 log=/var/log/svc/forge-db.log
@@ -20327,9 +20332,11 @@ mod server_tests {
         assert!(table.starts_with(&build_td_svc_conf(&SERVER)));
         assert_eq!(table.matches("exec-service-as td-publish").count(), 2);
         assert_eq!(table.matches("exec-as td-git -- /bin/td-forge").count(), 6);
-        // The forge database is ready only once migrated to its schema.
+        // The forge database is ready only once migrated to its schema,
+        // with time for several versions' index builds.
         assert!(table.contains(
-            "ready=/bin/td-login exec-as td-git -- /bin/td-forge appliance database-ready\n"
+            "ready=/bin/td-login exec-as td-git -- /bin/td-forge appliance database-ready\n\
+             ready-timeout=300\n"
         ));
         assert_eq!(
             table.matches("condition-path=/var/lib/td/forge-").count(),
