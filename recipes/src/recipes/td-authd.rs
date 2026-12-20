@@ -321,6 +321,10 @@ pub fn recipe() -> Recipe {
     }
     for (path, source) in [
         (
+            "{src}/td-fs/src/held_lock.rs",
+            include_str!("../../../td-fs/src/held_lock.rs"),
+        ),
+        (
             "{src}/td-fido/src/hid_descriptor.rs",
             include_str!("../../../td-fido/src/hid_descriptor.rs"),
         ),

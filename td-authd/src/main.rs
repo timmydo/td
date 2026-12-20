@@ -48,6 +48,11 @@ mod flathub_app;
 mod grant_requests;
 mod grant_views;
 mod handoff;
+// td-fs's lock guard, mounted by path as td-fs's direct-rustc consumers
+// mount a single helper: grant views' locks unlock before they close.
+#[allow(dead_code, reason = "td-authd hands no lock to a child")]
+#[path = "../../td-fs/src/held_lock.rs"]
+mod held_lock;
 // Request 1a's kernel name and consent's hostname descriptions.
 #[path = "../../td-firstboot/src/hostname.rs"]
 mod hostname;

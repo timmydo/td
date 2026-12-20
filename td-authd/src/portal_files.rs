@@ -247,7 +247,7 @@ pub(crate) fn prepare() -> Result<(), String> {
 /// Root's lock on the portal's Downloads view, which the boot's preparation
 /// and each Firefox launch both bring in line: a private file in root's
 /// private lock directory, waited for within a deadline.
-fn lock_view(var: &File) -> Result<File, String> {
+fn lock_view(var: &File) -> Result<crate::held_lock::HeldLock, String> {
     let lib = child(var, "lib", 0, true)?;
     let td = child(&lib, "td", 0, true)?;
     let tree = ensure_root_child(&td, crate::workload_grants::VIEW_ROOT_NAME)?;

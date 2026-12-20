@@ -1654,7 +1654,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     let files = include_str!("../src/portal_files.rs");
     assert_eq!(
         fingerprint(files),
-        0xd348483552d79807,
+        0x2c1bca1abf4e9067,
         "root portal grant controller changed"
     );
     assert_eq!(files.matches("Command::new(\"/bin/td-authd\")").count(), 1);
@@ -1738,6 +1738,16 @@ fn the_production_source_and_raw_boundary_are_closed() {
     ] {
         assert_eq!(views.matches(call).count(), count, "grant_views.rs: {call}");
     }
+    // td-fs's lock guard, mounted by path into this root service: safe
+    // code that wraps a File, unlocks it or hands it on, pinned whole so
+    // an edit to it is an edit to this review record.
+    let held_lock = include_str!("../../td-fs/src/held_lock.rs");
+    assert_eq!(
+        fingerprint(held_lock),
+        HELD_LOCK_FINGERPRINT,
+        "td-fs held_lock.rs changed"
+    );
+    assert!(!held_lock.contains("unsafe"));
     // A workspace's views come from its running instances' plans, under
     // its account's lock, and never from the grant table; every view is
     // admitted for its account's kind, td-agent's own trees for a
@@ -1985,7 +1995,8 @@ fn the_production_source_and_raw_boundary_are_closed() {
 
 const RAW_FINGERPRINT: u64 = 0x586a2f9a37d9bcee;
 const GRANT_REQUESTS_FINGERPRINT: u64 = 0x0a84daa75dd3b10d;
-const GRANT_VIEWS_FINGERPRINT: u64 = 0x41716653c7aed847;
+const GRANT_VIEWS_FINGERPRINT: u64 = 0x0c6cc0d41586ab6f;
+const HELD_LOCK_FINGERPRINT: u64 = 0x7dd04e869b68ccb7;
 const WORKSPACE_FINGERPRINT: u64 = 0xb8110cb77dfe1271;
 const APPLICATION_FINGERPRINT: u64 = 0xb63f6cf87981d326;
 
@@ -2002,7 +2013,7 @@ const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 const CACHE_FINGERPRINT: u64 = 0x9088d4cbbbc3ec2d;
 const SOFTWARE_FINGERPRINT: u64 = 0xd11a11dc2d125b1b;
 const LAUNCH_FINGERPRINT: u64 = 0x855a8bd3e979d4c7;
-const MAIN_FINGERPRINT: u64 = 0xb93f88cbd76383db;
+const MAIN_FINGERPRINT: u64 = 0xecec3fb75d2c6837;
 const STDERR_TAIL_FINGERPRINT: u64 = 0xbdb65e9deb0791c8;
 const SESSION_FINGERPRINT: u64 = 0x8f74dabd5278612c;
 

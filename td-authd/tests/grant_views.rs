@@ -864,7 +864,7 @@ fn the_launch_lock_is_root_private_and_bounded() {
     assert!(error.contains("deadline"), "{error}");
     assert!(waited >= Duration::from_millis(200));
     drop(held);
-    lock(&locks, "65536", identity, Duration::from_millis(10)).unwrap();
+    drop(lock(&locks, "65536", identity, Duration::from_millis(10)).unwrap());
     // Another owner's, a widened mode, or a link is no lock of root's.
     let foreign = (identity.0.wrapping_add(1), identity.1);
     assert!(lock(&locks, "65536", foreign, Duration::ZERO).is_err());
@@ -950,4 +950,33 @@ fn the_table_a_publish_renamed_over_is_still_the_published_table() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
     assert!(!published_table(&fs::metadata(&path).unwrap(), identity));
     temp.cleanup().unwrap();
+}
+
+/// A child holding a copy of a launch's lock descriptor, as one a
+/// workspace request thread forks meanwhile does until it execs, leaves
+/// the lock free once the launch ends.
+#[test]
+fn an_ended_launch_frees_its_lock_while_a_child_shares_it() {
+    use std::process::{Command, Stdio};
+    let tree = TempDir::new("grant-view-lock").unwrap();
+    let directory = File::open(tree.path()).unwrap();
+    let us = owner(tree.path());
+    let held = lock(&directory, "1000", us, Duration::ZERO).unwrap();
+    let mut child = Command::new("sleep")
+        .arg("60")
+        .stdin(held.try_clone().unwrap())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let busy = lock(&directory, "1000", us, Duration::ZERO).map(drop);
+    drop(held);
+    let again = lock(&directory, "1000", us, Duration::ZERO).map(drop);
+    // The child still holds its copy: the lock was free all the same.
+    let alive = child.try_wait().map(|status| status.is_none());
+    let _ = child.kill();
+    child.wait().unwrap();
+    assert!(busy.unwrap_err().contains("deadline"));
+    assert!(alive.unwrap());
+    again.unwrap();
 }

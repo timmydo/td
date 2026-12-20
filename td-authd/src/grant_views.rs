@@ -9,6 +9,7 @@
 //! workspace's, published at `/var/lib/td/grant-views/UID/N` and listed in
 //! the account's manifest for td-jail.
 
+use crate::held_lock::HeldLock;
 use crate::mount_identity::{self, MountIdentity, MountRow};
 use crate::mount_sys::{self, ViewAccess};
 use crate::portal_files::{self, pinned};
@@ -684,13 +685,16 @@ pub(crate) fn private_directory(
 
 /// An exclusive lock on `name` in `directory`, a single-link regular file
 /// of `owner` at mode 0600, waited for no longer than `deadline`. The lock
-/// lives where no account can open it, so none can hold a launch up.
+/// lives where no account can open it, so none can hold a launch up. It
+/// is held through td-fs's `HeldLock`, which unlocks before the close:
+/// workspace intake's threads spawn children, which share its open file
+/// description until they exec.
 pub(crate) fn lock(
     directory: &File,
     name: &str,
     owner: (u32, u32),
     deadline: Duration,
-) -> Result<File, String> {
+) -> Result<HeldLock, String> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -710,7 +714,7 @@ pub(crate) fn lock(
     let until = Instant::now() + deadline;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(HeldLock::new(file)),
             Err(TryLockError::WouldBlock) if Instant::now() < until => {
                 std::thread::sleep(LOCK_POLL);
             }

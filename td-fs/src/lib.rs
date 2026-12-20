@@ -6,8 +6,9 @@
 //! `#[path]` only the file of the helper it uses, so a helper it does not
 //! use, and that helper's file-system calls, never reach it. td-boot
 //! and td-install include `real_file.rs` alone, td-net includes
-//! `real_file.rs` and `replace.rs`, and td-update and td-vm-guest
-//! include `private_dir.rs` alone. The recipe library includes
+//! `real_file.rs` and `replace.rs`, td-update and td-vm-guest
+//! include `private_dir.rs` alone, and td-authd includes `held_lock.rs`
+//! (and `temp_dir.rs` for its tests). The recipe library includes
 //! `real_file.rs`. The evaluator's host harnesses include `sparse.rs`
 //! for disk copies and `temp_dir.rs` for disposable fixtures.
 

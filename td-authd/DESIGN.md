@@ -2147,7 +2147,11 @@ names it knows (its manifest and the views it lists) and lists nothing.
 The launch first takes the account's lock: a private root file in
 `grant-views/.locks`, a root:root 0700 directory no account can enter,
 so none can open the lock to hold a launch up; it waits for the lock at
-most ten seconds and then fails closed. td-svc runs one unit per
+most ten seconds and then fails closed. Its holder lets it go with
+td-fs's `HeldLock`, an unlock before the close: workspace intake's
+request threads spawn children, and a child forked meanwhile shares
+the lock's open file description until it execs, so a close alone would
+leave the lock held for that moment. td-svc runs one unit per
 application, which already serialises its launches; the lock covers a
 launch racing a manual one, and a sandbox's launches, which may run side
 by side. Under it the launch reconciles in an order
