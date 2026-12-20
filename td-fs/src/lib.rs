@@ -21,6 +21,7 @@ pub use publication::{replace, replace_with};
 pub use publication::{replace_cache, replace_stream, replace_stream_strict, SyncTimes};
 
 mod bounded;
+mod held_lock;
 mod on_path;
 mod private_dir;
 mod private_socket;
@@ -29,6 +30,7 @@ pub mod sparse;
 mod unix_connect;
 
 pub use bounded::read_bounded;
+pub use held_lock::HeldLock;
 pub use on_path::{executable_in, executable_on_path};
 pub use private_dir::{check_private_dir, private_dir};
 pub use private_socket::{
@@ -332,6 +334,100 @@ mod write_tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"placed");
         for squatter in &squatters {
             assert_eq!(std::fs::read(squatter).unwrap(), b"left");
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod held_lock_tests {
+    use super::*;
+    use std::fs::{File, OpenOptions, TryLockError};
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn open(path: &Path) -> File {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .unwrap()
+    }
+
+    /// Ends the child however the test ends.
+    struct Reaped(Child);
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A child holding a copy of the description, as one another thread
+    /// forked would until it execs, does not keep a dropped lock held.
+    #[test]
+    fn a_dropped_lock_is_free_while_a_child_shares_its_description() {
+        let dir = TempDir::new("td-fs-held-lock").unwrap();
+        for (name, shared) in [("exclusive", false), ("shared", true)] {
+            let path = dir.join(name);
+            let file = open(&path);
+            if shared {
+                file.try_lock_shared().unwrap();
+            } else {
+                file.try_lock().unwrap();
+            }
+            let mut child = Reaped(
+                Command::new("sleep")
+                    .arg("60")
+                    .stdin(Stdio::from(file.try_clone().unwrap()))
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            let held = HeldLock::new(file);
+            let other = open(&path);
+            assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+            drop(held);
+            other.try_lock().unwrap();
+            // The child still holds its copy: the lock was free all the same.
+            assert!(child.0.try_wait().unwrap().is_none());
+        }
+    }
+
+    /// A handed-off lock stays taken for the child that keeps it, and
+    /// comes free when the child's last copy closes.
+    #[test]
+    fn a_handed_off_lock_stays_with_the_child() {
+        let dir = TempDir::new("td-fs-held-lock").unwrap();
+        let path = dir.join("lease");
+        let file = open(&path);
+        file.try_lock().unwrap();
+        let held = HeldLock::new(file);
+        let mut child = Reaped(
+            Command::new("sleep")
+                .arg("60")
+                .stdin(held.try_clone().unwrap())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        held.hand_off();
+        let other = open(&path);
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        // A sibling test's fork may keep a copy of the description briefly.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Err(e) = other.try_lock() {
+            assert!(matches!(e, TryLockError::WouldBlock), "{e}");
+            assert!(Instant::now() < deadline, "the lease outlived its child");
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
