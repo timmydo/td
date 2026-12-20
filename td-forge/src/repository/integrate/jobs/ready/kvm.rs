@@ -1004,9 +1004,19 @@ mod tests {
         .enumerate()
         {
             let kit = td_fs::TempDir::new("forge-monitor")?;
-            let monitor = kit.join(MONITOR);
-            fs::write(&monitor, format!("#!/bin/sh\n{body}\n"))?;
-            fs::set_permissions(&monitor, fs::Permissions::from_mode(0o700))?;
+            // A child shell writes it: a descriptor open for writing here
+            // reaches any child a sibling test is spawning, and until that
+            // child execs, running the monitor fails with ETXTBSY.
+            let written = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "printf '%s' \"$2\" > \"$1\" && chmod 700 \"$1\"",
+                    "sh",
+                ])
+                .arg(kit.join(MONITOR))
+                .arg(format!("#!/bin/sh\n{body}\n"))
+                .status()?;
+            assert!(written.success());
             assert_eq!(limits(kit.path()).ok(), expected, "{index}: {body}");
         }
         Ok(())
@@ -1196,8 +1206,20 @@ mod tests {
         assert!(output.is_empty());
         tx.write_all(payload)?;
         drop(tx);
-        assert!(!drain_port(&mut rx, &mut [0; 4], &mut |bytes| output
-            .extend_from_slice(bytes)));
+        // A test thread's fork holds a copy of `tx` until its exec, so EOF
+        // may come a pass later, as `wait` keeps polling for it.
+        rx.set_nonblocking(false)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "no EOF: {output:?}");
+            rx.set_read_timeout(Some(left))?;
+            if !drain_port(&mut rx, &mut [0; 4], &mut |bytes| {
+                output.extend_from_slice(bytes)
+            }) {
+                break;
+            }
+        }
         assert_eq!(output, payload);
         Ok(())
     }

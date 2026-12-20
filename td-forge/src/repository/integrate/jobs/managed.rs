@@ -623,9 +623,18 @@ mod tests {
     fn an_enrollment_stores_one_guest_size() {
         // A monitor that refuses `--limits` stands for an older kit.
         let kit = td_fs::TempDir::new("forge-kit").unwrap();
-        let monitor = kit.join("td-vmm");
-        fs::write(&monitor, "#!/bin/sh\nexit 1\n").unwrap();
-        fs::set_permissions(&monitor, fs::Permissions::from_mode(0o700)).unwrap();
+        // A child shell writes it, as kvm.rs's stand-ins say why (ETXTBSY);
+        // here the refused run would read as a host without KVM.
+        let written = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\nexit 1\\n' > \"$1\" && chmod 700 \"$1\"",
+                "sh",
+            ])
+            .arg(kit.join("td-vmm"))
+            .status()
+            .unwrap();
+        assert!(written.success());
         fs::write(kit.join("bzImage"), b"kernel").unwrap();
         for dir in ["bin", "lib", "td", "td/store"] {
             fs::create_dir(kit.join(dir)).unwrap();
