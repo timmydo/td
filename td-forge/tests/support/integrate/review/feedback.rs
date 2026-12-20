@@ -34,7 +34,7 @@ fn save(f: &Fixture, p: &Plan, previous: &str, ok: bool) {
 #[ignore = "requires host Git"]
 fn send_review_comments_to_own_grant_only() {
     let (mut f, _, pin, p) = setup("sha256");
-    let key = format!("ticket={}", p.ticket);
+    let key = format!("pr={}", p.ticket);
     let resume = format!("resume td.git 1 {}", p.ticket);
     ssh::read(&f, &resume, false);
     let file = format!("{key}&step=0&file=1");
@@ -188,7 +188,7 @@ fn feedback_anchors_and_nonsharing_decisions() {
     ssh::git_ssh(&f, &["push", "host:td.git", "HEAD"], true);
     let tip = f.git(&["rev-parse", "HEAD"]);
     let p = prepare(&f, &format!("4:{tip}"), &base, &tip, "0");
-    let key = format!("ticket={}", p.ticket);
+    let key = format!("pr={}", p.ticket);
     let view = |file| get(&mut request(&f, &format!("{key}&step=3&file={file}")), 200);
     assert!(!view(1).contains("Save draft"));
     let body = format!("{}&side=new&line=1&note=Example", form(&view(2), "comment"));

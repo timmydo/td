@@ -325,7 +325,7 @@ The test starts a database and `td-forge review-scgi`, assigns a task
 and pushes one submission over the forced SSH command, and prepares and
 passes it. td-web's window reaches the handler through a fetcher that
 maps each request to SCGI as td-https's session profile does, without
-TLS. It pairs by local operator command, opens the queue, ticket and a
+TLS. It pairs by local operator command, opens the queue, PR and a
 commit's file, saves a line comment through the keyboard, opens the
 builders, approves and lands, and signs out. It reads the page's DOM
 and text and the forge's CLI, never pixels. td-web/DESIGN.md, "The

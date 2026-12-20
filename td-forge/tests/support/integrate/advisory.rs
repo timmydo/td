@@ -39,7 +39,7 @@ fn opt_in_exact_selection_and_private_report() {
     let tip = f.submit("later message");
     let pin = format!("4:{tip}");
     let p = prepare(&f, &pin, &base, &through, "0");
-    let key = format!("ticket={}", p.ticket);
+    let key = format!("pr={}", p.ticket);
     let brief = format!("brief={}", p.ticket);
     let before = p.status(&f);
     assert!(!get(&mut request(&f, &key), 200).contains("td-agent"));

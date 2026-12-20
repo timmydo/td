@@ -407,7 +407,7 @@ fn passing_checks_are_approved_not_overridden() {
         let tip = f.submit("one");
         let pin = format!("3:{tip}");
         let p = prepare(&f, &pin, &base, &tip, "0");
-        let key = format!("ticket={}", p.ticket);
+        let key = format!("pr={}", p.ticket);
         p.pass(&f, &pin, 0);
         if scope == "split" {
             // A full pass alone still awaits the result check: overridable.

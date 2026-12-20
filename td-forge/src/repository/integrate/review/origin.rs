@@ -96,10 +96,10 @@ pub(super) fn summary(
         let note = if passed {
             "Reused check for the same selection and suite"
         } else {
-            "Check started for another ticket"
+            "Check started for another PR"
         };
         page.markup(format_args!(
-            "<p>{note} &middot; <a href=\"?history={}\">Original ticket</a></p>",
+            "<p>{note} &middot; <a href=\"?history={}\">Original PR</a></p>",
             Id::Sha256(o.ticket)
         ))?;
     }

@@ -10,7 +10,7 @@ pub(super) struct FileChoice {
 }
 
 pub(super) fn parse(query: &str) -> Result<([u8; 32], Option<FileChoice>), Failure> {
-    let tail = query.strip_prefix("ticket=").ok_or(Failure::Usage)?;
+    let tail = query.strip_prefix("pr=").ok_or(Failure::Usage)?;
     let (token, choice) = match tail.split_once("&step=") {
         None => (tail, None),
         Some((id, s)) => {
@@ -549,11 +549,11 @@ impl Entry<'_> {
         page.text("</summary><p>")?;
         self.change.describe(page, self.status())?;
         page.markup(format_args!(
-            "</p><a href=\"?ticket={key}&amp;step={step}&amp;file={file}\">View file</a>"
+            "</p><a href=\"?pr={key}&amp;step={step}&amp;file={file}\">View file</a>"
         ))?;
         if let Some((n, _)) = self.from {
             page.markup(format_args!(
-                " · <a href=\"?ticket={key}&amp;step={step}&amp;file={n}\">View old path</a>"
+                " · <a href=\"?pr={key}&amp;step={step}&amp;file={n}\">View old path</a>"
             ))?;
         }
         page.text("</details>")
@@ -670,22 +670,20 @@ fn file_links(
     page.text(r#"<nav class="groups" aria-label="File navigation">"#)?;
     if file > 1 {
         page.markup(format_args!(
-            r#"<a href="?ticket={key}&amp;step={step}&amp;file={}">Previous file</a>"#,
+            r#"<a href="?pr={key}&amp;step={step}&amp;file={}">Previous file</a>"#,
             file - 1
         ))?;
     }
     page.markup(format_args!(
-        r#"<a href="?ticket={key}#change{step}-{file}">Back to review</a>"#
+        r#"<a href="?pr={key}#change{step}-{file}">Back to review</a>"#
     ))?;
     if next {
         page.markup(format_args!(
-            r#"<a href="?ticket={key}&amp;step={step}&amp;file={}">Next file</a>"#,
+            r#"<a href="?pr={key}&amp;step={step}&amp;file={}">Next file</a>"#,
             file + 1
         ))?;
     } else {
-        page.markup(format_args!(
-            r#"<a href="?ticket={key}#decision">Decision</a>"#
-        ))?;
+        page.markup(format_args!(r#"<a href="?pr={key}#decision">Decision</a>"#))?;
     }
     page.text("</nav>")
 }

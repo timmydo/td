@@ -443,7 +443,7 @@ fn qualify_forge_review_site() {
         queue.contains("Review queue") && queue.contains("Ready to approve"),
         "{queue}"
     );
-    let ticket = format!("?ticket={}", forge.ticket);
+    let ticket = format!("?pr={}", forge.ticket);
     follow(&mut app, &ticket);
     let review = page_text(&app);
     for shown in ["work/topic", "Add notes", "Reword the first note", "notes"] {

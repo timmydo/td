@@ -2453,10 +2453,13 @@ Pass empty PATH_INFO or `/`. GET with no query lists the queue,
 grouping approved, passing, failed, blocked, checking, preparing and
 previously decided submissions in that order. Jump links count each
 group. Show the applicable check stages and mark retries for eligible
-tickets, including prefixes. Displaced or decided tickets link to
+PRs, including prefixes. Displaced or decided PRs link to
 history only.
-Actions always require opening a current ticket. GET with
-`ticket=TICKET` reads the current preparation, policy and checks
+The web surface calls a prepared submission a PR: its URLs name the
+ticket `pr=TICKET` and its pages say "PR", while the CLI, database
+and wire keep "ticket". No `ticket=` query is accepted.
+Actions always require opening a current PR. GET with
+`pr=TICKET` reads the current preparation, policy and checks
 from one database snapshot. A displaced preparation returns 409.
 Show evidence digests and link retained ready reports by job from
 both current checks and historical approvals. GET with `report=JOB`
@@ -2464,7 +2467,7 @@ verifies the registered file before displaying the original inputs,
 stage, verdict, timing and digests. Show the end of the output.
 Escape at most 96 KiB of raw bytes.
 Label truncation, distinguish the worker's metadata from untrusted
-output and keep actions on the ticket page. Use `check-report` for
+output and keep actions on the PR page. Use `check-report` for
 all retained bytes. Manual and digest-only evidence stays external.
 Buffer the whole escaped page up to 2 MiB. Responses forbid caching,
 framing and scripts. Errors contain no database or path diagnostics.
@@ -2472,7 +2475,7 @@ framing and scripts. Errors contain no database or path diagnostics.
 GET with `log=JOB` shows the latest 32 KiB as untrusted escaped text.
 While the stream is open request a two-second browser refresh. Append
 `&offset=N` to pause at a byte offset, clamped to the retained range.
-Link from the ticket, builder list, report and decision history. History
+Link from the PR page, builder list, report and decision history. History
 can page back through scheduled attempts with `&through=N`, showing
 up to 32 attempt numbers per stage. Superseded attempts keep their
 own logs, even when they have no report.
@@ -2482,14 +2485,14 @@ progress. Append a mirror name for the next page as for `mirrors`.
 Show each destination independently, including its last confirmed
 generation and result, pending landing and any restore or retry state.
 A page uses one local snapshot. Never contact a peer or include the
-transport binding or restore token. Link pending tickets to history.
+transport binding or restore token. Link pending PRs to history.
 
 GET with `builders` shows each enrolled machine, its version, last
 editor, priority and slot limit. List idle and busy sessions. Available
 slots are the lesser of idle sessions and remaining capacity. A zero
 limit shows draining until the last busy session ends. Refresh to read
 again. A pool job's original builder name, configuration version and
-turn also appear with its inputs on the ticket and in approval history.
+turn also appear with its inputs on the PR page and in approval history.
 For each machine, summarize the latest 256 assignments across the pool
 and all policy versions from the same snapshot. Separate full checks
 from result checks. Count passed, failed, open, superseded and, when
@@ -2509,7 +2512,7 @@ eligibility, slot selection or approval.
 
 Below live status, show the latest 32 pool assignments by descending
 turn with their original configuration, stage, attempt, job ID, current
-verdict, queue and run times, ticket history and any retained report.
+verdict, queue and run times, PR history and any retained report.
 An open attempt can survive a disconnected worker. Use the live slot
 counts for capacity.
 This view reports local state without polling machines or contacting
@@ -2555,7 +2558,7 @@ awaiting the result check offers "Land without checks" with a required
 reason. Its POST carries the displayed binding and the reason under
 the same session, origin and freshness rules, and commits the
 generation guard, the override, the approval, the landing and both
-audit entries in one transaction. An overridden ticket offers "Approve
+audit entries in one transaction. An overridden PR offers "Approve
 and land on main" without check results. The review and its history
 show "Checks overridden: REASON (by ACTOR, TIME)".
 
@@ -2573,7 +2576,7 @@ approval evidence, landing generation if any and browser decisions.
 Link this read-only view from the review, receipt and stale responses.
 Keep it usable after a check retry, new push or completed landing.
 
-On a ticket and in history, link to the previous preparation and
+On a PR page and in history, link to the previous preparation and
 the last preparation of the previous prepared revision on this branch.
 History also links forward to the next preparation, the first one on
 the next prepared revision and the latest preparation. Avoid duplicate
@@ -2584,9 +2587,9 @@ open read-only history. A branch can span multiple grants and tasks.
 For each attempt in the live review or the approval record, look up
 the scheduled job by revision, check key and exact attempt number in
 the same snapshot. Show its ID, original main, result and tree. Link
-to the original ticket when it differs and label a reused pass. A
-manual attempt has no recorded job. A claim records its inputs even
-if the operator later records the result manually.
+to the original PR's history when it differs and label a reused
+pass. A manual attempt has no recorded job. A claim records its inputs
+even if the operator later records the result manually.
 
 Local CLI actions do not create web history. After a lost response
 inspect status and history before retrying.
@@ -2596,7 +2599,7 @@ the final commit to match the ticket. Show the result tree, source
 base, proposed commit records and both the combined and per-commit
 changes. Generate only the selected diff for a file request.
 Preserve empty commits. Link by appending
-`&step=N&file=M` to the ticket query. Step zero compares main with
+`&step=N&file=M` to the PR query. Step zero compares main with
 the final tree. Other steps and files are numbered from one in
 replay and raw diff order. Resolve IDs solely from the selected
 diff. Read blobs from the two verified closures. Never follow a
@@ -2617,7 +2620,7 @@ row. Section jumps, file sections and file links never submit a
 decision.
 
 Keep the branch, selection, commit messages, changed paths with their
-stats and check outcomes visible. Put full refs, object and ticket IDs,
+stats and check outcomes visible. Put full refs, object and PR IDs,
 commit headers, policy and evidence in expandable details. Explain
 which checks are reusable and which apply to the exact result. Keep
 submodule IDs visible on the file page since they constitute the
@@ -2785,7 +2788,7 @@ MODEL is a concrete `vendor/model` identifier, each component following
 the same syntax, at most 128 bytes altogether. CENTS is a u32 number of
 US cents per invocation.
 
-On a current, unapproved ticket show the configured worker, model and
+On a current, unapproved PR page show the configured worker, model and
 budget. Private GET `brief=TICKET` previews the input and its SHA-256.
 Only a private review POST of `brief=TICKET.VERSION.SHA256` can enqueue
 one request. The server rebuilds the preview to check the binding.
@@ -2845,7 +2848,7 @@ Only complete rows can reference an external object, enforced by a
 nullable foreign key and state constraint. The same private GET shows status and, when complete,
 checks the digest before rendering the untrusted text with control
 characters escaped. Retain the original attribution and budget across
-policy edits. A displaced ticket cannot display an advisory. Approval
+policy edits. A displaced PR cannot display an advisory. Approval
 and landing are independent of this state, including when a report is
 missing or corrupt. A briefing can inform a decision, but cannot serve
 as check evidence or as a review record for a commit.

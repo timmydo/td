@@ -22,7 +22,7 @@ pub(super) fn show(page: &mut Page<'_, impl Reservations>, data: &[u8]) -> Resul
     page.text("<h2>")?;
     page.review_text(topic.as_bytes(), false)?;
     page.markup(format_args!(
-        r#"</h2><nav class="tools"><a href="?history={}">Original ticket history</a>"#,
+        r#"</h2><nav class="tools"><a href="?history={}">Original PR history</a>"#,
         job.ticket
     ))?;
     log::link(page, job.id)?;
@@ -43,7 +43,7 @@ pub(super) fn show(page: &mut Page<'_, impl Reservations>, data: &[u8]) -> Resul
         ("Tree", job.tree),
         ("Scope", job.scope),
         ("Check key", job.key),
-        ("Ticket", job.ticket),
+        ("PR", job.ticket),
     ] {
         page.markup(format_args!("<dt>{title}</dt><dd><code>"))?;
         page.review_text(value.as_bytes(), false)?;

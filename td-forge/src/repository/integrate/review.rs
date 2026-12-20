@@ -409,10 +409,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                     && item.disposition == "pending"
             });
             if let Some(p) = link {
-                page.markup(format_args!(
-                    "<a href=\"?ticket={}\">",
-                    Id::Sha256(p.ticket)
-                ))?;
+                page.markup(format_args!("<a href=\"?pr={}\">", Id::Sha256(p.ticket)))?;
             }
             branch(page, &item.name)?;
             if link.is_some() {
@@ -563,7 +560,7 @@ fn handoff(
             "<pre><code>ssh agent resume td.git {n} {}</code></pre><p>Read the assignment and this delivery together. Verify the submitted tip before editing.</p>",
             Id::Sha256(*token)
         ))?,
-        None => page.text("<pre><code>ssh agent task td.git</code></pre><p>No comments have been sent for this ticket.</p>")?,
+        None => page.text("<pre><code>ssh agent task td.git</code></pre><p>No comments have been sent for this PR.</p>")?,
     }
     page.text("<small>Press Ctrl-] then d to detach. The forge cannot see session status.</small></section>")?;
     Ok(())
@@ -734,7 +731,7 @@ fn detail(
     page.markup(format_args!(
         "</code></dd><dt>Submitted tip</dt><dd><code>{}</code></dd><dt>Through</dt><dd><code>{}</code></dd>
         <dt>Main</dt><dd><code>{}</code></dd><dt>Result</dt><dd><code>{}</code></dd>
-        <dt>Ticket</dt><dd><code>{}</code></dd></dl>",
+        <dt>PR</dt><dd><code>{}</code></dd></dl>",
         ticket.tip, ticket.through, ticket.against, ticket.result, Id::Sha256(*token)
     ))?;
     policy_info(page, &policy)?;

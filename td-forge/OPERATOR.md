@@ -227,7 +227,7 @@ the listener handoff, issuance and renewal.
 For private review, initialize the repository first. Visit the
 review URL from your device and [pair it over SSH](#pair-a-browser-over-ssh).
 On the image both the handler and the gateway are already supervised.
-After pairing, confirm the ticket and candidate before each action.
+After pairing, confirm the PR and candidate before each action.
 Public history reaches readers through the
 [Git destinations](#publish-main-to-git-remotes). For more details see
 [td-https](../td-https/DESIGN.md).
@@ -671,11 +671,11 @@ logs before replacing any interrupted job. An idle disconnect frees
 its slot. A lost verdict can leave a job running in the log.
 
 Open **Builders** on the private review page to see current activity.
-Choose **Live log** there or on a ticket to follow a ready check.
+Choose **Live log** there or on a PR page to follow a ready check.
 For a VM this includes its boot and shutdown console. Use **Pause**
 to read earlier output and **Follow live** to return to the tail.
 Browsers that support automatic refresh update every two seconds.
-In td-web use **Refresh**. Find previous attempts in ticket history.
+In td-web use **Refresh**. Find previous attempts in PR history.
 
 Logs are private, untrusted diagnostics. A closed log can mean a timeout
 or a lost connection. Check the job state and report before retrying.
@@ -933,7 +933,7 @@ changing inputs. For strict cutoffs first set server capacity to zero.
 Each remaining `slot N JOB` line blocks reuse after an interruption.
 In Settings, choose **Review jobs** and select a slot with **Next job**
 or Up and Down. On the private review site, open **Builders → Recent
-assignments**. Match the full job ID and builder. Follow the ticket
+assignments**. Match the full job ID and builder. Follow the PR
 history and check the retained report. The list is bounded. Inspect
 older attempts with `job-log` on the forge. For an **unknown** ID the
 header was interrupted. Review all assignments to this machine around
@@ -1317,7 +1317,7 @@ provider spending limit for total costs. The worker retains diagnostics,
 the actual provider identity and trace locally. The forge records the
 requested model and cap.
 
-1. Open a prepared ticket on the private review site. Check the worker,
+1. Open a prepared PR on the private review site. Check the worker,
    model and price under **Optional td-agent review**.
 2. Choose **Preview before sending**. Inspect the private messages and
    numbered changes. The provider receives this material only after
@@ -1327,7 +1327,7 @@ requested model and cap.
    Check its suggestions against the diff. You can approve and land
    independently at any time the normal checks permit.
 
-After a lost reply, reload the ticket. A claim can entail charges even
+After a lost reply, reload the PR page. A claim can entail charges even
 if the connection fails. Check the worker trace before deciding to
 prepare a fresh ticket. Every new preparation needs new consent.
 To disable requests, repeat `set-advisor` with the current version
@@ -1383,7 +1383,7 @@ needs a new override, and nothing lands until you approve and land.
 
 In the browser, open the review and expand **Land without checks**.
 Enter the reason and confirm: this overrides, approves and lands the
-displayed commits together. A ticket overridden over SSH shows
+displayed commits together. A PR overridden over SSH shows
 **Approve and land on main** instead.
 
 ### Catch main up to an existing history
@@ -1607,7 +1607,7 @@ ambiguous framing or duplicate headers. Pass the exact form type
 and byte count in `CONTENT_TYPE` and `CONTENT_LENGTH` and the POST
 body on stdin. Limit it to 1024 bytes. Forward CGI status, headers
 and body. Set time, concurrency and memory limits. Allow each request
-memory for two 64 MiB blobs: counting lines on a ticket page and
+memory for two 64 MiB blobs: counting lines on a PR page and
 comparing on a file page each hold a pair at once. Test the gateway's
 login, expiry and isolation with a disposable repository first.
 
@@ -1636,12 +1636,12 @@ login, expiry and isolation with a disposable repository first.
    **Checks**, compare retained reports to the evidence digests in
    **Check details**. Follow **View ready report and log**
    to see the tested inputs, elapsed time and output. For a reused
-   pass, compare the original ticket with the new result and inspect
+   pass, compare the original PR with the new result and inspect
    the new record check. Use the CLI or worker checkout for
    binary content and changes over the display limits.
 3. Choose **Approve and land on main** to accept the displayed commits
    and advance main together. For a prefix, later commits stay queued.
-   If the ticket already has an approval, choose **Land on main**.
+   If the PR already has an approval, choose **Land on main**.
    Publication to mirrors is separate.
 4. To stop a review, open **Other decisions**. Deferring, requesting
    changes and rejecting apply to the entire submission and withdraw
@@ -1671,7 +1671,7 @@ CLI approval or landing can therefore have no browser entry.
 ### Return line comments to a workspace
 
 For a [tracked task](#track-an-interactive-task), open a changed text
-file on the ticket. Under **Comment on a line**, choose the before
+file on the PR. Under **Comment on a line**, choose the before
 or after column, enter that line number and save a short comment.
 Add more drafts from the same or another file. Only reviewers can
 see the drafts. The file and line belong to the replay you inspected.
@@ -1705,7 +1705,7 @@ For a portable deployment use `"$forge" comment "$repo" ...`,
 `feedback` or the browser's decision history before retrying.
 
 After sending comments, choose **Open task handoff** or open the
-ticket's **Decision history**. Confirm the assigned builder, workspace
+PR's **Decision history**. Confirm the assigned builder, workspace
 and session before attaching. At a shell prompt inside that workspace,
 run the second command shown under **Resume task**. For delivery 1,
 with `ticket` set to the ticket you reviewed, it looks like this.

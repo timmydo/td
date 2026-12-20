@@ -47,6 +47,8 @@ fn response(output: std::process::Output, status: u16) -> String {
         assert!(headers.contains(field), "{headers}");
     }
     assert!(headers.contains(&format!("Content-Length: {}", body.len())));
+    // The web surface names a PR; no served link may name a ticket.
+    assert!(!body.contains("ticket="), "{body}");
     if status == 405 {
         assert!(headers.contains("Allow: GET, POST\r\n"));
     }
@@ -93,16 +95,16 @@ fn private_gateway_and_errors() {
     }
     get(request(&f, "").env("REQUEST_METHOD", "PUT"), 405);
     get(request(&f, "").env("PATH_INFO", "/git-upload-pack"), 404);
-    for bad in [
-        "approve=1",
-        "ticket=",
-        "ticket=00",
-        "ticket=1&ticket=1",
-        "file=test",
-    ] {
+    for bad in ["approve=1", "pr=", "pr=00", "pr=1&pr=1", "file=test"] {
         get(&mut request(&f, bad), 400);
     }
-    get(&mut request(&f, &format!("ticket={EVIDENCE}")), 404);
+    get(&mut request(&f, &format!("pr={EVIDENCE}")), 404);
+    // No alias survives the rename.
+    get(&mut request(&f, &format!("ticket={EVIDENCE}")), 400);
+    get(
+        &mut request(&f, &format!("ticket={EVIDENCE}&step=0&file=1")),
+        400,
+    );
     let body = get(request(&f, "").env_remove("TD_FORGE_RUN"), 500);
     assert!(!body.contains("TD_FORGE_RUN"));
     let empty = get(request(&f, "").env("PATH_INFO", "/"), 200);
@@ -115,7 +117,7 @@ fn scheduled_log_links_survive_retries_and_ticket_displacement() {
     let (f, base) = start("sha256", "candidate");
     let tip = f.submit("one");
     let plan = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
-    let ticket = format!("ticket={}", plan.ticket);
+    let ticket = format!("pr={}", plan.ticket);
     let history = format!("history={}", plan.ticket);
     assert!(!view(&f, &ticket).contains("?log="));
     let id = |line: String| line.split_ascii_whitespace().next().unwrap().to_owned();
@@ -159,7 +161,7 @@ fn displaced_approval_is_unlinked() {
     let tip = f.submit("two");
     let pin = format!("4:{tip}");
     let p = prepare(&f, &pin, &base, &first, "0");
-    let key = format!("ticket={}", p.ticket);
+    let key = format!("pr={}", p.ticket);
     assert!(get(&mut request(&f, ""), 200).contains("Waiting for checks"));
     p.pass(&f, &pin, 0);
     p.approve(&f, "1");
@@ -217,7 +219,7 @@ fn identifiers_stay_out_of_the_review_path() {
     p.pass(&f, &pin, 0);
     p.records().pass(&f, &pin, 0);
     let queue = get(&mut request(&f, ""), 200);
-    let detail = get(&mut request(&f, &format!("ticket={}", p.ticket)), 200);
+    let detail = get(&mut request(&f, &format!("pr={}", p.ticket)), 200);
     for html in [&queue, &detail] {
         let shown = visible(html);
         for id in [&base, &tip, &p.ticket, &p.context, SUITE, EVIDENCE] {
@@ -236,7 +238,7 @@ fn identifiers_stay_out_of_the_review_path() {
     assert!(!view.contains("100644") && !view.contains(&tree));
     assert!(detail.contains("<pre class=\"commit\"><span>Make navigation faster"));
     let change = get(
-        &mut request(&f, &format!("ticket={}&step=1&file=1", p.ticket)),
+        &mut request(&f, &format!("pr={}&step=1&file=1", p.ticket)),
         200,
     );
     let blob = f.git(&["rev-parse", "HEAD:guide"]);
@@ -244,7 +246,7 @@ fn identifiers_stay_out_of_the_review_path() {
     let file = visible(&change);
     assert!(file.contains("+draft") && file.contains("File details"));
     assert!(change.contains(&format!(
-        r#"<a href="?ticket={}#decision">Decision</a>"#,
+        r#"<a href="?pr={}#decision">Decision</a>"#,
         p.ticket
     )));
     assert!(!file.contains(&blob) && !file.contains(&tip) && !file.contains("100644"));
@@ -253,7 +255,7 @@ fn identifiers_stay_out_of_the_review_path() {
 
 #[test]
 #[ignore = "requires host Git"]
-fn review_queue_and_ticket() {
+fn review_queue_and_pr() {
     for format in ["sha1", "sha256"] {
         let (f, base) = start(format, "split");
         let tip = f.submit("first");
@@ -262,7 +264,7 @@ fn review_queue_and_ticket() {
         assert!(queue.contains(TOPIC) && queue.contains("Unprepared"));
         assert!(queue.contains(r##"href="#prepare"><b>1</b>"##));
         let p = prepare(&f, &pin, &base, &tip, "0");
-        let key = format!("ticket={}", p.ticket);
+        let key = format!("pr={}", p.ticket);
         let queue = get(&mut request(&f, ""), 200);
         assert!(queue.contains(&format!("href=\"?{key}\"")));
         let detail = get(&mut request(&f, &key), 200);
@@ -281,6 +283,10 @@ fn review_queue_and_ticket() {
         p.pass(&f, &pin, 0);
         let detail = get(&mut request(&f, &key), 200);
         assert!(detail.contains(EVIDENCE) && detail.contains("Awaiting result check"));
+        let id = format!("<dt>PR</dt><dd><code>{}</code>", p.ticket);
+        assert!(detail.contains(&id), "{detail}");
+        let history = get(&mut request(&f, &format!("history={}", p.ticket)), 200);
+        assert!(history.contains(&id) && history.contains(&format!("?{key}\">Current review")));
         let queue = get(&mut request(&f, ""), 200);
         assert!(queue.contains("Submission passed") && queue.contains("Result pending"));
         assert!(!detail.contains("?report="));
@@ -323,7 +329,7 @@ fn prepared_topics_have_adjacent_history_across_pushes() {
     }
     assert!(!middle.contains("Previous revision"));
     assert!(!middle.contains("<form"));
-    let current = get(&mut request(&f, &format!("ticket={}", last.ticket)), 200);
+    let current = get(&mut request(&f, &format!("pr={}", last.ticket)), 200);
     assert!(current.contains(&format!(
         "?history={}\">Previous revision",
         rechecked.ticket
@@ -331,7 +337,7 @@ fn prepared_topics_have_adjacent_history_across_pushes() {
     assert!(current.contains(&format!("?history={}\">Previous preparation", next.ticket)));
     assert!(!current.contains("Next revision") && !current.contains("Latest preparation"));
     assert!(!current.contains(&before.ticket));
-    get(&mut request(&f, &format!("ticket={}", first.ticket)), 409);
+    get(&mut request(&f, &format!("pr={}", first.ticket)), 409);
 }
 
 #[test]
@@ -349,7 +355,7 @@ fn reviewed_commits_and_paths_are_the_replay() {
         let tip = f.submit("second");
         let pin = format!("3:{tip}");
         let plan = prepare(&f, &pin, &base, &tip, "0");
-        let key = format!("ticket={}", plan.ticket);
+        let key = format!("pr={}", plan.ticket);
         let page = get(&mut request(&f, &key), 200);
         assert!(page.contains("first &lt;script&gt; &amp; &#39;test&#39;"));
         assert!(page.contains("2 commits") && page.contains("1 file"));
@@ -376,7 +382,7 @@ fn reviewed_commits_and_paths_are_the_replay() {
             get(&mut request(&f, &bad), 400);
         }
         let prefix = prepare(&f, &pin, &base, &original, "1");
-        let summary = get(&mut request(&f, &format!("ticket={}", prefix.ticket)), 200);
+        let summary = get(&mut request(&f, &format!("pr={}", prefix.ticket)), 200);
         assert!(summary.contains("Prefix only") && !summary.contains("second"));
         assert!(summary.contains("1 commit") && !summary.contains("2 commits"));
         get(&mut request(&f, &at(1, 1)), 409);
@@ -402,7 +408,7 @@ fn compact_summary_limits_subjects_and_uses_combined_modes() {
     let tip = f.submit("Last");
     let pin = format!("3:{tip}");
     let p = prepare(&f, &pin, &base, &tip, "0");
-    let page = get(&mut request(&f, &format!("ticket={}", p.ticket)), 200);
+    let page = get(&mut request(&f, &format!("pr={}", p.ticket)), 200);
     let (summary, rest) = page.split_once("</section>").unwrap();
     assert!(summary.contains("205 commits · 1 file") && summary.contains("1 newly executable"));
     assert!(summary.contains(&format!("{}…", "a".repeat(95))));
@@ -413,7 +419,7 @@ fn compact_summary_limits_subjects_and_uses_combined_modes() {
     assert!(summary.contains(r##"href="#commit201">5 more in series"##));
     assert!(rest.contains("界end") && rest.contains("id=\"commit205\"") && rest.contains("Last"));
     let exact = prepare(&f, &pin, &base, &two_hundred, "1");
-    let page = get(&mut request(&f, &format!("ticket={}", exact.ticket)), 200);
+    let page = get(&mut request(&f, &format!("pr={}", exact.ticket)), 200);
     let (summary, _) = page.split_once("</section>").unwrap();
     assert!(summary.contains("200 commits") && summary.contains("<bdi>commit 200</bdi>"));
     assert!(!summary.contains("more in series"));
@@ -448,7 +454,7 @@ fn file_sections_show_line_stats_and_totals() {
     f.git(&["update-index", "--cacheinfo", &format!("160000,{base},mod")]);
     let tip = f.submit("edit");
     let p = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
-    let key = format!("ticket={}", p.ticket);
+    let key = format!("pr={}", p.ticket);
     let page = get(&mut request(&f, &key), 200);
     assert!(!page.contains("<script") && !page.contains("<name>"));
     let (summary, rest) = page.split_once("</section>").unwrap();
@@ -533,7 +539,7 @@ fn empty_steps_and_non_regular_files() {
     ]);
     let tip = f.submit("links");
     let p = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
-    let key = format!("ticket={}", p.ticket);
+    let key = format!("pr={}", p.ticket);
     let page = get(&mut request(&f, &key), 200);
     assert!(page.contains("empty step") && page.contains("No file changes."));
     assert!(page.contains("2 added") && page.contains("1 symlink") && page.contains("1 submodule"));
@@ -561,7 +567,7 @@ fn executable_transitions_remain_visible_on_mode_only_changes() {
     f.git(&["update-index", "--chmod=+x", "tool"]);
     let tip = f.submit("make executable");
     let p = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
-    let key = format!("ticket={}", p.ticket);
+    let key = format!("pr={}", p.ticket);
     let page = get(&mut request(&f, &key), 200);
     assert!(page.contains("1 newly executable") && page.contains("Added · executable"));
     let change = "Modified · regular file → executable";
@@ -580,10 +586,10 @@ fn retargeted_review_uses_proposed_ids() {
     let pin = format!("3:{tip}");
     let old = prepare(&f, &pin, &base, &tip, "0");
     let onto = advance_main(&f, &base, 5);
-    get(&mut request(&f, &format!("ticket={}", old.ticket)), 409);
+    get(&mut request(&f, &format!("pr={}", old.ticket)), 409);
     let p = prepare(&f, &pin, &onto, &tip, "1");
     assert_ne!(p.tip, tip);
-    let key = format!("ticket={}", p.ticket);
+    let key = format!("pr={}", p.ticket);
     let html = get(&mut request(&f, &key), 200);
     for value in [
         "Integrator &lt;i@example.test&gt;",
@@ -643,7 +649,7 @@ fn one_click_lands_only_the_displayed_checks_once() {
         let tip = f.submit("one");
         let pin = format!("3:{tip}");
         let p = prepare(&f, &pin, &base, &tip, "0");
-        let key = format!("ticket={}", p.ticket);
+        let key = format!("pr={}", p.ticket);
         let page = || get(&mut request(&f, &key), 200);
         let audit = ["review-audit", "repo", &p.ticket];
         let before = f.run(&["ref-log", "repo"]);
@@ -693,7 +699,7 @@ fn land_existing_cli_approval_from_the_browser() {
         let tip = f.submit("one");
         let pin = format!("3:{tip}");
         let p = prepare(&f, &pin, &base, &tip, "0");
-        let key = format!("ticket={}", p.ticket);
+        let key = format!("pr={}", p.ticket);
         let audit = ["review-audit", "repo", &p.ticket];
         let before = f.run(&["ref-log", "repo"]);
         p.pass(&f, &pin, 0);
@@ -742,7 +748,7 @@ fn retry_invalidates_a_saved_landing_after_cli_approval() {
     f.run(&[
         "approve", "repo", &p.ticket, &tip, "1", EVIDENCE, "1", EVIDENCE,
     ]);
-    let key = format!("ticket={}", p.ticket);
+    let key = format!("pr={}", p.ticket);
     let land = form(&get(&mut request(&f, &key), 200), "land");
     let before = f.run(&["ref-log", "repo"]);
     p.pass(&f, &pin, 1);
@@ -760,7 +766,7 @@ fn approval_requires_origin_and_fresh_checks() {
     let tip = f.submit("two");
     let pin = format!("3:{tip}");
     let p = prepare(&f, &pin, &base, &tip, "0");
-    let key = format!("ticket={}", p.ticket);
+    let key = format!("pr={}", p.ticket);
     p.pass(&f, &pin, 0);
     p.records().pass(&f, &pin, 0);
     let old = form(&get(&mut request(&f, &key), 200), "approve-land");
@@ -829,7 +835,7 @@ fn land_without_checks_from_the_browser() {
         let tip = f.submit("one");
         let pin = format!("3:{tip}");
         let p = prepare(&f, &pin, &base, &tip, "0");
-        let key = format!("ticket={}", p.ticket);
+        let key = format!("pr={}", p.ticket);
         let audit = ["review-audit", "repo", &p.ticket];
         let before = f.run(&["ref-log", "repo"]);
         let html = get(&mut request(&f, &key), 200);
@@ -924,7 +930,7 @@ fn racing_prefix_decision_applies_to_the_whole_submission() {
         if scope == "candidate" {
             plan.pass(&f, &pin, 0);
         }
-        let key = format!("ticket={}", plan.ticket);
+        let key = format!("pr={}", plan.ticket);
         let html = get(&mut request(&f, &key), 200);
         assert!(html.contains("Prefix only"));
         race(&f, &form(&html, "rejected"));
@@ -948,7 +954,7 @@ fn concurrent_reviews_and_cli_interoperate() {
     let last = f.submit("two");
     let pin = format!("4:{last}");
     let p = prepare(&f, &pin, &base, &first, "0");
-    let key = format!("ticket={}", p.ticket);
+    let key = format!("pr={}", p.ticket);
     p.pass(&f, &pin, 0);
     p.approve(&f, "1");
     let body = form(&get(&mut request(&f, &key), 200), "land");
@@ -957,7 +963,7 @@ fn concurrent_reviews_and_cli_interoperate() {
     assert!(get(&mut request(&f, ""), 200).contains("Prefix landed"));
     let q = prepare(&f, &pin, &p.tip, &last, "1");
     q.pass(&f, &pin, 0);
-    let html = get(&mut request(&f, &format!("ticket={}", q.ticket)), 200);
+    let html = get(&mut request(&f, &format!("pr={}", q.ticket)), 200);
     race(&f, &form(&html, "approve-land"));
     f.reject(&q.land());
     assert_eq!(
@@ -975,7 +981,7 @@ fn web_dispositions_are_bound_to_the_review() {
         let tip = f.submit("one");
         let pin = format!("3:{tip}");
         let p = prepare(&f, &pin, &base, &tip, "0");
-        let key = format!("ticket={}", p.ticket);
+        let key = format!("pr={}", p.ticket);
         let decision = || form(&get(&mut request(&f, &key), 200), action);
         let before = f.run(&["ref-log", "repo"]);
         let old = decision();
@@ -1014,7 +1020,7 @@ fn web_dispositions_are_bound_to_the_review() {
         f.run(&["mark-review", "repo", TOPIC, &pin, "1", "pending"]);
         post(&f, &body, 409);
         let q = prepare(&f, &pin, &base, &tip, "1");
-        let html = get(&mut request(&f, &format!("ticket={}", q.ticket)), 200);
+        let html = get(&mut request(&f, &format!("pr={}", q.ticket)), 200);
         let stale = form(&html, action);
         f.submit("new work");
         post(&f, &stale, 409);
@@ -1040,7 +1046,7 @@ fn history_recovers_a_lost_landing_response() {
     let pin = format!("3:{tip}");
     let p = prepare(&f, &pin, &base, &tip, "0");
     p.pass(&f, &pin, 0);
-    let key = format!("ticket={}", p.ticket);
+    let key = format!("pr={}", p.ticket);
     let history = format!("history={}", p.ticket);
     let read = |f: &Fixture| get(&mut request(f, &history), 200);
     let first = get(&mut request(&f, &key), 200);

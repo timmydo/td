@@ -429,7 +429,7 @@ fn exercise(format: &str) {
             "pass",
             SUITE,
         ]);
-        let link = format!("/?ticket={ticket}");
+        let link = format!("/?pr={ticket}");
         let page = review.page(&link, auth, "", 200);
         if i == 0 {
             assert!(page.contains("Preview before sending") && page.contains("USD 1.03"));

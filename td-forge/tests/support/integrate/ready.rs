@@ -612,7 +612,7 @@ fn record_on_another_machine_after_main_moves() {
         assert!(row.contains("Mean queue") && row.contains("Mean run"));
         assert_eq!(row.matches("Completed in 24h").count(), 1);
     }
-    let ticket = get(&mut request(&f, &format!("ticket={}", replay.ticket)), 200);
+    let ticket = get(&mut request(&f, &format!("pr={}", replay.ticket)), 200);
     for value in [
         &format!("?report={job}"),
         &format!("?report={id}"),
@@ -743,7 +743,7 @@ fn reject_wrong_bundle_report_and_retry() {
     assert!(!stopped.contains("http-equiv=\"refresh\""));
     f.reject(&["check-report", "repo", id]);
     let pending = review::get(
-        &mut review::request(&f, &format!("ticket={}", plan.ticket)),
+        &mut review::request(&f, &format!("pr={}", plan.ticket)),
         200,
     );
     assert!(!pending.contains("?report="));

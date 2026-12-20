@@ -257,8 +257,8 @@ pub(super) fn show(
 ) -> Result<(), Failure> {
     let key = Id::Sha256(*token);
     let (ticket, selected, advice) = selection(page.admission, path, token)?;
-    page.markup(format_args!("<h1>Optional td-agent review</h1><a href=\"?ticket={key}\">Return to submission</a>
-        <p>Advisory only. Checks and approval are independent.</p><dl><dt>Ticket</dt><dd><code>{key}</code></dd>
+    page.markup(format_args!("<h1>Optional td-agent review</h1><a href=\"?pr={key}\">Return to submission</a>
+        <p>Advisory only. Checks and approval are independent.</p><dl><dt>PR</dt><dd><code>{key}</code></dd>
         <dt>Result</dt><dd><code>{}</code></dd></dl>", ticket.result))?;
     advice.advisor.describe(page)?;
     if let Some(req) = &advice.request {

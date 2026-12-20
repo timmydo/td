@@ -36,7 +36,7 @@ pub(super) fn list(
         page.text("<article><div>")?;
         if live {
             page.markup(format_args!(
-                "<a href=\"?ticket={}&amp;step={step}&amp;file={file}\">",
+                "<a href=\"?pr={}&amp;step={step}&amp;file={file}\">",
                 Id::Sha256(*token)
             ))?;
         }
@@ -232,7 +232,7 @@ pub(super) fn submit(
         line: revision_number(line)?,
         message: ssh::task::note(decode(note, &mut scratch)?, MESSAGE)?,
     };
-    page.markup(format_args!(r#"<h1>Draft saved</h1><p>Only reviewers can see it.</p><a href="?ticket={key}">Review drafts and request changes</a> &middot; <a href="?ticket={key}&amp;step={step}&amp;file={file}">Back to file</a>"#))?;
+    page.markup(format_args!(r#"<h1>Draft saved</h1><p>Only reviewers can see it.</p><a href="?pr={key}">Review drafts and request changes</a> &middot; <a href="?pr={key}&amp;step={step}&amp;file={file}">Back to file</a>"#))?;
     draft.save(page.admission, path, &token, actor)
 }
 

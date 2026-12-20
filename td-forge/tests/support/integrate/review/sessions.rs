@@ -91,6 +91,7 @@ fn send(fd: &fs::File, head: &str, form: &[u8], status: u16) -> String {
     let mut text = String::new();
     stream.read_to_string(&mut text).unwrap();
     assert!(text.starts_with(&format!("Status: {status} ")), "{text}");
+    assert!(!text.contains("ticket="), "{text}");
     assert!(
         text.contains("Cache-Control: no-store\r\n") && text.contains("frame-ancestors 'none'")
     );
@@ -137,7 +138,7 @@ fn paired_review_and_revoke() {
     plan.pass(&f, &pin, 0);
     f.run(&["set-builder", "repo", "laptop", "0", "10", "2"]);
     let (service, fd) = handler(&f);
-    let query = format!("ticket={}", plan.ticket);
+    let query = format!("pr={}", plan.ticket);
     let anon = visit(&fd, &query, "", "", HOST, 401);
     assert!(!anon.contains(&plan.ticket));
     let log = format!("log={SUITE}");
@@ -218,7 +219,7 @@ fn review_runtime() {
 fn paired_line_comments_are_private_until_sent() {
     let (f, _, _, plan) = feedback::setup("sha256");
     let (_service, fd) = handler(&f);
-    let ticket = format!("ticket={}", plan.ticket);
+    let ticket = format!("pr={}", plan.ticket);
     let token = pair(&f, &fd);
     let page = visit(
         &fd,
@@ -262,7 +263,7 @@ fn paired_owner_lands_without_checks() {
     let pin = format!("3:{tip}");
     let plan = prepare(&f, &pin, &base, &tip, "0");
     let (_service, fd) = handler(&f);
-    let query = format!("ticket={}", plan.ticket);
+    let query = format!("pr={}", plan.ticket);
     let token = pair(&f, &fd);
     let page = visit(&fd, &query, &token, "", HOST, 200);
     let body = format!("{}&reason=catch-up", form(&page, "override"));

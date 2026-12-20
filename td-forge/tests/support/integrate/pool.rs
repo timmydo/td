@@ -76,7 +76,7 @@ fn priority_draining_rotation_and_disconnect() {
     status(&f, both);
     let plan = latest(&f, &format!("3:{tip}"));
     let builder = "Builder <strong>z</strong> &middot; Version 1 &middot; Turn 1";
-    assert!(review::view(&f, &format!("ticket={}", plan.ticket)).contains(builder));
+    assert!(review::view(&f, &format!("pr={}", plan.ticket)).contains(builder));
     let page = review::view(&f, "builders");
     assert!(page.contains(&format!("?history={}", plan.ticket)) && page.contains("Passed"));
     assert!(page.contains("Full checks</strong> &middot; Completed in 24h &middot; 1"));

@@ -203,7 +203,7 @@ fn conflict_does_not_displace_a_ticket() {
     assert_eq!(p.ticket, latest(&f, &pin).ticket);
     let page = review::view(&f, "");
     assert!(page.contains("Preparation blocked") && page.contains("Merge conflict"));
-    assert!(!page.contains(&format!("?ticket={}", p.ticket)));
+    assert!(!page.contains(&format!("?pr={}", p.ticket)));
     assert!(page.contains(&format!("?history={}", p.ticket)));
     let onto = f.git(&["rev-parse", "other"]);
     f.git(&["checkout", "-b", "later", &onto]);
@@ -986,7 +986,7 @@ fn polling_retains_only_current_blockers() {
     assert_eq!(f.run(&run), conflict);
     let page = review::view(&f, "");
     assert!(f.run(&["queue", "repo"]).contains(" stale "));
-    let ticket = format!("ticket={}", p.ticket);
+    let ticket = format!("pr={}", p.ticket);
     let history = format!("history={}", p.ticket);
     assert!(page.contains("Merge conflict") && page.contains(r##"href="#blocked"><b>1</b>"##));
     assert!(page.contains(&format!("?{history}")) && !page.contains(&ticket));
@@ -1024,14 +1024,14 @@ fn browser_distinguishes_reused_check_inputs_from_the_current_result() {
         let pin = format!("3:{tip}");
         let p = prepare(&f, &pin, &base, &tip, "0");
         let full = claim(&f, &p, "full");
-        let running = review::view(&f, &format!("ticket={}", p.ticket));
+        let running = review::view(&f, &format!("pr={}", p.ticket));
         assert!(running.contains(&full) && !running.contains("Reused"));
         let onto = advance_main(&f, &base, 5);
         f.run(PREPARE);
         let q = latest(&f, &pin);
         assert_ne!(p.tip, q.tip);
-        let page = review::view(&f, &format!("ticket={}", q.ticket));
-        assert!(page.contains("Check started for another ticket") && !page.contains("Reused"));
+        let page = review::view(&f, &format!("pr={}", q.ticket));
+        assert!(page.contains("Check started for another PR") && !page.contains("Reused"));
         f.run(&[
             "finish-check",
             "repo",
@@ -1067,7 +1067,7 @@ fn browser_distinguishes_reused_check_inputs_from_the_current_result() {
             }
             assert!(blocks.next().is_none());
         };
-        check(&review::view(&f, &format!("ticket={}", q.ticket)));
+        check(&review::view(&f, &format!("pr={}", q.ticket)));
         f.run(&[
             "approve", "repo", &q.ticket, &q.tip, "1", EVIDENCE, "1", EVIDENCE,
         ]);
@@ -1075,7 +1075,7 @@ fn browser_distinguishes_reused_check_inputs_from_the_current_result() {
         check(&review::view(&f, &format!("history={}", q.ticket)));
         f.run(PREPARE);
         let r = latest(&f, &pin);
-        let now = review::view(&f, &format!("ticket={}", r.ticket));
+        let now = review::view(&f, &format!("pr={}", r.ticket));
         assert!(
             now.matches("Manual attempt").count() == 1
                 && !now.contains(&full)

@@ -171,7 +171,7 @@ fn render(
             page.text("</code></dd>")?;
         }
         page.markup(format_args!(
-            "<dt>Ticket</dt><dd><code>{}</code></dd></dl></details>",
+            "<dt>PR</dt><dd><code>{}</code></dd></dl></details>",
             Id::Sha256(*token)
         ))?;
         Ok(())
@@ -188,10 +188,10 @@ fn render(
             Ok(())
         })?;
     } else if state == "stale" {
-        page.text("<p>No longer eligible. This ticket did not land.</p>")?;
+        page.text("<p>No longer eligible. This PR did not land.</p>")?;
     } else {
         page.markup(format_args!(
-            "<p><a href=\"?ticket={}\">Current review</a></p>",
+            "<p><a href=\"?pr={}\">Current review</a></p>",
             Id::Sha256(*token)
         ))?;
         badge(page, state)?;
@@ -312,7 +312,7 @@ fn jobs(
                 log::link(page, job)?;
                 if original != ticket {
                     page.markup(format_args!(
-                        r#"<a href="?history={original}">Original ticket</a>"#
+                        r#"<a href="?history={original}">Original PR</a>"#
                     ))?;
                 }
                 page.text("</div>")?;

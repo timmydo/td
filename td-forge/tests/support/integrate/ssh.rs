@@ -508,7 +508,7 @@ fn task_follows_only_its_assigned_grant() {
     read(&f, "task td.git", false);
     assign(&f, &base, &format!("New owner{}\n", "x".repeat(503)), true);
     assert!(read(&f, "task td.git", true).contains("New owner"));
-    for field in ["ticket", "history"] {
+    for field in ["pr", "history"] {
         let page = review::get(
             &mut review::request(&f, &format!("{field}={}", plan.ticket)),
             200,
