@@ -340,6 +340,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The forge's every-boot cleanup of its retired public origin
+    /// (`RETIRED_FORGE_STATE` in the system recipe): absent operands, a
+    /// symlinked operand and a tree holding links to elsewhere. Nothing
+    /// outside the named paths goes, and the status stays zero.
+    #[test]
+    fn rm_rf_removes_retired_state_without_following_its_links() {
+        let root = td_fs::TempDir::new("rm-retired").unwrap();
+        let kept = root.join("kept");
+        std::fs::create_dir_all(kept.join("dir")).unwrap();
+        std::fs::write(kept.join("dir/key"), b"x").unwrap();
+        std::fs::write(kept.join("file"), b"x").unwrap();
+        let var = root.join("var");
+        let home = var.join("home/td-https");
+        std::fs::create_dir_all(home.join("nested")).unwrap();
+        std::fs::write(home.join("account"), b"key").unwrap();
+        std::os::unix::fs::symlink(kept.join("dir"), home.join("nested/dir")).unwrap();
+        std::os::unix::fs::symlink(kept.join("file"), home.join("file")).unwrap();
+        std::fs::create_dir_all(var.join("lib/td")).unwrap();
+        std::os::unix::fs::symlink(kept.join("dir"), var.join("lib/td/forge-public")).unwrap();
+        std::fs::create_dir_all(var.join("log/svc")).unwrap();
+        std::fs::write(var.join("log/svc/public-https.log"), b"log").unwrap();
+        let operands = [
+            "lib/td/forge-public",
+            "lib/td/forge-snapshots",
+            "home/td-https",
+            "log/svc/public-https.log",
+            "log/svc/public-https.log.1",
+        ]
+        .map(|path| var.join(path).to_string_lossy().into_owned());
+        let mut argv = vec!["-rf"];
+        argv.extend(operands.iter().map(String::as_str));
+        assert_eq!(rm(&args(&argv)), Ok(0));
+        for operand in &operands {
+            assert!(std::fs::symlink_metadata(operand).is_err(), "{operand}");
+        }
+        assert!(kept.join("dir/key").exists() && kept.join("file").exists());
+        // The next boot finds nothing and stays quiet.
+        assert_eq!(rm(&args(&argv)), Ok(0));
+    }
+
     /// `-f` swallows a missing operand; without it, that is status 1.
     #[test]
     fn rm_f_is_silent_about_what_is_not_there() {

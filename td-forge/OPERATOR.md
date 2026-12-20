@@ -268,6 +268,24 @@ without it, and its next launcher's service fails on the held ports,
 socket or lock. Run `td-svc restart review-https` or
 `td-svc restart review-scgi` as root to end the whole unit.
 
+### Update a disk that served a public origin
+
+A disk enrolled while the forge also served a public origin needs no
+conversion. Update it in place and reboot. Init removes the retired
+public setting, its snapshot tree, the old public gateway's home and
+the retired units' logs. The review pair starts from the existing
+enrollment with its repository, reviews and checkpoint. Such a disk
+had no review passkeys; register them after approval. Review HTTPS
+stays down after the update until the operator approves it again:
+the previous approval covered both origins, so `https-status` reports
+`deferred` with a new digest. Port forwards may need moving. Check the
+`listen` line. `listen direct 80 443` keeps the public ports.
+`listen forwarded 8081 8444` means the gateway now takes those ports
+itself: a human moves any forward from 8080 and 8443 before approving.
+Rename the origin first if the review should take the old public name,
+then run `enable-https` once with the digest `set-review-host`
+printed.
+
 ## Deploy and replace a cloud VM
 
 1. Build a new persistent disk with the profile above. Use

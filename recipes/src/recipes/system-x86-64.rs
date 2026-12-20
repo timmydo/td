@@ -3481,6 +3481,29 @@ fn sshd_render_step(sys: &SystemDef) -> &'static str {
     }
 }
 
+/// What the forge's retired public origin left in `/var`
+/// (td-forge/DESIGN.md, "td server profile", states when this goes).
+const RETIRED_FORGE_STATE: &[&str] = &[
+    "/var/lib/td/forge-public",
+    "/var/lib/td/forge-snapshots",
+    "/var/home/td-https",
+    "/var/log/svc/public-scgi.log",
+    "/var/log/svc/public-scgi.log.1",
+    "/var/log/svc/public-scgi.log.2",
+    "/var/log/svc/public-scgi.log.3",
+    "/var/log/svc/public-scgi.log.4",
+    "/var/log/svc/public-https.log",
+    "/var/log/svc/public-https.log.1",
+    "/var/log/svc/public-https.log.2",
+    "/var/log/svc/public-https.log.3",
+    "/var/log/svc/public-https.log.4",
+    "/var/log/svc/https-router.log",
+    "/var/log/svc/https-router.log.1",
+    "/var/log/svc/https-router.log.2",
+    "/var/log/svc/https-router.log.3",
+    "/var/log/svc/https-router.log.4",
+];
+
 /// The selected deployment initramfs requires exactly one td.deployment handoff,
 /// validates that manifest and root payload, and enters the immutable root.
 fn build_deployment_init(sys: &SystemDef) -> String {
@@ -3660,6 +3683,21 @@ fn build_deployment_init(sys: &SystemDef) -> String {
         .is_err()
     {
         return String::new();
+    }
+    // The forge's retired public origin left a setting, a snapshot tree, a
+    // gateway home holding a key under an unassigned uid, and unit logs.
+    // Nothing reads them; a failed removal must not cost a boot.
+    if sys.forge() {
+        let mut push =
+            |text: &str| allocation::push_str_in(&allocation::Alloc::UNLIMITED, &mut init, text);
+        let pushed = push("/bin/td-util rm -rf").and_then(|()| {
+            RETIRED_FORGE_STATE
+                .iter()
+                .try_for_each(|path| push(" /sysroot").and_then(|()| push(path)))
+        });
+        if pushed.and_then(|()| push(" || :\n")).is_err() {
+            return String::new();
+        }
     }
     // Each persistent home is its user's from the moment it exists: td-firstboot
     // provisions the applications' configuration into it at sysinit,
@@ -20218,8 +20256,57 @@ mod server_tests {
         for gone in ["td-public:", "td-https:", "td-route:"] {
             assert!(!passwd.contains(gone));
         }
-        for gone in ["td-public", "td-route", "ingress", "forge-snapshots"] {
-            assert!(!init.contains(gone));
+        // One forced, failure-tolerant removal of every retired path,
+        // after the forge-acme setup inside the mounted @var.
+        let retired = init
+            .lines()
+            .find(|line| line.starts_with("/bin/td-util rm -rf /sysroot/var/lib/td/forge-public"))
+            .unwrap();
+        let operands: Vec<_> = retired
+            .strip_prefix("/bin/td-util rm -rf ")
+            .unwrap()
+            .strip_suffix(" || :")
+            .unwrap()
+            .split(' ')
+            .collect();
+        assert_eq!(operands.len(), RETIRED_FORGE_STATE.len());
+        for (operand, path) in operands.iter().zip(RETIRED_FORGE_STATE) {
+            assert_eq!(operand.strip_prefix("/sysroot"), Some(*path));
+            assert!(path.starts_with("/var/") && !path.contains(".."));
+        }
+        for unit in ["public-scgi", "public-https", "https-router"] {
+            assert!(!build_td_svc_conf(&FORGE).contains(&format!("[{unit}]")));
+            for generation in ["", ".1", ".4"] {
+                let log = format!("/var/log/svc/{unit}.log{generation}");
+                assert!(RETIRED_FORGE_STATE.contains(&log.as_str()));
+            }
+        }
+        // The review pair's own state is never named.
+        for kept in [
+            "forge-review",
+            "forge-listen",
+            "forge-acme",
+            "td-review-https",
+            "td-git",
+        ] {
+            assert!(!retired.contains(kept), "{kept}");
+        }
+        let rest = init.replace(retired, "");
+        for gone in [
+            "td-public",
+            "td-route",
+            "ingress",
+            "forge-snapshots",
+            "td-https",
+        ] {
+            assert!(!rest.contains(gone), "{gone}");
+        }
+        let acme = init
+            .find("chmod 0711 /sysroot/var/lib/td/forge-acme")
+            .unwrap();
+        assert!(acme < init.find(retired).unwrap());
+        for sys in [&SERVER, &SYSTEM, &BUILDER] {
+            assert!(!build_deployment_init(sys).contains("forge-public"));
         }
         assert!(init.contains("chown 980:979 /sysroot/run/td-review-web"));
         assert!(init.contains("chmod 2710 /sysroot/run/td-review-web"));

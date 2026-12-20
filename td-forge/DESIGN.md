@@ -2816,6 +2816,26 @@ activation use td's fixed paths.
   pairing, registration and revocation commands over the owner-only
   control channel. The appliance uses `--passkeys` with
   `/var/home/td-git/review-passkeys`. No credential is provisioned.
+* A disk enrolled while the forge also served a public origin keeps its
+  review enrollment and `listen` marker, so an updated deployment boots
+  the same review pair with no conversion step. Each boot's init
+  removes what only the public origin used: `/var/lib/td/forge-public`,
+  `/var/lib/td/forge-snapshots`, the retired gateway home
+  `/var/home/td-https`, whose certificate key would otherwise stay
+  under an unassigned uid, and the logs of the `public-scgi`,
+  `public-https` and `https-router` units with their rotations. A
+  removal failure does not stop the boot, and nothing reads a
+  leftover. The old approval covered both origins, so review HTTPS
+  stays down after the update and `https-status` reports `deferred`
+  with the review-only digest until the operator approves it again.
+  The review checkpoint carries over. Such a disk ran the handler
+  without passkeys, so it starts with an empty passkey store. With the
+  marker the gateway binds 80 and 443 as before. Without it the
+  gateway takes 8081 and 8444 itself, where the retired router
+  forwarded 8080 and 8443; the `listen` line of `https-status` tells a
+  human to move any port forward. Delete the init removal, and this
+  rule, once no disk enrolled before the public origin's removal can
+  still be updated.
 * Preserve the provisioned files, operator state, service homes and
   host identity together across deployment changes. Keep peer names,
   configuration and object formats fixed for the lifetime of a mirror

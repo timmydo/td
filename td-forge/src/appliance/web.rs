@@ -849,6 +849,71 @@ mod tests {
         status.lines().next().unwrap().split_once(' ').unwrap().1
     }
 
+    /// /var as a forge with a public origin left it: a root `forge-public`
+    /// beside the review enrollment, an approval over both origins and the
+    /// review gateway's checkpoint. Init removes `forge-public`; one left
+    /// behind is ignored.
+    #[test]
+    fn a_disk_from_before_the_public_origin_comes_up_deferred_for_review() {
+        const PUBLIC: &str =
+            "code.example.org ops@example.org https://ca.test/directory --defer-acme\n";
+        for (listen, line) in [
+            (Some("direct\n"), "listen direct 80 443\n"),
+            (None, "listen forwarded 8081 8444\n"),
+        ] {
+            let var = Var::new(Some(ENROLLED));
+            fs::write(var.path("lib/td/forge-public"), PUBLIC).unwrap();
+            if let Some(listen) = listen {
+                fs::write(var.path("lib/td/forge-listen"), listen).unwrap();
+            }
+            let both = "public code.example.org ops@example.org https://ca.test/directory\n\
+                        review review.example.org ops@example.org https://ca.test/directory\n";
+            let mut buf = [0; 64];
+            let stale = acme::digest(both.as_bytes(), &mut buf).unwrap().to_owned();
+            let approval = var.path("lib/td/forge-acme/approved");
+            fs::write(&approval, &stale).unwrap();
+            fs::set_permissions(&approval, Permissions::from_mode(0o644)).unwrap();
+            let checkpoint = var.path("home/td-review-https/account");
+            fs::write(&checkpoint, "review checkpoint").unwrap();
+
+            let status = var.run("https-status").unwrap();
+            assert_ne!(digest(&status), stale);
+            assert_eq!(
+                status,
+                format!(
+                    "deferred {}\nreview review.example.org ops@example.org https://ca.test/directory\n{line}",
+                    digest(&status)
+                )
+            );
+            assert_eq!(var.with(direct).unwrap(), listen.is_some());
+            // The gateway keeps the review checkpoint and waits for approval.
+            var.start_gateway().unwrap();
+            assert!(checkpoint.exists());
+            var.with(|layout| {
+                let mut a = [0; 2049];
+                let mut b = [0; 2049];
+                let origins = origins(layout, &mut a, &mut b).unwrap();
+                assert!(!approved(layout, origins.current().unwrap()).unwrap());
+                let review = origins.current().unwrap();
+                let cmd = command("review-https", review, direct(layout).unwrap()).unwrap();
+                let args: Vec<_> = cmd.get_args().collect();
+                assert!(args.contains(&std::ffi::OsStr::new("review.example.org")));
+                assert!(!args.contains(&std::ffi::OsStr::new("code.example.org")));
+            });
+            var.run(&format!("enable-https {} --accept-terms", digest(&status)))
+                .unwrap();
+            // The old public name is free for the review origin.
+            let renamed = var.run("set-review-host code.example.org").unwrap();
+            assert!(renamed.ends_with("renamed review.example.org code.example.org\n"));
+            var.start_gateway().unwrap();
+            assert!(!checkpoint.exists());
+            assert_eq!(
+                fs::read_to_string(var.path("lib/td/forge-public")).unwrap(),
+                PUBLIC
+            );
+        }
+    }
+
     #[test]
     fn rename_defers_https_and_requires_approval_for_the_new_name() {
         let var = Var::new(Some(ENROLLED));
