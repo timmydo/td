@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use td_alloc::Budget;
 use td_db_client::client::{Client, Outcome, Refusal, Transport, TransportError};
 use td_db_client::schema::Schema;
-use td_db_client::wire::{Admin, Arg, CallIn, Kind, TxnHead, BUF};
+use td_db_client::wire::{AbortReason, Admin, Arg, CallIn, Kind, TxnHead, BUF};
 use td_db_types::Value;
 use td_primitives::sha::Digest;
 
@@ -892,6 +892,13 @@ pub(super) fn stat_of(text: &str, name: &str) -> u64 {
 /// commit.
 #[test]
 fn a_stalled_archive_holds_the_ring_and_writes_wait_for_it() {
+    // A bound that only fails a hang: the archive's segments, the
+    // checkpoints and so the writer's answers are synced writes, which a
+    // loaded disk can stretch for tens of seconds. Even a transaction's
+    // answer can come later than its deadline: the writer judges that
+    // when it takes the transaction from its queue (DESIGN.md section
+    // 16), not while it syncs.
+    const HANG: Duration = Duration::from_secs(120);
     let dir = td_fs::TempDir::new_in(&short_root().unwrap(), "tdbp").unwrap();
     let (store, run) = (dir.path().join("s"), dir.path().join("r"));
     let parent = dir.path().join("a");
@@ -917,23 +924,16 @@ fn a_stalled_archive_holds_the_ring_and_writes_wait_for_it() {
         let b = Budget::new(16 << 20).unwrap();
         let s = Schema::parse(V1.as_bytes(), &b).unwrap();
         let stream = UnixStream::connect(run.join("app/socket")).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
+        stream.set_read_timeout(Some(HANG)).unwrap();
         let mut c = Client::new(Sock(stream), &s, &b).unwrap();
         let epoch = c.hello(&digest(V1.as_bytes()), "t").unwrap().store_epoch;
         let st = c.statement("put").unwrap();
         // One connection's `put`: committed at its sequence, or refused
-        // `Busy`.
+        // `Busy`. One the writer held queued past its deadline, as a
+        // checkpoint's syncs on a loaded disk can, it drops unrun
+        // (DESIGN.md section 12), so it is sent again under a new id;
+        // the tenth in a row, 50 s with nothing run, fails.
         let mut put_on = |id: u32| -> Option<u64> {
-            let mut op_id = [0u8; 16];
-            td_primitives::random::fill(&mut op_id).unwrap();
-            let h = TxnHead {
-                op_id,
-                epoch,
-                expires_ms: c.now().unwrap() + 3_600_000,
-                deadline_ms: 5_000,
-            };
             let args = [
                 Arg::Value(Value::Uint(id.into())),
                 Arg::Value(Value::Uint(1)),
@@ -942,7 +942,25 @@ fn a_stalled_archive_holds_the_ring_and_writes_wait_for_it() {
                 statement: st,
                 args: &args,
             }];
-            let o = c.txn(&h, &calls);
+            let mut late = 0;
+            let o = loop {
+                late += 1;
+                let mut op_id = [0u8; 16];
+                td_primitives::random::fill(&mut op_id).unwrap();
+                let h = TxnHead {
+                    op_id,
+                    epoch,
+                    expires_ms: c.now().unwrap() + 3_600_000,
+                    deadline_ms: 5_000,
+                };
+                match c.txn(&h, &calls) {
+                    Outcome::Aborted {
+                        reason: AbortReason::Deadline,
+                        ..
+                    } if late < 10 => {}
+                    o => break o,
+                }
+            };
             let busy = matches!(o, Outcome::Refused(Refusal::Busy));
             let committed = match o {
                 Outcome::Committed { commit_seq, .. } => Some(commit_seq),
@@ -953,7 +971,8 @@ fn a_stalled_archive_holds_the_ring_and_writes_wait_for_it() {
         };
         assert!(put_on(1).is_some());
         let pause = Hook::armed(&PAUSE);
-        let until = Instant::now() + Duration::from_secs(5);
+        // Its next step fails, once any segment it is syncing is done.
+        let until = Instant::now() + HANG;
         while stat_of(&stats(&mut a), "archive_stalled") == 0 {
             assert!(Instant::now() < until, "never stalled");
             std::thread::sleep(Duration::from_millis(20));
@@ -981,14 +1000,23 @@ fn a_stalled_archive_holds_the_ring_and_writes_wait_for_it() {
         std::thread::sleep(Duration::from_millis(300));
         assert!(put_on(id).is_none());
         drop(pause);
-        let until = Instant::now() + Duration::from_secs(10);
+        // The archive copies again, its next try at most a second away,
+        // and then a checkpoint frees the ring. DESIGN.md times neither:
+        // each wait ends on its event, the stall's end in `Stats` and then
+        // a commit.
+        let until = Instant::now() + HANG;
+        while stat_of(&stats(&mut a), "archive_stalled") == 1 {
+            assert!(Instant::now() < until, "never copied again");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let until = Instant::now() + HANG;
         // The last commit's own sequence: the stats' counter is published
         // after the writer's maintenance, so a sample may not have it yet.
         last = loop {
             if let Some(seq) = put_on(id) {
                 break seq;
             }
-            assert!(Instant::now() < until, "never went on");
+            assert!(Instant::now() < until, "never went on: {}", stats(&mut a));
             std::thread::sleep(Duration::from_millis(20));
         };
     });
