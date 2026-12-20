@@ -3504,6 +3504,13 @@ pub mod tests {
         }
     }
 
+    /// A tree under /dev/shm (TESTING.md, "Synced fixture state on a loaded
+    /// host"), for a test that waits a bounded time for a removal thread:
+    /// on a loaded disk its unlinks can stall for longer.
+    fn in_memory(tag: &str) -> td_fs::TempDir {
+        td_fs::TempDir::new_in(Path::new("/dev/shm"), tag).unwrap()
+    }
+
     fn user(text: &str) -> Kind {
         Kind::User {
             pictures: Vec::new(),
@@ -3652,8 +3659,10 @@ pub mod tests {
     /// jail directory goes with it, or with the window's next sweep.
     #[test]
     fn a_workspace_is_recorded_and_its_jail_directory_deleted_with_it() {
-        let scratch = Scratch::new("workspace");
-        let state = scratch.state();
+        // Under /dev/shm, as `in_memory` says why.
+        let scratch = in_memory("td-agent-workspace");
+        let state = StateDir::at(scratch.path().join("td-agent"));
+        state.ensure().unwrap();
         let id = Id::random().unwrap();
         let workspace = Workspace::Directory("/home/u/notes".into());
         let (conversation, _) = Conversation::create(
@@ -3719,7 +3728,8 @@ pub mod tests {
         for collision in [false, true] {
             let mut complete = false;
             for attempts in 0..40 {
-                let tmp = td_fs::TempDir::new("td-sweep-admission").unwrap();
+                // Under /dev/shm, as `in_memory` says why.
+                let tmp = in_memory("td-sweep-admission");
                 let state = StateDir::at(tmp.path().to_path_buf());
                 state.ensure().unwrap();
                 let id = Id::parse("0123456789abcdef0123456789abcdef").unwrap();

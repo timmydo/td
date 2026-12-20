@@ -491,6 +491,11 @@ through them keeps its tree under `/dev/shm`; otherwise one test's sync
 on a loaded disk holds the tool host's calls in another past their
 deadline.
 
+Unsynced metadata work can stall for seconds too, so a fixture that
+waits a bounded time for a thread's unlinks and renames, as td-agent's
+background removal tests do, keeps its tree there as well, though
+nothing in it syncs.
+
 This relies on the test root's private `/dev/shm`, the memory
 filesystem `run-capped`'s sandbox mounts for each run; a fixture run
 outside that sandbox would share the host's. td-db-server's fixtures

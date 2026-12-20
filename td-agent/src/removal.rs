@@ -356,7 +356,6 @@ pub fn sweep(dirs: &[PathBuf]) {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
-    use crate::store::tests::Scratch;
 
     const NAME: &str = "td-0123abcd";
 
@@ -474,15 +473,18 @@ mod tests {
     /// takes only names a removal gives.
     #[test]
     fn a_workspace_is_renamed_away_then_removed_or_put_back() {
-        let scratch = Scratch::new("removal");
-        let root = scratch.0.join("root");
-        let data = scratch.0.join("data");
+        // Under /dev/shm (TESTING.md, "Synced fixture state on a loaded
+        // host"): on a loaded disk the removal thread's unlinks can stall
+        // behind writeback for longer than `until` looks.
+        let scratch = td_fs::TempDir::new_in(Path::new("/dev/shm"), "td-agent-removal").unwrap();
+        let root = scratch.path().join("root");
+        let data = scratch.path().join("data");
         let repositories = Repositories {
             template: "td".into(),
             name: NAME.into(),
             entries: vec![entry(&root, &data, "td"), entry(&root, &data, "td-x")],
         };
-        let outside = scratch.0.join("outside");
+        let outside = scratch.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("keep"), "kept").unwrap();
         let tree = root.join(NAME);
