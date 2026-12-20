@@ -172,7 +172,7 @@ mod tests {
     use super::*;
     #[test]
     fn desktop_worker_enforces_paths_and_existing_digests() {
-        let root = td_fs::TempDir::new("desktop-file").unwrap();
+        let root = crate::files::tests::shm("desktop-file").unwrap();
         std::fs::create_dir(root.path().join("src")).unwrap();
         let call = |raw: &str| file(&A, root.path(), raw);
         let create = r#"{"path":"src/name","text":"hello","digest":""}"#;

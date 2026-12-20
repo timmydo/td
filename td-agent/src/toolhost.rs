@@ -991,7 +991,9 @@ mod tests {
 
     #[test]
     fn file_calls_keep_the_read_before_write_rule_across_the_protocol() {
-        let dir = scratch("files");
+        // Under /dev/shm; `files::tests::shm` says why.
+        let owned = crate::files::tests::shm("td-agent-host-files").unwrap();
+        let dir = owned.path().to_path_buf();
         let mut client = host(vec![dir.clone()]);
         let path = dir.join("a.txt").display().to_string();
         let id = client
@@ -1053,7 +1055,6 @@ mod tests {
             })
             .unwrap();
         assert!(done(&mut client, id).unwrap_err().contains("relative"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A background call's output all comes up, however slowly it is

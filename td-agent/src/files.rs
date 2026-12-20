@@ -1324,7 +1324,7 @@ fn member(members: &[char], c: char) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
     use super::*;
     static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
@@ -1334,28 +1334,26 @@ mod tests {
         super::read(path, offset, limit, &AtomicBool::new(false))
     }
 
-    struct Dir(PathBuf);
+    struct Dir(td_fs::TempDir);
     impl Dir {
         fn new(tag: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "td-agent-files-{tag}-{}-{}",
-                std::process::id(),
-                crate::store::random_hex(4).unwrap()
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
+            Self(shm(&format!("td-agent-files-{tag}")).unwrap())
         }
         fn file(&self, rel: &str, content: &[u8]) -> PathBuf {
-            let path = self.0.join(rel);
+            let path = self.0.path().join(rel);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, content).unwrap();
             path
         }
     }
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+
+    /// A tree under /dev/shm (TESTING.md, "Synced fixture state on a loaded
+    /// host"). Every write, edit and patch syncs while it holds
+    /// `MUTATIONS`, which all of this binary's tests share, so one on a
+    /// loaded disk holds the rest, the tool host's 20-second calls among
+    /// them.
+    pub(crate) fn shm(tag: &str) -> std::io::Result<td_fs::TempDir> {
+        td_fs::TempDir::new_in(Path::new("/dev/shm"), tag)
     }
 
     #[test]
@@ -1425,17 +1423,17 @@ mod tests {
         let view = read(&latin, None, None).unwrap();
         assert!(view.text.contains("caf\u{fffd}"));
         assert!(view.notes.iter().any(|n| n.contains("not UTF-8")));
-        assert!(read(&dir.0.join("none"), None, None)
+        assert!(read(&dir.0.path().join("none"), None, None)
             .unwrap_err()
             .contains("does not exist"));
-        assert!(read(&dir.0, None, None)
+        assert!(read(dir.0.path(), None, None)
             .unwrap_err()
             .contains("glob lists a directory"));
     }
 
     #[test]
     fn file_mutations_refuse_before_changing_contents() -> std::io::Result<()> {
-        let dir = td_fs::TempDir::new("agent-file-allowance")?;
+        let dir = shm("agent-file-allowance")?;
         let file = dir.path().join("new");
         assert!(write(&td_alloc::Alloc::new(0), &file, "one one", None).is_err());
         assert!(!file.exists());
@@ -1509,7 +1507,7 @@ mod tests {
 
     #[test]
     fn a_partly_completed_patch_reports_its_committed_paths() -> std::io::Result<()> {
-        let root = td_fs::TempDir::new("partial-patch-credit")?;
+        let root = shm("partial-patch-credit")?;
         let parsed = crate::patch::parse(
             "*** Begin Patch\n*** Add File: a\n+x\n*** Add File: a/child\n+y\n*** End Patch\n",
         )
@@ -1542,7 +1540,7 @@ mod tests {
 
     #[test]
     fn editing_reads_multiple_chunks_under_one_allowance() -> std::io::Result<()> {
-        let root = td_fs::TempDir::new("file-edit-chunks")?;
+        let root = shm("file-edit-chunks")?;
         let path = root.join("file");
         let before = "a".repeat(8192 * 2 + 1);
         fs::write(&path, &before)?;
@@ -1562,7 +1560,7 @@ mod tests {
 
     #[test]
     fn a_patch_refuses_an_unreplaceable_update_before_deleting_anything() -> std::io::Result<()> {
-        let dir = td_fs::TempDir::new("patch-hardlink")?;
+        let dir = shm("patch-hardlink")?;
         let keep = dir.path().join("keep");
         let shared = dir.path().join("shared");
         fs::write(&keep, b"keep")?;
@@ -1583,7 +1581,7 @@ mod tests {
     #[test]
     fn edits_preserve_symlinks_and_refuse_to_split_hard_links() -> std::io::Result<()> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let directory = td_fs::TempDir::new("agent-safe-edit")?;
+        let directory = shm("agent-safe-edit")?;
         let path = directory.path().join("script");
         let link = directory.path().join("link");
         let alias = directory.path().join("alias");
@@ -1636,7 +1634,7 @@ mod tests {
     #[test]
     fn a_write_creates_freely_and_replaces_only_what_was_read() {
         let dir = Dir::new("write");
-        let path = dir.0.join("new/deep/f.txt");
+        let path = dir.0.path().join("new/deep/f.txt");
         let made = write(&UNLIMITED, &path, "one\n", None).unwrap();
         assert!(made.created);
         assert_eq!(fs::read_to_string(&path).unwrap(), "one\n");
@@ -1653,7 +1651,7 @@ mod tests {
         assert!(e.contains("changed since"), "{e}");
         let now = read(&path, None, None).unwrap().digest;
         write(&UNLIMITED, &path, "three\n", Some(&now)).unwrap();
-        assert!(write(&UNLIMITED, &dir.0, "x", None)
+        assert!(write(&UNLIMITED, dir.0.path(), "x", None)
             .unwrap_err()
             .contains("is a directory"));
     }
@@ -1676,8 +1674,8 @@ mod tests {
             "*** Begin Patch\n*** Update File: {}\n-fn a() {{}}\n+fn z() {{}}\n*** Update File: {}\n*** Move to: {}/moved/b.rs\n one\n-two\n+2\n*** Add File: {}/new.txt\n+hello\n*** Delete File: {}\n*** End Patch\n",
             shown(&a),
             shown(&b),
-            shown(&dir.0),
-            shown(&dir.0),
+            shown(dir.0.path()),
+            shown(dir.0.path()),
             shown(&gone)
         );
         let parsed = crate::patch::parse(&text).unwrap();
@@ -1701,14 +1699,14 @@ mod tests {
         .unwrap_err();
         assert!(e.contains("were not found"), "{e}");
         assert_eq!(fs::read_to_string(&a).unwrap(), "fn a() {}\nfn b() {}\n");
-        assert!(gone.exists() && !dir.0.join("new.txt").exists());
+        assert!(gone.exists() && !dir.0.path().join("new.txt").exists());
         let done = patch(&UNLIMITED, &parsed, &all, &resolve).unwrap();
         assert_eq!(fs::read_to_string(&a).unwrap(), "fn z() {}\nfn b() {}\n");
-        let moved = dir.0.join("moved/b.rs");
+        let moved = dir.0.path().join("moved/b.rs");
         assert_eq!(fs::read_to_string(&moved).unwrap(), "one\n2\n");
         assert!(!b.exists() && !gone.exists());
         assert_eq!(
-            fs::read_to_string(dir.0.join("new.txt")).unwrap(),
+            fs::read_to_string(dir.0.path().join("new.txt")).unwrap(),
             "hello\n"
         );
         assert_eq!(
@@ -1718,8 +1716,8 @@ mod tests {
                 (shown(&b), None),
                 (shown(&moved), Some(digest_file(&moved).unwrap())),
                 (
-                    format!("{}/new.txt", shown(&dir.0)),
-                    Some(digest_file(&dir.0.join("new.txt")).unwrap())
+                    format!("{}/new.txt", shown(dir.0.path())),
+                    Some(digest_file(&dir.0.path().join("new.txt")).unwrap())
                 ),
                 (shown(&gone), None),
             ]
@@ -1776,7 +1774,7 @@ mod tests {
         // Set-id bits are not carried to the new content.
         let script = dir.file("run.sh", b"echo a\n");
         fs::set_permissions(&script, fs::Permissions::from_mode(0o4750)).unwrap();
-        let to = dir.0.join("bin/run.sh");
+        let to = dir.0.path().join("bin/run.sh");
         run(
             format!(
                 "*** Begin Patch\n*** Update File: {}\n*** Move to: {}\n-echo a\n+echo b\n*** End Patch\n",
@@ -1795,7 +1793,7 @@ mod tests {
         // A link is neither deleted nor moved; it is updated through, as
         // edit_file writes.
         let target = dir.file("target.txt", b"t\n");
-        let link = dir.0.join("link.txt");
+        let link = dir.0.path().join("link.txt");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let e = run(
             format!(
@@ -1839,7 +1837,7 @@ mod tests {
         }
 
         // A move whose source cannot be removed keeps no copy.
-        let fixed = dir.0.join("fixed");
+        let fixed = dir.0.path().join("fixed");
         fs::create_dir(&fixed).unwrap();
         let held = fixed.join("held.txt");
         fs::write(&held, "h\n").unwrap();
@@ -1847,7 +1845,7 @@ mod tests {
         fs::set_permissions(&fixed, fs::Permissions::from_mode(0o555)).unwrap();
         // Root writes the directory anyway, and then there is nothing to see.
         let removable = fs::File::create(fixed.join("probe")).is_ok();
-        let away = dir.0.join("away.txt");
+        let away = dir.0.path().join("away.txt");
         if !removable {
             let e = run(
                 format!(
@@ -1971,12 +1969,12 @@ mod tests {
             dir.file(rel, b"");
         }
         let names = |pattern: &str| -> Vec<String> {
-            glob(pattern, &dir.0)
+            glob(pattern, dir.0.path())
                 .unwrap()
                 .paths
                 .iter()
                 .map(|p| {
-                    p.strip_prefix(&format!("{}/", dir.0.display()))
+                    p.strip_prefix(&format!("{}/", dir.0.path().display()))
                         .unwrap()
                         .to_string()
                 })
@@ -1989,9 +1987,11 @@ mod tests {
         assert_eq!(names("src/a/b.[!r]*"), ["src/a/b.txt"]);
         assert_eq!(names(".*.rs"), [".hidden.rs"]);
         assert_eq!(names("*.toml"), ["Cargo.toml"]);
-        assert!(glob("/abs/*", &dir.0).unwrap_err().contains("relative"));
-        assert!(glob("{a,b", &dir.0).unwrap_err().contains("no `}`"));
-        assert!(glob("*", &dir.0.join("Cargo.toml"))
+        assert!(glob("/abs/*", dir.0.path())
+            .unwrap_err()
+            .contains("relative"));
+        assert!(glob("{a,b", dir.0.path()).unwrap_err().contains("no `}`"));
+        assert!(glob("*", &dir.0.path().join("Cargo.toml"))
             .unwrap_err()
             .contains("not a directory"));
     }
@@ -2067,7 +2067,7 @@ mod tests {
             assert!(e.contains("not a regular file"), "{verb}: {e}");
         }
         let dir = Dir::new("fifo");
-        let fifo = dir.0.join("f");
+        let fifo = dir.0.path().join("f");
         let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
         assert!(made.success());
         assert!(read(&fifo, None, None)
@@ -2097,12 +2097,12 @@ mod tests {
         });
         assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
         // Creation is exclusive: one of two makers of a new file wins.
-        let dangling = dir.0.join("dangling");
-        std::os::unix::fs::symlink(dir.0.join("nowhere"), &dangling).unwrap();
+        let dangling = dir.0.path().join("dangling");
+        std::os::unix::fs::symlink(dir.0.path().join("nowhere"), &dangling).unwrap();
         assert!(write(&UNLIMITED, &dangling, "x", None)
             .unwrap_err()
             .contains("link to nothing"));
-        let fresh = dir.0.join("new.txt");
+        let fresh = dir.0.path().join("new.txt");
         let made: Vec<_> = std::thread::scope(|scope| {
             let calls: Vec<_> = (0..4)
                 .map(|n| {
@@ -2119,10 +2119,12 @@ mod tests {
     fn a_glob_pattern_is_bounded() {
         let dir = Dir::new("nest");
         let nested = format!("{}a{}", "{".repeat(2500), "}".repeat(2500));
-        assert!(glob(&nested, &dir.0).unwrap_err().contains("bytes, past"));
+        assert!(glob(&nested, dir.0.path())
+            .unwrap_err()
+            .contains("bytes, past"));
         let groups = "{a}".repeat(MAX_GROUPS + 1);
-        assert!(glob(&groups, &dir.0).unwrap_err().contains("groups"));
-        assert!(glob(&"{a}".repeat(MAX_GROUPS), &dir.0).is_ok());
+        assert!(glob(&groups, dir.0.path()).unwrap_err().contains("groups"));
+        assert!(glob(&"{a}".repeat(MAX_GROUPS), dir.0.path()).is_ok());
         assert_eq!(
             expand("{a,{b,c}}{1,2}").unwrap(),
             ["a1", "a2", "b1", "b2", "c1", "c2"]
@@ -2138,7 +2140,7 @@ mod tests {
         for n in 0..(MAX_GLOB + 3) {
             dir.file(&format!("f{n:05}.txt"), b"");
         }
-        let found = glob("*.txt", &dir.0).unwrap();
+        let found = glob("*.txt", dir.0.path()).unwrap();
         assert_eq!(found.paths.len(), MAX_GLOB);
         assert!(found.more);
         assert!(found.paths.windows(2).all(|w| w[0] < w[1]));

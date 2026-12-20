@@ -19,22 +19,11 @@ use td_agent::host::{Call, Client, Done, Down, Up};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_td-agent");
 
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "td-agent-tool-host-{tag}-{}-{}",
-            std::process::id(),
-            td_agent::store::random_hex(4).unwrap()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+/// A tree under /dev/shm (TESTING.md, "Synced fixture state on a loaded
+/// host"): a write syncs, and on a loaded disk one sync can outlast
+/// `done`'s 20 s.
+fn scratch(tag: &str) -> td_fs::TempDir {
+    td_fs::TempDir::new_in(Path::new("/dev/shm"), &format!("td-agent-tool-host-{tag}")).unwrap()
 }
 
 fn done(client: &mut Client, want: u64) -> Result<Done, String> {
@@ -51,10 +40,10 @@ fn done(client: &mut Client, want: u64) -> Result<Done, String> {
 
 #[test]
 fn the_tool_host_serves_calls_as_a_process() {
-    let scratch = Scratch::new("serve");
+    let scratch = scratch("serve");
     let mut client =
-        Client::spawn(Path::new(PROGRAM), std::slice::from_ref(&scratch.0), None).unwrap();
-    let path = scratch.0.join("f.txt").display().to_string();
+        Client::spawn(Path::new(PROGRAM), &[scratch.path().to_path_buf()], None).unwrap();
+    let path = scratch.path().join("f.txt").display().to_string();
     let id = client
         .call(Call::Write {
             path: path.clone(),
@@ -147,10 +136,10 @@ fn an_unjailed_host_ends_its_command_when_dropped() {
 /// Its input closing ends it, and the calls it was running with it.
 #[test]
 fn the_tool_host_ends_with_its_input() {
-    let scratch = Scratch::new("end");
+    let scratch = scratch("end");
     let mut child = Command::new(PROGRAM)
         .args(["tool-host", "--root"])
-        .arg(&scratch.0)
+        .arg(scratch.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -197,14 +186,14 @@ fn the_tool_host_ends_with_its_input() {
 #[ignore = "needs TD_AGENT_TXT naming a built td-txt"]
 fn grep_and_sed_run_td_txt() {
     let txt = PathBuf::from(std::env::var_os("TD_AGENT_TXT").expect("TD_AGENT_TXT"));
-    let scratch = Scratch::new("txt");
-    let file = scratch.0.join("src/a.rs");
+    let scratch = scratch("txt");
+    let file = scratch.path().join("src/a.rs");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, "fn old() {}\nfn other() {}\n").unwrap();
-    std::fs::write(scratch.0.join("notes.txt"), "old\n").unwrap();
+    std::fs::write(scratch.path().join("notes.txt"), "old\n").unwrap();
     let mut client = Client::spawn(
         Path::new(PROGRAM),
-        std::slice::from_ref(&scratch.0),
+        &[scratch.path().to_path_buf()],
         Some(&txt),
     )
     .unwrap();
@@ -238,14 +227,14 @@ fn grep_and_sed_run_td_txt() {
     // --sandbox: a script that would write another file is refused.
     let id = client
         .call(Call::Sed {
-            script: format!("w {}/stolen", scratch.0.display()),
+            script: format!("w {}/stolen", scratch.path().display()),
             paths: vec![file.display().to_string()],
             extended: false,
         })
         .unwrap();
     let refused = done(&mut client, id).unwrap().text;
     assert!(refused.contains("sandbox"), "{refused}");
-    assert!(!scratch.0.join("stolen").exists());
+    assert!(!scratch.path().join("stolen").exists());
     let id = client
         .call(Call::Grep {
             pattern: "absent".into(),

@@ -484,6 +484,13 @@ two-conversation exchange keeps its store and outbox there, whose
 syncs one timeout spans. The code under test is unchanged; only its
 syncs stop waiting on the host's disk.
 
+Another test's syncs count too when the code under test serializes on a
+lock the whole test binary shares. td-agent's file tools hold one
+(`MUTATIONS`) through each write's syncs, so every test that writes
+through them keeps its tree under `/dev/shm`; otherwise one test's sync
+on a loaded disk holds the tool host's calls in another past their
+deadline.
+
 This relies on the test root's private `/dev/shm`, the memory
 filesystem `run-capped`'s sandbox mounts for each run; a fixture run
 outside that sandbox would share the host's. td-db-server's fixtures
