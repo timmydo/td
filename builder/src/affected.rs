@@ -4409,54 +4409,127 @@ fn run_cargo_groups_on(
         .and(journal.as_ref())
         .and_then(|_| content_tree(root));
     let host = tree.as_ref().and_then(|_| preflight_host(root));
-    let key = host.as_ref().map(|h| {
+    let digest_key = |digest: &[u8; 32]| {
         let mut d = crate::sha256::Sha256::new();
-        d.update(&h.full);
+        d.update(digest);
         crate::sha256::to_base16(&d.finalize())
-    });
+    };
+    let key = host.as_ref().map(|h| digest_key(&h.full));
+    let engine_key = host.as_ref().map(|h| digest_key(&h.engine));
     let canon = canonical_preflight();
-    // Each measured tree's paths, kept for the selection that weighs it.
-    let deltas = std::cell::RefCell::new(std::collections::HashMap::new());
     // One reader graph for every journaled tree weighed: the tree is taken
     // to hold still until the groups start, as each weighing already took
     // it to.
-    let mut misses = crate::check_timing::Misses::default();
-    let vouchers = match (&journal, &key, &tree) {
-        (Some(journal), Some(key), Some(tree)) => {
-            let mut memo = ReaderGraphMemo::default();
-            let wanted: Vec<String> = cmds.iter().map(|c| canon(c)).collect();
-            shared_preflight_passes(
-                &journal.read_lines(key),
-                tree,
-                &wanted,
-                &mut misses,
-                |from| {
-                    let changed = tree_delta(root, from, tree)?;
-                    let distance = changed.len();
-                    deltas.borrow_mut().insert(from.to_string(), changed);
-                    Some(distance)
-                },
-                |from| {
-                    let changed = deltas.borrow_mut().remove(from)?;
-                    cleared_preflights(admission, Some(&mut memo), root, &changed, &canon)
-                },
-            )
-        }
-        _ => {
-            misses.unavailable = cmds.len();
-            std::collections::HashMap::new()
-        }
+    let mut memo = ReaderGraphMemo::default();
+    // The commands journaled under the engine-keyed digest: plain Cargo
+    // runs of uncoupled crates, as this binary would spawn them.
+    let coupled = match engine_key {
+        Some(_) => builder_coupled(admission, root, &mut memo),
+        None => None,
     };
+    // Engine-keyed: a plain Cargo run of an uncoupled crate. A canonical
+    // line naming no builder is the line that runs.
+    let engine_keyed = |line: &str| {
+        engine_keyed_line(line)
+            && cmd_manifest_crate(line).is_some_and(|name| {
+                coupled
+                    .as_ref()
+                    .is_some_and(|set| !set.iter().any(|c| c == name))
+            })
+    };
+    let key_for = |line: &str| match engine_keyed(line) {
+        true => engine_key.as_deref(),
+        false => key.as_deref(),
+    };
+    // Each measured tree's paths, kept for the selection that weighs it.
+    let deltas = std::cell::RefCell::new(std::collections::HashMap::new());
+    let mut misses = crate::check_timing::Misses::default();
+    let mut vouchers = Vouchers::default();
+    match (&journal, &key, &engine_key, &tree) {
+        (Some(journal), Some(key), Some(engine_key), Some(tree)) => {
+            let (engine_wanted, wanted): (Vec<String>, Vec<String>) = cmds
+                .iter()
+                .map(|c| canon(c))
+                .partition(|line| engine_keyed(line));
+            // A tree's paths, measured once; the engine-keyed weighing
+            // ranks by those outside `builder/`, which it sets aside.
+            let measure = |from: &str, engine: bool| {
+                if !deltas.borrow().contains_key(from) {
+                    let changed = tree_delta(root, from, tree)?;
+                    deltas.borrow_mut().insert(from.to_string(), changed);
+                }
+                let deltas = deltas.borrow();
+                let changed = deltas.get(from)?;
+                Some(
+                    changed
+                        .iter()
+                        .filter(|p| !engine || !p.starts_with("builder/"))
+                        .count(),
+                )
+            };
+            if !wanted.is_empty() {
+                vouchers.binary = shared_preflight_passes(
+                    &journal.read_lines(key),
+                    tree,
+                    &wanted,
+                    &mut misses,
+                    |from| measure(from, false),
+                    |from| {
+                        let deltas = deltas.borrow();
+                        let changed = deltas.get(from)?;
+                        let mut cleared =
+                            cleared_preflights(admission, Some(&mut memo), root, changed, &canon)?;
+                        // Under the same builders a coupled crate can still
+                        // read a changed builder file.
+                        if changed.iter().any(|p| p.starts_with("builder/")) {
+                            let coupled = coupled.as_ref()?;
+                            cleared.retain(|cmd| {
+                                cmd_manifest_crate(cmd)
+                                    .is_none_or(|name| !coupled.iter().any(|c| c == name))
+                            });
+                        }
+                        Some(cleared)
+                    },
+                );
+            }
+            if !engine_wanted.is_empty() {
+                vouchers.engine = shared_preflight_passes(
+                    &journal.read_lines(engine_key),
+                    tree,
+                    &engine_wanted,
+                    &mut misses,
+                    |from| measure(from, true),
+                    |from| {
+                        let deltas = deltas.borrow();
+                        let changed = deltas.get(from)?;
+                        cleared_engine_keyed(admission, Some(&mut memo), root, changed, &canon)
+                    },
+                );
+            }
+        }
+        _ => misses.unavailable = cmds.len(),
+    }
     if !reuse {
         misses = crate::check_timing::Misses {
             forced: cmds.len(),
             ..Default::default()
         };
     }
-    // Appends verdicts for this run's tree; nothing without a journal.
+    // Appends verdicts for this run's tree, each under its command's key;
+    // nothing without a journal.
     let mark = |lines: &[String]| {
-        if let (Some(journal), Some(key)) = (&journal, &key) {
-            journal.record_bounded(key, lines, Some(SHARED_PREFLIGHT_BYTES));
+        let Some(journal) = &journal else {
+            return;
+        };
+        for line in lines {
+            let key = line.splitn(3, '\t').nth(2).and_then(key_for);
+            if let Some(key) = key {
+                journal.record_bounded(
+                    key,
+                    std::slice::from_ref(line),
+                    Some(SHARED_PREFLIGHT_BYTES),
+                );
+            }
         }
     };
     let reused = AtomicUsize::new(0);
@@ -4584,7 +4657,6 @@ fn run_cargo_groups_on(
             let (order, timings, lane_grants) = (&order, &timings, &lane_grants);
             let (db, journal) = (&db, journal.as_ref());
             let compositor = &compositor;
-            let host_key = key.as_deref();
             scope.spawn(move || {
                 while let Some(&(_, i)) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Some((_, list)) = groups.get(i) else {
@@ -4593,7 +4665,6 @@ fn run_cargo_groups_on(
                     let mut code = 0;
                     let mut ran = false;
                     let mut passed: Vec<String> = Vec::new();
-                    let mut observation = None;
                     for cmd in list {
                         let line = canon(cmd);
                         if reuse {
@@ -4615,15 +4686,6 @@ fn run_cargo_groups_on(
                             .map(|t| vec![preflight_line(t, PREFLIGHT_FAIL, &line)])
                             .unwrap_or_default();
                         mark(&failed);
-                        let trial = reuse_trial::Trial::start(
-                            admission,
-                            root,
-                            cmd,
-                            *timings,
-                            run_id,
-                            tree.as_deref(),
-                            host.as_ref().zip(host_key),
-                        );
                         let mut native = crate::native_tests::NativeTimes::default();
                         let ((offset, (status, output)), elapsed) = time_preflight(
                             cmd,
@@ -4647,10 +4709,7 @@ fn run_cargo_groups_on(
                                 (offset, result)
                             },
                         );
-                        let got = cargo_status(cmd, status, &output);
-                        if let Some(trial) = trial {
-                            observation = Some((trial, got, elapsed));
-                        }
+                        let got = crate::host_bin::preflight_status(cmd, status, &output);
                         if let (Some(journal), Some(run)) = (timings, run_id) {
                             Attempt {
                                 lane,
@@ -4725,20 +4784,12 @@ fn run_cargo_groups_on(
                     // probes are the expensive part of the recheck.
                     let stable = !passed.is_empty()
                         && host.as_ref().is_some_and(|initial| {
-                            preflight_host(root).is_some_and(|now| now.full == initial.full)
+                            preflight_host(root).is_some_and(|now| {
+                                now.full == initial.full && now.engine == initial.engine
+                            })
                         });
                     if stable {
                         mark(&passed);
-                    }
-                    if let (Some((trial, status, elapsed)), Some(journal)) = (observation, timings)
-                    {
-                        trial.finish(
-                            admission,
-                            journal,
-                            status,
-                            elapsed,
-                            if stable { &passed } else { &[] },
-                        );
                     }
                     if let Some(cell) = codes.get(i) {
                         *cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(code);
@@ -4790,20 +4841,6 @@ fn run_cargo_groups_on(
         }
     }
     0
-}
-
-const WORKSPACE_TESTS: &str = "cargo test --frozen --workspace";
-
-/// Require positive evidence from the workspace suite before journaling it.
-/// A standalone crate can legitimately contain no tests.
-fn cargo_status(command: &str, status: i32, output: &[u8]) -> i32 {
-    if status == 0
-        && command == WORKSPACE_TESTS
-        && !crate::cargo_test_reported_nonzero_tests(output)
-    {
-        return 1;
-    }
-    status
 }
 
 /// What a red of `line` on `tree` records: `fail` there, and on every tree
@@ -4948,7 +4985,8 @@ fn tree_delta(root: &Path, from: &str, to: &str) -> Option<Vec<String>> {
 }
 
 /// Given the complete list validated by `tree_delta`, clear only known
-/// commands outside its selection. A selection error clears nothing.
+/// commands outside its selection; with no path, every known command. A
+/// selection error clears nothing.
 fn cleared_preflights(
     admission: &allocation::Alloc,
     memo: Option<&mut ReaderGraphMemo>,
@@ -4958,17 +4996,21 @@ fn cleared_preflights(
 ) -> Option<std::collections::HashSet<String>> {
     let known = cargo_test_cmds_all(admission, root).ok()?;
     let roster = discover_gate_crates(root).ok()?;
-    let owed: std::collections::HashSet<String> =
-        narrow_cargo_commands(admission, memo, root, &roster, changed)
-            .ok()?
-            .iter()
-            .map(|c| canon(c))
-            .collect();
+    let owed: Option<std::collections::HashSet<String>> = match changed.is_empty() {
+        true => None,
+        false => Some(
+            narrow_cargo_commands(admission, memo, root, &roster, changed)
+                .ok()?
+                .iter()
+                .map(|c| canon(c))
+                .collect(),
+        ),
+    };
     Some(
         known
             .iter()
             .map(|c| canon(c))
-            .filter(|c| !owed.contains(c))
+            .filter(|c| owed.as_ref().is_none_or(|owed| !owed.contains(c)))
             .collect(),
     )
 }
@@ -5202,9 +5244,211 @@ fn elf_loaded_digest(file: &std::fs::File, len: u64, buffer: &mut [u8]) -> Optio
 /// td-photo runs its decode oracles when dav1d is present on PATH.
 const PREFLIGHT_PATH_TOOLS: &[&str] = &["dav1d"];
 
+/// The trees whose passes vouch for each command here, from the journal
+/// under each key; a command is wanted under one key only.
+#[derive(Default)]
+struct Vouchers {
+    binary: std::collections::HashMap<String, Vec<String>>,
+    engine: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl Vouchers {
+    fn get(&self, line: &str) -> Option<&Vec<String>> {
+        self.binary.get(line).or_else(|| self.engine.get(line))
+    }
+
+    fn contains_key(&self, line: &str) -> bool {
+        self.get(line).is_some()
+    }
+}
+
+/// The digest of the host-only code that judges, records and keys a
+/// preflight verdict (`tests::PREFLIGHT_RECORDER`), which
+/// `the_preflight_recorder_digest_is_pinned` holds to its sources. The
+/// engine-keyed digest takes it, so a change to that code re-keys every
+/// engine-keyed pass as an engine change does.
+const PREFLIGHT_RECORDER_DIGEST: &str =
+    "0b4a7d4b48730a300bcdface52f12c67530ebe80ea77f3937b3e62032597824a";
+
+/// The two host digests a preflight verdict is journaled under: `full`
+/// binds both builders' loaded bytes, `engine` only their engine
+/// fingerprints (`engine_keyed`).
 struct PreflightHost {
     full: [u8; 32],
-    trial: [u8; 32],
+    engine: [u8; 32],
+}
+
+/// The engine fingerprint the runner at `path` was built with, as it
+/// reports it, or None if it cannot say.
+fn reported_engine_fingerprint(path: &Path) -> Option<[u8; 64]> {
+    let mut cmd = Command::new(path);
+    cmd.arg("engine-fingerprint")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    crate::host_bin::arm_check_child(&mut cmd);
+    let out = cmd.output().ok()?;
+    let text = out.stdout.strip_suffix(b"\n")?;
+    (out.status.success()
+        && text.len() == 64
+        && text
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)))
+    .then(|| <[u8; 64]>::try_from(text).ok())
+    .flatten()
+}
+
+/// Whether a canonical preflight line is a plain Cargo test or Clippy run
+/// of one roster crate: nothing of td-builder's but the cargo runner and
+/// the engine-side executor (`host_bin::run_preflight_line`) takes part
+/// in it. The crate must also not be builder-coupled (`builder_coupled`).
+fn engine_keyed_line(line: &str) -> bool {
+    (line.starts_with("cargo test --frozen --manifest-path td-")
+        || line.starts_with("cargo clippy --frozen --manifest-path td-"))
+        && !line
+            .as_bytes()
+            .windows(b"builder".len())
+            .any(|w| w.eq_ignore_ascii_case(b"builder"))
+        && cmd_manifest_crate(line).is_some()
+}
+
+/// The roster crates whose tests or build may run a td-builder or read the
+/// builder's files: one whose sources, with every file they include
+/// outside another roster crate's sources, name the binary, its variables
+/// or a path into `builder/` (`may_couple_builder`), or whose manifest
+/// does in either quoting; any whose scan is incomplete; and every crate
+/// that reads one of those, by the reader graph or by naming its
+/// directory in that expanded text. Their legs stay binary-keyed. None
+/// when the roster or its reader graph cannot be read.
+fn builder_coupled(
+    admission: &allocation::Alloc,
+    root: &Path,
+    memo: &mut ReaderGraphMemo,
+) -> Option<Vec<String>> {
+    let roster = discover_gate_crates(root).ok()?;
+    let mut coupled: Vec<String> = Vec::new();
+    // (read, reader) edges the expanded text adds to the reader graph.
+    let mut named: Vec<(String, String)> = Vec::new();
+    for krate in &roster {
+        let scope = source_reads::Scope::Workspace(&roster, &krate.name);
+        let (text, manifest, complete) = crate_reader_scope_inputs(root, krate, scope).ok()?;
+        let manifest_couples = manifest.lines().map(manifest_line).any(|line| {
+            may_couple_builder("", line) || line.contains("builder'") || line.contains("'builder")
+        });
+        if !complete || manifest_couples || may_couple_builder(&krate.name, &text) {
+            push_unique(&mut coupled, &krate.name);
+        }
+        let mut refused = false;
+        each_crate_dir_named(&text, &roster, |read| {
+            if read.name != krate.name
+                && !named
+                    .iter()
+                    .any(|(r, by)| *r == read.name && *by == krate.name)
+            {
+                let edge = allocation::string_in(admission, &read.name)
+                    .and_then(|r| Ok((r, allocation::string_in(admission, &krate.name)?)));
+                refused |= edge
+                    .and_then(|edge| allocation::push_in(admission, &mut named, edge))
+                    .is_err();
+            }
+        });
+        if refused {
+            return None;
+        }
+    }
+    let graph = memo.graph(root, &roster).ok()?;
+    let mut next = 0;
+    while let Some(name) = coupled.get(next).cloned() {
+        next += 1;
+        for (read, readers) in &graph.readers {
+            if *read == name {
+                for reader in readers {
+                    push_unique(&mut coupled, reader);
+                }
+            }
+        }
+        for (read, reader) in &named {
+            if *read == name {
+                push_unique(&mut coupled, reader);
+            }
+        }
+    }
+    Some(coupled)
+}
+
+/// Whether source `text` may run td-builder or read a file under
+/// `builder/`: its binary or variable names, a path into or ending at the
+/// builder's directory, joined in a `concat!` or split across literals or
+/// not, or a bare `"builder"` a path could be joined from, but the pinned
+/// literals that name no path: the workload builder's join socket every
+/// crate including the engine's account table sees, a launcher word and a
+/// refused selection in its test.
+fn may_couple_builder(reader: &str, text: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "td-builder",
+        "td_builder",
+        "TD_BUILDER",
+        "builder/",
+        "builder\\",
+        "/builder\"",
+    ];
+    // The join socket's path holds a name but names no binary or file: the
+    // whole path, ended by a quote or whitespace.
+    const SOCKET: &str = "/run/td-builder-join";
+    let in_socket = |name: &str, at: usize| {
+        SOCKET.match_indices(name).any(|(offset, _)| {
+            at.checked_sub(offset)
+                .and_then(|start| text.get(start..))
+                .and_then(|rest| rest.strip_prefix(SOCKET))
+                .is_some_and(|after| {
+                    after
+                        .chars()
+                        .next()
+                        .is_none_or(|c| c == '"' || c.is_whitespace())
+                })
+        })
+    };
+    if NAMES
+        .iter()
+        .any(|name| text.match_indices(name).any(|(at, _)| !in_socket(name, at)))
+        || source_reads::split_directory(text, "builder")
+    {
+        return true;
+    }
+    let bare = text.matches("\"builder\"").count();
+    bare != 0
+        && !match reader {
+            "td-compositor" => {
+                bare == 1 && text.contains(r#"("builder", "SETTINGS", LaunchRequest::Settings),"#)
+            }
+            "td-authd" => {
+                bare == 1
+                    && text.contains(
+                        "\"review \",\n        \"builder\",\n        \"/bin/td-settings\",",
+                    )
+            }
+            _ => false,
+        }
+}
+
+/// The commands a journaled pass of an engine-keyed command on tree
+/// `from` answers for here, given the paths `changed` between the trees.
+/// A path under `builder/` reaches such a command only through the code
+/// both binaries run, which its key holds, and the crate reads none of
+/// those files, being uncoupled: so those paths are set aside, and the
+/// rest narrow as usual; with none left every known command is cleared.
+fn cleared_engine_keyed(
+    admission: &allocation::Alloc,
+    memo: Option<&mut ReaderGraphMemo>,
+    root: &Path,
+    changed: &[String],
+    canon: &impl Fn(&str) -> String,
+) -> Option<std::collections::HashSet<String>> {
+    let rest: Vec<String> = changed
+        .iter()
+        .filter(|p| !p.starts_with("builder/"))
+        .cloned()
+        .collect();
+    cleared_preflights(admission, memo, root, &rest, canon)
 }
 
 /// What selects and configures the toolchain a cargo preflight runs, which
@@ -5252,7 +5496,8 @@ fn preflight_host(root: &Path) -> Option<PreflightHost> {
         .collect();
     vars.sort();
     let mut h = crate::sha256::Sha256::new();
-    let mut trial = crate::sha256::Sha256::new();
+    let mut engine = crate::sha256::Sha256::new();
+    engine.update(b"td-preflight-engine-keyed-v1\0");
     let feed = |h: &mut crate::sha256::Sha256, name: &str, value: Option<&[u8]>| {
         h.update(name.as_bytes());
         match value {
@@ -5264,10 +5509,16 @@ fn preflight_host(root: &Path) -> Option<PreflightHost> {
             None => h.update(b"\0absent"),
         }
     };
-    let mut field = |name: &str, value: Option<&[u8]>| {
-        feed(&mut h, name, value);
-        if !matches!(name, "runner" | "td-builder") {
-            feed(&mut trial, name, value);
+    // The binary-keyed digest takes both builders' loaded bytes; the
+    // engine-keyed one takes their engine fingerprints instead.
+    let mut field = |name: &str, value: Option<&[u8]>| match name {
+        "runner" | "td-builder" => feed(&mut h, name, value),
+        "runner engine" | "runner bytes" | "td-builder engine" | "recorder" => {
+            feed(&mut engine, name, value)
+        }
+        _ => {
+            feed(&mut h, name, value);
+            feed(&mut engine, name, value);
         }
     };
     field("vars", Some(&(vars.len() as u64).to_le_bytes()));
@@ -5293,13 +5544,32 @@ fn preflight_host(root: &Path) -> Option<PreflightHost> {
             }
         }
     }
-    let runner = loaded_digest(&root.join("target/release/td-builder"));
+    let runner_path = root.join("target/release/td-builder");
+    let runner = loaded_digest(&runner_path);
     field("runner", runner.as_deref());
     // This td-builder runs the format check and the crate drivers.
     let me = std::env::current_exe()
         .ok()
         .and_then(|exe| loaded_digest(&exe));
     field("td-builder", me.as_deref());
+    let own = env!("TD_BUILDER_ENGINE_FINGERPRINT").as_bytes();
+    field("td-builder engine", Some(own));
+    field("recorder", Some(PREFLIGHT_RECORDER_DIGEST.as_bytes()));
+    // Equal loaded bytes carry the same compiled-in fingerprint. A runner
+    // that cannot say is keyed by its bytes, under another name.
+    let asked;
+    let reported: Option<&[u8]> = match (&runner, &me) {
+        (Some(r), Some(m)) if r == m => Some(own),
+        (Some(_), _) => {
+            asked = reported_engine_fingerprint(&runner_path);
+            asked.as_ref().map(|f| f.as_slice())
+        }
+        _ => None,
+    };
+    match reported {
+        Some(fingerprint) => field("runner engine", Some(fingerprint)),
+        None => field("runner bytes", runner.as_deref()),
+    }
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let probe = |program: &str, args: &[&str]| -> Option<Vec<u8>> {
         let out = Command::new(program)
@@ -5345,179 +5615,8 @@ fn preflight_host(root: &Path) -> Option<PreflightHost> {
     }
     Some(PreflightHost {
         full: h.finalize(),
-        trial: trial.finalize(),
+        engine: engine.finalize(),
     })
-}
-
-// A measurement only. No trial record enters the verdict journal or plan.
-mod reuse_trial {
-    use super::*;
-    use crate::verdict_journal::Journal;
-
-    const HISTORY: &str = "reuse-trial-v1";
-    const SHARED: &[&str] = &[
-        ".cargo",
-        "builder/src/run_capped.rs",
-        "builder/src/sys.rs",
-        "builder/src/test_root.rs",
-    ];
-
-    fn inputs(
-        admission: &allocation::Alloc,
-        root: &Path,
-        tree: &str,
-        name: &str,
-    ) -> Option<Vec<u8>> {
-        let mut buf = [0; 128];
-        let lock =
-            allocation::format_into(&mut buf, format_args!("{tree}:{name}/Cargo.lock")).ok()?;
-        let bytes = preflight_git(root, &["cat-file", "blob", lock], None)?;
-        let names = lock_package_names(lock, std::str::from_utf8(&bytes).ok()?).ok()?;
-        if !names.iter().any(|n| n == name) {
-            return None;
-        }
-        let query = ["ls-tree", "-z", tree, "--"];
-        let capacity = names.len().checked_add(query.len() + SHARED.len())?;
-        let mut args = allocation::with_capacity_in(admission, capacity).ok()?;
-        allocation::extend_from_slice_in(admission, &mut args, &query).ok()?;
-        allocation::extend_from_slice_in(admission, &mut args, SHARED).ok()?;
-        for package in &names {
-            if !package.starts_with("td-")
-                || !package
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            {
-                return None;
-            }
-            allocation::push_in(admission, &mut args, package.as_str()).ok()?;
-        }
-        let entries = preflight_git(root, &args, None)?;
-        let mut files = 0;
-        let mut dirs = 0;
-        for row in entries.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-            if row.starts_with(b"040000 tree ") {
-                dirs += 1;
-            } else if row.starts_with(b"100644 blob ") {
-                files += 1;
-            } else {
-                return None;
-            }
-        }
-        (dirs == names.len() + 1 && files == SHARED.len() - 1).then_some(entries)
-    }
-
-    fn prediction<'a>(lines: &'a [String], key: &str, host: &str) -> (&'static str, &'a str) {
-        for line in lines.iter().rev() {
-            let mut fields = line.split('\t');
-            if fields.next() != Some(key) {
-                continue;
-            }
-            // The newest attempt wins, even if interrupted or malformed.
-            let [run, previous, tree, _name, _kind, _source, state, ms, status] =
-                std::array::from_fn(|_| fields.next().unwrap_or_default());
-            if state == "pass"
-                && status == "0"
-                && fields.next().is_none()
-                && git_object_name(previous)
-                && git_object_name(tree)
-                && run.parse::<u128>().is_ok()
-                && ms.parse::<u128>().is_ok()
-            {
-                return (if previous == host { "same" } else { "cross" }, run);
-            }
-            break;
-        }
-        ("cold", "0")
-    }
-
-    pub(super) struct Trial<'a> {
-        prefix: String,
-        cmd: &'a str,
-    }
-
-    impl<'a> Trial<'a> {
-        pub(super) fn start(
-            admission: &allocation::Alloc,
-            root: &Path,
-            cmd: &'a str,
-            journal: Option<&Journal>,
-            run: Option<u128>,
-            tree: Option<&str>,
-            host: Option<(&PreflightHost, &str)>,
-        ) -> Option<Self> {
-            let name = match cmd {
-                "cargo test --frozen --manifest-path td-js/Cargo.toml" => "td-js",
-                "cargo test --frozen --manifest-path td-js-web/Cargo.toml" => "td-js-web",
-                _ => return None,
-            };
-            let (context, full) = host?;
-            let (journal, run, tree) = (journal?, run?, tree?);
-            let mut digest = crate::sha256::Sha256::new();
-            digest.update(&context.trial);
-            digest.update(cmd.as_bytes());
-            digest.update(b"\0");
-            digest.update(&inputs(admission, root, tree, name)?);
-            let key = crate::sha256::to_base16(&digest.finalize());
-            let lines = journal.read_lines(HISTORY);
-            let (kind, source) = prediction(&lines, &key, full);
-            let prefix = allocation::format_in(
-                admission,
-                format_args!("{key}\t{run}\t{full}\t{tree}\t{name}\t{kind}\t{source}"),
-            )
-            .ok()?;
-            let row =
-                allocation::format_in(admission, format_args!("{prefix}\tstart\t0\t-")).ok()?;
-            journal.record_bounded(HISTORY, &[row], Some(256 << 10));
-            Some(Self { prefix, cmd })
-        }
-
-        pub(super) fn finish(
-            &self,
-            admission: &allocation::Alloc,
-            journal: &Journal,
-            status: i32,
-            elapsed: std::time::Duration,
-            passes: &[String],
-        ) {
-            let outcome = if status != 0 {
-                "fail"
-            } else if passes
-                .iter()
-                .any(|p| p.rsplit_once('\t').is_some_and(|(_, cmd)| cmd == self.cmd))
-            {
-                "pass"
-            } else {
-                "unstable"
-            };
-            if let Ok(row) = allocation::format_in(
-                admission,
-                format_args!(
-                    "{}\t{outcome}\t{}\t{status}",
-                    self.prefix,
-                    elapsed.as_millis()
-                ),
-            ) {
-                journal.record_bounded(HISTORY, &[row], Some(256 << 10));
-            }
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::prediction;
-        #[test]
-        fn reuse_trial_does_not_look_past_a_newer_incomplete_attempt() {
-            let host = "a".repeat(64);
-            let row = format!("key\t123\t{host}\t{host}\ttd-js\tcold\t0");
-            let mut rows = vec![format!("{row}\tpass\t900\t0")];
-            assert_eq!(prediction(&rows, "key", &host), ("same", "123"));
-            for suffix in ["start\t0\t-", "unstable\t1\t0", "pass\t4\t1", "pass\t"] {
-                rows.truncate(1);
-                rows.push(format!("{row}\t{suffix}"));
-                assert_eq!(prediction(&rows, "key", &host), ("cold", "0"));
-            }
-        }
-    }
 }
 
 /// The most cargo groups a run has at once.
@@ -5562,7 +5661,7 @@ fn run_cargo_captured(
     let Some(manifest) =
         canonical.strip_prefix("td-builder gate-crates native-compositor --manifest-path ")
     else {
-        return run_shell_captured(
+        return crate::host_bin::run_preflight_line(
             admission,
             root,
             cmd,
@@ -5596,46 +5695,6 @@ fn run_cargo_captured(
             }
             (1, output)
         }
-    }
-}
-
-/// `run_shell` with the output captured rather than inherited, and cargo's
-/// job count set for a run that shares the machine. stderr is joined to
-/// stdout inside the shell, so the two keep their order — cargo's build
-/// lines before the tests they built — where two pipes read whole would put
-/// every diagnostic after every test. Piped, cargo sees no terminal and
-/// drops its colour, so it is asked for when the reader has one, unless the
-/// caller already decided.
-fn run_shell_captured(
-    admission: &allocation::Alloc,
-    root: &Path,
-    script: &str,
-    jobs: &str,
-    live: bool,
-) -> (i32, Vec<u8>) {
-    let mut cmd = Command::new("sh");
-    crate::host_bin::preflight_environment(&mut cmd, jobs);
-    cmd.arg("-c")
-        .arg(format!("exec 2>&1\n{script}"))
-        .current_dir(root)
-        .stdin(std::process::Stdio::null());
-    let result = if live {
-        crate::host_bin::live_cargo(
-            admission,
-            &mut cmd,
-            &mut std::io::stdout(),
-            script == WORKSPACE_TESTS,
-        )
-    } else {
-        cmd.output()
-    };
-    match result {
-        Ok(out) => (out.status.code().unwrap_or(1), out.stdout),
-        Err(e) if live => {
-            eprintln!("could not run `{script}`: {e}");
-            (1, Vec::new())
-        }
-        Err(e) => (1, format!("could not run `{script}`: {e}\n").into_bytes()),
     }
 }
 
@@ -7911,7 +7970,10 @@ fn native_command(cmd: &str) -> bool {
 /// written to catch after `td-install` landed guarded but uncompiled.
 fn cargo_test_cmds_all(admission: &allocation::Alloc, root: &Path) -> Result<Vec<String>, String> {
     let crates = discover_gate_crates(root)?;
-    let mut out = vec![gate_command(admission, false)?, WORKSPACE_TESTS.to_string()];
+    let mut out = vec![
+        gate_command(admission, false)?,
+        crate::host_bin::WORKSPACE_TESTS.to_string(),
+    ];
     for k in &crates {
         let mut cmd = crate_test_command(k)?;
         if let Some(args) = &k.test_args {
@@ -10365,6 +10427,71 @@ mod tests {
         words
     }
 
+    /// Calls that change what this process's children inherit: its
+    /// environment, directory, descriptors, namespaces, mounts, session,
+    /// limits and priority. Each is matched at an identifier boundary
+    /// before a call or turbofish (`calls_at_boundary`).
+    const PROCESS_STATE_MUTATORS: &[&str] = &[
+        "set_var",
+        "remove_var",
+        "set_current_dir",
+        "enter_private_userns",
+        "nice_self_for_builds",
+        "map_userns_id",
+        "unshare",
+        "mount",
+        "restrict_mount",
+        "pivot_root",
+        "umount2",
+        "bring_loopback_up",
+        "setsid",
+        "set_pdeathsig",
+        "mark_extra_descriptors_cloexec",
+        "close_reaper_descriptors",
+        "fork",
+        "set_self_priority",
+        "set_rlimit",
+        "close",
+    ];
+
+    /// The `cfg_attr(...)` spans of `code`, however rustfmt wrapped them.
+    fn cfg_attr_spans(code: &str) -> Vec<&str> {
+        let mut spans = Vec::new();
+        for (at, _) in code.match_indices("cfg_attr") {
+            let rest = code.get(at..).unwrap_or("");
+            let mut depth = 0usize;
+            let mut end = rest.len();
+            for (i, c) in rest.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' if depth == 1 => {
+                        end = i;
+                        break;
+                    }
+                    ')' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            spans.push(rest.get(..end).unwrap_or(rest));
+        }
+        spans
+    }
+
+    /// How often `code` calls `name` at an identifier boundary: followed by
+    /// `(` or a turbofish, or named as `sys::name` at all.
+    fn calls_at_boundary(code: &str, name: &str) -> usize {
+        code.match_indices(name)
+            .filter(|(at, _)| {
+                let before = code.get(..*at).and_then(|t| t.chars().next_back());
+                let after = code.get(at + name.len()..).unwrap_or("").trim_start();
+                !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && (after.starts_with('(')
+                        || after.starts_with("::<")
+                        || code.get(..*at).is_some_and(|t| t.ends_with("sys::")))
+            })
+            .count()
+    }
+
     /// `needle` at an identifier boundary. A bare `contains` for a module name
     /// followed by `::` matches `already::` too — fail-safe, but it reds on
     /// the wrong file.
@@ -10515,6 +10642,15 @@ mod tests {
     ///    host code without naming it.
     /// 5. No host-only file exports a macro or declares one at module
     ///    level: a macro is reached without its module's name.
+    /// 6. No host-only file uses `unsafe` or a linkage attribute (a global
+    ///    allocator, a link section, an exported symbol): each reaches
+    ///    engine code, the runner's included, without a name.
+    /// 7. No host-only file calls a `PROCESS_STATE_MUTATORS` entry, but the
+    ///    gate body of `stage0-place-without-guix` (a verb run in a process
+    ///    of its own, which no other host-only file names) once each: an
+    ///    engine-keyed preflight inherits the state of the process that
+    ///    spawns it, and its key holds only that process's engine code
+    ///    (`CHECKS.md`, "Preflight verdict journal").
     ///
     /// A directory entry of the set is no module and is reached by path
     /// alone, which rule 2 covers. Positive controls: each host-only verb
@@ -10630,6 +10766,55 @@ mod tests {
                         && !code.lines().any(|l| l.starts_with("macro_rules!")),
                     "{rel} offers a macro: one is reached without its module's name"
                 );
+                // Rule 6: linkage reaches engine code without a name.
+                for attribute in [
+                    "global_allocator",
+                    "link_section",
+                    "no_mangle",
+                    "export_name",
+                    "#[used",
+                    "panic_handler",
+                ] {
+                    assert!(
+                        !code.contains(attribute),
+                        "{rel} uses {attribute}: it would change engine code without naming it"
+                    );
+                }
+                assert!(
+                    !cfg_attr_spans(code)
+                        .iter()
+                        .any(|span| names_at_boundary(span, "used")),
+                    "{rel} may apply `used` through cfg_attr"
+                );
+                assert!(
+                    !names_at_boundary(code, "unsafe"),
+                    "{rel} uses unsafe: a foreign call could change what a spawned \
+                     preflight inherits"
+                );
+                // Rule 7: the process an engine-keyed preflight is spawned
+                // from keeps the state its engine code gave it. Only the
+                // `stage0-place-without-guix` body, a verb run in a process
+                // of its own, enters a namespace and mounts.
+                for mutator in PROCESS_STATE_MUTATORS {
+                    let allowed = match (rel.as_str(), *mutator) {
+                        ("gate_bodies.rs", "enter_private_userns" | "mount") => 1,
+                        _ => 0,
+                    };
+                    assert_eq!(
+                        calls_at_boundary(code, mutator),
+                        allowed,
+                        "{rel} calls {mutator}: an engine-keyed preflight spawned from \
+                         this process would inherit state its key does not hold"
+                    );
+                }
+                assert!(
+                    !shipped.contains("oom_score_adj"),
+                    "{rel} names the OOM score"
+                );
+                assert!(
+                    rel == "gate_bodies.rs" || !code.contains("stage0_place_without_guix"),
+                    "{rel} reaches the namespaced gate body in process"
+                );
                 continue;
             }
             engine_files += 1;
@@ -10715,6 +10900,34 @@ mod tests {
         // Positive controls over known edges and over each detector's shape.
         let by_rel = |rel: &str| files.iter().find(|s| s.rel == rel).unwrap();
         assert!(names(&by_rel("gates.rs").code, "gate_bodies"));
+        // Rules 6 and 7: the pinned gate-body calls are found, and each
+        // spelling a call can take.
+        let bodies = &by_rel("gate_bodies.rs").code;
+        assert_eq!(calls_at_boundary(bodies, "mount"), 1);
+        assert_eq!(calls_at_boundary(bodies, "enter_private_userns"), 1);
+        assert_eq!(
+            calls_at_boundary(
+                "std::env::set_var::<_, _>(k, v); env::set_var (k, v); sys::setsid;",
+                "set_var"
+            ),
+            2
+        );
+        assert_eq!(calls_at_boundary("sys::setsid;", "setsid"), 1);
+        let wrapped = "#[cfg_attr(\n    target_os = \"linux\",\n    used\n)]\nstatic X: u8 = 0;";
+        assert!(cfg_attr_spans(wrapped)
+            .iter()
+            .any(|span| names_at_boundary(span, "used")));
+        assert!(!cfg_attr_spans("#[cfg_attr(test, allow(unused))]")
+            .iter()
+            .any(|span| names_at_boundary(span, "used")));
+        assert!(
+            !blank_strings("fs::write(\"/proc/self/oom_score_adj\", b)").contains("oom_score_adj"),
+            "the OOM score is a string, so it is read from the unblanked source"
+        );
+        assert_eq!(
+            calls_at_boundary("remount(x); \"mount ns\"; mountpoint(x)", "mount"),
+            0
+        );
         let gates = by_rel("gates.rs");
         assert!(
             included_paths(&gates.code, &gates.shipped).is_err(),
@@ -11885,12 +12098,18 @@ mod tests {
             std::fs::read(&path)?,
             b"before\ntest result: ok. 1 passed; 0 failed\n"
         );
-        assert_eq!(cargo_status(WORKSPACE_TESTS, 0, &output.stdout), 0);
+        assert_eq!(
+            crate::host_bin::preflight_status(crate::host_bin::WORKSPACE_TESTS, 0, &output.stdout),
+            0
+        );
         let mut command = Command::new("sh");
         command.args(["-c", "echo 'test result: ok. 0 passed; 0 failed'"]);
         let output = crate::host_bin::live_cargo(&admission, &mut command, &mut log, true)?;
         assert!(output.status.success());
-        assert_eq!(cargo_status(WORKSPACE_TESTS, 0, &output.stdout), 1);
+        assert_eq!(
+            crate::host_bin::preflight_status(crate::host_bin::WORKSPACE_TESTS, 0, &output.stdout),
+            1
+        );
         let mut command = Command::new("sh");
         command.args(["-c", "echo tail; exit 7"]);
         let output =
@@ -11940,15 +12159,15 @@ mod tests {
     fn cargo_status_rejects_vacuous_tests_and_propagates_failures() {
         let workspace = "cargo test --frozen --workspace";
         let pass = b"test result: ok. 1 passed; 0 failed";
-        assert_eq!(cargo_status(workspace, 0, pass), 0);
-        assert_eq!(cargo_status(workspace, 69, pass), 69);
-        assert_eq!(cargo_status(workspace, 1, pass), 1);
+        assert_eq!(crate::host_bin::preflight_status(workspace, 0, pass), 0);
+        assert_eq!(crate::host_bin::preflight_status(workspace, 69, pass), 69);
+        assert_eq!(crate::host_bin::preflight_status(workspace, 1, pass), 1);
         assert_eq!(
-            cargo_status(workspace, 0, b"test result: ok. 0 passed; 0 failed"),
+            crate::host_bin::preflight_status(workspace, 0, b"test result: ok. 0 passed; 0 failed"),
             1
         );
-        assert_eq!(cargo_status(workspace, 0, b""), 1);
-        assert_eq!(cargo_status("cargo clippy", 0, b""), 0);
+        assert_eq!(crate::host_bin::preflight_status(workspace, 0, b""), 1);
+        assert_eq!(crate::host_bin::preflight_status("cargo clippy", 0, b""), 0);
     }
 
     #[test]
@@ -14620,18 +14839,200 @@ mod tests {
         );
     }
 
+    /// The real roster's coupling: every crate that runs a td-builder or
+    /// reads the builder's files is found, and so is a crate whose scan is
+    /// incomplete or that reads one of those; the join socket's path and
+    /// the pinned bare `"builder"` literals couple nothing.
     #[test]
-    fn reuse_trial_observes_a_cross_builder_failure_without_skipping_the_test() {
+    fn crates_that_run_or_read_the_builder_are_coupled() {
+        let root = repo_root();
+        let coupled = builder_coupled(
+            &allocation::Alloc::UNLIMITED,
+            &root,
+            &mut ReaderGraphMemo::default(),
+        )
+        .expect("the roster and its reader graph read");
+        for name in [
+            "td-agent",
+            "td-firstboot",
+            "td-forge",
+            "td-image-transfer",
+            "td-infra",
+            "td-mta",
+            "td-svc",
+            "td-update",
+            "td-vm",
+        ] {
+            assert!(
+                coupled.iter().any(|c| c == name),
+                "{name} runs or reads the builder"
+            );
+        }
+        for name in ["td-authd", "td-widgets", "td-ui"] {
+            assert!(
+                coupled.iter().any(|c| c == name),
+                "{name} reads a coupled crate"
+            );
+        }
+        for name in [
+            "td-std",
+            "td-primitives",
+            "td-js",
+            "td-boot",
+            "td-db-server",
+        ] {
+            assert!(
+                !coupled.iter().any(|c| c == name),
+                "{name} names no builder file"
+            );
+        }
+        assert!(may_couple_builder(
+            "td-x",
+            "Path::new(\"builder\").join(\"src\")"
+        ));
+        assert!(may_couple_builder(
+            "td-x",
+            "concat!(\"../build\", \"er/src/x.rs\")"
+        ));
+        assert!(may_couple_builder(
+            "td-x",
+            "include!(\"../../builder/src/x.rs\")"
+        ));
+        assert!(!may_couple_builder("td-x", "a builder pattern"));
+        assert!(may_couple_builder(
+            "td-x",
+            "concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../buil\", \"der/src/x.rs\")"
+        ));
+        assert!(may_couple_builder(
+            "td-x",
+            "[\"../buil\", \"der/src/x.rs\"].concat()"
+        ));
+        // A quote char literal or an escaped quote earlier keeps the
+        // literals paired.
+        assert!(may_couple_builder(
+            "td-x",
+            "let q = '\"'; let e = \"\\\"\"; [\"../buil\", \"der/src/x.rs\"].concat()"
+        ));
+        assert!(may_couple_builder(
+            "td-x",
+            "r#\"a \" b\"#; [\"../buil\", \"der/src/x.rs\"].concat()"
+        ));
+        assert!(may_couple_builder("td-x", "\"/run/td-builder-joinx\""));
+        assert!(may_couple_builder("td-x", "\"/run/td-builder-join/../x\""));
+        assert!(!may_couple_builder(
+            "td-x",
+            "Path::new(\"/run/td-builder-join\")"
+        ));
+        assert!(!may_couple_builder(
+            "td-compositor",
+            "(\"builder\", \"SETTINGS\", LaunchRequest::Settings),"
+        ));
+        assert!(may_couple_builder(
+            "td-compositor",
+            "(\"builder\", \"SETTINGS\", LaunchRequest::Settings),\n\"builder\""
+        ));
+    }
+
+    /// The items of affected.rs that judge, record or key a preflight
+    /// verdict; with `verdict_journal.rs`, the sources
+    /// `PREFLIGHT_RECORDER_DIGEST` pins. Selection and narrowing are left
+    /// out: they decide only what this run reuses, never what it records.
+    const PREFLIGHT_RECORDER: &[&str] = &[
+        "const SHARED_PREFLIGHT_BYTES",
+        "const PREFLIGHT_PASS",
+        "const PREFLIGHT_FAIL",
+        "fn preflight_line",
+        "fn run_cargo_groups_on",
+        "fn red_lines",
+        "fn canonical_preflight",
+        "const PREFLIGHT_INDEX",
+        "fn preflight_git",
+        "fn content_tree",
+        "fn loaded_digest",
+        "const PREFLIGHT_PATH_TOOLS",
+        "struct PreflightHost",
+        "fn reported_engine_fingerprint",
+        "fn preflight_host",
+        "fn run_cargo_captured",
+        "fn shell_quote",
+        "fn elf_loaded_digest",
+        "fn hash_file_range",
+        "fn git_index_path",
+        "fn git_object_name",
+        "struct Vouchers",
+        "impl Vouchers",
+        "fn engine_keyed_line",
+        "fn builder_coupled",
+        "fn may_couple_builder",
+        "fn cleared_engine_keyed",
+        "fn each_crate_dir_named",
+        "fn crate_reader_scope_inputs",
+    ];
+
+    /// An engine-keyed pass is shared by every builder with the same
+    /// engine, so the host-only code that writes it is keyed by its
+    /// sources: a change to one fails here until the pin moves with it.
+    #[test]
+    fn the_preflight_recorder_digest_is_pinned() {
+        let root = repo_root();
+        let text = std::fs::read_to_string(root.join("builder/src/affected.rs")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let mut h = crate::sha256::Sha256::new();
+        for item in PREFLIGHT_RECORDER {
+            let starts: Vec<usize> = (0..lines.len())
+                .filter(|&i| {
+                    let line = lines[i].strip_prefix("pub(crate) ").unwrap_or(lines[i]);
+                    line.strip_prefix(item)
+                        .is_some_and(|rest| rest.starts_with([':', '(', '<', ' ']))
+                })
+                .collect();
+            assert_eq!(starts.len(), 1, "{item} is one item of affected.rs");
+            let start = starts[0];
+            let end = if lines[start].ends_with(';') {
+                start
+            } else {
+                (start..lines.len()).find(|&i| lines[i] == "}").unwrap()
+            };
+            for line in &lines[start..=end] {
+                h.update(line.as_bytes());
+                h.update(b"\n");
+            }
+        }
+        for file in [
+            "builder/src/verdict_journal.rs",
+            "builder/src/affected/source_reads.rs",
+        ] {
+            h.update(&std::fs::read(root.join(file)).unwrap());
+        }
+        let digest = crate::sha256::to_base16(&h.finalize());
+        assert_eq!(
+            PREFLIGHT_RECORDER_DIGEST, digest,
+            "the preflight recorder changed: review that its verdicts stay sound \
+             for every builder sharing its engine, then pin this digest"
+        );
+    }
+
+    /// A plain Cargo leg of an uncoupled crate is journaled under the
+    /// builders' engine fingerprints: a runner whose bytes change but which
+    /// reports the same fingerprint keeps its pass, as does an edit under
+    /// `builder/`, while a coupled crate's leg, keyed by the builders'
+    /// bytes, runs again. A runner reporting another fingerprint or none,
+    /// a forced red, or an edit the crate reads runs the leg again.
+    #[test]
+    fn an_uncoupled_cargo_leg_survives_builder_changes_its_engine_does_not_see() {
         use std::fs;
-        let tmp = crate::test_temp::TempDir::new("reuse-trial").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = crate::test_temp::TempDir::new("engine-keyed").unwrap();
         let root = tmp.join("repo");
         let shared = tmp.join("shared");
         for dir in [
             ".cargo",
             "target/release",
+            "out",
             "builder/src",
             "td-js/src",
             "td-dep/src",
+            "td-cpl/src",
         ] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
@@ -14639,15 +15040,27 @@ mod tests {
             eprintln!("SKIP: missing git or host toolchain");
             return;
         }
-        fs::write(root.join(".gitignore"), "target/\nred\n").unwrap();
+        fs::write(root.join(".gitignore"), "target/\nout/\n").unwrap();
         fs::write(root.join(".cargo/config.toml"), "").unwrap();
-        for file in ["sys", "test_root", "run_capped"] {
-            fs::write(root.join(format!("builder/src/{file}.rs")), "").unwrap();
-        }
-        for name in ["td-js", "td-dep"] {
-            fs::write(root.join(format!("{name}/src/lib.rs")), "").unwrap();
+        fs::write(root.join("builder/src/x.rs"), "").unwrap();
+        fs::write(root.join("td-dep/src/lib.rs"), "").unwrap();
+        // Each probe counts its runs in out/, which the tree ignores.
+        let probe = |name: &str, extra: &str| {
+            format!(
+                "{extra}\n#[test] fn probe() {{ use std::io::Write; \
+                 std::fs::OpenOptions::new().create(true).append(true)\
+                 .open(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../out/{name}\")).unwrap()\
+                 .write_all(b\"r\\n\").unwrap(); \
+                 assert!(!std::path::Path::new(concat!(env!(\"CARGO_MANIFEST_DIR\"), \
+                 \"/../out/red-{name}\")).exists()); }}\n"
+            )
+        };
+        fs::write(root.join("td-js/src/lib.rs"), probe("js", "")).unwrap();
+        let coupling = "pub const RUNS: &str = \"td-builder\";";
+        fs::write(root.join("td-cpl/src/lib.rs"), probe("cpl", coupling)).unwrap();
+        for name in ["td-js", "td-dep", "td-cpl"] {
             let deps = if name == "td-js" {
-                "[dependencies]\ntd-dep={path='../td-dep'}"
+                "[dependencies]\ntd-dep = { path = \"../td-dep\" }"
             } else {
                 ""
             };
@@ -14655,71 +15068,91 @@ mod tests {
                 "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[workspace]\n{deps}\n"
             );
             fs::write(root.join(format!("{name}/Cargo.toml")), manifest).unwrap();
+            let lock = if name == "td-js" {
+                "version = 4\n\n[[package]]\nname = \"td-dep\"\nversion = \"0.1.0\"\n\n\
+                 [[package]]\nname = \"td-js\"\nversion = \"0.1.0\"\ndependencies = [\n \"td-dep\",\n]\n"
+                    .to_string()
+            } else {
+                format!("version = 4\n\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n")
+            };
+            fs::write(root.join(format!("{name}/Cargo.lock")), lock).unwrap();
         }
-        fs::write(
-            root.join("td-js/src/lib.rs"),
-            "#[test] fn probe(){ assert!(!std::path::Path::new(\"red\").exists()); }",
-        )
-        .unwrap();
-        fs::write(root.join("td-js/Cargo.lock"),
-            "version = 4\n\n[[package]]\nname = \"td-dep\"\nversion = \"0.1.0\"\n\n\
-             [[package]]\nname = \"td-js\"\nversion = \"0.1.0\"\ndependencies = [\n \"td-dep\",\n]\n"
-        ).unwrap();
         assert!(git_ok(&root, &["add", "."]));
         let runner = root.join("target/release/td-builder");
-        let cmds = ["cargo test --frozen --manifest-path td-js/Cargo.toml".into()];
-        let run = |id| {
-            run_cargo_groups_on(
+        let set_runner = |revision: &str, fingerprint: char| {
+            let fingerprint: String = std::iter::repeat_n(fingerprint, 64).collect();
+            fs::write(
+                &runner,
+                format!("#!/bin/sh\n# {revision}\necho {fingerprint}\n"),
+            )
+            .unwrap();
+            fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let cmds = [
+            "cargo test --frozen --manifest-path td-js/Cargo.toml".to_string(),
+            "cargo test --frozen --manifest-path td-cpl/Cargo.toml".to_string(),
+        ];
+        let runs = |name: &str| {
+            fs::read_to_string(root.join("out").join(name))
+                .map(|t| t.lines().count())
+                .unwrap_or(0)
+        };
+        let run_with = |reuse: bool| {
+            let code = run_cargo_groups_on(
                 &allocation::Alloc::UNLIMITED,
                 &root,
                 &cmds,
-                true,
+                reuse,
                 Some(&shared),
-                Some(id),
                 None,
-            )
+                None,
+            );
+            (code, runs("js"), runs("cpl"))
         };
-        let history = || fs::read_to_string(shared.join("reuse-trial-v1")).unwrap();
-        fs::write(&runner, "a").unwrap();
-        assert_eq!(run(1), 0);
-        let first = history();
-        assert!(first.contains("\tcold\t0\tpass\t"));
-        assert_eq!(run(2), 0);
-        assert_eq!(history(), first, "ordinary reuse makes no observation");
-        fs::write(&runner, "b").unwrap();
-        fs::write(root.join("td-js/red"), "").unwrap();
-        assert_ne!(run(3), 0);
-        assert!(history().contains("\tcross\t1\tfail\t"));
-        fs::remove_file(root.join("td-js/red")).unwrap();
-        assert_eq!(run(4), 0);
-        assert!(history()
-            .lines()
-            .last()
-            .unwrap()
-            .contains("\tcold\t0\tpass\t"));
-        fs::write(root.join("td-dep/src/lib.rs"), "// changed").unwrap();
-        fs::write(&runner, "c").unwrap();
-        assert_eq!(run(5), 0);
-        assert!(history()
-            .lines()
-            .last()
-            .unwrap()
-            .contains("\tcold\t0\tpass\t"));
-        fs::write(&runner, "d").unwrap();
-        assert_eq!(run(6), 0);
-        assert!(history()
-            .lines()
-            .last()
-            .unwrap()
-            .contains("\tcross\t5\tpass\t"));
-        fs::write(root.join("builder/src/run_capped.rs"), "// limit changed").unwrap();
-        fs::write(&runner, "e").unwrap();
-        assert_eq!(run(7), 0);
-        assert!(history()
-            .lines()
-            .last()
-            .unwrap()
-            .contains("\tcold\t0\tpass\t"));
+        let run = || {
+            let (code, js, cpl) = run_with(true);
+            assert_eq!(code, 0);
+            (js, cpl)
+        };
+        set_runner("one", 'a');
+        assert_eq!(run(), (1, 1));
+        assert_eq!(
+            run(),
+            (1, 1),
+            "both reused on the same content and builders"
+        );
+        set_runner("two", 'a');
+        assert_eq!(run(), (1, 2), "the same engine keeps the uncoupled leg");
+        fs::write(root.join("builder/src/x.rs"), "// edited\n").unwrap();
+        assert_eq!(run(), (1, 3), "a builder edit reaches only the coupled leg");
+        set_runner("three", 'b');
+        assert_eq!(run(), (2, 4), "another engine runs both");
+        // A runner that cannot name its engine is keyed by its bytes.
+        let set_mute_runner = |revision: &str| {
+            fs::write(&runner, format!("#!/bin/sh\n# {revision}\nexit 1\n")).unwrap();
+            fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        set_mute_runner("four");
+        assert_eq!(run(), (3, 5), "an unnamed engine runs both");
+        assert_eq!(run(), (3, 5), "the same bytes reuse both");
+        set_mute_runner("five");
+        assert_eq!(run(), (4, 6), "other bytes run both");
+        // A forced red is journaled under the engine-keyed digest too, so
+        // the next run cannot take the earlier pass.
+        fs::write(root.join("out/red-js"), "").unwrap();
+        let (code, js, _) = run_with(false);
+        assert_ne!(code, 0);
+        assert_eq!(js, 5);
+        fs::remove_file(root.join("out/red-js")).unwrap();
+        assert_eq!(run().0, 6, "the red outweighs the earlier pass");
+        assert_eq!(run().0, 6);
+        fs::write(root.join("td-dep/src/lib.rs"), "// edited\n").unwrap();
+        assert_eq!(run().0, 7, "an edit the crate reads runs it");
+        assert!(engine_keyed_line(&cmds[0]));
+        assert!(!engine_keyed_line("cargo test --frozen --workspace"));
+        assert!(!engine_keyed_line(
+            "td-builder gate-crates crypto-cargo test --manifest-path td-js/Cargo.toml"
+        ));
     }
 
     /// A cargo command that passed on this content is not run again, across
@@ -15316,7 +15749,7 @@ mod tests {
                     Some(std::ffi::OsStr::new(default))
                 );
             }
-            let (code, out) = run_shell_captured(
+            let (code, out) = crate::host_bin::run_preflight_line(
                 &allocation::Alloc::UNLIMITED,
                 &root,
                 &format!("printf %s \"${key}\""),
@@ -15456,7 +15889,7 @@ mod tests {
             0
         );
         assert_eq!(run_cargo_groups_with(&root, &[], true, None), 0);
-        let (got, out) = run_shell_captured(
+        let (got, out) = crate::host_bin::run_preflight_line(
             &allocation::Alloc::UNLIMITED,
             &root,
             "echo one; echo two >&2; echo three",

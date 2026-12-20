@@ -132,12 +132,12 @@ does not imply that the kernel enforces any I/O limit.
   when the command is skipped or reused. Compare
   `cargo_reused` with `cargo_selected` to distinguish warm and cold runs.
   An early failure can leave selected commands unattempted. The
-  `cargo_host` prefix identifies the host journal key, including the
-  builder and environment. Zeroes indicate no key. `cargo_misses` counts
-  the plan before execution. After a failure, later commands in the
-  group can count as misses even if never started. Unreached planned
-  hits count in neither field. A forced run counts all commands under
-  `forced`.
+  `cargo_host` prefix identifies the binary-keyed host journal key,
+  including the builders and environment. Zeroes indicate no key.
+  `cargo_misses` counts the plan before execution. After a failure,
+  later commands in the group can count as misses even if never
+  started. Unreached planned hits count in neither field. A forced run
+  counts all commands under `forced`.
   Otherwise the categories are exclusive, in this order.
 
   - `unavailable` means no worktree lock, journal, tree or host key.
@@ -198,34 +198,6 @@ worktree hold as the scheduling estimates. Commands with tabs or line
 breaks are omitted. After the file exceeds 2 MiB, the journal keeps the
 newest complete lines fitting in 1 MiB. No scheduling or verdict decision
 uses these rows.
-
-### Cross-builder reuse trial
-
-The plain frozen test commands for td-js and td-js-web record predictions
-only when they actually run. Normal reuse, scheduling, failures and forced
-checks keep their rules. The trial asks whether a pass would still hold
-if the host key omitted both loaded builder binaries. It keeps the other
-host fields, exact command, Git trees for every package in the crate's
-Cargo.lock, repository `.cargo` tree and the `run_capped.rs`, `sys.rs` and
-`test_root.rs` sources in `builder/src`. This is a hypothesis. A source
-list cannot prove the runner behaved identically. Forge tests execute
-the builder directly and stay outside the trial.
-
-Read `~/.td/preflight-verdicts-v1/reuse-trial-v1` as tab-separated rows.
-The columns are trial digest, run ID, full host key, Git tree, crate,
-prediction, prior run ID (zero if absent), state, command milliseconds
-and exit code. A `start` row precedes execution. At group completion a
-verified pass gets `pass`, a nonzero exit gets `fail` and an unconfirmed
-success gets `unstable`. Only the latest matching row can supply a
-prediction and it must be a completed pass. Overlapping attempts can
-finish in either order. Missing inputs or records can leave gaps.
-The file trims to 256 KiB after exceeding 512 KiB.
-
-For completed attempts compare `cross` (prior pass under a different
-full key) with `same` and `cold` (no qualifying pass). Investigate any
-`cross` failure before considering reuse. Join run IDs with command
-timings to check overlap. Summed command milliseconds measure work
-and can exceed elapsed time.
 
 ## Host tool placement
 
@@ -340,13 +312,75 @@ the `rustc` cargo would run, `cargo`, `clippy`, `rustfmt` and `cc`
 versions, every `CARGO_*` and `RUST*` variable but those that set only
 parallelism or output and those `cargo run` sets for the td-builder it
 starts, `TD_RUST_HOME`, `TD_CC_HOME` and the memory cap, every cargo
-config that exists above the repository or in `CARGO_HOME`, the test
-runner's and this td-builder's loaded segments, and which `dav1d` (for
-td-photo's decode oracles) is first on `PATH` with its `--version` output,
-or that there is none. Two worktrees' builds of the same sources
-differ only in local symbol names, which the loader never reads, so
-they share passes; builders built from different sources do not.
-Commands are journaled with this td-builder's path spelled `td-builder`.
+config that exists above the repository or in `CARGO_HOME`, and which
+`dav1d` (for td-photo's decode oracles) is first on `PATH` with its
+`--version` output, or that there is none. Commands are journaled with
+this td-builder's path spelled `td-builder`.
+
+Each command is journaled under one of two keys, which differ in how
+they name the builders: this td-builder and the test runner
+(`target/release/td-builder`, which the repository's cargo config runs
+tests through).
+
+- An engine-keyed command is a plain `cargo test --frozen` or
+  `cargo clippy --frozen` of one roster crate whose canonical line is
+  the line it runs, names no builder, and whose crate is not
+  builder-coupled. Its key holds both builders' engine fingerprints
+  (`td-builder engine-fingerprint`): the digest of every builder source
+  outside `engine_set::HOST_ONLY`, plus the engine's and the files it
+  includes. A runner is asked for its own; one that cannot answer is
+  keyed by its loaded segments. The key also holds
+  `PREFLIGHT_RECORDER_DIGEST`, the digest of the host-only code that
+  judges, records and keys a verdict or decides which key a command
+  takes (the group runner, the journal, the content tree, the host key,
+  the coupling scan; `PREFLIGHT_RECORDER` lists them), which
+  `the_preflight_recorder_digest_is_pinned` holds to those sources. In
+  a comparison under this key a path under `builder/` is set aside:
+  with nothing else changed every such command is cleared, otherwise
+  the rest narrow as usual, and the nearest trees are those with the
+  fewest other paths.
+- Every other command, the workspace's, the format check, the crate
+  drivers and every leg of a coupled crate, is binary-keyed: its key
+  holds both builders' loaded segments. Two worktrees' builds of the
+  same sources differ only in local symbol names, which the loader
+  never reads, so they share passes; builders built from different
+  sources do not. A comparison under this key whose paths include one
+  under `builder/` clears no coupled crate's leg.
+
+A crate is builder-coupled when its comment-stripped sources, with
+every file they include but another roster crate's own sources, name
+`td-builder`, `td_builder`, `TD_BUILDER` or a path into or ending at
+`builder/`, joined in a `concat!` or split across literals; when they
+hold a bare `"builder"` beyond two pinned ones (td-compositor's launcher
+word and td-authd's refused selection); when its manifest does in
+either quoting; or when it cannot be scanned completely. A crate that
+reads a coupled crate, by the reader graph or by naming its directory
+in that expanded text, is coupled too. The workload builder's join
+socket path, `/run/td-builder-join` ended by a quote or whitespace, is
+not a name. If the roster or its reader graph cannot be read, every
+crate is coupled.
+
+Why an engine-keyed pass survives a builder change its engine and
+recorder do not see: what decides its verdict is the crate's own files,
+the toolchain and host the key holds, and the code that runs, judges and
+records it. `host_bin::run_preflight_line` spawns it with
+`host_bin::preflight_environment`, `host_bin::preflight_status` judges
+it and `run-capped` runs its tests, all engine code under the
+fingerprint; the rest is under the recorder digest. Other host-only code
+decides only whether the command runs, when, with how many jobs, and
+what this run reuses: the command line it spawns is the journal's own
+key, and its schedule changes no verdict. A reader's narrowing decides
+only its own reuse, as it does under either key.
+`engine_sources_never_name_a_host_only_module` holds that no engine code
+names a host-only module, that no host-only module uses a linkage
+attribute or `unsafe`, and that none calls a process-state mutator
+(environment, directory, descriptors, namespaces, mounts, session,
+limits, priority) whose effect a spawned command would inherit, but the
+`stage0-place-without-guix` body, a verb run in a process of its own.
+The reader graph the coupling closure walks is the one narrowing already
+trusts for every crate under either key.
+An uncoupled crate neither runs a td-builder nor reads a builder file,
+so a builder path cannot reach it except through those binaries.
 
 The journal lives outside `~/.td/build-daemon`, which build sandboxes bind
 writable; without a HOME nothing is shared. Cargo tests run unsandboxed

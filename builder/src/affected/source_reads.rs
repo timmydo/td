@@ -2,8 +2,9 @@
 
 use std::path::{Path, PathBuf};
 use td_engine::embed_scan::{
-    code_embed_literals, embed_literals, has_computed_embed, has_nested_path_attribute,
-    has_unresolved_modules, normalize_join, string_literal_span, strip_comments,
+    char_literal_len, code_embed_literals, embed_literals, has_computed_embed,
+    has_nested_path_attribute, has_unresolved_modules, normalize_join, string_literal_span,
+    strip_comments,
 };
 
 /// Unknown or assembled paths retain the whole-crate edge.
@@ -240,11 +241,9 @@ fn conditional_paths(code: &str) -> Vec<(String, bool)> {
 pub(super) fn split_directory(text: &str, needle: &str) -> bool {
     let mut joined = String::new();
     let mut boundaries = Vec::new();
-    for (index, part) in text.split('"').enumerate() {
-        if index % 2 == 1 {
-            boundaries.push(joined.len());
-            joined.push_str(part);
-        }
+    for part in string_literals(text) {
+        boundaries.push(joined.len());
+        joined.push_str(part);
     }
     // A program name followed by an unrelated absolute argument is not a
     // source-directory spelling. Check slash-only splits within concat!
@@ -255,6 +254,36 @@ pub(super) fn split_directory(text: &str, needle: &str) -> bool {
             .iter()
             .any(|b| at < *b && *b < at.saturating_add(name_len))
     }) || concat_matches(text, |joined| joined.contains(needle))
+}
+
+/// The bodies of `text`'s string literals, raw ones included, in order. A
+/// char literal (`'"'`) or an escaped quote does not open or close one.
+fn string_literals(text: &str) -> impl Iterator<Item = &str> {
+    let ident = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let mut at = 0usize;
+    std::iter::from_fn(move || {
+        while let Some(rest) = text.get(at..) {
+            let c = rest.chars().next()?;
+            let before = text.get(..at).and_then(|t| t.chars().next_back());
+            let raw = c == 'r'
+                && (!ident(before)
+                    || (before == Some('b')
+                        && !ident(text.get(..at.saturating_sub(1))?.chars().next_back())))
+                && rest.get(1..).is_some_and(|r| r.starts_with(['"', '#']));
+            if c == '"' || raw {
+                if let Some((body, len)) = string_literal_span(rest) {
+                    at = at.saturating_add(len.max(1));
+                    return Some(body);
+                }
+            }
+            at = at.saturating_add(if c == '\'' {
+                char_literal_len(rest).max(1)
+            } else {
+                c.len_utf8()
+            });
+        }
+        None
+    })
 }
 
 pub(super) fn concat_matches(text: &str, matches: impl Fn(&str) -> bool) -> bool {

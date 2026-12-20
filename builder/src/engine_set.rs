@@ -3,7 +3,11 @@
 //! at compile time, `td-builder engine-fingerprint` prints it, and the
 //! evaluator keys a check's verdict memo and plan memo on that rather than on
 //! the binary's bytes, so an edit to the host-only tooling below re-keys
-//! nothing while an edit to anything a build runs re-keys everything.
+//! nothing while an edit to anything a build runs re-keys everything. The
+//! preflight verdict journal keys an uncoupled crate's plain Cargo legs on
+//! it the same way (`CHECKS.md`, "Preflight verdict journal"), so the code
+//! that spawns, judges and runs those legs is engine code too, and the
+//! host-only code that records them is pinned by digest.
 //!
 //! A host-only file is one the binary reaches only through a verb no check
 //! invokes (`HOST_ONLY_VERBS`: the check spine, the isolated crypto-crate

@@ -76,6 +76,77 @@ pub(crate) fn preflight_environment(cmd: &mut Command, jobs: &str) {
     }
 }
 
+/// The workspace suite, whose pass must show that tests ran.
+pub(crate) const WORKSPACE_TESTS: &str = "cargo test --frozen --workspace";
+
+/// Run one preflight command line through `sh`, for `preflight_status` to
+/// judge. Engine-side, with everything it spawns with, so that the engine
+/// fingerprint covers how an engine-keyed preflight runs and is judged
+/// (`CHECKS.md`, "Preflight verdict journal"). stderr is joined to stdout
+/// inside the shell, so cargo's build lines keep their place before the
+/// tests they built. Piped, cargo sees no terminal and drops its colour,
+/// so it is asked for when the reader has one, unless the caller decided.
+pub(crate) fn run_preflight_line(
+    admission: &td_engine::allocation::Alloc,
+    root: &Path,
+    script: &str,
+    jobs: &str,
+    live: bool,
+) -> (i32, Vec<u8>) {
+    let fail = |e: std::io::Error| {
+        let text = td_engine::allocation::format_in(
+            admission,
+            format_args!("could not run `{script}`: {e}\n"),
+        )
+        .unwrap_or_default();
+        if live {
+            eprint!("{text}");
+            return (1, Vec::new());
+        }
+        let mut bytes = Vec::new();
+        let _ = td_engine::allocation::extend_from_slice_in(admission, &mut bytes, text.as_bytes());
+        (1, bytes)
+    };
+    let script_line =
+        match td_engine::allocation::format_in(admission, format_args!("exec 2>&1\n{script}")) {
+            Ok(line) => line,
+            Err(_) => return fail(std::io::ErrorKind::OutOfMemory.into()),
+        };
+    let mut cmd = Command::new("sh");
+    preflight_environment(&mut cmd, jobs);
+    cmd.arg("-c")
+        .arg(script_line)
+        .current_dir(root)
+        .stdin(Stdio::null());
+    let result = if live {
+        live_cargo(
+            admission,
+            &mut cmd,
+            &mut std::io::stdout(),
+            script == WORKSPACE_TESTS,
+        )
+    } else {
+        cmd.output()
+    };
+    match result {
+        Ok(out) => (out.status.code().unwrap_or(1), out.stdout),
+        Err(e) => fail(e),
+    }
+}
+
+/// A preflight's verdict from its exit status and output: the workspace
+/// suite must also report a positive passing count. A standalone crate can
+/// legitimately contain no tests.
+pub(crate) fn preflight_status(command: &str, status: i32, output: &[u8]) -> i32 {
+    if status == 0
+        && command == WORKSPACE_TESTS
+        && !crate::cargo_test_reported_nonzero_tests(output)
+    {
+        return 1;
+    }
+    status
+}
+
 /// Resolve `bin` in a `:`-joined PATH fragment (the form `stage0::provision_*`
 /// return) to an absolute executable: the child runs under a provisioned
 /// toolchain PATH, so the binary must come from THERE, not an ambient lookup.
