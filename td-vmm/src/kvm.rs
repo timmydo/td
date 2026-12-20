@@ -405,7 +405,7 @@ pub(super) fn execute(
     legacy: Legacy,
 ) -> io::Result<()> {
     let count = acpi.unwrap_or(1);
-    if !(1..=8).contains(&count) {
+    if !(1..=crate::MAX_CPUS).contains(&count) {
         return Err(invalid("invalid CPU count"));
     }
     let kvm = OpenOptions::new()
@@ -487,7 +487,7 @@ pub(super) fn execute(
     let pit = [0u32; 16];
     ioctl(&vm, KVM_CREATE_PIT2, input::<KVM_CREATE_PIT2, _>(&pit))?;
 
-    let mut cpus: [Option<File>; 8] = std::array::from_fn(|_| None);
+    let mut cpus: [Option<File>; crate::MAX_CPUS as usize] = std::array::from_fn(|_| None);
     for id in 0..count {
         let slot = cpus
             .get_mut(usize::from(id))
@@ -1349,7 +1349,7 @@ mod tests {
 
     #[test]
     fn topology_uses_guest_apic_ids_and_one_thread_per_core() {
-        for count in 2u8..=8 {
+        for count in 2u8..=crate::MAX_CPUS {
             for id in 0..count {
                 let leaf = |function, index| {
                     let eax = if matches!(function, 4 | 0x8000_001d) {

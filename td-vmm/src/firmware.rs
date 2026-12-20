@@ -802,7 +802,7 @@ mod tests {
 
     #[test]
     fn boot_and_maximum_cpu_counts_match() {
-        for count in [1, 3, 8] {
+        for count in [1, 3, 8, crate::MAX_CPUS] {
             let mut pc = Platform::new(2048 << 20, None, None, false, count).unwrap();
             for selector in [5, 0xf] {
                 let mut bytes = [0xff; 2];
@@ -1138,6 +1138,17 @@ mod tests {
                 build.memory_cmos(0x5d)
             ),
             (Some(0), Some(0x40), Some(2))
+        );
+        // The largest guest has 61 GiB above the hole.
+        let largest =
+            Platform::new(crate::boot::HIGH_BASE + (61 << 30), None, None, false, 1).unwrap();
+        assert_eq!(
+            (
+                largest.memory_cmos(0x5b),
+                largest.memory_cmos(0x5c),
+                largest.memory_cmos(0x5d)
+            ),
+            (Some(0), Some(0x40), Some(0x0f))
         );
         for (selector, expected) in [
             (0u16, b"QEMU\0".as_slice()),

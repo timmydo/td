@@ -119,24 +119,41 @@ fn control_request(socket: &UnixDatagram, power: &firmware::Power) -> io::Result
     Ok(false)
 }
 
+/// The largest direct `--acpi` guest. CPUID leaf 4 counts at most 64
+/// cores in a package.
+pub(crate) const MAX_CPUS: u8 = 64;
+const MAX_MEMORY_MIB: usize = 65536;
+
 fn guest_bytes(mib: &str) -> Option<usize> {
     let mib = mib.parse::<usize>().ok()?;
     Some(mib)
-        .filter(|n| (256..=16384).contains(n))
+        .filter(|n| (256..=MAX_MEMORY_MIB).contains(n))
         .map(|n| n << 20)
 }
 
 fn cpu_count(text: &str) -> Option<u8> {
-    text.parse().ok().filter(|n| (1..=8).contains(n))
+    text.parse().ok().filter(|n| (1..=MAX_CPUS).contains(n))
+}
+
+/// A caller sizing a guest asks the monitor it will run.
+fn limits(out: &mut impl io::Write) -> io::Result<()> {
+    writeln!(out, "cpus {MAX_CPUS} memory-mib {MAX_MEMORY_MIB}")?;
+    out.flush()
 }
 
 fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW [--write-log NEW] | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|public|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--forward-ssh SOCKET] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET [--pause-on-full]] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--vm-port SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..16384] [--cpus 1..8]",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW [--write-log NEW] | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|public|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--forward-ssh SOCKET] [--cloud azure|ec2] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET [--pause-on-full]] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--vm-port SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..65536] [--cpus 1..64] | --limits",
         )
     };
     let first = args.next().ok_or_else(usage)?;
+    if first == "--limits" {
+        if args.next().is_some() {
+            return Err(usage());
+        }
+        return limits(&mut io::stdout().lock());
+    }
     let second = args.next().ok_or_else(usage)?;
     let third = args.next().ok_or_else(usage)?;
     let mut medium = None;
@@ -792,20 +809,36 @@ mod tests {
 
     #[test]
     fn cpu_counts_fit_the_machine() {
-        for count in 1..=8 {
+        for count in 1..=64 {
             assert_eq!(cpu_count(&count.to_string()), Some(count));
         }
-        for invalid in ["0", "9", "256", "-1", "1.5", ""] {
+        for invalid in ["0", "65", "256", "-1", "1.5", ""] {
             assert_eq!(cpu_count(invalid), None);
         }
     }
 
     #[test]
+    fn limits_name_the_accepted_guest_alone() -> io::Result<()> {
+        let mut out = Vec::new();
+        limits(&mut out)?;
+        assert_eq!(out, b"cpus 64 memory-mib 65536\n");
+        for args in [
+            &["--limits", "extra"][..],
+            &["kernel", "initrd", "cmdline", "--limits"],
+        ] {
+            let error = run(args.iter().map(Into::into)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+        assert!(run(["--limits"].into_iter().map(Into::into)).is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn guest_memory_is_bounded_before_conversion_to_bytes() {
-        for mib in [256, 3072, 4096, 4097, 8192, 12288, 16384] {
+        for mib in [256, 3072, 4096, 4097, 8192, 12288, 16384, 32768, 65536] {
             assert_eq!(guest_bytes(&mib.to_string()), Some(mib << 20));
         }
-        for invalid in ["255", "16385", "18446744073709551615", "12G"] {
+        for invalid in ["255", "65537", "18446744073709551615", "12G"] {
             assert_eq!(guest_bytes(invalid), None);
         }
     }

@@ -40,7 +40,7 @@ clock only borrows file descriptors. The registered mapping and the vCPU
 descriptors have separate owners. The creating thread keeps the RAM
 mapping and creates all vCPUs after CREATE_IRQCHIP. CREATE_VCPU
 takes dense IDs from zero up to the requested count minus one, with
-at most eight entries. Each vCPU descriptor moves to its sole run
+at most 64 entries. Each vCPU descriptor moves to its sole run
 thread. That thread maps its own run page and borrows it only between
 synchronous entries. The VM and RAM outlive every run. Multicore
 shutdown ends the process with the mappings live, since a peer may

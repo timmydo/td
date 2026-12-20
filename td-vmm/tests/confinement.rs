@@ -120,9 +120,9 @@ fn only_the_kvm_module_owns_raw_resources() {
                 "Mapping::map(len,&file)",
                 "Mapping::map(len,&cpu)",
                 "fresh(ioctl(&kvm,KVM_CREATE_VM,0)?)",
-                "letcount=acpi.unwrap_or(1);if!(1..=8).contains(&count){returnErr(invalid(\"invalidCPUcount\"));}",
+                "letcount=acpi.unwrap_or(1);if!(1..=crate::MAX_CPUS).contains(&count){returnErr(invalid(\"invalidCPUcount\"));}",
                 concat!(
-                    "letmutcpus:[Option<File>;8]=std::array::from_fn(|_|None);",
+                    "letmutcpus:[Option<File>;crate::MAX_CPUSasusize]=std::array::from_fn(|_|None);",
                     "foridin0..count{letslot=cpus.get_mut(usize::from(id))",
                     ".ok_or_else(||invalid(\"toomanyCPUs\"))?;",
                     "letcpu=fresh(ioctl(&vm,KVM_CREATE_VCPU,usize::from(id))?)?;",
@@ -136,6 +136,10 @@ fn only_the_kvm_module_owns_raw_resources() {
             assert_eq!(compact.matches("from_raw_parts_mut(").count(), 1);
         } else {
             assert!(!compact.contains("unsafe{") && !compact.contains("allow(unsafe_code)"));
+        }
+        if name == "main.rs" {
+            // kvm.rs sizes its vCPU table and CREATE_VCPU loop by this.
+            assert!(compact.contains("pub(crate)constMAX_CPUS:u8=64;"));
         }
         sources.insert(name);
     }

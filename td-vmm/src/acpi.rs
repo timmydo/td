@@ -653,7 +653,7 @@ mod tests {
 
     #[test]
     fn multicore_tables_link_every_apic_and_interrupt_override() {
-        for count in [2, 3, 4, 8] {
+        for count in [2, 3, 4, 8, 16, 32, crate::MAX_CPUS] {
             let blobs = load(&Tables::new(256 << 20, true, false, count).unwrap());
             let rsdt = table(&blobs, u64::from(read_u32(&blobs[0].1, 16)), b"RSDT");
             assert_eq!(rsdt.len(), HEADER_LEN + 12);
@@ -914,6 +914,7 @@ mod tests {
             (true, 1, true),
             (true, 2, false),
             (true, 8, false),
+            (true, crate::MAX_CPUS, false),
         ] {
             let (blobs, _, fadt) = {
                 let blobs = load(&Tables::new(256 << 20, false, control, cpus).unwrap());
@@ -935,7 +936,7 @@ mod tests {
 
     #[test]
     fn a_direct_boot_places_linked_tables_where_linux_scans() {
-        for (sleep, count) in [(true, 1), (false, 8)] {
+        for (sleep, count) in [(true, 1), (false, crate::MAX_CPUS)] {
             let tables = Tables::new(256 << 20, true, sleep, count).unwrap();
             let mut ram = vec![0u8; 1 << 20];
             tables.place(&mut ram).unwrap();

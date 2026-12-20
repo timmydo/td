@@ -273,7 +273,7 @@ one.
 
 Each surface's full record is its own file under `unsafe/`, named for
 its crate. The host-only records are `unsafe/td-vm-registrar.md` and
-`unsafe/td-vmm.md` (including KVM vCPU IDs zero through seven).
+`unsafe/td-vmm.md` (including KVM vCPU IDs zero through 63).
 The test-only records are
 `unsafe/td-mta-allocation-probe.md`,
 `unsafe/td-mta-termination-sender.md`,

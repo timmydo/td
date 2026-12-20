@@ -22,7 +22,7 @@ the Linux boot parameters in ESI and the protected-mode payload at
 its preferred address (its linked address for a fixed kernel). The loader prepares a zeroed parameter page, a bounded command
 line, an E820 memory map and a page-aligned initramfs below the kernel's
 address limit in guest RAM. The default is 256 MiB. `--memory-mib N` accepts 256
-through 16384 MiB, including the 12288 MiB used for in-guest builds.
+through 65536 MiB, including the 12288 MiB used for in-guest builds.
 Up to 3 GiB is low RAM. Additional memory starts at guest address 4 GiB.
 E820 and the firmware CMOS registers describe the two ranges. KVM registers
 them separately, and virtio rejects rings or descriptors in the PCI hole.
@@ -33,7 +33,11 @@ IOAPIC, local APIC and PIT. A CMOS real-time clock supplies UTC by default (see 
 shutdown exit, including a triple fault, is an error.
 
 The default is one vCPU. A direct boot with `--acpi` accepts
-`--cpus N` from 1 through 8. Multiple vCPUs accept `--control` for status,
+`--cpus N` from 1 through 64, the most cores CPUID leaf 4 can count
+in one package. More vCPUs than host CPUs is valid: each vCPU is a host
+thread the host scheduler shares. `td-vmm --limits` prints
+`cpus 64 memory-mib 65536` and LF, so a caller that sizes a guest asks
+the monitor it will run. Multiple vCPUs accept `--control` for status,
 the power button and forced power cuts. Precise serial cuts (`--cut-at`)
 and S3 resume
 require a single vCPU. Firmware boots keep one vCPU. For a multicore guest the MADT
