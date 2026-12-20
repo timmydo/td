@@ -4221,7 +4221,7 @@ pub(crate) mod tests {
         }
         let started = Instant::now();
         let said = run(
-            &mut crate::pipe_parent::parent("hi", true),
+            &mut crate::pipe_parent::parent("hi", "chatty"),
             64,
             Duration::from_secs(10),
         )
@@ -4296,7 +4296,7 @@ pub(crate) mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         // A process left holding the pipes does not hold the answer: the
         // shell's exit decides, after the grace.
-        let mut left = crate::pipe_parent::parent("ok", false);
+        let mut left = crate::pipe_parent::parent("ok", "quiet");
         let started = Instant::now();
         assert_eq!(
             run(&mut left, 64, Duration::from_secs(20)).unwrap(),

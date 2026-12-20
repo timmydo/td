@@ -836,7 +836,7 @@ mod tests {
     fn a_descendant_holding_the_output_does_not_hold_the_call() {
         let started = Instant::now();
         let exit = run(
-            crate::pipe_parent::parent("parent", false),
+            crate::pipe_parent::parent("parent", "quiet"),
             Duration::from_secs(10),
             &AtomicBool::new(false),
             &mut |_| {},
@@ -869,12 +869,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(exit.stopped, Some(Stopped::Cancelled));
-        // A descendant writing after its parent ended holds the call no
-        // longer than the drain.
+        // A descendant writing without pause after its parent ended holds
+        // the call for the drain, not until its own end 30 s on.
         let started = Instant::now();
-        let exit = quick("(i=0; while [ $i -lt 100000 ]; do echo y; i=$((i+1)); done) & exit 5");
-        assert_eq!(exit.code, Some(5));
-        assert!(started.elapsed() < Duration::from_secs(3));
+        let exit = run(
+            crate::pipe_parent::parent("parent", "flooding"),
+            Duration::from_secs(10),
+            &never,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(exit.code, Some(0));
+        // More than the parent's own line: the descendant was heard.
+        assert!(exit.output.total() > "parent\n".len() as u64);
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[test]

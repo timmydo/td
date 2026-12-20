@@ -776,7 +776,7 @@ mod tests {
             &|_| Ok(()),
             &|| false,
             &mut |_, _| {},
-            &|| crate::pipe_parent::parent("x", false),
+            &|| crate::pipe_parent::parent("x", "quiet"),
         );
         match read {
             Err(Stop::Failed(text)) => assert!(text.contains("left its output open"), "{text}"),
