@@ -3626,9 +3626,10 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_runs!("recipes/src/source_pins.rs", "recipe-rs");
     assert_runs!("recipes/src/catalog.rs", "recipe-rs");
 
-    // The heal primitive's behavioral test moved from CI into the `heal-revert`
-    // preflight (GitHub is a backup remote only): editing the primitive or its
-    // test selects it (the dev host has git; the loop sandbox does not).
+    // The heal primitive's behavioral test runs in the `heal-revert`
+    // preflight, not on GitHub, which only mirrors main from the forge:
+    // editing the primitive or its test selects it (the dev host has git;
+    // the loop sandbox does not).
     assert_contains!("ci/revert-suspect.sh", "sh tests/heal-revert.sh");
     assert_contains!("tests/heal-revert.sh", "sh tests/heal-revert.sh");
     assert_contains!("start", "sh tests/start.sh");

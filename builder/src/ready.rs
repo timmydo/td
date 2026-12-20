@@ -1,11 +1,11 @@
-//! ready — `td-builder ready`: the gate an agent runs before pushing a rolling
+//! ready — `td-builder ready`: the gate an agent runs before pushing a
 //! branch. Readiness lives in the branch rather than in a flag somebody sets
 //! (AGENTS.md), so this reads it back out of the branch: the bounded checks over
 //! the committed diff, plus the review record every commit not yet on the base
 //! has to carry. Landing replays those commits one at a time, so the record is
-//! per commit — a branch-wide claim would say nothing about the commit the
-//! integrator actually stops at. For the same reason each commit answers for
-//! AGENTS.md's word budget.
+//! per commit — a branch-wide claim would say nothing about an earlier commit
+//! that lands as the tip of its own branch. For the same reason each commit
+//! answers for AGENTS.md's word budget.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -18,7 +18,7 @@ mod reviewer;
 const HELP: &str = "\
 usage: td-builder ready [options]
 
-  Gate a rolling branch before pushing it: run the bounded checks over the
+  Gate a branch before pushing it: run the bounded checks over the
   committed diff, verify that every commit not yet on the base carries
   its review record (AGENTS.md, `Code review`), and refuse a branch that
   grows AGENTS.md past its word budget.
@@ -68,8 +68,8 @@ fn agents_words(root: &Path, rev: &str) -> Result<usize, &'static str> {
 
 /// Whether any of `commits` breaks AGENTS.md's budget against where the
 /// branch forked from `base`, saying which and why. Each commit answers, not
-/// only HEAD: the integrator may land a prefix and stop, so a later trim
-/// does not cover an earlier growth. What git cannot report fails: a gate
+/// only HEAD: an earlier commit may land as the tip of its own branch, so a
+/// later trim does not cover an earlier growth. What git cannot report fails: a gate
 /// may not take silence for a pass.
 fn agents_budget_fails(root: &Path, base: &str, commits: &[&str]) -> bool {
     let Some(fork) = git_try(root, &["merge-base", base, "HEAD"]) else {
@@ -302,7 +302,7 @@ fn run_at(
         let subject = message.lines().next().unwrap_or_default();
         let mut probs = problems(message, &paths);
         if parents.split_whitespace().count() > 1 {
-            // Landing replays commits onto the base; td-review refuses a merge,
+            // Landing replays commits onto the base; the forge lands no merge,
             // and `--name-only` shows a merge no paths, so a docs-only waiver on
             // one would go unchecked.
             probs.push("merge commit — a replay landing cannot take it".to_string());
@@ -330,17 +330,23 @@ fn run_at(
         println!("  note: {scratch} other untracked path(s), ignored here");
     }
     if behind > 0 {
-        // A pass on a stale base does not cover the rebase that follows it:
-        // the record-only exemption is for a base that moves after the pass.
-        println!(
-            "  note: {base} is {behind} commit(s) ahead — rebase, then run ready again \
-             before pushing"
-        );
+        // Landing rebases onto the current main, so a branch behind it is
+        // pushed as it is. A pass on a stale base still does not license
+        // `--record-only` after a later rebase (DEVELOPMENT.md).
+        let caveat = if record_only {
+            ""
+        } else {
+            ", but this pass does not license --record-only after a rebase"
+        };
+        println!("  note: {base} is {behind} commit(s) ahead; landing rebases onto it{caveat}");
     }
     if !branch.ends_with("-rolling") && branch != "HEAD" {
-        // A note, not a failure: the suffix governs what the integrator's sweep
+        // A note, not a failure: the suffix governs what worktree GC
         // keeps, not whether this work is landable.
-        println!("  note: '{branch}' is not a -rolling branch (AGENTS.md, Parallel work)");
+        println!(
+            "  note: '{branch}' is not a -rolling branch (DEVELOPMENT.md, Choose the branch \
+             lifetime)"
+        );
     }
 
     let checks = if record_only {
