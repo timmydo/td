@@ -354,6 +354,18 @@ mod tests {
         )
     }
 
+    /// Everything left on `peer` through EOF. Another test thread's fork
+    /// holds a copy of the closed end until its exec, so EOF can lag the
+    /// close; a nonblocking read would see `WouldBlock` meanwhile.
+    fn to_eof(mut peer: UnixStream) -> Vec<u8> {
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut output = Vec::new();
+        peer.read_to_end(&mut output).unwrap();
+        output
+    }
+
     fn request(connection: &mut Connection, peer: &mut UnixStream, now: Instant) -> Job<Toy> {
         let (tx, rx) = mpsc::sync_channel(CONNECTIONS);
         peer.write_all(&frame(b"1\t7\tstate").unwrap()).unwrap();
@@ -373,12 +385,11 @@ mod tests {
             .unwrap();
         let held = budget.used();
         assert!(held > Budget::metadata_bytes());
-        let (second, mut refused) = UnixStream::pair().unwrap();
-        refused.set_nonblocking(true).unwrap();
+        let (second, refused) = UnixStream::pair().unwrap();
         assert!(Connection::accept_in(&budget, second, now)
             .unwrap()
             .is_none());
-        assert_eq!(refused.read(&mut [0]).unwrap(), 0);
+        assert!(to_eof(refused).is_empty());
         let job = request(&mut active, &mut peer, now);
         drop(active);
         assert!(!job.is_live());
@@ -448,9 +459,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut output = Vec::new();
-        client.read_to_end(&mut output).unwrap();
-        assert_eq!(output, frame(answer).unwrap());
+        assert_eq!(to_eof(client), frame(answer).unwrap());
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
