@@ -48,9 +48,13 @@ pub fn schema_version() -> u64 {
     n.strip_suffix(';').unwrap().parse().unwrap()
 }
 
-// Bound server memory and concurrent store writes even with more test threads.
-static FREE_SLOTS: Mutex<usize> = Mutex::new(2);
+// Bound server memory and concurrent store writes even with more test
+// threads. The gate's thread count (Cargo.toml) matches this.
+static FREE_SLOTS: Mutex<usize> = Mutex::new(8);
 static SLOT_AVAILABLE: Condvar = Condvar::new();
+// A restore's export and import run in this harness, under its data
+// limit, each with its own page cache: one at a time.
+static RESTORE: Mutex<()> = Mutex::new(());
 
 struct ServerSlot;
 
@@ -292,6 +296,7 @@ impl Database {
         use std::os::unix::fs::DirBuilderExt;
         use td_db_server::logical;
         self.stop();
+        let in_harness = RESTORE.lock().unwrap_or_else(|e| e.into_inner());
         let backup = TempDir::new_in(self.store.path(), "backup").unwrap();
         let export = backup.join("metadata.export");
         let restored = self.store.join("db");
@@ -326,6 +331,8 @@ impl Database {
             &mut |_| true,
         )
         .unwrap();
+        drop(backup);
+        drop(in_harness);
         self.server = Some(Self::serve(&self.store, &self.run, None));
         let denied = std::process::Command::new(super::SERVER)
             .env("TD_FORGE_RUN", self.run())

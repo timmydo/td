@@ -15632,7 +15632,7 @@ mod tests {
                 args,
                 match name {
                     "td-vm" => "--include-ignored --skip vm_integration_",
-                    "td-forge" => "--include-ignored --test-threads=4",
+                    "td-forge" => "--include-ignored --test-threads=8",
                     _ => "--include-ignored",
                 }
             );

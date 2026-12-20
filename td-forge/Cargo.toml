@@ -23,9 +23,9 @@ td-db-server = { path = "../td-db-server" }
 [package.metadata.td-gate]
 clippy-all-targets = true
 trusted-test-root = "private"
-# Limit host test threads separately from the client fixture's two
-# database slots. Each server child inherits the test data limit.
-test-args = "--include-ignored --test-threads=4"
+# The client tests mostly wait on their database server children, each
+# under its own inherited data limit; match the fixture's eight slots.
+test-args = "--include-ignored --test-threads=8"
 gate-test-args = "--bins"
 
 [lints.rust]
