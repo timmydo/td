@@ -1,6 +1,7 @@
 //! An incremental bundle for a worker that already has the target.
+use super::export::{Export, Landing};
 use super::*;
-use crate::object::{Committer, TreeEntry};
+use crate::object::Committer;
 
 /// Format the candidate ref and its sole prerequisite for either pack encoding.
 pub fn candidate_header(
@@ -21,8 +22,6 @@ pub fn candidate_header(
     )
     .map_err(|_| Error::Limit)
 }
-
-const MAX_LINKS: usize = 1 << 20;
 
 impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
     /// Materialize exactly the reviewed prefix. No later commits or
@@ -52,79 +51,32 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
         output: &mut Vec<u8>,
     ) -> Result<(), ReplayError> {
         let mut replay = self.replay(target, through, true)?;
-        let mut pending = with_capacity_in(self.admission, replay.steps.len())?;
+        let trees = core::mem::take(&mut replay.trees);
+        let mut roots = with_capacity_in(self.admission, replay.steps.len())?;
         for &(_, tree) in &replay.steps {
-            push_in(self.admission, &mut pending, (tree, Kind::Tree))?;
+            push_in(self.admission, &mut roots, tree)?;
         }
-        let mut trees = core::mem::take(&mut replay.trees);
         let mut commits = Vec::new();
         self.rewrite(replay, target.tip, who, &mut commits)?;
         if commits.last().map(|v| v.id) != Some(expected) {
             return Err(ReplayError::CandidateMismatch);
         }
-        let mut bundle = Writer::bundle(self.admission, self.format, target.tip, expected, output)?;
-        for revision in commits {
-            bundle.object(Kind::Commit, &revision.body)?;
+        let (admission, format, hash) = (self.admission, self.format, self.hash);
+        let writer = Writer::bundle(admission, format, target.tip, expected, output)?;
+        let mut export = Export::new(admission, writer);
+        let mut parent = target.root;
+        let mut objects = Landing {
+            topic: self,
+            target,
+            trees: &trees,
+        };
+        for (revision, tree) in commits.into_iter().zip(roots) {
+            export.commit(&mut objects, revision.id, revision.body)?;
+            export.root(&mut objects, tree, Some(parent))?;
+            parent = tree;
         }
-        let mut seen = Vec::new();
-        let mut next = Vec::new();
-        let mut links = MAX_LINKS;
-        // Traverse only new trees. Sort each frontier before reading
-        // objects so repeated subtrees do not multiply the work.
-        for _ in 0..=MAX_COMPONENTS {
-            pending.sort_unstable();
-            pending.dedup();
-            let previous = seen.len();
-            for (id, kind) in pending.drain(..) {
-                if seen
-                    .get(..previous)
-                    .ok_or(Error::Index)?
-                    .binary_search(&(id, kind))
-                    .is_ok()
-                    || target.contains(id)?
-                {
-                    continue;
-                }
-                let body = match kind {
-                    Kind::Tree => {
-                        let body = match trees.binary_search_by_key(&id, |v| v.0) {
-                            Ok(i) => core::mem::take(&mut trees.get_mut(i).ok_or(Error::Index)?.1),
-                            Err(_) => self.lookup(id, Kind::Tree)?,
-                        };
-                        children(self.admission, self.format, &body, &mut links, &mut next)?;
-                        body
-                    }
-                    Kind::Blob => self.read_blob(id)?,
-                    _ => return Err(Error::WrongKind.into()),
-                };
-                bundle.object(kind, &body)?;
-                push_in(self.admission, &mut seen, (id, kind))?;
-            }
-            if next.is_empty() {
-                return Ok(bundle.finish(self.format, &self.hash)?);
-            }
-            seen.sort_unstable();
-            core::mem::swap(&mut pending, &mut next);
-        }
-        Err(Error::Limit.into())
+        Ok(export.finish(format, &hash)?)
     }
-}
-
-fn children(
-    admission: &impl Reservations,
-    format: Format,
-    mut input: &[u8],
-    remaining: &mut usize,
-    next: &mut Vec<(Id, Kind)>,
-) -> Result<(), Error> {
-    while !input.is_empty() {
-        *remaining = remaining.checked_sub(1).ok_or(Error::Limit)?;
-        let entry = TreeEntry::read(format, &mut input).ok_or(Error::Malformed(Kind::Tree))?;
-        if let Some(link) = entry.link() {
-            push_in(admission, next, (link.id, link.kind))?;
-        }
-    }
-    Ok(())
 }
 
 fn tag(kind: Kind) -> Result<u8, Error> {
@@ -280,6 +232,20 @@ impl<'a, A: Reservations> Writer<'a, A> {
 
     pub fn object(&mut self, kind: Kind, body: &[u8]) -> Result<(), Error> {
         self.header(kind, body.len())?;
+        self.stored(body)
+    }
+
+    /// A REF delta naming `base`, its program in stored DEFLATE.
+    pub(crate) fn delta(&mut self, base: Id, program: &[u8]) -> Result<(), Error> {
+        self.entry_header(7, program.len())?;
+        self.emit(base.as_bytes())?;
+        self.emit(&[0x78, 0x01])?;
+        self.stored(program)
+    }
+
+    // A zlib stream of stored DEFLATE blocks after its header, closing
+    // the entry.
+    fn stored(&mut self, body: &[u8]) -> Result<(), Error> {
         // Stored DEFLATE blocks, including a final block for empty blobs.
         let mut input = body;
         loop {
@@ -468,20 +434,8 @@ mod tests {
     }
 
     #[test]
-    fn count_all_entries_and_include_the_pack_trailer_in_the_limit() {
+    fn include_the_pack_trailer_in_the_limit() {
         let a = Alloc::UNLIMITED;
-        let mut entry = b"160000 gitlink\0".to_vec();
-        entry.extend([1; 20]);
-        let mut remaining = MAX_LINKS;
-        let mut next = Vec::new();
-        for _ in 0..MAX_LINKS {
-            children(&a, Format::Sha1, &entry, &mut remaining, &mut next).unwrap();
-        }
-        assert!(next.is_empty());
-        assert_eq!(
-            children(&a, Format::Sha1, &entry, &mut remaining, &mut next),
-            Err(Error::Limit)
-        );
         for room in [19, 20] {
             let mut bytes = vec![42];
             let mut b = Writer::bundle(&a, Format::Sha1, id(2), id(1), &mut bytes).unwrap();

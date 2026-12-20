@@ -635,13 +635,31 @@ boundary. Before writing the bundle header, verify the SHA-256 of every
 included increment and, for a boundary inside the checkpoint, the
 whole newest segment. The target supplies any omitted delta bases.
 For a prefix selection, a rewrite or a missing boundary, build a
-pack from the candidate objects instead. Walk at most 65 frontiers
-from the candidate root trees, counting
-up to 1,048,576 entries across newly included directories. Deduplicate
-objects before reading them. Write whole objects with stored DEFLATE
-blocks, so the 256 MiB pack bound applies before any compression
-savings. Limit the pack to 500,000 objects. This incremental artifact
-requires the target and cannot serve as a self-contained import.
+pack from the candidate objects instead: each commit whole, then
+every tree and blob its root tree reaches that neither its first
+parent's tree, the target nor an earlier entry holds, at most 64
+directory levels deep and 8,388,608 tree entries in all. A gitlink
+names no object and is not followed. Write each such object as a
+delta of the object at the same path and kind in the first parent's
+tree when the program is at most half the object, and smaller than
+the stream of a whole entry the submission stored it in, and the
+chain it ends stays within 32 deltas (half the verifier's depth cap,
+leaving a client's thin push room for its own) and within the chain
+size cap. The base is in the target or earlier in the pack, so its
+depth and chain size are known: a target object reports them as its
+read walks the chain. Otherwise the object travels whole: as the
+submission stored it when that entry is whole, keeping the client's
+compression, else in stored DEFLATE blocks. A copied stream is first
+inflated and checked against the object. Delta programs are in
+stored DEFLATE too; td-git has no DEFLATE compressor. The encoder
+indexes the base at 16-byte blocks, a run of equal blocks at its
+start only, tries up to 64 candidates per target offset and extends
+the longest match both ways. Bodies written for one commit stay in
+memory, up to 64 MiB and 4,096 objects, as the next commit's bases.
+Each new object's stored entry is read once, within the reader's
+budget. Limit the pack to 256 MiB and 500,000 objects. This
+incremental artifact requires the target and cannot serve as a
+self-contained import.
 
 ### Changed paths
 
@@ -2032,9 +2050,12 @@ for an incremental fetch. A copied branch index remains a cache.
 
 Otherwise reconstruct the pinned candidate privately and verify its
 pack against the current main snapshot with the native receiver.
-Emit whole objects to avoid compounding delta depth. Install the
-immutable bytes before the transaction. A race can leave unreferenced
-bytes under the same collection rules as a push.
+The pack holds what the candidate adds as
+[exporting a candidate](#exporting-a-candidate-for-checks) writes it,
+so a landing stores about what a client would have pushed: each edit
+is a delta of main's copy of the file. Install the immutable bytes
+before the transaction. A race can leave unreferenced bytes under the
+same collection rules as a push.
 
 Recheck the approval, latest pass and every approval guard inside
 the transaction advancing main. Also pin the root and increment series.

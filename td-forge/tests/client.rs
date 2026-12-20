@@ -1919,6 +1919,11 @@ fn topic_checkpoint(format: &str) {
     );
     let suffix = across(id.trim());
     assert!(bundle.stdout.ends_with(&suffix));
+    let stages = String::from_utf8_lossy(&bundle.stderr);
+    assert!(
+        stages.contains("td-forge-stage landing-bundle-reuse "),
+        "{stages}"
+    );
     let verify = |name, bytes| {
         let worker = root.join(name);
         git(
@@ -1985,7 +1990,15 @@ fn topic_checkpoint(format: &str) {
     fs::write(&cache, broken).unwrap();
     let rebuilt = candidate();
     assert!(rebuilt.status.success());
-    assert!(!rebuilt.stdout.ends_with(&suffix));
+    // The rebuild writes what the client pushed: the same bytes, by the
+    // object path rather than the reused suffix.
+    let stages = String::from_utf8_lossy(&rebuilt.stderr);
+    assert!(
+        stages.contains("td-forge-stage landing-bundle "),
+        "{stages}"
+    );
+    assert!(!stages.contains("landing-bundle-reuse"), "{stages}");
+    assert!(rebuilt.stdout.ends_with(&suffix));
     verify("rebuilt", rebuilt.stdout);
     let fallback = request_pack(hold_fetch(&db, root, topic), next.trim(), Some(id.trim()));
     assert!(fallback.status.success() && fallback.stdout.windows(8).any(|w| w == b"NAK\nPACK"));

@@ -4,6 +4,7 @@ use crate::{crc32, Format, Tip};
 use td_alloc::{extend_from_slice_in, format_into, push_in, with_capacity_in, Reservations};
 use td_std::vec::Vec;
 
+mod delta;
 mod graph;
 mod parallel;
 pub use parallel::{Verified, Workers, MAX_WORKERS};
@@ -90,6 +91,16 @@ pub struct Object {
     pub size: usize,
     pub depth: u8,
     pub crc: u32,
+}
+
+/// Where an object sits in its snapshot's delta chains: the deltas
+/// between it and a whole object, and the bytes reconstructed along that
+/// path, as the verifier counts them against MAX_DEPTH and
+/// MAX_CHAIN_BYTES.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Shape {
+    pub depth: u8,
+    pub chain: usize,
 }
 
 /// A verification cap a pack, snapshot or completion crossed.

@@ -3,6 +3,7 @@ use super::*;
 
 mod bundle;
 mod diff;
+mod export;
 mod replay;
 mod series;
 mod thin;
@@ -177,6 +178,12 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
 
     /// Read and verify any object in this tip's closure.
     pub fn object(&mut self, id: Id) -> Result<(Kind, Vec<u8>), Error> {
+        let (kind, body, _) = self.shaped(id)?;
+        Ok((kind, body))
+    }
+
+    /// Read an object with its place in this snapshot's delta chains.
+    pub(crate) fn shaped(&mut self, id: Id) -> Result<(Kind, Vec<u8>, Shape), Error> {
         Ok(match &self.source {
             Source::Memory(pack, index) => index.lookup_in(
                 self.admission,
@@ -624,7 +631,8 @@ impl Index {
         read: impl FnMut(usize, &mut [u8]) -> Result<(), Error>,
         hash: impl Fn(Format, &[u8]) -> Id,
     ) -> Result<(Kind, Vec<u8>), Error> {
-        self.lookup_in(admission, id, read, &hash, &mut Work::new())
+        let (kind, body, _) = self.lookup_in(admission, id, read, &hash, &mut Work::new())?;
+        Ok((kind, body))
     }
 }
 
@@ -760,7 +768,7 @@ trait Directory {
         mut read: impl FnMut(usize, &mut [u8]) -> Result<(), Error>,
         hash: &impl Fn(Format, &[u8]) -> Id,
         work: &mut Work,
-    ) -> Result<(Kind, Vec<u8>), Error> {
+    ) -> Result<(Kind, Vec<u8>, Shape), Error> {
         let mut offset = self.named(id)?;
         let mut wanted = Some(id);
         let mut deltas = Vec::new();
@@ -806,8 +814,9 @@ trait Directory {
             return Err(Error::Checksum);
         }
         if deltas.is_empty() {
-            return Ok((kind, body));
+            return Ok((kind, body, Shape::default()));
         }
+        let depth = deltas.len() as u8;
         let mut available = MAX_CHAIN_BYTES;
         // The whole base has no header. Subsequent bases occupy
         // alternating hash inputs, with their headers skipped.
@@ -828,7 +837,11 @@ trait Directory {
         // A small result must not retain a large ancestor's capacity.
         drop(scratch);
         let data = body.get(start..).ok_or(Error::Delta)?;
-        Ok((kind, td_alloc::copy_vec(admission, data)?))
+        let shape = Shape {
+            depth,
+            chain: MAX_CHAIN_BYTES - available,
+        };
+        Ok((kind, td_alloc::copy_vec(admission, data)?, shape))
     }
 }
 
