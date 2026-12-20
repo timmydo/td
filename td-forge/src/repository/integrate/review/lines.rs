@@ -47,12 +47,12 @@ fn score(table: &[u16], pos: usize) -> Result<u16, Error> {
     table.get(pos).copied().ok_or(Error::Limit)
 }
 
-trait Rows {
+trait Rows<'l> {
     fn begin(&mut self, exact: bool) -> Render;
-    fn line(&mut self, sign: char, old: usize, new: usize, line: &str) -> Render;
+    fn line(&mut self, sign: char, old: usize, new: usize, line: &'l str) -> Render;
 }
 
-impl<A: Reservations> Rows for Page<'_, A> {
+impl<'l, A: Reservations> Rows<'l> for Page<'_, A> {
     fn begin(&mut self, exact: bool) -> Render {
         if !exact {
             self.text("<p>Large change. Showing the changed region as one replacement.</p>")?;
@@ -67,7 +67,7 @@ impl<A: Reservations> Rows for Page<'_, A> {
 
 // A provider receives only exact changed lines. Never fall back to
 // transmitting possibly unchanged material as one large replacement.
-impl Rows for &mut [u8] {
+impl<'l> Rows<'l> for &mut [u8] {
     fn begin(&mut self, exact: bool) -> Render {
         if exact {
             Ok(())
@@ -138,11 +138,11 @@ impl<'s, 'l> Span<'s, 'l> {
     }
 }
 
-fn compare(
+fn compare<'l>(
     admission: &impl Reservations,
-    rows: &mut impl Rows,
-    old: &[&str],
-    new: &[&str],
+    rows: &mut impl Rows<'l>,
+    old: &[&'l str],
+    new: &[&'l str],
 ) -> Render {
     let span = Span::new(old, new)?;
     let exact = span.exact();
@@ -275,7 +275,7 @@ pub(super) fn count(
     split(admission, new, &mut b)?;
     let span = Span::new(&a, &b)?;
     if !span.exact() {
-        return Ok(Stat::Large);
+        return Ok(Stat::Replaced);
     }
     if !budget.compare(span.cells, span.work) {
         return Ok(Stat::Uncounted);
@@ -347,6 +347,143 @@ pub(super) fn show(
     compare(page.admission, page, &a, &b)?;
     page.text("</pre>")?;
     Ok(true)
+}
+
+/// One row of an exact comparison.
+#[derive(Clone, Copy)]
+struct Row<'l> {
+    sign: char,
+    text: &'l str,
+}
+
+/// Collects an exact comparison's rows to cut into hunks.
+struct Script<'a, 'l, A> {
+    admission: &'a A,
+    rows: Vec<Row<'l>>,
+}
+
+impl<'l, A: Reservations> Rows<'l> for Script<'_, 'l, A> {
+    fn begin(&mut self, exact: bool) -> Render {
+        if exact {
+            Ok(())
+        } else {
+            Err(Error::Limit)
+        }
+    }
+
+    fn line(&mut self, sign: char, _old: usize, _new: usize, text: &'l str) -> Render {
+        td_alloc::push_in(self.admission, &mut self.rows, Row { sign, text })?;
+        Ok(())
+    }
+}
+
+// Unchanged lines shown around a change, as Git's default.
+const CONTEXT: usize = 3;
+
+/// A file's changes in Git's unified form: hunks of changed lines with
+/// three lines of context, each opened by a header linking itself.
+/// Runs of removed and added lines are one element each; unchanged
+/// lines are bare text, so a line costs its sign and its LF.
+pub(super) fn hunks(
+    page: &mut Page<'_, impl Reservations>,
+    old: &[u8],
+    new: &[u8],
+    budget: &mut stat::PageBudget,
+    file: usize,
+) -> Render {
+    let (old, new) = match preview(old, new) {
+        Ok(pair) => pair,
+        Err(msg) => return page.text(msg),
+    };
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    split(page.admission, old, &mut a)?;
+    split(page.admission, new, &mut b)?;
+    let span = Span::new(&a, &b)?;
+    if !span.exact() {
+        return page.text(super::diff::REPLACED);
+    }
+    if !budget.compare(span.cells, span.work) {
+        return page.text(super::diff::SPENT);
+    }
+    let mut script = Script {
+        admission: page.admission,
+        rows: Vec::new(),
+    };
+    compare(page.admission, &mut script, &a, &b)?;
+    unified(page, &script.rows, file)
+}
+
+fn unified(page: &mut Page<'_, impl Reservations>, rows: &[Row<'_>], file: usize) -> Render {
+    let changed = |i: usize| rows.get(i).is_some_and(|r| r.sign != ' ');
+    let old = |r: &&Row<'_>| r.sign != '+';
+    let new = |r: &&Row<'_>| r.sign != '-';
+    page.text("<pre class=\"diff\">")?;
+    let (mut olds, mut news, mut at, mut hunk) = (0, 0, 0, 0);
+    while let Some(first) = (at..rows.len()).find(|&i| changed(i)) {
+        // Changes whose unchanged gap fits both contexts share a hunk.
+        let mut last = first;
+        while let Some(next) = (last + 1..rows.len()).find(|&i| changed(i)) {
+            if next - last - 1 > 2 * CONTEXT {
+                break;
+            }
+            last = next;
+        }
+        let start = first.saturating_sub(CONTEXT).max(at);
+        let end = (last + 1 + CONTEXT).min(rows.len());
+        let before = rows.get(at..start).ok_or(Error::Limit)?;
+        olds += before.iter().filter(old).count();
+        news += before.iter().filter(new).count();
+        let shown = rows.get(start..end).ok_or(Error::Limit)?;
+        let (o, n) = (
+            shown.iter().filter(old).count(),
+            shown.iter().filter(new).count(),
+        );
+        // Git names the line before an empty side.
+        let from = |seen: usize, count: usize| seen + usize::from(count > 0);
+        hunk += 1;
+        page.markup(format_args!(
+            "<a class=\"hunk\" id=\"f{file}-{hunk}\" href=\"#f{file}-{hunk}\">@@ -{},{o} +{},{n} @@</a>\n",
+            from(olds, o),
+            from(news, n)
+        ))?;
+        let mut run = ' ';
+        for row in shown {
+            if row.sign != run {
+                page.text(match run {
+                    '-' => "</del>",
+                    '+' => "</ins>",
+                    _ => "",
+                })?;
+                page.text(match row.sign {
+                    '-' => "<del>-",
+                    '+' => "<ins>+",
+                    _ => " ",
+                })?;
+                run = row.sign;
+            } else {
+                page.text(match row.sign {
+                    '-' => "-",
+                    '+' => "+",
+                    _ => " ",
+                })?;
+            }
+            let content = row.text.strip_suffix('\n').unwrap_or(row.text);
+            page.review_text(content.as_bytes(), true)?;
+            if !row.text.ends_with('\n') {
+                page.text("<em> · No final LF</em>")?;
+            }
+            page.text("\n")?;
+        }
+        page.text(match run {
+            '-' => "</del>",
+            '+' => "</ins>",
+            _ => "",
+        })?;
+        olds += o;
+        news += n;
+        at = end;
+    }
+    page.text("</pre>")
 }
 
 #[cfg(test)]
@@ -505,7 +642,7 @@ mod tests {
                 .flat_map(|n: u32| format!("{c}{n}\n").into_bytes())
                 .collect::<Vec<u8>>()
         };
-        assert_eq!(counted(&side('a'), &side('b')), Stat::Large);
+        assert_eq!(counted(&side('a'), &side('b')), Stat::Replaced);
         let (old, new) = (side('a'), side('b'));
         let (old, new) = (
             old.get(..old.len() / 2).unwrap(),

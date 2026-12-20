@@ -27,7 +27,7 @@ supplies automatic certificate management for
 [paired private review](#paired-private-review). A persistent handler
 or private CGI adapter shows the queue, checks and proposed changes.
 The integrator
-can approve and land a ticket there and see mirror progress. A queue
+can approve and land a PR there and see mirror progress. A queue
 command prepares submissions and hands checks to an operator-supplied
 bridge. Builders can also connect outbound to request a job. A separate
 command can publish a page of landings to a bound destination.
@@ -2469,7 +2469,8 @@ Escape at most 96 KiB of raw bytes.
 Label truncation, distinguish the worker's metadata from untrusted
 output and keep actions on the PR page. Use `check-report` for
 all retained bytes. Manual and digest-only evidence stays external.
-Buffer the whole escaped page up to 2 MiB. Responses forbid caching,
+Buffer each escaped page, up to 2 MiB, before sending it, except the
+PR and commit pages, which stream (below). Responses forbid caching,
 framing and scripts. Errors contain no database or path diagnostics.
 
 GET with `log=JOB` shows the latest 32 KiB as untrusted escaped text.
@@ -2543,7 +2544,7 @@ and land the displayed selection. Keep the generation guard first,
 then apply the same guarded approval and landing commands as the CLI
 and both browser audit entries in one transaction. A failed transaction
 leaves neither an approval nor a landing. Reject standalone web
-approval. Allow a separate landing POST only for tickets with an
+approval. Allow a separate landing POST only for PRs with an
 existing approval. Recheck current inputs on submission and append
 the fixed actor in the same transaction as each change. No decision
 sends Git data to a peer.
@@ -2595,101 +2596,134 @@ Local CLI actions do not create web history. After a lost response
 inspect status and history before retrying.
 
 Replay once per request from both pinned heads and require
-the final commit to match the ticket. Show the result tree, source
-base, proposed commit records and both the combined and per-commit
-changes. Generate only the selected diff for a file request.
-Preserve empty commits. Link by appending
-`&step=N&file=M` to the PR query. Step zero compares main with
-the final tree. Other steps and files are numbered from one in
-replay and raw diff order. Resolve IDs solely from the selected
-diff. Read blobs from the two verified closures. Never follow a
-symlink or fetch a submodule.
+the final commit to match the ticket. Generate only the diff the page
+shows. Preserve empty commits. The PR page shows the combined diff,
+which compares main with the final tree. Append `&commit=N` to the PR
+query for commit N's page, its diff against its parent in the replay,
+and `&step=N&file=M` for one file's page, where step zero is the
+combined diff. Commits and files are numbered from one in replay and
+raw diff order. Resolve IDs solely from the selected diff. Read blobs
+from the two verified closures. Never follow a symlink or fetch a
+submodule.
 
-Summarize the selected commits and count changes by path and status
-against main: added, modified, deleted, renamed and type changed.
-Count paths involving a symlink or submodule and those becoming
+The PR page holds, in order: the change summary, the diff stat, every
+file's changes, then checks, drafts and the task, the decision and
+the review's details. The summary counts changes by path and status
+against main: added, modified, deleted, renamed and type changed. It
+counts paths involving a symlink or submodule and those becoming
 executable, including additions. These counts use the combined replay
-diff without reading blobs. Add the combined line total described
-below. Link the first 200 commit subjects to the full records and link
-the 201st record for the rest. Limit each UTF-8 excerpt to 96 bytes
-and its escaped form, where a CR or directional control becomes a
-15-byte marker, to 256 bytes, ending it in an ellipsis where either
-bound cuts it. The list then takes at most 60 KiB of the page. File
-pages link to adjacent files in that same diff and to the originating
-row. Section jumps, file sections and file links never submit a
-decision.
+diff without reading blobs. It lists the first 200 commit subjects,
+each linking its commit page, and links the 201st commit's page for
+the rest. Limit each UTF-8 excerpt to 96 bytes and its escaped form,
+where a CR or directional control becomes a 15-byte marker, to 256
+bytes, ending it in an ellipsis where either bound cuts it. The list
+then takes at most 80 KiB of the page. A commit page holds its
+message, its IDs and headers in details, its diff stat and every
+file's changes, between links to the adjacent commits and the PR. A
+file page links to adjacent files in that same diff and back to the
+file's section on the PR or commit page. Section jumps, file sections
+and file links never submit a decision.
 
 Keep the branch, selection, commit messages, changed paths with their
 stats and check outcomes visible. Put full refs, object and PR IDs,
 commit headers, policy and evidence in expandable details. Explain
 which checks are reusable and which apply to the exact result. Keep
-submodule IDs visible on the file page since they constitute the
-change.
+submodule IDs visible since they constitute the change.
 
-Show each changed file of the combined diff and of every commit as a
-closed `<details>` section with no script. Its summary holds the path
-and the file's stat. The body holds the status with file type and
-executable transitions, and links the file page. The section carries
-the originating row's anchor. Each list ends with Git's `--stat`
-summary, `N files changed, X insertions(+), Y deletions(−)`. It omits
-a zero count unless both are zero and names how many large or
-uncounted files it left out of the line counts. Binary, submodule,
-large and uncounted files count as changed files with no lines.
+The diff stat is Git's `--stat`: a row per changed file holding its
+paths and stat and linking its section, then `N files changed, X
+insertions(+), Y deletions(−)`. The total omits a zero count unless
+both are zero and names how many large or uncounted files it left out
+of the line counts. Binary, submodule, large and uncounted files count
+as changed files with no lines. A row takes about 160 bytes plus its
+escaped paths. Once the page holds 1 MiB, the remaining rows give way
+to one line saying how many files it omits, and the total still
+counts them.
 
-A section takes about 290 bytes of markup plus its escaped paths,
-against about 160 for a plain row. Once the page holds 1 MiB, each
-later list shows one line saying how many files it omits, and its
-total still counts them, so the commit records, checks and decision
-keep the other half of the page. A page whose other content alone
-passes 2 MiB still fails with 422.
+Each file's section opens with a heading of its paths and stat, which
+links the section itself, and a **View file** link to its file page,
+where line comments are drafted. The status with file type and
+executable transitions follows only where it says more than the stat;
+no file expands or collapses. Its body is Git's unified diff: hunks
+of changed lines with three lines of context, merging changes at most
+six unchanged lines apart, each under an `@@ -A,B +C,D @@` header
+that links itself. A run of removed or added lines is one element, so
+markup costs little more than the diff's own text. A submodule shows
+both IDs, even when its file side is not compared. A section that
+cannot show its lines says why: a side over the size or line limit,
+a read past the repository reader's limits or content that is not
+UTF-8 is left to the CLI; a middle the comparison would show as one
+replacement, or a spent comparison budget (below), to the file page.
+A file counting found binary or large is not read again, and one
+whose section the page buffer cannot hold beside the unsent part of
+the page is retried alone with the same comparison budget. Nothing
+needs a click to expand. Tab and Shift+Tab move through file and hunk
+headers, and each header's anchor can be shared.
+
+The PR and commit pages are sent as they render. Everything before
+the changes, and on the PR page everything after them, is rendered
+first, so a failure there still answers with an error status. The
+page then leaves with `200` and no length, the end of the connection
+ending it, in pieces of about 64 KiB. The whole page stays within
+2 MiB, the most td-web parses: once the next file's section would
+pass it, the page keeps the anchors of the files its diff stat
+listed (both halves of a rename), says how many files' changes it
+left out, links the first one's file page and ends normally. A
+section that alone overflows the page buffer says so instead. A
+failure after the page has started ends it with a notice to reload
+before deciding, after the sections already sent; once a write fails,
+nothing more is sent. A page whose other content alone passes 2 MiB
+still fails with 422.
 
 Within one diff, pair an added path with an unpaired deleted path of
 the same nonempty blob and mode, in raw order, as an exact rename.
 Never pair submodules. Pair nothing in a diff of more than 4,096
-records. A rename is one section and one changed file showing both
-paths. Its stat is `+0 −0`. It links both file pages, which keep raw
-diff numbering, and carries both anchors. Both file pages show the
-move with no line rows and accept no line comments. Renames with
-changed content remain a deletion and an addition.
+records. A rename is one row, one section and one changed file
+showing both paths. Its stat is `+0 −0`. Its section carries both
+anchors and links the added path's file page. Both file pages, which
+keep raw diff numbering, show the move with no line rows and accept
+no line comments. Renames with changed content remain a deletion and
+an addition.
 
-Show a line comparison for UTF-8 without NUL up to 128 KiB and
-4,096 lines on each side. Show CR, missing final LF and directional
-controls explicitly. Keep common ends and align the middle by
-longest common subsequence up to 1,048,576 cells and 32 MiB of
-line comparison work. Otherwise show the entire middle as a
-replacement. Use the CLI for oversized views and binary data.
+Compare lines of UTF-8 without NUL up to 128 KiB and 4,096 lines on
+each side. Show CR, missing final LF and directional controls
+explicitly. Keep common ends and align the middle by longest common
+subsequence up to 1,048,576 cells and 32 MiB of line comparison work.
+Otherwise a file page shows the entire middle as a replacement and a
+section says the change is large. Use the CLI for oversized views and
+binary data.
 
 A file's stat is `+X −Y`, the rows that comparison shows as added and
 removed. Labels `added`, `deleted`, `renamed` and `type changed`
 precede it where they apply. Unchanged content, including a mode-only
 change, is `+0 −0` without reading blobs. Adding, removing or moving
 a submodule shows `submodule`; a type change to or from one counts the
-file side. As on the file page, a side over the size or line limit
-shows `large`, and otherwise content that is not UTF-8 or contains
-NUL shows `binary`. A middle the comparison would show as one
-replacement also shows `large`. Counting reads both blobs whole and
-keeps one row of the comparison table. A commit list reuses the
-combined diff's count for a change with the same modes and blobs
-instead of reading them again.
+file side. A side over the size or line limit shows `large`, and
+otherwise content that is not UTF-8 or contains NUL shows `binary`. A
+middle the comparison would show as one replacement also shows
+`large`. Counting reads both blobs whole and keeps one row of the
+comparison table.
 
-Count in page order, the combined diff first and then each commit.
-One page reads blobs for at most 1,024 files and admits no file once
-32 MiB of blob bytes have been read. Its comparisons spend at most
-33,554,432 cells and 256 MiB of compared bytes, and a comparison that
-does not fit the remainder is not run. Once the page has admitted 64
-files or read 1 MiB, no file is admitted two seconds after counting
-starts. A small page therefore counts every file however loaded the
-host is, and only larger pages depend on load. Once any bound is
-reached, every later file on the page that needs its blobs read shows
-`not counted`. A blob read that reaches the repository reader's own
-work limits shows `large` and ends counting the same way. A file that
-crosses the byte bound finishes, so one page reads at most 32 MiB plus
-one pair of blobs.
+A page counts its one diff in raw order. It reads blobs for at most
+1,024 files and admits no file once 32 MiB of blob bytes have been
+read. Its comparisons spend at most 33,554,432 cells and 256 MiB of
+compared bytes, and a comparison that does not fit the remainder is
+not run. Once the page has admitted 64 files or read 1 MiB, no file
+is admitted two seconds after counting starts. A small page therefore
+counts every file however loaded the host is, and only larger pages
+depend on load. Once any bound is reached, every later file on the
+page that needs its blobs read shows `not counted`. A blob read that
+reaches the repository reader's own work limits shows `large` and
+ends counting the same way. A file that crosses the byte bound
+finishes, so counting reads at most 32 MiB plus one pair of blobs.
+Showing the sections then spends a second budget of the same bounds,
+with ten seconds in place of two; a file past it says its file page
+shows it.
 
 Blob reads and their delta reconstruction are bounded only by each
 reader's own work budget and the clock. A page can hold a pair of
-blobs of up to 64 MiB each while it counts, as a file page does while
-it compares. Size the front end's memory limit for that.
+blobs of up to 64 MiB each while it counts or compares. Size the
+front end's memory limit for that.
 
 ### Review feedback
 

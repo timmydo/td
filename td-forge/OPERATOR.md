@@ -1607,9 +1607,11 @@ ambiguous framing or duplicate headers. Pass the exact form type
 and byte count in `CONTENT_TYPE` and `CONTENT_LENGTH` and the POST
 body on stdin. Limit it to 1024 bytes. Forward CGI status, headers
 and body. Set time, concurrency and memory limits. Allow each request
-memory for two 64 MiB blobs: counting lines on a PR page and
-comparing on a file page each hold a pair at once. Test the gateway's
-login, expiry and isolation with a disposable repository first.
+memory for two 64 MiB blobs: counting and comparing lines on a PR,
+commit or file page each hold a pair at once. PR and commit pages
+stream without a length, so forward the body as it arrives and end
+it at the close. Test the gateway's login, expiry and isolation with
+a disposable repository first.
 
 #### Make a decision
 
@@ -1620,25 +1622,29 @@ login, expiry and isolation with a disposable repository first.
    the submission check. The result check still verifies the exact
    commits proposed for main. The suite ID identifies which tools,
    inputs and rules produced the checks.
-2. Review the change summary. Counts and the line total cover the
-   combined diff against main. Each of the first 200 commit subjects
-   opens its full record, and **more in series** jumps to the rest.
-   Follow **Files** or **Commits** for the combined or individual
-   changes. Each file is a closed section showing its path and lines
-   added and removed. Expand it for the file type and **View file**.
+2. Review the PR page from the top. The change summary's counts cover
+   the combined diff against main. Each of the first 200 commit
+   subjects opens that commit's page, and **more in series** opens
+   the next. Below the summary, **Files** is the diff stat: each file
+   with its lines added and removed, linking its changes, then the
+   total. **Changes** follows with every file's diff in hunks with
+   three lines of context; nothing needs expanding. Tab and Shift+Tab
+   step through file and hunk headers, or search the page for `@@`.
    `binary`, `large` and `not counted` mark a file without a line
-   count. A page stops counting lines at its time and size bounds.
-   An exact rename shows both paths, on its section and its file
-   pages. A very large page lists the remaining files of each diff
-   as one line; use the CLI for them. **Next file**
-   stays within the same diff. **Decision** jumps back from the last
-   file. Open **Review details** for the main and result IDs. Under
-   **Checks**, compare retained reports to the evidence digests in
-   **Check details**. Follow **View ready report and log**
+   count, and its section says where to inspect it: **View file**
+   or the CLI. A page stops counting lines at its time and size
+   bounds. An exact rename shows both paths. A page over 2 MiB stops
+   before the remaining files with a link to the first one's file
+   page, whose **Next file** stays within the same diff. A commit's
+   page shows its message, diff stat and changes the same way, with
+   **Previous commit**, **Next commit** and **Back to PR**. Below the
+   changes, under **Checks**, compare retained reports to the evidence
+   digests in **Check details**. Follow **View ready report and log**
    to see the tested inputs, elapsed time and output. For a reused
    pass, compare the original PR with the new result and inspect
-   the new record check. Use the CLI or worker checkout for
-   binary content and changes over the display limits.
+   the new record check. Open **Review details** for the main and
+   result IDs. Use the CLI or worker checkout for binary content and
+   changes over the display limits.
 3. Choose **Approve and land on main** to accept the displayed commits
    and advance main together. For a prefix, later commits stay queued.
    If the PR already has an approval, choose **Land on main**.
@@ -1671,10 +1677,11 @@ CLI approval or landing can therefore have no browser entry.
 ### Return line comments to a workspace
 
 For a [tracked task](#track-an-interactive-task), open a changed text
-file on the PR. Under **Comment on a line**, choose the before
-or after column, enter that line number and save a short comment.
-Add more drafts from the same or another file. Only reviewers can
-see the drafts. The file and line belong to the replay you inspected.
+file's **View file** link on the PR. Under **Comment on a line**,
+choose the before or after column, enter that line number and save a
+short comment. Add more drafts from the same or another file. Only
+reviewers can see the drafts. The file and line belong to the replay
+you inspected.
 Check the submitted checkout before applying a suggestion.
 
 Return to the review, verify the destination task and read every draft.

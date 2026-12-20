@@ -449,6 +449,15 @@ fn qualify_forge_review_site() {
     for shown in ["work/topic", "Add notes", "Reword the first note", "notes"] {
         assert!(review.contains(shown), "{shown}: {review}");
     }
+    // The PR page shows the whole combined diff; its commit list leads
+    // to the second commit's page, which shows that commit's diff.
+    assert!(review.contains("@@ "), "{review}");
+    follow(&mut app, &format!("{ticket}&commit=2"));
+    let commit = page_text(&app);
+    assert!(
+        commit.contains("Reword the first note") && commit.contains("@@ "),
+        "{commit}"
+    );
     // A line comment on the second commit's file, before its change:
     // the side chosen in the select by the keyboard, the line and the
     // note typed, the save button the comment form's own.

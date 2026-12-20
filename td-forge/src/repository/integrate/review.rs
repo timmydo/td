@@ -91,6 +91,81 @@ fn finish(mut out: impl Write, body: &[u8]) -> Result<(), Failure> {
     Ok(out.flush()?)
 }
 
+/// A response that may leave before its page is complete. Until it
+/// starts, the page buffers as any other and an error still chooses
+/// the status. Once started, the head says 200 with no length, the
+/// connection's close ends the body, and an error can only end the
+/// page early with a notice. Once a write fails, nothing more is sent.
+pub(super) struct Stream<W> {
+    out: W,
+    state: Sending,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sending {
+    Buffered,
+    Started(usize),
+    Failed,
+}
+
+impl<W: Write> Stream<W> {
+    fn new(out: W) -> Self {
+        Self {
+            out,
+            state: Sending::Buffered,
+        }
+    }
+
+    /// Body bytes already sent.
+    pub(super) fn sent(&self) -> usize {
+        match self.state {
+            Sending::Started(n) => n,
+            _ => 0,
+        }
+    }
+
+    /// Send the head and what the page holds so far.
+    pub(super) fn start(&mut self, page: &mut Page<'_, impl Reservations>) -> Result<(), Failure> {
+        if self.state != Sending::Buffered {
+            return Err(invalid().into());
+        }
+        self.state = Sending::Failed;
+        headers(&mut self.out, "200 OK")?;
+        self.out.write_all(b"\r\n")?;
+        self.state = Sending::Started(0);
+        self.flush(page)
+    }
+
+    /// Send what the page holds and empty it.
+    pub(super) fn flush(&mut self, page: &mut Page<'_, impl Reservations>) -> Result<(), Failure> {
+        if let Sending::Started(sent) = self.state {
+            self.state = Sending::Failed;
+            self.out.write_all(&page.body)?;
+            self.out.flush()?;
+            self.state = Sending::Started(sent.saturating_add(page.body.len()));
+            page.body.clear();
+        }
+        Ok(())
+    }
+
+    /// End a started page: the rest of it, or after a failure the
+    /// whole sections already rendered and a notice saying it stopped.
+    fn end(mut self, body: &[u8], result: Result<&str, Failure>) -> Result<(), Failure> {
+        self.out.write_all(body)?;
+        if let Err(failure) = result {
+            let why = match failure {
+                Failure::Pack(Error::Limit) => "the review exceeds a repository limit. Use the CLI",
+                _ => "review unavailable. Reload it before deciding",
+            };
+            write!(
+                self.out,
+                "<p class=\"cut\">This page stopped early: {why}.</p></main></body></html>"
+            )?;
+        }
+        Ok(self.out.flush()?)
+    }
+}
+
 pub(super) fn run(
     admission: &(impl Reservations + Sync),
     path: &Path,
@@ -149,6 +224,7 @@ fn dispatch(
         body: Vec::new(),
     };
     let mut requested = Target::Queue;
+    let mut stream = Stream::new(out);
     let result = query.ok_or(Failure::Usage).and_then(|query| {
         if post && !query.is_empty() {
             return Err(Failure::Usage);
@@ -200,13 +276,20 @@ fn dispatch(
         } else if query.is_empty() {
             inbox(&mut page, path, paired)?;
         } else {
-            let (token, choice) = diff::parse(query)?;
+            let (token, view) = diff::parse(query)?;
             requested = Target::Ticket(Id::Sha256(token));
-            detail(&mut page, path, &token, choice)?;
+            detail(&mut page, path, &token, view, &mut stream)?;
         }
         page.text("</main></body></html>")?;
         Ok(status)
     });
+    match stream.state {
+        Sending::Buffered => {}
+        Sending::Started(_) => return stream.end(&page.body, result),
+        // The response is broken: nothing more can reach the client.
+        Sending::Failed => return result.map(drop),
+    }
+    let out = stream.out;
     match result {
         Ok(status) => respond(out, status, &page.body),
         Err(Failure::Usage) => respond(out, "400 Bad Request", b"Invalid review request."),
@@ -611,11 +694,12 @@ fn task(
     Ok(active)
 }
 
-fn detail(
+fn detail<W: Write>(
     page: &mut Page<'_, impl Reservations>,
     path: &Path,
     token: &[u8; 32],
-    choice: Option<diff::FileChoice>,
+    view: diff::View,
+    stream: &mut Stream<W>,
 ) -> Result<(), Failure> {
     let mut advice = None;
     let mut notes = Page {
@@ -640,6 +724,9 @@ fn detail(
                 }
                 history::waiver(db, &mut waived, token)?;
                 let policy = policy(db)?.ok_or_else(invalid)?;
+                if matches!(view, diff::View::Commit(_)) {
+                    return Ok((revision, context, checks, state, policy, None, None));
+                }
                 let (count, sent) = feedback::list(db, &mut notes, token, true)?;
                 let active = task(db, &mut notes, revision, token, sent)?;
                 if active {
@@ -647,7 +734,7 @@ fn detail(
                 } else if count > 0 {
                     notes.text("<p>This grant is no longer active. Drafts cannot be sent.</p>")?;
                 }
-                if choice.is_some() {
+                if matches!(view, diff::View::File(_)) {
                     return Ok((revision, context, checks, state, policy, None, None));
                 }
 
@@ -672,6 +759,7 @@ fn detail(
                 Ok((revision, context, checks, state, policy, full, record))
             },
         )?;
+    let key = Id::Sha256(*token);
     page.text(r#"<div class="row"><h1>"#)?;
     branch(page, &ticket.topic)?;
     page.text("</h1>")?;
@@ -683,17 +771,69 @@ fn detail(
         "Prefix only"
     };
     page.markup(format_args!(
-        r#"<div class="tools"><span>Revision {revision} &middot; {selection}</span><a href="?history={}">Decision history</a></div>"#,Id::Sha256(*token)
+        r#"<div class="tools"><span>Revision {revision} &middot; {selection}</span>"#
+    ))?;
+    if !matches!(view, diff::View::Pr) {
+        page.markup(format_args!(r#"<a href="?pr={key}">PR</a>"#))?;
+    }
+    page.markup(format_args!(
+        r#"<a href="?history={key}">Decision history</a></div>"#
     ))?;
     page.add(&waived.body)?;
     if drafts.is_some() {
         page.text(r##"<p><a href="#handoff">Resume task</a></p>"##)?;
     }
-    if choice.is_some() {
-        diff::render(page, &ticket, selected, Id::Sha256(*token), choice, drafts)?;
-        return Ok(page.add(&notes.body)?);
-    }
-    diff::render(page, &ticket, selected, Id::Sha256(*token), None, None)?;
+    let choice = match view {
+        diff::View::File(choice) => choice,
+        diff::View::Commit(step) => {
+            return diff::commit(page, &ticket, selected, key, step, stream);
+        }
+        diff::View::Pr => {
+            // What follows the changes is rendered first, so a failure
+            // still chooses the status before any of the page is sent.
+            let mut tail = Page {
+                admission: page.admission,
+                body: Vec::new(),
+            };
+            decision(
+                &mut tail,
+                &ticket,
+                token,
+                (&checks, &context, full_origin, record_origin),
+                state,
+                &policy,
+                selection,
+                advice,
+                &notes.body,
+                drafts,
+            )?;
+            return diff::pr(page, &ticket, selected, key, &tail.body, stream);
+        }
+    };
+    diff::file(page, &ticket, selected, key, choice, drafts)?;
+    Ok(page.add(&notes.body)?)
+}
+
+/// The PR page after its changes: checks, any advisory review, drafts
+/// and the task, the decision, then the review's details.
+#[allow(clippy::too_many_arguments)]
+fn decision(
+    page: &mut Page<'_, impl Reservations>,
+    ticket: &Ticket,
+    token: &[u8; 32],
+    (checks, context, full_origin, record_origin): (
+        &Checks,
+        &[u8; 32],
+        Option<origin::Origin>,
+        Option<origin::Origin>,
+    ),
+    state: &str,
+    policy: &Policy,
+    selection: &str,
+    advice: Option<advisory::Advice>,
+    notes: &[u8],
+    drafts: Option<u64>,
+) -> Result<(), Failure> {
     page.text("<h2 id=\"checks\">Checks</h2>")?;
     check_info(
         page,
@@ -703,7 +843,7 @@ fn detail(
             "Submission check"
         },
         &checks.full,
-        &context,
+        context,
         token,
         full_origin,
     )?;
@@ -719,13 +859,13 @@ fn detail(
     if let Some(advice) = advice {
         advice.link(page, token)?;
     }
-    page.add(&notes.body)?;
+    page.add(notes)?;
     page.markup(format_args!(
         r#"<section id="decision"><h2>Your decision</h2><p>{selection} &middot; "#
     ))?;
     branch(page, &ticket.topic)?;
     page.text(" → main</p>")?;
-    actions::buttons(page, token, ticket.result, state, &checks, drafts)?;
+    actions::buttons(page, token, ticket.result, state, checks, drafts)?;
     page.text(r#"</section><details class="meta"><summary>Review details</summary><dl><dt>Branch</dt><dd><code>"#)?;
     page.review_text(ticket.topic.as_bytes(), false)?;
     page.markup(format_args!(
@@ -734,7 +874,7 @@ fn detail(
         <dt>PR</dt><dd><code>{}</code></dd></dl>",
         ticket.tip, ticket.through, ticket.against, ticket.result, Id::Sha256(*token)
     ))?;
-    policy_info(page, &policy)?;
+    policy_info(page, policy)?;
     page.text("</details>")?;
     Ok(())
 }

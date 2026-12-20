@@ -6357,7 +6357,7 @@ SHA-256 in `script-src`.
 | Page or interaction | Needs | td-web |
 | --- | --- | --- |
 | Sign-in and pairing (`/`) | POST forms, `Origin`, the session cookie, a 401 body | works: pairs over SSH, keeps and sends the cookie, signs out |
-| Queue, PR (`?pr=`), files and commits (`&step=&file=`) | GET links, fragment jumps, flex, grid, custom properties, `<details>` | shown; see the gaps below |
+| Queue, PR (`?pr=`), commits (`&commit=`) and files (`&step=&file=`) | GET links, fragment jumps, flex, grid, custom properties, `<details>`, a full diff of at most 2 MiB sent without a length | shown; see the gaps below |
 | Decisions (approve and land, land, defer, changes, reject) | named submit buttons in POST forms | approve and land works; the others take the same form path, untested |
 | Line comments | hidden input, `select`, `type=number` and `required` text, POST | works: filled, validated and sent |
 | Builders (`?builders`), keys (`?keys`), reports, history, mirrors | GET pages | shown |

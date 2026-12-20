@@ -21,7 +21,7 @@ The forge serves one private origin, `code.tdlinux.org` on the
 production forge. After sign-in, by SSH pairing or passkey (DESIGN.md,
 "Paired private review"), the page header offers two sections:
 
-- **Code review**: the queue, tickets, checks, approval, landing and
+- **Code review**: the queue, PRs, checks, approval, landing and
   mirror progress the review handler already serves.
 - **Devboxes**: one row per devbox with its name, builder, state,
   vCPUs, memory, disk size and space used, and the time of its last

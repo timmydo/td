@@ -8,6 +8,9 @@ pub(super) const PAGE_BYTES: usize = 32 << 20;
 pub(super) const PAGE_CELLS: usize = 32 << 20;
 pub(super) const PAGE_WORK: usize = 256 << 20;
 pub(super) const PAGE_TIME: Duration = Duration::from_secs(2);
+// A full diff shows changes under its own budget of the same bounds,
+// with this long past the clock floor.
+pub(super) const CHANGES_TIME: Duration = Duration::from_secs(10);
 // The clock is consulted only once a page has admitted this many files
 // or read this many blob bytes.
 pub(super) const CLOCK_FILES: usize = 64;
@@ -18,10 +21,14 @@ pub(super) enum Stat {
     Lines { added: usize, removed: usize },
     Binary,
     Large,
+    // Within the size limits, but a middle past the comparison bounds,
+    // which a file page shows as one replacement.
+    Replaced,
     Submodule,
     Uncounted,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct PageBudget {
     files: usize,
     bytes: usize,
@@ -41,6 +48,12 @@ impl PageBudget {
             deadline,
             closed: false,
         }
+    }
+
+    /// The budget for comparing what a full diff shows.
+    pub(super) fn for_changes() -> Self {
+        let now = Instant::now();
+        Self::new(now.checked_add(CHANGES_TIME).unwrap_or(now))
     }
 
     pub(super) fn starting_now() -> Self {
@@ -103,7 +116,7 @@ impl Totals {
                 self.added = self.added.saturating_add(added);
                 self.removed = self.removed.saturating_add(removed);
             }
-            Stat::Large | Stat::Uncounted => self.excluded += 1,
+            Stat::Large | Stat::Replaced | Stat::Uncounted => self.excluded += 1,
             Stat::Binary | Stat::Submodule => (),
         }
     }
@@ -149,7 +162,7 @@ pub(super) fn badge(page: &mut Page<'_, impl Reservations>, status: &str, stat: 
             r#"<b class="add">+{added}</b> <b class="del">−{removed}</b>"#
         ))?,
         Stat::Binary => page.text("binary")?,
-        Stat::Large => page.text("large")?,
+        Stat::Large | Stat::Replaced => page.text("large")?,
         Stat::Submodule => page.text("submodule")?,
         Stat::Uncounted => page.text("not counted")?,
     }

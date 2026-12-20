@@ -46,7 +46,16 @@ fn response(output: std::process::Output, status: u16) -> String {
     ] {
         assert!(headers.contains(field), "{headers}");
     }
-    assert!(headers.contains(&format!("Content-Length: {}", body.len())));
+    // A PR or commit page streams its changes, so the close ends it.
+    if headers.contains("Content-Length: ") {
+        assert!(headers.contains(&format!("Content-Length: {}", body.len())));
+    } else {
+        assert!(
+            status == 200 && body.ends_with("</main></body></html>"),
+            "{body}"
+        );
+        assert!(!body.contains("This page stopped early"), "{body}");
+    }
     // The web surface names a PR; no served link may name a ticket.
     assert!(!body.contains("ticket="), "{body}");
     if status == 405 {
@@ -236,7 +245,15 @@ fn identifiers_stay_out_of_the_review_path() {
     let tree = f.git(&["rev-parse", "HEAD^{tree}"]);
     assert!(view.contains("Review details") && view.contains("Check details"));
     assert!(!view.contains("100644") && !view.contains(&tree));
-    assert!(detail.contains("<pre class=\"commit\"><span>Make navigation faster"));
+    assert!(view.contains("+draft"), "{view}");
+    let commit = get(&mut request(&f, &format!("pr={}&commit=1", p.ticket)), 200);
+    assert!(commit.contains("<pre class=\"commit\"><span>Make navigation faster"));
+    assert!(commit.contains(&tip));
+    let shown = visible(&commit);
+    for id in [&base, &tip, &p.ticket, &p.context] {
+        assert!(!shown.contains(id.as_str()));
+    }
+    assert!(shown.contains("guide added +1 −0") && shown.contains("+draft"));
     let change = get(
         &mut request(&f, &format!("pr={}&step=1&file=1", p.ticket)),
         200,
@@ -360,10 +377,59 @@ fn reviewed_commits_and_paths_are_the_replay() {
         assert!(page.contains("first &lt;script&gt; &amp; &#39;test&#39;"));
         assert!(page.contains("2 commits") && page.contains("1 file"));
         assert!(page.contains("1 added") && page.contains("0 modified"));
-        assert!(page.contains(r##"href="#commit1"><bdi>first &lt;script&gt;"##));
+        let link = |n: usize| format!("href=\"?{}&amp;commit={n}\"", key);
+        assert!(page.contains(&format!("{}><bdi>first &lt;script&gt;", link(1))));
+        assert!(page.contains(&format!("{}><bdi>second</bdi>", link(2))));
         assert!(!page.contains("<script>"));
-        assert!(page.contains(&original) && page.contains("x&lt;&amp;.txt"));
+        assert!(page.contains("x&lt;&amp;.txt"));
         assert!(page.contains(&f.git(&["rev-parse", "HEAD^{tree}"])));
+        // The commit list, then the diff stat, then every file's
+        // changes against main, then checks and the decision.
+        let at_mark = |page: &str, mark: &str| {
+            assert!(page.contains(mark), "{mark}");
+            page.find(mark).unwrap()
+        };
+        let order = [
+            "<ol>",
+            "<h2 id=\"files\">",
+            "<ul class=\"files\"><li><a href=\"#f1\"><bdi>x&lt;&amp;.txt</bdi></a>",
+            "<h2 id=\"changes\">",
+            "<section class=\"file\" id=\"f1\">",
+            "<a class=\"hunk\" id=\"f1-1\" href=\"#f1-1\">@@ -0,0 +1,3 @@</a>\n<ins>+first\n+added&lt;&amp;&gt;\n+last\n</ins></pre>",
+            "<h2 id=\"checks\">",
+            "<section id=\"decision\">",
+        ];
+        let marks: Vec<usize> = order.iter().map(|m| at_mark(&page, m)).collect();
+        assert!(marks.is_sorted(), "{marks:?}");
+        assert!(!page.contains("removed") && !page.contains("id=\"commit1\""));
+        // Served without a length: its changes leave as they render.
+        let raw = request(&f, &key).output().unwrap();
+        let raw = String::from_utf8(raw.stdout).unwrap();
+        let (head, _) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("Status: 200 OK\r\n") && !head.contains("Content-Length"));
+        // Each commit's page: its message, diff stat and full diff.
+        let commit = |n: usize| get(&mut request(&f, &format!("{key}&commit={n}")), 200);
+        let first = commit(1);
+        assert!(first.contains(&original) && first.contains("first &lt;script&gt; &amp;"));
+        let order = [
+            "<h2 id=\"commit1\">Commit 1</h2><pre class=\"commit\"><span>first &lt;script&gt;",
+            "<h2 id=\"files\">",
+            "<h2 id=\"changes\">",
+            "<ins>+first\n+removed\n+last\n</ins></pre>",
+        ];
+        let marks: Vec<usize> = order.iter().map(|m| at_mark(&first, m)).collect();
+        assert!(marks.is_sorted(), "{marks:?}");
+        assert!(first.contains(&format!("{}>Next commit</a>", link(2))));
+        assert!(!first.contains("Previous commit") && !first.contains("id=\"decision\""));
+        let second = commit(2);
+        let hunk = " first\n<del>-removed\n</del><ins>+added&lt;&amp;&gt;\n</ins> last\n</pre>";
+        assert!(second.contains(hunk), "{second}");
+        assert!(second.contains(&format!("{}>Previous commit</a>", link(1))));
+        assert!(second.contains(&format!("href=\"?{key}#decision\">Decision</a>")));
+        assert!(second.contains(&format!("href=\"?{key}&amp;step=2&amp;file=1\">View file")));
+        for bad in ["0", "3", "01", "1&commit=1", "1&step=1"] {
+            get(&mut request(&f, &format!("{key}&commit={bad}")), 400);
+        }
         let at = |step: usize, n: usize| format!("{key}&step={step}&file={n}");
         let combined = get(&mut request(&f, &at(0, 1)), 200);
         assert!(combined.contains("added&lt;&amp;&gt;") && !combined.contains("removed"));
@@ -413,11 +479,26 @@ fn compact_summary_limits_subjects_and_uses_combined_modes() {
     assert!(summary.contains("205 commits · 1 file") && summary.contains("1 newly executable"));
     assert!(summary.contains(&format!("{}…", "a".repeat(95))));
     assert!(!summary.contains("界end") && !summary.contains("Last"));
-    assert!(summary.contains(r##"href="#commit200"><bdi>commit 200</bdi>"##));
+    let link = |n: usize| format!("href=\"?pr={}&amp;commit={n}\"", p.ticket);
+    assert!(summary.contains(&format!("{}><bdi>commit 200</bdi>", link(200))));
     assert!(!summary.contains("commit 201"));
     assert_eq!(summary.matches("<li>").count(), 200);
-    assert!(summary.contains(r##"href="#commit201">5 more in series"##));
-    assert!(rest.contains("界end") && rest.contains("id=\"commit205\"") && rest.contains("Last"));
+    assert!(summary.contains(&format!("{}>5 more in series", link(201))));
+    assert!(!rest.contains("界end") && !rest.contains("id=\"commit"));
+    let commit = |n: usize| {
+        get(
+            &mut request(&f, &format!("pr={}&commit={n}", p.ticket)),
+            200,
+        )
+    };
+    assert!(commit(1).contains(&subject));
+    let last = commit(205);
+    assert!(last.contains("id=\"commit205\"") && last.contains("Last"));
+    assert!(last.contains("regular file → executable"));
+    get(
+        &mut request(&f, &format!("pr={}&commit=206", p.ticket)),
+        400,
+    );
     let exact = prepare(&f, &pin, &base, &two_hundred, "1");
     let page = get(&mut request(&f, &format!("pr={}", exact.ticket)), 200);
     let (summary, _) = page.split_once("</section>").unwrap();
@@ -458,57 +539,74 @@ fn file_sections_show_line_stats_and_totals() {
     let page = get(&mut request(&f, &key), 200);
     assert!(!page.contains("<script") && !page.contains("<name>"));
     let (summary, rest) = page.split_once("</section>").unwrap();
-    let combined = "5 files changed, 6 insertions(+) · lines not counted for 1 file</p>";
-    assert!(summary.contains(combined), "{summary}");
     assert!(summary.contains("5 added · 0 modified · 0 deleted · 0 renamed"));
-    let (files, series) = rest.split_once("id=\"series\"").unwrap();
-    let (first, second) = series.split_once("id=\"commit2\"").unwrap();
-    let section = |n: &str, path: &str, stat: &str| {
+    let (files, changes) = rest.split_once("<h2 id=\"changes\">").unwrap();
+    let combined = "5 files changed, 6 insertions(+) · lines not counted for 1 file</p>";
+    assert!(files.contains(combined), "{files}");
+    let row = |n: usize, path: &str, stat: &str| {
         format!(
-            r#"<details class="file" id="change{n}"><summary><bdi>{path}</bdi> <span class="stat">{stat}</span></summary>"#
+            r##"<li><a href="#f{n}"><bdi>{path}</bdi></a> <span class="stat">{stat}</span></li>"##
+        )
+    };
+    let section = |n: usize, path: &str, stat: &str| {
+        format!(
+            r##"<section class="file" id="f{n}"><h3><a href="#f{n}"><bdi>{path}</bdi></a> <span class="stat">{stat}</span>"##
         )
     };
     let lines = |added: u32, removed: u32| {
         format!(r#"<b class="add">+{added}</b> <b class="del">−{removed}</b>"#)
     };
-    for value in [
-        section("0-1", "big.txt", "added large"),
-        section("0-2", "bin.dat", "added binary"),
-        section("0-3", "mod", "added submodule"),
-        section(
-            "0-4",
-            "new&lt;name&gt;.txt",
-            &format!("added {}", lines(2, 0)),
-        ),
-        section("0-5", "text.txt", &format!("added {}", lines(4, 0))),
-        combined.to_owned(),
+    for (n, path, stat) in [
+        (1, "big.txt", "added large".to_owned()),
+        (2, "bin.dat", "added binary".to_owned()),
+        (3, "mod", "added submodule".to_owned()),
+        (4, "new&lt;name&gt;.txt", format!("added {}", lines(2, 0))),
+        (5, "text.txt", format!("added {}", lines(4, 0))),
     ] {
-        assert!(files.contains(&value), "{value}\n{files}");
+        assert!(files.contains(&row(n, path, &stat)), "{n}\n{files}");
+        assert!(changes.contains(&section(n, path, &stat)), "{n}\n{changes}");
     }
-    assert_eq!(files.matches("<details class=\"file\"").count(), 5);
-    assert!(first.contains(section("1-3", "gone.txt", &format!("added {}", lines(3, 0))).as_str()));
-    assert!(first.contains(section("1-4", "mod", &format!("added {}", lines(1, 0))).as_str()));
+    assert_eq!(files.matches("<li>").count(), 5);
+    assert_eq!(changes.matches("<section class=\"file\"").count(), 5);
+    let text = "<a class=\"hunk\" id=\"f5-1\" href=\"#f5-1\">@@ -0,0 +1,4 @@</a>\n<ins>+one\n+TWO\n+three\n+four\n</ins></pre></section>";
+    assert!(changes.contains(text), "{changes}");
+    assert!(changes.contains(&format!(
+        "<p>Submodule <code>none</code> → <code>{base}</code></p></section>"
+    )));
+    let commit = |n: usize| get(&mut request(&f, &format!("{key}&commit={n}")), 200);
+    let first = commit(1);
+    assert!(first.contains(&row(3, "gone.txt", &format!("added {}", lines(3, 0)))));
+    assert!(first.contains(&row(4, "mod", &format!("added {}", lines(1, 0)))));
     assert!(first.contains("6 files changed, 9 insertions(+) · lines not counted for 1 file</p>"));
+    let second = commit(2);
+    let file_page = |n: usize| {
+        format!(" <a class=\"view\" href=\"?{key}&amp;step=2&amp;file={n}\">View file</a></h3>")
+    };
+    let paths = "old name.txt</bdi> → <bdi>new&lt;name&gt;.txt</bdi></a>";
+    let renamed = format!("<span class=\"stat\">renamed {}</span>", lines(0, 0));
     for value in [
-        section("2-1", "bin.dat", "binary"),
-        section("2-2", "gone.txt", &format!("deleted {}", lines(0, 3))),
+        row(1, "bin.dat", "binary"),
+        row(2, "gone.txt", &format!("deleted {}", lines(0, 3))),
+        row(3, "mod", &format!("type changed {}", lines(0, 1))),
+        row(6, "text.txt", &lines(2, 1)),
+        format!("<li><a href=\"#f4\"><bdi>{paths} {renamed}</li>"),
         format!(
-            "{}<p>Type changed · regular file → submodule</p>",
-            section("2-3", "mod", &format!("type changed {}", lines(0, 1)))
+            "{}{}<p>Type changed · regular file → submodule</p><p>Submodule <code>none</code> → <code>{base}</code></p>",
+            section(3, "mod", &format!("type changed {}", lines(0, 1))),
+            file_page(3)
         ),
-        section("2-6", "text.txt", &lines(2, 1)),
+        "<del>-m\n</del></pre></section>".to_owned(),
         format!(
-            r#"<details class="file" id="change2-4"><summary><bdi id="change2-5">old name.txt</bdi> → <bdi>new&lt;name&gt;.txt</bdi> <span class="stat">renamed {}</span></summary><p>Renamed</p>"#,
-            lines(0, 0)
+            "<section class=\"file\" id=\"f4\"><h3><a href=\"#f4\"><bdi id=\"f5\">{paths} {renamed}{}<p>No content change.</p></section>",
+            file_page(4)
         ),
-        format!("?{key}&amp;step=2&amp;file=4\">View file</a>"),
-        format!("?{key}&amp;step=2&amp;file=5\">View old path</a></details>"),
+        " one\n<del>-two\n</del><ins>+TWO\n</ins> three\n<ins>+four\n</ins></pre>".to_owned(),
         "5 files changed, 2 insertions(+), 5 deletions(−)</p>".to_owned(),
     ] {
         assert!(second.contains(&value), "{value}\n{second}");
     }
-    assert_eq!(second.matches("<details class=\"file\"").count(), 5);
-    assert!(!second.contains("<summary><bdi>old name.txt</bdi>"));
+    assert_eq!(second.matches("<section class=\"file\"").count(), 5);
+    assert!(!second.contains("<a href=\"#f5\">"));
     // Both file pages of the rename show the move, agreeing with +0 −0.
     for n in [4, 5] {
         let moved = get(&mut request(&f, &format!("{key}&step=2&file={n}")), 200);
@@ -517,7 +615,7 @@ fn file_sections_show_line_stats_and_totals() {
         assert!(moved.contains(heading), "{moved}");
         assert!(moved.contains("<p>No content change.</p>"));
         assert!(!moved.contains("</i>+") && !moved.contains("</i>-"));
-        assert!(moved.contains(&format!("?{key}#change2-{n}\">Back to review")));
+        assert!(moved.contains(&format!("?{key}&amp;commit=2#f{n}\">Back to commit 2")));
     }
     let text = get(&mut request(&f, &format!("{key}&step=2&file=6")), 200);
     assert_eq!(text.matches("</i>+").count(), 2);
@@ -541,7 +639,10 @@ fn empty_steps_and_non_regular_files() {
     let p = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
     let key = format!("pr={}", p.ticket);
     let page = get(&mut request(&f, &key), 200);
-    assert!(page.contains("empty step") && page.contains("No file changes."));
+    assert!(page.contains("empty step"));
+    let empty = get(&mut request(&f, &format!("{key}&commit=1")), 200);
+    assert!(empty.contains("<pre class=\"commit\"><span>empty step"));
+    assert!(empty.contains("<p>No file changes.</p><h2 id=\"changes\">Changes</h2><nav"));
     assert!(page.contains("2 added") && page.contains("1 symlink") && page.contains("1 submodule"));
     get(&mut request(&f, &format!("{key}&step=1&file=1")), 400);
     let file = |n| get(&mut request(&f, &format!("{key}&step=2&file={n}")), 200);
@@ -551,7 +652,7 @@ fn empty_steps_and_non_regular_files() {
     assert!(!link.contains("Previous file"));
     let module = file(2);
     assert!(module.contains(&format!("?{key}&amp;step=2&amp;file=1\">Previous file")));
-    assert!(module.contains(&format!("?{key}#change2-2")));
+    assert!(module.contains(&format!("?{key}&amp;commit=2#f2\">Back to commit 2")));
     assert!(!module.contains("Next file"));
     assert!(module.contains("160000") && module.contains("Submodule"));
     assert!(!module.contains("No content change") && !module.contains("File details"));
@@ -571,7 +672,10 @@ fn executable_transitions_remain_visible_on_mode_only_changes() {
     let page = get(&mut request(&f, &key), 200);
     assert!(page.contains("1 newly executable") && page.contains("Added · executable"));
     let change = "Modified · regular file → executable";
-    assert!(page.contains(change));
+    let commit = get(&mut request(&f, &format!("{key}&commit=2")), 200);
+    assert!(commit.contains(&format!(
+        "&amp;step=2&amp;file=1\">View file</a></h3><p>{change}</p><p>No content change.</p>"
+    )));
     let file = get(&mut request(&f, &format!("{key}&step=2&file=1")), 200);
     assert!(file.contains(change) && file.contains("No content change."));
 }
@@ -591,6 +695,9 @@ fn retargeted_review_uses_proposed_ids() {
     assert_ne!(p.tip, tip);
     let key = format!("pr={}", p.ticket);
     let html = get(&mut request(&f, &key), 200);
+    assert!(html.contains(&onto) && html.contains(&p.tip) && html.contains("author text"));
+    // The commit's page names its submitted and proposed IDs.
+    let html = get(&mut request(&f, &format!("{key}&commit=1")), 200);
     for value in [
         "Integrator &lt;i@example.test&gt;",
         &tip,
