@@ -66,6 +66,8 @@ pub(crate) struct ServerImageOptions {
     pub(crate) keys: Vec<PathBuf>,
     profile: ServerProfile,
     pub(crate) admin_key: Option<PathBuf>,
+    /// Marks the volume a devbox's (td-forge/DEVBOXES.md, "Provisioning").
+    pub(crate) devbox: bool,
     /// The disk's size; an ISO has none of its own.
     pub(crate) disk_gib: u64,
     pub(crate) format: Format,
@@ -91,10 +93,12 @@ impl ServerImageOptions {
 pub(crate) fn usage() -> String {
     format!(
         "usage: server-image [--out FILE] [--user NAME] [--authorized-keys FILE]... \
-         [--admin-key FILE] [--builder | --forge DIR] [--size GIB] [--vhd | --iso]\n       \
+         [--admin-key FILE] [--builder | --forge DIR | --devbox] [--size GIB] [--vhd | --iso]\n       \
          --builder               grant the primary account KVM access on a persistent disk\n       \
          --forge DIR             build the persistent forge with operator.pub, primary,\n       \
          \x20                       backup and known_hosts (see td-forge/OPERATOR.md)\n       \
+         --devbox                mark a persistent disk a devbox's, whose sshd keeps\n       \
+         \x20                       a NoCloud seed's keys (td-forge/DEVBOXES.md)\n       \
          --admin-key FILE        enroll Ed25519 admin keys, one per line\n       \
          --out FILE              where to write the image (default {DEFAULT_RAW_OUT},\n       \
          \x20                       {DEFAULT_VHD_OUT} with --vhd or {DEFAULT_ISO_OUT}\n       \
@@ -116,6 +120,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
     let mut out = None;
     let mut user = None;
     let mut admin_key = None;
+    let mut devbox = false;
     let mut keys = Vec::new();
     let mut disk_gib = None;
     let mut format = None;
@@ -164,6 +169,12 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
                     ServerProfile::Forge(PathBuf::from(value("a directory")?))
                 };
             }
+            "--devbox" => {
+                if devbox {
+                    return Err(twice());
+                }
+                devbox = true;
+            }
             "--admin-key" => {
                 if admin_key.is_some() {
                     return Err(twice());
@@ -190,6 +201,13 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
     if profile != ServerProfile::Standard && format == Format::Iso {
         return Err("--builder and --forge require a persistent disk".into());
     }
+    if devbox && (profile != ServerProfile::Standard || format == Format::Iso) {
+        return Err(td_engine::allocation::string_in(
+            &Alloc::UNLIMITED,
+            "--devbox marks a raw or VHD disk of the standard server",
+        )
+        .unwrap_or_default());
+    }
     if format == Format::Iso && disk_gib.is_some() {
         return Err("--size sizes a disk; an ISO is sized by what it carries".into());
     }
@@ -209,6 +227,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
         user,
         keys,
         admin_key,
+        devbox,
         profile,
         disk_gib,
         format,
@@ -297,6 +316,9 @@ pub(crate) fn account(options: &ServerImageOptions) -> Result<ProvisionedAccount
             }
         };
         account.forge_web(optional("review")?, optional("listen")?.as_deref())?;
+    }
+    if options.devbox {
+        account.enroll_devbox()?;
     }
     Ok(account)
 }
@@ -1023,6 +1045,7 @@ mod tests {
                 keys: Vec::new(),
                 profile: ServerProfile::Standard,
                 admin_key: None,
+                devbox: false,
                 disk_gib: DEFAULT_DISK_GIB,
                 format: Format::Raw,
             }
@@ -1048,6 +1071,7 @@ mod tests {
                 keys: vec![PathBuf::from("a.pub"), PathBuf::from("b.pub")],
                 profile: ServerProfile::Standard,
                 admin_key: Some(PathBuf::from("admin.pub")),
+                devbox: false,
                 disk_gib: 16,
                 format: Format::Vhd,
             }
@@ -1060,6 +1084,11 @@ mod tests {
             parse_args(&args(&["--forge", "config"])).unwrap().stem(),
             FORGE
         );
+        for options in [vec!["--devbox"], vec!["--vhd", "--devbox", "--size", "16"]] {
+            let image = parse_args(&args(&options)).unwrap();
+            assert!(image.devbox, "{options:?}");
+            assert_eq!(image.stem(), STEM);
+        }
         for options in [vec!["--builder"], vec!["--vhd", "--builder"]] {
             let image = parse_args(&args(&options)).unwrap();
             assert_eq!(image.stem(), "builder-server-x86-64");
@@ -1072,6 +1101,10 @@ mod tests {
             vec!["--forge", "config", "--builder"],
             vec!["--forge", "dir", "--iso"],
             vec!["--forge", "a", "--forge", "b"],
+            vec!["--devbox", "--iso"],
+            vec!["--devbox", "--devbox"],
+            vec!["--devbox", "--builder"],
+            vec!["--forge", "c", "--devbox"],
             vec!["--out"],
             vec!["--out", "a", "--out", "b"],
             vec!["--user", "a", "--user", "b"],

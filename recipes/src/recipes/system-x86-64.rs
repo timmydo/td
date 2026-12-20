@@ -1821,6 +1821,7 @@ const SERVER_TD_SVC_UNITS: &[&str] = &[
     "metadata",
     "hostname",
     "td-firstboot",
+    "devbox-keys",
     "rootcheck",
     "profiler",
     "profiler-evidence",
@@ -1858,6 +1859,7 @@ fn td_svc_units(sys: &SystemDef) -> &'static [&'static str] {
             "sshd",
             "td-admin",
             "td-firstboot",
+            "devbox-keys",
             "rootcheck",
             "netup",
         ],
@@ -1887,6 +1889,9 @@ mod svc_timeouts {
     pub const CLOUD_METADATA: u32 = 300;
     /// Mints the per-machine identity: ed25519 keygen, writes to /var, then sync.
     pub const FIRSTBOOT: u32 = 300;
+    /// A devbox's push key: one ed25519 keygen as the primary account on the
+    /// first boot, then two small reads.
+    pub const DEVBOX_KEYS: u32 = 120;
     /// Dozens of greps over /proc/mounts, two `exec-primary` runs, and write probes.
     pub const ROOTCHECK: u32 = 120;
     /// Validates and assigns the display card and framebuffer plus the
@@ -2190,6 +2195,17 @@ fn build_server_td_svc_conf(sys: &SystemDef) -> String {
          after=hostname\n\
          timeout={firstboot}\n\
          \n\
+         # A devbox's keys (DEVBOXES.md, \"Provisioning\"): on a\n\
+         # volume its builder marked, the primary account's push key is made\n\
+         # once, and both public keys go to the console on every boot.\n\
+         [devbox-keys]\n\
+         type=oneshot\n\
+         exec=/bin/td-login exec-primary -- /bin/td-firstboot devbox-keys\n\
+         condition-path={devbox_marker}\n\
+         after=td-firstboot\n\
+         requires=td-firstboot\n\
+         timeout={devbox_keys}\n\
+         \n\
          [rootcheck]\n\
          type=oneshot\n\
          exec=/etc/rootcheck\n\
@@ -2271,6 +2287,8 @@ fn build_server_td_svc_conf(sys: &SystemDef) -> String {
         metadata = svc_timeouts::METADATA,
         hostname = svc_timeouts::HOSTNAME,
         firstboot = svc_timeouts::FIRSTBOOT,
+        devbox_marker = ssh_policy::DEVBOX_MARKER,
+        devbox_keys = svc_timeouts::DEVBOX_KEYS,
         rootcheck = svc_timeouts::ROOTCHECK,
         netup = svc_timeouts::NETUP,
         cloud_metadata = svc_timeouts::CLOUD_METADATA,
@@ -19803,6 +19821,22 @@ mod server_tests {
                 );
                 assert_eq!(value(keys, "after"), Some("healthwatch"));
                 assert_eq!(value(keys, "requires"), None);
+                assert!(!desktop.iter().any(|(unit, _)| unit == name));
+                continue;
+            }
+            if name == "devbox-keys" {
+                assert_eq!(value(keys, "type"), Some("oneshot"));
+                assert_eq!(
+                    value(keys, "exec"),
+                    Some("/bin/td-login exec-primary -- /bin/td-firstboot devbox-keys")
+                );
+                assert_eq!(
+                    value(keys, "condition-path"),
+                    Some(ssh_policy::DEVBOX_MARKER)
+                );
+                assert_eq!(value(keys, "after"), Some("td-firstboot"));
+                assert_eq!(value(keys, "requires"), Some("td-firstboot"));
+                assert_eq!(value(keys, "log"), None, "its lines are the console's");
                 assert!(!desktop.iter().any(|(unit, _)| unit == name));
                 continue;
             }

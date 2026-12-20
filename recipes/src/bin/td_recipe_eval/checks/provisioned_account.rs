@@ -36,6 +36,8 @@ use enrollment::{key_blob, web_host, MAX_KEYS};
 const USERNAME: &str = td_recipe::td_boot_protocol::PROVISIONED_NAME_PATH;
 const AUTHORIZED_KEYS: &str = td_recipe::td_boot_protocol::PROVISIONED_KEYS_PATH;
 const ADMIN_KEYS: &str = "@var/lib/td-admin/authorized_keys";
+/// Seed-relative: td-firstboot's `DEVBOX_MARKER`, `/var/lib/td/devbox`.
+const DEVBOX_MARKER: &str = "@var/lib/td/devbox";
 /// The account forms td-firstboot reserves for sessions and applications:
 /// one of these followed by decimal digits. The application and the sandbox
 /// and workspace forms are the workload account ledger's.
@@ -54,6 +56,8 @@ pub(crate) struct ProvisionedAccount {
     keys: Vec<String>,
     admin_key: Option<String>,
     forge: Option<Forge>,
+    /// Whether the volume carries the devbox marker (td-forge/DEVBOXES.md).
+    devbox: bool,
 }
 
 struct Forge {
@@ -106,6 +110,7 @@ impl ProvisionedAccount {
             keys,
             admin_key: None,
             forge: None,
+            devbox: false,
         };
         if let Some(admin) = admin {
             account.enroll_admin(admin, discovered)?;
@@ -153,6 +158,9 @@ impl ProvisionedAccount {
         backup: String,
         hosts: String,
     ) -> Result<(), String> {
+        if self.devbox {
+            return Err("a devbox is not the forge".into());
+        }
         let mut operator = String::new();
         role_keys(&mut operator, key, "restrict,command=\"operator\" ")?;
         enrollment::destinations(&primary, &backup, &hosts)?;
@@ -206,6 +214,17 @@ impl ProvisionedAccount {
                 return Err("td-https rejected the forge profile".into());
             }
         }
+        Ok(())
+    }
+
+    /// Marks the volume a devbox's (td-forge/DEVBOXES.md, "Provisioning"):
+    /// its sshd policy keeps a NoCloud seed's keys and its primary account
+    /// reports a push key. The forge's policy is its own.
+    pub(crate) fn enroll_devbox(&mut self) -> Result<(), &'static str> {
+        if self.forge.is_some() {
+            return Err("a devbox is not the forge");
+        }
+        self.devbox = true;
         Ok(())
     }
 
@@ -273,6 +292,9 @@ impl ProvisionedAccount {
             if forge.direct {
                 write_line("@var/lib/td/forge-listen", "direct")?;
             }
+        }
+        if self.devbox {
+            write_line(DEVBOX_MARKER, "td-devbox")?;
         }
         write_line(USERNAME, &self.name)?;
         write_line(AUTHORIZED_KEYS, &self.keys.join("\n"))?;
@@ -602,6 +624,49 @@ mod tests {
         );
     }
 
+    /// The devbox marker is root-owned 0644 on the volume td-firstboot
+    /// reads it from, and only where asked; the forge is never a devbox.
+    #[test]
+    fn devbox_enrollment_stages_the_marker() {
+        let key = |v| format!("{KEY_TYPE} {}", blob(KEY_TYPE, &[v; 32]));
+        let plain = ProvisionedAccount::new("server-x86-64", "ada", &key(1)).unwrap();
+        let seed = crate::test_temp::TempDir::new("devbox-plain").unwrap();
+        plain.stage(seed.path()).unwrap();
+        assert!(!seed.path().join(DEVBOX_MARKER).exists());
+        let mut devbox = ProvisionedAccount::new("server-x86-64", "ada", &key(1)).unwrap();
+        devbox.enroll_devbox().unwrap();
+        let seed = crate::test_temp::TempDir::new("devbox-marked").unwrap();
+        devbox.stage(seed.path()).unwrap();
+        let marker = seed.path().join(DEVBOX_MARKER);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "td-devbox\n");
+        assert_eq!(
+            fs::metadata(&marker).unwrap().permissions().mode() & 0o7777,
+            0o644
+        );
+        let mut forge = ProvisionedAccount::new("forge-server-x86-64", "ada", &key(1)).unwrap();
+        forge.enroll_admin(&key(2), false).unwrap();
+        forge
+            .enroll_forge(
+                &key(3),
+                "local sha1".into(),
+                "local sha1".into(),
+                format!("example {}", key(4)),
+            )
+            .unwrap();
+        assert!(forge.enroll_devbox().is_err());
+        let mut marked = ProvisionedAccount::new("forge-server-x86-64", "ada", &key(1)).unwrap();
+        marked.enroll_admin(&key(2), false).unwrap();
+        marked.enroll_devbox().unwrap();
+        assert!(marked
+            .enroll_forge(
+                &key(3),
+                "local sha1".into(),
+                "local sha1".into(),
+                format!("example {}", key(4)),
+            )
+            .is_err());
+    }
+
     #[test]
     fn forge_enrollment_requires_pinned_destinations() {
         let stem = "forge-server-x86-64";
@@ -803,6 +868,10 @@ mod tests {
         assert!(policy.contains(&format!(
             "pub const SSHD_PROVISIONED_AUTHORIZED_KEYS: &str = \"/var{}\";",
             AUTHORIZED_KEYS.strip_prefix("@var").unwrap()
+        )));
+        assert!(policy.contains(&format!(
+            "pub const DEVBOX_MARKER: &str = \"/var{}\";",
+            DEVBOX_MARKER.strip_prefix("@var").unwrap()
         )));
         let profile = include_str!("../../../../../td-firstboot/src/primary_profile.rs");
         assert!(profile.contains(&format!(

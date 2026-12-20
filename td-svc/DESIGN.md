@@ -2219,7 +2219,14 @@ policy names it after the provisioned keys (td-login/TOKEN-LOGIN.md,
 "SSH"). `/run` is volatile, so a metadata key admits the account only
 on a boot whose seed offers it: dropping it from the seed and
 rebooting revokes it, which a provisioned key's revocation cannot do.
-The console reports `TD-METADATA-NONE`, or each skip as
+A devbox, a server whose volume carries the root-owned marker
+`/var/lib/td/devbox`, also keeps them in persistent
+`/var/lib/td/devbox-authorized-keys`, root-owned, mode 0644 and
+through a rename, replacing the keys an earlier seed offered, and
+reports `TD-METADATA-KEPT devbox keys=N` before the applied line. Its
+policy names that file too, so they admit the account on later boots
+without a seed (td-forge/DEVBOXES.md, "Provisioning"). The console
+reports `TD-METADATA-NONE`, or each skip as
 `TD-METADATA-SKIPPED` followed by `TD-METADATA-APPLIED nocloud DEVICE
 hostname=NAME keys=N`. Whoever can attach a disk can admit a key: on
 a cloud that is the instance's owner, and on hardware it is physical

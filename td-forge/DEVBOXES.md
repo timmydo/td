@@ -147,15 +147,28 @@ authorizes ordinary login only. The builder writes it from the forge's
 create request with `td-nocloud`, the one seed writer td's boot checks
 also use, and attaches it only on first boot.
 
-On first boot the guest generates its SSH host key and a separate
-Ed25519 key for its forge grant, and writes both public keys to the
-serial console as fixed marker lines. The builder reads them from the
-console it already drains, and forwards them to the forge with the
-creation result. The forge records the host key fingerprint, shows it
-with a ready `known_hosts` line, and creates the devbox's delegated
-agent grant for the push key (DESIGN.md, "Private Git over SSH"). The
-grant covers every branch but main (`refs/heads/`), one per devbox.
-Private keys never leave the guest.
+The template's volume carries the root-owned devbox marker
+`/var/lib/td/devbox`, which `./build-server-image --devbox` stages. On
+a volume with it, `td-firstboot metadata` also keeps the seed's keys
+in persistent `/var/lib/td/devbox-authorized-keys`, root-owned, and
+the devbox's SSH policy names that file after the seed's volatile one
+(td-login/TOKEN-LOGIN.md, "SSH"). The keys therefore still admit the
+operator on the boots after the first, which have no seed. A later
+seed that offers keys replaces them. A server without the marker runs
+exactly as before.
+
+On first boot the guest generates its SSH host key, and the oneshot
+`devbox-keys` unit, which runs only on a marked volume, generates the
+primary account's `~/.ssh/id_ed25519` for its forge grant. On every
+boot the unit writes both public keys to the serial console as
+`TD-DEVBOX-HOST-KEY ssh-ed25519 BLOB` and `TD-DEVBOX-PUSH-KEY
+ssh-ed25519 BLOB`. The builder reads them from the console it already
+drains, and forwards them to the forge with the creation result. The
+forge records the host key fingerprint, shows it with a ready
+`known_hosts` line, and creates the devbox's delegated agent grant for
+the push key (DESIGN.md, "Private Git over SSH"). The grant covers
+every branch but main (`refs/heads/`), one per devbox. Private keys
+never leave the guest.
 
 The builder generates one devbox administration key and builds its
 template with that public key as the image's admin key, as

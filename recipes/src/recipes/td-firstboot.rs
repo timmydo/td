@@ -81,6 +81,10 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-firstboot/src/cutover.rs"),
     ),
     (
+        "devbox",
+        include_str!("../../../td-firstboot/src/devbox.rs"),
+    ),
+    (
         "primary_home",
         include_str!("../../../td-firstboot/src/primary_home.rs"),
     ),
@@ -461,6 +465,7 @@ pub fn recipe() -> Recipe {
 mod tests {
     use super::*;
     use crate::shared::{
+        TD_DEVBOX_HOST_KEY_PREFIX, TD_DEVBOX_KEPT_MARKER, TD_DEVBOX_PUSH_KEY_PREFIX,
         TD_FIRSTBOOT_HOST_KEY_PREFIX, TD_FIRSTBOOT_NEW_MARKER, TD_FIRSTBOOT_STABLE_MARKER,
         TD_PRINCIPALS_MARKER,
     };
@@ -485,6 +490,9 @@ mod tests {
             ("STABLE_MARKER", TD_FIRSTBOOT_STABLE_MARKER),
             ("PRINCIPALS_MARKER", TD_PRINCIPALS_MARKER),
             ("HOST_KEY_PREFIX", TD_FIRSTBOOT_HOST_KEY_PREFIX),
+            ("DEVBOX_HOST_KEY_PREFIX", TD_DEVBOX_HOST_KEY_PREFIX),
+            ("DEVBOX_PUSH_KEY_PREFIX", TD_DEVBOX_PUSH_KEY_PREFIX),
+            ("DEVBOX_KEPT_MARKER", TD_DEVBOX_KEPT_MARKER),
         ] {
             assert_eq!(
                 source_const(MAIN_RS, name),

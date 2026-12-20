@@ -1068,6 +1068,19 @@ pub const TD_PRINCIPALS_MARKER: &str = "TD-PRINCIPALS-ENROLLED";
 /// DUPLICATED as `HOST_KEY_PREFIX` in td-firstboot/src/main.rs.
 pub const TD_FIRSTBOOT_HOST_KEY_PREFIX: &str = "TD-FIRSTBOOT-HOSTKEY ";
 
+/// Prefixes of the lines a devbox's `td-firstboot devbox-keys` prints its
+/// host key and its primary account's push key on, each followed by
+/// `ssh-ed25519 BLOB` (td-forge/DEVBOXES.md, "Provisioning").
+///
+/// DUPLICATED as `DEVBOX_HOST_KEY_PREFIX` and `DEVBOX_PUSH_KEY_PREFIX` in
+/// td-firstboot/src/main.rs.
+pub const TD_DEVBOX_HOST_KEY_PREFIX: &str = "TD-DEVBOX-HOST-KEY ";
+pub const TD_DEVBOX_PUSH_KEY_PREFIX: &str = "TD-DEVBOX-PUSH-KEY ";
+
+/// `td-firstboot metadata`'s line when a devbox kept its seed's keys,
+/// followed by ` keys=N`. DUPLICATED as `DEVBOX_KEPT_MARKER`.
+pub const TD_DEVBOX_KEPT_MARKER: &str = "TD-METADATA-KEPT devbox";
+
 /// Printed after the first persistence-oracle boot writes and syncs its marker below
 /// `/var`. The second boot uses the same Btrfs volume and must read the exact bytes back.
 pub const SYSTEM_PERSIST_WRITE_MARKER: &str = "TD-PERSIST-WRITE-OK";

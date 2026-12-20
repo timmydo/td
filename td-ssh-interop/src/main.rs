@@ -5,6 +5,10 @@
 //! that daemon refuses a whole file for one keyword it does not know.
 
 #[path = "../../td-firstboot/src/ssh_policy.rs"]
+#[allow(
+    dead_code,
+    reason = "the devbox marker selects a policy at boot; these tests take the policy itself"
+)]
 mod ssh_policy;
 
 use std::collections::HashMap;
@@ -1250,9 +1254,14 @@ fn wanted_policy_lines(
     let primary_keys;
     let keys: &str = if user == POLICY_PRIMARY {
         let mut keys = ssh_policy::SSHD_SELFTEST_AUTHORIZED_KEYS.to_string();
+        let (space, kept) = if provisioned == Provisioned::Devbox {
+            (" ", ssh_policy::SSHD_DEVBOX_AUTHORIZED_KEYS)
+        } else {
+            ("", "")
+        };
         if !desktop {
             keys.push_str(&format!(
-                " {} {}",
+                " {} {}{space}{kept}",
                 ssh_policy::SSHD_PROVISIONED_AUTHORIZED_KEYS,
                 ssh_policy::SSHD_METADATA_AUTHORIZED_KEYS
             ));
@@ -1319,6 +1328,8 @@ fn image_policy_in_td_sshd(
         ("server enforced", Form::Enforced, Provisioned::Server),
         ("forge ordinary", Form::Ordinary, Provisioned::Forge),
         ("forge enforced", Form::Enforced, Provisioned::Forge),
+        ("devbox ordinary", Form::Ordinary, Provisioned::Devbox),
+        ("devbox enforced", Form::Enforced, Provisioned::Devbox),
     ] {
         let policy = ssh_policy::config(POLICY_PRIMARY, form, provisioned, &[POLICY_SERVICE_ENTRY]);
         let file = work.join("image_policy");

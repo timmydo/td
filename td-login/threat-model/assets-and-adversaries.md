@@ -92,7 +92,12 @@ hardware, which can already boot a medium of its own (the image's Secure Boot
 is off) and read a server's unencrypted volume. That holds for a live medium
 too, whose provision is unsigned like the seed's keys: the medium the person
 chose to boot is all that vouches for either. Removing the key from
-the seed, or the seed, revokes it at the next boot. With no seed, a server whose
+the seed, or the seed, revokes it at the next boot, except on a devbox
+(td-forge/DEVBOXES.md), whose volume's builder marked it so that the
+keys a seed last offered persist, root-owned, and still admit the
+account on boots without one (`TOKEN-LOGIN.md`, "SSH"). There a key is
+revoked by a seed that offers keys without it, or by root removing the
+copy; a seed that offers none, or no seed, keeps the copy. With no seed, a server whose
 firmware's DMI names EC2 takes them from the instance metadata service instead
 ("Cloud metadata"): the account that launched the instance admits one with its
 key pair, fixed for the instance's life. On Azure, whose firmware's chassis

@@ -7,7 +7,7 @@ case "$0" in
 esac
 case "${1-}" in
     -h|--help)
-        echo 'usage: ./build-server-image [--out FILE] [--user NAME] [--authorized-keys FILE]... [--admin-key FILE] [--builder | --forge DIR] [--size GIB] [--vhd | --iso]'
+        echo 'usage: ./build-server-image [--out FILE] [--user NAME] [--authorized-keys FILE]... [--admin-key FILE] [--builder | --forge DIR | --devbox] [--size GIB] [--vhd | --iso]'
         exit 0
         ;;
 esac

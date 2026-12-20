@@ -30,6 +30,7 @@ mod credentials;
 #[path = "../../td-secret/src/crypto.rs"]
 mod crypto;
 mod cutover;
+mod devbox;
 #[path = "../../td-encoding/src/encoding.rs"]
 #[allow(dead_code, reason = "td-firstboot decodes base64 alone")]
 mod encoding;
@@ -160,6 +161,17 @@ const GRANT_REVOKED: &str = "TD-GRANT-REVOKED";
 /// A deleted sandbox's clear, then a tab and how many rows it took.
 const GRANT_CLEARED: &str = "TD-GRANT-CLEARED";
 const HOST_KEY_PREFIX: &str = "TD-FIRSTBOOT-HOSTKEY ";
+/// `devbox-keys`'s two lines, each followed by `ssh-ed25519 BLOB`
+/// (td-forge/DEVBOXES.md, "Provisioning"); DUPLICATED as the
+/// `TD_DEVBOX_*_KEY_PREFIX` consts in `recipes/src/shared.rs`.
+const DEVBOX_HOST_KEY_PREFIX: &str = "TD-DEVBOX-HOST-KEY ";
+const DEVBOX_PUSH_KEY_PREFIX: &str = "TD-DEVBOX-PUSH-KEY ";
+/// `metadata`'s line when a devbox kept the seed's keys, then
+/// ` keys=N`; DUPLICATED as `TD_DEVBOX_KEPT_MARKER`.
+const DEVBOX_KEPT_MARKER: &str = "TD-METADATA-KEPT devbox";
+/// The host key's public half as the image names it, through its
+/// reviewed `/etc` link.
+const DEVBOX_HOST_KEY_PUB: &str = "/etc/ssh/ssh_host_ed25519_key.pub";
 /// `render-primary-sshd`'s server form: the policy also names the root-owned
 /// provisioned keys (td-svc/DESIGN.md §10, "Profiles").
 const PROVISIONED_KEYS_FLAG: &str = "--provisioned-keys";
@@ -364,7 +376,8 @@ fn usage() -> String {
          {HOST_KEY}(.pub), {AUTHORIZED_KEYS}; with an application selector, a first \
          configuration under DIR/{APPLICATION_CONFIG_ROOT}\n  \
          td-firstboot hostname prepares and activates the persistent hostname\n  \
-         td-firstboot metadata applies an attached NoCloud seed's hostname and Ed25519 keys on a server\n  \
+         td-firstboot metadata applies an attached NoCloud seed's hostname and Ed25519 keys on a server, and keeps the keys on a devbox\n  \
+         td-firstboot devbox-keys, as a devbox's primary account, makes its push key when absent and prints the host and push keys\n  \
          td-firstboot cloud-metadata applies the hostname and Ed25519 keys of the metadata service DMI names, once the network is up\n  \
          td-firstboot check-principals ROOT [--applications] validates staged deployment identities without writing; --applications requires ROOT's application declarations, which a root without it must lack\n  \
          td-firstboot check-primary-name ROOT NAME checks a proposed human name without writing\n  \
@@ -474,6 +487,15 @@ fn run_with_primary(
         Invocation::Help => return emit(&usage()).map_err(Failure::Failed),
         Invocation::Hostname => return activate_hostname(),
         Invocation::Metadata => return apply_metadata(),
+        Invocation::DevboxKeys => {
+            return devbox::report(
+                admission,
+                DEFAULT_KEYGEN,
+                Path::new(DEVBOX_HOST_KEY_PUB),
+                (DEVBOX_HOST_KEY_PREFIX, DEVBOX_PUSH_KEY_PREFIX),
+            )
+            .map_err(Failure::Failed)
+        }
         Invocation::CloudMetadata => return apply_cloud_metadata(),
         Invocation::CheckPrincipals(root, applications) => {
             let registry = principals::check_deployment(&root).map_err(Failure::Failed)?;
@@ -713,6 +735,7 @@ enum Invocation {
     Help,
     Hostname,
     Metadata,
+    DevboxKeys,
     CloudMetadata,
     /// A staged root, and whether it must declare applications (a
     /// desktop's) or must not (a server's).
@@ -1011,6 +1034,16 @@ fn parse_in(admission: &allocation::Alloc, args: &[String]) -> Result<Invocation
             Ok(Invocation::Metadata)
         } else {
             Err(Failure::Usage("metadata takes no operands".into()))
+        };
+    }
+    if args.first().is_some_and(|arg| arg == "devbox-keys") {
+        return if args.len() == 1 {
+            Ok(Invocation::DevboxKeys)
+        } else {
+            Err(Failure::Usage(
+                allocation::string_in(admission, "devbox-keys takes no operands")
+                    .unwrap_or_default(),
+            ))
         };
     }
     if args.first().is_some_and(|arg| arg == "cloud-metadata") {
@@ -1653,13 +1686,23 @@ fn apply_metadata() -> Result<(), Failure> {
     // Keys first: /run is always writable, so a name that cannot be saved
     // does not withhold them.
     if !request.keys.is_empty() {
+        let keys = metadata::keys_file(&request.keys);
         saved::write_synced(
             Path::new(ssh_policy::SSHD_METADATA_AUTHORIZED_KEYS),
-            &metadata::keys_file(&request.keys),
+            &keys,
             0o644,
             Some((0, 0)),
         )
         .map_err(Failure::Failed)?;
+        // A devbox keeps them for its boots with no seed
+        // (td-forge/DEVBOXES.md, "Provisioning").
+        if devbox::keep(&keys).map_err(Failure::Failed)? {
+            emit_args(format_args!(
+                "{DEVBOX_KEPT_MARKER} keys={}\n",
+                request.keys.len()
+            ))
+            .map_err(Failure::Failed)?;
+        }
     }
     if let Some(name) = &request.hostname {
         let state = Path::new(DEFAULT_STATE_DIR);
@@ -2186,6 +2229,11 @@ mod hostname_tests {
         ));
         assert!(parse(&["metadata".into(), "unexpected".into()]).is_err());
         assert!(matches!(
+            parse(&["devbox-keys".into()]),
+            Ok(Invocation::DevboxKeys)
+        ));
+        assert!(parse(&["devbox-keys".into(), "unexpected".into()]).is_err());
+        assert!(matches!(
             parse(&["cloud-metadata".into()]),
             Ok(Invocation::CloudMetadata)
         ));
@@ -2205,6 +2253,7 @@ mod tests {
             Invocation::Help
             | Invocation::Hostname
             | Invocation::Metadata
+            | Invocation::DevboxKeys
             | Invocation::CloudMetadata
             | Invocation::CheckPrincipals(..)
             | Invocation::CheckPrimaryName(_, _)

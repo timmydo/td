@@ -56,11 +56,15 @@ pub(crate) fn boot_render(
     services: &[ssh_policy::ServiceEntry<'_>],
 ) -> Result<ssh_policy::Form, String> {
     let boot = BootId::read(boot_id)?;
+    let provisioned = devbox(root, owner, provisioned)?;
     if provisioned != ssh_policy::Provisioned::No {
         check_provisioned_keys(root, owner, ssh_policy::SSHD_PROVISIONED_AUTHORIZED_KEYS)?;
     }
     if provisioned == ssh_policy::Provisioned::Forge {
         check_provisioned_keys(root, owner, "/var/lib/td/forge-key")?;
+    }
+    if provisioned == ssh_policy::Provisioned::Devbox {
+        check_provisioned_keys(root, owner, ssh_policy::SSHD_DEVBOX_AUTHORIZED_KEYS)?;
     }
     let form = publish_policy(root, primary, owner, provisioned, services)?;
     cutover::publish(
@@ -72,6 +76,23 @@ pub(crate) fn boot_render(
     Ok(form)
 }
 
+/// A server whose volume carries the devbox marker renders the devbox's
+/// policy (td-forge/DEVBOXES.md, "Provisioning"); every other render is
+/// unchanged. The marker is held to the provisioned keys' rule, so only
+/// `owner` can make a machine a devbox.
+pub(crate) fn devbox(
+    root: &Path,
+    owner: login_state::Owner,
+    provisioned: ssh_policy::Provisioned,
+) -> Result<ssh_policy::Provisioned, String> {
+    if provisioned == ssh_policy::Provisioned::Server
+        && check_provisioned_keys(root, owner, ssh_policy::DEVBOX_MARKER)?
+    {
+        return Ok(ssh_policy::Provisioned::Devbox);
+    }
+    Ok(provisioned)
+}
+
 /// Bytes a provisioned keys file may hold: 64 keys and their comments.
 const PROVISIONED_KEYS_LIMIT: u64 = 64 * 1024;
 
@@ -79,12 +100,13 @@ const PROVISIONED_KEYS_LIMIT: u64 = 64 * 1024;
 /// one regular, singly linked, mode-0644 file of bounded size that `owner`
 /// owns, under directories `owner` owns that no group or other may write.
 /// td-sshd's strict modes would also accept a file the account owned, which would let
-/// the account rewrite the keys only the volume's builder may set.
-fn check_provisioned_keys(
+/// the account rewrite the keys only the volume's builder may set. Says
+/// whether the file is there.
+pub(crate) fn check_provisioned_keys(
     root: &Path,
     owner: login_state::Owner,
     keys: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let relative = keys.trim_start_matches('/');
     let path = root.join(relative);
@@ -97,7 +119,7 @@ fn check_provisioned_keys(
         directory.push(component);
         let meta = match std::fs::symlink_metadata(&directory) {
             Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(format!("{}: {error}", directory.display())),
         };
         if !meta.is_dir() || meta.uid() != owner.uid || meta.mode() & 0o022 != 0 {
@@ -115,7 +137,7 @@ fn check_provisioned_keys(
         .open(&path)
     {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(format!("{}: {error}", path.display())),
     };
     let meta = file
@@ -135,7 +157,7 @@ fn check_provisioned_keys(
             owner.gid
         ));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn publish_policy(
@@ -310,7 +332,7 @@ mod tests {
                 root.owner,
                 ssh_policy::SSHD_PROVISIONED_AUTHORIZED_KEYS
             ),
-            Ok(())
+            Ok(true)
         );
         for foreign in [
             login_state::Owner {
@@ -374,6 +396,65 @@ mod tests {
             let lib = root.root.join("var/lib");
             std::fs::set_permissions(lib, std::fs::Permissions::from_mode(0o757)).unwrap();
         });
+    }
+
+    /// Only a server whose volume carries the owner's devbox marker renders
+    /// the devbox's policy, and then only with owner-held kept keys; the
+    /// desktop and the forge never look at the marker.
+    #[test]
+    fn the_devbox_marker_selects_the_devbox_policy_on_a_server_alone() {
+        let place = |root: &Root, name: &str, mode: u32| {
+            let path = root.root.join(name);
+            std::fs::write(&path, b"x\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let marker = ssh_policy::DEVBOX_MARKER.trim_start_matches('/');
+        let kept = ssh_policy::SSHD_DEVBOX_AUTHORIZED_KEYS.trim_start_matches('/');
+        let policy =
+            |provisioned| ssh_policy::config("alice", ssh_policy::Form::Ordinary, provisioned, &[]);
+        let root = Root::new();
+        assert_eq!(root.server_boot(), Ok(ssh_policy::Form::Ordinary));
+        assert_eq!(
+            root.read(POLICY),
+            policy(ssh_policy::Provisioned::Server).as_bytes()
+        );
+        place(&root, marker, 0o644);
+        for kept_mode in [None, Some(0o644)] {
+            if let Some(mode) = kept_mode {
+                place(&root, kept, mode);
+            }
+            assert_eq!(root.server_boot(), Ok(ssh_policy::Form::Ordinary));
+            assert_eq!(
+                root.read(POLICY),
+                policy(ssh_policy::Provisioned::Devbox).as_bytes()
+            );
+        }
+        assert!(String::from_utf8(root.read(POLICY))
+            .unwrap()
+            .contains(ssh_policy::SSHD_DEVBOX_AUTHORIZED_KEYS));
+        root.boot().unwrap();
+        assert_eq!(
+            root.read(POLICY),
+            policy(ssh_policy::Provisioned::No).as_bytes()
+        );
+        assert_eq!(
+            devbox(&root.root, root.owner, ssh_policy::Provisioned::Forge),
+            Ok(ssh_policy::Provisioned::Forge)
+        );
+        for (name, mode) in [(marker, 0o664), (marker, 0o600), (kept, 0o666)] {
+            let root = Root::new();
+            place(&root, marker, 0o644);
+            place(&root, name, mode);
+            assert!(root.server_boot().is_err(), "{name} {mode:o}");
+            assert!(std::fs::symlink_metadata(root.root.join(POLICY)).is_err());
+        }
+        assert!(!ssh_policy::config(
+            "alice",
+            ssh_policy::Form::Enforced,
+            ssh_policy::Provisioned::Server,
+            &[]
+        )
+        .contains(ssh_policy::SSHD_DEVBOX_AUTHORIZED_KEYS));
     }
 
     /// td-authd/DESIGN.md amendment 7's three lines, written out.

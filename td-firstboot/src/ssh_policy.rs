@@ -13,6 +13,13 @@ pub const SSHD_PROVISIONED_AUTHORIZED_KEYS: &str = "/var/lib/td/authorized-keys"
 /// `td-firstboot metadata` or `cloud-metadata` writes after this policy is
 /// rendered.
 pub const SSHD_METADATA_AUTHORIZED_KEYS: &str = "/run/td-metadata-authorized-keys";
+/// The root-owned marker a devbox's volume carries (td-forge/DEVBOXES.md,
+/// "Provisioning"): its builder writes it, and no image does.
+pub const DEVBOX_MARKER: &str = "/var/lib/td/devbox";
+/// Root-owned keys a devbox's NoCloud seed offered, which `td-firstboot
+/// metadata` keeps here so they outlive the boot the seed was attached to.
+/// Only a devbox's policy names them.
+pub const SSHD_DEVBOX_AUTHORIZED_KEYS: &str = "/var/lib/td/devbox-authorized-keys";
 
 /// Reduced console state at boot. Only the server uses it for SSH admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +43,8 @@ pub enum Provisioned {
     Server,
     /// The server plus a Git-only account with per-key forced commands.
     Forge,
+    /// The server plus the seed keys a devbox kept, in both forms.
+    Devbox,
 }
 
 /// Where installed service bundles live (SERVICES.md, "Bundle layout and
@@ -65,13 +74,17 @@ pub fn config(
 ) -> String {
     let services = match provisioned {
         Provisioned::No => &[],
-        Provisioned::Server | Provisioned::Forge => services,
+        Provisioned::Server | Provisioned::Forge | Provisioned::Devbox => services,
+    };
+    let (space, kept) = match provisioned {
+        Provisioned::Devbox => (" ", SSHD_DEVBOX_AUTHORIZED_KEYS),
+        Provisioned::No | Provisioned::Server | Provisioned::Forge => ("", ""),
     };
     let provisioned_keys = match provisioned {
         Provisioned::No => String::new(),
-        Provisioned::Server | Provisioned::Forge => {
-            format!(" {SSHD_PROVISIONED_AUTHORIZED_KEYS} {SSHD_METADATA_AUTHORIZED_KEYS}")
-        }
+        Provisioned::Server | Provisioned::Forge | Provisioned::Devbox => format!(
+            " {SSHD_PROVISIONED_AUTHORIZED_KEYS} {SSHD_METADATA_AUTHORIZED_KEYS}{space}{kept}"
+        ),
     };
     // Where no AllowUsers line is rendered, admission already reaches the
     // entry accounts; where one is, it names them.
@@ -82,10 +95,10 @@ pub fn config(
                 Names(services)
             )
         }
-        (Provisioned::No, _) | (Provisioned::Server, Form::Enforced) => {
+        (Provisioned::No, _) | (Provisioned::Server | Provisioned::Devbox, Form::Enforced) => {
             format!("AllowUsers {primary_name} td-admin{}\n", Names(services))
         }
-        (Provisioned::Server, Form::Ordinary) => String::new(),
+        (Provisioned::Server | Provisioned::Devbox, Form::Ordinary) => String::new(),
     };
     let git = if provisioned == Provisioned::Forge {
         "Match User td-git\n\tAuthorizedKeysFile /var/lib/td/forge-key .ssh/authorized_keys\n\tPermitTTY no\n\tMaxSessions 1\n"
@@ -95,10 +108,13 @@ pub fn config(
     let entries = Blocks(services);
     let admin = "Match User td-admin\n\tAuthorizedKeysFile /var/lib/td-admin/authorized_keys\n\tForceCommand /bin/td-admin ssh\n\tPermitTTY no\n\tMaxSessions 1\n";
     let remote_keys = match (provisioned, form) {
-        (Provisioned::No, _) | (Provisioned::Server | Provisioned::Forge, Form::Ordinary) => {
+        (Provisioned::No, _)
+        | (Provisioned::Server | Provisioned::Forge | Provisioned::Devbox, Form::Ordinary) => {
             format!(" {SSHD_USER_AUTHORIZED_KEYS}")
         }
-        (Provisioned::Server | Provisioned::Forge, Form::Enforced) => String::new(),
+        (Provisioned::Server | Provisioned::Forge | Provisioned::Devbox, Form::Enforced) => {
+            String::new()
+        }
     };
     format!(
         "Port 22\n\

@@ -819,6 +819,20 @@ account boot published, its service's root-owned operator keys file and
 its own `.ssh/authorized_keys`, no TTY and one session, and the
 enforced form names it on `AllowUsers` (SERVICES.md, "Accounts").
 
+A devbox (td-forge/DEVBOXES.md) is a server whose volume's builder
+staged the marker `/var/lib/td/devbox`. With `--provisioned-keys` and
+that marker, a root-owned, singly linked, mode-0644 regular file, the
+render publishes the devbox form: the server's, with
+`/var/lib/td/devbox-authorized-keys` named after the metadata file in
+both forms. It holds the persistent copy of the keys a NoCloud seed
+last offered, which `td-firstboot metadata` writes as root, mode 0644
+and through a rename, after the `/run` copy. The render refuses to
+publish any policy unless that file is absent or meets the
+provisioned file's rule, and refuses a marker that does not. A server
+or builder without the marker, and the forge, render exactly as before:
+stage 1's flags alone never select the devbox form, and
+`td-ssh-test` checks its two forms with the rest.
+
 The persistent root-owned `/etc/ssh/authorized_keys`, empty on a fresh
 install, admits no account on a td image: root is refused, every
 login account has a separate `Match` block with explicit files.
