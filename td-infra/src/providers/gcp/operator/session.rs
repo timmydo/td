@@ -255,7 +255,7 @@ pub(crate) fn logout(dir: &str, out: &mut impl Write) -> Result<()> {
 
 pub(crate) fn run(
     dir: &str,
-    lock: File,
+    lock: td_fs::HeldLock,
     p: &Profile<'_>,
     digest: [u8; 32],
     words: &[&str],
@@ -284,6 +284,7 @@ pub(crate) fn run(
     endpoint
         .try_lock()
         .map_err(|_| "operator session already running")?;
+    let _endpoint = td_fs::HeldLock::new(endpoint);
     let mut net = [0; 4096];
     let helper = context::helper(&mut net)?;
     google::with_operator(helper, client, p.project(), browser, |access| {

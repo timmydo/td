@@ -54,7 +54,9 @@ fn home(buf: &mut [u8]) -> Result<&str> {
     Ok(root)
 }
 
-pub(crate) fn directory(dir: &str, write: bool) -> Result<File> {
+/// `dir`, locked exclusively to write or shared to read, until the guard
+/// drops and unlocks it.
+pub(crate) fn directory(dir: &str, write: bool) -> Result<td_fs::HeldLock> {
     td_fs::check_private_dir(Path::new(dir)).map_err(|_| IO)?;
     let f = File::open(dir).map_err(|_| IO)?;
     if write {
@@ -63,7 +65,7 @@ pub(crate) fn directory(dir: &str, write: bool) -> Result<File> {
         f.try_lock_shared()
     }
     .map_err(|_| BUSY)?;
-    Ok(f)
+    Ok(td_fs::HeldLock::new(f))
 }
 
 pub fn check_file(meta: &fs::Metadata) -> Result<()> {
@@ -536,4 +538,35 @@ fn path_reserves_the_terminator() {
     let base = std::str::from_utf8(&bytes).unwrap_or_default();
     assert!(path(base, "x", &mut buf).is_ok());
     assert!(path(base, "xx", &mut buf).is_err());
+}
+
+/// A child holding a copy of a context's lock descriptor, as one forked
+/// meanwhile does until it execs, leaves the context free once the
+/// command's guard drops.
+#[cfg(test)]
+#[test]
+fn a_dropped_context_lock_is_free_while_a_child_shares_it() -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let tree = td_fs::TempDir::new("infra-context-lock")?;
+    let dir = tree
+        .path()
+        .to_str()
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    let held = directory(dir, true).map_err(std::io::Error::other)?;
+    let mut child = Command::new("sleep")
+        .arg("60")
+        .stdin(held.try_clone()?)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let busy = directory(dir, false).map(drop);
+    drop(held);
+    let again = directory(dir, true).map(drop);
+    // The child still holds its copy: the lock was free all the same.
+    let alive = child.try_wait().map(|status| status.is_none());
+    let _ = child.kill();
+    child.wait()?;
+    assert_eq!(busy, Err(BUSY));
+    assert!(alive?);
+    again.map_err(std::io::Error::other)
 }

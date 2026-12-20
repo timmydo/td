@@ -107,28 +107,11 @@ pub(super) fn run(
     writeln!(out,r#"{{"type":"preflight","machine":"{}","review":"{}","login_keys":{logins},"admin_keys":{admins},"operator_keys":{operators},"local_receivers":{receivers},"acme":"deferred","disk_gib":{},"disk_checked":{}}}"#,p.name(),p.review(),p.disk_gib(),raw.is_some()).map_err(|_|"output failed")
 }
 
-/// The disk's shared lock, released on every return. Unlock rather than
-/// drop: a child forked before its exec shares this open file
-/// description and would keep the lock.
-struct Shared(fs::File);
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
-impl core::ops::Deref for Shared {
-    type Target = fs::File;
-    fn deref(&self) -> &fs::File {
-        &self.0
-    }
-}
-
 fn disk(path: &Path, gib: u16) -> Result<()> {
     let (file, meta) = td_fs::open_real_file(path, "disk").map_err(|_| RAW)?;
     file.try_lock_shared().map_err(|_| "disk is busy")?;
-    let file = Shared(file);
+    // Released on every return by an unlock, not by the close.
+    let file = td_fs::HeldLock::new(file);
     let bytes = u64::from(gib) << 30;
     if meta.len() != bytes {
         return Err("disk length differs from profile");

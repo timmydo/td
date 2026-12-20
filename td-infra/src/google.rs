@@ -36,8 +36,9 @@ fn read_client<'a>(path: &Path, buf: &'a mut [u8]) -> Result<&'a mut [u8]> {
     if !path.is_absolute() {
         return Err(CLIENT);
     }
-    let (mut file, meta) = td_fs::open_real_file(path, "desktop client").map_err(|_| CLIENT)?;
+    let (file, meta) = td_fs::open_real_file(path, "desktop client").map_err(|_| CLIENT)?;
     file.try_lock_shared().map_err(|_| CLIENT)?;
+    let file = td_fs::HeldLock::new(file);
     let size = usize::try_from(meta.len()).map_err(|_| CLIENT)?;
     if meta.uid() != fs::metadata("/proc/self").map_err(|_| CLIENT)?.uid()
         || meta.mode() & 0o077 != 0
@@ -45,7 +46,8 @@ fn read_client<'a>(path: &Path, buf: &'a mut [u8]) -> Result<&'a mut [u8]> {
     {
         return Err(CLIENT);
     }
-    file.read_exact(buf.get_mut(..size).ok_or(CLIENT)?)
+    (&*file)
+        .read_exact(buf.get_mut(..size).ok_or(CLIENT)?)
         .map_err(|_| CLIENT)?;
     let version = |m: &fs::Metadata| (m.ctime(), m.ctime_nsec(), m.len());
     if version(&file.metadata().map_err(|_| CLIENT)?) != version(&meta) {

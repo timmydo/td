@@ -28,6 +28,7 @@ pub(super) fn package(input: &Path, output: &Path, gib: u16) -> io::Result<()> {
     let directory = File::open(parent)?;
     let (source, before) = td_fs::open_real_file(input, "raw image")?;
     source.try_lock_shared()?;
+    let source = td_fs::HeldLock::new(source);
     let size = before.len();
     if !(GIB..=2048 * GIB).contains(&size) || size != u64::from(gib) * GIB {
         return Err(io::ErrorKind::InvalidInput.into());

@@ -52,14 +52,14 @@ fn private(path: &str) -> Result<()> {
     td_fs::check_private_dir(Path::new(path)).map_err(|_| IO)
 }
 
-fn root(path: &str) -> Result<File> {
+fn root(path: &str) -> Result<td_fs::HeldLock> {
     private(path)?;
     let dir = File::open(path).map_err(|_| IO)?;
     let uid = dir.metadata().map_err(|_| IO)?.uid();
     td_fs::check_server_ancestors(Path::new(path), uid).map_err(|_| IO)?;
     dir.try_lock()
         .map_err(|_| "backup vault busy or lock unavailable")?;
-    Ok(dir)
+    Ok(td_fs::HeldLock::new(dir))
 }
 
 fn private_file(meta: &fs::Metadata) -> Result<()> {
@@ -297,7 +297,7 @@ struct Vault<'a> {
     db: Database<'a>,
     path: &'a str,
     store: &'a str,
-    dir: File,
+    dir: td_fs::HeldLock,
 }
 
 impl Vault<'_> {

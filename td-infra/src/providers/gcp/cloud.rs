@@ -82,6 +82,7 @@ impl<'a> Driver<'a> {
         let (file, meta) =
             td_fs::open_real_file(path, "archive").map_err(|_| "cannot open regular archive")?;
         file.try_lock_shared().map_err(|_| "archive busy")?;
+        let file = td_fs::HeldLock::new(file);
         let mut scratch = [0; 512];
         let (cmd, receipt) = if verify {
             let url = td_alloc::format_into(&mut scratch,format_args!("https://storage.googleapis.com/storage/v1/b/{}/o/{base}?fields=bucket,name,generation,size,crc32c,contentEncoding",p.bucket())).map_err(|_|"invalid metadata URL")?;
@@ -113,7 +114,7 @@ impl<'a> Driver<'a> {
         if result.get("contentEncoding").is_some()
             || td_encoding::from_base64_into(encoded.as_bytes(), &mut checksum)
                 != Some(checksum.len())
-            || archive_crc(&file, meta.len())? != u32::from_be_bytes(checksum)
+            || archive_crc(&*file, meta.len())? != u32::from_be_bytes(checksum)
         {
             return Err(BAD_CHECKSUM);
         }
