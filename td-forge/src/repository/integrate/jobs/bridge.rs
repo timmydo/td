@@ -13,9 +13,33 @@ impl Report {
         writeln!(out, "{id} {} {}", self.verdict, Id::Sha256(self.evidence))?;
         out.flush()
     }
+
+    /// The receipt for a report the forge took and kept no verdict from:
+    /// the job's attempt had already ended.
+    pub(super) fn discard(&self, id: Id, mut out: impl Write) -> io::Result<()> {
+        writeln!(out, "{id} {VOID} {}", Id::Sha256(self.evidence))?;
+        out.flush()
+    }
 }
 
-pub(super) fn read(mut input: impl Read, id: Id) -> Option<Report> {
+// The same length as a verdict, so a receipt stays one fixed-size line.
+const VOID: &str = "void";
+
+/// What the forge did with a worker's report.
+#[derive(PartialEq)]
+pub(super) enum Receipt {
+    Recorded(Report),
+    Discarded([u8; 32]),
+}
+
+pub(super) fn read(input: impl Read, id: Id) -> Option<Report> {
+    match receipt(input, id)? {
+        Receipt::Recorded(report) => Some(report),
+        Receipt::Discarded(_) => None,
+    }
+}
+
+pub(super) fn receipt(mut input: impl Read, id: Id) -> Option<Receipt> {
     let mut bytes = [0; 135];
     input.read_exact(&mut bytes).ok()?;
     crate::require_eof(input).ok()?;
@@ -25,15 +49,14 @@ pub(super) fn read(mut input: impl Read, id: Id) -> Option<Report> {
         return None;
     }
     let (state, digest) = tail.split_once(' ')?;
+    let evidence = checks::digest(digest).ok()?;
     let verdict = match state {
         "pass" => "pass",
         "fail" => "fail",
+        VOID => return Some(Receipt::Discarded(evidence)),
         _ => return None,
     };
-    Some(Report {
-        verdict,
-        evidence: checks::digest(digest).ok()?,
-    })
+    Some(Receipt::Recorded(Report { verdict, evidence }))
 }
 
 struct Bundle<'a, A> {
@@ -87,7 +110,7 @@ pub(super) fn dispatch(
         drop(bundle);
         Ok(())
     })?;
-    record(path, job, report, None, out)
+    record(path, job, report, out)
 }
 
 pub(super) fn execute(
@@ -119,13 +142,7 @@ pub(super) fn execute(
     result.ok_or_else(failure)
 }
 
-pub(super) fn record(
-    path: &Path,
-    job: Job<'_>,
-    report: Report,
-    retained: Option<u64>,
-    out: impl Write,
-) -> Result<(), Failure> {
+fn record(path: &Path, job: Job<'_>, report: Report, out: impl Write) -> Result<(), Failure> {
     let id = Id::Sha256(job.id);
     finish(
         path,
@@ -133,7 +150,7 @@ pub(super) fn record(
         &job.id,
         report.verdict,
         &report.evidence,
-        retained,
+        None,
     )
     .inspect_err(|_| {
         let _ = writeln!(
@@ -167,6 +184,21 @@ mod tests {
         ] {
             assert!(read(bad.as_bytes(), id).is_none());
         }
+        // A bridge's verdict is never a discard; only a receipt can be.
+        let void = line.replace("pass", "void");
+        assert!(read(void.as_bytes(), id).is_none());
+        assert!(matches!(
+            receipt(void.as_bytes(), id),
+            Some(Receipt::Discarded(e)) if e == [0xcd; 32]
+        ));
+        let report = Report {
+            verdict: "pass",
+            evidence: [0xcd; 32],
+        };
+        let mut wire = Vec::new();
+        assert!(report.discard(id, &mut wire).is_ok());
+        assert_eq!(wire, void.as_bytes());
+        assert!(receipt(format!("{line}x").as_bytes(), id).is_none());
     }
 
     #[test]

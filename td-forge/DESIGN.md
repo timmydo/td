@@ -933,6 +933,11 @@ advertised tip, and "named twice" for a second command on one name.
   Pushing that name again starts a new branch. Landing a prefix keeps
   the branch.
 
+Each of these ends the branch's submission, so the transaction also
+cancels the submission's running check attempts ("Check override" says
+what their endpoints and workers then do): no check of a revision that
+is no longer the branch's can complete.
+
 A client omits every object reachable from any advertised ref it holds
 and may send deltas against them. A pack that does not extend the
 chosen snapshot alone is completed in memory: delta bases and missing
@@ -1145,8 +1150,10 @@ check claims from Git or grant approval.
   revision, branch and tip in the same transaction. Neither changes
   the ref generation. Use positive decimal attempts without padding.
 - `check-log REPO BRANCH REV:TIP CONTEXT` lists all attempts oldest
-  first, including after a new push or deletion. In an archived log,
-  `running` records a start without a completion or retry. It can
+  first, including after a new push or deletion. The change that
+  archived the log canceled its running attempts. A store migrated
+  from schema version 6 or earlier can still hold an archived
+  `running` attempt, a start without a completion or retry. It can
   no longer complete.
 
 Both read commands use a single snapshot and print `-` for missing
@@ -1512,7 +1519,8 @@ and finish assignments already in flight. Require transport timeouts
 for stalled connections. Wait for the lock to clear before re-enrolling.
 
 Persist a slot marker on a nonempty offer, initially `unknown`, then
-the exact job ID before executing it. Clear it only after receipt and
+the exact job ID before executing it. Clear it only after a matching
+receipt, recorded or discarded ("Outbound check workers"), and
 successful transport exit. If the first marker write fails, attempt
 to withdraw enrollment. A fatal error stops that slot until disable
 or service restart, even when storage refuses all writes. Retry only
@@ -1588,7 +1596,8 @@ fresh, then `stale` if an idle heartbeat aged out, then `connecting`
 if a slot awaits initial contact, otherwise `offline`. A slow job can
 be busy without a recent heartbeat. `COMPLETED` counts both verdicts
 after a matching receipt, successful transport exit and marker removal.
-`FAILED` counts the subset with a failing verdict. `UPTIME` is the
+`FAILED` counts the subset with a failing verdict. A discard receipt
+counts in neither. `UPTIME` is the
 number of whole monotonic seconds in this run. `ERROR` is the latest
 issue in any slot, with age in seconds. Use `none -` for no issue.
 See [the operator guide](OPERATOR.md#local-worker-diagnostics) for the
@@ -1666,7 +1675,8 @@ The authenticated worker attests execution and the complete log hash.
 Publish the immutable report in the private object directory first.
 Register it in `external_objects` and bind it to the job in the
 completion transaction. Uncommitted files cannot supply evidence.
-Return the normal receipt with the report's SHA-256. Reject receipt
+Return the normal receipt with the report's SHA-256, or the discard
+receipt below when the job's attempt had already ended. Reject receipt
 mismatches. On uncertain delivery inspect the logs before retrying.
 `check-report REPO JOB` returns the verified original bytes only
 for a registered job. Never interpret raw output on a terminal.
@@ -1850,8 +1860,13 @@ and the bundle (pack limit plus at most 512 bytes). Check framing,
 job ID and suite before invoking the runner. The runner must validate
 all pinned inputs and verify the report. Send its validated result
 line and close the request. The forge requires EOF before recording
-and echoes the recorded result. Require a matching receipt, EOF and
-successful transport exit before printing the result locally.
+and echoes the recorded result. When the job's attempt has already
+ended (an override, a retry, or the end of its submission), it keeps
+no verdict and answers `JOB void EVIDENCE`, a line of the same
+length naming the report's digest. Require a matching receipt, EOF and
+successful transport exit before printing the result locally. A
+matching discard prints nothing and clears the slot like a recorded
+result.
 
 A continuous worker sleeps 1 to 3600 seconds between polls. Stop on
 errors and use a supervisor for restart, deadlines and process group
@@ -1927,14 +1942,19 @@ seconds while it waits for the report, each time over a short-lived
 database connection. A connection held for the hours a job runs would
 pin one of the store's 16 connections, starving pushes, review and
 preparation; the cost of polling instead is one connection setup and
-schema parse per poll and job, and up to 12 seconds before a canceled
-job's slot frees. When an override cancels the job, the endpoint exits,
-releasing any builder slot. A read failure is logged once per outage
-and retried; a changed store identity or epoch ends the watch. The
-worker, including a ready guest, runs on until it reports; that report
-fails as any lost connection during an assignment does, so the worker
-exits naming the job. `complete-check` refuses a canceled attempt. A
-local `run-check` or `check-queue` program runs on to its end, and its
+schema parse per poll and job, and up to 12 seconds before an ended
+job's slot frees. When the job's attempt is no longer running (an
+override or a branch change canceled it, or a retry superseded it),
+the endpoint unlocks its builder slot, so the pool sees the slot
+neither busy nor waiting and may assign the builder's next slot, and
+stops watching. It exits instead, which frees the slot too, if the
+unlock fails. A read failure is logged once per outage and retried; a
+changed store identity or epoch ends the watch. The worker, including
+a ready guest, runs on until it reports. The endpoint keeps its
+stream, takes the report, records nothing, and answers with the
+discard receipt ("Outbound check workers"); the worker clears its slot
+and takes new work. `complete-check` refuses an ended attempt. A local
+`run-check` or `check-queue` program runs on to its end, and its
 report is refused.
 
 ### Local landing

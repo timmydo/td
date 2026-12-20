@@ -165,13 +165,21 @@ impl Transfer {
         job: &Job<'_>,
         header: &[u8],
         mut input: impl Read,
-    ) -> Result<(bridge::Report, u64), Failure> {
+        keep: impl FnOnce() -> bool,
+    ) -> Result<(bridge::Report, Option<u64>), Failure> {
         let data = progress::receive_reply(admission, &mut input, self.log.take())?;
         crate::require_eof(input)?;
         let verdict = self.verify(header, &data)?;
+        if !keep() {
+            let evidence = Sha256::digest(&data);
+            return Ok((bridge::Report { verdict, evidence }, None));
+        }
         let store = Objects::open(path, &job.queue.ready.store_id, false)?;
         let evidence = reports::retain(admission, store.external(), &data)?;
-        Ok((bridge::Report { verdict, evidence }, data.len() as u64))
+        Ok((
+            bridge::Report { verdict, evidence },
+            Some(data.len() as u64),
+        ))
     }
 }
 

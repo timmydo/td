@@ -403,19 +403,17 @@ fn an_override_ends_the_running_job_and_frees_its_slot() {
         f.run(&["check-log", "repo", TOPIC, &pin, &plan.context]),
         "1 canceled -\n"
     );
-    // The endpoint holding the job exits, which releases its slot: no
-    // endpoint remains for the builder.
+    // The endpoint holding the job frees its slot at its next poll: no
+    // slot of the builder is busy or idle.
     after_poll(|| f.run(&["builder-status", "repo"]) == "z 0 0\n");
     f.reject(&["complete-check", "repo", &id, "pass", EVIDENCE]);
-    // The worker's late verdict has nowhere to go. Like any transport
-    // failure during an assignment, it exits naming the job, and a
-    // restarted worker takes new work.
+    // The endpoint kept the stream: the worker's late verdict gets a
+    // receipt that discards it, and the same worker takes new work.
     std::fs::write(f.scratch.path().join("held/release"), "").unwrap();
-    assert!(!held.0.wait().unwrap().success());
-    let _next = live(&f, &bin, "z", "next", "pass");
     status(&f, "z 1 0\n");
+    assert!(held.0.try_wait().unwrap().is_none());
     let next = f.submit("next");
-    assigned(&f, "next", "z 1 2\n");
+    assigned(&f, "held", "z 1 2\n");
     status(&f, "z 1 0\n");
     assert_eq!(
         f.run(&["check-log", "repo", TOPIC, &pin, &plan.context]),
@@ -428,6 +426,62 @@ fn an_override_ends_the_running_job_and_frees_its_slot() {
         .status(&f)
         .starts_with("pass "));
     assert!(plan.status(&f).starts_with("stale "));
+}
+
+/// Holds the first job of a fresh submission on one `wait` worker.
+fn hold(f: &Fixture, bin: &str) -> (Service, String, Plan) {
+    f.run(&["set-builder", "repo", "z", "0", "1", "1"]);
+    let held = live(f, bin, "z", "held", "wait");
+    status(f, "z 1 0\n");
+    let tip = f.submit("held");
+    let file = f.scratch.path().join("held/bridge.job");
+    wait_for(|| file.exists() && file.metadata().unwrap().len() > 0);
+    std::fs::remove_file(&file).unwrap();
+    status(f, "z 0 1\n");
+    let pin = format!("3:{tip}");
+    let plan = latest(f, &pin);
+    (held, pin, plan)
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn deleting_a_branch_ends_its_running_check() {
+    let (f, _) = start("sha1", "branch");
+    let bin = bridge(f.scratch.path());
+    let (mut held, pin, plan) = hold(&f, &bin);
+    let tip = pin.split_once(':').unwrap().1;
+    f.run(&["update-refs", "repo", TOPIC, tip, "-"]);
+    let log = || f.run(&["check-log", "repo", TOPIC, &pin, &plan.context]);
+    assert_eq!(log(), "1 canceled -\n");
+    after_poll(|| f.run(&["builder-status", "repo"]) == "z 0 0\n");
+    // The report for the vanished branch is taken and discarded, and the
+    // worker stays in the pool.
+    std::fs::write(f.scratch.path().join("held/release"), "").unwrap();
+    status(&f, "z 1 0\n");
+    assert!(held.0.try_wait().unwrap().is_none());
+    assert_eq!(log(), "1 canceled -\n");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_new_push_ends_the_previous_revisions_check() {
+    let (f, _) = start("sha1", "branch");
+    let bin = bridge(f.scratch.path());
+    let (mut held, pin, plan) = hold(&f, &bin);
+    let next = f.submit("next");
+    assert_eq!(
+        f.run(&["check-log", "repo", TOPIC, &pin, &plan.context]),
+        "1 canceled -\n"
+    );
+    after_poll(|| f.run(&["builder-status", "repo"]) == "z 0 0\n");
+    std::fs::write(f.scratch.path().join("held/release"), "").unwrap();
+    // The same worker discards the old report and checks the new push.
+    assigned(&f, "held", "z 1 2\n");
+    status(&f, "z 1 0\n");
+    assert!(held.0.try_wait().unwrap().is_none());
+    assert!(latest(&f, &format!("4:{next}"))
+        .status(&f)
+        .starts_with("pass "));
 }
 
 #[test]
@@ -449,7 +503,7 @@ fn a_replaced_store_ends_the_cancel_watch() {
     after_poll(|| {
         std::fs::read_to_string(&log)
             .unwrap_or_default()
-            .contains("the store changed; no longer watching for an override")
+            .contains("the store changed; no longer watching its attempt")
     });
     // The report has no job to complete in the fresh store.
     std::fs::write(f.scratch.path().join("held/release"), "").unwrap();

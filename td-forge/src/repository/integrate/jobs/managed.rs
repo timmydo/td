@@ -87,6 +87,15 @@ impl Mode {
         }
         Ok(())
     }
+
+    /// The forge settled the slot's job without this worker's verdict.
+    pub(super) fn settled(self) -> io::Result<()> {
+        if let Self::Slot(slot) = self {
+            remove(marker(slot, &mut [0; 32])?)?;
+            self.event(Event::Settled);
+        }
+        Ok(())
+    }
 }
 
 pub(in crate::repository::integrate) fn executable(path: &Path) -> io::Result<()> {

@@ -23,6 +23,8 @@ pub(in super::super) enum Event {
     Offer,
     Contact,
     Confirmed(bool),
+    /// The forge settled the slot's job without this worker's verdict.
+    Settled,
     Retry,
     Exit,
     Blocked(&'static str),
@@ -71,6 +73,11 @@ impl Stats {
                     self.failed = self.failed.saturating_add(1);
                     self.issue = Some(("check", now));
                 }
+                *phase = Slot::Connecting;
+            }
+            // Not a completed check: no verdict of this worker counted.
+            Event::Settled => {
+                self.issue = Some(("settled", now));
                 *phase = Slot::Connecting;
             }
             Event::Retry => {
@@ -251,7 +258,14 @@ fn fields(line: &str, slots: u8) -> Option<[&str; 10]> {
         || (last == "-" && (state == "stale" || number(completed)? > 0))
         || !matches!(
             error,
-            "none" | "transport" | "protocol" | "assignment" | "check" | "local" | "interrupted"
+            "none"
+                | "transport"
+                | "protocol"
+                | "assignment"
+                | "check"
+                | "local"
+                | "interrupted"
+                | "settled"
         )
         || (error == "none") != (when == "-")
         || !age(last)
@@ -368,6 +382,14 @@ mod tests {
             stats.line(later, &mut buf).unwrap(),
             "health idle 0 0 1 1 1 1 260 check 0\n"
         );
+        // A discarded report frees the slot but counts as no check.
+        stats.record(2, Event::Offer, later);
+        stats.record(2, Event::Contact, later);
+        stats.record(2, Event::Settled, later);
+        stats.record(2, Event::Heartbeat, later);
+        let line = stats.line(later, &mut buf).unwrap().to_owned();
+        assert_eq!(line, "health idle 0 0 1 1 1 1 260 settled 0\n");
+        assert!(fields(line.trim_end(), 2).is_some());
     }
 
     #[test]

@@ -77,6 +77,7 @@ impl Summary {
             "check" => Some("check"),
             "local" => Some("local worker"),
             "interrupted" => Some("interruption"),
+            "settled" => Some("discarded report"),
             _ => return None,
         };
         let issue = match (reason, words.next()?) {

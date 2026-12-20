@@ -320,7 +320,18 @@ pub(super) fn prepare(fields: Fields<'_>, refresh: Option<&Refresh>) -> Result<C
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_discarded_report_names_its_issue() {
+        let s = Summary::diagnostics("running 1\nhealth idle 3 0 1 0 0 0 90 settled 5\n").unwrap();
+        assert!(s
+            .health
+            .unwrap()
+            .issue
+            .is_some_and(|(label, _)| label == "discarded report"));
+    }
 
     #[test]
     fn fixed_path_and_operations_only() {

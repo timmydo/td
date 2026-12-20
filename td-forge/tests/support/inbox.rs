@@ -462,7 +462,7 @@ fn check_attempts_are_serialized_and_pinned() {
     for n in 2..65 {
         history.push_str(&format!("{n} superseded -\n"));
     }
-    history.push_str("65 running -\n");
+    history.push_str("65 canceled -\n");
     assert_eq!(f.run(&["check-log", "repo", TOPIC, &pin, context]), history);
     f.reject(&[
         "finish-check",

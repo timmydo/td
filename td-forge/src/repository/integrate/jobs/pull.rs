@@ -67,6 +67,7 @@ pub(super) fn frame<'a>(
     Ok(buf.get(..n).filter(|h| !h.is_empty()).ok_or_else(invalid)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn offer(
     admission: &impl Reservations,
     path: &Path,
@@ -74,6 +75,7 @@ pub(super) fn offer(
     header: &[u8],
     bundle: Vec<u8>,
     mut transfer: Option<ready::Transfer>,
+    slot: Option<&File>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
     let id = Id::Sha256(job.id);
@@ -93,35 +95,93 @@ pub(super) fn offer(
         out.flush()
     };
     send().map_err(|_| Failure::CheckTransport(id))?;
-    let (report, retained) = watch(path, &job, || {
+    // Retain a ready report only while it can still be recorded: a
+    // discarded one would stay an unreferenced file.
+    let open = || !matches!(state(path, &job), Ok(Some(false)));
+    let (report, retained) = watch(path, &job, slot, || {
         Ok::<_, Failure>(match transfer {
             Some(t) => {
                 let (report, len) = t
-                    .accept(admission, path, &job, header, io::stdin().lock())
+                    .accept(admission, path, &job, header, io::stdin().lock(), open)
                     .map_err(|_| Failure::CheckTransport(id))?;
-                (report, Some(len))
+                (report, len.map_or(Retained::Dropped, Retained::Kept))
             }
             None => (
                 bridge::read(io::stdin().lock(), id).ok_or(Failure::CheckTransport(id))?,
-                None,
+                Retained::Bridge,
             ),
         })
     })?;
-    bridge::record(path, job, report, retained, out)
+    let result = match retained {
+        Retained::Dropped => None,
+        Retained::Bridge => Some(finish(
+            path,
+            Some(job.queue),
+            &job.id,
+            report.verdict,
+            &report.evidence,
+            None,
+        )),
+        Retained::Kept(size) => Some(finish(
+            path,
+            Some(job.queue),
+            &job.id,
+            report.verdict,
+            &report.evidence,
+            Some(size),
+        )),
+    };
+    // The attempt ended while the worker ran: take the report, keep no
+    // verdict, and say so, so the worker clears its slot.
+    let discard = |out| {
+        note(&job, "its attempt had ended; the report is discarded");
+        report
+            .discard(id, out)
+            .map_err(|e| Failure::CheckDelivered(id, e))
+    };
+    match result {
+        Some(Ok(())) => report
+            .send(id, out)
+            .map_err(|e| Failure::CheckDelivered(id, e)),
+        None => discard(out),
+        Some(Err(Failure::Refs(refs::Error::Stale)))
+            if matches!(state(path, &job), Ok(Some(false))) =>
+        {
+            discard(out)
+        }
+        Some(Err(e)) => {
+            note(&job, "could not confirm the job, inspect job-log");
+            Err(e)
+        }
+    }
+}
+
+/// Where a report's bytes went before recording.
+enum Retained {
+    /// A program's verdict line, with no report file.
+    Bridge,
+    /// A ready report kept in the private object directory.
+    Kept(u64),
+    /// A ready report for an attempt that had already ended.
+    Dropped,
+}
+
+fn note(job: &Job<'_>, message: &str) {
+    let _ = writeln!(
+        io::stderr().lock(),
+        "td-forge: job {}: {message}",
+        Id::Sha256(job.id)
+    );
 }
 
 // A worker can hold an assigned job for hours, or vanish without closing
-// the stream. Once an override cancels the job, end this endpoint: exit
-// releases its builder slot, and the worker's late report has nowhere to go.
-fn watch<T>(path: &Path, job: &Job<'_>, wait: impl FnOnce() -> T) -> T {
+// the stream. Once the job's attempt ends without this endpoint (an
+// override, a retry, or a push or deletion ending its submission), free
+// the builder slot at once. The worker runs on: keep its stream, so its
+// late report gets a receipt that discards it.
+fn watch<T>(path: &Path, job: &Job<'_>, slot: Option<&File>, wait: impl FnOnce() -> T) -> T {
     let done = AtomicBool::new(false);
-    let note = |message: &str| {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "td-forge: job {}: {message}",
-            Id::Sha256(job.id)
-        );
-    };
+    let note = |message: &str| note(job, message);
     std::thread::scope(|scope| {
         let watcher = std::thread::Builder::new().spawn_scoped(scope, || {
             let mut failing = false;
@@ -130,14 +190,24 @@ fn watch<T>(path: &Path, job: &Job<'_>, wait: impl FnOnce() -> T) -> T {
                 if done.load(Ordering::Acquire) {
                     return;
                 }
-                match canceled(path, job) {
-                    Ok(Some(true)) => {
-                        note("an override canceled it");
-                        std::process::exit(1);
+                match state(path, job) {
+                    Ok(Some(false)) => {
+                        // Unlocking the marker frees the slot. Exiting
+                        // frees it too, should unlocking fail.
+                        if slot.is_some_and(|marker| marker.unlock().is_err()) {
+                            note("its attempt ended and its slot cannot be freed");
+                            std::process::exit(1);
+                        }
+                        note(if slot.is_some() {
+                            "its attempt ended; freed its slot, awaiting the report"
+                        } else {
+                            "its attempt ended; awaiting the report"
+                        });
+                        return;
                     }
-                    Ok(Some(false)) => failing = false,
+                    Ok(Some(true)) => failing = false,
                     Ok(None) => {
-                        note("the store changed; no longer watching for an override");
+                        note("the store changed; no longer watching its attempt");
                         return;
                     }
                     Err(_) => {
@@ -151,7 +221,7 @@ fn watch<T>(path: &Path, job: &Job<'_>, wait: impl FnOnce() -> T) -> T {
             }
         });
         if watcher.is_err() {
-            note("no cancel watch; an override frees its slot only at the report");
+            note("no cancel watch; an ended attempt frees its slot only at the report");
         }
         let result = wait();
         done.store(true, Ordering::Release);
@@ -162,8 +232,9 @@ fn watch<T>(path: &Path, job: &Job<'_>, wait: impl FnOnce() -> T) -> T {
     })
 }
 
-/// Whether an override canceled the job, or `None` once the store changed.
-fn canceled(path: &Path, job: &Job<'_>) -> Result<Option<bool>, Failure> {
+/// Whether the job can still record a verdict: its attempt runs for its
+/// branch's active submission. `None` once the store changed.
+fn state(path: &Path, job: &Job<'_>) -> Result<Option<bool>, Failure> {
     connect(|db| {
         // Compare first: another store's objects directory is absent, and
         // that error would read as an outage to retry.
@@ -173,12 +244,12 @@ fn canceled(path: &Path, job: &Job<'_>) -> Result<Option<bool>, Failure> {
             return Ok(None);
         }
         Objects::open(path, &db.ready.store_id, false)?;
-        let mut canceled = false;
-        db.query("job_state", &[Arg::Value(Bytes(&job.id))], |r| {
-            canceled = text(&r, 0)? == "canceled";
+        let mut open = false;
+        db.query("job_open", &[Arg::Value(Bytes(&job.id))], |_| {
+            open = true;
             Ok(())
         })?;
-        Ok(Some(canceled))
+        Ok(Some(open))
     })
 }
 
@@ -240,7 +311,7 @@ fn exchange(
     connection: &mut Connection,
     mut input: impl Read,
     mut output: impl Write + Send,
-) -> Result<Option<(Id, bridge::Report)>, Failure> {
+) -> Result<Option<Delivered>, Failure> {
     output.write_all(match runner {
         Runner::Ready(_) => READY,
         Runner::Program(_) if connection.live => LIVE,
@@ -312,12 +383,25 @@ fn exchange(
         }
     };
     drop(output);
-    let receipt = bridge::read(input, id).ok_or(Failure::CheckTransport(id))?;
-    if receipt != report {
-        return Err(Failure::CheckTransport(id));
-    }
+    let recorded = match bridge::receipt(input, id).ok_or(Failure::CheckTransport(id))? {
+        bridge::Receipt::Recorded(receipt) if receipt == report => true,
+        bridge::Receipt::Discarded(evidence) if evidence == report.evidence => false,
+        _ => return Err(Failure::CheckTransport(id)),
+    };
     connection.mode.event(Event::Contact);
-    Ok(Some((id, report)))
+    Ok(Some(Delivered {
+        id,
+        report,
+        recorded,
+    }))
+}
+
+/// A report the forge acknowledged: recorded, or discarded because the
+/// job's attempt had already ended.
+struct Delivered {
+    id: Id,
+    report: bridge::Report,
+    recorded: bool,
 }
 
 fn poll(
@@ -358,15 +442,30 @@ fn poll(
         }
     }) {
         return Err(match response {
-            Some((id, _)) => Failure::CheckDelivered(id, e),
+            Some(delivered) => Failure::CheckDelivered(delivered.id, e),
             None => Failure::Io(e),
         });
     }
-    if let Some((id, report)) = response {
-        connection.mode.confirmed(report.verdict == "fail")?;
-        report
-            .send(id, out)
-            .map_err(|e| Failure::CheckDelivered(id, e))?;
+    match response {
+        Some(Delivered {
+            id,
+            report,
+            recorded: true,
+        }) => {
+            connection.mode.confirmed(report.verdict == "fail")?;
+            report
+                .send(id, out)
+                .map_err(|e| Failure::CheckDelivered(id, e))?;
+        }
+        // No verdict to print: the forge kept none.
+        Some(Delivered { id, .. }) => {
+            connection.mode.settled()?;
+            let _ = writeln!(
+                io::stderr().lock(),
+                "td-forge: check {id} discarded: its attempt ended on the forge"
+            );
+        }
+        None => (),
     }
     Ok(())
 }

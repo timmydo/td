@@ -1,4 +1,4 @@
-store forge version 6;
+store forge version 7;
 
 role forge;
 abort moved = 1;
@@ -238,9 +238,12 @@ table attempts {
     latest bool default true,
     primary key (revision, context, attempt),
     unique index by_current (revision, context) where latest = true,
+    -- Open attempts, which end when their submission does.
+    index running (revision, context, attempt) where state = 'running',
     check (revision > 0 and attempt > 0),
     check ((latest = true or state != 'running') and (latest = false or state != 'superseded')),
-    -- An override ends a running attempt as canceled, without a verdict.
+    -- An override, or the end of its submission, ends a running attempt
+    -- as canceled, without a verdict.
     check ((state in ('running', 'superseded', 'canceled') and evidence is null and finished_ms = 0)
         or (state in ('pass', 'fail') and evidence is not null)),
 }
@@ -639,6 +642,14 @@ command seed_branch(g u64, name text(211), old text(64), tip text(64), at u64, s
     for part in inherited {
         insert increments (series, generation, pack) values ($g, part.generation, part.pack);
     }
+    let open = select a.revision, a.context, a.attempt from branches as b
+        join attempts as a using running limit 256
+            on a.revision = b.submission and a.state = 'running'
+        where b.name = $name and b.submission > 0 limit 256;
+    for a in open {
+        update attempts set state = 'canceled'
+            where revision = a.revision and context = a.context and attempt = a.attempt;
+    }
     insert branches (name, tip, pack, series)
         values ($name, $tip, $root, case when $inherit > 0 then $g else $source_series end)
         on conflict update set tip = $tip, pack = $root, integrated = '-',
@@ -704,6 +715,16 @@ command publish(g u64, pos u8, name text(211), old text(64), tip text(64),
     }
     insert external_objects (digest, size) values ($pack, $size) on conflict ignore;
     require one external_objects where digest = $pack and size = $size else wrong_size;
+    -- Every change to a branch ends its submission, whose checks can then
+    -- never complete: cancel them, so their endpoints free their slots.
+    let open = select a.revision, a.context, a.attempt from branches as b
+        join attempts as a using running limit 256
+            on a.revision = b.submission and a.state = 'running'
+        where b.name = $name and b.submission > 0 limit 256;
+    for a in open {
+        update attempts set state = 'canceled'
+            where revision = a.revision and context = a.context and attempt = a.attempt;
+    }
     insert branches (name, tip, pack, submission) values ($name, $tip, $pack, case when $received then $g else 0 end)
         on conflict update set tip = $tip, pack = $pack, series = 0,
             integrated = case when $received then integrated else '-' end,
@@ -721,6 +742,14 @@ command extend(g u64, pos u8, name text(211), old text(64), tip text(64),
     insert external_objects (digest, size) values ($pack, $size) on conflict ignore;
     require one external_objects where digest = $pack and size = $size else wrong_size;
     insert increments (series, generation, pack) values ($series, $g, $pack);
+    let open = select a.revision, a.context, a.attempt from branches as b
+        join attempts as a using running limit 256
+            on a.revision = b.submission and a.state = 'running'
+        where b.name = $name and b.submission > 0 limit 256;
+    for a in open {
+        update attempts set state = 'canceled'
+            where revision = a.revision and context = a.context and attempt = a.attempt;
+    }
     update branches set tip = $tip, series = $series, submission = $g,
         decision = 0, prepared = 0, disposition = 'pending' where name = $name;
     insert events (generation, position, name, old_tip, new_tip, pack, series, submitted)
@@ -746,6 +775,14 @@ command fork(g u64, source text(211), tip text(64), name text(211), series u64) 
 
 command remove(g u64, pos u8, name text(211), old text(64)) for forge {
     require none protection where singleton = 1 and $name = 'refs/heads/main' else stale;
+    let open = select a.revision, a.context, a.attempt from branches as b
+        join attempts as a using running limit 256
+            on a.revision = b.submission and a.state = 'running'
+        where b.name = $name and b.submission > 0 limit 256;
+    for a in open {
+        update attempts set state = 'canceled'
+            where revision = a.revision and context = a.context and attempt = a.attempt;
+    }
     delete from branches where name = $name;
     insert events (generation, position, name, old_tip, new_tip)
         values ($g, $pos, $name, $old, '-');
@@ -875,10 +912,14 @@ query job_summary(job bytes(32)) for forge {
     where j.job = $job
 }
 
-query job_state(job bytes(32)) for forge {
-    select a.state from check_jobs as j using by_job
+-- A row while the job's attempt runs for its branch's active submission:
+-- only then can complete_check record it.
+query job_open(job bytes(32)) for forge {
+    select a.attempt from check_jobs as j using by_job
         join attempts as a on a.revision = j.revision and a.context = j.context and a.attempt = j.attempt
-    where j.job = $job
+        join candidates as c using by_ticket on c.ticket = j.ticket
+        join branches as b on b.name = c.topic
+    where j.job = $job and a.state = 'running' and b.submission = j.revision and b.tip = c.tip
 }
 
 command complete_check(job bytes(32), epoch bytes(16), verdict text(4), proof bytes(32),
@@ -1264,6 +1305,15 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
         values ($g, 0, 'refs/heads/main', c.against, c.result,
             case when $series > 0 then $root else $digest end, $series);
     insert landings (ticket, generation) values ($ticket, $g);
+    -- Landing all of the submission retires the branch with its checks.
+    let open = select o.revision, o.context, o.attempt from branches as b
+        join attempts as o using running limit 256
+            on o.revision = b.submission and o.state = 'running'
+        where b.name = c.topic and b.tip = c.through and b.submission > 0 limit 256;
+    for o in open {
+        update attempts set state = 'canceled'
+            where revision = o.revision and context = o.context and attempt = o.attempt;
+    }
     update branches set integrated = c.through where name = c.topic;
     update branches set submission = 0, prepared = 0, decision = 0, disposition = 'pending'
         where name = c.topic and tip = c.through;
@@ -1309,6 +1359,14 @@ command set_main(g u64, branch text(211), old text(64), tip text(64), series u64
         order by key limit 1024 scan 1025;
     for item in marked {
         update branches set integrated = '-' where name = item.name;
+    }
+    let open = select a.revision, a.context, a.attempt from branches as b
+        join attempts as a using running limit 256
+            on a.revision = b.submission and a.state = 'running'
+        where b.name = $branch and b.submission > 0 limit 256;
+    for a in open {
+        update attempts set state = 'canceled'
+            where revision = a.revision and context = a.context and attempt = a.attempt;
     }
     delete from branches where name = $branch;
     insert events (generation, position, name, old_tip, new_tip)

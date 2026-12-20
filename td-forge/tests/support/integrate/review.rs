@@ -168,7 +168,7 @@ fn scheduled_log_links_survive_retries_and_ticket_displacement() {
     let recent = view(&f, &history);
     assert_eq!(recent.matches("?log=").count(), 32);
     assert!(!recent.contains(&first) && recent.contains(&last));
-    assert!(recent.contains("Running") && recent.contains("Superseded"));
+    assert!(recent.contains("Canceled") && recent.contains("Superseded"));
     assert!(recent.contains(&format!("?{history}&amp;through=1#jobs")));
     let old = view(&f, &format!("{history}&through=1"));
     assert!(old.contains(&format!("?{log}")) && !old.contains(&last));

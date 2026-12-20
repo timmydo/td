@@ -979,6 +979,7 @@ capacity on the forge with `builder-status`.
 | `assignment` | The worker stopped during an offer. Reconcile the forge job log and local slot markers. |
 | `interrupted` | A marker from a previous run blocks this slot until reconciliation. |
 | `check` | The forge acknowledged a failing verdict. Inspect the check report. |
+| `settled` | The forge discarded a report because the job's attempt had ended (an override, a retry, or a push, deletion or landing of its branch). The slot took new work. |
 
 The latest issue and its age stay visible after recovery. `unavailable`
 means the local diagnostics endpoint did not answer correctly. Checks
@@ -1376,10 +1377,11 @@ ssh operator land "$ticket" "$result"
 The reason is required, one line of at most 200 bytes, and stays in
 `review-audit`, the review page and its decision history with your
 actor and the time. The override cancels the candidate's running
-checks and frees their builders. A worker whose job it canceled exits
-when it tries to report, naming the job. Check `job-log` and restart
-it. The override binds this ticket only: a new push or preparation
-needs a new override, and nothing lands until you approve and land.
+checks and frees their builders. A worker whose job it canceled runs
+on; the forge discards its report, and the worker takes new work with
+the `settled` diagnostic. The override binds this ticket only: a new
+push or preparation needs a new override, and nothing lands until you
+approve and land.
 `landing-log` marks such a landing with `0 - override`.
 
 In the browser, open the review and expand **Land without checks**.

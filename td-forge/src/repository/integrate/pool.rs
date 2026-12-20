@@ -208,6 +208,11 @@ impl<'a> Slot<'a> {
         })
     }
 
+    /// The slot's presence marker: its shared lock is the busy slot.
+    pub fn marker(&self) -> &File {
+        &self.marker
+    }
+
     pub fn busy(&self) -> bool {
         self.busy.get()
     }

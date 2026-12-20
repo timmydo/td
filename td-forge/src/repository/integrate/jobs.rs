@@ -271,7 +271,10 @@ fn claim(
                 let program = match program {
                     Route::Program(p) => p,
                     Route::Worker(header, transfer) => {
-                        return pull::offer(admission, path, job, header, bundle, transfer, out)
+                        let marker = slot.map(pool::Slot::marker);
+                        return pull::offer(
+                            admission, path, job, header, bundle, transfer, marker, out,
+                        );
                     }
                 };
                 let result = bridge::dispatch(path, program, job, bundle, &mut out);
