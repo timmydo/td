@@ -166,6 +166,7 @@ pub(super) struct Plan<'a> {
     dest: &'a Path,
     transport: &'a str,
     kit: Option<&'a str>,
+    memory: Option<u32>,
 }
 
 /// A setup profile has one private input tree and no external build cache.
@@ -176,21 +177,33 @@ pub(super) struct Saved<'a> {
     slots: &'a str,
     dest: &'a Path,
     transport: &'a str,
-    kit: Option<&'a str>,
+    guest: Guest<'a>,
 }
 
-fn split_kit(head: &str) -> Option<(&str, Option<&str>)> {
-    let Some((prefix, kit)) = head.split_once("\n--kvm\n") else {
+type Guest<'a> = Option<(&'a str, Option<&'a str>)>;
+
+/// The kit and any guest memory a KVM profile names.
+fn split_kit(head: &str) -> Option<(&str, Guest<'_>)> {
+    let Some((prefix, guest)) = head.split_once("\n--kvm\n") else {
         return Some((head, None));
     };
-    (Path::new(kit).is_absolute() && kit.len() <= 1024 && !kit.contains(['\r', '\n', '\0']))
-        .then_some((prefix, Some(kit)))
+    let (kit, memory) = match guest.split_once("\n--vm-memory-mib\n") {
+        Some((kit, mib)) => (kit, Some(mib)),
+        None => (guest, None),
+    };
+    (Path::new(kit).is_absolute()
+        && kit.len() <= 1024
+        && !kit.contains(['\r', '\n', '\0'])
+        && memory.is_none_or(|mib| {
+            (1..=10).contains(&mib.len()) && mib.bytes().all(|b| b.is_ascii_digit())
+        }))
+    .then_some((prefix, Some((kit, memory))))
 }
 
 pub(super) fn saved(data: &[u8]) -> Option<Saved<'_>> {
     let text = std::str::from_utf8(data).ok()?;
     let (head, transport) = text.split_once("\n--connect\n")?;
-    let (head, kit) = split_kit(head)?;
+    let (head, guest) = split_kit(head)?;
     let mut lines = head.lines();
     let slots = lines.next()?;
     slot_number(slots).ok()?;
@@ -211,7 +224,7 @@ pub(super) fn saved(data: &[u8]) -> Option<Saved<'_>> {
         suite,
         slots,
         dest,
-        kit,
+        guest,
         transport,
     })
 }
@@ -227,7 +240,7 @@ pub(super) fn refresh<'a>(
     if Id::Sha256(checks::digest(token)?) != old.token {
         return Err(io::Error::other("saved profile changed").into());
     }
-    let next = validated(old.slots, rest, old.transport, old.kit)?;
+    let next = validated(old.slots, rest, old.transport, old.guest)?;
     let mut buf = [0; 4096];
     let mut child = |root: &Path, part: &str| resolved(ready::child_path(root, part, &mut buf)?);
     let writes = [
@@ -270,16 +283,16 @@ pub(super) fn refresh<'a>(
 pub(super) fn plan(data: &[u8]) -> Result<Plan<'_>, Failure> {
     let text = std::str::from_utf8(data).map_err(|_| invalid())?;
     let (head, transport) = text.split_once("\n--connect\n").ok_or(Failure::Usage)?;
-    let (head, kit) = split_kit(head).ok_or(Failure::Usage)?;
+    let (head, guest) = split_kit(head).ok_or(Failure::Usage)?;
     let (slots, rest) = head.split_once('\n').ok_or(Failure::Usage)?;
-    validated(slots, rest, transport, kit)
+    validated(slots, rest, transport, guest)
 }
 
 fn validated<'a>(
     slots: &'a str,
     rest: &'a str,
     transport: &'a str,
-    kit: Option<&'a str>,
+    guest: Guest<'a>,
 ) -> Result<Plan<'a>, Failure> {
     let mut fields = rest.lines();
     let (Some(suite), Some(root), Some(origin), Some(dest), None) = (
@@ -291,7 +304,7 @@ fn validated<'a>(
     ) else {
         return Err(Failure::Usage);
     };
-    slot_number(slots)?;
+    let count = slot_number(slots)?;
     checks::digest(suite)?;
     let (root, dest) = (Path::new(root), Path::new(dest));
     if !root.is_absolute()
@@ -313,9 +326,13 @@ fn validated<'a>(
         return Err(Failure::Usage);
     }
     executable(Path::new(program))?;
-    if let Some(path) = kit {
-        ready::validate_kit(Path::new(path))?;
-    }
+    let kit = guest.map(|(kit, _)| kit);
+    // Size the guest before preparing: a host that cannot hold every
+    // slot's guest is refused, and the enrollment keeps the size.
+    let memory = match guest {
+        Some((kit, memory)) => Some(ready::guest_size(Path::new(kit), count, memory)?.memory_mib),
+        None => None,
+    };
     Ok(Plan {
         slots,
         suite,
@@ -323,6 +340,7 @@ fn validated<'a>(
         origin,
         dest,
         kit,
+        memory,
         transport,
     })
 }
@@ -335,6 +353,7 @@ pub(super) fn prepare(home: &Path, plan: Plan<'_>, out: &mut [u8; MAX]) -> Resul
         origin,
         dest,
         kit,
+        memory,
         transport,
     } = plan;
     let target = resolved(dest)?;
@@ -403,6 +422,9 @@ pub(super) fn prepare(home: &Path, plan: Plan<'_>, out: &mut [u8; MAX]) -> Resul
         )?;
         if let Some(path) = kit {
             writeln!(tail, "--kvm\n{path}")?;
+            if let Some(mib) = memory {
+                writeln!(tail, "--vm-memory-mib\n{mib}")?;
+            }
         }
         writeln!(tail, "--connect")?;
         for word in transport.lines() {
@@ -492,7 +514,7 @@ pub(super) fn prepare(home: &Path, plan: Plan<'_>, out: &mut [u8; MAX]) -> Resul
         td_fs::private_dir(ready::child_path(stage, name, &mut a)?)?;
     }
     let n = profile(stage, out)?;
-    work(parse(out.get(..n).ok_or_else(invalid)?)?.1, Mode::Validate)?;
+    work(out.get(..n).ok_or_else(invalid)?, Mode::Validate)?;
     let size = profile(inputs, out)?;
     fs::rename(stage, inputs)?;
     guard.sync_all()?;
@@ -505,9 +527,20 @@ mod tests {
     #[test]
     fn refresh_keeps_the_vm_and_transport() {
         let data=format!("1\n{}\n/w/inputs/td-builder\n/w/inputs/main.git/objects\n/w/inputs/sources\n/tools\n/w/inputs/scratch\n/w/inputs/reports\n--kvm\n/kit\n--connect\n/bin/ssh\nworker\n","a".repeat(64));
-        assert!(saved(data.as_bytes())
-            .is_some_and(|p| p.kit == Some("/kit") && p.transport == "/bin/ssh\nworker\n"));
-        for bad in ["relative", "", "/kit\nextra", "/kit\n--kvm\n/other"] {
+        assert!(saved(data.as_bytes()).is_some_and(
+            |p| p.guest == Some(("/kit", None)) && p.transport == "/bin/ssh\nworker\n"
+        ));
+        let sized = data.replace("/kit\n", "/kit\n--vm-memory-mib\n12288\n");
+        assert!(saved(sized.as_bytes()).is_some_and(|p| p.guest == Some(("/kit", Some("12288")))));
+        for bad in [
+            "relative",
+            "",
+            "/kit\nextra",
+            "/kit\n--kvm\n/other",
+            "/kit\n--vm-memory-mib\n12G",
+            "/kit\n--vm-memory-mib\n1\n2",
+            "relative\n--vm-memory-mib\n8192",
+        ] {
             assert!(saved(data.replace("/kit", bad).as_bytes()).is_none());
         }
     }

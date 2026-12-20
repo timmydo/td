@@ -1241,7 +1241,7 @@ its sockets, publish keys and other submissions away from the worker.
 
 ### Optional ready runner
 
-`ready-runner SUITE BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR | --kvm DIR]`
+`ready-runner SUITE BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR | --kvm DIR [--vm-memory-mib MIB]]`
 implements the check transport for candidate and split policies.
 The operator supplies fixed absolute paths to a private worker running
 as an unprivileged development account. Use a trusted, stable td-builder
@@ -1332,7 +1332,8 @@ report directory between workers. Keep it private and back it up.
 Select `--kvm DIR` on a Linux worker with a dedicated
 [td runtime](OPERATOR.md#run-checks-in-disposable-td-guests). Use a
 distinct suite covering the guest kernel, monitor, runtime, worker,
-resource limits and cold build policy. Validate the local configuration
+time limits, [guest sizing rule](#guest-size) and cold build policy.
+Validate the local configuration
 before offering a slot. Never retry a failed VM job on the host.
 
 The authenticated worker remains outside the guest. It verifies the
@@ -1357,9 +1358,10 @@ host share, network adapter, SSH key, worker home, prior verdict or
 reusable build output. Use only inputs approved for release to the job.
 Protect scratch like the private repository.
 
-Direct boot via td-vmm uses four CPUs and 8192 MiB RAM. Limit monitor
-runtime to four hours for a full cold build and two hours for the
-record check with a prior report. The kernel sets the guest hostname
+Direct boot via td-vmm sizes the guest from the builder, as
+[Guest size](#guest-size) states. Limit monitor runtime to four hours
+for a full cold build and two hours for the record check with a prior
+report. The kernel sets the guest hostname
 to `td-ready` so nested recipe tests inherit a valid name even without
 system startup.
 PID 1 mounts the guest devices and kernel filesystems.
@@ -1395,9 +1397,47 @@ boundary for host data and processes, with CPU, memory and I/O still
 shared at the machine level. Supervise the whole worker process group
 and fence interrupted instances before reclaiming scratch.
 
-Supply `--kvm DIR` before `--connect` on `worker setup` or
-`worker setup-new` to select disposable guests for both stages.
-Refresh preserves the directory. Re-enroll to switch modes or kits.
+Supply `--kvm DIR`, optionally followed by `--vm-memory-mib MIB`,
+before `--connect` on `worker setup` or `worker setup-new` to select
+disposable guests for both stages. Refresh preserves the directory and
+the guest memory. Re-enroll to switch modes, kits or sizes.
+
+### Guest size
+
+Each guest gets every CPU the worker may run on, as Rust's
+`available_parallelism` reads its affinity mask and cgroup CPU quota,
+up to the monitor's limit. There is no CPU setting. KVM vCPUs are host
+threads, so the host scheduler shares the CPUs when slots run at once:
+one busy slot uses the whole machine and two split it. The guest's
+`ready` sizes its cargo lanes and compiler jobs from the CPUs and memory
+it sees, at 2 GiB per compiler job, so memory rather than vCPUs bounds
+a guest's concurrent compilation, including when two guests contend.
+
+Memory cannot be shared that way, so each slot gets a fixed share. The
+host keeps a quarter of its memory, at least 4 GiB, and the configured
+slots divide the rest in whole GiB. Host memory is MemTotal, lowered to
+any finite cgroup v2 `memory.max` above the worker. A host that cannot
+give every slot 8 GiB, the size full checks qualified in, is refused.
+`--vm-memory-mib MIB` after the kit replaces the share. It must be at
+least 8192, within the monitor's limit, and leave the host 2 GiB beside
+every slot's guest. Setup, refresh and an enable that supplies a
+profile store the resolved size in the saved profile, so every job of
+one enrollment boots the same memory. A profile saved without one gets
+the default share when it is enabled and whenever its worker starts.
+A standalone `work-ready` or `ready-runner` without the option takes
+the share of a single slot. `worker status` prints the size. Settings'
+response leaves it out.
+
+The worker reads the limits from the kit's own monitor with
+`td-vmm --limits`, currently 64 vCPUs and 64 GiB, and assumes 8 vCPUs
+and 16 GiB for a monitor that predates the query. Worker stderr records
+each job's `cpus` and `memory_mib` beside its timings.
+
+The size is a resource, not part of what a check means. Neither the
+report nor its evidence records it. The suite covers the sizing rule,
+through the worker and monitor it names, not one builder's result, so
+one suite's pool can mix builders of different sizes and a changed
+override needs no new suite.
 
 ### Desktop worker
 
@@ -1453,9 +1493,10 @@ The total output still fits the diagnostics bound.
 `worker refresh TOKEN SUITE CHECKOUT MAIN_URL DEST` requires the same
 setup layout and matching digest under the exclusive enrollment lock.
 Refuse an enabled, running or preparing worker and any remaining slot
-marker before preparing inputs. Keep the local slots and literal
-transport from the saved profile. Run setup with the supplied suite,
-checkout and main source into a previously absent destination outside
+marker before preparing inputs. Keep the local slots, kit, guest
+memory and literal transport from the saved profile. Run setup with
+the supplied suite, checkout and main source into a previously absent
+destination outside
 the old cache. Keep both the checkout and destination separate from the
 old cache even after resolving aliases. Check the checkout's Cargo
 target, warm cache and vendor directories and the user's source cache
@@ -1570,7 +1611,7 @@ machine to a fixed `serve-ready REPO NAME IDENTITY SUITE` on
 the forge. On the builder run:
 
 ```text
-work-ready SUITE one|live|daemon BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR | --kvm DIR] --connect TRANSPORT [ARG ...]
+work-ready SUITE one|live|daemon BUILDER OBJECTS SOURCES TOOLCHAIN SCRATCH REPORTS [--build-cache DIR | --kvm DIR [--vm-memory-mib MIB]] --connect TRANSPORT [ARG ...]
 ```
 
 All modes offer a live slot until assigned. Use `one` to exit

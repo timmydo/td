@@ -3,7 +3,7 @@ use super::*;
 mod kvm;
 mod log;
 mod progress;
-pub(super) use kvm::validate as validate_kit;
+pub(super) use kvm::size as guest_size;
 pub(crate) use kvm::{guest, init};
 pub(in crate::repository::integrate) use log::{expire_logs, read_log, LogPage, LOG_PAGE_BYTES};
 mod record;
@@ -23,7 +23,7 @@ pub(super) struct Config {
     tools: OsString,
     scratch: OsString,
     cache: Option<OsString>,
-    kvm: Option<OsString>,
+    kvm: Option<(OsString, kvm::Size)>,
     guest_slot: Option<u8>,
     reports: File,
     suite: [u8; 32],
@@ -165,13 +165,23 @@ impl Config {
         }
         let (cache, kvm) = if let Some(flag) = option {
             let path = args.next().ok_or(Failure::Usage)?;
+            let memory = match args.next() {
+                Some(word) if flag == "--kvm" && word == "--vm-memory-mib" => {
+                    Some(args.next().ok_or(Failure::Usage)?)
+                }
+                Some(_) => return Err(Failure::Usage),
+                None => None,
+            };
             if args.next().is_some() || !Path::new(&path).is_absolute() || arg(&path)?.len() > 1024
             {
                 return Err(Failure::Usage);
             }
             if flag == "--kvm" {
-                kvm::validate(Path::new(&path))?;
-                (None, Some(path))
+                // A managed profile stores its slot's share; a lone runner
+                // takes the whole default.
+                let memory = memory.as_deref().map(arg).transpose()?;
+                let size = kvm::size(Path::new(&path), 1, memory)?;
+                (None, Some((path, size)))
             } else if flag == "--build-cache" {
                 sandbox::mount_cache(Path::new(&path), |_, _| {})?;
                 (Some(path), None)
@@ -204,7 +214,7 @@ impl Config {
         {
             return Err(Failure::Usage);
         }
-        if let Some(kit) = &kvm {
+        if let Some((kit, _)) = &kvm {
             kvm::check_storage(&scratch, [kit, &objects, &sources, &tools].map(Path::new))?;
         }
         Ok(Self {
@@ -335,13 +345,14 @@ fn execute(
     if config.sync {
         config.sync_base(job.against)?;
     }
-    let report = if let Some(dir) = &config.kvm {
+    let report = if let Some((dir, guest)) = &config.kvm {
         kvm::check(
             admission,
             config,
             scratch.path(),
             job,
             Path::new(dir),
+            *guest,
             progress,
         )?
     } else {

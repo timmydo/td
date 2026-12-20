@@ -63,8 +63,23 @@ fn guest_root(config: &[u8]) -> io::Result<&Path> {
     let root = Path::new(fields.nth(6).ok_or_else(invalid)?);
     if !root.is_absolute()
         || !matches!(
-            (fields.next(), fields.next(), fields.next(), fields.next()),
-            (Some(_), Some("--kvm"), Some(_), None)
+            (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            ),
+            (Some(_), Some("--kvm"), Some(_), None, None, None)
+                | (
+                    Some(_),
+                    Some("--kvm"),
+                    Some(_),
+                    Some("--vm-memory-mib"),
+                    Some(_),
+                    None
+                )
         )
     {
         return Err(invalid());
@@ -266,6 +281,12 @@ mod tests {
         assert!(valid(&id, &data).is_err());
         let config = b"1\nsuite\nbuilder\nobjects\nsources\ntools\n/scratch\nreports\n--kvm\n/kit\n--connect\n/bin/ssh\n";
         assert_eq!(guest_root(config)?, Path::new("/scratch"));
+        let sized = b"1\nsuite\nbuilder\nobjects\nsources\ntools\n/scratch\nreports\n--kvm\n/kit\n--vm-memory-mib\n8192\n--connect\n/bin/ssh\n";
+        assert_eq!(guest_root(sized)?, Path::new("/scratch"));
+        assert!(guest_root(
+            b"1\nsuite\nbuilder\nobjects\nsources\ntools\n/scratch\nreports\n--kvm\n/kit\n--vm-memory-mib\n--connect\n/bin/ssh\n"
+        )
+        .is_err());
         assert!(guest_root(
             b"1\nsuite\nbuilder\nobjects\nsources\ntools\n/scratch\nreports\n--connect\n/bin/ssh\n"
         )

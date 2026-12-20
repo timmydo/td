@@ -22,6 +22,210 @@ const INTERVAL: Duration = Duration::from_millis(50);
 const LOG_LIMIT: usize = 64 << 20;
 const TRUNCATED: &[u8] = b"\ntd-forge: guest sandbox output truncated\n";
 const PORT: &str = "build.sock";
+/// Full checks qualified in this much guest memory. A host that cannot
+/// give every slot as much is refused.
+const MEMORY_FLOOR_MIB: u32 = 8192;
+/// By default the host keeps a quarter of its memory, at least this.
+const HOST_RESERVE_MIB: u64 = 4096;
+/// An explicit size must still leave the host this much.
+const HOST_MINIMUM_MIB: u64 = 2048;
+/// What a monitor from before `td-vmm --limits` boots.
+const LEGACY_LIMITS: Limits = Limits {
+    cpus: 8,
+    memory_mib: 16384,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::repository::integrate::jobs) struct Limits {
+    cpus: u8,
+    memory_mib: u32,
+}
+
+/// One enrollment's guest: a fixed memory share and the monitor's limits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::repository::integrate::jobs) struct Size {
+    pub(in crate::repository::integrate::jobs) memory_mib: u32,
+    limits: Limits,
+}
+
+impl Size {
+    /// Every CPU this worker may run on, up to the monitor's limit. KVM
+    /// vCPUs are host threads, so concurrent guests share the CPUs
+    /// through the host scheduler.
+    pub(in crate::repository::integrate::jobs) fn cpus(self) -> u8 {
+        let host = std::thread::available_parallelism().map_or(1, |n| n.get());
+        u8::try_from(host)
+            .unwrap_or(u8::MAX)
+            .min(self.limits.cpus)
+            .max(1)
+    }
+}
+
+fn read_text(mut input: impl Read, buf: &mut [u8]) -> io::Result<&str> {
+    let mut n = 0;
+    loop {
+        if n == buf.len() {
+            return Err(invalid());
+        }
+        let len = match input.read(buf.get_mut(n..).ok_or_else(invalid)?) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if len == 0 {
+            return std::str::from_utf8(buf.get(..n).ok_or_else(invalid)?).map_err(|_| invalid());
+        }
+        n += len;
+    }
+}
+
+fn parse_limits(text: &str) -> Option<Limits> {
+    let mut words = text.strip_suffix('\n')?.split(' ');
+    let limits = match (
+        words.next(),
+        words.next(),
+        words.next(),
+        words.next(),
+        words.next(),
+    ) {
+        (Some("cpus"), Some(cpus), Some("memory-mib"), Some(mib), None) => Limits {
+            cpus: cpus.parse().ok()?,
+            memory_mib: mib.parse().ok()?,
+        },
+        _ => return None,
+    };
+    (limits.cpus > 0 && limits.memory_mib >= MEMORY_FLOOR_MIB).then_some(limits)
+}
+
+/// Ask the kit's own monitor how large a guest it boots.
+fn limits(kit: &Path) -> io::Result<Limits> {
+    let mut child = Command::new(child_path(kit, MONITOR, &mut [0; 4096])?)
+        .arg("--limits")
+        .current_dir("/")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut buf = [0; 64];
+    let read = child
+        .stdout
+        .take()
+        .ok_or_else(invalid)
+        .and_then(|out| Ok(read_text(out, &mut buf)?.len()));
+    if read.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let len = read?;
+    if status.success() {
+        let text =
+            std::str::from_utf8(buf.get(..len).ok_or_else(invalid)?).map_err(|_| invalid())?;
+        return parse_limits(text).ok_or_else(invalid);
+    }
+    // An older monitor refuses the word with its usage error, exit 1 and
+    // nothing on stdout. Any other failure is a broken kit.
+    if status.code() == Some(1) && len == 0 {
+        return Ok(LEGACY_LIMITS);
+    }
+    Err(io::Error::other("guest monitor failed its limits query"))
+}
+
+fn meminfo_total_mib(info: &str) -> Option<u64> {
+    let kib = info
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .trim()
+        .strip_suffix(" kB")?;
+    Some(kib.trim().parse::<u64>().ok()? >> 10)
+}
+
+/// MemTotal, lowered to any finite cgroup v2 `memory.max` above this
+/// process: the memory every guest of this worker shares.
+fn host_memory_mib() -> io::Result<u64> {
+    let mut buf = [0; 16384];
+    let info = read_text(File::open("/proc/meminfo")?, &mut buf)?;
+    let total = meminfo_total_mib(info).ok_or_else(invalid)?;
+    let mut buf = [0; 4096];
+    let groups = read_text(File::open("/proc/self/cgroup")?, &mut buf)?;
+    Ok(cgroup_limit_mib(Path::new("/sys/fs/cgroup"), groups)?
+        .map_or(total, |limit| total.min(limit)))
+}
+
+/// The lowest finite `memory.max` from the unified group in `groups`
+/// (`/proc/self/cgroup`) up to `root`, the cgroup v2 mount.
+fn cgroup_limit_mib(root: &Path, groups: &str) -> io::Result<Option<u64>> {
+    let Some(group) = groups.lines().find_map(|line| line.strip_prefix("0::")) else {
+        return Ok(None);
+    };
+    let mut lowest = None;
+    for dir in Path::new(group).ancestors() {
+        let mut name = [0; 8400];
+        let path = format_into(
+            &mut name,
+            format_args!(
+                "{}{}/memory.max",
+                root.to_str().ok_or_else(invalid)?,
+                dir.to_str().ok_or_else(invalid)?.trim_end_matches('/')
+            ),
+        )
+        .map_err(|_| invalid())?;
+        let file = match File::open(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            other => other?,
+        };
+        let mut value = [0; 32];
+        let value = read_text(file, &mut value)?.trim_end();
+        if value != "max" {
+            let mib = value.parse::<u64>().map_err(|_| invalid())? >> 20;
+            lowest = Some(lowest.map_or(mib, |old: u64| old.min(mib)));
+        }
+    }
+    Ok(lowest)
+}
+
+/// Each of `slots` guests' default memory: what the host reserve leaves,
+/// in whole GiB, the unit the guest's `ready` admits memory in.
+fn share(total_mib: u64, slots: u8, limits: Limits) -> Option<u32> {
+    let reserve = (total_mib / 4).max(HOST_RESERVE_MIB);
+    let each = total_mib.checked_sub(reserve)? / u64::from(slots.max(1));
+    let each = (each >> 10 << 10).min(u64::from(limits.memory_mib));
+    u32::try_from(each)
+        .ok()
+        .filter(|mib| *mib >= MEMORY_FLOOR_MIB)
+}
+
+fn fits(total_mib: u64, slots: u8, limits: Limits, mib: u32) -> bool {
+    (MEMORY_FLOOR_MIB..=limits.memory_mib).contains(&mib)
+        && u64::from(mib) * u64::from(slots.max(1)) + HOST_MINIMUM_MIB <= total_mib
+}
+
+/// One of `slots` guests on this host, from a valid kit: `explicit` MiB
+/// when that fits, otherwise its default share.
+pub(in crate::repository::integrate::jobs) fn size(
+    kit: &Path,
+    slots: u8,
+    explicit: Option<&str>,
+) -> Result<Size, Failure> {
+    // Refuse a malformed kit before running its monitor.
+    validate(kit)?;
+    let limits = limits(kit)?;
+    let total = host_memory_mib()?;
+    let memory_mib = match explicit {
+        Some(text) => text
+            .parse::<u32>()
+            .ok()
+            .filter(|mib| text.bytes().all(|b| b.is_ascii_digit()) && fits(total, slots, limits, *mib))
+            .ok_or_else(|| {
+                io::Error::other(
+                    "guest memory must be at least 8192 MiB, within the monitor's limit, and leave the host 2 GiB",
+                )
+            })?,
+        None => share(total, slots, limits).ok_or_else(|| {
+            io::Error::other("this host cannot give every slot an 8 GiB guest")
+        })?,
+    };
+    Ok(Size { memory_mib, limits })
+}
 
 pub(super) fn input_dir(path: &Path) -> io::Result<()> {
     if !path.symlink_metadata()?.is_dir() {
@@ -38,7 +242,7 @@ fn runtime(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(in crate::repository::integrate::jobs) fn validate(dir: &Path) -> Result<(), Failure> {
+fn validate(dir: &Path) -> Result<(), Failure> {
     input_dir(dir)?;
     let mut buf = [0; 4096];
     managed::executable(child_path(dir, MONITOR, &mut buf)?)?;
@@ -459,6 +663,7 @@ pub(super) fn check(
     dir: &Path,
     job: &Request<'_>,
     kit: &Path,
+    size: Size,
     progress: &mut dyn FnMut(&[u8]),
 ) -> Result<Vec<u8>, Failure> {
     let started = Instant::now();
@@ -470,6 +675,7 @@ pub(super) fn check(
     // A zero-padded empty initramfs leaves direct root mounting to Linux.
     File::create_new(child_path(dir, "empty.cpio", &mut [0; 4096])?)?.set_len(512)?;
     const CMDLINE: &str = "console=ttyS0 panic=-1 hostname=td-ready root=/dev/vda rootfstype=btrfs rw rootwait init=/tools/td-forge -- ready-vm-init";
+    let cpus = size.cpus();
     let boot = Instant::now();
     let (serial, output) = console()?;
     let endpoint = directory(dir)?;
@@ -484,15 +690,13 @@ pub(super) fn check(
         .current_dir(dir)
         .env_clear()
         .arg(child_path(kit, KERNEL, &mut [0; 4096])?)
-        .args([
-            "empty.cpio",
-            CMDLINE,
-            "--acpi",
-            "--cpus",
-            "4",
-            "--memory-mib",
-            "8192",
-        ])
+        .args(["empty.cpio", CMDLINE, "--acpi", "--cpus"])
+        .arg(format_into(&mut [0; 8], format_args!("{cpus}")).map_err(|_| invalid())?)
+        .arg("--memory-mib")
+        .arg(
+            format_into(&mut [0; 16], format_args!("{}", size.memory_mib))
+                .map_err(|_| invalid())?,
+        )
         .args(["--disk-rw", "system.raw", "--install-target", "job.raw"])
         .args(["--endpoint-dir", "."])
         .arg(format_into(&mut [0; 32], format_args!("{}", id.dev())).map_err(|_| invalid())?)
@@ -513,7 +717,7 @@ pub(super) fn check(
     finish_log(log, report.length, report.log, report.output, progress);
     let _ = writeln!(
         io::stderr().lock(),
-        "td-forge: guest image={} image_ms={} input_ms={} vm_ms={} sandbox_ms={}",
+        "td-forge: guest image={} image_ms={} input_ms={} vm_ms={} sandbox_ms={} cpus={cpus} memory_mib={}",
         if hit { "reuse" } else { "built" },
         image.as_millis(),
         boot.duration_since(started)
@@ -521,6 +725,7 @@ pub(super) fn check(
             .as_millis(),
         elapsed.as_millis(),
         report.millis,
+        size.memory_mib,
     );
     Ok(reply)
 }
@@ -736,6 +941,118 @@ pub(crate) fn guest() -> Result<ExitCode, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LIMITS: Limits = Limits {
+        cpus: 64,
+        memory_mib: 65536,
+    };
+
+    #[test]
+    fn the_monitor_states_its_limits_in_one_exact_line() {
+        assert_eq!(parse_limits("cpus 64 memory-mib 65536\n"), Some(LIMITS));
+        for bad in [
+            "cpus 64 memory-mib 65536",
+            "cpus 64 memory-mib 65536 extra\n",
+            "cpus 0 memory-mib 65536\n",
+            "cpus 256 memory-mib 65536\n",
+            "cpus 8 memory-mib 4096\n",
+            "memory-mib 65536 cpus 64\n",
+            "",
+        ] {
+            assert_eq!(parse_limits(bad), None, "{bad:?}");
+        }
+        let info = "MemTotal:       65107524 kB\nMemFree:         1048576 kB\n";
+        assert_eq!(meminfo_total_mib(info), Some(63581));
+        assert_eq!(meminfo_total_mib("MemFree: 1 kB\n"), None);
+    }
+
+    #[test]
+    fn the_lowest_finite_cgroup_memory_limit_bounds_the_host() -> io::Result<()> {
+        let root = td_fs::TempDir::new("forge-cgroup")?;
+        fs::create_dir_all(root.join("a/b/c"))?;
+        fs::write(root.join("a/memory.max"), b"8589934592\n")?;
+        fs::write(root.join("a/b/memory.max"), b"max\n")?;
+        fs::write(root.join("a/b/c/memory.max"), b"17179869184\n")?;
+        let limit = |groups| cgroup_limit_mib(root.path(), groups);
+        assert_eq!(limit("0::/a/b/c\n")?, Some(8192));
+        assert_eq!(limit("0::/a/b\n")?, Some(8192));
+        assert_eq!(limit("0::/\n")?, None);
+        assert_eq!(limit("1:name=systemd:/a\n")?, None);
+        fs::write(root.join("a/memory.max"), b"lots\n")?;
+        assert!(limit("0::/a\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_silent_usage_refusal_means_an_older_monitor() -> io::Result<()> {
+        let current = Limits {
+            cpus: 32,
+            memory_mib: 32768,
+        };
+        for (index, (body, expected)) in [
+            ("echo 'cpus 32 memory-mib 32768'", Some(current)),
+            (
+                "echo 'usage: td-vmm KERNEL' >&2; exit 1",
+                Some(LEGACY_LIMITS),
+            ),
+            ("echo usage; exit 1", None),
+            ("exit 0", None),
+            ("exit 2", None),
+            ("echo 'cpus 32 memory-mib 32768 more'", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let kit = td_fs::TempDir::new("forge-monitor")?;
+            let monitor = kit.join(MONITOR);
+            fs::write(&monitor, format!("#!/bin/sh\n{body}\n"))?;
+            fs::set_permissions(&monitor, fs::Permissions::from_mode(0o700))?;
+            assert_eq!(limits(kit.path()).ok(), expected, "{index}: {body}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_default_guest_shares_what_the_host_reserve_leaves() {
+        // A 32 GB laptop with one slot, a 64 GB builder with two.
+        assert_eq!(share(31744, 1, LIMITS), Some(23552));
+        assert_eq!(share(63488, 2, LIMITS), Some(23552));
+        assert_eq!(share(31744, 1, LEGACY_LIMITS), Some(16384));
+        assert_eq!(share(262144, 1, LIMITS), Some(65536));
+        // Below the floor for every slot, the host is refused.
+        assert_eq!(share(10240, 1, LIMITS), None);
+        assert_eq!(share(16384, 2, LIMITS), None);
+        assert_eq!(share(2048, 1, LIMITS), None);
+        assert_eq!(share(16384, 1, LIMITS), Some(12288));
+    }
+
+    #[test]
+    fn an_explicit_guest_keeps_the_floor_the_monitor_and_host_minimum() {
+        assert!(fits(31744, 1, LIMITS, 8192));
+        assert!(fits(31744, 1, LIMITS, 29696));
+        assert!(!fits(31744, 1, LIMITS, 29697));
+        assert!(!fits(31744, 1, LIMITS, 8191));
+        assert!(!fits(31744, 2, LIMITS, 15000));
+        assert!(!fits(262144, 1, LEGACY_LIMITS, 16385));
+        assert!(fits(262144, 1, LEGACY_LIMITS, 16384));
+    }
+
+    #[test]
+    fn guests_take_every_allowed_cpu_up_to_the_monitor() {
+        let host = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let size = |cpus| {
+            Size {
+                memory_mib: 8192,
+                limits: Limits {
+                    cpus,
+                    memory_mib: 65536,
+                },
+            }
+            .cpus()
+        };
+        assert_eq!(size(1), 1);
+        assert_eq!(usize::from(size(64)), host.min(64));
+    }
 
     #[test]
     fn a_surviving_child_holds_its_lease_until_timeout_reaps_it() -> io::Result<()> {

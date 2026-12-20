@@ -874,9 +874,9 @@ suite ID and edit it if the operator changed suites. Review the values
 and choose **Trust and prepare**. This rebuilds the tools, reclones main
 and warms fresh input snapshots. It keeps the local slot count and
 transport, including the builder SSH alias. Refresh keeps the previous
-isolation mode and kit path. Settings cannot display those saved values.
-Verify the new suite permits them before refreshing. Changing either
-requires re-enrollment with the terminal setup command. Enable separately
+isolation mode, kit path and guest memory. Settings cannot display those
+saved values. Verify the new suite permits them before refreshing.
+Changing any of them requires re-enrollment with the terminal setup command. Enable separately
 after success. If the saved profile changed in another window, reopen the
 form. Use the terminal setup command to change slots or transport or
 replace a manual installation with a different layout.
@@ -1014,14 +1014,25 @@ target directory. See the [isolation contract](DESIGN.md#optional-ready-runner).
 ### Run checks in disposable td guests
 
 Use a dedicated td builder or an enrolled td desktop with KVM access.
-Start with one slot. Each job gets four virtual CPUs, 8 GiB RAM and
-a fresh sparse 64 GiB disk. Budget additional space to stage the
+Start with one slot. Each job gets a fresh sparse 64 GiB disk, every
+CPU the worker may run on and its slot's share of memory
+([Guest size](DESIGN.md#guest-size)). By default the host keeps a
+quarter of its memory, at least 4 GiB, and the slots divide the rest in
+whole GiB: a 16-thread laptop with 31 GiB and one slot gives its guest
+16 vCPUs and 23 GiB, and a 32-thread builder with 62 GiB and two slots
+gives each guest 32 vCPUs and 23 GiB, the host scheduler sharing the
+CPUs while both run. Setup refuses a host that cannot give every slot
+8 GiB. To choose the memory yourself, add `--vm-memory-mib MIB` right
+after `--kvm "$kit"`; it must be at least 8192 and leave the host 2 GiB
+beside every slot. The enrollment stores the size, and
+`td-forge worker status` prints it. Budget additional space to stage the
 runtime, toolchain, full Git object directory and sources. Both the
 full and record checks boot new guests. The monitor allows four hours
-for a full check and two hours for a record check. Include these limits
-in the suite and allow additional time for staging and report delivery
-when setting external deadlines. This mode uses cold builds
-and cannot take `--build-cache`. Keep the worker under process group
+for a full check and two hours for a record check. Include these time
+limits in the suite and allow additional time for staging and report
+delivery when setting external deadlines. A builder's size is not part
+of the suite, and changing it needs no new suite. This mode uses cold
+builds and cannot take `--build-cache`. Keep the worker under process group
 supervision with a quota on its scratch disk. Scratch must be private,
 outside all input trees and support copy-on-write clones. The worker
 tests this with `cp --reflink=always` before taking work.
@@ -1059,10 +1070,13 @@ cp -R -P --reflink=auto -- /td/store "$kit/td/"
 
 Use real directories for the kit, bin, lib, td, td/store, toolchain, Git
 objects and sources. Verify the inputs and keep the kit immutable.
-Use a new suite digest that covers them, the VM limits and execution
-policy. In the setup, manual enable or work-ready commands above put
-`--kvm "$kit"` immediately before `--connect`. In Settings supply the same
-directory in **KVM kit**. A disabled setup profile keeps it through refresh.
+Use a new suite digest that covers them, the time limits, the sizing
+rule and execution policy. Build the kit's `td-vmm` from the same
+revision as the worker: a monitor without `td-vmm --limits` holds every
+guest to 8 vCPUs and 16 GiB. In the setup, manual enable or work-ready
+commands above put `--kvm "$kit"` immediately before `--connect`, or
+`--kvm "$kit" --vm-memory-mib MIB` to choose the memory. In Settings
+supply the same directory in **KVM kit**. A disabled setup profile keeps it through refresh.
 The normal desktop controls can enable, drain and inspect the worker.
 A VM failure leaves the attempt for explicit reconciliation. Check
 KVM access, the kernel and runtime, scratch space and worker limits

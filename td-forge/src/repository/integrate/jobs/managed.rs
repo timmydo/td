@@ -15,6 +15,9 @@ const PROFILE: &str = "./enabled";
 const MAX: usize = 48 * 1024;
 const LIMIT: u8 = 16;
 const TICK: Duration = Duration::from_secs(2);
+/// The runner words a profile can hold: "daemon", six paths, `--kvm DIR
+/// --vm-memory-mib MIB`, `--connect` and 32 transport words.
+const ARGS: usize = 1 + 6 + 4 + 1 + 32;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) enum Mode {
@@ -117,12 +120,70 @@ fn configured_slots() -> Result<u8, Failure> {
     }
 }
 
-fn work(profile: &str, mode: Mode) -> Result<(), Failure> {
+/// A KVM profile's parts: the slot count, suite and six paths, the kit,
+/// any guest memory and the transport. Anything else is left to the
+/// runner's own parse to refuse.
+fn split_guest(text: &str) -> Option<(&str, &str, Option<&str>, &str)> {
+    let (head, transport) = text.split_once("\n--connect\n")?;
+    let (prefix, guest) = head.split_once("\n--kvm\n")?;
+    let (kit, memory) = match guest.split_once("\n--vm-memory-mib\n") {
+        Some((kit, mib)) => (kit, Some(mib)),
+        None => (guest, None),
+    };
+    let line = |s: &str| !s.is_empty() && s.len() <= 1024 && !s.contains(['\n', '\r', '\0']);
+    (prefix.lines().count() == 8
+        && line(kit)
+        && Path::new(kit).is_absolute()
+        && memory.is_none_or(line))
+    .then_some((prefix, kit, memory, transport))
+}
+
+/// Give a KVM profile its guest memory for its slot count, so every job
+/// of one enrollment boots the same size. A profile saved before guest
+/// sizing gets this host's default share.
+fn sized(data: &[u8], out: &mut [u8; MAX]) -> Result<usize, Failure> {
+    let (slots, _) = parse(data)?;
+    let text = std::str::from_utf8(data).map_err(|_| invalid())?;
+    let mut tail = &mut out[..];
+    if let Some((prefix, kit, memory, transport)) = split_guest(text) {
+        let size = ready::guest_size(Path::new(kit), slots, memory)?;
+        write!(
+            tail,
+            "{prefix}\n--kvm\n{kit}\n--vm-memory-mib\n{}\n--connect\n{transport}",
+            size.memory_mib
+        )?;
+    } else {
+        tail.write_all(data)?;
+    }
+    Ok(MAX - tail.len())
+}
+
+/// The guest a saved KVM profile boots, for the operator.
+fn guest_line(out: &mut impl Write) -> Result<(), Failure> {
+    let data = td_fs::read_bounded_real_file(Path::new(SAVED), "worker configuration", MAX as u64)?;
+    let text = std::str::from_utf8(&data).map_err(|_| invalid())?;
+    if let Some((_, kit, memory, _)) = split_guest(text) {
+        let size = ready::guest_size(Path::new(kit), parse(&data)?.0, memory)?;
+        writeln!(
+            out,
+            "each guest gets {} vCPUs and {} MiB",
+            size.cpus(),
+            size.memory_mib
+        )?;
+    }
+    Ok(())
+}
+
+fn work(data: &[u8], mode: Mode) -> Result<(), Failure> {
     let admission = td_alloc::Alloc::UNLIMITED;
+    let mut buf = [0; MAX];
+    let n = sized(data, &mut buf)?;
+    let (_, profile) = parse(buf.get(..n).ok_or_else(invalid)?)?;
     let (suite, rest) = profile.split_once('\n').ok_or(Failure::Usage)?;
     let mut args = Vec::new();
     for word in std::iter::once("daemon").chain(rest.lines()) {
-        if word.is_empty() || word.len() > 1024 || args.len() >= 42 || word.contains(['\0', '\r']) {
+        if word.is_empty() || word.len() > 1024 || args.len() >= ARGS || word.contains(['\0', '\r'])
+        {
             return Err(Failure::Usage);
         }
         let arg = td_alloc::string_in(&admission, word).map_err(|_| refs::Error::Allocation)?;
@@ -193,7 +254,8 @@ fn supervise() -> Result<(), Failure> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             other => other?,
         };
-    let (count, profile) = parse(&bytes)?;
+    let (count, _) = parse(&bytes)?;
+    let profile = bytes.as_slice();
     // An unavailable diagnostics socket must never withdraw capacity.
     let _health = health::start(count).ok();
     thread::scope(|scope| -> io::Result<()> {
@@ -368,8 +430,7 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
         } else if data.is_empty() || op == "refresh" {
             td_fs::check_private_dir(state)?;
         } else {
-            let (_, profile) = parse(data)?;
-            work(profile, Mode::Validate)?;
+            work(data, Mode::Validate)?;
             td_fs::private_dir(state)?;
         }
         std::env::set_current_dir(state)?;
@@ -412,8 +473,7 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
             preparing.lock()?;
             let n = setup::prepare(Path::new(&home), plan, &mut prepared)?;
             let data = prepared.get(..n).ok_or_else(invalid)?;
-            let (_, profile) = parse(data)?;
-            work(profile, Mode::Validate)?;
+            work(data, Mode::Validate)?;
             data
         } else {
             data
@@ -422,12 +482,15 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
         let bytes;
         let profile = if data.is_empty() {
             bytes = td_fs::read_bounded_real_file(saved, "worker configuration", MAX as u64)?;
-            let (_, profile) = parse(&bytes)?;
-            work(profile, Mode::Validate)?;
+            work(&bytes, Mode::Validate)?;
             bytes.as_slice()
         } else {
             data
         };
+        // Publish the profile with its guest size settled.
+        let mut sized_profile = [0; MAX];
+        let n = sized(profile, &mut sized_profile)?;
+        let profile = sized_profile.get(..n).ok_or_else(invalid)?;
         publish_profile(
             saved,
             enabled,
@@ -497,6 +560,12 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
                 writeln!(out, "{state} {slots}")?;
             } else {
                 writeln!(out, "{state}")?;
+                // A broken profile must not hide the assignments below.
+                if guest_line(&mut out).is_err()
+                    && matches!(Path::new(SAVED).try_exists(), Ok(true))
+                {
+                    writeln!(out, "guest size unavailable")?;
+                }
             }
             let settings = op == "settings" && state == "disabled";
             let revision = assignments(&mut out, settings)?;
@@ -549,6 +618,61 @@ pub(crate) fn run(op: &str, mut args: impl Iterator<Item = OsString>) -> Result<
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_enrollment_stores_one_guest_size() {
+        // A monitor that refuses `--limits` stands for an older kit.
+        let kit = td_fs::TempDir::new("forge-kit").unwrap();
+        let monitor = kit.join("td-vmm");
+        fs::write(&monitor, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&monitor, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(kit.join("bzImage"), b"kernel").unwrap();
+        for dir in ["bin", "lib", "td", "td/store"] {
+            fs::create_dir(kit.join(dir)).unwrap();
+        }
+        let kit = kit.path().to_str().unwrap();
+        let head = format!("1\n{}\n/b\n/o\n/s\n/t\n/scratch\n/r\n", "a".repeat(64));
+        let mut out = [0; MAX];
+        let plain = format!("{head}--connect\n/bin/ssh\n");
+        let n = sized(plain.as_bytes(), &mut out).ok().unwrap();
+        assert_eq!(out.get(..n).unwrap(), plain.as_bytes());
+        // A malformed profile reaches the runner's parse unchanged, its
+        // monitor never run.
+        for bad in [
+            format!("{head}--kvm\n{kit}\n--vm-memory-mib\n--connect\n/bin/ssh\n"),
+            format!("{head}--kvm\n{kit}\nextra\n--connect\n/bin/ssh\n"),
+            format!("{head}--kvm\nrelative\n--connect\n/bin/ssh\n"),
+            format!("{head}/extra\n--kvm\n{kit}\n--connect\n/bin/ssh\n"),
+        ] {
+            let n = sized(bad.as_bytes(), &mut out).ok().unwrap();
+            assert_eq!(out.get(..n).unwrap(), bad.as_bytes());
+        }
+        let explicit = format!("{head}--kvm\n{kit}\n--vm-memory-mib\n8192\n--connect\n/bin/ssh\n");
+        // The largest profile still fits the runner's word limit.
+        let transport = "/bin/ssh\n".repeat(32);
+        let largest = explicit.replace("/bin/ssh\n", &transport);
+        assert_eq!(largest.lines().count() - 2 + 1, ARGS);
+        let guest = format!("{head}--kvm\n{kit}\n--connect\n/bin/ssh\n");
+        let Ok(n) = sized(guest.as_bytes(), &mut out) else {
+            // This host lacks KVM, mkfs.btrfs or memory for an 8 GiB guest.
+            return;
+        };
+        let first = std::str::from_utf8(out.get(..n).unwrap())
+            .unwrap()
+            .to_owned();
+        let (_, kit_seen, memory, transport) = split_guest(&first).unwrap();
+        let mib: u32 = memory.unwrap().parse().unwrap();
+        assert!((8192..=16384).contains(&mib) && mib.is_multiple_of(1024));
+        assert_eq!((kit_seen, transport), (kit, "/bin/ssh\n"));
+        let n = sized(first.as_bytes(), &mut out).ok().unwrap();
+        assert_eq!(out.get(..n).unwrap(), first.as_bytes());
+        let n = sized(explicit.as_bytes(), &mut out).ok().unwrap();
+        assert_eq!(out.get(..n).unwrap(), explicit.as_bytes());
+        for bad in ["8191", "16385", "8G"] {
+            let profile = explicit.replace("\n8192\n", &format!("\n{bad}\n"));
+            assert!(sized(profile.as_bytes(), &mut out).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn only_installed_desktop_worker_activates() {

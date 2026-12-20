@@ -64,10 +64,12 @@ storage directory's free space and each devbox's state. The forge
 receives the budget and state, never the path.
 
 A running devbox reserves its vCPUs and memory from the builder.
-Each check slot needs the KVM check guest's 4 vCPUs and 8192 MiB. The
-builder offers `min(configured slots, ⌊(budget − running devboxes) /
-slot size⌋)` check slots, evaluated on both vCPUs and memory, and
-offers no slot when either is short. Starting a devbox never
+Each check slot needs its enrollment's guest memory
+([Guest size](DESIGN.md#guest-size)). A check guest reserves no vCPUs:
+it takes every CPU and the host scheduler shares them with running
+devboxes. The builder offers `min(configured slots, ⌊(memory budget −
+running devboxes' memory) / slot memory⌋)` check slots and offers no
+slot when memory is short. Starting a devbox never
 interrupts a check in progress: a start that does not fit beside the
 checks already running is refused with the shortfall, and the operator
 retries when a check finishes. A stopped devbox reserves nothing.
