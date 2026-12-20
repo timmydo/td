@@ -1,7 +1,8 @@
 # Service bundles on the generic td server
 
 **Status: proposal, reviewed.** The owner has settled the decisions
-listed under "Decisions"; nothing here is implemented yet. The
+listed under "Decisions". Only the manifest model
+(`engine/src/service_bundle.rs`) is built, and nothing uses it yet. The
 normative documents it names (`TRUST.md`, `td-svc/DESIGN.md`,
 `td-update/ADMIN.md`, `AGENTS.md`) are amended in the increments that
 build each part, not by this document.
@@ -221,6 +222,39 @@ keys that do not apply, repeated keys and lines that are not
 `key=value` are all refused, as td-svc's own table refuses them
 (`td-svc/DESIGN.md` §3, "Nothing is accepted-and-ignored").
 
+The syntax is stricter than td-svc's own table, so that a manifest is
+spelled one way and its unit stanzas render into the table unchanged:
+
+- The manifest is printable ASCII and line feeds, at most 64 KiB, with
+  lines of at most 4096 bytes. Blank lines and lines starting with `#`
+  are skipped, and spaces around a line, a key and a value are trimmed.
+- Headers are exactly `[service]`, `[account NAME]`,
+  `[runtime-dir NAME]`, `[state NAME]` and `[unit NAME]`, with one space.
+  Stanzas come in that order: the service, then accounts, then
+  directories (runtime and state in any order), then units.
+- Every key needs a value. `after=` and `requires=` are comma lists, as
+  in td-svc. `image-tools=`, `config=` and `listen=` are space-separated
+  lists without repeats. A command (`exec=`, `ready=`, `backup=`,
+  `restore=`) is words separated by spaces, with no quote or backslash,
+  since td-svc's argv splitter would interpret them.
+- Numbers are canonical decimal, with no sign and no leading zero.
+  Deadlines (`ready-timeout=`, `timeout=`, `stop-timeout=`,
+  `install-timeout=`) are whole seconds from 1 to 3600. `memory-max=`,
+  `pids-max=` and `cpu-weight=` take td-svc's values.
+- A bundle declares at most 16 accounts, 32 directories and 32 units,
+  and at least one unit. A command or list has at most 64 words.
+- Account, directory and config names follow the service name's rule.
+  A unit name is the service name, `-`, then lowercase letters, digits
+  and `-`, at most 64 bytes in all.
+
+The validator runs in two steps. Parsing decides everything the
+manifest alone can: its syntax, its names and values, the references
+between its own stanzas, and every refusal below that needs no machine.
+Admission then checks the manifest against the machine it is installed
+on: the image's interface version, accounts and `/run` names, and the
+units, accounts and ports other installed bundles hold. An update leaves
+out what the service it replaces holds.
+
 ```text
 [service]
 name=forge
@@ -281,8 +315,12 @@ restart=always
 - **Units** (`[unit NAME]`): `type`, `exec`, `ready`, `ready-timeout`,
   `restart`, `timeout`, `after`, `requires`, `stop-timeout`,
   `memory-max`, `pids-max` and `cpu-weight`, with td-svc's own meanings.
-  `exec` and `ready` are paths relative to the bundle root plus literal
-  arguments. Every unit name starts with the service name and `-`.
+  `exec` and `ready` name a program `bin/NAME` relative to the bundle
+  root, followed by literal arguments; `backup` and `restore` do too.
+  Every unit name starts with the service name and `-`. `type`,
+  `account` and `exec` are required. As in td-svc, `ready`,
+  `ready-timeout`, `restart` and `listen` apply only to a daemon and
+  `timeout` only to a oneshot, and `ready-timeout` needs `ready`.
 - **The account a unit runs as** (`account=`), which must be one of the
   bundle's own. The renderer wraps the command in td-login's existing
   credential switch: `exec-service-as` for a service-only account, and
@@ -298,24 +336,32 @@ restart=always
 - **Directories**: `[runtime-dir NAME]` is created under `/run` at boot,
   and before each start, with the declared owner, group and mode.
   `[state NAME]` is created once under `/var/opt/<service>/state/` and
-  never removed by an update. Account homes are `/var/home/<account>`,
-  created at 0700 when the account is first published.
+  never removed by an update. Each takes a required `owner=` and
+  `mode=` and an optional `group=`, naming the bundle's own accounts.
+  The mode is four octal digits and may set setgid, but not setuid,
+  sticky, or group or other write. Account homes are
+  `/var/home/<account>`, created at 0700 when the account is first
+  published.
 - **Configuration** (`config=`): names of operator-supplied files under
   `/var/opt/<service>/config/`, which are root-owned, 0644, and written
   only by `service-config`. `condition=config/NAME` maps to td-svc's
   `condition-path=`, so a unit waits for its enrollment exactly as the
   forge's review pair does today.
 - **Listening ports** (`listen=`): one or two TCP addresses, privileged
-  or not ("Listening ports").
+  or not ("Listening ports"), each spelled as Rust displays it
+  (`0.0.0.0:443`, `[::]:25`). A bundle listens on each port number once:
+  `[::]` already accepts IPv4 on a dual-stack host, and binding `0.0.0.0`
+  and `[::]` to one port would fail.
 - **Dependencies**: `after=` and `requires=` may name the bundle's own
   units and the base units `hostname`, `td-firstboot`, `rootcheck`,
   `netup` and `network`. A database such as td-db is the bundle's own
   unit, as `forge-db` is.
-- **Image tools** (`image-tools=`): the absolute image executables the
-  bundle runs. The installer requires each to exist and be executable.
-  td-login is implied.
+- **Image tools** (`image-tools=`): the image executables the bundle
+  runs, each `/bin/NAME`. The installer requires each to exist and be
+  executable. td-login is implied and not listed.
 - **State version, backup and restore** ("State versions and
-  migrations").
+  migrations"). `backup` and `restore` are declared together or not at
+  all, and `install-timeout` defaults to 300 seconds.
 - **An interface version** (`interface=`): the manifest format and the
   set of td-svc keys, td-login verbs and base units the bundle relies
   on. The image advertises the highest version it supports in
@@ -325,7 +371,8 @@ restart=always
 
 - root, and any account the image's own tables name. A bundle cannot
   run as `td-admin`, `td-admin-build`, the primary account or another
-  bundle's account.
+  bundle's account, nor declare a name of the workload ledger's reserved
+  forms (`tda` or `tdw` and digits).
 - `tty=`, `activate=`, `cgroup=session`, `pair-exec`, `console=`,
   `unless-exists=` and a raw `condition-path=`: the console,
   primary-session activation and session handoff all belong to the
@@ -335,13 +382,16 @@ restart=always
   bundle unit logs to `/var/log/svc/<unit>.log` and uses `stop=leaf`,
   so a stop always ends everything the unit started.
 - A port the base image uses (22), a port another installed bundle has
-  declared, more than two `listen=` addresses on one unit, and anything
-  but TCP.
+  declared, port 0, a port the bundle declares twice, more than two
+  `listen=` addresses on one unit, and anything but TCP.
+- A runtime directory name the image or another installed bundle uses
+  under `/run`.
 - Capabilities, setuid (also impossible on `@var`), device access and
   namespaces. The manifest has no key for any of them.
 - A unit name that collides with any base or installed unit, a
-  dependency on any base unit outside the list above, and a dependency
-  on another bundle's unit. Each service stands alone.
+  dependency on any base unit outside the list above, a dependency on
+  another bundle's unit, and a dependency cycle among the bundle's own
+  units. Each service stands alone.
 - Any ELF in the tree that is not a static PIE.
 - An `interface` newer than the image supports.
 
@@ -852,10 +902,12 @@ off systemd. All of that is work on a backend td-mta is leaving.
   part.
 - **The manifest and bundle model**: shared source in
   `engine/src/service_bundle.rs`, as `engine/src/workload_accounts.rs`
-  is shared today. That covers the parser, the validator, the static-PIE
-  check and the renderer to td-svc stanzas. td-builder uses it at build
-  time and td-update at install time, without a new crate dependency
-  in the zero-dependency workspace.
+  is shared today. That covers the parser and the validator, and later
+  the static-PIE check and the renderer to td-svc stanzas. It uses only
+  `core` and no other module, so target programs include it by path,
+  and it fills caller storage without allocating. td-builder uses it at
+  build time and td-update at install time, without a new crate
+  dependency in the zero-dependency workspace.
 - **NAR reading**: `builder/src/nar.rs`'s reader moves into engine as
   shared source, so td-update can unpack without td-builder.
 - **td-builder**: the `bundle` verb, beside `build`.
@@ -877,19 +929,20 @@ Each increment is one green, independently landable commit (or a short
 series), in this order:
 
 1. **This proposal**, docs only.
-2. **Manifest model.** `engine/src/service_bundle.rs`: the parser,
-   validator and renderer, with host tests over the forge's manifest and
-   refusal cases. Nothing uses it yet.
-3. **Bundle recipe and export.** `forge-bundle`, its checks, the
-   `td-builder bundle` verb, and the shared NAR reader. A bundle can be
-   built and inspected; nothing installs it.
+2. **Manifest model.** `engine/src/service_bundle.rs`: the parser and
+   validator, with host tests over the forge's manifest, an mta-shaped
+   one and refusal cases. Nothing uses it yet.
+3. **Bundle recipe and export.** `forge-bundle`, its checks with the
+   static-PIE check, the `td-builder bundle` verb, and the shared NAR
+   reader. A bundle can be built and inspected; nothing installs it.
 4. **Service accounts.** The ledger's `service` kind with the carried
    forge rows, `service-accounts.tsv`, td-firstboot's projection and
    SSH render, and the td-login and td-authd amendments. A host test
    and the server boot oracle check that a staged row is projected and
    that an SSH entry account is admitted with its forced shell.
-5. **td-svc.** The bundle table, the bundle rules, `listen=` and
-   `services-prepare`. Recipe tests render a fixture bundle table; the
+5. **td-svc.** The bundle table, the bundle rules, `listen=`,
+   `services-prepare` and the manifest's renderer to td-svc stanzas,
+   which needs `listen=`. Recipe tests render a fixture bundle table; the
    server boot oracle checks that an invalid table leaves the base boot
    healthy.
 6. **td-admin service verbs.** Install, update, rollback, remove,
