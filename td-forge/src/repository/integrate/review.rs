@@ -222,6 +222,12 @@ fn dispatch(
                 history::problem(out, "409 Conflict", "Review inputs changed.", requested)
             }
         }
+        Err(Failure::ChecksPass) => history::problem(
+            out,
+            "409 Conflict",
+            "The checks already pass. Approve normally.",
+            requested,
+        ),
         Err(Failure::Pack(Error::Limit)) if post => respond(
             out,
             "422 Unprocessable Content",

@@ -303,6 +303,14 @@ impl Database {
         self.run.path()
     }
 
+    /// The readiness probe's verdict on the served store for `version`.
+    pub fn probe(&mut self, version: u64) -> std::io::Result<()> {
+        let mut stats = Vec::new();
+        let (reply, _) = self.admin(Admin::Stats, &[], &mut |b| stats.extend_from_slice(b));
+        assert!(reply.is_ok());
+        migration::migration(&String::from_utf8(stats).unwrap(), version).map(|_| ())
+    }
+
     /// Bring the store to schema `version` as the forge-db readiness
     /// probe does: read `stats`, then prepare, begin when the prepared
     /// version has builds, and activate, one step per probe. The server

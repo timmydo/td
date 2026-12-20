@@ -88,7 +88,7 @@ impl Job<'_> {
                     &root,
                     &self.id,
                     pool::eligible(
-                        self.attempt,
+                        matches!(self.expected, "running" | "fail"),
                         self.prepared.prepared_ms,
                         self.prerequisite
                             .map(|_| self.prepared.checks.full.finished_ms),

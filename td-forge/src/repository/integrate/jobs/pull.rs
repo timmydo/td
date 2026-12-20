@@ -2,6 +2,8 @@
 use super::*;
 use managed::health::Event;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub(super) const MAGIC: &[u8] = b"td-forge check 1\n";
 pub(super) const READY: &[u8] = b"td-forge check 4\n";
@@ -106,51 +108,77 @@ pub(super) fn offer(
     bridge::record(path, job, report, retained, out)
 }
 
-const CANCEL_POLL: std::time::Duration = std::time::Duration::from_secs(2);
-
-fn canceled(path: &Path, job: &Job<'_>) -> Result<bool, Failure> {
-    connect(|db| {
-        Objects::open(path, &db.ready.store_id, false)?;
-        if db.ready.store_id != job.queue.ready.store_id
-            || db.ready.store_epoch != job.queue.ready.store_epoch
-        {
-            return Ok(false);
-        }
-        let mut canceled = false;
-        db.query("job_state", &[Arg::Value(Bytes(&job.id))], |r| {
-            canceled = text(&r, 0)? == "canceled";
-            Ok(())
-        })?;
-        Ok(canceled)
-    })
-}
+// Each poll takes a short-lived connection: a connection held for the
+// hours a job runs would pin one of the forge's few td-db connections.
+const CANCEL_POLL: Duration = Duration::from_secs(12);
 
 // A worker can hold an assigned job for hours, or vanish without closing
 // the stream. Once an override cancels the job, end this endpoint: exit
 // releases its builder slot, and the worker's late report has nowhere to go.
 fn watch<T>(path: &Path, job: &Job<'_>, wait: impl FnOnce() -> T) -> T {
-    use std::sync::atomic::{AtomicBool, Ordering};
     let done = AtomicBool::new(false);
+    let note = |message: &str| {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "td-forge: job {}: {message}",
+            Id::Sha256(job.id)
+        );
+    };
     std::thread::scope(|scope| {
         let watcher = std::thread::Builder::new().spawn_scoped(scope, || {
-            while !done.load(Ordering::Acquire) {
+            let mut failing = false;
+            loop {
                 std::thread::park_timeout(CANCEL_POLL);
-                if !done.load(Ordering::Acquire) && canceled(path, job).unwrap_or(false) {
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "td-forge: an override canceled job {}",
-                        Id::Sha256(job.id)
-                    );
-                    std::process::exit(1);
+                if done.load(Ordering::Acquire) {
+                    return;
+                }
+                match canceled(path, job) {
+                    Ok(Some(true)) => {
+                        note("an override canceled it");
+                        std::process::exit(1);
+                    }
+                    Ok(Some(false)) => failing = false,
+                    Ok(None) => {
+                        note("the store changed; no longer watching for an override");
+                        return;
+                    }
+                    Err(_) => {
+                        // Log once per outage; the next poll retries.
+                        if !failing {
+                            note("cannot read its state; retrying");
+                        }
+                        failing = true;
+                    }
                 }
             }
         });
+        if watcher.is_err() {
+            note("no cancel watch; an override frees its slot only at the report");
+        }
         let result = wait();
         done.store(true, Ordering::Release);
         if let Ok(handle) = &watcher {
             handle.thread().unpark();
         }
         result
+    })
+}
+
+/// Whether an override canceled the job, or `None` once the store changed.
+fn canceled(path: &Path, job: &Job<'_>) -> Result<Option<bool>, Failure> {
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        if db.ready.store_id != job.queue.ready.store_id
+            || db.ready.store_epoch != job.queue.ready.store_epoch
+        {
+            return Ok(None);
+        }
+        let mut canceled = false;
+        db.query("job_state", &[Arg::Value(Bytes(&job.id))], |r| {
+            canceled = text(&r, 0)? == "canceled";
+            Ok(())
+        })?;
+        Ok(Some(canceled))
     })
 }
 

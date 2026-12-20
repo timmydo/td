@@ -269,7 +269,13 @@ fn jobs(
         .full
         .attempt
         .max(checks.record.as_ref().map_or(0, |r| r.attempt));
-    if latest == 0 || (latest == 1 && checks.approval.is_some()) {
+    // A first-attempt approval shows its pass above, but an override
+    // approval binds none: keep its canceled jobs visible.
+    let passed = checks
+        .approval
+        .as_ref()
+        .is_some_and(|a| a.full != Pass::NONE);
+    if latest == 0 || (latest == 1 && passed) {
         return Ok(());
     }
     let ticket = Id::Sha256(*token);

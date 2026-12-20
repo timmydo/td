@@ -391,3 +391,56 @@ fn approvals_and_attempts_survive_the_override_migration() {
             .starts_with("stale "));
     }
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn passing_checks_are_approved_not_overridden() {
+    for scope in ["branch", "split"] {
+        let (f, base) = start("sha1", scope);
+        let tip = f.submit("one");
+        let pin = format!("3:{tip}");
+        let p = prepare(&f, &pin, &base, &tip, "0");
+        let key = format!("ticket={}", p.ticket);
+        p.pass(&f, &pin, 0);
+        if scope == "split" {
+            // A full pass alone still awaits the result check: overridable.
+            assert!(review::view(&f, &key).contains("name=\"override\""));
+            p.records().pass(&f, &pin, 0);
+        }
+        let page = review::view(&f, &key);
+        assert!(page.contains("name=\"approve-land\""));
+        assert!(!page.contains("name=\"override\"") && !page.contains("Land without checks"));
+        let r = overrule(&f, &p, &[WHY]);
+        assert!(!r.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&r.stderr),
+            "td-forge: the checks already pass; approve normally\n"
+        );
+        assert_eq!(f.run(&["review-audit", "repo", &p.ticket]), "");
+        assert!(p.status(&f).starts_with("pass "));
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn an_override_approval_keeps_its_canceled_job_visible() {
+    let (f, base) = start("sha1", "branch");
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    let claim = f.run(&["claim-check", "repo", SUITE]);
+    let job = claim.split_whitespace().next().unwrap().to_owned();
+    assert!(overrule(&f, &p, &[WHY]).status.success());
+    approve_without_checks(&f, &p);
+    let history = review::view(&f, &format!("history={}", p.ticket));
+    let jobs = history
+        .split_once("Scheduled checks</h2>")
+        .unwrap()
+        .1
+        .split_once("<h2>")
+        .unwrap()
+        .0;
+    assert!(jobs.contains("Attempt 1 · Canceled"), "{jobs}");
+    assert!(jobs.contains(&job), "{jobs}");
+    assert!(history.contains("Approved without check results"));
+}

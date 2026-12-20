@@ -4,6 +4,7 @@ role forge;
 abort moved = 1;
 abort wrong_size = 2;
 abort stale = 3;
+abort passed = 4;
 
 table repository {
     singleton u8,
@@ -1086,6 +1087,13 @@ command override_checks(ticket bytes(32), epoch bytes(16), result text(64), acto
     require one protection where singleton = 1 and version = c.policy else stale;
     require none approvals where ticket = $ticket else stale;
     require none overrides where ticket = $ticket else stale;
+    -- An override waives missing checks, never a pass: approve that normally.
+    require none candidates using by_ticket where ticket = $ticket and
+        exists(select attempt from attempts using by_current where revision = c.revision
+            and context = c.context and latest = true and state = 'pass') and
+        (scope != 'split' or exists(select attempt from attempts using by_current
+            where revision = c.revision and context = $ticket and latest = true
+                and state = 'pass')) else passed;
     let full = select attempt from attempts using by_current
         where revision = c.revision and context = c.context and latest = true;
     for a in full {

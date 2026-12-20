@@ -191,11 +191,11 @@ mod tests {
 
     #[test]
     fn queue_skips_prerequisite_time_and_preserves_reused_passes() {
-        assert_eq!(pool::eligible(2, 500, None), 0);
-        assert_eq!(pool::eligible(1, 500, None), 500);
-        assert_eq!(pool::eligible(1, 500, Some(300)), 500);
-        assert_eq!(pool::eligible(1, 500, Some(700)), 700);
-        assert_eq!(pool::eligible(1, 0, Some(700)), 0);
-        assert_eq!(pool::eligible(1, 500, Some(0)), 0);
+        assert_eq!(pool::eligible(true, 500, None), 0);
+        assert_eq!(pool::eligible(false, 500, None), 500);
+        assert_eq!(pool::eligible(false, 500, Some(300)), 500);
+        assert_eq!(pool::eligible(false, 500, Some(700)), 700);
+        assert_eq!(pool::eligible(false, 0, Some(700)), 0);
+        assert_eq!(pool::eligible(false, 500, Some(0)), 0);
     }
 }

@@ -11,9 +11,10 @@ use td_db_client::wire::Ready;
 const SLOTS: u64 = 16;
 pub(super) const FRESH: Duration = Duration::from_secs(15);
 
-pub(super) fn eligible(attempt: u64, prepared: u64, prerequisite: Option<u64>) -> u64 {
-    // Explicit retries bypass automatic selection and have no queue interval.
-    if attempt != 1 {
+pub(super) fn eligible(retry: bool, prepared: u64, prerequisite: Option<u64>) -> u64 {
+    // An explicit retry has no queue interval. An automatic claim, also
+    // of a key whose attempt an override canceled, waited since preparation.
+    if retry {
         return 0;
     }
     match (prepared, prerequisite) {

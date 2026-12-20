@@ -406,9 +406,20 @@ mod tests {
         }
         assert!(migration(&stats(old, "failed"), packaged).is_err());
         assert!(migration(&stats(packaged + 1, "none"), packaged).is_err());
+        // td-db would refuse the jump; the probe names the way through.
+        let behind = migration(&stats(packaged - 2, "none"), packaged).unwrap_err();
+        assert_eq!(
+            behind.to_string(),
+            format!(
+                "update to an intermediate forge first: store v{}, binary v{packaged}",
+                packaged - 2
+            )
+        );
+        assert!(behind.get_ref().unwrap().is::<migration::Behind>());
         assert!(migration("migration none\n", packaged).is_err());
         assert!(migration("version x\nmigration none\n", packaged).is_err());
-        assert!(migration("versions 1\nversion 1\nmigration none\n", packaged).is_ok());
+        let prefixed = format!("versions 1\nversion {}\nmigration none\n", packaged - 1);
+        assert!(migration(&prefixed, packaged).is_ok());
     }
 
     #[test]

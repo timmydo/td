@@ -801,12 +801,16 @@ fn exact_grants_survive_the_schema_migration() {
         );
         f.reject(&["agents", "repo"]);
         // td-db migrates one version at a time: through version 2, then on.
+        let version = support::schema_version();
+        assert_eq!(
+            f.db.probe(version).unwrap_err().to_string(),
+            format!("update to an intermediate forge first: store v1, binary v{version}")
+        );
         assert_eq!(
             f.db.migrate(support::PREVIOUS_SCHEMA, 2, interrupt),
             expected
         );
         f.reject(&["agents", "repo"]);
-        let version = support::schema_version();
         assert_eq!(
             f.db.migrate(support::SCHEMA, version, &[]),
             ["begin", "activate"]

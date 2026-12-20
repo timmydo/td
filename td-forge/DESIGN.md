@@ -323,8 +323,9 @@ columns). The server profile's `forge-db` readiness probe, `td-forge
 appliance database-ready`, compares the served version with the
 packaged one. When the store is one version behind it prepares
 `/etc/forge.tdb`, begins any builds and activates it, and reports ready
-only once the versions match. It refuses a newer store or a failed
-migration. Activation makes the previous build's clients fail with
+only once the versions match. It refuses a newer store, a failed
+migration, and a store two or more versions behind, naming both
+versions and asking for an intermediate forge first. Activation makes the previous build's clients fail with
 `SchemaChanged`, and no migration runs backward: rolling the deployment
 back after activation means restoring the backup taken before the
 update (OPERATOR.md, "Update the forge").
@@ -1087,8 +1088,9 @@ evidence. A failed report remains failed until explicitly retried.
 
 Use `complete-check REPO JOB pass|fail EVIDENCE` only after verifying
 the report. Require the same epoch, active revision and latest running
-attempt, so a canceled job's late report is refused. As with manual checks, a concurrent main move can leave a
-useful full pass. A displaced result cannot authorize another ticket.
+attempt, so a canceled job's late report is refused. As with manual
+checks, a concurrent main move can leave a useful full pass. A
+displaced result cannot authorize another ticket.
 Use `job-log REPO BRANCH REV:TIP KEY` for the recorded associations,
 including after the branch moves. Rows are `ATTEMPT JOB TICKET STAGE
 STATE EVIDENCE`. Manual attempts appear only in `check-log`. After
@@ -1100,6 +1102,8 @@ To replace a stranded or failed scheduled job, use
 ticket and the job and state observed in the log. Require the same
 latest attempt in that state at commit. Never replace a pass or manual
 attempt. Advance the attempt number and return a fresh claim line.
+`claim-check` alone replaces a canceled attempt, which has no verdict to
+lose, and needs no retry.
 A previous full job can belong to a displaced ticket only when the
 current ticket uses exactly the same check key. A result check is
 always ticket-specific. A late completion loses to a committed retry.
@@ -1721,8 +1725,9 @@ retry or choose a job, approve, publish or change policy.
 `STATE ATTEMPT EVIDENCE APPROVED_ATTEMPT APPROVED_EVIDENCE`.
 Use 0 for an absent attempt and `-` for absent evidence. A current
 candidate starts with its check state (`unchecked`, `running`, `fail`
-or `pass`). Only `approved` binds an explicit operator approval to the
-current pass. `overridden` marks an unapproved ticket under a
+or `pass`). Only `approved` binds an explicit operator approval, to
+the current pass or, as attempt 0, to the ticket's check override.
+`overridden` marks an unapproved ticket under a
 [check override](#check-override), and `canceled` a check attempt the
 override ended. `stale` means the candidate or its approval has been
 displaced. The last two fields preserve the historical approval.
@@ -1771,12 +1776,25 @@ that approval, the override and every other landing guard. An
 override approves nothing, and main stays protected: only `land`
 advances it, through the prepared candidate.
 
-A pool endpoint whose job an override cancels exits within seconds,
-releasing its builder slot. The worker learns at its report, which
-fails as any lost connection during an assignment does, so it exits
-naming the job. `complete-check` refuses a canceled attempt. A local
-`run-check` program and a ready guest run on to their end; their
-report is refused.
+An override waives missing checks, never a pass: when the ticket's
+current checks pass (both under split policy) it is refused with
+"checks already pass; approve normally", and the review offers the
+ordinary approval.
+
+Every endpoint holding a job for a worker (`serve-builder`,
+`serve-ready` and `serve-check`) reads the job's state every 12
+seconds while it waits for the report, each time over a short-lived
+database connection. A connection held for the hours a job runs would
+pin one of the store's 16 connections, starving pushes, review and
+preparation; the cost of polling instead is one connection setup and
+schema parse per poll and job, and up to 12 seconds before a canceled
+job's slot frees. When an override cancels the job, the endpoint exits,
+releasing any builder slot. A read failure is logged once per outage
+and retried; a changed store ends the watch. The worker, including a ready guest, runs on until it
+reports; that report fails as any lost connection during an
+assignment does, so the worker exits naming the job. `complete-check`
+refuses a canceled attempt. A local `run-check` or `check-queue`
+program runs on to its end, and its report is refused.
 
 ### Local landing
 
@@ -2265,9 +2283,10 @@ again. A pool job's original builder name, configuration version and
 turn also appear with its inputs on the ticket and in approval history.
 For each machine, summarize the latest 256 assignments across the pool
 and all policy versions from the same snapshot. Separate full checks
-from result checks. Count passed, failed, open and superseded attempts.
-Daily throughput counts verdicts within that sample received in the
-past 24 hours. A superseded attempt has no verdict. A failed check
+from result checks. Count passed, failed, open, superseded and, when
+any, canceled attempts. Daily throughput counts verdicts within that
+sample received in the past 24 hours. A superseded or canceled attempt
+has no verdict. A failed check
 is a verdict on a submission, not necessarily a machine fault.
 
 Capture forge wall time in milliseconds at preparation, assignment

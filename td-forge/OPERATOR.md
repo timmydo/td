@@ -1316,7 +1316,8 @@ A full check can take hours. When a candidate's commits already passed
 checks elsewhere, as in a catch-up of work that landed on another
 forge, or when you decide to make an exception, override the check
 requirement for that one candidate. Review the changes first: the
-override replaces only the passing checks, not your review.
+override replaces only the passing checks, not your review. Once the
+checks pass, approve normally; an override is then refused.
 
 ```sh
 ssh operator override-checks "$ticket" "$result" Landed on the old forge
