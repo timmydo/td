@@ -1,10 +1,10 @@
 # Service bundles on the generic td server
 
-**Status: proposal.** This document is for the owner to review before
-any code lands. It describes the contract as it would be built; nothing
-here is implemented yet, and the normative documents it names
-(`TRUST.md`, `td-svc/DESIGN.md`, `td-update/ADMIN.md`, `AGENTS.md`) are
-amended in the increments that build each part, not by this document.
+**Status: proposal, reviewed.** The owner has settled the decisions
+listed under "Decisions"; nothing here is implemented yet. The
+normative documents it names (`TRUST.md`, `td-svc/DESIGN.md`,
+`td-update/ADMIN.md`, `AGENTS.md`) are amended in the increments that
+build each part, not by this document.
 
 A **service bundle** is a self-contained tree of td-built programs and
 data that runs a network service, such as the forge or the mail server,
@@ -641,7 +641,7 @@ Other normative text the increments amend:
   (`SERVICES.md`): td-built code from the operator's own builder, run
   only as the bundle's own unprivileged service accounts."
   `td-update/ADMIN.md`'s introduction and its "Interface and identities"
-  section change to match. This is the main decision for the owner.
+  section change to match. The owner accepted this (see "Decisions").
 - **AGENTS.md, principle 6.** "the future application tier retains
   versions side by side" gains "as installed service bundles do
   (`SERVICES.md`)", and the routing list gains one line for this
@@ -834,7 +834,7 @@ forge does not.
    as a daemon that sleeps between runs, as the forge's watchers do. A
    td-svc timer type is the alternative and would be its own design.
 
-Decision for the owner: **td-db (recommended), or a PostgreSQL bundle.**
+Decided: **td-db**; td-mta waits for its backend (see "Decisions").
 Waiting for td-db needs no new td mechanism and retires PostgreSQL from
 the mail path. A PostgreSQL bundle could run td-mta on td sooner. It
 would need the closure-binding extension with its mount surface,
@@ -918,27 +918,31 @@ Later and optional: disk images that carry bundles
 install's reboot), live account publication, the profiler reading
 bundle companions, a shared SNI gateway, and signed bundles.
 
-## Decisions for the owner
+## Decisions
 
-1. **The admin key's authority.** Bundles let the admin key run
-   operator-built code as unprivileged service accounts. That amends
-   principle 7's exception and ADMIN.md's "no caller-supplied code"
-   claim. Accept, or require signed bundles, or build on the target
-   from trusted main?
-2. **td-mta's database.** td-db (recommended: wait for its backend), or
-   a PostgreSQL bundle through the closure-binding extension?
-3. **First install of a service with new accounts.** One reboot
-   (recommended), or live account publication, which amends td-login's
-   threat model and needs a mount surface?
-4. **Ports.** One service per port, and so one web-facing service per
-   machine, until a shared SNI gateway exists (recommended)?
-5. **State-changing updates.** Require a declared `backup` or an
-   explicit `--forward-only` (recommended), or allow them silently?
-6. **The forge cutover's downtime.** A minute or two between reboot
-   and `service-install` (recommended), or an "image shadows bundle"
-   rule to install first?
-7. **The forge's forwarded-port mode** (`listen forwarded 8081 8444`).
-   With `listen=`, the bundle offers direct 80 and 443 only, unless
-   forwarding is still wanted on td.
-8. **Names and location**: services `forge` and `mta` under `/var/opt`,
-   and the service UID range 50000 to 59999.
+The owner settled these on review:
+
+- **The admin key's authority.** Accepted as proposed: the admin key
+  may install, update, roll back and remove bundles that the operator's
+  own builder produced from the pinned graph, run only as the bundle's
+  unprivileged service accounts. No bundle signing. Principle 7's
+  remote-administrator exception and `td-update/ADMIN.md` are amended
+  with the increment that adds the td-admin verbs.
+- **td-mta's database.** td-mta waits for its td-db backend; no
+  PostgreSQL bundle. The manifest, state-version and backup contracts
+  are designed so that an `mta` bundle with td-db state fits them
+  without change.
+- **First install of a service with new accounts.** One reboot
+  publishes the new accounts; no live account publication.
+- **Ports.** One service per port, and so one web-facing service per
+  machine, until a shared SNI gateway exists.
+- **State-changing updates.** Refused unless the bundle declares a
+  `backup` or the operator passes `--forward-only`.
+- **The forge's forwarded-port mode.** Dropped on td: the forge bundle
+  offers direct 80 and 443 only.
+- **Names and location.** Services `forge` and `mta` under `/var/opt`,
+  and the service UID range 50000 to 59999.
+
+Open: **the forge cutover's downtime**, a minute or two between reboot
+and `service-install` (recommended), or an "image shadows bundle" rule
+to install first.
