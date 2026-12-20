@@ -563,6 +563,28 @@ mod tests {
     fn program(name: &str) -> PathBuf {
         find_program(name).unwrap_or_else(|| panic!("host fixture needs {name}"))
     }
+    /// A parent whose every ancestor sshd's strict modes accept: root's or
+    /// the test user's, written by no group or other (OpenSSH honours no
+    /// sticky bit). In the private test root that is `/tmp`, the user's
+    /// own, where `$HOME`'s root-owned ancestors read as the overflow UID;
+    /// on a host `/tmp` is sticky and `$HOME` serves.
+    fn strict_parent(uid: u32) -> PathBuf {
+        let fits = |path: &Path| {
+            path.ancestors().all(|a| {
+                fs::symlink_metadata(a).is_ok_and(|m| {
+                    m.is_dir() && (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0
+                })
+            })
+        };
+        [
+            std::env::temp_dir(),
+            PathBuf::from(std::env::var_os("HOME").expect("host HOME")),
+        ]
+        .into_iter()
+        .filter_map(|path| fs::canonicalize(path).ok())
+        .find(|path| fits(path))
+        .expect("no strict-modes parent for the SSH fixture")
+    }
     fn invoke(command: &mut Command) -> String {
         let out = command.stdin(Stdio::null()).output().unwrap();
         assert!(
@@ -580,6 +602,7 @@ mod tests {
     fn ssh_clone_keeps_retained_base_private_worktree_and_user_edits() {
         if let Some(root) = std::env::var_os("TD_VM_CLONE_CRASH_CHILD") {
             let root = PathBuf::from(root);
+            let home = PathBuf::from(std::env::var_os("TD_VM_CLONE_CRASH_HOME").unwrap());
             let uid = fs::metadata("/proc/self").unwrap().uid();
             let plan = Plan::parse(&fs::read(root.join("provision-plan")).unwrap()).unwrap();
             let git = program("git");
@@ -588,19 +611,19 @@ mod tests {
             let lock = File::options()
                 .read(true)
                 .write(true)
-                .open(root.join("home/state/lock"))
+                .open(home.join("state/lock"))
                 .unwrap();
             lock.lock().unwrap();
             prepare(
-                &root.join("home"),
-                &root.join("home/state"),
+                &home,
+                &home.join("state"),
                 &plan,
                 uid,
                 &Tools {
                     git: &git,
                     keygen: &keygen,
                     launcher: &launcher,
-                    worker_lock: &root.join("home/state/git-worker.lock"),
+                    worker_lock: &home.join("state/git-worker.lock"),
                 },
                 &lock,
             )
@@ -608,14 +631,17 @@ mod tests {
             return;
         }
         let uid = fs::metadata("/proc/self").unwrap().uid();
-        // The host OpenSSH's StrictModes deliberately rejects /tmp even for private children.
-        let home = PathBuf::from(std::env::var_os("HOME").expect("host HOME"));
-        let root = TempDir::new_in(&home, ".td-vm-clone-test").unwrap();
+        // The guest's own tree syncs within the key tool's and the clone
+        // worker's deadlines, so it lives in memory (TESTING.md, "Synced
+        // fixture state on a loaded host"); sshd reads nothing in it.
+        // Declared first so the server is reaped before it is removed.
+        let guest = TempDir::new_in(Path::new("/dev/shm"), "td-vm-clone-guest").unwrap();
+        let root = TempDir::new_in(&strict_parent(uid), ".td-vm-clone-test").unwrap();
         let mut f = Fixture { root, server: None };
         let keygen = program("ssh-keygen");
         let git_bin = program("git");
         let ssh = program("ssh");
-        let home = f.root.join("home");
+        let home = guest.join("home");
         create_directory(&home).unwrap();
         let state = home.join("state");
         create_directory(&state).unwrap();
@@ -860,6 +886,7 @@ fn main() {{
                 "--include-ignored",
             ])
             .env("TD_VM_CLONE_CRASH_CHILD", &f.root)
+            .env("TD_VM_CLONE_CRASH_HOME", &home)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

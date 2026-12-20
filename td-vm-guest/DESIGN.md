@@ -175,8 +175,12 @@ cause an unrequested retry. Status echoes the full plan and is only a record
 of that completed attempt. The service clears status on startup and before a
 new attempt; the compositor refuses a mismatched plan or malformed status.
 
-The host preflight starts a disposable loopback SSH server under the test
-user's private home. It uses `td-sshd --single-user` when available to an
+The host preflight starts a disposable loopback SSH server in a private
+directory whose ancestors strict modes accept: the private test root's
+`/tmp`, or on a host the test user's home. The guest's home and state sit
+in the test root's memory `/dev/shm`, so their syncs meet the key tool's
+and clone worker's deadlines on a loaded host. It uses
+`td-sshd --single-user` when available to an
 unprivileged caller, or the host's OpenSSH with strict modes. Both use a
 restricted fixture key and a forced Git dispatcher. The test proves a moved origin main,
 explicit retained-ref fetch, atomic relative worktree publication, same-plan

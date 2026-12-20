@@ -590,8 +590,12 @@ mod tests {
         keygen: PathBuf,
     }
     impl Fixture {
+        /// Under `/dev/shm` (TESTING.md, "Synced fixture state on a loaded
+        /// host"): the key tool syncs the pair it generates and the
+        /// signature it writes within its ten-second deadline, and on a disk
+        /// a loaded host's writeback can hold one sync past it.
         fn new() -> Self {
-            let root = TempDir::new("td-vm-key").unwrap();
+            let root = TempDir::new_in(Path::new("/dev/shm"), "td-vm-key").unwrap();
             let uid = fs::metadata(&root).unwrap().uid();
             let keygen = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
                 .map(|p| p.join("ssh-keygen"))
