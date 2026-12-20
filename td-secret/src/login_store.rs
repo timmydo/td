@@ -449,7 +449,7 @@ mod tests {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{symlink, DirBuilderExt};
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const VECTORS: &str = include_str!("../tests/login_record_vectors.txt");
     const UID: u32 = 1000;
@@ -522,19 +522,33 @@ mod tests {
     }
 
     struct Fixture {
-        root: PathBuf,
+        root: crate::test_temp::TempDir,
         dir: PathBuf,
     }
 
     impl Fixture {
         fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let root = std::env::temp_dir().join(format!(
-                "td-login-store-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            Self::within(crate::test_temp::TempDir::new("td-login-store").unwrap())
+        }
+
+        /// On a memory filesystem (TESTING.md, "Synced fixture state on a
+        /// loaded host"), for a deadline that spans a chain of synced
+        /// publications: the test root's private /dev/shm, canonical since
+        /// the store's walk refuses a link on the way, or the temporary
+        /// directory where there is none to resolve, as in a build whose
+        /// /run hides a linked one.
+        fn in_memory() -> Self {
+            let tag = "td-login-store";
+            Self::within(
+                match fs::canonicalize("/dev/shm") {
+                    Ok(shm) if shm.is_dir() => crate::test_temp::TempDir::new_in(&shm, tag),
+                    _ => crate::test_temp::TempDir::new(tag),
+                }
+                .unwrap(),
+            )
+        }
+
+        fn within(root: crate::test_temp::TempDir) -> Self {
             let dir = root.join("login");
             fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
             Self { root, dir }
@@ -592,13 +606,6 @@ mod tests {
         fn publish(&self, baseline: Baseline, record: &Record) -> Outcome {
             self.store()
                 .publish(baseline, record, &mut io::repeat(0x5a))
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::set_permissions(&self.dir, Permissions::from_mode(0o700));
-            let _ = fs::remove_dir_all(&self.root);
         }
     }
 
@@ -1396,7 +1403,7 @@ mod tests {
 
     #[test]
     fn a_race_with_a_writer_reads_no_result_or_a_whole_record() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::in_memory();
         let record = fixture.record();
         let whole = |record: &Record| {
             let mut result = vec![0x1a, 1, VERSION];
@@ -1449,19 +1456,40 @@ mod tests {
         let _ = fs::remove_file(&record);
         fixture.seed(&three());
         let answers = [whole(&two()), whole(&three())];
-        // Generous for 200 synced publications; it fails a writer slower
+        // Generous for the synced publications; it fails a writer slower
         // than this, not one stuck in a call.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        // Whole records the reader saw: the writer runs on until one was,
+        // since in memory its 200 publications can end before the reader
+        // starts.
+        let wholes = AtomicUsize::new(0);
         let (published, seen) = std::thread::scope(|scope| {
             let writer = scope.spawn(|| {
                 let store = fixture.store();
-                for round in 0..200u8 {
-                    let proposed = if round % 2 == 0 { two() } else { three() };
+                let mut published = 0usize;
+                loop {
+                    let round = (published % 256) as u8;
+                    let proposed = if round.is_multiple_of(2) {
+                        two()
+                    } else {
+                        three()
+                    };
                     let baseline = store.read().baseline().unwrap();
                     let outcome = store.publish(baseline, &proposed, &mut io::repeat(round));
                     assert_eq!(outcome, Outcome::Committed);
+                    published += 1;
+                    // An even count ends on `three`.
+                    if published >= 200
+                        && published.is_multiple_of(2)
+                        && wholes.load(Ordering::Relaxed) > 0
+                    {
+                        return published;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the writer did not finish"
+                    );
                 }
-                200
             });
             let mut seen = [0usize; 3];
             // A writer that panics has finished too; its panic surfaces at join.
@@ -1476,13 +1504,14 @@ mod tests {
                     Err(_) => seen[2] += 1,
                     Ok(result) => panic!("torn or damaged inspection {result:02x?}"),
                 }
+                wholes.store(seen[0] + seen[1], Ordering::Relaxed);
             }
             let published = writer
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             (published, seen)
         });
-        assert_eq!(published, 200);
+        assert!(published >= 200, "{published}");
         // Whole records were read, not only refusals.
         assert!(seen[0] + seen[1] > 0, "{seen:?}");
         assert_eq!(fixture.inspect().unwrap(), whole(&three()));

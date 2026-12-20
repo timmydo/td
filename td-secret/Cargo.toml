@@ -7,6 +7,9 @@ description = "td's local credential store and console writer"
 
 [package.metadata.td-gate]
 clippy-all-targets = true
+# Synced fixture state under a private /dev/shm (TESTING.md, "Synced
+# fixture state on a loaded host").
+trusted-test-root = true
 
 [workspace]
 
