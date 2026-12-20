@@ -5659,17 +5659,19 @@ fn a_call_started_and_not_finished_is_answered_as_interrupted_after_a_restart() 
 /// A conversation sends another a message through the window, the human
 /// allowing it on a card, and the window queues it, starts the receiver's
 /// process, and hands it on: the receiver's turn answers it.
+///
+/// Its state is under `/dev/shm` (TESTING.md, "Synced fixture state on a
+/// loaded host"): the outbox, both logs and their metas each sync, one
+/// after another, within the one `TIMEOUT` the whole exchange has, and on
+/// a disk a loaded host's writeback can hold a single sync for most of it.
 #[test]
 fn a_message_between_two_conversations_wakes_the_receiver() {
     use td_agent::post::{Entry, Outbox, Post};
     use td_agent::supervisor::{Opened, Supervisor, Update};
 
-    let root = std::env::temp_dir().join(format!(
-        "td-agent-model-post-{}-{}",
-        std::process::id(),
-        td_agent::store::random_hex(4).unwrap()
-    ));
-    std::fs::create_dir(&root).unwrap();
+    let owned =
+        td_fs::TempDir::new_in(std::path::Path::new("/dev/shm"), "td-agent-model-post").unwrap();
+    let root = owned.path();
     let state = StateDir::at(root.join("state"));
     state.ensure().unwrap();
     let runtime = root.join("run");
@@ -5805,7 +5807,6 @@ fn a_message_between_two_conversations_wakes_the_receiver() {
     assert_eq!(results.len(), 1);
     assert!(!results[0].2, "{}", results[0].1);
     assert!(results[0].1.starts_with("queued for conversation"));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A pause the human sent while a turn ran is taken before a message that

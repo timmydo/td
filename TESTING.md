@@ -473,14 +473,16 @@ tests exercise these stages without filling a host filesystem.
 # Synced fixture state on a loaded host
 
 A fixture whose server must answer within a production deadline after
-syncing its state keeps that state in a `td_fs::TempDir` under
-`/dev/shm`, a memory filesystem in the test root: on a disk filesystem a
-loaded host's writeback can hold one sync for many seconds. td-forge's
-client tests keep each database store there, whose commits must meet a
-transaction's five-second deadline, and the review handler's passkey
-store, whose replacement an operator command waits five seconds for.
-The code under test is unchanged; only its syncs stop waiting on the
-host's disk.
+syncing its state, or whose own deadline spans a chain of syncs, keeps
+that state in a `td_fs::TempDir` under `/dev/shm`, a memory filesystem
+in the test root: on a disk filesystem a loaded host's writeback can
+hold one sync for many seconds. td-forge's client tests keep each
+database store there, whose commits must meet a transaction's
+five-second deadline, and the review handler's passkey store, whose
+replacement an operator command waits five seconds for; td-agent's
+two-conversation exchange keeps its store and outbox there, whose
+syncs one timeout spans. The code under test is unchanged; only its
+syncs stop waiting on the host's disk.
 
 This relies on the test root's private `/dev/shm`, the memory
 filesystem `run-capped`'s sandbox mounts for each run; a fixture run
