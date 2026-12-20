@@ -1,13 +1,14 @@
 //! A trusted operator owns this private registry. A named context is
 //! installed once. The current pointer is a convenience for local use.
 use crate::google::Browser;
-use crate::profile::{name, Profile, Provider, Result};
+use crate::profile::{name, Profile, Provider, Result, RETIRED_PUBLIC};
+use core::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use td_alloc::format_into;
-use td_json::arena::Token;
+use td_json::arena::{Token, Value};
 use td_primitives::sha::{Digest, Sha256};
 
 const BAD: &str = "invalid context name";
@@ -111,7 +112,18 @@ pub(crate) fn load<'a>(
     Ok((Profile::parse(crate::parse(bytes, tokens)?)?, digest))
 }
 
-fn each(root: &str, mut visit: impl FnMut(&str, &Profile<'_>) -> Result<()>) -> Result<()> {
+fn each(root: &str, visit: impl FnMut(&str, &Profile<'_>) -> Result<()>) -> Result<()> {
+    each_profile(root, false, visit)
+}
+
+/// Visit every registered profile. With `retired_as_set`, visit one that
+/// still names the retired public origin as `set-review` would leave it,
+/// so a name it publishes still conflicts.
+fn each_profile(
+    root: &str,
+    retired_as_set: bool,
+    mut visit: impl FnMut(&str, &Profile<'_>) -> Result<()>,
+) -> Result<()> {
     for entry in fs::read_dir(root).map_err(|_| IO)? {
         let leaf = entry.map_err(|_| IO)?.file_name();
         let id = leaf.to_str().ok_or(BAD)?;
@@ -122,7 +134,17 @@ fn each(root: &str, mut visit: impl FnMut(&str, &Profile<'_>) -> Result<()>) -> 
         let dir = path(root, check_name(id)?, &mut tmp)?;
         let mut bytes = [0; MAX];
         let mut tokens = [Token::EMPTY; 64];
-        visit(id, &load(dir, &mut bytes, &mut tokens)?.0)?;
+        match load(dir, &mut bytes, &mut tokens) {
+            Ok((profile, _)) => visit(id, &profile)?,
+            Err(RETIRED_PUBLIC) if retired_as_set => {
+                let mut next = [0; MAX];
+                let (text, _) = rewritten(dir, None, &mut next)?;
+                let mut check = [0; MAX];
+                let mut checked = [Token::EMPTY; 64];
+                visit(id, &inspect(text.as_bytes(), &mut check, &mut checked)?)?;
+            }
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }
@@ -203,6 +225,102 @@ fn attach_dns(root: &str, id: &str, zone: &str, out: &mut impl Write) -> Result<
     describe(out, id, &profile)
 }
 
+/// The registered profile with `review` set to a new host and any retired
+/// `public` member dropped. Members keep their values and come out in the
+/// parser's key order.
+struct Rewrite<'a> {
+    root: Value<'a>,
+    host: &'a str,
+}
+
+impl fmt::Display for Rewrite<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_char('{')?;
+        for (index, (key, value)) in self.root.as_object().ok_or(fmt::Error)?.enumerate() {
+            if index != 0 {
+                f.write_char(',')?;
+            }
+            td_json::write_escaped(key, f)?;
+            f.write_char(':')?;
+            if key != "forge" {
+                value.write_json(f)?;
+                continue;
+            }
+            f.write_char('{')?;
+            let mut first = true;
+            for (name, field) in value.as_object().ok_or(fmt::Error)? {
+                if name == "public" {
+                    continue;
+                }
+                if !first {
+                    f.write_char(',')?;
+                }
+                first = false;
+                td_json::write_escaped(name, f)?;
+                f.write_char(':')?;
+                if name == "review" {
+                    td_json::write_escaped(self.host, f)?;
+                } else {
+                    field.write_json(f)?;
+                }
+            }
+            f.write_char('}')?;
+        }
+        f.write_char('}')
+    }
+}
+
+/// The stored profile with `review` set to `host`, or kept without one,
+/// and any retired `public` dropped, and whether that changes nothing.
+fn rewritten<'a>(
+    dir: &str,
+    host: Option<&str>,
+    next: &'a mut [u8; MAX],
+) -> Result<(&'a str, bool)> {
+    let mut file = [0; MAX];
+    let dest = path(dir, "context.json", &mut file)?;
+    let mut raw = [0; MAX];
+    let data = read(dest, &mut raw, true)?;
+    let mut copy = [0; MAX];
+    let bytes = copy.get_mut(..data.len()).ok_or(IO)?;
+    bytes.copy_from_slice(data);
+    let mut tokens = [Token::EMPTY; 64];
+    let value = crate::parse(bytes, &mut tokens)?;
+    let forge = value.get("forge").ok_or("missing deployment")?;
+    let review = forge
+        .get("review")
+        .and_then(|v| v.as_str())
+        .ok_or("missing review")?;
+    let host = host.unwrap_or(review);
+    let unchanged = forge.get("public").is_none() && review == host;
+    let text = format_into(next, format_args!("{}\n", Rewrite { root: value, host }))
+        .map_err(|_| "profile too long to change the review host")?;
+    Ok((text, unchanged))
+}
+
+fn set_review(root: &str, id: &str, host: &str, out: &mut impl Write) -> Result<()> {
+    let mut tmp = [0; MAX];
+    let dir = path(root, check_name(id)?, &mut tmp)?;
+    let _lock = directory(dir, true)?;
+    let mut next = [0; MAX];
+    let (text, unchanged) = rewritten(dir, Some(host), &mut next)?;
+    let mut check = [0; MAX];
+    let mut checked = [Token::EMPTY; 64];
+    let profile = inspect(text.as_bytes(), &mut check, &mut checked)?;
+    each_profile(root, true, |other, registered| {
+        if id != other && crate::providers::conflict(&profile, registered) {
+            return Err("context or deployment already registered");
+        }
+        Ok(())
+    })?;
+    if !unchanged {
+        let mut file = [0; MAX];
+        let dest = path(dir, "context.json", &mut file)?;
+        td_fs::replace(Path::new(dest), text.as_bytes(), 0o600).map_err(|_| IO)?;
+    }
+    describe(out, id, &profile)
+}
+
 fn manage(root: &str, args: &[&str], out: &mut impl Write) -> Result<()> {
     let create_new = matches!(args, ["create", _, _]);
     if create_new {
@@ -210,12 +328,13 @@ fn manage(root: &str, args: &[&str], out: &mut impl Write) -> Result<()> {
     }
     let _lock = directory(
         root,
-        create_new || matches!(args, ["use", _] | ["attach-dns", ..]),
+        create_new || matches!(args, ["use", _] | ["attach-dns", ..] | ["set-review", ..]),
     )?;
     let mut buf = [0; 48];
     let id = match args {
         ["create", id, file] => return create(root, id, file, out),
         ["attach-dns", id, "cloudflare", zone] => return attach_dns(root, id, zone, out),
+        ["set-review", id, host] => return set_review(root, id, host, out),
         ["list"] => return each(root, |id, p| describe(out, id, p)),
         ["use" | "show", id] => check_name(id)?,
         ["show"] => current(root, &mut buf)?,

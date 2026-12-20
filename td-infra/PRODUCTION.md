@@ -184,13 +184,24 @@ division of work.
 
    Within five seconds both review services restart for the new name;
    a reboot also works. Keep the printed digest.
-4. The registered context still names the old host, so td-infra's DNS
-   plan, certificate probe and preflight follow the old name until it
-   is updated.
+4. End any operator session, then update the registered context. This
+   also drops a retired `public` field. Inspect the plan offline: only
+   the review name changes.
+
+   ```sh
+   td-infra --context prod operator-logout
+   td-infra context set-review prod code.tdlinux.org
+   td-infra --context prod plan forge
+   ```
+
+   Save the [updated profile](DESIGN.md#named-contexts) privately.
 5. Check DNS for the new name. If it already resolves to the forge's
-   static address through a DNS-only (unproxied) record, continue.
-   Otherwise the human creates that record at the DNS provider.
-   Removing the old name's record is optional.
+   static address through a DNS-only (unproxied) record, skip
+   publication. Otherwise the human authorizes the
+   [publication](DESIGN.md#cloud-driver), which creates the record and
+   refuses one that differs in address, TTL, proxying or td-infra's
+   comment. Removing the old name's record is optional; publication
+   never deletes one.
 6. Verify that the new name resolves, unproxied, to the forge's static
    address and that TCP 80 and 443 reach it. Check
    `ssh operator https-status` again for the name, contact and issuer
@@ -201,6 +212,7 @@ division of work.
    ssh operator enable-https "$digest" --accept-terms
    ```
 
+   Verify the certificate with [`td-infra certificates`](MONITOR.md).
 7. The human registers each trusted passkey again at
    `https://code.tdlinux.org/` and pairs each browser over SSH.
 

@@ -118,8 +118,15 @@ impl<'a> Profile<'a> {
     }
 }
 
+/// A profile registered while the forge served a public origin.
+pub const RETIRED_PUBLIC: &str =
+    "the forge has no public origin: remove the field, for a registered context with td-infra context set-review NAME HOST";
+
 impl<'a> Forge<'a> {
     fn parse(value: Value<'a>, namespace: &str) -> Result<Self> {
+        if value.get("public").is_some() {
+            return Err(RETIRED_PUBLIC);
+        }
         exact(value, 6)?;
         let machine = field(value, "machine")?;
         let image = field(value, "image")?;

@@ -469,3 +469,155 @@ fn dns_attachment_refuses_overlapping_review_names() {
         fs::read(profile).unwrap()
     );
 }
+
+/// Rewrites a registered context as a profile from before the forge's
+/// public origin was removed.
+fn retire(r: &Registry, name: &str, public: &str) -> std::path::PathBuf {
+    let stored = r.0.join(format!("state/{name}/context.json"));
+    let text = fs::read_to_string(&stored).unwrap().replace(
+        "\"review\":",
+        &format!("\"public\": \"{public}\",\n    \"review\":"),
+    );
+    fs::write(&stored, text).unwrap();
+    stored
+}
+
+fn review_at(r: &Registry, host: &str) -> std::path::PathBuf {
+    let base = r.0.join("base.json");
+    fs::write(
+        &base,
+        fs::read_to_string(PROD)
+            .unwrap()
+            .replace("code.tdlinux.org", host),
+    )
+    .unwrap();
+    base
+}
+
+#[test]
+fn set_review_drops_the_public_origin_without_new_resources() {
+    let r = Registry::new();
+    let base = review_at(&r, "review.tdlinux.org");
+    r.call(&["context", "create", "prod", base.to_str().unwrap()], true);
+    r.call(&["context", "create", "test", TEST], true);
+    let stored = retire(&r, "prod", "code.tdlinux.org");
+    retire(&r, "test", "public.example.invalid");
+    let plan = ["--context", "prod", "plan", "forge"];
+    assert!(r
+        .call(&plan, false)
+        .contains("context set-review NAME HOST"));
+    assert!(r.call(&["context", "list"], false).contains("set-review"));
+    let legacy = fs::read(&stored).unwrap();
+    for bad in [
+        "Code.tdlinux.org",
+        "code.example.org",
+        "tdlinux.org",
+        "code..tdlinux.org",
+        "code.tdlinux.org\"",
+    ] {
+        r.call(&["context", "set-review", "prod", bad], false);
+        assert_eq!(fs::read(&stored).unwrap(), legacy);
+    }
+    r.call(&["context", "set-review", "prod"], false);
+    r.call(
+        &["context", "set-review", "missing", "code.tdlinux.org"],
+        false,
+    );
+    let set = ["context", "set-review", "prod", "code.tdlinux.org"];
+    for path in ["state/prod", "state"] {
+        let lock = fs::File::open(r.0.join(path)).unwrap();
+        lock.try_lock_shared().unwrap();
+        assert!(r.call(&set, false).contains("busy"));
+        // Unlock rather than drop: see attach_dns above.
+        lock.unlock().unwrap();
+    }
+    assert_eq!(fs::read(&stored).unwrap(), legacy);
+    // The other retired context does not block this one.
+    assert!(r.call(&set, true).contains("\"context\":\"prod\""));
+    let text = fs::read_to_string(&stored).unwrap();
+    assert!(!text.contains("public") && text.contains("\"review\":\"code.tdlinux.org\""));
+    assert_eq!(
+        fs::metadata(&stored).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let before = r.call(&["plan", base.to_str().unwrap()], true);
+    let after = r.call(&plan, true);
+    assert_eq!(before.lines().count(), after.lines().count());
+    for line in before.lines() {
+        let renamed = line.replace("review.tdlinux.org", "code.tdlinux.org");
+        assert!(after.lines().any(|l| l == renamed), "{line}");
+    }
+    // Repeating it leaves the registration untouched.
+    r.call(&set, true);
+    assert_eq!(fs::read_to_string(&stored).unwrap(), text);
+    r.call(
+        &["context", "set-review", "test", "review.example.invalid"],
+        true,
+    );
+    assert_eq!(r.call(&["context", "list"], true).lines().count(), 2);
+    // A later rename goes through the same command.
+    r.call(
+        &["context", "set-review", "prod", "forge.tdlinux.org"],
+        true,
+    );
+    assert!(r.call(&plan, true).contains("forge.tdlinux.org"));
+}
+
+#[test]
+fn set_review_refuses_a_name_another_context_publishes() {
+    let r = Registry::new();
+    let base = review_at(&r, "review.tdlinux.org");
+    r.call(&["context", "create", "prod", base.to_str().unwrap()], true);
+    let other = r.0.join("other.json");
+    fs::write(
+        &other,
+        fs::read_to_string(PROD)
+            .unwrap()
+            .replace("td-example", "another-project"),
+    )
+    .unwrap();
+    r.call(
+        &["context", "create", "other", other.to_str().unwrap()],
+        true,
+    );
+    let stored = retire(&r, "prod", "code.tdlinux.org");
+    let legacy = fs::read(&stored).unwrap();
+    let err = r.call(
+        &["context", "set-review", "prod", "code.tdlinux.org"],
+        false,
+    );
+    assert!(err.contains("already registered"));
+    assert_eq!(fs::read(&stored).unwrap(), legacy);
+}
+
+#[test]
+fn a_retired_context_still_holds_its_review_name() {
+    let r = Registry::new();
+    let base = review_at(&r, "review.tdlinux.org");
+    r.call(&["context", "create", "prod", base.to_str().unwrap()], true);
+    let other = r.0.join("other.json");
+    fs::write(
+        &other,
+        fs::read_to_string(PROD)
+            .unwrap()
+            .replace("td-example", "another-project")
+            .replace("code.tdlinux.org", "forge.tdlinux.org"),
+    )
+    .unwrap();
+    r.call(
+        &["context", "create", "other", other.to_str().unwrap()],
+        true,
+    );
+    retire(&r, "prod", "code.tdlinux.org");
+    let held = retire(&r, "other", "code.tdlinux.org");
+    // Creation waits for both to be set.
+    let err = r.call(&["context", "create", "test", TEST], false);
+    assert!(err.contains("context set-review NAME HOST"), "{err}");
+    // The unset context's name still conflicts.
+    let take = ["context", "set-review", "prod", "forge.tdlinux.org"];
+    assert!(r.call(&take, false).contains("already registered"));
+    assert!(fs::read_to_string(&held).unwrap().contains("public"));
+    r.call(&["context", "set-review", "other", "git.tdlinux.org"], true);
+    r.call(&take, true);
+    r.call(&["context", "create", "test", TEST], true);
+}

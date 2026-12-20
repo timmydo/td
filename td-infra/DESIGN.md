@@ -69,6 +69,29 @@ attachment and start a new one if needed. No credential or current
 selection changes. No provider request, firewall change, DNS write or
 certificate order occurs. Verify the zone independently before use.
 
+To follow a forge whose operator renamed its review origin, set the
+registered review hostname.
+
+```sh
+td-infra context set-review prod code.tdlinux.org
+td-infra --context prod plan forge
+```
+
+It takes the same locks, replaces only `forge.review`, drops a
+`public` field left from the retired public origin, then revalidates
+and checks conflicts before atomic replacement. The host must lie
+under the profile's domain. Repeating it changes nothing. A context
+that still names `public` refuses every other use and names this
+command. The conflict check reads other such contexts as this command
+would set them, so their review names still conflict. The review
+name drives the published A record, the certificate probe and
+preflight's comparison with an enrollment. Instance, disk, address,
+firewall and bucket names do not depend on it, so the plan differs
+only in that name. Publication creates the new record; an existing
+record for the name must already match it. The old record stays. The
+profile digest changes as with attachment: end any operator session
+first. No provider request occurs.
+
 The registry lock protects installation, DNS attachment and selection. Independent
 contexts can run concurrently. Cloud writes take an exclusive lock on
 the selected context. A conflict fails without waiting. These locks
