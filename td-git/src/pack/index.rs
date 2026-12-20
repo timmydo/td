@@ -5,9 +5,11 @@ mod bundle;
 mod diff;
 mod replay;
 mod series;
-pub use bundle::candidate_header;
+mod thin;
+pub use bundle::{candidate_header, Writer};
 pub use replay::ReplayError;
 pub use series::Revision;
+pub use thin::{IdSet, Thin};
 
 const MAX_PATH: usize = 4096;
 const MAX_COMPONENTS: usize = 64;
@@ -166,7 +168,16 @@ impl Tip<'_> {
 
 impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
     fn lookup(&mut self, id: Id, expected: Kind) -> Result<Vec<u8>, Error> {
-        let (kind, body) = match &self.source {
+        let (kind, body) = self.object(id)?;
+        if kind != expected {
+            return Err(Error::WrongKind);
+        }
+        Ok(body)
+    }
+
+    /// Read and verify any object in this tip's closure.
+    pub fn object(&mut self, id: Id) -> Result<(Kind, Vec<u8>), Error> {
+        Ok(match &self.source {
             Source::Memory(pack, index) => index.lookup_in(
                 self.admission,
                 id,
@@ -187,11 +198,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
             Source::Pinned(read, view) => {
                 view.lookup_in(self.admission, id, *read, &self.hash, &mut self.work)?
             }
-        };
-        if kind != expected {
-            return Err(Error::WrongKind);
-        }
-        Ok(body)
+        })
     }
 
     fn commit_tree(&mut self, id: Id) -> Result<Id, Error> {

@@ -135,6 +135,75 @@ impl<'a> Tip<'a> {
     }
 }
 
+/// One receive-pack command among several: a creation (no old ID), an
+/// update or a deletion (no new ID), each against its advertised tip.
+/// The reference is any well-formed name under refs/, so the receiver
+/// can refuse one it does not serve, such as a tag, by name; check
+/// `refs::valid_branch` before treating it as a branch.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct Command<'a> {
+    pub old: Option<pack::Id>,
+    pub new: Option<pack::Id>,
+    pub reference: &'a str,
+}
+
+impl<'a> Command<'a> {
+    /// Parse one command packet. Only the first carries capabilities,
+    /// which must request report-status and name any object format.
+    pub fn parse(format: Format, packet: &'a [u8], first: bool) -> Option<Self> {
+        if packet.len() > MAX_PAYLOAD {
+            return None;
+        }
+        let line = str::from_utf8(packet.strip_suffix(b"\n").unwrap_or(packet)).ok()?;
+        let (command, caps) = match line.split_once('\0') {
+            Some((command, caps)) if first => (command, Some(caps)),
+            None if !first => (line, None),
+            _ => return None,
+        };
+        let (old, rest) = command.split_once(' ')?;
+        let (new, reference) = rest.split_once(' ')?;
+        let id = |text: &'a str| {
+            if text.len() == format.width() * 2 && text.bytes().all(|b| b == b'0') {
+                Some(None)
+            } else {
+                format.valid_id(text).then_some(Some(text))
+            }
+        };
+        let (old, new) = (id(old)?, id(new)?);
+        let named = reference.len() <= 255
+            && reference.starts_with("refs/")
+            && reference.bytes().all(|b| b.is_ascii_graphic());
+        if old.is_none() && new.is_none() || old == new || !named {
+            return None;
+        }
+        if let Some(caps) = caps {
+            let mut status = false;
+            let mut algorithm = false;
+            for cap in caps.strip_prefix(' ').unwrap_or(caps).split(' ') {
+                if cap == "report-status" && !status {
+                    status = true;
+                } else if cap.strip_prefix("object-format=") == Some(format.name()) && !algorithm {
+                    algorithm = true;
+                } else {
+                    return None;
+                }
+            }
+            if !status || !(algorithm || format == Format::Sha1) {
+                return None;
+            }
+        }
+        let parsed = |text: Option<&str>| match text {
+            Some(text) => pack::Id::from_hex(format, text).map(Some),
+            None => Some(None),
+        };
+        Some(Self {
+            old: parsed(old)?,
+            new: parsed(new)?,
+            reference,
+        })
+    }
+}
+
 /// Both protocols use small client control packets. Packs travel unframed.
 pub const MAX_PAYLOAD: usize = 1024;
 
@@ -170,10 +239,22 @@ enum Phase {
     Closed,
 }
 
+/// The tips one advertisement offers: a single branch, or several.
+#[derive(Clone, Copy)]
+enum Tips<'a> {
+    One(&'a str),
+    Many(&'a [pack::Id]),
+}
+
+/// The most tips one negotiation records wants for.
+pub const MAX_TIPS: usize = 1088;
+
 /// Single-ACK negotiation over a bounded list of verified pack boundaries.
 /// Even a long history of haves costs constant space.
 pub struct Fetch<'a> {
-    tip: Tip<'a>,
+    format: Format,
+    tips: Tips<'a>,
+    wanted: [u64; MAX_TIPS / 64],
     bases: &'a [pack::Id],
     thin: bool,
     common: Option<usize>,
@@ -189,14 +270,54 @@ impl<'a> Fetch<'a> {
     /// Each base must cover all objects omitted by sending the suffix
     /// at that position. Only advertise thin-pack with nonempty bases.
     pub fn with_bases(tip: Tip<'a>, bases: &'a [pack::Id]) -> Self {
+        Self::start(tip.format, Tips::One(tip.id), bases)
+    }
+
+    /// Offer several tips. A want must name one of them; `wanted`
+    /// reports the first position holding each wanted ID. Bases follow
+    /// the rule of `with_bases`.
+    pub fn with_tips(format: Format, tips: &'a [pack::Id], bases: &'a [pack::Id]) -> Option<Self> {
+        (tips.len() <= MAX_TIPS).then(|| Self::start(format, Tips::Many(tips), bases))
+    }
+
+    fn start(format: Format, tips: Tips<'a>, bases: &'a [pack::Id]) -> Self {
         Self {
-            tip,
+            format,
+            tips,
+            wanted: [0; MAX_TIPS / 64],
             bases,
             thin: false,
             common: None,
             phase: Phase::First,
             // Without a common base Git can send its entire local history.
             remaining: 1 << 20,
+        }
+    }
+
+    /// Whether the client asked for the tip at this position.
+    pub fn wanted(&self, i: usize) -> bool {
+        self.wanted
+            .get(i / 64)
+            .is_some_and(|word| word & (1 << (i % 64)) != 0)
+    }
+
+    fn want(&mut self, id: &str) -> bool {
+        match self.tips {
+            Tips::One(tip) => id == tip,
+            Tips::Many(tips) => {
+                let Some(i) = pack::Id::from_hex(self.format, id)
+                    .and_then(|id| tips.iter().position(|&tip| tip == id))
+                else {
+                    return false;
+                };
+                match self.wanted.get_mut(i / 64) {
+                    Some(word) => {
+                        *word |= 1 << (i % 64);
+                        true
+                    }
+                    None => false,
+                }
+            }
         }
     }
 
@@ -220,12 +341,15 @@ impl<'a> Fetch<'a> {
             match phase {
                 Phase::First => {
                     let (id, caps) = line.strip_prefix("want ")?.split_once(' ')?;
-                    if id != self.tip.id || !self.accepts(caps) {
+                    if !self.accepts(caps) || !self.want(id) {
                         return None;
                     }
                     (Phase::Wants, Reply::ReadMore)
                 }
-                Phase::Wants if line.strip_prefix("want ") == Some(self.tip.id) => {
+                Phase::Wants if line.starts_with("want ") => {
+                    if !self.want(line.strip_prefix("want ")?) {
+                        return None;
+                    }
                     (Phase::Wants, Reply::ReadMore)
                 }
                 Phase::Haves if line == "done" => (
@@ -233,7 +357,7 @@ impl<'a> Fetch<'a> {
                     self.common.map_or(Reply::SendPack, Reply::SendSince),
                 ),
                 Phase::Haves => {
-                    let id = pack::Id::from_hex(self.tip.format, line.strip_prefix("have ")?)?;
+                    let id = pack::Id::from_hex(self.format, line.strip_prefix("have ")?)?;
                     let mut reply = Reply::ReadMore;
                     if self.thin && self.common.is_none() {
                         self.common = self.bases.iter().position(|&base| base == id);
@@ -258,8 +382,7 @@ impl<'a> Fetch<'a> {
                 offset = true;
             } else if cap == "thin-pack" && !self.bases.is_empty() && !self.thin {
                 self.thin = true;
-            } else if cap.strip_prefix("object-format=") == Some(self.tip.format.name())
-                && !saw_format
+            } else if cap.strip_prefix("object-format=") == Some(self.format.name()) && !saw_format
             {
                 saw_format = true;
             } else {
@@ -317,6 +440,95 @@ mod tests {
             Fetch::with_bases(tip, &bases).receive(format!("{thin} thin-pack").as_bytes()),
             None
         );
+    }
+
+    #[test]
+    fn several_tips_record_each_want_and_refuse_others() {
+        let [a, b, c, base] = [1, 2, 3, 4].map(|n| pack::Id::Sha1([n; 20]));
+        let tips = [a, b, c];
+        let bases = [base];
+        let mut fetch = Fetch::with_tips(Format::Sha1, &tips, &bases).unwrap();
+        let first = format!("want {a} ofs-delta thin-pack");
+        assert_eq!(fetch.receive(first.as_bytes()), Some(Reply::ReadMore));
+        assert_eq!(
+            fetch.receive(format!("want {c}\n").as_bytes()),
+            Some(Reply::ReadMore)
+        );
+        assert_eq!(fetch.receive(b""), Some(Reply::ReadMore));
+        assert_eq!(
+            fetch.receive(format!("have {base}").as_bytes()),
+            Some(Reply::Ack(base))
+        );
+        assert_eq!(fetch.receive(b"done"), Some(Reply::SendSince(0)));
+        assert!(fetch.wanted(0) && !fetch.wanted(1) && fetch.wanted(2));
+        assert!(!fetch.wanted(MAX_TIPS));
+        for unknown in [
+            format!("want {base} ofs-delta"),
+            format!("want {} ofs-delta", "A".repeat(40)),
+        ] {
+            let mut fetch = Fetch::with_tips(Format::Sha1, &tips, &bases).unwrap();
+            assert_eq!(fetch.receive(unknown.as_bytes()), None);
+        }
+        let mut fetch = Fetch::with_tips(Format::Sha1, &tips, &bases).unwrap();
+        assert_eq!(fetch.receive(first.as_bytes()), Some(Reply::ReadMore));
+        assert_eq!(fetch.receive(format!("want {base}").as_bytes()), None);
+        let many = [a; MAX_TIPS + 1];
+        assert!(Fetch::with_tips(Format::Sha1, &many, &bases).is_none());
+        assert!(Fetch::with_tips(Format::Sha1, many.get(..MAX_TIPS).unwrap(), &bases).is_some());
+    }
+
+    #[test]
+    fn several_commands_create_update_or_delete_one_branch_each() {
+        for format in [Format::Sha1, Format::Sha256] {
+            let zero = "0".repeat(format.width() * 2);
+            let (a, b) = ("a".repeat(zero.len()), "b".repeat(zero.len()));
+            let caps = format!("\0report-status object-format={}", format.name());
+            let old = pack::Id::from_hex(format, &a);
+            fn parse(format: Format, line: &str, first: bool) -> Option<Command<'_>> {
+                Command::parse(format, line.as_bytes(), first)
+            }
+            let [first, second, third] = [
+                format!("{a} {b} refs/heads/x{caps}\n"),
+                format!("{zero} {b} refs/heads/x"),
+                format!("{a} {zero} refs/heads/x"),
+            ];
+            let update = parse(format, &first, true).unwrap();
+            assert_eq!(update.old, old);
+            assert_eq!(update.new, pack::Id::from_hex(format, &b));
+            assert_eq!(update.reference, "refs/heads/x");
+            let create = parse(format, &second, false).unwrap();
+            assert_eq!((create.old, create.reference), (None, "refs/heads/x"));
+            let delete = parse(format, &third, false).unwrap();
+            assert_eq!((delete.old, delete.new), (old, None));
+            // The receiver refuses a tag by name rather than hanging up.
+            let line = format!("{zero} {b} refs/tags/x");
+            let tag = parse(format, &line, false).unwrap();
+            assert_eq!(tag.reference, "refs/tags/x");
+            for bad in [
+                (format!("{a} {b} refs/heads/x"), true),
+                (format!("{a} {b} refs/heads/x{caps}"), false),
+                (format!("{zero} {zero} refs/heads/x"), false),
+                (format!("{a} {a} refs/heads/x"), false),
+                (format!("{a} {b} HEAD"), false),
+                (format!("{a} {b} refs/heads/a\tb"), false),
+                (
+                    format!("{a} {b} refs/heads/x\0report-status side-band-64k"),
+                    true,
+                ),
+                (format!("{a} {} refs/heads/x", b.to_uppercase()), false),
+            ] {
+                assert!(parse(format, &bad.0, bad.1).is_none(), "{bad:?}");
+            }
+            assert_eq!(
+                parse(
+                    format,
+                    &format!("{a} {b} refs/heads/x\0report-status"),
+                    true
+                )
+                .is_some(),
+                format == Format::Sha1
+            );
+        }
     }
 
     #[test]

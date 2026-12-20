@@ -9,7 +9,9 @@ mod parallel;
 pub use parallel::{Verified, Workers, MAX_WORKERS};
 mod index;
 mod snapshot;
-pub use index::{candidate_header, Index, Reader, ReplayError, RepoPath, Revision};
+pub use index::{
+    candidate_header, IdSet, Index, Reader, ReplayError, RepoPath, Revision, Thin, Writer,
+};
 use snapshot::Limits;
 pub use snapshot::{CachedIndex, SnapshotIndex};
 

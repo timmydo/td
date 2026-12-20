@@ -62,7 +62,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
         if commits.last().map(|v| v.id) != Some(expected) {
             return Err(ReplayError::CandidateMismatch);
         }
-        let mut bundle = Bundle::new(self.admission, self.format, target.tip, expected, output)?;
+        let mut bundle = Writer::bundle(self.admission, self.format, target.tip, expected, output)?;
         for revision in commits {
             bundle.object(Kind::Commit, &revision.body)?;
         }
@@ -127,7 +127,8 @@ fn children(
     Ok(())
 }
 
-struct Bundle<'a, A> {
+/// A pack of whole objects in stored DEFLATE, written into caller storage.
+pub struct Writer<'a, A> {
     admission: &'a A,
     bytes: &'a mut Vec<u8>,
     start: usize,
@@ -135,8 +136,8 @@ struct Bundle<'a, A> {
     count: u32,
 }
 
-impl<'a, A: Reservations> Bundle<'a, A> {
-    fn new(
+impl<'a, A: Reservations> Writer<'a, A> {
+    fn bundle(
         admission: &'a A,
         format: Format,
         target: Id,
@@ -146,15 +147,55 @@ impl<'a, A: Reservations> Bundle<'a, A> {
         let mut buf = [0; 256];
         let header = candidate_header(&mut buf, format, target, tip)?;
         extend_from_slice_in(admission, bytes, header.as_bytes())?;
+        Self::new(admission, bytes, MAX_PACK)
+    }
+
+    /// Start a pack of at most `limit` bytes after the end of `bytes`.
+    pub fn new(admission: &'a A, bytes: &'a mut Vec<u8>, limit: usize) -> Result<Self, Error> {
         let start = bytes.len();
         extend_from_slice_in(admission, bytes, b"PACK\0\0\0\x02\0\0\0\0")?;
         Ok(Self {
             admission,
             bytes,
             start,
-            limit: start.checked_add(MAX_PACK).ok_or(Error::Limit)?,
+            limit: start.checked_add(limit).ok_or(Error::Limit)?,
             count: 0,
         })
+    }
+
+    /// Continue the trailerless pack at `start` in `bytes`. The caller
+    /// vouches for its entries: offsets stay local and REF bases are
+    /// present in the pack or with its reader.
+    pub fn resume(
+        admission: &'a A,
+        bytes: &'a mut Vec<u8>,
+        start: usize,
+        limit: usize,
+    ) -> Result<Self, Error> {
+        let header = bytes
+            .get(start..)
+            .and_then(|b| b.first_chunk::<12>())
+            .ok_or(Error::Framing)?;
+        let (magic, count) = header.split_at(8);
+        let count = u32::from_be_bytes(count.try_into().map_err(|_| Error::Framing)?);
+        if magic != b"PACK\0\0\0\x02" {
+            return Err(Error::Framing);
+        }
+        let limit = start.checked_add(limit).ok_or(Error::Limit)?;
+        if count as usize > MAX_ENTRIES || bytes.len() > limit {
+            return Err(Error::Limit);
+        }
+        Ok(Self {
+            admission,
+            bytes,
+            start,
+            limit,
+            count,
+        })
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
     }
 
     fn emit(&mut self, part: &[u8]) -> Result<(), Error> {
@@ -195,7 +236,7 @@ impl<'a, A: Reservations> Bundle<'a, A> {
         self.emit(&[value, 0x78, 0x01])
     }
 
-    fn object(&mut self, kind: Kind, body: &[u8]) -> Result<(), Error> {
+    pub fn object(&mut self, kind: Kind, body: &[u8]) -> Result<(), Error> {
         self.header(kind, body.len())?;
         // Stored DEFLATE blocks, including a final block for empty blobs.
         let mut input = body;
@@ -216,7 +257,11 @@ impl<'a, A: Reservations> Bundle<'a, A> {
         Ok(())
     }
 
-    fn finish(mut self, format: Format, hash: &impl Fn(Format, &[u8]) -> Id) -> Result<(), Error> {
+    pub fn finish(
+        mut self,
+        format: Format,
+        hash: &impl Fn(Format, &[u8]) -> Id,
+    ) -> Result<(), Error> {
         self.bytes
             .get_mut(self.start + 8..self.start + 12)
             .ok_or(Error::Index)?
@@ -363,7 +408,7 @@ mod tests {
         let tip = Id::Sha1([1; 20]);
         for n in [0, 1, 15, 16, 2047, 2048, 65534, 65535, 65536, 131070] {
             let mut bytes = Vec::new();
-            let mut b = Bundle::new(&a, Format::Sha1, tip, tip, &mut bytes).unwrap();
+            let mut b = Writer::bundle(&a, Format::Sha1, tip, tip, &mut bytes).unwrap();
             let body = vec![7; n];
             let offset = b.bytes.len();
             b.object(Kind::Blob, &body).unwrap();
@@ -397,7 +442,7 @@ mod tests {
         );
         for room in [19, 20] {
             let mut bytes = vec![42];
-            let mut b = Bundle::new(&a, Format::Sha1, id(2), id(1), &mut bytes).unwrap();
+            let mut b = Writer::bundle(&a, Format::Sha1, id(2), id(1), &mut bytes).unwrap();
             assert_eq!(b.limit, b.start + MAX_PACK);
             b.limit = b.bytes.len() + room;
             assert_eq!(
@@ -416,7 +461,7 @@ mod tests {
         let a = Alloc::UNLIMITED;
         let tip = Id::Sha1([1; 20]);
         let mut bytes = Vec::new();
-        let mut b = Bundle::new(&a, Format::Sha1, tip, tip, &mut bytes).unwrap();
+        let mut b = Writer::bundle(&a, Format::Sha1, tip, tip, &mut bytes).unwrap();
         assert_eq!(b.header(Kind::Blob, MAX_OBJECT + 1), Err(Error::Limit));
         b.header(Kind::Blob, MAX_OBJECT).unwrap();
         b.count = MAX_ENTRIES as u32;
@@ -424,7 +469,7 @@ mod tests {
         let none = Alloc::new(0);
         let mut empty = Vec::new();
         assert!(matches!(
-            Bundle::new(&none, Format::Sha1, tip, tip, &mut empty),
+            Writer::bundle(&none, Format::Sha1, tip, tip, &mut empty),
             Err(Error::Allocation)
         ));
     }
