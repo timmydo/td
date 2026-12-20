@@ -23,16 +23,19 @@ fn open(path: &Path, writable: bool) -> io::Result<File> {
 }
 
 /// Keep the stopped image exclusive through the caller's filesystem operation.
-pub fn lock_idle(path: &Path) -> io::Result<File> {
+/// The guard unlocks before the close: td-vm's reaper threads spawn while
+/// it is held, and td-vmm's open takes the image with one try.
+pub fn lock_idle(path: &Path) -> io::Result<td_fs::HeldLock> {
     let file = open(path, true)?;
     file.try_lock()?;
-    Ok(file)
+    Ok(td_fs::HeldLock::new(file))
 }
 
 /// Copy one sector-aligned raw fixture into an unpublished instance.
 pub fn copy_raw(source: &Path, dest: &Path) -> io::Result<()> {
     let file = open(source, false)?;
     file.try_lock_shared()?;
+    let file = td_fs::HeldLock::new(file);
     let size = file.metadata()?.len();
     if size == 0 || !size.is_multiple_of(512) {
         return Err(invalid("raw disk must contain whole sectors"));
@@ -93,6 +96,35 @@ mod tests {
         instance.read_exact_at(&mut bytes, 1 << 20)?;
         assert_eq!(&bytes, b"new");
         Ok(())
+    }
+
+    /// A child holding a copy of the idle lock's descriptor, as one a
+    /// reaper thread forks meanwhile does until it execs, leaves the disk
+    /// free for td-vmm's one try once the guard drops.
+    #[test]
+    fn a_dropped_idle_lock_is_free_while_a_child_shares_it() -> io::Result<()> {
+        use std::process::{Command, Stdio};
+        let dir = td_fs::TempDir::new("vm-idle-lock")?;
+        let disk = dir.join("disk.raw");
+        File::create_new(&disk)?.set_len(512)?;
+        let probe = File::open(&disk)?;
+        let held = lock_idle(&disk)?;
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(held.try_clone()?)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let busy = lock_idle(&disk).map(drop);
+        drop(held);
+        let again = probe.try_lock();
+        // The child still holds its copy: the disk was free all the same.
+        let alive = child.try_wait().map(|status| status.is_none());
+        let _ = child.kill();
+        child.wait()?;
+        assert_eq!(busy.map_err(|e| e.kind()), Err(io::ErrorKind::WouldBlock));
+        assert!(alive?);
+        again.map_err(io::Error::from)
     }
 
     #[test]

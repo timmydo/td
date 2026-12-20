@@ -53,6 +53,14 @@ Imports and creates prepare under individual staging leases outside the
 short catalog publication lock. Removing staging also removes its lease.
 Reusable instance and template lock inodes remain stable. Read-only CLI
 listing does not create manager state or take catalog locks.
+A lock the manager holds itself, and a lifetime lock a probe takes, is
+let go with td-fs's `HeldLock`, an unlock before the close: the
+manager's reaper threads spawn supervisors and viewers while locks are
+held and let go, and a child forked meanwhile shares a lock's open file
+description until it execs. The run lock and viewer lease, which a
+child keeps on purpose, are held the same way until the child holds
+its copy, then handed off without an unlock; a lease no child takes is
+unlocked.
 
 The stock desktop supports per-instance Git keys, enrollment and explicit
 clone provisioning and orderly poweroff through the guest helpers below.

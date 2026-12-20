@@ -434,11 +434,15 @@ fn private_log(path: &Path, append: bool) -> Result<File> {
     Ok(file)
 }
 
-fn lock_file(path: &Path, key: &str, retry: bool) -> Result<File> {
+/// A lock its holder lets go by an unlock, not by the close: td-vm's
+/// reaper threads spawn while locks are held and let go, and a child forked
+/// meanwhile shares the lock's open file description until it execs.
+fn held_lock(path: &Path, key: &str, retry: bool) -> Result<td_fs::HeldLock> {
     optional_lock(path, key, retry)?.ok_or_else(|| format!("another operation holds {key}"))
 }
 
-fn optional_lock(path: &Path, key: &str, retry: bool) -> Result<Option<File>> {
+/// `held_lock`, or None while another holder keeps the lock.
+fn optional_lock(path: &Path, key: &str, retry: bool) -> Result<Option<td_fs::HeldLock>> {
     if path.is_symlink() {
         return Err("lock path is a symlink".into());
     }
@@ -470,7 +474,7 @@ fn optional_lock(path: &Path, key: &str, retry: bool) -> Result<Option<File>> {
             Err(e) => return Err(format!("lock {key}: {e}")),
         }
     }
-    Ok(Some(file))
+    Ok(Some(td_fs::HeldLock::new(file)))
 }
 
 /// Assemble a manager path with one reservation, including nested lock names.
@@ -535,7 +539,7 @@ impl Manager {
         self.path(&self.root, &["locks", key])
     }
 
-    fn instance_lock(&self, value: &str) -> Result<File> {
+    fn instance_lock(&self, value: &str) -> Result<td_fs::HeldLock> {
         self.lock(&self.render(format_args!("instance-{value}"))?)
     }
 
@@ -584,9 +588,9 @@ impl Manager {
         Ok(manager)
     }
 
-    fn lock(&self, key: &str) -> Result<File> {
+    fn lock(&self, key: &str) -> Result<td_fs::HeldLock> {
         // These reusable names retain their inodes across operations.
-        lock_file(&self.lock_path(key)?, key, true)
+        held_lock(&self.lock_path(key)?, key, true)
     }
 
     fn native_control(
@@ -697,7 +701,12 @@ impl Manager {
             Err(e) => return Err(format!("inspect lifetime lock: {e}")),
         };
         match file.try_lock() {
-            Ok(()) => Ok(false),
+            // The probe took the lock: give it back by an unlock, since a
+            // reaper thread's fork may share this description until exec.
+            Ok(()) => {
+                drop(td_fs::HeldLock::new(file));
+                Ok(false)
+            }
             Err(std::fs::TryLockError::WouldBlock) => Ok(true),
             Err(e) => Err(format!("inspect lifetime lock: {e}")),
         }
@@ -1048,8 +1057,8 @@ impl Manager {
         let result = (|| {
             // The staging lease protects long raw copies from concurrent pruning.
             prepare(&scratch)?;
-            let _catalog = lock_file(&catalog, "catalog", true)?;
-            let _instance = lock_file(&instance, &key, true)?;
+            let _catalog = held_lock(&catalog, "catalog", true)?;
+            let _instance = held_lock(&instance, &key, true)?;
             if io(dest.try_exists(), "inspect instance destination")? {
                 return Err("instance already exists".into());
             }
@@ -1105,7 +1114,7 @@ impl Manager {
             }
             return workspace.summary();
         }
-        let _lifetime = lock_file(
+        let _lifetime = held_lock(
             &self.lock_path(&self.render(format_args!("run-{value}"))?)?,
             "workspace",
             false,
@@ -1213,7 +1222,7 @@ impl Manager {
         Ok(result)
     }
 
-    fn staging(&self, operation: &str) -> Result<(PathBuf, PathBuf, File)> {
+    fn staging(&self, operation: &str) -> Result<(PathBuf, PathBuf, td_fs::HeldLock)> {
         let mut random = [0u8; 16];
         io(
             io(File::open("/dev/urandom"), "open host randomness")?.read_exact(&mut random),
@@ -1234,7 +1243,7 @@ impl Manager {
             DirBuilder::new().mode(0o700).create(&dir),
             "create staging directory",
         )?;
-        let guard = match lock_file(&lease, "staging", false) {
+        let guard = match held_lock(&lease, "staging", false) {
             Ok(guard) => guard,
             Err(error) => {
                 let _ = fs::remove_dir_all(&dir);
@@ -1273,7 +1282,7 @@ impl Manager {
             }
             let path = self.path(&self.root, &[value])?;
             let lease = self.path(&path, &["lease"])?;
-            let Ok(_stage) = lock_file(&lease, "staging", false) else {
+            let Ok(_stage) = held_lock(&lease, "staging", false) else {
                 continue;
             };
             io(fs::remove_dir_all(path), "remove interrupted staging")?;
@@ -1293,7 +1302,9 @@ impl Manager {
         if Config::read(&self.admission, &dir)?.template.is_some() {
             return Err("run-native requires a native raw instance".into());
         }
-        let lifetime = self.lock(&self.render(format_args!("run-{value}"))?)?;
+        let key = self.render(format_args!("run-{value}"))?;
+        // Handed to td-vmm, which keeps it while the guest runs.
+        let lifetime = self.lock(&key)?;
         let disk = self.path(&dir, &["disk.raw"])?;
         drop(io(td_vm::disk::lock_idle(&disk), "lock native disk")?);
         let control = self.path(&dir, &["ctl"])?;
@@ -1310,6 +1321,9 @@ impl Manager {
             .arg(control)
             .arg("--pause-on-full");
         let mut child = spawn_locked(&mut command, &lifetime)?;
+        // Keep no copy: td-vmm's exit alone releases the run lock.
+        drop(command);
+        lifetime.hand_off();
         drop(operation);
         if io(child.wait(), "wait for native guest")?.success() {
             Ok(())
@@ -1333,7 +1347,9 @@ impl Manager {
         ];
         let mut completion = None;
         if !self.active(value)? {
-            let lifetime = self.lock(&self.render(format_args!("run-{value}"))?)?;
+            let key = self.render(format_args!("run-{value}"))?;
+            // Handed to the supervisor, which keeps it while the VM runs.
+            let lifetime = self.lock(&key)?;
             if Self::active_at(&viewer)? {
                 return Err("previous viewer is closing. Retry Open".into());
             }
@@ -1344,15 +1360,14 @@ impl Manager {
             cleanup_runtime(&dir)?;
             let log = private_log(&self.path(&dir, &["supervisor.log"])?, false)?;
             let mut command = Command::new(io(env::current_exe(), "resolve td-vm executable")?);
-            // Hand off the same open description without a gap in exclusion.
             command
                 .args(["_supervise", value])
                 .env("TD_VM_HOME", &self.root)
-                .stdin(lifetime)
                 .stdout(io(log.try_clone(), "duplicate log")?)
                 .stderr(log)
                 .process_group(0);
-            completion = Some(reap_command(command)?);
+            // Hand off the same open description without a gap in exclusion.
+            completion = Some(reap_command(command, Some(lifetime))?);
         }
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -1403,11 +1418,10 @@ impl Manager {
         command.args([screen, keys, tablet]);
         command
             .env("TD_VM_INSTANCE", value)
-            .stdin(lease)
             .stdout(Stdio::null())
             .stderr(log)
             .process_group(0);
-        let result = reap_command(command)?;
+        let result = reap_command(command, Some(lease))?;
         match result.recv_timeout(Duration::from_millis(400)) {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(()),
             Ok(Ok(status)) if status.success() => Ok(()),
@@ -1574,7 +1588,7 @@ impl Manager {
         let dir = self.instance(value)?;
         let key = self.render(format_args!("run-{value}"))?;
         let path = self.lock_path(&key)?;
-        let _lifetime = lock_file(&path, &key, true).map_err(|e| {
+        let _lifetime = held_lock(&path, &key, true).map_err(|e| {
             self.render(format_args!(
                 "{value} is active or finishing shutdown; stop it and wait before deleting: {e}"
             ))
@@ -1620,8 +1634,12 @@ fn spawn_locked(command: &mut Command, lifetime: &File) -> Result<std::process::
     )
 }
 
+/// Spawns `command` from a reaper thread and reports its exit. A `lease`
+/// becomes the child's stdin for the child to keep: the guard hands it off
+/// once the child holds its copy and unlocks it if no child does.
 fn reap_command(
     mut command: Command,
+    lease: Option<td_fs::HeldLock>,
 ) -> Result<std::sync::mpsc::Receiver<std::io::Result<std::process::ExitStatus>>> {
     let (sender, receiver) = std::sync::mpsc::channel();
     // Create the waiter before spawning anything: thread creation failure
@@ -1630,7 +1648,28 @@ fn reap_command(
         thread::Builder::new()
             .name("td-vm-reaper".into())
             .spawn(move || {
-                let result = command.spawn().and_then(|mut child| child.wait());
+                let stdin = match &lease {
+                    Some(lease) => lease.try_clone().map(|file| {
+                        command.stdin(file);
+                    }),
+                    None => Ok(()),
+                };
+                let spawned = stdin.and_then(|()| command.spawn());
+                // Keep no copy of the child's lease or log while it runs.
+                drop(command);
+                let result = match spawned {
+                    Ok(mut child) => {
+                        if let Some(lease) = lease {
+                            lease.hand_off();
+                        }
+                        child.wait()
+                    }
+                    Err(e) => {
+                        // Unlocked before the caller hears that no child took it.
+                        drop(lease);
+                        Err(e)
+                    }
+                };
                 let _ = sender.send(result);
             }),
         "start supervisor waiter",
@@ -2278,6 +2317,15 @@ mod tests {
         );
     }
 
+    /// A run lock as the supervisor inherits it: a plain descriptor the
+    /// process keeps, never unlocked.
+    fn inherited_lock(manager: &Manager, key: &str) -> File {
+        let lock = manager.lock(key).unwrap();
+        let file = lock.try_clone().unwrap();
+        lock.hand_off();
+        file
+    }
+
     /// A dropped lock is free once no process holds its open file
     /// description, and a child another test is spawning shares each of
     /// ours until its exec.
@@ -2304,7 +2352,7 @@ mod tests {
             limited(0),
             root.to_path_buf(),
             "guest".into(),
-            manager.lock("run-guest").unwrap(),
+            inherited_lock(&manager, "run-guest"),
         );
         drop(worker);
         assert!(freed(|| !manager.active("guest").unwrap()));
@@ -2380,7 +2428,7 @@ mod tests {
             manager.admission.try_clone().unwrap(),
             root.to_path_buf(),
             "worker".into(),
-            manager.lock("run-worker").unwrap(),
+            inherited_lock(&manager, "run-worker"),
         );
         thread::sleep(Duration::from_millis(250));
         assert!(manager.active("worker").unwrap());
@@ -2588,7 +2636,7 @@ mod tests {
 
     #[test]
     fn supervisor_waiter_reports_spawn_failure_and_reaps_success() {
-        let missing = reap_command(Command::new("/no-such-td-vm-supervisor")).unwrap();
+        let missing = reap_command(Command::new("/no-such-td-vm-supervisor"), None).unwrap();
         assert!(missing
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
@@ -2598,12 +2646,46 @@ mod tests {
             .arg("--list")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let completion = reap_command(child).unwrap();
+        let completion = reap_command(child, None).unwrap();
         assert!(completion
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .unwrap()
             .success());
+    }
+
+    #[test]
+    fn a_lease_stays_with_its_child_and_comes_back_when_none_spawns() {
+        let root = td_fs::TempDir::new("vm-lease").unwrap();
+        let path = root.join("viewer-guest");
+        let missing = reap_command(
+            Command::new("/no-such-td-vmm-viewer"),
+            Some(held_lock(&path, "viewer", false).unwrap()),
+        )
+        .unwrap();
+        assert!(missing
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_err());
+        drop(held_lock(&path, "viewer", false).unwrap());
+        let mut child = Command::new("sleep");
+        child.arg("5").stdout(Stdio::null()).stderr(Stdio::null());
+        let completion = reap_command(child, Some(held_lock(&path, "viewer", false).unwrap()));
+        thread::sleep(Duration::from_secs(1));
+        // The child holds its lease once the guard hands it off (before
+        // then the guard does, so a slow spawn cannot fail this).
+        let busy = optional_lock(&path, "viewer", false).unwrap().is_none();
+        assert!(completion
+            .unwrap()
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+            .unwrap()
+            .success());
+        assert!(busy);
+        // A sibling test's fork may keep a copy of the description briefly.
+        assert!(freed(|| optional_lock(&path, "viewer", false)
+            .unwrap()
+            .is_some()));
     }
 
     #[test]
