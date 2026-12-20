@@ -7,7 +7,7 @@ use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use std::{env, fs};
-use td_db_client::wire::{Admin, Ready, BUF};
+use td_db_client::wire::{Admin, Kind, Ready, BUF};
 use td_db_server::config::Config;
 use td_db_server::file::{self, NewStore};
 use td_db_server::server::{self, admin, Exit, Options};
@@ -338,13 +338,9 @@ impl Database {
             !denied.status.success() && denied.stdout.is_empty() && err.contains("Barrier"),
             "{err}"
         );
-        let mut stream = UnixStream::connect(self.run.join("admin/socket")).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
         let mut buf = vec![0; BUF];
         assert!(matches!(
-            admin::call(&mut stream, Admin::SetBarrier, &[0], &mut buf, &mut |_| {}).unwrap(),
+            self.admin_call(Admin::SetBarrier, &[&[0]], &mut buf, &mut |_| {}).unwrap().1,
             admin::Reply::Status(n) if admin::status(buf.get(..n).unwrap()).is_ok()
         ));
     }
@@ -378,36 +374,17 @@ impl Database {
             let step = match migration(&String::from_utf8(stats).unwrap(), version).unwrap() {
                 Step::Current => return steps,
                 Step::Prepare => {
-                    let mut chunks = schema.chunks(admin::PREPARE_CHUNK).peekable();
-                    let mut fields = Vec::new();
-                    while let Some(chunk) = chunks.next() {
-                        let last = [u8::from(chunks.peek().is_none())];
-                        let mut s = self.admin_socket();
-                        let mut buf = vec![0; BUF];
-                        let reply = admin::call_parts(
-                            &mut s,
-                            Admin::Prepare,
-                            &[&last, chunk],
-                            &mut buf,
-                            &mut |_| {},
-                        )
-                        .unwrap();
-                        let admin::Reply::Status(n) = reply else {
-                            panic!("prepare refused");
-                        };
-                        match admin::status(buf.get(..n).unwrap()) {
-                            Ok(f) => fields = f.to_vec(),
-                            // A restarted server reports no migration
-                            // until it resumes the begun one; the probe
-                            // fails and runs again.
-                            Err(m) if m.contains("pending") => break,
-                            Err(m) => panic!("{m}"),
+                    let fields = match self.prepare(schema) {
+                        Ok(fields) => fields,
+                        // A restarted server reports no migration
+                        // until it resumes the begun one; the probe
+                        // fails and runs again.
+                        Err(m) if m.contains("pending") => {
+                            thread::sleep(Duration::from_millis(20));
+                            continue;
                         }
-                    }
-                    if fields.is_empty() {
-                        thread::sleep(Duration::from_millis(20));
-                        continue;
-                    }
+                        Err(m) => panic!("{m}"),
+                    };
                     // `td-db-server prepare` prints "to begin" for this.
                     if fields.first() == Some(&1) {
                         // A restart forgets what is prepared but not begun.
@@ -491,10 +468,73 @@ impl Database {
         true
     }
 
-    fn admin_socket(&self) -> UnixStream {
-        let s = UnixStream::connect(self.run.join("admin/socket")).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        s
+    // One admin request on a connection of its own, returned with its
+    // answer. The admin role has two slots, and the server frees one
+    // only once that connection's thread reads its close, which a
+    // loaded host can delay well past the client's: the connections
+    // just closed (the start's readiness connect, the requests before)
+    // can still hold both, and the acceptor then answers
+    // `Busy("connections")` before reading the request. That applied
+    // nothing, so it is sent again on a new connection, as td-db's
+    // clients retry a first send answered `Busy`, until the server
+    // admits it or a deadline passes.
+    fn admin_call(
+        &self,
+        kind: Admin,
+        parts: &[&[u8]],
+        buf: &mut [u8],
+        out: &mut dyn FnMut(&[u8]),
+    ) -> Result<(UnixStream, admin::Reply), String> {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let mut s = UnixStream::connect(self.run.join("admin/socket"))
+                .map_err(|e| format!("the admin socket: {e}"))?;
+            s.set_read_timeout(Some(Duration::from_secs(20)))
+                .map_err(|e| format!("the admin socket: {e}"))?;
+            match admin::call_parts(&mut s, kind, parts, buf, out).map_err(|e| e.to_string())? {
+                admin::Reply::Other(Kind::Busy, n)
+                    if buf.get(..n) == Some(&b"connections"[..]) && Instant::now() < until =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                reply => return Ok((s, reply)),
+            }
+        }
+    }
+
+    // Send `schema` as one `Prepare`, every frame on the connection the
+    // first was admitted on: the server keeps the source per connection
+    // and drops it when that closes. The last answer's fields, or the
+    // refusal's message.
+    #[allow(clippy::panic)]
+    fn prepare(&self, schema: &[u8]) -> Result<Vec<u8>, String> {
+        let mut buf = vec![0; BUF];
+        let mut chunks = schema.chunks(admin::PREPARE_CHUNK).peekable();
+        let mut conn = None;
+        while let Some(chunk) = chunks.next() {
+            let last = chunks.peek().is_none();
+            let parts: &[&[u8]] = &[&[u8::from(last)], chunk];
+            let reply = match conn.as_mut() {
+                None => {
+                    let (s, reply) = self
+                        .admin_call(Admin::Prepare, parts, &mut buf, &mut |_| {})
+                        .unwrap();
+                    conn = Some(s);
+                    reply
+                }
+                Some(s) => {
+                    admin::call_parts(s, Admin::Prepare, parts, &mut buf, &mut |_| {}).unwrap()
+                }
+            };
+            let admin::Reply::Status(n) = reply else {
+                panic!("prepare refused: {}", refusal(reply, &buf));
+            };
+            let fields = admin::status(buf.get(..n).unwrap())?;
+            if last {
+                return Ok(fields.to_vec());
+            }
+        }
+        Err("an empty schema".to_owned())
     }
 
     // One admin request: whether it succeeded, and any refusal text.
@@ -505,31 +545,21 @@ impl Database {
         payload: &[u8],
         out: &mut dyn FnMut(&[u8]),
     ) -> (Result<(), ()>, String) {
-        let mut s = self.admin_socket();
         let mut buf = vec![0; BUF];
-        match admin::call(&mut s, kind, payload, &mut buf, out).unwrap() {
+        match self.admin_call(kind, &[payload], &mut buf, out).unwrap().1 {
             admin::Reply::Status(n) => match admin::status(buf.get(..n).unwrap()) {
                 Ok(_) => (Ok(()), String::new()),
                 Err(m) => (Err(()), m.to_string()),
             },
-            other => panic!("{other:?}"),
+            other => panic!("{}", refusal(other, &buf)),
         }
     }
 
     fn stop(&mut self) {
         let mut buf = vec![0; BUF];
-        if let Ok(mut s) = UnixStream::connect(self.run.join("admin/socket")) {
-            let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
-            if matches!(
-                admin::call(
-                    &mut s,
-                    Admin::Checkpoint,
-                    &[admin::STOP],
-                    &mut buf,
-                    &mut |_| {}
-                ),
-                Ok(admin::Reply::Status(_))
-            ) {
+        let why = match self.admin_call(Admin::Checkpoint, &[&[admin::STOP]], &mut buf, &mut |_| {})
+        {
+            Ok((_conn, admin::Reply::Status(_))) => {
                 let mut server = self.server.take().unwrap();
                 // Child::wait closes stdin before waiting by default.
                 let _keep_alive = server.0.stdin.take();
@@ -539,8 +569,21 @@ impl Database {
                 }
                 return;
             }
+            Ok((_, reply)) => refusal(reply, &buf),
+            Err(e) => e,
+        };
+        assert!(thread::panicking(), "could not stop database: {why}");
+    }
+}
+
+// A reply other than `Status`, with the reason the server gave in `buf`.
+fn refusal(reply: admin::Reply, buf: &[u8]) -> String {
+    match reply {
+        admin::Reply::Other(kind, n) => {
+            let reason = String::from_utf8_lossy(buf.get(..n).unwrap_or_default());
+            format!("{kind:?}: {reason}")
         }
-        assert!(thread::panicking(), "could not stop database");
+        other => format!("{other:?}"),
     }
 }
 
@@ -567,4 +610,16 @@ fn database_exits_when_its_parent_pipe_closes() {
         assert!(Instant::now() < until, "orphaned database still running");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+#[ignore = "requires a trusted socket root"]
+fn a_schema_past_one_prepare_frame_migrates() {
+    let mut db = Database::start_previous();
+    let mut padded = SCHEMA.to_vec();
+    while padded.len() <= admin::PREPARE_CHUNK {
+        padded.extend_from_slice(b"-- Padding past one Prepare frame.\n");
+    }
+    let steps = db.migrate(&padded, schema_version(), &[]);
+    assert_eq!(steps.last().map(String::as_str), Some("activate"));
 }
