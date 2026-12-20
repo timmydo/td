@@ -520,9 +520,6 @@ recipes/src/bin/td_recipe_eval/checks/native_boot/live.rs	allocating-constructor
 recipes/src/bin/td_recipe_eval/checks/native_boot/live.rs	allocating-conversion	8
 recipes/src/bin/td_recipe_eval/checks/native_boot/live.rs	allocation-macro	23
 recipes/src/bin/td_recipe_eval/checks/native_boot/live.rs	unchecked-growth-or-clone	9
-recipes/src/bin/td_recipe_eval/checks/native_boot/nocloud.rs	allocating-conversion	6
-recipes/src/bin/td_recipe_eval/checks/native_boot/nocloud.rs	allocation-macro	8
-recipes/src/bin/td_recipe_eval/checks/native_boot/nocloud.rs	unchecked-growth-or-clone	24
 recipes/src/bin/td_recipe_eval/checks/native_boot/recovery_screen.rs	allocating-conversion	3
 recipes/src/bin/td_recipe_eval/checks/native_boot/recovery_screen.rs	allocation-macro	7
 recipes/src/bin/td_recipe_eval/checks/native_boot/recovery_screen.rs	unchecked-growth-or-clone	1

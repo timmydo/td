@@ -1372,8 +1372,8 @@ mod named_dirs_tests {
             "the test modules' own embeds prove the spans: {in_tests}"
         );
         assert_eq!(
-            mounted, 17,
-            "the fingerprinted face, font search, arithmetic, Unifont, server-account, disk and fixture mounts"
+            mounted, 18,
+            "the fingerprinted face, font search, arithmetic, Unifont, server-account, disk, seed and fixture mounts"
         );
     }
 }

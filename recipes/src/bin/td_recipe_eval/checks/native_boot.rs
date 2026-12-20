@@ -16,6 +16,11 @@ mod native_console;
 mod native_input;
 mod native_live;
 pub(crate) mod native_server;
+#[allow(
+    dead_code,
+    reason = "shared td-nocloud writer; this check writes its own cloud-config"
+)]
+#[path = "../../../../../td-nocloud/src/seed.rs"]
 mod nocloud;
 pub(crate) mod recovery_screen;
 mod release_delivery;

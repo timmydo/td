@@ -525,7 +525,11 @@ fn published(
             ));
         }
         let seed = peer::child(runner.admission, seeded_root, "seed.iso")?;
-        super::server::write_server_seed(&seed, seeded_peer.public_key.trim_end())?;
+        super::server::write_server_seed(
+            runner.admission,
+            &seed,
+            seeded_peer.public_key.trim_end(),
+        )?;
         let digest = crate::sha256::sha256_file(&seed)
             .map_err(|e| error(runner.admission, "hash seed", e))?;
         let copy = peer::child(runner.admission, seeded_root, "server.img")?;
@@ -778,7 +782,7 @@ impl Machine<'_> {
         let seed = child(runner.admission, scratch.path(), "seed.iso")?;
         let peer = peer::Peer::prepare(runner, scratch.path(), "tester", None)?;
         let key = peer.public_key.trim_end();
-        super::server::write_server_seed(&seed, key)?;
+        super::server::write_server_seed(runner.admission, &seed, key)?;
         let digest = crate::sha256::sha256_file(&seed)
             .map_err(|e| error(runner.admission, "hash seed", e))?;
         crate::checks::vm_template::copy_sparse_new(self.volume, &volume)

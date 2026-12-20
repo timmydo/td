@@ -445,7 +445,7 @@ td-install-vm-test, td-json, td-kexec, td-login, td-protector, td-sh, td-sh-synt
 td-svc, td-svc-model, td-tpm, td-vmm or td-vtpm, or the recipe of the same name; the linux-x86-64,
 system-x86-64, server-x86-64, builder-server-x86-64 or
 forge-server-x86-64 recipe; the
-oracles' code; or the integration and native test dispatch in `builder/src/`. The cost is that a
+oracles' code, td-nocloud's seed writer among it; or the integration and native test dispatch in `builder/src/`. The cost is that a
 boot-breaking change is found on main, after it lands. A branch that
 expects to touch the boot can run the tier by hand with `td-builder
 check integration` before pushing.

@@ -1566,6 +1566,13 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
+    // td-nocloud's seed writer is mounted into td-recipe-eval's native boot
+    // oracles, which run on main (`BOOT_FILES`), and enters no recipe.
+    if pattern_matches("td-nocloud/*", p) && !p.contains("..") {
+        sel.add_preflight("cargo-test");
+        return;
+    }
+
     // The forge target stages its database dependencies.
     if !p.contains("..")
         && p.split_once('/').is_some_and(|(name, _)| {
@@ -2416,6 +2423,7 @@ const BOOT_FILES: &[&str] = &[
     "recipes/src/bin/td_recipe_eval/checks/native_boot.rs",
     "recipes/src/bin/td_recipe_eval/checks/native_boot/",
     "recipes/src/bin/td_recipe_eval/checks/provisioned_account.rs",
+    "td-nocloud/src/seed.rs",
     "builder/src/integration.rs",
     "builder/src/native_tests.rs",
 ];
@@ -3570,6 +3578,8 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         "td-vm/tests/vm_git.rs",
         "td-vm/Cargo.toml",
         "td-vm/Cargo.lock",
+        "td-nocloud/src/seed.rs",
+        "td-nocloud/Cargo.toml",
     ] {
         assert_preflight!(path, "cargo-test");
         assert_no_target!(path, "recipe-checks");
@@ -9195,6 +9205,7 @@ mod tests {
             "recipes/src/recipes/system-x86-64.rs",
             "recipes/src/bin/td_recipe_eval/checks/native_boot.rs",
             "recipes/src/bin/td_recipe_eval/checks/native_boot/live.rs",
+            "td-nocloud/src/seed.rs",
             "builder/src/integration.rs",
         ] {
             let sel = compute_selection(&root, &[path.to_string()]);
@@ -13783,6 +13794,7 @@ mod tests {
             "td-header",
             "td-mime",
             "td-postgres",
+            "td-nocloud",
         ] {
             assert!(!staged.contains(name), "{name} now enters a recipe closure");
         }

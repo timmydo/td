@@ -213,7 +213,7 @@ it requires migrating that whole scanner operation and its error paths.
 
 A budget-only crate (`BUDGET_ONLY_CRATES` in the guard) names neither
 `std` nor `alloc` in production, so no std heap type, `vec!`, `format!`,
-`ToOwned` or `ToString` is in scope there. td-calendar uses core alone.
+`ToOwned` or `ToString` is in scope there. td-calendar and td-nocloud use core alone.
 td-ecma-regex, td-js, td-math, td-nfc and td-unicode can still load alloc through
 td-alloc, so alloc's inherent `[T]`, `str` and
 `CStr` methods (`to_vec`, `repeat`, `join`, `replace`, `concat`, `sort`,

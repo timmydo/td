@@ -11,6 +11,7 @@ use super::{
     TD_UTIL_RUNTIME_MARKER, UUTILS_RUNTIME_MARKER,
 };
 use std::path::Path;
+use td_engine::allocation::Alloc;
 pub(crate) const STEM: &str = "server-x86-64";
 
 /// The hostname the disk image's seed names, not the image's default.
@@ -19,7 +20,7 @@ const METADATA_NONE_MARKER: &str = "TD-METADATA-NONE";
 const CLOUD_METADATA_NONE_MARKER: &str = "TD-CLOUD-METADATA-NONE";
 /// A boot with no seed and no cloud.
 pub(super) const UNSEEDED: &[&str] = &[METADATA_NONE_MARKER, CLOUD_METADATA_NONE_MARKER];
-pub(super) fn write_server_seed(path: &Path, key: &str) -> Result<(), String> {
+pub(super) fn write_server_seed(admission: &Alloc, path: &Path, key: &str) -> Result<(), String> {
     let user = format!(
         "#cloud-config\n\
                  users:\n  \
@@ -29,11 +30,34 @@ pub(super) fn write_server_seed(path: &Path, key: &str) -> Result<(), String> {
                  - ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQ== not-ed25519\n",
         key
     );
-    nocloud::write_seed(
+    write_seed(
+        admission,
         path,
-        &format!("instance-id: td-native-server\nlocal-hostname: {SEED_HOSTNAME}\n"),
-        &user,
+        format!("instance-id: td-native-server\nlocal-hostname: {SEED_HOSTNAME}\n").as_bytes(),
+        user.as_bytes(),
     )
+}
+
+/// Writes the NoCloud seed holding these files at `path`, which must not
+/// exist.
+pub(super) fn write_seed(
+    admission: &Alloc,
+    path: &Path,
+    meta: &[u8],
+    user: &[u8],
+) -> Result<(), String> {
+    use super::native_console::error;
+    let len = nocloud::image_len(meta, user).map_err(|e| error(admission, "NoCloud seed", e))?;
+    let mut image =
+        td_engine::allocation::filled_vec(admission, len, 0u8).map_err(|_| String::new())?;
+    nocloud::write_image(&mut image, meta, user)
+        .map_err(|e| error(admission, "NoCloud seed", e))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &image))
+        .map_err(|e| error(admission, "write the NoCloud seed", e))
 }
 
 pub(super) fn seeded_markers(device: &str) -> [String; 4] {

@@ -435,6 +435,7 @@ const BUDGET_ONLY_CRATES: &[&str] = &[
     "td-js",
     "td-math",
     "td-nfc",
+    "td-nocloud",
     "td-unicode",
 ];
 /// The operations recognized by a method's name alone, which only a std

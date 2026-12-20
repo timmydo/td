@@ -135,7 +135,8 @@ Each devbox boots its first time with a read-only NoCloud seed
 hostname and the operator's authorized SSH keys for the primary
 account. The seed carries no secret and, as instance metadata,
 authorizes ordinary login only. The builder writes it from the forge's
-create request and attaches it only on first boot.
+create request with `td-nocloud`, the one seed writer td's boot checks
+also use, and attaches it only on first boot.
 
 On first boot the guest generates its SSH host key and a separate
 Ed25519 key for its forge grant, and writes both public keys to the
@@ -163,8 +164,11 @@ States are `creating`, `stopped`, `starting`, `running`, `stopping`,
 reports each transition and the space used. The forge keeps the
 latest report, the operator's intent and a bounded lifecycle log.
 
-- **Create** names the builder, devbox name (builder name syntax),
-  vCPUs, memory and disk size. The forge records the intent, the builder
+- **Create** names the builder, devbox name, vCPUs, memory and disk
+  size. The name becomes the guest's hostname, so it is one hostname
+  label as td-nocloud and td-firstboot admit it: 1 to 63 lowercase
+  letters, digits and hyphens, starting with a letter and ending with a
+  letter or digit. The forge records the intent, the builder
   copies the template, writes the seed and boots. The devbox is
   `running` once the guest's keys arrive and its SSH answers through
   the forward.

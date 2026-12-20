@@ -1,0 +1,23 @@
+[package]
+name = "td-nocloud"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "NoCloud seed images and the cloud-config td's guests read from them"
+
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

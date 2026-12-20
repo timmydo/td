@@ -423,6 +423,7 @@ const HOST_CHECK_SOURCES: &[&str] = &[
     "recipes/src/bin/td_recipe_eval/checks/run.rs",
     "td-fs/src/sparse.rs",
     "td-vm/src/template.rs",
+    "td-nocloud/src/seed.rs",
     "td-fs/src/temp_dir.rs",
     "td-authd/src/primary_account.rs",
     "td-encoding/src/encoding.rs",
@@ -808,6 +809,8 @@ fn evaluator_source_fingerprint(
         // Raw disk staging and update trials in the host boot harnesses.
         "td-fs/src/sparse.rs",
         "td-vm/src/template.rs",
+        // The NoCloud seed the server boot oracle attaches.
+        "td-nocloud/src/seed.rs",
         "td-encoding/src/encoding.rs",
         "td-coverage/src/coverage.rs",
         "td-coverage/src/std_math.rs",
