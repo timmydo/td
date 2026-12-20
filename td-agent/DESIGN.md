@@ -1221,7 +1221,10 @@ private desktop-tasks index holds up to 32 IDs, phases, log cursors
 and goals of up to 180 printable ASCII characters. A leading `+` on
 the decimal cursor marks a new completion or request for input.
 Older readers still parse the cursor. Serialize updates
-under desktop-tasks.lock and replace the index atomically.
+under desktop-tasks.lock and replace the index atomically. An update
+releases the lock with `LOCK_UN` before closing it, as a review slot's
+lease does, so a child another thread forked meanwhile keeps no later
+update out.
 
 The broker runs one goal at a time on an available seat. It sends the
 goal with the last three exchanges and requests a fresh visible window

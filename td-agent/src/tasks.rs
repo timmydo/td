@@ -1,7 +1,7 @@
 //! Small durable index of desktop conversations. The transcript remains
 //! the only history. A broker owns at most one live seat lease.
 use crate::store::{self, Conversation, Id, Role, StateDir};
-use crate::workspace_slot::{error_in, io_error, joined_in};
+use crate::workspace_slot::{error_in, io_error, joined_in, HeldLock};
 use std::io::{ErrorKind, Read};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -156,12 +156,14 @@ fn listing(tasks: &[Task], disk: bool) -> Result<String, String> {
 fn save(root: &Path, tasks: &[Task]) -> Result<(), String> {
     store::replace(root, INDEX, listing(tasks, true)?.as_bytes())
 }
-fn lock(root: &Path) -> Result<std::fs::File, String> {
+/// `desktop-tasks.lock`, released with `LOCK_UN` when the update ends
+/// (`HeldLock`), not left with a child another thread forked meanwhile.
+fn lock(root: &Path) -> Result<HeldLock, String> {
     let file =
         store::open_lock(&joined_in(&A, root, "desktop-tasks.lock").map_err(|e| io_error(&A, e))?)?;
     for _ in 0..20 {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(HeldLock::new(file)),
             Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
             Err(std::fs::TryLockError::Error(e)) => return Err(io_error(&A, e)),
         }
@@ -816,6 +818,26 @@ mod tests {
                 )]
             );
         }
+    }
+    /// A child holding a copy of an update's lock descriptor, as one
+    /// another thread forks holds it until it execs, keeps no later update
+    /// out once that update has ended.
+    #[test]
+    fn an_ended_update_leaves_no_lock_with_a_child() {
+        let dir = td_fs::TempDir::new("desktop-shared").unwrap();
+        let state = StateDir::at(dir.path().into());
+        state.ensure().unwrap();
+        let held = lock(state.root()).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(held.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        drop(held);
+        let next = command(&state, "list");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(next.unwrap(), "No desktop tasks.");
     }
     #[test]
     fn desktop_tasks_reopen_pause_resume_and_finish() {

@@ -265,6 +265,13 @@ impl HeldLock {
     pub(crate) fn new(file: File) -> Self {
         Self(file)
     }
+
+    /// Another descriptor for the same open file description, as a forked
+    /// child holds.
+    #[cfg(test)]
+    pub(crate) fn try_clone(&self) -> io::Result<File> {
+        self.0.try_clone()
+    }
 }
 
 impl Drop for HeldLock {
