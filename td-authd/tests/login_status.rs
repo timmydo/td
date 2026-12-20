@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 use super::*;
 use crate::inspection::tests::{
-    expiring, fixture as store_fixture, login_fixture, release, stuck, LOGIN_DAMAGED, LOGIN_EIGHT,
-    LOGIN_FAILED, LOGIN_OVERSIZED, LOGIN_TWO, STALLED,
+    deadline, expiring, fixture as store_fixture, login_fixture, release, stuck, LOGIN_DAMAGED,
+    LOGIN_EIGHT, LOGIN_FAILED, LOGIN_OVERSIZED, LOGIN_TWO, STALLED,
 };
 use std::cell::Cell;
 use std::fs::{self, Permissions};
@@ -233,17 +233,31 @@ fn a_helper_that_fails_in_any_way_reads_as_could_not_be_read() {
 fn a_slow_helper_is_unreadable_at_its_two_second_deadline() {
     let root = Root::new();
     root.enroll();
-    let (helper, runs) = counting(STALLED);
-    let mut status = root.status(helper);
-    let started = Instant::now();
+    // The deadline runs from the helper's launch; the answer's own reads
+    // of the root before and after it are not timed.
+    let launch = Rc::new(Cell::new(None));
+    let seen = Rc::clone(&launch);
+    let mut status = root.status(Box::new(move |owner| {
+        assert_eq!(owner, 1000);
+        let before = Instant::now();
+        let helper = login_fixture(STALLED);
+        let launched = (before, deadline(&helper), Instant::now());
+        assert!(seen.replace(Some(launched)).is_none(), "a second run");
+        Ok(helper)
+    }));
     assert_eq!(
         status.answer(false, 0, false).unwrap(),
         answer(&UNREADABLE, "td-laptop")
     );
-    let waited = started.elapsed();
-    assert!(waited >= Duration::from_secs(2), "{waited:?}");
-    assert!(waited < Duration::from_secs(3), "{waited:?}");
-    assert_eq!(runs.get(), 1);
+    let (before, due, after) = launch.get().unwrap();
+    let two = Duration::from_secs(2);
+    assert!(before + two <= due && due <= after + two);
+    // The deadline ended the run, and the wait returned at it.
+    assert_eq!(status.misses, 1);
+    let ended = status.helped.unwrap();
+    assert!(ended >= due);
+    let late = ended.duration_since(due);
+    assert!(late < Duration::from_secs(1), "{late:?}");
 }
 
 #[test]

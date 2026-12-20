@@ -142,6 +142,11 @@ pub(crate) fn release(inspection: &mut Inspection) {
     inspection.stop = Child::kill;
 }
 
+/// When the helper's run ends unless it ends itself first.
+pub(crate) fn deadline(inspection: &Inspection) -> Instant {
+    inspection.deadline
+}
+
 /// The helper's pid while it is unreaped.
 pub(crate) fn pid(inspection: &Inspection) -> Option<u32> {
     inspection.child.as_ref().map(Child::id)
