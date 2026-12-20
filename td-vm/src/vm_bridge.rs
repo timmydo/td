@@ -481,6 +481,9 @@ mod tests {
     #[test]
     fn public_key_relay_needs_no_clipboard_lease_and_refuses_wrong_identity() {
         let temp = Temp::new();
+        // Before the guest's accept deadline starts: the setting's synced
+        // replace can outlast it on a loaded disk.
+        sharing(&temp.0, "off").unwrap();
         let id = "0123456789abcdef0123456789abcdef";
         let key =
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
@@ -516,7 +519,6 @@ mod tests {
             }
         });
         let supervisor = Supervisor::start(&temp.0).unwrap();
-        sharing(&temp.0, "off").unwrap();
         let reply = ask(&temp.0, wire::KEY, id.as_bytes().to_vec()).unwrap();
         assert_eq!(wire::git_key::parse(&reply, id).unwrap(), key);
         assert!(ask(&temp.0, wire::KEY, id.as_bytes().to_vec())
