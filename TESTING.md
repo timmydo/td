@@ -477,8 +477,10 @@ syncing its state keeps that state in a `td_fs::TempDir` under
 `/dev/shm`, a memory filesystem in the test root: on a disk filesystem a
 loaded host's writeback can hold one sync for many seconds. td-forge's
 client tests keep each database store there, whose commits must meet a
-transaction's five-second deadline. The code under test is unchanged;
-only its syncs stop waiting on the host's disk.
+transaction's five-second deadline, and the review handler's passkey
+store, whose replacement an operator command waits five seconds for.
+The code under test is unchanged; only its syncs stop waiting on the
+host's disk.
 
 This relies on the test root's private `/dev/shm`, the memory
 filesystem `run-capped`'s sandbox mounts for each run; a fixture run

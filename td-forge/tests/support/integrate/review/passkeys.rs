@@ -2,8 +2,24 @@ use super::*;
 use td_primitives::ec::p256::SecretKey;
 use td_primitives::sha::{Digest, Sha256};
 
-const OPTIONS: &[&str] = &["--passkeys", "keys"];
 const RENAMED: &str = "code.example.org";
+
+/// A handler's passkey store on a memory filesystem. Its synced
+/// replacements, and the sync of its parent at the handler's start, then
+/// wait on no loaded host's disk writeback, which can hold one past the
+/// five seconds an operator command waits for the handler's reply, or
+/// past the start `configured` waits for.
+struct Store(TempDir);
+
+impl Store {
+    fn new() -> Self {
+        Self(TempDir::new_in(Path::new("/dev/shm"), "forge-passkeys").unwrap())
+    }
+
+    fn options(&self) -> [&str; 2] {
+        ["--passkeys", self.0.to_str().unwrap()]
+    }
+}
 
 fn b64(bytes: &[u8]) -> String {
     td_encoding::base64(bytes)
@@ -170,20 +186,21 @@ impl Key {
 #[ignore = "requires host Git"]
 fn a_new_host_revokes_the_old_hosts_passkeys_and_sessions() {
     let (f, _) = start("sha256", "candidate");
-    let (service, fd) = configured(&f, USER, OPTIONS);
+    let store = Store::new();
+    let (service, fd) = configured(&f, USER, &store.options());
     let (key, code) = Key::propose(&fd, 1);
     f.run(&["register-passkey", "gateway", &code]);
     let session = key.login(&fd, 1, 200);
     let paired = pair(&f, &fd);
-    let record = f.scratch.join("keys/host");
+    let record = store.0.join("host");
     assert_eq!(fs::read_to_string(&record).unwrap(), HOST);
     // A restart for the same host keeps them.
     drop(service);
-    let (service, fd) = configured(&f, USER, OPTIONS);
+    let (service, fd) = configured(&f, USER, &store.options());
     key.login(&fd, 2, 200);
     // The renamed origin's handler starts with neither.
     drop(service);
-    let (service, fd) = configured_at(&f, RENAMED, USER, OPTIONS);
+    let (service, fd) = configured_at(&f, RENAMED, USER, &store.options());
     assert_eq!(fs::read_to_string(&record).unwrap(), RENAMED);
     for cookie in [&session, &paired] {
         visit_at(&fd, RENAMED, "", cookie, "", RENAMED, 401);
@@ -194,7 +211,7 @@ fn a_new_host_revokes_the_old_hosts_passkeys_and_sessions() {
     renamed.login(&fd, 1, 200);
     // Renaming back does not restore the first host's key.
     drop(service);
-    let (service, fd) = configured(&f, USER, OPTIONS);
+    let (service, fd) = configured(&f, USER, &store.options());
     key.login(&fd, 4, 403);
     renamed.login_at(&fd, HOST, 2, 403);
     // A crash between the reset and the record repeats the reset.
@@ -202,7 +219,7 @@ fn a_new_host_revokes_the_old_hosts_passkeys_and_sessions() {
     let (key, code) = Key::propose(&fd, 3);
     f.run(&["register-passkey", "gateway", &code]);
     drop(service);
-    let (_service, fd) = configured(&f, USER, OPTIONS);
+    let (_service, fd) = configured(&f, USER, &store.options());
     key.login(&fd, 1, 403);
 }
 
@@ -210,7 +227,8 @@ fn a_new_host_revokes_the_old_hosts_passkeys_and_sessions() {
 #[ignore = "requires host Git"]
 fn private_inventory_shows_only_registered_fingerprints() {
     let (f, _) = start("sha1", "split");
-    let (_service, fd) = configured(&f, USER, OPTIONS);
+    let store = Store::new();
+    let (_service, fd) = configured(&f, USER, &store.options());
     let session = pair(&f, &fd);
     let keys = || visit(&fd, "keys", &session, "", HOST, 200);
     assert!(visit(&fd, "", &session, "", HOST, 200).contains("href=\"?keys\""));
@@ -240,7 +258,9 @@ fn private_inventory_shows_only_registered_fingerprints() {
 #[ignore = "requires host Git"]
 fn appliance_approval_uses_the_configured_review_host() {
     let (f, _) = start("sha256", "candidate");
-    let (_service, fd) = configured(&f, USER, &["--passkeys", "keys", "--appliance-keys"]);
+    let store = Store::new();
+    let [passkeys, dir] = store.options();
+    let (_service, fd) = configured(&f, USER, &[passkeys, dir, "--appliance-keys"]);
     let page = visit(&fd, "", "", "pair=start", HOST, 200);
     let code = page
         .split_once("<code>ssh td-git@review.example.org pair-review ")
@@ -262,7 +282,8 @@ fn appliance_approval_uses_the_configured_review_host() {
 #[ignore = "requires host Git"]
 fn operator_enrolls_and_resets_passkeys() {
     let (f, _) = start("sha256", "candidate");
-    let (service, fd) = configured(&f, USER, OPTIONS);
+    let store = Store::new();
+    let (service, fd) = configured(&f, USER, &store.options());
     let start = visit(&fd, "", "", "", HOST, 401);
     assert!(
         start.contains("Get pairing code")
@@ -276,10 +297,10 @@ fn operator_enrolls_and_resets_passkeys() {
     f.reject(&["pair-review", "gateway", &code]);
     f.reject(&["register-passkey", "gateway", "abc"]);
     key.login(&fd, 0, 403);
-    assert!(!f.scratch.join("keys/credentials").exists());
+    assert!(!store.0.join("credentials").exists());
     f.run(&enroll);
     f.reject(&enroll);
-    let file = f.scratch.join("keys/credentials");
+    let file = store.0.join("credentials");
     assert_eq!(
         file.metadata().unwrap().permissions().mode() & 0o7777,
         0o600
@@ -294,10 +315,10 @@ fn operator_enrolls_and_resets_passkeys() {
     visit(&fd, "", &session, "", HOST, 401);
     let session = key.login(&fd, 1, 200);
     drop(service);
-    let (service, fd) = configured(&f, "bob", OPTIONS);
+    let (service, fd) = configured(&f, "bob", &store.options());
     key.login(&fd, 2, 403);
     drop(service);
-    let (_service, fd) = configured(&f, USER, OPTIONS);
+    let (_service, fd) = configured(&f, USER, &store.options());
     visit(&fd, "", &session, "", HOST, 401);
     key.login(&fd, 1, 403);
     let (duplicate, duplicate_code) = Key::propose(&fd, 1);
@@ -319,7 +340,8 @@ fn operator_enrolls_and_resets_passkeys() {
 #[ignore = "requires host Git"]
 fn signature_user_verification_and_browser_binding() {
     let (f, _) = start("sha256", "candidate");
-    let (_service, fd) = configured(&f, USER, OPTIONS);
+    let store = Store::new();
+    let (_service, fd) = configured(&f, USER, &store.options());
     let (key, code) = Key::propose(&fd, 1);
     f.run(&["register-passkey", "gateway", &code]);
     for flags in [0x09, 0x0c, 0x05, 0x15, 0x4d, 0x8d] {
