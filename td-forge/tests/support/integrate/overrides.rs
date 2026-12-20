@@ -210,7 +210,7 @@ fn approvals_and_attempts_survive_the_override_migration() {
         (&["begin"], &["begin", "restart", "activate"]),
     ] {
         let mut f = Fixture {
-            db: Database::start_previous(),
+            db: Database::start_at(2),
             scratch: TempDir::new("forge-inbox").unwrap(),
         };
         f.git(&["init", "--object-format=sha1", "-b", "main"]);
@@ -221,7 +221,8 @@ fn approvals_and_attempts_survive_the_override_migration() {
         // What the previous build stored: protected main and two pending
         // branches, one approved after a superseded attempt and one with
         // a claimed job still running.
-        let ready = f.db.previous_call("initialize", &[Text("sha1")]);
+        let ready =
+            f.db.call_as(support::earlier(2), "initialize", &[Text("sha1")]);
         let epoch = ready.store_epoch;
         let bundle = fs::read(f.scratch.join("base.bundle")).unwrap();
         let start = bundle.windows(2).position(|w| w == b"\n\n").unwrap() + 2;
@@ -242,8 +243,9 @@ fn approvals_and_attempts_survive_the_override_migration() {
         fs::write(objects.join(hex(&digest)), pack).unwrap();
         let size = pack.len() as u64;
         for (g, name, received) in [(1, MAIN, false), (2, OLD, true), (3, HELD, true)] {
-            f.db.previous_call("advance", &[Uint(g - 1)]);
-            f.db.previous_call(
+            f.db.call_as(support::earlier(2), "advance", &[Uint(g - 1)]);
+            f.db.call_as(
+                support::earlier(2),
                 "publish",
                 &[
                     Uint(g),
@@ -260,7 +262,8 @@ fn approvals_and_attempts_survive_the_override_migration() {
             );
         }
         let suite = [0xaa; 32];
-        f.db.previous_call(
+        f.db.call_as(
+            support::earlier(2),
             "protect",
             &[Text(&base), Uint(0), Text("topic"), Bytes(&suite)],
         );
@@ -270,7 +273,8 @@ fn approvals_and_attempts_survive_the_override_migration() {
         for (revision, name, ticket, context) in
             [(2, OLD, &old, &old_key), (3, HELD, &held, &held_key)]
         {
-            f.db.previous_call(
+            f.db.call_as(
+                support::earlier(2),
                 "prepare",
                 &[
                     Text(name),
@@ -293,7 +297,8 @@ fn approvals_and_attempts_survive_the_override_migration() {
             );
         }
         for previous in [0, 1] {
-            f.db.previous_call(
+            f.db.call_as(
+                support::earlier(2),
                 "start_check",
                 &[
                     Text(OLD),
@@ -304,7 +309,8 @@ fn approvals_and_attempts_survive_the_override_migration() {
                 ],
             );
         }
-        f.db.previous_call(
+        f.db.call_as(
+            support::earlier(2),
             "finish_check",
             &[
                 Text(OLD),
@@ -317,7 +323,8 @@ fn approvals_and_attempts_survive_the_override_migration() {
                 Uint(5),
             ],
         );
-        f.db.previous_call(
+        f.db.call_as(
+            support::earlier(2),
             "approve",
             &[
                 Bytes(&old),
@@ -329,7 +336,8 @@ fn approvals_and_attempts_survive_the_override_migration() {
                 Bytes(&[0; 32]),
             ],
         );
-        f.db.previous_call(
+        f.db.call_as(
+            support::earlier(2),
             "claim_check",
             &[
                 Bytes(&job),
@@ -346,8 +354,8 @@ fn approvals_and_attempts_survive_the_override_migration() {
             ],
         );
         f.reject(&["queue", "repo"]);
-        let version = support::schema_version();
-        assert_eq!(f.db.migrate(support::SCHEMA, version, interrupt), expected);
+        assert_eq!(f.db.migrate(support::earlier(3), 3, interrupt), expected);
+        f.db.catch_up(3);
         // Old approvals and attempts read and land as before.
         let (old_t, held_t, job_t, ev) = (hex(&old), hex(&held), hex(&job), hex(&evidence));
         assert_eq!(

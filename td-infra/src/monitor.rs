@@ -77,7 +77,7 @@ fn mirrors(text: &str) -> Option<(Mirror<'_>, Mirror<'_>)> {
             }
         } else if !matches!(
             state,
-            "pending" | "sending" | "retry" | "diverged" | "restore"
+            "pending" | "sending" | "retry" | "diverged" | "refused" | "restore"
         ) || next <= confirmed
             || !hash(ticket, false)
             || !hash(result, true)
@@ -512,6 +512,10 @@ mod tests {
             (
                 "diverged",
                 format!("diverged 3 {hash} 4 {hash} {hash} 5 {hash}"),
+            ),
+            (
+                "refused",
+                format!("refused 3 {hash} 4 {hash} {hash} 5 {hash}"),
             ),
             ("pending", format!("pending 0 - 1 {hash} {hash} 0 {hash}")),
         ] {

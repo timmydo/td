@@ -800,21 +800,15 @@ fn exact_grants_survive_the_schema_migration() {
             ],
         );
         f.reject(&["agents", "repo"]);
-        // td-db migrates one version at a time: through version 2, then on.
+        // td-db migrates one version at a time: to version 2, then on.
         let version = support::schema_version();
         assert_eq!(
             f.db.probe(version).unwrap_err().to_string(),
             format!("update to an intermediate forge first: store v1, binary v{version}")
         );
-        assert_eq!(
-            f.db.migrate(support::PREVIOUS_SCHEMA, 2, interrupt),
-            expected
-        );
+        assert_eq!(f.db.migrate(support::earlier(2), 2, interrupt), expected);
         f.reject(&["agents", "repo"]);
-        assert_eq!(
-            f.db.migrate(support::SCHEMA, version, &[]),
-            ["begin", "activate"]
-        );
+        f.db.catch_up(2);
         let grant = format!("1.{}", hex(&ready.store_epoch));
         assert_eq!(
             f.run(&["agents", "repo"]),
@@ -850,7 +844,7 @@ fn exact_grants_survive_the_schema_migration() {
 }
 
 // The submission pin of `name` from the inbox.
-fn pin_of(f: &Fixture, name: &str) -> String {
+pub(super) fn pin_of(f: &Fixture, name: &str) -> String {
     let inbox = f.run(&["inbox", "repo"]);
     let line = inbox
         .lines()
@@ -862,7 +856,7 @@ fn pin_of(f: &Fixture, name: &str) -> String {
 
 // Land files on main through a branch of their own, then return to the
 // branch checked out before. Returns main's new tip, fetched locally.
-fn land_files(f: &Fixture, files: &[(&str, &str)]) -> String {
+pub(super) fn land_files(f: &Fixture, files: &[(&str, &str)]) -> String {
     const SIDE: &str = "refs/heads/work/side";
     let back = f.git(&["rev-parse", "--abbrev-ref", "HEAD"]);
     git_ssh(f, &["fetch", "host:td.git", MAIN], true);

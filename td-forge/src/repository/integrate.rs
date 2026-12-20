@@ -13,6 +13,7 @@ mod reports;
 mod review;
 pub(crate) use review::advisory::worker as work_advisor;
 mod schedule;
+mod set_main;
 
 #[derive(Clone, Copy)]
 enum Scope {
@@ -198,12 +199,19 @@ pub(crate) fn run(
     if command == "override-checks" {
         return overrides::run(path, args);
     }
+    if command == "set-main" {
+        return set_main::run(admission, path, args);
+    }
     if command == "review-audit" {
         let (Some(ticket), None) = (args.next(), args.next()) else {
             return Err(Failure::Usage);
         };
         let ticket = checks::digest(arg(&ticket)?)?;
-        return review::audit(path, &ticket, out);
+        // An ID from the landing log names a landing or a move of main.
+        return match review::audit(path, &ticket, &mut out) {
+            Err(Failure::MissingCandidate) if set_main::audit(path, &ticket, &mut out)? => Ok(()),
+            result => result,
+        };
     }
     if command == "prepare-live" {
         let (Some(who), Some(suite), Some(seconds), None) =
@@ -262,7 +270,7 @@ pub(crate) fn run(
             (Some(n), None) => previous_number(arg(&n)?)?,
             _ => return Err(Failure::Usage),
         };
-        return land::history(path, after, out);
+        return land::history(admission, path, after, out);
     }
     if matches!(command, "land" | "landed-bundle") {
         let (Some(token), Some(id), None) = (args.next(), args.next(), args.next()) else {

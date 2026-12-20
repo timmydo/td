@@ -113,47 +113,69 @@ fn atom(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// Where a forced key's request goes. Only `operator` reaches the
+/// operator commands; every delegate gets its one fixed service.
+#[derive(Debug, PartialEq, Eq)]
+enum Route<'a> {
+    Retry([&'a str; 4]),
+    Operator,
+    Backup,
+    Agent(&'a str, &'a str),
+    Builder(&'a str),
+    Advisor(&'a str),
+    Worker(&'a str),
+    Reader,
+}
+
+fn route<'a>(role: &'a str, request: &str) -> Option<Route<'a>> {
+    if let Some(job) = retry(role).filter(|_| request == "ready") {
+        return Some(Route::Retry(job));
+    }
+    let mut words = role.split(' ');
+    Some(
+        match (words.next(), words.next(), words.next(), words.next()) {
+            (Some("operator"), None, None, None) => Route::Operator,
+            (Some("backup"), None, None, None) => Route::Backup,
+            // `td-forge ssh` admits only Git, task and feedback requests.
+            (Some("agent"), Some(name), Some(grant), None) => Route::Agent(name, grant),
+            (Some("builder"), Some(name), None, None) if request == "ready" => Route::Builder(name),
+            (Some("advisor"), Some(name), None, None) if request == "brief" => Route::Advisor(name),
+            (Some("worker"), Some(name), None, None) if request == "checks" => Route::Worker(name),
+            (Some("reader"), None, None, None)
+                if matches!(
+                    request,
+                    "git-upload-pack 'td.git'" | "git-upload-pack '/td.git'"
+                ) =>
+            {
+                Route::Reader
+            }
+            _ => return None,
+        },
+    )
+}
+
 // Only a forced key command gets SSH_ORIGINAL_COMMAND from td-sshd.
 // An ordinary key asking to execute "operator" cannot select a role.
 pub(super) fn session(role: &str) -> io::Result<()> {
     let request = std::env::var("SSH_ORIGINAL_COMMAND").map_err(|_| invalid())?;
-    if let Some([name, ticket, job, state]) = retry(role).filter(|_| request == "ready") {
-        return Err(forge("serve-ready")
+    match route(role, &request).ok_or_else(invalid)? {
+        Route::Retry([name, ticket, job, state]) => Err(forge("serve-ready")
             .args([name, IDENTITY, suite(&mut [0; 128])?, ticket, job, state])
-            .exec());
-    }
-    let mut words = role.split(' ');
-    match (words.next(), words.next(), words.next(), words.next()) {
-        (Some("operator"), None, None, None) => operator(&request),
-        (Some("backup"), None, None, None) => backup::serve(DB, RUN, REPO),
-        (Some("agent"), Some(name), Some(grant), None) => {
-            Err(forge("ssh").args(["td.git", name, grant]).exec())
-        }
-        (Some("builder"), Some(name), None, None) if request == "ready" => {
-            Err(forge("serve-ready")
-                .args([name, IDENTITY, suite(&mut [0; 128])?])
-                .exec())
-        }
-        (Some("advisor"), Some(name), None, None) if request == "brief" => {
-            Err(forge("serve-advisor").arg(name).exec())
-        }
-        (Some("worker"), Some(name), None, None) if request == "checks" => {
-            Err(forge("serve-builder")
-                .args([name, IDENTITY, suite(&mut [0; 128])?])
-                .exec())
-        }
-        (Some("reader"), None, None, None)
-            if matches!(
-                request.as_str(),
-                "git-upload-pack 'td.git'" | "git-upload-pack '/td.git'"
-            ) =>
-        {
-            Err(Command::new(BIN)
-                .env("TD_FORGE_RUN", RUN)
-                .args(["upload-ref", "refs/heads/main", REPO])
-                .exec())
-        }
-        _ => Err(invalid()),
+            .exec()),
+        Route::Operator => operator(&request),
+        Route::Backup => backup::serve(DB, RUN, REPO),
+        Route::Agent(name, grant) => Err(forge("ssh").args(["td.git", name, grant]).exec()),
+        Route::Builder(name) => Err(forge("serve-ready")
+            .args([name, IDENTITY, suite(&mut [0; 128])?])
+            .exec()),
+        Route::Advisor(name) => Err(forge("serve-advisor").arg(name).exec()),
+        Route::Worker(name) => Err(forge("serve-builder")
+            .args([name, IDENTITY, suite(&mut [0; 128])?])
+            .exec()),
+        Route::Reader => Err(Command::new(BIN)
+            .env("TD_FORGE_RUN", RUN)
+            .args(["upload-ref", "refs/heads/main", REPO])
+            .exec()),
     }
 }
 
@@ -244,6 +266,7 @@ const FORWARDED: &[&str] = &[
     "candidate-diff-series",
     "approve",
     "override-checks",
+    "set-main",
     "land",
     "landing-log",
     "landed-bundle",
@@ -450,6 +473,48 @@ mod tests {
             assert!(forwarded(refused).is_none(), "{refused}");
         }
         assert!(forwarded("approve t r 0 -").is_some());
+    }
+
+    #[test]
+    fn only_the_operator_sets_main() {
+        let old = "a".repeat(40);
+        let request = format!("set-main refs/heads/catch-up {old} catch  up");
+        assert_eq!(route("operator", &request), Some(Route::Operator));
+        let cli = forwarded(&request).unwrap();
+        assert!(cli.get_args().eq([
+            "set-main",
+            REPO,
+            "refs/heads/catch-up",
+            &old,
+            "catch",
+            "",
+            "up"
+        ]));
+        // Delegates keep their one service whatever they ask for.
+        let digest = "b".repeat(64);
+        let retry = format!("retry laptop {digest} {digest} fail");
+        for role in [
+            "agent alpha 1.abc",
+            "builder b1",
+            "worker w1",
+            "advisor critic",
+            "reader",
+            "backup",
+            &retry,
+        ] {
+            assert_ne!(route(role, &request), Some(Route::Operator), "{role}");
+            assert!(matches!(
+                route(role, &request),
+                None | Some(Route::Agent(..) | Route::Backup)
+            ));
+        }
+        assert_eq!(
+            route("agent alpha 1.abc", &request),
+            Some(Route::Agent("alpha", "1.abc"))
+        );
+        assert_eq!(route("builder b1", "ready"), Some(Route::Builder("b1")));
+        assert_eq!(route("worker w1", "checks"), Some(Route::Worker("w1")));
+        assert_eq!(route("operator extra", &request), None);
     }
 
     #[test]

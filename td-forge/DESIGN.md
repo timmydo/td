@@ -918,7 +918,8 @@ publishes nothing. The same inbox and decision rules apply.
 
 #### Where a branch meets main
 
-Main's states are its ref events: each landing or import leaves main at
+Main's states are its ref events: each landing, set-main or import
+leaves main at
 one tip, generation and snapshot, and every past state stays readable.
 A partial index on main's event tips finds the generation that left
 main at a given commit. Only an event that names main first in its
@@ -968,7 +969,9 @@ A successful write increments the version. `main-policy REPO` prints
 Protection is permanent. From
 that point a direct replacement or removal of `refs/heads/main` through
 `update-refs` aborts the entire transaction. Ordinary receive and fork
-already refuse that destination. Policy changes leave ref history alone.
+already refuse that destination. After protection main moves only by
+a landing or the owner's [set-main](#set-main). Policy changes leave
+ref history alone.
 This is a local operator boundary. Restrict access to the database role.
 
 SUITE is a nonzero lowercase SHA-256 of the required suite definition,
@@ -1575,7 +1578,7 @@ restoring or replacing the store.
 Run immediately and sleep 1 to 3600 seconds between passes.
 After a transient connection error, busy database or unconfirmed
 publication, back off and reread durable state. Double the delay
-up to the larger of the configured interval and sixty seconds. Exit on policy or binding mismatch, divergence,
+up to the larger of the configured interval and sixty seconds. Exit on policy or binding mismatch, divergence, a refused rewrite,
 an outstanding send or uncertain transaction. Supervise each
 process group independently, bound transport time and log failures.
 A restart uses the same durable queue without client-side cursors.
@@ -1773,8 +1776,8 @@ The override replaces only the passing checks. `approve REPO TICKET
 RESULT 0 -` approves an overridden ticket, with attempt 0 and zero
 evidence and no record attempt under split policy. Landing requires
 that approval, the override and every other landing guard. An
-override approves nothing, and main stays protected: only `land`
-advances it, through the prepared candidate.
+override approves nothing and moves no ref: `land` advances main
+through the prepared candidate.
 
 An override waives missing checks, never a pass: when the ticket's
 current checks pass (both under split policy) it is refused with
@@ -1844,6 +1847,52 @@ This is private operator history, including original source identities.
 An entry establishes local integration only. A publisher needs its
 own durable acknowledgement for each destination.
 
+### Set main
+
+The owner may move protected main to a branch's exact tip without
+checks, approval or rebase: to catch main up to history that already
+passed on a pushed branch, to recover, or to rewind or rewrite main
+as a deliberate exception. Run `set-main REPO BRANCH EXPECTED
+REASON...`, or `ssh operator set-main BRANCH EXPECTED REASON...` on
+the appliance. Only the operator reaches it; agent, builder, worker,
+advisor and reader keys are never routed to it. BRANCH names an
+existing branch other than main. EXPECTED is main's current tip, a
+lease: if main has moved the command fails with "main is not at the
+expected commit" and changes nothing. A branch already at main's tip
+is refused. REASON follows the [check override](#check-override)
+rule, and the CLI records the actor `operator`.
+
+Main becomes the branch's tip with the branch's snapshot as stored,
+adopted as a fork adopts it: the root and up to 64 increments copy
+to a fresh series at the new generation, the pack bytes stay as the
+receive verified them, and nothing is rebuilt. The move is a
+fast-forward when EXPECTED is in the branch's verified closure and a
+rewrite otherwise; both are allowed, and both leave main's state at
+that generation a valid seed for later pushes (see [Where a branch
+meets main](#where-a-branch-meets-main)). A rewrite also clears every
+branch's integration marker, since landed prefixes recorded against
+the old main no longer describe the new one. The branch is retired
+with a second ref event at the same generation, as a full landing
+retires it. Open candidates were prepared against the old main, so
+they go stale and the queue prepares them again from the new one. The
+check policy is unchanged.
+
+The transaction records a 32-byte random ID, the branch, old and new
+tips, the fast-forward flag, the actor, the time and the reason, at
+the generation it moves main. `landing-log` interleaves these entries
+with landings in generation order as
+
+```text
+GENERATION ID BRANCH set-main forward|rewrite ACTOR AGAINST RESULT AT_MS REASON
+```
+
+so AGAINST and RESULT stay in the seventh and eighth fields.
+`review-audit REPO ID` prints `GENERATION set-main ACTOR AT_MS
+forward|rewrite AGAINST RESULT BRANCH REASON`. The review site's
+repository details list the latest eight under "Main set by the
+owner". A set ID is not a landing ticket: `landed-bundle` and
+`candidate-status` do not accept it.
+
 ### Export a completed landing
 
 `landed-bundle REPO TICKET RESULT` writes a standalone Git v3 bundle
@@ -1866,15 +1915,17 @@ This export neither contacts a remote nor acknowledges publication.
 ### Mirror destinations
 
 `add-mirror REPO NAME TICKET RESULT OLD -- PROGRAM [ARG ...]` registers
-one destination for protected main. Select the first completed landing
-to publish by ticket and exact result. OLD must be its AGAINST or
-`-` for an absent main. Choose an ASCII name of 1–64 letters,
+one destination for protected main. Select the first entry of the
+landing log to publish by its ticket, or a [set-main](#set-main) ID,
+and exact result. OLD must be its AGAINST or `-` for an absent main.
+Choose an ASCII name of 1–64 letters,
 digits, dots, underscores or hyphens starting with a letter or digit.
 Names are permanent. Registration alone runs no process.
 
-The registration covers this landing and all later landings in order.
-The landing log itself is the queue. Its insert is atomic with the
-advance of main regardless of the number of destinations. Each mirror
+The registration covers this entry and all later ones in order. The
+landing log itself is the queue, set-main entries included, and the
+rest of this section calls each entry a landing. Its insert is atomic
+with the advance of main regardless of the number of destinations. Each mirror
 has its own first generation and acknowledgement position. A missing
 acknowledgement leaves work pending even after a process restart.
 
@@ -1898,8 +1949,8 @@ zero. EXPECTED is the required old remote tip or `-`. NEXT is the
 earliest pending generation. With no work it is zero and TICKET and
 RESULT are dashes. ATTEMPT is the latest attempt number, initially
 zero. The state is `pending` before attempting the next landing,
-`sending`, `retry` or `diverged` while it remains unconfirmed, or
-`current` with no work. An epoch change overrides these with `restore`.
+`sending`, `retry`, `diverged` or `refused` while it remains
+unconfirmed, or `current` with no work. An epoch change overrides these with `restore`.
 This is recorded progress only. The command makes no remote connection.
 
 `mirrors REPO [AFTER]` returns up to 32 such rows in name order,
@@ -1946,8 +1997,25 @@ After interruption, read status and retry the same pending ticket
 using the latest attempt number.
 If the destination already advertises the result, acknowledge it
 without sending any pack. An unexpected tip or absence stops the
-update. Resolve divergence separately. No command forces a remote,
-rolls back main or publishes a branch. Serialize jobs per mirror.
+update. Resolve divergence separately. No command forces a remote
+past a tip it did not expect or publishes a branch. Serialize jobs
+per mirror.
+
+A set-main entry publishes like a landing, with its ID as TICKET. A
+fast-forward needs nothing more. A rewrite sends the update from the
+previous main to the new tip, which Git's receive-pack applies only
+while the destination is still at that previous main: the old ID in
+the command is the lease. Its result rarely shares a boundary with
+EXPECTED, so it usually sends the verified whole snapshot. A report
+that unpacked the pack and then declines main (`unpack ok` with `ng
+refs/heads/main ...`), as from a destination denying non-fast-forwards,
+records `refused` and leaves the mirror unacknowledged. An unpack
+error, such as a full disk, a malformed report or a lost connection
+stays a `retry`. Nothing retries a refusal on its own: the
+queue commands and `publish-live` stop on it, and the appliance's
+watchers do not restart a refused mirror. Once the destination
+accepts the rewrite, a single-ticket `publish` sends it again. A
+refused fast-forward is a `retry`, as for a landing.
 
 ### Catch up through a selected landing
 
@@ -1956,7 +2024,7 @@ authorizes all pending landings through this exact ticket and result
 for that destination. The endpoint must be among the first 32 pending
 landings. Pin the range before contacting the peer. Reject an older,
 unknown, mismatched or more distant endpoint without sending anything.
-Start only in `pending` or `retry`. For a divergent or interrupted
+Start only in `pending` or `retry`. For a divergent, refused or interrupted
 attempt, investigate and use single-ticket `publish` to reconcile.
 
 Process one landing at a time with the same per-ticket checks and
@@ -2007,6 +2075,8 @@ may instead require absence.
 - `retry` records an unconfirmed outcome, including local pack errors,
   receiver rejection, failed transport or missing readback. As with
   `sending` and `uncertain`, the dash conveys no remote observation.
+- `refused` records a destination's rejection of a set-main rewrite.
+  Only an explicit `publish` retries it.
 
 ### Resuming publication after restore
 
@@ -2338,7 +2408,8 @@ sends Git data to a peer.
 `review-audit REPO TICKET` lists committed browser actions
 as `REV ACTION ACTOR` in decision order, even after the ticket expires.
 A [check override](#check-override) precedes them as
-`REV override ACTOR AT_MS REASON`, whichever surface made it.
+`REV override ACTOR AT_MS REASON`, whichever surface made it. Given
+a [set-main](#set-main) ID it prints that entry instead.
 
 A review whose checks are unchecked, running, failed, canceled or
 awaiting the result check offers "Land without checks" with a required

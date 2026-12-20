@@ -47,10 +47,11 @@ two aliases, thresholds and observations.
   A filesystem estimate cannot guarantee enough Btrfs metadata space.
 - `mirrors` uses `mirrors` to read the appliance's primary and backup
   in one snapshot. Both must be current at the same acknowledged
-  generation and tip. Pending, sending, retry, divergence and restore
-  all need attention. Even a short publication in flight can trip this
-  check. The report contains no binding hashes or recovery tokens. It
-  describes recorded publication and makes no remote Git comparison.
+  generation and tip. Pending, sending, retry, divergence, a refused
+  rewrite of main and restore all need attention. Even a short
+  publication in flight can trip this check. The report contains no
+  binding hashes or recovery tokens. It describes recorded publication
+  and makes no remote Git comparison.
 - `builders` checks `builder-status` between two identical `builders`
   reads. Configured slots total the policy limits. Online slots count
   fresh idle sessions plus busy jobs, capped per builder by that limit.

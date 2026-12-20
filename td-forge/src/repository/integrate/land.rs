@@ -222,49 +222,123 @@ pub(super) fn run(
     Ok(())
 }
 
-pub(super) fn history(path: &Path, mut after: u64, mut out: impl Write) -> Result<(), Failure> {
+/// Landings and the owner's moves of main, merged in generation order.
+pub(super) fn history(
+    admission: &impl Reservations,
+    path: &Path,
+    mut after: u64,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    const PAGE: usize = 32;
+    let line = |lines: &mut Vec<(u64, String)>, g: u64, args: std::fmt::Arguments<'_>| {
+        let text = td_alloc::format_in(admission, args).map_err(|_| refs::Error::Allocation)?;
+        td_alloc::push_in(admission, lines, (g, text)).map_err(|_| refs::Error::Allocation)?;
+        Ok::<_, Failure>(())
+    };
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
             current(db)?;
             loop {
-                let mut count = 0;
-                db.query("landed_after", &[Arg::Value(Uint(after))], |r| {
-                    after = number(&r, 0)?;
-                    write!(
-                        out,
-                        "{after} {} {} {}:{} {} {} {} {} {} {} ",
-                        Id::Sha256(bytes(&r, 1)?),
-                        text(&r, 2)?,
-                        number(&r, 3)?,
-                        text(&r, 4)?,
-                        text(&r, 5)?,
-                        text(&r, 6)?,
-                        text(&r, 7)?,
-                        text(&r, 8)?,
-                        text(&r, 9)?,
-                        Id::Sha256(bytes(&r, 10)?),
-                    )?;
-                    // An approval under an override binds no check result.
-                    match number(&r, 11)? {
-                        0 => write!(out, "0 - override")?,
-                        attempt => write!(out, "{attempt} {}", Id::Sha256(bytes(&r, 12)?))?,
-                    }
-                    let attempt = number(&r, 13)?;
-                    if attempt > 0 {
-                        write!(out, " {attempt} {}", Id::Sha256(bytes(&r, 14)?))?;
-                    }
-                    writeln!(out)?;
-                    count += 1;
-                    Ok(())
+                let mut lines = Vec::new();
+                landings(db, after, |g, text| line(&mut lines, g, text))?;
+                let landed = lines.len();
+                let last_landing = lines.last().map(|(g, _)| *g);
+                db.query("main_sets_after", &[Arg::Value(Uint(after))], |r| {
+                    let id = Id::Sha256(bytes(&r, 8)?);
+                    let set = set_main::MainSet::parse(&r, 0)?;
+                    line(
+                        &mut lines,
+                        set.generation,
+                        format_args!(
+                            "{} {id} {} set-main {} {} {} {} {} {}",
+                            set.generation,
+                            set.branch,
+                            set.kind(),
+                            set.actor,
+                            set.old,
+                            set.new,
+                            set.at_ms,
+                            set.reason
+                        ),
+                    )
                 })?;
-                if count < 32 {
-                    return Ok(());
+                let sets = lines.len().checked_sub(landed).ok_or_else(invalid)?;
+                let last_set = lines.last().map(|(g, _)| *g).filter(|_| sets > 0);
+                // A full page may continue past the other page's entries.
+                let bound = [(landed, last_landing), (sets, last_set)]
+                    .into_iter()
+                    .filter_map(|(n, last)| last.filter(|_| n == PAGE))
+                    .min();
+                lines.sort_unstable_by_key(|(g, _)| *g);
+                for (g, text) in &lines {
+                    if bound.is_none_or(|end| *g <= end) {
+                        writeln!(out, "{text}")?;
+                    }
+                }
+                match bound {
+                    Some(end) if end > after => after = end,
+                    Some(_) => return Err(invalid().into()),
+                    None => return Ok(()),
                 }
             }
         })
     })?;
     Ok(out.flush()?)
+}
+
+fn landings(
+    db: &mut Db<'_>,
+    after: u64,
+    mut line: impl FnMut(u64, std::fmt::Arguments<'_>) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    db.query("landed_after", &[Arg::Value(Uint(after))], |r| {
+        let g = number(&r, 0)?;
+        let pass = |n| match number(&r, n)? {
+            0 => Ok(None),
+            attempt => Ok::<_, Failure>(Some((attempt, bytes::<32>(&r, n + 1)?))),
+        };
+        let approved = Approved {
+            full: pass(11)?,
+            record: pass(13)?,
+        };
+        line(
+            g,
+            format_args!(
+                "{g} {} {} {}:{} {} {} {} {} {} {} {approved}",
+                Id::Sha256(bytes(&r, 1)?),
+                text(&r, 2)?,
+                number(&r, 3)?,
+                text(&r, 4)?,
+                text(&r, 5)?,
+                text(&r, 6)?,
+                text(&r, 7)?,
+                text(&r, 8)?,
+                text(&r, 9)?,
+                Id::Sha256(bytes(&r, 10)?),
+            ),
+        )
+    })
+}
+
+/// The approved attempts that end a landing-log line.
+struct Approved {
+    full: Option<(u64, [u8; 32])>,
+    record: Option<(u64, [u8; 32])>,
+}
+
+impl std::fmt::Display for Approved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // An approval under an override binds no check result.
+        match self.full {
+            None => write!(f, "0 - override")?,
+            Some((attempt, evidence)) => write!(f, "{attempt} {}", Id::Sha256(evidence))?,
+        }
+        if let Some((attempt, evidence)) = self.record {
+            write!(f, " {attempt} {}", Id::Sha256(evidence))?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn bundle(

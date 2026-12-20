@@ -447,7 +447,55 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
         queue.main
     ))?;
     policy_info(page, &queue.policy)?;
+    main_sets(page, path)?;
     Ok(page.text("</details>")?)
+}
+
+/// The owner's latest moves of main, which no landing explains.
+fn main_sets(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), Failure> {
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            let mut shown = false;
+            db.query("recent_main_sets", &[], |r| {
+                let set = set_main::MainSet::parse(&r, 0)?;
+                if !shown {
+                    page.text(r#"<h3 id="main-set">Main set by the owner</h3><ul>"#)?;
+                    shown = true;
+                }
+                let kind = if set.forward {
+                    "Fast-forward"
+                } else {
+                    "Rewrite"
+                };
+                page.markup(format_args!(
+                    "<li>{kind} &middot; Generation {} from ",
+                    set.generation
+                ))?;
+                branch(page, set.branch)?;
+                page.text(" (by ")?;
+                page.escape(set.actor.as_bytes(), false)?;
+                page.markup(format_args!(", {})<br>", overrides::Utc(set.at_ms)))?;
+                page.review_text(set.reason.as_bytes(), true)?;
+                let id = |s: &str| {
+                    [Format::Sha1, Format::Sha256]
+                        .into_iter()
+                        .find_map(|f| Id::from_hex(f, s))
+                        .ok_or_else(invalid)
+                };
+                page.markup(format_args!(
+                    "<br><code>{}</code> &rarr; <code>{}</code></li>",
+                    id(set.old)?,
+                    id(set.new)?
+                ))?;
+                Ok(())
+            })?;
+            if shown {
+                page.text("</ul>")?;
+            }
+            Ok(())
+        })
+    })
 }
 
 fn policy_info(page: &mut Page<'_, impl Reservations>, policy: &Policy) -> Render {
@@ -720,6 +768,7 @@ fn destinations(
             "sending" => "Sending",
             "retry" => "Retry needed",
             "diverged" => "Diverged",
+            "refused" => "Refused, needs the owner",
             "restore" => "Restore reconciliation needed",
             _ => return Err(invalid().into()),
         };
@@ -738,8 +787,19 @@ fn destinations(
                 mirror.confirmed
             ))?;
         }
-        if let Some(next) = &mirror.next {
-            page.markup(format_args!("<p><a href=\"?history={}\">Next landing &middot; Generation {}</a><br><code>{}</code></p>",Id::Sha256(next.ticket),next.generation,next.result))?;
+        match mirror.next.as_ref().map(|next| (next, next.entry)) {
+            Some((next, mirror::Entry::Landing)) => {
+                page.markup(format_args!("<p><a href=\"?history={}\">Next landing &middot; Generation {}</a><br><code>{}</code></p>",Id::Sha256(next.ticket),next.generation,next.result))?;
+            }
+            Some((next, entry)) => {
+                let kind = if entry == mirror::Entry::Rewrite {
+                    "rewrite, published with a lease on the previous main"
+                } else {
+                    "fast-forward"
+                };
+                page.markup(format_args!("<p>Next: main set by the owner ({kind}) &middot; Generation {}<br><code>{}</code></p>",next.generation,next.result))?;
+            }
+            None => {}
         }
     }
     if entries.len() == 32 {

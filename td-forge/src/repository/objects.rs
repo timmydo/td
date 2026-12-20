@@ -989,10 +989,34 @@ impl Objects {
             return Err(invalid().into());
         }
         snapshot.verify_since(head, start)?;
+        self.bound_index(admission, head, tip, &snapshot)
+    }
+
+    /// The branch's cached index, for a ref that adopts its exact packs.
+    pub(super) fn adopted_index(
+        &self,
+        admission: &impl Reservations,
+        head: &Head,
+        tip: td_git::Tip<'_>,
+    ) -> Result<Option<Vec<u8>>, Failure> {
+        let (snapshot, size) = self.pin(admission, head, pack::MAX_PACK)?;
+        if !tip.accepts_pack(&snapshot.prefix, size) {
+            return Err(invalid().into());
+        }
+        self.bound_index(admission, head, tip, &snapshot)
+    }
+
+    fn bound_index(
+        &self,
+        admission: &impl Reservations,
+        head: &Head,
+        tip: td_git::Tip<'_>,
+        snapshot: &Snapshot,
+    ) -> Result<Option<Vec<u8>>, Failure> {
         // A concurrent advance can replace the cache. Readers always
         // validate the binding and fall back to the immutable packs.
         Ok(self
-            .cache(admission, head, tip.reference(), &snapshot)?
+            .cache(admission, head, tip.reference(), snapshot)?
             .filter(pack::CachedIndex::matches_binding)
             .map(|c| c.bytes))
     }

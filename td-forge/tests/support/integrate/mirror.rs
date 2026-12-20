@@ -1,6 +1,6 @@
 use super::*;
 
-fn landed(f: &Fixture, base: &str, n: u64, message: &str) -> Plan {
+pub(super) fn landed(f: &Fixture, base: &str, n: u64, message: &str) -> Plan {
     let tip = f.submit(message);
     let pin = format!("{n}:{tip}");
     let p = prepare(f, &pin, base, &tip, "0");
@@ -240,7 +240,7 @@ pub(super) fn register(f: &Fixture, path: &str, plan: &Plan, old: &str) {
     ]);
 }
 
-fn send(f: &Fixture, path: &str, p: &Plan) {
+pub(super) fn send(f: &Fixture, path: &str, p: &Plan) {
     let status = f.run(&["mirror-status", "repo", path]);
     let previous = status.split_whitespace().nth(7).unwrap();
     f.run(&[

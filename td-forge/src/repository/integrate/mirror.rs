@@ -16,10 +16,81 @@ fn transport(
     Ok(digest.finalize())
 }
 
+/// What moved main at a queued generation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Entry {
+    Landing,
+    /// The owner set main to a branch that contains it.
+    Forward,
+    /// The owner set main to a branch that does not contain it.
+    Rewrite,
+}
+
+/// One queued move of main: a landing's ticket or a set-main ID.
 pub(super) struct Landing {
     pub(super) generation: u64,
     pub(super) ticket: [u8; 32],
+    pub(super) against: Id,
     pub(super) result: Id,
+    pub(super) entry: Entry,
+}
+
+/// The first moves of main after `after`, landings and the owner's
+/// alike, in generation order: up to 32, or only the first with `one`.
+pub(super) fn queued(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    format: Format,
+    after: u64,
+    one: bool,
+) -> Result<Vec<Landing>, Failure> {
+    let parse = |s: &str| Id::from_hex(format, s).ok_or_else(invalid);
+    let mut items = Vec::new();
+    let add = |items: &mut Vec<Landing>, item| {
+        td_alloc::push_in(admission, items, item).map_err(|_| refs::Error::Allocation.into())
+    };
+    let (landings, against, result) = if one {
+        ("next_landing", 2, 3)
+    } else {
+        ("landed_after", 7, 8)
+    };
+    db.query(landings, &[Arg::Value(Uint(after))], |r| {
+        let item = Landing {
+            generation: number(&r, 0)?,
+            ticket: bytes(&r, 1)?,
+            against: parse(text(&r, against)?)?,
+            result: parse(text(&r, result)?)?,
+            entry: Entry::Landing,
+        };
+        add(&mut items, item)
+    })?;
+    let sets = if one {
+        "next_main_set"
+    } else {
+        "main_sets_after"
+    };
+    db.query(sets, &[Arg::Value(Uint(after))], |r| {
+        let Some(Value::Bool(forward)) = r.get(4) else {
+            return Err(invalid().into());
+        };
+        let item = Landing {
+            generation: number(&r, 0)?,
+            ticket: bytes(&r, if one { 1 } else { 8 })?,
+            against: parse(text(&r, 2)?)?,
+            result: parse(text(&r, 3)?)?,
+            entry: if forward {
+                Entry::Forward
+            } else {
+                Entry::Rewrite
+            },
+        };
+        add(&mut items, item)
+    })?;
+    // Each page holds the first entries of its kind, so the first of the
+    // merged list are the first of all.
+    items.sort_unstable_by_key(|item| item.generation);
+    items.truncate(if one { 1 } else { 32 });
+    Ok(items)
 }
 
 pub(super) struct Mirror {
@@ -33,7 +104,12 @@ pub(super) struct Mirror {
 }
 
 impl Mirror {
-    fn read(db: &mut Db<'_>, format: Format, name: &str) -> Result<Self, Failure> {
+    fn read(
+        admission: &impl Reservations,
+        db: &mut Db<'_>,
+        format: Format,
+        name: &str,
+    ) -> Result<Self, Failure> {
         let parse = |s: &str| Id::from_hex(format, s).ok_or_else(invalid);
         let mut entry = None;
         let epoch = db.ready.store_epoch;
@@ -82,6 +158,7 @@ impl Mirror {
                         "diverged" => "diverged",
                         "sending" => "sending",
                         "retry" | "uncertain" => "retry",
+                        "refused" => "refused",
                         _ => return Err(invalid().into()),
                     });
                     Ok(())
@@ -92,22 +169,15 @@ impl Mirror {
         let after = mirror
             .confirmed
             .max(first.checked_sub(1).ok_or_else(invalid)?);
-        db.query("next_landing", &[Arg::Value(Uint(after))], |r| {
-            let generation = number(&r, 0)?;
-            let against = parse(text(&r, 2)?)?;
-            if (mirror.confirmed == 0 && generation != first)
-                || (mirror.expected != Some(against)
+        mirror.next = queued(admission, db, format, after, true)?.pop();
+        if let Some(next) = &mirror.next {
+            if (mirror.confirmed == 0 && next.generation != first)
+                || (mirror.expected != Some(next.against)
                     && (mirror.confirmed != 0 || mirror.expected.is_some()))
             {
                 return Err(invalid().into());
             }
-            mirror.next = Some(Landing {
-                generation,
-                ticket: bytes(&r, 1)?,
-                result: parse(text(&r, 3)?)?,
-            });
-            Ok(())
-        })?;
+        }
         if mirror.next.is_none() && (mirror.confirmed == 0 || mirror.pending != "pending") {
             return Err(invalid().into());
         }
@@ -206,7 +276,7 @@ pub(super) fn page(
             })?;
             let mut page = Vec::new();
             for name in names {
-                let mirror = Mirror::read(db, format, &name)?;
+                let mirror = Mirror::read(admission, db, format, &name)?;
                 td_alloc::push_in(admission, &mut page, (name, mirror))
                     .map_err(|_| refs::Error::Allocation)?;
             }
@@ -240,7 +310,7 @@ pub(super) fn run(
             (Some(n), None) => previous_number(arg(&n)?)?,
             _ => return Err(Failure::Usage),
         };
-        return history(path, name, after, out);
+        return history(admission, path, name, after, out);
     }
     if command == "mirror-status" {
         if args.next().is_some() {
@@ -250,7 +320,7 @@ pub(super) fn run(
             Objects::open(path, &db.ready.store_id, false)?;
             db.snapshot(|db| {
                 let (format, _) = current(db)?;
-                Mirror::read(db, format, name)
+                Mirror::read(admission, db, format, name)
             })
         })?;
         mirror.show(name, &mut out)?;
@@ -339,36 +409,69 @@ pub(super) fn run(
     })
 }
 
-fn history(path: &Path, name: &str, mut after: u64, mut out: impl Write) -> Result<(), Failure> {
+fn history(
+    admission: &impl Reservations,
+    path: &Path,
+    name: &str,
+    mut after: u64,
+    mut out: impl Write,
+) -> Result<(), Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
             let (format, _) = current(db)?;
-            let end = Mirror::read(db, format, name)?.attempt;
+            let end = Mirror::read(admission, db, format, name)?.attempt;
             while after < end {
                 let previous = after;
+                let mut rows = Vec::new();
                 db.query(
                     "delivery_log",
                     &[Arg::Value(Text(name)), Arg::Value(Uint(after))],
                     |r| {
                         after = number(&r, 0)?;
-                        writeln!(
-                            out,
-                            "{after} {} {} {} {}",
-                            number(&r, 1)?,
-                            Id::Sha256(bytes(&r, 2)?),
-                            text(&r, 3)?,
-                            text(&r, 4)?
-                        )?;
+                        let row = (
+                            after,
+                            bytes::<32>(&r, 1)?,
+                            td_alloc::string_in(admission, text(&r, 2)?)
+                                .map_err(|_| refs::Error::Allocation)?,
+                            td_alloc::string_in(admission, text(&r, 3)?)
+                                .map_err(|_| refs::Error::Allocation)?,
+                        );
+                        td_alloc::push_in(admission, &mut rows, row)
+                            .map_err(|_| refs::Error::Allocation)?;
                         Ok(())
                     },
                 )?;
                 if after <= previous {
                     return Err(invalid().into());
                 }
+                for (attempt, ticket, outcome, observed) in rows {
+                    let generation = entry_generation(db, &ticket)?;
+                    writeln!(
+                        out,
+                        "{attempt} {generation} {} {outcome} {observed}",
+                        Id::Sha256(ticket)
+                    )?;
+                }
             }
             Ok(())
         })
     })?;
     Ok(out.flush()?)
+}
+
+/// The generation of the landing or move of main a delivery names.
+fn entry_generation(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<u64, Failure> {
+    let mut generation = None;
+    db.query("landed", &[Arg::Value(Bytes(ticket))], |r| {
+        generation = Some(number(&r, 0)?);
+        Ok(())
+    })?;
+    if generation.is_none() {
+        db.query("main_set", &[Arg::Value(Bytes(ticket))], |r| {
+            generation = Some(number(&r, 0)?);
+            Ok(())
+        })?;
+    }
+    generation.ok_or_else(|| invalid().into())
 }

@@ -54,6 +54,18 @@ fn transport_error(_: io::Error) -> Failure {
     Failure::MirrorTransport
 }
 
+/// Whether a report unpacked the pack and then declined this exact ref:
+/// a policy refusal. Unpack errors and malformed reports are transient.
+fn rejected(target: Tip<'_>, unpack: &[u8], status: &[u8]) -> bool {
+    let unpack = unpack.strip_suffix(b"\n").unwrap_or(unpack);
+    let status = status.strip_suffix(b"\n").unwrap_or(status);
+    unpack == b"unpack ok"
+        && status
+            .strip_prefix(b"ng ")
+            .and_then(|rest| rest.strip_prefix(target.reference().as_bytes()))
+            .is_some_and(|rest| rest.first() == Some(&b' '))
+}
+
 fn exchange(
     admission: &(impl Reservations + Sync),
     argv: &[OsString],
@@ -69,7 +81,7 @@ fn exchange(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let result = (|| {
+    let result = (|| -> Result<Result<Action, Failure>, Failure> {
         let mut input = child.stdout.take().ok_or_else(invalid)?;
         let mut output = child.stdin.take().ok_or_else(invalid)?;
         let mut buf = [0; MAX_PAYLOAD];
@@ -97,15 +109,22 @@ fn exchange(
                 &mut output,
             )?;
             drop(output);
+            let mut unpack = [0; MAX_PAYLOAD];
             let mut status = [0; MAX_PAYLOAD];
-            if !accepted(
-                tip,
-                read_packet(&mut input, &mut buf).map_err(transport_error)?,
-                read_packet(&mut input, &mut status).map_err(transport_error)?,
-            ) || !read_packet(&mut input, &mut buf)
+            let unpack = read_packet(&mut input, &mut unpack).map_err(transport_error)?;
+            let status = read_packet(&mut input, &mut status).map_err(transport_error)?;
+            let verdict = accepted(tip, unpack, status);
+            let refused = rejected(tip, unpack, status);
+            if !read_packet(&mut input, &mut buf)
                 .map_err(transport_error)?
                 .is_empty()
             {
+                return Err(Failure::MirrorTransport);
+            }
+            if refused {
+                return Ok(Err(Failure::MirrorRefused));
+            }
+            if !verdict {
                 return Err(Failure::MirrorTransport);
             }
         } else {
@@ -113,13 +132,13 @@ fn exchange(
             drop(output);
         }
         crate::require_eof(input).map_err(transport_error)?;
-        Ok(action)
+        Ok(Ok(action))
     })();
-    if result.is_err() {
+    if !matches!(result, Ok(Ok(_))) {
         let _ = child.kill();
     }
     let status = child.wait().map_err(transport_error)?;
-    let action = result?;
+    let action = result??;
     if !status.success() {
         return Err(Failure::MirrorTransport);
     }
@@ -138,7 +157,7 @@ pub(super) fn resume(
         Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
             let (format, _) = current(db)?;
-            let mirror = Mirror::read(db, format, name)?;
+            let mirror = Mirror::read(admission, db, format, name)?;
             if mirror.binding != *binding {
                 return Err(Failure::MirrorBinding);
             }
@@ -206,7 +225,7 @@ impl Peer<'_> {
                     }
                     None => None,
                 };
-                let mirror = Mirror::read(db, format, self.name)?;
+                let mirror = Mirror::read(admission, db, format, self.name)?;
                 if mirror.binding != *self.binding {
                     return Err(Failure::MirrorBinding);
                 }
@@ -223,30 +242,22 @@ impl Peer<'_> {
                     return Ok((db.ready, Vec::new(), mirror.attempt));
                 };
                 let after = first.generation.checked_sub(1).ok_or_else(invalid)?;
-                let mut items = Vec::new();
-                let mut found = false;
-                db.query("landed_after", &[Arg::Value(Uint(after))], |r| {
-                    if found {
-                        return Ok(());
-                    }
-                    let key = bytes::<32>(&r, 1)?;
-                    let tip = text(&r, 8)?;
-                    let id = Id::from_hex(format, tip).ok_or_else(invalid)?;
-                    td_alloc::push_in(admission, &mut items, (key, id))
-                        .map_err(|_| refs::Error::Allocation)?;
-                    found = target == Some((key, id));
-                    Ok(())
-                })?;
+                let mut items = queued(admission, db, format, after, false)?;
+                if let Some((ticket, result)) = target {
+                    let end = items
+                        .iter()
+                        .position(|item| item.ticket == ticket && item.result == result)
+                        .ok_or(refs::Error::Stale)?;
+                    items.truncate(end.checked_add(1).ok_or_else(invalid)?);
+                }
                 if items.is_empty() {
                     return Err(invalid().into());
-                }
-                if target.is_some() && !found {
-                    return Err(refs::Error::Stale.into());
                 }
                 Ok((db.ready, items, mirror.attempt))
             })
         })?;
-        for (key, id) in items {
+        for item in items {
+            let (key, id) = (item.ticket, item.result);
             let mut buf = [0; 64];
             let tip = format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?;
             self.publish(admission, &key, tip, prior, Some(&ready))?;
@@ -269,16 +280,16 @@ impl Peer<'_> {
             argv,
             binding,
         } = *self;
-        let (ready, source, tip, old, attempt) = connect(|db| {
+        let (ready, source, tip, old, attempt, entry) = connect(|db| {
             if batch.is_some_and(|pin| {
                 pin.store_id != db.ready.store_id || pin.store_epoch != db.ready.store_epoch
             }) {
                 return Err(refs::Error::Stale.into());
             }
             let objects = Objects::open(path, &db.ready.store_id, false)?;
-            let (source, tip, previous, old, generation, last) = db.snapshot(|db| {
+            let (source, tip, previous, old, generation, last, entry) = db.snapshot(|db| {
                 let (format, _) = current(db)?;
-                let mirror = Mirror::read(db, format, name)?;
+                let mirror = Mirror::read(admission, db, format, name)?;
                 if mirror.binding != *binding {
                     return Err(Failure::MirrorBinding);
                 }
@@ -306,6 +317,7 @@ impl Peer<'_> {
                     mirror.expected,
                     next.generation,
                     mirror.attempt,
+                    next.entry,
                 ))
             })?;
             let attempt = last.checked_add(1).ok_or_else(invalid)?;
@@ -323,7 +335,7 @@ impl Peer<'_> {
                     Arg::Value(Uint(last)),
                 ],
             )?;
-            Ok((db.ready, source, tip, old, attempt))
+            Ok((db.ready, source, tip, old, attempt, entry))
         })?;
         let reply = deliver(admission, argv, tip, old, &source);
         let mut buf = [0; 64];
@@ -334,6 +346,8 @@ impl Peer<'_> {
                 format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?,
             ),
             Err(Failure::MirrorDiverged(None)) => ("diverged", "-"),
+            // A refused rewrite needs the owner, so no batch retries it.
+            Err(Failure::MirrorRefused) if entry == Entry::Rewrite => ("refused", "-"),
             Err(_) => ("retry", "-"),
         };
         connect(|db| {
@@ -353,7 +367,11 @@ impl Peer<'_> {
                 ],
             )
         })?;
-        reply.map(|_| ())
+        match reply {
+            // A refused landing stays a retry, as it always was.
+            Err(Failure::MirrorRefused) if entry != Entry::Rewrite => Err(Failure::MirrorTransport),
+            reply => reply.map(|_| ()),
+        }
     }
 }
 
@@ -390,6 +408,30 @@ mod tests {
         assert_eq!(thin_base(Some(old), false), None);
         assert_eq!(thin_base(Some(old), true), Some(old));
         assert_eq!(thin_base(None, true), None);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn only_a_declined_ref_after_a_clean_unpack_is_refused() {
+        let tip = "b".repeat(40);
+        let main = Tip::from_ref(Format::Sha1, &tip, "refs/heads/main").unwrap();
+        let ok = b"unpack ok\n".as_slice();
+        assert!(rejected(main, ok, b"ng refs/heads/main non-fast-forward\n"));
+        assert!(rejected(main, ok, b"ng refs/heads/main denied"));
+        for (unpack, status) in [
+            // A receiver that could not store the pack, as on a full disk.
+            (
+                b"unpack index-pack abnormal exit\n".as_slice(),
+                b"ng refs/heads/main unpacker error\n".as_slice(),
+            ),
+            (ok, b"ok refs/heads/main\n"),
+            (ok, b"ng refs/heads/mainline non-fast-forward\n"),
+            (ok, b"ng refs/heads/main"),
+            (ok, b"garbage"),
+            (ok, b""),
+        ] {
+            assert!(!rejected(main, unpack, status), "{status:?}");
+        }
     }
 
     #[test]

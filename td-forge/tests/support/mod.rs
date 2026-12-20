@@ -20,11 +20,25 @@ mod sockets;
 #[path = "../../src/appliance/migration.rs"]
 mod migration;
 
-/// The schema this build serves, the one deployed stores hold before
-/// their latest migration, and the first one deployed.
+/// The schema this build serves.
 pub const SCHEMA: &[u8] = include_bytes!("../../forge.tdb");
-pub const PREVIOUS_SCHEMA: &[u8] = include_bytes!("forge-v2.tdb");
+/// Every schema deployed before it, version 1 first. A new version
+/// appends the one it replaces here.
+pub const EARLIER: &[&[u8]] = &[
+    include_bytes!("forge-v1.tdb"),
+    include_bytes!("forge-v2.tdb"),
+    include_bytes!("forge-v3.tdb"),
+];
+/// The schema deployed stores hold before their latest migration.
+pub const PREVIOUS_SCHEMA: &[u8] = include_bytes!("forge-v3.tdb");
 pub const FIRST_SCHEMA: &[u8] = include_bytes!("forge-v1.tdb");
+
+/// The deployed schema of `version`, before this build's.
+pub fn earlier(version: u64) -> &'static [u8] {
+    EARLIER
+        .get(usize::try_from(version).unwrap().checked_sub(1).unwrap())
+        .unwrap()
+}
 
 /// The version `SCHEMA` declares on its first line.
 pub fn schema_version() -> u64 {
@@ -81,9 +95,9 @@ fn database_server() {
                 size,
                 log_bytes: file::default_log(size),
                 schema: Some(match version.to_str() {
-                    Some("previous") => PREVIOUS_SCHEMA,
-                    Some("first") => FIRST_SCHEMA,
-                    _ => SCHEMA,
+                    Some("current") => SCHEMA,
+                    Some(n) => earlier(n.parse().unwrap()),
+                    None => SCHEMA,
                 }),
             },
         )
@@ -138,12 +152,27 @@ impl Database {
 
     /// A store created under the previous schema.
     pub fn start_previous() -> Self {
-        Self::start_with(Some("previous"))
+        Self::start_at(EARLIER.len() as u64)
     }
 
     /// A store created under the first deployed schema.
     pub fn start_first() -> Self {
-        Self::start_with(Some("first"))
+        Self::start_at(1)
+    }
+
+    /// A store created under the deployed schema of `version`.
+    pub fn start_at(version: u64) -> Self {
+        Self::start_with(Some(&version.to_string()))
+    }
+
+    /// Migrate a store at `version` through every later schema to this
+    /// build's, as successive deployments would.
+    pub fn catch_up(&mut self, version: u64) {
+        let current = schema_version();
+        for next in version + 1..current {
+            self.migrate(earlier(next), next, &[]);
+        }
+        self.migrate(SCHEMA, current, &[]);
     }
 
     fn start_with(create: Option<&str>) -> Self {

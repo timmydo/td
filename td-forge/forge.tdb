@@ -1,4 +1,4 @@
-store forge version 3;
+store forge version 4;
 
 role forge;
 abort moved = 1;
@@ -327,12 +327,30 @@ table deliveries {
     observed text(64),
     primary key (name, attempt),
     check (attempt > 0),
-    check ((outcome in ('sending', 'uncertain', 'retry') and observed = '-')
+    -- A ticket names a landing or a main_sets entry. A destination that
+    -- refuses a rewrite of main is `refused`, which no batch retries.
+    check ((outcome in ('sending', 'uncertain', 'retry', 'refused') and observed = '-')
         or outcome = 'diverged'
         or (outcome in ('sent', 'observed') and observed != '-')),
     foreign key (name) references mirrors,
     index by_ticket (ticket),
-    foreign key (ticket) references landings,
+}
+
+-- The owner's direct moves of main to a branch's exact tip. Each is a
+-- main state and, like a landing, an entry the mirrors publish in order.
+table main_sets {
+    generation u64,
+    id bytes(32),
+    branch text(211),
+    old_tip text(64),
+    new_tip text(64),
+    forward bool,
+    actor text(64),
+    reason text(200),
+    at_ms u64,
+    primary key (generation),
+    unique index by_id (id),
+    check (generation > 0 and actor != '' and reason != '' and old_tip != new_tip),
 }
 
 table decisions {
@@ -1200,6 +1218,54 @@ query landed_after(after u64) for forge {
     where l.generation > $after order by key limit 32
 }
 
+-- The owner's exception: main takes the branch's exact tip and snapshot,
+-- as a fork would, without checks or approval. A rewrite clears every
+-- integration marker, since main may no longer hold the landings behind
+-- them. The branch is retired at the same generation, as after a landing.
+command set_main(g u64, branch text(211), old text(64), tip text(64), series u64, forward bool,
+                 id bytes(32), actor text(64), reason text(200), at_ms u64) for forge {
+    require one protection where singleton = 1 else stale;
+    require one branches where name = 'refs/heads/main' and tip = $old and $old != $tip else stale;
+    require one branches where name = $branch and tip = $tip and $branch != 'refs/heads/main'
+        and ((series = 0 and $series = 0) or (series > 0 and $series = $g and $g > series))
+        else stale;
+    let source = select pack, series from branches where name = $branch;
+    let inherited = select generation, pack from increments
+        where series = source.series order by key limit 64;
+    for part in inherited {
+        insert increments (series, generation, pack) values ($series, part.generation, part.pack);
+    }
+    update branches set tip = $tip, pack = source.pack, series = $series
+        where name = 'refs/heads/main';
+    insert events (generation, position, name, old_tip, new_tip, pack, series)
+        values ($g, 0, 'refs/heads/main', $old, $tip, source.pack, $series);
+    let marked = select name from branches where $forward = false and integrated != '-'
+        order by key limit 1024 scan 1025;
+    for item in marked {
+        update branches set integrated = '-' where name = item.name;
+    }
+    delete from branches where name = $branch;
+    insert events (generation, position, name, old_tip, new_tip)
+        values ($g, 1, $branch, $tip, '-');
+    insert main_sets (generation, id, branch, old_tip, new_tip, forward, actor, reason, at_ms)
+        values ($g, $id, $branch, $old, $tip, $forward, $actor, $reason, $at_ms);
+}
+
+query main_sets_after(after u64) for forge {
+    select generation, branch, old_tip, new_tip, forward, actor, reason, at_ms, id
+    from main_sets where generation > $after order by key limit 32
+}
+
+query recent_main_sets() for forge {
+    select generation, branch, old_tip, new_tip, forward, actor, reason, at_ms
+    from main_sets order by key desc limit 8
+}
+
+query main_set(id bytes(32)) for forge {
+    select generation, branch, old_tip, new_tip, forward, actor, reason, at_ms
+    from main_sets using by_id where id = $id
+}
+
 query queue() for forge {
     select name, submission, tip, decision, disposition, prepared
     from branches where submission > 0 order by key limit 1025 scan 128
@@ -1226,12 +1292,23 @@ query main_at(g u64) for forge {
 command add_mirror(name text(64), binding bytes(32), epoch bytes(16), ticket bytes(32),
                    result text(64), expected text(64)) for forge {
     require none mirrors where name = $name else stale;
-    require one candidates using by_ticket where ticket = $ticket and result = $result
-        and ($expected = '-' or against = $expected) else stale;
-    require one landings where ticket = $ticket else stale;
+    -- The first entry is a landing or the owner's move of main.
+    require one repository where singleton = 1 and
+        ((exists(select ticket from landings where ticket = $ticket)
+            and exists(select ticket from candidates using by_ticket where ticket = $ticket
+                and result = $result and ($expected = '-' or against = $expected)))
+         or exists(select generation from main_sets using by_id where id = $ticket
+            and new_tip = $result and ($expected = '-' or old_tip = $expected))) else stale;
     let l = select generation from landings where ticket = $ticket;
-    insert mirrors (name, binding, epoch, first_g, expected)
-        values ($name, $binding, $epoch, l.generation, $expected);
+    for item in l {
+        insert mirrors (name, binding, epoch, first_g, expected)
+            values ($name, $binding, $epoch, item.generation, $expected);
+    }
+    let s = select generation from main_sets using by_id where id = $ticket;
+    for item in s {
+        insert mirrors (name, binding, epoch, first_g, expected)
+            values ($name, $binding, $epoch, item.generation, $expected);
+    }
 }
 
 query mirror_names(after text(64)) for forge {
@@ -1249,14 +1326,18 @@ query next_landing(after u64) for forge {
     where l.generation > $after order by key limit 1
 }
 
+query next_main_set(after u64) for forge {
+    select generation, id, old_tip, new_tip, forward from main_sets
+    where generation > $after order by key limit 1
+}
+
 query delivery(name text(64), n u64) for forge {
     select outcome from deliveries where name = $name and attempt = $n
 }
 
 query delivery_log(name text(64), after u64) for forge {
-    select d.attempt, l.generation, d.ticket, d.outcome, d.observed
-    from deliveries as d join landings as l on l.ticket = d.ticket
-    where d.name = $name and d.attempt > $after order by key limit 32
+    select attempt, ticket, outcome, observed from deliveries
+    where name = $name and attempt > $after order by key limit 32
 }
 
 command start_delivery(name text(64), binding bytes(32), epoch bytes(16), previous u64,
@@ -1266,7 +1347,11 @@ command start_delivery(name text(64), binding bytes(32), epoch bytes(16), previo
         and ($previous > 0 or $g = first_g) else stale;
     require none landings using by_generation
         where generation > $previous and generation < $g and $previous > 0 else stale;
-    require one landings where ticket = $ticket and generation = $g else stale;
+    require none main_sets
+        where generation > $previous and generation < $g and $previous > 0 else stale;
+    require one mirrors where name = $name and
+        (exists(select ticket from landings where ticket = $ticket and generation = $g)
+         or exists(select generation from main_sets where generation = $g and id = $ticket)) else stale;
     update deliveries set outcome = 'uncertain'
         where name = $name and attempt = $last and outcome = 'sending';
     insert deliveries (name, attempt, ticket, outcome, observed)
@@ -1279,12 +1364,25 @@ command finish_delivery(name text(64), epoch bytes(16), n u64, ticket bytes(32),
     require one mirrors where name = $name and epoch = $epoch and attempt = $n else stale;
     require one deliveries where name = $name and attempt = $n and ticket = $ticket
         and outcome = 'sending' else stale;
-    require one candidates using by_ticket where ticket = $ticket and
+    require one mirrors where name = $name and
         ($outcome in ('retry', 'diverged') or
-        ($outcome in ('sent', 'observed') and result = $observed)) else stale;
+         ($outcome = 'refused' and exists(select generation from main_sets using by_id
+            where id = $ticket and forward = false)) or
+         ($outcome in ('sent', 'observed') and
+            (exists(select ticket from candidates using by_ticket
+                where ticket = $ticket and result = $observed)
+             or exists(select generation from main_sets using by_id
+                where id = $ticket and new_tip = $observed)))) else stale;
     let l = select generation from landings where ticket = $ticket;
-    update mirrors set acknowledged = l.generation, expected = $observed
-        where name = $name and $outcome in ('sent', 'observed');
+    for item in l {
+        update mirrors set acknowledged = item.generation, expected = $observed
+            where name = $name and $outcome in ('sent', 'observed');
+    }
+    let s = select generation from main_sets using by_id where id = $ticket;
+    for item in s {
+        update mirrors set acknowledged = item.generation, expected = $observed
+            where name = $name and $outcome in ('sent', 'observed');
+    }
     update deliveries set outcome = $outcome, observed = $observed
         where name = $name and attempt = $n;
 }

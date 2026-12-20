@@ -11,6 +11,8 @@ mod ready;
 mod review;
 #[path = "integrate/schedule.rs"]
 mod schedule;
+#[path = "integrate/set_main.rs"]
+mod set_main;
 #[path = "integrate/ssh.rs"]
 mod ssh;
 

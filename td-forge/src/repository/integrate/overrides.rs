@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) const REASON: usize = 200;
 /// The CLI and SSH operator's actor, as for builder edits.
-const CLI_ACTOR: &str = "operator";
+pub(super) const CLI_ACTOR: &str = "operator";
 
 /// A reason is one nonblank line of printable text.
 pub(super) fn reason(s: &str) -> Result<&str, Failure> {
@@ -11,7 +11,10 @@ pub(super) fn reason(s: &str) -> Result<&str, Failure> {
 }
 
 /// The words of a CLI reason, joined by single spaces as SSH split them.
-fn joined(words: impl Iterator<Item = OsString>, buf: &mut [u8; REASON]) -> Result<&str, Failure> {
+pub(super) fn joined(
+    words: impl Iterator<Item = OsString>,
+    buf: &mut [u8; REASON],
+) -> Result<&str, Failure> {
     let mut len: usize = 0;
     for (i, word) in words.enumerate() {
         let word = arg(&word)?;

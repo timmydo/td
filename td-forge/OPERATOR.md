@@ -1371,7 +1371,8 @@ common base, so the candidate keeps every original commit and ID
 ([candidate commits](DESIGN.md#candidate-commits)) and landing
 fast-forwards main to the target. The range already passed its checks
 on the old remote, so [land it without checks](#land-without-checks)
-rather than waiting hours for the builders. Register a destination
+rather than waiting hours for the builders, or [set main to the
+branch](#set-main-to-a-branch) directly. Register a destination
 that already holds the target with the landing that reaches it, giving
 that landing's previous main as the old main; it records the landing
 `observed` without sending.
@@ -1389,6 +1390,47 @@ parents before it. A branch of the old remote that forked 64 or more
 first parents past the old main, or past a prefix's landing, is
 refused with `history meets no tip of main`; rebase it onto the new
 main and push again.
+
+### Set main to a branch
+
+Use `set-main` when main should become exactly what a branch holds,
+with no new checks, approval or rebase: to catch main up to history
+that already passed on a pushed branch, to recover from a bad
+landing, or to rewind or rewrite main as a deliberate exception.
+Prefer an ordinary landing, or [Land without
+checks](#land-without-checks), whenever the work should still be
+replayed onto main and reviewed as a candidate.
+
+Read main's current tip first. It is the lease: if anything lands in
+between, the command fails and changes nothing.
+
+```sh
+ssh operator show-ref
+ssh operator set-main refs/heads/catch-up "$main" Catch up with the old forge
+ssh operator landing-log
+```
+
+The branch must already exist on the forge, usually pushed by an
+agent. Main becomes its exact tip, and the
+branch is retired as after a full landing. The reason is required,
+with the same rule as an override, and stays in `landing-log`, in
+`review-audit` given the entry's ID, and on the review site's
+repository details with your actor and the time. Open candidates go
+stale; the queue prepares them again from the new main. Agents fetch
+the new main and push on top of it as usual; a workspace still
+holding rewritten history should start again from the new main.
+
+Every mirror publishes the move in order with the landings. A
+fast-forward needs nothing special. A rewrite is published with a
+lease on the previous main: the destination updates only if it is
+still at that tip, and receives the whole snapshot. A destination
+that refuses non-fast-forwards, such as a hosted repository with
+branch protection on main, shows `refused` in `mirror-status` and
+on **Publication status**. Nothing retries it on its own, and a
+publisher service for that destination stops. Allow the update on
+the destination, then send it with `ssh operator publish NAME ID
+RESULT ATTEMPT` using the latest ATTEMPT. The appliance restarts its
+publisher once the mirror is no longer refused.
 
 ### Review in a browser
 
@@ -1734,6 +1776,9 @@ log and the remote. Stop any old publisher before retrying.
 - For `diverged`, investigate the unexpected remote history. Resolve
   the discrepancy before using single-ticket publication. Never
   force the remote back to the local tip.
+- For `refused`, the destination rejected a
+  [rewrite of main](#set-main-to-a-branch). Allow it there, then use
+  `publish` with the same ID, result and latest ATTEMPT.
 - For `restore`, stop all old publishers. Check each destination
   against the recovered log. Use its own last status field as
   `token` to probe and re-enable just that destination.
