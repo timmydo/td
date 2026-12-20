@@ -7,6 +7,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::allocation::Alloc;
 use crate::principals::{self, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK};
 
 fn child(parent: &File, name: &str) -> PathBuf {
@@ -140,19 +141,46 @@ fn read_only(target: &Path) -> Result<(), String> {
 
 /// The caller authenticates ROOT, mounts persistent /var and fresh /run, and
 /// serializes publication before any user process or competing root writer.
-pub(crate) fn prepare(root: &Path) -> Result<String, String> {
+/// With `services`, a server's, the installed service bundles' accounts are
+/// published beside the deployment's (SERVICES.md, "Accounts").
+pub(crate) fn prepare(admission: &Alloc, root: &Path, services: bool) -> Result<String, String> {
     let original = principals::primary_in_root(root)
         .map_err(|error| format!("primary account in {}: {error}", root.display()))?;
     let selected = saved_name(root, (0, 0))
         .map_err(|error| format!("saved primary account in {}: {error}", root.display()))?;
     let expected = selected.as_deref().unwrap_or(original.name()).to_owned();
-    if let Some(name) = selected {
+    let mut tables = None;
+    if services || selected.is_some() {
+        let mut selected_tables = principals::selected_tables(root, selected.as_deref())?;
+        let published = services
+            && crate::service_accounts::project(
+                admission,
+                root,
+                (0, 0),
+                &mut selected_tables.passwd,
+                &mut selected_tables.group,
+                |passwd, group| {
+                    selected_tables.registry.check_primary_name(
+                        passwd,
+                        group,
+                        selected_tables.primary.name(),
+                    )
+                },
+                |account, uid| {
+                    crate::primary_home::service_home(root, (0, 0), account, uid).map(|_| ())
+                },
+            ) > 0;
+        if published || selected.is_some() {
+            tables = Some(selected_tables);
+        }
+    }
+    if let Some(tables) = tables {
         let root_directory = directory(root, root, (0, 0))
             .map_err(|error| format!("primary account root: {error}"))?;
         let _runtime = directory(&child(&root_directory, "run"), &root.join("run"), (0, 0))
             .map_err(|error| format!("primary account runtime: {error}"))?;
         let staged = root.join("run/td-primary");
-        principals::stage_primary_name(root, &name, &staged)?;
+        principals::stage_tables(root, &tables, &staged)?;
         for leaf in ["passwd", "group"] {
             publish(&staged.join("etc").join(leaf), &root.join("etc").join(leaf))
                 .map_err(|error| format!("publish primary {leaf}: {error}"))?;

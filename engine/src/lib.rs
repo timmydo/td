@@ -162,6 +162,58 @@ mod account_name_grammar {
         assert_eq!(admitted(&"a".repeat(64)), (true, true));
         assert_eq!(admitted(&"a".repeat(65)), (false, false));
     }
+
+    /// The ledger's service rows keep their own copies of the manifest's
+    /// account name grammar and uid range: the ledger's includers do not
+    /// compile `service_bundle`.
+    #[test]
+    fn the_ledger_and_the_manifest_agree_on_service_accounts() {
+        use crate::{service_bundle, workload_accounts};
+        assert_eq!(
+            workload_accounts::SERVICE_UIDS,
+            service_bundle::SERVICE_UIDS
+        );
+        let mut names = vec![String::new(), "a".repeat(32), "a".repeat(33)];
+        for byte in 0..=127u8 {
+            let byte = char::from(byte);
+            names.push(format!("{byte}"));
+            names.push(format!("{byte}a"));
+            names.push(format!("a{byte}"));
+        }
+        let mut admitted_any = false;
+        for name in &names {
+            let ledger = workload_accounts::valid_service_name(name);
+            assert_eq!(ledger, service_bundle::is_service_name(name), "{name:?}");
+            admitted_any |= ledger;
+        }
+        assert!(admitted_any);
+    }
+
+    /// The shipped forge bundle's accounts are exactly the carried ones, and
+    /// each is allocated its carried uid.
+    #[test]
+    fn the_forge_bundle_s_accounts_keep_their_uids() {
+        use crate::service_bundle::{parse, Storage};
+        use crate::workload_accounts::{Ledger, CARRIED_SERVICES};
+        let text = include_bytes!("../../recipes/src/recipes/forge-bundle.manifest");
+        let mut storage = Storage::new();
+        let manifest = parse(text, &mut storage).unwrap();
+        let mut accounts: Vec<&str> = manifest.accounts().iter().map(|a| a.name).collect();
+        let mut carried: Vec<&str> = CARRIED_SERVICES.iter().map(|&(name, _)| name).collect();
+        accounts.sort_unstable();
+        carried.sort_unstable();
+        assert_eq!(accounts, carried);
+        assert_eq!(accounts, ["td-git", "td-publish", "td-review-https"]);
+        for (name, uid) in [
+            ("td-git", 980),
+            ("td-publish", 981),
+            ("td-review-https", 979),
+        ] {
+            let (ledger, held) = Ledger::default().allocate_service(name, |_| false).unwrap();
+            assert!(ledger.is_some(), "{name}");
+            assert_eq!(held, uid, "{name}");
+        }
+    }
 }
 
 /// The bounded gzip file read, which td-util's `tar -z` mounts too.

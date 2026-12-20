@@ -53,6 +53,7 @@ pub(crate) fn boot_render(
     boot_id: &Path,
     owner: login_state::Owner,
     provisioned: ssh_policy::Provisioned,
+    services: &[ssh_policy::ServiceEntry<'_>],
 ) -> Result<ssh_policy::Form, String> {
     let boot = BootId::read(boot_id)?;
     if provisioned != ssh_policy::Provisioned::No {
@@ -61,7 +62,7 @@ pub(crate) fn boot_render(
     if provisioned == ssh_policy::Provisioned::Forge {
         check_provisioned_keys(root, owner, "/var/lib/td/forge-key")?;
     }
-    let form = publish_policy(root, primary, owner, provisioned)?;
+    let form = publish_policy(root, primary, owner, provisioned, services)?;
     cutover::publish(
         &root.join(cutover::RECORD),
         cutover::record(&boot, reduced(form)).as_bytes(),
@@ -142,11 +143,12 @@ fn publish_policy(
     primary: &str,
     owner: login_state::Owner,
     provisioned: ssh_policy::Provisioned,
+    services: &[ssh_policy::ServiceEntry<'_>],
 ) -> Result<ssh_policy::Form, String> {
     let form = selected(root, owner);
     cutover::publish(
         &root.join(POLICY),
-        ssh_policy::config(primary, form, provisioned).as_bytes(),
+        ssh_policy::config(primary, form, provisioned, services).as_bytes(),
         owner.uid,
         owner.gid,
     )?;
@@ -214,6 +216,7 @@ mod tests {
                 &self.root.join("boot_id"),
                 self.owner,
                 ssh_policy::Provisioned::No,
+                &[],
             )
         }
 
@@ -224,6 +227,7 @@ mod tests {
                 &self.root.join("boot_id"),
                 self.owner,
                 ssh_policy::Provisioned::Server,
+                &[],
             )
         }
 
@@ -261,7 +265,8 @@ mod tests {
             ssh_policy::config(
                 "alice",
                 ssh_policy::Form::Ordinary,
-                ssh_policy::Provisioned::Server
+                ssh_policy::Provisioned::Server,
+                &[]
             )
             .as_bytes()
         );
@@ -276,7 +281,8 @@ mod tests {
             "alice",
             &root.root.join("boot_id"),
             root.owner,
-            ssh_policy::Provisioned::Forge
+            ssh_policy::Provisioned::Forge,
+            &[]
         )
         .is_err());
         std::fs::rename(forge_key, root.keys()).unwrap();
@@ -386,7 +392,8 @@ mod tests {
             ssh_policy::config(
                 "alice",
                 ssh_policy::Form::Ordinary,
-                ssh_policy::Provisioned::No
+                ssh_policy::Provisioned::No,
+                &[]
             )
             .as_bytes()
         );
@@ -401,7 +408,8 @@ mod tests {
             ssh_policy::config(
                 "alice",
                 ssh_policy::Form::Enforced,
-                ssh_policy::Provisioned::No
+                ssh_policy::Provisioned::No,
+                &[]
             )
             .as_bytes()
         );

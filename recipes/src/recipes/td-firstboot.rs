@@ -89,6 +89,15 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-firstboot/src/hostname.rs"),
     ),
     ("saved", include_str!("../../../td-firstboot/src/saved.rs")),
+    // The service bundle manifest whose accounts the installer records.
+    (
+        "service_bundle",
+        include_str!("../../../engine/src/service_bundle.rs"),
+    ),
+    (
+        "service_accounts",
+        include_str!("../../../td-firstboot/src/service_accounts.rs"),
+    ),
     (
         "login_directory",
         include_str!("../../../td-firstboot/src/login_directory.rs"),
@@ -205,6 +214,7 @@ pub fn recipe() -> Recipe {
                 "workload_accounts" => "{src}/engine/src/workload_accounts.rs".into(),
                 "workload_grants" => "{src}/engine/src/workload_grants.rs".into(),
                 "flathub_app" => "{src}/engine/src/flathub_app.rs".into(),
+                "service_bundle" => "{src}/engine/src/service_bundle.rs".into(),
                 _ => format!("{{src}}/td-firstboot/src/{name}.rs"),
             },
             content: (*source).into(),

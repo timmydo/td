@@ -1883,7 +1883,7 @@ containing the name and one newline under mode-0755 parents. A caller doing
 layout first must perform the same preflight before layout; volume cannot
 retroactively protect an earlier write. This primitive supplies no consent.
 
-`td-firstboot prepare-primary-profile ROOT` runs over a verified
+`td-firstboot prepare-primary-profile [--services] ROOT` runs over a verified
 deployment with persistent `/var`, fresh volatile `/run`, and procfs mounted.
 The calling initramfs retains devtmpfs while this operation runs: spawning
 its mount applet with null stdin/stdout requires the real `/dev/null`.
@@ -1911,6 +1911,19 @@ boot; the next boot starts with fresh volatile state. This is publication
 before consumers start, not a multi-file atomic update for running readers.
 The raw EROFS payload is never edited. With no saved name, its original
 account tables must also pass the read-only checks.
+
+A server runs it as `prepare-primary-profile --services ROOT`. Before
+staging, it appends the installed service bundles' accounts from
+`var/lib/td/service-accounts.tsv` to the tables it stages, one row at a
+time, each through the same complete account-table admission and the
+readers' byte bound, with its home `/var/home/ACCOUNT` prepared as the
+primary's is but owned by the account (SERVICES.md, "Accounts"). A row
+the account ledger does not hold at its UID, of a reserved name form,
+that the admission refuses or whose home cannot be prepared is reported
+and left out; an absent, unreadable or malformed table or ledger leaves
+every row out. None of these stops boot. Published rows are staged and
+bound like a selected name's tables, with or without one. A desktop
+passes no flag and publishes none.
 
 Only after coherent publication does the operation derive `/var/home/NAME`
 from the UID/GID-1000 account and prepare the primary home. ROOT, its `var`,
@@ -1967,7 +1980,8 @@ keys at every login state. The separate `td-admin` block forces the
 administrator command and trusts only its root-owned key file. All
 profiles refuse root. The server profile's provisioned key sources and
 its treatment of unavailable login state are specified in
-`td-login/TOKEN-LOGIN.md`, "SSH". The boot render runs after
+`td-login/TOKEN-LOGIN.md`, "SSH", and its service bundle SSH entry
+accounts' blocks in SERVICES.md, "Accounts". The boot render runs after
 profile publication, right after `td-firstboot ensure-login-directory
 /sysroot`, whose refusal never stops boot (td-login/TOKEN-LOGIN.md,
 "The login record").

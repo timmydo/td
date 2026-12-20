@@ -3640,8 +3640,11 @@ fn build_deployment_init(sys: &SystemDef) -> String {
          /sysroot{SSHD_AUTHORIZED_KEYS_STATE}\n\
          fi\n"
     ));
+    // A server publishes its installed service bundles' accounts too
+    // (SERVICES.md, "Accounts").
+    let services = if sys.desktop() { "" } else { " --services" };
     init.push_str(&format!(
-        "primary_home=$(/bin/td-firstboot prepare-primary-profile /sysroot) || exit 1\n\
+        "primary_home=$(/bin/td-firstboot prepare-primary-profile{services} /sysroot) || exit 1\n\
          {LOGIN_DIRECTORY_STEP}\n\
          {}\n",
         sshd_render_step(sys)
@@ -14538,7 +14541,7 @@ mod tests {
                 ][..],
             ),
         ] {
-            let config = ssh_policy::config("alice", form, ssh_policy::Provisioned::No);
+            let config = ssh_policy::config("alice", form, ssh_policy::Provisioned::No, &[]);
             for required in [
                 format!("HostKey {SSHD_HOST_KEY}"),
                 format!("AuthorizedKeysFile {SSHD_AUTHORIZED_KEYS}"),
@@ -20075,6 +20078,16 @@ mod server_tests {
         assert!(build_bootsuccess(&SYSTEM).contains("/bin/td-busd probe"));
         assert!(!build_shutdown(&SERVER).contains("td-authd"));
         assert!(!build_deployment_init(&SERVER).contains("Downloads"));
+        // Only a server publishes service bundles' accounts.
+        for server in [&SERVER, &BUILDER, &FORGE] {
+            assert_eq!(
+                build_deployment_init(server)
+                    .matches("primary_home=$(/bin/td-firstboot prepare-primary-profile --services /sysroot) || exit 1\n")
+                    .count(),
+                1
+            );
+        }
+        assert!(!build_deployment_init(&SYSTEM).contains("--services"));
         assert!(build_deployment_init(&SYSTEM).contains("Downloads"));
     }
 
@@ -20135,6 +20148,7 @@ mod server_tests {
             "alice",
             ssh_policy::Form::Ordinary,
             ssh_policy::Provisioned::Server,
+            &[],
         );
         assert!(policy.contains(&format!(
             "{SSHD_SELFTEST_AUTHORIZED_KEYS} {} {}",
@@ -20359,11 +20373,11 @@ mod server_tests {
             assert!(unit.contains(&format!("exec={exec}\n")));
         }
         for form in [ssh_policy::Form::Ordinary, ssh_policy::Form::Enforced] {
-            let policy = ssh_policy::config("ada", form, ssh_policy::Provisioned::Forge);
+            let policy = ssh_policy::config("ada", form, ssh_policy::Provisioned::Forge, &[]);
             assert!(policy.contains("AllowUsers ada td-admin td-git\n"));
             assert!(policy.contains("Match User td-git\n\tAuthorizedKeysFile /var/lib/td/forge-key .ssh/authorized_keys\n\tPermitTTY no\n\tMaxSessions 1\n"));
             assert!(
-                !ssh_policy::config("ada", form, ssh_policy::Provisioned::Server)
+                !ssh_policy::config("ada", form, ssh_policy::Provisioned::Server, &[])
                     .contains("td-git")
             );
         }

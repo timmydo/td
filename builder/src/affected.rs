@@ -380,6 +380,10 @@ const TARGET_INCLUDED_ENGINE_SOURCES: &[(&str, &str)] = &[
         "engine/src/fat.rs",
         "target-static td-install, and td-boot's tests, which build ESP images with it; neither control-plane bin uses it",
     ),
+    (
+        "engine/src/service_bundle.rs",
+        "td-builder's bundle validation and export, and target-static td-firstboot's service account recording, which reads a bundle manifest's accounts",
+    ),
 ];
 
 /// ASCII double quote, as a BYTE and not as a char literal. Two shipped sites
@@ -2832,6 +2836,10 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_contains!("engine/src/cpio.rs", "target-static td-install");
     assert_contains!("engine/src/cpio.rs", "target-static td-boot");
     assert_contains!("engine/src/sha256.rs", "td-install (its live installation");
+    assert_contains!(
+        "engine/src/service_bundle.rs",
+        "target-static td-firstboot's service account recording"
+    );
 
     assert_contains!("engine/src/flathub_app.rs", "td-software's status reader");
     assert_contains!("engine/src/flathub_app.rs", "target-static td-firstboot");
@@ -2866,6 +2874,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         "engine/src/gpt.rs",
         "engine/src/cpio.rs",
         "engine/src/fat.rs",
+        "engine/src/service_bundle.rs",
     ];
     let actual_target_included: Vec<&str> = TARGET_INCLUDED_ENGINE_SOURCES
         .iter()

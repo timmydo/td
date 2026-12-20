@@ -668,13 +668,15 @@ KIND<TAB>name<TAB>uid
 ```
 
 `KIND` is `application`, `sandbox` or `workspace`, and allocation writes
-all three. v1 parsed workspace and sandbox rows before anything wrote
-one, because rows are permanent and a deployment that rolls back must
-still read the ledger a later one extended. Any further kind or format
-change is
-`td-accounts-v2`, landed in two steps: first a deployment that reads both
-versions, then one that writes v2, which may not ship until the reader is
-the oldest deployment an install can retain as `previous`. Names follow the principal table's
+all three; the `service` kind below is no workload's. v1 parsed
+workspace and sandbox rows before anything wrote one, because rows are
+permanent and a deployment that rolls back must still read the ledger a
+later one extended. Any further kind or format change is a new version,
+landed in two steps: first a deployment that reads both versions, then
+one that writes the new one, which may not ship until the reader is the
+oldest deployment an install can retain as `previous`; the service
+kind's `td-accounts-v2` is the one exception, for the reason given
+below. Names follow the principal table's
 application name grammar above, under each kind; a sandbox and a workspace
 may share a name, never a uid. Application uids are 65536 through 98303;
 sandbox and workspace uids share 98304 through 131071. The application
@@ -725,6 +727,29 @@ passwd or group entry may hold a uid or gid anywhere in 65536 through
 (`ledger_account_name`); the ledger reader's file shares both with
 td-login, td-firstboot and td-ssh, and the server check's reserved name
 prefixes take the application and workload ones from it.
+
+The ledger also holds service bundles' accounts (SERVICES.md,
+"Accounts"), rows of a fourth kind, `service<TAB>name<TAB>uid`, sorted
+between the sandbox and workspace rows. That kind is `td-accounts-v2`,
+and it lands reader and writer together, the one exception to the two
+steps: a ledger holding a service row begins `td-accounts-v2`, one
+without is written as v1 byte for byte, and only a server writes a
+service row, since recording refuses a ledger holding any workload row.
+A server seeds no ledger and reads one only to resolve a `tda`/`tdw`
+name, which it never publishes, so a retained deployment there loses
+nothing to the newer format, and a desktop's ledger never takes it. The
+parser refuses a service row in v1, a v2 ledger without one, a name
+outside the manifest's grammar (lowercase letters, digits and `-`, 1 to
+32 bytes, starting with a letter) and a uid outside 50000 through 59999
+(`SERVICE_UIDS`) other than the carried one its name holds:
+`td-review-https` 979, `td-git` 980 and `td-publish` 981, the forge's,
+which allocation gives only those names (`CARRIED_SERVICES`) and seeding
+never adds. A service row's uid is unique across every kind, as any
+row's is. Service rows are kept apart from `Kind`: no workload lookup,
+delegation or `tda`/`tdw` name answers for one, and a service account
+reaches passwd through td-firstboot's projection, not through the
+ledger reader, so `LEDGER_UIDS` and `ledger_account_name` do not cover
+it.
 
 The ledger narrows the principal table in two ways. Its application uids
 stop at 98303, and its rows are keyed by name alone, not by human owner.

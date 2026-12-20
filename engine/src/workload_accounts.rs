@@ -7,6 +7,10 @@
 //! application or root asks for a sandbox's or workspace's account, and
 //! `load` is the one live reader td-login and the bus policy's includers
 //! share. Parsing, seeding and allocation perform no I/O.
+//!
+//! The ledger also holds service bundles' accounts (SERVICES.md,
+//! "Accounts"), which are no workload's: they are kept apart from `Kind`,
+//! so no workload consumer can meet one, and passwd carries them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -17,6 +21,11 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 const MAGIC: &str = "td-accounts-v1\n";
+/// The format of a ledger holding a service row. A ledger without one is
+/// still written as v1, which every earlier deployment reads.
+const MAGIC_V2: &str = "td-accounts-v2\n";
+/// A service row's kind, which sorts between `sandbox` and `workspace`.
+const SERVICE_KIND: &str = "service";
 /// The ledger's name in td's persistent state directory, `DIRECTORY`.
 pub const FILE_NAME: &str = "accounts.tsv";
 /// td's persistent state directory, root-owned without other writers.
@@ -68,6 +77,10 @@ pub const WORKLOAD_UIDS: RangeInclusive<u32> = 98304..=131071;
 /// Every uid the ledger allocates, application through workspace: no
 /// passwd or group entry may hold one.
 pub const LEDGER_UIDS: RangeInclusive<u32> = 65536..=131071;
+/// New service bundle accounts: above the human uids and below the
+/// application range (SERVICES.md, "Accounts"). `service_bundle`'s copy is
+/// held equal by the engine crate's tests.
+pub const SERVICE_UIDS: RangeInclusive<u32> = 50000..=59999;
 /// td-render is a launch-only group. No account table assigns it.
 pub const RENDER_GID: u32 = 983;
 /// Private Firefox launch comparison, never a grant (applications/jail.md).
@@ -291,6 +304,32 @@ const CARRIED: &[(&str, u32)] = &[
     ("pdf", 65541),
 ];
 
+/// The forge's accounts, which keep their uids outside `SERVICE_UIDS` so
+/// its state needs no chown: a service row holds one of these uids only
+/// under its name, and allocation gives the name no other.
+pub(crate) const CARRIED_SERVICES: &[(&str, u32)] = &[
+    ("td-review-https", 979),
+    ("td-git", 980),
+    ("td-publish", 981),
+];
+
+/// The service account name grammar, the manifest's (SERVICES.md, "Format"):
+/// lowercase letters, digits and `-`, 1 to 32 bytes, starting with a letter.
+/// `service_bundle`'s copy is held equal by the engine crate's tests.
+pub fn valid_service_name(name: &str) -> bool {
+    name.len() <= 32
+        && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// Whether a service row may hold `uid` under `name`: a uid of the range,
+/// or the carried one that name holds.
+fn service_uid_admitted(name: &str, uid: u32) -> bool {
+    SERVICE_UIDS.contains(&uid) || CARRIED_SERVICES.contains(&(name, uid))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
     Application,
@@ -366,6 +405,8 @@ impl Kind {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ledger {
     rows: BTreeMap<(Kind, String), u32>,
+    /// Service accounts, by name.
+    services: BTreeMap<String, u32>,
 }
 
 pub const MAX_NAME_BYTES: usize = 64;
@@ -399,12 +440,19 @@ impl Ledger {
         if text.len() > MAX_BYTES || !text.ends_with('\n') || !text.is_ascii() {
             return Err("account ledger is oversized or not canonical ASCII lines".into());
         }
-        let rows = text
-            .strip_prefix(MAGIC)
-            .ok_or("unsupported account ledger format")?;
+        let (rows, v2) = match text.strip_prefix(MAGIC) {
+            Some(rows) => (rows, false),
+            None => (
+                text.strip_prefix(MAGIC_V2)
+                    .ok_or("unsupported account ledger format")?,
+                true,
+            ),
+        };
         let mut ledger = Self::default();
         let mut held = BTreeSet::new();
-        let mut previous: Option<(Kind, &str)> = None;
+        // The kinds' spellings sort as `Kind` does, with the service kind
+        // between the sandbox and workspace kinds.
+        let mut previous: Option<(&str, &str)> = None;
         for (index, row) in rows.split_terminator('\n').enumerate() {
             if index >= MAX_ROWS {
                 return Err("account ledger exceeds 4096 rows".into());
@@ -413,27 +461,58 @@ impl Ledger {
             let [kind, name, uid] = fields.as_slice() else {
                 return Err("invalid account ledger row shape".into());
             };
-            let kind = Kind::parse(kind).ok_or("unknown account ledger kind")?;
-            if !valid_name(name) {
-                return Err("invalid account ledger name".into());
-            }
-            let uid = decimal(uid, kind.uids())?;
-            if previous.is_some_and(|previous| previous >= (kind, *name)) {
+            if previous.is_some_and(|previous| previous >= (*kind, *name)) {
                 return Err("account ledger rows are duplicate or unsorted".into());
             }
+            previous = Some((*kind, *name));
+            let uid = if *kind == SERVICE_KIND {
+                if !v2 || !valid_service_name(name) {
+                    return Err("invalid account ledger service row".into());
+                }
+                let uid = decimal(uid, 0..=u32::MAX)?;
+                if !service_uid_admitted(name, uid) {
+                    return Err("noncanonical or out-of-range account ledger uid".into());
+                }
+                ledger.services.insert((*name).to_string(), uid);
+                uid
+            } else {
+                let kind = Kind::parse(kind).ok_or("unknown account ledger kind")?;
+                if !valid_name(name) {
+                    return Err("invalid account ledger name".into());
+                }
+                let uid = decimal(uid, kind.uids())?;
+                ledger.rows.insert((kind, (*name).to_string()), uid);
+                uid
+            };
             if !held.insert(uid) {
                 return Err("account ledger assigns a uid more than once".into());
             }
-            ledger.rows.insert((kind, (*name).to_string()), uid);
-            previous = Some((kind, *name));
+        }
+        if v2 && ledger.services.is_empty() {
+            return Err("an account ledger without service rows is v1".into());
         }
         Ok(ledger)
     }
 
     pub fn encode(&self) -> String {
-        let mut text = MAGIC.to_string();
-        for ((kind, name), uid) in &self.rows {
-            text.push_str(&format!("{}\t{name}\t{uid}\n", kind.as_str()));
+        let rows = |workspaces: bool| {
+            self.rows
+                .iter()
+                .filter(move |((kind, _), _)| (*kind == Kind::Workspace) == workspaces)
+                .map(|((kind, name), uid)| (kind.as_str(), name, uid))
+        };
+        let services = self
+            .services
+            .iter()
+            .map(|(name, uid)| (SERVICE_KIND, name, uid));
+        let magic = if self.services.is_empty() {
+            MAGIC
+        } else {
+            MAGIC_V2
+        };
+        let mut text = magic.to_string();
+        for (kind, name, uid) in rows(false).chain(services).chain(rows(true)) {
+            text.push_str(&format!("{kind}\t{name}\t{uid}\n"));
         }
         text
     }
@@ -484,6 +563,60 @@ impl Ledger {
             .rows
             .iter()
             .all(|(key, uid)| self.rows.get(key) == Some(uid))
+            && older
+                .services
+                .iter()
+                .all(|(name, uid)| self.services.get(name) == Some(uid))
+    }
+
+    /// Whether any workload row is present: a desktop's ledger, which
+    /// service rows must never make `td-accounts-v2`.
+    pub fn holds_workloads(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
+    /// The uid the service account `name` holds.
+    pub fn service_uid(&self, name: &str) -> Option<u32> {
+        self.services.get(name).copied()
+    }
+
+    /// The ledger with the service account `name` added, none when it holds
+    /// the row already, and the row's uid. A new row takes
+    /// the name's carried uid, which must be free, or else the lowest of
+    /// `SERVICE_UIDS` free; a uid is free when no row of any kind holds it
+    /// and `taken` does not answer true for it. No caller supplies the uid.
+    pub fn allocate_service(
+        &self,
+        name: &str,
+        taken: impl Fn(u32) -> bool,
+    ) -> Result<(Option<Self>, u32), String> {
+        if let Some(uid) = self.service_uid(name) {
+            return Ok((None, uid));
+        }
+        if !valid_service_name(name) {
+            return Err("invalid service account name".into());
+        }
+        let held = |uid: &u32| {
+            taken(*uid)
+                || self
+                    .rows
+                    .values()
+                    .chain(self.services.values())
+                    .any(|row| row == uid)
+        };
+        let uid = match CARRIED_SERVICES
+            .iter()
+            .find(|(carried, _)| *carried == name)
+        {
+            Some((_, uid)) if held(uid) => return Err("its carried uid is taken".into()),
+            Some((_, uid)) => *uid,
+            None => (*SERVICE_UIDS.start()..=*SERVICE_UIDS.end())
+                .find(|uid| !held(uid))
+                .ok_or("no service uid is free")?,
+        };
+        let mut next = self.clone();
+        next.services.insert(name.to_string(), uid);
+        Ok((Some(next.checked()?), uid))
     }
 
     /// This ledger with the carried reservations and `imported` application
@@ -560,7 +693,12 @@ impl Ledger {
             }
             None => {}
         }
-        if self.rows.values().any(|held| *held == uid) {
+        if self
+            .rows
+            .values()
+            .chain(self.services.values())
+            .any(|held| *held == uid)
+        {
             return Err(format!("uid {uid} already belongs to another account"));
         }
         self.rows.insert((kind, name.to_string()), uid);
@@ -749,6 +887,92 @@ mod tests {
         ] {
             assert!(Ledger::parse(&altered).is_err(), "{altered:?}");
         }
+    }
+
+    #[test]
+    fn service_rows_are_v2_and_sort_between_sandboxes_and_workspaces() {
+        let text = "td-accounts-v2\napplication\tfirefox\t65536\nsandbox\tdefault\t98304\n\
+                    service\tmail-db\t50000\nservice\ttd-git\t980\nworkspace\tagent-1\t98305\n";
+        let ledger = Ledger::parse(text).unwrap();
+        assert_eq!(ledger.encode(), text);
+        assert_eq!(ledger.service_uid("td-git"), Some(980));
+        assert_eq!(ledger.service_uid("mail-db"), Some(50000));
+        assert_eq!(ledger.service_uid("firefox"), None);
+        assert_eq!(ledger.uid_of(Kind::Application, "td-git"), None);
+        // No workload lookup answers for a service row.
+        assert_eq!(ledger.account("tdw50000"), None);
+        assert_eq!(ledger.name(Kind::Sandbox, 50000), None);
+        // Seeding keeps the service rows and the format they need.
+        let seeded = ledger.seed([]).unwrap();
+        assert!(seeded.extends(&ledger));
+        assert!(seeded.encode().starts_with(MAGIC_V2));
+        for altered in [
+            // A v1 ledger holds no service row; a v2 one holds one at least.
+            text.replacen("v2", "v1", 1),
+            SEEDED.replacen("v1", "v2", 1),
+            // Out of order on either side, or a name held twice.
+            text.replace("service\tmail-db\t50000\n", "").replace(
+                "workspace\tagent-1\t98305\n",
+                "workspace\tagent-1\t98305\nservice\tmail-db\t50000\n",
+            ),
+            text.replace("mail-db", "td-git"),
+            // A uid outside the range, or a carried uid under another name.
+            text.replace("\t50000", "\t60000"),
+            text.replace("\t50000", "\t49999"),
+            text.replace("\t50000", "\t65537"),
+            text.replace("mail-db\t50000", "mail-db\t979"),
+            text.replace("td-git\t980", "td-git\t981"),
+            text.replace("\t50000", "\t050000"),
+            // A uid another row holds, of any kind.
+            text.replace("\t50000", "\t980"),
+            // The manifest's name grammar, which is narrower than a workload's.
+            text.replace("mail-db", "mail.db"),
+            text.replace("mail-db", "Mail-db"),
+            text.replace("mail-db", "1mail"),
+            text.replace("mail-db", &"m".repeat(33)),
+        ] {
+            assert!(Ledger::parse(&altered).is_err(), "{altered:?}");
+        }
+        assert!(Ledger::parse(&text.replace("mail-db", &"m".repeat(32))).is_ok());
+    }
+    #[test]
+    fn service_allocation_carries_the_forge_and_otherwise_takes_the_lowest_free_uid() {
+        let none = |_: u32| false;
+        let ledger = seeded();
+        let (next, uid) = ledger.allocate_service("td-git", none).unwrap();
+        let next = next.unwrap();
+        assert_eq!(uid, 980);
+        assert!(next.encode().starts_with("td-accounts-v2\n"));
+        assert!(next.extends(&ledger) && !ledger.extends(&next));
+        let (next, uid) = next.allocate_service("mail-db", none).unwrap();
+        let next = next.unwrap();
+        assert_eq!(uid, 50000);
+        let (next, uid) = next
+            .allocate_service("mail-relay", |uid| [50001, 50002].contains(&uid))
+            .unwrap();
+        let next = next.unwrap();
+        assert_eq!(uid, 50003);
+        // A reinstall finds its row, whatever is taken now.
+        assert_eq!(
+            next.allocate_service("td-git", |uid| uid == 980).unwrap(),
+            (None, 980)
+        );
+        assert_eq!(Ledger::parse(&next.encode()).unwrap(), next);
+        // A carried uid someone else holds is refused, never replaced.
+        assert!(ledger
+            .allocate_service("td-publish", |uid| uid == 981)
+            .is_err());
+        let full = |uid: u32| SERVICE_UIDS.contains(&uid);
+        assert!(ledger.allocate_service("mail-db", full).is_err());
+        assert_eq!(
+            ledger.allocate_service("td-review-https", full).unwrap().1,
+            979
+        );
+        for name in ["", "Td-git", "mail.db", "mail_db", "1mail", &"m".repeat(33)] {
+            assert!(ledger.allocate_service(name, none).is_err(), "{name:?}");
+        }
+        // A ledger with no service row stays v1, which older deployments read.
+        assert_eq!(ledger.encode(), SEEDED);
     }
 
     #[test]

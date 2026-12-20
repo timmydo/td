@@ -61,6 +61,22 @@ pub(crate) fn prepare(root: &Path) -> Result<(String, crate::Outcome), String> {
         .ok_or_else(|| "primary home is not UTF-8".into())
 }
 
+/// A service account's home, `/var/home/ACCOUNT` (SERVICES.md, "Accounts"),
+/// prepared as the primary's is: an existing one must be a real directory
+/// the account owns and keeps its contents, a new one is published whole.
+/// `owner` owns ROOT, its `var` and `var/home`.
+pub(crate) fn service_home(
+    root: &Path,
+    owner: (u32, u32),
+    account: &str,
+    uid: u32,
+) -> Result<crate::Outcome, String> {
+    let root = directory(root, owner, 0o755)?;
+    let var = directory(&child(&root, "var"), owner, 0o755)?;
+    let homes = directory(&child(&var, "home"), owner, 0o755)?;
+    ensure_home(&homes, account, (uid, uid))
+}
+
 fn ensure_home(parent: &File, name: &str, owner: (u32, u32)) -> Result<crate::Outcome, String> {
     ensure_home_at(parent, name, owner, SystemTime::now())
 }

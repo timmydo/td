@@ -87,6 +87,14 @@ mod primary_profile;
 mod principal_store;
 mod principals;
 mod saved;
+// The service bundle manifest: the installer records its accounts.
+mod service_accounts;
+#[path = "../../engine/src/service_bundle.rs"]
+#[allow(
+    dead_code,
+    reason = "td-builder and td-admin share the manifest; firstboot reads its accounts"
+)]
+mod service_bundle;
 // td-fs's fixture guard, by the name td-secret's `#[path]` store tests use.
 #[cfg(test)]
 use td_fs as test_temp;
@@ -155,6 +163,9 @@ const HOST_KEY_PREFIX: &str = "TD-FIRSTBOOT-HOSTKEY ";
 /// `render-primary-sshd`'s server form: the policy also names the root-owned
 /// provisioned keys (td-svc/DESIGN.md §10, "Profiles").
 const PROVISIONED_KEYS_FLAG: &str = "--provisioned-keys";
+/// `prepare-primary-profile`'s server form: installed service bundles'
+/// accounts are published too (SERVICES.md, "Accounts").
+const SERVICES_FLAG: &str = "--services";
 
 /// Where per-machine state lives. The recipe's `MUTABLE_ETC` table points every
 /// persistent `/etc` symlink at this directory, and its unit tests read this
@@ -362,7 +373,9 @@ fn usage() -> String {
          td-firstboot check-login-directory ROOT checks ROOT/var/lib/td/login without writing\n  \
          td-firstboot render-primary-sshd [--provisioned-keys|--forge] ROOT publishes ROOT/{policy} for the validated primary account, then ROOT/{record} naming the console login state. Both flags admit provisioned server keys. --forge adds the dedicated Git account.\n  \
          td-firstboot console-login-state prints the current console login state for the greeter cutover\n  \
-         td-firstboot prepare-primary-profile ROOT publishes the selected primary account and prepares its home before users start\n  \
+         td-firstboot prepare-primary-profile [--services] ROOT publishes the selected primary account and prepares its home before users start; --services, a server's, also publishes installed service bundles' accounts\n  \
+         td-firstboot record-service-accounts MANIFEST records a service bundle's accounts in the account ledger and the service account table\n  \
+         td-firstboot drop-service-accounts SERVICE drops a removed service's rows from the service account table\n  \
          td-firstboot check-launch-session USER UID COMPOSITOR_UID verifies live reservations\n  \
          td-firstboot check-launch-application OWNER APP selects an enrolled active application UID\n  \
          td-firstboot allocate-application OWNER APP allocates a declared Flathub application's account when absent and prepares its home, cgroup and runtime directory\n  \
@@ -406,12 +419,27 @@ fn run_with_primary(
         }
         Invocation::RenderPrimarySshd(root, provisioned) => {
             let primary = principals::primary_in_root(&root).map_err(Failure::Failed)?;
+            let mut table = String::new();
+            let mut services = Vec::new();
+            if provisioned != ssh_policy::Provisioned::No {
+                let passwd =
+                    principals::published_passwd(&root, (0, 0)).map_err(Failure::Failed)?;
+                service_accounts::ssh_entries(
+                    admission,
+                    &root,
+                    (0, 0),
+                    &passwd,
+                    &mut table,
+                    &mut services,
+                );
+            }
             ssh_render::boot_render(
                 &root,
                 primary.name(),
                 Path::new(cutover::BOOT_ID),
                 login_state::Owner::ROOT,
                 provisioned,
+                &services,
             )
             .map_err(Failure::Failed)?;
             return Ok(());
@@ -422,9 +450,26 @@ fn run_with_primary(
             return emit_args(format_args!("{}\n", ssh_render::reduced(state).word()))
                 .map_err(Failure::Failed);
         }
-        Invocation::PreparePrimaryProfile(root) => {
-            let home = primary_profile::prepare(&root).map_err(Failure::Failed)?;
+        Invocation::PreparePrimaryProfile(root, services) => {
+            let home =
+                primary_profile::prepare(admission, &root, services).map_err(Failure::Failed)?;
             return emit(&format!("{home}\n")).map_err(Failure::Failed);
+        }
+        Invocation::RecordServiceAccounts(manifest) => {
+            return service_accounts::record_manifest(
+                admission,
+                &manifest,
+                &mut std::io::stdout().lock(),
+            )
+            .map_err(Failure::Failed);
+        }
+        Invocation::DropServiceAccounts(service) => {
+            return service_accounts::drop_named(
+                admission,
+                &service,
+                &mut std::io::stdout().lock(),
+            )
+            .map_err(Failure::Failed);
         }
         Invocation::Help => return emit(&usage()).map_err(Failure::Failed),
         Invocation::Hostname => return activate_hostname(),
@@ -674,7 +719,13 @@ enum Invocation {
     CheckPrincipals(PathBuf, bool),
     CheckPrimaryName(PathBuf, String),
     StagePrimaryName(PathBuf, String, PathBuf),
-    PreparePrimaryProfile(PathBuf),
+    /// A staged root, and whether it publishes service accounts (a
+    /// server's).
+    PreparePrimaryProfile(PathBuf, bool),
+    /// A service bundle manifest whose accounts to record.
+    RecordServiceAccounts(PathBuf),
+    /// A removed service whose account rows to drop.
+    DropServiceAccounts(String),
     EnsureLoginDirectory(PathBuf),
     CheckLoginDirectory(PathBuf),
     RenderPrimarySshd(PathBuf, ssh_policy::Provisioned),
@@ -882,12 +933,42 @@ fn parse_in(admission: &allocation::Alloc, args: &[String]) -> Result<Invocation
         .first()
         .is_some_and(|verb| verb == "prepare-primary-profile")
     {
-        let [_, root] = args else {
+        return match args {
+            [_, flag, root] if flag == SERVICES_FLAG => {
+                Ok(Invocation::PreparePrimaryProfile(PathBuf::from(root), true))
+            }
+            [_, root] if root != SERVICES_FLAG => Ok(Invocation::PreparePrimaryProfile(
+                PathBuf::from(root),
+                false,
+            )),
+            _ => Err(Failure::Usage(
+                "prepare-primary-profile requires [--services] ROOT".into(),
+            )),
+        };
+    }
+    if args
+        .first()
+        .is_some_and(|verb| verb == "record-service-accounts")
+    {
+        let [_, manifest] = args else {
             return Err(Failure::Usage(
-                "prepare-primary-profile requires ROOT".into(),
+                "record-service-accounts requires MANIFEST".into(),
             ));
         };
-        return Ok(Invocation::PreparePrimaryProfile(PathBuf::from(root)));
+        return Ok(Invocation::RecordServiceAccounts(PathBuf::from(manifest)));
+    }
+    if args
+        .first()
+        .is_some_and(|verb| verb == "drop-service-accounts")
+    {
+        let [_, service] = args else {
+            return Err(Failure::Usage(
+                "drop-service-accounts requires SERVICE".into(),
+            ));
+        };
+        return Ok(Invocation::DropServiceAccounts(operand(
+            admission, service,
+        )?));
     }
     if args
         .first()
@@ -2127,7 +2208,9 @@ mod tests {
             | Invocation::CloudMetadata
             | Invocation::CheckPrincipals(..)
             | Invocation::CheckPrimaryName(_, _)
-            | Invocation::PreparePrimaryProfile(_)
+            | Invocation::PreparePrimaryProfile(..)
+            | Invocation::RecordServiceAccounts(_)
+            | Invocation::DropServiceAccounts(_)
             | Invocation::EnsureLoginDirectory(_)
             | Invocation::CheckLoginDirectory(_)
             | Invocation::RenderPrimarySshd(..)
@@ -3013,6 +3096,7 @@ mod ssh_forms {
             primary,
             ssh_render::selected(root, owner),
             ssh_policy::Provisioned::No,
+            &[],
         )
     }
 
@@ -3056,6 +3140,7 @@ mod ssh_forms {
                 name,
                 ssh_policy::Form::Ordinary,
                 ssh_policy::Provisioned::No,
+                &[],
             );
             assert!(ordinary.ends_with(&format!(
                 "Match User {name}\n\tAuthorizedKeysFile /run/td-ssh-selftest-authorized_keys .ssh/authorized_keys\n"
@@ -3064,6 +3149,7 @@ mod ssh_forms {
                 name,
                 ssh_policy::Form::Enforced,
                 ssh_policy::Provisioned::No,
+                &[],
             );
             assert_eq!(enforced, ordinary);
         }
@@ -3077,10 +3163,10 @@ mod ssh_forms {
         use ssh_policy::{Form, Provisioned};
         for name in NAMES {
             for form in [Form::Ordinary, Form::Enforced] {
-                let desktop = ssh_policy::config(name, form, ssh_policy::Provisioned::No);
+                let desktop = ssh_policy::config(name, form, ssh_policy::Provisioned::No, &[]);
                 assert!(!desktop.contains(ssh_policy::SSHD_PROVISIONED_AUTHORIZED_KEYS));
                 assert!(!desktop.contains(ssh_policy::SSHD_METADATA_AUTHORIZED_KEYS));
-                let server = ssh_policy::config(name, form, Provisioned::Server);
+                let server = ssh_policy::config(name, form, Provisioned::Server, &[]);
                 let admin = server.split_once("Match User td-admin\n").unwrap().1;
                 let admin = admin.split_once("Match User ").unwrap().0;
                 assert_eq!(admin, "\tAuthorizedKeysFile /var/lib/td-admin/authorized_keys\n\tForceCommand /bin/td-admin ssh\n\tPermitTTY no\n\tMaxSessions 1\n");
@@ -3151,7 +3237,8 @@ mod ssh_forms {
                 ssh_policy::config(
                     name,
                     ssh_policy::Form::Ordinary,
-                    ssh_policy::Provisioned::No
+                    ssh_policy::Provisioned::No,
+                    &[]
                 ),
                 ordinary(name)
             );
@@ -3177,6 +3264,7 @@ mod ssh_forms {
                 name,
                 ssh_policy::Form::Enforced,
                 ssh_policy::Provisioned::No,
+                &[],
             );
             assert_eq!(policy, ordinary(name));
             let lines: Vec<&str> = policy.lines().collect();
@@ -3205,7 +3293,8 @@ mod ssh_forms {
             ssh_policy::config(
                 "alice",
                 ssh_policy::Form::Enforced,
-                ssh_policy::Provisioned::No
+                ssh_policy::Provisioned::No,
+                &[]
             ),
             ordinary("alice")
         );
@@ -3461,21 +3550,44 @@ mod principal_arguments {
     }
 
     #[test]
-    fn primary_profile_preparation_requires_only_the_staged_root() {
+    fn primary_profile_preparation_requires_the_staged_root_and_at_most_the_services_flag() {
         let args: Vec<String> = ["prepare-primary-profile", "/sysroot"]
             .into_iter()
             .map(str::to_owned)
             .collect();
         assert!(
-            matches!(parse(&args), Ok(Invocation::PreparePrimaryProfile(root)) if root == Path::new("/sysroot"))
+            matches!(parse(&args), Ok(Invocation::PreparePrimaryProfile(root, false)) if root == Path::new("/sysroot"))
+        );
+        let args: Vec<String> = ["prepare-primary-profile", "--services", "/sysroot"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            matches!(parse(&args), Ok(Invocation::PreparePrimaryProfile(root, true)) if root == Path::new("/sysroot"))
         );
         for args in [
             vec!["prepare-primary-profile"],
+            vec!["prepare-primary-profile", "--services"],
             vec!["prepare-primary-profile", "/sysroot", "alice"],
+            vec!["prepare-primary-profile", "/sysroot", "--services"],
+            vec!["prepare-primary-profile", "--service", "/sysroot"],
+            vec!["prepare-primary-profile", "--services", "/sysroot", "x"],
+            vec!["record-service-accounts"],
+            vec!["record-service-accounts", "a", "b"],
+            vec!["drop-service-accounts"],
+            vec!["drop-service-accounts", "a", "b"],
         ] {
             let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
             assert!(matches!(parse(&args), Err(Failure::Usage(_))));
         }
+        let args: Vec<String> = ["record-service-accounts", "/m"].map(str::to_owned).into();
+        assert!(
+            matches!(parse(&args), Ok(Invocation::RecordServiceAccounts(path)) if path == Path::new("/m"))
+        );
+        let args: Vec<String> = ["drop-service-accounts", "forge"].map(str::to_owned).into();
+        assert!(
+            matches!(parse(&args), Ok(Invocation::DropServiceAccounts(name)) if name == "forge")
+        );
     }
 
     #[test]

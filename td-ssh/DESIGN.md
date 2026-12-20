@@ -389,8 +389,9 @@ foreground, logging to stderr for td-svc's capture.
 **Admission**, in the monitor, is: account exists in `/etc/passwd`; uid nonzero;
 its password field classifies as `NoPassword` or `Hashed` under td-login's
 `db::classify`, so `*`, `x` and any `!`-prefixed marker including `!td-service` are
-refused and the unsupported hashes `td-admin-key-only` and
-`td-git-key-only` admit key authentication. `AllowUsers` names it if present. The shell
+refused and the unsupported hashes `td-admin-key-only`, `td-git-key-only`
+and a service bundle's SSH entry accounts' `td-service-key-only`
+(SERVICES.md, "Accounts") admit key authentication. `AllowUsers` names it if present. The shell
 exists and is executable; key found in one of the account's files. `td-login/src/db.rs`
 is mounted by `#[path]`, so accounts parse fail-closed exactly as td-login reads
 them, including its refusal of any passwd or group entry that speaks for a

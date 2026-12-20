@@ -913,6 +913,46 @@ impl Directory {
     }
 }
 
+/// A file the service account operations publish beside the ledger: its
+/// name, staging name, mode and byte bound.
+pub(crate) struct StateFile {
+    pub(crate) name: &'static str,
+    pub(crate) staged: &'static str,
+    pub(crate) mode: u32,
+    pub(crate) limit: u64,
+}
+
+/// The service account operations (SERVICES.md, "Accounts"): under the
+/// principal lock, `change` receives the account ledger and `table` as
+/// published, either `None` when absent, and returns the new text of each
+/// to publish, `None` for one it leaves; the ledger is published first, so
+/// a table row never names an account the published ledger lacks. Unlike
+/// a workload allocation, an absent ledger is no refusal: a server seeds
+/// none.
+pub(crate) fn change_service_accounts(
+    table: &StateFile,
+    change: impl FnOnce(Option<&str>, Option<&str>) -> Result<(Option<String>, Option<String>), String>,
+) -> Result<(), String> {
+    let state = state_directory()?;
+    let _lock = state.lock()?;
+    let ledger = state.read_as(workload_accounts::FILE_NAME, ACCOUNTS_MODE, ACCOUNTS_LIMIT)?;
+    let current = state.read_as(table.name, table.mode, table.limit)?;
+    let (ledger, current) = change(ledger.as_deref(), current.as_deref())?;
+    if let Some(text) = ledger {
+        state.publish_as(
+            workload_accounts::FILE_NAME,
+            ACCOUNTS_STAGED,
+            &text,
+            ACCOUNTS_MODE,
+            ACCOUNTS_LIMIT,
+        )?;
+    }
+    if let Some(text) = current {
+        state.publish_as(table.name, table.staged, &text, table.mode, table.limit)?;
+    }
+    Ok(())
+}
+
 fn state_directory() -> Result<Directory, String> {
     let mut status = String::new();
     File::open("/proc/self/status")

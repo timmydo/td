@@ -38,21 +38,52 @@ pub enum Provisioned {
     Forge,
 }
 
+/// Where installed service bundles live (SERVICES.md, "Bundle layout and
+/// identity"): `SERVICE_ROOT/<service>/current` and `.../config/<file>`.
+pub const SERVICE_ROOT: &str = "/var/opt";
+
+/// A service bundle's SSH entry account, which boot published from the
+/// service account table (SERVICES.md, "Accounts"): its keys are the
+/// service's operator config file `keys` and the account's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceEntry<'a> {
+    pub account: &'a str,
+    pub service: &'a str,
+    pub keys: &'a str,
+}
+
 /// `td-sshd -f`'s file, in exactly td-ssh/DESIGN.md §5's subset: td-sshd refuses
 /// a whole file for one keyword outside it, and the rest of the policy is
 /// compiled behaviour. The caller supplies the already admitted primary account
-/// name, never raw input.
-pub fn config(primary_name: &str, form: Form, provisioned: Provisioned) -> String {
+/// name and published service entry accounts, never raw input. A server's
+/// policy names the entry accounts; any other's names none.
+pub fn config(
+    primary_name: &str,
+    form: Form,
+    provisioned: Provisioned,
+    services: &[ServiceEntry<'_>],
+) -> String {
+    let services = match provisioned {
+        Provisioned::No => &[],
+        Provisioned::Server | Provisioned::Forge => services,
+    };
     let provisioned_keys = match provisioned {
         Provisioned::No => String::new(),
         Provisioned::Server | Provisioned::Forge => {
             format!(" {SSHD_PROVISIONED_AUTHORIZED_KEYS} {SSHD_METADATA_AUTHORIZED_KEYS}")
         }
     };
+    // Where no AllowUsers line is rendered, admission already reaches the
+    // entry accounts; where one is, it names them.
     let allow = match (provisioned, form) {
-        (Provisioned::Forge, _) => format!("AllowUsers {primary_name} td-admin td-git\n"),
+        (Provisioned::Forge, _) => {
+            format!(
+                "AllowUsers {primary_name} td-admin td-git{}\n",
+                Names(services)
+            )
+        }
         (Provisioned::No, _) | (Provisioned::Server, Form::Enforced) => {
-            format!("AllowUsers {primary_name} td-admin\n")
+            format!("AllowUsers {primary_name} td-admin{}\n", Names(services))
         }
         (Provisioned::Server, Form::Ordinary) => String::new(),
     };
@@ -61,6 +92,7 @@ pub fn config(primary_name: &str, form: Form, provisioned: Provisioned) -> Strin
     } else {
         ""
     };
+    let entries = Blocks(services);
     let admin = "Match User td-admin\n\tAuthorizedKeysFile /var/lib/td-admin/authorized_keys\n\tForceCommand /bin/td-admin ssh\n\tPermitTTY no\n\tMaxSessions 1\n";
     let remote_keys = match (provisioned, form) {
         (Provisioned::No, _) | (Provisioned::Server | Provisioned::Forge, Form::Ordinary) => {
@@ -78,8 +110,35 @@ pub fn config(primary_name: &str, form: Form, provisioned: Provisioned) -> Strin
          LoginGraceTime 30\n\
          MaxAuthTries 3\n\
          MaxSessions 4\n\
-         {admin}{git}\
+         {admin}{git}{entries}\
          Match User {primary_name}\n\
          \tAuthorizedKeysFile {SSHD_SELFTEST_AUTHORIZED_KEYS}{provisioned_keys}{remote_keys}\n"
     )
+}
+
+/// The entry accounts' names, each after a space, for an AllowUsers line.
+struct Names<'s, 'a>(&'s [ServiceEntry<'a>]);
+
+impl core::fmt::Display for Names<'_, '_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0
+            .iter()
+            .try_for_each(|entry| write!(f, " {}", entry.account))
+    }
+}
+
+/// Each entry account's block, the one td-git has: its service's operator
+/// keys and its own, no TTY and one session.
+pub struct Blocks<'s, 'a>(pub &'s [ServiceEntry<'a>]);
+
+impl core::fmt::Display for Blocks<'_, '_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.iter().try_for_each(|entry| {
+            write!(
+                f,
+                "Match User {}\n\tAuthorizedKeysFile {SERVICE_ROOT}/{}/config/{} {SSHD_USER_AUTHORIZED_KEYS}\n\tPermitTTY no\n\tMaxSessions 1\n",
+                entry.account, entry.service, entry.keys
+            )
+        })
+    }
 }

@@ -129,16 +129,67 @@ pub(crate) fn primary_in_root(root: &Path) -> Result<primary_account::PrimaryAcc
 /// Prepare account data only; the caller owns deployment verification and activation.
 pub(crate) fn stage_primary_name(root: &Path, name: &str, output: &Path) -> Result<(), String> {
     primary_account::validate_name(name).map_err(|error| error.to_string())?;
+    stage_tables(root, &selected_tables(root, Some(name))?, output)
+}
+
+/// A deployment's account tables as boot would publish them: its
+/// principal table, and its passwd and group with the primary account
+/// renamed to the selected name, if any.
+pub(crate) struct SelectedTables {
+    pub(crate) registry: Registry,
+    table: String,
+    pub(crate) passwd: String,
+    pub(crate) group: String,
+    /// The primary account in `passwd`.
+    pub(crate) primary: primary_account::PrimaryAccount,
+}
+
+impl SelectedTables {
+    /// The complete admission these tables must pass, with `passwd` and
+    /// `group` in place of their own.
+    pub(crate) fn admit(&self, passwd: &str, group: &str) -> Result<(), String> {
+        self.registry
+            .check_primary_name(passwd, group, self.primary.name())
+    }
+}
+
+/// ROOT's tables, the primary renamed to `name` when one is selected,
+/// admitted whole.
+pub(crate) fn selected_tables(root: &Path, name: Option<&str>) -> Result<SelectedTables, String> {
     let etc = etc_directory(root, None)?;
-    let owner = etc.metadata().map_err(|error| error.to_string())?;
     let table = read_root_file(&etc, TABLE_NAME, Some(0o444))?;
     let registry = Registry::parse(&table)?;
-    let tables = rename_primary_tables(
-        &registry,
-        &read_root_file(&etc, "passwd", Some(0o644))?,
-        &read_root_file(&etc, "group", Some(0o644))?,
-        name,
-    )?;
+    let passwd = read_root_file(&etc, "passwd", Some(0o644))?;
+    let group = read_root_file(&etc, "group", Some(0o644))?;
+    let (passwd, group) = match name {
+        Some(name) => {
+            let tables = rename_primary_tables(&registry, &passwd, &group, name)?;
+            (tables.passwd, tables.group)
+        }
+        None => (passwd, group),
+    };
+    let primary = primary_account::parse(&passwd).map_err(|error| error.to_string())?;
+    let tables = SelectedTables {
+        registry,
+        table,
+        passwd,
+        group,
+        primary,
+    };
+    tables.admit(&tables.passwd, &tables.group)?;
+    Ok(tables)
+}
+
+/// Stage `tables` in a new private OUTPUT, as `stage-primary-name` does.
+pub(crate) fn stage_tables(
+    root: &Path,
+    tables: &SelectedTables,
+    output: &Path,
+) -> Result<(), String> {
+    tables.admit(&tables.passwd, &tables.group)?;
+    let etc = etc_directory(root, None)?;
+    let owner = etc.metadata().map_err(|error| error.to_string())?;
+    let table = tables.table.as_str();
     let leaf = output
         .file_name()
         .ok_or("account staging output needs a directory name")?;
@@ -165,7 +216,7 @@ pub(crate) fn stage_primary_name(root: &Path, name: &str, output: &Path) -> Resu
         .map_err(|error| format!("set staged account directory mode: {error}"))?;
     let staged = root_directory(&pinned.join("etc"), Some((owner.uid(), owner.gid())))?;
     for (file_name, contents, mode) in [
-        (TABLE_NAME, table.as_str(), 0o444),
+        (TABLE_NAME, table, 0o444),
         ("passwd", tables.passwd.as_str(), 0o644),
         ("group", tables.group.as_str(), 0o644),
     ] {
@@ -266,6 +317,20 @@ fn account_rows(text: &str) -> Result<Vec<Vec<&str>>, String> {
         .split_terminator('\n')
         .map(|row| row.split(':').take(10).collect())
         .collect())
+}
+
+/// The installed passwd and group, as published.
+pub(crate) fn installed_tables() -> Result<(String, String), String> {
+    let etc = etc_directory(Path::new("/"), Some((0, 0)))?;
+    Ok((
+        read_root_file(&etc, "passwd", None)?,
+        read_root_file(&etc, "group", None)?,
+    ))
+}
+
+/// ROOT's published passwd, which `owner` owns.
+pub(crate) fn published_passwd(root: &Path, owner: (u32, u32)) -> Result<String, String> {
+    read_root_file(&etc_directory(root, Some(owner))?, "passwd", Some(0o644))
 }
 
 /// Every uid and gid the installed passwd and group name, which an

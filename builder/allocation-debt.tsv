@@ -306,9 +306,9 @@ engine/src/tar_extract.rs	unchecked-growth-or-clone	4
 engine/src/tar_write.rs	allocation-macro	2
 engine/src/target_profile.rs	allocating-conversion	4
 engine/src/target_profile.rs	allocation-macro	4
-engine/src/workload_accounts.rs	allocating-conversion	10
+engine/src/workload_accounts.rs	allocating-conversion	12
 engine/src/workload_accounts.rs	allocation-macro	14
-engine/src/workload_accounts.rs	unchecked-growth-or-clone	9
+engine/src/workload_accounts.rs	unchecked-growth-or-clone	12
 engine/src/workload_grants.rs	allocating-constructor	1
 engine/src/workload_grants.rs	allocating-conversion	16
 engine/src/workload_grants.rs	allocation-macro	15
@@ -1857,7 +1857,7 @@ td-firstboot/src/principal_store_tests.rs	allocating-conversion	48
 td-firstboot/src/principal_store_tests.rs	allocation-macro	30
 td-firstboot/src/principal_store_tests.rs	heap-owner	1
 td-firstboot/src/principal_store_tests.rs	unchecked-growth-or-clone	13
-td-firstboot/src/principals.rs	allocating-conversion	24
+td-firstboot/src/principals.rs	allocating-conversion	25
 td-firstboot/src/principals.rs	allocation-macro	20
 td-firstboot/src/principals.rs	unchecked-growth-or-clone	12
 td-firstboot/src/principals_tests.rs	allocating-conversion	92

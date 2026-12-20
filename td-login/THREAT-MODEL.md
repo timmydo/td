@@ -50,6 +50,27 @@ issuance to names routed to the machine. Only the handler running
 as the Git account can create the owner-only pairing control socket.
 See [forge deployment](../td-forge/DESIGN.md#td-server-profile).
 
+A server's installed service bundles add accounts of those two kinds
+(SERVICES.md, "Accounts"). Each is a `service` row of the workload
+account ledger, which fixes its uid, and a row of the root-owned
+`/var/lib/td/service-accounts.tsv`; boot publishes it in the read-only
+projection before consumers start, only on a server, and only where the
+ledger holds it at that uid and the deployment's complete account
+admission accepts it. An account without an SSH entry has the exact
+`!td-service` marker and a `/bin/false` shell, so only
+`exec-service-as` reaches it. An SSH entry account has the unsupported
+hash `td-service-key-only`, so td-login refuses it every interactive
+login and `exec-service-as` and td-sshd admits it by key alone, from
+its service's root-owned operator keys file and its own
+`.ssh/authorized_keys`, with no TTY and one session. Its login shell is
+the bundle's first program reached through
+`/var/opt/SERVICE/current`, which td-sshd requires to exist and be
+executable, so the bundle program, as root installed it, is the only
+thing such a login runs. Neither kind of account takes `root`, a name
+of the deployment's reserved forms, or a name or uid an image, human or
+workload account holds, nor belongs to another account's supplementary
+groups.
+
 The native desktop connection extends primary-account SSH authority to
 ordinary application pixels, input and text selections while the session
 runs. Full-credential processes of that account can reach the same local

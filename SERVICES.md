@@ -3,10 +3,11 @@
 **Status: proposal, reviewed.** The owner has settled the decisions
 listed under "Decisions". The manifest model
 (`engine/src/service_bundle.rs`), the `forge-bundle` recipe and the
-`td-builder bundle` export are built ("Building a bundle"); nothing
-installs a bundle yet. The normative documents it names (`TRUST.md`, `td-svc/DESIGN.md`,
-`td-update/ADMIN.md`, `AGENTS.md`) are amended in the increments that
-build each part, not by this document.
+`td-builder bundle` export are built ("Building a bundle"), and so are
+service accounts' ledger rows, table and boot publication ("Accounts");
+nothing installs a bundle yet. The normative documents it names
+(`TRUST.md`, `td-svc/DESIGN.md`, `td-update/ADMIN.md`, `AGENTS.md`) are
+amended in the increments that build each part, not by this document.
 
 A **service bundle** is a self-contained tree of td-built programs and
 data that runs a network service, such as the forge or the mail server,
@@ -431,26 +432,99 @@ or rolls the system deployment back, and a system rollback never touches
 
 Bundle accounts come from the existing root-owned account ledger,
 `/var/lib/td/accounts.tsv`, under a new kind, `service`. Each row is
-`service<TAB>NAME<TAB>UID`, keyed by the account name. New service UIDs
-come from 50000 through 59999. That range lies above the human UIDs and
-below the application range that starts at 65536. As for every ledger
-kind, a UID is never reused, and removing a service keeps its rows, so
-a reinstall runs as the same accounts and finds its state. The forge's
-current accounts carry over as rows outside the range: `td-review-https`
-979, `td-git` 980 and `td-publish` 981. This carried list is compiled
-in, like the application carried block. It means the forge's state
-needs no `chown`.
+`service<TAB>NAME<TAB>UID`, keyed by the account name, and sorts
+between the `sandbox` and `workspace` rows. New service UIDs come from
+50000 through 59999. That range lies above the human UIDs and below the
+application range that starts at 65536. As for every ledger kind, a UID
+is never reused, and removing a service keeps its rows, so a reinstall
+runs as the same accounts and finds its state. The forge's current
+accounts carry over as rows outside the range: `td-review-https` 979,
+`td-git` 980 and `td-publish` 981. This carried list is compiled in,
+like the application carried block, and applies only when the forge
+bundle's accounts are first recorded: no machine is seeded with it. It
+means the forge's state needs no `chown`. A service row is no
+workload's: the ledger's readers keep it apart from the workload kinds,
+so no workload lookup answers for one, and passwd, not the ledger
+reader, publishes it.
 
-The installer also writes `/var/lib/td/service-accounts.tsv` (root,
-0644). It holds one row per account of a currently installed service:
-name, UID, home, shell or `!td-service`, and SSH keys file. At boot,
-td-firstboot appends those rows to the read-only account projection it
-already publishes before consumers start (`td-install/INSTALLER.md`,
-the saved-name projection). It also renders an SSH `Match User` block
-and an `AllowUsers` entry for each SSH entry account, the way it
-renders the forge's `td-git` block today. A row whose name or UID
-collides with an image account refuses that row and reports it. It
-never refuses the boot.
+A ledger holding a service row is `td-accounts-v2`; one without stays
+`td-accounts-v1`, byte for byte as before (td-authd/DESIGN.md,
+"Workload account ledger", states the rule). Only a server records
+service accounts: recording refuses a ledger that holds any workload
+row, so a desktop's ledger is never rewritten in a format its retained
+deployment cannot read. A server seeds no ledger and reads one only to
+answer for a `tda`/`tdw` name, so a retained deployment there is not
+stranded by the newer format.
+
+`/var/lib/td/service-accounts.tsv` (root, 0644, a bounded single-link
+regular file in the root-controlled `/var/lib/td`) holds one row per
+account of a currently installed service, after the line
+`td-service-accounts-v1`:
+
+```text
+ACCOUNT<TAB>UID<TAB>SERVICE<TAB>PROGRAM<TAB>KEYS
+```
+
+sorted by account, one UID to an account. `PROGRAM` and `KEYS` are the
+SSH entry account's login program below the bundle's `bin/` and the
+service config file holding its operator keys; both are `-` for an
+account without an SSH entry. Everything else boot publishes is derived,
+so the table cannot name a home, a shell or a keys path of its own:
+
+- passwd `ACCOUNT:MARKER:UID:UID:SERVICE:/home/ACCOUNT:SHELL` and group
+  `ACCOUNT:x:UID:` with no member;
+- an account without an SSH entry has the marker `!td-service` and the
+  shell `/bin/false`, so td-login admits only `exec-service-as` for it;
+- an SSH entry account has the marker `td-service-key-only`, an
+  unsupported hash, so td-login refuses it every interactive login and
+  `exec-service-as`, and td-sshd admits it by key alone; its shell is
+  `/var/opt/SERVICE/current/bin/PROGRAM`, the forced program, as the
+  forge image's `td-git` has `td-git-key-only` and `/bin/td-forge`;
+- its home `/var/home/ACCOUNT` is created 0700, owned by the account,
+  when first published; an existing one must be a real directory the
+  account owns, and keeps its contents.
+
+td-firstboot's operations stand in for the installer until td-admin's
+verbs exist: `record-service-accounts MANIFEST` takes or matches every
+account's ledger row and replaces the service's table rows under the
+principal lock, publishing the ledger first, and reports each account
+`published` or `pending`; `drop-service-accounts SERVICE` removes a
+removed service's table rows. An account is `published` only when the
+live passwd and group hold exactly its records and, for an SSH entry
+account, this boot's SSH policy holds its block, so a changed keys file
+or program is `pending` until the next boot. Recording refuses, and
+changes nothing for, an account that takes `root` or a name of the
+deployment's reserved forms (`tda`, `tdb`, `tdc`, `tdi`, `tdp`, `tdv`,
+`tdw` and digits), that another service's row holds, that a group lists
+as a member, or whose name or UID an account or group of the live
+passwd and group already holds. The one exception is the service's own
+account: the single passwd line and single group line naming it are
+exactly the records of the table's row for it. A malformed line naming
+the account counts as held. A carried UID someone else holds is refused,
+never replaced. Because only the table's row makes a live account the
+service's own, recording an account again in the boot that dropped its
+row is refused: a removal and then a reinstall, or an update that left
+an account out and then a rollback. The installer reboots in between,
+or increment 6 lifts the restriction with a reviewed rule.
+
+At boot, a server's `td-firstboot prepare-primary-profile --services`
+appends each table row to the read-only account projection it already
+publishes before consumers start (`td-install/INSTALLER.md`, the
+saved-name projection), if the ledger holds the account at that UID,
+the name is of no reserved form, the deployment's complete account
+admission accepts the tables with the row added, and the home can be
+prepared. A desktop passes no `--services` and publishes none. Then
+`render-primary-sshd` renders, for each SSH entry account whose record
+the published passwd holds exactly, a `Match User` block with its keys
+(`/var/opt/SERVICE/config/KEYS` and `.ssh/authorized_keys`), no TTY and
+one session, and names it on the `AllowUsers` line where the form
+renders one, as it renders the forge's `td-git` block. A refused row,
+or an unreadable table or ledger, is reported on the console and costs
+only those rows. It never refuses the boot. Both read the table, and
+the projection the ledger, through `var`, `var/lib` and `var/lib/td`,
+opened one component at a time without following links, each
+root-owned and writable by no one else; an absent `var/lib` or
+`var/lib/td`, as on a fresh server, means no rows.
 
 **New accounts take effect at the next boot.** td-login's threat model
 states that account-table publication happens before consumers start,
@@ -995,10 +1069,14 @@ series), in this order:
    validation with the static-PIE check, and the `td-builder bundle`
    verb. A bundle can be built and inspected; nothing installs it.
 4. **Service accounts.** The ledger's `service` kind with the carried
-   forge rows, `service-accounts.tsv`, td-firstboot's projection and
-   SSH render, and the td-login and td-authd amendments. A host test
-   and the server boot oracle check that a staged row is projected and
-   that an SSH entry account is admitted with its forced shell.
+   forge rows, `service-accounts.tsv`, td-firstboot's recording
+   operations, projection and SSH render, and the td-login and td-authd
+   amendments. Host tests record the forge's manifest as the installer
+   will, publish the result into a fixture root, and check its
+   projection, its refusals and the SSH entry account's render. The
+   boot oracle that an SSH entry account is admitted with its forced
+   shell moves to increment 6: the shell is a bundle program, which only
+   an installed bundle provides.
 5. **td-svc.** The bundle table, the bundle rules, `listen=`,
    `services-prepare` and the manifest's renderer to td-svc stanzas,
    which needs `listen=`. Recipe tests render a fixture bundle table; the
@@ -1012,7 +1090,10 @@ series), in this order:
    7 amendments with the routing line, and the `ADMIN.md` changes. An
    integration-tier KVM oracle installs a fixture bundle on a disposable
    server and drives a successful update, a failed start rolled back by
-   the job, a refused digest, `service-rollback` and removal.
+   the job, a refused digest, `service-rollback` and removal, and checks
+   that the fixture's SSH entry account is admitted after the install's
+   reboot with its forced shell. The installer records accounts with the
+   operations increment 4 built, and only on a server.
 7. **Forge on the generic layout** (the first forge step above). Live
    forge: `update-from-source` and reboot.
 8. **Forge bundle qualification** in the integration tier (the third
