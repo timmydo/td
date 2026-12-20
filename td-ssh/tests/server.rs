@@ -111,14 +111,20 @@ struct Options<'a> {
     login_grace: u32,
 }
 
+/// For the test of the grace bound itself.
 const SHORT_GRACE: u32 = 2;
+
+/// Every other test's: far past anything a test waits for, so a login on a loaded
+/// host is not cut short by it, and only the connection ending can be what ends a
+/// monitor or gives a slot back.
+const LONG_GRACE: u32 = 120;
 
 fn start(extra_config: &str) -> Server {
     start_with(&Options {
         listen: "127.0.0.1",
         umask_zero: false,
         extra: extra_config,
-        login_grace: SHORT_GRACE,
+        login_grace: LONG_GRACE,
     })
 }
 
@@ -372,7 +378,7 @@ fn composite_login(key_type: &str, algorithm: &'static str, enabled_by_default: 
             listen: "127.0.0.1",
             umask_zero: false,
             extra: "",
-            login_grace: 30,
+            login_grace: LONG_GRACE,
         },
         key_type,
     );
@@ -777,7 +783,7 @@ fn after_authentication_the_signer_is_jailed_and_no_worker_remains() {
 
 #[test]
 fn login_grace_time_is_absolute_and_ends_the_connection() {
-    let server = start("");
+    let server = start_with_grace(SHORT_GRACE);
     let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
     assert!(read_banner(&mut stream).starts_with("SSH-2.0-tdssh"));
     stream.write_all(b"SSH-2.0-silent\r\n").unwrap();
@@ -802,7 +808,7 @@ fn login_grace_time_is_absolute_and_ends_the_connection() {
 
 #[test]
 fn the_per_source_cap_closes_excess_connections_before_any_byte() {
-    let server = start_with_grace(10);
+    let server = start("");
     let mut held = Vec::new();
     for _ in 0..8 {
         let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
@@ -1068,13 +1074,9 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// A grace time far past anything this test waits for, so only the connection
-/// ending can be what gives the slot back.
-const LONG_GRACE: u32 = 120;
-
 #[test]
 fn a_closed_connection_ends_its_monitor_well_inside_the_grace_time() {
-    let server = start_with_grace(LONG_GRACE);
+    let server = start("");
     let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
     assert!(read_banner(&mut stream).starts_with("SSH-2.0-tdssh"));
     assert_eq!(children_of(server.child.id()).len(), 1);
@@ -1092,7 +1094,7 @@ fn a_closed_connection_ends_its_monitor_well_inside_the_grace_time() {
 
 #[test]
 fn eight_failed_logins_do_not_lock_out_the_source() {
-    let server = start_with_grace(LONG_GRACE);
+    let server = start("");
     for _ in 0..8 {
         let output = server
             .ssh("stranger")
@@ -1111,7 +1113,7 @@ fn eight_failed_logins_do_not_lock_out_the_source() {
 
 #[test]
 fn too_many_failures_end_the_connection_with_the_clients_message() {
-    let server = start_with_grace(LONG_GRACE);
+    let server = start("");
     let stranger = load_key(&server.root.join("stranger"));
     let mut client = RawClient::connect(server.port);
     client.start_auth();
@@ -1155,7 +1157,7 @@ fn a_mapped_peer_is_judged_and_reported_as_its_ipv4_address() {
         listen: "::",
         umask_zero: false,
         extra: "",
-        login_grace: SHORT_GRACE,
+        login_grace: LONG_GRACE,
     });
     if TcpStream::connect(("127.0.0.1", server.port)).is_err() {
         return;
@@ -1332,7 +1334,7 @@ fn nothing_created_is_group_or_other_writable_under_an_inherited_umask_of_zero()
         listen: "127.0.0.1",
         umask_zero: true,
         extra: "",
-        login_grace: SHORT_GRACE,
+        login_grace: LONG_GRACE,
     });
     assert_eq!(
         server.run("echo x > from-command").status.code(),
@@ -1400,7 +1402,7 @@ impl RawClient {
 /// IGNORE it will take. Before the budget that was 4096 of them, a quarter of a GiB.
 #[test]
 fn a_flood_behind_a_blocked_core_is_held_to_the_budget() {
-    let server = start_with_grace(LONG_GRACE);
+    let server = start("");
     let mut client = RawClient::connect(server.port);
     client.login(&load_key(&server.root.join("client")));
     let channel = client.open_session(u32::MAX);
@@ -1425,7 +1427,7 @@ fn a_flood_behind_a_blocked_core_is_held_to_the_budget() {
 /// when a rekey takes its time, and goes on when it is over.
 #[test]
 fn a_slow_rekey_does_not_cut_a_busy_connection() {
-    let server = start_with_grace(LONG_GRACE);
+    let server = start("");
     let mut client = RawClient::connect(server.port);
     client.login(&load_key(&server.root.join("client")));
     let channel = client.open_session(u32::MAX);
@@ -1493,7 +1495,7 @@ fn a_worker_dying_by_a_signal_is_logged() {
         eprintln!("skipped: this host has no kill for a shell to run");
         return;
     }
-    let server = start_with_grace(LONG_GRACE);
+    let server = start("");
     let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
     read_banner(&mut stream);
     let monitor = children_of(server.child.id());
@@ -1511,7 +1513,7 @@ fn a_worker_dying_by_a_signal_is_logged() {
 
 #[test]
 fn a_peers_orderly_goodbye_before_authentication_is_no_error_line() {
-    let server = start_with_grace(LONG_GRACE);
+    let server = start("");
     let mut client = RawClient::connect(server.port);
     let mut goodbye = Writer::message(msg::DISCONNECT);
     goodbye.u32(11).str("bye").str("");
@@ -1612,7 +1614,7 @@ fn stderr_written_after_eow_arrives_and_then_the_status() {
 /// The reader's end of connection would otherwise wait behind that write for its limit.
 #[test]
 fn a_client_gone_ends_a_core_blocked_in_a_write() {
-    let server = start_with_grace(LONG_GRACE);
+    let server = start("");
     let mut client = RawClient::connect(server.port);
     client.login(&load_key(&server.root.join("client")));
     let channel = client.open_session(u32::MAX);
