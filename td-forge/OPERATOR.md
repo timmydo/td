@@ -297,7 +297,9 @@ returning to the previous build afterward means restoring that backup,
 with every grant, landing and review made since then lost. Update with
 `td-admin update-from-source` and reboot. The forge services start once
 the probe reports the store on the packaged schema; a new index is
-built online first, so a large store may take a few probes. Check
+built online first, so a large store may take a few probes. A store
+migrates one schema version per update: a disk two versions behind
+first updates to the build in between. Check
 `ssh operator main-policy` and `agents` afterward.
 
 ## Deploy and replace a cloud VM
@@ -1308,6 +1310,34 @@ After an uncertain reply, inspect status and the log before retrying.
 A landed prefix leaves its remaining work in the queue. The branch ref
 remains available for a later push.
 
+### Land without checks
+
+A full check can take hours. When a candidate's commits already passed
+checks elsewhere, as in a catch-up of work that landed on another
+forge, or when you decide to make an exception, override the check
+requirement for that one candidate. Review the changes first: the
+override replaces only the passing checks, not your review.
+
+```sh
+ssh operator override-checks "$ticket" "$result" Landed on the old forge
+ssh operator approve "$ticket" "$result" 0 -
+ssh operator land "$ticket" "$result"
+```
+
+The reason is required, one line of at most 200 bytes, and stays in
+`review-audit`, the review page and its decision history with your
+actor and the time. The override cancels the candidate's running
+checks and frees their builders. A worker whose job it canceled exits
+when it tries to report, naming the job. Check `job-log` and restart
+it. The override binds this ticket only: a new push or preparation
+needs a new override, and nothing lands until you approve and land.
+`landing-log` marks such a landing with `0 - override`.
+
+In the browser, open the review and expand **Land without checks**.
+Enter the reason and confirm: this overrides, approves and lands the
+displayed commits together. A ticket overridden over SSH shows
+**Approve and land on main** instead.
+
 ### Review in a browser
 
 Use a dedicated private HTTPS origin with its own process account.
@@ -1495,8 +1525,8 @@ are available over SSH.
 "$forge" landing-log "$repo"
 ```
 
-Only browser actions appear in `review-audit`. A CLI approval or
-landing can therefore have no browser entry.
+Only browser actions and check overrides appear in `review-audit`. A
+CLI approval or landing can therefore have no browser entry.
 
 ### Return line comments to a workspace
 

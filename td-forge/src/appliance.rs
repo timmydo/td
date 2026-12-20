@@ -207,6 +207,66 @@ fn import() -> io::Result<()> {
     success(forge("update-refs").args(["refs/heads/main", "-", file]))
 }
 
+/// Operator requests passed to the CLI word for word, without REPO.
+const FORWARDED: &[&str] = &[
+    "init",
+    "agents",
+    "agent-pushes",
+    "set-agent",
+    "assign-task",
+    "task",
+    "advisor",
+    "set-advisor",
+    "builders",
+    "set-builder",
+    "builder-status",
+    "builder-log",
+    "job-builder",
+    "job-log",
+    "retry-check",
+    "complete-check",
+    "main-policy",
+    "protect-main",
+    "show-ref",
+    "queue",
+    "candidate-status",
+    "candidate-log",
+    "candidate-bundle",
+    "submission-log",
+    "comment",
+    "request-changes",
+    "feedback",
+    "review-log",
+    "mark-review",
+    "inbox",
+    "candidate-diff",
+    "candidate-series",
+    "candidate-diff-series",
+    "approve",
+    "override-checks",
+    "land",
+    "landing-log",
+    "landed-bundle",
+    "mirrors",
+    "mirror-status",
+    "mirror-log",
+    "check-status",
+    "check-log",
+    "check-report",
+];
+
+/// The CLI invocation for a forwarded operator request. The client's
+/// words follow REPO unchanged, so a reason keeps its spacing.
+fn forwarded(request: &str) -> Option<Command> {
+    let mut words = request.split(' ');
+    let op = words.next()?;
+    FORWARDED.contains(&op).then(|| {
+        let mut cli = forge(op);
+        cli.args(words);
+        cli
+    })
+}
+
 fn operator(request: &str) -> io::Result<()> {
     std::env::set_current_dir(HOME)?;
     let mut words = request.split(' ');
@@ -249,50 +309,7 @@ fn operator(request: &str) -> io::Result<()> {
                 .args([name, ticket, result, old, "--", BIN, "appliance", name])
                 .exec())
         }
-        "init"
-        | "agents"
-        | "agent-pushes"
-        | "set-agent"
-        | "assign-task"
-        | "task"
-        | "advisor"
-        | "set-advisor"
-        | "builders"
-        | "set-builder"
-        | "builder-status"
-        | "builder-log"
-        | "job-builder"
-        | "job-log"
-        | "retry-check"
-        | "complete-check"
-        | "main-policy"
-        | "protect-main"
-        | "show-ref"
-        | "queue"
-        | "candidate-status"
-        | "candidate-log"
-        | "candidate-bundle"
-        | "submission-log"
-        | "comment"
-        | "request-changes"
-        | "feedback"
-        | "review-log"
-        | "mark-review"
-        | "inbox"
-        | "candidate-diff"
-        | "candidate-series"
-        | "candidate-diff-series"
-        | "approve"
-        | "land"
-        | "landing-log"
-        | "landed-bundle"
-        | "mirrors"
-        | "mirror-status"
-        | "mirror-log"
-        | "check-status"
-        | "check-log"
-        | "check-report" => Err(forge(op).args(words).exec()),
-        _ => Err(invalid()),
+        _ => forwarded(request).map_or_else(|| Err(invalid()), |mut cli| Err(cli.exec())),
     }
 }
 
@@ -392,6 +409,36 @@ mod tests {
         assert!(migration("migration none\n", packaged).is_err());
         assert!(migration("version x\nmigration none\n", packaged).is_err());
         assert!(migration("versions 1\nversion 1\nmigration none\n", packaged).is_ok());
+    }
+
+    #[test]
+    fn operator_overrides_checks_with_a_spaced_reason() {
+        let ticket = "a".repeat(64);
+        let result = "b".repeat(40);
+        let request = format!("override-checks {ticket} {result} landed  elsewhere");
+        let cli = forwarded(&request).unwrap();
+        assert_eq!(cli.get_program(), BIN);
+        assert!(cli.get_args().eq([
+            "override-checks",
+            REPO,
+            &ticket,
+            &result,
+            "landed",
+            "",
+            "elsewhere"
+        ]));
+        assert!(cli
+            .get_envs()
+            .any(|(k, v)| k == "TD_FORGE_RUN" && v == Some(RUN.as_ref())));
+        for refused in [
+            "override-check",
+            "override-checks-x",
+            "",
+            " override-checks",
+        ] {
+            assert!(forwarded(refused).is_none(), "{refused}");
+        }
+        assert!(forwarded("approve t r 0 -").is_some());
     }
 
     #[test]

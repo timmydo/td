@@ -253,3 +253,48 @@ fn paired_line_comments_are_private_until_sent() {
     let reply = ssh::read(&f, "feedback td.git", true);
     assert!(reply.contains("Check the parser") && !reply.contains(USER));
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn paired_owner_lands_without_checks() {
+    let (f, base) = start("sha1", "candidate");
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let plan = prepare(&f, &pin, &base, &tip, "0");
+    let (_service, fd) = handler(&f);
+    let query = format!("ticket={}", plan.ticket);
+    let token = pair(&f, &fd);
+    let page = visit(&fd, &query, &token, "", HOST, 200);
+    let body = format!("{}&reason=catch-up", form(&page, "override"));
+    visit(&fd, "", "", &body, HOST, 401);
+    visit(&fd, "", &token, &body, "other.example", 403);
+    f.run(&["revoke-review", "gateway"]);
+    visit(&fd, "", &token, &body, HOST, 401);
+    assert_eq!(f.run(&["review-audit", "repo", &plan.ticket]), "");
+    // An operator override shows on the page; the page's own form is stale.
+    f.run(&[
+        "override-checks",
+        "repo",
+        &plan.ticket,
+        &plan.tip,
+        "a",
+        "<script>",
+        "reason",
+    ]);
+    let key = pair(&f, &fd);
+    visit(&fd, "", &key, &body, HOST, 409);
+    let page = visit(&fd, &query, &key, "", HOST, 200);
+    assert!(
+        page.contains("<strong>Checks overridden:</strong> a &lt;script&gt; reason (by operator, ")
+    );
+    assert!(page.contains("Checks overridden</span>"));
+    assert!(!page.contains("name=\"override\""));
+    let both = form(&page, "approve-land");
+    visit(&fd, "", "", &both, HOST, 401);
+    visit(&fd, "", &key, &both, HOST, 200);
+    visit(&fd, "", &key, &both, HOST, 409);
+    let audit = f.run(&["review-audit", "repo", &plan.ticket]);
+    assert!(audit.starts_with("3 override operator "));
+    assert!(audit.ends_with(" a <script> reason\n3 approve alex\n3 land alex\n"));
+    assert!(plan.status(&f).starts_with("landed 0 - 0 -"));
+}

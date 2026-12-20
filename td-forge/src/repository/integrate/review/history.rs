@@ -7,6 +7,22 @@ pub(super) fn link(page: &mut Page<'_, impl Reservations>, key: Id) -> Render {
     ))
 }
 
+/// The persistent note for a ticket the owner exempted from checks.
+pub(super) fn waiver(
+    db: &mut Db<'_>,
+    page: &mut Page<'_, impl Reservations>,
+    token: &[u8; 32],
+) -> Result<(), Failure> {
+    overrides::read(db, token, |_, actor, reason, at_ms| {
+        page.text(r#"<p class="overview" id="override"><strong>Checks overridden:</strong> "#)?;
+        page.review_text(reason.as_bytes(), true)?;
+        page.text(" (by ")?;
+        page.escape(actor.as_bytes(), false)?;
+        page.markup(format_args!(", {})</p>", overrides::Utc(at_ms)))?;
+        Ok(())
+    })
+}
+
 pub(super) fn related(
     db: &mut Db<'_>,
     page: &mut Page<'_, impl Reservations>,
@@ -180,9 +196,16 @@ fn render(
         ))?;
         badge(page, state)?;
     }
+    waiver(db, page, token)?;
     jobs(db, page, revision, token, &context, &checks, through)?;
     page.text("<h2>Approval record</h2>")?;
-    if let Some(a) = checks.approval {
+    if checks
+        .approval
+        .as_ref()
+        .is_some_and(|a| a.full == Pass::NONE)
+    {
+        page.text("<p>Approved without check results, under the override above.</p>")?;
+    } else if let Some(a) = checks.approval {
         page.text("<p>Approved using these check results.</p>")?;
         let (format, _) = super::current(db)?;
         evidence(page, "Full check", a.full)?;

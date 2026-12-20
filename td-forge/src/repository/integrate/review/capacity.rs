@@ -81,6 +81,7 @@ pub(super) fn labels(
         "fail" => ("badge del", "Failed"),
         "running" => ("badge", "Open attempt"),
         "superseded" => ("badge", "Superseded"),
+        "canceled" => ("badge", "Canceled"),
         _ => return Err(invalid().into()),
     };
     Ok((stage, style, state))

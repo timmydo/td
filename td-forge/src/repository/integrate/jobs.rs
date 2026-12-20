@@ -174,18 +174,25 @@ fn claim(
             continue;
         };
         let checks = &prepared.checks;
-        if matches!(prepared.state, "stale" | "landed" | "approved")
-            || retry.is_some_and(|r| r.ticket != prepared.ticket)
+        if matches!(
+            prepared.state,
+            "stale" | "landed" | "approved" | "overridden"
+        ) || retry.is_some_and(|r| r.ticket != prepared.ticket)
         {
             continue;
         }
-        let expected = retry.map_or("unchecked", |r| r.state);
-        let (selected, prerequisite) = if checks.full.state == expected {
+        // An override's canceled attempt has no verdict; schedule it again.
+        let claimable = |state: &str| {
+            retry.map_or(matches!(state, "unchecked" | "canceled"), |r| {
+                state == r.state
+            })
+        };
+        let (selected, prerequisite) = if claimable(checks.full.state) {
             (&checks.full, None)
         } else if let Some(record) = checks
             .record
             .as_ref()
-            .filter(|r| r.state == expected && checks.full.state == "pass")
+            .filter(|r| claimable(r.state) && checks.full.state == "pass")
         {
             (
                 record,
@@ -197,6 +204,7 @@ fn claim(
         } else {
             continue;
         };
+        let expected = retry.map_or(selected.state, |r| r.state);
         let program = match dispatch {
             Dispatch::Print | Dispatch::Offer | Dispatch::Pool(..) => None,
             Dispatch::One(argv) => Some(argv),

@@ -6,6 +6,7 @@ pub(crate) use jobs::{managed, ready, worker};
 mod land;
 mod mirror;
 pub(super) use mirror::check_name;
+mod overrides;
 mod pool;
 mod queue;
 mod reports;
@@ -194,6 +195,9 @@ pub(crate) fn run(
     if matches!(command, "comment" | "request-changes" | "feedback") {
         return review::feedback::run(admission, command, path, args, out);
     }
+    if command == "override-checks" {
+        return overrides::run(path, args);
+    }
     if command == "review-audit" {
         let (Some(ticket), None) = (args.next(), args.next()) else {
             return Err(Failure::Usage);
@@ -308,9 +312,14 @@ pub(crate) fn run(
             (Some(n), Some(e), None) => (revision_number(arg(&n)?)?, checks::digest(arg(&e)?)?),
             _ => return Err(Failure::Usage),
         };
-        let pass = Pass {
-            attempt: revision_number(arg(&n)?)?,
-            evidence: checks::digest(arg(&e)?)?,
+        // `0 -`, as candidate-status prints no attempt, approves under an override.
+        let pass = if (arg(&n)?, arg(&e)?, record_attempt) == ("0", "-", 0) {
+            Pass::NONE
+        } else {
+            Pass {
+                attempt: revision_number(arg(&n)?)?,
+                evidence: checks::digest(arg(&e)?)?,
+            }
         };
         return approve(
             path,
@@ -586,6 +595,12 @@ struct Pass {
 }
 
 impl Pass {
+    /// No check result: an approval under the ticket's override.
+    const NONE: Self = Self {
+        attempt: 0,
+        evidence: [0; 32],
+    };
+
     fn guard<'a>(
         &'a self,
         ticket: &'a [u8; 32],
@@ -700,9 +715,10 @@ impl Check {
                     "pass" => "pass",
                     "fail" => "fail",
                     "running" => "running",
+                    "canceled" => "canceled",
                     _ => return Err(invalid().into()),
                 };
-                if check.state != "running" {
+                if matches!(check.state, "pass" | "fail") {
                     check.evidence = Some(bytes(&r, 2)?);
                     check.finished_ms = number(&r, 3)?;
                 }
@@ -723,10 +739,9 @@ impl Check {
         } else {
             out.write_all(b"-")?;
         }
-        if let Some(p) = approved {
-            write!(out, " {} {}", p.attempt, Id::Sha256(p.evidence))
-        } else {
-            out.write_all(b" 0 -")
+        match approved {
+            Some(p) if p.attempt > 0 => write!(out, " {} {}", p.attempt, Id::Sha256(p.evidence)),
+            _ => out.write_all(b" 0 -"),
         }
     }
 }
@@ -735,6 +750,7 @@ struct Checks {
     full: Check,
     record: Option<Check>,
     approval: Option<Approval>,
+    overridden: bool,
 }
 
 impl Checks {
@@ -751,17 +767,27 @@ impl Checks {
                 .then(|| Check::read(db, revision, ticket))
                 .transpose()?,
             approval: approved(db, ticket)?,
+            overridden: overrides::exists(db, ticket)?,
         })
     }
 
-    fn accepted(&self) -> Option<Pass> {
-        let approval = self.approval.as_ref()?;
-        let valid = match (&self.record, approval.record) {
+    /// Whether these results, or the override for attempt 0, can approve.
+    fn admits(&self, full: Pass, record: Option<Pass>) -> bool {
+        if full == Pass::NONE {
+            return self.overridden && record.is_none_or(|r| r == Pass::NONE);
+        }
+        let valid = match (&self.record, record) {
             (None, None) => true,
             (Some(check), Some(pass)) => check.matches(pass),
             _ => false,
         };
-        (valid && self.full.matches(approval.full)).then_some(approval.full)
+        valid && self.full.matches(full)
+    }
+
+    fn accepted(&self) -> Option<Pass> {
+        let approval = self.approval.as_ref()?;
+        self.admits(approval.full, approval.record)
+            .then_some(approval.full)
     }
 }
 
@@ -791,6 +817,8 @@ fn classify(
         "approved"
     } else if checks.approval.is_some() {
         "stale"
+    } else if checks.overridden {
+        "overridden"
     } else if checks.full.state == "pass"
         && checks.record.as_ref().is_some_and(|r| r.state != "pass")
     {

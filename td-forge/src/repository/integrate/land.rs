@@ -10,6 +10,11 @@ pub(super) enum Intent<'a> {
         full: Pass,
         record: Pass,
     },
+    /// Override the checks, approve and land in one transaction.
+    OverrideAndLand {
+        actor: &'a str,
+        reason: &'a str,
+    },
 }
 
 struct Advance<'a> {
@@ -32,11 +37,12 @@ impl Advance<'_> {
         update: Update<'_>,
         intent: Intent<'_>,
     ) -> Result<(), Failure> {
-        let epoch = db.ready.store_epoch;
+        let store = db.ready.store_epoch;
         let [ticket, epoch, result, attempt, evidence] =
-            self.pass.guard(self.ticket, &epoch, self.result);
+            self.pass.guard(self.ticket, &store, self.result);
         let advance = db.statement("advance")?;
         let land = db.statement("land")?;
+        let at_ms = checks::timestamp_ms();
         for _ in 0..32 {
             let (_, previous) = current(db)?;
             let g = previous.checked_add(1).ok_or_else(invalid)?;
@@ -95,7 +101,36 @@ impl Advance<'_> {
                         statement: db.statement("approve")?,
                         args: &approval_args([ticket, epoch, result, attempt, evidence], &record),
                     };
-                    review::commit_both(db, self.ticket, actor, first, approve, change)?
+                    review::commit_both(db, self.ticket, actor, first, None, approve, change)?
+                }
+                Intent::OverrideAndLand { actor, reason } => {
+                    let waiver = CallIn {
+                        statement: db.statement("override_checks")?,
+                        args: &overrides::call_args(
+                            self.ticket,
+                            &store,
+                            self.result,
+                            actor,
+                            reason,
+                            at_ms,
+                        ),
+                    };
+                    let approve = CallIn {
+                        statement: db.statement("approve")?,
+                        args: &approval_args(
+                            [ticket, epoch, result, attempt, evidence],
+                            &Pass::NONE,
+                        ),
+                    };
+                    review::commit_both(
+                        db,
+                        self.ticket,
+                        actor,
+                        first,
+                        Some(waiver),
+                        approve,
+                        change,
+                    )?
                 }
             };
             if committed {
@@ -119,9 +154,11 @@ pub(super) fn run(
             match intent {
                 Intent::Approved(_) => checks.accepted(),
                 Intent::ApproveAndLand { full, record, .. } => (checks.approval.is_none()
-                    && checks.full.matches(full)
-                    && checks.record.as_ref().is_none_or(|c| c.matches(record)))
+                    && checks.admits(full, checks.record.as_ref().and(Some(record))))
                 .then_some(full),
+                Intent::OverrideAndLand { .. } => {
+                    (checks.approval.is_none() && !checks.overridden).then_some(Pass::NONE)
+                }
             }
             .ok_or_else(|| refs::Error::Stale.into())
         })?;
@@ -196,7 +233,7 @@ pub(super) fn history(path: &Path, mut after: u64, mut out: impl Write) -> Resul
                     after = number(&r, 0)?;
                     write!(
                         out,
-                        "{after} {} {} {}:{} {} {} {} {} {} {} {} {}",
+                        "{after} {} {} {}:{} {} {} {} {} {} {} ",
                         Id::Sha256(bytes(&r, 1)?),
                         text(&r, 2)?,
                         number(&r, 3)?,
@@ -207,9 +244,12 @@ pub(super) fn history(path: &Path, mut after: u64, mut out: impl Write) -> Resul
                         text(&r, 8)?,
                         text(&r, 9)?,
                         Id::Sha256(bytes(&r, 10)?),
-                        number(&r, 11)?,
-                        Id::Sha256(bytes(&r, 12)?)
                     )?;
+                    // An approval under an override binds no check result.
+                    match number(&r, 11)? {
+                        0 => write!(out, "0 - override")?,
+                        attempt => write!(out, "{attempt} {}", Id::Sha256(bytes(&r, 12)?))?,
+                    }
                     let attempt = number(&r, 13)?;
                     if attempt > 0 {
                         write!(out, " {attempt} {}", Id::Sha256(bytes(&r, 14)?))?;

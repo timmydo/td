@@ -328,8 +328,10 @@ migration. Activation makes the previous build's clients fail with
 `SchemaChanged`, and no migration runs backward: rolling the deployment
 back after activation means restoring the backup taken before the
 update (OPERATOR.md, "Update the forge").
-Keep `tests/support/forge-v1.tdb`, the schema deployed stores held
-before their first migration, so the migration stays tested. Column
+td-db activates only the next version, so a store two versions behind
+first runs a build that packages the version between. Keep each
+earlier deployed schema as `tests/support/forge-vN.tdb` so every
+step of that chain stays tested. Column
 renames are not online: the agents' grant and the candidates' branch
 keep their stored column name `topic`, and the stored branch scope
 keeps the value `topic`.
@@ -1063,7 +1065,9 @@ tip matches an older submission.
 The local operator runs `claim-check REPO SUITE` with the expected
 suite digest. Refuse a configuration mismatch. Scan current pending
 tickets in branch order. Claim at most one unchecked key, returning
-nothing if none can be claimed. Never retry, supersede ongoing work,
+nothing if none can be claimed. A key whose latest attempt an
+[override](#check-override) canceled counts as unchecked for a later
+ticket. Skip an overridden ticket. Never retry, supersede ongoing work,
 approve or land. Concurrent callers can dispatch different jobs.
 The start, unique random job ID and ticket association commit together
 under the active pin, epoch, policy, decision, preparation and main.
@@ -1083,7 +1087,7 @@ evidence. A failed report remains failed until explicitly retried.
 
 Use `complete-check REPO JOB pass|fail EVIDENCE` only after verifying
 the report. Require the same epoch, active revision and latest running
-attempt. As with manual checks, a concurrent main move can leave a
+attempt, so a canceled job's late report is refused. As with manual checks, a concurrent main move can leave a
 useful full pass. A displaced result cannot authorize another ticket.
 Use `job-log REPO BRANCH REV:TIP KEY` for the recorded associations,
 including after the branch moves. Rows are `ATTEMPT JOB TICKET STAGE
@@ -1718,7 +1722,9 @@ retry or choose a job, approve, publish or change policy.
 Use 0 for an absent attempt and `-` for absent evidence. A current
 candidate starts with its check state (`unchecked`, `running`, `fail`
 or `pass`). Only `approved` binds an explicit operator approval to the
-current pass. `stale` means the candidate or its approval has been
+current pass. `overridden` marks an unapproved ticket under a
+[check override](#check-override), and `canceled` a check attempt the
+override ended. `stale` means the candidate or its approval has been
 displaced. The last two fields preserve the historical approval.
 
 After inspecting the diff, commit series and evidence, the trusted
@@ -1740,6 +1746,37 @@ ticket, the leading state follows the reusable check until it passes.
 Then an unchecked or running result check gives `await-record`, a
 failed one gives `fail` and a passing one gives `pass`. A retry of
 either check invalidates an approval. Recheck both when landing.
+
+### Check override
+
+The owner may waive the check requirement for one candidate: history
+that already passed elsewhere, or a deliberate exception. Run
+`override-checks REPO TICKET RESULT REASON...`. The words of REASON
+join with single spaces into one nonblank line of at most 200 bytes
+without control or bidirectional formatting characters. The CLI records
+the actor `operator`; the review site records its fixed actor.
+
+The override binds the ticket. Its transaction requires the same
+candidate guards as approval (epoch, result, active submission,
+preparation, pending decision number, main tip and policy) and no
+approval or earlier override. It ends every running latest attempt of
+the ticket's check keys as `canceled`, without evidence, and records
+the reason, actor and time. A new push, preparation or main move makes
+the ticket stale, so a later candidate needs its own override.
+
+The override replaces only the passing checks. `approve REPO TICKET
+RESULT 0 -` approves an overridden ticket, with attempt 0 and zero
+evidence and no record attempt under split policy. Landing requires
+that approval, the override and every other landing guard. An
+override approves nothing, and main stays protected: only `land`
+advances it, through the prepared candidate.
+
+A pool endpoint whose job an override cancels exits within seconds,
+releasing its builder slot. The worker learns at its report, which
+fails as any lost connection during an assignment does, so it exits
+naming the job. `complete-check` refuses a canceled attempt. A local
+`run-check` program and a ready guest run on to their end; their
+report is refused.
 
 ### Local landing
 
@@ -1779,7 +1816,9 @@ GENERATION TICKET BRANCH REV:TIP SOURCE_BASE THROUGH AGAINST RESULT TREE CONTEXT
 ```
 
 For split policy the line also ends with the approved
-`RECORD_ATTEMPT RECORD_EVIDENCE`.
+`RECORD_ATTEMPT RECORD_EVIDENCE`. A landing under a
+[check override](#check-override) ends with `0 - override` instead
+of the approved attempts.
 
 The record survives deletion of the branch and subsequent checks. Look
 up the candidate log for the pinned suite, scope and policy version.
@@ -2279,6 +2318,17 @@ the fixed actor in the same transaction as each change. No decision
 sends Git data to a peer.
 `review-audit REPO TICKET` lists committed browser actions
 as `REV ACTION ACTOR` in decision order, even after the ticket expires.
+A [check override](#check-override) precedes them as
+`REV override ACTOR AT_MS REASON`, whichever surface made it.
+
+A review whose checks are unchecked, running, failed, canceled or
+awaiting the result check offers "Land without checks" with a required
+reason. Its POST carries the displayed binding and the reason under
+the same session, origin and freshness rules, and commits the
+generation guard, the override, the approval, the landing and both
+audit entries in one transaction. An overridden ticket offers "Approve
+and land on main" without check results. The review and its history
+show "Checks overridden: REASON (by ACTOR, TIME)".
 
 Defer, request changes or reject from a current review, including
 one with an existing approval. Check the decision number, preparation,

@@ -20,10 +20,11 @@ mod sockets;
 #[path = "../../src/appliance/migration.rs"]
 mod migration;
 
-/// The schema this build serves, and the one deployed stores hold
-/// before their first migration.
+/// The schema this build serves, the one deployed stores hold before
+/// their latest migration, and the first one deployed.
 pub const SCHEMA: &[u8] = include_bytes!("../../forge.tdb");
-pub const PREVIOUS_SCHEMA: &[u8] = include_bytes!("forge-v1.tdb");
+pub const PREVIOUS_SCHEMA: &[u8] = include_bytes!("forge-v2.tdb");
+pub const FIRST_SCHEMA: &[u8] = include_bytes!("forge-v1.tdb");
 
 /// The version `SCHEMA` declares on its first line.
 pub fn schema_version() -> u64 {
@@ -79,10 +80,10 @@ fn database_server() {
             &NewStore {
                 size,
                 log_bytes: file::default_log(size),
-                schema: Some(if version == "previous" {
-                    PREVIOUS_SCHEMA
-                } else {
-                    SCHEMA
+                schema: Some(match version.to_str() {
+                    Some("previous") => PREVIOUS_SCHEMA,
+                    Some("first") => FIRST_SCHEMA,
+                    _ => SCHEMA,
                 }),
             },
         )
@@ -140,6 +141,11 @@ impl Database {
         Self::start_with(Some("previous"))
     }
 
+    /// A store created under the first deployed schema.
+    pub fn start_first() -> Self {
+        Self::start_with(Some("first"))
+    }
+
     fn start_with(create: Option<&str>) -> Self {
         let slot = ServerSlot::acquire();
         // On a memory filesystem: a loaded host's disk writeback can hold a
@@ -158,6 +164,11 @@ impl Database {
     /// Commit one call as a client of the previous schema, returning
     /// the store's identity.
     pub fn previous_call(&self, name: &str, args: &[td_db_types::Value<'_>]) -> Ready {
+        self.call_as(PREVIOUS_SCHEMA, name, args)
+    }
+
+    /// Commit one call as a client of an older `schema`.
+    pub fn call_as(&self, schema: &[u8], name: &str, args: &[td_db_types::Value<'_>]) -> Ready {
         use td_db_client::client::{Client, Outcome, Transport, TransportError};
         use td_db_client::wire::{Arg, CallIn, TxnHead};
         struct Socket(UnixStream);
@@ -170,11 +181,10 @@ impl Database {
             }
         }
         let budget = td_alloc::Budget::new(16 << 20).unwrap();
-        let schema = td_db_client::schema::Schema::parse(PREVIOUS_SCHEMA, &budget).unwrap();
+        let parsed = td_db_client::schema::Schema::parse(schema, &budget).unwrap();
         let stream = UnixStream::connect(self.run.join("forge/socket")).unwrap();
-        let mut client = Client::new(Socket(stream), &schema, &budget).unwrap();
-        let digest =
-            <td_primitives::sha::Sha256 as td_primitives::sha::Digest>::digest(PREVIOUS_SCHEMA);
+        let mut client = Client::new(Socket(stream), &parsed, &budget).unwrap();
+        let digest = <td_primitives::sha::Sha256 as td_primitives::sha::Digest>::digest(schema);
         let ready = client.hello(&digest, "previous").unwrap();
         let args: Vec<Arg<'_>> = args.iter().copied().map(Arg::Value).collect();
         let head = TxnHead {
@@ -347,7 +357,9 @@ impl Database {
                             continue;
                         }
                         steps.pop();
-                        let op = [admin::BEGIN, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 1];
+                        // Each migration of one store is its own admin operation.
+                        let v = version as u8;
+                        let op = [admin::BEGIN, v, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 1];
                         assert!(self.admin(Admin::Activate, &op, &mut |_| {}).0.is_ok());
                         "begin"
                     } else {
@@ -357,7 +369,7 @@ impl Database {
                 Step::Activate => {
                     let op = [
                         admin::ACTIVATE,
-                        7,
+                        version as u8,
                         7,
                         7,
                         7,

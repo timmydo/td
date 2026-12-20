@@ -347,3 +347,59 @@ fn past_attempts_do_not_imply_live_work() {
         .1
         .starts_with("1)"));
 }
+
+#[test]
+#[ignore = "requires host Git"]
+fn an_override_ends_the_running_job_and_frees_its_slot() {
+    let (f, _) = start("sha1", "branch");
+    let bin = bridge(f.scratch.path());
+    f.run(&["set-builder", "repo", "z", "0", "1", "1"]);
+    let mut held = live(&f, &bin, "z", "held", "wait");
+    status(&f, "z 1 0\n");
+    let tip = f.submit("held");
+    let file = f.scratch.path().join("held/bridge.job");
+    wait_for(|| file.exists() && file.metadata().unwrap().len() > 0);
+    let job = std::fs::read_to_string(&file).unwrap();
+    let id = job.split_whitespace().next().unwrap().to_owned();
+    std::fs::remove_file(&file).unwrap();
+    status(&f, "z 0 1\n");
+    let pin = format!("3:{tip}");
+    let plan = latest(&f, &pin);
+    f.run(&[
+        "override-checks",
+        "repo",
+        &plan.ticket,
+        &plan.tip,
+        "landed",
+        "elsewhere",
+    ]);
+    assert_eq!(
+        f.run(&["check-log", "repo", TOPIC, &pin, &plan.context]),
+        "1 canceled -\n"
+    );
+    // The endpoint holding the job exits, which releases its slot: no
+    // endpoint remains for the builder.
+    status(&f, "z 0 0\n");
+    f.reject(&["complete-check", "repo", &id, "pass", EVIDENCE]);
+    // The worker's late verdict has nowhere to go. Like any transport
+    // failure during an assignment, it exits naming the job, and a
+    // restarted worker takes new work.
+    std::fs::write(f.scratch.path().join("held/release"), "").unwrap();
+    assert!(!held.0.wait().unwrap().success());
+    let _next = live(&f, &bin, "z", "next", "pass");
+    status(&f, "z 1 0\n");
+    let next = f.submit("next");
+    assigned(&f, "next", "z 1 2\n");
+    status(&f, "z 1 0\n");
+    assert_eq!(
+        f.run(&["check-log", "repo", TOPIC, &pin, &plan.context]),
+        "1 canceled -\n"
+    );
+    assert!(f
+        .run(&["job-log", "repo", TOPIC, &pin, &plan.context])
+        .contains(&format!("{id} {} full canceled", plan.ticket)));
+    assert!(latest(&f, &format!("4:{next}"))
+        .status(&f)
+        .starts_with("pass "));
+    assert!(plan.status(&f).starts_with("stale "));
+}

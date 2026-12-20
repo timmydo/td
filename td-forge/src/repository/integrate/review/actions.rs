@@ -16,15 +16,12 @@ pub(in super::super) fn commit_both(
     ticket: &[u8; 32],
     actor: &str,
     advance: CallIn<'_>,
+    waiver: Option<CallIn<'_>>,
     approve: CallIn<'_>,
     land: CallIn<'_>,
 ) -> Result<bool, Failure> {
     let statement = db.statement("record_web")?;
-    // Keep the generation guard first. A failed landing must leave no approval.
-    db.txn(&[
-        advance,
-        approve,
-        land,
+    let audit = [
         CallIn {
             statement,
             args: &web_args(ticket, actor, "approve"),
@@ -33,7 +30,14 @@ pub(in super::super) fn commit_both(
             statement,
             args: &web_args(ticket, actor, "land"),
         },
-    ])
+    ];
+    let [first, second] = audit;
+    // Keep the generation guard first. A failed landing must leave no
+    // approval and no override.
+    match waiver {
+        Some(waiver) => db.txn(&[advance, waiver, approve, land, first, second]),
+        None => db.txn(&[advance, approve, land, first, second]),
+    }
 }
 
 pub(in super::super) fn commit(
@@ -69,6 +73,11 @@ pub(in super::super) fn audit(
         Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
             eligibility(db, ticket)?;
+            // An override precedes the approval it permits.
+            overrides::read(db, ticket, |revision, actor, reason, at_ms| {
+                writeln!(out, "{revision} override {actor} {at_ms} {reason}")?;
+                Ok(())
+            })?;
             db.query("web_history", &[Arg::Value(Bytes(ticket))], |row| {
                 writeln!(
                     out,
@@ -84,6 +93,9 @@ pub(in super::super) fn audit(
     })?;
     Ok(out.flush()?)
 }
+
+/// Page states the owner may land without checks.
+const OVERRIDABLE: &[&str] = &["unchecked", "running", "fail", "await-record", "canceled"];
 
 fn bound(check: Option<&Check>) -> Pass {
     Pass {
@@ -130,6 +142,13 @@ pub(super) fn buttons(
     if let Some(count) = drafts.filter(|n| *n > 0) {
         page.markup(format_args!(r#"<p>Share all {count} drafts with the original task. This closes review for the entire submission and withdraws approval.</p><form method="post" action="?"><button name="share" value="{count}.{value}">Send comments ({count}) and request changes</button></form>"#))?;
     }
+    if OVERRIDABLE.contains(&state) {
+        page.text("<p>Approval requires passing checks.</p>")?;
+        page.markup(format_args!(
+            r#"<details><summary>Land without checks</summary><p>Your exception to the check requirement applies to these exact commits only. It cancels their running checks, approves them and lands them on main now. The reason stays in the decision history.</p><form method="post" action="?" class="comment"><input type="hidden" name="override" value="{value}"><label>Reason<input name="reason" required maxlength="{}"></label><button>Land without checks</button></form></details>"#,
+            overrides::REASON
+        ))?;
+    }
     page.text("<form method=\"post\" action=\"?\">")?;
     let button = |page: &mut Page<'_, _>, name: &str, label: &str| {
         page.markup(format_args!(
@@ -137,13 +156,13 @@ pub(super) fn buttons(
         ))
     };
     match state {
-        "pass" => {
+        "pass" | "overridden" => {
             button(page, "approve-land", "Approve and land on main")?;
         }
         "approved" => {
             button(page, "land", "Land on main")?;
         }
-        _ => page.text("<p>Approval requires passing checks.</p>")?,
+        _ => (),
     }
     page.text("<details><summary>Other decisions</summary>")?;
     page.text("<p>These actions close the entire submission, including any unselected commits. They withdraw approval, leave the branch intact and do not send comments.</p><div class=\"options\">")?;
@@ -200,14 +219,23 @@ fn parse(value: &str) -> Result<[u8; 32], Failure> {
     }
     if !matches!(
         field()?,
-        "approved" | "pass" | "running" | "unchecked" | "fail" | "await-record"
+        "approved"
+            | "pass"
+            | "running"
+            | "unchecked"
+            | "fail"
+            | "await-record"
+            | "canceled"
+            | "overridden"
     ) {
         return Err(Failure::Usage);
     }
     for record in [false, true] {
         let state = field()?;
-        if !(matches!(state, "pass" | "running" | "unchecked" | "fail")
-            || (record && state == "none"))
+        if !(matches!(
+            state,
+            "pass" | "running" | "unchecked" | "fail" | "canceled"
+        ) || (record && state == "none"))
         {
             return Err(Failure::Usage);
         }
@@ -265,6 +293,29 @@ pub(super) fn submit(
     if let Some(value) = body.strip_prefix("comment=") {
         return feedback::submit(page, path, actor, requested, value);
     }
+    if let Some(value) = body.strip_prefix("override=") {
+        let (value, raw) = value.split_once("&reason=").ok_or(Failure::Usage)?;
+        let mut scratch = [0; overrides::REASON];
+        let reason = overrides::reason(feedback::decode(raw, &mut scratch)?)?;
+        let token = parse(value)?;
+        *requested = Target::Ticket(Id::Sha256(token));
+        let (proposed, checks, state) = snapshot(path, &token)?;
+        if value != binding(&mut [0; 512], &token, proposed, state, &checks)?
+            || !OVERRIDABLE.contains(&state)
+        {
+            return Err(refs::Error::Stale.into());
+        }
+        let mut id = [0; 64];
+        let result = format_into(&mut id, format_args!("{proposed}")).map_err(|_| invalid())?;
+        page.markup(format_args!("<h1>Landed on main without checks</h1><a href=\"?\">Return to queue</a><details><summary>Commit ID</summary><code>{result}</code></details>"))?;
+        return land::run(
+            page.admission,
+            path,
+            &token,
+            result,
+            land::Intent::OverrideAndLand { actor, reason },
+        );
+    }
     let (action, value) = body.split_once('=').ok_or(Failure::Usage)?;
     if !matches!(
         action,
@@ -287,8 +338,14 @@ pub(super) fn submit(
     let mut id = [0; 64];
     let result = format_into(&mut id, format_args!("{}", proposed)).map_err(|_| invalid())?;
     match (action, state) {
-        ("approve-land", "pass") | ("land", "approved") => {
-            let intent = if action == "approve-land" {
+        ("approve-land", "pass" | "overridden") | ("land", "approved") => {
+            let intent = if state == "overridden" {
+                land::Intent::ApproveAndLand {
+                    actor,
+                    full: Pass::NONE,
+                    record: Pass::NONE,
+                }
+            } else if action == "approve-land" {
                 land::Intent::ApproveAndLand {
                     actor,
                     full: bound(Some(&checks.full)),

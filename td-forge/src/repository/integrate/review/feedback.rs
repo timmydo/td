@@ -162,7 +162,8 @@ impl Draft<'_> {
     }
 }
 
-fn decode<'a>(raw: &str, scratch: &'a mut [u8; MESSAGE]) -> Result<&'a str, Failure> {
+/// Decode one form-encoded field into UTF-8 that fits `scratch`.
+pub(super) fn decode<'a>(raw: &str, scratch: &'a mut [u8]) -> Result<&'a str, Failure> {
     let mut bytes = raw.bytes();
     let mut len = 0;
     while let Some(b) = bytes.next() {
@@ -183,11 +184,7 @@ fn decode<'a>(raw: &str, scratch: &'a mut [u8; MESSAGE]) -> Result<&'a str, Fail
         *scratch.get_mut(len).ok_or(Failure::Usage)? = c;
         len += 1;
     }
-    ssh::task::note(
-        std::str::from_utf8(scratch.get(..len).ok_or(Failure::Usage)?)
-            .map_err(|_| Failure::Usage)?,
-        MESSAGE,
-    )
+    std::str::from_utf8(scratch.get(..len).ok_or(Failure::Usage)?).map_err(|_| Failure::Usage)
 }
 
 pub(super) fn delivery_count(s: &str) -> Result<u64, Failure> {
@@ -233,7 +230,7 @@ pub(super) fn submit(
         },
         side,
         line: revision_number(line)?,
-        message: decode(note, &mut scratch)?,
+        message: ssh::task::note(decode(note, &mut scratch)?, MESSAGE)?,
     };
     page.markup(format_args!(r#"<h1>Draft saved</h1><p>Only reviewers can see it.</p><a href="?ticket={key}">Review drafts and request changes</a> &middot; <a href="?ticket={key}&amp;step={step}&amp;file={file}">Back to file</a>"#))?;
     draft.save(page.admission, path, &token, actor)

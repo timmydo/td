@@ -3,6 +3,8 @@ use super::*;
 #[path = "integrate/builders.rs"]
 mod builders;
 
+#[path = "integrate/overrides.rs"]
+mod overrides;
 #[path = "integrate/ready.rs"]
 mod ready;
 #[path = "integrate/review.rs"]

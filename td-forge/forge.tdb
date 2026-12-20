@@ -1,4 +1,4 @@
-store forge version 2;
+store forge version 3;
 
 role forge;
 abort moved = 1;
@@ -217,7 +217,8 @@ table attempts {
     unique index by_current (revision, context) where latest = true,
     check (revision > 0 and attempt > 0),
     check ((latest = true or state != 'running') and (latest = false or state != 'superseded')),
-    check ((state in ('running', 'superseded') and evidence is null and finished_ms = 0)
+    -- An override ends a running attempt as canceled, without a verdict.
+    check ((state in ('running', 'superseded', 'canceled') and evidence is null and finished_ms = 0)
         or (state in ('pass', 'fail') and evidence is not null)),
 }
 
@@ -277,9 +278,22 @@ table approvals {
     record_attempt u64,
     record_evidence bytes(32),
     primary key (ticket),
-    check (attempt > 0),
+    -- Attempt 0 approves under the ticket's check override.
+    check (attempt > 0 or (record_attempt = 0
+        and evidence = x'0000000000000000000000000000000000000000000000000000000000000000')),
     check ((record_attempt = 0 and record_evidence = x'0000000000000000000000000000000000000000000000000000000000000000')
         or (record_attempt > 0 and record_evidence != x'0000000000000000000000000000000000000000000000000000000000000000')),
+}
+
+-- The owner's exception: this one candidate needs no check results.
+table overrides {
+    ticket bytes(32),
+    revision u64,
+    actor text(64),
+    reason text(200),
+    at_ms u64,
+    primary key (ticket),
+    check (revision > 0 and actor != '' and reason != ''),
 }
 
 table landings {
@@ -717,16 +731,22 @@ command claim_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite byte
     require one branches where name = 'refs/heads/main' and tip = c.against else stale;
     require one protection where singleton = 1 and version = c.policy else stale;
     require none approvals where ticket = $ticket else stale;
+    require none overrides where ticket = $ticket else stale;
     require one candidates using by_ticket where ticket = $ticket and
         ($stage = 'full' or exists(select attempt from attempts
             where revision = c.revision and context = c.context and attempt = $full_attempt
                 and latest = true and state = 'pass' and evidence = $full_evidence)) else stale;
+    -- A canceled attempt has no verdict: claiming it again needs no retry.
     require one candidates using by_ticket where ticket = $ticket and
         ($previous = 0 or ($expected in ('running', 'fail') and
             exists(select job from check_jobs where revision = c.revision and context = $context
                 and attempt = $previous and job = $prior_job and stage = $stage) and
             exists(select attempt from attempts where revision = c.revision and context = $context
-                and attempt = $previous and latest = true and state = $expected))) else stale;
+                and attempt = $previous and latest = true and state = $expected))
+         or ($expected = 'canceled' and
+            $prior_job = x'0000000000000000000000000000000000000000000000000000000000000000' and
+            exists(select attempt from attempts where revision = c.revision and context = $context
+                and attempt = $previous and latest = true and state = 'canceled'))) else stale;
     require none attempts where revision = c.revision and context = $context and attempt > $previous else stale;
     update attempts set latest = false,
         state = case when state = 'running' then 'superseded' else state end
@@ -768,6 +788,12 @@ query recent_assignments() for forge {
 
 query job_builder(job bytes(32)) for forge {
     select name, version, turn from builder_jobs where job = $job
+}
+
+query job_state(job bytes(32)) for forge {
+    select a.state from check_jobs as j using by_job
+        join attempts as a on a.revision = j.revision and a.context = j.context and a.attempt = j.attempt
+    where j.job = $job
 }
 
 command complete_check(job bytes(32), epoch bytes(16), verdict text(4), proof bytes(32),
@@ -1029,10 +1055,15 @@ command approve(ticket bytes(32), epoch bytes(16), result text(64),
         and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
     require one branches where name = 'refs/heads/main' and tip = c.against else stale;
     require one protection where singleton = 1 and version = c.policy else stale;
-    require one attempts where revision = c.revision and context = c.context and attempt = $attempt
-        and state = 'pass' and latest = true and evidence = $evidence else stale;
     require one candidates using by_ticket where ticket = $ticket and
-        ((c.scope != 'split' and $record_attempt = 0) or
+        (($attempt = 0 and $record_attempt = 0
+            and $evidence = x'0000000000000000000000000000000000000000000000000000000000000000'
+            and exists(select ticket from overrides where ticket = $ticket))
+         or exists(select attempt from attempts where revision = c.revision and context = c.context
+            and attempt = $attempt and state = 'pass' and latest = true and evidence = $evidence)) else stale;
+    require one candidates using by_ticket where ticket = $ticket and
+        ($attempt = 0 or
+         (c.scope != 'split' and $record_attempt = 0) or
          (c.scope = 'split' and $record_attempt > 0 and exists(
             select attempt from attempts where revision = c.revision and context = $ticket
             and attempt = $record_attempt and state = 'pass' and latest = true
@@ -1040,6 +1071,41 @@ command approve(ticket bytes(32), epoch bytes(16), result text(64),
     require none approvals where ticket = $ticket else stale;
     insert approvals (ticket, attempt, evidence, record_attempt, record_evidence)
         values ($ticket, $attempt, $evidence, $record_attempt, $record_evidence);
+}
+
+-- Cancel the candidate's running attempts; claims refuse it from here on.
+command override_checks(ticket bytes(32), epoch bytes(16), result text(64), actor text(64),
+                        reason text(200), at_ms u64) for forge {
+    require one candidates using by_ticket where ticket = $ticket and epoch = $epoch
+        and result = $result else stale;
+    let c = select topic, tip, revision, sequence, against, decision, policy, context
+        from candidates using by_ticket where ticket = $ticket;
+    require one branches where name = c.topic and submission = c.revision and tip = c.tip
+        and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
+    require one branches where name = 'refs/heads/main' and tip = c.against else stale;
+    require one protection where singleton = 1 and version = c.policy else stale;
+    require none approvals where ticket = $ticket else stale;
+    require none overrides where ticket = $ticket else stale;
+    let full = select attempt from attempts using by_current
+        where revision = c.revision and context = c.context and latest = true;
+    for a in full {
+        update attempts set state = 'canceled'
+            where revision = c.revision and context = c.context and attempt = a.attempt
+                and state = 'running';
+    }
+    let record = select attempt from attempts using by_current
+        where revision = c.revision and context = $ticket and latest = true;
+    for a in record {
+        update attempts set state = 'canceled'
+            where revision = c.revision and context = $ticket and attempt = a.attempt
+                and state = 'running';
+    }
+    insert overrides (ticket, revision, actor, reason, at_ms)
+        values ($ticket, c.revision, $actor, $reason, $at_ms);
+}
+
+query check_override(ticket bytes(32)) for forge {
+    select revision, actor, reason, at_ms from overrides where ticket = $ticket
 }
 
 query ticket(ticket bytes(32)) for forge {
@@ -1065,10 +1131,12 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
     require one branches where name = c.topic and submission = c.revision and tip = c.tip
         and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
     require one protection where singleton = 1 and version = c.policy else stale;
-    require one attempts where revision = c.revision and context = c.context and attempt = $attempt
-        and state = 'pass' and latest = true and evidence = $evidence else stale;
     require one candidates using by_ticket where ticket = $ticket and
-        (scope != 'split' or exists(
+        (($attempt = 0 and exists(select ticket from overrides where ticket = $ticket))
+         or exists(select attempt from attempts where revision = c.revision and context = c.context
+            and attempt = $attempt and state = 'pass' and latest = true and evidence = $evidence)) else stale;
+    require one candidates using by_ticket where ticket = $ticket and
+        (scope != 'split' or $attempt = 0 or exists(
             select attempt from attempts where revision = c.revision and context = $ticket
             and attempt = a.record_attempt and state = 'pass' and latest = true
             and evidence = a.record_evidence)) else stale;

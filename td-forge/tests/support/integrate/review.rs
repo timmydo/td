@@ -820,6 +820,84 @@ fn approval_requires_origin_and_fresh_checks() {
     );
 }
 
+#[test]
+#[ignore = "requires host Git"]
+fn land_without_checks_from_the_browser() {
+    const WHY: &str = "reason=Landed+on+the+old+forge%3A+%3Cb%3E";
+    for (fmt, scope) in [("sha1", "branch"), ("sha256", "split")] {
+        let (mut f, base) = start(fmt, scope);
+        let tip = f.submit("one");
+        let pin = format!("3:{tip}");
+        let p = prepare(&f, &pin, &base, &tip, "0");
+        let key = format!("ticket={}", p.ticket);
+        let audit = ["review-audit", "repo", &p.ticket];
+        let before = f.run(&["ref-log", "repo"]);
+        let html = get(&mut request(&f, &key), 200);
+        assert!(html.contains("Land without checks"));
+        assert!(!html.contains("name=\"approve-land\""));
+        let waive = form(&html, "override");
+        let body = format!("{waive}&{WHY}");
+        // The consent rules of approve and land.
+        for (field, value) in [
+            ("HTTP_ORIGIN", "null"),
+            ("HTTP_SEC_FETCH_SITE", "cross-site"),
+            ("REMOTE_USER", "guest"),
+        ] {
+            response(send(submit(&f, &body).env(field, value), &body), 403);
+        }
+        response(
+            send(submit(&f, &body).env_remove("HTTP_ORIGIN"), &body),
+            403,
+        );
+        for bad in [
+            waive.clone(),
+            format!("{waive}&reason="),
+            format!("{waive}&reason=+"),
+            format!("{waive}&reason=a%0Ab"),
+            format!("{waive}&reason=%E2%80%AEx"),
+            format!("{waive}&reason=%FF"),
+            format!("{waive}&reason={}", "x".repeat(201)),
+            format!("{WHY}&{waive}"),
+            format!("{waive}&{WHY}&{WHY}"),
+            body.replace("override=", "override=x"),
+        ] {
+            post(&f, &bad, 400);
+        }
+        // A page drawn before a check started is stale.
+        f.run(&["start-check", "repo", TOPIC, &pin, &p.context, "0"]);
+        post(&f, &body, 409);
+        assert_eq!(f.run(&audit), "");
+        assert_eq!(f.run(&["ref-log", "repo"]), before);
+        let fresh = format!(
+            "{}&{WHY}",
+            form(&get(&mut request(&f, &key), 200), "override")
+        );
+        race(&f, &fresh);
+        f.db.restart();
+        post(&f, &fresh, 409);
+        let log = f.run(&audit);
+        let (first, rest) = log.split_once('\n').unwrap();
+        let fields: Vec<&str> = first.splitn(5, ' ').collect();
+        let [revision, op, actor, _, reason]: [&str; 5] = fields.try_into().unwrap();
+        assert_eq!([revision, op, actor], ["3", "override", "alex"]);
+        assert_eq!(reason, "Landed on the old forge: <b>");
+        assert_eq!(rest, "3 approve alex\n3 land alex\n");
+        assert_eq!(
+            f.run(&["check-log", "repo", TOPIC, &pin, &p.context]),
+            "1 canceled -\n"
+        );
+        assert_eq!(
+            f.run(&["ref-log", "repo"]),
+            format!("{before}4 {MAIN} {base} {tip}\n4 {TOPIC} {tip} -\n")
+        );
+        assert!(f.run(&["landing-log", "repo"]).ends_with(" 0 - override\n"));
+        let history = get(&mut request(&f, &format!("history={}", p.ticket)), 200);
+        assert!(history.contains(
+            "<strong>Checks overridden:</strong> Landed on the old forge: &lt;b&gt; (by alex, "
+        ));
+        assert!(history.contains("Approved without check results"));
+    }
+}
 fn race(f: &Fixture, body: &str) {
     let mut a = submit(f, body);
     let mut b = submit(f, body);

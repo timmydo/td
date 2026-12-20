@@ -13,6 +13,7 @@ struct Stage {
     failed: u32,
     open: u32,
     superseded: u32,
+    canceled: u32,
     daily: u32,
     queue: Mean,
     run: Mean,
@@ -69,6 +70,7 @@ impl Stage {
         match state {
             "running" => self.open += 1,
             "superseded" => self.superseded += 1,
+            "canceled" => self.canceled += 1,
             "pass" => self.passed += 1,
             "fail" => self.failed += 1,
             _ => return Err(invalid().into()),
@@ -84,13 +86,16 @@ impl Stage {
     }
 
     fn show(&self, page: &mut Page<'_, impl Reservations>, label: &str) -> Render {
-        if self.passed + self.failed + self.open + self.superseded == 0 {
+        if self.passed + self.failed + self.open + self.superseded + self.canceled == 0 {
             return Ok(());
         }
         page.markup(format_args!(
             "<p><strong>{label}</strong> &middot; Completed in 24h &middot; {}<br>{} passed &middot; {} failed &middot; {} open &middot; {} superseded",
             self.daily, self.passed, self.failed, self.open, self.superseded
         ))?;
+        if self.canceled > 0 {
+            page.markup(format_args!(" &middot; {} canceled", self.canceled))?;
+        }
         self.queue.show(page, "Mean queue")?;
         self.run.show(page, "Mean run")?;
         page.text("</p>")

@@ -258,6 +258,8 @@ fn label(state: &str) -> &'static str {
         "running" => "Running",
         "fail" => "Failed",
         "await-record" => "Awaiting result check",
+        "overridden" => "Checks overridden",
+        "canceled" => "Canceled",
         "landed" => "Prefix landed",
         "conflict" => "Merge conflict",
         "nonlinear" => "Nonlinear history",
@@ -269,7 +271,7 @@ fn label(state: &str) -> &'static str {
 }
 
 fn actionable(state: &str) -> bool {
-    matches!(state, "pass" | "approved")
+    matches!(state, "pass" | "approved" | "overridden")
 }
 
 fn badge(page: &mut Page<'_, impl Reservations>, state: &str) -> Render {
@@ -308,10 +310,10 @@ fn status_of(item: &queue::Item) -> (&'static str, &'static str) {
     };
     let group = match state {
         "approved" => "land",
-        "pass" => "approve",
+        "pass" | "overridden" => "approve",
         "fail" => "failed",
         "conflict" | "nonlinear" | "headers" | "empty" => "blocked",
-        "running" | "await-record" | "unchecked" => "checks",
+        "running" | "await-record" | "unchecked" | "canceled" => "checks",
         "changes" | "deferred" | "rejected" => "held",
         _ => "prepare",
     };
@@ -335,6 +337,7 @@ fn steps(page: &mut Page<'_, impl Reservations>, scope: Scope, checks: &Checks) 
                 "pass" => "passed",
                 "fail" => "failed",
                 "running" => "running",
+                "canceled" => "canceled",
                 _ => "pending",
             };
             page.markup(format_args!("{stage} {state}"))?;
@@ -569,6 +572,10 @@ fn detail(
         body: Vec::new(),
     };
     let mut drafts = None;
+    let mut waived = Page {
+        admission: page.admission,
+        body: Vec::new(),
+    };
     let (ticket, selected, (revision, context, checks, state, policy, full_origin, record_origin)) =
         Ticket::load(
             page.admission,
@@ -580,6 +587,7 @@ fn detail(
                 if matches!(state, "stale" | "landed") {
                     return Err(refs::Error::Stale.into());
                 }
+                history::waiver(db, &mut waived, token)?;
                 let policy = policy(db)?.ok_or_else(invalid)?;
                 let (count, sent) = feedback::list(db, &mut notes, token, true)?;
                 let active = task(db, &mut notes, revision, token, sent)?;
@@ -626,6 +634,7 @@ fn detail(
     page.markup(format_args!(
         r#"<div class="tools"><span>Revision {revision} &middot; {selection}</span><a href="?history={}">Decision history</a></div>"#,Id::Sha256(*token)
     ))?;
+    page.add(&waived.body)?;
     if drafts.is_some() {
         page.text(r##"<p><a href="#handoff">Resume task</a></p>"##)?;
     }
