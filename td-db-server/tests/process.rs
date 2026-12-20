@@ -2412,26 +2412,59 @@ fn a_snapshot_revoked_mid_query_ends_with_its_busy() {
     put_wide(&mut app, e, 2400);
     let all = s.statement("all").unwrap();
     let mut a = f.admin();
-    let mut buf = vec![0u8; BUF];
-    app.begin(200).unwrap();
-    let begun = Instant::now();
-    let mut rows = 0u32;
     // The first frame's rows arrive while the page's next frames wait
-    // for room, its executor held: the snapshot passes its age, and a
-    // checkpoint revokes it before the page reads on.
-    let r = app.query(all, &[], &mut Continuation::new(), &mut |_| {
-        if rows == 0 {
-            std::thread::sleep(Duration::from_millis(300).saturating_sub(begun.elapsed()));
-            let r = adm::call(&mut a, Admin::Checkpoint, &[0], &mut buf, &mut |_| {});
-            assert!(matches!(r, Ok(Reply::Status(_))), "{r:?}");
+    // for room, its executor held. The page judged its snapshot's age
+    // once, at its start; only a revocation ends it at a later read
+    // (DESIGN.md section 10). Past the snapshot's age a checkpoint
+    // revokes it, after flushing the cache and before it is answered,
+    // so its answer proves the revocation. The reader waits for that
+    // answer, but reads on by 800 ms from `Begin` whatever it is: a
+    // frame held past 1 s closes the connection (`HELD_WRITE`), and a
+    // loaded disk can stretch the checkpoint's flush past that. A page
+    // read on before the answer may end either way; one that reads to
+    // its end proves nothing, and a new snapshot is tried.
+    let mut proven = false;
+    for _ in 0..10 {
+        app.begin(200).unwrap();
+        let begun = Instant::now();
+        let mut rows = 0u32;
+        let mut answered = false;
+        let mut admin = Some(&mut a);
+        let (r, checkpoint) = std::thread::scope(|sc| {
+            let mut checkpoint = None;
+            let r = app.query(all, &[], &mut Continuation::new(), &mut |_| {
+                if let Some(a) = admin.take() {
+                    std::thread::sleep(Duration::from_millis(250).saturating_sub(begun.elapsed()));
+                    let (done, came) = std::sync::mpsc::channel();
+                    checkpoint = Some(sc.spawn(move || {
+                        let mut buf = vec![0u8; BUF];
+                        let r = adm::call(a, Admin::Checkpoint, &[0], &mut buf, &mut |_| {});
+                        let _ = done.send(());
+                        r
+                    }));
+                    let wait = Duration::from_millis(800).saturating_sub(begun.elapsed());
+                    answered = came.recv_timeout(wait).is_ok();
+                }
+                rows += 1;
+            });
+            (r, checkpoint.map(|c| c.join().unwrap()))
+        });
+        assert!(
+            matches!(checkpoint, Some(Ok(Reply::Status(_)))),
+            "{checkpoint:?}"
+        );
+        if r.is_ok() && !answered {
+            app.end().unwrap();
+            continue;
         }
-        rows += 1;
-    });
-    drop(a);
-    assert!(
-        matches!(r, Err(Error::Refused(Refusal::Busy))) && rows > 0 && rows < 2400,
-        "{r:?} after {rows} rows"
-    );
+        assert!(
+            matches!(r, Err(Error::Refused(Refusal::Busy))) && rows > 0 && rows < 2400,
+            "{r:?} after {rows} rows"
+        );
+        proven = true;
+        break;
+    }
+    assert!(proven, "no checkpoint revoked the snapshot mid-page");
     assert_eq!(app.message(), "snapshot expired");
     assert!(
         snapshot_ages(&f).iter().all(|&a| a == 0),
