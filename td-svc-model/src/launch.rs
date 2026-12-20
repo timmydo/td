@@ -54,17 +54,36 @@ pub fn parse<T: AsRef<str>>(args: &[T]) -> Result<(&[T], &[T]), &'static str> {
     Ok((left, right))
 }
 
-/// `leaf-exec -- PROGRAM [ARG...]`, exactly, within a pair's bounds.
-pub fn parse_leaf<T: AsRef<str>>(args: &[T]) -> Result<&[T], &'static str> {
-    match args.split_first() {
-        Some((separator, argv)) if separator.as_ref() == "--" && !argv.is_empty() => {
-            if !within_bounds(argv) {
-                return Err("leaf-exec command exceeds argument bounds or contains NUL");
-            }
-            Ok(argv)
-        }
-        _ => Err("leaf-exec needs -- PROGRAM [ARG...]"),
+/// The most listeners a leaf leader is handed: td-svc places them on its
+/// program's stdin and stdout.
+pub const MAX_LISTEN: usize = 2;
+
+/// A decoded `leaf-exec` command line: the listener addresses, as written,
+/// and the program's literal argv.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Leaf<'a, T> {
+    pub listen: &'a [T],
+    pub argv: &'a [T],
+}
+
+/// `leaf-exec [ADDRESS [ADDRESS]] -- PROGRAM [ARG...]`, exactly, within a
+/// pair's bounds. An address is never `--`, so the first `--` within the
+/// first `MAX_LISTEN + 1` words ends the listeners.
+pub fn parse_leaf<T: AsRef<str>>(args: &[T]) -> Result<Leaf<'_, T>, &'static str> {
+    let separator = args
+        .iter()
+        .take(MAX_LISTEN + 1)
+        .position(|word| word.as_ref() == "--")
+        .ok_or("leaf-exec needs [ADDRESS...] -- PROGRAM [ARG...]")?;
+    let listen = args.get(..separator).unwrap_or(&[]);
+    let argv = args.get(separator + 1..).unwrap_or(&[]);
+    if argv.is_empty() {
+        return Err("leaf-exec needs [ADDRESS...] -- PROGRAM [ARG...]");
     }
+    if !within_bounds(argv) {
+        return Err("leaf-exec command exceeds argument bounds or contains NUL");
+    }
+    Ok(Leaf { listen, argv })
 }
 
 #[cfg(test)]
@@ -74,10 +93,31 @@ mod tests {
     #[test]
     fn a_leaf_borrows_the_literal_tail() {
         let args = ["--", "command", "", "--"];
-        let tail = parse_leaf(&args).unwrap();
-        assert!(core::ptr::eq(tail, args.get(1..).unwrap()));
+        let leaf = parse_leaf(&args).unwrap();
+        assert!(core::ptr::eq(leaf.argv, args.get(1..).unwrap()));
+        assert!(leaf.listen.is_empty());
         assert!(parse_leaf(&["--"]).is_err());
         assert!(parse_leaf(&["--", "/a", "a\0b"]).is_err());
+    }
+
+    /// At most two listener words precede the separator; the program's
+    /// own `--` and anything after the separator stay its arguments.
+    #[test]
+    fn a_leaf_takes_at_most_two_listeners_before_its_separator() {
+        let one = ["0.0.0.0:80", "--", "/p", "--"];
+        let leaf = parse_leaf(&one).unwrap();
+        assert_eq!(leaf.listen, ["0.0.0.0:80"]);
+        assert_eq!(leaf.argv, ["/p", "--"]);
+        let two = ["0.0.0.0:80", "[::]:443", "--", "/p"];
+        assert_eq!(parse_leaf(&two).unwrap().listen, ["0.0.0.0:80", "[::]:443"]);
+        for refused in [
+            &["a", "b", "c", "--", "/p"][..],
+            &["0.0.0.0:80", "/p"],
+            &["0.0.0.0:80", "--"],
+            &[],
+        ] {
+            assert!(parse_leaf(refused).is_err(), "{refused:?}");
+        }
     }
     #[test]
     fn wire_arguments_preserve_empty_values_and_separator_lookalikes() {

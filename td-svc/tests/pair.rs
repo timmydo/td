@@ -206,14 +206,20 @@ fn second_spawn_failure_reaps_the_first() {
 }
 
 fn leaf_command() -> Command {
+    leaf_command_with(&[], "leaf_program")
+}
+
+/// `leaf-exec LISTEN... -- PROGRAM`, the program one of this file's fixtures.
+fn leaf_command_with(listen: &[&str], program: &str) -> Command {
     let binary = option_env!("TD_SVC_TEST_BINARY")
         .or(option_env!("CARGO_BIN_EXE_td-svc"))
         .expect("test must name the td-svc binary it exercises");
     let mut command = Command::new(binary);
     command
         .arg("leaf-exec")
+        .args(listen)
         .arg("--")
-        .args(fixture("leaf_program"));
+        .args(fixture(program));
     command.env("TD_SVC_LEAF_FIXTURE", "1");
     command
         .stdin(Stdio::piped())
@@ -265,4 +271,114 @@ fn a_leaf_leader_execs_only_after_its_grant() {
         stdout.contains(&format!("LEAF-RAN {pid} /dev/null")),
         "{stdout}"
     );
+}
+
+/// Takes the listener on its stdin, accepts one connection and reports
+/// the address it was bound to and the byte it read.
+#[test]
+fn leaf_listener() {
+    if std::env::var_os("TD_SVC_LEAF_FIXTURE").is_none() {
+        return;
+    }
+    let held = std::io::stdin().as_fd().try_clone_to_owned().unwrap();
+    let listener = std::net::TcpListener::from(held);
+    let (mut stream, _) = listener.accept().unwrap();
+    let mut byte = [0u8; 1];
+    stream.read_exact(&mut byte).unwrap();
+    println!("LEAF-ACCEPTED {} {byte:?}", listener.local_addr().unwrap());
+}
+
+/// A loopback listener, or `None` where there is no loopback to bind: the
+/// recipe's build sandbox has no network at all, so these legs run under
+/// host `cargo test` alone.
+fn loopback() -> Option<std::net::TcpListener> {
+    match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            eprintln!("no loopback to listen on ({error}); skipped");
+            None
+        }
+    }
+}
+
+/// A port the kernel just gave out and nothing holds now.
+fn free_port() -> Option<u16> {
+    Some(loopback()?.local_addr().unwrap().port())
+}
+
+/// `listen=`: the trampoline binds nothing before the grant, then hands the
+/// program the bound listener as its stdin, and the program serves on it.
+#[test]
+fn a_leaf_leader_hands_its_program_the_listener_it_bound_after_the_grant() {
+    let Some(port) = free_port() else {
+        return;
+    };
+    let address = format!("127.0.0.1:{port}");
+    let mut child = leaf_command_with(&[&address], "leaf_listener")
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        std::net::TcpStream::connect(&address).is_err(),
+        "bound before the grant"
+    );
+    child.stdin.take().unwrap().write_all(&[1]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stream = loop {
+        match std::net::TcpStream::connect(&address) {
+            Ok(stream) => break stream,
+            Err(error) if Instant::now() < deadline => {
+                let _ = error;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("never listened: {error}"),
+        }
+    };
+    stream.write_all(&[7]).unwrap();
+    let output = wait(child);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains(&format!("LEAF-ACCEPTED {address} [7]")),
+        "{stdout}"
+    );
+}
+
+/// A listener that cannot be bound runs nothing: the start fails, and the
+/// unit's restart policy decides what follows.
+#[test]
+fn a_leaf_leader_whose_listener_is_taken_runs_nothing() {
+    let Some(holder) = loopback() else {
+        return;
+    };
+    let address = holder.local_addr().unwrap().to_string();
+    let mut child = leaf_command_with(&[&address], "leaf_listener")
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&[1]).unwrap();
+    let output = wait(child);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "ran without its listener");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains(&format!("listen {address}")), "{stderr}");
+    drop(holder);
+}
+
+/// What the trampoline accepts before its separator is exactly what
+/// td-svc writes: at most two canonical addresses.
+#[test]
+fn a_leaf_leader_refuses_a_malformed_listener() {
+    for listen in [
+        &["localhost:80"][..],
+        &["127.0.0.1:0"],
+        &["127.0.0.01:80"],
+        &["127.0.0.1:80", "127.0.0.1:81", "127.0.0.1:82"],
+    ] {
+        let mut child = leaf_command_with(listen, "leaf_program").spawn().unwrap();
+        // Refused before the gate is read, so the grant may meet a closed pipe.
+        let _ = child.stdin.take().unwrap().write_all(&[1]);
+        let output = wait(child);
+        assert!(!output.status.success(), "{listen:?}");
+        assert!(output.stdout.is_empty(), "{listen:?} ran");
+    }
 }

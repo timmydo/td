@@ -248,6 +248,22 @@ before it is placed, so a verified placement covers everything the
 instance starts. These are the only gated paths; ordinary services retain
 the placement contract above.
 
+**Listeners.** A leaf daemon with `listen=` passes its addresses to the
+trampoline before the `--` (`leaf-exec [ADDR [ADDR]] -- PROGRAM`). The
+trampoline parses them before it reads the grant, so a malformed one
+refuses the start with nothing bound. After the grant it binds each with
+`std::net::TcpListener::bind`, still root and already in the unit's
+leaf, and execs the program with the first listener as stdin and the
+second, if any, as stdout, in place of the null stdin and inherited
+stdout. A failed bind fails the start without running the program.
+td-svc never holds a listener: binding before the grant would leave
+td-svc a copy to place, and the trampoline's stdin is already the grant
+pipe, so the copy could reach it only above descriptor 2, which needs
+`pre_exec` or a raw `dup2` (I2). std's sockets are close-on-exec and
+`Stdio` places only the program's own descriptors, so the listener
+reaches that program alone and needs no syscall td-svc does not already
+make (I1).
+
 `agent-workspace-evidence` is such a handoff: its leader is td-login,
 which runs the account oracle as the human; the oracle itself asks root
 for workspace instances, and declares no workload limits.
@@ -337,7 +353,8 @@ Keys: `type` (`oneshot` | `daemon`), `exec`, `after`, `requires`, `restart`
 (`always` | `on-failure` | `never`), `tty`, `log`, `console` (`yes` | `no`),
 `timeout`, `ready`, `ready-timeout`, `stop-timeout`, `stop` (`group` |
 `leaf`, §4), `cgroup` (`service` | `session`), `memory-max`, `pids-max`,
-`cpu-weight`, `pair-exec`, `unless-exists`, `condition-path`, `activate`.
+`cpu-weight`, `pair-exec`, `unless-exists`, `condition-path`, `activate`,
+`listen`.
 
 At most one of `unless-exists=`, `condition-path=` and `activate=` may
 appear in a stanza, once.
@@ -382,6 +399,15 @@ compositor. Exiting 0 from a gated `exec=` would not do: a
 `restart=always` daemon that exits is restarted into the capped hold,
 and its strict dependents are skipped. Per **I5** a `tty=` unit may not
 declare it.
+
+`listen=` names one or two TCP addresses, each spelled as Rust displays
+it (`0.0.0.0:443`, `[::]:25`) on a nonzero port, no port twice. It
+requires `type=daemon` and `stop=leaf`, and refuses `tty=` and
+`pair-exec=`: the listeners become the program's stdin and stdout, which
+a terminal or a pair's socket already holds, and the start gate's
+trampoline that binds them exists only for a leaf stop (§4, "Listeners").
+Two units of one table, the bundle table's included, never listen on one
+port: the later is refused, as a shared `log=` is.
 
 `pair-exec` names a second literal argv, parsed exactly as `exec`. It requires
 `type=daemon`, `cgroup=service`, no `tty`, and a nonempty `ready` probe that
@@ -433,6 +459,40 @@ cannot be repaired from its own console.
 `td-svc check -f FILE` prints the resolved start order and every complaint,
 exiting non-zero on any complaint. The image build runs it, so a bad table
 reds the build rather than the boot.
+
+### The bundle table
+
+A generic server's installed service bundles (SERVICES.md) reach td-svc
+through a second file, `/var/lib/td-svc/bundles.conf`, which `run
+--bundles PATH` names and the installer renders from each service's
+manifest. A `[bundle NAME]` section header carries `interface=`,
+`digest=` and one `runtime-dir=NAME OWNER GROUP|- MODE` per runtime
+directory, and that service's units follow as ordinary stanzas, parsed
+by the same parser with the file's own line numbers. `bundles.rs` holds
+the table and its rules; SERVICES.md, "Boot", states them in full.
+
+The base table is loaded first and whole. The bundle table is admitted
+whole or not at all, and only beside a base table that parsed and
+resolved without a complaint: its file must pass the trust walk
+`condition-path=` makes and be single-link and at most 1 MiB, its
+interface must be one this td-svc implements, and every unit must keep
+the bundle rules, among them that it runs only its own bundle's
+programs through td-login as an account `/etc/passwd` publishes as its
+service's, depends on no base unit outside the manifest's list, takes
+no console, session or pair, stops its leaf, and holds no base port.
+No base unit may depend on a bundle unit. A refused table is reported
+once, as `TD-SVC-BUNDLES-REFUSED`, and the base table runs alone: a bad
+bundle table never costs the boot (I5). `check -f FILE --bundles TABLE
+[--passwd PASSWD]` makes the same admission without the ownership checks
+a booted machine's files get.
+
+`services-prepare` (`td-svc services-prepare [-f FILE] [--bundles
+TABLE]`) makes the same admission and creates each runtime directory
+under `/run` with its owner, group and mode: `mkdir` at 0700, then the
+owner, group and mode through a descriptor opened `O_NOFOLLOW`. An
+existing entry is accepted only if it already is exactly that
+directory, and never adopted or changed otherwise. A refused table
+creates nothing and exits 1.
 
 ### Ordering
 
@@ -1284,6 +1344,11 @@ dropping or changing an `activate=primary` unit requires a supervisor
 restart, keeping the endpoint and the command behind each accepted
 request fixed for its lifetime.
 
+A supervisor started with `--bundles` re-reads the bundle table on each
+reload and admits it again beside the new base table (§3, "The bundle
+table"). A refused bundle table refuses the whole reload, keeping the
+running table, bundles included, rather than dropping running bundles.
+
 Shutdown writes `/run/td-svc/shutdown` before stopping anything (**I6**). A
 replacement instance that finds it **resumes to the power applet** — parking
 forever is a hung machine. Two constraints make that hold:
@@ -1876,6 +1941,10 @@ healthwatch. The desktop's `zram` oneshot, which turns on compressed swap
 in RAM (`unsafe/td-init.md`, `swapon(2)`), is not among them: a server has no
 swap. It shares the kernel, which has zram built in, and `/bin/zram-swap`,
 which nothing there runs, so its `zram0` stays an uninitialized device.
+A server that is not the forge also has `services-prepare` after
+healthwatch, and its inittab runs td-svc with `--bundles
+/var/lib/td-svc/bundles.conf` (§3, "The bundle table"); no base unit
+depends on it, so boot health never waits for it.
 The optional `builder-server-x86-64` variant (`./build-server-image
 --builder` on raw or VHD disks) uses the server accounts and service
 table. After mounting devtmpfs and before starting td-svc, PID 1 runs
@@ -1966,6 +2035,11 @@ from the same installed candidate and checks the remaining count on each
 candidate attempt, healthwatch’s reboot request, td-svc’s shutdown and
 the guest’s reset. The next boot selects the previous deployment and
 reaches steady health with the same host key.
+Before the failure flow it boots a candidate whose
+`/var/lib/td-svc/bundles.conf` names a bundle unit running as root: the
+boot must still reach steady health, with td-svc's
+`TD-SVC-BUNDLES-REFUSED` line saying it runs the base table alone and
+`services-prepare`'s saying it created nothing.
 
 The shape check asserts the server's start order — metadata before
 hostname, cloud-metadata between netup and bootsuccess, profiler

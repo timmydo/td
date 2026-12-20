@@ -20,6 +20,7 @@
 //! supervises; the option says what a Ctrl-Alt-Del press does (DESIGN.md §9).
 
 use td_svc_model::backoff;
+mod bundles;
 mod cad;
 mod cgroup;
 mod control;
@@ -29,6 +30,14 @@ mod oom;
 mod order;
 mod pair;
 mod procfs;
+// The service bundle manifest: its bundle rules, renderer and names.
+#[path = "../../engine/src/service_bundle.rs"]
+#[allow(
+    dead_code,
+    reason = "td-builder, td-firstboot and the installer share the manifest; td-svc holds \
+              the bundle table to its rules"
+)]
+mod service_bundle;
 mod supervise;
 mod sys;
 mod table;
@@ -36,7 +45,12 @@ mod table;
 use std::io::Write;
 use std::process::ExitCode;
 
+use logs::said;
+
 const DEFAULT_PATH: &str = "/etc/td-svc.conf";
+const BUNDLES_OPTION: &str = "--bundles";
+const PASSWD_OPTION: &str = "--passwd";
+const PREPARE_VERB: &str = service_bundle::SERVICES_PREPARE;
 
 /// Write to stdout, treating a closed reader as a clean exit. `print!` PANICS
 /// when the write fails, and Rust leaves SIGPIPE ignored, so `td-svc check |
@@ -59,32 +73,37 @@ pub(crate) fn emit_err(text: &str) {
 
 fn usage() -> String {
     format!(
-        "usage: td-svc check [-f FILE]\n       \
-         td-svc run [-f FILE] [--ctrl-alt-del reboot|attention=UNIT]\n       \
+        "usage: td-svc check [-f FILE] [--bundles TABLE [--passwd PASSWD]]\n       \
+         td-svc run [-f FILE] [--ctrl-alt-del reboot|attention=UNIT] [--bundles TABLE]\n       \
+         td-svc services-prepare [-f FILE] [--bundles TABLE]\n       \
          td-svc <status|start|stop|restart> [NAME]\n       \
          td-svc activate NAME\n       \
          td-svc <reload|reboot|poweroff|halt>\n       \
          td-svc oom-watch\n  \
          check     validate FILE and print the start order (exit 1 on any complaint)\n  \
-         run       supervise the services in FILE\n  \
+         run       supervise the services in FILE, and TABLE's bundles beside them\n  \
+         services-prepare  create the runtime directories of TABLE's admitted bundles\n  \
          status    what the running supervisor is doing (all units, or NAME)\n  \
          activate  request another run of a primary-account daemon\n  \
          start     start NAME, clearing any restart backoff\n  \
          stop      stop NAME and keep it stopped\n  \
          stop-instance NAME MEMBER-PID PROC-INODE    stop the matching instance\n  \
          restart   stop NAME, then start it again\n  \
-         reload    re-read FILE; on any complaint the running table is kept\n  \
+         reload    re-read FILE and TABLE; on any complaint the running table is kept\n  \
          reboot    stop every service, run /etc/shutdown, then reset\n  \
          poweroff  the same, then power off\n  \
          halt      the same, then halt\n  \
          oom-watch kill the largest workload when memory runs out or thrashes\n\
-         FILE defaults to {DEFAULT_PATH}; control uses {socket}, activate uses {activate}\n\
+         FILE defaults to {DEFAULT_PATH}, TABLE to services-prepare's {table}, and PASSWD to \
+         {passwd}; control uses {socket}, activate uses {activate}\n\
          ({sentinel} is internal: `run` spawns it to catch Ctrl-Alt-Del, and it \
          blocks on stdin until its parent lets go)\n\
          (pair-run is internal: `run` uses it to launch pair-exec daemons)\n\
          (leaf-exec is internal: `run` launches stop=leaf units through it)",
         socket = control::PATH,
         activate = control::ACTIVATE_PATH,
+        table = service_bundle::TABLE_PATH,
+        passwd = bundles::PASSWD,
         sentinel = cad::SENTINEL_VERB
     )
 }
@@ -95,10 +114,21 @@ fn usage() -> String {
 enum Route<'a> {
     Check {
         path: String,
+        /// `--bundles`: a bundle table to admit beside the table, against
+        /// `passwd` (`--passwd`, default `/etc/passwd`).
+        bundles: Option<String>,
+        passwd: String,
     },
     Run {
         path: String,
         press: cad::Press,
+        /// `--bundles`: the bundle table a server loads (DESIGN.md §3).
+        bundles: Option<String>,
+    },
+    /// `services-prepare`: create the admitted bundles' runtime directories.
+    ServicesPrepare {
+        path: String,
+        bundles: String,
     },
     /// The Ctrl-Alt-Del sentinel: block until our parent lets go. Not a control
     /// verb — it addresses no supervisor and reads no table.
@@ -111,7 +141,7 @@ enum Route<'a> {
     },
     /// A `stop=leaf` leader's trampoline: exec `argv` once td-svc grants it.
     LeafExec {
-        argv: &'a [String],
+        leaf: pair::Leaf<'a, String>,
     },
     /// A request for the RUNNING supervisor, sent over the control socket.
     /// The verb and its argument travel verbatim — this process parses only
@@ -149,7 +179,7 @@ fn route(args: &mut [String]) -> Route<'_> {
     }
     if verb == pair::LEAF_VERB {
         return match pair::parse_leaf(args.get(1..).unwrap_or(&[])) {
-            Ok(argv) => Route::LeafExec { argv },
+            Ok(leaf) => Route::LeafExec { leaf },
             Err(why) => Route::Usage(why.into()),
         };
     }
@@ -182,6 +212,8 @@ fn route(args: &mut [String]) -> Route<'_> {
     }
     let mut path = DEFAULT_PATH.to_string();
     let mut press = None;
+    let mut bundles = None;
+    let mut passwd = None;
     let Some((verb, tail)) = args.split_first_mut() else {
         return Route::Usage("no subcommand".into());
     };
@@ -192,6 +224,32 @@ fn route(args: &mut [String]) -> Route<'_> {
                 Some(value) => path = value.clone(),
                 None => return Route::Usage(format!("{arg} needs a path")),
             },
+            BUNDLES_OPTION | PASSWD_OPTION => {
+                let slot = if arg == BUNDLES_OPTION {
+                    &mut bundles
+                } else if verb == "check" {
+                    &mut passwd
+                } else {
+                    return Route::Usage(said(format_args!("{arg} is check's alone")));
+                };
+                if slot.is_some() {
+                    return Route::Usage(said(format_args!("{arg} given twice")));
+                }
+                match rest.next().map(std::mem::take) {
+                    Some(value)
+                        if value.strip_prefix('/').is_some_and(|rest| {
+                            rest.split('/').all(td_svc_model::values::is_safe_component)
+                        }) =>
+                    {
+                        *slot = Some(value)
+                    }
+                    _ => {
+                        return Route::Usage(said(format_args!(
+                            "{arg} needs a canonical absolute path"
+                        )))
+                    }
+                }
+            }
             // `run`'s alone: `check` validates a table and handles no press.
             // The value is moved out of argv rather than copied.
             cad::PRESS_OPTION if verb == "run" => {
@@ -215,11 +273,23 @@ fn route(args: &mut [String]) -> Route<'_> {
             other => return Route::Usage(format!("unexpected argument '{other}'")),
         }
     }
+    if passwd.is_some() && bundles.is_none() {
+        return Route::Usage(said(format_args!("{PASSWD_OPTION} needs {BUNDLES_OPTION}")));
+    }
     match verb.as_str() {
-        "check" => Route::Check { path },
+        "check" => Route::Check {
+            path,
+            bundles,
+            passwd: passwd.unwrap_or_else(|| crate::bundles::PASSWD.into()),
+        },
         "run" => Route::Run {
             path,
             press: press.unwrap_or(cad::Press::Reboot),
+            bundles,
+        },
+        PREPARE_VERB => Route::ServicesPrepare {
+            path,
+            bundles: bundles.unwrap_or_else(|| service_bundle::TABLE_PATH.into()),
         },
         other => Route::Usage(format!("unknown subcommand '{other}'")),
     }
@@ -284,14 +354,54 @@ fn main() -> ExitCode {
             emit_err(&format!("td-svc: {why}\n{}\n", usage()));
             ExitCode::from(2)
         }
-        Route::Check { path } => {
-            let (units, problems) = load(&path);
+        Route::Check {
+            path,
+            bundles,
+            passwd,
+        } => {
+            let (mut units, mut problems) = load(&path);
+            if let Some(bundles) = bundles {
+                if let Err(why) = bundles::check(&mut units, problems.is_empty(), &bundles, &passwd)
+                {
+                    let refused = said(format_args!(
+                        "{bundles}: {}: {why}",
+                        bundles::REFUSED_MARKER
+                    ));
+                    if td_alloc::push_in(&logs::ADMISSION, &mut problems, refused).is_err() {
+                        emit_err("td-svc: the bundle table was refused\n");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             let (text, clean) = report(&units, &problems);
             if let Err(e) = emit(&text) {
                 emit_err(&format!("td-svc: {e}\n"));
                 return ExitCode::FAILURE;
             }
             if clean {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Route::ServicesPrepare { path, bundles } => {
+            let (mut units, problems) = load(&path);
+            let admitted = match bundles::load(&mut units, problems.is_empty(), &bundles) {
+                bundles::Outcome::Absent => return ExitCode::SUCCESS,
+                bundles::Outcome::Admitted(admitted) => admitted,
+                bundles::Outcome::Refused(why) => {
+                    emit_err(&said(format_args!(
+                        "td-svc: {}: {bundles}: {why}; created nothing\n",
+                        bundles::REFUSED_MARKER
+                    )));
+                    return ExitCode::FAILURE;
+                }
+            };
+            let failed = bundles::prepare(&admitted, bundles::RUN);
+            for why in &failed {
+                emit_err(&said(format_args!("td-svc: {PREPARE_VERB}: {why}\n")));
+            }
+            if failed.is_empty() {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
@@ -323,8 +433,8 @@ fn main() -> ExitCode {
             }
             ExitCode::FAILURE
         }
-        Route::LeafExec { argv } => {
-            let why = pair::leaf_exec(argv, &mut std::io::stdin().lock());
+        Route::LeafExec { leaf } => {
+            let why = pair::leaf_exec(&leaf, &mut std::io::stdin().lock());
             emit_err(&format!("td-svc: {why}\n"));
             ExitCode::FAILURE
         }
@@ -349,7 +459,11 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Route::Run { path, press } => {
+        Route::Run {
+            path,
+            press,
+            bundles,
+        } => {
             let observer = control::observer_group();
             if let Some(gid) = observer {
                 logs::share_with(gid);
@@ -367,13 +481,29 @@ fn main() -> ExitCode {
             if let Err(error) = cgroup::prepare_system() {
                 logs::log_fmt(format_args!("service cgroup parent unavailable: {error}"));
             }
-            let (units, problems) = load(&path);
+            let (mut units, problems) = load(&path);
             for problem in &problems {
                 supervise::log(problem);
+            }
+            // The base table is loaded first and whole: a bundle table that
+            // fails admission is reported once and costs only itself.
+            if let Some(bundles) = &bundles {
+                match bundles::load(&mut units, problems.is_empty(), bundles) {
+                    bundles::Outcome::Absent => {}
+                    bundles::Outcome::Admitted(admitted) => logs::log_fmt(format_args!(
+                        "{bundles}: admitted {} service bundle(s)",
+                        admitted.len()
+                    )),
+                    bundles::Outcome::Refused(why) => logs::log_fmt(format_args!(
+                        "{}: {bundles}: {why}; running the base table alone",
+                        bundles::REFUSED_MARKER
+                    )),
+                }
             }
             let activation = units.iter().any(|unit| unit.activate_primary);
             let (mut runtime, complaints) = supervise::Runtime::new(units, &path);
             runtime.set_press(press);
+            runtime.set_bundles(bundles);
             if let Some(unit) = runtime.attention_unit_undeclared() {
                 logs::log_fmt(format_args!(
                     "--ctrl-alt-del attention={unit}: the table declares no such unit, so a Ctrl-Alt-Del press will reboot"
@@ -407,7 +537,9 @@ mod tests {
         assert_eq!(
             route(&mut argv(&["check"])),
             Route::Check {
-                path: DEFAULT_PATH.into()
+                path: DEFAULT_PATH.into(),
+                bundles: None,
+                passwd: crate::bundles::PASSWD.into(),
             }
         );
         assert_eq!(
@@ -415,6 +547,7 @@ mod tests {
             Route::Run {
                 path: DEFAULT_PATH.into(),
                 press: cad::Press::Reboot,
+                bundles: None,
             }
         );
     }
@@ -434,6 +567,7 @@ mod tests {
             Route::Run {
                 path: "/etc/td-svc.conf".into(),
                 press: cad::Press::Attention("wayland".into()),
+                bundles: None,
             }
         );
         assert_eq!(
@@ -441,6 +575,7 @@ mod tests {
             Route::Run {
                 path: DEFAULT_PATH.into(),
                 press: cad::Press::Reboot,
+                bundles: None,
             }
         );
         for words in [
@@ -466,18 +601,74 @@ mod tests {
         }
     }
 
+    /// `--bundles` names the bundle table for `check`, `run` and
+    /// `services-prepare`, and `--passwd` the account database `check`
+    /// holds it to; anything else is usage, never a default.
+    #[test]
+    fn bundle_options_route_to_check_run_and_services_prepare() {
+        assert_eq!(
+            route(&mut argv(&[
+                "run",
+                "--bundles",
+                "/var/lib/td-svc/bundles.conf"
+            ])),
+            Route::Run {
+                path: DEFAULT_PATH.into(),
+                press: cad::Press::Reboot,
+                bundles: Some("/var/lib/td-svc/bundles.conf".into()),
+            }
+        );
+        assert_eq!(
+            route(&mut argv(&["check", "--bundles", "/b", "--passwd", "/p"])),
+            Route::Check {
+                path: DEFAULT_PATH.into(),
+                bundles: Some("/b".into()),
+                passwd: "/p".into(),
+            }
+        );
+        assert_eq!(
+            route(&mut argv(&["services-prepare"])),
+            Route::ServicesPrepare {
+                path: DEFAULT_PATH.into(),
+                bundles: service_bundle::TABLE_PATH.into(),
+            }
+        );
+        for words in [
+            &["run", "--bundles"][..],
+            &["run", "--bundles", "bundles.conf"],
+            &["run", "--bundles", "/var/lib/../lib/td-svc/bundles.conf"],
+            &["run", "--bundles", "/var//bundles.conf"],
+            &["run", "--bundles", "/var/lib/td-svc/"],
+            &["check", "--bundles", "/a", "--passwd", "/etc/./passwd"],
+            &["run", "--passwd", "/p"],
+            &["check", "--passwd", "/p"],
+            &["check", "--bundles", "/a", "--bundles", "/b"],
+            &["services-prepare", "--ctrl-alt-del", "reboot"],
+            &["services-prepare", "extra"],
+        ] {
+            assert!(
+                matches!(route(&mut argv(words)), Route::Usage(_)),
+                "{words:?} must be refused"
+            );
+        }
+    }
+
     #[test]
     fn an_explicit_file_overrides_the_default() {
         assert_eq!(
             route(&mut argv(&["check", "-f", "/tmp/t.conf"])),
             Route::Check {
-                path: "/tmp/t.conf".into()
+                path: "/tmp/t.conf".into(),
+                bundles: None,
+                passwd: crate::bundles::PASSWD.into(),
             }
         );
         assert_eq!(
             route(&mut argv(&["check", "--file", "/tmp/t.conf"])),
             Route::Check {
-                path: "/tmp/t.conf".into()
+                path: "/tmp/t.conf".into(),
+                bundles: None,
+                passwd: crate::bundles::PASSWD.into(),
             }
         );
     }
@@ -601,6 +792,7 @@ mod tests {
             Route::Run {
                 path: DEFAULT_PATH.to_string(),
                 press: cad::Press::Reboot,
+                bundles: None,
             }
         );
         let mut args: Vec<String> = ["check", "-f", "/tmp/x.conf"]
@@ -610,7 +802,9 @@ mod tests {
         assert_eq!(
             route(&mut args),
             Route::Check {
-                path: "/tmp/x.conf".to_string()
+                path: "/tmp/x.conf".to_string(),
+                bundles: None,
+                passwd: crate::bundles::PASSWD.into(),
             }
         );
     }
@@ -675,10 +869,23 @@ mod confinement {
     use std::path::Path;
     use td_source_scan::{self as scan, squeeze, unsafe_allows, unsafe_blocks, unsafe_items};
 
-    /// Every source file of the crate, read from disk: see `scan::read_tree`.
+    /// The one source compiled from outside `src/`, by `#[path]`: the
+    /// service bundle manifest (core only), held to every scan here.
+    const SHARED: &[(&str, &str)] = &[("../../engine/src/service_bundle.rs", "service_bundle.rs")];
+
+    /// Every source file of the crate, read from disk (`scan::read_tree`),
+    /// plus the admitted shared source.
     fn walk() -> scan::Tree {
         let base = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
-        scan::read_tree(base).unwrap()
+        let mut tree = scan::read_tree(base).unwrap();
+        for (path, name) in SHARED {
+            tree.rs.push((
+                (*name).into(),
+                scan::strip_comments(&std::fs::read_to_string(base.join(path)).unwrap()),
+            ));
+        }
+        tree.rs.sort();
+        tree
     }
 
     fn sources() -> Vec<(String, String)> {
@@ -709,8 +916,8 @@ mod confinement {
         }
         assert_eq!(
             declared.len(),
-            12,
-            "expected twelve modules beside the crate root"
+            14,
+            "expected thirteen local modules and the one shared module beside the crate root"
         );
         // ...and nothing scanned is orphaned: a file present but declared by no
         // `mod` line is either dead or reached a way this scan does not model.
@@ -722,7 +929,8 @@ mod confinement {
         }
     }
 
-    /// `src/` holds these thirteen files and nothing else.
+    /// `src/` holds these fourteen files and nothing else, and the shared
+    /// manifest source is the one compiled from outside it.
     ///
     /// The scan above proves every `mod` line has a file and every file has a
     /// `mod` line, which is a closed loop that says nothing about WHICH files:
@@ -733,12 +941,13 @@ mod confinement {
     /// skipping them: `src/sys.inc` is invisible to a `.rs`-only scan and
     /// compiles perfectly well through the constructs refused below.
     #[test]
-    fn src_holds_exactly_the_thirteen_scanned_modules() {
+    fn src_holds_exactly_the_scanned_modules() {
         let scan::Tree { rs, other } = walk();
         let paths: Vec<&str> = rs.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(
             paths,
             [
+                "bundles.rs",
                 "cad.rs",
                 "cgroup.rs",
                 "control.rs",
@@ -749,6 +958,7 @@ mod confinement {
                 "order.rs",
                 "pair.rs",
                 "procfs.rs",
+                "service_bundle.rs",
                 "supervise.rs",
                 "sys.rs",
                 "table.rs",
@@ -806,7 +1016,16 @@ mod confinement {
         }
         // These would make the scanned text stop describing the compiled crate,
         // and every assertion here reads text.
-        let squeezed = squeezed();
+        let mut squeezed = squeezed();
+        for (path, _) in SHARED {
+            let permitted_path = format!("{}{path}\"]", concat!("#[", "path=\""));
+            assert_eq!(
+                squeeze(&source("main.rs")).matches(&permitted_path).count(),
+                1,
+                "{path}"
+            );
+            squeezed = squeezed.replacen(&permitted_path, "", 1);
+        }
         for construct in scan::DECOUPLING {
             assert_eq!(
                 squeezed.matches(construct).count(),

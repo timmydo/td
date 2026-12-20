@@ -2,13 +2,18 @@
 //! and the start gate they share with a `stop=leaf` leader's launch.
 
 use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use td_svc_model::launch::within_bounds;
-pub use td_svc_model::launch::{parse, parse_leaf, validate_command, LEAF_VERB, VERB};
+
+use crate::logs::said;
+pub use td_svc_model::launch::{
+    parse, parse_leaf, validate_command, Leaf, LEAF_VERB, MAX_LISTEN, VERB,
+};
 const START: u8 = 1;
 
 pub fn command(left: &[String], right: &[String]) -> Result<Command, String> {
@@ -27,34 +32,78 @@ pub fn command(left: &[String], right: &[String]) -> Result<Command, String> {
 
 /// A `stop=leaf` leader: the unit's literal argv behind the start gate, so
 /// nothing of the instance runs, or forks, before td-svc has placed it.
-pub fn leaf_command(argv: &[String]) -> Result<Command, String> {
+/// The unit's listeners travel as addresses, bound only after the grant.
+pub fn leaf_command(argv: &[String], listen: &[Option<SocketAddr>]) -> Result<Command, String> {
     if argv.is_empty() {
         return Err("empty exec".into());
     }
     if !within_bounds(argv) {
         return Err("exec exceeds argument bounds or contains NUL".into());
     }
+    if listen.iter().flatten().count() > MAX_LISTEN {
+        return Err("more listeners than stdin and stdout".into());
+    }
     let mut command = Command::new("/proc/self/exe");
-    command.arg(LEAF_VERB).arg("--").args(argv);
+    command.arg(LEAF_VERB);
+    for address in listen.iter().flatten() {
+        let mut text = [0u8; ADDRESS_TEXT];
+        let word = td_alloc::format_into(&mut text, format_args!("{address}"))
+            .map_err(|_| "listener address does not fit")?;
+        command.arg(word);
+    }
+    command.arg("--").args(argv);
     command.stdin(Stdio::piped());
     Ok(command)
 }
 
-/// The trampoline: wait for the grant, then become the unit's program, with
-/// the null stdin an ungated unit gets and the stdout and stderr td-svc gave
-/// this process. Returns only on failure, having exec'd nothing.
-pub fn leaf_exec(argv: &[String], grant: &mut impl Read) -> String {
+/// Room for the longest address Rust displays: a scoped IPv6 one and port.
+const ADDRESS_TEXT: usize = 64;
+
+/// The trampoline: wait for the grant, bind the unit's listeners, then
+/// become the unit's program, with the first listener (or the null stdin
+/// an ungated unit gets) as stdin, the second (or the stdout td-svc gave
+/// this process) as stdout, and td-svc's stderr. Returns only on failure,
+/// having exec'd nothing.
+///
+/// The bind happens here, in the unit's leaf and after the grant, so a
+/// refused start holds no port, and as root, before the unit's own
+/// credential switch, so a privileged port needs no capability. Nothing
+/// but the program's stdin and stdout keeps a listener: std's sockets are
+/// close-on-exec, and `Stdio` places a copy that is not.
+pub fn leaf_exec(leaf: &Leaf<'_, String>, grant: &mut impl Read) -> String {
     use std::os::unix::process::CommandExt;
+    if leaf.listen.len() > MAX_LISTEN {
+        return said(format_args!("at most {MAX_LISTEN} listeners"));
+    }
+    let mut addresses = [None; MAX_LISTEN];
+    for (slot, word) in addresses.iter_mut().zip(leaf.listen) {
+        match crate::service_bundle::listen_address(word) {
+            Some(address) => *slot = Some(address),
+            None => return said(format_args!("{word}: not a listener address")),
+        }
+    }
     if let Err(why) = await_start(grant) {
         return why;
     }
-    let Some(program) = argv.first() else {
+    let Some(program) = leaf.argv.first() else {
         return "empty exec".into();
     };
-    let error = Command::new(program)
-        .args(argv.get(1..).unwrap_or(&[]))
-        .stdin(Stdio::null())
-        .exec();
+    let mut command = Command::new(program);
+    command
+        .args(leaf.argv.get(1..).unwrap_or(&[]))
+        .stdin(Stdio::null());
+    for (index, address) in addresses.iter().flatten().enumerate() {
+        let listener = match TcpListener::bind(address) {
+            Ok(listener) => Stdio::from(OwnedFd::from(listener)),
+            Err(error) => return said(format_args!("listen {address}: {error}")),
+        };
+        if index == 0 {
+            command.stdin(listener);
+        } else {
+            command.stdout(listener);
+        }
+    }
+    let error = command.exec();
     format!("{program}: {error}")
 }
 
@@ -168,22 +217,22 @@ mod tests {
         let leaf = |argv: Vec<String>| {
             let mut args = vec!["--".to_string()];
             args.extend(argv);
-            parse_leaf(&args).map(<[String]>::to_vec)
+            parse_leaf(&args).map(|leaf| leaf.argv.to_vec())
         };
         let most = vec!["a".to_string(); MAX_ARGS];
         assert_eq!(leaf(most.clone()), Ok(most.clone()));
-        assert!(leaf_command(&most).is_ok());
+        assert!(leaf_command(&most, &[]).is_ok());
         let too_many = vec!["a".to_string(); MAX_ARGS + 1];
         assert!(leaf(too_many.clone()).is_err());
-        assert!(leaf_command(&too_many).is_err());
+        assert!(leaf_command(&too_many, &[]).is_err());
         let largest = vec!["a".repeat(MAX_BYTES)];
         assert!(leaf(largest.clone()).is_ok());
         let too_large = vec!["a".repeat(MAX_BYTES + 1)];
         assert!(leaf(too_large.clone()).is_err());
-        assert!(leaf_command(&too_large).is_err());
+        assert!(leaf_command(&too_large, &[]).is_err());
         let nul = vec!["a\0b".to_string()];
         assert!(leaf(nul.clone()).is_err());
-        assert!(leaf_command(&nul).is_err());
+        assert!(leaf_command(&nul, &[]).is_err());
     }
 
     fn args(values: &[&str]) -> Vec<String> {

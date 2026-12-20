@@ -54,6 +54,9 @@ Btrfs log and unmounts without selecting a deployment. With that copy attached
 read-only, the selector must report unavailable bookkeeping and select the
 previous deployment, preserving the complete disk digest. A healthy
 candidate stays current across a cold boot with its attempt counter cleared.
+A candidate whose service bundle table names a bundle unit running as root
+still reaches steady health, with td-svc refusing the table and running the
+base table alone.
 On the original power-cut disk, three guest-requested reboots lead to unattended rollback
 to a healthy previous deployment with the same machine identity.
 Three standalone kernel probes use the same runner. Run

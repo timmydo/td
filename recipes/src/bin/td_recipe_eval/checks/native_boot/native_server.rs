@@ -25,7 +25,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use td_recipe::{
-    shared::{SERVER_HEALTH_REBOOT_MARKER, SERVER_HEALTH_STEADY_MARKER},
+    shared::{
+        SERVER_HEALTH_REBOOT_MARKER, SERVER_HEALTH_STEADY_MARKER, TD_SVC_BUNDLES_REFUSED_MARKER,
+    },
     td_boot_protocol as protocol,
 };
 
@@ -55,6 +57,38 @@ pub(super) fn stage_loopback_key(
             .map_err(|e| error(admission, "stage test mirror host key", e))?;
     }
     Ok(())
+}
+
+/// A bundle table that breaks one bundle rule and nothing else: its one
+/// unit runs its bundle's program as root. Root-owned in the image, it is
+/// refused whole at boot, so the base boot runs alone.
+const REFUSED_BUNDLES: &str = "[bundle probe]\ninterface=1\n\
+    digest=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\n\
+    [probe-run]\ntype=daemon\n\
+    exec=/bin/td-login exec-service-as root -- /var/opt/probe/bundles/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/bin/probe\n\
+    after=services-prepare\nrequires=services-prepare\nstop=leaf\nlog=/var/log/svc/probe-run.log\n";
+/// The rule td-svc names refusing it: the trust walk or a parse failure
+/// would name something else.
+const REFUSED_BUNDLES_REASON: &str = "account 'root': not published as a service account";
+
+pub(super) fn stage_refused_bundles(admission: &Alloc, seed: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let var = child(admission, seed, "@var")?;
+    let lib = child(admission, &var, "lib")?;
+    let table_dir = child(admission, &lib, "td-svc")?;
+    std::fs::DirBuilder::new()
+        .mode(0o755)
+        .recursive(true)
+        .create(&table_dir)
+        .map_err(|e| error(admission, "create bundle table directory", e))?;
+    for dir in [&var, &lib, &table_dir] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| error(admission, "pin bundle table directory", e))?;
+    }
+    let table = child(admission, &table_dir, "bundles.conf")?;
+    std::fs::write(&table, REFUSED_BUNDLES)
+        .and_then(|()| std::fs::set_permissions(&table, std::fs::Permissions::from_mode(0o644)))
+        .map_err(|e| error(admission, "stage refused bundle table", e))
 }
 
 pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
@@ -321,6 +355,44 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     }
 
     let probe = build_td_jail_seccomp_probe(runner)?;
+    // A bundle table that breaks a bundle rule costs only itself (SERVICES.md,
+    // "Boot"): td-svc refuses it and runs the base table, whose health is
+    // recorded and acted on, and services-prepare, after healthwatch, refuses
+    // it too and creates nothing.
+    create_persistent_volume_layout(
+        &inputs.deployment,
+        &inputs.mkfs,
+        &inputs.btrfs,
+        &volume,
+        VolumeLayout::RefusedBundles(runner.admission),
+        true,
+        &identity,
+        TestProbes::seccomp(&probe),
+        VolumePurpose::Fixture,
+        None,
+        None,
+        None,
+    )?;
+    let healthy = line(
+        runner.admission,
+        format_args!(
+            "{AUTOTEST_CMDLINE_TOKEN} {}",
+            autotest_wait_token(super::boot_timeout())
+        ),
+    )?;
+    machine.boot(
+        &healthy,
+        &[
+            &selection,
+            KEXEC,
+            TD_FIRSTBOOT_NEW_MARKER,
+            SYSTEM_BOOT_SUCCESS_MARKER,
+            SERVER_HEALTH_STEADY_MARKER,
+            TD_SVC_BUNDLES_REFUSED_MARKER,
+        ],
+        End::Cut,
+    )?;
+
     let mut delivery = Delivery::new(runner, super::server::STEM)?;
     let fixture = create_persistent_volume_layout(
         &inputs.deployment,
@@ -1343,6 +1415,9 @@ struct Records<'a> {
     metadata: usize,
     key: Option<Fingerprint>,
     evidence: super::ConsoleEvidence,
+    /// td-svc refused the boot's bundle table, for the rule the refused
+    /// fixture breaks, and ran the base table alone.
+    bundles_refused: bool,
 }
 
 const DECISIONS: &[&str] = &[
@@ -1466,6 +1541,40 @@ impl Records<'_> {
                 "native-boot-server: {}: {diagnostic}",
                 protocol::BOOKKEEPING_UNAVAILABLE_MARKER
             );
+            return Ok(true);
+        }
+        // td-svc's own refusal comes at its start, while units already
+        // write to the console, so it is evidence, not an ordered marker;
+        // services-prepare's, after healthwatch, is the ordered one.
+        if let Some(refusal) = text
+            .strip_prefix("td-svc: ")
+            .and_then(|rest| rest.strip_prefix(TD_SVC_BUNDLES_REFUSED_MARKER))
+        {
+            if !(refusal.contains(REFUSED_BUNDLES_REASON)
+                && refusal.contains("running the base table alone"))
+            {
+                return Err(error(admission, "unexpected bundle table refusal", text));
+            }
+            self.bundles_refused = true;
+            println!("native-boot-server: {text}");
+            return Ok(false);
+        }
+        if let Some(refusal) = text
+            .strip_prefix("services-prepare: td-svc: ")
+            .and_then(|rest| rest.strip_prefix(TD_SVC_BUNDLES_REFUSED_MARKER))
+        {
+            if expected != Some(TD_SVC_BUNDLES_REFUSED_MARKER)
+                || !self.bundles_refused
+                || !(refusal.contains(REFUSED_BUNDLES_REASON)
+                    && refusal.contains("created nothing"))
+            {
+                return Err(error(
+                    admission,
+                    "unexpected bundle preparation refusal",
+                    text,
+                ));
+            }
+            println!("native-boot-server: {text}");
             return Ok(true);
         }
         if let Some(marker) =

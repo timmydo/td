@@ -31,11 +31,11 @@ const MAGIC: &str = "td-service-accounts-v1\n";
 /// An SSH entry account's password field: an unsupported hash, so td-login
 /// refuses it every interactive login and `exec-service-as`, and td-sshd
 /// admits it by key alone (td-login/THREAT-MODEL.md).
-pub(crate) const KEY_ONLY: &str = "td-service-key-only";
-const SERVICE_ONLY: &str = "!td-service";
+pub(crate) const KEY_ONLY: &str = service_bundle::KEY_ONLY_MARKER;
+const SERVICE_ONLY: &str = service_bundle::SERVICE_ONLY_MARKER;
 /// The live SSH policy, `ssh_render::POLICY` under `/`.
 const LIVE_POLICY: &str = "/run/td-sshd.conf";
-const NO_SHELL: &str = "/bin/false";
+const NO_SHELL: &str = service_bundle::NO_SHELL;
 /// The two columns of an account without an SSH entry.
 const NO_ENTRY: &str = "-";
 /// The account forms the deployment reserves: these, then digits.
@@ -893,6 +893,14 @@ mod tests {
     use super::*;
     use crate::ssh_policy::{self, Form, Provisioned};
     use std::os::unix::fs::PermissionsExt;
+
+    /// td-svc holds a bundle unit's account to the record published here,
+    /// whose markers and shells are the manifest's; the SSH policy keeps
+    /// its own copy of the bundle root for crates without the manifest.
+    #[test]
+    fn the_ssh_policy_names_the_manifests_bundle_root() {
+        assert_eq!(SERVICE_ROOT, service_bundle::SERVICE_ROOT);
+    }
 
     /// The forge manifest's accounts and enough of the rest to parse; the
     /// engine holds the shipped manifest's accounts to the ledger's.

@@ -1260,8 +1260,9 @@ fn unit_name<'a>(service: &str, name: &'a str) -> Result<(), Refusal<'a>> {
     if service.is_empty() || !suffixed {
         return Err(Refusal::UnitPrefix(name));
     }
-    // A service named `td` could otherwise declare `td-firstboot`.
-    if BASE_DEPENDENCIES.contains(&name) {
+    // A service named `td` could otherwise declare `td-firstboot`, and one
+    // named `services` the base unit every rendered unit follows.
+    if BASE_DEPENDENCIES.contains(&name) || name == SERVICES_PREPARE {
         return Err(Refusal::HeldUnit(name));
     }
     Ok(())
@@ -1377,11 +1378,7 @@ fn command(value: &str) -> Result<Command<'_>, Refusal<'_>> {
 fn listeners(value: &str) -> Result<[Option<SocketAddr>; MAX_LISTEN], Refusal<'_>> {
     let mut listen = [None; MAX_LISTEN];
     for (index, word) in value.split_ascii_whitespace().enumerate() {
-        let address = word
-            .parse::<SocketAddr>()
-            .ok()
-            .filter(|address| address.port() != 0 && canonical_address(address, word))
-            .ok_or(Refusal::Listen(word))?;
+        let address = listen_address(word).ok_or(Refusal::Listen(word))?;
         let port = address.port();
         if BASE_PORTS.contains(&port) {
             return Err(Refusal::BasePort(port));
@@ -1826,15 +1823,239 @@ pub fn parse_provenance(text: &[u8]) -> Result<Provenance<'_>, ProvenanceError> 
     })
 }
 
+// The bundle table (SERVICES.md, "Boot"): td-svc reads it beside its own
+// table and holds each section to the bundle rules. One `[bundle NAME]`
+// stanza per installed service, then that service's units as td-svc
+// stanzas.
+
+/// Where installed services live: `/var/opt/<service>/`.
+pub const SERVICE_ROOT: &str = "/var/opt";
+/// The rendered bundle table td-svc reads after `/etc/td-svc.conf`.
+pub const TABLE_PATH: &str = "/var/lib/td-svc/bundles.conf";
+/// The header word of a service's section: `[bundle NAME]`.
+pub const TABLE_HEADER: &str = "bundle";
+/// The base oneshot that creates the runtime directories; every rendered
+/// unit orders itself after it.
+pub const SERVICES_PREPARE: &str = "services-prepare";
+/// Where every bundle unit logs: `/var/log/svc/<unit>.log`.
+pub const LOG_DIR: &str = "/var/log/svc";
+/// td-login's verbs: a service-only account, and an SSH entry account,
+/// which `exec-service-as` refuses.
+pub const EXEC_SERVICE_AS: &str = "exec-service-as";
+pub const EXEC_AS: &str = "exec-as";
+/// What boot publishes in passwd for a service account (SERVICES.md,
+/// "Accounts"): the marker of a service-only account and its shell, and
+/// the marker of an SSH entry account, whose shell is its bundle program.
+pub const SERVICE_ONLY_MARKER: &str = "!td-service";
+pub const NO_SHELL: &str = "/bin/false";
+pub const KEY_ONLY_MARKER: &str = "td-service-key-only";
+
+/// Whether `text` is a bundle ID: 64 lowercase hex digits.
+pub fn is_digest(text: &str) -> bool {
+    lower_hex(text, &[64])
+}
+
+/// A listener as the manifest and td-svc spell it: a TCP address as Rust
+/// displays it, on a port other than 0.
+pub fn listen_address(word: &str) -> Option<SocketAddr> {
+    word.parse::<SocketAddr>()
+        .ok()
+        .filter(|address| address.port() != 0 && canonical_address(address, word))
+}
+
+/// A directory mode as a manifest spells it: four octal digits, without
+/// setuid, sticky, or group or other write.
+pub fn directory_mode(value: &str) -> Option<u16> {
+    mode(value).ok()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RenderError {
+    /// The bundle ID is not 64 lowercase hex digits.
+    Digest,
+    /// The caller's buffer refused the text.
+    Write,
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Digest => "a bundle ID is 64 lowercase hex digits",
+            Self::Write => "the rendered table did not fit",
+        })
+    }
+}
+
+impl Manifest<'_, '_> {
+    /// Write this service's section of the bundle table for the bundle
+    /// `digest`, into the caller's buffer. Every program is reached by
+    /// its versioned path, through td-login as the unit's account; every
+    /// unit orders itself after `services-prepare`, stops its leaf and
+    /// logs to `/var/log/svc/<unit>.log`.
+    pub fn render(&self, digest: &str, out: &mut impl fmt::Write) -> Result<(), RenderError> {
+        if !is_digest(digest) {
+            return Err(RenderError::Digest);
+        }
+        self.write_section(digest, out)
+            .map_err(|_| RenderError::Write)
+    }
+
+    fn write_section(&self, digest: &str, out: &mut impl fmt::Write) -> fmt::Result {
+        let service = self.service.name;
+        writeln!(out, "[{TABLE_HEADER} {service}]")?;
+        writeln!(out, "interface={}", self.service.interface)?;
+        writeln!(out, "digest={digest}")?;
+        for directory in self.directories {
+            if directory.kind == DirectoryKind::Runtime {
+                writeln!(
+                    out,
+                    "runtime-dir={} {} {} {:04o}",
+                    directory.name,
+                    directory.owner,
+                    directory.group.unwrap_or("-"),
+                    directory.mode
+                )?;
+            }
+        }
+        for unit in self.units {
+            let launch = Launch {
+                verb: if self
+                    .accounts
+                    .iter()
+                    .any(|account| account.name == unit.account && account.ssh.is_some())
+                {
+                    EXEC_AS
+                } else {
+                    EXEC_SERVICE_AS
+                },
+                account: unit.account,
+                service,
+                digest,
+            };
+            writeln!(out, "\n[{}]", unit.name)?;
+            writeln!(
+                out,
+                "type={}",
+                match unit.kind {
+                    UnitType::Oneshot => "oneshot",
+                    UnitType::Daemon => "daemon",
+                }
+            )?;
+            writeln!(out, "exec={}", launch.of(unit.exec))?;
+            if let Some(ready) = unit.ready {
+                writeln!(out, "ready={}", launch.of(ready))?;
+            }
+            for (key, value) in [
+                ("ready-timeout", unit.ready_timeout),
+                ("timeout", unit.timeout),
+                ("stop-timeout", unit.stop_timeout),
+                ("cpu-weight", unit.cpu_weight),
+            ] {
+                if let Some(value) = value {
+                    writeln!(out, "{key}={value}")?;
+                }
+            }
+            for (key, value) in [("memory-max", unit.memory_max), ("pids-max", unit.pids_max)] {
+                if let Some(value) = value {
+                    writeln!(out, "{key}={value}")?;
+                }
+            }
+            if let Some(restart) = unit.restart {
+                writeln!(
+                    out,
+                    "restart={}",
+                    match restart {
+                        Restart::Always => "always",
+                        Restart::OnFailure => "on-failure",
+                        Restart::Never => "never",
+                    }
+                )?;
+            }
+            // Required as well as ordered: a unit never starts beside a
+            // runtime directory services-prepare refused to make.
+            write!(out, "after={SERVICES_PREPARE}")?;
+            for name in unit.after.iter() {
+                write!(out, ",{name}")?;
+            }
+            writeln!(out)?;
+            write!(out, "requires={SERVICES_PREPARE}")?;
+            for name in unit.requires.iter() {
+                write!(out, ",{name}")?;
+            }
+            writeln!(out)?;
+            if let Some(config) = unit.condition {
+                writeln!(
+                    out,
+                    "condition-path={SERVICE_ROOT}/{service}/config/{config}"
+                )?;
+            }
+            let mut listen = unit.listen.iter().flatten();
+            if let Some(first) = listen.next() {
+                write!(out, "listen={first}")?;
+                for address in listen {
+                    write!(out, " {address}")?;
+                }
+                writeln!(out)?;
+            }
+            writeln!(out, "stop=leaf")?;
+            writeln!(out, "log={LOG_DIR}/{}.log", unit.name)?;
+        }
+        Ok(())
+    }
+}
+
+/// td-login's credential switch to a unit's account, in front of a bundle
+/// program reached by its versioned path.
+struct Launch<'a> {
+    verb: &'static str,
+    account: &'a str,
+    service: &'a str,
+    digest: &'a str,
+}
+
+impl<'a> Launch<'a> {
+    fn of(&'a self, command: Command<'a>) -> Launched<'a> {
+        Launched {
+            launch: self,
+            command,
+        }
+    }
+}
+
+struct Launched<'a> {
+    launch: &'a Launch<'a>,
+    command: Command<'a>,
+}
+
+impl fmt::Display for Launched<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Launch {
+            verb,
+            account,
+            service,
+            digest,
+        } = self.launch;
+        write!(
+            f,
+            "{LOGIN} {verb} {account} -- {SERVICE_ROOT}/{service}/bundles/{digest}/{}",
+            self.command.program()
+        )?;
+        for argument in self.command.arguments() {
+            write!(f, " {argument}")?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
     use super::*;
 
     /// The forge as a bundle: its three accounts, `/run` directories, ACME
     /// state and eight units.
-    const FORGE: &str = "\
+    pub(crate) const FORGE: &str = "\
 # The forge's bundle manifest.
 [service]
 name=forge
@@ -3132,5 +3353,104 @@ restart=always
         ] {
             assert_eq!(parse_provenance(text.as_bytes()).unwrap_err().line, line);
         }
+    }
+
+    /// A fixed buffer, so the renderer's own refusal of a full one shows.
+    struct Fixed<const N: usize> {
+        bytes: [u8; N],
+        len: usize,
+    }
+
+    impl<const N: usize> fmt::Write for Fixed<N> {
+        fn write_str(&mut self, part: &str) -> fmt::Result {
+            let end = self.len.checked_add(part.len()).ok_or(fmt::Error)?;
+            self.bytes
+                .get_mut(self.len..end)
+                .ok_or(fmt::Error)?
+                .copy_from_slice(part.as_bytes());
+            self.len = end;
+            Ok(())
+        }
+    }
+
+    impl<const N: usize> Fixed<N> {
+        fn new() -> Self {
+            Fixed {
+                bytes: [0; N],
+                len: 0,
+            }
+        }
+
+        fn text(&self) -> &str {
+            core::str::from_utf8(&self.bytes[..self.len]).unwrap()
+        }
+    }
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// Each unit becomes td-svc's stanza: its programs by their versioned
+    /// path through td-login as its account (`exec-as` for the SSH entry
+    /// account, `exec-service-as` otherwise), after `services-prepare`,
+    /// with a leaf stop and its own log; the service's runtime directories
+    /// head its section.
+    #[test]
+    fn a_manifest_renders_its_section_of_the_bundle_table() {
+        let mut storage = Storage::new();
+        let manifest = parse(FORGE.as_bytes(), &mut storage).unwrap();
+        let mut out = Fixed::<16384>::new();
+        manifest.render(DIGEST, &mut out).unwrap();
+        let text = out.text();
+        let tree = format!("/var/opt/forge/bundles/{DIGEST}");
+        let head = format!(
+            "[bundle forge]\ninterface=1\ndigest={DIGEST}\n\
+             runtime-dir=td-forge td-git - 0700\n\
+             runtime-dir=td-publish td-publish td-git 2750\n\
+             runtime-dir=td-review-web td-git td-review-https 2710\n\n"
+        );
+        assert!(text.starts_with(&head), "{text}");
+        let database = format!(
+            "\n[forge-db]\ntype=daemon\n\
+             exec=/bin/td-login exec-as td-git -- {tree}/bin/td-forge appliance database\n\
+             ready=/bin/td-login exec-as td-git -- {tree}/bin/td-forge appliance database-ready\n\
+             ready-timeout=600\nrestart=always\n\
+             after=services-prepare,netup,td-firstboot\nrequires=services-prepare,td-firstboot\n\
+             stop=leaf\nlog=/var/log/svc/forge-db.log\n"
+        );
+        assert!(text.contains(&database), "{text}");
+        let gateway = format!(
+            "\n[forge-review-https]\ntype=daemon\n\
+             exec=/bin/td-login exec-service-as td-review-https -- {tree}/bin/td-forge appliance review-https\n\
+             stop-timeout=20\ncpu-weight=100\nmemory-max=268435456\npids-max=64\n\
+             restart=always\nafter=services-prepare,netup\nrequires=services-prepare\n\
+             condition-path=/var/opt/forge/config/review\n\
+             listen=0.0.0.0:80 0.0.0.0:443\n\
+             stop=leaf\nlog=/var/log/svc/forge-review-https.log\n"
+        );
+        assert!(text.ends_with(&gateway), "{text}");
+        assert_eq!(text.matches("\n[forge-").count(), 8);
+        assert_eq!(text.matches("stop=leaf\n").count(), 8);
+        assert!(!text.contains("[state") && !text.contains("acme"));
+    }
+
+    #[test]
+    fn rendering_refuses_a_malformed_digest_and_a_full_buffer() {
+        let mut storage = Storage::new();
+        let manifest = parse(FORGE.as_bytes(), &mut storage).unwrap();
+        for digest in ["", &DIGEST[1..], &DIGEST.to_uppercase(), "../../../../etc"] {
+            let mut out = Fixed::<16384>::new();
+            assert_eq!(manifest.render(digest, &mut out), Err(RenderError::Digest));
+            assert_eq!(out.len, 0);
+        }
+        let mut small = Fixed::<64>::new();
+        assert_eq!(manifest.render(DIGEST, &mut small), Err(RenderError::Write));
+    }
+
+    #[test]
+    fn no_unit_may_take_the_base_unit_rendered_units_follow() {
+        refused_with(
+            &MTA.replace("mta", "services")
+                .replace("[unit services-acme]", "[unit services-prepare]"),
+            Refusal::HeldUnit("services-prepare"),
+        );
     }
 }

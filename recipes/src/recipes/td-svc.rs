@@ -35,8 +35,10 @@ use crate::types::{Recipe, Step};
 // the loop sandbox); the sibling td-svc-test carries that build+assert check.
 //
 // The crate root (`main.rs`) declares each sibling module with `mod NAME;`, so a
-// single `rustc src/main.rs` pulls them all in — but only if every module file is
-// present next to it in {src}. Keep MODULES in sync with `main.rs`'s `mod` lines.
+// single `rustc src/main.rs` pulls them all in, but only if every module file
+// is present next to it in {src}/td-svc/src, and the shared manifest source
+// at {src}/engine/src, where its `#[path]` reaches. Keep MODULES in sync with
+// `main.rs`'s `mod` lines.
 //
 // Every source below is written out with a WriteFile, which the ladder
 // `no_bootstrap_step_invokes_host_find_or_xargs` guard scans as a command
@@ -46,6 +48,10 @@ use crate::types::{Recipe, Step};
 // That guard's roster exempts named reviewed bodies from even that, and none
 // of td-svc's is on it.
 const MAIN_RS: &str = include_str!("../../../td-svc/src/main.rs");
+
+/// Where the shared manifest source is staged: where `main.rs`'s `#[path]`
+/// reaches from `{src}/td-svc/src`.
+const SHARED_MANIFEST: &str = "{src}/engine/src/service_bundle.rs";
 
 // Build the same policy crate Cargo checks on the host.
 const MODEL: &[(&str, &str)] = &[
@@ -89,6 +95,7 @@ const MODEL: &[(&str, &str)] = &[
 
 // (module basename, source text). rustc resolves `mod NAME;` to `{src}/NAME.rs`.
 const MODULES: &[(&str, &str)] = &[
+    ("bundles", include_str!("../../../td-svc/src/bundles.rs")),
     ("cad", include_str!("../../../td-svc/src/cad.rs")),
     ("cgroup", include_str!("../../../td-svc/src/cgroup.rs")),
     ("control", include_str!("../../../td-svc/src/control.rs")),
@@ -98,6 +105,10 @@ const MODULES: &[(&str, &str)] = &[
     ("order", include_str!("../../../td-svc/src/order.rs")),
     ("pair", include_str!("../../../td-svc/src/pair.rs")),
     ("procfs", include_str!("../../../td-svc/src/procfs.rs")),
+    (
+        "service_bundle",
+        include_str!("../../../engine/src/service_bundle.rs"),
+    ),
     (
         "supervise",
         include_str!("../../../td-svc/src/supervise.rs"),
@@ -127,19 +138,36 @@ pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
     let mut steps = crate::shared::allocation_sources();
-    for path in ["{out}/bin", "{src}/td-svc-model/src"] {
+    for path in [
+        "{out}/bin",
+        "{src}/td-svc/src",
+        "{src}/td-svc-model/src",
+        "{src}/engine/src",
+    ] {
         steps.push(Step::MkDir { path: path.into() });
     }
     steps.push(Step::WriteFile {
-        path: "{src}/main.rs".into(),
+        path: "{src}/td-svc/src/main.rs".into(),
         content: MAIN_RS.into(),
         exec: false,
     });
-    // Every module `main.rs` declares must sit beside it so `rustc src/main.rs`
-    // can resolve `mod NAME;` from the filesystem.
+    // Every module `main.rs` declares sits beside it so `rustc main.rs` can
+    // resolve `mod NAME;` from the filesystem; the shared manifest source sits
+    // where its `#[path]` reaches, the repository's own layout, and the model
+    // where its own rustc reads it.
     for (name, source) in MODULES.iter().chain(MODEL) {
+        let path = if *name == "service_bundle" {
+            SHARED_MANIFEST.into()
+        } else {
+            let dir = if name.starts_with("td-svc-model/") {
+                ""
+            } else {
+                "td-svc/src/"
+            };
+            format!("{{src}}/{dir}{name}.rs")
+        };
         steps.push(Step::WriteFile {
-            path: format!("{{src}}/{name}.rs"),
+            path,
             content: (*source).into(),
             exec: false,
         });
@@ -231,7 +259,7 @@ pub fn recipe() -> Recipe {
             "dependency={root}",
             "-o",
             "{out}/bin/td-svc",
-            "{src}/main.rs",
+            "{src}/td-svc/src/main.rs",
         ],
     ] {
         steps.push(target_rustc("{src}", rustc, args).env("SOURCE_DATE_EPOCH", "1"));
@@ -402,5 +430,29 @@ mod tests {
             cgroup.contains("write!(request, \"+{controller} \")"),
             "the subtree write no longer derives from the roster"
         );
+    }
+
+    /// The boot oracle and td-svc-test read the refusal td-svc prints for a
+    /// bundle table, and td-svc's `services-prepare` and `run --bundles` are
+    /// the image's: one marker, one verb and one table path.
+    #[test]
+    fn the_bundle_table_names_are_td_svc_s() {
+        let bundles = MODULES
+            .iter()
+            .find_map(|(name, source)| (*name == "bundles").then_some(*source))
+            .expect("bundles source");
+        assert!(bundles.contains(&format!(
+            "pub const REFUSED_MARKER: &str = {:?};",
+            crate::shared::TD_SVC_BUNDLES_REFUSED_MARKER
+        )));
+        assert_eq!(
+            td_engine::service_bundle::TABLE_PATH,
+            "/var/lib/td-svc/bundles.conf"
+        );
+        assert_eq!(
+            td_engine::service_bundle::SERVICES_PREPARE,
+            "services-prepare"
+        );
+        assert!(MAIN_RS.contains("const PREPARE_VERB: &str = service_bundle::SERVICES_PREPARE;"));
     }
 }

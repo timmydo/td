@@ -1,5 +1,9 @@
+use crate::shared::TD_SVC_BUNDLES_REFUSED_MARKER as BUNDLES_REFUSED_MARKER;
 use crate::shared::{BUILD_ROOT_PATH as PATH, BUILD_ROOT_SH as SH};
 use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
+use core::fmt;
+use td_engine::allocation::{self, Alloc};
+use td_engine::service_bundle;
 
 // td-svc-test: build-shape AND behavioural validation of the service supervisor.
 //
@@ -25,6 +29,104 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 // but the sandbox gives it a fresh writable /run, so the control socket,
 // shutdown, capture and eviction legs below all run. bash's `$!` is the
 // started process's own pid, so a leg signals and reaps what it started by it.
+/// The bundle table leg's base table: the base units a bundle unit may
+/// name, and the oneshot every one requires.
+const BUNDLE_BASE: &str = "[hostname]\ntype=oneshot\nexec=/bin/true\n\n\
+    [td-firstboot]\ntype=oneshot\nexec=/bin/true\n\n\
+    [rootcheck]\ntype=oneshot\nexec=/bin/true\n\n\
+    [netup]\ntype=oneshot\nexec=/bin/true\n\n\
+    [network]\ntype=daemon\nexec=/bin/true\n\n\
+    [services-prepare]\ntype=oneshot\nexec=/bin/true\nafter=td-firstboot\n";
+/// The forge's accounts as boot publishes them (SERVICES.md, "Accounts").
+const BUNDLE_PASSWD: &str = "root:!:0:0:root:/root:/bin/sh\n\
+    td-git:td-service-key-only:980:980:forge:/home/td-git:/var/opt/forge/current/bin/td-forge\n\
+    td-publish:!td-service:981:981:forge:/home/td-publish:/bin/false\n\
+    td-review-https:!td-service:979:979:forge:/home/td-review-https:/bin/false\n";
+const BUNDLE_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+/// A section whose one unit runs its bundle's program as root: a table
+/// that breaks the account rule, refused whole.
+const BUNDLE_AS_ROOT: &str = "[bundle forge]\ninterface=1\n\
+    digest=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\n\
+    [forge-db]\ntype=daemon\n\
+    exec=/bin/td-login exec-as root -- /var/opt/forge/bundles/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/bin/td-forge appliance database\n\
+    after=services-prepare\nrequires=services-prepare\nstop=leaf\nlog=/var/log/svc/forge-db.log\n";
+
+/// Renders into fallibly grown text, as `Manifest::render` writes.
+struct Rendered<'a> {
+    admission: &'a Alloc,
+    text: String,
+}
+
+impl fmt::Write for Rendered<'_> {
+    fn write_str(&mut self, part: &str) -> fmt::Result {
+        allocation::push_str_in(self.admission, &mut self.text, part).map_err(|_| fmt::Error)
+    }
+}
+
+/// The bundle table (SERVICES.md, "Boot"), in the SHIPPED binary: the
+/// forge's committed manifest rendered as the installer will render it,
+/// admitted beside a base table against a passwd publishing its accounts,
+/// with its units ordered after services-prepare; and a section running
+/// its program as root, refused whole with the boot's refusal marker.
+fn bundle_leg(admission: &Alloc, bin: &str, steps: &mut Vec<Step>) -> Option<()> {
+    let mut storage = service_bundle::Storage::new();
+    let manifest = service_bundle::parse(
+        include_str!("forge-bundle.manifest").as_bytes(),
+        &mut storage,
+    )
+    .ok()?;
+    let mut table = Rendered {
+        admission,
+        text: String::new(),
+    };
+    manifest.render(BUNDLE_DIGEST, &mut table).ok()?;
+    let check = allocation::format_in(
+        admission,
+        format_args!(
+            "o=$('{bin}' check -f '{{root}}/bundle-base.conf' --bundles '{{root}}/bundles.conf' \
+             --passwd '{{root}}/bundle-passwd' 2>&1) || {{ echo \"check refused the rendered forge \
+             bundle table: $o\" >&2; exit 1; }}; \
+             p=$(printf '%s\\n' \"$o\" | grep -n -E '^[0-9]+\\. services-prepare$' | cut -d: -f1); \
+             g=$(printf '%s\\n' \"$o\" | grep -n -E '^[0-9]+\\. forge-review-https$' | cut -d: -f1); \
+             [ -n \"$p\" ] && [ -n \"$g\" ] && [ \"$p\" -lt \"$g\" ] || {{ echo \"the forge's units \
+             are not ordered after services-prepare: $o\" >&2; exit 1; }}; \
+             e=$('{bin}' check -f '{{root}}/bundle-base.conf' --bundles '{{root}}/bundles-as-root.conf' \
+             --passwd '{{root}}/bundle-passwd' 2>&1); \
+             [ $? -ne 0 ] || {{ echo 'check admitted a bundle unit that runs as root' >&2; exit 1; }}; \
+             printf '%s\\n' \"$e\" | grep -q '{marker}.*root' || {{ echo \"a refused bundle table \
+             must carry {marker} and name the account, got: $e\" >&2; exit 1; }}",
+            marker = BUNDLES_REFUSED_MARKER,
+        ),
+    )
+    .ok()?;
+    for step in [
+        Step::WriteFile {
+            path: "{root}/bundle-base.conf".into(),
+            content: BUNDLE_BASE.into(),
+            exec: false,
+        },
+        Step::WriteFile {
+            path: "{root}/bundle-passwd".into(),
+            content: BUNDLE_PASSWD.into(),
+            exec: false,
+        },
+        Step::WriteFile {
+            path: "{root}/bundles.conf".into(),
+            content: table.text,
+            exec: false,
+        },
+        Step::WriteFile {
+            path: "{root}/bundles-as-root.conf".into(),
+            content: BUNDLE_AS_ROOT.into(),
+            exec: false,
+        },
+        Step::run("{root}", &[SH, "-c", &check]).env("PATH", PATH),
+    ] {
+        allocation::push_in(admission, steps, step).ok()?;
+    }
+    Some(())
+}
+
 pub fn recipe() -> Recipe {
     let bin = "{in:td-svc}/bin/td-svc";
     let readelf = "/usr/bin/readelf";
@@ -641,6 +743,13 @@ pub fn recipe() -> Recipe {
         )
         .env("PATH", PATH),
     );
+
+    let admission = Alloc::UNLIMITED;
+    if bundle_leg(&admission, bin, &mut steps).is_none() {
+        // A refused render must never yield a recipe missing its leg.
+        return Recipe::mesboot("td-svc-test", "1.0")
+            .native_inputs(&["td-svc-test-bundle-refused"]);
+    }
 
     steps.push(Step::MkDir {
         path: "{out}".into(),

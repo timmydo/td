@@ -5,7 +5,10 @@
 //! cannot be repaired from its own console. `td-svc check` is where a bad
 //! table is meant to be fatal, and the image build runs it.
 
+use std::net::SocketAddr;
 use std::time::Duration;
+
+use td_svc_model::launch::MAX_LISTEN;
 
 pub use td_svc_model::backoff::{Kind, Restart};
 
@@ -49,6 +52,9 @@ pub struct Unit {
     pub condition: Option<Condition>,
     /// The primary account can request another run of this daemon.
     pub activate_primary: bool,
+    /// `listen=`: TCP listeners td-svc binds for the leader, the first as
+    /// its stdin and the second as its stdout (DESIGN.md §3).
+    pub listen: [Option<SocketAddr>; MAX_LISTEN],
 }
 
 use td_svc_model::values::{
@@ -99,6 +105,7 @@ impl Default for Unit {
             limits: Limits::default(),
             condition: None,
             activate_primary: false,
+            listen: [None; MAX_LISTEN],
         }
     }
 }
@@ -107,6 +114,11 @@ impl Unit {
     /// A unit that provides a console is never skippable (DESIGN.md I5).
     pub fn is_console(&self) -> bool {
         self.tty.is_some()
+    }
+
+    /// The ports `listen=` binds.
+    pub fn ports(&self) -> impl Iterator<Item = u16> + '_ {
+        self.listen.iter().flatten().map(SocketAddr::port)
     }
 }
 
@@ -197,6 +209,12 @@ fn parse_list(value: &str) -> Vec<String> {
 /// has; the two are independent, and a caller that wants to be strict checks
 /// the complaints rather than the unit count.
 pub fn parse(text: &str) -> (Vec<Unit>, Vec<String>) {
+    parse_at(text, 0)
+}
+
+/// `parse` of a part of a larger file whose first line is line `before + 1`,
+/// so each complaint names the file's own line (the bundle table, §3).
+pub fn parse_at(text: &str, before: usize) -> (Vec<Unit>, Vec<String>) {
     let mut units: Vec<Unit> = Vec::new();
     let mut problems: Vec<String> = Vec::new();
     let mut current: Option<Unit> = None;
@@ -207,7 +225,7 @@ pub fn parse(text: &str) -> (Vec<Unit>, Vec<String>) {
     let mut orphaned = false;
 
     for (index, raw) in text.lines().enumerate() {
-        let number = index + 1;
+        let number = before.saturating_add(index).saturating_add(1);
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -342,8 +360,48 @@ pub fn parse(text: &str) -> (Vec<Unit>, Vec<String>) {
         units.retain(|u| !named.iter().any(|n| *n == u.name));
         problems.extend(clashes);
     }
+    refuse_port_clashes(&mut units, &mut problems);
 
     (units, problems)
+}
+
+/// Two units cannot both listen on one port: the second start could only
+/// ever fail on it. The later unit is refused, as a shared `log=` is.
+fn refuse_port_clashes(units: &mut Vec<Unit>, problems: &mut Vec<String>) {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let mut refused: Vec<usize> = Vec::new();
+    for (at, unit) in units.iter().enumerate() {
+        let earlier = units.get(..at).unwrap_or(&[]);
+        let clash = unit.ports().find(|port| {
+            earlier
+                .iter()
+                .enumerate()
+                .any(|(i, other)| !refused.contains(&i) && other.ports().any(|p| p == *port))
+        });
+        let Some(port) = clash else {
+            continue;
+        };
+        let said = td_alloc::format_in(
+            &admission,
+            format_args!(
+                "{}: listen= port {port} is already another unit's",
+                unit.name
+            ),
+        )
+        .unwrap_or_default();
+        if td_alloc::push_in(&admission, &mut refused, at).is_err() {
+            // Admitting nothing is the closed failure.
+            units.clear();
+            return;
+        }
+        let _ = td_alloc::push_in(&admission, problems, said);
+    }
+    let mut at = 0usize;
+    units.retain(|_| {
+        let keep = !refused.contains(&at);
+        at = at.saturating_add(1);
+        keep
+    });
 }
 
 /// What a stanza's key lines established, carried to the checks that can only
@@ -353,6 +411,7 @@ struct Stanza {
     saw_type: bool,
     saw_restart: bool,
     saw_stop: bool,
+    saw_listen: bool,
     had_error: bool,
 }
 
@@ -463,6 +522,32 @@ fn apply(unit: &mut Unit, key: &str, value: &str, stanza: &mut Stanza) -> Result
             }
             unit.activate_primary = true;
         }
+        "listen" => {
+            if stanza.saw_listen {
+                return Err("duplicate listen=".into());
+            }
+            stanza.saw_listen = true;
+            let mut listen = [None; MAX_LISTEN];
+            for (index, word) in value.split_ascii_whitespace().enumerate() {
+                let address = crate::service_bundle::listen_address(word).ok_or(
+                    "listen= takes TCP addresses spelled as Rust displays them, on a port other than 0",
+                )?;
+                if listen
+                    .iter()
+                    .flatten()
+                    .any(|held: &SocketAddr| held.port() == address.port())
+                {
+                    return Err("listen= names one port twice".into());
+                }
+                *listen.get_mut(index).ok_or(
+                    "listen= takes at most two addresses, the leader's stdin and stdout",
+                )? = Some(address);
+            }
+            if listen.iter().all(Option::is_none) {
+                return Err("listen= needs an address".into());
+            }
+            unit.listen = listen;
+        }
         other => return Err(format!("unknown key '{other}'")),
     }
     Ok(())
@@ -512,6 +597,26 @@ fn finish(unit: Unit, stanza: Stanza, units: &mut Vec<Unit>, problems: &mut Vec<
         problems.push(format!(
             "{name}: stop= is refused on a pair-exec= unit, which already stops its leaf"
         ));
+        ok = false;
+    }
+    // DESIGN.md §3, "Listeners". The listeners become the program's stdin
+    // and stdout, which a terminal or a pair's socket already holds, and
+    // are bound by the start gate's trampoline, which only a leaf stop has.
+    if unit.listen.iter().any(Option::is_some)
+        && (unit.kind != Kind::Daemon
+            || unit.is_console()
+            || unit.pair_argv.is_some()
+            || unit.stop != Stop::Leaf)
+    {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let said = td_alloc::format_in(
+            &admission,
+            format_args!(
+                "{name}: listen= requires type=daemon, stop=leaf, and no tty= or pair-exec="
+            ),
+        )
+        .unwrap_or_default();
+        let _ = td_alloc::push_in(&admission, problems, said);
         ok = false;
     }
     // DESIGN.md I5. `requires` is what makes a unit skippable, and a console
@@ -1316,5 +1421,70 @@ mod tests {
         // character, not the character.
         let (units, problems) = parse("[tty-greeter]\ntype=daemon\nexec=/bin/sh\n");
         assert_eq!(units.len(), 1, "{problems:?}");
+    }
+
+    /// `listen=` takes one or two canonical addresses on distinct, nonzero
+    /// ports, once, on a leaf-stopped daemon with no terminal or pair.
+    #[test]
+    fn listen_names_at_most_two_listeners_of_a_leaf_daemon() {
+        let unit = |extra: &str| format!("[web]\ntype=daemon\nexec=/bin/web\nstop=leaf\n{extra}\n");
+        let (units, problems) = parse(&unit("listen=0.0.0.0:80 [::]:443"));
+        assert!(problems.is_empty(), "{problems:?}");
+        let web = units.first().unwrap();
+        assert_eq!(
+            web.listen,
+            [
+                Some("0.0.0.0:80".parse().unwrap()),
+                Some("[::]:443".parse().unwrap())
+            ]
+        );
+        assert_eq!(web.ports().collect::<Vec<_>>(), [80, 443]);
+        for refused in [
+            "listen=",
+            "listen=0.0.0.0:0",
+            "listen=localhost:80",
+            "listen=0.0.0.0:080",
+            "listen=0.0.0.0:80 [::]:80",
+            "listen=0.0.0.0:80 0.0.0.0:81 0.0.0.0:82",
+            "listen=0.0.0.0:80\nlisten=0.0.0.0:81",
+        ] {
+            let (units, problems) = parse(&unit(refused));
+            assert!(units.is_empty() && !problems.is_empty(), "{refused}");
+        }
+        for stanza in [
+            "[web]\ntype=oneshot\nexec=/bin/web\nstop=leaf\nlisten=0.0.0.0:80\n",
+            "[web]\ntype=daemon\nexec=/bin/web\nlisten=0.0.0.0:80\n",
+            "[web]\ntype=daemon\nexec=/bin/web\ntty=/dev/tty1\nlisten=0.0.0.0:80\n",
+        ] {
+            let (units, problems) = parse(stanza);
+            assert!(
+                units.is_empty() && problems.iter().any(|p| p.contains("listen=")),
+                "{stanza}: {problems:?}"
+            );
+        }
+    }
+
+    /// Two units never hold one port: the later one is refused and named.
+    #[test]
+    fn a_port_belongs_to_one_unit() {
+        let (units, problems) = parse(
+            "[a]\ntype=daemon\nexec=/bin/a\nstop=leaf\nlisten=0.0.0.0:80\n\
+             [b]\ntype=daemon\nexec=/bin/b\nstop=leaf\nlisten=[::]:80\n\
+             [c]\ntype=daemon\nexec=/bin/c\nstop=leaf\nlisten=127.0.0.1:81\n",
+        );
+        let names: Vec<&str> = units.iter().map(|u| u.name.as_str()).collect();
+        assert_eq!(names, ["a", "c"]);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems.iter().all(|p| p.starts_with("b: listen= port 80")));
+    }
+
+    /// A part of a larger file reports the file's own line numbers.
+    #[test]
+    fn a_part_reports_the_lines_of_its_file() {
+        let (_, problems) = parse_at("[a]\ntype=bogus\nexec=/x\n", 40);
+        assert!(
+            problems.iter().any(|p| p.contains("line 42")),
+            "{problems:?}"
+        );
     }
 }

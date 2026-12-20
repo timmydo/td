@@ -382,7 +382,7 @@ const TARGET_INCLUDED_ENGINE_SOURCES: &[(&str, &str)] = &[
     ),
     (
         "engine/src/service_bundle.rs",
-        "td-builder's bundle validation and export, and target-static td-firstboot's service account recording, which reads a bundle manifest's accounts",
+        "td-builder's bundle validation and export, target-static td-firstboot's service account recording, which reads a bundle manifest's accounts, and target-static td-svc's bundle table admission",
     ),
 ];
 
@@ -2839,6 +2839,10 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_contains!(
         "engine/src/service_bundle.rs",
         "target-static td-firstboot's service account recording"
+    );
+    assert_contains!(
+        "engine/src/service_bundle.rs",
+        "target-static td-svc's bundle table admission"
     );
 
     assert_contains!("engine/src/flathub_app.rs", "td-software's status reader");

@@ -4,7 +4,9 @@
 listed under "Decisions". The manifest model
 (`engine/src/service_bundle.rs`), the `forge-bundle` recipe and the
 `td-builder bundle` export are built ("Building a bundle"), and so are
-service accounts' ledger rows, table and boot publication ("Accounts");
+service accounts' ledger rows, table and boot publication ("Accounts"),
+and td-svc's bundle table, bundle rules, `listen=` and `services-prepare`
+with the manifest's renderer ("Listening ports", "Boot");
 nothing installs a bundle yet. The normative documents it names
 (`TRUST.md`, `td-svc/DESIGN.md`, `td-update/ADMIN.md`, `AGENTS.md`) are
 amended in the increments that build each part, not by this document.
@@ -361,8 +363,9 @@ update that changes the state version needs `--forward-only`.
   authorized keys are the named config file plus the account's own
   `~/.ssh/authorized_keys`. It has no TTY and one session, the policy
   the forge's `td-git` has today.
-- **Directories**: `[runtime-dir NAME]` is created under `/run` at boot,
-  and before each start, with the declared owner, group and mode.
+- **Directories**: `[runtime-dir NAME]` is created under `/run` with the
+  declared owner, group and mode by `services-prepare`, at boot and after
+  an install ("Boot").
   `[state NAME]` is created once under `/var/opt/<service>/state/` and
   never removed by an update. Each takes a required `owner=` and
   `mode=` and an optional `group=`, naming the bundle's own accounts.
@@ -538,18 +541,34 @@ account ("Moving the live forge").
 
 ### Listening ports
 
-td-svc gains one key, `listen=`, available to bundle units and to the
-base table alike. Before it spawns the leader, td-svc, which is root,
-binds each address with `std::net::TcpListener::bind`. It passes the
-first listener as the leader's stdin and the second as its stdout, and
-stderr still goes to the unit log. td-login's credential switch passes
-stdin and stdout through. This is exactly the contract by which
-`td-forge appliance start-review-https` hands 80 and 443 to td-https
-today (`td-https --inherited`), moved out of the forge's root launcher
-and into the supervisor. The supervisor and sibling units do not keep
-copies. A failed bind fails the start without starting the program. It
-needs no new `unsafe` (I1), and no `pre_exec` (I2), because `Stdio`
-takes owned descriptors.
+td-svc has one key for this, `listen=`, available to bundle units and to
+the base table alike, on a daemon that stops its leaf (`stop=leaf`) and
+has no `tty=` or `pair-exec=`. Such a leader starts through td-svc's
+start gate, the `leaf-exec` trampoline, which td-svc spawns as root with
+the grant pipe on its stdin and the unit log on its stdout and stderr.
+td-svc passes the addresses on the trampoline's command line. Once the
+grant arrives, the trampoline, still root and already in the unit's
+leaf, binds each address with `std::net::TcpListener::bind` and execs
+the unit's command with the first listener as stdin and the second, if
+any, as stdout; stderr still goes to the unit log. td-login's credential
+switch passes stdin and stdout through. This is exactly the contract by
+which `td-forge appliance start-review-https` hands 80 and 443 to
+td-https today (`td-https --inherited`), moved out of the forge's root
+launcher and into the supervisor. td-svc and sibling units never hold a
+copy: std's sockets are close-on-exec, and `Stdio` places a copy only on
+the program's own descriptors. A refused start binds nothing, and a
+failed bind fails the start without running the program, so the unit's
+restart policy applies. It needs no new `unsafe` (I1) and no `pre_exec`
+(I2).
+
+The trampoline binds rather than td-svc because the trampoline's own
+stdin is the grant pipe: a listener td-svc bound could only reach it as
+a descriptor above 2, which std cannot place without `pre_exec` or a raw
+`dup2`.
+
+`listen=` takes at most two addresses, each spelled as Rust displays it
+and on a nonzero port, and one port only once. td-svc refuses two units
+of one table, base or bundle, listening on one port.
 
 Two listeners per process covers every service in view. The forge's
 gateway needs 80 and 443. td-mta's processes are each one profile: the
@@ -646,7 +665,7 @@ The root service runs one job as follows:
    `/var/opt/NAME/bundles/.<sha256>.partial`, make it root-owned and
    read-only, hash the tree again, and parse and validate the manifest
    and `provenance`. Check every ELF, the interface version and the
-   image tools. Run `td-svc check` over the base table together with
+   image tools. Run `td-svc check -f /etc/td-svc.conf --bundles` over
    the bundle table as it would be rendered. Rename the tree to its
    digest. Up to this point nothing running has changed.
 3. **Prepare.** Allocate or match the ledger rows, create the declared
@@ -657,13 +676,19 @@ The root service runs one job as follows:
    leaf empty).
 5. **Switch.** Record `selection` as `pending <new> after <old>`, move
    `previous` to the old `current`, rename the new `current` into
-   place, render `/var/lib/td-svc/bundles.conf` from every installed
-   service's `current` manifest, and send td-svc `reload`. td-svc
-   reloads transactionally, so a refused table changes nothing.
-6. **Start and wait.** Start the units and poll td-svc's status until
-   every daemon reports ready and every oneshot has exited 0, or until
-   `install-timeout` passes (default 300 seconds). A unit that fails,
-   is skipped, or falls into the capped hold fails the job at once.
+   place, and render `/var/lib/td-svc/bundles.conf` from every
+   installed service's `current` manifest. Have td-svc run
+   `services-prepare` again (`td-svc restart services-prepare`) and
+   wait for it to settle ready, so the new runtime directories exist
+   and the supervisor's own unit, which every bundle unit requires, is
+   ready even if an earlier table was refused. Then send td-svc
+   `reload`. td-svc reloads transactionally, so a refused table changes
+   nothing, and it starts the new units as soon as they are admitted.
+6. **Wait.** Start any admitted unit the reload left stopped, and poll
+   td-svc's status until every daemon reports ready and every oneshot
+   has exited 0, or until `install-timeout` passes (default 300
+   seconds). A unit that fails, is skipped, or falls into the capped
+   hold fails the job at once.
 7. **Commit.** Record `selection` as `current <new> previous <old>`,
    prune the other trees, and record the job's outcome with service,
    digest, commit, previous digest and state versions.
@@ -678,9 +703,10 @@ and syncing the directory, as td-admin's job records are written.
   fails.
 - **After the switch, state version unchanged**: the job rolls back by
   itself. It stops the new units, renames `current` back, re-renders,
-  reloads, starts the old units and waits for them as in step 6. The
-  job then fails with `restored <old>`, or `restore failed` if the old
-  version also does not come up. Either way it says what is running.
+  prepares and reloads as in step 5, and waits for the old units as in
+  step 6. The job then fails with `restored <old>`, or `restore failed`
+  if the old version also does not come up. Either way it says what is
+  running.
 - **After the switch, state version changed**: the job does **not**
   roll back by itself. The migration may already have committed, and an
   older binary must refuse a newer state. The new bundle stays
@@ -739,16 +765,94 @@ state is a deliberate act outside this vocabulary: there is no
 
 ### Boot
 
-td-svc reads `/etc/td-svc.conf`, then `/var/lib/td-svc/bundles.conf`
-if that file exists. It requires the file to be root-owned and regular,
-writable by no one else, with root-owned ancestors and no links, the
-checks `condition-path=` makes. td-svc validates the two together as one
-graph. If the bundle table is invalid, names an interface the image
-does not support, or breaks a bundle rule, td-svc reports this once and
-runs the base table alone. A bad bundle table never costs the base boot
-(I5 and the server's health contract keep their meaning). A base
-oneshot, `services-prepare`, ordered after `td-firstboot`, creates the
-declared runtime directories before any bundle unit starts.
+A generic server's td-svc runs `run -f /etc/td-svc.conf --bundles
+/var/lib/td-svc/bundles.conf`; the forge image, whose forge is still
+base units, and the desktop pass no `--bundles`. td-svc loads its base
+table first and whole, then the bundle table if that file exists. It
+requires the file to be root-owned and regular, single-link, writable by
+no one else, with root-owned ancestors no one else can write and no
+links, the checks `condition-path=` makes, and reads at most 1 MiB of
+it. td-svc admits the bundle table whole or not at all, and only beside
+a base table that parsed and resolved without a complaint. If the table
+cannot be read, names an interface the image does not implement, or
+breaks a bundle rule, td-svc reports one line carrying
+`TD-SVC-BUNDLES-REFUSED` and runs the base table alone. A bad bundle
+table never costs the base boot (I5 and the server's health contract
+keep their meaning).
+
+The installer renders the table from each installed service's `current`
+manifest (`Manifest::render` in `engine/src/service_bundle.rs`). Each
+service is one section, a header and then its units as td-svc stanzas,
+and a second section for one service refuses the table.
+
+```text
+[bundle forge]
+interface=1
+digest=SHA256
+runtime-dir=td-publish td-publish td-git 2750
+
+[forge-db]
+type=daemon
+exec=/bin/td-login exec-as td-git -- /var/opt/forge/bundles/SHA256/bin/td-forge appliance database
+after=services-prepare,netup,td-firstboot
+requires=services-prepare,td-firstboot
+stop=leaf
+log=/var/log/svc/forge-db.log
+```
+
+`runtime-dir=NAME OWNER GROUP MODE` repeats once per runtime directory,
+with `-` for the owner's own group. A unit's programs are reached by
+their digest's tree rather than through `current`, so a pointer moved
+mid-job never changes what a running table names.
+
+The bundle rules hold every unit of section `S` with digest `D` to the
+shape the renderer writes, and the table to the rules a manifest's own
+validation checks against an image it cannot see:
+
+- its name is `S-` and more, and no base or other unit holds it, its
+  log or one of its ports;
+- `exec=` and `ready=` are exactly `/bin/td-login VERB ACCOUNT --
+  /var/opt/S/bundles/D/bin/NAME ARGS`, both with one verb and account;
+- `ACCOUNT` has exactly one line in `/etc/passwd`, itself held to the
+  trust the table is, and that line is the record boot publishes for an
+  account of `S` ("Accounts"): `ACCOUNT:MARKER:UID:UID:S:/home/ACCOUNT:
+  SHELL`, with a nonzero UID no other line holds, and either the
+  service-only marker and `/bin/false` with `exec-service-as`, or the
+  SSH entry marker and `/var/opt/S/current/bin/NAME` with `exec-as`.
+  td-login's `exec-as` reaches any account for a root caller, so this
+  check, not the verb, is what keeps a unit in its service's accounts;
+- it orders itself after, and requires, `services-prepare`, and depends
+  on nothing but its own section's units, `services-prepare` and the
+  base units a manifest may name, and no base unit depends on it;
+- it stops its leaf, logs to `/var/log/svc/UNIT.log`, takes no `tty=`,
+  `console=`, `activate=`, `pair-exec=` or `cgroup=session`, and its
+  only condition is `condition-path=/var/opt/S/config/NAME`;
+- it listens on no port the base image uses (22) and no port another
+  unit holds;
+- a runtime directory's owner and group are accounts of `S` as above,
+  its mode four octal digits without setuid, sticky, or group or other
+  write, and no two sections name one directory;
+- the combined table resolves with no complaint.
+
+`td-svc check -f FILE --bundles TABLE [--passwd PASSWD]` makes the same
+admission over files a build or the installer names, exiting non-zero
+with the refusal. `reload` re-reads both tables and admits the bundle
+table again: a refused bundle table refuses the reload, so the running
+table, bundles included, stays as it was.
+
+`services-prepare` is a base oneshot of the generic server, `td-svc
+services-prepare` ordered after `healthwatch`. It makes the same
+admission and, for each runtime directory, creates `/run/NAME` at 0700,
+then sets its owner, group and mode through a descriptor opened without
+following links. It never adopts or changes what something else made: an
+existing entry is accepted only if it already is exactly that directory,
+so running it again is harmless, and anything else is refused. A refused
+table creates nothing. Every bundle unit requires it, so no bundle unit
+starts before healthwatch has acted on the base boot's health decision,
+a failed boot reboots without preparing any, and a unit never starts
+beside a directory that could not be made as declared. It runs once per
+boot; the installer has td-svc run it again before the reload that
+admits a newly installed service's units.
 
 ## Provenance and TRUST.md
 
@@ -1029,7 +1133,7 @@ off systemd. All of that is work on a backend td-mta is leaving.
   `engine/src/service_bundle.rs`, as `engine/src/workload_accounts.rs`
   is shared today. That covers the parser and the validator, the
   static-PIE check, the schema-version reader and the provenance format,
-  and later the renderer to td-svc stanzas. It uses only
+  and the renderer to td-svc stanzas. It uses only
   `core` and no other module, so target programs include it by path,
   and it fills caller storage without allocating. td-builder uses it at
   build time and td-update at install time, without a new crate
@@ -1046,7 +1150,9 @@ off systemd. All of that is work on a backend td-mta is leaving.
   lives beside its recipe (`recipes/src/recipes/forge-bundle.manifest`),
   not in the service's source tree, which is a pinned input of its
   program recipes and of every image holding them.
-- **td-svc**: the bundle table, the bundle rules and the `listen=` key.
+- **td-svc**: the bundle table, its bundle rules and `services-prepare`
+  in `td-svc/src/bundles.rs`, and the `listen=` key in `table.rs` and
+  the `leaf-exec` trampoline in `pair.rs`.
 - **td-update** (td-admin): the `service-*` verbs, the installer, the
   `selection` record and the job kinds.
 - **td-firstboot**: the `service` ledger kind, the account projection
