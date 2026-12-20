@@ -2798,8 +2798,11 @@ mod tests {
         use mock_fetch::{MockFetch, Reply, Tail};
         use std::os::unix::net::UnixListener;
         // The fetch client resolves its socket from the process environment.
+        // The root is under /dev/shm (TESTING.md, "Synced fixture state on
+        // a loaded host"): the desktop prompt saved between rounds syncs
+        // within the stand-in compositor's one deadline.
         let Some(root) = std::env::var_os("TD_TEST_SCREEN_CHILD") else {
-            let root = td_fs::TempDir::new("screen").unwrap();
+            let root = td_fs::TempDir::new_in(Path::new("/dev/shm"), "screen").unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "screen::tests::desktop_stream_through_fetch"])
                 .env("XDG_RUNTIME_DIR", root.path())
