@@ -2359,11 +2359,15 @@ mod tests {
         })();
     }
 
+    /// The root is under `/dev/shm` (TESTING.md, "Synced fixture state on a
+    /// loaded host"): the worker publishes its observation with a synced
+    /// replace inside the wait below, and on a disk a loaded host's
+    /// writeback can hold that one sync past it.
     #[test]
     fn automatic_worker_defers_contention_and_retains_only_its_own_lifetime() {
-        let scratch = Scratch::new();
-        let manager = Manager::new(td_alloc::Budget::new(usize::MAX).unwrap(), &scratch.0).unwrap();
-        let dir = scratch.0.join("instances/worker");
+        let root = td_fs::TempDir::new_in(Path::new("/dev/shm"), "vm-worker").unwrap();
+        let manager = Manager::new(td_alloc::Budget::new(usize::MAX).unwrap(), &root).unwrap();
+        let dir = root.join("instances/worker");
         private_dir(&dir).unwrap();
         let key = vm_wire::workspace::example().host_key;
         let profile = vm_git_profile::Profile::parse(&format!("TDVM-GIT-PROFILE-1\nrepository=/srv/git/td.git\naddress=10.0.2.2\nport=22\nuser=test\nserver-uid=1001\nsocket=/home/test/.td-vm-registrar\nregistrar=/usr/local/libexec/td-vm-registrar\ngit=/bin/git\nhost-key={key}\nauthor-name=Fixture\nauthor-email=fixture@example.invalid\n")).unwrap();
@@ -2374,7 +2378,7 @@ mod tests {
         let operation = manager.lock("instance-worker").unwrap();
         let worker = vm_provision::Worker::start(
             manager.admission.try_clone().unwrap(),
-            scratch.0.clone(),
+            root.to_path_buf(),
             "worker".into(),
             manager.lock("run-worker").unwrap(),
         );
