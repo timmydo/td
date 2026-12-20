@@ -1795,12 +1795,12 @@ fn space_refusals_rise_on_a_full_store() {
 #[test]
 fn uploads_are_bounded_by_grant_connection_and_role() {
     let g = gid();
+    // The default upload timeout: a ticket expiring returns its share,
+    // so a short one could free a bound below while a loaded host runs
+    // this; `the_upload_timeout_bounds_the_clients` tests a short one.
     let f = Fixture::new(
         Some(V1),
-        &format!(
-            "connections 6\nupload-timeout-ms 300\n\
-             role app group {g} uploads 3\nrole ro group {g}\n"
-        ),
+        &format!("connections 6\nrole app group {g} uploads 3\nrole ro group {g}\n"),
     );
     let child = f.start();
     let b = budget();
@@ -1841,7 +1841,7 @@ fn uploads_are_bounded_by_grant_connection_and_role() {
         }],
     );
     assert!(matches!(o, Outcome::Committed { .. }), "{o:?}");
-    let five = upload(&mut a2, b"five", 60_000).unwrap();
+    upload(&mut a2, b"five", 60_000).unwrap();
     // A closed connection returns its own.
     drop(a);
     let mut a3 = connect(&f, "app", &s, &b);
@@ -1855,38 +1855,89 @@ fn uploads_are_bounded_by_grant_connection_and_role() {
         std::thread::sleep(Duration::from_millis(20));
     }
     late.unwrap();
-    // The configured upload timeout bounds the client's: a ticket held
-    // past it no longer links.
-    std::thread::sleep(Duration::from_millis(600));
-    let args = [Arg::Value(Value::Uint(2)), Arg::Value(Value::Blob(&five))];
-    let h = head(&mut a2, e, op_id(4));
-    let o = a2.txn(
-        &h,
-        &[CallIn {
-            statement: pb,
-            args: &args,
-        }],
-    );
-    assert!(!matches!(o, Outcome::Committed { .. }), "{o:?}");
-    // A snapshot's blob reads keep its age limit.
-    a3.begin(150).unwrap();
+    // A snapshot's blob reads keep its age limit. A loaded host can age
+    // one past it before its query or first read, whose refusal is then
+    // the limit's; a fresh snapshot tries again.
     let bl = s.statement("blobs").unwrap();
-    let mut ids = vec![];
-    a3.query(bl, &[], &mut Continuation::new(), &mut |r| {
-        if let Some(Value::Blob(id)) = r.get(1) {
-            ids.push(*id);
-        }
-    })
-    .unwrap();
-    assert_eq!(ids, [two]);
     let mut out = [0u8; 16];
-    assert_eq!(a3.blob_read(&two, 0, &mut out).unwrap(), 3);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let begun = Instant::now();
+        a3.begin(150).unwrap();
+        let mut ids = vec![];
+        let read = a3
+            .query(bl, &[], &mut Continuation::new(), &mut |r| {
+                if let Some(Value::Blob(id)) = r.get(1) {
+                    ids.push(*id);
+                }
+            })
+            .and_then(|_| a3.blob_read(&two, 0, &mut out));
+        match read {
+            Ok(n) => {
+                assert_eq!(ids, [two]);
+                assert_eq!(n, 3);
+                break;
+            }
+            Err(Error::Refused(Refusal::Busy))
+                if a3.message() == "snapshot expired"
+                    && begun.elapsed() >= Duration::from_millis(150)
+                    && Instant::now() < deadline => {}
+            r => panic!("{r:?}"),
+        }
+    }
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
         a3.blob_read(&two, 0, &mut out).err(),
         Some(Error::Refused(Refusal::Busy))
     );
     drop((ro, a2, a3));
+    assert!(f.stop(child).success());
+}
+
+/// The configured upload timeout bounds the client's: a ticket held past
+/// it no longer links.
+#[test]
+fn the_upload_timeout_bounds_the_clients() {
+    let g = gid();
+    let f = Fixture::new(
+        Some(V1),
+        &format!("connections 2\nupload-timeout-ms 300\nrole app group {g}\n"),
+    );
+    let child = f.start();
+    let b = budget();
+    let s = Schema::parse(V1.as_bytes(), &b).unwrap();
+    let mut a = connect(&f, "app", &s, &b);
+    let e = a.hello(&digest(V1.as_bytes()), "a").unwrap().store_epoch;
+    // The 300 ms run from the upload's begin: a loaded host can expire it
+    // before its end, which then refuses it, and a new upload tries again.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let held = loop {
+        let begun = Instant::now();
+        match upload(&mut a, b"held", 60_000) {
+            Ok(ticket) => break ticket,
+            Err(Error::Aborted(wire::AbortReason::Invalid))
+                if begun.elapsed() >= Duration::from_millis(300) && Instant::now() < deadline => {}
+            r => panic!("{r:?}"),
+        }
+    };
+    std::thread::sleep(Duration::from_millis(600));
+    let args = [Arg::Value(Value::Uint(2)), Arg::Value(Value::Blob(&held))];
+    let calls = [CallIn {
+        statement: s.statement("putb").unwrap(),
+        args: &args,
+    }];
+    let o = txn_run(&mut a, e, 4, &calls);
+    assert!(
+        matches!(
+            o,
+            Outcome::Aborted {
+                reason: wire::AbortReason::Invalid,
+                ..
+            }
+        ),
+        "{o:?}"
+    );
+    drop(a);
     assert!(f.stop(child).success());
 }
 
