@@ -10,6 +10,9 @@ fn main() {
     if env::args().nth(1).as_deref() == Some("peer") {
         return peer(&env::args().nth(2).unwrap());
     }
+    if env::args().nth(1).as_deref() == Some("stderr") {
+        return capture(env::args().skip(2));
+    }
     assert!(env::vars_os().next().is_none());
     assert_eq!(env::current_dir().unwrap(), std::path::Path::new("/"));
     let mut args = env::args().skip(1);
@@ -49,7 +52,9 @@ fn main() {
             println!("{id} {verdict} {proof}");
         }
         "wait" => {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            // A hang guard only: a test holds the job across an endpoint's
+            // cancel poll, so stay well past its deadline for that.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
             while !dir.join("release").exists() {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -154,4 +159,22 @@ fn peer(mode: &str) {
     if mode == "exit" {
         std::process::exit(2);
     }
+}
+
+// A transport that keeps the endpoint's diagnostics, which a worker
+// discards, in a file for the test to read. It becomes the endpoint, so
+// the worker's kill on a failed exchange reaches the endpoint itself.
+fn capture(mut args: impl Iterator<Item = String>) {
+    use std::os::unix::process::CommandExt;
+    let log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(args.next().unwrap())
+        .unwrap();
+    let program = args.next().unwrap();
+    let error = std::process::Command::new(program)
+        .args(args)
+        .stderr(log)
+        .exec();
+    panic!("{error}");
 }

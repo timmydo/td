@@ -1861,11 +1861,12 @@ preparation; the cost of polling instead is one connection setup and
 schema parse per poll and job, and up to 12 seconds before a canceled
 job's slot frees. When an override cancels the job, the endpoint exits,
 releasing any builder slot. A read failure is logged once per outage
-and retried; a changed store ends the watch. The worker, including a ready guest, runs on until it
-reports; that report fails as any lost connection during an
-assignment does, so the worker exits naming the job. `complete-check`
-refuses a canceled attempt. A local `run-check` or `check-queue`
-program runs on to its end, and its report is refused.
+and retried; a changed store identity or epoch ends the watch. The
+worker, including a ready guest, runs on until it reports; that report
+fails as any lost connection during an assignment does, so the worker
+exits naming the job. `complete-check` refuses a canceled attempt. A
+local `run-check` or `check-queue` program runs on to its end, and its
+report is refused.
 
 ### Local landing
 

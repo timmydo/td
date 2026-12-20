@@ -1,5 +1,7 @@
 //! The client and fixture writer are stock Git. Only the host preflight has it.
 #![allow(clippy::unwrap_used)]
+#[path = "../src/repository/integrate/jobs/pull/poll.rs"]
+mod cancel_poll;
 #[path = "support/inbox.rs"]
 mod inbox;
 #[path = "../src/job_runtime.rs"]

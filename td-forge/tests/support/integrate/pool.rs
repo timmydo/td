@@ -1,38 +1,50 @@
 use super::*;
+use crate::cancel_poll::CANCEL_POLL;
 use std::time::{Duration, Instant};
 
-fn wait_for(mut ready: impl FnMut() -> bool) {
-    let until = Instant::now() + Duration::from_secs(25);
+const DEADLINE: Duration = Duration::from_secs(25);
+
+fn wait_for(ready: impl FnMut() -> bool) {
+    wait_within(DEADLINE, ready);
+}
+
+fn wait_within(limit: Duration, mut ready: impl FnMut() -> bool) {
+    let until = Instant::now() + limit;
     while !ready() {
         assert!(Instant::now() < until, "builder deadline");
         std::thread::sleep(Duration::from_millis(80));
     }
 }
 
+/// An endpoint notices a canceled job or a changed store only at its
+/// next poll, up to CANCEL_POLL away; the ordinary deadline then covers
+/// that poll's connection and what follows it.
+fn after_poll(ready: impl FnMut() -> bool) {
+    wait_within(CANCEL_POLL + DEADLINE, ready);
+}
+
 fn live(f: &Fixture, bin: &str, name: &str, dir: &str, mode: &str) -> Service {
+    live_via(f, bin, name, dir, mode, &[])
+}
+
+/// A live worker whose transport runs the endpoint behind `wrap`.
+fn live_via(f: &Fixture, bin: &str, name: &str, dir: &str, mode: &str, wrap: &[&str]) -> Service {
     let path = f.scratch.path().join(dir);
     std::fs::create_dir(&path).unwrap();
-    Service(
-        f.command(&[
-            "work-checks",
-            SUITE,
-            "live",
-            "--",
-            bin,
-            path.to_str().unwrap(),
-            mode,
-            EVIDENCE,
-            "--connect",
-            SERVER,
-            "serve-builder",
-            "repo",
-            name,
-            IDENTITY,
-            SUITE,
-        ])
-        .spawn()
-        .unwrap(),
-    )
+    let mut args = vec![
+        "work-checks",
+        SUITE,
+        "live",
+        "--",
+        bin,
+        path.to_str().unwrap(),
+        mode,
+        EVIDENCE,
+        "--connect",
+    ];
+    args.extend_from_slice(wrap);
+    args.extend_from_slice(&[SERVER, "serve-builder", "repo", name, IDENTITY, SUITE]);
+    Service(f.command(&args).spawn().unwrap())
 }
 
 fn status(f: &Fixture, expected: &str) {
@@ -379,7 +391,7 @@ fn an_override_ends_the_running_job_and_frees_its_slot() {
     );
     // The endpoint holding the job exits, which releases its slot: no
     // endpoint remains for the builder.
-    status(&f, "z 0 0\n");
+    after_poll(|| f.run(&["builder-status", "repo"]) == "z 0 0\n");
     f.reject(&["complete-check", "repo", &id, "pass", EVIDENCE]);
     // The worker's late verdict has nowhere to go. Like any transport
     // failure during an assignment, it exits naming the job, and a
@@ -402,4 +414,30 @@ fn an_override_ends_the_running_job_and_frees_its_slot() {
         .status(&f)
         .starts_with("pass "));
     assert!(plan.status(&f).starts_with("stale "));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_replaced_store_ends_the_cancel_watch() {
+    let (mut f, _) = start("sha1", "branch");
+    let bin = bridge(f.scratch.path());
+    f.run(&["set-builder", "repo", "z", "0", "1", "1"]);
+    let log = f.scratch.path().join("endpoint.log");
+    let wrap = [bin.as_str(), "stderr", log.to_str().unwrap()];
+    let mut held = live_via(&f, &bin, "z", "held", "wait", &wrap);
+    status(&f, "z 1 0\n");
+    f.submit("held");
+    let file = f.scratch.path().join("held/bridge.job");
+    wait_for(|| file.exists() && file.metadata().unwrap().len() > 0);
+    // A fresh store has another identity, and this repository holds no
+    // objects directory for it. The watch ends rather than retrying.
+    f.db.replace();
+    after_poll(|| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("the store changed; no longer watching for an override")
+    });
+    // The report has no job to complete in the fresh store.
+    std::fs::write(f.scratch.path().join("held/release"), "").unwrap();
+    assert!(!held.0.wait().unwrap().success());
 }

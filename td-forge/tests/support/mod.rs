@@ -284,6 +284,13 @@ impl Database {
         self.stop();
         self.server = Some(Self::serve(&self.store, &self.run, None));
     }
+
+    /// Serve a fresh store, with a new identity, at the same socket.
+    pub fn replace(&mut self) {
+        self.stop();
+        fs::remove_file(self.store.join("db")).unwrap();
+        self.server = Some(Self::serve(&self.store, &self.run, Some("current")));
+    }
     // Rehearse a cold cutover in the disposable fixture. No cache files
     // or live database handles cross the restore.
     pub fn restore(&mut self, root: &Path) {

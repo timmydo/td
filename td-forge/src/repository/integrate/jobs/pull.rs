@@ -3,7 +3,9 @@ use super::*;
 use managed::health::Event;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+
+mod poll;
+use poll::CANCEL_POLL;
 
 pub(super) const MAGIC: &[u8] = b"td-forge check 1\n";
 pub(super) const READY: &[u8] = b"td-forge check 4\n";
@@ -108,10 +110,6 @@ pub(super) fn offer(
     bridge::record(path, job, report, retained, out)
 }
 
-// Each poll takes a short-lived connection: a connection held for the
-// hours a job runs would pin one of the forge's few td-db connections.
-const CANCEL_POLL: Duration = Duration::from_secs(12);
-
 // A worker can hold an assigned job for hours, or vanish without closing
 // the stream. Once an override cancels the job, end this endpoint: exit
 // releases its builder slot, and the worker's late report has nowhere to go.
@@ -167,12 +165,14 @@ fn watch<T>(path: &Path, job: &Job<'_>, wait: impl FnOnce() -> T) -> T {
 /// Whether an override canceled the job, or `None` once the store changed.
 fn canceled(path: &Path, job: &Job<'_>) -> Result<Option<bool>, Failure> {
     connect(|db| {
-        Objects::open(path, &db.ready.store_id, false)?;
+        // Compare first: another store's objects directory is absent, and
+        // that error would read as an outage to retry.
         if db.ready.store_id != job.queue.ready.store_id
             || db.ready.store_epoch != job.queue.ready.store_epoch
         {
             return Ok(None);
         }
+        Objects::open(path, &db.ready.store_id, false)?;
         let mut canceled = false;
         db.query("job_state", &[Arg::Value(Bytes(&job.id))], |r| {
             canceled = text(&r, 0)? == "canceled";
