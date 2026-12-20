@@ -5,13 +5,13 @@
 # independently-green branches can land into a red main (green(A)+green(B) !=
 # green(A∪B)). Healing is an AGENT DUTY, not an automated workflow: when an
 # agent sees a gate red on main, it runs this to revert the suspect onto a
-# heal/revert-<sha> branch, which the integrator lands as usual.
+# heal/revert-<sha> branch, pushed to origin and landed as usual.
 #
 # A landing REPLAYS a branch's commits (AGENTS.md "Parallel work"), so it can put
 # several on main and HEAD is not automatically the suspect: name it with --ref
 # once `git log` says which increment broke the gate. The default stays HEAD
 # because the last commit is the common case, not because a landing is one
-# commit. GitHub is a backup remote only — this forms the revert branch locally.
+# commit. This forms the revert branch locally; pushing it is the pull request.
 #
 #   ci/revert-suspect.sh                 # revert HEAD on a new heal/revert-<sha> branch
 #   ci/revert-suspect.sh --ref <sha>     # revert a specific commit
@@ -55,4 +55,4 @@ branch="heal/revert-$short"
 git switch -c "$branch"
 git revert --no-edit "$@" "$sha"
 echo "prepared revert of $short (\"$subject\") on branch $branch"
-echo "land it: the integrator reviews and lands $branch (td-review), then pushes."
+echo "land it: git push -u origin HEAD:refs/heads/$branch opens its pull request (DEVELOPMENT.md, Push)."

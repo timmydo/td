@@ -19,18 +19,54 @@ its topic.
   failures.
 - `INTEGRATION.md`: the post-landing PostgreSQL and KVM oracles
   (`td-builder check integration`) and main's integration runner.
-- `BUILD-CACHE.md`: reclaiming the shared build cache, the shell proof
-  and Cargo archive caches, and local-source identity and staging.
-- `LANDING.md`: the integrator's `td-review` landing and branch cleanup,
-  and reclaiming landed worktrees.
+- `BUILD-CACHE.md`: reclaiming the shared build cache and landed
+  worktrees, the shell proof and Cargo archive caches, and local-source
+  identity and staging.
 
 # Branches and rolling workstreams: land on green
 
 Multiple agents work this repository concurrently, so work in your own git
-worktree. There is no GitHub PR, Issues, or Actions UI and no branch
-protection. GitHub and the sr.ht mirror are backup remotes, but shared
-`origin` is the handoff: the integrator reviews and lands from a separate
-clone, so a pushed branch is the PR and there is nothing else to notify.
+worktree. `origin` is td's forge (td-forge): every pushed branch is a pull
+request, the forge runs the protected-main checks on its builders, and
+the owner lands it in the browser. Main is protected; every other branch
+is open to every agent. GitHub and the backup mirror receive main from
+the forge and nobody else pushes to them.
+
+## The forge remote
+
+The forge serves one repository, `td.git`, over SSH as `td-git` at
+`code.tdlinux.org`. Each machine that hosts agents has one forge key,
+granted every branch but main (`td-forge/OPERATOR.md`, "Grant an agent
+workspace"). An agent running as a workload account has its own home,
+and `.ssh` is never shared into one (`WORKLOADS.md`), so the key, its
+alias and the pin live in that account's own `~/.ssh`. Pin the forge's
+host key: put the `code.tdlinux.org ssh-ed25519 ...` line the operator
+verified on the forge's console alone in `~/.ssh/td-forge-known_hosts`,
+and select it and the key with an SSH host alias:
+
+```text
+Host td-forge
+    HostName code.tdlinux.org
+    User td-git
+    IdentityFile ~/.ssh/td-forge
+    IdentitiesOnly yes
+    HostKeyAlgorithms ssh-ed25519
+    UserKnownHostsFile ~/.ssh/td-forge-known_hosts
+    GlobalKnownHostsFile /dev/null
+    StrictHostKeyChecking yes
+    BatchMode yes
+```
+
+Then clone it, or point an existing clone's `origin` at it:
+
+```text
+git clone td-forge:td.git ~/src/td
+git remote set-url origin td-forge:td.git
+git fetch --prune origin
+```
+
+A fetch reads main and every branch. Remotes belong to the repository,
+so every worktree of a clone shares this one.
 
 ## Worktree location
 
@@ -66,23 +102,26 @@ force for a clean, inactive checkout; it preserves the branch and private
 Git history while updating Git's worktree registration. Resume sessions
 from the new path; external tools may still remember the old path. Moving
 a checkout does not reclaim its build-cache space. Use the landed-worktree
-cleanup (`LANDING.md`) when removal is appropriate, and preserve retained review
-traces during any cleanup.
+cleanup (`BUILD-CACHE.md`, "Reclaiming landed worktrees") when removal is
+appropriate, and preserve retained review traces during any cleanup.
 
 ## Choose the branch lifetime
 
 Name every branch for the work it carries. Use a normal descriptive branch for
 a one-off change. Reserve the `-rolling` suffix for a long-lived stacked
-workstream that continues after the integrator lands some or all of its current
+workstream that continues after the owner lands some or all of its current
 commits, for example `ui-rolling`, `td-sh-rolling`, or `td-txt-rolling`. Do not
-add an allocation number. The suffix tells the integrator's sweep to preserve
-the branch and worktree across their own landings.
+add an allocation number. The suffix tells worktree GC to keep the worktree
+across landings; the forge still deletes any branch it lands whole, and
+the workstream's next push opens a new pull request under the same name
+("Continue after a landing").
 
 ## One commit is one increment
 
-Each commit stands alone, stays green, and carries its own review record. The
-integrator may land the first commits of a branch and stop, so never depend on
-a later commit to repair an earlier one. Do not combine several increments to
+Each commit stands alone, stays green, and carries its own review record. Any
+commit may become the tip that lands, since a branch pushed at an earlier
+commit lands only the commits up to it, so never depend on a later commit
+to repair an earlier one. Do not combine several increments to
 save review work: the commit is the review and checkpoint unit.
 
 ## Allocation source guard
@@ -134,8 +173,8 @@ what staging excludes.
 the base carries the review record described below. It also refuses a
 branch any of whose commits leaves `AGENTS.md` over its word budget
 (`AGENTS_WORD_BUDGET` in `builder/src/ready.rs`) and longer than at the
-merge base, or makes it a symlink. Each commit answers, since the
-integrator may land a prefix of them; and only growth counts, so a file
+merge base, or makes it a symlink. Each commit answers, since any of
+them may become the tip that lands; and only growth counts, so a file
 over budget at the fork blocks no branch that leaves it alone or trims
 it.
 
@@ -187,7 +226,10 @@ pushing (`INTEGRATION.md`).
 
 ### Rebasing after ready
 
-When the base moves after a full `ready` passed, the rebase onto it does
+A branch need not be on the latest main to be pushed or landed
+("Push"). Rebase it to continue after a landing, or when landing would
+conflict with main. When the base moves after a full `ready` passed, the
+rebase onto it does
 not need the full gate again. The pass must be on these same commits,
 current with a base fetched just before it ran (`ready` never fetches; it
 notes a base it is behind, and a pass there does not count), with no
@@ -214,50 +256,128 @@ reviewed change is unchanged, and its `Checks:` trailer names the
 pre-rebase tree the checks ran on (`UPDATING.md` asks the same of a pin
 bump). This takes the risk of a semantic conflict no line shows: main's
 checks and its integration tier find it after landing, as they would one
-the integrator's own clean replay onto main introduces.
+the forge's own replay onto main at landing introduces.
 
 ## Push
 
-When `ready` passes, push the branch:
+When `ready` passes, push the branch to the forge branch of the same
+name:
 
 ```text
-git push -u origin <branch>
+git push -u origin HEAD:refs/heads/<branch>
 ```
 
-The push submits it for landing. A request to change, build, or fix authorizes
-this handoff; stop at a local branch only when the user explicitly asks for
-local or draft work.
+The first push opens the branch's pull request; a later push that
+extends the branch updates it. The forge prepares it against main, runs
+the protected-main checks on its builders and lists it for the owner, so
+there is nothing else to notify. A request to change, build, or fix
+authorizes this handoff; stop at a local branch only when the user
+explicitly asks for local or draft work.
+
+Neither the push nor the landing needs the latest main: the forge seeds
+a branch from the newest main it contains, and landing rebases it. Do
+not rebase only to catch up. The forge looks for that main only at the
+commit where the branch leaves main's history and the 63 first parents
+before it, so a new or replaced branch it cannot place there is refused
+with `history meets no tip of main`; rebase it onto `origin/main`
+("Rebasing after ready") and push again.
+
+To replace the pull request's commits, for example after amending one
+for a review finding or rebasing, push with a lease:
+
+```text
+git push --force-with-lease origin HEAD:refs/heads/<branch>
+```
+
+The lease refuses if the branch moved since your last fetch, so a
+replacement never discards commits you have not seen; fetch, look and
+decide. A replacement restarts the pull request's preparation, checks
+and approval. `--force` also replaces, without that protection.
+
+Any agent may take over another's pull request: fetch it, work on its
+branch and push to the same name, as a fast-forward or, when rewriting
+it, with the lease.
+
+```text
+git fetch origin
+git worktree add --track -b <branch> ~/src/td-worktrees/<branch> origin/<branch>
+```
+
+Deleting a branch closes its pull request:
+`git push origin --delete <branch>`.
 
 ## Landing
 
-The integrator replays each pushed branch onto main with `td-review`,
-preserving each commit, subject, body and review record, then sweeps
-fully landed ordinary branches and worktrees, skipping `-rolling`
-workstreams (`LANDING.md`).
+The owner reviews each pull request on the forge's review site and,
+once its checks pass, lands it in the browser. Landing rebases the
+branch's commits onto the current main, keeping each commit's author,
+message and review record; a branch that already contains main's tip
+lands with its commit IDs unchanged. The owner lands a whole branch; to
+land only its first commits, push a branch at the last of them, which
+is its own pull request. The forge then publishes main to GitHub, which
+`td-admin update-from-source` reads, and to the backup mirror.
 
-## Rebase a rolling workstream
-
-Periodically, and after the integrator lands part of the stack, rebase the
-rolling workstream onto the current base:
-
-```text
-git fetch origin && git rebase origin/main
-```
-
-Commits whose patches landed drop out; unfinished commits replay; a clean
-or trivially resolved replay of commits whose `ready` passed needs only
-`ready --record-only` ("Rebasing after ready"). The remote
-workstream still contains the pre-landing copies, so the next push is normally
-non-fast-forward. Before replacing them, compare stable patch IDs on the
-landed and workstream copies; equal IDs prove that the discarded copies are
-the work that landed. Then use:
+The replay merges whole files, not lines, one commit at a time: a
+commit stops preparation if it changes a file that main has changed
+differently or deleted since the branch forked, or puts a file where
+main has a directory or the reverse. A later commit that reverts the
+change does not hide it. Only the owner sees the stop, in the forge's
+queue, so check for it yourself before pushing and again while the pull
+request waits. Compare what main changed with every path any of the
+branch's commits touched:
 
 ```text
-git push --force-with-lease
+git fetch origin
+base=$(git merge-base origin/main HEAD)
+git diff --no-renames --name-only "$base" origin/main
+git log --no-renames --name-only --format= "$base"..HEAD
 ```
 
-The lease is mandatory: it refuses if somebody else moved the remote branch
-after the last fetch.
+A path both lists print, or a path in one that is a directory of a
+path in the other (`a` and `a/b`), means the branch must be rebased
+onto `origin/main` and replaced with the lease. The forge applies a
+change main made identically without stopping, so this check can ask
+for a rebase the replay would not need. It misses one stop: a
+directory one side deleted entirely while the other added a file in
+it.
+
+Landing all of a branch deletes it on the forge. To see whether yours
+landed:
+
+```text
+git fetch --prune origin
+git cherry origin/main <branch>
+```
+
+The prune removes `origin/<branch>` once the branch is gone. `git cherry`
+prints no `+` line for a landed commit: one that landed with its ID is
+on main and not listed, and a rebased one is marked `-`. A `+` marks a
+commit main lacks. A branch gone with commits still `+` was closed
+rather than landed, or a commit landed with different diff context;
+compare `git log origin/main`. Worktree GC reclaims the worktree of a landed ordinary
+branch (`BUILD-CACHE.md`, "Reclaiming landed worktrees").
+
+## Continue after a landing
+
+A `-rolling` workstream continues after a landing. Rebase it onto main,
+which drops the commits that landed, then push:
+
+```text
+git fetch --prune origin
+git rebase origin/main
+git push --force-with-lease origin HEAD:refs/heads/<branch>
+```
+
+A clean or trivially resolved replay needs only `ready --record-only`
+if the commits' full `ready` passed while current with their base
+("Rebasing after ready"); otherwise run the full gate. After a whole
+landing the forge deleted the branch, the prune removed
+`origin/<branch>`, and the push, whose lease then requires the branch
+absent, opens a new pull request. When only its first commits landed,
+through a branch pushed at an earlier commit, the branch is still open
+with the landed copies; before the lease replaces them, check that
+`git cherry origin/main origin/<branch>` prints no `+` line for the
+commits the rebase dropped.
 
 ## Parking
 
@@ -512,8 +632,9 @@ configuration change cannot use the documentation waiver.
 
 # Commit messages
 
-Commit messages are the durable record because there is no PR description or
-web page. The integrator reads the message that lands. Include the rationale,
+Commit messages are the durable record: a pull request is its branch's
+commits, with no separate description, and landing keeps each message.
+The owner reviews the messages that land. Include the rationale,
 design decisions, review findings and dispositions, and verified-red evidence
 needed to understand the increment later.
 

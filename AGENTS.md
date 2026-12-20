@@ -17,8 +17,8 @@ it in the same landing.
   commit, review, ready and submission workflow, and the crate manifest and
   lock rules. It routes to its detail documents: check selection and reuse
   (`CHECKS.md`), test hosts and fixtures (`TESTING.md`), the post-landing
-  integration tier (`INTEGRATION.md`), host build caches (`BUILD-CACHE.md`)
-  and integrator landing (`LANDING.md`).
+  integration tier (`INTEGRATION.md`) and host build caches and landed
+  worktrees (`BUILD-CACHE.md`).
 - Before changing recipe inputs, source pins, the Debian build root, the
   Rust toolchain, what an image ships, or how a foreign payload enters or
   runs, read `TRUST.md`.
@@ -224,8 +224,8 @@ boundaries are:
 - `td-builder ready` is the pre-push gate. `--record-only` is not a
   substitute, except after a clean or trivially resolved rebase of a branch
   whose `ready` passed (`DEVELOPMENT.md`, "Rebasing after ready");
-- a change request authorizes pushing the ready branch to `origin`; that branch
-  is the PR the separate integrator lands.
+- a change request authorizes pushing the ready branch to `origin`, td's
+  forge; that branch is the pull request the owner lands in the browser.
 
 # Code review
 

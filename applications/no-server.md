@@ -15,7 +15,7 @@ What this permits, and it is enough:
 
 | need | how it is met | who runs it |
 |---|---|---|
-| recipes, pins, versions | a git checkout of `td`, pulled (`applications/updates.md`) | a git forge — GitHub and sr.ht already mirror `origin` |
+| recipes, pins, versions | a git checkout of `td`, pulled (`applications/updates.md`) | a git forge — td's forge, `origin`, publishes main to GitHub and a backup mirror |
 | sources and seeds | pinned URL + `sha256` at **upstream's own** location | upstream |
 | relief from a throttled upstream | the optional digest-keyed source mirror on `releases.tdlinux.org`, asked before the pin's URL (`net/MIRROR.md`) | td, optionally; a build without it fetches upstream |
 | local download reuse | `td-feed`, a shared host-side cache across worktrees | nobody — it is a dev-host daemon, not a public service |

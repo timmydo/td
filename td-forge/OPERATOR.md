@@ -1339,6 +1339,57 @@ Enter the reason and confirm: this overrides, approves and lands the
 displayed commits together. A ticket overridden over SSH shows
 **Approve and land on main** instead.
 
+### Catch main up to an existing history
+
+When a project moves onto the forge from another remote, main must
+reach that remote's main, the target, before its writers switch. First
+[update the forge](#update-the-forge), stepping a store more than one
+schema version behind through each build in between, grant each
+writing machine an [agent key](#grant-an-agent-workspace), and freeze
+the old remote so the target stops moving. Every mirror already
+registered must read `current`.
+
+Land the target as one ordinary branch. Main must be an ancestor of
+it, the range between them must hold at least one commit and no merge,
+and it must fit the [series limits](DESIGN.md#commit-series): 1,024
+commits and 16 MiB of commit bodies. Check, then push with an agent
+key:
+
+```sh
+git merge-base --is-ancestor "$main" "$target"
+git rev-list --count "$main..$target"
+git rev-list --merges --count "$main..$target"
+git rev-list "$main..$target" |
+    git cat-file --batch-check='%(objectsize)' |
+    { n=0; while read -r s; do n=$((n + s)); done; echo "$n"; }
+git push agent:td.git "$target:refs/heads/catch-up"
+```
+
+A count of 0 means main already is the target: there is nothing to
+land, and the forge would block the branch as `empty`. Main is the
+common base, so the candidate keeps every original commit and ID
+([candidate commits](DESIGN.md#candidate-commits)) and landing
+fast-forwards main to the target. The range already passed its checks
+on the old remote, so [land it without checks](#land-without-checks)
+rather than waiting hours for the builders. Register a destination
+that already holds the target with the landing that reaches it, giving
+that landing's previous main as the old main; it records the landing
+`observed` without sending.
+
+A longer range lands in successive prefixes, each a branch pushed at
+an intermediate commit and landed before the next, and the landing
+that reaches the target is the last. A mirror already registered then
+must hold the old main, not the target: one holding the target reads
+`diverged` at the first intermediate landing.
+
+Then point each clone's `origin` at the forge. The forge places a
+pushed branch from the main it recorded at or before where the branch
+leaves main's history, looking only at that commit and the 63 first
+parents before it. A branch of the old remote that forked 64 or more
+first parents past the old main, or past a prefix's landing, is
+refused with `history meets no tip of main`; rebase it onto the new
+main and push again.
+
 ### Review in a browser
 
 Use a dedicated private HTTPS origin with its own process account.

@@ -1,9 +1,10 @@
 # Shared build cache and local sources
 
-How td's host caches are kept and reclaimed, and how a recipe built from
-the checkout's own trees is identified. `DEVELOPMENT.md`, "Seed tables",
-gives the regeneration commands a change runs; read this for disk space,
-cache collection, or before changing local-source staging.
+How td's host caches and landed worktrees are kept and reclaimed, and
+how a recipe built from the checkout's own trees is identified.
+`DEVELOPMENT.md`, "Seed tables", gives the regeneration commands a change
+runs; read this for disk space, cache or worktree collection, or before
+changing local-source staging.
 
 # Concurrent recipe builds
 
@@ -214,6 +215,62 @@ inputs, and the checkout's dirty and untracked files are included
 exactly as tracked ones are — a build reads what is on disk now, not the
 last commit. Editing `DESIGN.md` alone selects no checks; the profiler
 design is the exception and retains its runtime-contract checks.
+
+# Reclaiming landed worktrees
+
+The builder runs local worktree reclamation after a successful fetch/run
+cycle of `main-integration run` using `origin`, at most once a day. It
+keeps seven days of idle worktrees. Run the same cleanup independently,
+including on a machine that runs no integration loop:
+
+```text
+td-builder worktree-gc --idle-days 7 --dry-run
+td-builder worktree-gc --idle-days 7
+```
+
+The command fetches `origin/main` and checks that HEAD landed: every
+commit reachable from HEAD is on main, either as an ancestor or, for a
+branch the forge rebased at landing or someone cherry-picked, as a commit main lacks
+for which main has, since their merge base, a commit with the same
+verbatim patch id (whitespace included) and the same whole message, the
+review record, and whose own change main's tree already holds in place
+(merging the commit onto main from its parent leaves main's tree as it
+is), since a patch id ignores where a hunk applies. None of them may be
+a merge, since no patch id covers a merge's own resolution, and an empty
+commit lands only as an empty one with its message. A landing amended on
+the way, even only in whitespace, its message or the place of a change,
+or squashed, retains the tree, and so does one main later reverted or
+rewrote over the same lines, or one its author reworded before landing.
+Each diff's options are given on the command line where they could
+narrow it (relative paths, submodules, context). Unlanded
+private HEAD reflog and worktree-ref commits, by the same rule, retain
+the tree unless they also survive in the retained branch's global
+reflog; ordinary amendments remain recoverable there after removing the
+worktree. It keeps primary and invoking checkouts, main, rolling
+workstreams, locked worktrees, and any tree with uncommitted or
+untracked files or a Git operation in progress. Local and remote branch
+refs and their reflogs are retained. `--idle-days 0` disables the age
+check; `--dry-run` still fetches but removes no trees.
+Idle age is the newest
+mtime or ctime anywhere in the checkout (ignored build output included)
+or its private Git metadata. Reads alone do not restart the age, and
+GC's own directory reads do not make a tree active.
+
+Before removal it inspects every visible thread belonging to the
+worktree owner (any real, effective, saved or filesystem UID), checking
+cwd, root, executable, open descriptors and file mappings for paths
+under the checkout or its private Git directory. Other users' processes
+are outside this maintenance check. An unreadable owner process retains
+the tree. A procfs mount using `hidepid` is refused because it may omit
+processes entirely. Run from the host PID namespace. The integration
+runner Git-locks its own detached cache tree. It repeats the checks and
+lock listing before `git worktree remove`, without force. This is
+maintenance of trusted local checkouts during a quiet period; an
+uncooperative writer can start after the last check. A Git lock is the
+way to reserve an otherwise idle tree. A repository-wide file lock
+prevents overlapping builder GC passes. A pass unlocks it before
+closing it: the lock belongs to the open file, and a child forked
+meanwhile holds a copy of that until it execs.
 
 # Idle Cargo caches
 
