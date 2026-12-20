@@ -2034,7 +2034,7 @@ condition-path=/var/lib/td/forge-review
 exec=/bin/td-login exec-as td-git -- /bin/td-forge appliance review-scgi
 after=hostname,td-firstboot,rootcheck,netup,forge-db
 requires=forge-db
-restart=on-failure
+restart=always
 stop=leaf
 log=/var/log/svc/review-scgi.log
 
@@ -2044,7 +2044,7 @@ condition-path=/var/lib/td/forge-review
 exec=/bin/td-forge appliance start-review-https
 after=hostname,td-firstboot,rootcheck,netup
 requires=td-firstboot
-restart=on-failure
+restart=always
 stop=leaf
 log=/var/log/svc/review-https.log
 ";
@@ -20257,7 +20257,7 @@ mod server_tests {
             let unit = table.split_once(&format!("[{role}]\n")).unwrap().1;
             let unit = unit.split("\n\n").next().unwrap();
             assert!(unit.contains("condition-path=/var/lib/td/forge-review\n"));
-            assert!(unit.contains("restart=on-failure\n"));
+            assert!(unit.contains("restart=always\n"));
             assert!(unit.contains(&format!("exec={exec}\n")));
         }
         for form in [ssh_policy::Form::Ordinary, ssh_policy::Form::Enforced] {

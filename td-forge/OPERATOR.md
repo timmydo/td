@@ -24,7 +24,7 @@ of **public** inputs named `profile`.
 | `primary` | One line such as `git@github.com owner/project.git` |
 | `backup` | One line such as `git@claw1 /srv/git/project.git` |
 | `known_hosts` | One verified `host ssh-ed25519 BASE64` line per SSH host |
-| `review` | Optional [private HTTPS enrollment](#enable-https-on-the-forge-disk) |
+| `review` | Optional [private HTTPS enrollment](#enable-https-on-the-forge-disk) and its first hostname |
 
 Use host names resolvable by the VM and port 22. For a local rehearsal
 put `local sha1` or `local sha256` in each destination file, matching the
@@ -131,9 +131,10 @@ and latest attempt. After a logical import, check the remote against the log
 before running `ssh operator resume-mirror NAME TOKEN`. The watcher
 waits for recovery. These commands use the same fixed receiver as
 automatic publication.
-Keep the image's public configuration fixed across reboots. Retain
-all service homes and use the backup procedure below before
-replacing a disk.
+Keep the image's public configuration fixed across reboots, except the
+review hostname, which [the operator renames](#rename-the-review-origin)
+in place. Retain all service homes and use the backup procedure below
+before replacing a disk.
 
 ### Enable HTTPS on the forge disk
 
@@ -149,6 +150,9 @@ HOST EMAIL DIRECTORY_URL --defer-acme
 Use a lowercase DNS name such as `review.example.org`. Supply an
 operator contact email and the issuer's public HTTPS ACME directory
 URL. These are public disk inputs. Never put secrets in the file.
+The file enrolls the disk for review and names its first hostname.
+The operator can [rename the origin](#rename-the-review-origin) later
+without rebuilding the disk.
 With `--defer-acme`, boot and private SSH operation require no CA
 contact. Outside td-infra, an operator who has already accepted the
 issuer's terms can substitute `--accept-terms` to start issuance
@@ -177,8 +181,11 @@ SSH connection.
 
 For deferred issuance, check `ssh operator https-status` over a
 verified connection. Expect `deferred DIGEST`, then one `review`
-line with the hostname, contact and directory URL. Check it against
-your disk inputs. Until approval the gateway contacts no issuer and
+line with the hostname, contact and directory URL, which the digest
+covers. A last `listen` line names the ports the gateway takes:
+`listen direct 80 443` or `listen forwarded 8081 8444`. Route the
+published ports to those. Check the lines against your disk inputs
+and any rename. Until approval the gateway contacts no issuer and
 answers no request. With direct listeners it already holds ports 80
 and 443, so a connection completes its TCP handshake and waits
 unanswered; what is still queued is served once the gateway starts. An
@@ -195,8 +202,8 @@ ssh operator https-status
 Expect `enabled` and the same digest. Check status after a lost reply.
 This authorizes the gateway to start within five seconds and renew
 automatically across reboots. It leaves DNS, firewall rules and Git
-publication unchanged. Treat activation as permanent on this disk.
-Fence restored copies before boot. Status reports authorization
+publication unchanged. Activation lasts until a rename. Fence restored
+copies before boot. Status reports authorization
 only. Verify the certificate independently. TLS connections close
 until issuance succeeds. Check `/var/log/svc/review-https.log` for
 the listener handoff, issuance and renewal.
@@ -208,6 +215,58 @@ After pairing, confirm the ticket and candidate before each action.
 Public history reaches readers through the
 [Git destinations](#publish-main-to-git-remotes). For more details see
 [td-https](../td-https/DESIGN.md).
+
+### Rename the review origin
+
+The review hostname is operator state on an enrolled disk. Rename it
+in place with one lowercase DNS name. The contact and directory URL
+stay as enrolled.
+
+```sh
+ssh operator set-review-host code.example.org
+ssh operator https-status
+```
+
+The command validates the name as disk composition does, including
+the packaged `td-https --check`. It removes the HTTPS approval, then
+replaces the stored origin with the new name, `--defer-acme` and a new
+generation. It prints the new `deferred DIGEST` and `review` lines,
+then `renamed OLD NEW`. Repeating it for the current name changes
+nothing and ends with `unchanged NAME`. After a lost reply or an
+interrupted command, check `https-status` and repeat the rename if the
+old name is still there.
+
+`https-status` fails while the stored origin is damaged, has the wrong
+mode or owner, or names a contact or directory other than the
+enrollment's, for example after a re-provisioned enrollment changed
+them. Both review services stop. Rename again: the command replaces
+such a state and prints `renamed - NEW`.
+
+Within five seconds both review services stop and td-svc starts them
+again for the new name. A reboot has the same effect. The restart
+takes effect as follows:
+
+- HTTPS is deferred. The approval digest covers the hostname, so run
+  `enable-https` with the new digest after DNS for the new name points
+  at the machine and its ports are routed. A disk enrolled with
+  `--accept-terms` also needs this approval once renamed.
+- The gateway discards the old name's certificate checkpoint, its
+  account key and certificate, and starts a fresh one for the new name.
+- The handler removes every registered passkey. Passkeys are scoped to
+  their hostname and cannot sign in elsewhere. Register each trusted
+  passkey again at the new address. Renaming back, even within the
+  five seconds, revokes them as well and does not restore them.
+- Browser sessions and pending pairings end with the handler. Session
+  cookies are host-only. Pair each browser again.
+
+The repository, reviews, queue, builder enrollments, publisher keys,
+SSH host key and Git remotes are unchanged. Update DNS separately and
+remove the old name's records once the new name serves.
+
+A review service whose launcher was killed on its own keeps running
+without it, and its next launcher's service fails on the held ports,
+socket or lock. Run `td-svc restart review-https` or
+`td-svc restart review-scgi` as root to end the whole unit.
 
 ## Deploy and replace a cloud VM
 
@@ -245,7 +304,10 @@ except for the operator, and block outbound publication at the network
 boundary. Boot with fresh UEFI variables. Verify the same host key,
 operator access, main, outstanding attempts, grants and each remote
 tip against the saved records. Check an enabled review certificate
-before restoring the corresponding port forwarding.
+before restoring the corresponding port forwarding. The operator's
+review origin in `/var/lib/td/forge-acme` lives on the disk, so a
+restored disk, or one whose enrollment is provisioned again, keeps the
+last renamed hostname over the enrollment's. Check `https-status` and rename if needed.
 If review is enabled, run `ssh operator revoke-passkeys` **before**
 reopening review access. A whole-disk restore keeps the database epoch
 and can reinstate passkeys revoked after the snapshot. Audit SSH keys
@@ -1270,8 +1332,10 @@ gateway offline until a reset succeeds and enroll again.
 Credentials live outside the logical backup. Stop the handler before
 a database restore. Keep the review gateway offline, start the handler
 on the recovered database and run the same reset before reopening.
-Do this also when changing the hostname or integrator. Never copy an
-older credential file back into service.
+Do this also when changing the integrator. A handler started for a
+different hostname than the one its passkeys were registered for
+removes them all itself before serving. Never copy an older credential
+file back into service.
 
 #### Existing authenticated CGI gateway
 

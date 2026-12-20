@@ -11,11 +11,20 @@ fn handler(f: &Fixture) -> (schedule::Service, fs::File) {
     configured(f, USER, &[])
 }
 fn configured(f: &Fixture, actor: &str, options: &[&str]) -> (schedule::Service, fs::File) {
+    configured_at(f, HOST, actor, options)
+}
+
+fn configured_at(
+    f: &Fixture,
+    host: &str,
+    actor: &str,
+    options: &[&str],
+) -> (schedule::Service, fs::File) {
     let dir = f.scratch.join("gateway");
     fs::create_dir_all(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o2710)).unwrap();
     let mut child = schedule::Service(
-        f.command(&["review-scgi", "repo", HOST, actor, "gateway"])
+        f.command(&["review-scgi", "repo", host, actor, "gateway"])
             .args(options)
             .spawn()
             .unwrap(),
@@ -54,8 +63,20 @@ fn visit(
     origin: &str,
     status: u16,
 ) -> String {
+    visit_at(fd, HOST, query, cookie, form, origin, status)
+}
+
+fn visit_at(
+    fd: &fs::File,
+    host: &str,
+    query: &str,
+    cookie: &str,
+    form: &str,
+    origin: &str,
+    status: u16,
+) -> String {
     let method = if form.is_empty() { "GET" } else { "POST" };
-    let head=format!("CONTENT_LENGTH\0{}\0SCGI\x001\0REQUEST_METHOD\0{method}\0PATH_INFO\0/\0QUERY_STRING\0{query}\0HTTPS\0on\0HTTP_HOST\0{HOST}\0HTTP_COOKIE\0{cookie}\0CONTENT_TYPE\0application/x-www-form-urlencoded\0HTTP_ORIGIN\0https://{origin}\0HTTP_SEC_FETCH_SITE\0same-origin\0",form.len());
+    let head=format!("CONTENT_LENGTH\0{}\0SCGI\x001\0REQUEST_METHOD\0{method}\0PATH_INFO\0/\0QUERY_STRING\0{query}\0HTTPS\0on\0HTTP_HOST\0{host}\0HTTP_COOKIE\0{cookie}\0CONTENT_TYPE\0application/x-www-form-urlencoded\0HTTP_ORIGIN\0https://{origin}\0HTTP_SEC_FETCH_SITE\0same-origin\0",form.len());
     send(fd, &head, form.as_bytes(), status)
 }
 

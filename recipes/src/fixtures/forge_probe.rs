@@ -449,19 +449,56 @@ fn client_hello(mut wire: impl Write, host: &str) -> io::Result<()> {
 
 // The review-https unit's current process: the waiting launcher until
 // the operator approves issuance, then the gateway itself.
-fn gateway_process() -> io::Result<String> {
-    let status = run(Command::new("/bin/td-svc").args(["status", "review-https"]))?;
-    let pid = status
-        .split_ascii_whitespace()
-        .find_map(|s| s.strip_prefix("pid="))
-        .and_then(|s| s.parse::<u32>().ok())
-        .ok_or_else(invalid)?;
+fn status_of(pid: &str) -> io::Result<String> {
     let mut path = [0; 32];
     let mut dst = &mut path[..];
     write!(dst, "/proc/{pid}/status")?;
     let n = 32 - dst.len();
     let path = std::str::from_utf8(path.get(..n).ok_or_else(invalid)?).map_err(|_| invalid())?;
     fs::read_to_string(path)
+}
+
+/// A unit's current leader from td-svc.
+fn unit_pid(unit: &str) -> io::Result<String> {
+    let status = run(Command::new("/bin/td-svc").args(["status", unit]))?;
+    status
+        .split_ascii_whitespace()
+        .find_map(|s| s.strip_prefix("pid="))
+        .filter(|s| s.parse::<u32>().is_ok())
+        .map(str::to_owned)
+        .ok_or_else(invalid)
+}
+
+/// The review-https unit's leader: the launcher, as the gateway account.
+fn gateway_process() -> io::Result<String> {
+    status_of(&unit_pid("review-https")?)
+}
+
+/// The launcher supervises td-https as its child once HTTPS is approved.
+fn gateway_child() -> io::Result<String> {
+    let leader = gateway_process()?;
+    let pid = leader
+        .lines()
+        .find_map(|line| line.strip_prefix("Pid:\t"))
+        .ok_or_else(invalid)?;
+    for entry in fs::read_dir("/proc")? {
+        let name = entry?.file_name();
+        let Some(id) = name
+            .to_str()
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            continue;
+        };
+        if let Ok(status) = status_of(id) {
+            if status
+                .lines()
+                .any(|line| line.strip_prefix("PPid:\t") == Some(pid))
+            {
+                return Ok(status);
+            }
+        }
+    }
+    Err(invalid())
 }
 
 fn web(recovered: bool) -> io::Result<()> {
@@ -485,7 +522,7 @@ fn web(recovered: bool) -> io::Result<()> {
     check(
         digest.len() == 64
             && settings
-                == "review review.example.invalid ops@example.invalid https://ca.invalid/directory\n",
+                == "review review.example.invalid ops@example.invalid https://ca.invalid/directory\nlisten direct 80 443\n",
     )?;
     witness("https-digest", digest, recovered)?;
     let identity = |process: &str| {
@@ -529,8 +566,8 @@ fn web(recovered: bool) -> io::Result<()> {
         let listeners = listening_paths(&table)
             .filter(|path| path.starts_with("/proc/self/fd/") && path.ends_with("/.listener"))
             .count();
-        let serving =
-            gateway_process().is_ok_and(|p| p.lines().any(|line| line == "Name:\ttd-https"));
+        let serving = gateway_child()
+            .is_ok_and(|p| identity(&p) && p.lines().any(|line| line == "Name:\ttd-https"));
         if listeners == 2 && serving && operator(&["revoke-review"]).is_ok() {
             break;
         }
@@ -581,8 +618,84 @@ fn web(recovered: bool) -> io::Result<()> {
     let mut tls = connect(443)?;
     client_hello(&mut tls, host)?;
     expect_closed(tls)?;
-    check(identity(&gateway_process()?))?;
+    check(identity(&gateway_process()?) && identity(&gateway_child()?))?;
+    if !recovered {
+        rename(digest, &identity)?;
+    }
     writeln!(io::stdout(), "TD-FORGE-ORIGINS")
+}
+
+/// Waits up to 20 seconds for `ready`.
+fn within(ready: impl Fn() -> bool) -> io::Result<()> {
+    let start = Instant::now();
+    while !ready() {
+        check(start.elapsed() < Duration::from_secs(20))?;
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
+}
+
+/// Renames the review origin in place and back. Both units restart under
+/// the new name with HTTPS deferred; the original digest then approves
+/// the original name again for the later phases. The VM has no issuer,
+/// so the session cookie's refusal is the loopback fixture's to check.
+fn rename(digest: &str, identity: &dyn Fn(&str) -> bool) -> io::Result<()> {
+    // What follows `text`'s settings line for `host`, if it starts with one.
+    fn after_settings<'a>(text: &'a str, host: &str) -> Option<&'a str> {
+        text.strip_prefix("review ")?
+            .strip_prefix(host)?
+            .strip_prefix(" ops@example.invalid https://ca.invalid/directory\n")
+    }
+    // What follows `text`'s `deferred DIGEST` line, if it starts with one.
+    fn after_deferred<'a>(text: &'a str, digest: &str) -> Option<&'a str> {
+        text.strip_prefix("deferred ")?
+            .strip_prefix(digest)?
+            .strip_prefix('\n')
+    }
+    let (scgi, gateway) = (unit_pid("review-scgi")?, unit_pid("review-https")?);
+    let renamed = operator(&["set-review-host", "code.example.invalid"])?;
+    let (first, rest) = renamed.split_once('\n').ok_or_else(invalid)?;
+    let new = first.strip_prefix("deferred ").ok_or_else(invalid)?;
+    check(
+        new.len() == 64
+            && new != digest
+            && after_settings(rest, "code.example.invalid")
+                == Some("renamed review.example.invalid code.example.invalid\n"),
+    )?;
+    // New leaders for both units; the gateway's waits for approval.
+    within(|| {
+        unit_pid("review-scgi").is_ok_and(|pid| pid != scgi)
+            && unit_pid("review-https").is_ok_and(|pid| pid != gateway)
+            && gateway_process()
+                .is_ok_and(|p| identity(&p) && p.lines().any(|line| line == "Name:\ttd-forge"))
+            && gateway_child().is_err()
+    })?;
+    let status = operator(&["https-status"])?;
+    check(
+        after_deferred(&status, new).and_then(|t| after_settings(t, "code.example.invalid"))
+            == Some("listen direct 80 443\n"),
+    )?;
+    check(
+        operator(&["set-review-host", "code.example.invalid"])?
+            .ends_with("\nunchanged code.example.invalid\n"),
+    )?;
+    // The renamed leaders, so the return must replace both again before
+    // the later phases talk to the handler.
+    let (scgi, gateway) = (unit_pid("review-scgi")?, unit_pid("review-https")?);
+    let back = operator(&["set-review-host", "review.example.invalid"])?;
+    check(after_deferred(&back, digest).is_some())?;
+    check(operator(&["enable-https", digest, "--accept-terms"])?.starts_with("enabled "))?;
+    within(|| {
+        unit_pid("review-scgi").is_ok_and(|pid| pid != scgi)
+            && unit_pid("review-https").is_ok_and(|pid| pid != gateway)
+            && gateway_child()
+                .is_ok_and(|p| identity(&p) && p.lines().any(|line| line == "Name:\ttd-https"))
+            && operator(&["revoke-review"]).is_ok()
+    })?;
+    writeln!(
+        io::stdout(),
+        "forge-probe: renamed the review origin and back"
+    )
 }
 
 fn witness(name: &str, data: &str, recovered: bool) -> io::Result<()> {

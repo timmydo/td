@@ -17,6 +17,7 @@ use td_transport::{
 };
 
 const REVIEW: &str = "review.example.test";
+const RENAMED: &str = "code.example.test";
 const TOPIC: &str = "refs/heads/work/topic";
 const MAIN: &str = "refs/heads/main";
 const SUITE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -131,7 +132,7 @@ impl Host {
             .arg(socket);
         cmd.args([self.http.to_string(), self.tls.to_string()]);
         cmd.arg("--accept-terms");
-        if self.origin == REVIEW {
+        if self.origin != "localhost" {
             cmd.args(["--session-cookie", "__Host-td-review"]);
         }
         cmd
@@ -365,7 +366,7 @@ fn exercise(format: &str) {
     git(&["symbolic-ref", "HEAD", "refs/heads/work"]);
     let review = Host::new(dir, REVIEW);
     let private = dir.join("private/review.sock");
-    let _app = service(
+    let app = service(
         &mut forge(&["review-scgi", "repo", REVIEW, "alex", "private"]),
         || private.exists(),
     );
@@ -466,5 +467,57 @@ fn exercise(format: &str) {
     }
     f(&["revoke-review", "private"]);
     review.page("/", auth, "", 401);
+    let start = review.page("/", "", "pair=start", 200);
+    f(&["pair-review", "private", pairing_code(&start)]);
+    let auth = session(&review.page("/", session(&start), "pair=claim", 200)).to_owned();
+    review.page("/", &auth, "", 200);
+    // A rename restarts both services for the new name.
     drop(gateway);
+    drop(app);
+    let stale = Host {
+        origin: RENAMED,
+        ..review.clone()
+    };
+    let mut refused = Service(
+        stale
+            .command(&private)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + WAIT;
+    let status = loop {
+        if let Some(status) = refused.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the old name's checkpoint served"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(!status.success());
+    fs::remove_file(&private).unwrap();
+    let renamed = Host::new(dir, RENAMED);
+    let _app = service(
+        &mut forge(&["review-scgi", "repo", RENAMED, "alex", "private"]),
+        || private.exists(),
+    );
+    let _gateway = renamed.gateway(&private);
+    renamed.page("/", &auth, "", 401);
+    let start = renamed.page("/", "", "pair=start", 200);
+    assert!(start.contains(&format!("https://{RENAMED}/")));
+    f(&["pair-review", "private", pairing_code(&start)]);
+    let auth = session(&renamed.page("/", session(&start), "pair=claim", 200)).to_owned();
+    assert!(f(&["show-ref", "repo"]).contains(&prior));
+    renamed.page("/", &auth, "", 200);
+}
+
+fn pairing_code(page: &str) -> &str {
+    page.split_once("td-forge pair-review RUN ")
+        .unwrap()
+        .1
+        .split_once('<')
+        .unwrap()
+        .0
 }

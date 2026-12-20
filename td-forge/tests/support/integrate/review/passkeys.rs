@@ -3,6 +3,7 @@ use td_primitives::ec::p256::SecretKey;
 use td_primitives::sha::{Digest, Sha256};
 
 const OPTIONS: &[&str] = &["--passkeys", "keys"];
+const RENAMED: &str = "code.example.org";
 
 fn b64(bytes: &[u8]) -> String {
     td_encoding::base64(bytes)
@@ -23,7 +24,11 @@ fn attribute(page: &str, name: &str) -> Vec<u8> {
 }
 
 fn prompt(fd: &fs::File, action: &str) -> String {
-    let page = visit(fd, "", "", &format!("passkey={action}"), HOST, 200);
+    prompt_at(fd, HOST, action)
+}
+
+fn prompt_at(fd: &fs::File, host: &str, action: &str) -> String {
+    let page = visit_at(fd, host, "", "", &format!("passkey={action}"), host, 200);
     let script = page
         .split_once("<script>")
         .unwrap()
@@ -40,20 +45,29 @@ fn prompt(fd: &fs::File, action: &str) -> String {
 }
 
 fn client(page: &str, op: &str) -> String {
+    client_at(page, op, HOST)
+}
+
+fn client_at(page: &str, op: &str, host: &str) -> String {
     let challenge = b64(&attribute(page, "challenge"));
     format!(
-        r#"{{"type":"webauthn.{op}","challenge":"{challenge}","origin":"https://{HOST}","crossOrigin":false,"extra":true}}"#
+        r#"{{"type":"webauthn.{op}","challenge":"{challenge}","origin":"https://{host}","crossOrigin":false,"extra":true}}"#
     )
 }
 
 fn authenticator(flags: u8, count: u32) -> Vec<u8> {
-    let mut auth = Sha256::digest(HOST.as_bytes()).to_vec();
+    authenticator_at(HOST, flags, count)
+}
+
+fn authenticator_at(host: &str, flags: u8, count: u32) -> Vec<u8> {
+    let mut auth = Sha256::digest(host.as_bytes()).to_vec();
     auth.push(flags);
     auth.extend_from_slice(&count.to_be_bytes());
     auth
 }
 
 struct Key {
+    host: &'static str,
     secret: SecretKey,
     handle: Vec<u8>,
     id: Vec<u8>,
@@ -65,11 +79,15 @@ impl Key {
     }
 
     fn propose_using(fd: &fs::File, number: u8, command: &str) -> (Self, String) {
-        let page = prompt(fd, "register");
+        Self::propose_at(fd, HOST, number, command)
+    }
+
+    fn propose_at(fd: &fs::File, host: &'static str, number: u8, command: &str) -> (Self, String) {
+        let page = prompt_at(fd, host, "register");
         let handle = attribute(&page, "handle");
         let secret = SecretKey::generate().unwrap();
         let id = vec![number; if number == 2 { 320 } else { 64 }];
-        let mut auth = authenticator(0xcd, 0);
+        let mut auth = authenticator_at(host, 0xcd, 0);
         auth.extend_from_slice(&[0; 16]);
         auth.extend_from_slice(&(id.len() as u16).to_be_bytes());
         auth.extend_from_slice(&id);
@@ -81,10 +99,10 @@ impl Key {
         auth.extend_from_slice(b"\xa1\x6bcredProtect\x02");
         let form = format!(
             "passkey={}.{}",
-            b64(client(&page, "create").as_bytes()),
+            b64(client_at(&page, "create", host).as_bytes()),
             b64(&auth)
         );
-        let proposal = visit(fd, "", cookie(&page), &form, HOST, 200);
+        let proposal = visit_at(fd, host, "", cookie(&page), &form, host, 200);
         assert!(!proposal.contains("Set-Cookie") && !proposal.contains("<script>"));
         let code = proposal
             .split_once(command)
@@ -94,8 +112,16 @@ impl Key {
             .unwrap()
             .0;
         assert_eq!(code.len(), 32);
-        visit(fd, "", cookie(&page), "", HOST, 401);
-        (Self { secret, handle, id }, code.to_owned())
+        visit_at(fd, host, "", cookie(&page), "", host, 401);
+        (
+            Self {
+                host,
+                secret,
+                handle,
+                id,
+            },
+            code.to_owned(),
+        )
     }
 
     fn assertion(&self, json: &str, auth: &[u8]) -> String {
@@ -113,16 +139,21 @@ impl Key {
     }
 
     fn login(&self, fd: &fs::File, count: u32, status: u16) -> String {
-        let page = prompt(fd, "signin");
-        let mut auth = authenticator(0x9d, count);
+        self.login_at(fd, self.host, count, status)
+    }
+
+    /// Signs in at `host` with the key made for its own host.
+    fn login_at(&self, fd: &fs::File, host: &str, count: u32, status: u16) -> String {
+        let page = prompt_at(fd, host, "signin");
+        let mut auth = authenticator_at(self.host, 0x9d, count);
         auth.extend_from_slice(b"\xa1\x6bcredProtect\x02");
-        let form = self.assertion(&client(&page, "get"), &auth);
-        let reply = visit(fd, "", cookie(&page), &form, HOST, status);
-        visit(fd, "", cookie(&page), &form, HOST, 403);
+        let form = self.assertion(&client_at(&page, "get", self.host), &auth);
+        let reply = visit_at(fd, host, "", cookie(&page), &form, host, status);
+        visit_at(fd, host, "", cookie(&page), &form, host, 403);
         if status == 200 {
             assert!(reply.contains("Max-Age=86400\r\n"));
             assert_ne!(cookie(&reply), cookie(&page));
-            let queue = visit(fd, "", cookie(&reply), "", HOST, 200);
+            let queue = visit_at(fd, host, "", cookie(&reply), "", host, 200);
             assert!(
                 queue.contains(USER)
                     && !queue.contains("script-src")
@@ -133,6 +164,46 @@ impl Key {
         assert!(!reply.contains("Set-Cookie"));
         String::new()
     }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_new_host_revokes_the_old_hosts_passkeys_and_sessions() {
+    let (f, _) = start("sha256", "candidate");
+    let (service, fd) = configured(&f, USER, OPTIONS);
+    let (key, code) = Key::propose(&fd, 1);
+    f.run(&["register-passkey", "gateway", &code]);
+    let session = key.login(&fd, 1, 200);
+    let paired = pair(&f, &fd);
+    let record = f.scratch.join("keys/host");
+    assert_eq!(fs::read_to_string(&record).unwrap(), HOST);
+    // A restart for the same host keeps them.
+    drop(service);
+    let (service, fd) = configured(&f, USER, OPTIONS);
+    key.login(&fd, 2, 200);
+    // The renamed origin's handler starts with neither.
+    drop(service);
+    let (service, fd) = configured_at(&f, RENAMED, USER, OPTIONS);
+    assert_eq!(fs::read_to_string(&record).unwrap(), RENAMED);
+    for cookie in [&session, &paired] {
+        visit_at(&fd, RENAMED, "", cookie, "", RENAMED, 401);
+    }
+    key.login_at(&fd, RENAMED, 3, 403);
+    let (renamed, code) = Key::propose_at(&fd, RENAMED, 2, "td-forge register-passkey RUN ");
+    f.run(&["register-passkey", "gateway", &code]);
+    renamed.login(&fd, 1, 200);
+    // Renaming back does not restore the first host's key.
+    drop(service);
+    let (service, fd) = configured(&f, USER, OPTIONS);
+    key.login(&fd, 4, 403);
+    renamed.login_at(&fd, HOST, 2, 403);
+    // A crash between the reset and the record repeats the reset.
+    td_fs::replace(&record, RENAMED.as_bytes(), 0o600).unwrap();
+    let (key, code) = Key::propose(&fd, 3);
+    f.run(&["register-passkey", "gateway", &code]);
+    drop(service);
+    let (_service, fd) = configured(&f, USER, OPTIONS);
+    key.login(&fd, 1, 403);
 }
 
 #[test]

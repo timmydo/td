@@ -1900,7 +1900,16 @@ The `review-https` unit execs a fixed root launcher. In direct mode
 this binds ports 80 and 443 and passes them through the service
 identity switch to the gateway. The supervisor and sibling units never
 hold these sockets. Gateway diagnostics still go to the unit log via
-stderr. These two units use `restart=on-failure`.
+stderr. The enrollment is root-provisioned and fixed. The hostname is
+the forge operator's state outside it, which the supervisor does not
+watch: each launcher stays the parent of its service, stops it when
+the operator renames the origin and exits 0. These two units use
+`restart=always`, so that clean exit after a long run restarts them at
+the base delay for the new name. A launcher has no parent-death
+signal: one killed on its own leaves its service in the leaf, which an
+unexpected leader exit keeps, and the next launcher's service then
+fails on the ports, socket or lock still held and backs off. A
+requested `td-svc restart` of the unit ends the whole leaf.
 The review handler also requires the database. The six core units
 stay supervised independently of web enrollment. All eight use leaf
 shutdown.

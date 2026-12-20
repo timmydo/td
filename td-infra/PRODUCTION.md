@@ -141,47 +141,84 @@ Confirm the credit and its renewal independently.
 
 ## Move the review hostname
 
-The review hostname is a disk input and a registered profile field.
-The forge reads it from `/var/lib/td/forge-review`, written once from
-`profile/review` when the disk is built. A context accepts no edit
-other than `attach-dns`. Neither offers an in-place rename. Build a
-fresh disk whose `review` line names the new host and register a new
-context for it. Registration refuses a context that shares the old
-one's bucket or, in the same project, its service account, image or
-disk names, so choose new resources as for any replacement
-([named contexts](DESIGN.md#named-contexts)). Deploy it with steps 1
-to 3 of the
-[replacement](../td-forge/OPERATOR.md#deploy-and-replace-a-cloud-vm),
-fencing the old VM and its publishers. Do not restore a whole-disk
-snapshot of the old VM: it carries the old enrollment, and so the old
-name.
+The review hostname is operator state on the running forge. Rename it
+in place: the repository, reviews, queue, builder enrollments,
+publisher keys, SSH host key and Git remotes stay. An agent runs each
+command below on the operator computer. The human approves each step
+that contacts the forge, the cloud or DNS, accepts the CA terms and
+signs in with passkeys. [OPERATING.md](OPERATING.md) describes that
+division of work.
 
-The new forge starts empty. The repository, publisher grants, builder
-enrollments, pending branches, reviews, queue and landing log stay on
-the old VM. Carry them across only through a
-[logical td-db restore](../td-forge/DESIGN.md#backing-up-a-repository),
-or start the repository again from a Git mirror of main.
+1. Update the forge to trusted main and reboot it, following
+   [Administer a forge server](ADMIN.md). Check the job's `installed`
+   status, commit and deployment before the reboot.
 
-The new name changes everything bound to the old one:
+   ```sh
+   td-infra admin --apply forge-admin update-from-source --no-reboot
+   td-infra admin --apply forge-admin status 7
+   td-infra admin --apply forge-admin logs 7
+   td-infra admin --apply forge-admin reboot
+   ```
+
+   A disk enrolled with the retired public origin boots without a
+   conversion step ([older disks](../td-forge/OPERATOR.md#update-a-disk-that-served-a-public-origin)).
+2. Read the HTTPS state.
+
+   ```sh
+   ssh operator https-status
+   ```
+
+   A disk enrolled with the retired public origin reports `deferred`:
+   its old approval covered both origins. An already approved forge
+   reports `enabled`, which the rename turns into `deferred`. Expect
+   `listen direct 80 443`. A `listen forwarded` line means the disk
+   lacks the direct listener setting; stop and have the human route
+   ports before continuing.
+3. Rename the origin. The reply ends with `renamed OLD NEW`, or with
+   `unchanged NEW` when repeated. After a lost reply check
+   `https-status` and repeat the rename if the old name remains.
+
+   ```sh
+   ssh operator set-review-host code.tdlinux.org
+   ```
+
+   Within five seconds both review services restart for the new name;
+   a reboot also works. Keep the printed digest.
+4. The registered context still names the old host, so td-infra's DNS
+   plan, certificate probe and preflight follow the old name until it
+   is updated.
+5. Check DNS for the new name. If it already resolves to the forge's
+   static address through a DNS-only (unproxied) record, continue.
+   Otherwise the human creates that record at the DNS provider.
+   Removing the old name's record is optional.
+6. Verify that the new name resolves, unproxied, to the forge's static
+   address and that TCP 80 and 443 reach it. Check
+   `ssh operator https-status` again for the name, contact and issuer
+   directory. After the human accepts the terms and authorizes the
+   order, approve that digest.
+
+   ```sh
+   ssh operator enable-https "$digest" --accept-terms
+   ```
+
+7. The human registers each trusted passkey again at
+   `https://code.tdlinux.org/` and pairs each browser over SSH.
+
+The rename invalidates everything bound to the old name:
 
 - The approval digest covers the hostname. `https-status` reports
   `deferred` with a new digest until `enable-https` approves it.
-- The certificate checkpoint records its name. A checkpoint carried
-  over for another name stops the gateway with a conflict. A fresh
-  disk starts without one.
+- The gateway discards the old name's certificate checkpoint, with its
+  account key and certificate, and orders a fresh one once approved.
 - Passkeys are scoped to their hostname. The handler requires the
   origin `https://HOST` and the SHA-256 of that host as the relying
-  party ID, so no passkey made for the old name can sign in.
-- A fresh disk has no `credentials` file in
-  `/var/home/td-git/review-passkeys`, so there is nothing to revoke:
-  register each trusted passkey again. A copied file is bound to the
-  store ID, store epoch, hostname and integrator, so every read of it
-  fails as invalid and sign-in, registration and the passkey list all
-  fail. If one was copied, run `ssh operator revoke-passkeys` to
-  rewrite it empty under the new binding first.
-- Session cookies are host-only. Pair each browser again over SSH.
+  party ID, so no passkey made for the old name can sign in. The
+  handler removes every registered passkey when it starts after a
+  rename. Renaming back does not restore them.
+- Session cookies are host-only and pairings live in the handler.
+  Pair each browser again.
 
-Publish creates the new name's A record and never deletes records.
-Remove the old name's record at the DNS provider separately. The old
-VM, its disk and its static address are not deleted either; remove
-them once the new forge is serving.
+A replacement disk built later must enroll the new name: preflight
+compares the enrollment's `review` with the context. A whole-disk
+restore of a snapshot taken before the rename brings back the old name;
+rename it again after restoring.

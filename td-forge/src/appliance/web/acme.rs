@@ -1,11 +1,14 @@
-//! One operator decision covers the exact enrolled review origin.
-use super::{invalid, Origin, INTERVAL};
+//! One operator decision covers the exact current review origin.
+use super::{invalid, Origin};
 use std::fs::{self, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
-fn settings<'a>(review: &Origin<'_>, storage: &'a mut [u8; 2100]) -> io::Result<&'a [u8]> {
+pub(super) fn settings<'a>(
+    review: &Origin<'_>,
+    storage: &'a mut [u8; 2100],
+) -> io::Result<&'a [u8]> {
     let mut dst = &mut storage[..];
     let Origin {
         host,
@@ -18,12 +21,12 @@ fn settings<'a>(review: &Origin<'_>, storage: &'a mut [u8; 2100]) -> io::Result<
     storage.get(..storage.len() - left).ok_or_else(invalid)
 }
 
-fn digest<'a>(settings: &[u8], buf: &'a mut [u8; 64]) -> io::Result<&'a str> {
+pub(super) fn digest<'a>(settings: &[u8], buf: &'a mut [u8; 64]) -> io::Result<&'a str> {
     let id = crate::hash(td_git::Format::Sha256, settings);
     td_alloc::format_into(buf, format_args!("{id}")).map_err(|_| invalid())
 }
 
-fn approved(path: &Path, expected: &str) -> io::Result<bool> {
+pub(super) fn approved(path: &Path, expected: &str) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         other => other?,
@@ -37,22 +40,16 @@ fn approved(path: &Path, expected: &str) -> io::Result<bool> {
     Ok(buf.get(..n) == Some(expected.as_bytes()))
 }
 
-pub(super) fn wait(review: &Origin<'_>, path: &Path) -> io::Result<()> {
-    if review.deferred {
-        let mut buf = [0; 64];
-        let expected = digest(settings(review, &mut [0; 2100])?, &mut buf)?;
-        while !approved(path, expected)? {
-            std::thread::sleep(INTERVAL);
-        }
-    }
-    Ok(())
+/// `STATE DIGEST`, then the settings line the digest covers.
+pub(super) fn status(review: &Origin<'_>, path: &Path, out: &mut impl Write) -> io::Result<()> {
+    request(Some(review), path, "https-status", None, out)
 }
 
 pub(super) fn request(
     review: Option<&Origin<'_>>,
     path: &Path,
     op: &str,
-    mut words: std::str::Split<'_, char>,
+    mut words: Option<std::str::Split<'_, char>>,
     out: &mut impl Write,
 ) -> io::Result<()> {
     let review = review.ok_or_else(invalid)?;
@@ -61,7 +58,8 @@ pub(super) fn request(
     let mut buf = [0; 64];
     let expected = digest(settings, &mut buf)?;
     let deferred = review.deferred;
-    let state = match (op, words.next(), words.next(), words.next()) {
+    let mut word = || words.as_mut().and_then(Iterator::next);
+    let state = match (op, word(), word(), word()) {
         ("https-status", None, None, None) if !deferred => "immediate",
         ("https-status", None, None, None) if !approved(path, expected)? => "deferred",
         ("https-status", None, None, None) => "enabled",
@@ -101,7 +99,13 @@ mod tests {
         let call = |review, cmd: &str| {
             let mut fields = cmd.split(' ');
             let mut out = Vec::new();
-            request(review, &path, fields.next().unwrap(), fields, &mut out)?;
+            request(
+                review,
+                &path,
+                fields.next().unwrap(),
+                Some(fields),
+                &mut out,
+            )?;
             io::Result::Ok(String::from_utf8(out).unwrap())
         };
         let status = || call(Some(&r), "https-status");

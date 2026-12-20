@@ -124,6 +124,9 @@ landings.
 Check refusal of delegated and mismatched certificate approvals,
 activate the synthetic review origin over operator SSH, verify the
 listeners and require the same approval after cold recovery.
+Before recovery the probe renames the origin over operator SSH: both
+units must return under new leaders with HTTPS deferred for the new
+name, and renaming back must need the original digest again.
 This isolated network has no reachable issuer.
 
 The fixture generates a disposable host key for the server and pins
@@ -294,6 +297,12 @@ admission and recovery, pairs a browser by local operator command,
 then approves and lands two submissions with fixture evidence in
 both hash formats. The paired session survives certificate
 replacement and a gateway restart until operator revocation ends it.
+It then renames the origin as the appliance does: the old name's
+checkpoint must fail for the new name, and both services restart for
+the new name, where the old session is refused and a new pairing
+opens the same repository. The appliance's rename, deferral, fresh
+checkpoint and interrupted renames have unit tests in td-forge, and
+the handler's passkey reset on a new host has a fixture test.
 The other `acme_protocol` tests cover HTTP-01 issuance and renewal
 with a disposable issuer. No live CA or DNS is required.
 

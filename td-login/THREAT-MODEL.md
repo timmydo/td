@@ -39,7 +39,14 @@ socket. In direct mode the gateway's service launcher passes the two
 fixed TCP listeners on stdin and stdout through `exec-service-as
 td-review-https`. The gateway needs no capability to bind additional
 privileged ports. Trust it with HTTP-01 validation and active review
-sessions. Only the handler running
+sessions. The root-provisioned enrollment decides whether the gateway
+runs and fixes its ACME contact and issuer. The Git account's operator
+decides its hostname alone, as it decides
+issuance: `set-review-host` changes forge configuration within the
+forge operator's existing authority and leaves HTTPS deferred. It is
+neither elevation nor authentication, changes no Unix credential and
+needs no root, so it is not a principle 7 exception. HTTP-01 confines
+issuance to names routed to the machine. Only the handler running
 as the Git account can create the owner-only pairing control socket.
 See [forge deployment](../td-forge/DESIGN.md#td-server-profile).
 

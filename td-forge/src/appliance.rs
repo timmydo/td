@@ -183,7 +183,7 @@ fn operator(request: &str) -> io::Result<()> {
                 .exec())
         }
         "import" if words.next().is_none() => import(),
-        "https-status" | "enable-https" => web::activation(op, words),
+        "https-status" | "enable-https" | "set-review-host" => web::activation(op, words),
         "publish-key" => match (words.next(), words.next()) {
             (Some(name), None) => transport::public_key(name),
             _ => Err(invalid()),

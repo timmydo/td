@@ -4,6 +4,7 @@ use std::os::unix::fs::MetadataExt;
 use td_primitives::ec::p256;
 
 const FILE: &str = "credentials";
+const HOST: &str = "host";
 const MAX_KEYS: usize = 8;
 const RECORD: usize = 32 + 32 + p256::PUBLIC_LEN + 1 + 4;
 
@@ -62,7 +63,51 @@ impl Store {
             hash.update(actor.as_bytes());
             Ok(hash.finalize())
         })?;
-        Ok(Self { root, binding })
+        let store = Self { root, binding };
+        store.bind_host(host)?;
+        Ok(store)
+    }
+
+    /// Passkeys are scoped to one host. A handler started for another host
+    /// than the recorded one resets them before recording its own, so a
+    /// crash between the two repeats the reset. An absent record adopts
+    /// the current host.
+    fn bind_host(&self, host: &str) -> io::Result<()> {
+        let mut scratch = [0; 128];
+        let file = self.root.path(&mut scratch, HOST)?;
+        let mut buf = [0; 256];
+        let recorded = match td_fs::open_real_file(file, "review passkey host") {
+            Ok((mut input, meta)) => {
+                if meta.uid() != self.root.dir().metadata()?.uid()
+                    || meta.mode() & 0o7777 != 0o600
+                    || meta.nlink() != 1
+                {
+                    return Err(invalid());
+                }
+                let n = io::copy(&mut (&mut input).take(256), &mut &mut buf[..])? as usize;
+                Some(buf.get(..n).filter(|_| n < 256).ok_or_else(invalid)?)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if recorded == Some(host.as_bytes()) {
+            return Ok(());
+        }
+        if recorded.is_some() {
+            self.reset()?;
+            writeln!(
+                io::stderr(),
+                "td-forge: review host is now {host}, revoked all passkeys"
+            )?;
+        }
+        td_fs::replace_stream_strict(
+            self.root.dir(),
+            HOST.as_ref(),
+            0o600,
+            |out| out.write_all(host.as_bytes()),
+            |tmp, dest| std::fs::rename(tmp, dest),
+        )?;
+        Ok(())
     }
 
     // Read under the session lock. Even an uncertain post-rename failure

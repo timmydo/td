@@ -2052,10 +2052,11 @@ authenticator data and SHA-256 of the entire clientDataJSON. Counters
 may remain zero. Otherwise require a strict increase. Persist any
 counter and backup state changes before issuing a fresh 24-hour cookie
 in the same session table as SSH pairing. Sign-out, `revoke-review`
-and restart clear the corresponding ephemeral state. They preserve
-registered passkeys. `revoke-passkeys RUN` resets the full credential
-set, all pending requests and all browser sessions. Serialize these
-operations with login. Keep an independent SSH operator key for recovery.
+and a restart for the same host clear the corresponding ephemeral
+state. They preserve registered passkeys. `revoke-passkeys RUN` resets
+the full credential set, all pending requests and all browser
+sessions. Serialize these operations with login. Keep an independent
+SSH operator key for recovery.
 
 The private 0600 file `DIR/credentials` holds a SHA-256 binding to the
 store ID, restore epoch, host and actor, then one fixed record per
@@ -2067,6 +2068,16 @@ directory sync can follow a visible update. The logical backup excludes
 this directory. Stop handlers before changing stores. After restore,
 reset the credential set and enroll again. Never restore an old key file
 that could reinstate a revoked key.
+
+The private 0600 file `DIR/host` holds the host the credentials belong
+to, without a newline. On startup, after taking the lock, a handler
+whose HOST differs from the recorded one resets the credential set,
+logs it, then records HOST by synced replacement. A crash between the
+two repeats the reset; an empty record, which the appliance launcher
+leaves after a rename, always differs. Without a record it records
+HOST and keeps the credentials, which still fail as invalid if they
+were bound to another host. A store, epoch or actor change is not
+detected this way and still needs `revoke-passkeys`.
 
 ### Private review CGI
 
@@ -2714,8 +2725,9 @@ activation use td's fixed paths.
   listeners and the persistent `review-scgi` handler. The appliance
   fixes the gateway profile with `--session-cookie __Host-td-review`.
   Omit the enrollment to skip the pair at boot. The supervisor checks
-  for the provisioned file before starting either process. An absent
-  enrollment also makes a direct invocation exit cleanly. The image
+  for the provisioned file `/var/lib/td/forge-review` before starting
+  either process. An absent enrollment also makes a direct invocation
+  exit cleanly. The image
   has no default CA, terms acceptance or network listener for these
   roles. Every daemon runs unprivileged except the fixed listener
   launcher below. The runtime directory is setgid mode 2710. The
@@ -2725,15 +2737,61 @@ activation use td's fixed paths.
   With `--defer-acme`, only the operator SSH command
   `enable-https DIGEST --accept-terms` authorizes the initial startup
   and subsequent automatic renewals. The unprivileged gateway
-  launcher waits before executing td-https. The handler runs
+  launcher waits before starting td-https. The handler runs
   independently. `https-status` reports the mode or approval state
   and a SHA-256 digest over the exact line
-  `review HOST EMAIL DIRECTORY_URL` with a trailing LF. The approval
+  `review HOST EMAIL DIRECTORY_URL` with a trailing LF, then that line
+  and `listen direct 80 443` or `listen forwarded 8081 8444` for the
+  ports the gateway takes. The approval
   is that lowercase hex digest without a newline, replaced durably as
   `approved` (0644) inside `/var/lib/td/forge-acme` (0711, td-git).
-  Trust td-git with this decision. A different enrollment cannot
-  reuse it. Keep enrollment fixed during operation. There is no live
-  disable or CA change.
+  Trust td-git with this decision. A different origin cannot reuse
+  it. There is no live disable or CA change.
+* The enrollment is the disk's input: it enables review and names the
+  first origin. The current origin is operator state. The operator
+  command `set-review-host HOST` checks HOST with the provisioning
+  grammar and the packaged `td-https --check`, removes `approved`,
+  then durably replaces `review` (0644, td-git) inside
+  `/var/lib/td/forge-acme` with `HOST EMAIL DIRECTORY_URL
+  --defer-acme` and a second line `generation N`. The contact and
+  directory are the enrollment's. N exceeds the previous generation
+  and the clock's nanoseconds, so a rename and its reversal still
+  differ and a lost or damaged state cannot be repeated. Every reader
+  uses that file when present and the enrollment otherwise; without an
+  enrollment it is ignored and the command refuses. A state that is not
+  deferred, names another contact or directory, or lacks a generation
+  is refused, which stops both services; the command then replaces it
+  and reports the old name as `-`. A crash leaves the old name
+  deferred or the new name complete, and repeating the command for the
+  current name changes nothing. Trust td-git with the name alone: it
+  already approves issuance and serves the review, HTTP-01 confines
+  issuance to names routed to this machine, and the contact and issuer
+  stay the root-provisioned ones.
+* Both review launchers stay running as the parent of their service
+  and reread the origin every five seconds. When it or its generation
+  changes they stop the service with SIGKILL and exit cleanly. Neither
+  td-https nor the handler handles SIGTERM, whose default action would
+  end them the same way, and both keep crash-safe state. The units use
+  `restart=always`, so td-svc starts them again at its base delay for
+  the new name. A launcher killed on its own leaves its service
+  running in the unit's leaf, as td-svc keeps a leaf across an
+  unexpected leader exit: the next launcher's service then fails on
+  the ports, socket or lock still held and backs off. A requested
+  `td-svc restart` of the unit ends the whole leaf. Before starting td-https the gateway launcher
+  compares the origin with `/var/home/td-review-https/origin`, the
+  settings line and generation its checkpoint was started for, taken
+  as the enrollment's when absent. On a difference it removes the
+  checkpoint `account`, syncs the directory, then records the new
+  lines, so td-https begins a fresh order. Before starting the
+  handler, the Git account's launcher creates the passkey directory
+  and keeps `generation` in it, the generation the passkeys were last
+  started for. A store without it belongs to the enrollment: the
+  launcher records the enrollment's host as the passkeys' host if
+  there is no record yet. When the generation differs the launcher
+  empties the host record before recording the new generation, so the
+  handler resets the passkeys even when a rename returned to the same
+  host. The handler resets the passkeys of any other host
+  ([passkeys](#passkeys-for-the-fixed-integrator)).
 * Without a listener profile the gateway binds TCP 8081 for HTTP-01
   and 8444 for TLS itself. The optional `listen` profile file accepts
   only `direct` and requires the review enrollment. This provisions
@@ -2758,11 +2816,11 @@ activation use td's fixed paths.
   pairing, registration and revocation commands over the owner-only
   control channel. The appliance uses `--passkeys` with
   `/var/home/td-git/review-passkeys`. No credential is provisioned.
-* Preserve the provisioned files, service homes and host identity
-  together across deployment changes. Keep peer names, configuration and
-  object formats fixed for the lifetime of a mirror binding. Stop writers
-  before replacing the image or restoring state. There is no migration
-  step. Use the existing recovery procedure for a restored database.
+* Preserve the provisioned files, operator state, service homes and
+  host identity together across deployment changes. Keep peer names,
+  configuration and object formats fixed for the lifetime of a mirror
+  binding. Stop writers before replacing the image or restoring state.
+  Use the existing recovery procedure for a restored database.
 
 ## Repository and transfer contract
 
