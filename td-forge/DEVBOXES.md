@@ -195,13 +195,13 @@ latest report, the operator's intent and a bounded lifecycle log.
   `running` once the guest's keys arrive and its SSH answers through
   the forward.
 - **Start** boots a stopped devbox if it fits the budget.
-- **Stop** cuts power for now, as **Force off** does (`td-vm stop
-  --force`), losing what the guest had not written back, as a power
-  cut on hardware does. td-vmm can press the guest's ACPI power
-  button (`button`, `td-vmm/DESIGN.md`, "Machine control"), and Linux
-  reports the press; once the devbox image shuts down on it, Stop
-  presses the button and waits up to two minutes before cutting
-  power. The owner chose this order on 2026-12-20.
+- **Stop** presses the guest's ACPI power button (`button`,
+  `td-vmm/DESIGN.md`, "Machine control"), which the image answers with
+  an orderly poweroff (`td-svc/DESIGN.md`, "The power button"), and
+  cuts power if the guest has not powered off within two minutes.
+  **Force off** cuts power at once (`td-vm stop --force`), losing what
+  the guest had not written back, as a power cut on hardware does. The
+  owner chose this order on 2026-12-20.
 - **Resize** changes vCPUs, memory or a larger disk on a stopped
   devbox. The guest grows its root filesystem on the next boot.
 - **Delete** requires a stopped devbox and the typed name. It removes

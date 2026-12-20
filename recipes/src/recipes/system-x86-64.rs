@@ -1818,6 +1818,7 @@ const TD_SVC_UNITS: &[&str] = &[
 /// The server's `TD_SVC_UNITS`: every unit `build_server_td_svc_conf` declares.
 const SERVER_TD_SVC_UNITS: &[&str] = &[
     "server-setup",
+    "power-button",
     "metadata",
     "hostname",
     "td-firstboot",
@@ -1848,6 +1849,7 @@ fn td_svc_units(sys: &SystemDef) -> &'static [&'static str] {
             "review-scgi",
             "review-https",
             "server-setup",
+            "power-button",
             "metadata",
             "hostname",
             "profiler",
@@ -2177,6 +2179,13 @@ fn build_server_td_svc_conf(sys: &SystemDef) -> String {
          requires=rootcheck\n\
          after=rootcheck\n\
          restart=never\n\
+         \n\
+         # A press of the ACPI power button is an orderly poweroff (td-svc's\n\
+         # DESIGN.md, \"The power button\").\n\
+         [power-button]\n\
+         type=daemon\n\
+         exec=/bin/td-svc power-button\n\
+         restart=on-failure\n\
          \n\
          [metadata]\n\
          type=oneshot\n\
@@ -19820,6 +19829,19 @@ mod server_tests {
                     ))
                 );
                 assert_eq!(value(keys, "after"), Some("healthwatch"));
+                assert_eq!(value(keys, "requires"), None);
+                assert!(!desktop.iter().any(|(unit, _)| unit == name));
+                continue;
+            }
+            if name == "power-button" {
+                assert_eq!(value(keys, "type"), Some("daemon"));
+                assert_eq!(value(keys, "exec"), Some("/bin/td-svc power-button"));
+                assert_eq!(value(keys, "restart"), Some("on-failure"));
+                assert_eq!(
+                    value(keys, "after"),
+                    None,
+                    "a press is answered from the start"
+                );
                 assert_eq!(value(keys, "requires"), None);
                 assert!(!desktop.iter().any(|(unit, _)| unit == name));
                 continue;

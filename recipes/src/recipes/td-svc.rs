@@ -96,6 +96,7 @@ const MODEL: &[(&str, &str)] = &[
 // (module basename, source text). rustc resolves `mod NAME;` to `{src}/NAME.rs`.
 const MODULES: &[(&str, &str)] = &[
     ("bundles", include_str!("../../../td-svc/src/bundles.rs")),
+    ("button", include_str!("../../../td-svc/src/button.rs")),
     ("cad", include_str!("../../../td-svc/src/cad.rs")),
     ("cgroup", include_str!("../../../td-svc/src/cgroup.rs")),
     ("control", include_str!("../../../td-svc/src/control.rs")),

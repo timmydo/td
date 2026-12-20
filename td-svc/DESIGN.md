@@ -1738,6 +1738,37 @@ directly, the tests cannot reach the real ones — a suite that did would disarm
 Ctrl-Alt-Del on the machine running it and point that kernel at a pid
 belonging to the test harness.
 
+### The power button
+
+Linux's ACPI button driver reports a press of the power button as
+`KEY_POWER` on an input device named `Power Button`. The supervisor reads
+no input device, so a server runs `td-svc power-button` as its own
+`power-button` daemon unit, `restart=on-failure`, with no ordering, so a
+press is answered from the start of the table. It opens the event device
+of each input device under `/sys/class/input` whose name is exactly
+`Power Button`, at most eight, and reads whole 24-byte `input_event`
+records from each: the first on the main thread, each further one on a
+thread of its own when one can be had. A press (`EV_KEY`, `KEY_POWER`,
+value 1) sends `poweroff` over the control socket, the request `td-svc
+poweroff` makes, so every service stops and `/etc/shutdown` runs before
+power goes; a release, an autorepeat and `EV_SYN` are ignored. A machine
+with no such device, or no input class at all, logs it and the unit
+exits successfully. A button that cannot be opened is logged and passed
+over, and fails the unit only when none could be. A device that stops
+reporting ends its watch, and once all have, the unit fails and its
+restart policy answers. It adds no `unsafe` (UNSAFE.md).
+
+Unit tests drive the search, the event filter and the run's ends over
+fixture trees and byte streams. The control-socket request and the
+kernel's report are proven only on a booted server, by an integration
+oracle that presses td-vmm's button and requires the guest's
+`power-button` line, td-svc's `poweroff: stopping every service` and the
+machine's end.
+
+The desktop runs no such unit: its power button does nothing yet. td-vmm
+presses the button over its control socket (td-vmm/DESIGN.md, "Machine
+control").
+
 ## 10. Status
 
 Landing 1 implemented the crate: table, validator, ordering, readiness,
@@ -1936,8 +1967,10 @@ requires an active notebook's account
 the server ships none. Its table is the desktop's units
 restricted to what a headless machine needs: hostname, td-firstboot,
 rootcheck, the profiler and its evidence, netup, network, td-admin, sshd and
-bootsuccess, plus the server's own server-setup, metadata, cloud-metadata and
-healthwatch. The desktop's `zram` oneshot, which turns on compressed swap
+bootsuccess, plus the server's own server-setup, power-button, metadata,
+cloud-metadata, devbox-keys (skipped unless the volume is a devbox's,
+"Instance metadata") and healthwatch. The desktop's `zram` oneshot, which
+turns on compressed swap
 in RAM (`unsafe/td-init.md`, `swapon(2)`), is not among them: a server has no
 swap. It shares the kernel, which has zram built in, and `/bin/zram-swap`,
 which nothing there runs, so its `zram0` stays an uninitialized device.
@@ -2152,10 +2185,12 @@ is first given an on-link host route on the leased interface, so the
 default route through it resolves. Not yet: td-netd applies no MTU
 (option 26), so the interface keeps 1500 bytes where a GCE VPC
 defaults to 1460, and no classless static routes (option 121), which
-none of the three needs for a default route. Nothing handles the ACPI
-power button, so a cloud's stop waits out its grace period and then
-cuts power, and Hyper-V's integration services (shutdown, heartbeat,
-KVP and time sync, which need CONNECTOR) are not built. A NoCloud
+none of the three needs for a default route. A press of the ACPI
+power button is an orderly poweroff ("The power button"), so a cloud's
+stop that presses it ends cleanly. Hyper-V's integration services
+(shutdown, heartbeat, KVP and time sync, which need CONNECTOR) are not
+built, so a stop through Hyper-V's shutdown service instead waits out
+its grace period and then cuts power. A NoCloud
 seed's, EC2's and Azure's metadata are read ("Instance metadata",
 "Cloud metadata"); GCE's service is not, so there the keys and
 hostname are the image's own.

@@ -21,6 +21,7 @@
 
 use td_svc_model::backoff;
 mod bundles;
+mod button;
 mod cad;
 mod cgroup;
 mod control;
@@ -79,7 +80,8 @@ fn usage() -> String {
          td-svc <status|start|stop|restart> [NAME]\n       \
          td-svc activate NAME\n       \
          td-svc <reload|reboot|poweroff|halt>\n       \
-         td-svc oom-watch\n  \
+         td-svc oom-watch\n       \
+         td-svc power-button\n  \
          check     validate FILE and print the start order (exit 1 on any complaint)\n  \
          run       supervise the services in FILE, and TABLE's bundles beside them\n  \
          services-prepare  create the runtime directories of TABLE's admitted bundles\n  \
@@ -93,7 +95,8 @@ fn usage() -> String {
          reboot    stop every service, run /etc/shutdown, then reset\n  \
          poweroff  the same, then power off\n  \
          halt      the same, then halt\n  \
-         oom-watch kill the largest workload when memory runs out or thrashes\n\
+         oom-watch kill the largest workload when memory runs out or thrashes\n  \
+         power-button  request poweroff when the ACPI power button is pressed\n\
          FILE defaults to {DEFAULT_PATH}, TABLE to services-prepare's {table}, and PASSWD to \
          {passwd}; control uses {socket}, activate uses {activate}\n\
          ({sentinel} is internal: `run` spawns it to catch Ctrl-Alt-Del, and it \
@@ -133,6 +136,8 @@ enum Route<'a> {
     /// The Ctrl-Alt-Del sentinel: block until our parent lets go. Not a control
     /// verb — it addresses no supervisor and reads no table.
     CadSentinel,
+    /// The power button watcher (`button.rs`): its own process, under its own unit.
+    PowerButton,
     /// The early OOM killer (`oom.rs`): its own process, under its own unit.
     OomWatch,
     PairRun {
@@ -196,6 +201,14 @@ fn route(args: &mut [String]) -> Route<'_> {
             return Route::Usage(format!("{verb}: takes no argument (got {extra:?})"));
         }
         return Route::OomWatch;
+    }
+    if verb == button::VERB {
+        if let Some(extra) = args.get(1) {
+            return Route::Usage(said(format_args!(
+                "{verb}: takes no argument (got {extra:?})"
+            )));
+        }
+        return Route::PowerButton;
     }
     if CTL_VERBS.contains(&verb.as_str()) {
         // `-f` is not accepted here: it names a TABLE, and these verbs do not
@@ -411,6 +424,13 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 emit_err(&format!("td-svc {}: {e}\n", oom::VERB));
+                ExitCode::FAILURE
+            }
+        },
+        Route::PowerButton => match button::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                emit_err(&said(format_args!("td-svc {}: {e}\n", button::VERB)));
                 ExitCode::FAILURE
             }
         },
@@ -766,6 +786,12 @@ mod tests {
             Route::Usage(why) if why.contains("takes no argument")
         ));
         assert!(!CTL_VERBS.contains(&oom::VERB));
+        assert_eq!(route(&mut argv(&[button::VERB])), Route::PowerButton);
+        assert!(matches!(
+            route(&mut argv(&[button::VERB, "-f"])),
+            Route::Usage(why) if why.contains("takes no argument")
+        ));
+        assert!(!CTL_VERBS.contains(&button::VERB));
     }
 
     /// `-f` names a TABLE, and a control verb does not read one. Accepting and
@@ -916,8 +942,8 @@ mod confinement {
         }
         assert_eq!(
             declared.len(),
-            14,
-            "expected thirteen local modules and the one shared module beside the crate root"
+            15,
+            "expected fourteen local modules and the one shared module beside the crate root"
         );
         // ...and nothing scanned is orphaned: a file present but declared by no
         // `mod` line is either dead or reached a way this scan does not model.
@@ -929,7 +955,7 @@ mod confinement {
         }
     }
 
-    /// `src/` holds these fourteen files and nothing else, and the shared
+    /// `src/` holds these fifteen files and nothing else, and the shared
     /// manifest source is the one compiled from outside it.
     ///
     /// The scan above proves every `mod` line has a file and every file has a
@@ -948,6 +974,7 @@ mod confinement {
             paths,
             [
                 "bundles.rs",
+                "button.rs",
                 "cad.rs",
                 "cgroup.rs",
                 "control.rs",
