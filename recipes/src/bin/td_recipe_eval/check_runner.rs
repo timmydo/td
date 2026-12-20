@@ -1905,17 +1905,22 @@ fn hash_local_source(
     // hash_source_tree emits its own self-delimiting type/length framing, and
     // this section follows cargo_locks in a fixed order, so no cross-section
     // ambiguity. A missing/unreadable declared source dir fails closed.
-    hash_source_tree(&p, h)
+    hash_source_tree(&p, Some(rel), h)
 }
 
 /// Hash a local-source tree into `h` exactly the way `td_engine::local_source::stage`
 /// interns it — skip build/VCS artifacts and design documents
-/// (`td_engine::local_source::excluded_entry`, the one shared exclusion list), sort
+/// (`td_engine::local_source::excluded_entry`, the one shared exclusion list, and
+/// `excluded_root_entry` at the root of the tree declared as `rel`), sort
 /// entries, hash symlink targets verbatim and file contents plus the executable bit
 /// (`mode & 0o100`, the only mode bit the NAR records) — so the build-run memo
 /// fingerprint co-varies with the store content address without recomputing the NAR.
 /// Fails closed on any I/O error or an unrepresentable node.
-fn hash_source_tree(dir: &Path, h: &mut crate::sha256::Sha256) -> Result<(), String> {
+fn hash_source_tree(
+    dir: &Path,
+    rel: Option<&str>,
+    h: &mut crate::sha256::Sha256,
+) -> Result<(), String> {
     let meta = fs::symlink_metadata(dir).map_err(|e| format!("stat {}: {e}", dir.display()))?;
     let ftype = meta.file_type();
     if ftype.is_symlink() {
@@ -1938,13 +1943,15 @@ fn hash_source_tree(dir: &Path, h: &mut crate::sha256::Sha256) -> Result<(), Str
             let Some(name) = child.file_name().map(|n| n.to_owned()) else {
                 continue;
             };
-            if td_engine::local_source::excluded_entry(&name) {
+            if td_engine::local_source::excluded_entry(&name)
+                || rel.is_some_and(|rel| td_engine::local_source::excluded_root_entry(rel, &name))
+            {
                 continue;
             }
             let nb = name.as_bytes();
             h.update(&(nb.len() as u64).to_le_bytes());
             h.update(nb);
-            hash_source_tree(&child, h)?;
+            hash_source_tree(&child, None, h)?;
         }
         return Ok(());
     }
@@ -8848,6 +8855,35 @@ chmod 755 '{}'
         let _ = fs::remove_dir_all(&lw);
     }
 
+    /// The memo fingerprint leaves out a listed tree's top-level tests as
+    /// staging does, and only at that tree's root.
+    #[test]
+    fn a_listed_trees_tests_do_not_enter_the_fingerprint() {
+        let owned = crate::test_temp::TempDir::new("td-tests-fingerprint").unwrap();
+        let root = owned.join("root");
+        for dir in ["td-forge/src/tests", "td-forge/tests", "lib/tests"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("td-forge/src/main.rs"), b"fn main() {}\n").unwrap();
+        let fingerprint = || {
+            let mut h = crate::sha256::Sha256::new();
+            hash_repo_inputs(&mut h, &root, &[], &["lib".into(), "td-forge".into()]).unwrap();
+            h.finalize()
+        };
+        let base = fingerprint();
+        fs::write(root.join("td-forge/tests/client.rs"), b"#[test] fn t() {}").unwrap();
+        assert_eq!(
+            base,
+            fingerprint(),
+            "a listed tree's tests are not an input"
+        );
+        fs::write(root.join("td-forge/src/tests/unit.rs"), b"").unwrap();
+        let nested = fingerprint();
+        assert_ne!(base, nested, "only the root's tests directory is left out");
+        fs::write(root.join("lib/tests/it.rs"), b"").unwrap();
+        assert_ne!(nested, fingerprint(), "an unlisted tree's tests are");
+    }
+
     #[test]
     fn design_documents_do_not_enter_local_sources_or_fingerprints() {
         let tmp = env::temp_dir().join(format!("td-design-source-{}", process::id()));
@@ -8864,7 +8900,7 @@ chmod 755 '{}'
         let fingerprint = || {
             let mut h = crate::sha256::Sha256::new();
             for dir in ["app", "sibling"] {
-                hash_source_tree(&root.join(dir), &mut h).unwrap();
+                hash_source_tree(&root.join(dir), Some(dir), &mut h).unwrap();
             }
             h.finalize()
         };

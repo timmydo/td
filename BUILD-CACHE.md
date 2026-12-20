@@ -210,6 +210,20 @@ evaluator's intern and td-builder's re-derivation, from the one shared
 `td_engine::local_source` implementation. Those entries are absent from
 the staged build input, its content address, and the recipe-check memo
 fingerprint. Design documents must not be consumed by these builds.
+
+Staging also leaves out the top-level `tests` directory of each tree in
+`TESTS_EXCLUDED_TREES` (today `td-forge`), wherever a recipe stages it,
+from the same three places. Its target build compiles binaries alone,
+and `trees_staged_without_tests_build_nothing_from_them` holds that the
+rest of the tree embeds nothing from `tests/` (and computes no embed
+path and declares no conditional path module), that its manifest names
+no test target, build script or `tests` path in any spelling, and that
+no recipe, recipe fixture or evaluator check body names its tests. An
+edit there runs the Cargo preflights alone. The rule is not general: the
+VM fixture runners compile `td-svc/tests/pair_vm.rs` and
+`td-authd/tests/launch_vm.rs` from their staged trees, so a tree is
+listed only once its tests are known to feed no recipe.
+
 Other files, including README documents and licenses, remain pinned
 inputs, and the checkout's dirty and untracked files are included
 exactly as tracked ones are — a build reads what is on disk now, not the

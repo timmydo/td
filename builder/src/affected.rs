@@ -1573,6 +1573,18 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
+    // Staging leaves these trees' integration tests out of every target
+    // (`td_engine::local_source::TESTS_EXCLUDED_TREES`): only Cargo runs them.
+    if !p.contains("..")
+        && p.split_once('/').is_some_and(|(name, rest)| {
+            rest.starts_with("tests/")
+                && td_engine::local_source::TESTS_EXCLUDED_TREES.contains(&name)
+        })
+    {
+        sel.add_preflight("cargo-test");
+        return;
+    }
+
     // The forge target stages its database dependencies.
     if !p.contains("..")
         && p.split_once('/').is_some_and(|(name, _)| {
@@ -3587,7 +3599,6 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     }
     for path in [
         "td-forge/src/main.rs",
-        "td-forge/tests/client.rs",
         "td-forge/Cargo.toml",
         "td-forge/Cargo.lock",
         "td-git/src/lib.rs",
@@ -3598,6 +3609,22 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         assert_target!(path, "recipe-checks");
         assert_target!(path, "check");
     }
+    // Its integration tests are not staged into the forge target.
+    for path in ["td-forge/tests/client.rs", "td-forge/tests/support/mod.rs"] {
+        assert_preflight!(path, "cargo-test");
+        assert_no_target!(path, "recipe-checks");
+        assert_no_target!(path, "check");
+    }
+    // No earlier arm shadows the rule for a listed tree.
+    for tree in td_engine::local_source::TESTS_EXCLUDED_TREES {
+        let path =
+            allocation::format_in(admission, format_args!("{tree}/tests/x.rs")).unwrap_or_default();
+        assert_preflight!(path.as_str(), "cargo-test");
+        assert_no_target!(path.as_str(), "recipe-checks");
+        assert_no_target!(path.as_str(), "check");
+    }
+    // Elsewhere in the tree a tests directory is staged.
+    assert_target!("td-forge/src/tests/x.rs", "recipe-checks");
     for path in [
         "td-pinentry/src/main.rs",
         "td-pinentry/src/assuan.rs",
@@ -14837,6 +14864,93 @@ mod tests {
             full.contains("--manifest-path td-review/Cargo.toml -- --include-ignored"),
             "{full:?} lost td-review's declared test args"
         );
+    }
+
+    /// Staging leaves `TESTS_EXCLUDED_TREES`' integration tests out, so
+    /// nothing a target build or recipe check reads may come from them: no
+    /// test target, build script or `tests` path in the manifest, no embed
+    /// or path module from the rest of the tree into `tests/`, no embed
+    /// whose path is computed or conditional, and no recipe, shared recipe
+    /// module, recipe fixture or check body naming them.
+    #[test]
+    fn trees_staged_without_tests_build_nothing_from_them() {
+        use std::fs;
+        use td_engine::embed_scan::{
+            code_embed_literals, has_computed_embed, normalize_join, strip_comments,
+        };
+        fn walk(dir: &Path, skip: &[&str], out: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_str().unwrap().to_string();
+                if skip.contains(&name.as_str()) {
+                    continue;
+                }
+                if path.is_dir() {
+                    walk(&path, &[], out);
+                } else if name.ends_with(".rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = repo_root();
+        for tree in td_engine::local_source::TESTS_EXCLUDED_TREES {
+            let manifest = fs::read_to_string(root.join(tree).join("Cargo.toml")).unwrap();
+            for line in manifest.lines().map(manifest_line) {
+                // Spacing and quoting do not hide a key or a table.
+                let flat: String = line
+                    .chars()
+                    .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\''))
+                    .collect();
+                assert!(
+                    !flat.contains("[[test]]")
+                        && !flat.contains("tests")
+                        && !flat.starts_with("build=")
+                        && !flat.contains(".build="),
+                    "{tree}/Cargo.toml: {line}"
+                );
+            }
+            assert!(
+                !root.join(tree).join("build.rs").exists(),
+                "{tree}/build.rs"
+            );
+            let mut files = Vec::new();
+            walk(&root.join(tree), &["tests", "target"], &mut files);
+            assert!(!files.is_empty(), "{tree} has sources");
+            let tests = format!("{tree}/tests");
+            for file in files {
+                let rel = file.strip_prefix(&root).unwrap();
+                let dir = rel.parent().unwrap().to_str().unwrap();
+                let code = strip_comments(&fs::read_to_string(&file).unwrap());
+                assert!(!has_computed_embed(&code), "{}", rel.display());
+                // A conditional path module is a literal the embed scan
+                // does not read.
+                for (at, _) in code.match_indices("cfg_attr") {
+                    let span = code[at..].split(']').next().unwrap();
+                    assert!(!span.contains("path"), "{}: {span}", rel.display());
+                }
+                for (_, literal) in code_embed_literals(&code) {
+                    let target = normalize_join(dir, &literal).unwrap_or_default();
+                    assert!(
+                        !target.is_empty() && !target.starts_with(&tests),
+                        "{} embeds {literal}",
+                        rel.display()
+                    );
+                }
+            }
+            // Recipe definitions, their shared modules and fixtures, and
+            // the evaluator's check bodies, up to each file's own tests.
+            let mut recipes = Vec::new();
+            walk(&root.join("recipes/src"), &[], &mut recipes);
+            for file in recipes {
+                let text = fs::read_to_string(&file).unwrap();
+                let shipped = text.split("\nmod tests {").next().unwrap();
+                assert!(
+                    !shipped.contains(&tests),
+                    "{} names {tests}",
+                    file.display()
+                );
+            }
+        }
     }
 
     /// The real roster's coupling: every crate that runs a td-builder or

@@ -42,6 +42,22 @@ pub fn excluded_entry(name: &OsStr) -> bool {
     )
 }
 
+/// Trees whose top-level `tests` directory staging leaves out, wherever a
+/// recipe stages them: their target build compiles no integration test and
+/// nothing it builds or checks reads one (`BUILD-CACHE.md`, "Local-source
+/// staging"). A tree whose tests a recipe compiles, as the VM fixture
+/// runners compile td-svc's and td-authd's, must not be listed.
+pub const TESTS_EXCLUDED_TREES: &[&str] = &["td-forge"];
+
+/// Whether staging leaves out the entry `name` directly inside the root of
+/// the tree a recipe declares as `rel`, beyond `excluded_entry`.
+pub fn excluded_root_entry(rel: &str, name: &OsStr) -> bool {
+    name == "tests"
+        && TESTS_EXCLUDED_TREES
+            .iter()
+            .any(|t| Path::new(rel) == Path::new(t))
+}
+
 /// Resolve and validate a repo-relative local-source path against `root`: a
 /// plain relative path (no `..`, `.`, or absolute component) that, once
 /// symlinks are resolved, stays under the root. Returns the CANONICAL path,
@@ -114,12 +130,14 @@ fn remove_path_if_exists(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Copy a validated local-source tree with staging exclusions to `dst`.
-/// Preserve symlinks and executable bits in sorted entry order — the exact
-/// shape a NAR hash of the result reads back. Other untracked or modified
-/// files enter the content address; there is no git-tracked-file filter (a
-/// git subprocess is not something this dependency-free surface can use).
-pub fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
+/// Copy a validated local-source tree with staging exclusions to `dst`,
+/// leaving out the `excluded_root_entry` names of the tree declared as
+/// `rel` when `src` is that tree's root. Preserve symlinks and executable
+/// bits in sorted entry order — the exact shape a NAR hash of the result
+/// reads back. Other untracked or modified files enter the content address;
+/// there is no git-tracked-file filter (a git subprocess is not something
+/// this dependency-free surface can use).
+fn copy_tree(src: &Path, dst: &Path, rel: Option<&str>) -> io::Result<()> {
     let meta = fs::symlink_metadata(src)?;
     let ftype = meta.file_type();
     if ftype.is_symlink() {
@@ -142,10 +160,10 @@ pub fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
             let Some(name) = child.file_name() else {
                 continue;
             };
-            if excluded_entry(name) {
+            if excluded_entry(name) || rel.is_some_and(|rel| excluded_root_entry(rel, name)) {
                 continue;
             }
-            copy_tree(&child, &dst.join(name))?;
+            copy_tree(&child, &dst.join(name), None)?;
         }
         fs::set_permissions(dst, meta.permissions())?;
         return Ok(());
@@ -178,7 +196,7 @@ pub fn stage(
     let dir = resolve_tree(root, rel)?;
     if trees.is_empty() {
         remove_path_if_exists(dest)?;
-        copy_tree(&dir, dest)
+        copy_tree(&dir, dest, Some(rel))
             .map_err(|e| format!("copy local source {} for `{key}': {e}", dir.display()))?;
         return Ok(dest.to_path_buf());
     }
@@ -186,7 +204,7 @@ pub fn stage(
     for tree in trees {
         resolved.push((tree.clone(), resolve_tree(root, tree)?));
     }
-    let mut staged: Vec<(PathBuf, String)> = Vec::new();
+    let mut staged: Vec<(PathBuf, String, String)> = Vec::new();
     for (tree_rel, tree_dir) in resolved {
         // Named by the declared path, not the canonical one: the crate's
         // relative paths (`../engine`, `../../td-boot/src`) are written
@@ -197,18 +215,18 @@ pub fn stage(
             .and_then(|name| name.to_str())
             .map(str::to_string)
             .ok_or_else(|| format!("local source tree `{tree_rel}' for `{key}' has no name"))?;
-        if staged.iter().any(|(_, seen)| *seen == name) {
+        if staged.iter().any(|(_, seen, _)| *seen == name) {
             return Err(format!(
                 "local source `{key}' stages two trees named `{name}' — sibling trees \
                  must have distinct basenames"
             ));
         }
-        staged.push((tree_dir, name));
+        staged.push((tree_dir, name, tree_rel));
     }
     remove_path_if_exists(dest)?;
     fs::create_dir_all(dest).map_err(|e| format!("mkdir {}: {e}", dest.display()))?;
-    for (tree_dir, name) in &staged {
-        copy_tree(tree_dir, &dest.join(name)).map_err(|e| {
+    for (tree_dir, name, tree_rel) in &staged {
+        copy_tree(tree_dir, &dest.join(name), Some(tree_rel)).map_err(|e| {
             format!(
                 "copy local source tree {} for `{key}': {e}",
                 tree_dir.display()
@@ -445,5 +463,46 @@ mod tests {
             "a refused roster must not touch the existing staging"
         );
         fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn a_listed_tree_is_staged_without_its_top_level_tests() {
+        let tmp = crate::test_temp::TempDir::new("td-engine-local-source-tests").unwrap();
+        let root = tmp.join("root");
+        for dir in ["td-forge/src/tests", "td-forge/tests/support", "lib/tests"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("td-forge/src/main.rs"), b"fn main() {}\n").unwrap();
+        fs::write(root.join("td-forge/src/tests/unit.rs"), b"").unwrap();
+        fs::write(root.join("td-forge/tests/client.rs"), b"").unwrap();
+        fs::write(root.join("lib/tests/it.rs"), b"").unwrap();
+
+        let alone = tmp.join("alone");
+        stage(&root, "forge-source", "td-forge", &[], &alone).unwrap();
+        assert!(alone.join("src/main.rs").is_file());
+        assert!(alone.join("src/tests/unit.rs").is_file(), "only the root's");
+        assert!(!alone.join("tests").exists());
+
+        let together = tmp.join("together");
+        let siblings = vec!["lib".to_string()];
+        stage(&root, "forge-source", "td-forge", &siblings, &together).unwrap();
+        assert!(!together.join("td-forge/tests").exists());
+        assert!(
+            together.join("lib/tests/it.rs").is_file(),
+            "an unlisted tree's stay"
+        );
+
+        // As a sibling of another tree it is staged the same way.
+        let sibling = tmp.join("sibling");
+        let forge = vec!["td-forge".to_string()];
+        stage(&root, "lib-source", "lib", &forge, &sibling).unwrap();
+        assert!(sibling.join("td-forge/src/main.rs").is_file());
+        assert!(!sibling.join("td-forge/tests").exists());
+        assert!(sibling.join("lib/tests/it.rs").is_file());
+
+        assert!(excluded_root_entry("td-forge", OsStr::new("tests")));
+        assert!(excluded_root_entry("td-forge/", OsStr::new("tests")));
+        assert!(!excluded_root_entry("td-forge", OsStr::new("src")));
+        assert!(!excluded_root_entry("td-svc", OsStr::new("tests")));
     }
 }

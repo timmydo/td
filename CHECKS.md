@@ -638,7 +638,9 @@ check and says so.
 
 The forge and database targets stage `td-forge`, `td-git`, `td-db`,
 `td-db-types`, `td-db-client`, `td-db-plan` and `td-db-server`. Edits
-select check and recipe-checks alongside host Cargo and affected readers.
+select check and recipe-checks alongside host Cargo and affected readers,
+but for `td-forge/tests/`, which staging leaves out (`BUILD-CACHE.md`,
+"Local-source staging") and which selects host Cargo alone.
 The static `td-https` target stages its own tree and local dependencies
 in its lock. These paths also select check and recipe-checks. Changes to
 `td-transport`, `td-http` or `td-acme` reach both services through the
