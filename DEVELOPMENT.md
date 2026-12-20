@@ -81,6 +81,12 @@ For example, from the primary checkout after fetching `origin`:
 git worktree add -b example-change ~/src/td-worktrees/example-change origin/main
 ```
 
+A session started in the primary checkout loads its `AGENTS.md`, and no
+landing moves that checkout's `main`. Worktree GC fast-forwards it when
+it is clean, on `main` and behind `origin/main` (`BUILD-CACHE.md`,
+"Reclaiming landed worktrees"). Run `td-builder sync-main` at session
+start to do the same at once, and reread `AGENTS.md` if it moved main.
+
 Claude Code is the exception: its worktree tools create and enter
 checkouts only under the primary checkout's `.claude/worktrees/<name>`,
 so a Claude Code session works there rather than in `~/src/td-worktrees`.

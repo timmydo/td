@@ -9407,6 +9407,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
             }
         }
         Some("worktree-gc") => worktree_gc::cli(args.get(2..).unwrap_or(&[])),
+        Some("sync-main") => worktree_gc::sync_main_cli(args.get(2..).unwrap_or(&[])),
         Some("nar-hash") if args.len() == 3 => match nar_hash(&args[2]) {
             Ok(h) => {
                 println!("{h}");

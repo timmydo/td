@@ -15,6 +15,7 @@ struct Worktree {
     branch: String,
     locked: bool,
     primary: bool,
+    bare: bool,
 }
 
 fn command(repo: &Path, args: &[&str]) -> io::Result<std::process::Output> {
@@ -78,6 +79,8 @@ fn worktrees(repo: &Path) -> io::Result<Vec<Worktree>> {
             row.branch = String::from_utf8_lossy(branch).into_owned();
         } else if field == b"locked" || field.starts_with(b"locked ") {
             row.locked = true;
+        } else if field == b"bare" {
+            row.bare = true;
         }
     }
     if !row.path.as_os_str().is_empty() {
@@ -509,19 +512,8 @@ fn eligible(
     )?)? {
         return Ok(Some("Git repository changed".into()));
     }
-    for marker in [
-        "rebase-merge",
-        "rebase-apply",
-        "sequencer",
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "BISECT_LOG",
-        "index.lock",
-    ] {
-        if admin.join(marker).exists() {
-            return Ok(Some("Git operation in progress".into()));
-        }
+    if operation_in_progress(&admin) {
+        return Ok(Some("Git operation in progress".into()));
     }
     let history = text(&row.path, &["reflog", "show", "--format=%H", "HEAD"])?;
     let private = text(
@@ -604,21 +596,10 @@ fn sweep_inner(repo: &Path, days: u64, dry: bool, fetch: bool, proc: &Path) -> i
     )?);
     let _lock = GcLock::take(&common)?;
     if fetch {
-        git(
-            repo,
-            &[
-                "fetch",
-                "--no-tags",
-                "origin",
-                "+refs/heads/main:refs/remotes/origin/main",
-            ],
-        )?;
+        fetch_main(repo)?;
     }
+    let main = origin_main(repo)?;
     check_proc_visibility(proc)?;
-    let main = text(
-        repo,
-        &["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"],
-    )?;
     // Shallow history cannot establish that all old commits landed.
     if text(repo, &["rev-parse", "--is-shallow-repository"])? != "false" {
         return Err(io::Error::other("worktree GC requires complete history"));
@@ -626,6 +607,7 @@ fn sweep_inner(repo: &Path, days: u64, dry: bool, fetch: bool, proc: &Path) -> i
     if common.join("info/grafts").exists() {
         return Err(io::Error::other("worktree GC refuses grafted history"));
     }
+    report_sync(repo, &main, dry);
     let idle = Duration::from_secs(seconds);
     let upstream = Upstream::default();
     for row in worktrees(repo)? {
@@ -666,6 +648,218 @@ fn sweep_inner(repo: &Path, days: u64, dry: bool, fetch: bool, proc: &Path) -> i
         }
     }
     Ok(())
+}
+
+fn origin_main(repo: &Path) -> io::Result<String> {
+    text(
+        repo,
+        &["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"],
+    )
+}
+
+fn fetch_main(repo: &Path) -> io::Result<()> {
+    git(
+        repo,
+        &[
+            "fetch",
+            "--no-tags",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
+    )
+    .map(drop)
+}
+
+const OPERATION_MARKERS: &[&str] = &[
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "index.lock",
+];
+
+fn operation_in_progress(admin: &Path) -> bool {
+    OPERATION_MARKERS
+        .iter()
+        .any(|marker| admin.join(marker).exists())
+}
+
+/// What syncing the top-level checkout's main with origin/main did. The
+/// advanced variants carry the commit main left.
+#[derive(Debug, PartialEq, Eq)]
+enum Sync {
+    Advanced(String),
+    WouldAdvance(String),
+    Current,
+    Skipped(&'static str),
+}
+
+// Why HEAD at `path` is not the branch main, if it is not.
+fn off_main(path: &Path) -> io::Result<Option<&'static str>> {
+    let head_ref = command(path, &["symbolic-ref", "-q", "HEAD"])?;
+    match head_ref.status.code() {
+        Some(0) if head_ref.stdout.trim_ascii() == b"refs/heads/main" => Ok(None),
+        Some(0) => Ok(Some("on a branch other than main")),
+        Some(1) => Ok(Some("detached HEAD")),
+        _ => Err(io::Error::other("cannot read HEAD")),
+    }
+}
+
+// Fast-forward only a clean top-level checkout on main that origin/main
+// strictly contains, with no recorded td-builder run reading it. Each
+// state is read from the checkout itself, and `merge --ff-only` refuses
+// rather than overwrite a change, or an ignored file, that appears after
+// the checks. Merge moves whatever HEAD names, so the branch is checked
+// again just before it.
+fn sync_primary(row: &Worktree, main: &str, dry: bool) -> io::Result<Sync> {
+    if row.bare {
+        return Ok(Sync::Skipped("bare repository"));
+    }
+    let path = &row.path;
+    if let Some(why) = off_main(path)? {
+        return Ok(Sync::Skipped(why));
+    }
+    if operation_in_progress(&PathBuf::from(text(
+        path,
+        &["rev-parse", "--absolute-git-dir"],
+    )?)) {
+        return Ok(Sync::Skipped("Git operation in progress"));
+    }
+    if crate::run_record::any_live(path)? {
+        return Ok(Sync::Skipped("a td-builder run is using it"));
+    }
+    if !git(
+        path,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?
+    .is_empty()
+    {
+        return Ok(Sync::Skipped("uncommitted or untracked files"));
+    }
+    let head = text(path, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    if head == main {
+        return Ok(Sync::Current);
+    }
+    let behind = command(path, &["merge-base", "--is-ancestor", &head, main])?;
+    match behind.status.code() {
+        Some(0) => (),
+        Some(1) => return Ok(Sync::Skipped("main has commits origin/main lacks")),
+        _ => return Err(io::Error::other("cannot compare main with origin/main")),
+    }
+    if dry {
+        return Ok(Sync::WouldAdvance(head));
+    }
+    if let Some(why) = off_main(path)? {
+        return Ok(Sync::Skipped(why));
+    }
+    git(
+        path,
+        &[
+            "merge",
+            "--ff-only",
+            "--no-autostash",
+            "--no-overwrite-ignore",
+            "--quiet",
+            main,
+        ],
+    )?;
+    Ok(Sync::Advanced(head))
+}
+
+fn abbrev(oid: &str) -> &str {
+    oid.get(..12).unwrap_or(oid)
+}
+
+/// An error displayed with its line breaks as spaces: Git's stderr spans
+/// lines, and the report is one.
+struct OneLine<'a>(&'a io::Error);
+
+impl std::fmt::Display for OneLine<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Flat<'a, 'b>(&'a mut std::fmt::Formatter<'b>);
+        impl std::fmt::Write for Flat<'_, '_> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                for (i, part) in s.split(['\n', '\r']).enumerate() {
+                    if i > 0 {
+                        self.0.write_str(" ")?;
+                    }
+                    self.0.write_str(part)?;
+                }
+                Ok(())
+            }
+        }
+        std::fmt::Write::write_fmt(&mut Flat(f), format_args!("{}", self.0))
+    }
+}
+
+/// Print one line saying what syncing the top-level checkout did, or why
+/// it left the checkout alone. False when Git itself failed.
+fn report_sync(repo: &Path, main: &str, dry: bool) -> bool {
+    let row = match worktrees(repo).and_then(|rows| {
+        rows.into_iter()
+            .find(|row| row.primary)
+            .ok_or_else(|| io::Error::other("no top-level checkout listed"))
+    }) {
+        Ok(row) => row,
+        Err(e) => {
+            println!("top-level checkout: not synced: {}", OneLine(&e));
+            return false;
+        }
+    };
+    let at = row.path.display();
+    let to = abbrev(main);
+    match sync_primary(&row, main, dry) {
+        Ok(Sync::Advanced(from)) => {
+            println!(
+                "top-level checkout {at}: fast-forwarded main {}..{to}",
+                abbrev(&from)
+            )
+        }
+        Ok(Sync::WouldAdvance(from)) => println!(
+            "top-level checkout {at}: would fast-forward main {}..{to}",
+            abbrev(&from)
+        ),
+        Ok(Sync::Current) => println!("top-level checkout {at}: main is current"),
+        Ok(Sync::Skipped(why)) => println!("top-level checkout {at}: not synced: {why}"),
+        Err(e) => {
+            println!("top-level checkout {at}: not synced: {}", OneLine(&e));
+            return false;
+        }
+    }
+    true
+}
+
+pub fn sync_main_cli(args: &[String]) -> ExitCode {
+    let dry = match args {
+        [] => false,
+        [flag] if flag == "--dry-run" => true,
+        _ => {
+            eprintln!("usage: td-builder sync-main [--dry-run]");
+            return ExitCode::FAILURE;
+        }
+    };
+    let run = || -> io::Result<bool> {
+        let repo = std::env::current_dir()?;
+        fetch_main(&repo)?;
+        Ok(report_sync(&repo, &origin_main(&repo)?, dry))
+    };
+    match run() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("td-builder sync-main: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 // Idle compiler caches do not need a proof of landing. Their owning
@@ -2319,5 +2513,232 @@ mod tests {
         sweep_inner(&repo, 0, false, false, &proc).unwrap();
         assert!(!row.path.exists());
         assert!(repo.exists());
+    }
+
+    /// The fixture with origin/main one commit ahead of the top-level
+    /// checkout's main: returns the commit main is at and origin/main.
+    fn behind() -> (TempDir, PathBuf, Worktree, PathBuf, String, String) {
+        let (root, repo, row, proc, old) = fixture();
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+        fs::write(repo.join(".git/info/exclude"), "ignored\n").unwrap();
+        fs::write(repo.join("file"), "landed upstream").unwrap();
+        git(&repo, &["add", "file"]).unwrap();
+        git(&repo, &["commit", "-m", "upstream"]).unwrap();
+        let new = text(&repo, &["rev-parse", "HEAD"]).unwrap();
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &new]).unwrap();
+        git(&repo, &["reset", "--quiet", "--hard", &old]).unwrap();
+        (root, repo, row, proc, old, new)
+    }
+
+    fn top_level(repo: &Path) -> Worktree {
+        worktrees(repo)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.primary)
+            .unwrap()
+    }
+
+    fn head(repo: &Path) -> String {
+        text(repo, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    #[test]
+    fn a_clean_main_behind_origin_is_fast_forwarded_from_any_worktree() {
+        let (_root, repo, linked, _proc, old, new) = behind();
+        // Ignored files do not make the checkout dirty.
+        fs::write(repo.join("ignored"), "build output").unwrap();
+        let top = top_level(&linked.path);
+        assert_eq!(top.path, repo);
+        assert_eq!(
+            sync_primary(&top, &new, true).unwrap(),
+            Sync::WouldAdvance(old.clone())
+        );
+        assert_eq!(head(&repo), old);
+        assert!(report_sync(&linked.path, &new, false));
+        assert_eq!(head(&repo), new);
+        assert_eq!(fs::read(repo.join("file")).unwrap(), b"landed upstream");
+        assert_eq!(fs::read(repo.join("ignored")).unwrap(), b"build output");
+        assert_eq!(sync_primary(&top, &new, false).unwrap(), Sync::Current);
+    }
+
+    #[test]
+    fn the_worktree_sweep_fast_forwards_the_top_level_main() {
+        let (_root, repo, linked, proc, old, new) = behind();
+        sweep_inner(&linked.path, 0, true, false, &proc).unwrap();
+        assert_eq!(head(&repo), old);
+        sweep_inner(&linked.path, 0, false, false, &proc).unwrap();
+        assert_eq!(head(&repo), new);
+    }
+
+    #[test]
+    fn a_main_already_at_origin_is_left_as_it_is() {
+        let (_root, repo, _linked, _proc, main) = fixture();
+        let before = text(&repo, &["reflog", "show", "--format=%H", "HEAD"]).unwrap();
+        assert_eq!(
+            sync_primary(&top_level(&repo), &main, false).unwrap(),
+            Sync::Current
+        );
+        assert_eq!(head(&repo), main);
+        let after = text(&repo, &["reflog", "show", "--format=%H", "HEAD"]).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn tracked_changes_and_untracked_files_are_never_touched() {
+        let (_root, repo, _linked, _proc, old, new) = behind();
+        let top = top_level(&repo);
+        fs::write(repo.join("file"), "unstaged work").unwrap();
+        assert_eq!(
+            sync_primary(&top, &new, false).unwrap(),
+            Sync::Skipped("uncommitted or untracked files")
+        );
+        git(&repo, &["add", "file"]).unwrap();
+        assert_eq!(
+            sync_primary(&top, &new, false).unwrap(),
+            Sync::Skipped("uncommitted or untracked files")
+        );
+        assert_eq!(head(&repo), old);
+        assert_eq!(fs::read(repo.join("file")).unwrap(), b"unstaged work");
+        git(&repo, &["reset", "--quiet", "--hard"]).unwrap();
+        fs::write(repo.join("new file"), "untracked work").unwrap();
+        assert_eq!(
+            sync_primary(&top, &new, false).unwrap(),
+            Sync::Skipped("uncommitted or untracked files")
+        );
+        assert!(report_sync(&repo, &new, false));
+        assert_eq!(head(&repo), old);
+        assert_eq!(fs::read(repo.join("new file")).unwrap(), b"untracked work");
+    }
+
+    #[test]
+    fn another_branch_or_a_detached_head_is_never_moved() {
+        let (_root, repo, _linked, _proc, old, new) = behind();
+        let top = top_level(&repo);
+        git(&repo, &["switch", "--quiet", "-c", "other"]).unwrap();
+        assert_eq!(
+            sync_primary(&top, &new, false).unwrap(),
+            Sync::Skipped("on a branch other than main")
+        );
+        assert_eq!(head(&repo), old);
+        git(&repo, &["switch", "--quiet", "--detach", &old]).unwrap();
+        assert_eq!(
+            sync_primary(&top, &new, false).unwrap(),
+            Sync::Skipped("detached HEAD")
+        );
+        assert_eq!(head(&repo), old);
+        assert_eq!(text(&repo, &["rev-parse", "refs/heads/main"]).unwrap(), old);
+    }
+
+    #[test]
+    fn a_main_with_commits_origin_lacks_is_never_moved() {
+        let (_root, repo, _linked, _proc, _old, new) = behind();
+        let top = top_level(&repo);
+        fs::write(repo.join("file"), "local commit").unwrap();
+        git(&repo, &["commit", "--quiet", "-am", "local"]).unwrap();
+        let local = head(&repo);
+        assert_eq!(
+            sync_primary(&top, &new, false).unwrap(),
+            Sync::Skipped("main has commits origin/main lacks")
+        );
+        assert_eq!(head(&repo), local);
+        // Ahead of origin/main is the same refusal.
+        git(&repo, &["reset", "--quiet", "--hard", &new]).unwrap();
+        fs::write(repo.join("file"), "ahead").unwrap();
+        git(&repo, &["commit", "--quiet", "-am", "ahead"]).unwrap();
+        let ahead = head(&repo);
+        assert_eq!(
+            sync_primary(&top, &new, false).unwrap(),
+            Sync::Skipped("main has commits origin/main lacks")
+        );
+        assert_eq!(head(&repo), ahead);
+    }
+
+    #[test]
+    fn an_ignored_file_upstream_now_tracks_is_never_overwritten() {
+        let (_root, repo, _linked, _proc, old, _new) = behind();
+        fs::write(repo.join("ignored"), "tracked upstream").unwrap();
+        git(&repo, &["add", "--force", "ignored"]).unwrap();
+        git(&repo, &["commit", "-m", "track"]).unwrap();
+        let tracked = head(&repo);
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &tracked]).unwrap();
+        git(&repo, &["reset", "--quiet", "--hard", &old]).unwrap();
+        fs::write(repo.join("ignored"), "local only").unwrap();
+        assert!(sync_primary(&top_level(&repo), &tracked, false).is_err());
+        assert!(!report_sync(&repo, &tracked, false));
+        assert_eq!(head(&repo), old);
+        assert_eq!(fs::read(repo.join("ignored")).unwrap(), b"local only");
+    }
+
+    #[test]
+    fn a_live_recorded_run_in_the_checkout_holds_it() {
+        let (_root, repo, _linked, _proc, old, new) = behind();
+        let runs = repo.join(".td-build-cache/runs");
+        fs::create_dir_all(&runs).unwrap();
+        fs::write(repo.join(".git/info/exclude"), ".td-build-cache/\n").unwrap();
+        let pid = i64::from(std::process::id());
+        let start = crate::run_record::starttime_of(pid).unwrap().unwrap();
+        let boot = crate::run_record::boot_id().unwrap();
+        let record = runs.join("1.run");
+        fs::write(
+            &record,
+            format!("pid {pid}\nstarttime {start}\nverb ready\nboot {boot}\n"),
+        )
+        .unwrap();
+        let top = top_level(&repo);
+        assert_eq!(
+            sync_primary(&top, &new, false).unwrap(),
+            Sync::Skipped("a td-builder run is using it")
+        );
+        assert_eq!(head(&repo), old);
+        // A record whose process is gone holds nothing.
+        fs::write(
+            &record,
+            format!(
+                "pid {pid}\nstarttime {}\nverb ready\nboot {boot}\n",
+                start + 1
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            sync_primary(&top, &new, false).unwrap(),
+            Sync::Advanced(old)
+        );
+    }
+
+    #[test]
+    fn a_multi_line_git_error_reports_on_one_line() {
+        let e = io::Error::other("git [\"merge\"]: error: one\r\nhint: two\n");
+        assert_eq!(
+            OneLine(&e).to_string(),
+            "git [\"merge\"]: error: one  hint: two "
+        );
+    }
+
+    #[test]
+    fn a_bare_repository_has_no_checkout_to_sync() {
+        let (root, repo, _linked, _proc, main) = fixture();
+        let bare = root.join("bare");
+        git(
+            &repo,
+            &["clone", "--quiet", "--bare", ".", bare.to_str().unwrap()],
+        )
+        .unwrap();
+        let top = top_level(&bare);
+        assert!(top.bare);
+        assert_eq!(
+            sync_primary(&top, &main, false).unwrap(),
+            Sync::Skipped("bare repository")
+        );
+    }
+
+    #[test]
+    fn an_interrupted_git_operation_is_never_disturbed() {
+        let (_root, repo, _linked, _proc, old, new) = behind();
+        fs::write(repo.join(".git/MERGE_HEAD"), format!("{new}\n")).unwrap();
+        assert_eq!(
+            sync_primary(&top_level(&repo), &new, false).unwrap(),
+            Sync::Skipped("Git operation in progress")
+        );
+        assert_eq!(head(&repo), old);
     }
 }

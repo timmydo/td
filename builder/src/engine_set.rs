@@ -96,6 +96,7 @@ pub const HOST_ONLY_VERBS: &[&str] = &[
     "no-std",
     "ready",
     "worktree-gc",
+    "sync-main",
     "stage0-place-without-guix",
     // argv0 applets the isolated crypto build binds into its own sandbox.
     "td-crypto-decoy",

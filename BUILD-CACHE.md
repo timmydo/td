@@ -228,6 +228,20 @@ td-builder worktree-gc --idle-days 7 --dry-run
 td-builder worktree-gc --idle-days 7
 ```
 
+Each pass also fast-forwards the repository's top-level checkout (its
+primary worktree) to `origin/main`, since nothing else moves it and a
+session started there reads its instructions. It does so only when that
+checkout is on `main`, has no staged, unstaged or untracked change
+(ignored files do not count), no Git operation in progress and no live
+recorded td-builder run ("Stopping a run" in `DEVELOPMENT.md`), and
+`origin/main` strictly contains its `main`, and then with
+`git merge --ff-only --no-overwrite-ignore`, which refuses rather than
+replace a local file. Otherwise it prints one line saying why it left
+the checkout alone: a dirty tree, another branch, a detached HEAD or a
+`main` with commits `origin/main` lacks. `--dry-run` reports the
+fast-forward without making it. `td-builder sync-main [--dry-run]`
+fetches and does only this, for a session to run when it starts.
+
 The command fetches `origin/main` and checks that HEAD landed: every
 commit reachable from HEAD is on main, either as an ancestor or, for a
 branch the forge rebased at landing or someone cherry-picked, as a commit main lacks

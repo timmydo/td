@@ -464,6 +464,24 @@ fn records(root: &Path) -> io::Result<Vec<(PathBuf, Result<Record, String>)>> {
     Ok(out)
 }
 
+/// Whether a recorded run may still be going in the worktree at `root`. A
+/// record this boot's live process still matches counts, and so does one
+/// that cannot be read: not knowing is not "finished".
+pub(crate) fn any_live(root: &Path) -> io::Result<bool> {
+    let found = records(root)?;
+    if found.is_empty() {
+        return Ok(false);
+    }
+    let boot = boot_id()?;
+    for (_, record) in found {
+        let Ok(record) = record else { return Ok(true) };
+        if record.boot == boot && starttime_of(record.pid)? == Some(record.starttime) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// What one `stop` did, in the words it will use.
 #[derive(Default, Debug)]
 struct Tally {
