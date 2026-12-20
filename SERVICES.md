@@ -1,0 +1,944 @@
+# Service bundles on the generic td server
+
+**Status: proposal.** This document is for the owner to review before
+any code lands. It describes the contract as it would be built; nothing
+here is implemented yet, and the normative documents it names
+(`TRUST.md`, `td-svc/DESIGN.md`, `td-update/ADMIN.md`, `AGENTS.md`) are
+amended in the increments that build each part, not by this document.
+
+A **service bundle** is a self-contained tree of td-built programs and
+data that runs a network service, such as the forge or the mail server,
+on a generic td server. The trusted build machine builds it with
+td-builder from the pinned recipe graph. An operator copies it over the
+admin SSH key, and td-admin installs it under `/var/opt/<service>/`.
+td-svc then runs it from there. A service update then needs no
+`update-from-source` and no reboot. The server image itself knows
+nothing about any particular service.
+
+Bundles add a third tier beside the two the principles already name.
+The system deployment is one thing, booted from `current` or
+`previous` (principle 6). Applications run many, side by side with a
+pointer. Services work the way the application tier was meant to:
+versions side by side under `/var/opt/<service>/`, with `current` and
+`previous` pointers, outside the deployment and outside `/td/store`.
+
+`/td/store` is a read-only part of the booted deployment, and only
+td-update's builder adds to it, so a bundle cannot go there. Bundles
+live on the persistent `@var` subvolume, which is mounted
+`rw,nodev,nosuid`, so bundle programs can run there but can never be
+setuid.
+
+## The model in brief
+
+- The forge VM runs `server-x86-64`, the same image every td server
+  runs. It holds no td-forge, no td-db-server, no td-https and no forge
+  account.
+- `td-builder bundle forge` on the trusted build machine builds the
+  `forge-bundle` recipe and writes `forge-<sha256>.nar`.
+- `ssh td-admin@HOST service-install forge SHA256 < forge-SHA256.nar`
+  stages, verifies and installs it, then starts its units.
+- `service-update`, `service-rollback`, `service-remove`,
+  `service-status` and `service-config` cover the rest of its life over
+  the same key.
+- Every bundle executable is a static PIE, so it runs the same on any
+  image, whatever commit that image was built from.
+- The manifest declares accounts, directories, units, ports, readiness
+  probes and state versions. It keeps mistakes out, but it is not a
+  boundary against the operator: the admin key already decides what
+  runs on the machine.
+
+## Bundle layout and identity
+
+### Recommendation
+
+```text
+/var/opt/forge/                     root:root 0755
+  bundles/<sha256>/                 root:root, read-only tree
+    manifest                        what the bundle asks for
+    provenance                      commit, recipe output hash, claims
+    bin/td-forge                    static PIE executables
+    bin/td-db-server
+    bin/td-https
+    debug/...                       debug companions, as in recipe outputs
+    share/forge.tdb                 data the programs read
+    share/forge-db.conf
+  current -> bundles/<sha256>
+  previous -> bundles/<sha256>
+  selection                         root-only transition record
+  config/                           root-owned operator inputs
+  state/                            service-owned directories
+  backups/                          pre-migration backups (optional)
+```
+
+- **The service name**: lowercase ASCII letters, digits and `-`, 1 to
+  32 bytes, starting with a letter. Names in use: `forge` and `mta`.
+- **Identity**: a bundle's ID is the SHA-256 of its NAR serialization,
+  written as 64 lowercase hex digits. NAR is the canonical form
+  td-builder already hashes store paths with. It records no timestamps,
+  owners or ordering accidents, so two machines that build the same tree
+  get the same digest. The digest names the directory, the operator
+  types it on the command line, and the installer checks against it.
+  `service-status` shows the first 12 digits.
+- **Source commit**: `provenance` is part of the hashed tree. It holds
+  the full source commit and whether the checkout was clean, the bundle
+  recipe's name and version, the recipe output's own NAR hash, and the
+  provenance claims the closure query gives for that output (the
+  `upstream-rust` and `upstream-runtime` lines, and any others). Because
+  the file is inside the hash, the digest binds the commit claim. That
+  claim is the build machine's word, exactly as a source-built
+  deployment's embedded commit is (`td-update/ADMIN.md`, "Job
+  lifetime"). The recipe output hash is what a second builder compares
+  to confirm the build.
+- **Contents**: everything a running instance executes or reads, apart
+  from the kernel and the few image tools the manifest names ("Image
+  interface" below). The tree is root-owned. Directories are 0555,
+  executables 0555 and other files 0444, and no service account can
+  write any of it.
+- **Pointers**: `current` and `previous` are relative symlinks into
+  `bundles/`. A switch writes `current.new`, renames it over `current`,
+  and syncs the directory, so a reader sees either the old pointer or
+  the new one, never neither.
+- **Retention**: at most three trees: `current`, `previous`, and the one
+  an operation is installing. After a successful install or update,
+  every other tree under `bundles/` is deleted. Rollback swaps
+  `current` and `previous` and deletes nothing.
+- **State is never inside a bundle.** Durable state lives in declared
+  directories under `state/` or in a declared account's home
+  (`/var/home/<account>`, the convention the forge's accounts already
+  use). A bundle switch does not touch state. State has its own version
+  ("State versions and migrations").
+
+### Alternatives
+
+- *Directories named for version or commit* (`forge/2026-12-20-abc123/`)
+  read more easily but are not unique: two builds of a dirty tree, or of
+  one commit with different pins, would share a name. The digest is
+  exact, and `service-status` shows the commit.
+- *A second store* (`/var/td/store`), with store-path names and a
+  profile pointer, looks like Nix profiles. But td's programs bake
+  `/td/store/...` paths in when they are built, so a second root only
+  helps after a path rewrite, which td refuses to do ("Target artifact
+  graph"). It adds a store without solving the runtime question below.
+- *Bundles in `/var/lib/td-services/`.* `/var/opt` is what the owner
+  asked for, and it matches the FHS meaning of add-on software with
+  variable data beside it.
+
+## Runtime libraries
+
+### What a td binary needs today
+
+Every Rust output links through td-link. By default the output is
+dynamic. Its `PT_INTERP` names td glibc's loader at
+`/td/store/<hash>-glibc-x86-64-<version>/lib/ld-linux-x86-64.so.2`, and
+its run path names that glibc output and the gcc-runtime output, all
+fixed when it is built (`td-link/DESIGN.md`, "What it links"). The
+hash in that path is input-addressed. Any change to the glibc recipe,
+the `debianRuntime` transform version or the Debian root lock gives a
+new path. A dynamic binary built from newer main therefore fails to
+exec with `ENOENT` on an image whose glibc path differs. That happens
+even when both glibc builds are the same upstream release.
+
+With `.static_link()`, a recipe builds a static PIE instead:
+`+crt-static`, which makes td-link link with `-static-pie`, so there is
+no `PT_INTERP`, no `DT_NEEDED` and no run path. The kernel still
+randomizes the load address. td-builder's install loop asserts that
+shape for every listed binary (`builder/src/build.rs`). The forge's
+three programs, `td-forge`, `td-db-server` and `td-https`, are already
+built that way.
+
+### Recommendation: every bundle executable is a static PIE
+
+The bundle recipe accepts an ELF only in the shape
+`assert_static_pie` already checks. It refuses a dynamic executable, a
+shared object, an interpreter path or a run path. The installer checks
+again on the target, after unpacking. Under this rule a bundle's code
+depends on the image for only three things: the kernel's system-call
+interface, the files it opens, and the image tools it executes. So an
+image and a bundle from different commits keep working together, in
+either order.
+
+Static glibc keeps two edges, and both are already true of the forge's
+static programs:
+
+- Name lookups: glibc 2.34 and later build the `files` and `dns` NSS
+  services into libc itself, and the imported glibc is 2.41. So
+  `getaddrinfo`, and the passwd lookups Rust's standard library makes,
+  load no module. An `nsswitch.conf` naming any other service would make
+  static glibc try to `dlopen` one. td's images ship no `nsswitch.conf`,
+  and glibc's built-in default uses only `files` and `dns`.
+- `iconv`, locales and `dlopen` are unavailable in the usual way. td's
+  Rust services use none of them.
+
+A bundle program finds its siblings and data through its own path,
+`std::env::current_exe()` (`/proc/self/exe`), never through `/bin` or
+`/etc`. td-svc starts units by their versioned path
+(`/var/opt/forge/bundles/<sha256>/bin/td-forge`), so a running
+instance keeps using its own version's `td-db-server` and `forge.tdb`
+even after `current` moves. A process started after the switch uses
+the new version.
+
+### Alternatives
+
+- *Building against the image's runtime.* This works only when the
+  bundle and the image share a glibc store path, which ties every
+  bundle to one image commit. That defeats the purpose. Rejected.
+- *Carrying the runtime closure and starting through its own loader*
+  (`bundle/store/...-glibc/lib/ld-linux-x86-64.so.2 --library-path ...
+  bin/prog`). An explicit loader works for the first exec only. When
+  the program executes a sibling by path, the kernel reads that
+  sibling's `PT_INTERP` and fails. Rewriting interpreters is the
+  post-hoc prefix rewrite td refuses.
+- *Carrying the closure and binding it at its own name.* Each store path
+  the bundle carries is bind-mounted read-only at its own
+  `/td/store/<name>` inside a private mount namespace for the unit,
+  which td-jail already knows how to build. This is the only option that
+  runs unmodified dynamic programs, such as PostgreSQL or git. Store
+  names are input-addressed, so a path the image also holds has the same
+  derivation, and the installer can compare NAR hashes. It needs a
+  td-jail profile for services and an `UNSAFE.md` amendment for the
+  mount surface. It is the defined extension for when a dynamic program
+  must ride in a bundle. Only the PostgreSQL option for td-mta needs it
+  ("td-mta").
+
+## The service manifest
+
+The installer holds the admin key, and installing a bundle means
+running the operator's code. The manifest is therefore **not a security
+boundary against the operator.** It exists for clarity: one file says
+everything the service needs from the machine. It also prevents
+accidents: a mistaken bundle cannot take over the console, a system
+account, the SSH port or the boot health chain. The rules are enforced
+once, in the shared validator that both td-builder (at build) and
+td-admin (at install) run, and td-svc checks the structural ones again
+when it loads the table.
+
+### Format
+
+The format is the stanza syntax of `/etc/td-svc.conf`, so unit stanzas
+read almost exactly like the table they become. A `[service]` stanza
+comes first, then account, directory and unit stanzas. Unknown keys,
+keys that do not apply, repeated keys and lines that are not
+`key=value` are all refused, as td-svc's own table refuses them
+(`td-svc/DESIGN.md` §3, "Nothing is accepted-and-ignored").
+
+```text
+[service]
+name=forge
+interface=1
+state-version=12
+image-tools=/bin/git /bin/ssh /bin/ssh-keygen
+config=operator-keys primary backup known-hosts review
+backup=bin/td-forge appliance backup
+restore=bin/td-forge appliance restore
+install-timeout=900
+
+[account td-git]
+ssh=operator-keys
+
+[account td-publish]
+
+[account td-review-https]
+
+[runtime-dir td-forge]
+owner=td-git
+mode=0700
+
+[runtime-dir td-publish]
+owner=td-publish
+group=td-git
+mode=2750
+
+[runtime-dir td-review-web]
+owner=td-git
+group=td-review-https
+mode=2710
+
+[state acme]
+owner=td-git
+mode=0711
+
+[unit forge-db]
+type=daemon
+account=td-git
+exec=bin/td-forge appliance database
+ready=bin/td-forge appliance database-ready
+ready-timeout=600
+restart=always
+after=netup
+
+[unit forge-review-https]
+type=daemon
+account=td-review-https
+condition=config/review
+listen=0.0.0.0:80 0.0.0.0:443
+exec=bin/td-forge appliance review-https
+after=netup
+restart=always
+```
+
+### What a bundle may ask for
+
+- **Units** (`[unit NAME]`): `type`, `exec`, `ready`, `ready-timeout`,
+  `restart`, `timeout`, `after`, `requires`, `stop-timeout`,
+  `memory-max`, `pids-max` and `cpu-weight`, with td-svc's own meanings.
+  `exec` and `ready` are paths relative to the bundle root plus literal
+  arguments. Every unit name starts with the service name and `-`.
+- **The account a unit runs as** (`account=`), which must be one of the
+  bundle's own. The renderer wraps the command in td-login's existing
+  credential switch: `exec-service-as` for a service-only account, and
+  `exec-as` for one with an SSH entry. The readiness probe runs the same
+  way.
+- **Accounts** (`[account NAME]`): a name only. td-admin allocates the
+  UID ("Accounts"). An optional `ssh=CONFIG` turns the account into an
+  SSH entry point. Its login shell is then the bundle's first `bin/`
+  program named in the manifest, reached through `current`, and its
+  authorized keys are the named config file plus the account's own
+  `~/.ssh/authorized_keys`. It has no TTY and one session, the policy
+  the forge's `td-git` has today.
+- **Directories**: `[runtime-dir NAME]` is created under `/run` at boot,
+  and before each start, with the declared owner, group and mode.
+  `[state NAME]` is created once under `/var/opt/<service>/state/` and
+  never removed by an update. Account homes are `/var/home/<account>`,
+  created at 0700 when the account is first published.
+- **Configuration** (`config=`): names of operator-supplied files under
+  `/var/opt/<service>/config/`, which are root-owned, 0644, and written
+  only by `service-config`. `condition=config/NAME` maps to td-svc's
+  `condition-path=`, so a unit waits for its enrollment exactly as the
+  forge's review pair does today.
+- **Listening ports** (`listen=`): one or two TCP addresses, privileged
+  or not ("Listening ports").
+- **Dependencies**: `after=` and `requires=` may name the bundle's own
+  units and the base units `hostname`, `td-firstboot`, `rootcheck`,
+  `netup` and `network`. A database such as td-db is the bundle's own
+  unit, as `forge-db` is.
+- **Image tools** (`image-tools=`): the absolute image executables the
+  bundle runs. The installer requires each to exist and be executable.
+  td-login is implied.
+- **State version, backup and restore** ("State versions and
+  migrations").
+- **An interface version** (`interface=`): the manifest format and the
+  set of td-svc keys, td-login verbs and base units the bundle relies
+  on. The image advertises the highest version it supports in
+  `/etc/td-service-interface`.
+
+### What is refused
+
+- root, and any account the image's own tables name. A bundle cannot
+  run as `td-admin`, `td-admin-build`, the primary account or another
+  bundle's account.
+- `tty=`, `activate=`, `cgroup=session`, `pair-exec`, `console=`,
+  `unless-exists=` and a raw `condition-path=`: the console,
+  primary-session activation and session handoff all belong to the
+  image.
+- Any `exec` or `ready` outside the bundle tree, apart from the implied
+  td-login wrapper. A unit also cannot choose `log=` or `stop=`: every
+  bundle unit logs to `/var/log/svc/<unit>.log` and uses `stop=leaf`,
+  so a stop always ends everything the unit started.
+- A port the base image uses (22), a port another installed bundle has
+  declared, more than two `listen=` addresses on one unit, and anything
+  but TCP.
+- Capabilities, setuid (also impossible on `@var`), device access and
+  namespaces. The manifest has no key for any of them.
+- A unit name that collides with any base or installed unit, a
+  dependency on any base unit outside the list above, and a dependency
+  on another bundle's unit. Each service stands alone.
+- Any ELF in the tree that is not a static PIE.
+- An `interface` newer than the image supports.
+
+No base unit can depend on a bundle unit, and `bootsuccess` never waits
+for one. A failing service therefore never fails a boot's health check
+or rolls the system deployment back, and a system rollback never touches
+`/var/opt`.
+
+### Accounts
+
+Bundle accounts come from the existing root-owned account ledger,
+`/var/lib/td/accounts.tsv`, under a new kind, `service`. Each row is
+`service<TAB>NAME<TAB>UID`, keyed by the account name. New service UIDs
+come from 50000 through 59999. That range lies above the human UIDs and
+below the application range that starts at 65536. As for every ledger
+kind, a UID is never reused, and removing a service keeps its rows, so
+a reinstall runs as the same accounts and finds its state. The forge's
+current accounts carry over as rows outside the range: `td-review-https`
+979, `td-git` 980 and `td-publish` 981. This carried list is compiled
+in, like the application carried block. It means the forge's state
+needs no `chown`.
+
+The installer also writes `/var/lib/td/service-accounts.tsv` (root,
+0644). It holds one row per account of a currently installed service:
+name, UID, home, shell or `!td-service`, and SSH keys file. At boot,
+td-firstboot appends those rows to the read-only account projection it
+already publishes before consumers start (`td-install/INSTALLER.md`,
+the saved-name projection). It also renders an SSH `Match User` block
+and an `AllowUsers` entry for each SSH entry account, the way it
+renders the forge's `td-git` block today. A row whose name or UID
+collides with an image account refuses that row and reports it. It
+never refuses the boot.
+
+**New accounts take effect at the next boot.** td-login's threat model
+states that account-table publication happens before consumers start,
+and that live rewriting while readers run is outside its model
+(`td-login/THREAT-MODEL.md`). A `service-install` that adds accounts
+therefore installs the bundle, writes the ledger and account rows, and
+requests the ordinary orderly reboot, unless `--no-reboot` is given.
+The service's units start on that boot. An update that adds no account,
+which is the usual case, never reboots. The forge's migration adds no
+account ("Moving the live forge").
+
+### Listening ports
+
+td-svc gains one key, `listen=`, available to bundle units and to the
+base table alike. Before it spawns the leader, td-svc, which is root,
+binds each address with `std::net::TcpListener::bind`. It passes the
+first listener as the leader's stdin and the second as its stdout, and
+stderr still goes to the unit log. td-login's credential switch passes
+stdin and stdout through. This is exactly the contract by which
+`td-forge appliance start-review-https` hands 80 and 443 to td-https
+today (`td-https --inherited`), moved out of the forge's root launcher
+and into the supervisor. The supervisor and sibling units do not keep
+copies. A failed bind fails the start without starting the program. It
+needs no new `unsafe` (I1), and no `pre_exec` (I2), because `Stdio`
+takes owned descriptors.
+
+Two listeners per process covers every service in view. The forge's
+gateway needs 80 and 443. td-mta's processes are each one profile: the
+HTTPS frontend takes 443 and 80, the SMTP receiver takes 25.
+
+Alternatives: lowering `net.ipv4.ip_unprivileged_port_start` to 0 on
+servers is simpler still. But then any local account can take 25 or 443
+first, and nothing records which service owns a port. Granting ambient
+`CAP_NET_BIND_SERVICE` would need td-login to keep capabilities across
+its switch, which means new syscall surfaces. Passing more than two
+descriptors would mean descriptor numbers above 2, which std cannot
+place without `pre_exec` or a raw `dup2`.
+
+## Delivery and installation
+
+### Building a bundle
+
+A bundle is a recipe. `forge-bundle` has the static `td-forge`,
+`td-db-server` and `td-https` outputs as inputs. It copies their
+`bin/` and debug companions, writes `share/`, and writes the manifest
+from a committed file (`td-forge/bundle.manifest`). Its checks run the
+shared validator: every ELF is a static PIE with a build-ID-matched
+companion, every `exec` and `ready` path exists in the tree, and
+`state-version` agrees with the packaged schema it ships. Like any
+recipe output, it is zone one.
+
+`td-builder bundle NAME [--out DIR]` builds the recipe from the
+checkout. It then assembles the bundle tree: the recipe output, plus
+`provenance` holding the commit, its cleanliness, the recipe output's
+NAR hash and the closure query's provenance claims. It writes the NAR
+as `NAME-<sha256>.nar` and prints the digest and commit. A dirty
+checkout is allowed, and `provenance` says so.
+
+Any machine that can build the graph can build a bundle: the
+development machine, a builder server, or the target itself with an
+ordinary account's checkout. The target never needs to build.
+
+### Operations
+
+All of these are new words in td-admin's fixed SSH vocabulary. None
+accepts a path, a command, a shell or a revision. Bundle bytes arrive on
+the SSH channel's stdin.
+
+| Command | Effect |
+| --- | --- |
+| `service-install NAME SHA256` | Install a service that is not installed. |
+| `service-update NAME SHA256 [--forward-only]` | Replace an installed service's bundle. |
+| `service-rollback NAME [--restore]` | Swap `current` and `previous` and restart. |
+| `service-remove NAME` | Stop the units and delete the bundles. State, config and accounts stay. |
+| `service-status [NAME]` | Services, their current and previous IDs and commits, state versions and each unit's td-svc state. |
+| `service-config NAME FILE` | Replace one declared config file with stdin's bytes. |
+| `service-logs NAME UNIT` | The last 64 KiB of that unit's log. |
+
+The two verbs that take a bundle, and `service-config`, read stdin
+into `/var/lib/td-admin/incoming/`, a directory owned by UID 986 with
+mode 0700, up to 1 GiB for a bundle and 64 KiB for a config file. They
+then submit a job to the root service and return its ID. Job lifetime,
+`status`, `logs`, `cancel` and the one-job-at-a-time rule are
+td-admin's existing ones (`td-update/ADMIN.md`, "Job lifetime"). A
+service job and a system update never run together. A lost reply is
+resolved with `status`.
+
+### Install and update
+
+The root service runs one job as follows:
+
+1. **Admit.** Open the staged file without following links, copy it
+   into root-private staging while hashing, and require the digest the
+   request named. The UID-986 copy is never read twice.
+2. **Unpack.** Unpack the NAR into
+   `/var/opt/NAME/bundles/.<sha256>.partial`, make it root-owned and
+   read-only, hash the tree again, and parse and validate the manifest
+   and `provenance`. Check every ELF, the interface version and the
+   image tools. Run `td-svc check` over the base table together with
+   the bundle table as it would be rendered. Rename the tree to its
+   digest. Up to this point nothing running has changed.
+3. **Prepare.** Allocate or match the ledger rows, create the declared
+   state directories, and compare `state-version` with the installed
+   one ("State versions and migrations").
+4. **Stop.** On an update, ask td-svc to stop the service's units and
+   wait for each to settle `stopped` (a `stop=leaf` stop proves its
+   leaf empty).
+5. **Switch.** Record `selection` as `pending <new> after <old>`, move
+   `previous` to the old `current`, rename the new `current` into
+   place, render `/var/lib/td-svc/bundles.conf` from every installed
+   service's `current` manifest, and send td-svc `reload`. td-svc
+   reloads transactionally, so a refused table changes nothing.
+6. **Start and wait.** Start the units and poll td-svc's status until
+   every daemon reports ready and every oneshot has exited 0, or until
+   `install-timeout` passes (default 300 seconds). A unit that fails,
+   is skipped, or falls into the capped hold fails the job at once.
+7. **Commit.** Record `selection` as `current <new> previous <old>`,
+   prune the other trees, and record the job's outcome with service,
+   digest, commit, previous digest and state versions.
+
+The job writes each record by writing a file, syncing it, renaming it
+and syncing the directory, as td-admin's job records are written.
+
+### Failure handling
+
+- **Before the switch** (admission, unpacking, validation, preparation):
+  nothing running has changed. The partial tree is removed and the job
+  fails.
+- **After the switch, state version unchanged**: the job rolls back by
+  itself. It stops the new units, renames `current` back, re-renders,
+  reloads, starts the old units and waits for them as in step 6. The
+  job then fails with `restored <old>`, or `restore failed` if the old
+  version also does not come up. Either way it says what is running.
+- **After the switch, state version changed**: the job does **not**
+  roll back by itself. The migration may already have committed, and an
+  older binary must refuse a newer state. The new bundle stays
+  `current`, its units stay as td-svc left them, and the job fails with
+  `failed after state change`. The operator either installs a fixed
+  bundle (`service-update`) or restores (`service-rollback --restore`,
+  below).
+- **Interrupted** (td-admin, td-svc or the machine restarted mid-job):
+  as for system updates, nothing retries. At startup td-admin reads
+  `selection`. If it finds `pending`, it reports the job as interrupted
+  and names both digests, and it leaves the pointers as they are. On
+  the next boot td-svc starts whatever `current` the rendered table
+  names. The operator decides with `service-status`.
+
+### State versions and migrations
+
+`state-version` is a non-negative integer naming the layout of the
+service's durable state. For the forge, that is the td-db schema
+version of `forge.tdb`, which the recipe check ties it to. A bundle
+must meet two requirements, which the forge already meets
+(`td-forge/OPERATOR.md`, "Update the forge"):
+
+- its migration runs forward only, as one transaction or resumably, and
+  is complete only when its readiness probe passes. The forge's
+  `forge-db` readiness probe is this migration;
+- it refuses to serve a state newer than its own version and never
+  writes to one.
+
+An update that changes `state-version` needs one of the following:
+
+- **a declared `backup`.** After stopping the old units and before the
+  switch, the installer runs the *old* bundle's `backup` command as a
+  oneshot, as the first declared account, with one argument: a fresh
+  directory `/var/opt/NAME/backups/<old-sha256>/`. It keeps only the
+  latest backup. `service-rollback --restore` stops the units, switches
+  back, runs the old bundle's `restore` with that directory, and starts
+  the old units;
+- **`--forward-only`**, by which the operator accepts that no automatic
+  route back exists. The service's own documentation states the
+  recovery, as `td-forge/OPERATOR.md` does today for a whole-disk
+  backup.
+
+`service-rollback` without `--restore` refuses whenever the versions of
+`current` and `previous` differ.
+
+### Rollback and removal
+
+`service-rollback` swaps `current` and `previous` using the switch,
+start, wait and commit steps above. A second rollback returns to where
+it started. `service-remove` stops the units, drops them from the
+rendered table, reloads, and deletes `bundles/`, `current`, `previous`
+and the service's rows in `service-accounts.tsv`. It keeps `config/`,
+`state/`, `backups/`, the account homes and the ledger rows. Deleting
+state is a deliberate act outside this vocabulary: there is no
+`--purge`.
+
+### Boot
+
+td-svc reads `/etc/td-svc.conf`, then `/var/lib/td-svc/bundles.conf`
+if that file exists. It requires the file to be root-owned and regular,
+writable by no one else, with root-owned ancestors and no links, the
+checks `condition-path=` makes. td-svc validates the two together as one
+graph. If the bundle table is invalid, names an interface the image
+does not support, or breaks a bundle rule, td-svc reports this once and
+runs the base table alone. A bad bundle table never costs the base boot
+(I5 and the server's health contract keep their meaning). A base
+oneshot, `services-prepare`, ordered after `td-firstboot`, creates the
+declared runtime directories before any bundle unit starts.
+
+## Provenance and TRUST.md
+
+Bundles are a new way for td-built code to reach a machine. They use
+the same builder, the same pins and the same trust roots, but a
+different delivery path. **No new trust root is needed.** The Debian
+build root, its imported glibc and libgcc, and the upstream Rust
+toolchain compile and link every bundle exactly as they do every image.
+No foreign payload, upstream data class or unbuilt code enters. What is
+new is a delivery path, and a statement of what td records and what it
+does not establish. The proposed section follows, as it would be added
+to `TRUST.md` after "td store on a foreign deployment host":
+
+> ## Service bundles
+>
+> A service bundle (`SERVICES.md`) is a zone-one recipe output delivered
+> outside a system deployment. td-builder builds it from the pinned
+> recipe graph, on a machine the operator trusts, with the same pins,
+> Debian build root and Rust toolchain as any image, so it adds no trust
+> root and no class of foreign output or code. Its ELFs are static PIEs
+> with debug companions, under the profiling contract below; a bundle
+> recipe refuses a dynamic ELF, a marked foreign payload, a build-root
+> path and a symlink leaving the tree.
+>
+> - Provenance: `td-builder bundle` writes into the bundle the source
+>   commit and whether its tree was clean, the recipe output's NAR hash
+>   and the closure query's provenance claims for that output. The
+>   bundle's identity is the SHA-256 of its NAR, which binds that
+>   record. The commit is the build machine's assertion, as a
+>   source-built deployment's is. The recipe output hash lets a second
+>   builder confirm the build; td does not require one.
+> - Entry: only td-admin's root service writes `/var/opt`, and only for
+>   a job the designated admin SSH key requested
+>   (`td-update/ADMIN.md`). It admits a bundle only at the digest the
+>   request names, unpacks it into a root-owned read-only tree, hashes
+>   the tree again, refuses any ELF that is not a static PIE, and renames
+>   the tree whole into place. `/td/store` is never written, and no
+>   bundle byte enters a deployment, an image or a closure.
+> - Execution: bundle programs run only as td-svc units, as the service
+>   accounts their manifest declares and the account ledger allocates,
+>   never as root or as an account the image names; `@var` is `nosuid`.
+>   They execute the image tools their manifest names and nothing else
+>   of the image's.
+> - Record: each install, update, rollback and removal is a retained
+>   td-admin job recording the service, digest, commit, previous digest,
+>   state versions and outcome.
+>
+> td establishes that the bytes that run are the bytes the operator
+> named, built from the graph by the operator's builder. It does not
+> establish that the builder was honest or that the commit claim is
+> true, which is the same limit `td-update trust-image` states for an
+> unsigned deployment. An image's closure and provenance claims never
+> include a bundle; each bundle's claims are its own.
+
+Other normative text the increments amend:
+
+- **AGENTS.md, principle 7's remote administrator exception.** Today
+  the admin key may request signed-release or fixed-main installation,
+  rollback and reboot, and "no caller-supplied command or source is
+  admitted". Bundles give that key a new authority: running code the
+  operator's builder produced, as unprivileged service accounts with the
+  ports the manifest declares. The proposed added sentence: "The same
+  key may install, update, roll back and remove service bundles
+  (`SERVICES.md`): td-built code from the operator's own builder, run
+  only as the bundle's own unprivileged service accounts."
+  `td-update/ADMIN.md`'s introduction and its "Interface and identities"
+  section change to match. This is the main decision for the owner.
+- **AGENTS.md, principle 6.** "the future application tier retains
+  versions side by side" gains "as installed service bundles do
+  (`SERVICES.md`)", and the routing list gains one line for this
+  document. Both stay within the word budget.
+- **Principle 5 is unchanged.** Bundles travel over the admin SSH
+  channel only. The release site serves no bundles: serving them would
+  be a third thing it hosts, which the principle does not allow.
+- **`td-svc/DESIGN.md`**: the bundle table, the `listen=` key, the
+  bundle rules and `services-prepare` (§3 and §10, "Profiles").
+- **`td-login/threat-model/account-database.md`**: service rows in the
+  ledger and the projection. **`td-authd/DESIGN.md`**, "Workload
+  account ledger": the `service` kind and its range.
+- **`td-profiler/DESIGN.md`**: bundle ELFs carry companions, but the
+  image's object index does not include them, so bundle frames show as
+  unresolved until an increment teaches the profiler to read a bundle's
+  `debug/`. That is a stated coverage boundary, not a gap in the
+  producer contract.
+
+Alternatives: *signed bundles.* A separate bundle-publisher key, held
+like the release root, would sign bundles, so that a stolen admin key
+alone could not install new code. This is stronger, but it adds a key
+to manage, and the owner already treats the admin key as
+root-equivalent. It could be added later without changing the layout.
+*Building on the target from trusted main* (`service-install forge
+--from-main`, built as UID 985 like `update-from-source`) keeps
+ADMIN.md's "no caller-supplied code" claim exactly. But it needs a
+target that can build, which a small forge VM is not, and it is the
+slowness the owner wants to avoid.
+
+## The generic server image
+
+### What stays and what moves
+
+The `server-x86-64` image keeps what every server needs and nothing
+service-specific:
+
+- boot, td-init, td-svc, td-firstboot, td-login, td-sshd and td-netd,
+  and the health chain (`hostname`, `netup`, `sshd`, `bootsuccess`,
+  `healthwatch`);
+- td-admin, td-update and the bundle installer, the admin and builder
+  accounts, and the source-build launchers;
+- the profiler and its evidence;
+- the uutils userland, git, the OpenSSH client and `ssh-keygen`,
+  ripgrep and fd. These are the image tools a bundle may name, and the
+  image keeps them for as long as any supported bundle interface lists
+  them.
+
+Each service moves into its bundle: `td-forge`, `td-db-server`,
+`td-https`, `forge.tdb`, `forge-db.conf`, the eight forge units, the
+three forge accounts (as ledger rows), the forge's `/run` directories,
+its SSH `Match` block (rendered from `service-accounts.tsv`), and its
+provisioned files (as `config/`).
+
+`td-db-server` and `td-https` belong in each bundle, not in the image.
+Both are small static programs. A service that ships the database and
+gateway it was tested with cannot be broken by an image update that
+changes the store format or a gateway flag. Two services that both want
+td-db run two instances anyway, as `forge-db` is one today.
+
+`forge-server-x86-64` and `./build-server-image --forge` are deleted.
+`builder-server-x86-64`, which grants KVM and starts no worker, is
+unaffected.
+
+A fresh forge is then a generic disk (`./build-server-image --admin-key
+admin.pub`), plus `service-config forge operator-keys < operator.pub`
+and the other inputs, plus `service-install forge SHA256 < bundle`,
+plus the one reboot that publishes its new accounts. The forge's own
+initialization (`init`, `import`, `protect-main`) is unchanged.
+
+Alternatives: *a shared HTTPS gateway in the image*, routing by SNI to
+each service's SCGI socket, as td-https can already route two origins.
+It would let the forge and td-mta share 443 on one machine. This
+proposal keeps one service per port and one service per machine for
+now; the shared gateway is a later, separate decision. *Keeping
+td-db-server in the image* as a shared runtime would save a few
+megabytes, at the cost of exactly the image/bundle coupling static
+bundles avoid.
+
+### Moving the live forge
+
+The forge's state is its account homes (`/var/home/td-git`,
+`/var/home/td-publish`, `/var/home/td-review-https`), the operator state
+in `/var/lib/td/forge-acme`, and the provisioned files
+`/var/lib/td/forge-{key,primary,backup,hosts,review,listen}`, all on
+`@var`. All of it must survive, along with the host key and UIDs. The
+move takes one last forge-profile update onto the generic layout, then
+the switch to the generic image:
+
+1. **Forge on the generic layout** (a forge-profile landing). The forge
+   profile adopts every path and mechanism a bundle will use, while
+   still running its built-in forge. Its init writes the carried ledger
+   rows (979 to 981) and their `service-accounts.tsv` rows if they are
+   absent. It copies the provisioned files into
+   `/var/opt/forge/config/` and `forge-acme` into
+   `/var/opt/forge/state/acme`, keeping the originals so that rolling
+   back to the previous deployment still works. Its units use td-svc's
+   `listen=` in place of the root launcher, and read the new paths. Its
+   image tables drop the three accounts, which the projection now
+   supplies. The forge profile loads no bundle table, so this image
+   ignores an installed bundle if a later rollback returns to it. The
+   operator runs `update-from-source`, reboots, and checks `queue`,
+   `mirrors` and `https-status`.
+2. **Retire the originals** (a second forge-profile landing, once step
+   1 has run for a while as `current`). Its init removes the legacy
+   copies, together with the `RETIRED_FORGE_STATE` paths. The previous
+   deployment is now step 1's, which reads only the new paths.
+3. **Qualify the bundle.** The integration tier installs `forge-bundle`
+   on a disposable generic server. It exercises install, a forward
+   state migration through the readiness probe, a failed start rolled
+   back by the job itself, `service-rollback` and the review pair on 80
+   and 443.
+4. **Cut over** (the landing that deletes the forge profile). The
+   updater installed on the forge image asks the new source for its own
+   variant's profile and accepts only a receipt that names it
+   (`td-update/ADMIN.md`, "Source and build boundary"). So the recipe
+   stem `forge-server-x86-64` stays, as an alias that builds the generic
+   server deployment, whose `os-release` says `server-x86-64`. After the
+   first update, the machine's own updater asks for `server-x86-64`.
+   The alias stays until no forge disk boots the old variant. On the
+   live forge the
+   operator runs `update-from-source`, then reboots into the generic
+   image. The forge is down from then until the next step, which takes
+   a minute or two. The operator then runs `service-install forge
+   SHA256 < forge-SHA256.nar`, with a bundle built from the same commit.
+   The accounts already exist, so no further reboot is needed. Checks
+   as in step 1.
+
+If step 4 goes wrong, `ssh td-admin@HOST rollback` boots step 2's
+forge-profile deployment. That deployment runs its built-in forge over
+the same state and ignores the bundle. The schema version is unchanged
+because both come from the same commit.
+
+Alternative: installing the bundle before the reboot, dormant behind
+an "image shadows bundle" rule, would remove the downtime in step 4,
+at the cost of a mechanism used exactly once. This proposal accepts the
+downtime instead.
+
+## td-mta
+
+### What it needs
+
+- **A database.** Today td-mta stores everything in PostgreSQL 17, its
+  only backend (`td-mta/STORAGE.md`, `td-mta/POSTGRES.md`). On the
+  production mail host, a Debian machine, that server runs from a td
+  store of its own ("td store on a foreign deployment host"). The move
+  to td-db is under way. `td-mta-schema` maps schema 46 onto td-db,
+  `td-mta-pg2db` converts a fenced store and compares it, and a
+  two-hour deployment soak gates a release that serves from td-db
+  (`td-mta/PRODUCTION.md`, "td-db deployment soak"). td-mta itself has
+  no td-db backend yet.
+- **Ports.** Inbound SMTP on 25 (receiver profile), JMAP over HTTPS on
+  443, and ACME HTTP-01 on 80 (frontend and ACME profiles). Outbound
+  SMTP to relays needs egress only. Each profile is its own process
+  with at most two listeners, which fits `listen=`.
+- **TLS.** This is in-process: rustls over td's primitives through
+  td-crypto, with td-mta's native ACME and certificates kept in its
+  database (`td-mta/ACME.md`). Nothing comes from the image.
+- **Accounts.** One per profile, matching production's separate UIDs
+  for the frontend, receiver, each relay and ACME.
+- **Storage.** The database store in `state/`, and backups on a data
+  volume (`td-disks`) or pulled off the host.
+- **Schedules.** Backups, health reports and integrity checks run
+  today as systemd timers.
+
+### How it fits
+
+The recommendation is that td-mta runs on td as an `mta` bundle once
+its td-db backend lands. The bundle would hold a static `td-mta`, a
+static `td-db-server` running as the bundle's own `mta-db` unit with
+the packaged `mail.tdb` schema, and one unit per profile, each with its
+listeners. That is the forge's shape exactly, and it needs nothing the
+forge does not.
+
+### What blocks it today
+
+1. **PostgreSQL.** No td image or bundle can run it without the
+   closure-binding extension ("Runtime libraries"). On top of that,
+   PostgreSQL's operations (the writer fence, base backups, `pg_dump`
+   schedules) are written for systemd on Debian. This is the reason
+   td-mta does not run on td.
+2. **No recipe.** td-mta is built by `td-mta/deploy` with host Cargo,
+   not from the recipe graph. A static `td-mta` recipe, using the Rustls
+   closure `builder/src/crypto_policy.rs` already admits, is needed
+   before a bundle can contain it.
+3. **Inherited listeners.** td-mta binds its own sockets, relying on
+   systemd's capability grant. `td-mta/DESIGN.md` already allows
+   reviewed inherited-listener support; td-mta needs to accept its
+   listeners on stdin and stdout as td-https does.
+4. **Schedules.** td-svc has no timer. A bundle can run each schedule
+   as a daemon that sleeps between runs, as the forge's watchers do. A
+   td-svc timer type is the alternative and would be its own design.
+
+Decision for the owner: **td-db (recommended), or a PostgreSQL bundle.**
+Waiting for td-db needs no new td mechanism and retires PostgreSQL from
+the mail path. A PostgreSQL bundle could run td-mta on td sooner. It
+would need the closure-binding extension with its mount surface,
+PostgreSQL's process model (`initdb` and `postgres` executing each
+other by path) inside that namespace, and the operational tooling moved
+off systemd. All of that is work on a backend td-mta is leaving.
+
+## Where the docs and code live
+
+- **This document**, `SERVICES.md` at the repository root. It sits
+  beside `APPLICATIONS.md` and `WORKLOADS.md` because, like them, it
+  spans several crates (td-svc, td-update, td-firstboot, td-login and
+  the builder) and amends `TRUST.md`. It becomes normative, with a
+  routing line in `AGENTS.md`, in the first increment that builds a
+  part.
+- **The manifest and bundle model**: shared source in
+  `engine/src/service_bundle.rs`, as `engine/src/workload_accounts.rs`
+  is shared today. That covers the parser, the validator, the static-PIE
+  check and the renderer to td-svc stanzas. td-builder uses it at build
+  time and td-update at install time, without a new crate dependency
+  in the zero-dependency workspace.
+- **NAR reading**: `builder/src/nar.rs`'s reader moves into engine as
+  shared source, so td-update can unpack without td-builder.
+- **td-builder**: the `bundle` verb, beside `build`.
+- **recipes**: `forge-bundle.rs` and later `mta-bundle.rs`. The
+  committed manifests live with their services (`td-forge/bundle.manifest`).
+- **td-svc**: the bundle table, the bundle rules and the `listen=` key.
+- **td-update** (td-admin): the `service-*` verbs, the installer, the
+  `selection` record and the job kinds.
+- **td-firstboot**: the `service` ledger kind, the account projection
+  and the SSH render. **td-login** reads the projected tables as it
+  does today.
+- **recipes/src/recipes/system-x86-64.rs**: `services-prepare`,
+  `/etc/td-service-interface`, `/var/opt`, and finally the removal of
+  `FORGE`, `FORGE_UNITS` and the forge init steps.
+
+## Increments
+
+Each increment is one green, independently landable commit (or a short
+series), in this order:
+
+1. **This proposal**, docs only.
+2. **Manifest model.** `engine/src/service_bundle.rs`: the parser,
+   validator and renderer, with host tests over the forge's manifest and
+   refusal cases. Nothing uses it yet.
+3. **Bundle recipe and export.** `forge-bundle`, its checks, the
+   `td-builder bundle` verb, and the shared NAR reader. A bundle can be
+   built and inspected; nothing installs it.
+4. **Service accounts.** The ledger's `service` kind with the carried
+   forge rows, `service-accounts.tsv`, td-firstboot's projection and
+   SSH render, and the td-login and td-authd amendments. A host test
+   and the server boot oracle check that a staged row is projected and
+   that an SSH entry account is admitted with its forced shell.
+5. **td-svc.** The bundle table, the bundle rules, `listen=` and
+   `services-prepare`. Recipe tests render a fixture bundle table; the
+   server boot oracle checks that an invalid table leaves the base boot
+   healthy.
+6. **td-admin service verbs.** Install, update, rollback, remove,
+   status, config and logs, with staging, verification, `selection`,
+   the job rolling back by itself, and state-version handling. This
+   increment adds the `TRUST.md` section, the AGENTS.md principle 6 and
+   7 amendments with the routing line, and the `ADMIN.md` changes. An
+   integration-tier KVM oracle installs a fixture bundle on a disposable
+   server and drives a successful update, a failed start rolled back by
+   the job, a refused digest, `service-rollback` and removal.
+7. **Forge on the generic layout** (the first forge step above). Live
+   forge: `update-from-source` and reboot.
+8. **Forge bundle qualification** in the integration tier (the third
+   forge step).
+9. **Retire the forge's legacy copies** (the second forge step).
+10. **Cut over.** Delete the forge profile and `--forge`, turn the
+    `forge-server-x86-64` stem into the generic-server alias, and
+    rewrite `td-forge/OPERATOR.md`'s disk and
+    update sections for bundles. Live forge: `update-from-source`,
+    reboot, `service-install`.
+11. **td-mta**, after its td-db backend: the static recipe, inherited
+    listeners, the `mta` bundle and its qualification.
+
+Later and optional: disk images that carry bundles
+(`./build-server-image --bundle FILE`, which also avoids the first
+install's reboot), live account publication, the profiler reading
+bundle companions, a shared SNI gateway, and signed bundles.
+
+## Decisions for the owner
+
+1. **The admin key's authority.** Bundles let the admin key run
+   operator-built code as unprivileged service accounts. That amends
+   principle 7's exception and ADMIN.md's "no caller-supplied code"
+   claim. Accept, or require signed bundles, or build on the target
+   from trusted main?
+2. **td-mta's database.** td-db (recommended: wait for its backend), or
+   a PostgreSQL bundle through the closure-binding extension?
+3. **First install of a service with new accounts.** One reboot
+   (recommended), or live account publication, which amends td-login's
+   threat model and needs a mount surface?
+4. **Ports.** One service per port, and so one web-facing service per
+   machine, until a shared SNI gateway exists (recommended)?
+5. **State-changing updates.** Require a declared `backup` or an
+   explicit `--forward-only` (recommended), or allow them silently?
+6. **The forge cutover's downtime.** A minute or two between reboot
+   and `service-install` (recommended), or an "image shadows bundle"
+   rule to install first?
+7. **The forge's forwarded-port mode** (`listen forwarded 8081 8444`).
+   With `listen=`, the bundle offers direct 80 and 443 only, unless
+   forwarding is still wanted on td.
+8. **Names and location**: services `forge` and `mta` under `/var/opt`,
+   and the service UID range 50000 to 59999.
