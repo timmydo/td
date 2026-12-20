@@ -85,6 +85,9 @@ pub struct Peer {
     /// The most a message weighs: `LARGE`, or less in a test, so that a
     /// message past `behind` need not be hundreds of MiB.
     large: usize,
+    /// How long `goodbye` and `finish` wait: `DRAIN`, or longer in a test
+    /// whose far side is a child that must start on a loaded host first.
+    drain: Duration,
     writer: Option<JoinHandle<()>>,
     /// The socket, when there is one: ssh's streams end with its process.
     stream: Option<UnixStream>,
@@ -226,6 +229,7 @@ impl Peer {
             waiting,
             behind: BEHIND,
             large: LARGE,
+            drain: DRAIN,
             writer: Some(writer),
             stream,
             link: Some(link),
@@ -266,7 +270,7 @@ impl Peer {
         let Some(sender) = self.link.as_ref().map(Link::sender) else {
             return;
         };
-        let deadline = Instant::now() + DRAIN;
+        let deadline = Instant::now() + self.drain;
         let sending = std::thread::Builder::new()
             .name("td-agent-peer-bye".into())
             .spawn(move || {
@@ -282,7 +286,7 @@ impl Peer {
     /// Lets what was queued go, for a moment, before the connection closes.
     pub fn finish(mut self) {
         self.out = None;
-        let deadline = Instant::now() + DRAIN;
+        let deadline = Instant::now() + self.drain;
         if let Some(writer) = self.writer.take() {
             while !writer.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
@@ -432,7 +436,11 @@ mod tests {
     }
 
     /// A window closing as it sends over ssh: what it sent gets there, where
-    /// dropping the link would kill ssh with it unsent.
+    /// dropping the link would kill ssh with it unsent. The child reads
+    /// only after `finish` has begun, and starting `sleep` and `cat` on a
+    /// loaded host can take longer than `DRAIN`, so the wait here is one
+    /// no scheduling delay reaches; `finish` still returns as the child
+    /// exits.
     #[test]
     fn what_was_sent_over_a_child_goes_before_it_is_finished() {
         let scratch = td_fs::TempDir::new("td-agent-peer").unwrap();
@@ -452,7 +460,8 @@ mod tests {
             ),
         ]);
         let link = Link::spawn(command, OPTIONS).unwrap();
-        let peer = Peer::started(link, None, None).unwrap();
+        let mut peer = Peer::started(link, None, None).unwrap();
+        peer.drain = Duration::from_secs(120);
         assert!(peer.send(b"the last words".to_vec()));
         peer.finish();
         let got = std::fs::read(&out).unwrap();
