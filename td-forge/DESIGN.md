@@ -3462,8 +3462,9 @@ receipt links back to history so the read rechecks the current grant.
 No link runs a command, connects to the builder or verifies a session.
 
 The [td-mux workflow](../td-mux/DESIGN.md)
-uses a prepared workspace on a reachable builder. The desktop image
-includes td-mux beside td-sandbox. On another Linux host build it with
+uses a prepared workspace on a reachable builder. Every td image
+includes td-mux; the desktop image also includes td-sandbox. On another
+Linux host build it with
 `cargo build --release --locked --manifest-path td-mux/Cargo.toml` and
 use the documented `--here` option only inside an isolated environment.
 On a td desktop builder run

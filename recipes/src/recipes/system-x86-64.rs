@@ -6209,14 +6209,6 @@ fn collect_root_steps(
             link: "{root}/real-root/bin/td-term".into(),
         })?;
         add(Step::CopyTree {
-            from: "{in:td-mux}".into(),
-            dest: "{root}/real-root{in:td-mux}".into(),
-        })?;
-        add(Step::Symlink {
-            target: "{in:td-mux}/bin/td-mux".into(),
-            link: "{root}/real-root/bin/td-mux".into(),
-        })?;
-        add(Step::CopyTree {
             from: "{in:td-sandbox}".into(),
             dest: "{root}/real-root{in:td-sandbox}".into(),
         })?;
@@ -6228,6 +6220,17 @@ fn collect_root_steps(
     add(Step::CopyTree {
         from: "{in:td-term-terminfo}".into(),
         dest: "{root}/real-root{in:td-term-terminfo}".into(),
+    })?;
+    // td-mux, the terminal multiplexer, on every profile: a devbox's shell
+    // sessions outlive the SSH connection (td-forge/DEVBOXES.md,
+    // "Connecting"). It needs the terminfo entry above.
+    add(Step::CopyTree {
+        from: "{in:td-mux}".into(),
+        dest: "{root}/real-root{in:td-mux}".into(),
+    })?;
+    add(Step::Symlink {
+        target: "{in:td-mux}/bin/td-mux".into(),
+        link: "{root}/real-root/bin/td-mux".into(),
     })?;
     if sys.desktop() {
         // td-photo, the photo tool, a static system-tree program run from the
@@ -7525,7 +7528,6 @@ const DESKTOP_INPUTS: &[&str] = &[
     "td-agent",
     "td-sandbox",
     "td-term",
-    "td-mux",
     "td-photo",
     "td-editor",
     "td-pass",
@@ -20038,7 +20040,14 @@ mod server_tests {
         assert_eq!(server.name, "server-x86-64");
         assert!(server.payload_inputs.is_none());
         assert!(!canonical.contains("{payload:"));
-        for kept in ["td-ssh", "td-svc", "td-netd", "td-jail", "td-term-terminfo"] {
+        for kept in [
+            "td-ssh",
+            "td-svc",
+            "td-netd",
+            "td-jail",
+            "td-term-terminfo",
+            "td-mux",
+        ] {
             assert!(server_inputs.iter().any(|name| name == kept), "{kept}");
         }
         // The worker binary is shared only with the forge appliance.
@@ -20075,6 +20084,7 @@ mod server_tests {
                 "td-link-runtime",
                 "td-login",
                 "td-luks",
+                "td-mux",
                 "td-net",
                 "td-netd",
                 "td-profiler",
@@ -20107,7 +20117,6 @@ mod server_tests {
             "td-portal",
             "td-vm-guest",
             "td-term",
-            "td-mux",
             "td-taskmgr",
             "td-time",
             "td-disks",
@@ -20140,6 +20149,36 @@ mod server_tests {
             }
         }
         assert!(shape_check(&TEST_ALLOC, &SERVER).contains("td-taskmgr"));
+        assert!(!names.iter().any(|packed| packed == "td-mux"));
+    }
+
+    /// td-mux is every profile's, staged and linked into `/bin`
+    /// (td-forge/DEVBOXES.md, "The machine").
+    #[test]
+    fn every_profile_stages_td_mux() {
+        for sys in [&SYSTEM, &SERVER, &BUILDER, &FORGE] {
+            let steps = real_root_steps(&TEST_ALLOC, sys).unwrap();
+            assert!(
+                steps.iter().any(|step| matches!(
+                    step,
+                    Step::CopyTree { from, dest }
+                        if from == "{in:td-mux}" && dest == "{root}/real-root{in:td-mux}"
+                )),
+                "{}",
+                sys.stem
+            );
+            assert!(
+                steps.iter().any(|step| matches!(
+                    step,
+                    Step::Symlink { target, link }
+                        if target == "{in:td-mux}/bin/td-mux"
+                            && link == "{root}/real-root/bin/td-mux"
+                )),
+                "{}",
+                sys.stem
+            );
+            assert!(profile_inputs(sys, &["td-mux"]).contains(&"td-mux"));
+        }
     }
 
     #[test]

@@ -10,9 +10,10 @@ toolchain. The devbox's own forge grant lets it push branches into code
 review.
 
 This document is the target contract for devboxes. td-vmm's public
-network and inbound forward exist; the guest image, builder and forge
-parts do not. "Increments" at the end orders the remaining work. The
-rest of the forge, including check scheduling, is specified in
+network, inbound forward and power button exist, and so does the guest
+image except td-sandbox on the server ("The machine"); the builder and
+forge parts do not. "Increments" at the end orders the remaining work.
+The rest of the forge, including check scheduling, is specified in
 [DESIGN.md](DESIGN.md).
 
 ## The site
@@ -76,14 +77,25 @@ retries when a check finishes. A stopped devbox reserves nothing.
 
 ## The machine
 
-A devbox boots a td system built for the role: the server profile, with
-its primary account, td-sshd and `td-admin`, plus the development
-capabilities `td-vm/DESIGN.md` ("Add development capabilities to the
-existing image") requires: td's Rust toolchain and Cargo, td-builder,
-Git, td-ssh's client and key tool, td-mux, and td-sandbox with the
-`native-glibc` runtime. No graphical stack runs. No foreign agent
-payload ships in the image. The operator installs one inside a
-td-sandbox as on a td desktop (`td-sandbox/DESIGN.md`).
+A devbox boots td's existing server image, with no profile of its
+own: its primary account, td-sshd and `td-admin`, on a volume marked a
+devbox's ("Provisioning"). The development capabilities that
+`td-vm/DESIGN.md` ("Add development capabilities to the existing
+image") requires, and remains the authority for, go into that image:
+td's Rust toolchain launchers and Cargo (`TRUST.md`, "Rust toolchain
+and dependencies"), the linker, Git, td-ssh's client and key tool,
+td-mux, and td-sandbox with the `native-glibc` runtime. td-builder is
+not shipped: the devbox builds it from its own checkout with the
+image's toolchain, as any clean checkout does. The owner chose this on
+2026-12-20. No graphical stack runs. No foreign agent payload ships in
+the image. The operator installs one inside a td-sandbox as on a td
+desktop (`td-sandbox/DESIGN.md`).
+
+The server image does not yet carry td-sandbox: on the desktop its
+workload accounts need the deployment's principals enrolled at first
+boot, root's workspace intake (`td-authd workspace-serve`) and the
+default sandbox's unit, and the server runs none of them. Until it
+does, `td-mux new NAME --here` starts a session without a sandbox.
 
 The builder builds the devbox base image from its trusted checkout at
 the forge's current main, with the same recipe graph as any td image,
@@ -269,9 +281,10 @@ belongs here when that increment starts.
 
 ## Increments
 
-1. The devbox system profile and base image recipe, with a boot check
-   that provisions from a seed, reports both keys and answers SSH
-   through the forward.
+1. The devbox image: the server image on a volume marked a devbox's,
+   with td-sandbox brought to the server, and a boot check that
+   provisions from a seed, reports both keys and answers SSH through
+   the forward.
 2. Builder side: devbox budget in worker enrollment, the instance
    manager over td-vm, slot accounting, and `worker settings` output.
 3. Forge side: the devbox registry, the `serve-devboxes` control
