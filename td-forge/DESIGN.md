@@ -1315,8 +1315,10 @@ claim and any prior report, hashes the trusted builder and received
 bundle, and synchronizes only the trusted main mirror. It creates a
 sparse 64 GiB Btrfs root from the runtime, worker executable, builder,
 toolchain and source snapshot. A directory lock serializes publication
-and cloning in private scratch. The worker syncs the image and stamp
-and renames the directory before any reuse. The key covers the suite,
+and cloning in private scratch, released with an unlock before its
+close, since the other slots spawn children meanwhile. The worker
+syncs the image and stamp and renames the directory before any reuse.
+The key covers the suite,
 worker and builder hashes, local input directory identities and worker
 ownership. The stamp checks the key, inode, length and change time.
 It detects accidental replacement under a trusted account. The operator
@@ -1566,7 +1568,8 @@ After receiving the job, before starting isolation, verify that
 AGAINST is an ancestor of the mirror's main. Only if missing, fetch
 the fixed main ref from origin without force, tags, submodules or
 maintenance and repeat the check. Serialize these refreshes on the
-mirror directory. Never import candidate data into this mirror.
+mirror directory's lock, released with an unlock before its close.
+Never import candidate data into this mirror.
 The trusted host Git command keeps only HOME, PATH and SSH_AUTH_SOCK
 from the service environment. Disable hooks and terminal prompting.
 Use a fixed read-only origin and a dedicated service home. Manage

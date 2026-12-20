@@ -228,6 +228,8 @@ fn prepare(config: &Config, dir: &Path, kit: &Path) -> Result<bool, Failure> {
     td_fs::private_dir(cache)?;
     let lock = directory(cache)?;
     lock.lock()?;
+    // Unlocked before the close, as sibling slots spawn children.
+    let lock = td_fs::HeldLock::new(lock);
     let key = image_key(config, kit)?;
     let mut name = [0; 80];
     let mut dest = [0; 4096];

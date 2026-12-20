@@ -110,9 +110,11 @@ impl Config {
 
     fn sync_base(&self, against: &str) -> Result<(), Failure> {
         let includes = || self.git(&["merge-base", "--is-ancestor", against, "refs/heads/main"]);
-        // Serialize refreshes across slots without holding the lock during a build.
+        // Serialize refreshes across slots without holding the lock during a
+        // build; unlocked before the close, as sibling slots spawn children.
         let lock = directory(self.mirror()?)?;
         lock.lock()?;
+        let _lock = td_fs::HeldLock::new(lock);
         if !includes()?
             && (!self.git(&[
                 "fetch",
