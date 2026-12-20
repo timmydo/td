@@ -794,14 +794,16 @@ mod export_tests {
     /// or no answer, refused.
     #[test]
     fn an_exports_frames_become_its_pack_and_answer() {
-        let dir = crate::store::tests::Scratch::new("jail-export");
+        // Under /dev/shm (TESTING.md, "Synced fixture state on a loaded
+        // host"): the whole pack is written and synced within 5 s.
+        let dir = td_fs::TempDir::new_in(Path::new("/dev/shm"), "jail-export").unwrap();
         let read = |frames: &[&[u8]], name: &str| {
             let (mut ours, mut theirs) = UnixStream::pair().unwrap();
             for frame in frames {
                 crate::frame::write(&mut theirs, frame).unwrap();
             }
             drop(theirs);
-            let pack = dir.0.join(name);
+            let pack = dir.path().join(name);
             let mut file = fs::File::create(&pack).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             let time = Duration::from_secs(5);
@@ -812,7 +814,13 @@ mod export_tests {
         // Bytes that trickle in, or none after a frame's length, hold a
         // frame no longer than the deadline.
         for (name, pause) in [("trickle", 0), ("silent", 1500)] {
+            let trickled = dir.path().join(name);
+            let mut file = fs::File::create(&trickled).unwrap();
             let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+            // The clock starts before the writer does, so the deadline
+            // passes while the writer is still sending: a read this thread
+            // makes late meets the deadline, not the writer's close.
+            let started = Instant::now();
             let writer = std::thread::spawn(move || {
                 let _ = theirs.write_all(&64u32.to_be_bytes());
                 std::thread::sleep(Duration::from_millis(pause));
@@ -823,16 +831,15 @@ mod export_tests {
                     }
                 }
             });
-            let trickled = dir.0.join(name);
-            let mut file = fs::File::create(&trickled).unwrap();
-            let started = Instant::now();
             let time = Duration::from_millis(300);
             let late = framed_answer(&mut ours, started + time, time, &mut file, &trickled);
+            let late = late.unwrap_err();
             assert!(
-                late.unwrap_err().starts_with("maintenance took more than"),
-                "{name}"
+                late.starts_with("maintenance took more than"),
+                "{name}: {late}"
             );
-            assert!(started.elapsed() < Duration::from_secs(1), "{name}");
+            let elapsed = started.elapsed();
+            assert!(elapsed < Duration::from_secs(1), "{name}: {elapsed:?}");
             drop(ours);
             writer.join().unwrap();
         }
@@ -843,7 +850,7 @@ mod export_tests {
             txt: "/bin/td-txt".into(),
         };
         let policy = Policy {
-            home: dir.0.join("home\nhidden"),
+            home: dir.path().join("home\nhidden"),
             ..Policy::default()
         };
         let task = Task::Survey {
@@ -853,9 +860,9 @@ mod export_tests {
             checkout: "/c".into(),
             bases: vec!["a".repeat(40)],
         };
-        let unmade = dir.0.join("unmade.pack");
+        let unmade = dir.path().join("unmade.pack");
         let time = Duration::from_secs(1);
-        assert!(export(&programs, &policy, &dir.0, &task, time, &unmade).is_err());
+        assert!(export(&programs, &policy, dir.path(), &task, time, &unmade).is_err());
         assert!(!unmade.exists());
         assert_eq!(answer.unwrap(), b"ok abc\n");
         assert_eq!(pack.unwrap(), b"PACK-more");
