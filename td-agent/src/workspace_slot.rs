@@ -255,10 +255,10 @@ fn lock_file(path: &Path) -> io::Result<File> {
 /// A held `flock`, released with `LOCK_UN` before its descriptor closes.
 /// The lock belongs to the open file description, which a child another
 /// thread forks shares until it execs: a close alone would leave the lock
-/// with that child for that moment, and the next review would pass the
-/// slot by. The unlock releases it whatever copies exist.
+/// with that child for that moment, refusing or holding up whoever takes
+/// it next. The unlock releases it whatever copies exist.
 #[derive(Debug)]
-pub(crate) struct HeldLock(File);
+pub struct HeldLock(File);
 
 impl HeldLock {
     /// `file`, whose lock its holder took and gives up when this drops.

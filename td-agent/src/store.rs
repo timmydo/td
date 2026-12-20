@@ -10,7 +10,8 @@
 //! kernel drops one when its holder exits however it exits, so there is
 //! no stale lock to judge, and std opens every file close-on-exec, so no
 //! program a child execs keeps one; a child forked while one is held
-//! holds it too until that exec. Files are opened without following a
+//! holds it too until that exec, so each lock is released with `LOCK_UN`
+//! when its holder lets it go. Files are opened without following a
 //! final symbolic link.
 
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cost::Tokens;
 use crate::workspace::Workspace;
+use crate::workspace_slot::HeldLock;
 use td_json::Json;
 
 /// `O_NOFOLLOW` on x86-64, as td-ui's control socket spells it.
@@ -278,12 +280,13 @@ impl StateDir {
     }
 
     /// The broker's lock, which refuses a second broker
-    /// over the same state directory (DESIGN.md §2).
-    pub fn lock_window(&self) -> Result<File, String> {
+    /// over the same state directory (DESIGN.md §2), released with
+    /// `LOCK_UN` when dropped (`HeldLock`).
+    pub fn lock_window(&self) -> Result<HeldLock, String> {
         let path = self.root.join("window.lock");
         let file = open_lock(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(HeldLock::new(file)),
             Err(TryLockError::WouldBlock) => Err(format!(
                 "{SERVING} over {} (it holds {})",
                 self.root.display(),
@@ -2656,7 +2659,7 @@ pub struct Conversation {
     /// The `prefix` file's text, which a `Prefix` event supersedes.
     prefix: String,
     /// Kept for as long as the conversation is open: the lock.
-    _lock: File,
+    _lock: HeldLock,
 }
 
 impl Conversation {
@@ -3285,14 +3288,15 @@ impl Conversation {
 }
 
 /// Takes the conversation directory's lock, retrying while it is held
-/// until `wait` has passed.
-fn lock_conversation(dir: &Path, wait: Duration) -> Result<File, String> {
+/// until `wait` has passed. It is released with `LOCK_UN` when dropped
+/// (`HeldLock`), not left with a child another thread forked meanwhile.
+fn lock_conversation(dir: &Path, wait: Duration) -> Result<HeldLock, String> {
     let path = dir.join("lock");
     let file = open_lock(&path)?;
     let deadline = Instant::now() + wait;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(HeldLock::new(file)),
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -3565,19 +3569,21 @@ pub mod tests {
             assert!(problems.is_empty());
         }
         assert!(cut.exists());
-        // One a crash cut short is finished, by a later sweep should a
-        // child another test forked while it was held not yet have
-        // execed.
+        // One a crash cut short is finished by the next sweep, though a
+        // forked child that has yet to exec still shares the lock's
+        // descriptor.
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(held.try_clone().unwrap())
+            .spawn()
+            .unwrap();
         drop(held);
-        let deadline = Instant::now() + LOCK_WAIT;
-        while cut.exists() && Instant::now() < deadline {
-            {
-                let mut problems = Vec::new();
-                state.sweep_deleted(&UNLIMITED, &mut problems).unwrap();
-                assert!(problems.is_empty());
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        let mut problems = Vec::new();
+        let swept = state.sweep_deleted(&UNLIMITED, &mut problems);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        swept.unwrap();
+        assert!(problems.is_empty());
         assert!(!cut.exists());
     }
 
@@ -5092,10 +5098,10 @@ pub mod tests {
         assert!(second.contains("already has its writer"), "{second}");
         // Creating it again is refused before the lock: it exists.
         assert!(Conversation::open(&state, &id, Some(Role::Conversation), Duration::ZERO).is_err());
+        // Free once it is closed, without waiting, though a child another
+        // test forked meanwhile may share the lock's descriptor.
         drop(first);
-        // Waiting, as a writer does: a child another test forked while
-        // the lock was held holds it too until it execs.
-        Conversation::open(&state, &id, None, LOCK_WAIT).unwrap();
+        Conversation::open(&state, &id, None, Duration::ZERO).unwrap();
     }
 
     #[test]
@@ -5105,15 +5111,17 @@ pub mod tests {
         let held = state.lock_window().unwrap();
         let refused = state.lock_window().unwrap_err();
         assert!(refused.contains("another td-agent serve"), "{refused}");
+        // Free once it is dropped, though a child forked meanwhile still
+        // shares its descriptor.
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(held.try_clone().unwrap())
+            .spawn()
+            .unwrap();
         drop(held);
-        // Tried again for a while, as above: a child forked while it was
-        // held holds it too until it execs.
-        let deadline = Instant::now() + LOCK_WAIT;
-        let mut again = state.lock_window();
-        while again.is_err() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-            again = state.lock_window();
-        }
+        let again = state.lock_window();
+        child.kill().unwrap();
+        child.wait().unwrap();
         again.unwrap();
     }
 

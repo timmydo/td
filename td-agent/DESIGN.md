@@ -1623,11 +1623,13 @@ next.
   conversation's directory. The kernel drops one when its holder exits,
   however it exits, so there is no stale lock and no pid to judge, and
   std opens every file close-on-exec, so no program a child execs keeps
-  one (a child forked while one is held holds it too until then). It needs
-  no `unsafe`. A conversation process waits up to 3 s for its directory's
-  lock, for an earlier process of the same conversation still exiting,
-  and is then refused; a second broker is refused at once. `window.lock`
-  keeps the name it had when it was the window's.
+  one (a child forked while one is held holds it too until then), so a
+  holder releases one with `LOCK_UN` before closing it, as a review
+  slot's lease does. It needs no `unsafe`. A conversation process
+  waits up to 3 s for its directory's lock, for an earlier process of the
+  same conversation still exiting, and is then refused; a second broker
+  is refused at once. `window.lock` keeps the name it had when it was the
+  window's.
 - **Frames** are a four-byte big-endian length and that many bytes of one
   JSON object, at most 1 MiB, refused from the header before anything is
   allocated for it. A stream may end only between frames. A human's
