@@ -508,6 +508,13 @@ all of a branch deletes it, so prune it locally with `git fetch
 the same name again opens a new branch. See [private
 Git](DESIGN.md#private-git-over-ssh) for audit and recovery.
 
+A pack the forge refuses names the cap it crossed on the pusher's
+terminal, for example `over the delta chain depth (64) limit`. The
+same line, with the time, branch, agent and the sizes involved, is
+appended to `push-refusals.log` in the repository directory
+(`/var/home/td-git/repo` on the forge disk); read it there to see why
+an agent's push failed.
+
 ### Track an interactive task
 
 Grant the workspace as above, with a grant for exactly one branch: a

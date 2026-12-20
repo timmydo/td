@@ -916,6 +916,76 @@ fn thin_push_borrows_branch_objects_and_deltas_against_main() {
 
 #[test]
 #[ignore = "requires host Git"]
+fn a_far_rebased_series_replaces_its_branch() {
+    const BIG: &str = "refs/heads/work/big";
+    let (f, _) = fixture("sha1");
+    let origin = "host:td.git";
+    f.run(&[
+        "set-agent",
+        "repo",
+        "alpha",
+        "1",
+        "refs/heads/",
+        mode("sha1"),
+    ]);
+    // A long series rewriting one large file, which Git sends as small
+    // deltas but whose versions together hold 170 MB.
+    f.git(&["checkout", "-b", "work/topic"]);
+    let page = |n: usize| -> String {
+        (0..32_768)
+            .map(|i| match i % 200 == n % 200 {
+                true => format!("line {i:05} edited by commit {n:03}\n"),
+                false => format!("line {i:05} of one long file\n"),
+            })
+            .collect()
+    };
+    for n in 0..200 {
+        fs::write(f.scratch.join("long"), page(n)).unwrap();
+        f.git(&["add", "long"]);
+        f.git(&["commit", "-q", "-m", &format!("edit {n}")]);
+    }
+    git_ssh(&f, &["push", origin, "HEAD"], true);
+    // Main then takes 126 MB of new files in a replayed landing, which
+    // stores them whole.
+    git_ssh(&f, &["fetch", origin, MAIN], true);
+    f.git(&["checkout", "-b", "work/big", "FETCH_HEAD"]);
+    for (file, byte) in [("big-a", b'a'), ("big-b", b'b')] {
+        fs::write(f.scratch.join(file), vec![byte; 60 << 20]).unwrap();
+        f.git(&["add", file]);
+    }
+    f.git(&["commit", "-q", "-m", "large files"]);
+    let big = f.git(&["rev-parse", "HEAD"]);
+    git_ssh(&f, &["push", origin, "HEAD"], true);
+    let moved = land_files(&f, &[("small", "small")]);
+    let pin = pin_of(&f, BIG);
+    let p = plan_on(&f, BIG, &pin, &moved, &big, "0");
+    p.pass_on(&f, BIG, &pin, 0);
+    p.approve(&f, "1");
+    f.run(&p.land());
+    git_ssh(&f, &["fetch", origin, MAIN], true);
+    // Rebased onto that main, the series replaces its branch, and
+    // starts another while the old one is still advertised.
+    f.git(&["checkout", "-q", "work/topic"]);
+    f.git(&["rebase", "-q", "FETCH_HEAD"]);
+    let tip = f.git(&["rev-parse", "HEAD"]);
+    git_ssh(&f, &["push", "--force", origin, "HEAD"], false);
+    let log = fs::read_to_string(f.scratch.join("repo/push-refusals.log")).unwrap();
+    let line = log.lines().next().unwrap();
+    assert!(
+        line.contains(&format!(
+            " push to {TOPIC} by alpha refused: over the pack size (256 MiB) limit; "
+        )),
+        "{line}"
+    );
+    assert!(!f
+        .run(&["show-ref", "repo"])
+        .contains(&format!("{tip} {TOPIC}")));
+    git_ssh(&f, &["push", origin, "HEAD:refs/heads/work/again"], true);
+    f.run(&["fsck", "repo", "refs/heads/work/again", &tip]);
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn grants_bound_names_and_rewrites_void_candidates() {
     let (f, base) = fixture("sha1");
     let origin = "host:td.git";

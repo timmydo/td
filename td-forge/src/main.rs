@@ -277,7 +277,7 @@ fn bundle<'a>(
     let mut limited = source.take(size);
     let tip = header(&mut limited, buf)?;
     if limited.limit() > pack::MAX_PACK as u64 {
-        return Err(Failure::Pack(pack::Error::Limit));
+        return Err(Failure::Pack(pack::Error::Exceeds(pack::Bound::Pack)));
     }
     let mut bytes = filled_vec(admission, limited.limit() as usize, 0)
         .map_err(|_| Failure::Pack(pack::Error::Allocation))?;
@@ -713,6 +713,7 @@ fn main() -> ExitCode {
                 Failure::Pack(pack::Error::NotDirectory) => writeln!(err, "td-forge: no directory at that repository path"),
                 Failure::Pack(pack::Error::NotFile) => writeln!(err, "td-forge: no file at that repository path"),
                 Failure::Pack(pack::Error::NonLinear) => writeln!(err, "td-forge: expected a linear commit series reaching a common base"),
+                Failure::Pack(pack::Error::Exceeds(bound)) => writeln!(err, "td-forge: pack rejected: over the {bound} limit"),
                 Failure::Pack(e) => writeln!(err, "td-forge: pack rejected ({e:?})"),
                 Failure::Refs(e) => writeln!(err, "td-forge: repository transaction rejected ({e:?})"),
                 Failure::AccessDenied => writeln!(err, "td-forge: access denied"),
@@ -801,7 +802,7 @@ mod tests {
         let admission = Alloc::new(0);
         let mut output = Vec::new();
         for (size, error) in [
-            (pack::MAX_PACK + 1, pack::Error::Limit),
+            (pack::MAX_PACK + 1, pack::Error::Exceeds(pack::Bound::Pack)),
             (PACK.len(), pack::Error::Allocation),
         ] {
             let result = verify(

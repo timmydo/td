@@ -940,6 +940,19 @@ uncompressed closure a push needs beyond its base snapshot is bounded
 by it. A dry run, disconnect before submission or stale lease
 publishes nothing. The same inbox and decision rules apply.
 
+A refused pack names the verification cap it crossed (td-git's
+`Bound`: pack size, object count, object size, inflated data, DEFLATE
+blocks, chain size, chain depth, reconstructed data, links or
+completion memory) on the pusher's stderr. The same line, with the
+time, branch and agent, how the pack failed as an increment of the
+branch or of main, and the sizes of the pushed pack, the completed
+pack and the stored snapshot it did not fit, is appended to
+`push-refusals.log` in the repository directory. It is formatted in
+stack storage, so a refused reservation is described too. Past 1 MiB
+the log is renamed to `push-refusals.log.1` and started over. It is a
+diagnostic only: no export or backup includes it, and a refusal stands
+whether or not its line is written.
+
 #### Where a branch meets main
 
 Main's states are its ref events: each landing, set-main or import

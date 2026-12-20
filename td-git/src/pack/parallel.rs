@@ -115,13 +115,13 @@ impl Family<'_> {
         *peak = (*peak).max(live);
         for child in children(entries, Base::Offset(parent.offset))? {
             if depth == MAX_DEPTH {
-                return Err(Error::Limit);
+                return Err(Error::Exceeds(Bound::Depth));
             }
             let n = delta_length(&mut child.data.as_slice(), len)?;
             let next = live
                 .checked_add(n)
                 .filter(|&x| x <= MAX_CHAIN_BYTES)
-                .ok_or(Error::Limit)?;
+                .ok_or(Error::Exceeds(Bound::Chain))?;
             self.measure(entries, child, n, depth + 1, next, peak)?;
         }
         Ok(())
@@ -202,7 +202,9 @@ impl<A: Reservations + Sync, H: Fn(Format, &[u8]) -> Id + Sync> Resolver<'_, A, 
             };
             scratch = scratch.max(root.data.len());
             family.measure(entries, root, root.data.len(), 0, 0, &mut peak)?;
-            remaining = remaining.checked_sub(family.bytes).ok_or(Error::Limit)?;
+            remaining = remaining
+                .checked_sub(family.bytes)
+                .ok_or(Error::Exceeds(Bound::Reconstructed))?;
             push_in(self.admission, &mut families, family)?;
         }
         let n = concurrency(requested, families.len(), peak, scratch);
@@ -403,8 +405,11 @@ mod tests {
             };
             family.measure(&children, &root, len, depth, live, &mut 0)
         };
-        assert_eq!(measure(1, MAX_DEPTH, 0), Err(Error::Limit));
-        assert_eq!(measure(1, 0, MAX_CHAIN_BYTES), Err(Error::Limit));
+        assert_eq!(measure(1, MAX_DEPTH, 0), Err(Error::Exceeds(Bound::Depth)));
+        assert_eq!(
+            measure(1, 0, MAX_CHAIN_BYTES),
+            Err(Error::Exceeds(Bound::Chain))
+        );
         assert_eq!(measure(2, 0, 0), Err(Error::Delta));
     }
 
@@ -468,7 +473,10 @@ mod tests {
         )
         .unwrap();
         resolver.remaining = 3;
-        assert_eq!(resolver.blobs(&entries, &workers, 2), Err(Error::Limit));
+        assert_eq!(
+            resolver.blobs(&entries, &workers, 2),
+            Err(Error::Exceeds(Bound::Reconstructed))
+        );
         resolver.remaining = 4;
         for n in 0..=1 {
             assert_eq!(resolver.blobs(&entries, &workers, n), Ok(false));

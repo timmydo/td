@@ -252,7 +252,10 @@ impl<A: Reservations> Thin<'_, A> {
     }
 
     fn charge(&mut self, len: usize) -> Result<(), Error> {
-        self.remaining = self.remaining.checked_sub(len).ok_or(Error::Limit)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(len)
+            .ok_or(Error::Exceeds(Bound::Memory))?;
         Ok(())
     }
 
@@ -285,6 +288,7 @@ impl<A: Reservations> Thin<'_, A> {
                 &data,
                 base,
                 self.remaining,
+                Bound::Memory,
                 kind,
                 &mut result,
             )?;
@@ -338,7 +342,7 @@ impl<A: Reservations> Thin<'_, A> {
         };
         for child in first..first + count {
             if depth == MAX_DEPTH {
-                return Err(Error::Limit);
+                return Err(Error::Exceeds(Bound::Depth));
             }
             self.visit(entries, child, kind, Some((at, start)), depth + 1, hash)?;
         }
@@ -410,7 +414,7 @@ impl<A: Reservations> Thin<'_, A> {
         let mut budget = graph::MAX_LINKS;
         let mut next = Vec::new();
         while let Some(link) = stack.pop() {
-            budget = budget.checked_sub(1).ok_or(Error::Limit)?;
+            budget = budget.checked_sub(1).ok_or(Error::Exceeds(Bound::Links))?;
             reached |= Some(link.id) == base_tip;
             // A sent or borrowed copy of a base object must not travel.
             if in_base(link.id)? {
@@ -474,7 +478,7 @@ impl<A: Reservations> Thin<'_, A> {
         let mut budget = graph::MAX_LINKS;
         let mut next = Vec::new();
         while let Some(id) = stack.pop() {
-            budget = budget.checked_sub(1).ok_or(Error::Limit)?;
+            budget = budget.checked_sub(1).ok_or(Error::Exceeds(Bound::Links))?;
             if in_base(id)? {
                 found.add(self.admission, id)?;
                 continue;
@@ -550,10 +554,16 @@ impl<A: Reservations> Thin<'_, A> {
         loop {
             let mut work = Vec::new();
             let (_, steps) = self.walk(in_base, None, &mut work)?;
-            self.links = self.links.checked_sub(steps).ok_or(Error::Limit)?;
+            self.links = self
+                .links
+                .checked_sub(steps)
+                .ok_or(Error::Exceeds(Bound::Links))?;
             let mut progress = false;
             while let Some(link) = work.pop() {
-                self.links = self.links.checked_sub(1).ok_or(Error::Limit)?;
+                self.links = self
+                    .links
+                    .checked_sub(1)
+                    .ok_or(Error::Exceeds(Bound::Links))?;
                 if in_base(link.id)? {
                     continue;
                 }
@@ -661,7 +671,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         let mut next = Vec::new();
         let mut budget = graph::MAX_LINKS;
         while let Some(link) = stack.pop() {
-            budget = budget.checked_sub(1).ok_or(Error::Limit)?;
+            budget = budget.checked_sub(1).ok_or(Error::Exceeds(Bound::Links))?;
             if seen.find(link.id).is_some() || skip(link.id)? {
                 continue;
             }
@@ -1103,6 +1113,9 @@ mod tests {
         );
         let name = id("commit", b"none").to_string();
         let mut thin = tip(&name).thin(&a, &pack(1, &sent), &digest).unwrap();
-        assert_eq!(thin.resolve(&mut donor, &digest), Err(Error::Limit));
+        assert_eq!(
+            thin.resolve(&mut donor, &digest),
+            Err(Error::Exceeds(Bound::Object))
+        );
     }
 }

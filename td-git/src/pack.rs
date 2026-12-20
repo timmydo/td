@@ -92,10 +92,60 @@ pub struct Object {
     pub crc: u32,
 }
 
+/// A verification cap a pack, snapshot or completion crossed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Bound {
+    /// MAX_PACK bytes in one pack, or a base and increment together.
+    Pack,
+    /// MAX_ENTRIES entries in one snapshot.
+    Entries,
+    /// MAX_OBJECT bytes in one object or delta.
+    Object,
+    /// MAX_INFLATED bytes of entry data across a snapshot.
+    Inflated,
+    /// DEFLATE blocks across a snapshot.
+    Blocks,
+    /// MAX_CHAIN_BYTES of objects reconstructed along one delta chain.
+    Chain,
+    /// MAX_DEPTH deltas in one chain, counted from its whole object.
+    Depth,
+    /// MAX_RECONSTRUCTED bytes of objects across a snapshot.
+    Reconstructed,
+    /// Typed links recorded or walked.
+    Links,
+    /// Objects a thin push holds in memory, MAX_PACK bytes in all.
+    Memory,
+}
+
+impl core::fmt::Display for Bound {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Pack => write!(f, "pack size ({} MiB)", MAX_PACK >> 20),
+            Self::Entries => write!(f, "object count ({MAX_ENTRIES})"),
+            Self::Object => write!(f, "object size ({} MiB)", MAX_OBJECT >> 20),
+            Self::Inflated => write!(f, "inflated entry data ({} MiB)", MAX_INFLATED >> 20),
+            Self::Blocks => write!(f, "DEFLATE block count ({})", Inflation::new().blocks),
+            Self::Chain => write!(f, "delta chain size ({} MiB)", MAX_CHAIN_BYTES >> 20),
+            Self::Depth => write!(f, "delta chain depth ({MAX_DEPTH})"),
+            Self::Reconstructed => {
+                write!(
+                    f,
+                    "reconstructed object data ({} GiB)",
+                    MAX_RECONSTRUCTED >> 30
+                )
+            }
+            Self::Links => write!(f, "object link count ({})", graph::MAX_LINKS),
+            Self::Memory => write!(f, "objects held for completion ({} MiB)", MAX_PACK >> 20),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Allocation,
     Limit,
+    /// A pack or snapshot over a verification cap.
+    Exceeds(Bound),
     Framing,
     Checksum,
     Zlib,
@@ -143,14 +193,14 @@ fn size(input: &mut &[u8], mut b: u8, first_bits: u32) -> Result<usize, Error> {
     let mut shift = first_bits;
     while b & 128 != 0 {
         if shift > 26 {
-            return Err(Error::Limit);
+            return Err(Error::Exceeds(Bound::Object));
         }
         b = byte(input)?;
         n |= usize::from(b & 127) << shift;
         shift += 7;
     }
     if n > MAX_OBJECT {
-        return Err(Error::Limit);
+        return Err(Error::Exceeds(Bound::Object));
     }
     Ok(n)
 }
@@ -193,7 +243,10 @@ fn inflate(
     len: usize,
     remaining: &mut Inflation,
 ) -> Result<Vec<u8>, Error> {
-    remaining.bytes = remaining.bytes.checked_sub(len).ok_or(Error::Limit)?;
+    remaining.bytes = remaining
+        .bytes
+        .checked_sub(len)
+        .ok_or(Error::Exceeds(Bound::Inflated))?;
     // Accept the standard Git 32 KiB zlib window and no dictionary.
     let header @ [method, flags] = bytes(input)?;
     if method != 0x78 || flags & 32 != 0 || !u16::from_be_bytes(header).is_multiple_of(31) {
@@ -203,10 +256,13 @@ fn inflate(
         td_inflate::decompress_raw_prefix_bounded(admission, input, len, remaining.blocks)
             .map_err(|e| match e {
                 td_inflate::RawError::Allocation => Error::Allocation,
-                td_inflate::RawError::BlockLimit(_) => Error::Limit,
+                td_inflate::RawError::BlockLimit(_) => Error::Exceeds(Bound::Blocks),
                 _ => Error::Zlib,
             })?;
-    remaining.blocks = remaining.blocks.checked_sub(blocks).ok_or(Error::Limit)?;
+    remaining.blocks = remaining
+        .blocks
+        .checked_sub(blocks)
+        .ok_or(Error::Exceeds(Bound::Blocks))?;
     take(input, used)?;
     if data.len() != len || u32::from_be_bytes(bytes(input)?) != crc32::adler32(&data) {
         return Err(Error::Zlib);
@@ -289,14 +345,14 @@ impl Increment<'_> {
         let size = body
             .len()
             .checked_add(self.tip.format.width())
-            .ok_or(Error::Limit)?;
+            .ok_or(Error::Exceeds(Bound::Pack))?;
         if size > self.base_limit() {
-            return Err(Error::Limit);
+            return Err(Error::Exceeds(Bound::Pack));
         }
         let (prefix, data) = body.split_first_chunk::<12>().ok_or(Error::Framing)?;
         let count = self.tip.entry_count(prefix, size)?;
         if count + self.extra.count > MAX_ENTRIES {
-            return Err(Error::Limit);
+            return Err(Error::Exceeds(Bound::Entries));
         }
         Ok(Section {
             data,
@@ -400,8 +456,11 @@ impl Increment<'_> {
             return Err(Error::Tip);
         }
         let count = self.tip.entry_count(prefix, size)?;
-        if size > self.base_limit() || count + self.extra.count > MAX_ENTRIES {
-            return Err(Error::Limit);
+        if size > self.base_limit() {
+            return Err(Error::Exceeds(Bound::Pack));
+        }
+        if count + self.extra.count > MAX_ENTRIES {
+            return Err(Error::Exceeds(Bound::Entries));
         }
         let end = size - self.tip.format.width();
         let mut index = match SnapshotIndex::decode(
@@ -485,17 +544,28 @@ fn delta_length(input: &mut &[u8], base_len: usize) -> Result<usize, Error> {
     size(input, first, 7)
 }
 
+// The smaller of a chain's remaining bytes and the snapshot's remaining
+// reconstruction work, named for the bound it is.
+fn tighter(chain: usize, reconstructed: usize) -> (usize, Bound) {
+    if reconstructed < chain {
+        (reconstructed, Bound::Reconstructed)
+    } else {
+        (chain, Bound::Chain)
+    }
+}
+
 fn reconstruct(
     admission: &impl Reservations,
     mut input: &[u8],
     base: &[u8],
     available: usize,
+    over: Bound,
     kind: Kind,
     out: &mut Vec<u8>,
 ) -> Result<usize, Error> {
     let len = delta_length(&mut input, base.len())?;
     if len > available {
-        return Err(Error::Limit);
+        return Err(Error::Exceeds(over));
     }
     // Check the entire delta before reserving its advertised result.
     segments(input, base, len, |_| Ok(()))?;
@@ -609,11 +679,13 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
         let mut result = Vec::new();
         let (id, data) = if let Some(base) = parent {
             let left = usize::try_from(*remaining).unwrap_or(usize::MAX);
+            let (cap, over) = tighter(available, left);
             let start = reconstruct(
                 self.admission,
                 &item.data,
                 base,
-                available.min(left),
+                cap,
+                over,
                 kind,
                 &mut result,
             )?;
@@ -625,7 +697,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
             let data = item.data.as_slice();
             *remaining = remaining
                 .checked_sub(data.len() as u64)
-                .ok_or(Error::Limit)?;
+                .ok_or(Error::Exceeds(Bound::Reconstructed))?;
             let id = identify(
                 self.admission,
                 &mut self.scratch,
@@ -655,7 +727,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
         for key in [Base::Offset(offset), Base::Reference(id)] {
             for child in children(entries, key)? {
                 if depth == MAX_DEPTH {
-                    return Err(Error::Limit);
+                    return Err(Error::Exceeds(Bound::Depth));
                 }
                 self.visit(entries, child, kind, Some(data), depth + 1, available)?;
             }
@@ -667,14 +739,14 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
 impl Tip<'_> {
     fn entry_count(self, prefix: &[u8; 12], size: usize) -> Result<usize, Error> {
         if size > MAX_PACK {
-            return Err(Error::Limit);
+            return Err(Error::Exceeds(Bound::Pack));
         }
         if !self.accepts_pack(prefix, size as u64) {
             return Err(Error::Framing);
         }
         let count = u32::from_be_bytes(*prefix.last_chunk().ok_or(Error::Framing)?) as usize;
         if count > MAX_ENTRIES {
-            return Err(Error::Limit);
+            return Err(Error::Exceeds(Bound::Entries));
         }
         // Entry header, zlib header, shortest DEFLATE stream and Adler-32.
         if count > (size - prefix.len() - self.format.width()) / 9 {
@@ -819,12 +891,12 @@ impl Tip<'_> {
         cache: Option<CachedIndex>,
     ) -> Result<(Vec<u8>, SnapshotIndex), Error> {
         if snapshot.len() > MAX_PACK - extra.data.len() {
-            return Err(Error::Limit);
+            return Err(Error::Exceeds(Bound::Pack));
         }
         let base = self.frame(&snapshot)?;
         let count = base.count + extra.count;
         if count > MAX_ENTRIES {
-            return Err(Error::Limit);
+            return Err(Error::Exceeds(Bound::Entries));
         }
         let mut index = self.verified_index(admission, old, base, &snapshot, cache, &hash)?;
         snapshot.truncate(12 + base.data.len());
@@ -1062,7 +1134,15 @@ mod tests {
         available: usize,
     ) -> Result<Vec<u8>, Error> {
         let mut bytes = Vec::new();
-        let start = reconstruct(admission, input, base, available, Kind::Blob, &mut bytes)?;
+        let start = reconstruct(
+            admission,
+            input,
+            base,
+            available,
+            Bound::Chain,
+            Kind::Blob,
+            &mut bytes,
+        )?;
         Ok(bytes.get(start..).unwrap().to_vec())
     }
 
@@ -1086,6 +1166,25 @@ mod tests {
         }
         data.extend(stream(body));
     }
+    #[test]
+    fn bounds_name_their_caps() {
+        assert_eq!(Bound::Pack.to_string(), "pack size (256 MiB)");
+        assert_eq!(Bound::Depth.to_string(), "delta chain depth (64)");
+        assert_eq!(Bound::Chain.to_string(), "delta chain size (256 MiB)");
+        for bound in [
+            Bound::Entries,
+            Bound::Object,
+            Bound::Inflated,
+            Bound::Blocks,
+            Bound::Reconstructed,
+            Bound::Links,
+            Bound::Memory,
+        ] {
+            let name = bound.to_string();
+            assert!(name.ends_with(')') && name.contains(" ("), "{name}");
+        }
+    }
+
     #[test]
     fn thin_update_keeps_offsets_local_and_requires_the_previous_commit() {
         let a = Alloc::UNLIMITED;
@@ -1316,7 +1415,12 @@ mod tests {
         for (id, header, size, error) in [
             (Id::Sha256([2; 32]), prefix, base.len(), Error::Tip),
             (old, &[0; 12], base.len(), Error::Framing),
-            (old, prefix, update.base_limit() + 1, Error::Limit),
+            (
+                old,
+                prefix,
+                update.base_limit() + 1,
+                Error::Exceeds(Bound::Pack),
+            ),
         ] {
             assert_eq!(check(id, header, size, &cached_base).err(), Some(error));
         }
@@ -1327,7 +1431,7 @@ mod tests {
             .copy_from_slice(&(MAX_ENTRIES as u32).to_be_bytes());
         assert_eq!(
             check(old, &too_many, update.base_limit(), &cached_base).err(),
-            Some(Error::Limit)
+            Some(Error::Exceeds(Bound::Entries))
         );
         assert!(check(Id::Sha1([3; 20]), prefix, base.len(), &cached_base)
             .unwrap()
@@ -1583,7 +1687,7 @@ mod tests {
                 let error = if depth == MAX_DEPTH {
                     Error::Tip
                 } else {
-                    Error::Limit
+                    Error::Exceeds(Bound::Depth)
                 };
                 assert_eq!(
                     cached(encode(&index), &pack(u32::from(depth - 2), &chain)).err(),
@@ -1630,13 +1734,28 @@ mod tests {
         let initial = index.limits;
         for i in 0..4 {
             index.limits = initial;
-            match i {
-                0 => index.limits.remaining = 0,
-                1 => index.limits.links = graph::MAX_LINKS,
-                2 => index.limits.inflation.blocks = 0,
-                _ => index.limits.inflation.bytes = 0,
-            }
-            assert_eq!(cached(encode(&index), &incoming).err(), Some(Error::Limit));
+            let bound = match i {
+                0 => {
+                    index.limits.remaining = 0;
+                    Bound::Reconstructed
+                }
+                1 => {
+                    index.limits.links = graph::MAX_LINKS;
+                    Bound::Links
+                }
+                2 => {
+                    index.limits.inflation.blocks = 0;
+                    Bound::Blocks
+                }
+                _ => {
+                    index.limits.inflation.bytes = 0;
+                    Bound::Inflated
+                }
+            };
+            assert_eq!(
+                cached(encode(&index), &incoming).err(),
+                Some(Error::Exceeds(bound))
+            );
         }
     }
 
@@ -1929,7 +2048,7 @@ mod tests {
         let mut decode = || inflate(&admission, &mut data.as_slice(), 33, &mut budget);
         let body = decode().unwrap();
         assert_eq!(body.capacity(), 33);
-        assert_eq!(decode(), Err(Error::Limit));
+        assert_eq!(decode(), Err(Error::Exceeds(Bound::Blocks)));
         assert_eq!(budget.blocks, 0);
     }
 
@@ -1994,8 +2113,11 @@ mod tests {
         object.extend(stream(b"a"));
         assert_eq!(error(&pack(2, &object.repeat(2))), Error::Duplicate);
         assert_eq!(error(&pack(1, &object.repeat(2))), Error::Framing);
-        assert_eq!(error(&pack(u32::MAX, &object)), Error::Limit);
-        assert_eq!(error(&pack(1, &[0xff; 32])), Error::Limit);
+        assert_eq!(
+            error(&pack(u32::MAX, &object)),
+            Error::Exceeds(Bound::Entries)
+        );
+        assert_eq!(error(&pack(1, &[0xff; 32])), Error::Exceeds(Bound::Object));
         assert_eq!(error(&pack(1, &[0x51])), Error::Framing);
         *object.first_mut().unwrap() = 0x12;
         assert_eq!(error(&pack(1, &object)), Error::Zlib);
@@ -2041,7 +2163,7 @@ mod tests {
             Ok(limits.remaining)
         };
         assert_eq!(resolve(6), Err(Error::Allocation));
-        assert_eq!(resolve(5), Err(Error::Limit));
+        assert_eq!(resolve(5), Err(Error::Exceeds(Bound::Reconstructed)));
         let mut limits = Limits {
             remaining: 6,
             ..Limits::default()
@@ -2110,7 +2232,7 @@ mod tests {
                 if depth == MAX_DEPTH {
                     assert!(result.is_ok());
                 } else {
-                    assert_eq!(result.unwrap_err(), Error::Limit);
+                    assert_eq!(result.unwrap_err(), Error::Exceeds(Bound::Depth));
                 }
             }
         }
@@ -2132,7 +2254,7 @@ mod tests {
         ] {
             assert!(delta(invalid).is_err());
         }
-        assert_eq!(delta(&[3, 5, 0x90, 3]), Err(Error::Limit));
+        assert_eq!(delta(&[3, 5, 0x90, 3]), Err(Error::Exceeds(Bound::Chain)));
         assert_eq!(delta(&[3, 3, 0x91, 1, 2, 1, b'!']).unwrap(), b"bc!");
         let base = vec![7; 65536];
         assert_eq!(

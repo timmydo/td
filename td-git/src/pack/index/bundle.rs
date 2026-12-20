@@ -158,7 +158,9 @@ impl<'a, A: Reservations> Writer<'a, A> {
             admission,
             bytes,
             start,
-            limit: start.checked_add(limit).ok_or(Error::Limit)?,
+            limit: start
+                .checked_add(limit)
+                .ok_or(Error::Exceeds(Bound::Pack))?,
             count: 0,
         })
     }
@@ -181,9 +183,14 @@ impl<'a, A: Reservations> Writer<'a, A> {
         if magic != b"PACK\0\0\0\x02" {
             return Err(Error::Framing);
         }
-        let limit = start.checked_add(limit).ok_or(Error::Limit)?;
-        if count as usize > MAX_ENTRIES || bytes.len() > limit {
-            return Err(Error::Limit);
+        let limit = start
+            .checked_add(limit)
+            .ok_or(Error::Exceeds(Bound::Pack))?;
+        if count as usize > MAX_ENTRIES {
+            return Err(Error::Exceeds(Bound::Entries));
+        }
+        if bytes.len() > limit {
+            return Err(Error::Exceeds(Bound::Pack));
         }
         Ok(Self {
             admission,
@@ -204,9 +211,9 @@ impl<'a, A: Reservations> Writer<'a, A> {
             .bytes
             .len()
             .checked_add(part.len())
-            .ok_or(Error::Limit)?;
+            .ok_or(Error::Exceeds(Bound::Pack))?;
         if size > limit {
-            return Err(Error::Limit);
+            return Err(Error::Exceeds(Bound::Pack));
         }
         if size > self.bytes.capacity() {
             let capacity = (self.bytes.capacity() * 2).max(size).min(limit);
@@ -217,8 +224,11 @@ impl<'a, A: Reservations> Writer<'a, A> {
     }
 
     fn header(&mut self, kind: Kind, len: usize) -> Result<(), Error> {
-        if len > MAX_OBJECT || self.count as usize >= MAX_ENTRIES {
-            return Err(Error::Limit);
+        if len > MAX_OBJECT {
+            return Err(Error::Exceeds(Bound::Object));
+        }
+        if self.count as usize >= MAX_ENTRIES {
+            return Err(Error::Exceeds(Bound::Entries));
         }
         let tag = match kind {
             Kind::Commit => 1,
@@ -450,7 +460,7 @@ mod tests {
                 if room == 20 {
                     Ok(())
                 } else {
-                    Err(Error::Limit)
+                    Err(Error::Exceeds(Bound::Pack))
                 }
             );
         }
@@ -462,10 +472,16 @@ mod tests {
         let tip = Id::Sha1([1; 20]);
         let mut bytes = Vec::new();
         let mut b = Writer::bundle(&a, Format::Sha1, tip, tip, &mut bytes).unwrap();
-        assert_eq!(b.header(Kind::Blob, MAX_OBJECT + 1), Err(Error::Limit));
+        assert_eq!(
+            b.header(Kind::Blob, MAX_OBJECT + 1),
+            Err(Error::Exceeds(Bound::Object))
+        );
         b.header(Kind::Blob, MAX_OBJECT).unwrap();
         b.count = MAX_ENTRIES as u32;
-        assert_eq!(b.object(Kind::Tree, &[]), Err(Error::Limit));
+        assert_eq!(
+            b.object(Kind::Tree, &[]),
+            Err(Error::Exceeds(Bound::Entries))
+        );
         let none = Alloc::new(0);
         let mut empty = Vec::new();
         assert!(matches!(

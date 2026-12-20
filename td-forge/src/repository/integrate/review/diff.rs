@@ -336,7 +336,7 @@ impl<'a, S: Source> Counter<'a, S> {
                 Ok(Some(bytes))
             }
             // The readers' own work limits may be spent: count no more.
-            Err(Failure::Pack(Error::Limit)) => {
+            Err(Failure::Pack(Error::Limit | Error::Exceeds(_))) => {
                 self.budget.close();
                 Ok(None)
             }

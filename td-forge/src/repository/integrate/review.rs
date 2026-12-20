@@ -228,12 +228,12 @@ fn dispatch(
             "The checks already pass. Approve normally.",
             requested,
         ),
-        Err(Failure::Pack(Error::Limit)) if post => respond(
+        Err(Failure::Pack(Error::Limit | Error::Exceeds(_))) if post => respond(
             out,
             "422 Unprocessable Content",
             b"Review action exceeds repository limits.",
         ),
-        Err(Failure::Pack(Error::Limit)) => respond(
+        Err(Failure::Pack(Error::Limit | Error::Exceeds(_))) => respond(
             out,
             "422 Unprocessable Content",
             b"Review exceeds the display limit. Use the CLI.",

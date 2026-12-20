@@ -83,7 +83,7 @@ impl Graph {
         let start = self.links.len();
         let mut add = |link| {
             if self.prior_links + self.links.len() >= MAX_LINKS {
-                return Err(Error::Limit);
+                return Err(Error::Exceeds(Bound::Links));
             }
             push_in(admission, &mut self.links, link).map_err(Error::from)
         };

@@ -396,7 +396,7 @@ impl Work {
         self.remaining = self
             .remaining
             .checked_sub(bytes as u64)
-            .ok_or(Error::Limit)?;
+            .ok_or(Error::Exceeds(Bound::Reconstructed))?;
         Ok(())
     }
 
@@ -676,7 +676,10 @@ trait Directory {
                 return Err(Error::Index);
             }
             let len = end.checked_sub(offset).ok_or(Error::Index)?;
-            work.packed = work.packed.checked_sub(len).ok_or(Error::Limit)?;
+            work.packed = work
+                .packed
+                .checked_sub(len)
+                .ok_or(Error::Exceeds(Bound::Pack))?;
             td_alloc::resize_in(admission, &mut scratch, len, 0)?;
             read(offset, &mut scratch)?;
             if record.crc.is_some_and(|crc| crc32::crc32(&scratch) != crc) {
@@ -699,7 +702,7 @@ trait Directory {
                 Base::Reference(base) => (self.named(base).map_err(|_| Error::Delta)?, Some(base)),
             };
             if deltas.len() == usize::from(MAX_DEPTH) {
-                return Err(Error::Limit);
+                return Err(Error::Exceeds(Bound::Depth));
             }
             push_in(admission, &mut deltas, (record.id, data))?;
         };
@@ -717,14 +720,8 @@ trait Directory {
         while let Some((target, program)) = deltas.pop() {
             let left = usize::try_from(work.remaining).unwrap_or(usize::MAX);
             let base = body.get(start..).ok_or(Error::Delta)?;
-            start = reconstruct(
-                admission,
-                &program,
-                base,
-                available.min(left),
-                kind,
-                &mut scratch,
-            )?;
+            let (cap, over) = tighter(available, left);
+            start = reconstruct(admission, &program, base, cap, over, kind, &mut scratch)?;
             let len = scratch.len().checked_sub(start).ok_or(Error::Delta)?;
             work.charge(len)?;
             available -= len;
@@ -970,7 +967,10 @@ mod tests {
         // Both trees are warm. Stop before the second scan.
         reader.work.remaining = root.len() as u64;
         let path = RepoPath::new(b"a/f").unwrap();
-        assert_eq!(reader.read_path(path), Err(Error::Limit));
+        assert_eq!(
+            reader.read_path(path),
+            Err(Error::Exceeds(Bound::Reconstructed))
+        );
         assert_eq!(reader.work.remaining, 0);
         assert_eq!(blobs.get(), 5);
 
@@ -1015,14 +1015,26 @@ mod tests {
         assert_eq!(lookup(&mut sample).unwrap().1, b"ab");
         for i in 0..4 {
             let mut work = Work::new();
-            match i {
-                0 => work.packed = MAX_PACK - sample.packed,
-                1 => work.inflation.bytes = 7,
-                2 => work.inflation.blocks = 2,
-                _ => work.remaining = 5,
-            }
+            let bound = match i {
+                0 => {
+                    work.packed = MAX_PACK - sample.packed;
+                    Bound::Pack
+                }
+                1 => {
+                    work.inflation.bytes = 7;
+                    Bound::Inflated
+                }
+                2 => {
+                    work.inflation.blocks = 2;
+                    Bound::Blocks
+                }
+                _ => {
+                    work.remaining = 5;
+                    Bound::Reconstructed
+                }
+            };
             assert_eq!(lookup(&mut work).unwrap().1, b"ab");
-            assert_eq!(lookup(&mut work), Err(Error::Limit));
+            assert_eq!(lookup(&mut work), Err(Error::Exceeds(bound)));
         }
         // An inconsistent name table must not redirect a lookup or a
         // REF_DELTA dependency to a different, correctly hashed object.

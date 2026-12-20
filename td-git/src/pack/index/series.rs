@@ -437,10 +437,16 @@ mod tests {
         let mut target = TIP.reader(&a, &full, None, digest).unwrap();
         assert_eq!(topic.review_base(&mut target), Ok(id(1)));
         target.work.remaining = 0;
-        assert_eq!(topic.review_base(&mut target), Err(Error::Limit));
+        assert_eq!(
+            topic.review_base(&mut target),
+            Err(Error::Exceeds(Bound::Reconstructed))
+        );
         let mut target = TIP.reader(&a, &full, None, digest).unwrap();
         topic.work.remaining = 0;
-        assert_eq!(topic.review_base(&mut target), Err(Error::Limit));
+        assert_eq!(
+            topic.review_base(&mut target),
+            Err(Error::Exceeds(Bound::Reconstructed))
+        );
 
         // The fixture hash deliberately assigns the same ID to a
         // different commit. A common ID cannot hide a body mismatch.
@@ -542,8 +548,8 @@ mod tests {
         // 1, 2 and 3 from the topic and 3 from the target. Each diff
         // then reads the base once, with no trees needed for equal roots.
         for (left, right, expected) in [
-            (3, 2, Err(Error::Limit)),
-            (4, 1, Err(Error::Limit)),
+            (3, 2, Err(Error::Exceeds(Bound::Blocks))),
+            (4, 1, Err(Error::Exceeds(Bound::Blocks))),
             (4, 2, Ok(())),
         ] {
             let mut l = TIP.reader(&a, &topic, None, digest).unwrap();
@@ -615,7 +621,10 @@ mod tests {
         assert_eq!(reader.diff_series(id(5), &mut out), Err(Error::Missing));
         assert_eq!(reader.diff_series(id(3), &mut out), Err(Error::NonLinear));
         reader.work.remaining = 0;
-        assert_eq!(reader.diff_series(id(3), &mut out), Err(Error::Limit));
+        assert_eq!(
+            reader.diff_series(id(3), &mut out),
+            Err(Error::Exceeds(Bound::Reconstructed))
+        );
         assert_eq!(out, [42]);
     }
 
@@ -682,7 +691,10 @@ mod tests {
         assert_eq!(reader.series(id(5), &mut out), Err(Error::Missing));
         assert_eq!(reader.series(id(3), &mut out), Err(Error::NonLinear));
         reader.work.remaining = 0;
-        assert_eq!(reader.series(id(3), &mut out), Err(Error::Limit));
+        assert_eq!(
+            reader.series(id(3), &mut out),
+            Err(Error::Exceeds(Bound::Reconstructed))
+        );
         assert!(out.is_empty());
     }
 }

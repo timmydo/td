@@ -617,11 +617,11 @@ mod tests {
             };
             assert!(matches!(
                 run(&a, 3, 3),
-                Err(ReplayError::Invalid(Error::Limit))
+                Err(ReplayError::Invalid(Error::Exceeds(Bound::Blocks)))
             ));
             assert!(matches!(
                 run(&a, 4, 2),
-                Err(ReplayError::Invalid(Error::Limit))
+                Err(ReplayError::Invalid(Error::Exceeds(Bound::Blocks)))
             ));
             run(&a, 4, 3).unwrap();
             let first = (0..256).find(|&n| match run(&Alloc::new(n), 4, 3) {

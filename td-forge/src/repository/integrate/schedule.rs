@@ -119,7 +119,7 @@ pub(super) fn prepare(
                 Err(Failure::ExtraHeaders(_)) => "headers",
                 Err(Failure::NoSelection) => "empty",
                 Err(Failure::Pack(Error::NonLinear)) => "nonlinear",
-                Err(Failure::Pack(Error::Limit)) => "limit",
+                Err(Failure::Pack(Error::Limit | Error::Exceeds(_))) => "limit",
                 Err(
                     Failure::MissingSubmission
                     | Failure::MissingBranch

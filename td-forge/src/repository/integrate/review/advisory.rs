@@ -296,7 +296,7 @@ pub(super) fn show(
         return Ok(());
     }
     let data = match diff::briefing(page.admission, &ticket, selected) {
-        Err(Failure::Pack(Error::Limit)) => {
+        Err(Failure::Pack(Error::Limit | Error::Exceeds(_))) => {
             return Ok(page.text(
                 "<p>This selection is binary or exceeds the review limits. Nothing sent.</p>",
             )?)

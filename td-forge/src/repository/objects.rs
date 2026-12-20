@@ -6,8 +6,14 @@ use std::io::{Read, Seek};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use td_git::pack::{self, Workers};
+
+/// The repository file a refused push is described in.
+const REFUSALS: &str = "push-refusals.log";
+// Past this size the log starts over, keeping one previous file.
+const MAX_LOG: u64 = 1 << 20;
 
 mod checkpoint;
 mod segments;
@@ -487,6 +493,75 @@ impl Objects {
         let _ = self.save_index(Slot::Branch(name), bytes);
     }
 
+    /// The raw bytes of every pack a snapshot names, for a diagnostic.
+    pub(super) fn stored_size(&self, head: &Head) -> Result<u64, Failure> {
+        let (first, length) = self.open_pack(&head.digest)?;
+        let root = self.root_layout(&head.digest, &first, length)?;
+        let mut total = 0u64;
+        for digest in root.packs().iter().chain(&head.parts) {
+            let (_, size) = self.open_pack(digest)?;
+            total = total.saturating_add(size);
+        }
+        Ok(total)
+    }
+
+    /// Append one line to the repository's refusal log, starting it
+    /// over once it passes MAX_LOG. Best effort: a refusal stands
+    /// whether or not its line is written.
+    pub(super) fn log_refusal(&self, line: &[u8]) {
+        let mut buf = [0; 128];
+        let fd = self.root.as_raw_fd();
+        let Ok(path) = format_into(&mut buf, format_args!("/proc/self/fd/{fd}/{REFUSALS}")) else {
+            return;
+        };
+        let path = Path::new(path);
+        let mut old = [0; 128];
+        let Ok(old) = format_into(&mut old, format_args!("/proc/self/fd/{fd}/{REFUSALS}.1")) else {
+            return;
+        };
+        // Rotate under an exclusive lock on the open file. A writer that
+        // opened the file another then rotated finds the path moved on
+        // and opens the new one, so `.1` is only ever a full log.
+        for _ in 0..3 {
+            // Leave anything but a regular file alone.
+            if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
+                return;
+            }
+            let mut options = fs::OpenOptions::new();
+            // O_APPEND, so concurrent refusals add whole lines.
+            fs::OpenOptions::append(&mut options, true);
+            let Ok(mut file) = options.create(true).mode(0o600).open(path) else {
+                return;
+            };
+            if file.lock().is_err() {
+                return;
+            }
+            let Ok(opened) = file.metadata() else {
+                return;
+            };
+            if !opened.is_file() {
+                return;
+            }
+            // Gone or replaced: another writer rotated it meanwhile.
+            let moved = match fs::symlink_metadata(path) {
+                Ok(named) => opened.dev() != named.dev() || opened.ino() != named.ino(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                Err(_) => return,
+            };
+            if moved {
+                continue;
+            }
+            if opened.len() > MAX_LOG {
+                if fs::rename(path, old).is_err() {
+                    return;
+                }
+                continue;
+            }
+            let _ = file.write_all(line);
+            return;
+        }
+    }
+
     fn open_pack(&self, digest: &[u8; 32]) -> Result<(File, u64), Failure> {
         let mut name = [0; 128];
         let path = Path::new(
@@ -499,7 +574,7 @@ impl Objects {
         let (file, meta) = td_fs::open_real_file(path, "pack")?;
         let size = meta.len();
         if size > pack::MAX_PACK as u64 {
-            return Err(pack::Error::Limit.into());
+            return Err(pack::Error::Exceeds(pack::Bound::Pack).into());
         }
         Ok((file, size))
     }
@@ -555,7 +630,7 @@ impl Objects {
         let width = head.id.as_bytes().len();
         let mut size = 12 + width;
         if size > limit {
-            return Err(pack::Error::Limit.into());
+            return Err(pack::Error::Exceeds(pack::Bound::Pack).into());
         }
         let (first, length) = self.open_pack(&head.digest)?;
         let root = self.root_layout(&head.digest, &first, length)?;
@@ -579,7 +654,7 @@ impl Objects {
             size = size
                 .checked_add(n)
                 .filter(|&size| size <= limit)
-                .ok_or(pack::Error::Limit)?;
+                .ok_or(pack::Error::Exceeds(pack::Bound::Pack))?;
             file.read_exact_at(&mut prefix, 0)?;
             let mut buf = [0; 32];
             let trailer = buf.get_mut(..width).ok_or_else(invalid)?;
@@ -1242,6 +1317,27 @@ mod tests {
     }
 
     #[test]
+    fn refusals_append_rotate_once_and_skip_other_files() {
+        let dir = TempDir::new("forge-refusals").unwrap();
+        let repo = dir.join("repo");
+        let objects = Objects::open(&repo, &[0; 16], true).unwrap();
+        let log = repo.join(REFUSALS);
+        objects.log_refusal(b"one\n");
+        objects.log_refusal(b"two\n");
+        assert_eq!(fs::read(&log).unwrap(), b"one\ntwo\n");
+        assert_eq!(fs::metadata(&log).unwrap().mode() & 0o777, 0o600);
+        let full = vec![b'x'; MAX_LOG as usize + 1];
+        fs::write(&log, &full).unwrap();
+        objects.log_refusal(b"three\n");
+        assert_eq!(fs::read(&log).unwrap(), b"three\n");
+        assert_eq!(fs::read(repo.join("push-refusals.log.1")).unwrap(), full);
+        fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink("elsewhere", &log).unwrap();
+        objects.log_refusal(b"four\n");
+        assert!(!repo.join("elsewhere").exists());
+    }
+
+    #[test]
     fn staged_storage_error_then_success_and_reuse() {
         let dir = TempDir::new("forge-staged-store").unwrap();
         let repo = dir.join("repo");
@@ -1387,7 +1483,7 @@ mod tests {
         let a = Alloc::UNLIMITED;
         assert!(matches!(
             objects.load_snapshot(&Alloc::new(0), &head, 31),
-            Err(Failure::Pack(pack::Error::Limit))
+            Err(Failure::Pack(pack::Error::Exceeds(pack::Bound::Pack)))
         ));
         assert!(matches!(
             objects.pin(&Alloc::new(0), &head, size),
@@ -1395,7 +1491,7 @@ mod tests {
         ));
         assert!(matches!(
             objects.pin(&a, &head, size - 1),
-            Err(Failure::Pack(pack::Error::Limit))
+            Err(Failure::Pack(pack::Error::Exceeds(pack::Bound::Pack)))
         ));
         let binding = objects.pin(&a, &head, size).ok().unwrap().0.binding;
         let tip = td_git::Tip::from_ref(
@@ -1431,7 +1527,7 @@ mod tests {
         ));
         assert!(matches!(
             objects.load_snapshot(&Alloc::new(1), &head, size - 1),
-            Err(Failure::Pack(pack::Error::Limit))
+            Err(Failure::Pack(pack::Error::Exceeds(pack::Bound::Pack)))
         ));
         let standalone = Head {
             integrated: None,

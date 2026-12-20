@@ -57,7 +57,7 @@ fn read_pack(
             Err(e) => return Err(e.into()),
         };
         if n > limit - bytes.len() {
-            return Err(pack::Error::Limit.into());
+            return Err(pack::Error::Exceeds(pack::Bound::Pack).into());
         }
         extend_from_slice_in(admission, &mut bytes, buf.get(..n).ok_or_else(invalid)?)
             .map_err(pack::Error::from)?;
@@ -324,6 +324,10 @@ impl AgentPush<'_> {
                     let _ = verdicts(&mut out, "pack rejected", &orders, |_| {
                         Some("unpacker error")
                     });
+                    let named = orders.iter().find(|order| order.new.is_some());
+                    if let (Failure::Pack(error), Some(order)) = (&e, named) {
+                        self.refused(&order.name, None, *error, &Trace::default());
+                    }
                     return Err(e);
                 }
             }
@@ -427,7 +431,12 @@ impl AgentPush<'_> {
                 None,
             ));
         };
-        let (base, installed) = self.place(admission, target, name, new, bytes)?;
+        let mut trace = Trace::default();
+        let placed = self.place(admission, target, name, new, bytes, &mut trace);
+        if let Err(Rejection::Unpack(Failure::Pack(e))) = &placed {
+            self.refused(name, Some(bytes.len()), *e, &trace);
+        }
+        let (base, installed) = placed?;
         let (head, base_ref, seed) = match &base {
             Base::Current(i) => {
                 let r = self
@@ -472,6 +481,7 @@ impl AgentPush<'_> {
         name: &str,
         new: Id,
         bytes: &[u8],
+        trace: &mut Trace,
     ) -> Result<(Base, objects::Installed), Rejection> {
         let format = self.format;
         let mut buf = [0; 64];
@@ -486,7 +496,7 @@ impl AgentPush<'_> {
             };
             match first {
                 Ok(installed) => return Ok((Base::Current(fast), installed)),
-                Err(Failure::Pack(_)) => {}
+                Err(Failure::Pack(e)) => trace.first = Some(e),
                 Err(e) => return Err(e.into()),
             }
         }
@@ -503,7 +513,8 @@ impl AgentPush<'_> {
                 Ok(thin.lacks(&mut |id| old.contains(id), Some(r.head.id))?.1)
             })?;
             if forward {
-                let installed = self.complete(admission, thin, &r.head, &r.name, t, target, tip)?;
+                let installed =
+                    self.complete(admission, thin, &r.head, &r.name, t, target, tip, trace)?;
                 return Ok((Base::Current(t), installed));
             }
         }
@@ -517,8 +528,9 @@ impl AgentPush<'_> {
             .meet(admission, &frontier)?
             .ok_or(Rejection::Unrelated)?;
         if Some(at) == self.main_at {
-            let installed =
-                self.complete(admission, thin, &main.head, &main.name, 0, target, tip)?;
+            let installed = self.complete(
+                admission, thin, &main.head, &main.name, 0, target, tip, trace,
+            )?;
             return Ok((Base::Current(0), installed));
         }
         let (head, at) = self.past(admission, at)?;
@@ -530,6 +542,7 @@ impl AgentPush<'_> {
             usize::MAX,
             target,
             tip,
+            trace,
         )?;
         Ok((Base::Past(head, at), installed))
     }
@@ -575,6 +588,7 @@ impl AgentPush<'_> {
         skip: usize,
         target: Option<usize>,
         tip: Tip<'_>,
+        trace: &mut Trace,
     ) -> Result<objects::Installed, Rejection> {
         let mut completed = Vec::new();
         self.inspect(admission, base, base_ref, |reader| {
@@ -583,9 +597,40 @@ impl AgentPush<'_> {
             self.borrow(admission, &mut thin, &mut in_base, skip, target)?;
             Ok(thin.finish(&mut in_base, &hash, &mut completed)?)
         })?;
-        Ok(self
+        trace.completed = Some(completed.len());
+        let installed = self
             .objects
-            .receive_pack(admission, Some(base), base_ref, tip, &completed)?)
+            .receive_pack(admission, Some(base), base_ref, tip, &completed);
+        if let Err(Failure::Pack(pack::Error::Exceeds(_))) = installed {
+            trace.base = self.objects.stored_size(base).ok();
+        }
+        Ok(installed?)
+    }
+
+    // Describe a refused pack to the pusher and in the repository's
+    // refusal log, from stack storage: the refusal may be a failed
+    // reservation.
+    fn refused(&self, name: &str, pushed: Option<usize>, error: pack::Error, trace: &Trace) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let mut buf = [0; 1024];
+        let line = format_into(
+            &mut buf,
+            format_args!(
+                "td-forge: {secs} push to {name} by {actor} refused: {}; first attempt {}; pushed {} bytes, completed {} bytes, base {} bytes\n",
+                Verdict(Some(error)),
+                Verdict(trace.first),
+                Bytes(pushed.map(|n| n as u64)),
+                Bytes(trace.completed.map(|n| n as u64)),
+                Bytes(trace.base),
+                actor = self.actor,
+            ),
+        );
+        if let Ok(line) = line {
+            let _ = io::stderr().lock().write_all(line.as_bytes());
+            self.objects.log_refusal(line.as_bytes());
+        }
     }
 
     // The newest generation whose main tip the frontier's first-parent
@@ -673,6 +718,39 @@ pub(super) fn main_tip(db: &mut Db<'_>, id: Id) -> Result<Option<u64>, Failure> 
         Ok(())
     })?;
     Ok(found)
+}
+
+// What placing one push tried, for a refusal's description.
+#[derive(Default)]
+struct Trace {
+    // How the pack failed as an increment of the branch or of main.
+    first: Option<pack::Error>,
+    // The completed pack, and the stored snapshot it would not fit.
+    completed: Option<usize>,
+    base: Option<u64>,
+}
+
+struct Verdict(Option<pack::Error>);
+
+impl std::fmt::Display for Verdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            None => f.write_str("none"),
+            Some(pack::Error::Exceeds(bound)) => write!(f, "over the {bound} limit"),
+            Some(e) => write!(f, "{e:?}"),
+        }
+    }
+}
+
+struct Bytes(Option<u64>);
+
+impl std::fmt::Display for Bytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            None => f.write_str("-"),
+            Some(n) => write!(f, "{n}"),
+        }
+    }
 }
 
 enum Rejection {
@@ -771,7 +849,7 @@ mod tests {
         assert!(read_pack(&admission, input.as_slice(), limit).is_ok_and(|b| b == input));
         assert!(matches!(
             read_pack(&admission, input.as_slice(), limit - 1),
-            Err(Failure::Pack(pack::Error::Limit))
+            Err(Failure::Pack(pack::Error::Exceeds(pack::Bound::Pack)))
         ));
         for attempts in [0, 1] {
             assert!(matches!(
