@@ -151,6 +151,101 @@ pub(super) fn status(
     Ok(out.flush()?)
 }
 
+// The most running pool jobs one pass reads, as open_pool_jobs returns.
+const OPEN: usize = 256;
+
+#[derive(Clone, Copy, Default)]
+struct Open {
+    job: [u8; 32],
+    ordinal: u64,
+    slot: Option<u64>,
+    turn: u64,
+}
+
+// An endpoint holding a job keeps its slot's marker under a shared lock.
+fn busy(root: &File, ordinal: u64, index: u64) -> io::Result<bool> {
+    let Some(file) = marker(root, ordinal, index, "", false)? else {
+        return Ok(false);
+    };
+    if acquired(file.try_lock())? {
+        return Ok(false);
+    }
+    acquired(file.try_lock_shared())
+}
+
+/// Cancels every running pool job whose endpoint is gone, as lost. Only
+/// that endpoint can record a report, so once its slot is no longer
+/// busy, or busy with a later job, the job can never complete. A job
+/// claimed before slots were recorded counts as held while any slot of
+/// its builder is busy. Runs under the builders lock, which every claim
+/// holds until its endpoint locks its slot shared.
+pub(super) fn recover(path: &Path) -> Result<(), Failure> {
+    builders::locked(path, |db, root| {
+        let mut open = [Open::default(); OPEN];
+        let mut count = 0;
+        db.query("open_pool_jobs", &[], |r| {
+            let entry = open.get_mut(count).ok_or_else(invalid)?;
+            *entry = Open {
+                job: bytes(&r, 0)?,
+                ordinal: number(&r, 1)?,
+                slot: match r.get(2) {
+                    Some(Value::Null) => None,
+                    _ => Some(number(&r, 2)?),
+                },
+                turn: number(&r, 3)?,
+            };
+            count += 1;
+            Ok(())
+        })?;
+        let open = open.get(..count).ok_or_else(invalid)?;
+        for job in open {
+            let held = match job.slot {
+                Some(slot) => {
+                    busy(root, job.ordinal, slot)?
+                        && !open.iter().any(|later| {
+                            later.ordinal == job.ordinal
+                                && later.slot == Some(slot)
+                                && later.turn > job.turn
+                        })
+                }
+                None => {
+                    let mut any = false;
+                    for index in 0..SLOTS {
+                        any = any || busy(root, job.ordinal, index)?;
+                    }
+                    any
+                }
+            };
+            if !held {
+                lose(db, &job.job)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Recovers lost jobs, logging a failure for the next pass to retry.
+pub(super) fn sweep(path: &Path) {
+    if recover(path).is_err() {
+        let _ = writeln!(io::stderr().lock(), "td-forge: lost job recovery failed");
+    }
+}
+
+/// Cancels a running job as lost. A job that already ended is left.
+pub(super) fn lose(db: &mut Db<'_>, job: &[u8; 32]) -> Result<(), Failure> {
+    match apply(
+        db,
+        "lose_job",
+        &[
+            Arg::Value(Bytes(job)),
+            Arg::Value(Uint(checks::timestamp_ms())),
+        ],
+    ) {
+        Err(Failure::Refs(refs::Error::Stale)) => Ok(()),
+        result => result,
+    }
+}
+
 pub(super) struct Slot<'a> {
     name: &'a str,
     suite: &'a [u8; 32],
@@ -293,6 +388,7 @@ impl<'a> Slot<'a> {
                 Arg::Value(Uint(turn)),
                 Arg::Value(Uint(eligible_ms)),
                 Arg::Value(Uint(checks::timestamp_ms())),
+                Arg::Value(Uint(self.index)),
             ],
         };
         if !db.txn(&[claim, assign])? {

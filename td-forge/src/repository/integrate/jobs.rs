@@ -6,6 +6,10 @@ mod pull;
 pub(crate) mod ready;
 pub(crate) use pull::worker;
 
+// Automatic claims of a key stop after this many lost attempts, the
+// lost_count query's limit.
+const LOST_RETRIES: u64 = 2;
+
 struct Retry {
     ticket: [u8; 32],
     job: [u8; 32],
@@ -20,6 +24,7 @@ impl Retry {
             state: match state {
                 "running" => "running",
                 "fail" => "fail",
+                "canceled" => "canceled",
                 _ => return Err(Failure::Usage),
             },
         })
@@ -88,7 +93,7 @@ impl Job<'_> {
                     &root,
                     &self.id,
                     pool::eligible(
-                        matches!(self.expected, "running" | "fail"),
+                        self.prior != [0; 32],
                         self.prepared.prepared_ms,
                         self.prerequisite
                             .map(|_| self.prepared.checks.full.finished_ms),
@@ -181,18 +186,21 @@ fn claim(
         {
             continue;
         }
-        // An override's canceled attempt has no verdict; schedule it again.
-        let claimable = |state: &str| {
-            retry.map_or(matches!(state, "unchecked" | "canceled"), |r| {
-                state == r.state
-            })
+        // A canceled attempt has no verdict; schedule it again, unless
+        // its key lost LOST_RETRIES attempts, which waits for a retry.
+        let claimable = |check: &Check| {
+            retry.map_or(
+                check.state == "unchecked"
+                    || (check.state == "canceled" && check.lost < LOST_RETRIES),
+                |r| check.state == r.state,
+            )
         };
-        let (selected, prerequisite) = if claimable(checks.full.state) {
+        let (selected, prerequisite) = if claimable(&checks.full) {
             (&checks.full, None)
         } else if let Some(record) = checks
             .record
             .as_ref()
-            .filter(|r| claimable(r.state) && checks.full.state == "pass")
+            .filter(|r| claimable(r) && checks.full.state == "pass")
         {
             (
                 record,
@@ -485,11 +493,19 @@ pub(super) fn run(
         {
             return Err(Failure::Usage);
         }
-        pull::accept(&suite, if ready { pull::READY } else { pull::LIVE })?;
+        let request = pull::accept(&suite, if ready { pull::READY } else { pull::LIVE })?;
+        if let pull::Request::Reconcile(job) = request {
+            if retry.is_some() {
+                return Err(Failure::Usage);
+            }
+            return pull::standing(path, arg(&first)?, &job, out);
+        }
         let slot = pool::Slot::open(path, arg(&first)?, &suite, retry.is_some())?;
         let mut out = out;
         loop {
             if slot.selected(path)? {
+                // Free lost jobs' checks before claiming: they may be retried.
+                pool::sweep(path);
                 if retry.is_none() {
                     schedule::prepare(
                         admission,
@@ -522,7 +538,9 @@ pub(super) fn run(
         };
         let suite = checks::digest(arg(&suite)?)?;
         schedule::committer(arg(&first)?, &mut [0; 1024])?;
-        pull::accept(&suite, pull::MAGIC)?;
+        let pull::Request::Work = pull::accept(&suite, pull::MAGIC)? else {
+            return Err(invalid().into());
+        };
         schedule::prepare(
             admission,
             path,

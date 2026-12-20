@@ -3,6 +3,7 @@ use super::*;
 use managed::health::Event;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 mod poll;
 use poll::CANCEL_POLL;
@@ -10,8 +11,16 @@ use poll::CANCEL_POLL;
 pub(super) const MAGIC: &[u8] = b"td-forge check 1\n";
 pub(super) const READY: &[u8] = b"td-forge check 4\n";
 pub(super) const LIVE: &[u8] = b"td-forge check 2\n";
+// A ready worker asking where a job its slot marks stands.
+const RECONCILE: &[u8] = b"td-forge check 5\n";
+// Seconds between reconcile requests while the forge holds the job.
+const RECONCILE_WAIT: u64 = 15;
+// Assignments in a row a slot reconciles before it stops.
+const ASSIGNMENT_RETRIES: u8 = 2;
 pub(super) const HEADER: usize = 2048;
 const MAX_BUNDLE: usize = td_git::pack::MAX_PACK + 512;
+// Past the guest monitor's limit, for a worker's cleanup and the report.
+const SLACK: Duration = Duration::from_secs(3600);
 
 fn receive<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {
     let mut data = [0; N];
@@ -26,17 +35,138 @@ fn hello(input: &mut impl Read) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<(), Failure> {
+/// What a ready connection asks for.
+pub(super) enum Request {
+    Work,
+    /// The forge's standing for a job the worker's slot still marks.
+    Reconcile([u8; 32]),
+}
+
+pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failure> {
     let mut input = io::stdin().lock();
     let requested = receive::<{ MAGIC.len() }>(&mut input)?;
+    let reconcile = protocol == READY && requested == RECONCILE;
     // Existing workers can still return a single report during a server-first rollout.
-    if requested != protocol && !(protocol == READY && requested == *b"td-forge check 3\n") {
+    if requested != protocol
+        && !reconcile
+        && !(protocol == READY && requested == *b"td-forge check 3\n")
+    {
         return Err(invalid().into());
     }
     if receive::<32>(&mut input)? != *suite {
         return Err(refs::Error::Stale.into());
     }
-    Ok(())
+    if reconcile {
+        let job = receive::<32>(&mut input)?;
+        crate::require_eof(input)?;
+        return Ok(Request::Reconcile(job));
+    }
+    Ok(Request::Work)
+}
+
+/// The forge's standing for a marked job, after it recovered lost jobs.
+#[derive(Debug, PartialEq)]
+enum Standing {
+    /// An endpoint still holds it; ask again later.
+    Running,
+    /// It can never record a report from this worker.
+    Ended,
+    /// Not a job of this builder.
+    Unknown,
+}
+
+impl Standing {
+    fn word(&self) -> &'static [u8] {
+        match self {
+            Self::Running => b"running\n",
+            Self::Ended => b"ended\n",
+            Self::Unknown => b"unknown\n",
+        }
+    }
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        [Self::Running, Self::Ended, Self::Unknown]
+            .into_iter()
+            .find(|s| s.word() == bytes)
+    }
+}
+
+/// Answers a reconcile request for builder NAME.
+pub(super) fn standing(
+    path: &Path,
+    name: &str,
+    job: &[u8; 32],
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    pool::sweep(path);
+    let standing = connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            let mut ours = false;
+            db.query("job_builder", &[Arg::Value(Bytes(job))], |r| {
+                ours = text(&r, 0)? == name;
+                Ok(())
+            })?;
+            if !ours {
+                return Ok(Standing::Unknown);
+            }
+            let mut open = false;
+            db.query("job_open", &[Arg::Value(Bytes(job))], |_| {
+                open = true;
+                Ok(())
+            })?;
+            Ok(if open {
+                Standing::Running
+            } else {
+                Standing::Ended
+            })
+        })
+    })?;
+    out.write_all(standing.word())?;
+    Ok(out.flush()?)
+}
+
+/// Asks the forge, over a fresh transport, where a marked job stands.
+fn reconcile(
+    suite: &[u8; 32],
+    transport: &[OsString],
+    job: &[u8; 32],
+) -> Result<Standing, Failure> {
+    let (bin, args) = transport.split_first().ok_or(Failure::Usage)?;
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let result = (|| -> Result<Standing, Failure> {
+        let mut output = child.stdin.take().ok_or_else(invalid)?;
+        output.write_all(RECONCILE)?;
+        output.write_all(suite)?;
+        output.write_all(job)?;
+        output.flush()?;
+        drop(output);
+        let mut input = child.stdout.take().ok_or_else(invalid)?;
+        let mut buf = [0; 9];
+        let mut n = 0;
+        loop {
+            let read = input.read(buf.get_mut(n..).ok_or_else(invalid)?)?;
+            if read == 0 {
+                break;
+            }
+            n += read;
+        }
+        Ok(Standing::parse(buf.get(..n).ok_or_else(invalid)?).ok_or_else(invalid)?)
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let standing = result?;
+    if !status.success() {
+        return Err(io::Error::other("reconcile transport exited unsuccessfully").into());
+    }
+    Ok(standing)
 }
 
 pub(super) fn ping(out: impl Write) -> Result<(), Failure> {
@@ -94,7 +224,12 @@ pub(super) fn offer(
         drop(bundle);
         out.flush()
     };
-    send().map_err(|_| Failure::CheckTransport(id))?;
+    // Only this endpoint can record the job: once its stream fails, the
+    // job is lost.
+    send().map_err(|_| {
+        lose(path, &job);
+        Failure::CheckTransport(id)
+    })?;
     // Retain a ready report only while it can still be recorded: a
     // discarded one would stay an unreferenced file.
     let open = || !matches!(state(path, &job), Ok(Some(false)));
@@ -111,7 +246,8 @@ pub(super) fn offer(
                 Retained::Bridge,
             ),
         })
-    })?;
+    })
+    .inspect_err(|_| lose(path, &job))?;
     let result = match retained {
         Retained::Dropped => None,
         Retained::Bridge => Some(finish(
@@ -166,6 +302,20 @@ enum Retained {
     Dropped,
 }
 
+/// Cancels the job as lost, if it still runs; another pass of recovery
+/// retries a failure here.
+fn lose(path: &Path, job: &Job<'_>) {
+    let _ = connect(|db| {
+        if db.ready.store_id != job.queue.ready.store_id
+            || db.ready.store_epoch != job.queue.ready.store_epoch
+        {
+            return Ok(());
+        }
+        Objects::open(path, &db.ready.store_id, false)?;
+        pool::lose(db, &job.id)
+    });
+}
+
 fn note(job: &Job<'_>, message: &str) {
     let _ = writeln!(
         io::stderr().lock(),
@@ -178,17 +328,33 @@ fn note(job: &Job<'_>, message: &str) {
 // the stream. Once the job's attempt ends without this endpoint (an
 // override, a retry, or a push or deletion ending its submission), free
 // the builder slot at once. The worker runs on: keep its stream, so its
-// late report gets a receipt that discards it.
+// late report gets a receipt that discards it. A worker silent past its
+// guest monitor's limit and SLACK has lost the job: cancel it and exit.
 fn watch<T>(path: &Path, job: &Job<'_>, slot: Option<&File>, wait: impl FnOnce() -> T) -> T {
     let done = AtomicBool::new(false);
     let note = |message: &str| note(job, message);
+    let deadline = ready::monitor_limit(job.prerequisite.is_some()).saturating_add(SLACK);
+    let started = Instant::now();
     std::thread::scope(|scope| {
         let watcher = std::thread::Builder::new().spawn_scoped(scope, || {
             let mut failing = false;
+            let mut ended = false;
             loop {
                 std::thread::park_timeout(CANCEL_POLL);
                 if done.load(Ordering::Acquire) {
                     return;
+                }
+                if started.elapsed() > deadline {
+                    if ended {
+                        note("no report within the monitor's limit; stopped waiting");
+                    } else {
+                        note("no report within the monitor's limit; the job is lost");
+                        lose(path, job);
+                    }
+                    std::process::exit(1);
+                }
+                if ended {
+                    continue;
                 }
                 match state(path, job) {
                     Ok(Some(false)) => {
@@ -203,7 +369,7 @@ fn watch<T>(path: &Path, job: &Job<'_>, slot: Option<&File>, wait: impl FnOnce()
                         } else {
                             "its attempt ended; awaiting the report"
                         });
-                        return;
+                        ended = true;
                     }
                     Ok(Some(true)) => failing = false,
                     Ok(None) => {
@@ -290,17 +456,22 @@ struct Connection {
     daemon: bool,
     backoff: u64,
     assigned: bool,
+    // Assignments failed in a row since the last success.
+    failures: u8,
+}
+
+// A transport that broke rather than a local fault.
+fn lost(error: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        error.kind(),
+        BrokenPipe | UnexpectedEof | ConnectionReset | ConnectionAborted | TimedOut
+    )
 }
 
 impl Connection {
     fn reconnect(&self, error: &io::Error) -> bool {
-        use io::ErrorKind::*;
-        self.daemon
-            && !self.assigned
-            && matches!(
-                error.kind(),
-                BrokenPipe | UnexpectedEof | ConnectionReset | ConnectionAborted | TimedOut
-            )
+        self.daemon && !self.assigned && lost(error)
     }
 }
 
@@ -383,7 +554,18 @@ fn exchange(
         }
     };
     drop(output);
-    let recorded = match bridge::receipt(input, id).ok_or(Failure::CheckTransport(id))? {
+    // A receipt that never arrives is a broken transport, which a managed
+    // slot reconciles; a wrong one is not.
+    let mut bytes = [0; bridge::RECEIPT];
+    if let Err(e) = input.read_exact(&mut bytes) {
+        return Err(if connection.daemon && lost(&e) {
+            Failure::Io(e)
+        } else {
+            Failure::CheckTransport(id)
+        });
+    }
+    crate::require_eof(input).map_err(|_| Failure::CheckTransport(id))?;
+    let recorded = match bridge::parse(&bytes, id).ok_or(Failure::CheckTransport(id))? {
         bridge::Receipt::Recorded(receipt) if receipt == report => true,
         bridge::Receipt::Discarded(evidence) if evidence == report.evidence => false,
         _ => return Err(Failure::CheckTransport(id)),
@@ -579,10 +761,42 @@ pub(crate) fn worker(
         daemon,
         backoff: 1,
         assigned: false,
+        failures: 0,
     };
     loop {
         if !control.enabled()? {
             return Ok(());
+        }
+        // A slot still marking a job asks the forge about it first.
+        if let Some(job) = control.marked()? {
+            let id = Id::Sha256(job);
+            match reconcile(&suite, &transport, &job) {
+                Ok(Standing::Ended) => {
+                    control.reclaimed(id)?;
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "td-forge: check {id} ended on the forge; slot cleared"
+                    );
+                }
+                Ok(Standing::Unknown) => {
+                    if control.reclaim(id).is_err() {
+                        let _ = writeln!(
+                            io::stderr().lock(),
+                            "td-forge: guest cleanup for check {id} failed"
+                        );
+                    }
+                    return Err(Failure::CheckUnknown(id));
+                }
+                Ok(Standing::Running) | Err(_) => {
+                    for _ in 0..RECONCILE_WAIT {
+                        if !control.enabled()? {
+                            return Ok(());
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                }
+            }
+            continue;
         }
         if gate.available()? {
             let result = poll(
@@ -613,9 +827,28 @@ pub(crate) fn worker(
                     connection.backoff = (backoff * 2).min(60);
                     continue;
                 }
+                // A transport that broke after the job was named leaves the
+                // job to the forge, which settles it: reconcile, at most
+                // twice in a row. A local fault stops the slot.
+                Err(Failure::Io(e))
+                    if connection.assigned
+                        && lost(&e)
+                        && connection.failures < ASSIGNMENT_RETRIES
+                        && control.marked()?.is_some() =>
+                {
+                    control.event(Event::Blocked("assignment"));
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "td-forge: assignment transport failed ({e}), reconciling"
+                    );
+                    connection.assigned = false;
+                    connection.failures += 1;
+                    continue;
+                }
                 Err(e) => return Err(e),
                 Ok(()) => {
                     connection.backoff = 1;
+                    connection.failures = 0;
                     connection.assigned = false;
                 }
             }
@@ -654,6 +887,7 @@ mod tests {
             daemon: true,
             backoff: 60,
             assigned: false,
+            failures: 0,
         };
         let mut idle = MAGIC.to_vec();
         idle.extend_from_slice(&[0; 2]);

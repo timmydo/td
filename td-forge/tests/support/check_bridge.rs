@@ -162,15 +162,18 @@ fn peer(mode: &str) {
 }
 
 // A transport that keeps the endpoint's diagnostics, which a worker
-// discards, in a file for the test to read. It becomes the endpoint, so
-// the worker's kill on a failed exchange reaches the endpoint itself.
+// discards, in a file for the test to read, and its pid beside it. It
+// becomes the endpoint, so the worker's kill on a failed exchange
+// reaches the endpoint itself.
 fn capture(mut args: impl Iterator<Item = String>) {
     use std::os::unix::process::CommandExt;
+    let path = args.next().unwrap();
     let log = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(args.next().unwrap())
+        .open(&path)
         .unwrap();
+    fs::write(format!("{path}.pid"), std::process::id().to_string()).unwrap();
     let program = args.next().unwrap();
     let error = std::process::Command::new(program)
         .args(args)

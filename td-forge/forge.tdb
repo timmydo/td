@@ -255,11 +255,24 @@ table builder_jobs {
     turn u64,
     eligible_ms u64,
     claimed_ms u64,
+    -- The endpoint's pool slot index; null for jobs claimed before it.
+    slot u64?,
     primary key (job),
     unique index by_turn (turn),
     index by_builder (name, version),
     foreign key (name, version) references builder_changes,
     check (turn > 0),
+}
+
+-- Attempts canceled because the endpoint holding them was gone: no
+-- verdict can reach them. Bounds their automatic retries.
+table lost_attempts {
+    revision u64,
+    context bytes(32),
+    attempt u64,
+    lost_ms u64,
+    primary key (revision, context, attempt),
+    foreign key (revision, context, attempt) references attempts,
 }
 
 table check_jobs {
@@ -849,9 +862,10 @@ command claim_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite byte
         ($stage = 'full' or exists(select attempt from attempts
             where revision = c.revision and context = c.context and attempt = $full_attempt
                 and latest = true and state = 'pass' and evidence = $full_evidence)) else stale;
-    -- A canceled attempt has no verdict: claiming it again needs no retry.
+    -- A canceled attempt has no verdict: claiming it again needs no retry,
+    -- though an explicit retry names it like any other.
     require one candidates using by_ticket where ticket = $ticket and
-        ($previous = 0 or ($expected in ('running', 'fail') and
+        ($previous = 0 or ($expected in ('running', 'fail', 'canceled') and
             exists(select job from check_jobs where revision = c.revision and context = $context
                 and attempt = $previous and job = $prior_job and stage = $stage) and
             exists(select attempt from attempts where revision = c.revision and context = $context
@@ -871,13 +885,42 @@ command claim_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite byte
 }
 
 command assign_builder(job bytes(32), name text(64), version u64, turn u64,
-                       eligible_ms u64, claimed_ms u64) for forge {
+                       eligible_ms u64, claimed_ms u64, slot u64) for forge {
     require one check_jobs using by_job where job = $job else stale;
     require one builders where name = $name and version = $version and capacity > 0
-        and last_turn < $turn else stale;
+        and last_turn < $turn and $slot < 16 else stale;
     update builders set last_turn = $turn where name = $name;
-    insert builder_jobs (job, name, version, turn, eligible_ms, claimed_ms)
-        values ($job, $name, $version, $turn, $eligible_ms, $claimed_ms);
+    insert builder_jobs (job, name, version, turn, eligible_ms, claimed_ms, slot)
+        values ($job, $name, $version, $turn, $eligible_ms, $claimed_ms, $slot);
+}
+
+-- Every running pool job, with the slot whose endpoint holds it.
+query open_pool_jobs() for forge {
+    select b.job, m.ordinal, b.slot, b.turn
+    from attempts as a using running
+        join check_jobs as j on j.revision = a.revision and j.context = a.context and j.attempt = a.attempt
+        join builder_jobs as b on b.job = j.job
+        join builders as m on m.name = b.name
+    where a.state = 'running'
+    limit 256
+}
+
+-- Cancels a job's running attempt whose endpoint is gone.
+command lose_job(job bytes(32), lost_ms u64) for forge {
+    require one check_jobs using by_job where job = $job else stale;
+    let j = select revision, context, attempt from check_jobs using by_job where job = $job;
+    require one attempts where revision = j.revision and context = j.context
+        and attempt = j.attempt and state = 'running' else stale;
+    update attempts set state = 'canceled'
+        where revision = j.revision and context = j.context and attempt = j.attempt;
+    insert lost_attempts (revision, context, attempt, lost_ms)
+        values (j.revision, j.context, j.attempt, $lost_ms);
+}
+
+-- Up to two lost attempts of one check key.
+query lost_count(revision u64, context bytes(32)) for forge {
+    select attempt from lost_attempts where revision = $revision and context = $context
+    order by key limit 2
 }
 
 query builder_window() for forge {

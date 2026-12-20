@@ -668,7 +668,9 @@ rotate. If all slots are busy, drained or offline, the work waits.
 The worker reconnects after each successful exchange. Supervise
 transport deadlines and restart with backoff on errors. Check the
 logs before replacing any interrupted job. An idle disconnect frees
-its slot. A lost verdict can leave a job running in the log.
+its slot. A job whose connection is lost is canceled and claimed
+again, until two attempts of one check are lost (DESIGN.md, "Lost
+jobs").
 
 Open **Builders** on the private review page to see current activity.
 Choose **Live log** there or on a PR page to follow a ready check.
@@ -930,7 +932,13 @@ log even when there is no local marker.
 Run `td-forge worker disable` to withdraw idle slots and finish work
 already offered. Wait for `worker status` to show `disabled` before
 changing inputs. For strict cutoffs first set server capacity to zero.
-Each remaining `slot N JOB` line blocks reuse after an interruption.
+A slot that marks a job asks the forge about it when the worker
+starts or the job's connection fails, and clears the marker itself
+once the forge has ended the job: the forge cancels a job whose
+connection is gone (DESIGN.md, "Lost jobs"), so a restart after a
+crash needs no acknowledgement. Each remaining `slot N JOB` line is
+one the forge could not settle: an **unknown** ID, or a job the forge
+does not know for this builder (the `interrupted` diagnostic).
 In Settings, choose **Review jobs** and select a slot with **Next job**
 or Up and Down. On the private review site, open **Builders → Recent
 assignments**. Match the builder, then the full job ID under **Job ID**
@@ -976,10 +984,10 @@ capacity on the forge with `builder-status`.
 | `transport` | Idle connection lost. The slot retries with backoff. Check the SSH route and timeouts. |
 | `protocol` | The idle exchange failed validation. Check the SSH alias, service and suite. |
 | `local` | Check tools, directories, permissions and local service logs. |
-| `assignment` | The worker stopped during an offer. Reconcile the forge job log and local slot markers. |
-| `interrupted` | A marker from a previous run blocks this slot until reconciliation. |
+| `assignment` | An offer failed after its job was named. After a broken transport the slot asks the forge about the job and resumes once the forge has ended it, at most twice in a row; after a local fault, or a third break, it stays stopped until disable or service restart. Inspect the service log, then reconcile the forge job log and local slot markers. |
+| `interrupted` | A marker the forge could not settle (an `unknown` ID, or a job it does not know for this builder) blocks this slot until reconciliation. |
 | `check` | The forge acknowledged a failing verdict. Inspect the check report. |
-| `settled` | The forge discarded a report because the job's attempt had ended (an override, a retry, or a push, deletion or landing of its branch). The slot took new work. |
+| `settled` | The forge ended the slot's job without a verdict from it: it discarded the report because the attempt had ended (an override, a retry, or a push, deletion or landing of its branch), or it settled a job whose connection was lost. The slot took new work. |
 
 The latest issue and its age stay visible after recovery. `unavailable`
 means the local diagnostics endpoint did not answer correctly. Checks

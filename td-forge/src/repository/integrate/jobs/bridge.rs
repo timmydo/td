@@ -39,11 +39,18 @@ pub(super) fn read(input: impl Read, id: Id) -> Option<Report> {
     }
 }
 
+/// A receipt's length: one fixed-size line.
+pub(super) const RECEIPT: usize = 135;
+
 pub(super) fn receipt(mut input: impl Read, id: Id) -> Option<Receipt> {
-    let mut bytes = [0; 135];
+    let mut bytes = [0; RECEIPT];
     input.read_exact(&mut bytes).ok()?;
     crate::require_eof(input).ok()?;
-    let line = std::str::from_utf8(&bytes).ok()?.strip_suffix('\n')?;
+    parse(&bytes, id)
+}
+
+pub(super) fn parse(bytes: &[u8; RECEIPT], id: Id) -> Option<Receipt> {
+    let line = std::str::from_utf8(bytes).ok()?.strip_suffix('\n')?;
     let (job, tail) = line.split_once(' ')?;
     if Id::from_hex(Format::Sha256, job) != Some(id) {
         return None;

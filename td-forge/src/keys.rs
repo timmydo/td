@@ -8,8 +8,8 @@ use td_primitives::sha::{Digest, Sha256};
 pub(crate) const MAX_KEYS: usize = 512;
 const MAX_NAME: usize = 64;
 const MAX_LABEL: usize = 64;
-/// The longest role: `retry NAME TICKET JOB running`.
-pub(crate) const MAX_ROLE: usize = 6 + MAX_NAME + 1 + 64 + 1 + 64 + 1 + 7;
+/// The longest role: `retry NAME TICKET JOB canceled`.
+pub(crate) const MAX_ROLE: usize = 6 + MAX_NAME + 1 + 64 + 1 + 64 + 1 + 8;
 const WIRE: &[u8; 19] = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
 const PREFIX: &str = "restrict,command=\"";
 
@@ -34,7 +34,7 @@ pub(crate) fn retry(role: &str) -> Option<[&str; 4]> {
         && name(name_)
         && digest(ticket)
         && digest(job)
-        && matches!(state, "running" | "fail"))
+        && matches!(state, "running" | "fail" | "canceled"))
     .then_some([name_, ticket, job, state])
 }
 
@@ -284,6 +284,11 @@ mod tests {
         let (role, key, label_) = add_request(&retry, &mut buf).unwrap();
         assert_eq!(role, format!("retry laptop {digest} {digest} fail"));
         assert_eq!((key.0, label_), ([1; 32], ""));
+        // The longest role fits: a full-length name retrying a lost job.
+        let name = "n".repeat(MAX_NAME);
+        let lost = ["retry", &name, &digest, &digest, "canceled", KEY];
+        let (role, _, _) = add_request(&lost, &mut buf).unwrap();
+        assert_eq!(role.len(), MAX_ROLE);
         for (words, role, label_) in [
             (&["agent", "t14s", KEY][..], "agent t14s", ""),
             (&["agent", "t14s", "ssh-ed25519", KEY, ""], "agent t14s", ""),

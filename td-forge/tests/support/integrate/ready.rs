@@ -728,6 +728,39 @@ fn reject_wrong_bundle_report_and_retry() {
         assert!(!live.contains("<script>bad()"));
         live.contains("before verdict") && live.contains("&lt;script&gt;")
     });
+    // A worker reconciling its marker learns where the job stands.
+    let standing = |job: &[u8]| {
+        let mut ask = f
+            .command(&[
+                "serve-ready",
+                "repo",
+                "test",
+                "Scheduler <s@example.test>",
+                SUITE,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut request = b"td-forge check 5\n".to_vec();
+        request.extend_from_slice(&[0xaa; 32]);
+        request.extend_from_slice(job);
+        ask.stdin.take().unwrap().write_all(&request).unwrap();
+        let mut answer = String::new();
+        ask.stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut answer)
+            .unwrap();
+        assert!(ask.wait().unwrap().success());
+        answer
+    };
+    let raw: Vec<u8> = (0..32)
+        .map(|i| u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    // Its endpoint still holds the slot: recovery keeps the job.
+    assert_eq!(standing(&raw), "running\n");
+    assert_eq!(standing(&[0x55; 32]), "unknown\n");
     let paused = review::get(&mut review::request(&f, &format!("{query}&offset=0")), 200);
     assert!(paused.contains("Follow live") && !paused.contains("http-equiv=\"refresh\""));
     f.reject(&["check-report", "repo", id]);
@@ -737,7 +770,9 @@ fn reject_wrong_bundle_report_and_retry() {
     tx.write_all(wrong.as_bytes()).unwrap();
     drop(tx);
     assert!(!child.wait().unwrap().success());
-    assert!(plan.status(&f).starts_with("running "));
+    // The endpoint refused the report and closed: the job is lost.
+    assert!(plan.status(&f).starts_with("canceled "));
+    assert_eq!(standing(&raw), "ended\n");
     let stopped = review::get(&mut review::request(&f, &query), 200);
     assert!(stopped.contains("Stream closed") && stopped.contains("before verdict"));
     assert!(!stopped.contains("http-equiv=\"refresh\""));
@@ -747,8 +782,9 @@ fn reject_wrong_bundle_report_and_retry() {
         200,
     );
     assert!(!pending.contains("?report="));
-    let _high = live(&f, &paths, "priority", "100");
-    let (new, proof) = work(&f, &paths, "test", &[&plan.ticket, id, "running"]);
+    // With no other endpoint to claim the lost key first, the pinned
+    // retry names it.
+    let (new, proof) = work(&f, &paths, "test", &[&plan.ticket, id, "canceled"]);
     assert_ne!(id, new);
     let current = review::get(&mut review::request(&f, &format!("log={new}")), 200);
     assert!(current.contains("READY:") && !current.contains("before verdict"));
@@ -761,11 +797,13 @@ fn reject_wrong_bundle_report_and_retry() {
     };
     let again = review::get(&mut review::request(&f, &query), 200);
     assert_eq!(log(&again), log(&stopped));
-    assert!(stopped.contains("<span class=\"badge\">Running</span>"));
-    assert!(again.contains("<span class=\"badge\">Superseded</span>"));
+    assert!(stopped.contains("<span class=\"badge\">Canceled</span>"));
+    assert!(again.contains("<span class=\"badge\">Canceled</span>"));
     assert!(plan.status(&f).contains(&proof));
     let history = review::view(&f, "builders");
-    assert!(history.contains("1 passed &middot; 0 failed &middot; 0 open &middot; 1 superseded"));
+    assert!(history.contains(
+        "1 passed &middot; 0 failed &middot; 0 open &middot; 0 superseded &middot; 1 canceled"
+    ));
     assert_eq!(history.matches("<br>Waited ").count(), 1);
     assert_eq!(history.matches("Ran for").count(), 1);
     let log = format!("?log={new}\"");
@@ -1301,13 +1339,22 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
     wait_for(|| summary().split_whitespace().last().unwrap().len() == 64);
     let before = summary();
     drop(worker);
+    // The killed worker's endpoint lost the job; the restarted worker
+    // asks the forge, clears the slot without an acknowledgement and
+    // takes the retry.
+    // No capacity while it settles, so no retry overwrites the issue.
+    f.run(&["set-builder", "repo", "laptop", "1", "10", "0"]);
     let _worker = serve();
-    wait_for(|| f.run(&["builder-status", "repo"]).contains("laptop 1 0"));
-    wait_for(|| health(&f).contains(" interrupted "));
-    assert_eq!(summary(), before);
+    wait_for(|| health(&f).contains(" settled "));
+    f.run(&["set-builder", "repo", "laptop", "2", "10", "2"]);
+    wait_for(|| {
+        let now = summary();
+        now != before && now.split_whitespace().last().unwrap().len() == 64
+    });
+    let current = summary();
     assert!(cmd("disable").status().unwrap().success());
     wait_for(|| status().starts_with("disabled\n"));
-    let mut fields = before.split_whitespace().skip(3);
+    let mut fields = current.split_whitespace().skip(3);
     let slot = fields.next().unwrap();
     let job = fields.next().unwrap();
     assert_eq!(job.len(), 64);
@@ -1393,11 +1440,20 @@ fn managed_guest_crash_reclaims_only_after_fencing() {
         });
         drop(worker);
         drop(lock);
-        let restarted = schedule::Service(managed(&f, "serve").spawn().unwrap());
-        wait_for(|| health(&f).contains(" interrupted "));
-        assert_eq!(fs::read_to_string(state.join("slot-1")).unwrap(), job);
         if !survivor {
+            // No retry: the restarted worker settles the job and idles.
+            f.run(&["set-builder", "repo", "laptop", "1", "10", "0"]);
+        }
+        let restarted = schedule::Service(managed(&f, "serve").spawn().unwrap());
+        if survivor {
+            // Reclaiming waits on the fenced guest while enabled.
+            wait_for(|| health(&f).contains(" interrupted "));
+            assert_eq!(fs::read_to_string(state.join("slot-1")).unwrap(), job);
+        } else {
+            // The forge lost the job with its endpoint: the restarted
+            // worker reclaims the guest and clears the slot itself.
             wait_for_secs(10, || !path.exists());
+            wait_for(|| fs::read_to_string(state.join("slot-1")).map_or(true, |m| m != job));
         }
         assert!(managed(&f, "disable").status().unwrap().success());
         expect_off(restarted);
@@ -1409,16 +1465,21 @@ fn managed_guest_crash_reclaims_only_after_fencing() {
                 .status
         };
         if survivor {
+            // Reclaiming waits for the fenced guest, so the marker stays
+            // for the operator.
             assert!(path.is_dir());
             assert!(!ack().success());
             assert_eq!(fs::read_to_string(state.join("slot-1")).unwrap(), job);
             drop(lease);
+            assert!(ack().success());
         }
-        assert!(ack().success());
         assert!(!path.exists());
         assert_eq!(fs::read(&keep).unwrap(), b"keep");
-        let plan = schedule::latest(&f, &format!("3:{tip}"));
-        assert!(plan.status(&f).starts_with("running "));
+        let pin = format!("3:{tip}");
+        let plan = schedule::latest(&f, &pin);
+        assert!(f
+            .run(&["check-log", "repo", TOPIC, &pin, &plan.context])
+            .starts_with("1 canceled -\n"));
     }
 }
 

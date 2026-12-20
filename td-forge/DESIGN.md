@@ -1000,7 +1000,7 @@ The store holds every delegated key in `delegated_keys`: the Ed25519
 point (unique), its role, an optional label, who added it and when.
 An agent's role is `agent NAME` and names no grant. The other roles are
 `builder NAME`, `worker NAME`, `advisor NAME`, `reader`, `backup` and
-`retry NAME TICKET JOB running|fail`, with builder name syntax.
+`retry NAME TICKET JOB running|fail|canceled`, with builder name syntax.
 
 - `add-key REPO ROLE... [ssh-ed25519] KEY [LABEL]` adds one key in one
   transaction. It refuses a key that is not a canonical Ed25519 wire
@@ -1201,19 +1201,53 @@ lost output or a worker outage reconcile with both logs before retrying.
 For a manual takeover use `start-check`.
 
 To replace a stranded or failed scheduled job, use
-`retry-check REPO SUITE TICKET JOB running|fail`. Supply the current
-ticket and the job and state observed in the log. Require the same
-latest attempt in that state at commit. Never replace a pass or manual
-attempt. Advance the attempt number and return a fresh claim line.
-`claim-check` alone replaces a canceled attempt, which has no verdict to
-lose, and needs no retry.
+`retry-check REPO SUITE TICKET JOB running|fail|canceled`. Supply the
+current ticket and the job and state observed in the log. Require the
+same latest attempt in that state at commit. Never replace a pass or
+manual attempt. Advance the attempt number and return a fresh claim
+line. `claim-check` alone replaces a canceled attempt, which has no
+verdict to lose, and needs no retry, unless its key has lost two
+attempts ("Lost jobs"); then only a retry naming it runs the check
+again.
 A previous full job can belong to a displaced ticket only when the
 current ticket uses exactly the same check key. A result check is
 always ticket-specific. A late completion loses to a committed retry.
 
+### Lost jobs
+
+Only the endpoint that offered a job (`serve-builder`, `serve-ready`
+or `serve-check`) can record its report, so a job whose endpoint is
+gone can never complete. The forge cancels such a job's attempt
+without a verdict and records it in `lost_attempts`:
+
+- An endpoint whose stream fails before the report, as when its
+  worker exits or loses its connection, or whose report fails
+  verification, cancels its job before it exits.
+- An endpoint still waiting past the guest monitor's limit for the
+  stage (4 hours for a full check, 2 for a record) and one hour more
+  cancels its job and exits.
+- An endpoint killed outright cancels nothing. Each pool job records
+  the slot that took it, and recovery cancels every running pool job
+  whose slot is no longer busy, or is busy with a later job of that
+  slot. A job claimed before slots were recorded counts as held while
+  any slot of its builder is busy. Recovery runs under the builders
+  lock, which a claim holds until its endpoint locks its slot shared,
+  so it never meets a half-made assignment. It runs when the pool
+  selects an endpoint to claim, in each `prepare-live` sweep, and
+  before the forge answers a worker's reconcile request ("Desktop
+  worker").
+
+A lost attempt reads `canceled` in `check-log` and on the pages, and
+is claimed again automatically like any canceled attempt, unless two
+attempts of its key were lost: a check that keeps losing its worker
+then waits for `retry-check ... canceled` naming the last job, or for
+an override. Jobs from `claim-check` and `run-check` have no endpoint
+and are never lost. Recovery never reads a worker's local state and
+never infers a verdict.
+
 ### Check transport
 
-`run-check REPO SUITE [TICKET JOB running|fail] -- PROGRAM [ARG ...]`
+`run-check REPO SUITE [TICKET JOB running|fail|canceled] -- PROGRAM [ARG ...]`
 claims one job or performs an explicit retry. Resolve the candidate's
 two pinned inputs and materialize the verified incremental bundle
 under the allocation budget before committing the claim. A local
@@ -1525,11 +1559,34 @@ successful transport exit. If the first marker write fails, attempt
 to withdraw enrollment. A fatal error stops that slot until disable
 or service restart, even when storage refuses all writes. Retry only
 the ready protocol's transient idle failures within a session.
-On restart skip marked slots until the
-operator drains, reconciles with the forge and acknowledges the matching
-slot and job locally. Other slots stay available. A disconnect before
-an offer reaches the worker can still leave an outstanding attempt on
-the forge. The job log remains authoritative.
+
+A slot whose marker names a job, on restart or after its assignment's
+transport breaks, asks the forge where the job stands before taking
+work. A slot reconciles at most two broken assignments in a row; a
+third, or any local fault after an assignment, stops the slot until
+disable or service restart, so a broken worker cannot lose job after
+job. Over the slot's transport it sends ASCII `td-forge check 5` and
+LF, the 32 suite bytes and the 32 raw job bytes; only `serve-ready`
+accepts the request. The forge recovers lost jobs ("Lost jobs"), then
+answers `running`, `ended` or `unknown` and LF, and closes: `ended` when
+the job can no longer record a verdict (its attempt ended, or its
+submission did), `unknown` when the job is not this builder's. On
+`ended` the slot reclaims any guest the job left, removes the marker,
+records `settled` and takes new work. On `running`, an endpoint still
+holds the job: ask again every 15 seconds while enabled. On `unknown`
+the slot reclaims any guest, keeps the marker and stops as
+interrupted. A transport failure is asked again
+like `running`. The forge settles every job whose endpoint is gone,
+so an answer of `ended` is final and clearing on it reuses no evidence
+and skips no verdict.
+
+A marker still reading `unknown` (an offer whose header never arrived)
+names no job to ask about. On restart such a slot stays stopped until
+the operator drains, reconciles with the forge and acknowledges the
+matching slot and job locally. Other slots stay available. A
+disconnect before an offer reaches the worker can still leave an
+outstanding attempt on the forge, which recovery then cancels. The job
+log remains authoritative.
 
 For a disabled worker with interrupted assignments, `worker settings`
 appends `reconcile TOKEN` and LF to the diagnostics response instead
@@ -1556,8 +1613,10 @@ the profile and scratch path stable, on local filesystems with advisory
 locking. An interruption before the note can leave an empty directory.
 During normal completion remove the attempt and note before reporting.
 
-While holding the enrollment lock on restart, a blocked slot can
-reclaim its recorded attempt without a forge connection. Every trusted
+While holding the enrollment lock on restart, a slot marked `unknown`
+reclaims its recorded attempt without a forge connection; a slot
+marking a job reclaims it once the forge answers `ended` or
+`unknown`. Every trusted
 host child using the directory keeps a shared lock on it through
 standard input until exit. No guest sees that descriptor. Require
 an exclusive lock before recovery. Retry a busy lock while enabled.
@@ -1567,7 +1626,8 @@ A disabled worker's acknowledgment tries once before removing the
 assignment. A changed identity, malformed note or cleanup error
 requires local investigation. Keep other slots running independently.
 Never search for candidates by age or PID, clear an interruption as a
-side effect of recovery, replay work or infer a verdict. Standalone
+side effect of recovery, replay work or infer a verdict: only the
+forge's `ended` clears a named job's marker. Standalone
 runners and host sandbox interruptions still require manual fencing
 and cleanup.
 
@@ -1628,7 +1688,8 @@ after a receipt, `live` to reconnect after success or `daemon`
 to reconnect on idle disconnects as well. The same
 priority, capacity, heartbeat and assignment rules apply. Only
 the operator may pin an explicit retry by appending `TICKET JOB
-running|fail` to the fixed server command for one connection.
+running|fail|canceled` to the fixed server command for one
+connection.
 Reconcile the job log first. Only the designated connection can
 run that retry. Honor its machine's capacity and drain state even
 for a retry, but ignore idle slots and priority on that one
@@ -1947,15 +2008,16 @@ job's slot frees. When the job's attempt is no longer running (an
 override or a branch change canceled it, or a retry superseded it),
 the endpoint unlocks its builder slot, so the pool sees the slot
 neither busy nor waiting and may assign the builder's next slot, and
-stops watching. It exits instead, which frees the slot too, if the
-unlock fails. A read failure is logged once per outage and retried; a
-changed store identity or epoch ends the watch. The worker, including
-a ready guest, runs on until it reports. The endpoint keeps its
-stream, takes the report, records nothing, and answers with the
+stops reading the state. It exits instead, which frees the slot too,
+if the unlock fails. A read failure is logged once per outage and
+retried; a changed store identity or epoch ends the watch. The worker,
+including a ready guest, runs on until it reports. The endpoint keeps
+its stream, takes the report, records nothing, and answers with the
 discard receipt ("Outbound check workers"); the worker clears its slot
 and takes new work. `complete-check` refuses an ended attempt. A local
 `run-check` or `check-queue` program runs on to its end, and its
-report is refused.
+report is refused. The same watch enforces the deadline of "Lost
+jobs": past it the endpoint cancels its job as lost and exits.
 
 ### Local landing
 

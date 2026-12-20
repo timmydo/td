@@ -486,6 +486,88 @@ fn a_new_push_ends_the_previous_revisions_check() {
 
 #[test]
 #[ignore = "requires host Git"]
+fn a_vanished_worker_loses_its_job_to_a_retry() {
+    let (f, _) = start("sha1", "branch");
+    let bin = bridge(f.scratch.path());
+    let (held, pin, plan) = hold(&f, &bin);
+    let log = || f.run(&["check-log", "repo", TOPIC, &pin, &plan.context]);
+    // Only the endpoint could record the job; its stream ends with the
+    // worker, and so does the job.
+    drop(held);
+    wait_for(|| log() == "1 canceled -\n");
+    status(&f, "z 0 0\n");
+    let _next = live(&f, &bin, "z", "next", "pass");
+    assigned(&f, "next", "z 1 2\n");
+    wait_for(|| log() == format!("1 canceled -\n2 pass {EVIDENCE}\n"));
+    std::fs::write(f.scratch.path().join("held/release"), "").unwrap();
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_killed_endpoint_loses_its_job_at_the_next_assignment() {
+    let (f, _) = start("sha1", "branch");
+    let bin = bridge(f.scratch.path());
+    f.run(&["set-builder", "repo", "z", "0", "1", "1"]);
+    let endpoint = f.scratch.path().join("endpoint.log");
+    let wrap = [bin.as_str(), "stderr", endpoint.to_str().unwrap()];
+    let mut held = live_via(&f, &bin, "z", "held", "wait", &wrap);
+    status(&f, "z 1 0\n");
+    let tip = f.submit("held");
+    let file = f.scratch.path().join("held/bridge.job");
+    wait_for(|| file.exists() && file.metadata().unwrap().len() > 0);
+    let pin = format!("3:{tip}");
+    let plan = latest(&f, &pin);
+    let log = || f.run(&["check-log", "repo", TOPIC, &pin, &plan.context]);
+    let pid = std::fs::read_to_string(f.scratch.path().join("endpoint.log.pid")).unwrap();
+    // A killed endpoint records nothing, and its worker stops.
+    assert!(std::process::Command::new("kill")
+        .args(["-KILL", pid.trim()])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(f.scratch.path().join("held/release"), "").unwrap();
+    assert!(!held.0.wait().unwrap().success());
+    assert_eq!(log(), "1 running -\n");
+    // The next endpoint finds the job's slot free: the job is lost and
+    // its check runs again.
+    let _next = live(&f, &bin, "z", "next", "pass");
+    wait_for(|| log() == format!("1 canceled -\n2 pass {EVIDENCE}\n"));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_check_lost_twice_waits_for_an_explicit_retry() {
+    let (f, _) = start("sha1", "branch");
+    let bin = bridge(f.scratch.path());
+    let (held, pin, plan) = hold(&f, &bin);
+    let log = || f.run(&["check-log", "repo", TOPIC, &pin, &plan.context]);
+    drop(held);
+    wait_for(|| log() == "1 canceled -\n");
+    let again = live(&f, &bin, "z", "again", "wait");
+    wait_for(|| log() == "1 canceled -\n2 running -\n");
+    drop(again);
+    wait_for(|| log() == "1 canceled -\n2 canceled -\n");
+    let _idle = live(&f, &bin, "z", "idle", "pass");
+    status(&f, "z 1 0\n");
+    // Several scheduling rounds pass without a claim.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(log(), "1 canceled -\n2 canceled -\n");
+    let jobs = f.run(&["job-log", "repo", TOPIC, &pin, &plan.context]);
+    let job = jobs
+        .lines()
+        .last()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap();
+    f.run(&["retry-check", "repo", SUITE, &plan.ticket, job, "canceled"]);
+    assert_eq!(log(), "1 canceled -\n2 canceled -\n3 running -\n");
+    for dir in ["held", "again"] {
+        std::fs::write(f.scratch.path().join(dir).join("release"), "").unwrap();
+    }
+}
+#[test]
+#[ignore = "requires host Git"]
 fn a_replaced_store_ends_the_cancel_watch() {
     let (mut f, _) = start("sha1", "branch");
     let bin = bridge(f.scratch.path());

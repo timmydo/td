@@ -96,6 +96,38 @@ impl Mode {
         }
         Ok(())
     }
+
+    /// The job the slot's marker names, when it names one: an offer whose
+    /// header never arrived marks `unknown`, which only the operator can
+    /// reconcile.
+    pub(super) fn marked(self) -> Result<Option<[u8; 32]>, Failure> {
+        let Self::Slot(slot) = self else {
+            return Ok(None);
+        };
+        match pending(slot)? {
+            Some(id) if id != b"unknown" => Ok(Some(checks::digest(
+                std::str::from_utf8(&id).map_err(|_| invalid())?,
+            )?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Stops any guest the marked job left; the marker stays.
+    pub(super) fn reclaim(self, id: Id) -> io::Result<()> {
+        if let Self::Slot(slot) = self {
+            let mut buf = [0; 64];
+            let id = format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?;
+            guests::reclaim(slot, id.as_bytes(), true)?;
+        }
+        Ok(())
+    }
+
+    /// The forge ended the marked job: stop any guest it left, then clear
+    /// the marker.
+    pub(super) fn reclaimed(self, id: Id) -> io::Result<()> {
+        self.reclaim(id)?;
+        self.settled()
+    }
 }
 
 pub(in crate::repository::integrate) fn executable(path: &Path) -> io::Result<()> {
@@ -275,6 +307,12 @@ fn supervise() -> Result<(), Failure> {
                     Ok(None) => guests::vacant(slot)
                         .map_err(Failure::from)
                         .and_then(|_| work(profile, mode)),
+                    // The worker asks the forge about a named job, and
+                    // clears the slot once the forge has settled it.
+                    Ok(Some(id)) if id != b"unknown" => {
+                        mode.event(Event::Blocked("interrupted"));
+                        work(profile, mode)
+                    }
                     Ok(Some(id)) => {
                         mode.event(Event::Blocked("interrupted"));
                         if let Err(e) = guests::reclaim(slot, &id, true) {
@@ -291,6 +329,7 @@ fn supervise() -> Result<(), Failure> {
                 if let Err(error) = result {
                     let issue = match &error {
                         Failure::CheckTransport(_) | Failure::CheckDelivered(_, _) => "assignment",
+                        Failure::CheckUnknown(_) => "interrupted",
                         Failure::Io(e) if e.kind() == io::ErrorKind::InvalidData => "protocol",
                         _ => "local",
                     };

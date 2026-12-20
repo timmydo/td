@@ -324,13 +324,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_discarded_report_names_its_issue() {
+    fn a_settled_job_names_its_issue() {
         let s = Summary::diagnostics("running 1\nhealth idle 3 0 1 0 0 0 90 settled 5\n").unwrap();
         assert!(s
             .health
             .unwrap()
             .issue
-            .is_some_and(|(label, _)| label == "discarded report"));
+            .is_some_and(|(label, _)| label == "job ended on the forge"));
     }
 
     #[test]

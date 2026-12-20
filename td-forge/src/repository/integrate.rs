@@ -232,6 +232,7 @@ pub(crate) fn run(
             )?;
             if sweep.is_none_or(|time: std::time::Instant| time.elapsed().as_secs() >= 60) {
                 ready::expire_logs(path);
+                pool::sweep(path);
                 sweep = Some(std::time::Instant::now());
             }
             Ok(())
@@ -706,6 +707,9 @@ struct Check {
     evidence: Option<[u8; 32]>,
     // The scheduled job of the latest attempt; a manual one has none.
     job: Option<[u8; 32]>,
+    // Lost attempts of the key, counted to LOST_RETRIES, only while the
+    // latest is canceled.
+    lost: u64,
 }
 
 impl Check {
@@ -716,6 +720,7 @@ impl Check {
             finished_ms: 0,
             evidence: None,
             job: None,
+            lost: 0,
         };
         db.query(
             "latest",
@@ -746,6 +751,16 @@ impl Check {
                 ],
                 |r| {
                     check.job = Some(bytes(&r, 0)?);
+                    Ok(())
+                },
+            )?;
+        }
+        if check.state == "canceled" {
+            db.query(
+                "lost_count",
+                &[Arg::Value(Uint(revision)), Arg::Value(Bytes(context))],
+                |_| {
+                    check.lost += 1;
                     Ok(())
                 },
             )?;
