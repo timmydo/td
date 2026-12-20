@@ -4,29 +4,28 @@ use super::*;
 mod notebook_temp;
 use std::fs::DirBuilder;
 use std::os::unix::fs::DirBuilderExt;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const SESSION: &str = "td-principals-v1\nsession\t1000\t993\t992\t991\n";
-static NEXT: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture {
-    paths: Vec<PathBuf>,
+    root: notebook_temp::TempDir,
     directory: Directory,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "td-principals-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        DirBuilder::new().mode(0o700).create(&path).unwrap();
-        let metadata = fs::metadata(&path).unwrap();
-        let directory = Directory::open(&path, metadata.uid(), metadata.gid()).unwrap();
+        Self::within(notebook_temp::TempDir::new("td-principals").unwrap())
+    }
+
+    /// In memory, for a deadline that spans enroll's syncs.
+    fn in_memory() -> Self {
+        Self::within(memory("td-principals"))
+    }
+
+    fn within(root: notebook_temp::TempDir) -> Self {
         Self {
-            paths: vec![path],
-            directory,
+            directory: open(root.path()),
+            root,
         }
     }
 
@@ -35,12 +34,21 @@ impl Fixture {
     }
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        for path in &self.paths {
-            let _ = fs::remove_dir_all(path);
-        }
+/// A fixture tree on a memory filesystem, for state whose syncs a test
+/// times (TESTING.md, "Synced fixture state on a loaded host"): the test
+/// root's private /dev/shm, or the temporary directory where there is
+/// none to resolve, as in a build whose /run hides a linked one.
+fn memory(tag: &str) -> notebook_temp::TempDir {
+    match fs::canonicalize("/dev/shm") {
+        Ok(shm) if shm.is_dir() => notebook_temp::TempDir::new_in(&shm, tag),
+        _ => notebook_temp::TempDir::new(tag),
     }
+    .unwrap()
+}
+
+fn open(path: &Path) -> Directory {
+    let metadata = fs::metadata(path).unwrap();
+    Directory::open(path, metadata.uid(), metadata.gid()).unwrap()
 }
 
 fn app(name: &str, uid: u32) -> Registry {
@@ -160,11 +168,11 @@ fn corrupt_or_public_ledger_is_not_silently_reinitialized() {
 
 #[test]
 fn renamed_directory_stays_pinned_during_publication() {
-    let mut fixture = Fixture::new();
-    let original = fixture.paths.first().unwrap().clone();
+    let fixture = Fixture::new();
+    let original = fixture.root.to_path_buf();
+    // Beside the root, in the directory its guard claimed and removes.
     let moved = original.with_extension("moved");
     fs::rename(&original, &moved).unwrap();
-    fixture.paths.push(moved.clone());
     DirBuilder::new().mode(0o700).create(&original).unwrap();
     let registry = app("mail", 65536);
     fixture.directory.enroll(&registry).unwrap();
@@ -220,7 +228,7 @@ fn account_validation_sees_retired_assignments_and_refusal_cannot_publish() {
 
 #[test]
 fn an_existing_lock_serializes_even_when_opened_nonblocking() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::in_memory();
     let held = fixture.directory.lock().unwrap();
     let (started, receiving_start) = std::sync::mpsc::channel();
     let (done, receiving_done) = std::sync::mpsc::channel();
@@ -1787,7 +1795,9 @@ fn a_workload_allocation_avoids_left_scratch_trees() {
 
 /// A grant request's table: the seed published as boot publishes it.
 fn grant_fixture() -> (notebook_temp::TempDir, Directory) {
-    let temp = notebook_temp::TempDir::new("td-grant-requests").unwrap();
+    // In memory: a test here times a lock wait whose metadata work a
+    // loaded disk can stall.
+    let temp = memory("td-grant-requests");
     let directory = account_directory(&temp);
     directory
         .enroll_checked(&app("mail", 65537), |_| Ok(()))
