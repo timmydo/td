@@ -2,15 +2,21 @@
 //!
 //! A client omits every object reachable from any ref the server
 //! advertised and may send deltas against them. A forge snapshot must
-//! extend exactly one base, so the missing part is copied in, whole,
-//! from the snapshots that hold it. The result is an ordinary pack the
-//! caller verifies again against that base: nothing Thin reports,
-//! `reached` included, is a verdict on its own.
+//! extend exactly one base, so the missing part is copied in from the
+//! snapshots that hold it. Each entry keeps its compression: it is
+//! copied as the push or its donor stored it, a delta by its base's ID,
+//! unless that base does not travel in the completed pack or the chain
+//! would pass the verifier's depth or size cap, and then the object
+//! travels whole. The completion is therefore about as large as the
+//! compressed push plus what it borrowed, and its deltas never reach
+//! into the base, so no chain stored in the base grows. The result is
+//! an ordinary pack the caller verifies again against that base:
+//! nothing Thin reports, `reached` included, is a verdict on its own.
 //!
 //! Every object Thin keeps resident, sent, reconstructed or borrowed,
-//! is charged against one budget the size of the largest pack `finish`
-//! may write, so the closure a push needs beyond its base is bounded
-//! by MAX_PACK uncompressed.
+//! and every borrowed entry it copies, is charged against one budget
+//! the size of the largest pack `finish` may write, so the closure a
+//! push needs beyond its base is bounded by MAX_PACK uncompressed.
 use super::*;
 use crate::object::{tree, Commit, Link, Tag};
 
@@ -22,6 +28,37 @@ struct Held {
     // Sent in the push itself, rather than borrowed from a snapshot.
     sent: bool,
     seen: bool,
+    // The entry this copy came from.
+    packed: Packed,
+}
+
+#[derive(Clone, Copy)]
+enum Packed {
+    // At this offset in the push, naming held object `base` if a delta.
+    Sent {
+        offset: usize,
+        base: Option<usize>,
+    },
+    // A donor's entry, whose zlib stream is `copied[start..end]` and
+    // inflates to `len` bytes, naming `base` if a delta.
+    Borrowed {
+        start: usize,
+        end: usize,
+        len: usize,
+        base: Option<Id>,
+    },
+}
+
+// How an object travels in the completed pack.
+#[derive(Clone, Copy)]
+enum Form {
+    // Whole in stored DEFLATE.
+    Stored,
+    // As its entry was: whole, or a delta at this depth and chain size
+    // below a whole object of the completed pack.
+    Copied { depth: u8, chain: usize },
+    // Being decided further up the current walk.
+    Pending,
 }
 
 impl Held {
@@ -120,6 +157,12 @@ pub struct Thin<'a, A> {
     admission: &'a A,
     format: Format,
     tip: Id,
+    incoming: &'a [u8],
+    // Each sent entry's offset, ascending, and where the last one ends.
+    offsets: Vec<usize>,
+    end: usize,
+    // The zlib streams of borrowed entries.
+    copied: Vec<u8>,
     entries: Vec<Entry>,
     done: Vec<bool>,
     // `held[i]` is the object `index` numbers i.
@@ -139,7 +182,7 @@ impl Tip<'_> {
     pub fn thin<'a, A: Reservations>(
         self,
         admission: &'a A,
-        incoming: &[u8],
+        incoming: &'a [u8],
         hash: &impl Fn(Format, &[u8]) -> Id,
     ) -> Result<Thin<'a, A>, Error> {
         let tip = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
@@ -155,11 +198,19 @@ impl Tip<'_> {
             let section = self.section(incoming, hash)?.private();
             entries(admission, self.format, section, 12, &mut Inflation::new())?
         };
+        let mut offsets = with_capacity_in(admission, entries.len())?;
+        for entry in &entries {
+            push_in(admission, &mut offsets, entry.offset)?;
+        }
         entries.sort_unstable_by_key(|entry| entry.base);
         let mut thin = Thin {
             admission,
             format: self.format,
             tip,
+            incoming,
+            offsets,
+            end: incoming.len().saturating_sub(self.format.width()),
+            copied: Vec::new(),
             done: td_alloc::filled_vec(admission, entries.len(), false)?,
             held: with_capacity_in(admission, entries.len())?,
             index: IdSet::default(),
@@ -309,6 +360,10 @@ impl<A: Reservations> Thin<'_, A> {
             start,
             sent: true,
             seen: false,
+            packed: Packed::Sent {
+                offset,
+                base: parent.map(|(at, _)| at),
+            },
         })?;
         if !fresh {
             self.remaining += len;
@@ -351,8 +406,9 @@ impl<A: Reservations> Thin<'_, A> {
 
     // Accept a whole object from a snapshot and resolve the deltas
     // waiting on it.
-    fn supply(
+    fn supply<B: Reservations, H: Fn(Format, &[u8]) -> Id>(
         &mut self,
+        donor: &mut Reader<'_, B, H>,
         id: Id,
         kind: Kind,
         data: Vec<u8>,
@@ -362,6 +418,10 @@ impl<A: Reservations> Thin<'_, A> {
             return Ok(());
         }
         self.charge(data.len())?;
+        let start = self.copied.len();
+        let (base, len) = donor.stored(self.admission, id, self.remaining, &mut self.copied)?;
+        let end = self.copied.len();
+        self.charge(end.saturating_sub(start))?;
         let (at, _) = self.hold(Held {
             id,
             kind,
@@ -369,6 +429,12 @@ impl<A: Reservations> Thin<'_, A> {
             start: 0,
             sent: false,
             seen: false,
+            packed: Packed::Borrowed {
+                start,
+                end,
+                len,
+                base,
+            },
         })?;
         let mut entries = core::mem::take(&mut self.entries);
         let result = self.children(&mut entries, at, Base::Reference(id), 0, hash);
@@ -529,7 +595,7 @@ impl<A: Reservations> Thin<'_, A> {
             for id in self.needed()? {
                 if self.find(id).is_none() && donor.contains(id)? {
                     let (kind, body) = donor.object(id)?;
-                    self.supply(id, kind, body, hash)?;
+                    self.supply(donor, id, kind, body, hash)?;
                     progress = true;
                 }
             }
@@ -612,7 +678,7 @@ impl<A: Reservations> Thin<'_, A> {
                     push_in(self.admission, &mut work, link)?;
                 }
                 // Supplying may resolve deltas whose links a new walk follows.
-                self.supply(link.id, link.kind, data, hash)?;
+                self.supply(donor, link.id, link.kind, data, hash)?;
                 if let Some(i) = self.find(link.id) {
                     self.held.get_mut(i).ok_or(Error::Index)?.seen = true;
                 }
@@ -624,9 +690,10 @@ impl<A: Reservations> Thin<'_, A> {
         }
     }
 
-    /// Write the tip's closure outside the base as one pack of whole
-    /// objects after the end of `out`. Fails if anything is still
-    /// missing or unresolved.
+    /// Write the tip's closure outside the base as one pack after the
+    /// end of `out`: sent entries as sent, deltas by base ID while their
+    /// base travels too, and every other object whole. Fails if
+    /// anything is still missing or unresolved.
     pub fn finish(
         mut self,
         in_base: &mut InBase<'_>,
@@ -642,11 +709,90 @@ impl<A: Reservations> Thin<'_, A> {
             return Err(Error::Missing);
         }
         let format = self.format;
+        let mut forms = td_alloc::filled_vec(self.admission, self.held.len(), None)?;
         let mut writer = Writer::new(self.admission, out, MAX_PACK)?;
-        for held in self.held.iter().filter(|h| h.seen) {
-            writer.object(held.kind, held.body()?)?;
+        for (i, held) in self.held.iter().enumerate() {
+            if !held.seen {
+                continue;
+            }
+            let Form::Copied { .. } = self.form(i, &mut forms, 0)? else {
+                writer.object(held.kind, held.body()?)?;
+                continue;
+            };
+            let (base, len, stream) = match held.packed {
+                Packed::Sent { offset, base } => {
+                    let base = match base {
+                        Some(b) => Some(self.held.get(b).ok_or(Error::Index)?.id),
+                        None => None,
+                    };
+                    let (len, stream) = self.sent_entry(offset)?;
+                    (base, len, stream)
+                }
+                Packed::Borrowed {
+                    start,
+                    end,
+                    len,
+                    base,
+                } => (base, len, self.copied.get(start..end).ok_or(Error::Index)?),
+            };
+            match base {
+                Some(base) => writer.copy_delta(base, len, stream)?,
+                None => writer.copy_whole(held.kind, len, stream)?,
+            }
         }
         writer.finish(format, hash)
+    }
+
+    // How held object `i` travels, deciding its delta base first. A
+    // delta keeps its form only below a base that travels too, within
+    // the depth and chain size the verifier allows. Two donors may store
+    // a pair of objects as deltas of each other; a delta whose base is
+    // still being decided travels whole, so no cycle is written. Past
+    // MAX_DEPTH hops up a chain that mixes sent and borrowed entries the
+    // object travels whole, which also bounds the recursion.
+    fn form(&self, i: usize, forms: &mut [Option<Form>], hops: u8) -> Result<Form, Error> {
+        if let Some(form) = *forms.get(i).ok_or(Error::Index)? {
+            return Ok(form);
+        }
+        let held = self.held.get(i).ok_or(Error::Index)?;
+        // Whether the entry is a delta, and the held object it names.
+        let (delta, base) = match held.packed {
+            Packed::Sent { base, .. } => (base.is_some(), base),
+            Packed::Borrowed { base, .. } => (base.is_some(), base.and_then(|id| self.find(id))),
+        };
+        let form = match (delta, base) {
+            (false, _) => Form::Copied { depth: 0, chain: 0 },
+            (true, Some(b)) if hops < MAX_DEPTH && self.held.get(b).is_some_and(|h| h.seen) => {
+                *forms.get_mut(i).ok_or(Error::Index)? = Some(Form::Pending);
+                let (depth, chain) = match self.form(b, forms, hops + 1)? {
+                    Form::Stored => (0, Some(0)),
+                    Form::Copied { depth, chain } => (depth, Some(chain)),
+                    Form::Pending => (MAX_DEPTH, None),
+                };
+                match chain.and_then(|c| c.checked_add(held.body().ok()?.len())) {
+                    Some(chain) if depth < MAX_DEPTH && chain <= MAX_CHAIN_BYTES => Form::Copied {
+                        depth: depth + 1,
+                        chain,
+                    },
+                    _ => Form::Stored,
+                }
+            }
+            _ => Form::Stored,
+        };
+        *forms.get_mut(i).ok_or(Error::Index)? = Some(form);
+        Ok(form)
+    }
+
+    // A sent entry's inflated length and zlib stream as received.
+    fn sent_entry(&self, offset: usize) -> Result<(usize, &[u8]), Error> {
+        let k = self
+            .offsets
+            .binary_search(&offset)
+            .map_err(|_| Error::Index)?;
+        let end = self.offsets.get(k + 1).copied().unwrap_or(self.end);
+        let mut input = self.incoming.get(offset..end).ok_or(Error::Index)?;
+        let (_, len) = entry_head(self.format, &mut input, offset)?;
+        Ok((len, input))
     }
 }
 
@@ -829,6 +975,13 @@ mod tests {
         assert_eq!(out.first(), Some(&42));
         let completed = out.get(1..).unwrap();
         assert_eq!(completed.get(8..12), Some(&4u32.to_be_bytes()[..]));
+        // The sent delta travels as sent, against the borrowed blob.
+        let mut delta = id("blob", b"hello").as_bytes().to_vec();
+        delta.extend(stream(&[
+            5, 11, 0x90, 5, 6, b' ', b'w', b'o', b'r', b'l', b'd',
+        ]));
+        assert!(completed.windows(delta.len()).any(|w| w == delta));
+        assert!(!completed.windows(11).any(|w| w == b"hello world"));
         let update = pushed.increment(completed, digest).unwrap();
         let index = update.rebuild_index(&a, f.base_tip, body, digest).unwrap();
         assert_eq!(index.tip, f.tip);
@@ -852,6 +1005,96 @@ mod tests {
         let mut torn = empty.clone();
         *torn.last_mut().unwrap() ^= 1;
         assert!(tip(&donor_name).thin(&a, &torn, &digest).is_err());
+    }
+
+    #[test]
+    fn borrowed_deltas_keep_their_form_while_their_base_travels() {
+        let a = Alloc::UNLIMITED;
+        let f = fixture();
+        let base_name = f.base_tip.to_string();
+        let base = tip(&base_name).reader(&a, &f.base, None, digest).unwrap();
+        let mut in_base = |id| base.contains(id);
+        // A donor stores "hello world" as an OFS delta against "hello".
+        let (b2, b3) = (b"hello".as_slice(), b"hello world".as_slice());
+        let t2 = tree(&[("b", id("blob", b2)), ("c", id("blob", b3))]);
+        let c2 = commit(id("tree", &t2), Some(f.base_tip));
+        let mut data = f.base.get(12..f.base.len() - 20).unwrap().to_vec();
+        whole(&mut data, 1, &c2);
+        whole(&mut data, 2, &t2);
+        let at = data.len() + 12;
+        whole(&mut data, 3, b2);
+        let distance = data.len() + 12 - at;
+        let instructions = [5, 11, 0x90, 5, 6, b' ', b'w', b'o', b'r', b'l', b'd'];
+        data.extend([0x60 | 11, u8::try_from(distance).unwrap()]);
+        data.extend(stream(&instructions));
+        let donor_pack = pack(7, &data);
+        let name = id("commit", &c2).to_string();
+        let mut donor = tip(&name).reader(&a, &donor_pack, None, digest).unwrap();
+        // The client held the tip already and sends an empty pack.
+        let empty = pack(0, &[]);
+        let mut thin = tip(&name).thin(&a, &empty, &digest).unwrap();
+        thin.absorb(&mut donor, &mut in_base, &digest).unwrap();
+        let mut out = Vec::new();
+        thin.finish(&mut in_base, &digest, &mut out).unwrap();
+        assert_eq!(out.get(8..12), Some(&4u32.to_be_bytes()[..]));
+        // Copied as a REF delta naming its base, which travels too.
+        let mut delta = vec![0x70 | 11];
+        delta.extend_from_slice(id("blob", b2).as_bytes());
+        delta.extend(stream(&instructions));
+        assert!(out.windows(delta.len()).any(|w| w == delta));
+        assert!(!out.windows(b3.len()).any(|w| w == b3));
+        let pushed = tip(&name);
+        let update = pushed.increment(&out, digest).unwrap();
+        let body = f.base.get(..f.base.len() - 20).unwrap();
+        let index = update.rebuild_index(&a, f.base_tip, body, digest).unwrap();
+        assert_eq!(index.tip, id("commit", &c2));
+    }
+
+    #[test]
+    fn a_delta_cycle_between_push_and_donor_travels_with_one_whole_end() {
+        let a = Alloc::UNLIMITED;
+        let f = fixture();
+        let base_name = f.base_tip.to_string();
+        let base = tip(&base_name).reader(&a, &f.base, None, digest).unwrap();
+        let mut in_base = |id| base.contains(id);
+        // The donor stores "hello world" as a delta of "hello"; the push
+        // sends "hello" as a delta of "hello world", which it omits.
+        let (b2, b3) = (b"hello".as_slice(), b"hello world".as_slice());
+        let t2 = tree(&[("b", id("blob", b2)), ("c", id("blob", b3))]);
+        let c2 = commit(id("tree", &t2), Some(f.base_tip));
+        let mut data = f.base.get(12..f.base.len() - 20).unwrap().to_vec();
+        whole(&mut data, 1, &c2);
+        whole(&mut data, 2, &t2);
+        whole(&mut data, 3, b2);
+        ref_delta(
+            &mut data,
+            id("blob", b2),
+            &[5, 11, 0x90, 5, 6, b' ', b'w', b'o', b'r', b'l', b'd'],
+        );
+        let donor_pack = pack(7, &data);
+        let donor_name = id("commit", &c2).to_string();
+        let mut donor = tip(&donor_name)
+            .reader(&a, &donor_pack, None, digest)
+            .unwrap();
+        let t3 = tree(&[("x", id("blob", b3)), ("y", id("blob", b2))]);
+        let c3 = commit(id("tree", &t3), Some(f.base_tip));
+        let mut sent = Vec::new();
+        whole(&mut sent, 1, &c3);
+        whole(&mut sent, 2, &t3);
+        ref_delta(&mut sent, id("blob", b3), &[11, 5, 0x90, 5]);
+        let name = id("commit", &c3).to_string();
+        let packed = pack(3, &sent);
+        let mut thin = tip(&name).thin(&a, &packed, &digest).unwrap();
+        thin.resolve(&mut donor, &digest).unwrap();
+        thin.absorb(&mut donor, &mut in_base, &digest).unwrap();
+        let mut out = Vec::new();
+        thin.finish(&mut in_base, &digest, &mut out).unwrap();
+        assert_eq!(out.get(8..12), Some(&4u32.to_be_bytes()[..]));
+        let pushed = tip(&name);
+        let update = pushed.increment(&out, digest).unwrap();
+        let body = f.base.get(..f.base.len() - 20).unwrap();
+        let index = update.rebuild_index(&a, f.base_tip, body, digest).unwrap();
+        assert_eq!(index.tip, id("commit", &c3));
     }
 
     #[test]
@@ -1025,6 +1268,11 @@ mod tests {
         let mut out = Vec::new();
         thin.finish(&mut in_base, &digest, &mut out).unwrap();
         assert_eq!(out.get(8..12), Some(&3u32.to_be_bytes()[..]));
+        // Its base stays behind, so the delta's result travels whole and
+        // the completion names nothing in the base.
+        assert!(out.windows(11).any(|w| w == b"hello world"));
+        let base = id("blob", b"hello");
+        assert!(!out.windows(20).any(|w| w == base.as_bytes()));
     }
 
     #[test]
@@ -1047,7 +1295,8 @@ mod tests {
                 whole(&mut sent, 1, &c1);
             }
             let count = if whole_history { 4 } else { 3 };
-            let mut thin = tip(&name).thin(&a, &pack(count, &sent), &digest).unwrap();
+            let packed = pack(count, &sent);
+            let mut thin = tip(&name).thin(&a, &packed, &digest).unwrap();
             let frontier = thin.frontier(&mut |id| inside.contains(id)).unwrap();
             assert_eq!(frontier, [f.base_tip]);
         }
@@ -1089,9 +1338,8 @@ mod tests {
         let mut in_base = |id| inside.contains(id);
         let mut donor = tip(&names[1]).reader(&a, &donor, None, digest).unwrap();
         let count = u32::try_from(n / 2).unwrap();
-        let mut thin = tip(&names[2])
-            .thin(&a, &pack(count, &sent), &digest)
-            .unwrap();
+        let packed = pack(count, &sent);
+        let mut thin = tip(&names[2]).thin(&a, &packed, &digest).unwrap();
         thin.absorb(&mut donor, &mut in_base, &digest).unwrap();
         assert_eq!(thin.lacks(&mut in_base, None).unwrap().0, 0);
         // Two walks and one pass of work, not a walk per borrowed commit.
@@ -1112,7 +1360,8 @@ mod tests {
             &[5, 0x81, 0x80, 0x80, 0x80, 1],
         );
         let name = id("commit", b"none").to_string();
-        let mut thin = tip(&name).thin(&a, &pack(1, &sent), &digest).unwrap();
+        let packed = pack(1, &sent);
+        let mut thin = tip(&name).thin(&a, &packed, &digest).unwrap();
         assert_eq!(
             thin.resolve(&mut donor, &digest),
             Err(Error::Exceeds(Bound::Object))

@@ -713,6 +713,7 @@ fn main() -> ExitCode {
                 Failure::Pack(pack::Error::NotDirectory) => writeln!(err, "td-forge: no directory at that repository path"),
                 Failure::Pack(pack::Error::NotFile) => writeln!(err, "td-forge: no file at that repository path"),
                 Failure::Pack(pack::Error::NonLinear) => writeln!(err, "td-forge: expected a linear commit series reaching a common base"),
+                Failure::Pack(pack::Error::Exceeds(bound @ (pack::Bound::Depth | pack::Bound::Chain))) => writeln!(err, "td-forge: pack rejected: over the {bound} limit; send shorter delta chains, as `git -c pack.depth=50 push` does"),
                 Failure::Pack(pack::Error::Exceeds(bound)) => writeln!(err, "td-forge: pack rejected: over the {bound} limit"),
                 Failure::Pack(e) => writeln!(err, "td-forge: pack rejected ({e:?})"),
                 Failure::Refs(e) => writeln!(err, "td-forge: repository transaction rejected ({e:?})"),

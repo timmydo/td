@@ -295,6 +295,14 @@ fn entry(
     offset: usize,
     remaining: &mut Inflation,
 ) -> Result<(Base, Vec<u8>), Error> {
+    let (base, len) = entry_head(format, input, offset)?;
+    let data = inflate(admission, input, len, remaining)?;
+    Ok((base, data))
+}
+
+// An entry's header: its base and the inflated length of its data,
+// leaving `input` at its zlib stream.
+fn entry_head(format: Format, input: &mut &[u8], offset: usize) -> Result<(Base, usize), Error> {
     let b = byte(input)?;
     let len = size(input, b, 4)?;
     let base = match (b >> 4) & 7 {
@@ -306,8 +314,7 @@ fn entry(
         7 => Base::Reference(Id::read(format, input)?),
         _ => return Err(Error::Framing),
     };
-    let data = inflate(admission, input, len, remaining)?;
-    Ok((base, data))
+    Ok((base, len))
 }
 
 #[derive(Clone, Copy)]

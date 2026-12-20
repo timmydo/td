@@ -201,6 +201,39 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         })
     }
 
+    // Append the zlib stream of the entry that stores `id` to `out`,
+    // reserved from `admission`, returning the base it names, if a
+    // delta, and its inflated length. The bytes are as verified with
+    // this snapshot; a pack built from them is verified again. The
+    // caller has just read the object, so the entry is not charged to
+    // this request's work again; `limit` bounds it instead.
+    fn stored(
+        &self,
+        admission: &impl Reservations,
+        id: Id,
+        limit: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(Option<Id>, usize), Error> {
+        match &self.source {
+            Source::Memory(pack, index) => index.stored_in(
+                admission,
+                id,
+                |offset, dst| {
+                    dst.copy_from_slice(
+                        pack.get(offset..)
+                            .and_then(|s| s.get(..dst.len()))
+                            .ok_or(Error::Read)?,
+                    );
+                    Ok(())
+                },
+                limit,
+                out,
+            ),
+            Source::Indexed(read, index) => index.stored_in(admission, id, *read, limit, out),
+            Source::Pinned(read, view) => view.stored_in(admission, id, *read, limit, out),
+        }
+    }
+
     fn commit_tree(&mut self, id: Id) -> Result<Id, Error> {
         let commit = self.lookup(id, Kind::Commit)?;
         Ok(crate::object::Commit::parse(self.format, &commit)
@@ -657,6 +690,68 @@ trait Directory {
     fn format(&self) -> Format;
     fn named(&self, id: Id) -> Result<usize, Error>;
     fn extent(&self, offset: usize) -> Result<(Record, usize), Error>;
+
+    // Append the zlib stream of the entry that stores `id` to `out`,
+    // returning the base it names, if a delta, and its inflated length.
+    // An entry longer than `limit` is refused before it is read, and a
+    // failure leaves `out` as it was.
+    fn stored_in(
+        &self,
+        admission: &impl Reservations,
+        id: Id,
+        mut read: impl FnMut(usize, &mut [u8]) -> Result<(), Error>,
+        limit: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(Option<Id>, usize), Error> {
+        let offset = self.named(id)?;
+        let (record, end) = self.extent(offset)?;
+        if record.id != id {
+            return Err(Error::Index);
+        }
+        let len = end.checked_sub(offset).ok_or(Error::Index)?;
+        if len > limit {
+            return Err(Error::Exceeds(Bound::Memory));
+        }
+        let start = out.len();
+        let total = start.checked_add(len).ok_or(Error::Index)?;
+        // Grow geometrically, within the limit, as entries accumulate.
+        if total > out.capacity() {
+            let cap = out
+                .capacity()
+                .saturating_mul(2)
+                .min(start.saturating_add(limit))
+                .max(total);
+            td_alloc::reserve_vec_exact(admission, out, cap.saturating_sub(out.len()))?;
+        }
+        td_alloc::resize_in(admission, out, total, 0)?;
+        let mut copy = || {
+            let entry = out.get_mut(start..).ok_or(Error::Index)?;
+            read(offset, entry)?;
+            if record.crc.is_some_and(|crc| crc32::crc32(entry) != crc) {
+                return Err(Error::Checksum);
+            }
+            let mut input = &*entry;
+            let (base, inflated) = entry_head(self.format(), &mut input, offset)?;
+            let head = len.checked_sub(input.len()).ok_or(Error::Index)?;
+            let base = match base {
+                Base::Whole(_) => None,
+                Base::Reference(id) => Some(id),
+                Base::Offset(at) => Some(self.extent(at)?.0.id),
+            };
+            entry.copy_within(head.., 0);
+            Ok((base, inflated, head))
+        };
+        match copy() {
+            Ok((base, inflated, head)) => {
+                out.truncate(total.saturating_sub(head));
+                Ok((base, inflated))
+            }
+            Err(e) => {
+                out.truncate(start);
+                Err(e)
+            }
+        }
+    }
 
     fn lookup_in(
         &self,

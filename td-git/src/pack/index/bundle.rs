@@ -127,7 +127,17 @@ fn children(
     Ok(())
 }
 
-/// A pack of whole objects in stored DEFLATE, written into caller storage.
+fn tag(kind: Kind) -> Result<u8, Error> {
+    match kind {
+        Kind::Commit => Ok(1),
+        Kind::Tree => Ok(2),
+        Kind::Blob => Ok(3),
+        Kind::Tag => Err(Error::WrongKind),
+    }
+}
+
+/// A pack written into caller storage: whole objects in stored DEFLATE,
+/// or entries copied from a verified pack.
 pub struct Writer<'a, A> {
     admission: &'a A,
     bytes: &'a mut Vec<u8>,
@@ -223,19 +233,15 @@ impl<'a, A: Reservations> Writer<'a, A> {
         Ok(extend_from_slice_in(self.admission, self.bytes, part)?)
     }
 
-    fn header(&mut self, kind: Kind, len: usize) -> Result<(), Error> {
+    // An entry's type and length: whole object kinds 1 to 3, or 7 for
+    // a REF delta, whose base the caller writes next.
+    fn entry_header(&mut self, tag: u8, len: usize) -> Result<(), Error> {
         if len > MAX_OBJECT {
             return Err(Error::Exceeds(Bound::Object));
         }
         if self.count as usize >= MAX_ENTRIES {
             return Err(Error::Exceeds(Bound::Entries));
         }
-        let tag = match kind {
-            Kind::Commit => 1,
-            Kind::Tree => 2,
-            Kind::Blob => 3,
-            Kind::Tag => return Err(Error::WrongKind),
-        };
         let mut value = (tag << 4) | (len as u8 & 15);
         let mut rest = len >> 4;
         while rest != 0 {
@@ -243,7 +249,33 @@ impl<'a, A: Reservations> Writer<'a, A> {
             value = (rest as u8) & 127;
             rest >>= 7;
         }
-        self.emit(&[value, 0x78, 0x01])
+        self.emit(&[value])
+    }
+
+    fn header(&mut self, kind: Kind, len: usize) -> Result<(), Error> {
+        self.entry_header(tag(kind)?, len)?;
+        self.emit(&[0x78, 0x01])
+    }
+
+    /// Copy a whole object's zlib stream as a pack carried it, behind a
+    /// fresh header. The caller has verified the stream inflates to
+    /// `len` bytes of the object.
+    pub fn copy_whole(&mut self, kind: Kind, len: usize, stream: &[u8]) -> Result<(), Error> {
+        self.entry_header(tag(kind)?, len)?;
+        self.emit(stream)?;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Copy a delta's zlib stream as a pack carried it, as a REF delta
+    /// naming its base. The caller has verified the stream inflates to
+    /// `len` bytes of instructions that apply to that base.
+    pub fn copy_delta(&mut self, base: Id, len: usize, stream: &[u8]) -> Result<(), Error> {
+        self.entry_header(7, len)?;
+        self.emit(base.as_bytes())?;
+        self.emit(stream)?;
+        self.count += 1;
+        Ok(())
     }
 
     pub fn object(&mut self, kind: Kind, body: &[u8]) -> Result<(), Error> {

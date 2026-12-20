@@ -1608,6 +1608,53 @@ fn push_new_topic_then_advance_and_clone_it() {
     }
 }
 
+#[test]
+#[ignore = "requires host Git"]
+fn thin_pushes_restart_chains_that_reach_the_depth_cap() {
+    let db = Database::start();
+    let scratch = TempDir::new("forge-chains").unwrap();
+    let root = scratch.path();
+    let url = format!("file://{}/repo", root.display());
+    let forge = |args: &[&str]| {
+        let output = Command::new(SERVER)
+            .env("TD_FORGE_RUN", db.run())
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    forge(&["init", "repo", "sha1"]);
+    git(root, &["init", "--object-format=sha1", "-b", "main"]);
+    git(root, &["commit", "--allow-empty", "-m", "base"]);
+    git(
+        root,
+        &["bundle", "create", "base.bundle", "refs/heads/main"],
+    );
+    forge(&["update-refs", "repo", "refs/heads/main", "-", "base.bundle"]);
+    // Each push sends one edit as a thin delta against the stored
+    // version, so the stored chain gains a link per push.
+    let topic = "HEAD:refs/heads/work/topic";
+    for n in 0..70 {
+        let page: String = (0..400)
+            .map(|i| match i == n {
+                true => format!("line {i:03} edited by push {n:03}\n"),
+                false => format!("line {i:03} of one file\n"),
+            })
+            .collect();
+        fs::write(root.join("page"), page).unwrap();
+        git(root, &["add", "page"]);
+        git(root, &["commit", "-qm", &format!("edit {n}")]);
+        git_run(root, &["push", "--thin", RECEIVE, &url, topic], db.run());
+    }
+    let tip = git(root, &["rev-parse", "HEAD"]);
+    forge(&["fsck", "repo", "refs/heads/work/topic", tip.trim()]);
+}
+
 fn hold_fetch(db: &Database, root: &Path, name: &str) -> std::process::Child {
     use std::io::Read;
     use std::process::Stdio;

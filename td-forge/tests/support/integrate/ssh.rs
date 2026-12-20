@@ -968,20 +968,12 @@ fn a_far_rebased_series_replaces_its_branch() {
     f.git(&["checkout", "-q", "work/topic"]);
     f.git(&["rebase", "-q", "FETCH_HEAD"]);
     let tip = f.git(&["rev-parse", "HEAD"]);
-    git_ssh(&f, &["push", "--force", origin, "HEAD"], false);
-    let log = fs::read_to_string(f.scratch.join("repo/push-refusals.log")).unwrap();
-    let line = log.lines().next().unwrap();
-    assert!(
-        line.contains(&format!(
-            " push to {TOPIC} by alpha refused: over the pack size (256 MiB) limit; "
-        )),
-        "{line}"
-    );
-    assert!(!f
-        .run(&["show-ref", "repo"])
-        .contains(&format!("{tip} {TOPIC}")));
+    git_ssh(&f, &["push", "--force", origin, "HEAD"], true);
     git_ssh(&f, &["push", origin, "HEAD:refs/heads/work/again"], true);
-    f.run(&["fsck", "repo", "refs/heads/work/again", &tip]);
+    for name in [TOPIC, "refs/heads/work/again"] {
+        f.run(&["fsck", "repo", name, &tip]);
+    }
+    assert!(!f.scratch.join("repo/push-refusals.log").exists());
 }
 
 #[test]

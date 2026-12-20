@@ -834,9 +834,13 @@ Merge the two ID lists, remap old positions and sort only new entries
 by offset. The receiver still reads and rewrites a complete index.
 With a matching index even a checkpoint can skip reading the seed body.
 
-Thin pushes can extend a delta chain across revisions. If the combined
-depth would exceed 64, retry with `git push --no-thin` to keep the new
-deltas independent of the stored chains. The other limits still apply.
+Thin pushes can extend a delta chain across revisions. A pack whose
+deltas would carry a stored chain past the depth (64) or chain size
+cap is completed against the branch's snapshot as an agent push is
+("Private Git over SSH"): each object whose delta base the snapshot
+stores travels whole, so no stored chain grows, and every other entry
+keeps its compression. The client needs no retry. The other limits
+still apply.
 
 The receiver holds no database session while waiting for the sender or
 verifying the pack. Publication uses the same store identity, epoch and
@@ -932,18 +936,26 @@ advertised tip, and "named twice" for a second command on one name.
 A client omits every object reachable from any advertised ref it holds
 and may send deltas against them. A pack that does not extend the
 chosen snapshot alone is completed in memory: delta bases and missing
-objects are copied, whole, from the snapshots of the branch's previous
-tip, main and then each other branch, and the completed pack is
-verified again like any other. Every object held in memory, sent or
-copied, counts against one budget of the 256 MiB pack limit, so the
-uncompressed closure a push needs beyond its base snapshot is bounded
-by it. A dry run, disconnect before submission or stale lease
+objects are taken from the snapshots of the branch's previous tip,
+main and then each other branch, and the completed pack is verified
+again like any other. Each object outside the base travels as its
+entry was sent or stored by the donor, a delta naming its base by ID,
+while that base travels too and the chain stays within the depth and
+chain size caps; otherwise it travels whole. The completion is thus
+about the size of the compressed push and what it borrowed, however
+far the branch drifted from main, and no delta reaches into the base,
+so no stored chain grows. Every object held in memory, sent or
+copied, and every borrowed entry counts against one budget of the
+256 MiB pack limit, so the uncompressed closure a push needs beyond
+its base snapshot is bounded by it. A dry run, disconnect before submission or stale lease
 publishes nothing. The same inbox and decision rules apply.
 
 A refused pack names the verification cap it crossed (td-git's
 `Bound`: pack size, object count, object size, inflated data, DEFLATE
 blocks, chain size, chain depth, reconstructed data, links or
-completion memory) on the pusher's stderr. The same line, with the
+completion memory) on the pusher's stderr. Only the client's own
+chains can reach the depth or chain size cap, so its message adds the
+remedy, `git -c pack.depth=50 push`. A line naming the cap, with the
 time, branch and agent, how the pack failed as an increment of the
 branch or of main, and the sizes of the pushed pack, the completed
 pack and the stored snapshot it did not fit, is appended to

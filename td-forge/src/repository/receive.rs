@@ -150,7 +150,18 @@ impl Offer<'_> {
         let installed = timed("receive-bytes", || {
             read_pack(admission, input, pack::MAX_PACK)
         })
-        .and_then(|bytes| objects.receive_pack(admission, base.as_ref(), name, tip, &bytes));
+        .and_then(|bytes| {
+            let installed = objects.receive_pack(admission, base.as_ref(), name, tip, &bytes);
+            match (installed, &base) {
+                (
+                    Err(Failure::Pack(pack::Error::Exceeds(
+                        pack::Bound::Depth | pack::Bound::Chain,
+                    ))),
+                    Some(base),
+                ) => restart_chains(admission, &objects, format, base, name, tip, &bytes),
+                (installed, _) => installed,
+            }
+        });
         let new = match installed {
             Ok(pack) => pack,
             Err(e) => {
@@ -163,6 +174,31 @@ impl Offer<'_> {
         );
         finish(&mut out, name, outcome)
     }
+}
+
+// A thin pack whose deltas would extend stored chains past their caps,
+// completed against the branch's snapshot so each delta whose base is
+// stored there travels whole.
+fn restart_chains(
+    admission: &(impl Reservations + Sync),
+    objects: &Objects,
+    format: Format,
+    base: &Head,
+    name: &str,
+    tip: Tip<'_>,
+    bytes: &[u8],
+) -> Result<objects::Installed, Failure> {
+    let mut thin = tip.thin(admission, bytes, &hash)?;
+    let mut buf = [0; 64];
+    let id = format_into(&mut buf, format_args!("{}", base.id)).map_err(|_| invalid())?;
+    let old = Tip::from_ref(format, id, name).ok_or_else(invalid)?;
+    let mut completed = Vec::new();
+    objects.inspect(admission, base, old, |reader| {
+        thin.resolve(reader, &hash)?;
+        let mut in_base = |id| reader.contains(id);
+        Ok(thin.finish(&mut in_base, &hash, &mut completed)?)
+    })?;
+    objects.receive_pack(admission, Some(base), name, tip, &completed)
 }
 
 // A checkpoint starts a new series but retains files from the old one.
