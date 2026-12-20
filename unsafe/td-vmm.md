@@ -76,6 +76,12 @@ Its receive thread can change that line under the same controller lock
 as the vCPU port handler. It receives neither a vCPU descriptor nor
 access to guest memory. The optional COM1 receiver has the same limits
 and drives IRQ 4 under the UART lock shared with the vCPU port handler.
+The optional power button worker, which a direct ACPI boot with a
+control socket starts, latches each press into PM1 and drives SCI
+IRQ 9 under the platform lock, which the vCPU PM1 port handler holds
+when it drives the same line as the guest enables the button or clears
+its status. The worker borrows only the VM descriptor and receives
+neither a vCPU descriptor nor access to guest memory.
 An S3 resume of a direct boot stays on the vCPU thread and adds no
 request: between synchronous runs it sets the run page's immediate_exit
 byte for one RUN that completes the guest's pending port write, clears

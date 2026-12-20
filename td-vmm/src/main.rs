@@ -103,6 +103,7 @@ fn control_request(socket: &UnixDatagram, power: &firmware::Power) -> io::Result
     match request {
         b"stop" => return Ok(true),
         b"wake" => power.wake(),
+        b"button" => power.press_button(),
         b"status" | b"resume"
             if peer
                 .as_abstract_name()
@@ -452,7 +453,8 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     // A direct boot's tables go into RAM now, before KVM registers it. They
     // must equal what firmware::Platform::new builds for fw_cfg, so both
     // take the low-RAM end, whether a TPM is attached, and whether a
-    // control socket exists to wake a guest suspended to RAM.
+    // control socket exists to wake a guest suspended to RAM and press its
+    // power button.
     if acpi {
         acpi::Tables::new(
             bytes.min(boot::LOW_LIMIT),
@@ -627,6 +629,16 @@ mod tests {
         assert!(!control_request(&socket, &power)?);
         let n = client.recv(&mut reply)?;
         assert_eq!(reply.get(..n), Some(b"running".as_slice()));
+        // A press needs no return address; a longer request is no press.
+        plain.send_to(b"button!", &path)?;
+        assert!(!control_request(&socket, &power)?);
+        assert!(!power.take_button()?);
+        UnixDatagram::unbound()?.send_to(b"button", &path)?;
+        assert!(!control_request(&socket, &power)?);
+        assert!(power.wait_for_button()?);
+        assert!(power.take_button()?);
+        power.stop_button();
+        assert!(!power.wait_for_button()?);
         UnixDatagram::unbound()?.send_to(b"stop", &path)?;
         assert!(control_request(&socket, &power)?);
         Ok(())

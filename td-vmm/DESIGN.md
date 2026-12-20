@@ -33,8 +33,9 @@ IOAPIC, local APIC and PIT. A CMOS real-time clock supplies UTC by default (see 
 shutdown exit, including a triple fault, is an error.
 
 The default is one vCPU. A direct boot with `--acpi` accepts
-`--cpus N` from 1 through 8. Multiple vCPUs accept `--control` for status and
-forced power cuts. Precise serial cuts (`--cut-at`) and S3 resume
+`--cpus N` from 1 through 8. Multiple vCPUs accept `--control` for status,
+the power button and forced power cuts. Precise serial cuts (`--cut-at`)
+and S3 resume
 require a single vCPU. Firmware boots keep one vCPU. For a multicore guest the MADT
 names each enabled local APIC, the I/O APIC, the PIT override to pin 2
 and the level-triggered PCI and SCI lines. CPUID presents one thread
@@ -269,6 +270,20 @@ waits for the suspended line cannot race the write; the line is printed
 even when a kept wake means the vCPU never parks. A UEFI boot offers no
 S3: resuming there is the firmware's work, which OVMF would need
 platform support for that the monitor does not provide.
+
+A direct ACPI boot with a control socket, with any number of vCPUs,
+also has a fixed-feature power button: its FADT leaves PWR_BUTTON
+clear, so Linux's ACPI button driver adds one. The control socket's
+`button` (see [Machine control](#machine-control)) latches
+PWRBTN_STS, PM1 status bit 8. While the guest sets PWRBTN_EN, enable
+bit 8, the monitor holds SCI line 9 raised until the guest clears the
+status by writing it with one. Linux then reports `KEY_POWER` on its
+`Power Button` input device and counts the event in
+`/sys/firmware/acpi/interrupts/ff_pwr_btn`. What the press does is the
+guest's policy: it asks, and a guest without a handler ignores it. A
+press before the guest enables the button is lost, since ACPICA clears
+the status as it installs its handler, as on hardware. A press while
+suspended to RAM waits for the wake. A UEFI boot has no button.
 
 With `--tpm STATE`, a UEFI machine or a direct boot with `--acpi` has
 td's own TPM 2.0 ([td-vtpm](../td-vtpm/DESIGN.md)) behind the PC Client
@@ -999,6 +1014,13 @@ resume a guest suspended to RAM (see "UEFI boot", direct boots with
 `--acpi`); a wake that arrives while the guest still runs is kept for
 its next suspend, so a caller that sees the guest announce its suspend
 and then wakes it cannot lose the race with the guest's last port write.
+The six bytes `button` press the guest's ACPI power button, which a
+direct boot with `--acpi` has (see "UEFI boot"); without one they do
+nothing. A worker thread latches each press into PM1 and drives the
+SCI under the platform lock the vCPUs' PM1 accesses hold. Presses it
+has not latched yet are one press. Nothing is replied: the caller
+watches the guest for the effect, and cuts power with `stop` if none
+comes.
 The manager holds the instance lock when replacing a stale endpoint,
 resuming a guest or requesting a stop. The guest has no access to this
 host endpoint.
@@ -1030,7 +1052,7 @@ port and MMIO exits across vCPUs. Guest execution proceeds on other
 cores while an exit is handled. On a multicore machine the first
 vCPU to finish terminates the monitor process, including peers that
 may remain halted inside KVM. Reset and soft-off flush the console.
-A disk operation still in flight at reset may be incomplete. The audio clock, the storage workers and the link, PCIe slot, keyboard, pointer, VM port and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
+A disk operation still in flight at reset may be incomplete. The audio clock, the storage workers, the power button worker and the link, PCIe slot, keyboard, pointer, VM port and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
 the VM and all vCPU descriptors. Userspace borrows RAM before registration and the
 vCPU run page between synchronous runs. All exit-data ranges are checked
 against the mapping. The optional disk is an explicitly named regular file.

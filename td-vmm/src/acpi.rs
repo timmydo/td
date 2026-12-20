@@ -12,7 +12,7 @@ pub(super) const LOADER_FILE: &[u8] = b"etc/table-loader";
 /// status and enable, then PM1 control, then the PM timer.
 pub(super) const PM_BASE: u16 = 0xb000;
 pub(super) const PM_TIMER: u16 = PM_BASE + 8;
-const SCI_IRQ: u8 = 9;
+pub(super) const SCI_IRQ: u8 = 9;
 const PCI_IRQ: u8 = crate::virtio::IRQ;
 /// The PCI memory window ends below the IOAPIC, HPET and local APIC pages.
 const WINDOW_END: u32 = 0xfebf_ffff;
@@ -36,6 +36,8 @@ const ZONE_FSEG: u8 = 2;
 /// Fixed storage for the three fw_cfg files.
 pub(super) struct Tables {
     pub(super) sleep: bool,
+    /// A fixed-feature power button, which the control socket presses.
+    pub(super) power_button: bool,
     rsdp: [u8; RSDP_LEN],
     tables: [u8; 4096],
     tables_len: usize,
@@ -46,7 +48,8 @@ pub(super) struct Tables {
 impl Tables {
     /// Describes a platform whose low RAM ends at `low_end`, with the TIS
     /// TPM's device and TPM2 table when `tpm` is set. The monitor can
-    /// restore only a single vCPU at the guest's S3 waking vector.
+    /// restore only a single vCPU at the guest's S3 waking vector. A control
+    /// socket also presses the fixed power button.
     pub(super) fn new(low_end: usize, tpm: bool, control: bool, cpus: u8) -> Option<Self> {
         let sleep = control && cpus == 1;
         let window = u32::try_from(low_end)
@@ -64,7 +67,7 @@ impl Tables {
         let dsdt = out.len;
         dsdt_table(&mut out, window, tpm, sleep)?;
         let fadt = out.len;
-        fadt_table(&mut out, facs, dsdt)?;
+        fadt_table(&mut out, facs, dsdt, control)?;
         let tpm2 = if tpm {
             let start = out.len;
             tpm2_table(&mut out)?;
@@ -136,6 +139,7 @@ impl Tables {
         let loader_len = commands.out.len;
         Some(Self {
             sleep,
+            power_button: control,
             rsdp,
             tables,
             tables_len,
@@ -462,7 +466,7 @@ fn resources(out: &mut Out<'_>, window: u32) -> Option<()> {
     out.close(buffer)
 }
 
-fn fadt_table(out: &mut Out<'_>, facs: usize, dsdt: usize) -> Option<()> {
+fn fadt_table(out: &mut Out<'_>, facs: usize, dsdt: usize, power_button: bool) -> Option<()> {
     let start = out.len;
     out.header(b"FACP", 3)?;
     out.u32(u32::try_from(facs).ok()?)?;
@@ -484,8 +488,9 @@ fn fadt_table(out: &mut Out<'_>, facs: usize, dsdt: usize) -> Option<()> {
     // Legacy devices and an i8042 keyboard controller are present.
     out.u16(0x0003)?;
     out.u8(0)?;
-    // WBINVD, C1 on all processors, no fixed power or sleep button.
-    out.u32(0x35)?;
+    // WBINVD, C1 on all processors, no fixed sleep button, and a fixed
+    // power button only when PWR_BUTTON (bit 4) is clear.
+    out.u32(if power_button { 0x25 } else { 0x35 })?;
     out.bytes(&[0; FADT_LEN - 116])?;
     if out.len - start != FADT_LEN {
         return None;
@@ -671,6 +676,19 @@ mod tests {
                     9, 0, 0, 0, 13, 0,
                 ]
             );
+        }
+    }
+
+    /// Linux adds its fixed power button when FADT flag PWR_BUTTON is clear.
+    #[test]
+    fn a_control_socket_gives_the_fadt_a_fixed_power_button() {
+        for (control, count, flags) in [(false, 1, 0x35), (true, 1, 0x25), (true, 4, 0x25)] {
+            let tables = Tables::new(256 << 20, false, control, count).unwrap();
+            assert_eq!(tables.power_button, control);
+            let blobs = load(&tables);
+            let rsdt = table(&blobs, u64::from(read_u32(&blobs[0].1, 16)), b"RSDT");
+            let fadt = table(&blobs, u64::from(read_u32(&rsdt, HEADER_LEN)), b"FACP");
+            assert_eq!(read_u32(&fadt, 112), flags);
         }
     }
 

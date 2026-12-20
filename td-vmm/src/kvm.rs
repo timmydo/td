@@ -697,6 +697,18 @@ pub(super) fn execute(
             })?;
         }
         let (vm, shared, firmware) = (&vm, &shared, &firmware);
+        let button = matches!(
+            &*firmware.lock().map_err(|_| invalid("platform lock poisoned"))?,
+            Some((platform, _)) if platform.has_power_button()
+        );
+        if button {
+            std::thread::Builder::new().spawn_scoped(scope, || {
+                if let Err(e) = power_button(vm, firmware, shared.power) {
+                    eprintln!("td-vmm: power button: {e}");
+                    std::process::exit(1);
+                }
+            })?;
+        }
         // Serialize setup and entry failures with any exit already in progress.
         let finish = |result| -> ! {
             let _guard = firmware.lock().unwrap_or_else(|e| e.into_inner());
@@ -732,6 +744,7 @@ impl Drop for StopReceivers<'_> {
         self.0.storage_changed.notify_all();
         drop(guard);
         self.0.power.stop_storage();
+        self.0.power.stop_button();
     }
 }
 
@@ -939,6 +952,33 @@ fn end_machine(result: io::Result<()>) -> ! {
     std::process::exit(0);
 }
 
+/// Latches each control-socket press into PM1 and drives the SCI under the
+/// platform lock, which the vCPU's PM1 accesses also hold. The press is
+/// taken under that lock, so presses queued while a vCPU holds it, as
+/// through an S3 suspend, stay one, and none is latched once the machine
+/// ends.
+fn power_button(
+    vm: &File,
+    firmware: &std::sync::Mutex<Platform<'_>>,
+    power: &crate::firmware::Power,
+) -> io::Result<()> {
+    while power.wait_for_button()? {
+        let mut guard = firmware
+            .lock()
+            .map_err(|_| invalid("platform lock poisoned"))?;
+        if !power.take_button()? {
+            continue;
+        }
+        if let Some((platform, _)) = guard.as_mut() {
+            platform.press_power_button();
+            if let Some(level) = platform.sci_change() {
+                set_irq(vm, [u32::from(crate::acpi::SCI_IRQ), u32::from(level)])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 type Platform<'a> = Option<(
     crate::firmware::Platform,
     Option<&'a mut crate::firmware::Flash>,
@@ -1068,6 +1108,9 @@ fn handle_exit(
                 }
                 if let Some((platform, _)) = firmware {
                     platform.port(port, word, direction == 0);
+                    if let Some(level) = platform.sci_change() {
+                        set_irq(vm, [u32::from(crate::acpi::SCI_IRQ), u32::from(level)])?;
+                    }
                     // ACPI soft-off ends the machine as a reset does.
                     if platform.powered_off() {
                         return console.flush().map(|()| true);

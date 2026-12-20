@@ -205,6 +205,10 @@ pub(super) struct Platform {
     /// PM1 status, enable and control registers.
     pm1: [u8; 6],
     powered_off: bool,
+    /// A latched power button press, PM1 status bit 8.
+    pressed: bool,
+    /// The SCI level last driven.
+    sci: bool,
     suspending: bool,
     woken: bool,
     tpm: Option<crate::tis::Tis<crate::tpm::Device>>,
@@ -272,6 +276,8 @@ impl Platform {
             cursor: 0,
             pm1: [0; 6],
             powered_off: false,
+            pressed: false,
+            sci: false,
             suspending: false,
             woken: false,
             tpm: tpm.map(crate::tis::Tis::new),
@@ -328,9 +334,9 @@ impl Platform {
         }
     }
 
-    /// No PM1 event latches but the wake status a resume sets, and with no
-    /// SMI command port the platform is always in ACPI mode: SCI_EN reads
-    /// set.
+    /// No PM1 event latches but the wake status a resume sets and a power
+    /// button press, and with no SMI command port the platform is always in
+    /// ACPI mode: SCI_EN reads set.
     fn pm1_access(&mut self, index: usize, byte: &mut u8, read: bool) {
         let Some(register) = self.pm1.get_mut(index) else {
             if read {
@@ -340,12 +346,17 @@ impl Platform {
         };
         match (index, read) {
             (0, true) => *byte = 0,
-            (1, true) => *byte = if self.woken { WAK_STS } else { 0 },
+            (1, true) => {
+                *byte = (u8::from(self.woken) * WAK_STS) | (u8::from(self.pressed) * PWRBTN)
+            }
             (4, true) => *byte = *register | 1,
             (_, true) => *byte = *register,
             (0, false) => {}
-            // WAK_STS clears when written with one.
-            (1, false) => self.woken &= *byte & WAK_STS == 0,
+            // WAK_STS and PWRBTN_STS clear when written with one.
+            (1, false) => {
+                self.woken &= *byte & WAK_STS == 0;
+                self.pressed &= *byte & PWRBTN == 0;
+            }
             // GBL_RLS is write-only.
             (4, false) => *register = *byte & !0x04,
             // SLP_EN is write-only. SLP_TYP 0, the DSDT's S5, powers the
@@ -376,7 +387,34 @@ impl Platform {
     pub(super) fn resumed(&mut self) {
         self.woken = true;
     }
+
+    /// Whether the guest has a fixed power button the control socket can
+    /// press.
+    pub(super) fn has_power_button(&self) -> bool {
+        self.acpi.power_button
+    }
+
+    /// Latches a press: the guest reads PWRBTN_STS and, while it enables
+    /// the button, sees an SCI until it clears that status.
+    pub(super) fn press_power_button(&mut self) {
+        self.pressed |= self.acpi.power_button;
+    }
+
+    /// The SCI level when it differs from the one last driven. Only the
+    /// power button raises it.
+    pub(super) fn sci_change(&mut self) -> Option<bool> {
+        let enabled = self.pm1.get(3).is_some_and(|enable| enable & PWRBTN != 0);
+        let level = self.pressed && enabled;
+        (level != self.sci).then(|| {
+            self.sci = level;
+            level
+        })
+    }
 }
+
+/// PM1 status and enable bit 8, the fixed power button, in each register's
+/// high byte.
+const PWRBTN: u8 = 0x01;
 
 /// PM1 status bit 15, in the register's high byte.
 const WAK_STS: u8 = 0x80;
@@ -416,6 +454,10 @@ struct Wake {
     phase: Phase,
     disk: DiskPhase,
     pending: bool,
+    /// A power button press the button worker has not yet latched.
+    button: bool,
+    /// The machine is ending: the button worker returns.
+    ended: bool,
 }
 
 impl Power {
@@ -425,6 +467,8 @@ impl Power {
                 phase: Phase::Running,
                 disk: DiskPhase::Ready,
                 pending: false,
+                button: false,
+                ended: false,
             }),
             changed: std::sync::Condvar::new(),
             disk_paused: std::sync::atomic::AtomicBool::new(false),
@@ -523,6 +567,42 @@ impl Power {
             .map_err(|_| invalid("power state poisoned"))?
             .phase = Phase::Running;
         Ok(())
+    }
+
+    /// The control socket's press, which the button worker latches into
+    /// PM1. Presses before it takes one are one press.
+    pub(super) fn press_button(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.button = true;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Waits for a press, leaving it pending, or returns false once the
+    /// machine ends.
+    pub(super) fn wait_for_button(&self) -> io::Result<bool> {
+        let poisoned = |_| invalid("power state poisoned");
+        let mut state = self.state.lock().map_err(poisoned)?;
+        while !state.button && !state.ended {
+            state = self.changed.wait(state).map_err(poisoned)?;
+        }
+        Ok(!state.ended)
+    }
+
+    /// Takes the pending press while the machine runs. The worker calls it
+    /// under the platform lock, so a press it has not latched stays one.
+    pub(super) fn take_button(&self) -> io::Result<bool> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| invalid("power state poisoned"))?;
+        Ok(!state.ended && std::mem::take(&mut state.button))
+    }
+
+    pub(super) fn stop_button(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.ended = true;
+        self.changed.notify_all();
     }
 
     /// Only the integration oracle's wake can precede SLP_EN. A manager
@@ -924,6 +1004,77 @@ mod tests {
         assert_eq!(power.status(true), Some(&b"running"[..]));
         assert_eq!(power.status(false), Some(&b"running"[..]));
         assert!(!power.state.lock().unwrap().pending);
+    }
+
+    /// The control socket's press reaches Linux's fixed power button as
+    /// PWRBTN_STS and an SCI on line 9 while PWRBTN_EN is set.
+    #[test]
+    fn the_power_button_latches_and_drives_the_sci_while_enabled() {
+        let status = |pc: &mut Platform| {
+            let mut bytes = [0xff; 2];
+            pc.port(0xb000, &mut bytes, true);
+            bytes
+        };
+        let mut pc = Platform::new(256 << 20, None, None, true, 2).unwrap();
+        assert!(pc.has_power_button());
+        assert_eq!(pc.sci_change(), None);
+        // A press before the guest enables the button sets only the status.
+        pc.press_power_button();
+        assert_eq!(status(&mut pc), [0, 1]);
+        assert_eq!(pc.sci_change(), None);
+        pc.port(0xb002, &mut [0, 1], false);
+        assert_eq!(pc.sci_change(), Some(true));
+        assert_eq!(pc.sci_change(), None);
+        // Writing zero to the status keeps the press; one clears it.
+        pc.port(0xb000, &mut [0xff, 0], false);
+        assert_eq!(status(&mut pc), [0, 1]);
+        assert_eq!(pc.sci_change(), None);
+        pc.port(0xb001, &mut [1], false);
+        assert_eq!(status(&mut pc), [0, 0]);
+        assert_eq!(pc.sci_change(), Some(false));
+        // Another press raises it again; disabling the button lowers it.
+        pc.press_power_button();
+        assert_eq!(pc.sci_change(), Some(true));
+        pc.port(0xb003, &mut [0], false);
+        assert_eq!(pc.sci_change(), Some(false));
+        assert_eq!(status(&mut pc), [0, 1]);
+        // The wake status a resume sets reads beside it.
+        pc.resumed();
+        assert_eq!(status(&mut pc), [0, 0x81]);
+        // Without a control socket the guest has no button to press.
+        let mut plain = Platform::new(256 << 20, None, None, false, 1).unwrap();
+        assert!(!plain.has_power_button());
+        plain.port(0xb002, &mut [0, 1], false);
+        plain.press_power_button();
+        assert_eq!(status(&mut plain), [0, 0]);
+        assert_eq!(plain.sci_change(), None);
+    }
+
+    #[test]
+    fn presses_reach_the_button_worker_until_the_machine_ends() {
+        let power = Power::new();
+        assert!(!power.take_button().unwrap());
+        // Presses the worker has not taken are one press, and waiting
+        // leaves the press for the take under the platform lock.
+        power.press_button();
+        power.press_button();
+        assert!(power.wait_for_button().unwrap());
+        assert!(power.wait_for_button().unwrap());
+        assert!(power.take_button().unwrap());
+        assert!(!power.take_button().unwrap());
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| power.wait_for_button());
+            power.press_button();
+            assert!(worker.join().unwrap().unwrap());
+            assert!(power.take_button().unwrap());
+            let worker = scope.spawn(|| power.wait_for_button());
+            power.stop_button();
+            assert!(!worker.join().unwrap().unwrap());
+        });
+        // A press pending when the machine ends is never latched.
+        power.press_button();
+        assert!(!power.wait_for_button().unwrap());
+        assert!(!power.take_button().unwrap());
     }
 
     #[test]
