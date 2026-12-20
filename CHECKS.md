@@ -148,6 +148,10 @@ does not imply that the kernel enforces any I/O limit.
   - `not_compared` means passes existed only outside the comparisons
     that succeeded, including unmapped changes and the search limits.
   - `no_pass` means no standing pass in this host journal for the command.
+- When hosted ready ran its targets beside its preflights ("Targets
+  beside the preflights"), its `targets_ms` lasts until both phases
+  end and so covers `preflight_ms`; the check's own row, under the same
+  run, gives the targets' wall time.
 - Inside `targets_ms`, the hosted check reports provisioning of stage0
   and the evaluator (`stage0_ms` and `evaluator_ms` within
   `provision_ms`), host work in `preflight_ms`, warming inputs and
@@ -379,8 +383,10 @@ flag for gate output to arrive incrementally.
 
 The preflights run as cargo groups, one per crate and one for the
 workspace, up to a quarter of the CPUs (at most four) at a time. Hosted,
-the request's base grant pays for one lane, with as many build jobs as
-it pays for at 2 GiB a job (and no more than the CPUs over the lanes);
+the request's base grant, or the twin of it the preflights run on beside
+the check targets, pays for one lane, with as many build jobs as it pays
+for at 2 GiB a job (and no more than the CPUs the targets' jobs leave,
+over the lanes);
 each further lane borrows that lane's tokens, all or none and without
 waiting, from those no request holds beyond one base and one gate grant,
 and none under memory pressure. When the pool lends too little to beat
@@ -416,6 +422,36 @@ releases the lock when the command exits. The recorded duration used
 for scheduling excludes that wait. Reused passes, Clippy, other crates
 and direct Cargo invocations take no such lock. Without a shared
 journal or if locking fails, the command still runs.
+
+## Targets beside the preflights
+
+A hosted `ready` or `affected-checks --run` that selects both
+preflights and check targets starts the targets' `td-builder check`
+first, on the request's base grant as before, and runs the preflights
+beside it on a twin of that grant. The pool lends the twin on a cargo
+lane's terms: all or none, without waiting, leaving one base and one
+gate grant free, and none under memory pressure. The preflights return
+it when they finish. The CPUs must hold twice the base grant's build
+jobs, and the cargo lanes keep their width but leave the targets' jobs
+on the CPUs. The phases run in turn, and the run says why, without the
+twin, those CPUs, a spool file and sockets for the output, or when the
+check would run the Cargo preflight itself: a `check` goal with no
+branch `cargo-test` preflight to disable it for.
+
+Neither phase cancels the other. The preflights still stop at the
+first that fails, while the targets run to their end; the exit code is
+the failing preflight's, or else the targets'. Run in turn, a failed
+preflight still leaves the targets unrun. Nothing the two phases share
+needs ordering: the preflights' Cargo targets, journals and locks are
+not the check's, and td-feed serializes a vendor warm both may start.
+
+The targets' output is held in an unnamed file in the request's
+`TMPDIR` while the preflights run, then replayed in the order it
+arrived, each chunk to the stream it was written to, and the rest
+streams through, so the log reads as a run in turn does. A descendant
+still holding the targets' streams after they exit is read for at most
+two seconds more. Forge's live log takes the targets' output straight
+through, beside the preflights'.
 
 ## Recipe-check verdict memo
 

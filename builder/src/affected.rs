@@ -27,6 +27,7 @@
 #![allow(clippy::indexing_slicing)] // grandfathered: pre-dates the rust-lint rules (AGENTS.md); remove when cleaned
 
 mod no_std;
+mod overlap;
 mod source_reads;
 
 pub(crate) use crate::worktree_gc::automatic_cache_gc;
@@ -3994,10 +3995,32 @@ fn sort_unique(mut v: Vec<String>) -> Vec<String> {
 /// environment where the change has one: the same `check_scope` the dry run
 /// printed, over the same paths.
 fn run_self_check(root: &Path, selection: &Selection, changed: &[String]) -> i32 {
+    self_check_command(root, selection, changed)
+        .and_then(|mut cmd| cmd.status().ok())
+        .and_then(|s| s.code())
+        .unwrap_or(1)
+}
+
+/// Whether the `td-builder check` `cmd` runs would run the Cargo preflight
+/// itself (a `check` goal no branch preflight disabled it for), or its plan
+/// cannot be read.
+fn check_runs_cargo(cmd: &Command, targets: &[String]) -> bool {
+    let set = cmd
+        .get_envs()
+        .find_map(|(key, value)| (key == "TD_CHECK_DISABLE").then_some(value));
+    let ambient = std::env::var_os("TD_CHECK_DISABLE");
+    let disabled = set.unwrap_or(ambient.as_deref());
+    disabled
+        .map_or(Some(""), std::ffi::OsStr::to_str)
+        .is_none_or(|disabled| {
+            crate::gates::preparation(targets, disabled).map_or(true, |plan| plan.cargo)
+        })
+}
+
+/// The `td-builder check` that runs the selected targets.
+fn self_check_command(root: &Path, selection: &Selection, changed: &[String]) -> Option<Command> {
     let targets = &selection.targets;
-    let Ok(me) = std::env::current_exe() else {
-        return 1;
-    };
+    let me = std::env::current_exe().ok()?;
     let mut cmd = Command::new(&me);
     // --resume: a gate that passed on this exact content, under this exact
     // gate runner, is not run again — a run stopped and restarted after an
@@ -4032,7 +4055,7 @@ fn run_self_check(root: &Path, selection: &Selection, changed: &[String]) -> i32
     if defers_engine(changed) {
         cmd.env(td_engine::exit::CHECK_DEFER_ENV, "1");
     }
-    cmd.status().ok().and_then(|s| s.code()).unwrap_or(1)
+    Some(cmd)
 }
 
 fn run_shell(root: &Path, script: &str) -> i32 {
@@ -4085,8 +4108,14 @@ fn cargo_group_key(cmd: &str) -> Option<String> {
 /// that leg reads. Before a command runs its tree is marked failed for it,
 /// and again if it reds, so no earlier pass answers for that content; a
 /// pass is recorded only on unchanged content, and TD_CHECK_FULL runs every
-/// one.
-fn run_cargo_groups(admission: &allocation::Alloc, root: &Path, cmds: &[String]) -> i32 {
+/// one. `beside` is the build jobs the check targets running beside the
+/// preflights take, which the hosted lanes leave on the CPUs.
+fn run_cargo_groups(
+    admission: &allocation::Alloc,
+    root: &Path,
+    cmds: &[String],
+    beside: usize,
+) -> i32 {
     run_cargo_groups_on(
         admission,
         root,
@@ -4097,6 +4126,7 @@ fn run_cargo_groups(admission: &allocation::Alloc, root: &Path, cmds: &[String])
         crate::check_memory::request_job_budget().map(|base| CargoHost {
             base,
             cpus: crate::check_memory::nproc(),
+            beside,
             borrow: &crate::check_memory::borrow_spare,
         }),
     )
@@ -4231,11 +4261,13 @@ fn start_order(
 /// A hosted run's lanes: (width, build jobs per lane, memory tokens a lane
 /// beyond the first borrows). The request's base grant pays for the first
 /// lane, so a lane takes no more jobs than that grant pays for, and the
-/// lanes together no more than the CPUs.
-fn hosted_lanes(groups: usize, cpus: usize, base: u64) -> (usize, usize, usize) {
+/// lanes together no more than the CPUs the `beside` jobs of check targets
+/// running alongside leave.
+fn hosted_lanes(groups: usize, cpus: usize, beside: usize, base: u64) -> (usize, usize, usize) {
     use crate::check_memory::{jobs_for_budget, BUILD_JOB_TOKEN_BYTES, TOKEN_BYTES};
     let width = cargo_group_width(groups, cpus);
-    let jobs = jobs_for_budget(base, cpus).min((cpus / width.max(1)).max(1));
+    let free = cpus.saturating_sub(beside).max(1);
+    let jobs = jobs_for_budget(base, free).min((free / width.max(1)).max(1));
     let per_job = usize::try_from(BUILD_JOB_TOKEN_BYTES / TOKEN_BYTES).unwrap_or(usize::MAX);
     (width, jobs, jobs.saturating_mul(per_job))
 }
@@ -4319,6 +4351,7 @@ fn keep_cargo_lane<T>(
 struct CargoHost<'a> {
     base: u64,
     cpus: usize,
+    beside: usize,
     borrow: &'a (dyn Fn(usize) -> Option<crate::check_memory::MemoryPermit> + Sync),
 }
 
@@ -4436,8 +4469,13 @@ fn run_cargo_groups_on(
     let mut borrowed = 0;
     let mut renewal = None;
     let (width, jobs) = match hosted {
-        Some(CargoHost { base, cpus, borrow }) => {
-            let (lanes, jobs, tokens) = hosted_lanes(to_run.max(1), cpus, base);
+        Some(CargoHost {
+            base,
+            cpus,
+            beside,
+            borrow,
+        }) => {
+            let (lanes, jobs, tokens) = hosted_lanes(to_run.max(1), cpus, beside, base);
             for grant in lane_grants.iter_mut().take(lanes).skip(1) {
                 *grant = borrow(tokens);
                 if grant.is_none() {
@@ -4448,7 +4486,10 @@ fn run_cargo_groups_on(
             let floor = cargo_group_plan(
                 to_run.max(1),
                 cpus,
-                Some(crate::check_memory::jobs_for_budget(base, cpus)),
+                Some(crate::check_memory::jobs_for_budget(
+                    base,
+                    cpus.saturating_sub(beside).max(1),
+                )),
             );
             if borrowed + 1 < floor.0 {
                 lane_grants = Default::default();
@@ -4468,12 +4509,17 @@ fn run_cargo_groups_on(
             "affected-checks: {} cargo groups, {width} at a time, {jobs} build job(s) each",
             groups.len()
         );
+        // Beside the check targets, the first lane runs on the lent twin.
+        let grant = match &hosted {
+            Some(h) if h.beside > 0 => "the lent twin of the request's grant",
+            _ => "the request's grant",
+        };
         match (hosted, caller) {
             (Some(_), _) if borrowed > 0 => print!(
-                " ({borrowed} lane(s) borrowed {} GiB each beside the request's grant)",
+                " ({borrowed} lane(s) borrowed {} GiB each beside {grant})",
                 jobs.saturating_mul(2)
             ),
-            (Some(_), _) => print!(" (on the request's grant)"),
+            (Some(_), _) => print!(" (on {grant})"),
             (None, Some(t)) => print!(" (CARGO_BUILD_JOBS={t} for the run)"),
             (None, None) => {}
         }
@@ -8190,11 +8236,14 @@ pub(crate) fn gate_crate_names(root: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// `beside` is the build jobs check targets running beside this preflight
+/// take (`run_cargo_groups`).
 pub(crate) fn run_preflight(
     admission: &allocation::Alloc,
     root: &Path,
     name: &str,
     changed: &[String],
+    beside: usize,
 ) -> i32 {
     if matches!(name, "cargo-test" | "net-test") {
         if let Err(e) = crate::allocation_guard::check(root) {
@@ -8244,7 +8293,7 @@ pub(crate) fn run_preflight(
                     return 1;
                 }
             }
-            run_cargo_groups(admission, root, &cmds)
+            run_cargo_groups(admission, root, &cmds, beside)
         }
         "format" | "net-test" => match gate_command(admission, name == "net-test") {
             Ok(cmd) => run_shell(root, &cmd),
@@ -8472,12 +8521,54 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
 
     drop(selection);
     // --- execute ---
-    for pre in sel.preflight_steps() {
-        let _span = start(Phase::Preflight);
-        let code = run_preflight(admission, root, pre, &changed);
-        if code != 0 {
-            return RunOutcome::Complete(code as u8);
+    // Hosted, the targets run beside the preflights when the pool lends the
+    // preflights a twin of the request's grant (`overlap`). Neither phase
+    // cancels the other; a red preflight decides the exit code.
+    if !sel.preflights.is_empty()
+        && !sel.targets.is_empty()
+        && crate::check_memory::request_job_budget().is_some()
+    {
+        if let Some(mut cmd) = self_check_command(root, &sel, &changed) {
+            let ready = if check_runs_cargo(&cmd, &sel.targets) {
+                Err("the check runs the Cargo preflight itself")
+            } else {
+                overlap::output().and_then(|output| Ok((output, overlap::lend()?)))
+            };
+            let why = match ready {
+                Ok((output, lent)) => {
+                    let span = start(Phase::Targets);
+                    let beside = overlap::beside(&mut cmd, output, || {
+                        let failed = run_preflights(admission, root, &sel, &changed, lent.jobs);
+                        drop(lent);
+                        failed
+                    });
+                    match beside {
+                        Ok((Some((pre, failed)), code)) => {
+                            drop(span);
+                            println!(
+                                "affected-checks: preflight {pre} exited {failed}; the check \
+                                 targets beside it exited {code}"
+                            );
+                            return RunOutcome::Complete(failed as u8);
+                        }
+                        Ok((None, code)) => {
+                            drop(span);
+                            return RunOutcome::Complete(targets_outcome(&sel, code));
+                        }
+                        // Nothing ran: the span records nothing.
+                        Err(why) => {
+                            std::mem::forget(span);
+                            why
+                        }
+                    }
+                }
+                Err(why) => why,
+            };
+            println!("affected-checks: check targets run after the preflights: {why}");
         }
+    }
+    if let Some((_, code)) = run_preflights(admission, root, &sel, &changed, 0) {
+        return RunOutcome::Complete(code as u8);
     }
 
     // Nothing escalates to the full loop: every diff runs its bounded selected
@@ -8485,26 +8576,50 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
     if !sel.targets.is_empty() {
         let _span = start(Phase::Targets);
         let code = run_self_check(root, &sel, &changed);
-        // EXIT_UNPROVISIONED is the loop's documented "nothing could run
-        // here" machine signal. It is explained loudly here but PROPAGATED UNCHANGED —
-        // never rewritten to success: the run did not validate the targets,
-        // and the exit code must say so (PR review); the caller decides what
-        // PARTIAL means for its tier. The loop prints its own reason before it
-        // exits 69, so this line points at that rather than restating it; the
-        // preflights above (cargo test, on the AGENTS.md rust-toolchain control
-        // plane) are then the per-PR validation.
-        if code == crate::check_loop::EXIT_UNPROVISIONED {
-            println!(
-                "affected-checks: check targets [{}] exited UNPROVISIONED (69) — the loop \
-                 could not run on this host (its reason is above); the preflights above \
-                 are the coverage; exit code 69 propagated unchanged",
-                sel.targets.join(" ")
-            );
-        }
-        return RunOutcome::Complete(code as u8);
+        return RunOutcome::Complete(targets_outcome(&sel, code));
     }
 
     RunOutcome::Complete(0)
+}
+
+/// The preflights in order, to the first that fails: its name and code.
+fn run_preflights<'a>(
+    admission: &allocation::Alloc,
+    root: &Path,
+    sel: &'a Selection,
+    changed: &[String],
+    beside: usize,
+) -> Option<(&'a str, i32)> {
+    use crate::check_timing::{start, Phase};
+    for pre in sel.preflight_steps() {
+        let _span = start(Phase::Preflight);
+        let code = run_preflight(admission, root, pre, changed, beside);
+        if code != 0 {
+            return Some((pre, code));
+        }
+    }
+    None
+}
+
+/// The targets' exit code as the run's.
+fn targets_outcome(sel: &Selection, code: i32) -> u8 {
+    // EXIT_UNPROVISIONED is the loop's documented "nothing could run
+    // here" machine signal. It is explained loudly here but PROPAGATED UNCHANGED —
+    // never rewritten to success: the run did not validate the targets,
+    // and the exit code must say so (PR review); the caller decides what
+    // PARTIAL means for its tier. The loop prints its own reason before it
+    // exits 69, so this line points at that rather than restating it; the
+    // preflights above (cargo test, on the AGENTS.md rust-toolchain control
+    // plane) are then the per-PR validation.
+    if code == crate::check_loop::EXIT_UNPROVISIONED {
+        println!(
+            "affected-checks: check targets [{}] exited UNPROVISIONED (69) — the loop \
+             could not run on this host (its reason is above); the preflights above \
+             are the coverage; exit code 69 propagated unchanged",
+            sel.targets.join(" ")
+        );
+    }
+    code as u8
 }
 
 // ---------------------------------------------------------------------------
@@ -8595,6 +8710,20 @@ mod tests {
             run_selected(&root, &["--base".into()], true),
             RunOutcome::Complete(2)
         );
+    }
+
+    /// Targets run beside the preflights only when the check they start
+    /// leaves the Cargo preflight to the branch's own.
+    #[test]
+    fn a_check_that_would_run_cargo_itself_is_not_run_beside_the_preflights() {
+        let goals = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let mut cmd = Command::new("td-builder");
+        cmd.env("TD_CHECK_DISABLE", "");
+        assert!(check_runs_cargo(&cmd, &goals(&["check", "recipe-checks"])));
+        assert!(!check_runs_cargo(&cmd, &goals(&["recipe-checks"])));
+        cmd.env("TD_CHECK_DISABLE", " cargo-test");
+        assert!(!check_runs_cargo(&cmd, &goals(&["check", "recipe-checks"])));
+        assert!(check_runs_cargo(&cmd, &goals(&["no-such-goal"])));
     }
 
     fn repo_root() -> PathBuf {
@@ -15326,12 +15455,17 @@ mod tests {
         assert_eq!(cargo_group_plan(20, 16, Some(0)), (4, 4));
         // Hosted: the base grant's jobs per lane, at most the CPUs over the
         // lanes, each further lane borrowing a job's 2 GiB per job.
-        assert_eq!(hosted_lanes(87, 16, 4 << 30), (4, 2, 4));
-        assert_eq!(hosted_lanes(87, 16, 32 << 30), (4, 4, 8));
-        assert_eq!(hosted_lanes(2, 16, 4 << 30), (2, 2, 4));
-        assert_eq!(hosted_lanes(87, 4, 8 << 30), (1, 4, 8));
-        assert_eq!(hosted_lanes(87, 16, 1 << 30), (4, 1, 2));
-        assert_eq!(hosted_lanes(1, 1, 4 << 30), (1, 1, 2));
+        assert_eq!(hosted_lanes(87, 16, 0, 4 << 30), (4, 2, 4));
+        assert_eq!(hosted_lanes(87, 16, 0, 32 << 30), (4, 4, 8));
+        assert_eq!(hosted_lanes(2, 16, 0, 4 << 30), (2, 2, 4));
+        assert_eq!(hosted_lanes(87, 4, 0, 8 << 30), (1, 4, 8));
+        assert_eq!(hosted_lanes(87, 16, 0, 1 << 30), (4, 1, 2));
+        assert_eq!(hosted_lanes(1, 1, 0, 4 << 30), (1, 1, 2));
+        // Beside check targets, the lanes keep their width and leave the
+        // targets' jobs on the CPUs.
+        assert_eq!(hosted_lanes(87, 16, 2, 4 << 30), (4, 2, 4));
+        assert_eq!(hosted_lanes(87, 16, 2, 32 << 30), (4, 3, 6));
+        assert_eq!(hosted_lanes(87, 4, 2, 8 << 30), (1, 2, 4));
     }
 
     #[test]
@@ -15410,6 +15544,7 @@ mod tests {
             Some(CargoHost {
                 base: 4 * GIB,
                 cpus: 16,
+                beside: 0,
                 borrow: &borrow,
             }),
         );
