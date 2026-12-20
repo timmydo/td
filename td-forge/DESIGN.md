@@ -319,20 +319,32 @@ The client requires the exact `forge.tdb` compiled into it. A deployed
 store keeps its data across a schema change: give `forge.tdb` the next
 version and keep every change online (td-db's "Changing the schema":
 statements, removed indexes and checks, new tables and trailing
-columns). The server profile's `forge-db` readiness probe, `td-forge
-appliance database-ready`, compares the served version with the
-packaged one. When the store is one version behind it prepares
-`/etc/forge.tdb`, begins any builds and activates it, and reports ready
-only once the versions match. It refuses a newer store, a failed
-migration, and a store two or more versions behind, naming both
-versions and asking for an intermediate forge first. Activation makes the previous build's clients fail with
-`SchemaChanged`, and no migration runs backward: rolling the deployment
-back after activation means restoring the backup taken before the
-update (OPERATOR.md, "Update the forge").
-td-db activates only the next version, so a store two versions behind
-first runs a build that packages the version between. Keep each
-earlier deployed schema as `tests/support/forge-vN.tdb` so every
-step of that chain stays tested. Column
+columns). td-db activates only the next version, so each build carries
+the text of every earlier deployed schema, from version 1, as
+`schema/forge-vN.tdb`, listed oldest first in `EARLIER`
+(`src/appliance/migration.rs`). The tests create and migrate stores
+from the same files. A new version moves the schema it replaces to
+`schema/` and appends that file to the list.
+
+The server profile's `forge-db` readiness probe, `td-forge appliance
+database-ready`, reads the served version from `td-db-server stats`
+and steps the store one version at a time to the packaged one: for
+each version it prepares that version's carried schema, given to
+`td-db-server prepare` on its standard input, begins any builds and
+activates it. Each step starts again from `stats`, so a probe that
+fails while builds run, or a server restarted after any prepare, begin
+or activation, resumes at the version the store holds and redoes only
+the step it lost. The probe reports ready only once the versions
+match, after deriving td-git's delegated keys ("Delegated SSH keys").
+The forge client speaks only the packaged schema, so nothing runs at
+an intermediate version: a change whose data needs a one-time
+conversion keeps its own marker in the store, as the key import does.
+The probe refuses a failed migration, and, with one message naming the
+range it migrates, a store older than version 1 or newer than the
+packaged schema. Activation makes the previous build's clients fail
+with `SchemaChanged`, and no migration runs backward: rolling the
+deployment back after activation means restoring the backup taken
+before the update (OPERATOR.md, "Update the forge"). Column
 renames are not online: the agents' grant and the candidates' branch
 keep their stored column name `topic`, and the stored branch scope
 keeps the value `topic`.

@@ -54,39 +54,59 @@ fn field<'a>(cmd: &mut Command, index: usize, buf: &'a mut [u8]) -> io::Result<&
         .ok_or_else(invalid)
 }
 
-fn capture<'a>(cmd: &mut Command, buf: &'a mut [u8]) -> io::Result<&'a str> {
-    let mut child = cmd.stdout(Stdio::piped()).spawn()?;
+// Run `cmd` with `input` on its stdin, which it reads whole before it
+// writes, and its stdout in `buf`.
+fn capture<'a>(cmd: &mut Command, input: &[u8], buf: &'a mut [u8]) -> io::Result<&'a str> {
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    // Dropping stdin after the write ends the input.
+    let sent = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(input),
+        None => Err(invalid()),
+    };
     let mut dst = &mut buf[..];
-    let read = io::copy(&mut child.stdout.take().ok_or_else(invalid)?, &mut dst);
+    let read = match child.stdout.take() {
+        Some(mut stdout) => io::copy(&mut stdout, &mut dst),
+        None => Err(invalid()),
+    };
     let status = child.wait()?;
     let n = read? as usize;
     if !status.success() {
         return Err(invalid());
     }
+    sent?;
     std::str::from_utf8(buf.get(..n).ok_or_else(invalid)?).map_err(|_| invalid())
 }
 
-// Ready only once the served store runs the packaged schema. Each probe
-// takes the next online step; td-db refuses one it cannot take.
+// Ready only once the served store runs the packaged schema. A store
+// behind it migrates one version at a time, each from the schema text
+// this build carries. Every step starts from `stats`, so after a failed
+// probe or a server restart the next probe resumes where the store is.
 fn database_ready() -> io::Result<()> {
     let packaged = crate::repository::schema_version().ok_or_else(invalid)?;
     let mut buf = [0; 16384];
-    let stats = capture(Command::new(DB).args(["stats", "--run", RUN]), &mut buf)?;
-    match migration(stats, packaged)? {
-        Step::Current => return sync_keys(),
-        Step::Prepare => {
-            let prepared = capture(
-                Command::new(DB).args(["prepare", "--run", RUN, "--schema", "/etc/forge.tdb"]),
-                &mut buf,
-            )?;
+    for _ in 0..=migration::EARLIER.len() {
+        let stats = capture(
+            Command::new(DB).args(["stats", "--run", RUN]),
+            &[],
+            &mut buf,
+        )?;
+        let Step::Next { version, begun } = migration(stats, packaged)? else {
+            return sync_keys();
+        };
+        if !begun {
+            let schema = migration::schema(version, packaged, crate::repository::SCHEMA)
+                .ok_or_else(invalid)?;
+            // td-db-server reads the schema from a path: here its stdin.
+            let prepare = ["prepare", "--run", RUN, "--schema", "/proc/self/fd/0"];
+            let prepared = capture(Command::new(DB).args(prepare), schema, &mut buf)?;
             if prepared.contains("to begin") {
                 success(Command::new(DB).args(["begin", "--run", RUN]))?;
             }
         }
-        Step::Activate => {}
+        // Refused while the version's builds run: a later probe retries.
+        success(Command::new(DB).args(["activate", "--run", RUN]))?;
     }
-    success(Command::new(DB).args(["activate", "--run", RUN]))?;
-    sync_keys()
+    Err(invalid())
 }
 
 // td-git's delegated keys, derived from the store. The first run on a
@@ -403,7 +423,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn database_ready_takes_one_online_step() {
+    fn database_ready_steps_through_every_carried_version() {
         let stats = |version: u64, state: &str| {
             format!("version {version}\ncommit_seq 9\nmigration {state}\nslot 3 role 1\n")
         };
@@ -415,31 +435,95 @@ mod tests {
                 Step::Current
             );
         }
-        let old = packaged - 1;
-        for (state, step) in [
-            ("none", Step::Prepare),
-            ("prepared", Step::Prepare),
-            ("begun", Step::Activate),
-            ("ready", Step::Activate),
-        ] {
-            assert_eq!(migration(&stats(old, state), packaged).unwrap(), step);
+        // Every store from the first deployed version takes its next step.
+        for old in 1..packaged {
+            let version = old + 1;
+            for (state, begun) in [
+                ("none", false),
+                ("prepared", false),
+                ("begun", true),
+                ("ready", true),
+            ] {
+                assert_eq!(
+                    migration(&stats(old, state), packaged).unwrap(),
+                    Step::Next { version, begun }
+                );
+            }
+            assert!(migration(&stats(old, "failed"), packaged).is_err());
         }
-        assert!(migration(&stats(old, "failed"), packaged).is_err());
-        assert!(migration(&stats(packaged + 1, "none"), packaged).is_err());
-        // td-db would refuse the jump; the probe names the way through.
-        let behind = migration(&stats(packaged - 2, "none"), packaged).unwrap_err();
-        assert_eq!(
-            behind.to_string(),
-            format!(
-                "update to an intermediate forge first: store v{}, binary v{packaged}",
-                packaged - 2
-            )
-        );
-        assert!(behind.get_ref().unwrap().is::<migration::Behind>());
+        // One refusal for a store outside the carried range.
+        for store in [0, packaged + 1] {
+            let refused = migration(&stats(store, "none"), packaged).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                format!("this forge migrates stores from v1 to v{packaged}: store v{store}")
+            );
+            assert!(refused.get_ref().unwrap().is::<migration::Unsupported>());
+        }
         assert!(migration("migration none\n", packaged).is_err());
         assert!(migration("version x\nmigration none\n", packaged).is_err());
         let prefixed = format!("versions 1\nversion {}\nmigration none\n", packaged - 1);
         assert!(migration(&prefixed, packaged).is_ok());
+        // Truncated output is no verdict, even at the packaged version.
+        assert!(migration(&format!("version {packaged}\n"), packaged).is_err());
+    }
+
+    // A stand-in for `td-db-server prepare`: it reads the whole schema
+    // by its stdin's path, then writes.
+    #[test]
+    #[ignore = "child of capture_feeds_a_schema_past_the_pipe_buffer"]
+    fn capture_child() {
+        if std::env::var_os("TD_FORGE_CAPTURE_CHILD").is_none() {
+            return;
+        }
+        let input = std::fs::read("/proc/self/fd/0").unwrap();
+        let sum: u64 = input.iter().map(|&b| u64::from(b)).sum();
+        println!("read {} {sum}", input.len());
+        std::process::exit(i32::from(input.is_empty()));
+    }
+
+    #[test]
+    fn capture_feeds_a_schema_past_the_pipe_buffer() {
+        let exe = std::env::current_exe().unwrap();
+        let child = || {
+            let mut cmd = Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "appliance::tests::capture_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("TD_FORGE_CAPTURE_CHILD", "1");
+            cmd
+        };
+        let schema = crate::repository::SCHEMA;
+        assert!(schema.len() > 1 << 16);
+        let sum: u64 = schema.iter().map(|&b| u64::from(b)).sum();
+        let mut buf = [0; 16384];
+        let out = capture(&mut child(), schema, &mut buf).unwrap();
+        assert!(
+            out.contains(&format!("read {} {sum}\n", schema.len())),
+            "{out}"
+        );
+        // The child's failure is the probe's.
+        assert!(capture(&mut child(), &[], &mut buf).is_err());
+    }
+
+    #[test]
+    fn each_carried_schema_declares_its_version() {
+        let own = crate::repository::SCHEMA;
+        let packaged = crate::repository::schema_version().unwrap();
+        assert_eq!(migration::EARLIER.len() as u64, packaged - 1);
+        for version in 1..=packaged {
+            let text = migration::schema(version, packaged, own).unwrap();
+            let line = text.split(|&b| b == b'\n').next().unwrap();
+            assert_eq!(line, format!("store forge version {version};").as_bytes());
+        }
+        assert_eq!(migration::schema(packaged, packaged, own), Some(own));
+        for outside in [0, packaged + 1] {
+            assert_eq!(migration::schema(outside, packaged, own), None);
+        }
     }
 
     #[test]

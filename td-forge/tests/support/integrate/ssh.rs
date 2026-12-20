@@ -696,12 +696,9 @@ fn exact_grants_survive_the_schema_migration() {
     use td_db_types::Value::{Bool, Bytes, Text, Uint};
     use td_primitives::sha::{Digest, Sha256};
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    // The probe's steps, also when the server restarts after one.
-    for (interrupt, expected) in [
-        (&[][..], &["begin", "activate"][..]),
-        (&["prepare"], &["prepare", "restart", "begin", "activate"]),
-        (&["begin"], &["begin", "restart", "activate"]),
-    ] {
+    // The probe's steps through every later version, also when the
+    // server restarts after each prepare, begin and activate.
+    for interrupt in [&[][..], &["prepare", "begin", "activate"]] {
         let mut f = Fixture {
             db: Database::start_first(),
             scratch: TempDir::new("forge-inbox").unwrap(),
@@ -713,7 +710,7 @@ fn exact_grants_survive_the_schema_migration() {
         // What the previous build stored: main, its protection and one
         // single-branch grant.
         let ready =
-            f.db.call_as(support::FIRST_SCHEMA, "initialize", &[Text("sha1")]);
+            f.db.call_as(support::earlier(1), "initialize", &[Text("sha1")]);
         let bundle = fs::read(f.scratch.join("base.bundle")).unwrap();
         let start = bundle.windows(2).position(|w| w == b"\n\n").unwrap() + 2;
         let pack = bundle.get(start..).unwrap();
@@ -731,10 +728,10 @@ fn exact_grants_survive_the_schema_migration() {
                 .unwrap();
         }
         fs::write(objects.join(hex(&digest)), pack).unwrap();
-        f.db.call_as(support::FIRST_SCHEMA, "advance", &[Uint(0)]);
+        f.db.call_as(support::earlier(1), "advance", &[Uint(0)]);
         let size = pack.len() as u64;
         f.db.call_as(
-            support::FIRST_SCHEMA,
+            support::earlier(1),
             "publish",
             &[
                 Uint(1),
@@ -750,12 +747,12 @@ fn exact_grants_survive_the_schema_migration() {
             ],
         );
         f.db.call_as(
-            support::FIRST_SCHEMA,
+            support::earlier(1),
             "protect",
             &[Text(&base), Uint(0), Text("topic"), Bytes(&[0x5a; 32])],
         );
         f.db.call_as(
-            support::FIRST_SCHEMA,
+            support::earlier(1),
             "configure_agent",
             &[
                 Text("alpha"),
@@ -767,15 +764,10 @@ fn exact_grants_survive_the_schema_migration() {
             ],
         );
         f.reject(&["agents", "repo"]);
-        // td-db migrates one version at a time: to version 2, then on.
-        let version = support::schema_version();
         assert_eq!(
-            f.db.probe(version).unwrap_err().to_string(),
-            format!("update to an intermediate forge first: store v1, binary v{version}")
+            f.db.migrate(interrupt),
+            support::migration_steps(1, interrupt)
         );
-        assert_eq!(f.db.migrate(support::earlier(2), 2, interrupt), expected);
-        f.reject(&["agents", "repo"]);
-        f.db.catch_up(2);
         let grant = format!("1.{}", hex(&ready.store_epoch));
         assert_eq!(
             f.run(&["agents", "repo"]),

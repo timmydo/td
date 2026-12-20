@@ -2,35 +2,66 @@
 //! includes this file to drive a real store through the same steps.
 use std::io;
 
+/// Every schema a store may hold before this build's, oldest first, each
+/// one version before the next and the last one before the packaged
+/// schema. A new schema version appends the one it replaces.
+pub(crate) const EARLIER: &[&[u8]] = &[
+    include_bytes!("../../schema/forge-v1.tdb"),
+    include_bytes!("../../schema/forge-v2.tdb"),
+    include_bytes!("../../schema/forge-v3.tdb"),
+    include_bytes!("../../schema/forge-v4.tdb"),
+];
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     Current,
-    Prepare,
-    Activate,
+    /// Migrate the store to `version`, its next: prepare that version's
+    /// schema unless td-db has begun building it, then activate it.
+    Next {
+        version: u64,
+        begun: bool,
+    },
 }
 
-/// td-db activates only the next version; an older store must first run
-/// a build that packages the versions in between.
+/// A store this build cannot bring to its schema: older than the oldest
+/// schema it carries, or newer than its own.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Behind {
-    pub(crate) store: u64,
-    pub(crate) packaged: u64,
+pub(crate) struct Unsupported {
+    store: u64,
+    oldest: u64,
+    packaged: u64,
 }
 
-impl std::fmt::Display for Behind {
+impl std::fmt::Display for Unsupported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "update to an intermediate forge first: store v{}, binary v{}",
-            self.store, self.packaged
+            "this forge migrates stores from v{} to v{}: store v{}",
+            self.oldest, self.packaged, self.store
         )
     }
 }
 
-impl std::error::Error for Behind {}
+impl std::error::Error for Unsupported {}
+
+// The oldest version `EARLIER` carries for a build packaging `packaged`.
+fn oldest(packaged: u64) -> Option<u64> {
+    packaged.checked_sub(u64::try_from(EARLIER.len()).ok()?)
+}
+
+/// The schema text of `version` for a build whose own schema `own` is
+/// version `packaged`.
+pub(crate) fn schema(version: u64, packaged: u64, own: &[u8]) -> Option<&[u8]> {
+    if version == packaged {
+        return Some(own);
+    }
+    let index = version.checked_sub(oldest(packaged)?)?;
+    EARLIER.get(usize::try_from(index).ok()?).copied()
+}
 
 /// The step `td-db-server stats` output calls for when this build
-/// packages schema version `packaged`.
+/// packages schema version `packaged`. td-db activates only the next
+/// version, so a store further behind takes one step per version.
 pub(crate) fn migration(stats: &str, packaged: u64) -> io::Result<Step> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
     let value = |key: &str| {
@@ -40,17 +71,29 @@ pub(crate) fn migration(stats: &str, packaged: u64) -> io::Result<Step> {
             .ok_or_else(invalid)
     };
     let active: u64 = value("version")?.parse().map_err(|_| invalid())?;
-    if active.checked_add(1).is_some_and(|next| next < packaged) {
-        return Err(io::Error::other(Behind {
+    let state = value("migration")?;
+    if active == packaged {
+        return Ok(Step::Current);
+    }
+    let oldest = oldest(packaged).ok_or_else(invalid)?;
+    if active < oldest || active > packaged {
+        return Err(io::Error::other(Unsupported {
             store: active,
+            oldest,
             packaged,
         }));
     }
-    match (active.cmp(&packaged), value("migration")?) {
-        (std::cmp::Ordering::Equal, _) => Ok(Step::Current),
-        (std::cmp::Ordering::Less, "none" | "prepared") => Ok(Step::Prepare),
-        (std::cmp::Ordering::Less, "begun" | "ready") => Ok(Step::Activate),
-        // A failed migration or a store newer than this build.
+    let version = active.checked_add(1).ok_or_else(invalid)?;
+    match state {
+        "none" | "prepared" => Ok(Step::Next {
+            version,
+            begun: false,
+        }),
+        "begun" | "ready" => Ok(Step::Next {
+            version,
+            begun: true,
+        }),
+        // A failed migration.
         _ => Err(invalid()),
     }
 }

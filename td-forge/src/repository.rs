@@ -20,8 +20,8 @@ mod objects;
 mod receive;
 pub(super) mod ssh;
 pub(super) mod triage;
-pub(crate) use db::schema_version;
 use db::{connect, Db};
+pub(crate) use db::{schema_version, SCHEMA};
 use objects::{Objects, Pack};
 pub(super) use receive::receive;
 

@@ -250,24 +250,23 @@ fn delegated_keys_import_once_through_the_schema_migration() {
     use td_db_types::Value::{Bool, Bytes, Text, Uint};
     use td_primitives::sha::{Digest, Sha256};
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    // The probe's steps, also when the server restarts after one. Nothing
-    // is built, so the probe activates straight after preparing.
-    for (interrupt, expected) in [
-        (&[][..], &["prepare", "activate"][..]),
-        (&["prepare"], &["prepare", "restart", "prepare", "activate"]),
-        (&["activate"], &["prepare", "activate", "restart"]),
-    ] {
+    // A store from before both set-main and the keys table.
+    const FROM: u64 = 3;
+    // The probe's steps through every later version, also when the
+    // server restarts after each prepare, begin and activate.
+    for interrupt in [&[][..], &["prepare", "begin", "activate"]] {
         let mut f = Fixture {
-            db: Database::start_previous(),
+            db: Database::start_at(FROM),
             scratch: TempDir::new("forge-inbox").unwrap(),
         };
         f.git(&["init", "--object-format=sha1", "-b", "main"]);
         f.git(&["commit", "--allow-empty", "-m", "base"]);
         let base = f.git(&["rev-parse", "HEAD"]);
         f.git(&["bundle", "create", "base.bundle", MAIN]);
-        // What the previous build stored: main, its protection and an
+        // What a version 3 build stored: main, its protection and an
         // agent with a prefix grant.
-        let ready = f.db.previous_call("initialize", &[Text("sha1")]);
+        let ready =
+            f.db.call_as(support::earlier(FROM), "initialize", &[Text("sha1")]);
         let bundle = fs::read(f.scratch.join("base.bundle")).unwrap();
         let start = bundle.windows(2).position(|w| w == b"\n\n").unwrap() + 2;
         let pack = bundle.get(start..).unwrap();
@@ -285,8 +284,9 @@ fn delegated_keys_import_once_through_the_schema_migration() {
                 .unwrap();
         }
         fs::write(objects.join(hex(&digest)), pack).unwrap();
-        f.db.previous_call("advance", &[Uint(0)]);
-        f.db.previous_call(
+        f.db.call_as(support::earlier(FROM), "advance", &[Uint(0)]);
+        f.db.call_as(
+            support::earlier(FROM),
             "publish",
             &[
                 Uint(1),
@@ -301,11 +301,13 @@ fn delegated_keys_import_once_through_the_schema_migration() {
                 Uint(0),
             ],
         );
-        f.db.previous_call(
+        f.db.call_as(
+            support::earlier(FROM),
             "protect",
             &[Text(&base), Uint(0), Text("topic"), Bytes(&[0x5a; 32])],
         );
-        f.db.previous_call(
+        f.db.call_as(
+            support::earlier(FROM),
             "configure_agent",
             &[
                 Text("alpha"),
@@ -340,8 +342,8 @@ fn delegated_keys_import_once_through_the_schema_migration() {
         let file = file.to_str().unwrap();
         f.reject(&["list-keys", "repo"]);
         assert_eq!(
-            f.db.migrate(support::SCHEMA, support::schema_version(), interrupt),
-            expected
+            f.db.migrate(interrupt),
+            support::migration_steps(FROM, interrupt)
         );
         // The old file stays until the derived one replaces it.
         assert_eq!(fs::read_to_string(file).unwrap(), old);

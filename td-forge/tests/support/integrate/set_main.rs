@@ -391,12 +391,9 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
     use td_db_types::Value::{Bool, Bytes, Text, Uint};
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     const OLD: &str = "refs/heads/old";
-    // The probe's steps, also when the server restarts after one.
-    for (interrupt, expected) in [
-        (&[][..], &["begin", "activate"][..]),
-        (&["prepare"], &["prepare", "restart", "begin", "activate"]),
-        (&["begin"], &["begin", "restart", "activate"]),
-    ] {
+    // The probe's steps through every later version, also when the
+    // server restarts after each prepare, begin and activate.
+    for interrupt in [&[][..], &["prepare", "begin", "activate"]] {
         let mut f = Fixture {
             db: Database::start_at(3),
             scratch: TempDir::new("forge-inbox").unwrap(),
@@ -575,8 +572,10 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
             ],
         );
         f.reject(&["landing-log", "repo"]);
-        assert_eq!(f.db.migrate(support::earlier(4), 4, interrupt), expected);
-        f.db.catch_up(4);
+        assert_eq!(
+            f.db.migrate(interrupt),
+            support::migration_steps(3, interrupt)
+        );
         // The stored landing and delivery read as before.
         let t = hex(&ticket);
         let landing = f.run(&["landing-log", "repo"]);

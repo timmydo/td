@@ -22,23 +22,10 @@ mod migration;
 
 /// The schema this build serves.
 pub const SCHEMA: &[u8] = include_bytes!("../../forge.tdb");
-/// Every schema deployed before it, version 1 first. A new version
-/// appends the one it replaces here.
-pub const EARLIER: &[&[u8]] = &[
-    include_bytes!("forge-v1.tdb"),
-    include_bytes!("forge-v2.tdb"),
-    include_bytes!("forge-v3.tdb"),
-    include_bytes!("forge-v4.tdb"),
-];
-/// The schema deployed stores hold before their latest migration.
-pub const PREVIOUS_SCHEMA: &[u8] = include_bytes!("forge-v4.tdb");
-pub const FIRST_SCHEMA: &[u8] = include_bytes!("forge-v1.tdb");
 
-/// The deployed schema of `version`, before this build's.
+/// The schema of `version`, as the probe carries it.
 pub fn earlier(version: u64) -> &'static [u8] {
-    EARLIER
-        .get(usize::try_from(version).unwrap().checked_sub(1).unwrap())
-        .unwrap()
+    migration::schema(version, schema_version(), SCHEMA).unwrap()
 }
 
 /// The version `SCHEMA` declares on its first line.
@@ -46,6 +33,34 @@ pub fn schema_version() -> u64 {
     let line = std::str::from_utf8(SCHEMA).unwrap().lines().next().unwrap();
     let n = line.strip_prefix("store forge version ").unwrap();
     n.strip_suffix(';').unwrap().parse().unwrap()
+}
+
+/// The versions whose migration builds before it activates.
+const BUILDS: &[u64] = &[2, 3, 4];
+
+/// The steps `Database::migrate` takes from a store at `from` with the
+/// restarts `interrupt` names at each version.
+pub fn migration_steps(from: u64, interrupt: &[&str]) -> Vec<&'static str> {
+    let mut steps = Vec::new();
+    let restart = |step| interrupt.contains(&step).then_some("restart");
+    for version in from + 1..=schema_version() {
+        // A restart forgets the prepared schema: the probe prepares again.
+        steps.extend(
+            restart("prepare")
+                .map(|r| ["prepare", r])
+                .into_iter()
+                .flatten(),
+        );
+        if BUILDS.contains(&version) {
+            steps.push("begin");
+            steps.extend(restart("begin"));
+        } else {
+            steps.push("prepare");
+        }
+        steps.push("activate");
+        steps.extend(restart("activate"));
+    }
+    steps
 }
 
 // Bound server memory and concurrent store writes even with more test
@@ -155,11 +170,6 @@ impl Database {
         Self::start_with(Some("current"))
     }
 
-    /// A store created under the previous schema.
-    pub fn start_previous() -> Self {
-        Self::start_at(EARLIER.len() as u64)
-    }
-
     /// A store created under the first deployed schema.
     pub fn start_first() -> Self {
         Self::start_at(1)
@@ -168,16 +178,6 @@ impl Database {
     /// A store created under the deployed schema of `version`.
     pub fn start_at(version: u64) -> Self {
         Self::start_with(Some(&version.to_string()))
-    }
-
-    /// Migrate a store at `version` through every later schema to this
-    /// build's, as successive deployments would.
-    pub fn catch_up(&mut self, version: u64) {
-        let current = schema_version();
-        for next in version + 1..current {
-            self.migrate(earlier(next), next, &[]);
-        }
-        self.migrate(SCHEMA, current, &[]);
     }
 
     fn start_with(create: Option<&str>) -> Self {
@@ -193,12 +193,6 @@ impl Database {
             run,
             _slot: slot,
         }
-    }
-
-    /// Commit one call as a client of the previous schema, returning
-    /// the store's identity.
-    pub fn previous_call(&self, name: &str, args: &[td_db_types::Value<'_>]) -> Ready {
-        self.call_as(PREVIOUS_SCHEMA, name, args)
     }
 
     /// Commit one call as a client of an older `schema`.
@@ -356,31 +350,45 @@ impl Database {
         self.run.path()
     }
 
-    /// The readiness probe's verdict on the served store for `version`.
-    pub fn probe(&mut self, version: u64) -> std::io::Result<()> {
-        let mut stats = Vec::new();
-        let (reply, _) = self.admin(Admin::Stats, &[], &mut |b| stats.extend_from_slice(b));
-        assert!(reply.is_ok());
-        migration::migration(&String::from_utf8(stats).unwrap(), version).map(|_| ())
+    /// Bring the store to this build's schema as the forge-db readiness
+    /// probe does: read `stats`, then prepare the next version's schema,
+    /// begin when it has builds, and activate, one step per probe and one
+    /// version at a time. At each version the server restarts after each
+    /// step `interrupt` names, as after a reboot mid-migration. Returns
+    /// the steps taken.
+    pub fn migrate(&mut self, interrupt: &[&str]) -> Vec<String> {
+        self.migrate_to(SCHEMA, interrupt)
     }
 
-    /// Bring the store to schema `version` as the forge-db readiness
-    /// probe does: read `stats`, then prepare, begin when the prepared
-    /// version has builds, and activate, one step per probe. The server
-    /// restarts after each step `interrupt` names, as after a reboot
-    /// mid-migration. Returns the steps taken.
+    /// `migrate`, sending `current` as this build's schema.
     #[allow(clippy::panic)]
-    pub fn migrate(&mut self, schema: &[u8], version: u64, interrupt: &[&str]) -> Vec<String> {
+    pub fn migrate_to(&mut self, current: &[u8], interrupt: &[&str]) -> Vec<String> {
         use migration::{migration, Step};
         let mut steps = Vec::new();
-        let mut pending = interrupt.to_vec();
-        for _ in 0..400 {
+        let mut pending = Vec::new();
+        let mut at = 0;
+        for _ in 0..1000 {
             let mut stats = Vec::new();
             let (reply, _) = self.admin(Admin::Stats, &[], &mut |b| stats.extend_from_slice(b));
             assert!(reply.is_ok());
-            let step = match migration(&String::from_utf8(stats).unwrap(), version).unwrap() {
+            let verdict = migration(&String::from_utf8(stats).unwrap(), schema_version()).unwrap();
+            if let Step::Next { version, .. } = verdict {
+                if version != at {
+                    at = version;
+                    pending = interrupt.to_vec();
+                }
+            }
+            let step = match verdict {
                 Step::Current => return steps,
-                Step::Prepare => {
+                Step::Next {
+                    version,
+                    begun: false,
+                } => {
+                    let schema = if version == schema_version() {
+                        current
+                    } else {
+                        earlier(version)
+                    };
                     let fields = match self.prepare(schema) {
                         Ok(fields) => fields,
                         // A restarted server reports no migration
@@ -415,7 +423,10 @@ impl Database {
                         }
                     }
                 }
-                Step::Activate => match self.activate(version) {
+                Step::Next {
+                    version,
+                    begun: true,
+                } => match self.activate(version) {
                     Some(step) => step,
                     None => continue,
                 },
@@ -622,11 +633,11 @@ fn database_exits_when_its_parent_pipe_closes() {
 #[test]
 #[ignore = "requires a trusted socket root"]
 fn a_schema_past_one_prepare_frame_migrates() {
-    let mut db = Database::start_previous();
+    let mut db = Database::start_at(schema_version() - 1);
     let mut padded = SCHEMA.to_vec();
     while padded.len() <= admin::PREPARE_CHUNK {
         padded.extend_from_slice(b"-- Padding past one Prepare frame.\n");
     }
-    let steps = db.migrate(&padded, schema_version(), &[]);
+    let steps = db.migrate_to(&padded, &[]);
     assert_eq!(steps.last().map(String::as_str), Some("activate"));
 }

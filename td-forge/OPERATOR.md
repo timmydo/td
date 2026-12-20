@@ -310,10 +310,10 @@ the `forge-db` readiness probe runs, and no migration runs backward:
 returning to the previous build afterward means restoring that backup,
 with every grant, landing and review made since then lost. Update with
 `td-admin update-from-source` and reboot. The forge services start once
-the probe reports the store on the packaged schema; a new index is
-built online first, so a large store may take a few probes. A store
-migrates one schema version per update: a disk two versions behind
-first updates to the build in between. Check
+the probe reports the store on the packaged schema. One update brings
+a store from any schema version since the first deployed one: the
+probe activates each version in between in turn, building any new
+index online first, so a large store may take a few probes. Check
 `ssh operator main-policy` and `agents` afterward.
 
 ## Deploy and replace a cloud VM
@@ -392,16 +392,18 @@ the commands stand for values selected from the preceding steps.
 
 A forge not run by the server profile migrates by hand. Back the store
 up first, stop agents and workers, and run the steps the profile's probe
-takes with the new build's `forge.tdb`:
+takes once for each version after the store's, with that version's
+schema from the new build's source: `td-forge/schema/forge-vN.tdb`,
+and `td-forge/forge.tdb` for the last:
 
 ```sh
 td-db-server stats --run "$run"        # note version and migration
-td-db-server prepare --run "$run" --schema forge.tdb
+td-db-server prepare --run "$run" --schema schema.tdb
 td-db-server begin --run "$run"        # only if prepare said "to begin"
 td-db-server activate --run "$run"     # repeat until its builds are done
 ```
 
-`stats` must then report the new version. A server restarted after
+`stats` must then report that version. A server restarted after
 `prepare` but before `begin` forgets the prepared schema: prepare again.
 
 ## Set the policy once
@@ -1364,11 +1366,10 @@ displayed commits together. A ticket overridden over SSH shows
 
 When a project moves onto the forge from another remote, main must
 reach that remote's main, the target, before its writers switch. First
-[update the forge](#update-the-forge), stepping a store more than one
-schema version behind through each build in between, grant each
-writing machine an [agent key](#grant-an-agent-workspace), and freeze
-the old remote so the target stops moving. Every mirror already
-registered must read `current`.
+[update the forge](#update-the-forge), grant each writing machine an
+[agent key](#grant-an-agent-workspace), and freeze the old remote so
+the target stops moving. Every mirror already registered must read
+`current`.
 
 Land the target as one ordinary branch. Main must be an ancestor of
 it, the range between them must hold at least one commit and no merge,

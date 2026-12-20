@@ -203,12 +203,9 @@ fn approvals_and_attempts_survive_the_override_migration() {
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     const OLD: &str = "refs/heads/old";
     const HELD: &str = "refs/heads/held";
-    // The probe's steps, also when the server restarts after one.
-    for (interrupt, expected) in [
-        (&[][..], &["begin", "activate"][..]),
-        (&["prepare"], &["prepare", "restart", "begin", "activate"]),
-        (&["begin"], &["begin", "restart", "activate"]),
-    ] {
+    // The probe's steps through every later version, also when the
+    // server restarts after each prepare, begin and activate.
+    for interrupt in [&[][..], &["prepare", "begin", "activate"]] {
         let mut f = Fixture {
             db: Database::start_at(2),
             scratch: TempDir::new("forge-inbox").unwrap(),
@@ -354,8 +351,10 @@ fn approvals_and_attempts_survive_the_override_migration() {
             ],
         );
         f.reject(&["queue", "repo"]);
-        assert_eq!(f.db.migrate(support::earlier(3), 3, interrupt), expected);
-        f.db.catch_up(3);
+        assert_eq!(
+            f.db.migrate(interrupt),
+            support::migration_steps(2, interrupt)
+        );
         // Old approvals and attempts read and land as before.
         let (old_t, held_t, job_t, ev) = (hex(&old), hex(&held), hex(&job), hex(&evidence));
         assert_eq!(

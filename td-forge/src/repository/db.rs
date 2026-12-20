@@ -7,7 +7,7 @@ use td_db_client::client::{Client, Continuation, Error, Outcome, Transport, Tran
 use td_db_client::schema::Schema;
 use td_db_client::wire::{AbortReason, Ready, TxnHead};
 
-const SCHEMA: &[u8] = include_bytes!("../../forge.tdb");
+pub(crate) const SCHEMA: &[u8] = include_bytes!("../../forge.tdb");
 
 /// The version the packaged schema declares on its first line.
 pub(crate) fn schema_version() -> Option<u64> {
