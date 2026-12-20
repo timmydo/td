@@ -5024,10 +5024,21 @@ fn warm(c: &mut Client<'_, Sock>, total: u32) {
 }
 
 /// A transaction of `TXN_ROWS` rows from `from`, `step` apart: inserted
-/// with `pad` when `v` is `None`, else set to `v`. Whether it committed;
-/// only an update may abort, past a transaction's 256 storage reads
-/// should the cache have let a leaf go.
-fn rows_txn(c: &mut Client<'_, Sock>, e: [u8; 16], from: u32, step: u32, v: Option<u32>) -> bool {
+/// with `pad` when `v` is `None`, else set to `v`. An update may abort
+/// `ReadBudget`, past a transaction's 256 storage reads should the cache
+/// have let a leaf go, or `Deadline`: dropped unrun as its deadline
+/// passed in the writer's queue, or aborted at its next call if it
+/// passed as it ran. A burst's pair waits out the first's group and its
+/// sync, which a loaded disk can hold for seconds. Either applied
+/// nothing (DESIGN.md section 16, "Protocol") and is returned. A fill
+/// so aborted `Deadline` is sent again, as `txn_run` sends one.
+fn rows_txn(
+    c: &mut Client<'_, Sock>,
+    e: [u8; 16],
+    from: u32,
+    step: u32,
+    v: Option<u32>,
+) -> Result<(), wire::AbortReason> {
     let pad = [7u8; 850];
     let st = c
         .statement(if v.is_some() { "touch" } else { "fill" })
@@ -5054,21 +5065,27 @@ fn rows_txn(c: &mut Client<'_, Sock>, e: [u8; 16], from: u32, step: u32, v: Opti
             args: a,
         })
         .collect();
-    let h = TxnHead {
-        deadline_ms: 10_000,
-        ..head(c, e, op_id(9))
-    };
-    let o = c.txn(&h, &calls);
-    let committed = matches!(o, Outcome::Committed { .. });
-    let budget = matches!(
-        o,
-        Outcome::Aborted {
-            reason: wire::AbortReason::ReadBudget,
-            ..
+    let mut sends = 0;
+    loop {
+        let h = TxnHead {
+            deadline_ms: 10_000,
+            ..head(c, e, op_id(9))
+        };
+        let o = c.txn(&h, &calls);
+        let reason = match o {
+            Outcome::Committed { .. } => return Ok(()),
+            Outcome::Aborted { reason, .. } => reason,
+            _ => panic!("{o:?}"),
+        };
+        sends += 1;
+        match (reason, v) {
+            (wire::AbortReason::Deadline, None) if sends < 10 => {}
+            (wire::AbortReason::ReadBudget | wire::AbortReason::Deadline, Some(_)) => {
+                return Err(reason)
+            }
+            _ => panic!("{o:?} after {sends} sends"),
         }
-    );
-    assert!(committed || (budget && v.is_some()), "{o:?}");
-    committed
+    }
 }
 
 /// A transaction whose program reaches more distinct pages than half the
@@ -5174,12 +5191,18 @@ fn recovery_replays_a_group_from_a_primary_with_a_far_larger_cache() {
     let b = budget();
     let s = Schema::parse(VL.as_bytes(), &b).unwrap();
     let dg = digest(VL.as_bytes());
-    let mut app = connect(&f, "app", &s, &b);
+    // A fill's answer waits for its group's sync after its 10 s
+    // deadline: the connection waits 60 s, as the burst's do.
+    let stream = UnixStream::connect(f.socket("app")).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let mut app = Client::new(Sock(stream), &s, &b).unwrap();
     let e = app.hello(&dg, "app").unwrap().store_epoch;
     // Two transactions' rows, each on a leaf of its own.
     let total = 2 * TXN_ROWS * STRIDE;
     for k in 0..total / TXN_ROWS {
-        assert!(rows_txn(&mut app, e, k * TXN_ROWS, 1, None));
+        rows_txn(&mut app, e, k * TXN_ROWS, 1, None).unwrap();
     }
     let base = f.store.with_file_name("base");
     backup(&f, &base);
@@ -5187,10 +5210,14 @@ fn recovery_replays_a_group_from_a_primary_with_a_far_larger_cache() {
     assert!(f.stop(child).success());
     // Both in one group: a first transaction holds the writer while the
     // two are queued behind it. A recovery that needed the larger cache
-    // says so; else the burst is tried again.
+    // says so; else the burst is tried again. A burst not wholly
+    // committed is tried again without a recovery, and one with a
+    // transaction dropped past its deadline, which says nothing of the
+    // grouping, under a bound of its own.
     let store = f.import.join("large");
     let mut v = 1;
     let mut tries = 0;
+    let mut late = 0;
     let burst = |from: u32, v: u32| {
         let path = f.socket("app");
         std::thread::spawn(move || {
@@ -5214,43 +5241,64 @@ fn recovery_replays_a_group_from_a_primary_with_a_far_larger_cache() {
         let first = burst(0, v);
         std::thread::sleep(Duration::from_millis(5));
         let pair = [burst(0, v + 1), burst(TXN_ROWS * STRIDE, v + 2)];
-        let mut all = first.join().unwrap();
+        let mut ends = vec![first.join().unwrap()];
         for t in pair {
-            all &= t.join().unwrap();
+            ends.push(t.join().unwrap());
         }
+        let all = ends.iter().all(Result::is_ok);
         assert!(f.stop(child).success());
-        // The stopped primary verified while recovery runs: each is long
-        // in a debug build.
-        let (want, (st, said)) = std::thread::scope(|sc| {
-            let primary = sc.spawn(|| digests(&verify_offline(&f.store)));
-            let r = recover(&base, &archive, &store, &[]);
-            (primary.join().unwrap(), r)
-        });
-        assert!(st.success(), "{said}");
-        assert_eq!(digests(&verify_offline(&store)), want);
-        if all && said.contains("replaying in 16384 frames") {
-            break;
+        if all {
+            // The stopped primary verified while recovery runs: each is
+            // long in a debug build.
+            let (want, (st, said)) = std::thread::scope(|sc| {
+                let primary = sc.spawn(|| digests(&verify_offline(&f.store)));
+                let r = recover(&base, &archive, &store, &[]);
+                (primary.join().unwrap(), r)
+            });
+            assert!(st.success(), "{said}");
+            assert_eq!(digests(&verify_offline(&store)), want);
+            if said.contains("replaying in 16384 frames") {
+                break;
+            }
+            std::fs::remove_file(&store).unwrap();
+            tries += 1;
+            assert!(tries < 4, "never one group: {said}");
+        } else if ends.contains(&Err(wire::AbortReason::Deadline)) {
+            late += 1;
+            assert!(late < 10, "dropped past its deadline each time: {ends:?}");
+        } else {
+            tries += 1;
+            assert!(tries < 4, "never wholly committed: {ends:?}");
         }
-        std::fs::remove_file(&store).unwrap();
-        tries += 1;
-        assert!(tries < 4, "never one group: {said}");
         v += 3;
     }
     // Such a group again, the server killed before any checkpoint: the
     // offline opens recover it in a grown cache, `archive-disable` on
-    // the store and `verify` on a copy of it (DESIGN.md §16).
-    let child = f.start();
-    let mut app = connect(&f, "app", &s, &b);
-    app.hello(&dg, "app").unwrap();
-    warm(&mut app, total);
-    drop(app);
-    let first = burst(0, v + 3);
-    std::thread::sleep(Duration::from_millis(5));
-    let pair = [burst(0, v + 4), burst(TXN_ROWS * STRIDE, v + 5)];
-    first.join().unwrap();
-    for t in pair {
-        t.join().unwrap();
-    }
+    // the store and `verify` on a copy of it (DESIGN.md §16). A burst
+    // not wholly committed is stopped and tried again, under a bound
+    // of its own.
+    let mut missed = 0;
+    let child = loop {
+        let child = f.start();
+        let mut app = connect(&f, "app", &s, &b);
+        app.hello(&dg, "app").unwrap();
+        warm(&mut app, total);
+        drop(app);
+        v += 3;
+        let first = burst(0, v);
+        std::thread::sleep(Duration::from_millis(5));
+        let pair = [burst(0, v + 1), burst(TXN_ROWS * STRIDE, v + 2)];
+        let mut ends = vec![first.join().unwrap()];
+        for t in pair {
+            ends.push(t.join().unwrap());
+        }
+        if ends.iter().all(Result::is_ok) {
+            break child;
+        }
+        assert!(f.stop(child).success());
+        missed += 1;
+        assert!(missed < 10, "never wholly committed: {ends:?}");
+    };
     drop(child);
     let copy = f.import.join("killed");
     {
