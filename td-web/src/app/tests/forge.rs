@@ -440,7 +440,7 @@ fn qualify_forge_review_site() {
     assert_eq!(app.title(), "Review · td-forge - td-web");
     let queue = page_text(&app);
     assert!(
-        queue.contains("Review queue") && queue.contains("Ready to approve"),
+        queue.contains("Review queue") && queue.contains("Checks passed"),
         "{queue}"
     );
     let ticket = format!("?pr={}", forge.ticket);

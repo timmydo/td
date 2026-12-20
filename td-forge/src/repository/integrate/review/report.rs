@@ -6,7 +6,7 @@ pub(super) fn show(page: &mut Page<'_, impl Reservations>, data: &[u8]) -> Resul
     let job = &record.request;
     let [topic, pin, source, through] = job.selection;
     let stage = if job.prior.is_some() {
-        "Record check"
+        "Result check"
     } else {
         "Full check"
     };
@@ -15,21 +15,23 @@ pub(super) fn show(page: &mut Page<'_, impl Reservations>, data: &[u8]) -> Resul
     } else {
         "Failed"
     };
+    page.markup(format_args!("<h1>{stage} of "))?;
+    branch(page, topic)?;
+    page.text(" @ ")?;
+    history::short_hex(page, through)?;
+    page.markup(format_args!("</h1><p><strong>{verdict}</strong>"))?;
+    if job.attempt > 1 {
+        page.markup(format_args!(", attempt {}", job.attempt))?;
+    }
     page.markup(format_args!(
-        "<h1>{stage}</h1><p><strong>{verdict}</strong> &middot; Attempt {} &middot; {} ms</p>",
-        job.attempt, record.millis
-    ))?;
-    page.text("<h2>")?;
-    page.review_text(topic.as_bytes(), false)?;
-    page.markup(format_args!(
-        r#"</h2><nav class="tools"><a href="?history={}">Original PR history</a>"#,
-        job.ticket
+        r#" &middot; ran {} ms</p><nav class="tools"><a href="?history={}">Original PR history</a>"#,
+        record.millis, job.ticket
     ))?;
     log::link(page, job.id)?;
     page.text("</nav>")?;
     if let Some((attempt, digest)) = job.prior {
         page.markup(format_args!(
-            "<p>This result used full check {attempt}. Only the review records were checked again.</p>
+            "<p>This result reused attempt {attempt} of the full check. Only the review records were checked again.</p>
             <p>Full report <code>{}</code></p>",Id::Sha256(digest)
         ))?;
     }

@@ -75,13 +75,19 @@ fn priority_draining_rotation_and_disconnect() {
     assigned(&f, "high", "z 1 1\n");
     status(&f, both);
     let plan = latest(&f, &format!("3:{tip}"));
-    let builder = "Builder <strong>z</strong> &middot; Version 1 &middot; Turn 1";
+    let builder = "Builder <strong>z</strong>";
     assert!(review::view(&f, &format!("pr={}", plan.ticket)).contains(builder));
     let page = review::view(&f, "builders");
     assert!(page.contains(&format!("?history={}", plan.ticket)) && page.contains("Passed"));
     assert!(page.contains("Full checks</strong> &middot; Completed in 24h &middot; 1"));
     assert!(page.contains("1 passed &middot; 0 failed"));
-    for label in ["Mean queue", "Mean run", "Queued for", "Ran for"] {
+    for label in [
+        "Mean queue",
+        "Mean run",
+        "<br>Waited ",
+        " for a builder",
+        "Ran for",
+    ] {
         assert!(page.contains(label), "{page}");
     }
     assert!(!page.contains("?report="));
@@ -141,7 +147,8 @@ fn saturated_machine_yields_without_preemption() {
     f.run(&["set-builder", "repo", "z", "1", "0", "0"]);
     status(&f, "a 1 0\nz 1 1\n");
     let status_page = review::view(&f, "builders");
-    assert!(status_page.contains("Draining") && status_page.contains("Open attempt"));
+    assert!(status_page.contains("Draining") && status_page.contains(">Running</a>"));
+    assert!(status_page.contains("<br>Running for "));
     let waiting = status_page
         .split("<h2>z</h2>")
         .nth(1)
@@ -151,7 +158,14 @@ fn saturated_machine_yields_without_preemption() {
         .unwrap();
     assert!(waiting.contains("0 passed &middot; 0 failed &middot; 1 open"));
     assert!(waiting.contains("Mean queue") && !waiting.contains("Mean run"));
-    assert!(status_page.find("Turn 2").unwrap() < status_page.find("Turn 1").unwrap());
+    // Newest first: the low builder's assignment came second.
+    let on = |name: &str| {
+        status_page
+            .find(&format!(" on <strong>{name}</strong>"))
+            .unwrap()
+    };
+    assert!(on("a") < on("z"));
+    assert!(!status_page.contains("Turn ") && !status_page.contains("Version "));
     assert!(status_page.contains("Full check"));
     std::fs::write(f.scratch.path().join("high/release"), "").unwrap();
     status(&f, "a 1 0\nz 2 0\n");

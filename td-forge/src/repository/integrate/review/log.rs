@@ -9,6 +9,87 @@ pub(super) struct View {
     job: Id,
     offset: Option<u64>,
     window: Option<ready::LogPage>,
+    summary: Option<Summary>,
+}
+
+/// What the job checks, as a person names it.
+struct Summary {
+    stage: &'static str,
+    style: &'static str,
+    words: &'static str,
+    running: bool,
+    attempt: u64,
+    topic: String,
+    // The last commit the check covers: the tip, or a prefix's end.
+    through: String,
+    ticket: Id,
+    finished: u64,
+    builder: Option<(String, u64)>,
+}
+
+impl Summary {
+    fn read(
+        admission: &impl Reservations,
+        db: &mut Db<'_>,
+        job: &[u8; 32],
+    ) -> Result<Option<Self>, Failure> {
+        let mut summary = None;
+        let string =
+            |s: &str| td_alloc::string_in(admission, s).map_err(|_| refs::Error::Allocation);
+        db.query("job_summary", &[Arg::Value(Bytes(job))], |r| {
+            let state = text(&r, 2)?;
+            let (stage, style, words) = capacity::labels(text(&r, 0)?, state)?;
+            summary = Some(Self {
+                stage,
+                style,
+                words,
+                running: state == "running",
+                attempt: number(&r, 1)?,
+                topic: string(text(&r, 3)?)?,
+                through: string(text(&r, 4)?)?,
+                ticket: Id::Sha256(bytes(&r, 5)?),
+                finished: number(&r, 6)?,
+                builder: None,
+            });
+            Ok(())
+        })?;
+        if let Some(s) = &mut summary {
+            db.query("job_builder", &[Arg::Value(Bytes(job))], |r| {
+                s.builder = Some((string(text(&r, 0)?)?, number(&r, 3)?));
+                Ok(())
+            })?;
+        }
+        Ok(summary)
+    }
+
+    /// "Full check of BRANCH @ COMMIT on BUILDER", its state and times.
+    fn show(&self, page: &mut Page<'_, impl Reservations>) -> Render {
+        page.markup(format_args!(r#"<div class="row"><h1>{} of "#, self.stage))?;
+        branch(page, &self.topic)?;
+        page.text(" @ ")?;
+        history::short_hex(page, &self.through)?;
+        page.markup(format_args!(
+            r#"</h1><span class="{}">{}</span></div><p>"#,
+            self.style, self.words
+        ))?;
+        // A check claimed outside the builder pool names no builder.
+        if let Some((name, claimed)) = &self.builder {
+            page.text("On <strong>")?;
+            page.escape(name.as_bytes(), false)?;
+            page.text("</strong>")?;
+            if self.attempt > 1 {
+                page.markup(format_args!(", attempt {}", self.attempt))?;
+            }
+            capacity::ran(page, *claimed, self.finished, self.running)?;
+            page.text("<br>")?;
+        } else if self.attempt > 1 {
+            page.markup(format_args!("Attempt {}<br>", self.attempt))?;
+        }
+        page.markup(format_args!(
+            r#"<a href="?history={}">Decision history</a> &middot; <a href="?builders">Builders</a></p>"#,
+            self.ticket
+        ))
+    }
 }
 
 impl View {
@@ -22,11 +103,14 @@ impl View {
             None => (query, None),
         };
         let job = checks::digest(id)?;
-        let window = ready::read_log(admission, path, &job, offset)?;
+        let (window, summary) = ready::read_log(admission, path, &job, offset, |db| {
+            Summary::read(admission, db, &job)
+        })?;
         Ok(Self {
             job: Id::Sha256(job),
             offset,
             window,
+            summary,
         })
     }
 
@@ -39,9 +123,14 @@ impl View {
         page: &mut Page<'_, impl Reservations>,
     ) -> Result<&'static str, Failure> {
         let job = self.job;
+        match &self.summary {
+            Some(summary) => summary.show(page)?,
+            None => page.text(
+                r#"<div class="row"><h1>Job log</h1><a href="?builders">Builders</a></div>"#,
+            )?,
+        }
         page.markup(format_args!(
-            r#"<div class="row"><h1>Job log</h1><a href="?builders">Builders</a></div>
-            <details><summary>Job ID</summary><code>{job}</code></details>"#
+            "<details><summary>Job ID</summary><code>{job}</code></details>"
         ))?;
         let Some(w) = &self.window else {
             page.markup(format_args!(
@@ -141,6 +230,7 @@ mod tests {
             job: Id::Sha256([1; 32]),
             offset,
             window: Some(window),
+            summary: None,
         };
         assert_eq!(view.follows(), follow);
         assert!(matches!(view.show(&mut page), Ok("200 OK")));
@@ -206,5 +296,33 @@ mod tests {
             assert_eq!(html.contains("Waiting for output"), active);
             assert!(!html.contains(">Earlier<") && !html.contains(">Later<"));
         }
+    }
+
+    #[test]
+    fn a_job_reads_as_its_check_of_a_push_on_a_builder() {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut page = Page {
+            admission: &admission,
+            body: Vec::new(),
+        };
+        let summary = Summary {
+            stage: "Full check",
+            style: "badge good",
+            words: "Passed",
+            running: false,
+            attempt: 2,
+            topic: "refs/heads/work/<topic>".to_owned(),
+            through: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            ticket: Id::Sha256([7; 32]),
+            finished: 65_000,
+            builder: Some(("laptop".to_owned(), 5_000)),
+        };
+        assert!(summary.show(&mut page).is_ok());
+        let html = String::from_utf8_lossy(&page.body).into_owned();
+        let expected = format!(
+            "<div class=\"row\"><h1>Full check of <bdi>work/&lt;topic&gt;</bdi> @ <code>0123456789ab</code></h1><span class=\"badge good\">Passed</span></div><p>On <strong>laptop</strong>, attempt 2<br>Ran for 1m 0s<br><a href=\"?history={}\">Decision history</a>",
+            "07".repeat(32)
+        );
+        assert!(html.starts_with(&expected), "{html}");
     }
 }

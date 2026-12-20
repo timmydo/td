@@ -2488,12 +2488,13 @@ generation and result, pending landing and any restore or retry state.
 A page uses one local snapshot. Never contact a peer or include the
 transport binding or restore token. Link pending PRs to history.
 
-GET with `builders` shows each enrolled machine, its version, last
-editor, priority and slot limit. List idle and busy sessions. Available
+GET with `builders` shows each enrolled machine, its last editor,
+priority and slot limit. List idle and busy sessions. Available
 slots are the lesser of idle sessions and remaining capacity. A zero
 limit shows draining until the last busy session ends. Refresh to read
-again. A pool job's original builder name, configuration version and
-turn also appear with its inputs on the PR page and in approval history.
+again. A pool job's original builder name also appears with its
+inputs on the PR page and in approval history; its configuration
+version and turn stay on the CLI (`job-builder`).
 For each machine, summarize the latest 256 assignments across the pool
 and all policy versions from the same snapshot. Separate full checks
 from result checks. Count passed, failed, open, superseded and, when
@@ -2512,8 +2513,11 @@ intervals. Clock adjustments can skew results. No timestamp influences
 eligibility, slot selection or approval.
 
 Below live status, show the latest 32 pool assignments by descending
-turn with their original configuration, stage, attempt, job ID, current
-verdict, queue and run times, PR history and any retained report.
+turn, each as its stage of a branch at the short ID of the last
+commit it checks, on a builder, with any attempt past the first,
+queue and run times or how long an open attempt has run, its current
+verdict leading to its log, PR history and any retained report. The
+log and report pages name the job the same way above its full ID.
 An open attempt can survive a disconnected worker. Use the live slot
 counts for capacity.
 This view reports local state without polling machines or contacting
@@ -2572,8 +2576,29 @@ review. It invalidates the ticket and any approval. Returning to pending
 requires the CLI and a new preparation. Only an explicit
 [send](#review-feedback) shares drafts with the task.
 
+Pages name things as a person knows them. A push is its tip's short
+commit ID, when it was prepared and, on the PR page and in history,
+which submitted push of its branch it was ("3rd push", counted over
+at most 1,024 earlier pushes, else omitted). A check is its stage of
+a branch at the short ID of the last commit it checks (the tip, or a
+prefix's end), on a builder, with ", attempt N" past the first and
+how long it waited, ran or has run. Submission revisions,
+preparation numbers, builder configuration versions and turns, main
+generations and job digests stay in URLs, collapsed details, the
+publication status page and the CLI.
+
+Each state names itself in plain words and leads to what explains
+it: a running, finished or canceled check to its log (a manual
+attempt, which has no log, to the PR's checks), a check waiting for
+a builder to Builders, a result check waiting on the submission
+check to that check, a check not run because the PR's checks were
+overridden to the decision, an approval to the decision and any
+other state to the PR's history. The queue shows each check's step
+the same way. Only a push not yet prepared, which has no page, shows
+plain text.
+
 GET with `history=TICKET` shows the original selection, recorded
-approval evidence, landing generation if any and browser decisions.
+approval evidence, whether it landed and browser decisions.
 Link this read-only view from the review, receipt and stale responses.
 Keep it usable after a check retry, new push or completed landing.
 

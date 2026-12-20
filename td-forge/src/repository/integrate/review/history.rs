@@ -46,7 +46,7 @@ pub(super) fn related(
     for (query, label, args, history_only) in [
         (
             "earlier_revision",
-            "Previous revision",
+            "Previous push",
             branch.as_slice(),
             false,
         ),
@@ -57,7 +57,7 @@ pub(super) fn related(
             false,
         ),
         ("later_plan", "Next preparation", plan.as_slice(), true),
-        ("later_revision", "Next revision", branch.as_slice(), true),
+        ("later_revision", "Next push", branch.as_slice(), true),
         (
             "newest_ticket",
             "Latest preparation",
@@ -83,10 +83,11 @@ pub(super) fn related(
                 any = true;
             }
             let key = Id::Sha256(other);
-            let revision = number(&row, 1)?;
-            let sequence = number(&row, 2)?;
+            page.markup(format_args!(r#"<a href="?history={key}">{label} <small>"#))?;
+            short_hex(page, text(&row, 3)?)?;
             page.markup(format_args!(
-                r#"<a href="?history={key}">{label} <small>Rev {revision} · Plan {sequence}</small></a>"#
+                " · prepared {}</small></a>",
+                overrides::Utc(number(&row, 4)?)
             ))?;
             Ok(())
         })?;
@@ -153,12 +154,16 @@ fn render(
     let (revision, context, current, split) = eligibility(db, token)?;
     let args = [Arg::Value(Bytes(token))];
     page.text("<h1>Decision history</h1>")?;
+    let push = push_number(page.admission, db, token)?;
     db.query("ticket", &args, |row| {
         page.text("<h2>")?;
         branch(page, text(&row, 0)?)?;
-        page.markup(format_args!(
-            "</h2><details><summary>Revision {revision} details</summary><dl>"
-        ))?;
+        page.text("</h2><p>")?;
+        short_hex(page, text(&row, 1)?)?;
+        if let Some(n) = push {
+            page.markup(format_args!(" &middot; {} push", Nth(n)))?;
+        }
+        page.text("</p><details><summary>Push details</summary><dl>")?;
         for (n, name) in [
             (0, "Branch"),
             (1, "Submitted tip"),
@@ -182,11 +187,7 @@ fn render(
     let checks = Checks::read(db, revision, &context, token, split)?;
     let state = classify(db, token, current, &checks)?;
     if state == "landed" {
-        db.query("landed", &args, |row| {
-            let g = number(&row, 0)?;
-            page.markup(format_args!("<p>Landed at generation {g}</p>"))?;
-            Ok(())
-        })?;
+        page.text("<p>Landed on main.</p>")?;
     } else if state == "stale" {
         page.text("<p>No longer eligible. This PR did not land.</p>")?;
     } else {
@@ -194,7 +195,7 @@ fn render(
             "<p><a href=\"?pr={}\">Current review</a></p>",
             Id::Sha256(*token)
         ))?;
-        badge(page, state)?;
+        badge(page, state, Some(token), Some(&checks))?;
     }
     waiver(db, page, token)?;
     jobs(db, page, revision, token, &context, &checks, through)?;
@@ -334,4 +335,98 @@ fn jobs(
         ))?;
     }
     Ok(())
+}
+
+/// A commit ID's first 12 hexadecimal digits, from its stored text.
+pub(super) fn short_hex(page: &mut Page<'_, impl Reservations>, id: &str) -> Render {
+    page.text("<code>")?;
+    page.escape(id.get(..12).unwrap_or(id).as_bytes(), false)?;
+    page.text("</code>")
+}
+
+/// An English ordinal: 1st, 2nd, 3rd, 4th, 11th.
+pub(super) struct Nth(pub(super) u64);
+
+impl std::fmt::Display for Nth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.0;
+        let suffix = match (n % 100, n % 10) {
+            (11..=13, _) => "th",
+            (_, 1) => "st",
+            (_, 2) => "nd",
+            (_, 3) => "rd",
+            _ => "th",
+        };
+        write!(f, "{n}{suffix}")
+    }
+}
+
+// Pages of 64 pushes scanned: past 1,024, a PR shows no ordinal.
+const PUSHES: usize = 16;
+
+/// Which submitted push of its branch a PR's revision was.
+pub(super) fn push_number(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    token: &[u8; 32],
+) -> Result<Option<u64>, Failure> {
+    let mut position = None;
+    db.query("ticket_position", &[Arg::Value(Bytes(token))], |row| {
+        let topic =
+            td_alloc::string_in(admission, text(&row, 0)?).map_err(|_| refs::Error::Allocation)?;
+        position = Some((topic, number(&row, 1)?));
+        Ok(())
+    })?;
+    let Some((topic, revision)) = position else {
+        return Ok(None);
+    };
+    // `submissions` pages 64 pushes at a time in generation order.
+    let (mut after, mut count) = (0, 0u64);
+    for _ in 0..PUSHES {
+        let (mut rows, mut found, mut last) = (0usize, false, after);
+        db.query(
+            "submissions",
+            &[Arg::Value(Text(&topic)), Arg::Value(Uint(after))],
+            |row| {
+                rows += 1;
+                last = number(&row, 0)?;
+                if last <= revision {
+                    count += 1;
+                    found |= last == revision;
+                }
+                Ok(())
+            },
+        )?;
+        if found {
+            return Ok(Some(count));
+        }
+        if rows < 64 || last > revision {
+            return Ok(None);
+        }
+        after = last;
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Nth;
+
+    #[test]
+    fn ordinals() {
+        for (n, text) in [
+            (1, "1st"),
+            (2, "2nd"),
+            (3, "3rd"),
+            (4, "4th"),
+            (11, "11th"),
+            (12, "12th"),
+            (13, "13th"),
+            (21, "21st"),
+            (102, "102nd"),
+            (111, "111th"),
+        ] {
+            assert_eq!(Nth(n).to_string(), text);
+        }
+    }
 }

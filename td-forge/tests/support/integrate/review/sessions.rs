@@ -288,7 +288,10 @@ fn paired_owner_lands_without_checks() {
     assert!(
         page.contains("<strong>Checks overridden:</strong> a &lt;script&gt; reason (by operator, ")
     );
-    assert!(page.contains("Checks overridden</span>"));
+    assert!(page.contains("class=\"badge good\">Checks overridden</a>"));
+    // Nothing waits for a builder once the checks are overridden.
+    assert!(page.contains("#decision\">Not run: checks overridden</a>"));
+    assert!(!page.contains("Waiting for a builder"));
     assert!(!page.contains("name=\"override\""));
     let both = form(&page, "approve-land");
     visit(&fd, "", "", &both, HOST, 401);

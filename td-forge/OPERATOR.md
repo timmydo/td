@@ -933,12 +933,13 @@ changing inputs. For strict cutoffs first set server capacity to zero.
 Each remaining `slot N JOB` line blocks reuse after an interruption.
 In Settings, choose **Review jobs** and select a slot with **Next job**
 or Up and Down. On the private review site, open **Builders → Recent
-assignments**. Match the full job ID and builder. Follow the PR
-history and check the retained report. The list is bounded. Inspect
-older attempts with `job-log` on the forge. For an **unknown** ID the
-header was interrupted. Review all assignments to this machine around
-the interruption. If you cannot establish which jobs are outstanding,
-keep the marker and leave the worker disabled.
+assignments**. Match the builder, then the full job ID under **Job ID**
+on its log page. Follow the PR history and check the retained report.
+The list is bounded. Inspect older attempts with `job-log` on the
+forge. For an **unknown** ID the header was interrupted. Review all
+assignments to this machine around the interruption. If you cannot
+establish which jobs are outstanding, keep the marker and leave the
+worker disabled.
 
 Resolve outstanding attempts with the forge operator using the ready
 retry procedure above. Then choose **I checked** or Return, verify
@@ -1615,7 +1616,9 @@ a disposable repository first.
 
 #### Make a decision
 
-1. Open the queue. Choose a prepared revision and check whether the
+1. Open the queue. Each branch shows its tip's short commit ID, when it
+   was prepared and its checks; each state links its log or what it
+   waits on. Choose a prepared push and check whether the
    selection covers the entire branch or just a prefix. Preparation
    and check reporting still use the commands above. **Repository details**
    explains the active rules. In split mode a clean replay can reuse
@@ -1658,9 +1661,9 @@ a disposable repository first.
 
 On a conflict, reopen the queue. If a reply is lost, reopen the old
 review link and follow **Decision history** before trying again.
-It shows the approval evidence, browser actor and landing generation
-when available. **Same branch** links adjacent prepared revisions and
-repeated preparations of one revision. Check the grant and task before
+It shows the approval evidence, browser actor and whether it landed.
+**Same branch** links adjacent prepared pushes and repeated
+preparations of one push. Check the grant and task before
 assuming the same agent submitted both. **Latest preparation** may
 already be stale. Use the queue for current work. The same records
 are available over SSH.

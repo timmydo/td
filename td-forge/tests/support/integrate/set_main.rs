@@ -110,7 +110,7 @@ fn fast_forward_main_to_a_branch_and_record_it() {
         assert_eq!(f.run(&["landing-log", "repo"]).lines().count(), 2);
         let page = review::view(&f, "");
         assert!(page.contains("Main set by the owner"), "{page}");
-        assert!(page.contains("Fast-forward &middot; Generation 5"));
+        assert!(page.contains("<li>Fast-forward from <bdi>") && !page.contains("Generation"));
         assert!(page.contains(WHY) && page.contains(&format!("<code>{two}</code>")));
     }
 }

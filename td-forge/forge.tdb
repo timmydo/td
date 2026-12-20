@@ -1,4 +1,4 @@
-store forge version 5;
+store forge version 6;
 
 role forge;
 abort moved = 1;
@@ -854,7 +854,8 @@ query builder_window() for forge {
 
 query recent_assignments() for forge {
     select b.turn, b.name, b.version, j.job, j.ticket, j.stage, j.revision, j.attempt, a.state, c.topic,
-        exists(select job from check_reports where job = j.job), b.eligible_ms, b.claimed_ms, a.finished_ms
+        exists(select job from check_reports where job = j.job), b.eligible_ms, b.claimed_ms, a.finished_ms,
+        c.through
     from builder_jobs as b using by_turn
         join check_jobs as j using by_job on j.job = b.job
         join attempts as a on a.revision = j.revision and a.context = j.context and a.attempt = j.attempt
@@ -863,7 +864,15 @@ query recent_assignments() for forge {
 }
 
 query job_builder(job bytes(32)) for forge {
-    select name, version, turn from builder_jobs where job = $job
+    select name, version, turn, claimed_ms from builder_jobs where job = $job
+}
+
+query job_summary(job bytes(32)) for forge {
+    select j.stage, j.attempt, a.state, c.topic, c.through, j.ticket, a.finished_ms
+    from check_jobs as j using by_job
+        join attempts as a on a.revision = j.revision and a.context = j.context and a.attempt = j.attempt
+        join candidates as c using by_ticket on c.ticket = j.ticket
+    where j.job = $job
 }
 
 query job_state(job bytes(32)) for forge {
@@ -954,27 +963,27 @@ query ticket_position(ticket bytes(32)) for forge {
 }
 
 query earlier_revision(topic text(211), revision u64) for forge {
-    select ticket, revision, sequence from candidates using by_topic
+    select ticket, revision, sequence, tip, prepared_ms from candidates using by_topic
     where topic = $topic and revision < $revision order by key desc limit 1
 }
 
 query later_revision(topic text(211), revision u64) for forge {
-    select ticket, revision, sequence from candidates using by_topic
+    select ticket, revision, sequence, tip, prepared_ms from candidates using by_topic
     where topic = $topic and revision > $revision order by key limit 1
 }
 
 query newest_ticket(topic text(211)) for forge {
-    select ticket, revision, sequence from candidates using by_topic
+    select ticket, revision, sequence, tip, prepared_ms from candidates using by_topic
     where topic = $topic order by key desc limit 1
 }
 
 query earlier_plan(revision u64, sequence u64) for forge {
-    select ticket, revision, sequence from candidates
+    select ticket, revision, sequence, tip, prepared_ms from candidates
     where revision = $revision and sequence < $sequence order by key desc limit 1
 }
 
 query later_plan(revision u64, sequence u64) for forge {
-    select ticket, revision, sequence from candidates
+    select ticket, revision, sequence, tip, prepared_ms from candidates
     where revision = $revision and sequence > $sequence order by key limit 1
 }
 

@@ -4,7 +4,7 @@ use super::*;
 pub(super) struct Origin {
     job: Id,
     retained: bool,
-    assignment: Option<(String, u64, u64)>,
+    assignment: Option<String>,
     ticket: [u8; 32],
     main: Id,
     result: Id,
@@ -51,7 +51,7 @@ pub(super) fn read(
             db.query("job_builder", &[Arg::Value(Bytes(&job))], |r| {
                 let name = td_alloc::string_in(admission, text(&r, 0)?)
                     .map_err(|_| refs::Error::Allocation)?;
-                o.assignment = Some((name, number(&r, 1)?, number(&r, 2)?));
+                o.assignment = Some(name);
                 Ok(())
             })?;
         }
@@ -80,7 +80,7 @@ pub(super) fn summary(
     let Some(o) = origin else {
         return page.text("<small>Manual attempt</small>");
     };
-    if let Some((name, _, _)) = &o.assignment {
+    if let Some(name) = &o.assignment {
         page.text("<span>Builder <strong>")?;
         page.escape(name.as_bytes(), false)?;
         page.text("</strong></span>")?;
@@ -109,12 +109,10 @@ pub(super) fn summary(
 pub(super) fn inputs(page: &mut Page<'_, impl Reservations>, origin: Option<&Origin>) -> Render {
     let Some(o) = origin else { return Ok(()) };
     page.text("<details><summary>Job inputs</summary>")?;
-    if let Some((name, version, turn)) = &o.assignment {
+    if let Some(name) = &o.assignment {
         page.text("<p>Builder <strong>")?;
         page.escape(name.as_bytes(), false)?;
-        page.markup(format_args!(
-            "</strong> &middot; Version {version} &middot; Turn {turn}</p>"
-        ))?;
+        page.text("</strong></p>")?;
     }
     page.markup(format_args!(
         "<dl>

@@ -132,7 +132,20 @@ fn scheduled_log_links_survive_retries_and_ticket_displacement() {
     let id = |line: String| line.split_ascii_whitespace().next().unwrap().to_owned();
     let first = id(f.run(&["claim-check", "repo", SUITE]));
     let log = format!("log={first}");
-    assert!(view(&f, &ticket).contains(&format!("?{log}")));
+    // A running check's state leads to its live log, in the header
+    // badge and the check list.
+    let page = view(&f, &ticket);
+    let running = format!("<a href=\"?{log}\" class=\"badge\">Check running</a>");
+    assert!(page.contains(&running), "{page}");
+    assert!(
+        page.contains(&format!("<a href=\"?{log}\">Running</a>")),
+        "{page}"
+    );
+    // No output yet: the page says so, under the summary.
+    let log_page = get(&mut request(&f, &log), 404);
+    let summary = format!("<h1>Full check of <bdi>work/topic</bdi> @ <code>{}</code></h1><span class=\"badge\">Running</span></div><p><a href=\"?history={}\">Decision history</a>", &tip[..12], plan.ticket);
+    assert!(log_page.contains(&summary), "{log_page}");
+    assert!(!log_page.contains("Waiting for a builder") && !log_page.contains("Turn "));
     get(request(&f, &log).env_remove("REMOTE_USER"), 403);
     let absent = get(&mut request(&f, &log), 404);
     assert!(absent.contains("No log") && !absent.contains("http-equiv"));
@@ -155,7 +168,7 @@ fn scheduled_log_links_survive_retries_and_ticket_displacement() {
     let recent = view(&f, &history);
     assert_eq!(recent.matches("?log=").count(), 32);
     assert!(!recent.contains(&first) && recent.contains(&last));
-    assert!(recent.contains("Open attempt") && recent.contains("Superseded"));
+    assert!(recent.contains("Running") && recent.contains("Superseded"));
     assert!(recent.contains(&format!("?{history}&amp;through=1#jobs")));
     let old = view(&f, &format!("{history}&through=1"));
     assert!(old.contains(&format!("?{log}")) && !old.contains(&last));
@@ -278,12 +291,20 @@ fn review_queue_and_pr() {
         let tip = f.submit("first");
         let pin = format!("3:{tip}");
         let queue = get(&mut request(&f, ""), 200);
-        assert!(queue.contains(TOPIC) && queue.contains("Unprepared"));
+        assert!(
+            queue.contains("<bdi>work/topic</bdi><small><code>")
+                && queue.contains("<span class=\"badge\">Waiting for preparation</span>"),
+            "{queue}"
+        );
+        // A push is told apart by its short tip, not an internal number.
+        assert!(queue.contains(&format!("<small><code>{}</code>", &tip[..12])));
+        assert!(!queue.contains("Revision"));
         assert!(queue.contains(r##"href="#prepare"><b>1</b>"##));
         let p = prepare(&f, &pin, &base, &tip, "0");
         let key = format!("pr={}", p.ticket);
         let queue = get(&mut request(&f, ""), 200);
         assert!(queue.contains(&format!("href=\"?{key}\"")));
+        assert!(queue.contains(" &middot; prepared "));
         let detail = get(&mut request(&f, &key), 200);
         for value in [
             &p.context,
@@ -292,23 +313,47 @@ fn review_queue_and_pr() {
             &tip,
             SUITE,
             TOPIC,
-            "Unchecked",
             "Result check",
         ] {
             assert!(detail.contains(value), "{value}");
         }
+        let short = &tip[..12];
+        let tools =
+            format!("<span><code>{short}</code> &middot; 1st push &middot; Full submission</span>");
+        assert!(detail.contains(&tools), "{detail}");
+        assert!(!detail.contains("Revision"));
+        // Waiting states lead to what they wait on.
+        let waiting = "<a href=\"?builders\" class=\"badge\">Waiting for a builder</a>";
+        assert!(detail.contains(waiting), "{detail}");
+        assert!(detail.contains("<a href=\"?builders\">Waiting for a builder</a>"));
+        // No builder claims the result check before the submission check
+        // passes: it leads to that check.
+        assert!(detail.contains("<a href=\"?builders\">Waits for the submission check</a>"));
         p.pass(&f, &pin, 0);
         let detail = get(&mut request(&f, &key), 200);
-        assert!(detail.contains(EVIDENCE) && detail.contains("Awaiting result check"));
+        let waiting =
+            "<a href=\"?builders\" class=\"badge\">Result check waiting for a builder</a>";
+        assert!(
+            detail.contains(EVIDENCE) && detail.contains(waiting),
+            "{detail}"
+        );
         let id = format!("<dt>PR</dt><dd><code>{}</code>", p.ticket);
         assert!(detail.contains(&id), "{detail}");
         let history = get(&mut request(&f, &format!("history={}", p.ticket)), 200);
         assert!(history.contains(&id) && history.contains(&format!("?{key}\">Current review")));
+        assert!(history.contains(&format!("<p><code>{short}</code> &middot; 1st push</p>")));
+        assert!(history.contains(waiting) && !history.contains("Revision"));
         let queue = get(&mut request(&f, ""), 200);
-        assert!(queue.contains("Submission passed") && queue.contains("Result pending"));
+        // A manual pass has no log: it leads to the PR's checks.
+        let passed = format!("<a href=\"?{key}#checks\">Submission check passed</a>");
+        assert!(queue.contains(&passed), "{queue}");
+        let pending = "<a href=\"?builders\">Result check waiting for a builder</a>";
+        assert!(queue.contains(pending), "{queue}");
         assert!(!detail.contains("?report="));
         p.records().pass(&f, &pin, 0);
-        assert!(get(&mut request(&f, ""), 200).contains("Ready to approve"));
+        let queue = get(&mut request(&f, ""), 200);
+        let passed = format!("<a href=\"?{key}#checks\" class=\"badge good\">Checks passed</a>");
+        assert!(queue.contains(&passed), "{queue}");
         prepare(&f, &pin, &base, &tip, "1");
         get(&mut request(&f, &key), 409);
         f.submit("second");
@@ -336,7 +381,7 @@ fn prepared_topics_have_adjacent_history_across_pushes() {
     for (p, label) in [
         (&first, "Previous preparation"),
         (&rechecked, "Next preparation"),
-        (&next, "Next revision"),
+        (&next, "Next push"),
         (&last, "Latest preparation"),
     ] {
         assert!(
@@ -344,15 +389,17 @@ fn prepared_topics_have_adjacent_history_across_pushes() {
             "{label}"
         );
     }
-    assert!(!middle.contains("Previous revision"));
+    assert!(!middle.contains("Previous push"));
+    // Each names the push by its tip and when it was prepared.
+    assert!(middle.contains(&format!(
+        "Next push <small><code>{}</code> · prepared ",
+        &tip[..12]
+    )));
     assert!(!middle.contains("<form"));
     let current = get(&mut request(&f, &format!("pr={}", last.ticket)), 200);
-    assert!(current.contains(&format!(
-        "?history={}\">Previous revision",
-        rechecked.ticket
-    )));
+    assert!(current.contains(&format!("?history={}\">Previous push", rechecked.ticket)));
     assert!(current.contains(&format!("?history={}\">Previous preparation", next.ticket)));
-    assert!(!current.contains("Next revision") && !current.contains("Latest preparation"));
+    assert!(!current.contains("Next push") && !current.contains("Latest preparation"));
     assert!(!current.contains(&before.ticket));
     get(&mut request(&f, &format!("pr={}", first.ticket)), 409);
 }
@@ -1048,7 +1095,7 @@ fn racing_prefix_decision_applies_to_the_whole_submission() {
         assert_eq!(f.run(&["review-log", "repo", TOPIC, &pin]), "1 rejected\n");
         f.reject(&["prepare", "repo", TOPIC, &pin, &base, &last, WHO, "1"]);
         let html = get(&mut request(&f, ""), 200);
-        assert!(html.contains("Rejected") && html.contains(&last));
+        assert!(html.contains("Rejected") && html.contains(&last[..12]));
         get(&mut request(&f, &key), 409);
     }
 }
@@ -1183,7 +1230,6 @@ fn history_recovers_a_lost_landing_response() {
         &base,
         &p.ticket,
         TOPIC,
-        "Landed at generation 4",
         "Landed on main",
         "alex",
         EVIDENCE,

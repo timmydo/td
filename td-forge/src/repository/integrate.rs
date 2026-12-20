@@ -704,6 +704,8 @@ struct Check {
     attempt: u64,
     finished_ms: u64,
     evidence: Option<[u8; 32]>,
+    // The scheduled job of the latest attempt; a manual one has none.
+    job: Option<[u8; 32]>,
 }
 
 impl Check {
@@ -713,6 +715,7 @@ impl Check {
             attempt: 0,
             finished_ms: 0,
             evidence: None,
+            job: None,
         };
         db.query(
             "latest",
@@ -733,6 +736,20 @@ impl Check {
                 Ok(())
             },
         )?;
+        if check.attempt > 0 {
+            db.query(
+                "job_origin",
+                &[
+                    Arg::Value(Uint(revision)),
+                    Arg::Value(Bytes(context)),
+                    Arg::Value(Uint(check.attempt)),
+                ],
+                |r| {
+                    check.job = Some(bytes(&r, 0)?);
+                    Ok(())
+                },
+            )?;
+        }
         Ok(check)
     }
 

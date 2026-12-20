@@ -628,7 +628,7 @@ fn record_on_another_machine_after_main_moves() {
     get(&mut request(&f, &format!("report={digest}")), 404);
     let page = get(&mut request(&f, &key), 200);
     for value in [
-        "Full check",
+        "<h1>Full check of <bdi>work/topic</bdi> @ <code>",
         "READY:",
         &digest,
         &original.ticket,
@@ -639,7 +639,7 @@ fn record_on_another_machine_after_main_moves() {
     }
     let page = get(&mut request(&f, &format!("report={id}")), 200);
     for value in [
-        "Record check",
+        "<h1>Result check of <bdi>work/topic</bdi> @ <code>",
         "RECORD OK:",
         &proof,
         &digest,
@@ -752,20 +752,28 @@ fn reject_wrong_bundle_report_and_retry() {
     assert_ne!(id, new);
     let current = review::get(&mut review::request(&f, &format!("log={new}")), 200);
     assert!(current.contains("READY:") && !current.contains("before verdict"));
-    assert_eq!(review::get(&mut review::request(&f, &query), 200), stopped);
+    // The log is unchanged; only the summary above it shows the new state.
+    let log = |page: &str| {
+        page.split_once("<summary>Job ID</summary>")
+            .unwrap()
+            .1
+            .to_owned()
+    };
+    let again = review::get(&mut review::request(&f, &query), 200);
+    assert_eq!(log(&again), log(&stopped));
+    assert!(stopped.contains("<span class=\"badge\">Running</span>"));
+    assert!(again.contains("<span class=\"badge\">Superseded</span>"));
     assert!(plan.status(&f).contains(&proof));
     let history = review::view(&f, "builders");
     assert!(history.contains("1 passed &middot; 0 failed &middot; 0 open &middot; 1 superseded"));
-    assert_eq!(history.matches("Queued for").count(), 1);
+    assert_eq!(history.matches("<br>Waited ").count(), 1);
     assert_eq!(history.matches("Ran for").count(), 1);
+    let log = format!("?log={new}\"");
     let retry = history
-        .split_once(&format!("<code>{new}</code>"))
-        .unwrap()
-        .1
-        .split_once("</article>")
-        .unwrap()
-        .0;
-    assert!(!retry.contains("Queued for") && retry.contains("Ran for"));
+        .split("<article>")
+        .find(|row| row.contains(&log))
+        .unwrap();
+    assert!(!retry.contains("<br>Waited ") && retry.contains("Ran for"));
     for label in ["Mean queue", "Mean run"] {
         assert!(history
             .split_once(label)

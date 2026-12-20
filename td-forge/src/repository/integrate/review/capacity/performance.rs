@@ -144,10 +144,18 @@ pub(super) fn times(
     end: u64,
 ) -> Render {
     if let Some(ms) = elapsed(eligible, claim) {
-        page.markup(format_args!("<br>Queued for {}", Time(ms)))?;
+        page.markup(format_args!("<br>Waited {} for a builder", Time(ms)))?;
     }
     if let Some(ms) = elapsed(claim, end) {
         page.markup(format_args!("<br>Ran for {}", Time(ms)))?;
+    }
+    Ok(())
+}
+
+/// How long an open attempt has run so far.
+pub(super) fn running(page: &mut Page<'_, impl Reservations>, claim: u64) -> Render {
+    if let Some(ms) = elapsed(claim, checks::timestamp_ms()) {
+        page.markup(format_args!("<br>Running for {}", Time(ms)))?;
     }
     Ok(())
 }

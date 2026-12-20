@@ -338,24 +338,24 @@ fn dispatch(
 
 fn label(state: &str) -> &'static str {
     match state {
-        "pass" => "Ready to approve",
+        "pass" => "Checks passed",
         "approved" => "Approved",
         "deferred" => "Deferred",
         "changes" => "Changes requested",
         "rejected" => "Rejected",
-        "unchecked" => "Unchecked",
-        "running" => "Running",
-        "fail" => "Failed",
-        "await-record" => "Awaiting result check",
+        "unchecked" => "Waiting for a builder",
+        "running" => "Check running",
+        "fail" => "Check failed",
+        "await-record" => "Result check waiting for a builder",
         "overridden" => "Checks overridden",
-        "canceled" => "Canceled",
+        "canceled" => "Check canceled",
         "landed" => "Prefix landed",
         "conflict" => "Merge conflict",
         "nonlinear" => "Nonlinear history",
         "headers" => "Unsupported commit headers",
         "empty" => "No commits to replay",
         "stale" => "Needs preparation",
-        _ => "Unprepared",
+        _ => "Waiting for preparation",
     }
 }
 
@@ -363,7 +363,90 @@ fn actionable(state: &str) -> bool {
     matches!(state, "pass" | "approved" | "overridden")
 }
 
-fn badge(page: &mut Page<'_, impl Reservations>, state: &str) -> Render {
+/// Where a status leads: a check's log, what it waits on, or its PR.
+#[derive(Clone, Copy)]
+enum Lead {
+    Log(Id),
+    Builders,
+    Pr(Id, &'static str),
+    History(Id),
+    Nowhere,
+}
+
+impl Lead {
+    /// A check's log once a builder has it, the builders while it waits
+    /// for one, else the PR's checks; a manual attempt has no log.
+    fn check(check: &Check, ticket: Option<&[u8; 32]>) -> Self {
+        match (check.state, check.job) {
+            ("unchecked", _) => Self::Builders,
+            (_, Some(job)) => Self::Log(Id::Sha256(job)),
+            _ => ticket.map_or(Self::Nowhere, |t| Self::Pr(Id::Sha256(*t), "#checks")),
+        }
+    }
+
+    /// Open the element, leaving its attributes open.
+    fn open(self, page: &mut Page<'_, impl Reservations>) -> Render {
+        match self {
+            Self::Log(job) => page.markup(format_args!("<a href=\"?log={job}\"")),
+            Self::Builders => page.text("<a href=\"?builders\""),
+            Self::Pr(key, part) => page.markup(format_args!("<a href=\"?pr={key}{part}\"")),
+            Self::History(key) => page.markup(format_args!("<a href=\"?history={key}\"")),
+            Self::Nowhere => page.text("<span"),
+        }
+    }
+
+    fn close(self) -> &'static str {
+        match self {
+            Self::Nowhere => "</span>",
+            _ => "</a>",
+        }
+    }
+}
+
+/// A PR's state in plain words and where it leads.
+fn status(state: &str, ticket: Option<&[u8; 32]>, checks: Option<&Checks>) -> (&'static str, Lead) {
+    let key = ticket.map(|t| Id::Sha256(*t));
+    let lead = |check: Option<&Check>| match check {
+        Some(c) => Lead::check(c, ticket),
+        None => key.map_or(Lead::Nowhere, |k| Lead::Pr(k, "#checks")),
+    };
+    let full = checks.map(|c| &c.full);
+    let record = checks.and_then(|c| c.record.as_ref());
+    match state {
+        "approved" => (
+            label(state),
+            key.map_or(Lead::Nowhere, |k| Lead::Pr(k, "#decision")),
+        ),
+        "pass" => (label(state), lead(record.or(full))),
+        "running" | "canceled" | "unchecked" => (label(state), lead(full)),
+        // As classified: the result check fails only after a passing
+        // submission check.
+        "fail" => (
+            label(state),
+            lead(
+                record
+                    .filter(|r| r.state == "fail" && full.is_some_and(|f| f.state == "pass"))
+                    .or(full),
+            ),
+        ),
+        "await-record" => {
+            let words = match record.map(|r| r.state) {
+                Some("running") => "Result check running",
+                Some("canceled") => "Result check canceled",
+                _ => label(state),
+            };
+            (words, lead(record))
+        }
+        _ => (label(state), key.map_or(Lead::Nowhere, Lead::History)),
+    }
+}
+
+fn badge(
+    page: &mut Page<'_, impl Reservations>,
+    state: &str,
+    ticket: Option<&[u8; 32]>,
+    checks: Option<&Checks>,
+) -> Render {
     let style = if actionable(state) {
         "badge good"
     } else if matches!(
@@ -374,10 +457,10 @@ fn badge(page: &mut Page<'_, impl Reservations>, state: &str) -> Render {
     } else {
         "badge"
     };
-    page.markup(format_args!(
-        "<span class=\"{style}\">{}</span>",
-        label(state)
-    ))
+    let (words, lead) = status(state, ticket, checks);
+    lead.open(page)?;
+    page.markup(format_args!(" class=\"{style}\">{words}"))?;
+    page.text(lead.close())
 }
 
 const GROUPS: &[(&str, &str)] = &[
@@ -409,31 +492,57 @@ fn status_of(item: &queue::Item) -> (&'static str, &'static str) {
     (group, state)
 }
 
-fn steps(page: &mut Page<'_, impl Reservations>, scope: Scope, checks: &Checks) -> Render {
-    for (stage, check) in [
-        (
-            if matches!(scope, Scope::Candidate) {
-                "Result"
-            } else {
-                "Submission"
-            },
-            Some(&checks.full),
+/// One of a PR's checks in plain words and where it leads: its log, or
+/// what it waits on. No builder claims a check whose PR's checks were
+/// overridden, or a result check before the submission check passed.
+fn progress(check: &Check, checks: &Checks, ticket: &[u8; 32]) -> (&'static str, Lead) {
+    let lead = Lead::check(check, Some(ticket));
+    match check.state {
+        "pass" => ("passed", lead),
+        "fail" => ("failed", lead),
+        "running" => ("running", lead),
+        "canceled" => ("canceled", lead),
+        _ if checks.overridden => (
+            "not run: checks overridden",
+            Lead::Pr(Id::Sha256(*ticket), "#decision"),
         ),
-        (" &middot; Result", checks.record.as_ref()),
-    ] {
-        if let Some(check) = check {
-            let state = match check.state {
-                "pass" => "passed",
-                "fail" => "failed",
-                "running" => "running",
-                "canceled" => "canceled",
-                _ => "pending",
-            };
-            page.markup(format_args!("{stage} {state}"))?;
-            if check.attempt > 1 {
-                page.markup(format_args!(" #{}", check.attempt))?;
-            }
+        _ if !std::ptr::eq(check, &checks.full) && checks.full.state != "pass" => (
+            "waits for the submission check",
+            Lead::check(&checks.full, Some(ticket)),
+        ),
+        _ => ("waiting for a builder", Lead::Builders),
+    }
+}
+
+/// Each check's state in plain words, leading to its log or to what it
+/// waits on.
+fn steps(
+    page: &mut Page<'_, impl Reservations>,
+    scope: Scope,
+    checks: &Checks,
+    ticket: &[u8; 32],
+) -> Render {
+    let first = if matches!(scope, Scope::Candidate) {
+        "Result check"
+    } else {
+        "Submission check"
+    };
+    let both = [
+        (first, Some(&checks.full)),
+        ("Result check", checks.record.as_ref()),
+    ];
+    for (i, (stage, check)) in both.into_iter().enumerate() {
+        let Some(check) = check else { continue };
+        if i > 0 {
+            page.text(" &middot; ")?;
         }
+        let (words, lead) = progress(check, checks, ticket);
+        lead.open(page)?;
+        page.markup(format_args!(">{stage} {words}"))?;
+        if check.attempt > 1 {
+            page.markup(format_args!(", attempt {}", check.attempt))?;
+        }
+        page.text(lead.close())?;
     }
     Ok(())
 }
@@ -443,6 +552,15 @@ fn branch(page: &mut Page<'_, impl Reservations>, name: &str) -> Render {
     page.text("<bdi>")?;
     page.review_text(short.as_bytes(), false)?;
     page.text("</bdi>")
+}
+
+/// A commit ID's first 12 hexadecimal digits.
+fn short(page: &mut Page<'_, impl Reservations>, id: Id) -> Render {
+    page.text("<code>")?;
+    for byte in id.as_bytes().iter().take(6) {
+        page.markup(format_args!("{byte:02x}"))?;
+    }
+    page.text("</code>")
 }
 
 fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> Result<(), Failure> {
@@ -498,27 +616,34 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
             if link.is_some() {
                 page.text("</a>")?;
             }
-            let partial = if link.is_some_and(|p| p.through != item.tip) {
-                " &middot; Prefix"
-            } else {
-                ""
-            };
-            page.markup(format_args!(
-                r#"<details><summary>Revision {}{partial}</summary><code>"#,
-                item.revision
-            ))?;
-            page.review_text(item.name.as_bytes(), false)?;
-            page.markup(format_args!("<br>{}</code></details><small>", item.tip))?;
+            // A push is told apart by its tip and when it was prepared.
+            page.text("<small>")?;
+            short(page, item.tip)?;
+            if link.is_some_and(|p| p.through != item.tip) {
+                page.text(" &middot; Prefix")?;
+            }
+            if let Some(p) = prepared {
+                page.markup(format_args!(
+                    " &middot; prepared {}",
+                    overrides::Utc(p.prepared_ms)
+                ))?;
+            }
             if let Some(p) = link {
-                steps(page, queue.policy.scope, &p.checks)?;
+                page.text("<br>")?;
+                steps(page, queue.policy.scope, &p.checks, &p.ticket)?;
             } else if let Some(p) = prepared {
                 page.markup(format_args!(
-                    r#"<a href="?history={}">Decision history</a>"#,
+                    r#"<br><a href="?history={}">Decision history</a>"#,
                     Id::Sha256(p.ticket)
                 ))?;
             }
             page.text("</small></div>")?;
-            badge(page, state)?;
+            badge(
+                page,
+                state,
+                prepared.map(|p| &p.ticket),
+                prepared.map(|p| &p.checks),
+            )?;
             page.text("</article>")?;
         }
     }
@@ -548,10 +673,7 @@ fn main_sets(page: &mut Page<'_, impl Reservations>, path: &Path) -> Result<(), 
                 } else {
                     "Rewrite"
                 };
-                page.markup(format_args!(
-                    "<li>{kind} &middot; Generation {} from ",
-                    set.generation
-                ))?;
+                page.markup(format_args!("<li>{kind} from "))?;
                 branch(page, set.branch)?;
                 page.text(" (by ")?;
                 page.escape(set.actor.as_bytes(), false)?;
@@ -594,16 +716,21 @@ fn check_info(
     page: &mut Page<'_, impl Reservations>,
     heading: &str,
     check: &Check,
+    checks: &Checks,
     key: &[u8; 32],
     token: &[u8; 32],
     source: Option<origin::Origin>,
 ) -> Render {
-    let state = if check.state == "pass" {
-        "Passed"
-    } else {
-        label(check.state)
-    };
-    page.markup(format_args!(r#"<article class="check"><div class="row"><strong>{heading}</strong><span>{state}</span></div>"#))?;
+    let (words, lead) = progress(check, checks, token);
+    page.markup(format_args!(
+        r#"<article class="check"><div class="row"><strong>{heading}</strong>"#
+    ))?;
+    lead.open(page)?;
+    let mut chars = words.chars();
+    let first = chars.next().unwrap_or(' ').to_ascii_uppercase();
+    page.markup(format_args!(">{first}{}", chars.as_str()))?;
+    page.text(lead.close())?;
+    page.text("</div>")?;
     if check.attempt > 0 {
         origin::summary(page, token, source.as_ref(), check.state == "pass")?;
     }
@@ -707,11 +834,12 @@ fn detail<W: Write>(
         body: Vec::new(),
     };
     let mut drafts = None;
+    let mut push = None;
     let mut waived = Page {
         admission: page.admission,
         body: Vec::new(),
     };
-    let (ticket, selected, (revision, context, checks, state, policy, full_origin, record_origin)) =
+    let (ticket, selected, (context, checks, state, policy, full_origin, record_origin)) =
         Ticket::load(
             page.admission,
             path,
@@ -724,8 +852,9 @@ fn detail<W: Write>(
                 }
                 history::waiver(db, &mut waived, token)?;
                 let policy = policy(db)?.ok_or_else(invalid)?;
+                push = history::push_number(page.admission, db, token)?;
                 if matches!(view, diff::View::Commit(_)) {
-                    return Ok((revision, context, checks, state, policy, None, None));
+                    return Ok((context, checks, state, policy, None, None));
                 }
                 let (count, sent) = feedback::list(db, &mut notes, token, true)?;
                 let active = task(db, &mut notes, revision, token, sent)?;
@@ -735,7 +864,7 @@ fn detail<W: Write>(
                     notes.text("<p>This grant is no longer active. Drafts cannot be sent.</p>")?;
                 }
                 if matches!(view, diff::View::File(_)) {
-                    return Ok((revision, context, checks, state, policy, None, None));
+                    return Ok((context, checks, state, policy, None, None));
                 }
 
                 history::related(db, &mut notes, token, true)?;
@@ -756,23 +885,29 @@ fn detail<W: Write>(
                     token,
                     checks.record.as_ref().map_or(0, |c| c.attempt),
                 )?;
-                Ok((revision, context, checks, state, policy, full, record))
+                Ok((context, checks, state, policy, full, record))
             },
         )?;
     let key = Id::Sha256(*token);
     page.text(r#"<div class="row"><h1>"#)?;
     branch(page, &ticket.topic)?;
     page.text("</h1>")?;
-    badge(page, state)?;
+    badge(page, state, Some(token), Some(&checks))?;
     page.text("</div>")?;
     let selection = if Some(ticket.through) == Id::from_hex(ticket.format, &ticket.tip) {
         "Full submission"
     } else {
         "Prefix only"
     };
-    page.markup(format_args!(
-        r#"<div class="tools"><span>Revision {revision} &middot; {selection}</span>"#
-    ))?;
+    page.text(r#"<div class="tools"><span>"#)?;
+    if let Some(tip) = Id::from_hex(ticket.format, &ticket.tip) {
+        short(page, tip)?;
+        page.text(" &middot; ")?;
+    }
+    if let Some(n) = push {
+        page.markup(format_args!("{} push &middot; ", history::Nth(n)))?;
+    }
+    page.markup(format_args!("{selection}</span>"))?;
     if !matches!(view, diff::View::Pr) {
         page.markup(format_args!(r#"<a href="?pr={key}">PR</a>"#))?;
     }
@@ -843,12 +978,21 @@ fn decision(
             "Submission check"
         },
         &checks.full,
+        checks,
         context,
         token,
         full_origin,
     )?;
     if let Some(record) = &checks.record {
-        check_info(page, "Result check", record, token, token, record_origin)?;
+        check_info(
+            page,
+            "Result check",
+            record,
+            checks,
+            token,
+            token,
+            record_origin,
+        )?;
     }
     if checks.full.attempt > 1 || checks.record.as_ref().is_some_and(|r| r.attempt > 1) {
         page.markup(format_args!(

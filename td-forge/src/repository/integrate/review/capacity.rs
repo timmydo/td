@@ -79,7 +79,7 @@ pub(super) fn labels(
     let (style, state) = match state {
         "pass" => ("badge good", "Passed"),
         "fail" => ("badge del", "Failed"),
-        "running" => ("badge", "Open attempt"),
+        "running" => ("badge", "Running"),
         "superseded" => ("badge", "Superseded"),
         "canceled" => ("badge", "Canceled"),
         _ => return Err(invalid().into()),
@@ -87,30 +87,57 @@ pub(super) fn labels(
     Ok((stage, style, state))
 }
 
+/// How long a claimed attempt ran, or has run so far.
+pub(super) fn ran(
+    page: &mut Page<'_, impl Reservations>,
+    claimed: u64,
+    finished: u64,
+    running: bool,
+) -> Render {
+    if running {
+        performance::running(page, claimed)
+    } else {
+        performance::times(page, 0, claimed, finished)
+    }
+}
+
+/// One assignment as a person reads it: which check of which push,
+/// on which builder, and how long it waited and ran.
 fn assignment(page: &mut Page<'_, impl Reservations>, r: Row<'_>) -> Result<(), Failure> {
-    let turn = number(&r, 0)?;
     let name = text(&r, 1)?;
     mirror::check_name(name).map_err(|_| invalid())?;
-    let version = number(&r, 2)?;
     let job = Id::Sha256(bytes(&r, 3)?);
     let ticket = Id::Sha256(bytes(&r, 4)?);
-    let (stage, style, state) = labels(text(&r, 5)?, text(&r, 8)?)?;
-    let revision = number(&r, 6)?;
+    let state = text(&r, 8)?;
+    let (stage, style, words) = labels(text(&r, 5)?, state)?;
     let attempt = number(&r, 7)?;
     let Some(Value::Bool(report)) = r.get(10) else {
         return Err(invalid().into());
     };
-    page.markup(format_args!(r#"<article><div><strong>{name}</strong> &middot; Turn {turn} &middot; Version {version}<br><a href="?history={ticket}">"#))?;
-    page.review_text(text(&r, 9)?.as_bytes(), false)?;
-    page.markup(format_args!("</a><br><small>Revision {revision} &middot; {stage} &middot; Attempt {attempt}</small><br><code>{job}</code>"))?;
-    performance::times(page, number(&r, 11)?, number(&r, 12)?, number(&r, 13)?)?;
+    page.markup(format_args!(
+        r#"<article><div><strong>{stage}</strong> of <a href="?history={ticket}">"#
+    ))?;
+    branch(page, text(&r, 9)?)?;
+    page.text("</a> @ ")?;
+    history::short_hex(page, text(&r, 14)?)?;
+    page.text(" on <strong>")?;
+    page.escape(name.as_bytes(), false)?;
+    page.text("</strong>")?;
+    if attempt > 1 {
+        page.markup(format_args!(", attempt {attempt}"))?;
+    }
+    let claimed = number(&r, 12)?;
+    performance::times(page, number(&r, 11)?, claimed, number(&r, 13)?)?;
+    if state == "running" {
+        performance::running(page, claimed)?;
+    }
     page.text(r#"<div class="tools">"#)?;
     log::link(page, job)?;
     if report {
         page.markup(format_args!(r#"<a href="?report={job}">Ready report</a>"#))?;
     }
     page.markup(format_args!(
-        r#"</div></div><span class="{style}">{state}</span></article>"#
+        r#"</div></div><a class="{style}" href="?log={job}">{words}</a></article>"#
     ))?;
     Ok(())
 }
@@ -164,9 +191,7 @@ fn machine(
             "<p>Priority {priority} &middot; Slot limit {capacity}</p>"
         ))?;
     }
-    page.markup(format_args!(
-        r#"<small>Version {version} &middot; Last edited by "#
-    ))?;
+    page.text("<small>Last edited by ")?;
     page.escape(actor.as_bytes(), false)?;
     page.text("</small></section>")?;
 

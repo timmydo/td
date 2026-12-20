@@ -165,21 +165,25 @@ impl Drop for Log {
     }
 }
 
-pub(in crate::repository::integrate) fn read_log(
+/// A job's log page, and what `with` reads from the same database
+/// snapshot that names the log.
+pub(in crate::repository::integrate) fn read_log<T>(
     admission: &impl Reservations,
     path: &Path,
     job: &[u8; 32],
     offset: Option<u64>,
-) -> Result<Option<LogPage>, Failure> {
-    let id = connect(|db| {
+    with: impl FnOnce(&mut Db<'_>) -> Result<T, Failure>,
+) -> Result<(Option<LogPage>, T), Failure> {
+    let (id, read) = connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
-        Ok(key(&db.ready, job))
+        let id = key(&db.ready, job);
+        Ok((id, db.snapshot(with)?))
     })?;
     let root = match logs(path, false) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, read)),
         other => other?,
     };
-    page(admission, root, &id, offset)
+    Ok((page(admission, root, &id, offset)?, read))
 }
 
 fn page(
