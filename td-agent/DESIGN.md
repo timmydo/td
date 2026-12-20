@@ -669,8 +669,9 @@ pool are refused before deletion. Neither pool admits parent aliases.
 On a development host, the disposable run directory is instead below the
 key directory's `reviews/`. The controller holds an owner lock, which
 it releases with `LOCK_UN` before closing it as a slot lease does, and
-serializes creation and cleanup with a sweep lock. The next repository
-review collects abandoned run directories whose owner locks are free,
+serializes creation and cleanup with a sweep lock released the same
+way, as is the owner lock a sweep takes to collect a run. The next
+repository review collects abandoned run directories whose owner locks are free,
 without following symlinks. Cleanup failures are reported and an unsafe
 stale entry is left alone. Ordinary completion and errors remove the
 checkout, metadata, home and scratch on either platform; hard termination
@@ -1410,7 +1411,9 @@ at startup and every half second. It exits on reparenting even if
 Firefox retains all the pipes.
 A developer Firefox sharing the user's account and state directory
 can start the same host directly. One profile owns the private tab
-socket at a time.
+socket at a time, by a lifetime lock the host releases with `LOCK_UN`
+before closing; the broker probes it to tell a live host from a killed
+one's leftover socket, and a probe that takes it unlocks it too.
 The desktop broker offers `firefox_tabs` only with a host present.
 A model request needs an active desktop turn. The local
 `td-agent firefox-tabs [offset]` check prints the same page without
@@ -5191,9 +5194,9 @@ or not-yet-listening intake socket, including at boot.
 `workspace_slot.rs` reserves one `agent-N` per conversation, shared by all
 instances. Reservations are private files under the canonical human home's
 `.local/state/td-agent/workspace-slots`, named by slot, containing the
-canonical state directory's `conversations/ID` path. One private lock orders
-all state directories' reservations and deletions. Reads refuse linked,
-shared, nonregular, oversized or malformed records. An allocation first
+canonical state directory's `conversations/ID` path. One private lock,
+released with `LOCK_UN` before its close, orders all state directories'
+reservations and deletions. Reads refuse linked, shared, nonregular, oversized or malformed records. An allocation first
 finds its existing reservation; otherwise it skips reserved slots and root's
 held slots, durably records ownership before creation, and keeps that record
 on failure so a retry resumes it. A restarted conversation reuses its own

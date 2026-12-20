@@ -1,12 +1,13 @@
 //! Small durable index of desktop conversations. The transcript remains
 //! the only history. A broker owns at most one live seat lease.
 use crate::store::{self, Conversation, Id, Role, StateDir};
-use crate::workspace_slot::{error_in, io_error, joined_in, HeldLock};
+use crate::workspace_slot::{error_in, io_error, joined_in};
 use std::io::{ErrorKind, Read};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use td_alloc::{push_in, string_in, write_fmt_in, Alloc};
+use td_fs::HeldLock;
 
 pub(crate) mod profiles;
 static A: Alloc = Alloc::UNLIMITED;

@@ -9,6 +9,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use td_fs::HeldLock;
+
 use crate::intake::{Created, Root, Slot, Status};
 use crate::store::{Id, StateDir};
 
@@ -213,14 +215,14 @@ impl ClaimPath {
     }
 }
 
-fn lock(admission: &impl td_alloc::Reservations, pool: &Path) -> io::Result<File> {
+fn lock(admission: &impl td_alloc::Reservations, pool: &Path) -> io::Result<HeldLock> {
     let lock = joined_in(admission, pool, "lock")?;
     td_fs::private_dir(pool)?;
     let file = lock_file(&lock)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(HeldLock::new(file)),
             Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20))
             }
@@ -250,35 +252,6 @@ fn lock_file(path: &Path) -> io::Result<File> {
         return Err(io::Error::other("invalid workspace slot lock"));
     }
     Ok(file)
-}
-
-/// A held `flock`, released with `LOCK_UN` before its descriptor closes.
-/// The lock belongs to the open file description, which a child another
-/// thread forks shares until it execs: a close alone would leave the lock
-/// with that child for that moment, refusing or holding up whoever takes
-/// it next. The unlock releases it whatever copies exist.
-#[derive(Debug)]
-pub struct HeldLock(File);
-
-impl HeldLock {
-    /// `file`, whose lock its holder took and gives up when this drops.
-    pub(crate) fn new(file: File) -> Self {
-        Self(file)
-    }
-
-    /// Another descriptor for the same open file description, as a forked
-    /// child holds.
-    #[cfg(test)]
-    pub(crate) fn try_clone(&self) -> io::Result<File> {
-        self.0.try_clone()
-    }
-}
-
-impl Drop for HeldLock {
-    fn drop(&mut self) {
-        // A refused unlock leaves the close to release it.
-        let _ = self.0.unlock();
-    }
 }
 
 /// Reviews hold their slot's lock for their whole lifetime. Fixed staging
@@ -336,7 +309,7 @@ fn review_in<'a>(
         let name = td_alloc::format_in(admission, format_args!("review-{n}")).map_err(refused)?;
         let file = lock_file(&joined_in(admission, &pool, &name)?)?;
         let held = match file.try_lock() {
-            Ok(()) => HeldLock(file),
+            Ok(()) => HeldLock::new(file),
             Err(fs::TryLockError::WouldBlock) => continue,
             Err(fs::TryLockError::Error(e)) => return Err(e),
         };
@@ -793,7 +766,7 @@ mod tests {
         let service = Fake::default();
         let (_, held, name) = review_in(&UNLIMITED, home.path(), &service, []).unwrap();
         assert_eq!(name, "review-1");
-        let copy = held.0.try_clone().unwrap();
+        let copy = held.try_clone().unwrap();
         let mut child = std::process::Command::new("sleep")
             .arg("60")
             .stdin(copy)

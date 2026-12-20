@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use td_fs::HeldLock;
+
 use crate::{git, host, jail, repo, review, tools, workspace};
 
 const GIT_TIME: Duration = Duration::from_secs(120);
@@ -23,7 +25,7 @@ const MAX_TREE_LIST: u64 = 16 * 1024 * 1024;
 pub struct Workspace {
     pub(crate) root: PathBuf,
     cleaned: bool,
-    _lock: crate::workspace_slot::HeldLock,
+    _lock: HeldLock,
     account: Option<crate::workspace_slot::Account>,
     pub checkout: PathBuf,
     pub scratch: PathBuf,
@@ -129,11 +131,17 @@ fn lock(path: &Path) -> Result<File, String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// `path`'s lock, waited for, and unlocked before its close (`HeldLock`).
+fn hold(path: &Path) -> Result<HeldLock, String> {
+    let file = lock(path)?;
+    file.lock().map_err(|e| e.to_string())?;
+    Ok(HeldLock::new(file))
+}
+
 /// A stopped owner releases its lock even after SIGKILL. Only its private
 /// run directory is collected; a symlink is never traversed.
 fn sweep(base: &Path) -> Result<(), String> {
-    let serial = lock(&base.join("sweep.lock"))?;
-    serial.lock().map_err(|e| e.to_string())?;
+    let _serial = hold(&base.join("sweep.lock"))?;
     for entry in fs::read_dir(base).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
@@ -155,6 +163,7 @@ fn sweep(base: &Path) -> Result<(), String> {
             }
         };
         if held.try_lock().is_ok() {
+            let _held = HeldLock::new(held);
             if let Err(why) = workspace::remove_tree(&entry.path()) {
                 logged!(
                     "td-agent review: cannot collect {}: {why}",
@@ -195,26 +204,20 @@ fn said(command: &mut Command, limit: u64) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "git returned non-UTF-8 text".into())
 }
 
-fn owned_root(key_path: &Path) -> Result<(PathBuf, File), String> {
+fn owned_root(key_path: &Path) -> Result<(PathBuf, HeldLock), String> {
     let parent = key_path.parent().ok_or("the key has no parent directory")?;
     let base = parent.join("reviews");
     directory(&base)?;
     sweep(&base)?;
     // Hold the sweep lock through creation and locking, so a concurrent
     // review never collects a directory whose owner is still starting.
-    let serial = lock(&base.join("sweep.lock"))?;
-    serial.lock().map_err(|e| e.to_string())?;
+    let serial = hold(&base.join("sweep.lock"))?;
     let root = base.join(format!("run-{}", crate::store::random_hex(16)?));
     DirBuilder::new()
         .mode(0o700)
         .create(&root)
         .map_err(|e| e.to_string())?;
-    let locked = (|| {
-        let held = lock(&root.join("owner.lock"))?;
-        held.lock().map_err(|e| e.to_string())?;
-        Ok::<File, String>(held)
-    })();
-    let held = match locked {
+    let held = match hold(&root.join("owner.lock")) {
         Ok(held) => held,
         Err(why) => {
             return match workspace::remove_tree(&root) {
@@ -331,7 +334,7 @@ impl Workspace {
             (root, held, Some(account))
         } else {
             let (root, held) = owned_root(key_path)?;
-            (root, crate::workspace_slot::HeldLock::new(held), None)
+            (root, held, None)
         };
         let mut result = Self {
             checkout: root.join("source"),
@@ -826,9 +829,7 @@ impl Workspace {
             None
         } else {
             let parent = self.root.parent().ok_or("review directory has no parent")?;
-            let serial = lock(&parent.join("sweep.lock"))?;
-            serial.lock().map_err(|e| e.to_string())?;
-            Some(serial)
+            Some(hold(&parent.join("sweep.lock"))?)
         };
         workspace::remove_tree(&self.root)
             .map_err(|e| format!("cleaning review workspace {}: {e}", self.root.display()))?;
@@ -856,7 +857,7 @@ mod tests {
             root: root.into(),
             // The fixture owns the directory and has no live root lease.
             cleaned: true,
-            _lock: crate::workspace_slot::HeldLock::new(File::open(root).unwrap()),
+            _lock: HeldLock::new(File::open(root).unwrap()),
             account: Some(crate::workspace_slot::Account::test_review(root)),
             checkout: root.join("source"),
             scratch: root.join("scratch"),

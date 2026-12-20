@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cost::Tokens;
 use crate::workspace::Workspace;
-use crate::workspace_slot::HeldLock;
+use td_fs::HeldLock;
 use td_json::Json;
 
 /// `O_NOFOLLOW` on x86-64, as td-ui's control socket spells it.
@@ -5132,7 +5132,7 @@ pub mod tests {
         let again = state.lock_window();
         child.kill().unwrap();
         child.wait().unwrap();
-        again.unwrap();
+        drop(again.unwrap());
     }
 
     #[test]

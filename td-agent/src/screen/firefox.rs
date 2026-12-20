@@ -6,6 +6,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use td_alloc::Alloc;
+use td_fs::HeldLock;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 const PARENT_CHECK: Duration = Duration::from_millis(500);
@@ -25,7 +26,7 @@ struct Host {
     listener: UnixListener,
     socket: PathBuf,
     inode: (u64, u64),
-    _lock: fs::File,
+    _lock: HeldLock,
 }
 
 impl Host {
@@ -36,15 +37,15 @@ impl Host {
         let lock = crate::store::open_lock(&child(a, root, LOCK)?).map_err(|_| invalid())?;
         // A new proxy can start before the orphan notices reparenting.
         let deadline = Instant::now() + PARENT_CHECK * 4;
-        loop {
+        let lock = loop {
             match lock.try_lock() {
-                Ok(()) => break,
+                Ok(()) => break HeldLock::new(lock),
                 Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(_) => return Err(invalid()),
             }
-        }
+        };
         if socket.try_exists()? {
             // A killed predecessor may have bound but not yet set 0600.
             let stale = fs::symlink_metadata(&socket)?;
@@ -210,10 +211,19 @@ pub(super) fn available(a: &Alloc, root: &Path) -> bool {
     if td_fs::check_private_socket(&socket).is_err() {
         return false;
     }
-    // A killed native host can leave a socket behind.
+    // A killed native host can leave a socket behind. A probe that takes
+    // the lock gives it back with an unlock (`HeldLock`), so a child another
+    // thread forks meanwhile cannot keep it from the next host or probe.
     child(a, root, LOCK)
         .and_then(fs::File::open)
-        .is_ok_and(|lock| matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)))
+        .is_ok_and(|lock| match lock.try_lock() {
+            Ok(()) => {
+                drop(HeldLock::new(lock));
+                false
+            }
+            Err(fs::TryLockError::WouldBlock) => true,
+            Err(fs::TryLockError::Error(_)) => false,
+        })
 }
 
 pub(super) fn offset(args: &td_json::Json) -> Option<u16> {
@@ -512,5 +522,39 @@ mod tests {
         extension.join().unwrap();
         assert!(service.join().unwrap().is_err());
         assert!(!available(&a, root));
+    }
+
+    #[test]
+    fn a_stopped_host_frees_its_lock_while_a_child_shares_it() {
+        let a = Alloc::UNLIMITED;
+        let temp = td_fs::TempDir::new("ff-lock").unwrap();
+        let root = temp.path();
+        let host = Host::bind(&a, root).unwrap();
+        let mut sharer = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(host._lock.try_clone().unwrap())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let live = available(&a, root);
+        drop(host);
+        // A killed host leaves its socket; the lock says no host is there,
+        // though the child still shares the stopped host's descriptor.
+        let stale = child(&a, root, SOCKET).and_then(|socket| {
+            drop(UnixListener::bind(&socket)?);
+            fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+            Ok(available(&a, root))
+        });
+        let free = child(&a, root, LOCK)
+            .and_then(fs::File::open)
+            .map(|lock| lock.try_lock().is_ok());
+        let running = sharer.try_wait().map(|status| status.is_none());
+        sharer.kill().unwrap();
+        sharer.wait().unwrap();
+        assert!(live);
+        assert!(!stale.unwrap());
+        assert!(free.unwrap());
+        assert!(running.unwrap());
     }
 }
