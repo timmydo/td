@@ -1195,7 +1195,7 @@ mod tests {
             let mut a = [0; 2049];
             let mut b = [0; 2049];
             let origins = origins(layout, &mut a, &mut b)?;
-            let mut child = Command::new("/bin/sleep");
+            let mut child = Command::new("sleep");
             child.arg("60");
             supervise(layout, origins.current().ok_or_else(invalid)?, child)
         });
@@ -1204,7 +1204,7 @@ mod tests {
             let mut a = [0; 2049];
             let mut b = [0; 2049];
             let origins = origins(layout, &mut a, &mut b).unwrap();
-            let mut child = Command::new("/bin/sleep");
+            let mut child = Command::new("sleep");
             child.arg("0");
             assert!(supervise(layout, origins.current().unwrap(), child).is_err());
         });
