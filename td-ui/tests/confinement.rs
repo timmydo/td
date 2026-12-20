@@ -237,6 +237,9 @@ fn source_inventory_and_shared_mounts_are_closed() {
             assert!(compact.contains("OpenOptions::new().read(true).open(dir)"));
             assert_eq!(compact.matches("lock.try_lock()").count(), 1);
             assert!(!compact.contains(".lock()"), "a write never waits");
+            // Let go with an unlock, not by the close a forked child shares.
+            assert_eq!(compact.matches("letreplaced=(||{").count(), 1);
+            assert_eq!(compact.matches("let_=lock.unlock();").count(), 1);
             assert_eq!(compact.matches("fs::rename(&sibling,path)").count(), 1);
             assert_eq!(compact.matches("fs::remove_file(&sibling)").count(), 2);
             for absent in [

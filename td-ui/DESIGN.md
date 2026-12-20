@@ -3554,7 +3554,9 @@ flushed private sibling (0600, the file's name and `.new`, a crash's
 stale one removed first) over the file, so two instances of one program
 never share the sibling and either choice is whole; the lock is tried,
 not waited for, so a write while another holds it is a notice and the
-next press tries again. A link at the file's path is replaced, not
+next press tries again. The write lets the lock go with an unlock, not
+by closing the directory, since a child another of the program's
+threads forks meanwhile would keep it until that child execs. A link at the file's path is replaced, not
 followed. The write is synchronous on the window's thread, one small
 file per press. A user may write the file by hand; there is no other
 configuration.

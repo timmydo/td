@@ -153,28 +153,33 @@ pub fn write(path: &Path, theme: &Theme) -> Result<(), String> {
         .mode(0o700)
         .create(dir)
         .map_err(io)?;
-    // Released when the handle drops, after the rename or the cleanup.
     let lock = OpenOptions::new().read(true).open(dir).map_err(io)?;
     lock.try_lock().map_err(|why| io(why.into()))?;
-    match fs::remove_file(&sibling) {
-        Err(why) if why.kind() != ErrorKind::NotFound => return Err(io(why)),
-        _ => {}
-    }
-    let written = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&sibling)?;
-        theme::write_text(theme, |part| file.write_all(part.as_bytes()))?;
-        file.sync_all()?;
-        fs::rename(&sibling, path)
+    let replaced = (|| {
+        match fs::remove_file(&sibling) {
+            Err(why) if why.kind() != ErrorKind::NotFound => return Err(why),
+            _ => {}
+        }
+        let written = (|| {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&sibling)?;
+            theme::write_text(theme, |part| file.write_all(part.as_bytes()))?;
+            file.sync_all()?;
+            fs::rename(&sibling, path)
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&sibling);
+        }
+        written
     })();
-    if let Err(why) = written {
-        let _ = fs::remove_file(&sibling);
-        return Err(io(why));
-    }
-    Ok(())
+    // Released with an unlock, after the rename or the cleanup, not by the
+    // close: a child another thread forks meanwhile shares the descriptor
+    // until it execs, and would keep the lock from the next writer.
+    let _ = lock.unlock();
+    replaced.map_err(io)
 }
 
 #[cfg(test)]
