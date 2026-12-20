@@ -63,7 +63,7 @@ pub(super) fn related(
                 later_revision = Some(other);
             }
             if !any {
-                page.text(r#"<h2>Same topic</h2><nav class="groups" aria-label="Related decision history">"#)?;
+                page.text(r#"<h2>Same branch</h2><nav class="groups" aria-label="Related decision history">"#)?;
                 any = true;
             }
             let key = Id::Sha256(other);

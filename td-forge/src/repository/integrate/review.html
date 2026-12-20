@@ -26,13 +26,13 @@ article a {font-weight:650}
 .tools a {padding:.55rem 0}
 h1 bdi {font:inherit}
 .row h1 {margin-bottom:.3rem}
-.topic {padding:.65rem 0;gap:.4rem 1rem}
-.topic>div {display:flex;flex-wrap:wrap;align-items:center;gap:0 .9rem}
-.topic>div>a bdi {font-weight:700;font-size:1rem}
-.topic details,.check details {margin:0;font-size:.9rem}
-.topic details[open],.check details[open],.check p {flex-basis:100%}
-.topic summary,.check summary {color:var(--muted)}
-.topic:hover,article[id]:hover {background:var(--soft)}
+.branch {padding:.65rem 0;gap:.4rem 1rem}
+.branch>div {display:flex;flex-wrap:wrap;align-items:center;gap:0 .9rem}
+.branch>div>a bdi {font-weight:700;font-size:1rem}
+.branch details,.check details {margin:0;font-size:.9rem}
+.branch details[open],.check details[open],.check p {flex-basis:100%}
+.branch summary,.check summary {color:var(--muted)}
+.branch:hover,article[id]:hover {background:var(--soft)}
 .check {justify-content:start;padding:.5rem 0;gap:.35rem 1.25rem}
 .check .row {min-width:min(16rem,100%)}
 .check p {margin:.25rem 0}
@@ -98,9 +98,9 @@ button:hover {text-decoration:underline}
 :focus-visible {outline:.18rem solid var(--accent);outline-offset:.18rem}
 @media(max-width:39rem){
   body {padding:0 1rem 3rem}
-  .topic>div,.check .row {width:100%}
-  .topic small {flex-basis:100%}
-  .topic summary,.check summary,.groups a {padding:.65rem .25rem}
+  .branch>div,.check .row {width:100%}
+  .branch small {flex-basis:100%}
+  .branch summary,.check summary,.groups a {padding:.65rem .25rem}
   .groups a {justify-content:center}
   .overview a {padding:.55rem 0}
   #decision button {width:100%}

@@ -20,19 +20,27 @@ fn protect_main_and_serialize_policy_replacements() {
         let base = f.git(&["rev-parse", "HEAD"]);
         let suite = "a".repeat(64);
         assert_eq!(f.run(&["main-policy", "repo"]), "unprotected\n");
-        let set = ["protect-main", "repo", &base, "0", "topic", &suite];
+        let set = ["protect-main", "repo", &base, "0", "branch", &suite];
         f.reject(&[
             "protect-main",
             "repo",
             &"a".repeat(40),
             "0",
-            "topic",
+            "branch",
             &suite,
         ]);
         f.reject(&["protect-main", "repo", &base, "0", "bad", &suite]);
-        f.reject(&["protect-main", "repo", &base, "0", "topic", &"0".repeat(64)]);
+        f.reject(&["protect-main", "repo", &base, "0", "topic", &suite]);
+        f.reject(&[
+            "protect-main",
+            "repo",
+            &base,
+            "0",
+            "branch",
+            &"0".repeat(64),
+        ]);
         f.reject(&["main-policy", "/dev/null"]);
-        f.reject(&["protect-main", "/dev/null", &base, "0", "topic", &suite]);
+        f.reject(&["protect-main", "/dev/null", &base, "0", "branch", &suite]);
         f.race(&set);
         f.reject(&set);
         let before = f.run(&["ref-log", "repo"]);
@@ -46,7 +54,7 @@ fn protect_main_and_serialize_policy_replacements() {
         f.db.restart();
         assert_eq!(
             f.run(&["main-policy", "repo"]),
-            format!("1 topic {suite}\n")
+            format!("1 branch {suite}\n")
         );
         assert_eq!(
             f.run(&["ref-log", "repo"]),
@@ -108,7 +116,7 @@ fn plan_on(f: &Fixture, topic: &str, pin: &str, base: &str, last: &str, prev: &s
 #[ignore = "requires host Git"]
 fn preparation_is_pinned_and_durable() {
     for format in ["sha1", "sha256"] {
-        let (mut f, base) = start(format, "topic");
+        let (mut f, base) = start(format, "branch");
         let tip = f.submit("one");
         let pin = format!("3:{tip}");
         let a = prepare(&f, &pin, &base, &tip, "0");
@@ -270,7 +278,7 @@ fn approve_one_current_pass_and_recheck_on_retry() {
     f.run(&["mark-review", "repo", TOPIC, &pin, "1", "pending"]);
     assert!(q.status(&f).starts_with("stale "));
     let r = prepare(&f, &pin, &base, &tip, "2");
-    f.run(&["protect-main", "repo", &base, "1", "topic", SUITE]);
+    f.run(&["protect-main", "repo", &base, "1", "branch", SUITE]);
     f.reject(&["approve", "repo", &r.ticket, &tip, "2", EVIDENCE]);
     assert!(r.status(&f).starts_with("stale "));
     let s = prepare(&f, &pin, &base, &tip, "3");
@@ -378,9 +386,9 @@ impl Plan {
 
 #[test]
 #[ignore = "requires host Git"]
-fn land_approved_once_and_preserve_topic() {
+fn land_approved_once_and_retire_the_branch() {
     for format in ["sha1", "sha256"] {
-        let (mut f, base) = start(format, "topic");
+        let (mut f, base) = start(format, "branch");
         fs::write(f.scratch.join("data"), "important").unwrap();
         f.git(&["add", "data"]);
         let tip = f.submit("work");
@@ -405,23 +413,21 @@ fn land_approved_once_and_preserve_topic() {
         };
         let logged = history(&f);
         assert_eq!(logged[0].lines().count(), 2);
-        assert!(logged[1].contains(" 2 1 topic "));
+        assert!(logged[1].contains(" 2 1 branch "));
         f.db.restart();
         f.run(&p.land());
         assert_eq!(logged, history(&f));
         f.db.restart();
         assert_eq!(p.status(&f), format!("landed 1 {EVIDENCE} 1 {EVIDENCE}\n"));
         f.reject(&p.land());
+        // Landing all of a branch deletes it in the same transaction.
         assert_eq!(
             f.run(&["ref-log", "repo"]),
-            format!("{before}4 {MAIN} {base} {tip}\n")
+            format!("{before}4 {MAIN} {base} {tip}\n4 {TOPIC} {tip} -\n")
         );
         assert_eq!(f.run(&["inbox", "repo"]), "");
         p.export(&f);
-        assert_eq!(
-            f.run(&["show-ref", "repo"]),
-            format!("{tip} {MAIN}\n{tip} {TOPIC}\n")
-        );
+        assert_eq!(f.run(&["show-ref", "repo"]), format!("{tip} {MAIN}\n"));
         f.run(&["fsck", "repo", MAIN, &tip]);
         assert_eq!(
             f.run(&["cat-path", "repo", MAIN, &tip, "data"]),
@@ -435,7 +441,7 @@ fn land_approved_once_and_preserve_topic() {
 #[test]
 #[ignore = "requires host Git"]
 fn land_prefix_racing_and_require_fresh_approval() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     let first = f.submit("one");
     let tip = f.submit("two");
     let pin = format!("4:{tip}");
@@ -495,7 +501,7 @@ fn advance_main(f: &Fixture, base: &str, revision: u64) -> String {
 #[test]
 #[ignore = "requires host Git"]
 fn retarget_approval_and_check_scope() {
-    for (format, scope) in [("sha1", "topic"), ("sha256", "candidate")] {
+    for (format, scope) in [("sha1", "branch"), ("sha256", "candidate")] {
         let (mut f, base) = start(format, scope);
         fs::write(f.scratch.join("work"), "local").unwrap();
         f.git(&["add", "work"]);
@@ -509,7 +515,7 @@ fn retarget_approval_and_check_scope() {
         assert!(p.status(&f).starts_with("stale "));
         let q = prepare(&f, &pin, &onto, &tip, "1");
         assert_ne!(q.tip, tip);
-        assert_eq!(q.context == p.context, scope == "topic");
+        assert_eq!(q.context == p.context, scope == "branch");
         f.db.restart();
         for cmd in ["diff", "diff-series", "series", "bundle"] {
             let explicit = format!("landing-{cmd}");
@@ -652,10 +658,12 @@ fn require_protection_before_preparing() {
 #[test]
 #[ignore = "requires host Git"]
 fn rewritten_prefix_follows_its_source_history() {
-    let (mut f, base) = start("sha1", "topic");
+    let (mut f, base) = start("sha1", "branch");
     let first = f.submit("one");
-    let pin = format!("3:{first}");
-    let onto = advance_main(&f, &base, 5);
+    let second = f.submit("one more");
+    let pin = format!("4:{second}");
+    let onto = advance_main(&f, &base, 6);
+    // Land a rewritten prefix; the rest of the branch stays.
     let p = prepare(&f, &pin, &onto, &first, "0");
     p.pass(&f, &pin, 0);
     p.approve(&f, "1");
@@ -664,7 +672,7 @@ fn rewritten_prefix_follows_its_source_history() {
     f.reject(&["landed-bundle", "repo", &p.ticket, &first]);
     p.export(&f);
     let fork = "refs/heads/work/copy";
-    f.run(&["fork-ref", "repo", TOPIC, &first, fork]);
+    f.run(&["fork-ref", "repo", TOPIC, &second, fork]);
     let mut tip = f.submit("two");
     let root = f.scratch.path();
     let receive = format!(r#"--receive-pack="$TD_FORGE_TEST" receive-pack {fork}"#);
@@ -674,7 +682,7 @@ fn rewritten_prefix_follows_its_source_history() {
         &["push", &receive, &url, &format!("HEAD:{fork}")],
         f.db.run(),
     );
-    let pin = format!("10:{tip}");
+    let pin = format!("11:{tip}");
     let q = plan_on(&f, fork, &pin, &p.tip, &tip, "0");
     assert_eq!(q.source, first);
     // Cross the 64-increment checkpoint on the original branch.
@@ -683,7 +691,7 @@ fn rewritten_prefix_follows_its_source_history() {
     }
     f.db.restore(f.scratch.path());
     f.run(&["fsck", "repo", TOPIC, &tip]);
-    let pin = format!("73:{tip}");
+    let pin = format!("74:{tip}");
     let checkpoint = prepare(&f, &pin, &p.tip, &tip, "0");
     assert_eq!(checkpoint.source, first);
     f.git(&["branch", "-m", "local"]);
@@ -692,7 +700,7 @@ fn rewritten_prefix_follows_its_source_history() {
     f.run(&["update-refs", "repo", TOPIC, &tip, "replacement.bundle"]);
     let replaced = f.push();
     assert_eq!(replaced, tip);
-    let pin = format!("75:{tip}");
+    let pin = format!("76:{tip}");
     assert_eq!(prepare(&f, &pin, &p.tip, &tip, "0").source, base);
 }
 
@@ -700,7 +708,7 @@ fn rewritten_prefix_follows_its_source_history() {
 #[ignore = "requires host Git"]
 fn rewritten_prefix_survives_restart_and_later_push() {
     for format in ["sha1", "sha256"] {
-        let (mut f, base) = start(format, "topic");
+        let (mut f, base) = start(format, "branch");
         fs::write(f.scratch.join("a"), "one").unwrap();
         f.git(&["add", "a"]);
         let first = f.submit("one");
@@ -709,6 +717,9 @@ fn rewritten_prefix_survives_restart_and_later_push() {
         let tip = f.submit("two");
         let pin = format!("4:{tip}");
         let onto = advance_main(&f, &base, 6);
+        // Keep a branch where main was; landing retired the other one.
+        let kept = "refs/heads/work/kept";
+        f.run(&["fork-ref", "repo", MAIN, &onto, kept]);
         let p = prepare(&f, &pin, &onto, &first, "0");
         assert_ne!(first, p.tip);
         p.pass(&f, &pin, 0);
@@ -725,36 +736,42 @@ fn rewritten_prefix_survives_restart_and_later_push() {
             .run(&["review-overlap", "repo", TOPIC, &tip, MAIN, &p.tip])
             .is_empty());
         assert_eq!(
-            f.run(&[
-                "landing-trees",
-                "repo",
-                TOPIC,
-                &pin,
-                "refs/heads/work/other",
-                &onto,
-                &tip
-            ])
-            .lines()
-            .count(),
+            f.run(&["landing-trees", "repo", TOPIC, &pin, kept, &onto, &tip])
+                .lines()
+                .count(),
             2
         );
         f.reject(&["prepare", "repo", TOPIC, &pin, &p.tip, &first, WHO, "1"]);
         let q = prepare(&f, &pin, &p.tip, &tip, "1");
         assert_eq!(q.source, first);
-        let row = f.run(&["landing-log", "repo", "7"]);
+        let row = f.run(&["landing-log", "repo", "8"]);
         let fields: Vec<_> = row.split_whitespace().collect();
         assert_eq!(
             fields.get(..8).unwrap(),
-            ["8", &p.ticket, TOPIC, &pin, &base, &first, &onto, &p.tip]
+            ["9", &p.ticket, TOPIC, &pin, &base, &first, &onto, &p.tip]
         );
         q.pass(&f, &pin, 0);
         q.approve(&f, "1");
         f.run(&q.land());
         assert_eq!(f.run(&["cat-path", "repo", MAIN, &q.tip, "a"]), "two");
+        // The branch is retired. Continue from the landed main.
+        f.reopen();
+        let url = format!("file://{}/repo", f.scratch.path().display());
+        git_run(
+            f.scratch.path(),
+            &[
+                "fetch",
+                r#"--upload-pack="$TD_FORGE_TEST" upload-ref refs/heads/main"#,
+                &url,
+                MAIN,
+            ],
+            f.db.run(),
+        );
+        f.git(&["reset", "--hard", &q.tip]);
         let third = f.submit("three");
-        let pin = format!("10:{third}");
+        let pin = format!("12:{third}");
         let r = prepare(&f, &pin, &q.tip, &third, "0");
-        assert_eq!(r.source, tip);
+        assert_eq!(r.source, q.tip);
         r.pass(&f, &pin, 0);
         r.approve(&f, "1");
         f.run(&r.land());
@@ -788,7 +805,7 @@ fn rewritten_prefix_survives_restart_and_later_push() {
 #[ignore = "requires host Git"]
 fn inherit_full_snapshot_but_keep_independent_series() {
     for format in ["sha1", "sha256"] {
-        let (f, base) = start(format, "topic");
+        let (f, base) = start(format, "branch");
         let root = packs(f.scratch.path()).pop().unwrap();
         let damaged = |file: &Path, p: &Plan| {
             let mut data = fs::read(file).unwrap();
@@ -843,9 +860,10 @@ fn inherit_full_snapshot_but_keep_independent_series() {
         fs::write(increment, bad).unwrap();
         f.reject(&["landed-bundle", "repo", &p.ticket, &tip]);
         fs::write(increment, original).unwrap();
+        f.reopen();
         let next = f.submit("later");
         f.run(&["fsck", "repo", MAIN, &tip]);
-        let pin = format!("6:{next}");
+        let pin = format!("7:{next}");
         let q = prepare(&f, &pin, &tip, &next, "0");
         q.pass(&f, &pin, 0);
         q.approve(&f, "1");
@@ -874,9 +892,10 @@ fn inherit_full_snapshot_but_keep_independent_series() {
         assert_eq!(files(), before);
         f.run(&["fsck", "repo", MAIN, &next]);
         let inherited = q.export(&f);
+        f.reopen();
         let prefix = f.submit("prefix");
         let more = f.submit("more");
-        let pin = format!("9:{more}");
+        let pin = format!("11:{more}");
         let r = prepare(&f, &pin, &next, &prefix, "0");
         r.pass(&f, &pin, 0);
         r.approve(&f, "1");
@@ -889,7 +908,7 @@ fn inherit_full_snapshot_but_keep_independent_series() {
 #[test]
 #[ignore = "requires host Git"]
 fn landing_pages_survive_main_checkpoint() {
-    let (mut f, mut onto) = start("sha1", "topic");
+    let (mut f, mut onto) = start("sha1", "branch");
     let mut steps = Vec::new();
     for n in 0..65 {
         f.git(&["commit", "--allow-empty", "-m", &format!("step {n}")]);
@@ -967,7 +986,6 @@ fn recover_landing_log_from_generation_without_a_live_topic() {
     q.pass(&f, &pin, 0);
     q.approve(&f, "1");
     f.run(&q.land());
-    f.run(&["update-refs", "repo", TOPIC, &tip, "-"]);
     f.db.restart();
     let row = |n: u64, plan: &Plan| {
         let tree = f.git(&["rev-parse", &format!("{}^{{tree}}", plan.tip)]);
@@ -988,7 +1006,7 @@ fn recover_landing_log_from_generation_without_a_live_topic() {
 #[test]
 #[ignore = "requires host Git"]
 fn restore_retains_landings_but_invalidates_pending_authority() {
-    let (mut f, base) = start("sha256", "topic");
+    let (mut f, base) = start("sha256", "branch");
     let first = f.submit("one");
     let pin = format!("3:{first}");
     let p = prepare(&f, &pin, &base, &first, "0");
@@ -1169,8 +1187,8 @@ fn split_checks_reuse_full_pass_but_require_live_record_pass() {
 #[test]
 #[ignore = "requires host Git"]
 fn queue_tracks_each_tickets_own_checks_and_current_main() {
-    let (f, base) = start("sha256", "topic");
-    let header = format!("{base} 1 topic {SUITE}\n");
+    let (f, base) = start("sha256", "branch");
+    let header = format!("{base} 1 branch {SUITE}\n");
     assert_eq!(f.run(&["queue", "repo"]), header);
     let one = f.submit("one");
     let tip = f.submit("two");
@@ -1193,7 +1211,7 @@ fn queue_tracks_each_tickets_own_checks_and_current_main() {
     p.approve(&f, "1");
     assert_eq!(queue(), header.clone() + &row("approved"));
     let onto = advance_main(&f, &base, 6);
-    let header = format!("{onto} 1 topic {SUITE}\n");
+    let header = format!("{onto} 1 branch {SUITE}\n");
     assert_eq!(queue(), header + &row("stale"));
     let q = prepare(&f, &pin, &onto, &one, "1");
     assert!(queue().contains("pending 2 pass "));
@@ -1202,7 +1220,7 @@ fn queue_tracks_each_tickets_own_checks_and_current_main() {
     assert_eq!(
         queue(),
         format!(
-            "{} 1 topic {SUITE}\n{TOPIC} {pin} 0 pending 2 landed {} {one} {} {}\n",
+            "{} 1 branch {SUITE}\n{TOPIC} {pin} 0 pending 2 landed {} {one} {} {}\n",
             q.tip, q.ticket, q.tip, q.context
         )
     );
@@ -1269,7 +1287,7 @@ fn queue_tracks_each_tickets_own_checks_and_current_main() {
 #[ignore = "requires host Git"]
 fn landed_bundle_contains_only_the_exact_public_history() {
     for format in ["sha1", "sha256"] {
-        let (mut f, base) = start(format, "topic");
+        let (mut f, base) = start(format, "branch");
         fs::write(f.scratch.join("approved"), "publish").unwrap();
         f.git(&["add", "approved"]);
         let root = packs(f.scratch.path()).pop().unwrap();
@@ -1327,7 +1345,8 @@ fn landed_bundle_contains_only_the_exact_public_history() {
         q.pass(&f, &pin, 0);
         q.approve(&f, "1");
         f.run(&q.land());
-        f.run(&["update-refs", "repo", TOPIC, &tip, "-"]);
+        // Landing the rest retired the branch.
+        assert!(!f.run(&["show-ref", "repo"]).contains(TOPIC));
         f.db.restart();
         let after = f.command(&export).output().unwrap();
         assert!(after.status.success());

@@ -14,7 +14,7 @@ fn landed(f: &Fixture, base: &str, n: u64, message: &str) -> Plan {
 #[ignore = "requires host Git"]
 fn bind_first_landing_and_order_destinations() {
     for format in ["sha1", "sha256"] {
-        let (mut f, base) = start(format, "topic");
+        let (mut f, base) = start(format, "branch");
         let recv = receiver();
         let tip = f.submit("first");
         let pin = format!("3:{tip}");
@@ -128,7 +128,7 @@ fn bind_first_landing_and_order_destinations() {
 #[test]
 #[ignore = "requires host Git"]
 fn transport_argument_boundaries_and_mirror_names() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     let p = landed(&f, &base, 3, "first");
     let register = |name: &str, argv: &[&str]| {
         let mut args = vec!["add-mirror", "repo", name, &p.ticket, &p.tip, "-", "--"];
@@ -164,7 +164,7 @@ fn transport_argument_boundaries_and_mirror_names() {
 #[test]
 #[ignore = "requires host Git"]
 fn unconfirmed_transport_and_concurrent_reconciliation() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     let plan = landed(&f, &base, 3, "one");
     bare(&f, "peer", "sha1");
     let recv = receiver();
@@ -263,7 +263,7 @@ fn send(f: &Fixture, path: &str, p: &Plan) {
 #[ignore = "requires host Git"]
 fn publish_in_order_and_keep_destinations_independent() {
     for format in ["sha1", "sha256"] {
-        let (mut f, base) = start(format, "topic");
+        let (mut f, base) = start(format, "branch");
         let recv = receiver();
         bare(&f, "primary", format);
         f.git(&["push", "primary", &format!("{base}:{MAIN}")]);
@@ -325,7 +325,7 @@ fn publish_in_order_and_keep_destinations_independent() {
 #[test]
 #[ignore = "requires host Git"]
 fn reconcile_an_already_published_ref_and_refuse_divergence() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     let a = landed(&f, &base, 3, "first");
     for path in ["sent", "other"] {
         bare(&f, path, "sha1");
@@ -366,7 +366,7 @@ fn reconcile_an_already_published_ref_and_refuse_divergence() {
 #[ignore = "requires host Git"]
 fn send_only_verified_increments_at_known_boundaries() {
     for format in ["sha1", "sha256"] {
-        let (f, base) = start(format, "topic");
+        let (f, base) = start(format, "branch");
         let mut data = Vec::new();
         for i in 0..1024u32 {
             data.extend_from_slice(&Sha256::digest(&i.to_be_bytes()));
@@ -381,9 +381,10 @@ fn send_only_verified_increments_at_known_boundaries() {
         *data.get_mut(16000).unwrap() ^= 1;
         fs::write(f.scratch.join("data"), &data).unwrap();
         f.git(&["add", "data"]);
+        f.reopen();
         f.submit("edit");
         let prior = packs(f.scratch.path());
-        let q = landed(&f, &p.tip, 6, "second increment");
+        let q = landed(&f, &p.tip, 7, "second increment");
         let pack = packs(f.scratch.path())
             .into_iter()
             .find(|file| !prior.contains(file))
@@ -416,7 +417,8 @@ fn send_only_verified_increments_at_known_boundaries() {
             git_bytes(&f.scratch.join("small"), &["show", "main:data"]),
             data
         );
-        let r = landed(&f, &q.tip, 8, "single increment");
+        f.reopen();
+        let r = landed(&f, &q.tip, 10, "single increment");
         send(&f, "small", &r);
     }
 }
@@ -433,7 +435,7 @@ pub(super) fn after_checkpoint(f: &Fixture, base: &str, p: &Plan) {
 #[test]
 #[ignore = "requires host Git"]
 fn delivery_attempts_survive_restart_and_pin_the_outcome() {
-    let (mut f, base) = start("sha1", "topic");
+    let (mut f, base) = start("sha1", "branch");
     let p = landed(&f, &base, 3, "one");
     register(&f, "remote", &p, &base);
     let log = ["mirror-log", "repo", "remote"];
@@ -500,7 +502,7 @@ fn held_transfer(f: &Fixture, mut command: Command) -> (std::process::Child, Str
 #[test]
 #[ignore = "requires host Git"]
 fn stale_completion_cannot_advance_or_replace_a_retry() {
-    let (mut f, base) = start("sha256", "topic");
+    let (mut f, base) = start("sha256", "branch");
     let p = landed(&f, &base, 3, "one");
     let recv = receiver();
     bare(&f, "peer", "sha256");
@@ -568,7 +570,7 @@ fn stale_completion_cannot_advance_or_replace_a_retry() {
 #[test]
 #[ignore = "requires host Git"]
 fn paged_attempts_and_full_width_divergence() {
-    let (f, base) = start("sha256", "topic");
+    let (f, base) = start("sha256", "branch");
     let p = landed(&f, &base, 3, "one");
     let recv = receiver();
     bare(&f, "peer", "sha256");
@@ -618,7 +620,7 @@ fn paged_attempts_and_full_width_divergence() {
 #[test]
 #[ignore = "requires host Git"]
 fn restored_publishers_need_per_destination_reconciliation() {
-    let (mut f, base) = start("sha1", "topic");
+    let (mut f, base) = start("sha1", "branch");
     let p = landed(&f, &base, 3, "one");
     for path in ["empty", "sent", "current", "other"] {
         bare(&f, path, "sha1");
@@ -724,7 +726,7 @@ fn restored_publishers_need_per_destination_reconciliation() {
 #[test]
 #[ignore = "requires host Git"]
 fn resume_retires_pre_restore_sending_and_blocks_late_completion() {
-    let (mut f, base) = start("sha256", "topic");
+    let (mut f, base) = start("sha256", "branch");
     let p = landed(&f, &base, 3, "one");
     let recv = receiver();
     bare(&f, "peer", "sha256");
@@ -768,16 +770,19 @@ fn resume_retires_pre_restore_sending_and_blocks_late_completion() {
 #[test]
 #[ignore = "requires host Git"]
 fn publish_through_stops_at_selection_and_resumes_after_partial_failure() {
-    let (mut f, base) = start("sha256", "topic");
+    let (mut f, base) = start("sha256", "branch");
     let a = landed(&f, &base, 3, "one");
     let before = packs(f.scratch.path());
-    let b = landed(&f, &a.tip, 5, "two");
+    f.reopen();
+    let b = landed(&f, &a.tip, 6, "two");
     let damaged = packs(f.scratch.path())
         .into_iter()
         .find(|p| !before.contains(p))
         .unwrap();
-    let c = landed(&f, &b.tip, 7, "three");
-    let d = landed(&f, &c.tip, 9, "four");
+    f.reopen();
+    let c = landed(&f, &b.tip, 9, "three");
+    f.reopen();
+    let d = landed(&f, &c.tip, 12, "four");
     bare(&f, "peer", "sha256");
     register(&f, "peer", &a, "-");
     let recv = receiver();
@@ -854,7 +859,7 @@ fn publish_through_stops_at_selection_and_resumes_after_partial_failure() {
     assert_eq!(
         rows,
         format!(
-            "1 4 {} sent {}\n2 6 {} retry -\n3 6 {} sent {}\n4 8 {} sent {}\n",
+            "1 4 {} sent {}\n2 7 {} retry -\n3 7 {} sent {}\n4 10 {} sent {}\n",
             a.ticket, a.tip, b.ticket, b.ticket, b.tip, c.ticket, c.tip
         )
     );
@@ -906,7 +911,7 @@ pub(super) fn batch_limit(f: &Fixture, first: &Plan, end: &Plan, last: &Plan) {
 #[test]
 #[ignore = "requires host Git"]
 fn overview_pages_pin_each_mirror_status() {
-    let (mut f, base) = start("sha256", "topic");
+    let (mut f, base) = start("sha256", "branch");
     let p = landed(&f, &base, 3, "one");
     let first = ["mirrors", "repo"];
     assert_eq!(f.run(&first), "");
@@ -962,7 +967,7 @@ fn overview_pages_pin_each_mirror_status() {
 #[ignore = "requires host Git"]
 fn private_review_reports_each_destination_without_transport_data() {
     for format in ["sha1", "sha256"] {
-        let (mut f, base) = start(format, "topic");
+        let (mut f, base) = start(format, "branch");
         let p = landed(&f, &base, 3, "first");
         assert!(review::view(&f, "").contains("?mirrors="));
         assert!(review::view(&f, "mirrors=").contains("No destinations"));
@@ -1018,7 +1023,7 @@ fn private_review_reports_each_destination_without_transport_data() {
 #[ignore = "requires host Git"]
 fn publish_queue_is_bound_ordered_and_restartable() {
     for format in ["sha1", "sha256"] {
-        let (mut f, base) = start(format, "topic");
+        let (mut f, base) = start(format, "branch");
         let recv = receiver();
         let run = ["publish-queue", "repo", "primary", "--", &recv, "primary"];
         let log = ["mirror-log", "repo", "primary"];

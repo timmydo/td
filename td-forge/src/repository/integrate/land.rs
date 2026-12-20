@@ -174,9 +174,9 @@ pub(super) fn run(
     let mut buf = [0; 256];
     let header = pack::candidate_header(&mut buf, format, pair.target.id, id)?;
     let incoming = data.strip_prefix(header.as_bytes()).ok_or_else(invalid)?;
-    let installed = pair
-        .objects
-        .receive_pack(admission, Some(pair.target), MAIN, tip, incoming)?;
+    let installed =
+        pair.objects
+            .receive_pack(admission, Some(&pair.target), MAIN, tip, incoming)?;
     drop(data);
     commit(Update::Installed(&installed.branch.1))?;
     if let Some(bytes) = installed.index {

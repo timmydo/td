@@ -161,6 +161,27 @@ impl Suffix<'_> {
             }
         }
     }
+
+    // The suffix as a verified pack without its trailer.
+    fn body(self, admission: &impl Reservations) -> Result<Vec<u8>, Failure> {
+        let Self {
+            mut snapshot,
+            head,
+            tip,
+            start,
+        } = self;
+        match start {
+            Boundary::Series(i) => {
+                timed("verify-suffix", || snapshot.verify_since(head, i))?;
+                snapshot.drop_through(i)?;
+                snapshot.entries(admission, tip, None)
+            }
+            Boundary::Checkpoint(cut) => {
+                timed("verify-checkpoint", || snapshot.verify_checkpoint(head))?;
+                snapshot.entries(admission, tip, Some(cut))
+            }
+        }
+    }
 }
 
 // Include framing so a changed size or trailer cannot seed a new index.
@@ -256,6 +277,11 @@ impl Snapshot {
         header: &[u8],
         out: &mut impl Write,
     ) -> Result<(), Failure> {
+        self.drop_through(base)?;
+        self.send_entries(admission, tip, None, header, out)
+    }
+
+    fn drop_through(&mut self, base: usize) -> Result<(), Failure> {
         let files = &mut self.bodies.0;
         let keep = base
             .checked_add(self.root.packs().len())
@@ -263,7 +289,7 @@ impl Snapshot {
             .filter(|&n| n != 0)
             .ok_or_else(invalid)?;
         files.truncate(keep);
-        self.send_entries(admission, tip, None, header, out)
+        Ok(())
     }
 
     fn send_entries(
@@ -274,6 +300,38 @@ impl Snapshot {
         header: &[u8],
         out: &mut impl Write,
     ) -> Result<(), Failure> {
+        let (len, count) = self.tally(tip, cut)?;
+        if let (None, [only]) = (cut, self.bodies.0.as_mut_slice()) {
+            only.get_mut().rewind()?;
+            out.write_all(header)?;
+            let width = tip.format().width();
+            return Ok(copy_exact(only.get_mut(), (len + width) as u64, out)?);
+        }
+        let bytes = self.fill(admission, len, count)?;
+        let trailer = hash(tip.format(), &bytes);
+        out.write_all(header)?;
+        out.write_all(&bytes)?;
+        out.write_all(trailer.as_bytes())?;
+        Ok(out.flush()?)
+    }
+
+    // The remaining segments as one pack without its trailer.
+    fn entries(
+        mut self,
+        admission: &impl Reservations,
+        tip: td_git::Tip<'_>,
+        cut: Option<checkpoint::Cut>,
+    ) -> Result<Vec<u8>, Failure> {
+        let (len, count) = self.tally(tip, cut)?;
+        self.fill(admission, len, count)
+    }
+
+    // Check each remaining segment and position it after its prefix.
+    fn tally(
+        &mut self,
+        tip: td_git::Tip<'_>,
+        cut: Option<checkpoint::Cut>,
+    ) -> Result<(usize, u32), Failure> {
         let files = &mut self.bodies.0;
         // OFS distances stay local. REF bases can be in the omitted
         // closure, an earlier increment or the original input itself.
@@ -310,21 +368,22 @@ impl Snapshot {
                 .checked_sub(cut.count)
                 .filter(|&n| n > 0)
                 .ok_or_else(invalid)?;
-        } else if let [only] = files.as_mut_slice() {
-            only.get_mut().rewind()?;
-            out.write_all(header)?;
-            return Ok(copy_exact(only.get_mut(), (len + width) as u64, out)?);
         }
+        Ok((len, count))
+    }
+
+    fn fill(
+        mut self,
+        admission: &impl Reservations,
+        len: usize,
+        count: u32,
+    ) -> Result<Vec<u8>, Failure> {
         let mut bytes = td_alloc::filled_vec(admission, len, 0).map_err(pack::Error::from)?;
         let mut dst = bytes.as_mut_slice();
         dst.write_all(b"PACK\0\0\0\x02")?;
         dst.write_all(&count.to_be_bytes())?;
         self.bodies.read_exact(dst)?;
-        let trailer = hash(tip.format(), &bytes);
-        out.write_all(header)?;
-        out.write_all(&bytes)?;
-        out.write_all(trailer.as_bytes())?;
-        Ok(out.flush()?)
+        Ok(bytes)
     }
 }
 
@@ -779,7 +838,7 @@ impl Objects {
     pub fn receive_pack(
         &self,
         admission: &(impl Reservations + Sync),
-        base: Option<Head>,
+        base: Option<&Head>,
         base_ref: &str,
         tip: td_git::Tip<'_>,
         incoming: &[u8],
@@ -792,9 +851,9 @@ impl Objects {
         };
         let update = tip.increment(incoming, hash)?;
         let (mut snapshot, size) = timed("pin-base", || {
-            self.pin(admission, &base, update.base_limit())
+            self.pin(admission, base, update.base_limit())
         })?;
-        let cache = self.cache(admission, &base, base_ref, &snapshot)?;
+        let cache = self.cache(admission, base, base_ref, &snapshot)?;
         let checkpoint = base.parts.len() == MAX_INCREMENTS;
         let fast = match cache {
             Some(cache) => timed("extend-indexed", || {
@@ -813,7 +872,7 @@ impl Objects {
             Some(index) => index,
             None => {
                 let body = timed("authenticate-base", || {
-                    Self::authenticated_body(admission, &base, &mut snapshot, size)
+                    Self::authenticated_body(admission, base, &mut snapshot, size)
                 })?;
                 timed("rebuild-index", || {
                     update.rebuild_index(admission, base.id, &body, hash)
@@ -822,7 +881,7 @@ impl Objects {
         };
         if checkpoint {
             let (branch, binding) = timed("store-checkpoint", || {
-                self.checkpoint(admission, &base, &mut snapshot, tip, incoming)
+                self.checkpoint(admission, base, &mut snapshot, tip, incoming)
             })?;
             return Ok(Installed {
                 branch,
@@ -1015,6 +1074,120 @@ impl Objects {
             }
         }
     }
+
+    /// Offer main first, then each other ref. Main travels as a suffix
+    /// or whole; each other wanted ref adds the objects main lacks.
+    pub fn upload_refs(
+        &self,
+        admission: &impl Reservations,
+        format: Format,
+        refs: &[Ref],
+        input: impl Read,
+        mut out: impl Write,
+    ) -> Result<(), Failure> {
+        let main = refs
+            .first()
+            .filter(|r| r.name == integrate::MAIN)
+            .ok_or_else(invalid)?;
+        let head = &main.head;
+        let mut buf = [0; 64];
+        let id = format_into(&mut buf, format_args!("{}", head.id)).map_err(|_| invalid())?;
+        let tip = td_git::Tip::from_ref(format, id, integrate::MAIN).ok_or_else(invalid)?;
+        let (mut snapshot, size) =
+            timed("pin-upload", || self.pin(admission, head, pack::MAX_PACK))?;
+        if !tip.accepts_pack(&snapshot.prefix, size) {
+            return Err(invalid().into());
+        }
+        let checkpoint = self.read_cuts(head, &snapshot).ok();
+        let known = checkpoint
+            .as_ref()
+            .map_or(head.bases.as_slice(), |table| table.bases());
+        // A client holding main's tip needs no part of main.
+        let mut bases =
+            td_alloc::with_capacity_in(admission, known.len() + 1).map_err(pack::Error::from)?;
+        td_alloc::extend_from_slice_in(admission, &mut bases, known).map_err(pack::Error::from)?;
+        td_alloc::push_in(admission, &mut bases, head.id).map_err(pack::Error::from)?;
+        let mut tips =
+            td_alloc::with_capacity_in(admission, refs.len()).map_err(pack::Error::from)?;
+        for r in refs {
+            td_alloc::push_in(admission, &mut tips, r.head.id).map_err(pack::Error::from)?;
+        }
+        advertise_refs(format, refs, &mut out)?;
+        let mut fetch =
+            td_git::Fetch::with_tips(format, &tips, &bases).ok_or(refs::Error::Limit)?;
+        let mut body = match crate::exchange(&mut fetch, input, &mut out)? {
+            Transfer::Finish => return Ok(()),
+            Transfer::Since(i) if i == known.len() => {
+                let mut empty =
+                    td_alloc::with_capacity_in(admission, 12).map_err(pack::Error::from)?;
+                td_alloc::extend_from_slice_in(admission, &mut empty, b"PACK\0\0\0\x02\0\0\0\0")
+                    .map_err(pack::Error::from)?;
+                empty
+            }
+            Transfer::Since(i) => Suffix {
+                snapshot,
+                head,
+                tip,
+                start: Boundary::at(head, checkpoint.as_ref(), i)?,
+            }
+            .body(admission)?,
+            Transfer::Full => {
+                let mut whole = timed("assemble-full", || {
+                    Self::assemble(admission, head, &mut snapshot, size)
+                })?;
+                let body = usize::try_from(size)
+                    .ok()
+                    .and_then(|n| n.checked_sub(format.width()))
+                    .ok_or_else(invalid)?;
+                whole.truncate(body);
+                whole
+            }
+        };
+        let mut writer = pack::Writer::resume(admission, &mut body, 0, pack::MAX_PACK)?;
+        let mut seen = pack::IdSet::default();
+        self.inspect(admission, head, tip, |main| {
+            let mut skip = |id| main.contains(id);
+            for (i, r) in refs.iter().enumerate().skip(1) {
+                if !fetch.wanted(i) || r.head.id == head.id {
+                    continue;
+                }
+                let mut buf = [0; 64];
+                let id =
+                    format_into(&mut buf, format_args!("{}", r.head.id)).map_err(|_| invalid())?;
+                let tip = td_git::Tip::from_ref(format, id, &r.name).ok_or_else(invalid)?;
+                self.inspect(admission, &r.head, tip, |branch| {
+                    Ok(branch.export_closure(&mut skip, &mut seen, &mut writer)?)
+                })?;
+            }
+            Ok(())
+        })?;
+        writer.finish(format, &hash)?;
+        out.write_all(&body)?;
+        Ok(out.flush()?)
+    }
+}
+
+// Main first, as HEAD too, then every other ref in table order.
+fn advertise_refs(format: Format, refs: &[Ref], out: &mut impl Write) -> io::Result<()> {
+    let mut buf = [0; 64];
+    for (i, r) in refs.iter().enumerate() {
+        let id = format_into(&mut buf, format_args!("{}", r.head.id)).map_err(|_| invalid())?;
+        if i == 0 {
+            crate::packet(
+                out,
+                &[
+                    id,
+                    " HEAD\0ofs-delta thin-pack symref=HEAD:",
+                    &r.name,
+                    " object-format=",
+                    format.name(),
+                ],
+            )?;
+        }
+        crate::packet(out, &[id, " ", &r.name])?;
+    }
+    out.write_all(b"0000")?;
+    out.flush()
 }
 
 #[cfg(test)]

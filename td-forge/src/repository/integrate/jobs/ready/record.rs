@@ -67,7 +67,7 @@ impl<'a> Request<'a> {
             }
             _ => return Err(invalid().into()),
         };
-        if fields.next().is_some() || !valid_topic(topic) || result == against || source == through
+        if fields.next().is_some() || !submittable(topic) || result == against || source == through
         {
             return Err(invalid().into());
         }

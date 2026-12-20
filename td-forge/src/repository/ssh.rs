@@ -7,21 +7,47 @@ use integrate::MAIN;
 pub(super) mod mail;
 pub(super) mod task;
 
+/// Main's tip as a branch's new starting point.
 #[derive(Clone, Copy)]
 pub(super) struct Seed {
     pub id: Id,
     series: u64,
     root: [u8; 32],
+    // The generation whose main state this is.
+    at: u64,
+}
+
+impl Seed {
+    /// Main as generation `at` left it.
+    pub(super) fn of(main: &Head, at: u64) -> Self {
+        Self {
+            id: main.id,
+            series: main.series,
+            root: main.digest,
+            at,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Submission<'a> {
     actor: &'a str,
     version: u64,
+    grant: &'a str,
     pub seed: Option<Seed>,
 }
 
-impl Submission<'_> {
+impl<'a> Submission<'a> {
+    /// The caller checked that the grant covers the branch it writes.
+    pub(super) fn new(actor: &'a str, version: u64, grant: &'a str, seed: Option<Seed>) -> Self {
+        Self {
+            actor,
+            version,
+            grant,
+            seed,
+        }
+    }
+
     pub(super) fn commit(
         self,
         db: &mut Db<'_>,
@@ -31,13 +57,16 @@ impl Submission<'_> {
         write: CallIn<'_>,
     ) -> Result<bool, Failure> {
         let epoch = db.ready.store_epoch;
+        if !receive::covers(self.grant, edit.name) {
+            return Err(Failure::AccessDenied);
+        }
         let auth = CallIn {
             statement: db.statement("authorize_push")?,
             args: &[
                 Arg::Value(Uint(generation)),
                 Arg::Value(Text(self.actor)),
                 Arg::Value(Uint(self.version)),
-                Arg::Value(Text(edit.name)),
+                Arg::Value(Text(self.grant)),
                 Arg::Value(Bytes(&epoch)),
             ],
         };
@@ -60,12 +89,13 @@ impl Submission<'_> {
             0
         };
         let start = CallIn {
-            statement: db.statement("seed_topic")?,
+            statement: db.statement("seed_branch")?,
             args: &[
                 Arg::Value(Uint(base)),
                 Arg::Value(Text(edit.name)),
                 Arg::Value(Text(old)),
                 Arg::Value(Text(tip)),
+                Arg::Value(Uint(seed.at)),
                 Arg::Value(Uint(seed.series)),
                 Arg::Value(Bytes(&seed.root)),
                 Arg::Value(Uint(inherit)),
@@ -80,15 +110,14 @@ impl Submission<'_> {
 }
 
 fn configure(
-    admission: &impl Reservations,
     path: &Path,
     actor: &str,
     previous: u64,
-    topic: &str,
+    grant: &str,
     access: &str,
 ) -> Result<(), Failure> {
     integrate::check_name(actor)?;
-    if !valid_topic(topic)
+    if !receive::valid_grant(grant)
         || !matches!(access, "off" | "write" | "trusted-sha1")
         || previous == u64::MAX
         || (previous == 0 && access == "off")
@@ -108,18 +137,9 @@ fn configure(
                 return Err(Failure::Usage);
             }
             if previous == 0 {
-                heads(db, admission, format)?.preflight(&[Change {
-                    name: topic,
-                    old: None,
-                    new: Some(()),
-                }])?;
                 let mut n = 0;
-                db.query("agents", &[], |row| {
+                db.query("agents", &[], |_| {
                     n += 1;
-                    let other = text(&row, 2)?;
-                    if other == topic || refs::conflicts(other, topic) {
-                        return Err(refs::Error::Conflict.into());
-                    }
                     Ok(())
                 })?;
                 if n >= refs::MAX_BRANCHES {
@@ -134,7 +154,7 @@ fn configure(
             args: &[
                 Arg::Value(Text(actor)),
                 Arg::Value(Uint(previous)),
-                Arg::Value(Text(topic)),
+                Arg::Value(Text(grant)),
                 Arg::Value(Text(access)),
                 Arg::Value(Bytes(&epoch)),
                 Arg::Value(Uint(generation)),
@@ -185,33 +205,23 @@ fn list(path: &Path, after: Option<u64>, mut out: impl Write) -> Result<(), Fail
     Ok(out.flush()?)
 }
 
-enum Request<'a> {
-    Main,
-    Topic,
-    Push(Option<&'a str>),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Fetch,
+    Push,
 }
 
-fn parse<'a>(project: &str, command: &'a str) -> Result<Request<'a>, Failure> {
+fn parse(project: &str, command: &str) -> Result<Request, Failure> {
     integrate::check_name(project)?;
     let (verb, argument) = command.split_once(" '").ok_or(Failure::Usage)?;
     let path = argument.strip_suffix('\'').ok_or(Failure::Usage)?;
     let path = path.strip_prefix('/').unwrap_or(path);
-    let suffix = path.strip_prefix(project).ok_or(Failure::Usage)?;
-    match (verb, suffix) {
-        ("git-upload-pack", "") => Ok(Request::Main),
-        ("git-upload-pack", "/topic") => Ok(Request::Topic),
-        ("git-receive-pack", "") => Ok(Request::Push(None)),
-        ("git-receive-pack", path) => {
-            let old = path
-                .strip_prefix("/onto/")
-                .filter(|s| {
-                    matches!(s.len(), 40 | 64)
-                        && s.bytes()
-                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                })
-                .ok_or(Failure::Usage)?;
-            Ok(Request::Push(Some(old)))
-        }
+    if path != project {
+        return Err(Failure::Usage);
+    }
+    match verb {
+        "git-upload-pack" => Ok(Request::Fetch),
+        "git-receive-pack" => Ok(Request::Push),
         _ => Err(Failure::Usage),
     }
 }
@@ -220,10 +230,9 @@ struct Session {
     ready: Ready,
     objects: Objects,
     format: Format,
-    topic: String,
-    head: Head,
-    old: Option<Id>,
-    seed: Option<Seed>,
+    grant: String,
+    refs: Vec<Ref>,
+    main_at: Option<u64>,
 }
 
 fn authorized(
@@ -251,17 +260,18 @@ fn authorized(
         Ok(())
     })?;
     grant
-        .filter(|s| valid_topic(s))
+        .filter(|s| receive::valid_grant(s))
         .ok_or(Failure::AccessDenied)
 }
 
+// Main, then every submittable branch, as one snapshot saw them. Every
+// agent reads every branch; the grant limits only what it writes.
 fn admit(
     admission: &impl Reservations,
     path: &Path,
     actor: &str,
     version: u64,
     epoch: [u8; 16],
-    request: &Request<'_>,
 ) -> Result<Session, Failure> {
     integrate::check_name(actor)?;
     connect(|db| {
@@ -272,53 +282,37 @@ fn admit(
         let objects = Objects::open(path, &ready.store_id, false)?;
         db.snapshot(|db| {
             let (format, _) = current(db)?;
-            let topic = authorized(db, admission, actor, version, format)?;
-            let mut head = if matches!(request, Request::Main) {
-                None
-            } else {
-                branch(admission, db, format, &topic)?
-            };
-            let old = head.as_ref().map(|h| h.id);
-            let mut seed = None;
-            if let Request::Push(lease) = request {
-                heads(db, admission, format)?.preflight(&[Change {
-                    name: &topic,
-                    old,
-                    new: Some(()),
-                }])?;
-                if let Some(expected) = lease {
-                    let id = Id::from_hex(format, expected).ok_or(Failure::Usage)?;
-                    if old != Some(id) {
-                        return Err(refs::Error::Stale.into());
-                    }
-                    head = None;
+            let grant = authorized(db, admission, actor, version, format)?;
+            let mut names: Vec<String> = Vec::new();
+            db.query("heads", &[], |row| {
+                let name = text(&row, 0)?;
+                if submittable(name) {
+                    let name = td_alloc::string_in(admission, name)
+                        .map_err(|_| refs::Error::Allocation)?;
+                    td_alloc::push_in(admission, &mut names, name)
+                        .map_err(|_| refs::Error::Allocation)?;
                 }
-            } else if matches!(request, Request::Topic) && old.is_none() {
-                return Err(Failure::MissingBranch);
+                Ok(())
+            })?;
+            let mut refs = td_alloc::with_capacity_in(admission, names.len() + 1)
+                .map_err(|_| refs::Error::Allocation)?;
+            let main = branch(admission, db, format, MAIN)?.ok_or(Failure::MissingBranch)?;
+            let main_at = receive::main_tip(db, main.id)?;
+            let name = td_alloc::string_in(admission, MAIN).map_err(|_| refs::Error::Allocation)?;
+            td_alloc::push_in(admission, &mut refs, Ref { name, head: main })
+                .map_err(|_| refs::Error::Allocation)?;
+            for name in names {
+                let head = branch(admission, db, format, &name)?.ok_or_else(invalid)?;
+                td_alloc::push_in(admission, &mut refs, Ref { name, head })
+                    .map_err(|_| refs::Error::Allocation)?;
             }
-            let head = match head {
-                Some(h) => h,
-                None => {
-                    let main =
-                        branch(admission, db, format, MAIN)?.ok_or(Failure::MissingBranch)?;
-                    if matches!(request, Request::Push(_)) {
-                        seed = Some(Seed {
-                            id: main.id,
-                            series: main.series,
-                            root: main.digest,
-                        });
-                    }
-                    main
-                }
-            };
             Ok(Session {
                 ready,
                 objects,
                 format,
-                topic,
-                head,
-                old,
-                seed,
+                grant,
+                refs,
+                main_at,
             })
         })
     })
@@ -427,33 +421,22 @@ fn serve(
         ready,
         objects,
         format,
-        topic,
-        head,
-        old,
-        seed,
-    } = admit(admission, path, actor, version, epoch, &request)?;
+        grant,
+        refs,
+        main_at,
+    } = admit(admission, path, actor, version, epoch)?;
     let input = io::stdin().lock();
     match request {
-        Request::Main | Request::Topic => {
-            let name = if matches!(request, Request::Main) {
-                MAIN
-            } else {
-                &topic
-            };
-            objects.upload(admission, name, format, &head, input, out)
-        }
-        Request::Push(_) => receive::Offer {
+        Request::Fetch => objects.upload_refs(admission, format, &refs, input, out),
+        Request::Push => receive::AgentPush {
             ready,
             objects,
             format,
-            name: &topic,
-            base: Some(head),
-            old,
-            origin: Origin::Agent(Submission {
-                actor,
-                version,
-                seed,
-            }),
+            refs,
+            grant: &grant,
+            actor,
+            version,
+            main_at,
         }
         .serve(admission, input, out),
     }
@@ -489,12 +472,11 @@ pub(crate) fn run(
                 .unwrap_or(OsStr::new("0")))?)?),
             out,
         ),
-        ("set-agent", Some(name), Some(prev), Some(topic), Some(mode), None) => configure(
-            admission,
+        ("set-agent", Some(name), Some(prev), Some(grant), Some(mode), None) => configure(
             path,
             arg(&name)?,
             previous_number(arg(&prev)?)?,
-            arg(&topic)?,
+            arg(&grant)?,
             arg(&mode)?,
         ),
         ("ssh", Some(project), Some(name), Some(version), None, None) => serve(

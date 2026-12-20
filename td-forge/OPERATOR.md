@@ -57,8 +57,8 @@ git bundle create main.bundle refs/heads/main
 ssh operator init sha256
 ssh operator import < main.bundle
 ssh operator show-ref
-ssh operator protect-main "$base" 0 topic "$suite"
-ssh operator set-agent alpha 0 refs/heads/work/topic write
+ssh operator protect-main "$base" 0 branch "$suite"
+ssh operator set-agent alpha 0 refs/heads/ write
 ssh operator agents
 ssh operator set-builder laptop 0 20 1
 ```
@@ -75,7 +75,9 @@ restrict,command="builder laptop" ssh-ed25519 BASE64
 restrict,command="reader" ssh-ed25519 BASE64
 ```
 
-Agents clone and push `agent:td.git`. Readers clone main. A ready
+Agents clone, fetch and push `agent:td.git` like any Git remote; see
+[grant an agent workspace](#grant-an-agent-workspace). Readers clone
+main. A ready
 builder uses `--connect /usr/bin/ssh laptop ready` in the work-ready
 command below. For a generic suite use `worker laptop` instead of
 `builder laptop` and `--connect /usr/bin/ssh laptop checks` with
@@ -286,6 +288,18 @@ Rename the origin first if the review should take the old public name,
 then run `enable-https` once with the digest `set-review-host`
 printed.
 
+### Update the forge
+
+Take a whole-disk backup as described below before updating a disk
+whose forge schema changes. An update activates the new schema while
+the `forge-db` readiness probe runs, and no migration runs backward:
+returning to the previous build afterward means restoring that backup,
+with every grant, landing and review made since then lost. Update with
+`td-admin update-from-source` and reboot. The forge services start once
+the probe reports the store on the packaged schema; a new index is
+built online first, so a large store may take a few probes. Check
+`ssh operator main-policy` and `agents` afterward.
+
 ## Deploy and replace a cloud VM
 
 1. Build a new persistent disk with the profile above. Use
@@ -346,9 +360,9 @@ before changing a deployment.
 ## Portable setup
 
 This walkthrough starts with an imported `refs/heads/main`, the private
-td-db server running, and one agent topic. See
+td-db server running, and one agent grant. See
 [repository setup](DESIGN.md#local-branch-transactions)
-and [topic pushes](DESIGN.md#local-topic-pushes). For a local trial,
+and [branch pushes](DESIGN.md#local-branch-pushes). For a local trial,
 use an ordinary trusted Git client in place of an agent. The operator
 runs the forge commands. Keep the database socket and object directory private.
 Keep the agent and worker away from both.
@@ -359,6 +373,20 @@ server that handles login.
 Use a trusted private directory for the files below. Run one step at a
 time, stop on errors and discard incomplete output. Lowercase names in
 the commands stand for values selected from the preceding steps.
+
+A forge not run by the server profile migrates by hand. Back the store
+up first, stop agents and workers, and run the steps the profile's probe
+takes with the new build's `forge.tdb`:
+
+```sh
+td-db-server stats --run "$run"        # note version and migration
+td-db-server prepare --run "$run" --schema forge.tdb
+td-db-server begin --run "$run"        # only if prepare said "to begin"
+td-db-server activate --run "$run"     # repeat until its builds are done
+```
+
+`stats` must then report the new version. A server restarted after
+`prepare` but before `begin` forgets the prepared schema: prepare again.
 
 ## Set the policy once
 
@@ -378,57 +406,82 @@ including the tools, environment and rules for reuse.
 Protection is permanent. The zero applies only to an unprotected
 repository. Use the current version to rotate policy. This example
 uses two checks. A project with one suite can use
-[`topic` or `candidate`](DESIGN.md#protecting-main).
+[`branch` or `candidate`](DESIGN.md#protecting-main).
 
-## Give an agent a topic
+## Grant an agent workspace
 
-Use a separate restricted SSH account. Protect main first. For SHA-256
-repositories reserve one topic per identity as follows.
+The forge is the one remote trusted agents use, with plain Git. Give
+each machine that hosts agent workspaces one key and one name, and let
+it write every branch except main. Every enabled grant reads every
+branch. Each pushed branch is its own submission. Use a separate
+restricted SSH account and protect main first. For SHA-256
+repositories:
 
 ```sh
-"$forge" set-agent "$repo" alpha 0 refs/heads/work/topic write
+"$forge" set-agent "$repo" laptop 0 refs/heads/ write
 "$forge" agents "$repo"
 ```
 
-The second column is the grant. Install it literally in a restricted
-forced command for that key. The example uses OpenSSH syntax. Replace
-GRANT and the absolute paths with the local values. Use a fixed trusted
-environment. Disable other login methods, forwarding and interactive
-sessions for this account. Apply quotas and connection limits.
+`agents` prints NAME GRANT BRANCH MODE. The second column is the grant.
+A grant's branch is `refs/heads/` for every branch, a narrower prefix
+ending in `/` such as `refs/heads/work/`, or one full branch name. No
+grant covers main, and two names may share a grant. Install the grant
+literally in a restricted forced command for that key. The example uses
+OpenSSH syntax. Replace GRANT and the absolute paths with the local
+values. Use a fixed trusted environment. Disable other login methods,
+forwarding and interactive sessions for this account. Apply quotas and
+connection limits.
 
 ```text
-restrict,command="/bin/env TD_FORGE_RUN=/srv/forge/run /bin/td-forge ssh /srv/forge/repo td.git alpha GRANT" ssh-ed25519 KEY
+restrict,command="/bin/env TD_FORGE_RUN=/srv/forge/run /bin/td-forge ssh /srv/forge/repo td.git laptop GRANT" ssh-ed25519 KEY
 ```
+
+On the forge disk, put the delegation line in the file for
+`ssh operator keys` instead: `restrict,command="agent laptop GRANT"
+ssh-ed25519 KEY`.
 
 For SHA-1, only explicitly trusted writers may use this service.
 The operator must select `trusted-sha1` instead of `write`. The native
 receiver lacks SHA-1 collision detection. Keep untrusted contributors
 off SHA-1 stores. Revoke by repeating set-agent with the current numeric
-version (before the dot), same topic and `off`. Reissue the command
-after any rotation. After restore, audit all installed keys and
-reauthorize each wanted grant marked restored before enabling access.
+version (before the dot), the same branch and `off`, and remove the key
+line. Repeating set-agent with the current version and another branch
+or prefix changes the grant. Every change issues a new grant; reinstall
+the key line. After restore, audit all installed keys and reauthorize
+each wanted grant marked restored before enabling access.
 
-The agent can use an ordinary Git client with a configured SSH host.
+The agent uses an ordinary Git client with a configured SSH host.
 
 ```sh
 git clone host:td.git project
 cd project
 git switch -c work/topic
-# Commit work, then submit and inspect the remote topic.
+# Commit work, then submit it.
 git push origin HEAD:refs/heads/work/topic
-git fetch host:td.git/topic refs/heads/work/topic
+# Read main and every branch.
+git fetch origin
 ```
 
-Use the same push for subsequent advances. For a rolling topic,
-save the last submitted tip as `old` before rebasing onto origin/main.
-Check the tip against your own last push. After rebasing, submit with
-`git push "host:td.git/onto/$old" HEAD:refs/heads/work/topic`.
-A moved topic invalidates that lease. See
-[private Git](DESIGN.md#private-git-over-ssh) for audit and recovery.
+Use the same push for later advances. To replace a branch, for example
+after rebasing it, push with a lease on the tip you last pushed: `git
+push --force-with-lease=refs/heads/work/topic:OLD origin
+HEAD:refs/heads/work/topic`. A plain `--force` also replaces. The
+branch starts over from main: its preparation, checks and approval are
+dropped. Neither a new branch nor a replacement needs the latest main;
+landing rebases it. `git push origin :refs/heads/work/topic` deletes the
+branch and closes its submission. One push may carry several branches;
+each is accepted or refused on its own, and tags are refused. Landing
+all of a branch deletes it, so prune it locally with `git fetch
+--prune origin` and start the next change from `origin/main`; pushing
+the same name again opens a new branch. See [private
+Git](DESIGN.md#private-git-over-ssh) for audit and recovery.
 
 ### Track an interactive task
 
-Reserve the topic and grant above. Assign one new submission key to
+Grant the workspace as above, with a grant for exactly one branch: a
+task's submissions are its key's pushes, so `assign-task` refuses a
+prefix grant. Give each tracked task its own key and single-branch
+grant, alongside any machine-wide key. Assign one new submission key to
 this isolated workspace. Any holder of the same grant can read the
 instructions. Keep secrets out of them. Before its first push, record
 the grant and the exact current main ID from `show-ref`. For example,
@@ -441,8 +494,11 @@ printf '%s\n' 'Add a regression test for duplicate job claims' |
 ssh operator task alpha 1
 ```
 
-Here `1` is the version before the dot in the grant. On a portable
-host use `"$forge" assign-task "$repo" ...` and `"$forge" task "$repo" ...`.
+Here `1` is the version before the dot in the grant. `task` prints the
+name, version, the grant's branch, then the start, builder, workspace
+and session, and the instructions on the next line. Once the name holds
+a later grant the branch prints as `-`. On a portable host use
+`"$forge" assign-task "$repo" ...` and `"$forge" task "$repo" ...`.
 Read back the record after a lost reply. Each grant can have one task.
 Rotate the grant and update its key binding for a different task. The
 task itself creates no workspace, changes no access and schedules no work.
@@ -1030,13 +1086,13 @@ in an empty environment. Exit zero to accept work or one to skip.
 
 ### Recover a check
 
-Set `topic` and `pin` from the queue or submission log. Use the
+Set `branch` and `pin` from the queue or submission log. Use the
 full context as `key` for a full check or the ticket for a result
 check. Read both logs, including after losing command output.
 
 ```sh
-"$forge" job-log "$repo" "$topic" "$pin" "$key"
-"$forge" check-log "$repo" "$topic" "$pin" "$key"
+"$forge" job-log "$repo" "$branch" "$pin" "$key"
+"$forge" check-log "$repo" "$branch" "$pin" "$key"
 ```
 
 For a ready pool, fix the cause first, such as stale main history
@@ -1076,7 +1132,7 @@ records verified outcomes. Never pass the forge socket to a worker.
 ```
 
 Update `base` to the current main ID on the first line.
-Pick a pending row. Copy the full branch into `topic`, the `REV:TIP`
+Pick a pending row. Copy the full branch into `branch`, the `REV:TIP`
 field into `pin` and the preparation number into `previous`.
 Select the last original commit to include as `through`. This can
 be an earlier commit on a rolling branch.
@@ -1084,7 +1140,7 @@ Use the integrator's Git identity, Unix time and offset
 for `who`, for example `I. Example <i@example.org> 1760000000 +0000`.
 
 ```sh
-"$forge" prepare "$repo" "$topic" "$pin" "$base" "$through" "$who" "$previous"
+"$forge" prepare "$repo" "$branch" "$pin" "$base" "$through" "$who" "$previous"
 ```
 
 Read [the preparation row](DESIGN.md#durable-preparations). Save
@@ -1114,10 +1170,10 @@ and `finish-check` for `context`. Always run the ticket check.
 Starting a retry immediately invalidates the previous pass.
 
 ```sh
-"$forge" check-status "$repo" "$topic" "$pin" "$context"
-"$forge" check-status "$repo" "$topic" "$pin" "$ticket"
-"$forge" start-check "$repo" "$topic" "$pin" "$context" "$previous_full"
-"$forge" start-check "$repo" "$topic" "$pin" "$ticket" "$previous_record"
+"$forge" check-status "$repo" "$branch" "$pin" "$context"
+"$forge" check-status "$repo" "$branch" "$pin" "$ticket"
+"$forge" start-check "$repo" "$branch" "$pin" "$context" "$previous_full"
+"$forge" start-check "$repo" "$branch" "$pin" "$ticket" "$previous_record"
 ```
 
 Use `previous_full` and `previous_record` for the latest attempts of
@@ -1151,8 +1207,8 @@ Use `pass` for success and `fail` for failure.
 The forge records digests and verdicts. Retain the original reports.
 
 ```sh
-"$forge" finish-check "$repo" "$topic" "$pin" "$context" "$full" "$full_verdict" "$full_digest"
-"$forge" finish-check "$repo" "$topic" "$pin" "$ticket" "$record" "$record_verdict" "$record_digest"
+"$forge" finish-check "$repo" "$branch" "$pin" "$context" "$full" "$full_verdict" "$full_digest"
+"$forge" finish-check "$repo" "$branch" "$pin" "$ticket" "$record" "$record_verdict" "$record_digest"
 "$forge" candidate-status "$repo" "$ticket"
 ```
 
@@ -1249,7 +1305,7 @@ queue. Approval never carries over to a different ticket.
 ```
 
 After an uncertain reply, inspect status and the log before retrying.
-A landed prefix leaves its remaining work in the queue. The topic ref
+A landed prefix leaves its remaining work in the queue. The branch ref
 remains available for a later push.
 
 ### Review in a browser
@@ -1427,7 +1483,7 @@ login, expiry and isolation with a disposable repository first.
 On a conflict, reopen the queue. If a reply is lost, reopen the old
 review link and follow **Decision history** before trying again.
 It shows the approval evidence, browser actor and landing generation
-when available. **Same topic** links adjacent prepared revisions and
+when available. **Same branch** links adjacent prepared revisions and
 repeated preparations of one revision. Check the grant and task before
 assuming the same agent submitted both. **Latest preparation** may
 already be stale. Use the queue for current work. The same records

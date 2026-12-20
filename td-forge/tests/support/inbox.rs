@@ -126,6 +126,18 @@ impl Fixture {
         assert!(!r.status.success() && r.stdout.is_empty(), "{args:?}");
     }
 
+    /// A landing retires the branch it fully lands. Start it again from
+    /// main, as an agent's next push does.
+    fn reopen(&self) {
+        let refs = self.run(&["show-ref", "repo"]);
+        assert!(!refs.contains(&format!(" {TOPIC}\n")));
+        let main = refs
+            .lines()
+            .find_map(|l| l.strip_suffix(&format!(" {MAIN}")))
+            .unwrap();
+        self.run(&["fork-ref", "repo", MAIN, main, TOPIC]);
+    }
+
     fn push(&self) -> String {
         let root = self.scratch.path();
         let url = format!("file://{}/repo", root.display());

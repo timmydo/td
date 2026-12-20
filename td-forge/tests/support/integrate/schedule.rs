@@ -20,7 +20,7 @@ pub(super) fn latest(f: &Fixture, pin: &str) -> Plan {
 #[ignore = "requires host Git"]
 fn idle_and_repeated_preparation() {
     for format in ["sha1", "sha256"] {
-        let (f, base) = start(format, "topic");
+        let (f, base) = start(format, "branch");
         f.reject(&["prepare-queue", "repo"]);
         f.reject(&["prepare-queue", "repo", WHO]);
         f.reject(&["prepare-queue", "repo", "bad"]);
@@ -55,7 +55,7 @@ fn idle_and_repeated_preparation() {
 #[test]
 #[ignore = "requires host Git"]
 fn preserve_selection_and_continue_after_prefix() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     let first = f.submit("one");
     let last = f.submit("two");
     let pin = format!("4:{last}");
@@ -142,7 +142,7 @@ fn competing_passes_keep_current_work_and_reopen_explicitly() {
     for change in ["reopen", "policy", "restore"] {
         match change {
             "policy" => {
-                f.run(&["protect-main", "repo", &base, "1", "topic", SUITE]);
+                f.run(&["protect-main", "repo", &base, "1", "branch", SUITE]);
             }
             "restore" => f.db.restore(f.scratch.path()),
             _ => (),
@@ -155,7 +155,7 @@ fn competing_passes_keep_current_work_and_reopen_explicitly() {
 #[test]
 #[ignore = "requires host Git"]
 fn extra_headers_block_rewritten_history() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     f.git(&[
         "-c",
         "i18n.commitEncoding=ISO-8859-1",
@@ -173,7 +173,7 @@ fn extra_headers_block_rewritten_history() {
 #[test]
 #[ignore = "requires host Git"]
 fn already_landed_and_unsupported_submissions() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     let tip = f.submit("shared");
     also_submit(&f, &base);
     let both = f.run(PREPARE);
@@ -341,7 +341,7 @@ fn full_job_can_finish_after_main_moves() {
 #[test]
 #[ignore = "requires host Git"]
 fn concurrent_claims_reach_distinct_tickets() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     f.submit("one");
     also_submit(&f, &base);
     f.run(PREPARE);
@@ -369,7 +369,7 @@ fn concurrent_claims_reach_distinct_tickets() {
 #[test]
 #[ignore = "requires host Git"]
 fn claim_skips_paused_and_already_running_work() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     let tip = f.submit("one");
     also_submit(&f, &base);
     let pin = format!("3:{tip}");
@@ -389,7 +389,7 @@ fn claim_and_complete_preserve_individual_approval() {
     for (fmt, scope) in [
         ("sha256", "split"),
         ("sha1", "candidate"),
-        ("sha1", "topic"),
+        ("sha1", "branch"),
     ] {
         let (mut f, base) = start(fmt, scope);
         f.reject(&["claim-check", "repo", EVIDENCE]);
@@ -1151,7 +1151,7 @@ fn outbound_worker_checks_one_ticket_without_approval() {
 #[ignore = "requires host Git"]
 fn competing_outbound_workers_and_runner_loss() {
     use std::process::Stdio;
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     let bin = bridge(f.scratch.path());
     let first = f.submit("first");
     also_submit(&f, &base);

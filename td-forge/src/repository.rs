@@ -19,6 +19,7 @@ mod objects;
 mod receive;
 pub(super) mod ssh;
 pub(super) mod triage;
+pub(crate) use db::schema_version;
 use db::{connect, Db};
 use objects::{Objects, Pack};
 pub(super) use receive::receive;
@@ -101,6 +102,12 @@ struct Head {
     series: u64,
     parts: Vec<[u8; 32]>,
     bases: Vec<Id>,
+}
+
+/// A branch as one session saw it. Lists of refs hold main first.
+struct Ref {
+    name: String,
+    head: Head,
 }
 
 fn bytes<const N: usize>(row: &Row<'_>, i: usize) -> Result<[u8; N], Failure> {
@@ -200,7 +207,7 @@ fn read_head(
 
 type Edit<'a> = Change<'a, (Id, Pack)>;
 
-fn valid_topic(name: &str) -> bool {
+fn submittable(name: &str) -> bool {
     refs::valid_branch(name)
         && !matches!(
             name.strip_prefix("refs/heads/")
@@ -216,7 +223,7 @@ pub(super) fn fork(
     expected: &str,
     name: &str,
 ) -> Result<(), Failure> {
-    if !refs::valid_branch(source) || !valid_topic(name) {
+    if !refs::valid_branch(source) || !submittable(name) {
         return Err(Failure::BadBranch);
     }
     connect(|db| {
@@ -294,6 +301,8 @@ fn commit(
     let received = match origin {
         Origin::Operator => false,
         Origin::Receive | Origin::Agent(_) if matches!(changes, [c] if c.new.is_some()) => true,
+        // An agent may delete one branch it could write.
+        Origin::Agent(_) if !seeded && matches!(changes, [c] if c.old.is_some()) => false,
         Origin::Receive | Origin::Agent(_) => return Err(invalid().into()),
     };
     let guard = [Arg::Value(Uint(previous))];
@@ -495,7 +504,7 @@ pub(super) fn submissions(
     topic: Option<&str>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
-    if topic.is_some_and(|name| !valid_topic(name)) {
+    if topic.is_some_and(|name| !submittable(name)) {
         return Err(Failure::BadBranch);
     }
     connect(|db| {
@@ -619,7 +628,7 @@ impl<'a> Pin<'a> {
     ) -> Result<Self, Failure> {
         let name = name
             .to_str()
-            .filter(|s| valid_topic(s))
+            .filter(|s| submittable(s))
             .ok_or(Failure::BadBranch)?;
         let (revision, tip) = pin
             .to_str()

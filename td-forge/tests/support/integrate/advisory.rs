@@ -151,7 +151,7 @@ fn opt_in_exact_selection_and_private_report() {
 #[test]
 #[ignore = "requires host Git"]
 fn stale_and_failed_requests_are_single_use() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     let bin = schedule::bridge(f.scratch.path());
     let run = worker(&bin);
     let tip = f.submit("one");
@@ -197,7 +197,7 @@ fn stale_and_failed_requests_are_single_use() {
 #[test]
 #[ignore = "requires host Git"]
 fn approval_during_advisory_discards_late_result() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     let bin = schedule::bridge(f.scratch.path());
     let run = worker(&bin);
     let tip = f.submit("one");
@@ -237,7 +237,7 @@ fn approval_during_advisory_discards_late_result() {
 fn cancel_and_disconnected_claim_never_disclose_twice() {
     use std::io::Write;
     use std::process::Stdio;
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     let tip = f.submit("private-text");
     let pin = format!("3:{tip}");
     let p = prepare(&f, &pin, &base, &tip, "0");
@@ -285,7 +285,7 @@ fn cancel_and_disconnected_claim_never_disclose_twice() {
 #[test]
 #[ignore = "requires host Git"]
 fn damaged_first_branch_does_not_starve_next_request() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     let bin = schedule::bridge(f.scratch.path());
     let run = worker(&bin);
     enable(&f);

@@ -236,13 +236,13 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$
   object format. Keep the parent stable and complete initialization
   before use. After an initialization error, inspect both the database
   and destination before retrying.
-- `fork-ref REPO SOURCE EXPECTED TOPIC` creates an absent topic at an
+- `fork-ref REPO SOURCE EXPECTED BRANCH` creates an absent branch at an
   existing branch's exact tip. Supply full branch names and the full
   expected commit ID. The destination follows the same naming rules
   as `receive-pack`. Source and destination must be in the same
-  repository. A stale source, existing topic or namespace conflict
+  repository. A stale source, existing branch or namespace conflict
   fails the transaction. This records a branch creation in `ref-log`.
-  It grants no access to the topic.
+  It grants no access to the branch.
 - `update-refs REPO REF OLD BUNDLE [REF OLD BUNDLE ...]` takes one to
   sixteen changes. REF is a full branch name under the same rules as
   the bundle header. OLD is the exact current object ID or `-` for an
@@ -272,13 +272,13 @@ git clone --no-local --upload-pack="$forge upload-ref refs/heads/main" "file://$
   reachable base commit to the expected branch tip. Supply both full
   commit IDs. The comparison uses only the selected snapshot. It
   cannot compare divergent branches or preview a replay onto new main.
-- `review-base REPO TOPIC EXPECTED TARGET AGAINST` prints the full
-  commit ID of the first ancestor of the topic (including itself)
+- `review-base REPO BRANCH EXPECTED TARGET AGAINST` prints the full
+  commit ID of the first ancestor of the branch (including itself)
   reachable from the target. Pin both full branch names to their
   respective full IDs, EXPECTED and AGAINST. Use the result as BASE
-  for `series`, `diff-series` and `diff-paths` on the same topic tip.
-- `review-overlap REPO TOPIC EXPECTED TARGET AGAINST` uses the same
-  pinned pair and common base. It lists the topic's changed paths
+  for `series`, `diff-series` and `diff-paths` on the same branch tip.
+- `review-overlap REPO BRANCH EXPECTED TARGET AGAINST` uses the same
+  pinned pair and common base. It lists the branch's changed paths
   that also changed on the target or intersect a change from a file
   to a directory or vice versa. Each raw path ends in NUL.
 - `series REPO REF EXPECTED BASE` reads the commits after BASE through
@@ -315,10 +315,24 @@ running store between copies of that directory. The name detects
 accidental pairing with another store, but a restored copy retains the
 same ID.
 
-The client requires the exact `forge.tdb` compiled into it. During
-development, edit this single schema in place and create a fresh test
-store when it changes. Defer migrations until a deployed store needs
-to retain its data across a schema change.
+The client requires the exact `forge.tdb` compiled into it. A deployed
+store keeps its data across a schema change: give `forge.tdb` the next
+version and keep every change online (td-db's "Changing the schema":
+statements, removed indexes and checks, new tables and trailing
+columns). The server profile's `forge-db` readiness probe, `td-forge
+appliance database-ready`, compares the served version with the
+packaged one. When the store is one version behind it prepares
+`/etc/forge.tdb`, begins any builds and activates it, and reports ready
+only once the versions match. It refuses a newer store or a failed
+migration. Activation makes the previous build's clients fail with
+`SchemaChanged`, and no migration runs backward: rolling the deployment
+back after activation means restoring the backup taken before the
+update (OPERATOR.md, "Update the forge").
+Keep `tests/support/forge-v1.tdb`, the schema deployed stores held
+before their first migration, so the migration stays tested. Column
+renames are not online: the agents' grant and the candidates' branch
+keep their stored column name `topic`, and the stored branch scope
+keeps the value `topic`.
 
 Writers check names, leases and the proposed namespace against a
 consistent snapshot of at most 1,024 live branches. They disconnect
@@ -470,11 +484,11 @@ descriptions in one database snapshot. Release it before opening the
 two pack readers. Each reader has its own work limits and can require
 an entire assembled pack on a cache miss. Each verified index holds
 exactly the closure of its tip, so a commit ID in the target index
-is reachable there. Follow the topic's sole parents until the first
+is reachable there. Follow the branch's sole parents until the first
 such ID, with the series limits below. Require matching verified
 commit bodies on both sides. Reject unrelated histories, a merge
 before the common commit, stale tips and read errors without output.
-Merges on the target are fine. A topic already in the target yields
+Merges on the target are fine. A branch already in the target yields
 its own tip. This identifies the submitted range only. A replay onto
 the target still needs its own preview and approval.
 
@@ -496,19 +510,19 @@ Reading a trailer establishes no check result or approval.
 
 ### Local landing preview
 
-`landing-trees REPO TOPIC REV:TIP TARGET AGAINST THROUGH` previews
+`landing-trees REPO BRANCH REV:TIP TARGET AGAINST THROUGH` previews
 a nonempty prefix of an active submission. Pin the inbox entry and
 target ID in one database snapshot. Use full IDs throughout. THROUGH
 is the last submitted commit to include, often TIP. Find the review
 base and require a linear series through TIP, even if selecting a
-prefix. Reject a stale pin, an already integrated topic or a selection
+prefix. Reject a stale pin, an already integrated branch or a selection
 outside that range. Each line gives the source commit ID and resulting
 tree ID in replay order, including empty steps. No ref or review state
 changes. The preview is local, private and advisory. Refresh it before
 making a decision.
 
 A replay onto protected main can change every commit ID. Store the
-last integrated source ID on the topic when advancing main. On the
+last integrated source ID on the branch when advancing main. On the
 next preview against main, stop at the first Git common commit or
 this integrated prefix, whichever comes first walking back from TIP.
 Use that source tree as the old tree even when its commit is absent
@@ -551,7 +565,7 @@ Neither preview writes Git objects.
 
 ### Candidate commits
 
-`landing-series REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER`
+`landing-series REPO BRANCH REV:TIP TARGET AGAINST THROUGH COMMITTER`
 writes the exact candidate commits in the same batch format as
 `series`. Pass the committer as one argument, for example
 `Integrator <integrator@example.org> 1760000000 +0230`. Supply the
@@ -570,7 +584,7 @@ the proposed tip. The command writes no refs or objects.
 
 ### Exporting a candidate for checks
 
-`landing-bundle REPO TOPIC REV:TIP TARGET AGAINST THROUGH COMMITTER CANDIDATE`
+`landing-bundle REPO BRANCH REV:TIP TARGET AGAINST THROUGH COMMITTER CANDIDATE`
 takes the same inputs as `landing-series` plus its final commit ID.
 Recompute and compare the candidate before export. Write a private
 Git v3 bundle to stdout with AGAINST as its only prerequisite and
@@ -611,9 +625,9 @@ requires the target and cannot serve as a self-contained import.
 ### Changed paths
 
 For `review-overlap`, compare the net changes from the common base
-to each tip. Report a topic path once, in raw diff order, when the
+to each tip. Report a branch path once, in raw diff order, when the
 target also changed that path, a parent path or a path below it.
-For example, if the topic adds `a/file` and the target adds a file
+For example, if the branch adds `a/file` and the target adds a file
 `a`, report `a/file`. A target change at `a.c` alone does not count.
 Include identical edits. Changes undone before a tip do not count.
 This helps prioritize review. It cannot establish mergeability.
@@ -621,7 +635,7 @@ This helps prioritize review. It cannot establish mergeability.
 When either tip is the common base, there is no overlap. Otherwise
 apply the diff limits independently to both readers. Keep the two
 bounded diffs, a sorted list of borrowed target paths and the result,
-which fits within the topic diff. Share each reader's lookup budget
+which fits within the branch diff. Share each reader's lookup budget
 with the base search. Complete both walks before writing any output.
 
 `diff-commit` compares the selected commit with its sole parent, using
@@ -724,10 +738,10 @@ of all preceding bytes. Derive
 the exact length from the verified pack header and hash format.
 Change the version when verification rules invalidate prior results.
 
-### Local topic pushes
+### Local branch pushes
 
 `td-forge receive-pack REF REPO` accepts creation or fast-forward of one
-topic from a trusted local sender over standard input and output.
+branch from a trusted local sender over standard input and output.
 The operator fixes the full
 reference before starting the process. Use a private repository for
 pending work. For a local trial with the database running as above, run
@@ -739,8 +753,8 @@ once, using the exact commit assigned to the task.
 "$forge" fork-ref "$out/repo" refs/heads/main "$base" refs/heads/work/topic
 ```
 
-The sender sees the assigned commit on the topic and can push just
-the additional objects. Without this step, creating a topic by push
+The sender sees the assigned commit on the branch and can push just
+the additional objects. Without this step, creating a branch by push
 requires sending a complete snapshot.
 
 ```sh
@@ -748,7 +762,7 @@ git push --receive-pack="$forge receive-pack refs/heads/work/topic" \
     "file://$out/repo" HEAD:refs/heads/work/topic
 "$forge" ref-log "$out/repo"
 git clone --no-local --upload-pack="$forge upload-ref refs/heads/work/topic" \
-    "file://$out/repo" "$out/topic"
+    "file://$out/repo" "$out/branch"
 ```
 
 Repeat the push after committing further changes. The receiver checks
@@ -821,54 +835,120 @@ an SSH forced command or give it to sandboxed contributors.
 exchange or one [task](#task-workers) or [feedback](#review-feedback)
 read under an operator-installed
 forced command. See the
-[operator steps](OPERATOR.md#give-an-agent-a-topic). The server supplies
+[operator steps](OPERATOR.md#grant-an-agent-workspace). The server supplies
 SSH_ORIGINAL_COMMAND. For Git accept exactly git-upload-pack or git-receive-pack,
-one space and a single-quoted project path with at most one leading slash.
-PROJECT and NAME use builder name syntax. No shell evaluation, client
-filesystem paths or lookup by ref prefix. The project serves main on
-read and the assigned topic on write. The /topic suffix reads that
-topic alone. Each read is pinned at admission. Revocation prevents
-new sessions and pending writes. Bound the exchange to ten minutes
-and enforce storage, process, memory and connection limits at the host.
+one space and the single-quoted project path with at most one leading
+slash, and nothing after it. PROJECT and NAME use builder name syntax.
+No shell evaluation or client filesystem paths. Each exchange is
+pinned at admission to one database snapshot of main and every branch.
+Revocation prevents new sessions and pending writes.
+Bound the exchange to ten minutes and enforce storage, process, memory
+and connection limits at the host.
 
-`set-agent REPO NAME PREVIOUS TOPIC MODE` requires main protection.
-Zero creates a permanent exact reservation of an unused topic,
-excluding prefix conflicts. Retry a stale enrollment if the branch
-table moved after preflight. Each change checks the prior version
-and advances it. The modes are write for SHA-256, trusted-sha1 for
-explicitly trusted SHA-1 writers and off to suspend. Keep the local
-operator commands private and respect reservations in local edits.
-`agents REPO` prints NAME GRANT TOPIC MODE. GRANT combines version and
-store epoch, so restore requires reauthorization and new bindings.
-The current grant is checked again in the write transaction.
-`agent-pushes REPO [AFTER]` pages up to 128 entries of ref generation,
-actor and version in ascending order, exclusive of AFTER. Join the
-generation with ref-log for the submitted edit.
+The forge is the one remote a trusted agent uses, named `origin`, with
+plain Git: `git fetch` reads main and every branch, and `git push origin
+HEAD:refs/heads/NAME` writes the branches the grant covers. A grant
+names one branch, or a prefix ending in `/` under `refs/heads/`:
+`refs/heads/` covers every branch, and `refs/heads/work/` covers
+`refs/heads/work/x` but not `refs/heads/workx`. No grant covers main.
+Grants are permissions, not reservations: two keys may share one, and an
+operator's branch under a prefix is writable through it. Give each
+machine its own key and name.
 
-First push advertises main as a common base, creates the assigned
-topic from it and requires a fast-forward. Later pushes advertise
-the topic. A write to PROJECT/onto/OLD requests a fresh base at
-current main with a lease on the exact previous topic ID. This
-allows rolling replacements after landing. OLD is the full lowercase
-object ID. Only main is advertised in that exchange. The main seed
-and the submission occupy consecutive ref generations in one atomic
-transaction with attribution. Recheck both heads and inherit main's
-verified pack chain. A dry run, disconnect before submission or stale
-lease publishes neither edit. The same inbox and decision rules apply.
+`set-agent REPO NAME PREVIOUS BRANCH|PREFIX/ MODE` requires main
+protection. Zero enrolls a new name. Each change checks the prior
+version and advances it; it may change the grant. The modes are write
+for SHA-256, trusted-sha1 for explicitly trusted SHA-1 writers and off
+to suspend. Keep the local operator commands private. `agents REPO`
+prints NAME GRANT BRANCH MODE, where BRANCH is the grant's branch or
+prefix. GRANT combines version and store epoch, so restore requires
+reauthorization and new bindings. The current grant is checked again
+in the write transaction. `agent-pushes REPO [AFTER]` pages up to 128
+entries of ref generation, actor and version in ascending order,
+exclusive of AFTER. Join the generation with ref-log for the submitted
+edit.
+
+Reads advertise HEAD as a symref to main, main, then every branch, to
+every enabled grant. Negotiation acknowledges main's verified pack boundaries and
+its tip. Main travels as its suffix since an acknowledged boundary,
+nothing when the client holds its tip, or whole otherwise. Each other
+wanted branch adds, as whole objects and at most once, every object of
+its snapshot that main's snapshot lacks.
+
+A push advertises the same refs with their current tips, so the
+client's own lease check works, and capabilities report-status,
+delete-refs, ofs-delta and the object format. A push carries at most 64
+commands and one pack. Each command is its own transaction and gets its
+own `ok` or `ng` line, so some may land while others are refused; the
+unpack line reports `ok` unless the pack itself was refused. A command
+is refused as "not a branch" for a tag or any other name outside
+branch syntax, "main is protected" for main, "branch not granted"
+outside the grant, "stale old tip" unless its old ID equals the
+advertised tip, and "named twice" for a second command on one name.
+
+- A fast-forward extends the branch's own snapshot.
+- A creation, or any other update, which replaces the branch (a forced
+  push or a passing `--force-with-lease`), seeds the branch from main
+  and extends that. The seed is main as it stood at the newest main
+  tip the pushed history contains: "Where a branch meets main" says
+  how it is found. A branch need not contain the current main, and
+  landing rebases it ("Local landing"). The seed and the submission occupy
+  consecutive ref generations in one transaction with attribution, and
+  a replaced branch's preparation, checks and approval start over.
+- A deletion removes the branch with attribution and closes its
+  submission. Its history, preparations and decisions stay readable.
+- Landing all of a branch's submission deletes the branch in the
+  landing's transaction, as a ref event at the landing's generation.
+  Pushing that name again starts a new branch. Landing a prefix keeps
+  the branch.
+
+A client omits every object reachable from any advertised ref it holds
+and may send deltas against them. A pack that does not extend the
+chosen snapshot alone is completed in memory: delta bases and missing
+objects are copied, whole, from the snapshots of the branch's previous
+tip, main and then each other branch, and the completed pack is
+verified again like any other. Every object held in memory, sent or
+copied, counts against one budget of the 256 MiB pack limit, so the
+uncompressed closure a push needs beyond its base snapshot is bounded
+by it. A dry run, disconnect before submission or stale lease
+publishes nothing. The same inbox and decision rules apply.
+
+#### Where a branch meets main
+
+Main's states are its ref events: each landing or import leaves main at
+one tip, generation and snapshot, and every past state stays readable.
+A partial index on main's event tips finds the generation that left
+main at a given commit. Only an event that names main first in its
+transaction, as a landing does, is such a state; a tip a multi-ref
+import set after another ref seeds nothing, so a push based on it
+seeds from the state before. The forge first tries the pack as an
+extension of the branch's own snapshot, then of main's current one,
+if that is a state. Otherwise it
+completes the pack from the donors, takes the commits of main's
+snapshot where the pushed history first leaves the pack, and follows
+each one's first parents, at most 64 steps in all, to a commit that
+was main's tip. The newest such state is the seed. A state already
+holding the most increments of a snapshot gives way to the one before
+it, so seeding never checkpoints a past main. With no main tip in
+reach the command is refused as "history meets no tip of main". A
+branch seeded from a past state is still an exact snapshot of its tip,
+so verification, checkpoints and caches treat it like any other.
+Main's current snapshot remains a donor, which limits how far behind a
+branch may start only by the pack budget.
 
 ### Local submission inbox
 
-`td-forge inbox REPO` lists one active submission per topic in branch
-name order. Each line holds `REVISION TOPIC TIP`. A successful
+`td-forge inbox REPO` lists one active submission per branch in branch
+name order. Each line holds `REVISION BRANCH TIP`. A successful
 `receive-pack` that changes a ref makes its ref transaction generation
 the new submission revision in the same commit, including at a pack
 checkpoint. A no-op push has no effect. Operator imports and forks
 do not submit anything. Replacing or deleting a branch with
 `update-refs` removes it from the inbox.
 
-`td-forge submission-log REPO TOPIC` lists all received revisions
+`td-forge submission-log REPO BRANCH` lists all received revisions
 under that full ref name, oldest first, as `REVISION OLD TIP`.
-TOPIC follows the `receive-pack` naming rules. A new
+BRANCH follows the `receive-pack` naming rules. A new
 branch has `-` for OLD. Gaps are normal. Deletion preserves history,
 and resubmitting even the same tip creates a distinct revision.
 Both commands read one database snapshot. Discard partial output on
@@ -890,11 +970,11 @@ This is a local operator boundary. Restrict access to the database role.
 
 SUITE is a nonzero lowercase SHA-256 of the required suite definition,
 toolchain, environment and policy inputs. Use `candidate` for checks of
-the resulting integration. Use `topic` only when the suite tests the
+the resulting integration. Use `branch` only when the suite tests the
 submitted work independently of target movement. Rotate the policy for
 changed inputs, even when restoring a previous definition.
 
-Use `split` for a reusable topic suite plus a fresh check of the
+Use `split` for a reusable branch suite plus a fresh check of the
 prepared result. Include both definitions in SUITE. Run the reusable
 part under CONTEXT and the fresh part under TICKET as its separate
 one-use check key. Require both latest attempts to pass. A new
@@ -902,7 +982,7 @@ preparation always needs a new result check, even on the same base.
 
 ### Durable preparations
 
-`prepare REPO TOPIC REV:TIP AGAINST THROUGH COMMITTER PREVIOUS`
+`prepare REPO BRANCH REV:TIP AGAINST THROUGH COMMITTER PREVIOUS`
 prepares a candidate for protected main using the same replay as
 `landing-series`. Require a pending review. Compare PREVIOUS to the
 last preparation number for this revision, initially 0. Recheck the
@@ -911,7 +991,7 @@ version after replay. Success records the inputs, exact result and
 committer in td-db without writing packs or moving refs. Each new
 preparation supersedes the previous one, even for identical inputs.
 
-Output is one line. `candidate-log REPO TOPIC REV:TIP` prints these
+Output is one line. `candidate-log REPO BRANCH REV:TIP` prints these
 lines oldest first, also for historical submissions. Inspect it after
 a lost reply. A log entry is historical evidence only.
 
@@ -924,7 +1004,7 @@ is the check key to use with the check commands below. SOURCE_BASE
 is the exclusive source commit preceding the selection. CONTEXT binds
 the suite, version, store identity and epoch, submission revision and
 both endpoints of the selection. Candidate checks additionally bind
-the main and result IDs. Topic checks may carry over to another
+the main and result IDs. Branch checks may carry over to another
 preparation of the same selection after a clean replay. Rotating
 policy, restoring a backup, selecting a different prefix or pushing a
 new revision requires fresh evidence. Reuse of a check never carries
@@ -945,7 +1025,7 @@ Use an inbox pin `REV:TIP` and a CONTEXT per check or suite. Except
 for the ticket key assigned to a split result check, CONTEXT
 is the SHA-256 of the operator's canonical input description. Include
 the check definition, toolchain, environment, policy and every other
-input the result depends on. For a topic-only test, moving main alone
+input the result depends on. For a branch-only test, moving main alone
 leaves this key unchanged. For integration tests include the target
 commit or candidate tree and recompute the key when it changes.
 EVIDENCE is the SHA-256 of the retained result record. Both digests
@@ -954,18 +1034,18 @@ verify the records and choose the right context. The forge stores
 the digests and the reported verdict. It does not run code, accept
 check claims from Git or grant approval.
 
-- `check-status REPO TOPIC REV:TIP CONTEXT` reads the latest attempt
+- `check-status REPO BRANCH REV:TIP CONTEXT` reads the latest attempt
   for an active submission in one snapshot. Output is `unchecked` or
   `ATTEMPT STATE EVIDENCE`. Only a current `pass` is a reuse candidate.
-- `start-check REPO TOPIC REV:TIP CONTEXT PREVIOUS` compares PREVIOUS
+- `start-check REPO BRANCH REV:TIP CONTEXT PREVIOUS` compares PREVIOUS
   with the latest attempt number (0 for unchecked) and prints the new
   number. A retry immediately displaces a pass or failure and marks
   any previous running attempt `superseded`.
-- `finish-check REPO TOPIC REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE`
+- `finish-check REPO BRANCH REV:TIP CONTEXT ATTEMPT pass|fail EVIDENCE`
   completes the running attempt once. Both writes require the active
-  revision, topic and tip in the same transaction. Neither changes
+  revision, branch and tip in the same transaction. Neither changes
   the ref generation. Use positive decimal attempts without padding.
-- `check-log REPO TOPIC REV:TIP CONTEXT` lists all attempts oldest
+- `check-log REPO BRANCH REV:TIP CONTEXT` lists all attempts oldest
   first, including after a new push or deletion. In an archived log,
   `running` records a start without a completion or retry. It can
   no longer complete.
@@ -990,7 +1070,7 @@ under the active pin, epoch, policy, decision, preparation and main.
 Only a successful claim with complete output authorizes dispatch.
 
 ```text
-JOB STAGE TICKET TOPIC REV:TIP SOURCE_BASE THROUGH AGAINST RESULT TREE SCOPE SUITE KEY ATTEMPT FULL_ATTEMPT FULL_EVIDENCE
+JOB STAGE TICKET BRANCH REV:TIP SOURCE_BASE THROUGH AGAINST RESULT TREE SCOPE SUITE KEY ATTEMPT FULL_ATTEMPT FULL_EVIDENCE
 ```
 
 STAGE is `full` for CONTEXT or `record` for a split result under
@@ -1005,8 +1085,8 @@ Use `complete-check REPO JOB pass|fail EVIDENCE` only after verifying
 the report. Require the same epoch, active revision and latest running
 attempt. As with manual checks, a concurrent main move can leave a
 useful full pass. A displaced result cannot authorize another ticket.
-Use `job-log REPO TOPIC REV:TIP KEY` for the recorded associations,
-including after the topic moves. Rows are `ATTEMPT JOB TICKET STAGE
+Use `job-log REPO BRANCH REV:TIP KEY` for the recorded associations,
+including after the branch moves. Rows are `ATTEMPT JOB TICKET STAGE
 STATE EVIDENCE`. Manual attempts appear only in `check-log`. After
 lost output or a worker outage reconcile with both logs before retrying.
 For a manual takeover use `start-check`.
@@ -1137,7 +1217,7 @@ Hash and count the entire output stream. Elapsed time covers sandbox
 startup through exit. Treat the log as untrusted bytes. Only the
 trusted outer process creates the response. Prior evidence must
 match the full digest, passing stage, attempt, suite, builder binary,
-topic, revision, tip, source base and selection. On the same ticket
+branch, revision, tip, source base and selection. On the same ticket
 also require the original main, result and tree. Across tickets the
 forge supplies the original pass only for a clean replay under the
 same check context. A standalone deployment shares the trusted
@@ -1680,9 +1760,11 @@ bytes under the same collection rules as a push.
 
 Recheck the approval, latest pass and every approval guard inside
 the transaction advancing main. Also pin the root and increment series.
-Record the ref event and the ticket at that generation atomically. Keep
-the topic ref. Retire a complete submission from the inbox, or leave the
-same submission active after a prefix, with its preparation counter
+Record the ref event and the ticket at that generation atomically. A
+landing through the branch's tip deletes the branch, with a second ref
+event at the same generation, as a hosted forge deletes a merged
+branch; its history, preparations and decisions stay readable. After
+a prefix the same submission stays active, with its preparation counter
 intact. The remainder needs another preparation and approval. Check
 `candidate-status` for `landed` after a lost reply. A duplicate request
 cannot advance main twice. This operation contacts no remotes.
@@ -1693,13 +1775,13 @@ generation, default zero. Generations can have gaps. Discard partial
 output on error. Each line is
 
 ```text
-GENERATION TICKET TOPIC REV:TIP SOURCE_BASE THROUGH AGAINST RESULT TREE CONTEXT ATTEMPT EVIDENCE
+GENERATION TICKET BRANCH REV:TIP SOURCE_BASE THROUGH AGAINST RESULT TREE CONTEXT ATTEMPT EVIDENCE
 ```
 
 For split policy the line also ends with the approved
 `RECORD_ATTEMPT RECORD_EVIDENCE`.
 
-The record survives deletion of the topic and subsequent checks. Look
+The record survives deletion of the branch and subsequent checks. Look
 up the candidate log for the pinned suite, scope and policy version.
 This is private operator history, including original source identities.
 An entry establishes local integration only. A publisher needs its
@@ -1712,7 +1794,7 @@ for the committed landing. Use the ticket and result from the private
 landing log. Pin the historical main event and its packs through that
 generation. Require the exact result, verify raw file digests and
 verify the complete reachable closure before writing a byte. A pending
-approval cannot be exported. A later advance or topic deletion leaves
+approval cannot be exported. A later advance or branch deletion leaves
 the selected history unchanged.
 
 The sole advertised ref is `refs/heads/main`. There are no prerequisites,
@@ -1808,7 +1890,7 @@ using the latest attempt number.
 If the destination already advertises the result, acknowledge it
 without sending any pack. An unexpected tip or absence stops the
 update. Resolve divergence separately. No command forces a remote,
-rolls back main or publishes a topic. Serialize jobs per mirror.
+rolls back main or publishes a branch. Serialize jobs per mirror.
 
 ### Catch up through a selected landing
 
@@ -1898,7 +1980,7 @@ database snapshot. The first line is `MAIN_ID VERSION SCOPE SUITE`.
 Each active submission follows in branch name order.
 
 ```text
-TOPIC REV:TIP DECISION DISPOSITION PREVIOUS STATE TICKET THROUGH RESULT CONTEXT
+BRANCH REV:TIP DECISION DISPOSITION PREVIOUS STATE TICKET THROUGH RESULT CONTEXT
 ```
 
 PREVIOUS is the last preparation number for this revision. Zero gives
@@ -1923,7 +2005,7 @@ displaces the approval and requires fresh preparation. Skip non-pending
 rows. Recheck the store, epoch, policy, decision and preparation numbers
 and both input pins before committing each preparation independently.
 
-Emit `STATE TOPIC REV:TIP` for each attempted preparation. Inspect
+Emit `STATE BRANCH REV:TIP` for each attempted preparation. Inspect
 `queue` or `candidate-log` for the resulting ticket. A pass can report
 `prepared`, `moved`, `conflict`, `empty`, `nonlinear`, `headers` or
 `limit`. Moved inputs wait for another pass. Inspect conflicts,
@@ -2213,12 +2295,12 @@ Link this read-only view from the review, receipt and stale responses.
 Keep it usable after a check retry, new push or completed landing.
 
 On a ticket and in history, link to the previous preparation and
-the last preparation of the previous prepared revision on this topic.
+the last preparation of the previous prepared revision on this branch.
 History also links forward to the next preparation, the first one on
 the next prepared revision and the latest preparation. Avoid duplicate
-destinations. Use one-row lookups on the topic index and revision keys
+destinations. Use one-row lookups on the branch index and revision keys
 in the same snapshot. Skip pushes with no preparation. All such links
-open read-only history. A topic can span multiple grants and tasks.
+open read-only history. A branch can span multiple grants and tasks.
 
 For each attempt in the live review or the approval record, look up
 the scheduled job by revision, check key and exact attempt number in
@@ -2332,7 +2414,7 @@ it compares. Size the front end's memory limit for that.
 The private [task](#task-workers) is the destination. The operator must
 have assigned it before the push. The original grant must still be
 active for drafting, sending and reading. A new grant for the same
-topic has no access to earlier deliveries. A granted read checks
+branch has no access to earlier deliveries. A granted read checks
 authorization and reads comments in the same database snapshot.
 Revoking a grant stops new reads. A previously admitted read can finish.
 
@@ -2394,22 +2476,22 @@ mismatched delivery fails without disclosing the assignment.
 
 `triage REPO CONTEXT` lists the inbox in name order with a single
 snapshot of review state and the latest check for that input context.
-Lines hold `REV TOPIC TIP DECISION DISPOSITION CHECK`. A new submission
+Lines hold `REV BRANCH TIP DECISION DISPOSITION CHECK`. A new submission
 starts at `0 pending unchecked`. CHECK can change to `running`, `fail`
 or `pass` independently of the review decision. Use `check-status` to
 inspect the current attempt and evidence before reuse. Discard partial
 output if any listing fails.
 
-`mark-review REPO TOPIC REV:TIP PREVIOUS DISPOSITION` records a change
+`mark-review REPO BRANCH REV:TIP PREVIOUS DISPOSITION` records a change
 to `deferred`, `changes` (changes requested), `rejected` or `pending`.
 PREVIOUS must equal the current decision number for this active pin.
 Repeating the current disposition is rejected. Each change increments
 that number once. This prevents a stale action even
-after a return to the original disposition. All topics stay visible.
+after a return to the original disposition. All branches stay visible.
 No decision here approves a landing, sends feedback or changes a ref.
 
-`review-log REPO TOPIC REV:TIP` reads the recorded changes in order
-as `DECISION DISPOSITION`, including for a superseded or deleted topic.
+`review-log REPO BRANCH REV:TIP` reads the recorded changes in order
+as `DECISION DISPOSITION`, including for a superseded or deleted branch.
 Use it after a lost reply. For the actor on a browser decision, also consult
 `review-audit` on its ticket. CLI decisions carry no actor.
 
@@ -2840,7 +2922,9 @@ activation use td's fixed paths.
   host identity together across deployment changes. Keep peer names,
   configuration and object formats fixed for the lifetime of a mirror
   binding. Stop writers before replacing the image or restoring state.
-  Use the existing recovery procedure for a restored database.
+  The `forge-db` readiness probe migrates the store to the packaged
+  schema ("Local branch transactions"). Use the existing recovery
+  procedure for a restored database.
 
 ## Repository and transfer contract
 
@@ -2884,12 +2968,12 @@ expensive queries and transfers.
 
 Private SSH uses a forced Git and task command with a fixed identity and
 repository lookup. The SSH server authenticates the key. The forge owns
-ref authorization. An agent may update only its assigned branches,
-including leased rebases. It cannot delete them, update protected refs
-or address another task's reservations. Reject symbolic aliases and
-mixed-authority transactions. Exact topic reservations follow the ownership rules in
-[td-vm](../td-vm/DESIGN.md). Provision a dedicated
-Git account independently of the server administrator.
+ref authorization. An agent reads every branch and may create, update,
+replace and delete only the branches its grant covers, each command of
+a push in its own transaction. It cannot update protected refs. Reject
+symbolic aliases and mixed-authority transactions.
+Provision a dedicated Git account independently of the server
+administrator.
 
 ## Review and landing
 
@@ -2917,8 +3001,8 @@ Push the exact approved history in order. Record per-destination progress,
 retry transient failures after restart and reconcile uncertain replies
 with the destination's actual tip. Divergence stops that destination for
 operator action. Never force a mirror or roll back a successful landing
-to conceal a partial outage. Clean up a landed branch by its expected
-tip only after required publication succeeds. Back up private refs,
+to conceal a partial outage. A landing through a branch's tip deletes
+the branch; main holds what publication sends. Back up private refs,
 objects, task and review state, policy and publication records together.
 Exercise restore on an isolated host. A public mirror alone cannot
 restore pending work.
@@ -2989,10 +3073,14 @@ has no dependency on the builder.
 
 A [task](OPERATOR.md#track-an-interactive-task) binds the operator's
 instructions, repository and starting revision to a builder, isolated
-workspace, topic and resumable session. It is optional. Use
+workspace, branch and resumable session. It is optional. Use
 `assign-task REPO NAME GRANT START BUILDER WORKSPACE SESSION` before
 the first push under this grant. Require the exact current enabled
-grant, store epoch and main tip START. Insert a single immutable
+grant, store epoch and main tip START, and a grant for exactly one
+branch. A task is keyed by agent and grant version, so every push
+under the grant belongs to it; under a prefix grant that would be
+every branch the key writes, so a task needs a dedicated key with a
+single-branch grant. Insert a single immutable
 assignment in td-db keyed by agent and grant version. A concurrent push
 either has this assignment or prevents its creation. Reissue the grant
 for a different task. The record captures operator intent. It neither
@@ -3008,8 +3096,10 @@ separators and bidirectional formatting controls.
 `task REPO NAME VERSION` reads even an old assignment. The forced
 agent request `task PROJECT` reads only the current assignment with
 the same authorization as Git, rechecked in the read snapshot.
-Print `NAME VERSION TOPIC START BUILDER WORKSPACE SESSION` followed by
-the instruction line. Fail if unassigned. The private review and
+Print `NAME VERSION BRANCH START BUILDER WORKSPACE SESSION` followed by
+the instruction line, where BRANCH is the grant's branch while VERSION
+is the name's current grant and `-` once a later grant replaced it.
+Fail if unassigned. The private review and
 history join the submission revision to its recorded push and matching
 task. Revocation and restore leave that history intact. A new grant
 never inherits the old assignment. Publish none of this metadata.
@@ -3074,7 +3164,7 @@ The private test root gives the database a trusted socket directory
 and hides the host's `/tmp`. Use a repository outside `/tmp`. Each
 round runs both servers in alternating order on fresh stores.
 The installed Git client pushes `HEAD~2`, then pushes `HEAD~1` and
-`HEAD` to a topic forked at the first commit. Compare `fork-ref` with
+`HEAD` to a branch forked at the first commit. Compare `fork-ref` with
 an atomic `git update-ref --stdin` source verification and creation.
 Compare local branch listings, discovery for the selected ref and a
 bare single-branch clone at `HEAD~1` over local Git protocol v0. After
@@ -3117,7 +3207,7 @@ Check the raw bytes, including headers for the empty first step.
 
 Then compare the fast-forward step (`land-ff`) with
 `git update-ref refs/heads/main NEW OLD`. Both have received the
-complete topic. Use the initial push pack for the main bundle body
+complete branch. Use the initial push pack for the main bundle body
 to model a shared root. Import main, prepare, record synthetic
 passing evidence and approve outside the timing in the disposable
 native store. Check the resulting tip and scrub the native snapshot.
@@ -3144,7 +3234,7 @@ Measure local processes without SSH or network latency.
 
 The ignored client test `perf::compare_ssh` takes TD_FORGE_BENCH_REPO
 and compares stock Git clone, first push, advance, no-op push and
-topic fetch on the last two commits. A local shim supplies the forced
+branch fetch on the last two commits. A local shim supplies the forced
 command environment and Git's actual command text. Compare against
 file transport with v0, alternating order and verifying results
 outside the timed calls. These samples omit network and login time. For a separate loopback
@@ -3160,7 +3250,7 @@ client and server work, plus median milliseconds and the forge/Git
 ratio. Values above one mean the forge took longer. Store setup and
 td-db startup are outside the measurements. The forge pack sizes
 measure received pack payloads, excluding protocol overhead. Report
-the retained root and topic index sizes separately. An untimed replay
+the retained root and branch index sizes separately. An untimed replay
 of a thin fetch from the first update checks the returned pack length
 against the final push. The runs
 share host caches and load. Repeat on an idle host before drawing
@@ -3175,7 +3265,7 @@ and waiting for the client. Timings never gate a build.
 For a focused comparison use `perf::compare_push` in place of
 `perf::compare_git`. It measures the same pushes, fork and listing.
 It skips cloning, fetching and integration. Check both final refs and
-scrub the resulting topic after timing, with `git fsck --strict` on
+scrub the resulting branch after timing, with `git fsck --strict` on
 the stock repository. With `TD_FORGE_TIMINGS=1` both comparisons
 also summarize per-push stage medians. Stages overlap. Store time
 includes the raw pack digest, publication includes the database

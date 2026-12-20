@@ -238,7 +238,7 @@ a trusted test writer. The SHA-1 receiver lacks collision detection.
 ```sh
 ssh trial-operator protect-main "$base" 0 split "$suite"
 ssh trial-operator set-builder cloud 0 20 1
-ssh trial-operator set-agent alpha 0 refs/heads/work/trial trusted-sha1
+ssh trial-operator set-agent alpha 0 refs/heads/ trusted-sha1
 ssh trial-operator agents
 ```
 
@@ -306,12 +306,12 @@ ssh trial-operator submission-log refs/heads/work/trial
 ```
 
 Use the operator machine for the SSH commands. From the queue and
-submission log select the topic, `REV:TIP` pin and full context or
+submission log select the branch, `REV:TIP` pin and full context or
 candidate ticket as [key](../td-forge/OPERATOR.md#recover-a-check).
 Read the job ID from the log and verify that `cloud` ran it.
 
 ```sh
-ssh trial-operator job-log "$topic" "$pin" "$key"
+ssh trial-operator job-log "$branch" "$pin" "$key"
 ssh trial-operator job-builder "$job"
 ssh trial-operator check-report "$job" > "$w/report"
 ```

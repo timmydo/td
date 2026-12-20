@@ -7,7 +7,7 @@ use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use std::{env, fs};
-use td_db_client::wire::{Admin, BUF};
+use td_db_client::wire::{Admin, Ready, BUF};
 use td_db_server::config::Config;
 use td_db_server::file::{self, NewStore};
 use td_db_server::server::{self, admin, Exit, Options};
@@ -16,6 +16,21 @@ use td_fs::TempDir;
 #[allow(clippy::panic)]
 #[path = "../../../td-db-server/tests/support/mod.rs"]
 mod sockets;
+
+#[path = "../../src/appliance/migration.rs"]
+mod migration;
+
+/// The schema this build serves, and the one deployed stores hold
+/// before their first migration.
+pub const SCHEMA: &[u8] = include_bytes!("../../forge.tdb");
+pub const PREVIOUS_SCHEMA: &[u8] = include_bytes!("forge-v1.tdb");
+
+/// The version `SCHEMA` declares on its first line.
+pub fn schema_version() -> u64 {
+    let line = std::str::from_utf8(SCHEMA).unwrap().lines().next().unwrap();
+    let n = line.strip_prefix("store forge version ").unwrap();
+    n.strip_suffix(';').unwrap().parse().unwrap()
+}
 
 // Bound server memory and concurrent store writes even with more test threads.
 static FREE_SLOTS: Mutex<usize> = Mutex::new(2);
@@ -57,14 +72,18 @@ fn database_server() {
         let _ = std::io::stdin().read(&mut [0]);
         std::process::exit(1);
     });
-    if env::var_os("TD_FORGE_TEST_CREATE").is_some() {
+    if let Some(version) = env::var_os("TD_FORGE_TEST_CREATE") {
         let size = 64 << 20;
         file::create(
             path,
             &NewStore {
                 size,
                 log_bytes: file::default_log(size),
-                schema: Some(include_bytes!("../../forge.tdb")),
+                schema: Some(if version == "previous" {
+                    PREVIOUS_SCHEMA
+                } else {
+                    SCHEMA
+                }),
             },
         )
         .unwrap();
@@ -113,6 +132,15 @@ pub struct Database {
 
 impl Database {
     pub fn start() -> Self {
+        Self::start_with(Some("current"))
+    }
+
+    /// A store created under the previous schema.
+    pub fn start_previous() -> Self {
+        Self::start_with(Some("previous"))
+    }
+
+    fn start_with(create: Option<&str>) -> Self {
         let slot = ServerSlot::acquire();
         // On a memory filesystem: a loaded host's disk writeback can hold a
         // commit's sync past a transaction's five-second deadline, or the
@@ -120,14 +148,53 @@ impl Database {
         let store = TempDir::new_in(Path::new("/dev/shm"), "forge-db").unwrap();
         let run = TempDir::new_in(&sockets::short_root(), "forge").unwrap();
         Self {
-            server: Some(Self::serve(&store, &run, true)),
+            server: Some(Self::serve(&store, &run, create)),
             store,
             run,
             _slot: slot,
         }
     }
 
-    fn serve(store: &Path, run: &Path, create: bool) -> Server {
+    /// Commit one call as a client of the previous schema, returning
+    /// the store's identity.
+    pub fn previous_call(&self, name: &str, args: &[td_db_types::Value<'_>]) -> Ready {
+        use td_db_client::client::{Client, Outcome, Transport, TransportError};
+        use td_db_client::wire::{Arg, CallIn, TxnHead};
+        struct Socket(UnixStream);
+        impl Transport for Socket {
+            fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), TransportError> {
+                std::io::Read::read_exact(&mut self.0, buf).map_err(|_| TransportError::Closed)
+            }
+            fn write_all(&mut self, data: &[u8]) -> Result<(), TransportError> {
+                std::io::Write::write_all(&mut self.0, data).map_err(|_| TransportError::Closed)
+            }
+        }
+        let budget = td_alloc::Budget::new(16 << 20).unwrap();
+        let schema = td_db_client::schema::Schema::parse(PREVIOUS_SCHEMA, &budget).unwrap();
+        let stream = UnixStream::connect(self.run.join("forge/socket")).unwrap();
+        let mut client = Client::new(Socket(stream), &schema, &budget).unwrap();
+        let digest =
+            <td_primitives::sha::Sha256 as td_primitives::sha::Digest>::digest(PREVIOUS_SCHEMA);
+        let ready = client.hello(&digest, "previous").unwrap();
+        let args: Vec<Arg<'_>> = args.iter().copied().map(Arg::Value).collect();
+        let head = TxnHead {
+            op_id: [0; 16],
+            epoch: ready.store_epoch,
+            expires_ms: client.now().unwrap() + 60000,
+            deadline_ms: 5000,
+        };
+        let call = CallIn {
+            statement: client.statement(name).unwrap(),
+            args: &args,
+        };
+        assert!(matches!(
+            client.txn(&head, &[call]),
+            Outcome::Committed { .. }
+        ));
+        ready
+    }
+
+    fn serve(store: &Path, run: &Path, create: Option<&str>) -> Server {
         let mut cmd = Command::new(env::current_exe().unwrap());
         cmd.args([
             "--exact",
@@ -140,8 +207,8 @@ impl Database {
         .env("TD_FORGE_TEST_RUN", run)
         .stdin(Stdio::piped())
         .stdout(Stdio::null());
-        if create {
-            cmd.env("TD_FORGE_TEST_CREATE", "1");
+        if let Some(version) = create {
+            cmd.env("TD_FORGE_TEST_CREATE", version);
         }
         let mut server = Server(cmd.spawn().unwrap());
         let until = Instant::now() + Duration::from_secs(30);
@@ -157,7 +224,7 @@ impl Database {
 
     pub fn restart(&mut self) {
         self.stop();
-        self.server = Some(Self::serve(&self.store, &self.run, false));
+        self.server = Some(Self::serve(&self.store, &self.run, None));
     }
     // Rehearse a cold cutover in the disposable fixture. No cache files
     // or live database handles cross the restore.
@@ -199,7 +266,7 @@ impl Database {
             &mut |_| true,
         )
         .unwrap();
-        self.server = Some(Self::serve(&self.store, &self.run, false));
+        self.server = Some(Self::serve(&self.store, &self.run, None));
         let denied = std::process::Command::new(super::SERVER)
             .env("TD_FORGE_RUN", self.run())
             .current_dir(root)
@@ -224,6 +291,145 @@ impl Database {
 
     pub fn run(&self) -> &Path {
         self.run.path()
+    }
+
+    /// Bring the store to schema `version` as the forge-db readiness
+    /// probe does: read `stats`, then prepare, begin when the prepared
+    /// version has builds, and activate, one step per probe. The server
+    /// restarts after each step `interrupt` names, as after a reboot
+    /// mid-migration. Returns the steps taken.
+    #[allow(clippy::panic)]
+    pub fn migrate(&mut self, schema: &[u8], version: u64, interrupt: &[&str]) -> Vec<String> {
+        use migration::{migration, Step};
+        let mut steps = Vec::new();
+        let mut pending = interrupt.to_vec();
+        for _ in 0..400 {
+            let mut stats = Vec::new();
+            let (reply, _) = self.admin(Admin::Stats, &[], &mut |b| stats.extend_from_slice(b));
+            assert!(reply.is_ok());
+            let step = match migration(&String::from_utf8(stats).unwrap(), version).unwrap() {
+                Step::Current => return steps,
+                Step::Prepare => {
+                    let mut chunks = schema.chunks(admin::PREPARE_CHUNK).peekable();
+                    let mut fields = Vec::new();
+                    while let Some(chunk) = chunks.next() {
+                        let last = [u8::from(chunks.peek().is_none())];
+                        let mut s = self.admin_socket();
+                        let mut buf = vec![0; BUF];
+                        let reply = admin::call_parts(
+                            &mut s,
+                            Admin::Prepare,
+                            &[&last, chunk],
+                            &mut buf,
+                            &mut |_| {},
+                        )
+                        .unwrap();
+                        let admin::Reply::Status(n) = reply else {
+                            panic!("prepare refused");
+                        };
+                        match admin::status(buf.get(..n).unwrap()) {
+                            Ok(f) => fields = f.to_vec(),
+                            // A restarted server reports no migration
+                            // until it resumes the begun one; the probe
+                            // fails and runs again.
+                            Err(m) if m.contains("pending") => break,
+                            Err(m) => panic!("{m}"),
+                        }
+                    }
+                    if fields.is_empty() {
+                        thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    // `td-db-server prepare` prints "to begin" for this.
+                    if fields.first() == Some(&1) {
+                        // A restart forgets what is prepared but not begun.
+                        if self.maybe_restart(&mut steps, "prepare", &mut pending) {
+                            continue;
+                        }
+                        steps.pop();
+                        let op = [admin::BEGIN, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 1];
+                        assert!(self.admin(Admin::Activate, &op, &mut |_| {}).0.is_ok());
+                        "begin"
+                    } else {
+                        "prepare"
+                    }
+                }
+                Step::Activate => {
+                    let op = [
+                        admin::ACTIVATE,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        7,
+                        2,
+                    ];
+                    match self.admin(Admin::Activate, &op, &mut |_| {}) {
+                        (Ok(()), _) => "activate",
+                        // Its builds are still running: probe again later.
+                        (Err(()), message) => {
+                            assert!(message.contains("not done"), "{message}");
+                            thread::sleep(Duration::from_millis(20));
+                            continue;
+                        }
+                    }
+                }
+            };
+            self.maybe_restart(&mut steps, step, &mut pending);
+        }
+        panic!("migration did not finish: {steps:?}");
+    }
+
+    // Record a step, then restart the server once if `pending` names it.
+    fn maybe_restart(
+        &mut self,
+        steps: &mut Vec<String>,
+        step: &str,
+        pending: &mut Vec<&str>,
+    ) -> bool {
+        steps.push(step.to_owned());
+        let Some(i) = pending.iter().position(|s| *s == step) else {
+            return false;
+        };
+        pending.remove(i);
+        self.restart();
+        steps.push("restart".to_owned());
+        true
+    }
+
+    fn admin_socket(&self) -> UnixStream {
+        let s = UnixStream::connect(self.run.join("admin/socket")).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s
+    }
+
+    // One admin request: whether it succeeded, and any refusal text.
+    #[allow(clippy::panic)]
+    fn admin(
+        &self,
+        kind: Admin,
+        payload: &[u8],
+        out: &mut dyn FnMut(&[u8]),
+    ) -> (Result<(), ()>, String) {
+        let mut s = self.admin_socket();
+        let mut buf = vec![0; BUF];
+        match admin::call(&mut s, kind, payload, &mut buf, out).unwrap() {
+            admin::Reply::Status(n) => match admin::status(buf.get(..n).unwrap()) {
+                Ok(_) => (Ok(()), String::new()),
+                Err(m) => (Err(()), m.to_string()),
+            },
+            other => panic!("{other:?}"),
+        }
     }
 
     fn stop(&mut self) {

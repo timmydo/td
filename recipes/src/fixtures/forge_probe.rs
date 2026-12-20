@@ -287,14 +287,8 @@ fn integration() -> io::Result<()> {
     }
     operator(&["init", "sha1"])?;
     run(ssh("operator", &["import"]).stdin(File::open("base.bundle")?))?;
-    operator(&["protect-main", base.trim(), "0", "topic", SUITE])?;
-    operator(&[
-        "set-agent",
-        "alpha",
-        "0",
-        "refs/heads/work/alpha",
-        "trusted-sha1",
-    ])?;
+    operator(&["protect-main", base.trim(), "0", "branch", SUITE])?;
+    operator(&["set-agent", "alpha", "0", "refs/heads/", "trusted-sha1"])?;
     let agents = operator(&["agents"])?;
     let grant = agents.split_ascii_whitespace().nth(1).ok_or_else(invalid)?;
     let mut keys = File::create_new("keys")?;

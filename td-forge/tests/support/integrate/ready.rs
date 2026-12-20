@@ -854,7 +854,7 @@ fn no_pool_protocol_downgrade() {
     for (scope, server, version) in [
         ("candidate", "serve-ready", 2),
         ("split", "serve-builder", 3),
-        ("topic", "serve-ready", 3),
+        ("branch", "serve-ready", 3),
     ] {
         let (f, _) = start("sha1", scope);
         f.run(&["set-builder", "repo", "test", "0", "3", "1"]);

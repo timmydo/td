@@ -393,7 +393,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                 shown = true;
             }
             let prepared = item.prepared.as_ref();
-            page.text(r#"<article class="topic"><div>"#)?;
+            page.text(r#"<article class="branch"><div>"#)?;
             let link = prepared.filter(|_| {
                 item.blocked.is_none()
                     && !matches!(state, "stale" | "landed")
@@ -443,7 +443,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
 
 fn policy_info(page: &mut Page<'_, impl Reservations>, policy: &Policy) -> Render {
     let scope = match policy.scope {
-        Scope::Topic => "The submission must pass its checks. A clean replay can reuse a passing check.",
+        Scope::Branch => "The submission must pass its checks. A clean replay can reuse a passing check.",
         Scope::Candidate => "Checks run on the exact result proposed for main.",
         Scope::Split => "The submission must pass its checks. A clean replay can reuse that pass, but the exact result proposed for main is always checked separately.",
     };

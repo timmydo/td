@@ -9,6 +9,17 @@ use td_db_client::wire::{AbortReason, Ready, TxnHead};
 
 const SCHEMA: &[u8] = include_bytes!("../../forge.tdb");
 
+/// The version the packaged schema declares on its first line.
+pub(crate) fn schema_version() -> Option<u64> {
+    let line = SCHEMA.split(|&b| b == b'\n').next()?;
+    std::str::from_utf8(line)
+        .ok()?
+        .strip_prefix("store forge version ")?
+        .strip_suffix(';')?
+        .parse()
+        .ok()
+}
+
 struct Socket(UnixStream);
 
 fn failure(e: io::Error) -> TransportError {

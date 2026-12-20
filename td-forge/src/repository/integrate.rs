@@ -15,7 +15,7 @@ mod schedule;
 
 #[derive(Clone, Copy)]
 enum Scope {
-    Topic,
+    Branch,
     Candidate,
     Split,
 }
@@ -23,7 +23,7 @@ enum Scope {
 impl Scope {
     fn parse(s: &str) -> Result<Self, Failure> {
         match s {
-            "topic" => Ok(Self::Topic),
+            "branch" => Ok(Self::Branch),
             "candidate" => Ok(Self::Candidate),
             "split" => Ok(Self::Split),
             _ => Err(Failure::Usage),
@@ -32,9 +32,21 @@ impl Scope {
 
     fn name(self) -> &'static str {
         match self {
-            Self::Topic => "topic",
+            Self::Branch => "branch",
             Self::Candidate => "candidate",
             Self::Split => "split",
+        }
+    }
+
+    // The store spells the branch scope `topic`.
+    fn stored(s: &str) -> Result<Self, Failure> {
+        Self::parse(if s == "topic" { "branch" } else { s })
+    }
+
+    fn column(self) -> &'static str {
+        match self {
+            Self::Branch => "topic",
+            other => other.name(),
         }
     }
 }
@@ -54,7 +66,7 @@ fn policy(db: &mut Db<'_>) -> Result<Option<Policy>, Failure> {
     db.query("policy", &[], |r| {
         result = Some(Policy {
             version: number(&r, 0)?,
-            scope: Scope::parse(text(&r, 1)?).map_err(|_| invalid())?,
+            scope: Scope::stored(text(&r, 1)?).map_err(|_| invalid())?,
             suite: bytes(&r, 2)?,
         });
         Ok(())
@@ -389,7 +401,7 @@ pub(crate) fn run(
             &[
                 Arg::Value(Text(tip)),
                 Arg::Value(Uint(previous)),
-                Arg::Value(Text(scope.name())),
+                Arg::Value(Text(scope.column())),
                 Arg::Value(Bytes(&suite)),
             ],
         )
@@ -422,7 +434,7 @@ fn history(path: &Path, pin: Pin<'_>, mut out: impl Write) -> Result<(), Failure
                             text(&r, 5)?,
                             number(&r, 6)?,
                             number(&r, 7)?,
-                            text(&r, 8)?,
+                            Scope::stored(text(&r, 8)?).map_err(|_| invalid())?.name(),
                             Id::Sha256(bytes(&r, 9)?),
                             Id::Sha256(bytes(&r, 10)?)
                         )?;

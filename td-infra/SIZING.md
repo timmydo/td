@@ -13,7 +13,7 @@ The input was the complete SHA-1 history of main at
 and 98,987 Git objects. Only main was imported. The first private
 submission added 27 lines across three Rust files. Its candidate
 bundle used 1,489 bytes and required the main tip. Pushes 2 through
-130 each carried one empty commit on that topic. This small workload
+130 each carried one empty commit on that branch. This small workload
 isolates checkpoint overhead. It excludes builds, reports and landings.
 
 The control at `3b2de530c` wrote a complete pack every 65 advances.
@@ -30,7 +30,7 @@ matched by digest. The initial pack had 100,830,923 bytes and SHA-256
 |---|---:|---:|---:|
 | Full bare clone | 101,238,967 | 101,260,523 | 100,965,175 |
 | First push reply | 2,303 | 2,303 | 2,435 |
-| Fetch topic after push 1 | 3,763 | 3,763 | 4,071 |
+| Fetch branch after push 1 | 3,763 | 3,763 | 4,071 |
 | Fetch from push 1 to 64 | 13,147 | 13,147 | 8,435 |
 | Fetch from push 64 to 65 | 13,299 | 13,299 | 5,431 |
 | Fetch from push 65 to 129 | 22,883 | 22,883 | 11,515 |
@@ -84,7 +84,7 @@ additional full copy at each end.
 
 Sum the first three byte columns for logical repository size.
 At 130 it was 106,636,135 bytes against 314,045,391 on the control.
-The original index and a replaceable topic index account for all
+The original index and a replaceable branch index account for all
 but two 1,852-byte boundary tables. Derived indexes stay on the
 forge. The control vault copy at 130 used 302,650,877 bytes.
 Add the separate td-db file (64 MiB here), staging,
@@ -196,14 +196,14 @@ git -C "$out/stock.git" symbolic-ref HEAD refs/heads/main
 ```
 
 Protect main with a test split suite. Give the [trusted SHA-1
-agent](../td-forge/OPERATOR.md#give-an-agent-a-topic) alias `submit`
-the topic `refs/heads/work/topic` in `td.git`. Give the
+agent](../td-forge/OPERATOR.md#grant-an-agent-workspace) alias `submit`
+the branch `refs/heads/work/topic` in `td.git`. Give the
 [vault](BACKUP.md#pull-from-a-forge-over-ssh)
 a separate export key and pin the store ID. On two further keys force
 `git upload-pack` and `git receive-pack` with the absolute path of
 `stock.git`. SSH aliases here name only these disposable origins.
 Use the distinct stock aliases instead of `submit` for the corresponding
-read and write commands, omitting the `/topic` suffix on stock fetches.
+read and write commands.
 Set `vault` to an empty private directory and `store` to the pinned
 store ID. Run the backup command below once before the first push.
 Use the same vault throughout the sequence. Record the received and
@@ -218,7 +218,7 @@ git -C "$out/work" switch -c work/topic
 ```
 
 Also clone main from stock Git into a separate bare client. Use this
-client when fetching the topic from stock. Use the same base bundle as
+client when fetching the branch from stock. Use the same base bundle as
 the input to both servers. Apply the
 [build fixture](../td-forge/tests/support/integrate/qualify-build.txt)
 in `work`. Split at each line containing only `---`. Within each
@@ -233,7 +233,7 @@ first on odd advances and to stock Git first on even advances.
 
 ```sh
 git -C "$out/work" -c protocol.version=0 push -q submit:td.git HEAD:refs/heads/work/topic
-git -C "$out/client.git" -c protocol.version=0 fetch -q submit:td.git/topic refs/heads/work/topic
+git -C "$out/client.git" -c protocol.version=0 fetch -q submit:td.git refs/heads/work/topic
 git -C "$out/client.git" update-ref refs/heads/work/topic FETCH_HEAD
 "$forge" submission-log "$out/repo" refs/heads/work/topic
 "$infra" backup --apply "$db" ssh:vault "$store" "$vault"
@@ -247,7 +247,7 @@ backing up the first private submission, repeat the pull once. Then
 its bundle and verify it with `git bundle verify` against the clone.
 For the checkpoint test, push one empty commit at a time with
 `git commit --allow-empty -m "Advance $i"` in `work` for each `i` from
-2 to 130. Fetch and save the topic ref again at 64, 65, 129 and
+2 to 130. Fetch and save the branch ref again at 64, 65, 129 and
 130 on both clients. Take a new backup at each point. At 130 repeat
 the pull once, then run `git fsck --strict --full` in both bare clones.
 Stop all test services. Perform a [fresh restore](BACKUP.md#restore-on-an-isolated-machine)

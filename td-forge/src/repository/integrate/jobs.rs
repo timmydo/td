@@ -469,7 +469,7 @@ pub(super) fn run(
         if ready
             && matches!(
                 connect(policy)?.ok_or(refs::Error::Stale)?.scope,
-                Scope::Topic
+                Scope::Branch
             )
         {
             return Err(Failure::Usage);

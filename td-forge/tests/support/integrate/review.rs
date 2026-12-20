@@ -69,7 +69,7 @@ fn private_gateway_and_errors() {
         fs::rename(f.scratch.join("repo"), f.scratch.join("offline")).unwrap();
         get(&mut request(&f, &query), 500);
     }
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     f.reject(&["review-cgi", "repo", HOST]);
     f.reject(&["review-cgi", "repo", HOST, USER, "extra"]);
     f.reject(&["review-cgi", "repo", "review/host", USER]);
@@ -296,7 +296,7 @@ fn review_queue_and_ticket() {
 #[test]
 #[ignore = "requires host Git"]
 fn prepared_topics_have_adjacent_history_across_pushes() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     let tip = f.submit("earlier");
     let pin = format!("3:{tip}");
     let first = prepare(&f, &pin, &base, &tip, "0");
@@ -338,7 +338,7 @@ fn prepared_topics_have_adjacent_history_across_pushes() {
 #[ignore = "requires host Git"]
 fn reviewed_commits_and_paths_are_the_replay() {
     for format in ["sha1", "sha256"] {
-        let (f, base) = start(format, "topic");
+        let (f, base) = start(format, "branch");
         let file = "x<&.txt";
         fs::write(f.scratch.join(file), b"first\nremoved\nlast\n").unwrap();
         f.git(&["add", file]);
@@ -386,7 +386,7 @@ fn reviewed_commits_and_paths_are_the_replay() {
 #[test]
 #[ignore = "requires host Git"]
 fn compact_summary_limits_subjects_and_uses_combined_modes() {
-    let (f, base) = start("sha256", "topic");
+    let (f, base) = start("sha256", "branch");
     fs::write(f.scratch.join("run"), "first").unwrap();
     f.git(&["add", "run"]);
     let subject = format!("{}界end", "a".repeat(95));
@@ -422,7 +422,7 @@ fn compact_summary_limits_subjects_and_uses_combined_modes() {
 #[test]
 #[ignore = "requires host Git"]
 fn file_sections_show_line_stats_and_totals() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     let write = |path: &str, body: &[u8]| fs::write(f.scratch.join(path), body).unwrap();
     write("text.txt", b"one\ntwo\nthree\n");
     write("bin.dat", b"\0\x01");
@@ -521,7 +521,7 @@ fn file_sections_show_line_stats_and_totals() {
 #[test]
 #[ignore = "requires host Git"]
 fn empty_steps_and_non_regular_files() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     f.git(&["commit", "--allow-empty", "-m", "empty step"]);
     std::os::unix::fs::symlink("nowhere", f.scratch.join("link")).unwrap();
     f.git(&["add", "link"]);
@@ -554,7 +554,7 @@ fn empty_steps_and_non_regular_files() {
 #[test]
 #[ignore = "requires host Git"]
 fn executable_transitions_remain_visible_on_mode_only_changes() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     fs::write(f.scratch.join("tool"), "script\n").unwrap();
     f.git(&["add", "--chmod=-x", "tool"]);
     f.git(&["commit", "-m", "add tool"]);
@@ -573,7 +573,7 @@ fn executable_transitions_remain_visible_on_mode_only_changes() {
 #[test]
 #[ignore = "requires host Git"]
 fn retargeted_review_uses_proposed_ids() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     fs::write(f.scratch.join("work"), b"local").unwrap();
     f.git(&["add", "work"]);
     let tip = f.submit("author text");
@@ -637,7 +637,7 @@ fn one_click_lands_only_the_displayed_checks_once() {
     for (fmt, scope) in [
         ("sha1", "split"),
         ("sha256", "candidate"),
-        ("sha1", "topic"),
+        ("sha1", "branch"),
     ] {
         let (mut f, base) = start(fmt, scope);
         let tip = f.submit("one");
@@ -679,7 +679,7 @@ fn one_click_lands_only_the_displayed_checks_once() {
         assert_eq!(f.run(&audit), "3 approve alex\n3 land alex\n");
         assert_eq!(
             f.run(&["ref-log", "repo"]),
-            format!("{before}4 {MAIN} {base} {tip}\n")
+            format!("{before}4 {MAIN} {base} {tip}\n4 {TOPIC} {tip} -\n")
         );
         assert!(p.status(&f).starts_with("landed "));
     }
@@ -725,7 +725,7 @@ fn land_existing_cli_approval_from_the_browser() {
         assert_eq!(f.run(&audit), "3 land alex\n");
         assert!(f
             .run(&["ref-log", "repo"])
-            .ends_with(&format!("4 {MAIN} {base} {}\n", p.tip)));
+            .ends_with(&format!("4 {MAIN} {base} {}\n4 {TOPIC} {tip} -\n", p.tip)));
         assert!(get(&mut request(&f, ""), 200).contains("No submissions"));
     }
 }
@@ -837,7 +837,7 @@ fn race(f: &Fixture, body: &str) {
 #[test]
 #[ignore = "requires host Git"]
 fn racing_prefix_decision_applies_to_the_whole_submission() {
-    for scope in ["topic", "candidate"] {
+    for scope in ["branch", "candidate"] {
         let (f, base) = start("sha256", scope);
         let first = f.submit("first");
         let last = f.submit("last");
@@ -865,7 +865,7 @@ fn racing_prefix_decision_applies_to_the_whole_submission() {
 #[test]
 #[ignore = "requires host Git"]
 fn concurrent_reviews_and_cli_interoperate() {
-    let (f, base) = start("sha1", "topic");
+    let (f, base) = start("sha1", "branch");
     let first = f.submit("one");
     let last = f.submit("two");
     let pin = format!("4:{last}");
@@ -1013,7 +1013,7 @@ pub(super) fn view(f: &Fixture, query: &str) -> String {
 #[test]
 #[ignore = "requires host Git"]
 fn reject_bad_publication_queries() {
-    let (f, _) = start("sha1", "topic");
+    let (f, _) = start("sha1", "branch");
     for q in [
         "mirrors=/",
         "mirrors=a&mirrors=b",
@@ -1030,7 +1030,7 @@ fn reject_bad_publication_queries() {
 #[ignore = "requires host Git"]
 fn private_builder_controls() {
     get(&mut request(&Fixture::new("sha1"), "builders"), 500);
-    let (mut f, _) = start("sha1", "topic");
+    let (mut f, _) = start("sha1", "branch");
     assert!(get(&mut request(&f, ""), 200).contains("href=\"?builders\""));
     assert!(get(&mut request(&f, "builders"), 200).contains("No builders"));
     get(request(&f, "builders").env_remove("REMOTE_USER"), 403);

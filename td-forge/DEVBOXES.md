@@ -6,7 +6,7 @@ starts and stops devboxes from the forge's site and connects to a shell
 in them over SSH, from anywhere the forge is reachable. Inside a devbox
 the operator runs their own tools, including a coding agent's CLI
 installed under its provider's terms, against a headless td with td's
-toolchain. The devbox's own forge grant lets it push topics into code
+toolchain. The devbox's own forge grant lets it push branches into code
 review.
 
 This document is the target contract for devboxes. td-vmm's public
@@ -144,7 +144,8 @@ console it already drains, and forwards them to the forge with the
 creation result. The forge records the host key fingerprint, shows it
 with a ready `known_hosts` line, and creates the devbox's delegated
 agent grant for the push key (DESIGN.md, "Private Git over SSH"). The
-grant's topic is fixed per devbox. Private keys never leave the guest.
+grant covers every branch but main (`refs/heads/`), one per devbox.
+Private keys never leave the guest.
 
 The builder generates one devbox administration key and builds its
 template with that public key as the image's admin key, as

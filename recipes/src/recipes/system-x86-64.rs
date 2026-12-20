@@ -1978,7 +1978,7 @@ type=daemon
 exec=/bin/td-login exec-as td-git -- /bin/td-forge appliance database
 after=hostname,td-firstboot,rootcheck,netup
 requires=td-firstboot
-ready=/bin/td-login exec-as td-git -- /bin/td-db-server stats --run /run/td-forge
+ready=/bin/td-login exec-as td-git -- /bin/td-forge appliance database-ready
 restart=always
 stop=leaf
 log=/var/log/svc/forge-db.log
@@ -20326,7 +20326,11 @@ mod server_tests {
         let table = build_td_svc_conf(&FORGE);
         assert!(table.starts_with(&build_td_svc_conf(&SERVER)));
         assert_eq!(table.matches("exec-service-as td-publish").count(), 2);
-        assert_eq!(table.matches("exec-as td-git -- /bin/td-forge").count(), 5);
+        assert_eq!(table.matches("exec-as td-git -- /bin/td-forge").count(), 6);
+        // The forge database is ready only once migrated to its schema.
+        assert!(table.contains(
+            "ready=/bin/td-login exec-as td-git -- /bin/td-forge appliance database-ready\n"
+        ));
         assert_eq!(
             table.matches("condition-path=/var/lib/td/forge-").count(),
             2

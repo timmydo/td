@@ -1,4 +1,4 @@
-//! A task belongs to one grant, never to the next owner of a topic.
+//! A task belongs to one grant, never to the next owner of its name.
 use super::*;
 
 pub(in crate::repository) fn note(s: &str, limit: usize) -> Result<&str, Failure> {
@@ -111,6 +111,19 @@ pub(super) fn run(
     let instructions = stdin(&mut buf)?;
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
+        // A task's pushes are its key's pushes. Under a prefix grant they
+        // would be every branch the key writes, so a task takes a key
+        // granted one branch. The version pins the grant read here.
+        let mut prefix = false;
+        db.query("agent", &[Arg::Value(Text(name))], |row| {
+            if number(&row, 0)? == version {
+                prefix = text(&row, 1)?.ends_with('/');
+            }
+            Ok(())
+        })?;
+        if prefix {
+            return Err(Failure::PrefixTask);
+        }
         if db.ready.store_epoch != epoch
             || !db.txn(&[CallIn {
                 statement: db.statement("assign_task")?,

@@ -51,7 +51,7 @@ fn assigned(f: &Fixture, dir: &str, expected: &str) {
 #[test]
 #[ignore = "requires host Git"]
 fn priority_draining_rotation_and_disconnect() {
-    let (f, _) = start("sha1", "topic");
+    let (f, _) = start("sha1", "branch");
     let bin = bridge(f.scratch.path());
     f.run(&["set-builder", "repo", "a", "0", "1", "1"]);
     f.run(&["set-builder", "repo", "z", "0", "2", "1"]);
@@ -109,7 +109,7 @@ fn priority_draining_rotation_and_disconnect() {
 #[test]
 #[ignore = "requires host Git"]
 fn saturated_machine_yields_without_preemption() {
-    let (f, base) = start("sha256", "topic");
+    let (f, base) = start("sha256", "branch");
     let bin = bridge(f.scratch.path());
     f.run(&["set-builder", "repo", "a", "0", "1", "1"]);
     f.run(&["set-builder", "repo", "z", "0", "2", "1"]);
@@ -151,7 +151,7 @@ fn saturated_machine_yields_without_preemption() {
 fn recheck_limits_after_bundle_and_before_claim() {
     use std::io::{Read, Write};
     use std::process::Stdio;
-    let (f, _) = start("sha1", "topic");
+    let (f, _) = start("sha1", "branch");
     f.run(&["set-builder", "repo", "z", "0", "2", "1"]);
     let mut hello = b"td-forge check 2\n".to_vec();
     hello.extend_from_slice(&[0xaa; 32]);
@@ -255,7 +255,7 @@ fn split_stage_moves_to_another_builder_without_a_second_full_run() {
 fn live_limits_and_unassigned_jobs() {
     use std::io::Write;
     use std::process::Stdio;
-    let (f, _) = start("sha1", "topic");
+    let (f, _) = start("sha1", "branch");
     for flag in ["--when", "--pause-file"] {
         f.reject(&[
             "work-checks",
@@ -308,7 +308,7 @@ fn live_limits_and_unassigned_jobs() {
 #[test]
 #[ignore = "requires host Git"]
 fn past_attempts_do_not_imply_live_work() {
-    let (f, _) = start("sha1", "topic");
+    let (f, _) = start("sha1", "branch");
     let bin = bridge(f.scratch.path());
     f.run(&["set-builder", "repo", "desk", "0", "1", "1"]);
     let failed = live(&f, &bin, "desk", "failed", "fail");

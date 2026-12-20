@@ -6,8 +6,11 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use migration::{migration, Step};
+
 pub(super) mod backup;
 pub(crate) mod inventory;
+mod migration;
 mod transport;
 mod web;
 
@@ -47,6 +50,40 @@ fn field<'a>(cmd: &mut Command, index: usize, buf: &'a mut [u8]) -> io::Result<&
         .nth(index)
         .filter(|_| status.success())
         .ok_or_else(invalid)
+}
+
+fn capture<'a>(cmd: &mut Command, buf: &'a mut [u8]) -> io::Result<&'a str> {
+    let mut child = cmd.stdout(Stdio::piped()).spawn()?;
+    let mut dst = &mut buf[..];
+    let read = io::copy(&mut child.stdout.take().ok_or_else(invalid)?, &mut dst);
+    let status = child.wait()?;
+    let n = read? as usize;
+    if !status.success() {
+        return Err(invalid());
+    }
+    std::str::from_utf8(buf.get(..n).ok_or_else(invalid)?).map_err(|_| invalid())
+}
+
+// Ready only once the served store runs the packaged schema. Each probe
+// takes the next online step; td-db refuses one it cannot take.
+fn database_ready() -> io::Result<()> {
+    let packaged = crate::repository::schema_version().ok_or_else(invalid)?;
+    let mut buf = [0; 16384];
+    let stats = capture(Command::new(DB).args(["stats", "--run", RUN]), &mut buf)?;
+    match migration(stats, packaged)? {
+        Step::Current => return Ok(()),
+        Step::Prepare => {
+            let prepared = capture(
+                Command::new(DB).args(["prepare", "--run", RUN, "--schema", "/etc/forge.tdb"]),
+                &mut buf,
+            )?;
+            if prepared.contains("to begin") {
+                success(Command::new(DB).args(["begin", "--run", RUN]))?;
+            }
+        }
+        Step::Activate => {}
+    }
+    success(Command::new(DB).args(["activate", "--run", RUN]))
 }
 
 fn suite(buf: &mut [u8; 128]) -> io::Result<&str> {
@@ -289,6 +326,7 @@ pub(super) fn service(role: &str) -> io::Result<()> {
                 ])
                 .exec())
         }
+        "database-ready" => database_ready(),
         "prepare" => loop {
             if Path::new(REPO).try_exists()? {
                 if let Ok(hash) = suite(&mut [0; 128]) {
@@ -323,8 +361,38 @@ pub(super) fn service(role: &str) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_ready_takes_one_online_step() {
+        let stats = |version: u64, state: &str| {
+            format!("version {version}\ncommit_seq 9\nmigration {state}\nslot 3 role 1\n")
+        };
+        let packaged = crate::repository::schema_version().unwrap();
+        assert!(packaged >= 2);
+        for state in ["none", "prepared", "begun", "ready", "failed"] {
+            assert_eq!(
+                migration(&stats(packaged, state), packaged).unwrap(),
+                Step::Current
+            );
+        }
+        let old = packaged - 1;
+        for (state, step) in [
+            ("none", Step::Prepare),
+            ("prepared", Step::Prepare),
+            ("begun", Step::Activate),
+            ("ready", Step::Activate),
+        ] {
+            assert_eq!(migration(&stats(old, state), packaged).unwrap(), step);
+        }
+        assert!(migration(&stats(old, "failed"), packaged).is_err());
+        assert!(migration(&stats(packaged + 1, "none"), packaged).is_err());
+        assert!(migration("migration none\n", packaged).is_err());
+        assert!(migration("version x\nmigration none\n", packaged).is_err());
+        assert!(migration("versions 1\nversion 1\nmigration none\n", packaged).is_ok());
+    }
 
     #[test]
     fn only_delegated_forced_keys() {

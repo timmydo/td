@@ -3,7 +3,7 @@ use super::*;
 #[test]
 #[ignore = "requires host Git"]
 fn versioned_capacity_survives_restart() {
-    let (mut f, _) = start("sha1", "topic");
+    let (mut f, _) = start("sha1", "branch");
     assert_eq!(f.run(&["builders", "repo"]), "");
     for (name, prior, priority, limit) in [
         ("../host", "0", "2", "1"),
@@ -36,7 +36,7 @@ fn versioned_capacity_survives_restart() {
 #[ignore = "requires host Git"]
 fn bounded_roster_and_change_pages() {
     Fixture::new("sha1").reject(&["set-builder", "repo", "a", "0", "1", "1"]);
-    let (f, _) = start("sha1", "topic");
+    let (f, _) = start("sha1", "branch");
     for invalid in ["", &"x".repeat(65)] {
         f.reject(&["set-builder", "repo", invalid, "0", "1", "1"]);
     }
