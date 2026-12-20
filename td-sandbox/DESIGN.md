@@ -59,6 +59,12 @@ The human keeps one record per sandbox under
 name is the ledger's: 1–64 lowercase ASCII letters, digits, `.`, `_` or
 `-`, beginning with a letter. CLI sessions share the record's kernel file
 lock. Changing the runtime or home location, or removing the record, takes it exclusively.
+Every holder of the record's, `mounts.lock`'s or `kvm.lock`'s lock lets it
+go with td-fs's `HeldLock`, an unlock before the close: td-agent opens
+sessions through this library while its other threads spawn children,
+and a child forked meanwhile shares the lock's open file description
+until it execs, so a close alone would leave the lock held for that
+moment and a change or removal would be refused as active.
 
 The optional private `mounts` file stores only explicit destinations, one
 home-relative source and destination per tab-separated line. A separate

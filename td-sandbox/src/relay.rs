@@ -43,7 +43,7 @@ pub fn outside(
     marker: &File,
     terminal: bool,
     banner: Option<String>,
-    layout_lock: File,
+    layout_lock: td_fs::HeldLock,
 ) -> io::Result<u8> {
     let mut terminal = if terminal {
         Some(RelayTerminal::enter(File::from(
@@ -604,7 +604,7 @@ mod tests {
         wire::send(&mut peer, wire::OUTPUT, b"refused")?;
         let root = td_fs::TempDir::new("sandbox-relay-refusal")?;
         let marker = File::create(root.join("marker"))?;
-        let layout = File::create(root.join("layout"))?;
+        let layout = td_fs::HeldLock::new(File::create(root.join("layout"))?);
         let zero =
             td_alloc::Budget::with_reservation_limit(usize::MAX, 0).map_err(crate::refused)?;
         for (started, expected) in [(false, "did not start"), (true, "without an exit status")] {

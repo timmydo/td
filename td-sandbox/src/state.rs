@@ -10,6 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use td_alloc::Reservations;
+use td_fs::HeldLock;
 #[cfg(test)]
 static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
@@ -35,7 +36,7 @@ pub struct Profile {
     /// import left as it was.
     pub old_home: Option<PathBuf>,
     pub personal_home_path: bool,
-    _lock: Option<File>,
+    _lock: Option<HeldLock>,
 }
 
 /// `native-glibc`, or a declared runtime's td name.
@@ -140,7 +141,7 @@ pub fn entry_exists(path: &Path) -> io::Result<bool> {
 /// session or change of it runs meanwhile.
 pub struct Removal {
     root: PathBuf,
-    _lock: File,
+    _lock: HeldLock,
 }
 
 impl Removal {
@@ -176,7 +177,10 @@ pub fn removal(
     td_fs::check_private_dir(&root)?;
     let lock = open_private(&child_path(admission, &root, "lock")?, true)?;
     lock.try_lock().map_err(|e| lock_error(admission, e))?;
-    Ok(Some(Removal { root, _lock: lock }))
+    Ok(Some(Removal {
+        root,
+        _lock: HeldLock::new(lock),
+    }))
 }
 
 // Each child is a validated profile name or a fixed metadata path.
@@ -288,6 +292,7 @@ impl Profile {
         let written = (|| {
             let lock = open_private(&lock_path, true)?;
             lock.try_lock().map_err(|e| lock_error(admission, e))?;
+            let lock = HeldLock::new(lock);
             let mut record = open_private(&record_path, true)?;
             record.write_all(bytes.as_bytes())?;
             record.sync_all()?;
@@ -344,6 +349,7 @@ impl Profile {
                 Access::Change => lock.try_lock(),
             }
             .map_err(|e| lock_error(admission, e))?;
+            let lock = HeldLock::new(lock);
             if lock.metadata()?.nlink() == 0 {
                 return Err(io::Error::other("sandbox record was removed"));
             }
@@ -379,6 +385,7 @@ impl Profile {
     pub fn kvm(&self, admission: &impl Reservations) -> io::Result<bool> {
         let lock = open_private(&self.layout_file(admission, "kvm.lock")?, true)?;
         lock.lock_shared()?;
+        let _lock = HeldLock::new(lock);
         match read_metadata(
             admission,
             &self.layout_file(admission, "kvm")?,
@@ -397,6 +404,7 @@ impl Profile {
         let setting = self.layout_file(admission, "kvm")?;
         let lock = open_private(&self.layout_file(admission, "kvm.lock")?, true)?;
         lock.lock()?;
+        let _lock = HeldLock::new(lock);
         td_fs::replace(&setting, if enabled { b"on\n" } else { b"off\n" }, 0o600)
     }
 
@@ -417,9 +425,10 @@ impl Profile {
     pub fn layout(
         &self,
         admission: &impl Reservations,
-    ) -> io::Result<(File, crate::sandbox_layout::Layout)> {
+    ) -> io::Result<(HeldLock, crate::sandbox_layout::Layout)> {
         let lock = open_private(&self.layout_file(admission, "mounts.lock")?, true)?;
         lock.lock_shared()?;
+        let lock = HeldLock::new(lock);
         if let Some(source) = self.pending_mount(admission)? {
             return Err(crate::failure_in(
                 admission,
@@ -463,6 +472,7 @@ impl Profile {
     ) -> io::Result<()> {
         let lock = open_private(&self.layout_file(admission, "mounts.lock")?, true)?;
         lock.lock()?;
+        let _lock = HeldLock::new(lock);
         let pending = self.pending_mount(admission)?;
         if let Some(other) = pending.as_deref().filter(|other| *other != source) {
             return Err(crate::failure_with(
@@ -575,6 +585,48 @@ mod tests {
         fs::write(created.layout_file(&UNLIMITED, "kvm")?, b"yes\n")?;
         assert!(created.kvm(&UNLIMITED).is_err());
         Ok(())
+    }
+
+    /// td-agent launches sessions while its other threads spawn: a child
+    /// still holding a copy of a session's lock descriptor, as one forked
+    /// meanwhile does until it execs, leaves a change free once the
+    /// session's profile drops.
+    #[test]
+    fn an_ended_session_frees_its_record_while_a_child_shares_the_lock() -> io::Result<()> {
+        use std::process::{Command, Stdio};
+        let base = td_fs::TempDir::new("sandbox-session-child")?;
+        let profiles = profiles(&UNLIMITED, &base)?;
+        drop(Profile::create(&UNLIMITED, &profiles, "tools", None, None)?);
+        let session = Profile::open(&profiles, "tools", Access::Session)?;
+        let (copy, layout) = {
+            let lock = session._lock.as_ref().ok_or(io::ErrorKind::NotFound)?;
+            (lock.try_clone()?, session.layout(&UNLIMITED)?.0)
+        };
+        let mounts = File::open(profiles.join("tools/mounts.lock"))?;
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(copy)
+            .stdout(layout.try_clone()?)
+            .stderr(Stdio::null())
+            .spawn()?;
+        let refused = Profile::open(&profiles, "tools", Access::Change).map(drop);
+        let mounts_busy = mounts.try_lock();
+        drop(layout);
+        drop(session);
+        let changed = Profile::open(&profiles, "tools", Access::Change).map(drop);
+        let mounts_free = mounts.try_lock();
+        // The child still holds its copies: the locks were free all the same.
+        let alive = child.try_wait().map(|status| status.is_none());
+        let _ = child.kill();
+        child.wait()?;
+        assert_eq!(
+            refused.map_err(|e| e.kind()),
+            Err(io::ErrorKind::WouldBlock)
+        );
+        assert!(matches!(mounts_busy, Err(fs::TryLockError::WouldBlock)));
+        assert!(alive?);
+        changed?;
+        mounts_free.map_err(io::Error::from)
     }
 
     #[test]
