@@ -615,9 +615,18 @@ fn web(recovered: bool) -> io::Result<()> {
     check(&response == b"HTTP/1.1 404")?;
     // No issuer. This checks closure only. The loopback issuer
     // fixture separately exercises successful TLS through the gateway.
+    // The gateway closes on accept without reading, so a later write
+    // can meet its reset: that is the closure too.
     let mut tls = connect(443)?;
-    client_hello(&mut tls, host)?;
-    expect_closed(tls)?;
+    match client_hello(&mut tls, host) {
+        Ok(()) => expect_closed(tls)?,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ) => {}
+        Err(e) => return Err(e),
+    }
     check(identity(&gateway_process()?) && identity(&gateway_child()?))?;
     if !recovered {
         rename(digest, &identity)?;
@@ -941,7 +950,17 @@ fn disabled(forge: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Reports an error as a `forge-probe:` line, the only console lines the
+/// oracle records.
 fn main() -> io::Result<()> {
+    let result = probe();
+    if let Err(e) = &result {
+        writeln!(io::stderr(), "forge-probe: error {e}")?;
+    }
+    result
+}
+
+fn probe() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("rollback") => return rollback(),
