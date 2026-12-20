@@ -11,8 +11,10 @@ review.
 
 This document is the target contract for devboxes. td-vmm's public
 network, inbound forward and power button exist, and so does the guest
-image except td-sandbox on the server ("The machine"); the builder and
-forge parts do not. "Increments" at the end orders the remaining work.
+image except td-sandbox on the server ("The machine"), with its boot
+check (`native-boot-devbox`, [INTEGRATION.md](../INTEGRATION.md)); the
+builder and forge parts do not. "Increments" at the end orders the
+remaining work.
 The rest of the forge, including check scheduling, is specified in
 [DESIGN.md](DESIGN.md).
 

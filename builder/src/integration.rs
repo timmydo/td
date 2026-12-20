@@ -1,9 +1,9 @@
 //! Post-landing PostgreSQL and hardware-accelerated system checks.
 
 use crate::native_tests::{
-    NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_BOOT_ENCRYPTED, NATIVE_DMABUF, NATIVE_FORGE,
-    NATIVE_HOTPLUG, NATIVE_INSTALL, NATIVE_INSTALL_ENCRYPTED, NATIVE_INSTALL_SYSTEM, NATIVE_LIVE,
-    NATIVE_LOGIN, NATIVE_MEDIA, NATIVE_REMOTE, NATIVE_ROLLBACK, NATIVE_SECRET,
+    NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_BOOT_ENCRYPTED, NATIVE_DEVBOX, NATIVE_DMABUF,
+    NATIVE_FORGE, NATIVE_HOTPLUG, NATIVE_INSTALL, NATIVE_INSTALL_ENCRYPTED, NATIVE_INSTALL_SYSTEM,
+    NATIVE_LIVE, NATIVE_LOGIN, NATIVE_MEDIA, NATIVE_REMOTE, NATIVE_ROLLBACK, NATIVE_SECRET,
     NATIVE_SECRET_SYSTEM, NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
 };
 use std::path::Path;
@@ -63,6 +63,11 @@ const STEPS: &[Step] = &[
         name: NATIVE_FORGE,
         argv: &[],
         proves: "the persistent forge accepts private Git pushes, checks by builder priority, requires approval and retains both publication receipts across power loss",
+    },
+    Step {
+        name: NATIVE_DEVBOX,
+        argv: &[],
+        proves: "the server image on a devbox volume boots directly with ACPI on td-vmm's public network, keeps a NoCloud seed's key, reports its host and push keys, admits the seed key over SSH through the inbound forward with the reported host key pinned, powers off in order on td-vmm's power button, and on a boot without the seed reports the same keys and still admits the kept key",
     },
     Step {
         name: NATIVE_UEFI,
@@ -511,6 +516,7 @@ mod tests {
             NATIVE_LOGIN,
             NATIVE_SECRET,
             NATIVE_SECRET_SYSTEM,
+            NATIVE_DEVBOX,
         ] {
             assert!(note.contains(name), "{note}");
         }

@@ -1760,10 +1760,10 @@ restart policy answers. It adds no `unsafe` (UNSAFE.md).
 
 Unit tests drive the search, the event filter and the run's ends over
 fixture trees and byte streams. The control-socket request and the
-kernel's report are proven only on a booted server, by an integration
-oracle that presses td-vmm's button and requires the guest's
-`power-button` line, td-svc's `poweroff: stopping every service` and the
-machine's end.
+kernel's report are proven on a booted server by `native-boot-devbox`
+(INTEGRATION.md), which presses td-vmm's button and requires the guest's
+`power-button` line, td-svc's `poweroff: stopping every service` and
+the machine's own end.
 
 The desktop runs no such unit: its power button does nothing yet. td-vmm
 presses the button over its control socket (td-vmm/DESIGN.md, "Machine

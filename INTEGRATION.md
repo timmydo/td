@@ -176,6 +176,21 @@ and valid TLS requests need a separate issuer test. The guest fixture
 uses the generic check protocol. See [forge qualification](#forge-qualification)
 for td-ready over SSH and recovery of independent Git destinations.
 
+The `native-boot-devbox` step boots the server image on a volume its
+builder marked a devbox's (td-forge/DEVBOXES.md, "Provisioning")
+directly with td-vmm's `--acpi`, its public network, its inbound SSH
+forward and a read-only NoCloud seed written with td-nocloud. The
+volume's own provisioned key differs from the seed's. The first boot
+must report the seed's key kept and applied, a new host key and both
+`TD-DEVBOX-HOST-KEY` and `TD-DEVBOX-PUSH-KEY`. With that host key
+pinned, td-ssh must log in as the primary account through the forward
+with the seed's key. td-vmm's power button must then end the machine
+itself, after the guest's `power-button` line and td-svc's
+`poweroff: stopping every service`. A second boot without the seed must
+report the stable host key and the same two keys, and the kept seed key
+must still log in.
+Run it with `td-recipe-eval native-boot-devbox /absolute/path/to/td-vmm`.
+
 The `native-deploy-rollback` step boots a private two-deployment desktop
 disk three times with td-vmm. It uses the AT keyboard, captured display
 and ttyS0 to check physical approval and refusal, rollback, hostname

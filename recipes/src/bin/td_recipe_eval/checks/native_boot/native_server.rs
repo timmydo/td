@@ -13,6 +13,8 @@ use super::{
     TD_FIRSTBOOT_STABLE_MARKER,
 };
 use td_engine::allocation::Alloc;
+mod devbox;
+pub(crate) use devbox::run as devbox;
 mod install;
 mod peer;
 pub(super) use peer::{child, keypair, output};
@@ -209,6 +211,7 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
                 seed: None,
                 metadata: None,
                 peer: Some(peer),
+                devbox: None,
             };
             machine.boot("", &expected, End::Cut)
         };
@@ -262,6 +265,7 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
         seed: None,
         metadata: None,
         peer: None,
+        devbox: None,
     }
     .run("", &[candidate], End::Reboot, DiskAccess::ReadWrite)?;
     peer.forge = Some(peer::Forge::Readback);
@@ -319,6 +323,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
         seed: None,
         metadata: None,
         peer: None,
+        devbox: None,
     };
     let mut original_key = None;
     for (token, firstboot, persist) in [
@@ -499,6 +504,7 @@ fn published(
         seed: None,
         metadata: None,
         peer: Some(&peer),
+        devbox: None,
     };
     let markers = [
         "efi: EFI v2.7 by EDK II",
@@ -1106,6 +1112,8 @@ struct Machine<'a> {
     seed: Option<&'a Path>,
     metadata: Option<&'a [&'a str]>,
     peer: Option<&'a peer::Peer>,
+    /// A devbox's public network, forward and controls, without a peer.
+    devbox: Option<&'a devbox::Forward<'a>>,
 }
 
 impl Machine<'_> {
@@ -1168,6 +1176,15 @@ impl Machine<'_> {
         if let Some(path) = self.seed {
             command.arg("--seed-ro").arg(path);
         }
+        if let Some(forward) = self.devbox {
+            if end != End::Cut {
+                return Err(message(admission, "a devbox boot ends with its login"));
+            }
+            if link.is_some() {
+                return Err(message(admission, "a devbox has no peer"));
+            }
+            forward.arguments(admission, &mut command)?;
+        }
         let mut service = match (
             self.peer,
             self.peer.and_then(|peer| peer.cloud),
@@ -1189,48 +1206,64 @@ impl Machine<'_> {
         let timeout = super::boot_timeout();
         let checks = match self.source {
             Source::Ovmf { .. } => Checks::Published(self.metadata),
+            // A devbox boot asks for no autotest, so its health is what a
+            // published server reports.
+            Source::Linux { .. } if self.devbox.is_some() => Checks::Published(self.metadata),
             Source::Linux { .. } => Checks::Fixture(self.metadata),
         };
-        let key = observe(admission, &mut serial, markers, end, start, timeout, checks)
-            .map_err(|e| super::native_console::context(admission, token, e))?;
-        match (end, self.peer.zip(link)) {
-            (End::Cut, Some((peer, link))) => {
-                let fingerprint = key
-                    .as_ref()
-                    .ok_or("server did not report its SSH host key")?;
-                serial
-                    .set_read_timeout(None)
-                    .map_err(|e| error(admission, "server console timeout", e))?;
-                std::thread::scope(|scope| {
-                    let mut reader = &serial;
-                    let drain = std::thread::Builder::new()
-                        .spawn_scoped(scope, move || io::copy(&mut reader, &mut io::sink()))
-                        .map_err(|e| error(admission, "start server console drain", e))?;
-                    let login = (|| {
-                        if let Some(service) = service.as_mut() {
-                            service.finish(admission)?;
-                        }
-                        peer.login(
-                            admission,
-                            self.vmm,
-                            link,
-                            fingerprint,
-                            markers.contains(&TD_FIRSTBOOT_STABLE_MARKER),
-                        )
-                    })();
-                    let cut = child.stop();
-                    // Also release the reader if a failed power cut left the writer open.
-                    let _ = serial.shutdown(std::net::Shutdown::Read);
-                    let drained = std::thread::ScopedJoinHandle::join(drain)
-                        .map_err(|_| message(admission, "server console drain panicked"))?;
-                    login?;
-                    cut.map_err(|e| error(admission, "cut power", e))?;
-                    drained.map_err(|e| error(admission, "drain server console", e))?;
-                    Ok::<_, String>(())
-                })?;
+        let (key, keys) = observe_keys(
+            admission,
+            &mut serial,
+            markers,
+            end,
+            start,
+            timeout,
+            checks,
+            self.devbox.is_some(),
+        )
+        .map_err(|e| super::native_console::context(admission, token, e))?;
+        if let Some(forward) = self.devbox {
+            forward.finish(admission, &serial, &mut child, keys)?;
+        } else {
+            match (end, self.peer.zip(link)) {
+                (End::Cut, Some((peer, link))) => {
+                    let fingerprint = key
+                        .as_ref()
+                        .ok_or("server did not report its SSH host key")?;
+                    serial
+                        .set_read_timeout(None)
+                        .map_err(|e| error(admission, "server console timeout", e))?;
+                    std::thread::scope(|scope| {
+                        let mut reader = &serial;
+                        let drain = std::thread::Builder::new()
+                            .spawn_scoped(scope, move || io::copy(&mut reader, &mut io::sink()))
+                            .map_err(|e| error(admission, "start server console drain", e))?;
+                        let login = (|| {
+                            if let Some(service) = service.as_mut() {
+                                service.finish(admission)?;
+                            }
+                            peer.login(
+                                admission,
+                                self.vmm,
+                                link,
+                                fingerprint,
+                                markers.contains(&TD_FIRSTBOOT_STABLE_MARKER),
+                            )
+                        })();
+                        let cut = child.stop();
+                        // Also release the reader if a failed power cut left the writer open.
+                        let _ = serial.shutdown(std::net::Shutdown::Read);
+                        let drained = std::thread::ScopedJoinHandle::join(drain)
+                            .map_err(|_| message(admission, "server console drain panicked"))?;
+                        login?;
+                        cut.map_err(|e| error(admission, "cut power", e))?;
+                        drained.map_err(|e| error(admission, "drain server console", e))?;
+                        Ok::<_, String>(())
+                    })?;
+                }
+                (End::Cut, None) => child.stop().map_err(|e| error(admission, "cut power", e))?,
+                (End::Reboot, _) => child.wait_reset(admission, start, timeout)?,
             }
-            (End::Cut, None) => child.stop().map_err(|e| error(admission, "cut power", e))?,
-            (End::Reboot, _) => child.wait_reset(admission, start, timeout)?,
         }
         if let Source::Linux {
             btrfs: Some(btrfs), ..
@@ -1304,8 +1337,6 @@ enum Checks<'a> {
     Fixture(Option<&'a [&'a str]>),
 }
 
-// Only complete serial lines count. Retain at most one marker-sized prefix
-// and discard the rest of an oversized line through its newline.
 fn observe(
     admission: &Alloc,
     serial: &mut UnixStream,
@@ -1315,6 +1346,25 @@ fn observe(
     timeout: Duration,
     checks: Checks<'_>,
 ) -> Result<Option<Fingerprint>, String> {
+    observe_keys(
+        admission, serial, markers, end, start, timeout, checks, false,
+    )
+    .map(|(key, _)| key)
+}
+
+// Only complete serial lines count. Retain at most one marker-sized prefix
+// and discard the rest of an oversized line through its newline. A devbox's
+// key records come in any order with the markers, and are awaited too.
+fn observe_keys(
+    admission: &Alloc,
+    serial: &mut UnixStream,
+    markers: &[&str],
+    end: End,
+    start: Instant,
+    timeout: Duration,
+    checks: Checks<'_>,
+    devbox: bool,
+) -> Result<(Option<Fingerprint>, devbox::Keys), String> {
     let mut records = Records {
         seeded: match checks {
             Checks::Published(metadata) | Checks::Fixture(metadata) => metadata,
@@ -1327,8 +1377,12 @@ fn observe(
     let mut overlap = 0;
     let mut line = [0; 256 + super::KERNEL_RECORD_MAX];
     let mut length = 0usize;
-    while next.is_some() || end == End::Reboot {
-        let waiting = next.unwrap_or("guest reset");
+    while next.is_some() || end == End::Reboot || (devbox && !records.devbox.complete()) {
+        let waiting = next.unwrap_or(if devbox && !records.devbox.complete() {
+            "devbox keys"
+        } else {
+            "guest reset"
+        });
         let remaining = timeout
             .checked_sub(start.elapsed())
             .filter(|t| !t.is_zero())
@@ -1338,7 +1392,7 @@ fn observe(
             .map_err(|e| error(admission, "serial timeout", e))?;
         let available = chunk.get_mut(overlap..).ok_or("invalid serial overlap")?;
         let count = match serial.read(available) {
-            Ok(0) if next.is_none() => break,
+            Ok(0) if next.is_none() && end == End::Reboot => break,
             Ok(0) => return Err(error(admission, "serial closed while waiting for", waiting)),
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -1375,7 +1429,11 @@ fn observe(
             return Err(error(
                 admission,
                 "guest kernel panicked while waiting for",
-                next.unwrap_or("guest reset"),
+                next.unwrap_or(if devbox && !records.devbox.complete() {
+                    "devbox keys"
+                } else {
+                    "guest reset"
+                }),
             ));
         }
         overlap = total.min(super::KERNEL_PANIC.len() - 1);
@@ -1409,7 +1467,7 @@ fn observe(
             Checks::Published(_) => {}
         }
     }
-    Ok(records.key)
+    Ok((records.key, records.devbox))
 }
 
 #[derive(Default)]
@@ -1422,6 +1480,9 @@ struct Records<'a> {
     /// td-svc refused the boot's bundle table, for the rule the refused
     /// fixture breaks, and ran the base table alone.
     bundles_refused: bool,
+    /// A devbox's reported host and push keys (td-forge/DEVBOXES.md,
+    /// "Provisioning").
+    devbox: devbox::Keys,
 }
 
 const DECISIONS: &[&str] = &[
@@ -1479,6 +1540,10 @@ impl Records<'_> {
                 .and_then(|s| s.as_bytes().try_into().ok())
                 .ok_or_else(|| message(admission, "invalid host key fingerprint"))?;
             self.key = Some(key);
+        }
+        // A devbox's keys are evidence, awaited apart from the markers.
+        if self.devbox.accept(admission, record)? {
+            return Ok(false);
         }
         let text = std::str::from_utf8(record).unwrap_or_default();
         if record.starts_with(b"TD-METADATA-")
@@ -1875,6 +1940,50 @@ mod tests {
             Checks::Fixture(None)
         )
         .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_devbox_boot_awaits_both_keys_past_its_last_marker() -> io::Result<()> {
+        use td_recipe::shared::{
+            SSHD_MARKER, TD_DEVBOX_HOST_KEY_PREFIX, TD_DEVBOX_PUSH_KEY_PREFIX,
+        };
+        let freed = super::super::INITRAMFS_FREED_MARKER;
+        let blob = "AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g";
+        let run = |text: &str, keep_open: bool| -> io::Result<Result<devbox::Keys, String>> {
+            let (mut reader, mut writer) = UnixStream::pair()?;
+            writer.write_all(text.as_bytes())?;
+            let open = keep_open.then_some(writer);
+            let result = observe_keys(
+                &Alloc::UNLIMITED,
+                &mut reader,
+                &["first", SERVER_HEALTH_STEADY_MARKER],
+                End::Cut,
+                Instant::now(),
+                Duration::from_millis(300),
+                Checks::Published(Some(&[])),
+                true,
+            );
+            drop(open);
+            Ok(result.map(|(_, keys)| keys))
+        };
+        // The keys may come before, among or after the markers.
+        let late = format!(
+            "{TD_DEVBOX_PUSH_KEY_PREFIX}ssh-ed25519 {blob}\nfirst\n{freed}\n{SSHD_MARKER}\n\
+             {SERVER_HEALTH_STEADY_MARKER}\n{TD_DEVBOX_HOST_KEY_PREFIX}ssh-ed25519 {blob}\n"
+        );
+        let keys = run(&late, false)?;
+        assert!(
+            keys.as_ref().is_ok_and(|keys| keys.complete()),
+            "{:?}",
+            keys.err()
+        );
+        // A console that ends, or stays silent, before both is a failure.
+        let short = format!("first\n{SERVER_HEALTH_STEADY_MARKER}\n");
+        for keep_open in [false, true] {
+            let error = run(&short, keep_open)?.err().unwrap_or_default();
+            assert!(error.contains("devbox keys"), "{error}");
+        }
         Ok(())
     }
 }
