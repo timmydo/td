@@ -1,28 +1,11 @@
 //! Fixed public files only. Never follow an entry to another path.
-use super::{atom, invalid, retry, transport};
+use super::{invalid, transport};
 use std::io::{self, Read};
 use std::path::Path;
-
-pub(crate) fn delegation(role: &str) -> Option<(&'static str, &str)> {
-    let mut words = role.split(' ');
-    match (words.next()?, words.next(), words.next(), words.next()) {
-        ("agent", Some(name), Some(grant), None) if atom(name) && atom(grant) => {
-            Some(("Agent", name))
-        }
-        ("builder", Some(name), None, None) if atom(name) => Some(("Ready builder", name)),
-        ("worker", Some(name), None, None) if atom(name) => Some(("Check worker", name)),
-        ("advisor", Some(name), None, None) if atom(name) => Some(("Review worker", name)),
-        ("reader", None, None, None) => Some(("Read main", "")),
-        ("backup", None, None, None) => Some(("Backup export", "All submissions and reports")),
-        ("retry", ..) => retry(role).map(|[name, ..]| ("Retry one job", name)),
-        _ => None,
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Source {
     Operators,
-    Delegates,
     Publisher(&'static str),
     Hosts,
     Server,
@@ -48,7 +31,6 @@ impl Source {
     pub(crate) fn load(self, buf: &mut [u8]) -> io::Result<List<'_>> {
         let path = match self {
             Self::Operators => "/var/lib/td/forge-key",
-            Self::Delegates => "/var/home/td-git/.ssh/authorized_keys",
             Self::Hosts => "/var/lib/td/forge-hosts",
             Self::Server => "/var/lib/td/ssh/ssh_host_ed25519_key.pub",
             Self::Publisher(name) => {
@@ -62,12 +44,7 @@ impl Source {
                 public
             }
         };
-        match read(path, buf) {
-            Err(e) if matches!(self, Self::Delegates) && e.kind() == io::ErrorKind::NotFound => {
-                Ok(List::Text(""))
-            }
-            result => result.map(List::Text),
-        }
+        read(path, buf).map(List::Text)
     }
 }
 

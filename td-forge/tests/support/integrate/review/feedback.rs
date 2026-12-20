@@ -126,20 +126,11 @@ fn send_review_comments_to_own_grant_only() {
     assert!(f
         .run(&["feedback", "repo", &p.ticket])
         .contains("Old line needs a test"));
+    // The name's next grant starts with no feedback of its own.
     f.run(&["set-agent", "repo", "alpha", "1", TOPIC, "write"]);
-    ssh::read(&f, "feedback td.git", false);
-    ssh::read(&f, &resume, false);
     let inactive = get(&mut request(&f, &format!("history={}", p.ticket)), 200);
     assert!(inactive.contains("inactive") && !inactive.contains("td-mux attach"));
     assert!(!inactive.contains("ssh agent resume"));
-    fs::write(
-        f.scratch.join("grant"),
-        f.run(&["agents", "repo"])
-            .split_whitespace()
-            .nth(1)
-            .unwrap(),
-    )
-    .unwrap();
     assert_eq!(ssh::read(&f, "feedback td.git", true), "none\n");
     ssh::read(&f, "feedback td.git 1", false);
     ssh::read(&f, &resume, false);
@@ -231,14 +222,8 @@ fn reject_bad_requests_before_opening_database() {
         let mut cmd = Command::new(SERVER);
         cmd.env_remove("TD_FORGE_RUN");
         if let Some(value) = original {
-            cmd.args([
-                "ssh",
-                "repo",
-                "td.git",
-                "alpha",
-                &format!("1.{}", "1".repeat(32)),
-            ])
-            .env("SSH_ORIGINAL_COMMAND", value);
+            cmd.args(["ssh", "repo", "td.git", "alpha"])
+                .env("SSH_ORIGINAL_COMMAND", value);
         } else {
             cmd.args(["request-changes", "repo", SUITE, "17"]);
         }

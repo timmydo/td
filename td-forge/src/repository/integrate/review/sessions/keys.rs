@@ -1,6 +1,7 @@
 //! Read-only public fingerprints for the authenticated integrator.
 use super::*;
-use crate::appliance::inventory::{delegation, List, Source};
+use crate::appliance::inventory::{List, Source};
+use crate::keys::{delegation, Key};
 
 fn fingerprint(
     page: &mut Page<'_, impl Reservations>,
@@ -37,13 +38,6 @@ fn ssh(source: Source, line: &str) -> Option<Entry<'_>> {
             "",
             line.strip_prefix("restrict,command=\"operator\" ")?,
         ),
-        Source::Delegates => {
-            let (role, key) = line
-                .strip_prefix("restrict,command=\"")?
-                .split_once("\" ")?;
-            let (title, name) = delegation(role)?;
-            (title, name, key)
-        }
         Source::Publisher(slot) => ("Publish", slot, line),
         Source::Hosts => {
             let (host, key) = line.split_once(' ')?;
@@ -114,6 +108,37 @@ fn list(
     Ok(())
 }
 
+// One delegated key from the store: its role's title and name, the
+// operator's label and the fingerprint. Never the key or a grant.
+fn delegated(page: &mut Page<'_, impl Reservations>, role: &str, key: Key, label: &str) -> Render {
+    let Some((title, name)) = delegation(role) else {
+        return page.text("<p>Cannot identify a stored role.</p>");
+    };
+    fingerprint(page, title, name, &key.digest())?;
+    if !label.is_empty() {
+        page.text("<p class=\"label\">Label <bdi>")?;
+        page.review_text(label.as_bytes(), false)?;
+        page.text("</bdi></p>")?;
+    }
+    Ok(())
+}
+
+fn delegates(page: &mut Page<'_, impl Reservations>) -> Render {
+    let mut count = 0;
+    let listed = crate::repository::keys::each_key(|role, key, label| {
+        count += 1;
+        Ok(delegated(page, role, key, label)?)
+    });
+    match listed {
+        // A page that ran out of room stops; only the store being
+        // unreachable reads as an unavailable list.
+        Err(Failure::Pack(e)) => Err(e),
+        Err(_) => page.text("<p>Key list unavailable.</p>"),
+        Ok(()) if count == 0 => page.text("<p>No configured keys.</p>"),
+        Ok(()) => Ok(()),
+    }
+}
+
 pub(in super::super) fn inventory(
     page: &mut Page<'_, impl Reservations>,
     sessions: &Mutex<Sessions>,
@@ -154,9 +179,9 @@ pub(in super::super) fn inventory(
     let mut show =
         |page: &mut Page<'_, _>, source: Source| list(page, source, source.load(&mut buf));
     show(page, Source::Operators)?;
-    page.text("<h2>Delegated SSH access</h2><p>Configured roles. Agent grants and builder availability can further restrict access.</p>")?;
-    show(page, Source::Delegates)?;
-    page.text("<details><summary>Rotate SSH access</summary><p>Check a public key with <code>ssh-keygen -lf KEY.pub</code>. The operator command <code>keys</code> replaces the entire delegated list. Preserve unrelated entries, test new keys and remove retired keys. Operator keys are provisioned separately on the server.</p></details>")?;
+    page.text("<h2>Delegated SSH access</h2><p>Delegated keys from the forge database. Agent grants and builder availability can further restrict access.</p>")?;
+    delegates(page)?;
+    page.text("<details><summary>Rotate SSH access</summary><p>Check a public key with <code>ssh-keygen -lf KEY.pub</code>. Over the operator SSH connection, <code>add-key ROLE KEY [LABEL]</code> delegates one key and <code>remove-key KEY</code> or <code>remove-key SHA256:FINGERPRINT</code> revokes one; <code>list-keys</code> prints them. Each change is one transaction and rewrites the forge's key file. Operator keys are provisioned separately on the server.</p></details>")?;
     page.text("<h2>Publishing</h2><p>Compare these keys with the write grants on each destination. A configured key alone does not enable publishing.</p><h3>Primary</h3>")?;
     show(page, Source::Publisher("primary"))?;
     page.text("<h3>Backup</h3>")?;
@@ -183,7 +208,10 @@ mod tests {
             body: Vec::new(),
         };
         let commands = format!("restrict,command=\"agent alice 2.NEVER\" {KEY}\nrestrict,command=\"backup\" {KEY}\nrestrict,command=\"builder laptop\" {KEY}\n");
-        list(&mut page, Source::Delegates, Ok(List::Text(&commands))).unwrap();
+        delegated(&mut page, "agent alice", Key([1; 32]), "t14s@desk").unwrap();
+        delegated(&mut page, "backup", Key([1; 32]), "").unwrap();
+        delegated(&mut page, "builder laptop", Key([1; 32]), "").unwrap();
+        delegated(&mut page, "agent alice 2.NEVER", Key([1; 32]), "").unwrap();
         let op = format!("restrict,command=\"operator\" {KEY} <admin>");
         list(&mut page, Source::Operators, Ok(List::Text(&op))).unwrap();
         list(&mut page, Source::Server, Ok(List::Text(KEY))).unwrap();
@@ -192,7 +220,8 @@ mod tests {
         list(&mut page, Source::Hosts, Ok(List::Text(&pin))).unwrap();
         list(&mut page, Source::Hosts, Ok(List::Text("local\n"))).unwrap();
         let html = std::str::from_utf8(&page.body).unwrap();
-        assert!(html.contains("No remote hosts pinned") && !html.contains("Cannot identify"));
+        assert!(html.contains("No remote hosts pinned"));
+        assert_eq!(html.matches("Cannot identify").count(), 1);
         assert_eq!(
             html.matches("SHA256:RXm/ruZ0eTzRXKwi1AQEDynB0VgHQ2ac9KPSFdf/YnA")
                 .count(),
@@ -208,6 +237,7 @@ mod tests {
             "Forge host",
             "primary",
             "git.example",
+            "t14s@desk",
         ] {
             assert!(html.contains(text), "{text}");
         }
@@ -215,7 +245,6 @@ mod tests {
             assert!(!html.contains(text));
         }
         assert!(ssh(Source::Operators, &commands).is_none());
-        assert!(ssh(Source::Delegates, &op).is_none());
         assert!(ssh(Source::Server, &KEY.replace("AAAAC3", "AAAAA3")).is_none());
         assert!(ssh(Source::Server, "ssh-ed25519 AAAA").is_none());
     }

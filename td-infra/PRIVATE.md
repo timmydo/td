@@ -242,19 +242,14 @@ ssh trial-operator set-agent alpha 0 refs/heads/ trusted-sha1
 ssh trial-operator agents
 ```
 
-Create `$w/keys` with the three lines below. Substitute the exact grant
-from the second column and three distinct public keys. Generate the
-agent key separately on the trusted submitter. Installing this file
-replaces all delegated keys. Use only this new test forge.
-
-```text
-restrict,command="reader" ssh-ed25519 READER_BASE64
-restrict,command="builder cloud" ssh-ed25519 BUILDER_BASE64
-restrict,command="agent alpha GRANT" ssh-ed25519 AGENT_BASE64
-```
+Delegate three distinct public keys. Generate the agent key separately
+on the trusted submitter.
 
 ```sh
-ssh trial-operator keys < "$w/keys"
+ssh trial-operator add-key reader READER_BASE64
+ssh trial-operator add-key builder cloud BUILDER_BASE64
+ssh trial-operator add-key agent alpha AGENT_BASE64
+ssh trial-operator list-keys
 ```
 
 On the worker clone only the trusted main and verify its exact ID

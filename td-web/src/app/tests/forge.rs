@@ -226,7 +226,7 @@ impl Forge {
                 .arg(root.join("run")),
             || root.join("run/forge/socket").exists(),
         );
-        let git = |args: &[&str], grant: Option<&str>| {
+        let git = |args: &[&str], ssh: bool| {
             let mut cmd = Command::new("git");
             cmd.current_dir(&root)
                 .env_clear()
@@ -242,13 +242,12 @@ impl Forge {
                     "user.email=test@example.invalid",
                 ]);
             // The exact command Git sent to SSH, as data to the forced one.
-            if let Some(grant) = grant {
+            if ssh {
                 cmd.env("GIT_SSH_VARIANT", "simple")
                     .env("TD_TEST_REPO", root.join("repo"))
-                    .env("GRANT", grant)
                     .env(
                         "GIT_SSH_COMMAND",
-                        r#"sh -c 'SSH_ORIGINAL_COMMAND="$2" exec "$TD_FORGE_TEST" ssh "$TD_TEST_REPO" td.git alpha "$GRANT"' channel"#,
+                        r#"sh -c 'SSH_ORIGINAL_COMMAND="$2" exec "$TD_FORGE_TEST" ssh "$TD_TEST_REPO" td.git alpha' channel"#,
                     );
             }
             run(cmd.args(args), "")
@@ -263,10 +262,10 @@ impl Forge {
                 stdin,
             )
         };
-        git(&["init", "-b", "main", "--object-format=sha256"], None);
-        git(&["commit", "--allow-empty", "-m", "base"], None);
-        let base = git(&["rev-parse", "HEAD"], None);
-        git(&["bundle", "create", "base.bundle", MAIN], None);
+        git(&["init", "-b", "main", "--object-format=sha256"], false);
+        git(&["commit", "--allow-empty", "-m", "base"], false);
+        let base = git(&["rev-parse", "HEAD"], false);
+        git(&["bundle", "create", "base.bundle", MAIN], false);
         forge(&["init", "repo", "sha256"], "");
         forge(&["update-refs", "repo", MAIN, "-", "base.bundle"], "");
         forge(
@@ -289,14 +288,14 @@ impl Forge {
             ],
             "Correct the parser",
         );
-        git(&["checkout", "-b", "work/topic"], None);
+        git(&["checkout", "-b", "work/topic"], false);
         std::fs::write(root.join("notes"), "line one\nline two\n").unwrap();
-        git(&["add", "notes"], None);
-        git(&["commit", "-m", "Add notes"], None);
+        git(&["add", "notes"], false);
+        git(&["commit", "-m", "Add notes"], false);
         std::fs::write(root.join("notes"), "line zero\nline two\n").unwrap();
-        git(&["commit", "-am", "Reword the first note"], None);
-        git(&["push", "host:td.git", "HEAD"], Some(&grant));
-        let tip = git(&["rev-parse", "HEAD"], None);
+        git(&["commit", "-am", "Reword the first note"], false);
+        git(&["push", "host:td.git", "HEAD"], true);
+        let tip = git(&["rev-parse", "HEAD"], false);
         let pin = format!("3:{tip}");
         let row = forge(&["prepare", "repo", TOPIC, &pin, &base, &tip, WHO, "0"], "");
         let fields: Vec<&str> = row.split_whitespace().collect();

@@ -1,10 +1,11 @@
-store forge version 4;
+store forge version 5;
 
 role forge;
 abort moved = 1;
 abort wrong_size = 2;
 abort stale = 3;
 abort passed = 4;
+abort full = 5;
 
 table repository {
     singleton u8,
@@ -85,6 +86,27 @@ table agents {
     primary key (name),
     check (name != '' and version > 0 and topic != ''),
     check (access in ('off', 'write', 'trusted-sha1')),
+}
+
+-- Delegated SSH keys. The appliance derives td-git's authorized_keys
+-- from these rows alone. An agent's role names the agent, not a grant.
+table delegated_keys {
+    key bytes(32),
+    role text(256),
+    label text(64),
+    added_by text(64),
+    added_at time,
+    primary key (key),
+    check (role != '' and added_by != ''),
+}
+
+-- Present once the keys of the replaced whole-file command were imported.
+table key_import {
+    singleton u8,
+    count u64,
+    at time,
+    primary key (singleton),
+    check (singleton = 1),
 }
 
 table agent_pushes {
@@ -520,6 +542,41 @@ query agents() for forge {
 
 query agent(name text(64)) for forge {
     select version, topic, access, epoch from agents where name = $name
+}
+
+query delegated_keys() for forge {
+    select key, role, label, added_by, added_at from delegated_keys order by key limit 512
+}
+
+query key_import() for forge {
+    select count from key_import where singleton = 1
+}
+
+command add_key(key bytes(32), role text(256), label text(64), actor text(64)) for forge {
+    require none delegated_keys where key = $key else stale;
+    let held = select count(*) from delegated_keys limit 512;
+    require none delegated_keys where held >= 512 else full;
+    insert delegated_keys (key, role, label, added_by, added_at)
+        values ($key, $role, $label, $actor, now());
+}
+
+command remove_key(key bytes(32)) for forge {
+    require one delegated_keys where key = $key else stale;
+    delete from delegated_keys where key = $key;
+}
+
+-- A key added since the import read the table keeps its row.
+command import_key(key bytes(32), role text(256)) for forge {
+    insert delegated_keys (key, role, label, added_by, added_at)
+        values ($key, $role, '', 'import', now()) on conflict ignore;
+}
+
+-- The import's last call: one count for the whole transaction.
+command finish_key_import(count u64) for forge {
+    require none key_import where singleton = 1 else stale;
+    let held = select count(*) from delegated_keys limit 513;
+    require none delegated_keys where held > 512 else full;
+    insert key_import (singleton, count, at) values (1, $count, now());
 }
 
 query agent_pushes(after u64) for forge {

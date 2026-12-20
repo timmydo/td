@@ -952,7 +952,6 @@ fn compare_ssh() {
                 let repo = scratch.join("repo");
                 let db = native.then(Database::start);
                 let run = db.as_ref().map_or(Path::new(""), Database::run);
-                let mut grant = String::new();
                 let url = if native {
                     let operator = |args: &[&str]| {
                         let result = Command::new(SERVER)
@@ -990,13 +989,7 @@ fn compare_ssh() {
                             "write"
                         },
                     ]);
-                    let agents = operator(&["agents", "repo"]);
-                    grant = std::str::from_utf8(&agents)
-                        .unwrap()
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap()
-                        .to_owned();
+                    assert!(!operator(&["agents", "repo"]).is_empty());
                     "host:td.git".to_owned()
                 } else {
                     git(
@@ -1007,7 +1000,7 @@ fn compare_ssh() {
                     format!("file://{}", repo.display())
                 };
                 let remote = |args: &[&str]| {
-                    let output = super::channel(source, run, &repo, &grant)
+                    let output = super::channel(source, run, &repo)
                         .args(["-c", "protocol.version=0"])
                         .args(args)
                         .output()

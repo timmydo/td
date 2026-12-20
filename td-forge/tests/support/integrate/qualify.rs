@@ -39,8 +39,6 @@ fn endpoint(f: &Fixture) -> ssh::Loopback {
     let root = canonical.display();
     let repo = format!("{root}/repo");
     let forge = ssh::forced(f);
-    let agents = f.run(&["agents", "repo"]);
-    let grant = agents.split_whitespace().nth(1).unwrap();
     let receive = receiver();
     assert!(receive
         .bytes()
@@ -49,7 +47,7 @@ fn endpoint(f: &Fixture) -> ssh::Loopback {
         f,
         Path::new(&bin),
         &[
-            ("agent", format!("{forge} ssh {repo} td.git alpha {grant}")),
+            ("agent", format!("{forge} ssh {repo} td.git alpha")),
             (
                 "laptop-key",
                 format!("{forge} serve-ready {repo} laptop 'Scheduler <s@example.test>' {SUITE}"),

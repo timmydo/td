@@ -1,6 +1,7 @@
 //! Entry points for the optional td server profile. Never invoke a shell.
 use crate::invalid;
-use std::io::{self, Read};
+use crate::keys::retry;
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -18,6 +19,7 @@ const BIN: &str = "/bin/td-forge";
 const DB: &str = "/bin/td-db-server";
 const HOME: &str = "/var/home/td-git";
 const REPO: &str = "/var/home/td-git/repo";
+const AUTHORIZED: &str = "/var/home/td-git/.ssh/authorized_keys";
 const RUN: &str = "/run/td-forge";
 const IDENTITY: &str = "Forge <forge@td.invalid>";
 const INTERVAL: Duration = Duration::from_secs(5);
@@ -71,7 +73,7 @@ fn database_ready() -> io::Result<()> {
     let mut buf = [0; 16384];
     let stats = capture(Command::new(DB).args(["stats", "--run", RUN]), &mut buf)?;
     match migration(stats, packaged)? {
-        Step::Current => return Ok(()),
+        Step::Current => return sync_keys(),
         Step::Prepare => {
             let prepared = capture(
                 Command::new(DB).args(["prepare", "--run", RUN, "--schema", "/etc/forge.tdb"]),
@@ -83,7 +85,46 @@ fn database_ready() -> io::Result<()> {
         }
         Step::Activate => {}
     }
-    success(Command::new(DB).args(["activate", "--run", RUN]))
+    success(Command::new(DB).args(["activate", "--run", RUN]))?;
+    sync_keys()
+}
+
+// td-git's delegated keys, derived from the store. The first run on a
+// store imports the file the replaced whole-file command installed.
+fn sync_keys() -> io::Result<()> {
+    success(forge("sync-keys").arg(AUTHORIZED))
+}
+
+// A change to the delegated keys, then the derived file. The file is
+// rewritten even after a refused change, so repeating a change whose
+// derivation failed brings the file back to the table.
+fn change_keys(op: &str, words: std::str::Split<'_, char>) -> io::Result<()> {
+    let changed = success(forge(op).args(words));
+    sync_keys()?;
+    changed
+}
+
+// The forge's public host key, for a client to pin. The operator's own
+// connection authenticated the forge by this key.
+fn host_key() -> io::Result<()> {
+    let mut buf = [0; 256];
+    let inventory::List::Text(text) = inventory::Source::Server.load(&mut buf)? else {
+        return Err(invalid());
+    };
+    let mut out = [0; 68];
+    let key = host_key_blob(text, &mut out).ok_or_else(invalid)?;
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "ssh-ed25519 {key}")?;
+    stdout.flush()
+}
+
+// The canonical key of a `ssh-ed25519 KEY [COMMENT]` public key file.
+fn host_key_blob<'o>(text: &str, out: &'o mut [u8; 68]) -> Option<&'o str> {
+    let mut fields = text.split_ascii_whitespace();
+    let (Some("ssh-ed25519"), Some(key)) = (fields.next(), fields.next()) else {
+        return None;
+    };
+    crate::keys::Key::parse(key)?.base64(out)
 }
 
 fn suite(buf: &mut [u8; 128]) -> io::Result<&str> {
@@ -94,25 +135,6 @@ fn suite(buf: &mut [u8; 128]) -> io::Result<&str> {
     Ok(value)
 }
 
-fn retry(role: &str) -> Option<[&str; 4]> {
-    let mut args = role.strip_prefix("retry ")?.split(' ');
-    let (name, ticket, job, state) = (args.next()?, args.next()?, args.next()?, args.next()?);
-    let digest =
-        |s: &str| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    (args.next().is_none()
-        && atom(name)
-        && digest(ticket)
-        && digest(job)
-        && matches!(state, "running" | "fail"))
-    .then_some([name, ticket, job, state])
-}
-
-fn atom(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-}
-
 /// Where a forced key's request goes. Only `operator` reaches the
 /// operator commands; every delegate gets its one fixed service.
 #[derive(Debug, PartialEq, Eq)]
@@ -120,7 +142,7 @@ enum Route<'a> {
     Retry([&'a str; 4]),
     Operator,
     Backup,
-    Agent(&'a str, &'a str),
+    Agent(&'a str),
     Builder(&'a str),
     Advisor(&'a str),
     Worker(&'a str),
@@ -137,7 +159,7 @@ fn route<'a>(role: &'a str, request: &str) -> Option<Route<'a>> {
             (Some("operator"), None, None, None) => Route::Operator,
             (Some("backup"), None, None, None) => Route::Backup,
             // `td-forge ssh` admits only Git, task and feedback requests.
-            (Some("agent"), Some(name), Some(grant), None) => Route::Agent(name, grant),
+            (Some("agent"), Some(name), None, None) => Route::Agent(name),
             (Some("builder"), Some(name), None, None) if request == "ready" => Route::Builder(name),
             (Some("advisor"), Some(name), None, None) if request == "brief" => Route::Advisor(name),
             (Some("worker"), Some(name), None, None) if request == "checks" => Route::Worker(name),
@@ -156,6 +178,7 @@ fn route<'a>(role: &'a str, request: &str) -> Option<Route<'a>> {
 
 // Only a forced key command gets SSH_ORIGINAL_COMMAND from td-sshd.
 // An ordinary key asking to execute "operator" cannot select a role.
+// An agent role names the agent; td-forge ssh reads its current grant.
 pub(super) fn session(role: &str) -> io::Result<()> {
     let request = std::env::var("SSH_ORIGINAL_COMMAND").map_err(|_| invalid())?;
     match route(role, &request).ok_or_else(invalid)? {
@@ -164,7 +187,7 @@ pub(super) fn session(role: &str) -> io::Result<()> {
             .exec()),
         Route::Operator => operator(&request),
         Route::Backup => backup::serve(DB, RUN, REPO),
-        Route::Agent(name, grant) => Err(forge("ssh").args(["td.git", name, grant]).exec()),
+        Route::Agent(name) => Err(forge("ssh").args(["td.git", name]).exec()),
         Route::Builder(name) => Err(forge("serve-ready")
             .args([name, IDENTITY, suite(&mut [0; 128])?])
             .exec()),
@@ -177,37 +200,6 @@ pub(super) fn session(role: &str) -> io::Result<()> {
             .args(["upload-ref", "refs/heads/main", REPO])
             .exec()),
     }
-}
-
-fn bindings(text: &str) -> bool {
-    text.lines().all(|line| {
-        let Some((role, key)) = line
-            .strip_prefix("restrict,command=\"")
-            .and_then(|s| s.split_once("\" ssh-ed25519 "))
-        else {
-            return false;
-        };
-        !key.is_empty()
-            && key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
-            && inventory::delegation(role).is_some()
-    })
-}
-
-fn keys() -> io::Result<()> {
-    let mut buf = [0; 65537];
-    let n = io::copy(
-        &mut io::stdin().lock().take(buf.len() as u64),
-        &mut &mut buf[..],
-    )? as usize;
-    let data = buf.get(..n).filter(|_| n < buf.len()).ok_or_else(invalid)?;
-    if !bindings(std::str::from_utf8(data).map_err(|_| invalid())?) {
-        return Err(invalid());
-    }
-    td_fs::private_dir(Path::new(".ssh"))?;
-    std::fs::File::open(HOME)?.sync_all()?;
-    td_fs::replace(Path::new(".ssh/authorized_keys"), data, 0o600)
 }
 
 fn import() -> io::Result<()> {
@@ -229,11 +221,15 @@ fn import() -> io::Result<()> {
     success(forge("update-refs").args(["refs/heads/main", "-", file]))
 }
 
+/// Delegated key changes, each followed by deriving the key file.
+const KEY_CHANGES: &[&str] = &["add-key", "remove-key"];
+
 /// Operator requests passed to the CLI word for word, without REPO.
 const FORWARDED: &[&str] = &[
     "init",
     "agents",
     "agent-pushes",
+    "list-keys",
     "set-agent",
     "assign-task",
     "task",
@@ -295,7 +291,8 @@ fn operator(request: &str) -> io::Result<()> {
     let mut words = request.split(' ');
     let op = words.next().ok_or_else(invalid)?;
     match op {
-        "keys" if words.next().is_none() => keys(),
+        op if KEY_CHANGES.contains(&op) => change_keys(op, words),
+        "host-key" if words.next().is_none() => host_key(),
         "pair-review" | "revoke-review" | "register-passkey" | "revoke-passkeys" => {
             Err(Command::new(BIN)
                 .args([op, "/run/td-review-web"])
@@ -494,7 +491,7 @@ mod tests {
         let digest = "b".repeat(64);
         let retry = format!("retry laptop {digest} {digest} fail");
         for role in [
-            "agent alpha 1.abc",
+            "agent alpha",
             "builder b1",
             "worker w1",
             "advisor critic",
@@ -508,47 +505,40 @@ mod tests {
                 None | Some(Route::Agent(..) | Route::Backup)
             ));
         }
-        assert_eq!(
-            route("agent alpha 1.abc", &request),
-            Some(Route::Agent("alpha", "1.abc"))
-        );
+        assert_eq!(route("agent alpha", &request), Some(Route::Agent("alpha")));
         assert_eq!(route("builder b1", "ready"), Some(Route::Builder("b1")));
         assert_eq!(route("worker w1", "checks"), Some(Route::Worker("w1")));
         assert_eq!(route("operator extra", &request), None);
     }
 
     #[test]
-    fn only_delegated_forced_keys() {
-        assert!(bindings("restrict,command=\"agent alpha 1.abc\" ssh-ed25519 ab+/=\nrestrict,command=\"builder b1\" ssh-ed25519 ab\n"));
-        assert!(bindings(""));
-        assert!(bindings("restrict,command=\"backup\" ssh-ed25519 ab"));
-        assert!(bindings(
-            "restrict,command=\"advisor critic\" ssh-ed25519 ab"
-        ));
-        let digest = "a".repeat(64);
-        let grant = format!("retry laptop {digest} {digest} fail");
-        assert!(bindings(&format!(
-            "restrict,command=\"{grant}\" ssh-ed25519 abc"
-        )));
-        assert!(retry(&format!("{grant} extra")).is_none());
-        assert!(retry(&grant.replace(&digest, &digest.to_uppercase())).is_none());
-        for bad in [
-            "operator",
-            "backup extra",
-            "backup-store",
-            "builder",
-            "advisor critic extra",
-            "advisor ../x",
-            "retry b t j fail",
-            "agent x y z",
-            "builder x\",command=\"operator",
-            "agent x y\n",
-            "builder ../x",
-        ] {
-            assert!(!bindings(&format!(
-                "restrict,command=\"{bad}\" ssh-ed25519 key"
-            )));
+    fn the_host_key_prints_canonically() {
+        let key = "AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
+        let mut out = [0; 68];
+        let text = format!("ssh-ed25519 {key} root@forge\n");
+        assert_eq!(host_key_blob(&text, &mut out), Some(key));
+        for bad in ["ssh-rsa AAAA\n", "ssh-ed25519 AAAA\n", ""] {
+            assert_eq!(host_key_blob(bad, &mut [0; 68]), None, "{bad}");
         }
-        assert!(!bindings("ssh-ed25519 abc"));
+    }
+
+    #[test]
+    fn operator_key_commands_replace_the_whole_file() {
+        let cli = forwarded("list-keys").unwrap();
+        assert!(cli.get_args().eq(["list-keys", REPO]));
+        for op in ["add-key", "remove-key"] {
+            assert!(KEY_CHANGES.contains(&op) && forwarded(op).is_none());
+        }
+        for gone in ["keys", "sync-keys", "host-key"] {
+            assert!(!KEY_CHANGES.contains(&gone) && forwarded(gone).is_none());
+        }
+        let digest = "a".repeat(64);
+        assert!(retry(&format!("retry laptop {digest} {digest} fail")).is_some());
+        assert!(retry(&format!("retry laptop {digest} {digest} fail extra")).is_none());
+        assert!(retry(&format!(
+            "retry laptop {} {digest} fail",
+            digest.to_uppercase()
+        ))
+        .is_none());
     }
 }

@@ -398,7 +398,7 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
         (&["begin"], &["begin", "restart", "activate"]),
     ] {
         let mut f = Fixture {
-            db: Database::start_previous(),
+            db: Database::start_at(3),
             scratch: TempDir::new("forge-inbox").unwrap(),
         };
         f.git(&["init", "--object-format=sha1", "-b", "main"]);
@@ -408,7 +408,8 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
         f.git(&["bundle", "create", "base.bundle", MAIN]);
         // What the previous build stored: a landing on protected main,
         // already published to a mirror.
-        let ready = f.db.previous_call("initialize", &[Text("sha1")]);
+        let ready =
+            f.db.call_as(support::earlier(3), "initialize", &[Text("sha1")]);
         let epoch = ready.store_epoch;
         let bundle = fs::read(f.scratch.join("base.bundle")).unwrap();
         let start = bundle.windows(2).position(|w| w == b"\n\n").unwrap() + 2;
@@ -429,8 +430,9 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
         fs::write(objects.join(hex(&digest)), pack).unwrap();
         let size = pack.len() as u64;
         for (g, name, received) in [(1, MAIN, false), (2, OLD, true)] {
-            f.db.previous_call("advance", &[Uint(g - 1)]);
-            f.db.previous_call(
+            f.db.call_as(support::earlier(3), "advance", &[Uint(g - 1)]);
+            f.db.call_as(
+                support::earlier(3),
                 "publish",
                 &[
                     Uint(g),
@@ -446,12 +448,14 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
                 ],
             );
         }
-        f.db.previous_call(
+        f.db.call_as(
+            support::earlier(3),
             "protect",
             &[Text(&base), Uint(0), Text("topic"), Bytes(&[0xaa; 32])],
         );
         let (ticket, context, evidence) = ([1; 32], [4; 32], [0xbb; 32]);
-        f.db.previous_call(
+        f.db.call_as(
+            support::earlier(3),
             "prepare",
             &[
                 Text(OLD),
@@ -472,11 +476,13 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
                 Uint(1),
             ],
         );
-        f.db.previous_call(
+        f.db.call_as(
+            support::earlier(3),
             "start_check",
             &[Text(OLD), Uint(2), Text(&base), Bytes(&context), Uint(0)],
         );
-        f.db.previous_call(
+        f.db.call_as(
+            support::earlier(3),
             "finish_check",
             &[
                 Text(OLD),
@@ -489,7 +495,8 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
                 Uint(5),
             ],
         );
-        f.db.previous_call(
+        f.db.call_as(
+            support::earlier(3),
             "approve",
             &[
                 Bytes(&ticket),
@@ -501,8 +508,9 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
                 Bytes(&[0; 32]),
             ],
         );
-        f.db.previous_call("advance", &[Uint(2)]);
-        f.db.previous_call(
+        f.db.call_as(support::earlier(3), "advance", &[Uint(2)]);
+        f.db.call_as(
+            support::earlier(3),
             "land",
             &[
                 Bytes(&ticket),
@@ -529,7 +537,8 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
             binding.update(arg.as_bytes());
         }
         let binding = binding.finalize();
-        f.db.previous_call(
+        f.db.call_as(
+            support::earlier(3),
             "add_mirror",
             &[
                 Text("peer"),
@@ -540,7 +549,8 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
                 Text("-"),
             ],
         );
-        f.db.previous_call(
+        f.db.call_as(
+            support::earlier(3),
             "start_delivery",
             &[
                 Text("peer"),
@@ -552,7 +562,8 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
                 Uint(0),
             ],
         );
-        f.db.previous_call(
+        f.db.call_as(
+            support::earlier(3),
             "finish_delivery",
             &[
                 Text("peer"),
@@ -564,8 +575,8 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
             ],
         );
         f.reject(&["landing-log", "repo"]);
-        let version = support::schema_version();
-        assert_eq!(f.db.migrate(support::SCHEMA, version, interrupt), expected);
+        assert_eq!(f.db.migrate(support::earlier(4), 4, interrupt), expected);
+        f.db.catch_up(4);
         // The stored landing and delivery read as before.
         let t = hex(&ticket);
         let landing = f.run(&["landing-log", "repo"]);

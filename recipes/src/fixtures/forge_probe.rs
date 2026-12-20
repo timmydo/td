@@ -151,11 +151,12 @@ fn verify_bundle(worker: &str) -> io::Result<()> {
     writeln!(io::stdout(), "{job} pass {EVIDENCE}")
 }
 
-fn bind(name: &str, public: &str, role: &str, dest: &mut File) -> io::Result<()> {
+// A fresh key delegated to the role `kind who` in one operator transaction.
+fn bind(name: &str, public: &str, kind: &str, who: &str) -> io::Result<()> {
     run(Command::new("/bin/ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f", name]))?;
     let key = fs::read_to_string(public)?;
     let blob = key.split_ascii_whitespace().nth(1).ok_or_else(invalid)?;
-    writeln!(dest, "restrict,command=\"{role}\" ssh-ed25519 {blob}")
+    operator(&["add-key", kind, who, blob]).map(drop)
 }
 
 fn backup() -> io::Result<()> {
@@ -289,22 +290,11 @@ fn integration() -> io::Result<()> {
     run(ssh("operator", &["import"]).stdin(File::open("base.bundle")?))?;
     operator(&["protect-main", base.trim(), "0", "branch", SUITE])?;
     operator(&["set-agent", "alpha", "0", "refs/heads/", "trusted-sha1"])?;
-    let agents = operator(&["agents"])?;
-    let grant = agents.split_ascii_whitespace().nth(1).ok_or_else(invalid)?;
-    let mut keys = File::create_new("keys")?;
-    let mut role = [0; 128];
-    let mut dst = &mut role[..];
-    write!(dst, "agent alpha {grant}")?;
-    let n = 128 - dst.len();
-    bind(
-        "agent",
-        "agent.pub",
-        std::str::from_utf8(role.get(..n).ok_or_else(invalid)?).map_err(|_| invalid())?,
-        &mut keys,
-    )?;
-    bind("low", "low.pub", "worker low", &mut keys)?;
-    bind("high", "high.pub", "worker high", &mut keys)?;
-    run(ssh("operator", &["keys"]).stdin(File::open("keys")?))?;
+    check(operator(&["agents"])?.starts_with("alpha "))?;
+    bind("agent", "agent.pub", "agent", "alpha")?;
+    bind("low", "low.pub", "worker", "low")?;
+    bind("high", "high.pub", "worker", "high")?;
+    check(operator(&["list-keys"])?.lines().count() == 3)?;
     check(
         !ssh("agent", &["operator"])
             .stdout(Stdio::null())

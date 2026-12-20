@@ -28,9 +28,10 @@ pub const EARLIER: &[&[u8]] = &[
     include_bytes!("forge-v1.tdb"),
     include_bytes!("forge-v2.tdb"),
     include_bytes!("forge-v3.tdb"),
+    include_bytes!("forge-v4.tdb"),
 ];
 /// The schema deployed stores hold before their latest migration.
-pub const PREVIOUS_SCHEMA: &[u8] = include_bytes!("forge-v3.tdb");
+pub const PREVIOUS_SCHEMA: &[u8] = include_bytes!("forge-v4.tdb");
 pub const FIRST_SCHEMA: &[u8] = include_bytes!("forge-v1.tdb");
 
 /// The deployed schema of `version`, before this build's.
@@ -198,6 +199,18 @@ impl Database {
 
     /// Commit one call as a client of an older `schema`.
     pub fn call_as(&self, schema: &[u8], name: &str, args: &[td_db_types::Value<'_>]) -> Ready {
+        let (ready, committed) = self.txn_as(schema, &[(name, args)]);
+        assert!(committed, "{name}");
+        ready
+    }
+
+    /// Run one transaction of `calls` as a client of `schema`, returning
+    /// the store's identity and whether it committed.
+    pub fn txn_as(
+        &self,
+        schema: &[u8],
+        calls: &[(&str, &[td_db_types::Value<'_>])],
+    ) -> (Ready, bool) {
         use td_db_client::client::{Client, Outcome, Transport, TransportError};
         use td_db_client::wire::{Arg, CallIn, TxnHead};
         struct Socket(UnixStream);
@@ -215,22 +228,30 @@ impl Database {
         let mut client = Client::new(Socket(stream), &parsed, &budget).unwrap();
         let digest = <td_primitives::sha::Sha256 as td_primitives::sha::Digest>::digest(schema);
         let ready = client.hello(&digest, "previous").unwrap();
-        let args: Vec<Arg<'_>> = args.iter().copied().map(Arg::Value).collect();
+        let args: Vec<Vec<Arg<'_>>> = calls
+            .iter()
+            .map(|(_, args)| args.iter().copied().map(Arg::Value).collect())
+            .collect();
         let head = TxnHead {
             op_id: [0; 16],
             epoch: ready.store_epoch,
             expires_ms: client.now().unwrap() + 60000,
             deadline_ms: 5000,
         };
-        let call = CallIn {
-            statement: client.statement(name).unwrap(),
-            args: &args,
-        };
-        assert!(matches!(
-            client.txn(&head, &[call]),
-            Outcome::Committed { .. }
-        ));
-        ready
+        let calls: Vec<CallIn<'_>> = calls
+            .iter()
+            .zip(&args)
+            .map(|((name, _), args)| CallIn {
+                statement: client.statement(name).unwrap(),
+                args,
+            })
+            .collect();
+        let outcome = client.txn(&head, &calls);
+        assert!(
+            matches!(outcome, Outcome::Committed { .. } | Outcome::Aborted { .. }),
+            "transaction not run"
+        );
+        (ready, matches!(outcome, Outcome::Committed { .. }))
     }
 
     fn serve(store: &Path, run: &Path, create: Option<&str>) -> Server {
@@ -400,43 +421,57 @@ impl Database {
                         assert!(self.admin(Admin::Activate, &op, &mut |_| {}).0.is_ok());
                         "begin"
                     } else {
-                        "prepare"
-                    }
-                }
-                Step::Activate => {
-                    let op = [
-                        admin::ACTIVATE,
-                        version as u8,
-                        7,
-                        7,
-                        7,
-                        7,
-                        7,
-                        7,
-                        7,
-                        7,
-                        7,
-                        7,
-                        7,
-                        7,
-                        7,
-                        7,
-                        2,
-                    ];
-                    match self.admin(Admin::Activate, &op, &mut |_| {}) {
-                        (Ok(()), _) => "activate",
-                        // Its builds are still running: probe again later.
-                        (Err(()), message) => {
-                            assert!(message.contains("not done"), "{message}");
-                            thread::sleep(Duration::from_millis(20));
+                        // Nothing to build: the probe activates at once.
+                        if self.maybe_restart(&mut steps, "prepare", &mut pending) {
                             continue;
+                        }
+                        match self.activate(version) {
+                            Some(step) => step,
+                            None => continue,
                         }
                     }
                 }
+                Step::Activate => match self.activate(version) {
+                    Some(step) => step,
+                    None => continue,
+                },
             };
             self.maybe_restart(&mut steps, step, &mut pending);
         }
         panic!("migration did not finish: {steps:?}");
+    }
+
+    // Activate the begun or prepared migration, or `None` while its
+    // builds still run and the probe must come back.
+    fn activate(&mut self, version: u64) -> Option<&'static str> {
+        let v = version as u8;
+        let op = [
+            admin::ACTIVATE,
+            v,
+            7,
+            7,
+            7,
+            7,
+            7,
+            7,
+            7,
+            7,
+            7,
+            7,
+            7,
+            7,
+            7,
+            7,
+            2,
+        ];
+        match self.admin(Admin::Activate, &op, &mut |_| {}) {
+            (Ok(()), _) => Some("activate"),
+            (Err(()), message) => {
+                assert!(message.contains("not done"), "{message}");
+                thread::sleep(Duration::from_millis(20));
+                None
+            }
+        }
     }
 
     // Record a step, then restart the server once if `pending` names it.

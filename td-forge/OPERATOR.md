@@ -38,7 +38,8 @@ receivers share the VM disk. Use independent off-machine backups.
 For remote source updates include `--admin-key admin.pub`.
 This profile supports `td-admin update-from-source` and has no signed
 release stream. Size the disk for source builds if enabling that path.
-Boot the disk under UEFI with virtio. Verify the SSH host key. In these
+Boot the disk under UEFI with virtio. Verify the SSH host key; once
+pinned, `ssh operator host-key` prints it for pinning elsewhere. In these
 examples the client host alias `operator` selects user `td-git`, the
 operator identity and this VM. Select the matching identity for each alias with
 `IdentitiesOnly yes`. Run `ssh operator publish-key primary` and
@@ -63,17 +64,29 @@ ssh operator agents
 ssh operator set-builder laptop 0 20 1
 ```
 
-Install the complete delegation file with `ssh operator keys < keys`.
-Omit comments, substitute the grant printed by `agents`, and use one
-distinct key per delegated role, separate from operator keys. Replacement is atomic. Empty input revokes all
-delegated keys for new sessions and leaves the operator keys intact.
-Suspend an agent or drain a builder in the database too.
+Delegate keys in the forge database, one operator command and one
+transaction each. Use one distinct key per delegated role, separate
+from operator keys. A role is `agent NAME`, `builder NAME`,
+`worker NAME`, `advisor NAME`, `reader`, `backup` or a `retry` binding
+below. The optional label is one short word naming where the key lives.
 
-```text
-restrict,command="agent alpha GRANT" ssh-ed25519 BASE64
-restrict,command="builder laptop" ssh-ed25519 BASE64
-restrict,command="reader" ssh-ed25519 BASE64
+```sh
+ssh operator add-key agent alpha ssh-ed25519 BASE64 t14s
+ssh operator add-key builder laptop BASE64
+ssh operator add-key reader BASE64
+ssh operator list-keys
+ssh operator remove-key SHA256:FINGERPRINT
 ```
+
+`add-key` refuses a malformed key, an unknown role and a key already
+delegated to any role. `remove-key` takes the key or its `SHA256:`
+fingerprint. `list-keys` prints FINGERPRINT ROLE LABEL ADDED_BY
+ADDED_AT, with `-` for no label. After each change the appliance
+rewrites td-git's `authorized_keys` from the table whole, so removing a
+key refuses new sessions at once; a session already running continues
+until it ends. Suspend an agent or drain a builder in the database too.
+An agent's key names only the agent: each login reads its current grant
+(see [grant an agent workspace](#grant-an-agent-workspace)).
 
 Agents clone, fetch and push `agent:td.git` like any Git remote; see
 [grant an agent workspace](#grant-an-agent-workspace). Readers clone
@@ -85,15 +98,16 @@ work-checks. Trust builders to attest to their assigned checks. Keep
 each suite on a uniform protocol.
 
 To authorize [off-host backups](../td-infra/BACKUP.md#pull-from-a-forge-over-ssh),
-add a dedicated `restrict,command="backup"` key to this list. Its holder
+delegate a dedicated key with `add-key backup KEY`. Its holder
 can read all private data in the export, including submissions and logs.
 Keep this key only on the independent vault machine. It grants no
 approval, publication or restore action.
 
-For a ready retry, stop the old worker and inspect the job log. Replace
-its forced role with `retry laptop TICKET JOB STATE` using the exact
-ticket, job and observed state (`running` or `fail`). Reconnect with
-`work-ready` in `one` mode, then restore the original binding. For a
+For a ready retry, stop the old worker and inspect the job log. Move
+its key to the role `retry laptop TICKET JOB STATE` with `remove-key`
+and `add-key`, using the exact ticket, job and observed state (`running`
+or `fail`). Reconnect with `work-ready` in `one` mode, then move the key
+back to its original role. For a
 generic digest-only suite, `ssh operator retry-check SUITE TICKET JOB STATE`
 starts a replacement attempt. Transfer the matching candidate bundle
 privately and use `ssh operator complete-check JOB VERDICT DIGEST` only
@@ -413,44 +427,50 @@ uses two checks. A project with one suite can use
 ## Grant an agent workspace
 
 The forge is the one remote trusted agents use, with plain Git. Give
-each machine that hosts agent workspaces one key and one name, and let
-it write every branch except main. Every enabled grant reads every
-branch. Each pushed branch is its own submission. Use a separate
-restricted SSH account and protect main first. For SHA-256
-repositories:
+each machine that hosts agent workspaces one name, granted every branch
+except main, and each account on it that runs agents its own key for
+that name. Every enabled grant reads every branch. Each pushed branch
+is its own submission. Protect main first. Once per machine:
 
 ```sh
-"$forge" set-agent "$repo" laptop 0 refs/heads/ write
-"$forge" agents "$repo"
+ssh operator set-agent t14s 0 refs/heads/ trusted-sha1
+ssh operator agents
 ```
 
-`agents` prints NAME GRANT BRANCH MODE. The second column is the grant.
-A grant's branch is `refs/heads/` for every branch, a narrower prefix
-ending in `/` such as `refs/heads/work/`, or one full branch name. No
-grant covers main, and two names may share a grant. Install the grant
-literally in a restricted forced command for that key. The example uses
-OpenSSH syntax. Replace GRANT and the absolute paths with the local
-values. Use a fixed trusted environment. Disable other login methods,
-forwarding and interactive sessions for this account. Apply quotas and
-connection limits.
+Then delegate each account's key to the name:
+
+```sh
+ssh operator add-key agent t14s ssh-ed25519 KEY tdw98304
+```
+
+`agents` prints NAME GRANT BRANCH MODE. The second column is the grant:
+its version, a dot and the store epoch. A grant's branch is
+`refs/heads/` for every branch, a narrower prefix ending in `/` such as
+`refs/heads/work/`, or one full branch name. No grant covers main, and
+two names may share a grant. A key names only the agent, so a grant
+change needs no key change: each login reads the name's grant then.
+
+Off the appliance, give the key a restricted forced command naming the
+agent. The example uses OpenSSH syntax. Replace the absolute paths with
+the local values. Use a fixed trusted environment. Disable other login
+methods, forwarding and interactive sessions for this account. Apply
+quotas and connection limits.
 
 ```text
-restrict,command="/bin/env TD_FORGE_RUN=/srv/forge/run /bin/td-forge ssh /srv/forge/repo td.git laptop GRANT" ssh-ed25519 KEY
+restrict,command="/bin/env TD_FORGE_RUN=/srv/forge/run /bin/td-forge ssh /srv/forge/repo td.git t14s" ssh-ed25519 KEY
 ```
-
-On the forge disk, put the delegation line in the file for
-`ssh operator keys` instead: `restrict,command="agent laptop GRANT"
-ssh-ed25519 KEY`.
 
 For SHA-1, only explicitly trusted writers may use this service.
 The operator must select `trusted-sha1` instead of `write`. The native
 receiver lacks SHA-1 collision detection. Keep untrusted contributors
-off SHA-1 stores. Revoke by repeating set-agent with the current numeric
-version (before the dot), the same branch and `off`, and remove the key
-line. Repeating set-agent with the current version and another branch
-or prefix changes the grant. Every change issues a new grant; reinstall
-the key line. After restore, audit all installed keys and reauthorize
-each wanted grant marked restored before enabling access.
+off SHA-1 stores. Revoke a name by repeating set-agent with the current
+numeric version (before the dot), the same branch and `off`; revoke one
+account with `remove-key`. Repeating set-agent with the current version
+and another branch or prefix changes the grant. A session keeps the
+grant it read at login: once the grant changes, that session's next
+write is refused and the next login gets the new grant. After restore,
+audit `list-keys` and reauthorize each wanted grant marked restored
+before enabling access.
 
 The agent uses an ordinary Git client with a configured SSH host.
 
@@ -502,7 +522,7 @@ and session, and the instructions on the next line. Once the name holds
 a later grant the branch prints as `-`. On a portable host use
 `"$forge" assign-task "$repo" ...` and `"$forge" task "$repo" ...`.
 Read back the record after a lost reply. Each grant can have one task.
-Rotate the grant and update its key binding for a different task. The
+Rotate the grant with `set-agent` for a different task; the key stays. The
 task itself creates no workspace, changes no access and schedules no work.
 
 On builder `desk`, first [prepare an isolated workspace](../td-mux/DESIGN.md)
@@ -1228,13 +1248,9 @@ fetch service, key and private trace directory for that account. See
 [td-agent review](../td-agent/DESIGN.md). Keep it separate from build
 jobs, agent workspaces and publishing credentials.
 
-For a td forge disk, add the following line with the worker's own key
-to the complete delegation file and install it with `ssh operator keys`.
-Use a verified SSH host alias `forge-advice` for this key.
-
-```text
-restrict,command="advisor critic" ssh-ed25519 BASE64
-```
+For a td forge disk, delegate the worker's own key with `ssh operator
+add-key advisor critic KEY`. Use a verified SSH host alias
+`forge-advice` for this key.
 
 The key can only request `brief`. On a portable host bind the key to
 a fixed `td-forge serve-advisor REPO critic` command under the trusted
@@ -1479,14 +1495,14 @@ Open **Keys** in the private review queue. Compare a public SSH key
 with its full fingerprint using `ssh-keygen -lf KEY.pub`. Refresh the
 page after changes. The page lists registered review passkeys by
 fingerprint and excludes pending registrations. On the td forge image
-it also lists SSH operators, delegated keys, publisher keys, the
+it also lists SSH operators, delegated keys with their labels, publisher keys, the
 forge host key and pinned destination hosts. Machine login and system
 administration are separate roles. A key shared with either role is
 shown for its forge role only.
 
-Use SSH to [replace the delegated key list](#build-a-td-forge-disk).
-Keep a complete operator copy. Preserve unrelated lines, test the
-replacement before removing an old key and close existing sessions.
+Change delegated keys with [`add-key` and
+`remove-key`](#build-a-td-forge-disk). Add a replacement and test it
+before removing the old key, and close existing sessions.
 Compare publisher fingerprints with repository grants at each peer.
 Check host pins against a trusted console before changing them.
 No access changes are available from the inventory.

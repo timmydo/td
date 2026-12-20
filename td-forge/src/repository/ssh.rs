@@ -1,4 +1,4 @@
-//! Forced Git command. The SSH server supplies a fixed project and grant.
+//! Forced Git command. The SSH server supplies a fixed project and agent.
 use super::*;
 use std::ffi::OsStr;
 use td_db_client::wire::Ready;
@@ -231,58 +231,54 @@ struct Session {
     objects: Objects,
     format: Format,
     grant: String,
+    version: u64,
     refs: Vec<Ref>,
     main_at: Option<u64>,
 }
 
+/// The agent's current grant and its version, read at admission. The
+/// session keeps that version: each write transaction requires it still
+/// current, so a later set-agent ends the session's writes, and the next
+/// session reads the new grant. A grant set before a restore carries the
+/// old epoch and admits nothing until set-agent reauthorizes it.
 fn authorized(
     db: &mut Db<'_>,
     admission: &impl Reservations,
     actor: &str,
-    version: u64,
     format: Format,
-) -> Result<String, Failure> {
+) -> Result<(String, u64), Failure> {
     let epoch = db.ready.store_epoch;
     let mut grant = None;
     db.query("agent", &[Arg::Value(Text(actor))], |row| {
-        if number(&row, 0)? == version
-            && bytes::<16>(&row, 3)? == epoch
+        if bytes::<16>(&row, 3)? == epoch
             && matches!(
                 (format, text(&row, 2)?),
                 (Format::Sha1, "trusted-sha1") | (Format::Sha256, "write")
             )
         {
-            grant = Some(
+            grant = Some((
                 td_alloc::string_in(admission, text(&row, 1)?)
                     .map_err(|_| refs::Error::Allocation)?,
-            );
+                number(&row, 0)?,
+            ));
         }
         Ok(())
     })?;
     grant
-        .filter(|s| receive::valid_grant(s))
+        .filter(|(s, _)| receive::valid_grant(s))
         .ok_or(Failure::AccessDenied)
 }
 
 // Main, then every submittable branch, as one snapshot saw them. Every
 // agent reads every branch; the grant limits only what it writes.
-fn admit(
-    admission: &impl Reservations,
-    path: &Path,
-    actor: &str,
-    version: u64,
-    epoch: [u8; 16],
-) -> Result<Session, Failure> {
+fn admit(admission: &impl Reservations, path: &Path, actor: &str) -> Result<Session, Failure> {
     integrate::check_name(actor)?;
     connect(|db| {
         let ready = db.ready;
-        if ready.store_epoch != epoch {
-            return Err(Failure::AccessDenied);
-        }
         let objects = Objects::open(path, &ready.store_id, false)?;
         db.snapshot(|db| {
             let (format, _) = current(db)?;
-            let grant = authorized(db, admission, actor, version, format)?;
+            let (grant, version) = authorized(db, admission, actor, format)?;
             let mut names: Vec<String> = Vec::new();
             db.query("heads", &[], |row| {
                 let name = text(&row, 0)?;
@@ -311,6 +307,7 @@ fn admit(
                 objects,
                 format,
                 grant,
+                version,
                 refs,
                 main_at,
             })
@@ -367,10 +364,8 @@ fn serve(
     path: &Path,
     project: &str,
     actor: &str,
-    grant: &str,
     mut out: impl Write,
 ) -> Result<(), Failure> {
-    let (version, epoch) = parse_grant(grant)?;
     let original = std::env::var("SSH_ORIGINAL_COMMAND").map_err(|_| Failure::Usage)?;
 
     // One process handles one exchange. No database snapshot survives discovery.
@@ -393,13 +388,10 @@ fn serve(
         .map_err(|_| refs::Error::Allocation)?;
         let mut dst = reply.as_mut_slice();
         connect(|db| {
-            if epoch != db.ready.store_epoch {
-                return Err(Failure::AccessDenied);
-            }
             Objects::open(path, &db.ready.store_id, false)?;
             db.snapshot(|db| {
                 let (format, _) = current(db)?;
-                authorized(db, admission, actor, version, format)?;
+                let (_, version) = authorized(db, admission, actor, format)?;
                 if !matches!(request, TaskRead::Feedback(_)) {
                     task::read(db, actor, version, &mut dst, Failure::AccessDenied)?;
                 }
@@ -422,9 +414,10 @@ fn serve(
         objects,
         format,
         grant,
+        version,
         refs,
         main_at,
-    } = admit(admission, path, actor, version, epoch)?;
+    } = admit(admission, path, actor)?;
     let input = io::stdin().lock();
     match request {
         Request::Fetch => objects.upload_refs(admission, format, &refs, input, out),
@@ -479,14 +472,9 @@ pub(crate) fn run(
             arg(&grant)?,
             arg(&mode)?,
         ),
-        ("ssh", Some(project), Some(name), Some(version), None, None) => serve(
-            admission,
-            path,
-            arg(&project)?,
-            arg(&name)?,
-            arg(&version)?,
-            out,
-        ),
+        ("ssh", Some(project), Some(name), None, None, None) => {
+            serve(admission, path, arg(&project)?, arg(&name)?, out)
+        }
         _ => Err(Failure::Usage),
     }
 }

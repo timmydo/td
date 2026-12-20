@@ -834,7 +834,7 @@ an SSH forced command or give it to sandboxed contributors.
 
 ### Private Git over SSH
 
-`td-forge ssh REPO PROJECT NAME GRANT` serves one stateful v0 Git
+`td-forge ssh REPO PROJECT NAME` serves one stateful v0 Git
 exchange or one [task](#task-workers) or [feedback](#review-feedback)
 read under an operator-installed
 forced command. See the
@@ -856,7 +856,7 @@ names one branch, or a prefix ending in `/` under `refs/heads/`:
 `refs/heads/work/x` but not `refs/heads/workx`. No grant covers main.
 Grants are permissions, not reservations: two keys may share one, and an
 operator's branch under a prefix is writable through it. Give each
-machine its own key and name.
+machine its own name and each account on it its own key.
 
 `set-agent REPO NAME PREVIOUS BRANCH|PREFIX/ MODE` requires main
 protection. Zero enrolls a new name. Each change checks the prior
@@ -864,9 +864,15 @@ version and advances it; it may change the grant. The modes are write
 for SHA-256, trusted-sha1 for explicitly trusted SHA-1 writers and off
 to suspend. Keep the local operator commands private. `agents REPO`
 prints NAME GRANT BRANCH MODE, where BRANCH is the grant's branch or
-prefix. GRANT combines version and store epoch, so restore requires
-reauthorization and new bindings. The current grant is checked again
-in the write transaction. `agent-pushes REPO [AFTER]` pages up to 128
+prefix. GRANT combines version and store epoch, so a restore marks
+every grant restored and refuses it until set-agent runs again. A
+session reads NAME's grant at admission: an enabled mode matching the
+store's format and the current epoch, else it refuses, so `off`
+refuses reads too. The session then pins the version it read, and
+the write transaction requires that version to be current. A grant
+change thus refuses the running session's next write, and the next
+session uses the new grant; the forced command never names a grant.
+`agent-pushes REPO [AFTER]` pages up to 128
 entries of ref generation, actor and version in ascending order,
 exclusive of AFTER. Join the generation with ref-log for the submitted
 edit.
@@ -939,6 +945,50 @@ branch seeded from a past state is still an exact snapshot of its tip,
 so verification, checkpoints and caches treat it like any other.
 Main's current snapshot remains a donor, which limits how far behind a
 branch may start only by the pack budget.
+
+### Delegated SSH keys
+
+The store holds every delegated key in `delegated_keys`: the Ed25519
+point (unique), its role, an optional label, who added it and when.
+An agent's role is `agent NAME` and names no grant. The other roles are
+`builder NAME`, `worker NAME`, `advisor NAME`, `reader`, `backup` and
+`retry NAME TICKET JOB running|fail`, with builder name syntax.
+
+- `add-key REPO ROLE... [ssh-ed25519] KEY [LABEL]` adds one key in one
+  transaction. It refuses a key that is not a canonical Ed25519 wire
+  blob, an unknown role, a label outside 64 bytes of letters, digits
+  and `._-@:+`, a key already delegated to any role and, checked in the
+  transaction itself, a table of 512 keys.
+- `remove-key REPO KEY|SHA256:FINGERPRINT` removes one key in one
+  transaction.
+- `list-keys REPO` prints FINGERPRINT ROLE LABEL ADDED_BY ADDED_AT per
+  key in key order, `-` for no label and ADDED_AT in UTC.
+- `sync-keys REPO FILE` replaces the absolute FILE whole, mode 0600 in
+  a private directory, with one `restrict,command="ROLE" ssh-ed25519
+  KEY` line per row and nothing else. It holds an exclusive lock on
+  FILE's directory from before it reads the store until the file is
+  replaced, so concurrent syncs finish in order and an earlier snapshot
+  never replaces a later one.
+
+Keys belong to the store, not to one repository, so these work before
+`init`. The table is the only source of truth: SSH servers that cannot
+ask a program for keys read the derived file. Since such a server
+exports no key identity to the session, the file's forced role is what
+binds a key to its role, and only `sync-keys` writes it.
+
+The first `sync-keys` against a store without the `key_import` marker
+imports FILE once, in the marker's transaction. It takes each line in
+the format above, keeps every role but rewrites `agent NAME GRANT` as
+`agent NAME`, and skips with a log line any malformed or repeated line,
+a key already in the table (added before this first sync) and any line
+past the room left under 512. A key that `add-key` delegates between
+the import's read of the table and its transaction keeps its row; the
+import's insert of it does nothing. The transaction counts the table
+once, in its last call, and refuses more than 512 keys; the import then
+reads the table again, at most three times in all. FILE stays as it was
+until the marker is committed and the derived file replaces it, so a
+failed import keeps the old keys serving. Once the marker exists FILE
+is never read again.
 
 ### Local submission inbox
 
@@ -2204,16 +2254,17 @@ pending registrations. Keep the page read-only. The CGI handler has
 no inventory.
 
 On the td server the private service appends `--appliance-keys` after
-`--passkeys DIR`. This also shows the operator and delegated SSH lists,
-the two publishing identities, the server's public host key and the
-publisher's pinned hosts. Use fixed public files and the same forced
-role grammar as enrollment. Limit each list to 64 KiB. Display
-OpenSSH SHA-256 fingerprints of Ed25519 wire blobs, labels and roles.
-Treat comments as untrusted labels. Never display raw keys, grant
-tokens, job selectors or repository destinations. Do not open private
-keys or contact a peer. Mark unreadable or malformed sources.
-Configuration can change between reads. A listed public key alone
-does not establish that a grant is active or a remote will accept it.
+`--passkeys DIR`. This also shows the operator list, the delegated keys
+read from the store, the two publishing identities, the server's public
+host key and the publisher's pinned hosts. Use fixed public files and
+the same forced role grammar as `add-key`. Limit each file to 64 KiB.
+Display OpenSSH SHA-256 fingerprints of Ed25519 wire blobs, labels and
+roles. Treat comments and stored labels as untrusted text. Never
+display raw keys, grant tokens, job selectors or repository
+destinations. Do not open private keys or contact a peer. Mark
+unreadable or malformed sources. Configuration can change between
+reads. A listed public key alone does not establish that a grant is
+active or a remote will accept it.
 
 #### Passkeys for the fixed integrator
 
@@ -2717,8 +2768,8 @@ A complete logical backup consists of the export and the object directory
 selected by that export. The server can stay online during the copy.
 Keep the entire pair together and discard an unfinished backup.
 Agent grants, push attribution, builder policy, changes, assignments,
-advisory requests and report bindings are part of the export. Reauthorize restored
-agents and replace SSH bindings after auditing keys. The selected objects include packs, manifests and reports.
+advisory requests, report bindings and delegated keys are part of the export. Reauthorize restored
+agents with `set-agent` after auditing `list-keys`. The selected objects include packs, manifests and reports.
 Empty builder lock files are local to the running endpoints and can
 be omitted from backup.
 
@@ -2916,13 +2967,19 @@ activation use td's fixed paths.
   It dispatches the literal per-key role with `-c` and requires a separate
   SSH original request. Client text never selects a role or executable.
   The operator can change policy, delegate keys, review, approve and
-  land. Delegated agents require the current store grant on each push.
+  land. `add-key`, `remove-key` and `list-keys` are operator commands;
+  after each add or remove, refused or not, the appliance runs
+  `sync-keys` to rewrite td-git's `.ssh/authorized_keys`, as the
+  `forge-db` probe also does when the store reaches the packaged
+  schema. That file is derived and never edited. An agent's role names
+  the agent; its session reads the current store grant.
   Builders use either the ready protocol or the generic check protocol.
   A ready retry binds the ticket, job and observed state in the
-  operator-installed role. The connecting worker cannot select them.
+  operator-delegated role. The connecting worker cannot select them.
   An advisor can only poll for the assigned private review and return
   its report. A reader can fetch main. Every delegated session has one channel.
-* `/var/home/td-git` holds the database, repository and delegated keys.
+* `/var/home/td-git` holds the database, repository and the derived
+  delegated key file.
   The database uses the packaged schema, a 64 MiB initial store, a
   256 MiB growth limit and a private run directory at `/run/td-forge`.
   Database startup refuses to recreate a missing store beneath an

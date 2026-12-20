@@ -49,11 +49,11 @@ the directory named by a receipt. Keep that name intact on transfer.
 
 Keep the vault on another machine, out of the reach of the forge,
 agents and builders. Provision a new Ed25519 key there. On the appliance
-enroll its public half with the existing [key list](../td-forge/OPERATOR.md#build-a-td-forge-disk).
-Preserve other delegated keys when replacing that list.
+delegate its public half to the `backup` role
+([delegated keys](../td-forge/OPERATOR.md#build-a-td-forge-disk)):
 
-```text
-restrict,command="backup" ssh-ed25519 BASE64
+```sh
+ssh operator add-key backup BASE64 vault
 ```
 
 On another Linux host use a trusted account with access to the database

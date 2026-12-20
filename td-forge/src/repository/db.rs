@@ -131,6 +131,10 @@ impl Db<'_> {
                 reason: AbortReason::Constraint(4),
                 ..
             } => Err(Failure::ChecksPass),
+            Outcome::Aborted {
+                reason: AbortReason::Constraint(5),
+                ..
+            } => Err(refs::Error::Limit.into()),
             Outcome::Aborted { reason, .. } => Err(Error::Aborted(reason).into()),
             Outcome::Refused(r) => Err(Error::Refused(r).into()),
             Outcome::NotSent(e) => Err(e.into()),

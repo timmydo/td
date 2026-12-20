@@ -103,8 +103,8 @@ Confirm the credit and its renewal independently.
    ```
 
    These are initial grants. Check current versions before subsequent
-   edits. Enroll distinct reader and builder keys with the complete
-   delegation file. Use [disposable guests](../td-forge/OPERATOR.md#run-checks-in-disposable-td-guests)
+   edits. Delegate distinct reader and builder keys with `add-key`.
+   Use [disposable guests](../td-forge/OPERATOR.md#run-checks-in-disposable-td-guests)
    on each enabled machine. The higher number wins among available
    workers. A running laptop offers its slot on battery too. With both
    offline, submissions wait. Checks never run on the forge.

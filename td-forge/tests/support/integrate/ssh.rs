@@ -29,20 +29,14 @@ pub(super) fn fixture(format: &str) -> (Fixture, String) {
     let grant = agents.split_whitespace().nth(1).unwrap();
     assert!(grant.starts_with("1."));
     assert_eq!(agents, format!("alpha {grant} {TOPIC} {mode}\n"));
-    std::fs::write(f.scratch.join("grant"), grant).unwrap();
     (f, base)
 }
 
 pub(super) fn git_ssh(f: &Fixture, args: &[&str], ok: bool) -> String {
-    let output = channel(
-        f.scratch.path(),
-        f.db.run(),
-        &f.scratch.join("repo"),
-        &std::fs::read_to_string(f.scratch.join("grant")).unwrap(),
-    )
-    .args(args)
-    .output()
-    .unwrap();
+    let output = channel(f.scratch.path(), f.db.run(), &f.scratch.join("repo"))
+        .args(args)
+        .output()
+        .unwrap();
     assert_eq!(
         output.status.success(),
         ok,
@@ -122,6 +116,7 @@ fn ssh_roundtrip_and_leased_replacement() {
         let p2 = prepare(&f, &format!("9:{new}"), &p.tip, &new, "0");
         assert_eq!(p2.source, p.tip);
         f.db.restore(f.scratch.path());
+        // A restored grant names the old epoch: refused until set again.
         git_ssh(&f, &["ls-remote", origin], false);
         assert!(f.run(&["agents", "repo"]).contains("restored"));
         let mode = if format == "sha1" {
@@ -130,21 +125,6 @@ fn ssh_roundtrip_and_leased_replacement() {
             "write"
         };
         f.run(&["set-agent", "repo", "alpha", "1", TOPIC, mode]);
-        let grant_file = f.scratch.join("grant");
-        let stale = fs::read_to_string(&grant_file)
-            .unwrap()
-            .replacen("1.", "2.", 1);
-        let grant = f
-            .run(&["agents", "repo"])
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .to_owned();
-        for value in [stale, grant.replacen("2.", "2.0", 1)] {
-            fs::write(&grant_file, value).unwrap();
-            git_ssh(&f, &["ls-remote", origin], false);
-        }
-        fs::write(&grant_file, grant).unwrap();
         assert!(git_ssh(&f, &["ls-remote", origin], true).contains(TOPIC));
     }
 }
@@ -168,8 +148,7 @@ fn ssh_revoke_or_land_during_push() {
         ] {
             f.reject(&["set-agent", "repo", "other", "0", name, "trusted-sha1"]);
         }
-        let grant = std::fs::read_to_string(f.scratch.join("grant")).unwrap();
-        let serve = || f.command(&["ssh", "repo", "td.git", "alpha", &grant]);
+        let serve = || f.command(&["ssh", "repo", "td.git", "alpha"]);
         for cmd in [
             "",
             "git-upload-pack 'other'",
@@ -204,7 +183,9 @@ fn ssh_revoke_or_land_during_push() {
             f.run(&["set-agent", "repo", "alpha", "1", TOPIC, "off"]);
             f.reject(&["set-agent", "repo", "alpha", "1", TOPIC, "trusted-sha1"]);
             f.run(&["set-agent", "repo", "alpha", "2", TOPIC, "trusted-sha1"]);
-            git_ssh(&f, &["ls-remote", "host:td.git"], false);
+            // A new session reads the new grant; the one in flight keeps
+            // the version it read and is refused below.
+            git_ssh(&f, &["ls-remote", "host:td.git"], true);
         } else {
             advance_main(&f, &base, 3);
         }
@@ -251,17 +232,12 @@ fn private_git_over_td_sshd() {
     let bin = Path::new(&bin);
     let (f, base) = fixture("sha256");
     let root = f.scratch.path().canonicalize().unwrap();
-    let grant = fs::read_to_string(root.join("grant")).unwrap();
     let host = loopback(
         &f,
         bin,
         &[(
             "client",
-            format!(
-                "{} ssh {}/repo td.git alpha {grant}",
-                forced(&f),
-                root.display()
-            ),
+            format!("{} ssh {}/repo td.git alpha", forced(&f), root.display()),
         )],
     );
     let url = "tester@127.0.0.1:td.git";
@@ -338,6 +314,16 @@ impl Loopback {
 }
 
 pub(super) fn loopback(f: &Fixture, bin: &Path, roles: &[(&str, String)]) -> Loopback {
+    loopback_as(f, bin, roles, Path::new("/bin/sh"))
+}
+
+/// A loopback whose account runs `shell -c COMMAND`, as td-git runs td-forge.
+pub(super) fn loopback_as(
+    f: &Fixture,
+    bin: &Path,
+    roles: &[(&str, String)],
+    shell: &Path,
+) -> Loopback {
     let root = f.scratch.path().canonicalize().unwrap();
     for p in [root.as_path(), bin, f.db.run(), Path::new(SERVER)] {
         check_path(p);
@@ -376,7 +362,7 @@ pub(super) fn loopback(f: &Fixture, bin: &Path, roles: &[(&str, String)]) -> Loo
             .arg(config)
             .args(["--single-user", "tester"])
             .env("HOME", &root)
-            .env("SHELL", "/bin/sh")
+            .env("SHELL", shell)
             .stderr(fs::File::create(&log).unwrap())
             .spawn()
             .unwrap(),
@@ -415,7 +401,7 @@ pub(super) fn loopback(f: &Fixture, bin: &Path, roles: &[(&str, String)]) -> Loo
 }
 
 pub(super) fn assign(f: &Fixture, base: &str, note: &str, ok: bool) {
-    let grant = fs::read_to_string(f.scratch.join("grant")).unwrap();
+    let grant = grant_of(f, "alpha ");
     let output = review::send(
         &mut f.command(&[
             "assign-task",
@@ -438,9 +424,8 @@ pub(super) fn assign(f: &Fixture, base: &str, note: &str, ok: bool) {
 }
 
 pub(super) fn read(f: &Fixture, request: &str, ok: bool) -> String {
-    let grant = fs::read_to_string(f.scratch.join("grant")).unwrap();
     let output = f
-        .command(&["ssh", "repo", "td.git", "alpha", &grant])
+        .command(&["ssh", "repo", "td.git", "alpha"])
         .env("SSH_ORIGINAL_COMMAND", request)
         .output()
         .unwrap();
@@ -476,7 +461,7 @@ fn task_follows_only_its_assigned_grant() {
         assign(&f, &base, bad, false);
     }
     assign(&f, &"a".repeat(64), "other base", false);
-    let grant = fs::read_to_string(f.scratch.join("grant")).unwrap();
+    let grant = grant_of(&f, "alpha ");
     for label in ["/tmp", "-session", "../task", "a b", &"t".repeat(33)] {
         assert!(!review::send(
             &mut f.command(&[
@@ -518,16 +503,8 @@ fn task_follows_only_its_assigned_grant() {
     git_ssh(&f, &["push", "host:td.git", "HEAD"], true);
     let tip = f.git(&["rev-parse", "HEAD"]);
     let plan = prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
+    // The next grant of the name has no task until one is assigned.
     f.run(&["set-agent", "repo", "alpha", "1", TOPIC, "write"]);
-    read(&f, "task td.git", false);
-    fs::write(
-        f.scratch.join("grant"),
-        f.run(&["agents", "repo"])
-            .split_whitespace()
-            .nth(1)
-            .unwrap(),
-    )
-    .unwrap();
     read(&f, "task td.git", false);
     assign(&f, &base, &format!("New owner{}\n", "x".repeat(503)), true);
     assert!(read(&f, "task td.git", true).contains("New owner"));
@@ -568,7 +545,6 @@ fn a_task_needs_a_single_branch_grant() {
         "refs/heads/",
         "trusted-sha1",
     ]);
-    fs::write(f.scratch.join("grant"), grant_of(&f, "alpha ")).unwrap();
     assign(&f, &base, "everything", false);
     read(&f, "task td.git", false);
 }
@@ -596,14 +572,6 @@ fn inactive_grant_cannot_receive_a_task() {
     f.db.restore(f.scratch.path());
     assign(&f, &base, "restored", false);
     f.run(&["set-agent", "repo", "alpha", "1", TOPIC, "off"]);
-    fs::write(
-        f.scratch.join("grant"),
-        f.run(&["agents", "repo"])
-            .split_whitespace()
-            .nth(1)
-            .unwrap(),
-    )
-    .unwrap();
     assign(&f, &base, "off", false);
 }
 
@@ -644,7 +612,6 @@ fn prefix_grant_reads_and_writes_every_branch() {
             f.run(&["agents", "repo"]),
             format!("alpha {grant} refs/heads/ {mode}\nbeta {beta} refs/heads/ {mode}\n")
         );
-        fs::write(f.scratch.join("grant"), &grant).unwrap();
         git_ssh(&f, &["push", origin, "HEAD:refs/heads/ops"], true);
         let shared = "shared line\n".repeat(400);
         f.git(&["switch", "-c", "a", &base]);
@@ -816,7 +783,6 @@ fn exact_grants_survive_the_schema_migration() {
         );
         assert!(f.run(&["main-policy", "repo"]).starts_with("1 branch "));
         // The stored grant keeps working unchanged, for its one branch.
-        fs::write(f.scratch.join("grant"), &grant).unwrap();
         let origin = "host:td.git";
         f.git(&["checkout", "-b", "work/topic"]);
         f.git(&["commit", "--allow-empty", "-m", "first"]);
@@ -834,7 +800,6 @@ fn exact_grants_survive_the_schema_migration() {
             "refs/heads/",
             "trusted-sha1",
         ]);
-        fs::write(f.scratch.join("grant"), grant_of(&f, "alpha ")).unwrap();
         git_ssh(&f, &["push", origin, "HEAD:refs/heads/other"], true);
         assert_eq!(
             f.run(&["show-ref", "repo"]),
@@ -935,7 +900,6 @@ fn thin_push_borrows_branch_objects_and_deltas_against_main() {
             "refs/heads/",
             mode(format),
         ]);
-        fs::write(f.scratch.join("grant"), grant_of(&f, "alpha ")).unwrap();
         // Branch a, from the older main, holds a blob main lacks.
         let shared: String = (0..400).map(|i| format!("shared line {i}\n")).collect();
         f.git(&["checkout", "-b", "a"]);
@@ -978,7 +942,6 @@ fn grants_bound_names_and_rewrites_void_candidates() {
         "refs/heads/work/",
         "trusted-sha1",
     ]);
-    fs::write(f.scratch.join("grant"), grant_of(&f, "alpha ")).unwrap();
     git_ssh(&f, &["push", origin, "HEAD:refs/heads/workx"], false);
     git_ssh(&f, &["push", origin, "HEAD:refs/heads/work/x"], true);
     f.run(&[
@@ -989,7 +952,6 @@ fn grants_bound_names_and_rewrites_void_candidates() {
         "refs/heads/",
         "trusted-sha1",
     ]);
-    fs::write(f.scratch.join("grant"), grant_of(&f, "alpha ")).unwrap();
     git_ssh(&f, &["push", origin, "HEAD:refs/heads/mainline"], true);
     git_ssh(&f, &["push", origin, "HEAD:refs/heads/main/x"], false);
     let refs = f.run(&["show-ref", "repo"]);
@@ -1040,7 +1002,6 @@ fn a_main_tip_set_after_another_ref_seeds_from_the_state_before() {
     ]);
     f.run(&["protect-main", "repo", &moved, "0", "candidate", SUITE]);
     f.run(&["set-agent", "repo", "alpha", "0", TOPIC, "trusted-sha1"]);
-    fs::write(f.scratch.join("grant"), grant_of(&f, "alpha ")).unwrap();
     let origin = "host:td.git";
     assert!(git_ssh(&f, &["ls-remote", origin], true).contains(&moved));
     // That state seeds nothing; the one before it does, and main lends
