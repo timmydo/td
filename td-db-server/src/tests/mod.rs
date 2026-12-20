@@ -13,9 +13,20 @@ mod uploads;
 /// holds it too, so no server runs beside one whose hook is armed.
 static ARCHIVE_HOOKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// [`ARCHIVE_HOOKS`], held, though a test that held it before failed.
+/// Set once a test gave up on a server that did not end
+/// (`server::ended`): it may still run, so no later test serves or arms
+/// a hook beside it.
+static ABANDONED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`ARCHIVE_HOOKS`], held, though a test that held it before failed;
+/// refused once a server was abandoned.
 fn hooks() -> std::sync::MutexGuard<'static, ()> {
-    ARCHIVE_HOOKS.lock().unwrap_or_else(|p| p.into_inner())
+    let g = ARCHIVE_HOOKS.lock().unwrap_or_else(|p| p.into_inner());
+    assert!(
+        !ABANDONED.load(std::sync::atomic::Ordering::SeqCst),
+        "an earlier test gave up on a server that may still run"
+    );
+    g
 }
 
 /// A failure hook of the process's, armed while this is held and reset

@@ -8,12 +8,13 @@ use crate::catalog::digest;
 use crate::config::Config;
 use crate::file::{self, NewStore};
 use crate::server::admin::{self as adm, Reply};
-use crate::server::{serve, Exit, Options, FAIL_BUILDER, PAUSE};
+use crate::server::{serve, Exit, Fail, Options, FAIL_BUILDER, PAUSE};
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use td_alloc::Budget;
 use td_db_client::client::{Client, Outcome, Refusal, Transport, TransportError};
@@ -50,10 +51,36 @@ impl Transport for Sock {
     }
 }
 
-pub(super) fn admin(run: &Path) -> UnixStream {
-    let s = UnixStream::connect(run.join("admin/socket")).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+/// How long a test waits on one read or write of a server's socket.
+const SOCKET_WAIT: Duration = Duration::from_secs(20);
+
+/// How long a server may take to end once its test has asked it to
+/// stop, a loaded host's checkpoint and archive syncs included.
+const SERVER_END: Duration = Duration::from_secs(300);
+
+/// A connection to the socket at `path`, each read and write on it
+/// failing past [`SOCKET_WAIT`].
+fn connected(path: &Path) -> UnixStream {
+    connected_with(path, SOCKET_WAIT)
+}
+
+/// A connection to the socket at `path`, each read and write on it
+/// failing past `wait`: a write as well as a read, so a server that
+/// stops reading fails the test rather than holding it.
+pub(super) fn connected_with(path: &Path, wait: Duration) -> UnixStream {
+    let s = UnixStream::connect(path).unwrap();
+    s.set_read_timeout(Some(wait)).unwrap();
+    s.set_write_timeout(Some(wait)).unwrap();
     s
+}
+
+pub(super) fn admin(run: &Path) -> UnixStream {
+    connected(&run.join("admin/socket"))
+}
+
+/// A connection to the `app` role's socket at `run`.
+fn app(run: &Path) -> UnixStream {
+    connected(&run.join("app/socket"))
 }
 
 /// An admin request's status: its fields, or the refusal's message;
@@ -116,10 +143,7 @@ fn put_soon(run: &Path, id: u32) -> bool {
 fn put(run: &Path, id: u32) -> bool {
     let b = Budget::new(16 << 20).unwrap();
     let s = Schema::parse(V1.as_bytes(), &b).unwrap();
-    let stream = UnixStream::connect(run.join("app/socket")).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .unwrap();
+    let stream = app(run);
     let mut c = Client::new(Sock(stream), &s, &b).unwrap();
     let epoch = c.hello(&digest(V1.as_bytes()), "t").unwrap().store_epoch;
     let st = c.statement("put").unwrap();
@@ -220,39 +244,159 @@ fn served_with(store: &Path, run: &Path, extra: &str, f: impl FnOnce()) {
 /// Serve with `opts` while `f` runs, once the admin socket answers: `f`
 /// ends the server, by a stop or a failure it arms, and what it returns
 /// is dropped only after the server has ended. A failed assertion, in
-/// `f` or while the server starts, still stops the server, or the scope
-/// would wait on it forever.
+/// `f` or while the server starts, still stops the server and comes out
+/// as itself. A server that does not end within [`SERVER_END`] fails
+/// the test, as [`ended`] says.
 pub(super) fn serving<T>(opts: &Options<'_>, f: impl FnOnce() -> T) -> (Exit, T) {
-    serving_using(opts, || serve(opts), f)
+    serving_using(opts, serve, f)
 }
 
 fn serving_using<T>(
     opts: &Options<'_>,
-    start: impl FnOnce() -> Result<Exit, crate::server::Fail> + Send,
+    start: impl FnOnce(&Options<'_>) -> Result<Exit, Fail> + Send + 'static,
     f: impl FnOnce() -> T,
 ) -> (Exit, T) {
-    std::thread::scope(|sc| {
-        let server = sc.spawn(start);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let until = Instant::now() + Duration::from_secs(20);
-            while UnixStream::connect(opts.run.join("admin/socket")).is_err() {
-                assert!(
-                    !server.is_finished() && Instant::now() < until,
-                    "never ready"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            f()
-        }));
-        if r.is_err() {
-            stop_quietly(opts.run, || server.is_finished());
+    let server = spawn_server(opts, start);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while UnixStream::connect(opts.run.join("admin/socket")).is_err() {
+            assert!(
+                !server.is_finished() && Instant::now() < until,
+                "never ready"
+            );
+            std::thread::sleep(Duration::from_millis(20));
         }
-        let exit = server.join().unwrap();
-        match r {
-            Ok(t) => (exit.unwrap(), t),
-            Err(p) => std::panic::resume_unwind(p),
+        f()
+    }));
+    if r.is_err() {
+        stop_quietly(opts.run, || server.is_finished());
+    }
+    let exit = ended(server);
+    let t = match r {
+        Ok(t) => t,
+        Err(p) => std::panic::resume_unwind(p),
+    };
+    assert!(
+        exit.is_some(),
+        "the server did not end within {SERVER_END:?} of its test's end: \
+         its threads' waits are printed above"
+    );
+    (exit.unwrap().unwrap(), t)
+}
+
+/// `start` on a thread of its own over a copy of `opts`, not a scoped
+/// one: a test can give up on a server that never ends, where a scope
+/// would wait on it forever; none starts once one was given up on.
+fn spawn_server(
+    opts: &Options<'_>,
+    start: impl FnOnce(&Options<'_>) -> Result<Exit, Fail> + Send + 'static,
+) -> JoinHandle<Result<Exit, Fail>> {
+    assert!(
+        !super::ABANDONED.load(Ordering::SeqCst),
+        "an earlier server was given up on and may still run"
+    );
+    let (store, run, config) = (
+        opts.store.to_path_buf(),
+        opts.run.to_path_buf(),
+        opts.config,
+    );
+    std::thread::Builder::new()
+        .name("td-db-test-serve".into())
+        .spawn(move || {
+            start(&Options {
+                store: &store,
+                run: &run,
+                config,
+            })
+        })
+        .unwrap()
+}
+
+/// What the server on `server` returned once it ended, within
+/// [`SERVER_END`]. Past that, `None`: each of the process's threads and
+/// the kernel wait it sleeps in are printed, and the server is left
+/// running, so the test fails naming where it is stuck rather than
+/// waiting on it, and holding every test behind it, forever. Later
+/// tests that serve fail at once (`tests::ABANDONED`) rather than run
+/// beside it.
+fn ended(server: JoinHandle<Result<Exit, Fail>>) -> Option<Result<Exit, Fail>> {
+    ended_within(server, SERVER_END)
+        .map_err(|t| {
+            super::ABANDONED.store(true, Ordering::SeqCst);
+            eprintln!("{t}");
+        })
+        .ok()
+}
+
+/// What `thread` returned, once it ends within `bound`; else what
+/// [`ended`] prints, the thread left running.
+fn ended_within<R>(thread: JoinHandle<R>, bound: Duration) -> Result<R, String> {
+    let until = Instant::now() + bound;
+    while !thread.is_finished() {
+        if Instant::now() >= until {
+            return Err(format!(
+                "the server did not end within {bound:?}; the process's threads \
+                 (tid, name, state, wait):{}",
+                threads()
+            ));
         }
-    })
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(thread.join().unwrap())
+}
+
+/// A server that never ends is given up on at its bound, which names
+/// each thread and its wait: one blocked on a lock as a deadlocked
+/// server's would be is listed by name, asleep on a futex.
+#[test]
+fn a_server_that_never_ends_is_given_up_on_naming_its_waits() {
+    let held = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let guard = held.lock().unwrap();
+    let blocked = std::sync::Arc::clone(&held);
+    let thread = std::thread::Builder::new()
+        .name("td-db-stuck".into())
+        .spawn(move || drop(blocked.lock()))
+        .unwrap();
+    let stuck = |said: &str| {
+        said.lines()
+            .any(|l| l.contains(" td-db-stuck S ") && l.contains("futex"))
+    };
+    // Asleep on the lock first, however loaded the host.
+    let until = Instant::now() + Duration::from_secs(20);
+    while !stuck(&threads()) {
+        assert!(Instant::now() < until, "never blocked:{}", threads());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let said = ended_within(thread, Duration::from_millis(50)).unwrap_err();
+    assert!(stuck(&said), "{said}");
+    drop(guard);
+}
+
+/// Each of the process's threads, a line each: its id, name, state and
+/// the kernel function it waits in (`/proc/self/task`).
+fn threads() -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let Ok(dir) = std::fs::read_dir("/proc/self/task") else {
+        return " /proc/self/task unreadable".to_string();
+    };
+    for t in dir.flatten() {
+        let read = |f: &str| std::fs::read_to_string(t.path().join(f)).unwrap_or_default();
+        let stat = read("stat");
+        // The state follows the name's closing parenthesis.
+        let state = stat
+            .rsplit_once(") ")
+            .and_then(|(_, r)| r.split(' ').next())
+            .unwrap_or("?");
+        let _ = write!(
+            out,
+            "\n  {} {} {state} {}",
+            t.file_name().to_string_lossy(),
+            read("comm").trim(),
+            read("wchan").trim()
+        );
+    }
+    out
 }
 
 /// Ask the server at `run` to stop until `done`, for a while, panicking
@@ -263,6 +407,7 @@ fn stop_quietly(run: &Path, done: impl Fn() -> bool) {
     while !done() && Instant::now() < until {
         if let Ok(mut a) = UnixStream::connect(run.join("admin/socket")) {
             let _ = a.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = a.set_write_timeout(Some(Duration::from_secs(5)));
             let _ = adm::call(
                 &mut a,
                 Admin::Checkpoint,
@@ -329,14 +474,17 @@ fn the_recovered_store_admits_its_generations_on_the_service_root() {
         (engine_attempts, "memory"),
         (engine_attempts + sets_attempts + hub_attempts, "generation"),
     ] {
-        let result = std::thread::scope(|scope| {
-            let server = scope.spawn(|| crate::server::serve_with_budget(&opts, root(attempts)));
-            stop_quietly(&run, || server.is_finished());
-            server.join().unwrap()
-        });
+        let budget = root(attempts);
+        let server = spawn_server(&opts, move |o| crate::server::serve_with_budget(o, budget));
+        stop_quietly(&run, || server.is_finished());
+        let result = ended(server);
+        assert!(
+            result.is_some(),
+            "the {stage} server did not end within {SERVER_END:?}"
+        );
+        let result = result.unwrap();
         let observed = match &result {
-            Err(crate::server::Fail::Store(at, td_db::error::Error::Alloc))
-            | Err(crate::server::Fail::Io(at, _)) => Some(*at),
+            Err(Fail::Store(at, td_db::error::Error::Alloc)) | Err(Fail::Io(at, _)) => Some(*at),
             Ok(Exit::Failed) => Some("generation"),
             _ => None,
         };
@@ -345,7 +493,7 @@ fn the_recovered_store_admits_its_generations_on_the_service_root() {
     let budget = root(8192);
     let (exit, ()) = serving_using(
         &opts,
-        || crate::server::serve_with_budget(&opts, budget),
+        move |o| crate::server::serve_with_budget(o, budget),
         || {
             assert!(put_soon(&run, 71));
             call(&mut admin(&run), Admin::Checkpoint, &[adm::STOP]).unwrap();
@@ -557,10 +705,7 @@ fn hooks_armed_for_another_archive_are_not_seen() {
     served_with(&store, &run, &extra, || {
         let b = Budget::new(16 << 20).unwrap();
         let s = Schema::parse(VB.as_bytes(), &b).unwrap();
-        let stream = UnixStream::connect(run.join("app/socket")).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
+        let stream = app(&run);
         let mut c = Client::new(Sock(stream), &s, &b).unwrap();
         let epoch = c.hello(&digest(VB.as_bytes()), "t").unwrap().store_epoch;
         let data = [5u8; 40_000];
@@ -633,10 +778,7 @@ fn an_upload_is_in_the_archive_before_its_ticket_or_busy() {
     served_with(&store, &run, &extra, || {
         let b = Budget::new(16 << 20).unwrap();
         let s = Schema::parse(VB.as_bytes(), &b).unwrap();
-        let stream = UnixStream::connect(run.join("app/socket")).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
+        let stream = app(&run);
         let mut c = Client::new(Sock(stream), &s, &b).unwrap();
         let epoch = c.hello(&digest(VB.as_bytes()), "t").unwrap().store_epoch;
         let data: Vec<u8> = (0..150_000u32).map(|i| (i % 249) as u8).collect();
@@ -784,10 +926,7 @@ fn a_failed_directory_sync_after_a_segments_rename_is_retried() {
         let mut a = admin(&run);
         let b = Budget::new(16 << 20).unwrap();
         let s = Schema::parse(V1.as_bytes(), &b).unwrap();
-        let stream = UnixStream::connect(run.join("app/socket")).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
+        let stream = app(&run);
         let mut c = Client::new(Sock(stream), &s, &b).unwrap();
         let epoch = c.hello(&digest(V1.as_bytes()), "t").unwrap().store_epoch;
         let st = c.statement("put").unwrap();
@@ -923,8 +1062,7 @@ fn a_stalled_archive_holds_the_ring_and_writes_wait_for_it() {
         let mut a = admin(&run);
         let b = Budget::new(16 << 20).unwrap();
         let s = Schema::parse(V1.as_bytes(), &b).unwrap();
-        let stream = UnixStream::connect(run.join("app/socket")).unwrap();
-        stream.set_read_timeout(Some(HANG)).unwrap();
+        let stream = connected_with(&run.join("app/socket"), HANG);
         let mut c = Client::new(Sock(stream), &s, &b).unwrap();
         let epoch = c.hello(&digest(V1.as_bytes()), "t").unwrap().store_epoch;
         let st = c.statement("put").unwrap();
@@ -1150,10 +1288,7 @@ fn upload_open_at_the_end(failed: bool, paused: bool) {
     let pause = Hook::unarmed(&crate::server::PAUSE_FLAGS);
     let paused_at = Hook::unarmed(&crate::server::PAUSED_FLAGS);
     let (exit, c) = serving(&opts, || {
-        let stream = UnixStream::connect(run.join("app/socket")).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
+        let stream = app(&run);
         let mut c = Client::new(Sock(stream), &s, &b).unwrap();
         c.hello(&digest(VB.as_bytes()), "t").unwrap();
         let data = [7u8; 1 << 17];
@@ -1231,10 +1366,7 @@ fn a_snapshot_expired_mid_blob_read_ends_with_its_busy() {
     served_with(&store, &run, &extra, || {
         let b = Budget::new(16 << 20).unwrap();
         let s = Schema::parse(VBQ.as_bytes(), &b).unwrap();
-        let stream = UnixStream::connect(run.join("app/socket")).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
+        let stream = app(&run);
         let mut c = Client::new(Sock(stream), &s, &b).unwrap();
         let epoch = c.hello(&digest(VBQ.as_bytes()), "t").unwrap().store_epoch;
         let data: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
@@ -1426,7 +1558,7 @@ fn now_answers_the_store_clock_ahead_of_the_wall() {
     served(&store, &run, || {
         let b = Budget::new(16 << 20).unwrap();
         let s = Schema::parse(V1.as_bytes(), &b).unwrap();
-        let stream = UnixStream::connect(run.join("app/socket")).unwrap();
+        let stream = app(&run);
         let mut c = Client::new(Sock(stream), &s, &b).unwrap();
         let now = c.now().unwrap();
         assert!(now >= u64::try_from(ahead).unwrap(), "{now} < {ahead}");

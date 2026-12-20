@@ -5,7 +5,9 @@
 //! every search returns. The store is read back after each serve: no
 //! row is `overflow` but those past 65,536 distinct trigrams.
 
-use super::server::{activate, admin, call, prepare, serving, short_root, stat_of, stats, Sock};
+use super::server::{
+    activate, admin, call, connected_with, prepare, serving, short_root, stat_of, stats, Sock,
+};
 use crate::catalog::digest;
 use crate::config::Config;
 use crate::exec::OVERFLOW_LIST;
@@ -14,7 +16,6 @@ use crate::server::admin as adm;
 use crate::server::Options;
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use td_alloc::Budget;
@@ -54,10 +55,7 @@ struct App<'s> {
 }
 
 fn connect<'s>(run: &Path, s: &'s Schema<'s>, b: &Budget) -> App<'s> {
-    let stream = UnixStream::connect(run.join("app/socket")).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(60)))
-        .unwrap();
+    let stream = connected_with(&run.join("app/socket"), Duration::from_secs(60));
     bind(Sock(stream), VT, s, b)
 }
 
@@ -587,10 +585,7 @@ fn across_activation(
         Schema::parse(v2.as_bytes(), &b).unwrap(),
     );
     serve_then_stop(&store, &run, "", || {
-        let stream = UnixStream::connect(run.join("app/socket")).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(60)))
-            .unwrap();
+        let stream = connected_with(&run.join("app/socket"), Duration::from_secs(60));
         let mut app = bind(Sock(stream), V0, &s0, &b);
         let held = before(&mut app);
         let mut a = admin(&run);
