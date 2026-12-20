@@ -389,7 +389,9 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     }
     let write = matches!(
         words,
-        ["apply" | "login" | "logout", ..] | ["agent", "--allow-provision", ..]
+        ["apply" | "login" | "logout", ..]
+            | ["agent", "--allow-provision", ..]
+            | ["enroll", "forge", "--apply", ..]
     );
     let _lock = directory(dir, write)?;
     drop(registry);
@@ -398,6 +400,9 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     let (p, digest) = load(dir, &mut bytes, &mut tokens)?;
     if write && p.environment == "production" && !explicit {
         return Err("production changes require --context NAME");
+    }
+    if let ["enroll", "forge", rest @ ..] = words {
+        return crate::enroll::run(p.review(), rest, out);
     }
     if matches!(
         words,

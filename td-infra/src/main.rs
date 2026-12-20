@@ -26,6 +26,7 @@ mod context;
 #[path = "../../engine/src/crc32.rs"]
 #[allow(dead_code, reason = "gzip and GPT use CRC32 but not Adler32")]
 mod crc32;
+mod enroll;
 mod google;
 mod image;
 #[path = "../../td-busd/src/message.rs"]
@@ -125,9 +126,11 @@ td-infra exchange PROFILE schedule DAYS|schedule-status DAYS
 td-infra exchange PROFILE status|provision|publish IP|snapshot TAG|recover TAG
 td-infra certificates PROFILE --apply ABS_TD_NET DAYS
 td-infra monitor [--apply] OPERATOR_ALIAS OBSERVER_ALIAS MIN_FREE_MIB MIN_ONLINE_SLOTS
+td-infra [--context NAME] enroll forge [--apply] SANDBOX AGENT OPERATOR_ALIAS|--pin FILE
 td-infra rehearse-vm ABSOLUTE_TD_CHECKOUT
 Plan and exchange use JSON lines locally. Use a registered context for cloud access.
-Admin and monitor use SSH with --apply.
+Admin, monitor and enroll use SSH with --apply. Enroll gives the td-sandbox SANDBOX its
+own key and td-forge alias and delegates the key to agent AGENT through OPERATOR_ALIAS.
 See td-infra/DESIGN.md for the transport and readiness contract.";
 
 fn parse<'a>(bytes: &'a mut [u8], tokens: &'a mut [Token]) -> Result<Value<'a>> {

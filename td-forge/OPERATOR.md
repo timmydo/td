@@ -443,6 +443,11 @@ Then delegate each account's key to the name:
 ssh operator add-key agent t14s ssh-ed25519 KEY tdw98304
 ```
 
+For an agent account in a td-sandbox, `td-infra --context NAME enroll
+forge --apply SANDBOX t14s operator` does this end to end
+([td-infra](../td-infra/DESIGN.md#enroll-an-agent-sandbox)). Run it
+again at any time: it changes only what differs.
+
 `agents` prints NAME GRANT BRANCH MODE. The second column is the grant:
 its version, a dot and the store epoch. A grant's branch is
 `refs/heads/` for every branch, a narrower prefix ending in `/` such as

@@ -532,3 +532,57 @@ plans locally by default. The explicit SSH operation uses an operator
 alias and an enrolled administrator key independent of the provider
 profile. Staging an update or rollback and requesting a reboot are
 separate actions.
+
+## Enroll an agent sandbox
+
+`td-infra --context NAME enroll forge [--apply] SANDBOX AGENT
+OPERATOR_ALIAS` gives one td-sandbox account its own forge key and
+delegates it to `agent AGENT`. It runs in the human's account, which
+holds the operator alias; the sandbox cannot read that account's
+`~/.ssh`, and the private key never leaves the sandbox. Without
+`--apply` it prints its plan. With it:
+
+1. Each sandbox step is `td-sandbox run SANDBOX -- PROGRAM ARG...` with
+   exact arguments and no shell. It reads `HOME`, then keeps
+   `~/.ssh/td-forge.pub` or makes the key with `ssh-keygen -t ed25519`
+   and an empty comment.
+2. It reads `list-keys` and refuses a key delegated to another role,
+   before changing anything in the sandbox.
+3. It reads the forge's host key with `ssh OPERATOR_ALIAS host-key` over
+   the operator connection, itself strictly pinned, and writes
+   `REVIEW ssh-ed25519 KEY` alone to `~/.ssh/td-forge-known_hosts`, where
+   REVIEW is the context's review host.
+4. It puts this alias first in `~/.ssh/config`, replacing an earlier
+   block whose only pattern is `td-forge` (in any case or quoting,
+   `Host td-forge` or `Host=td-forge`), so no other block's values win.
+   Lines before the first `Host` or `Match` applied to every host; they
+   move under a `Host *` line after the alias, so they still do. Every
+   other line stays.
+
+   ```text
+   Host td-forge
+       HostName REVIEW
+       User td-git
+       IdentityFile HOME/.ssh/td-forge
+       IdentitiesOnly yes
+       HostKeyAlgorithms ssh-ed25519
+       UserKnownHostsFile HOME/.ssh/td-forge-known_hosts
+       GlobalKnownHostsFile /dev/null
+       StrictHostKeyChecking yes
+       BatchMode yes
+   ```
+
+5. Unless `list-keys` already showed the key as `agent AGENT`, it runs
+   `add-key agent AGENT KEY SANDBOX`, the sandbox name as the label.
+6. It checks `git ls-remote td-forge:td.git refs/heads/main` in the
+   sandbox.
+
+A file is written only when its content differs, through a sibling and
+`mv`, so a repeated run changes nothing. A config `cat` cannot read but
+`stat` finds is refused, never taken for empty. `--apply` is a change:
+on a production context it needs `--context NAME`. The agent name needs
+a grant first (`set-agent`, td-forge OPERATOR.md, "Grant an agent
+workspace"). Without operator access, `--pin FILE` takes the host key
+from a `REVIEW ssh-ed25519 KEY` line verified on the forge's console.
+Steps 1, 3 and 4 run as above, then the command prints the exact `ssh
+operator add-key` line and the check for an operator to run.

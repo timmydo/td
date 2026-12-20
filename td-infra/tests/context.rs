@@ -63,9 +63,22 @@ fn selections_are_explicit_or_local_and_production_needs_an_explicit_target() {
         &["apply", "forge", "publish", "203.0.113.4"],
         &["apply", "forge", "snapshot", "copy"],
         &["apply", "forge", "schedule", "14"],
+        &["enroll", "forge", "--apply", "default", "alpha", "operator"],
     ] {
         assert!(r.call(action, false).contains("require --context"));
     }
+    let enroll = [
+        "--context",
+        "prod",
+        "enroll",
+        "forge",
+        "default",
+        "alpha",
+        "operator",
+    ];
+    assert!(r
+        .call(&enroll, true)
+        .contains(r#""mode":"plan","command":"enroll""#));
     assert!(r
         .call(&["--context", "prod", "apply", "forge"], false)
         .contains("credential"));
