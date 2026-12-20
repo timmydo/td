@@ -58,11 +58,6 @@ pub const OPTIONS: Options = Options {
 // `frame` carries a message of any size in chunks: nothing here needs its limit.
 const _: () = assert!(MAX_MESSAGE > frame::MAX_FRAME);
 
-/// What a message counts for against `BEHIND`.
-fn weight(message: &[u8]) -> usize {
-    message.len().min(LARGE)
-}
-
 /// Whether `error` needs something other than time: more tries at a login that
 /// fails would count against the person's address at the far end.
 fn lasting(error: &Error) -> bool {
@@ -82,10 +77,14 @@ pub struct Peer {
     heard: Receiver<Result<Vec<u8>, String>>,
     /// The bytes in `heard`.
     unread: Arc<AtomicUsize>,
-    out: Option<Queue<Vec<u8>>>,
-    /// What `out` holds, by `weight`, and how much it may.
+    /// Each message queued, with what it weighs.
+    out: Option<Queue<(Vec<u8>, usize)>>,
+    /// What `out` holds, by weight, and how much it may.
     waiting: Arc<AtomicUsize>,
     behind: usize,
+    /// The most a message weighs: `LARGE`, or less in a test, so that a
+    /// message past `behind` need not be hundreds of MiB.
+    large: usize,
     writer: Option<JoinHandle<()>>,
     /// The socket, when there is one: ssh's streams end with its process.
     stream: Option<UnixStream>,
@@ -204,16 +203,16 @@ impl Peer {
                 }
             })
             .map_err(|e| format!("the connection's thread: {e}"))?;
-        let (out, queued) = mpsc::channel::<Vec<u8>>();
+        let (out, queued) = mpsc::channel::<(Vec<u8>, usize)>();
         let waiting = Arc::new(AtomicUsize::new(0));
         let written = Arc::clone(&waiting);
         let sender: Sender = link.sender();
         let writer = std::thread::Builder::new()
             .name("td-agent-peer".into())
             .spawn(move || {
-                while let Ok(message) = queued.recv() {
+                while let Ok((message, weighs)) = queued.recv() {
                     // Being written, it no longer waits behind anything.
-                    written.fetch_sub(weight(&message), Ordering::Relaxed);
+                    written.fetch_sub(weighs, Ordering::Relaxed);
                     if sender.send(STREAM, &message).is_err() {
                         return;
                     }
@@ -226,6 +225,7 @@ impl Peer {
             out: Some(out),
             waiting,
             behind: BEHIND,
+            large: LARGE,
             writer: Some(writer),
             stream,
             link: Some(link),
@@ -237,13 +237,13 @@ impl Peer {
         let Some(out) = &self.out else {
             return false;
         };
-        let weighs = weight(&message);
+        let weighs = message.len().min(self.large);
         let waiting = self.waiting.load(Ordering::Relaxed);
         if waiting.saturating_add(weighs) > self.behind {
             return false;
         }
         self.waiting.fetch_add(weighs, Ordering::Relaxed);
-        out.send(message).is_ok()
+        out.send((message, weighs)).is_ok()
     }
 
     /// The next message when one has come, or why the far side has gone, which
@@ -396,18 +396,23 @@ mod tests {
     }
 
     /// A message larger than the bound, a replay, goes, with what is said behind
-    /// it: neither is taken for falling behind.
+    /// it: neither is taken for falling behind. The cap is a frame, not
+    /// `LARGE`: at `LARGE` the message, its copy and the far side's buffer
+    /// took half a GiB of the memory ceiling every test thread shares.
     #[test]
     fn a_message_past_the_bound_goes_when_nothing_else_waits() {
         let (mut near, far) = pair();
-        near.behind = 2 * LARGE;
-        let large = vec![2u8; 2 * LARGE + 1];
+        near.large = frame::MAX_FRAME;
+        near.behind = 2 * near.large;
+        let large = vec![2u8; near.behind + 1];
         assert!(near.send(b"before".to_vec()));
         assert!(near.send(large.clone()));
         assert!(near.send(vec![3u8; 16]));
         assert_eq!(wait(&far).unwrap(), b"before");
         assert_eq!(wait(&far).unwrap(), large);
         assert_eq!(wait(&far).unwrap(), [3u8; 16]);
+        // Each was taken off at the weight it was put on at.
+        assert_eq!(near.waiting.load(Ordering::Relaxed), 0);
     }
 
     #[test]

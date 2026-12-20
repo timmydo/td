@@ -947,21 +947,35 @@ mod tests {
         ));
     }
 
+    /// A stand-in relay's state, which ends with the test that holds it:
+    /// each request's head, the connections it leaves unanswered and its
+    /// socket's directory.
+    struct Relay {
+        heads: mpsc::Receiver<String>,
+        /// `hung.test`'s connections, held open with no thread beside
+        /// them. Dropping them ends the links waiting on them then, not
+        /// at `ANSWER_TIME`, so those threads' stacks stop counting
+        /// against the memory ceiling the other tests share.
+        hung: Arc<Mutex<Vec<UnixStream>>>,
+        _dir: td_fs::TempDir,
+    }
+
     /// A stand-in relay: each request's head sent on `heads`, then
-    /// `refused.test` refused as the relay would, and any other host
-    /// echoed back with `>` before each read until the client ends.
-    fn relay(tag: &str) -> (PathBuf, mpsc::Receiver<String>) {
-        let dir =
-            std::env::temp_dir().join(format!("td-agent-egress-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("socket");
+    /// `refused.test` refused as the relay would, `hung.test` never
+    /// answered, and any other host echoed back with `>` before each
+    /// read until the client ends.
+    fn relay(tag: &str) -> (PathBuf, Relay) {
+        let dir = td_fs::TempDir::new(&format!("td-agent-egress-{tag}")).unwrap();
+        let socket = dir.path().join("socket");
         let listener = UnixListener::bind(&socket).unwrap();
         let (tell, heads) = mpsc::channel();
+        let hung: Arc<Mutex<Vec<UnixStream>>> = Arc::default();
+        let holding = Arc::downgrade(&hung);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let tell = tell.clone();
+                let holding = holding.clone();
                 std::thread::spawn(move || {
                     let head = read_answer(&mut stream).unwrap();
                     let _ = tell.send(head.clone());
@@ -979,7 +993,9 @@ mod tests {
                         return;
                     }
                     if head.contains("hung.test") {
-                        std::thread::sleep(Duration::from_secs(90));
+                        if let Some(hung) = holding.upgrade() {
+                            hung.lock().unwrap().push(stream);
+                        }
                         return;
                     }
                     if head.contains("silent.test") {
@@ -1003,7 +1019,14 @@ mod tests {
                 });
             }
         });
-        (socket, heads)
+        (
+            socket,
+            Relay {
+                heads,
+                hung,
+                _dir: dir,
+            },
+        )
     }
 
     /// Links over `egress`, and the tool host's end of their frames.
@@ -1047,7 +1070,7 @@ mod tests {
     /// and the tool host's end shuts the relay's connection.
     #[test]
     fn an_admitted_link_is_carried_through_the_relay() {
-        let (socket, heads) = relay("carried");
+        let (socket, stand_in) = relay("carried");
         let (links, mut theirs) = links(Some(egress(
             Network::Allowlist,
             &["example.test", "[2001:db8::1]"],
@@ -1060,7 +1083,7 @@ mod tests {
         });
         assert_eq!(down(&mut theirs), Link::Opened { link: 1 });
         assert_eq!(
-            heads.recv_timeout(Duration::from_secs(5)).unwrap(),
+            stand_in.heads.recv_timeout(Duration::from_secs(5)).unwrap(),
             "td-egress 1\nconnect example.test 443\n\n"
         );
         links.up(Link::Bytes {
@@ -1089,7 +1112,7 @@ mod tests {
         });
         assert_eq!(down(&mut theirs), Link::Opened { link: 2 });
         assert_eq!(
-            heads.recv_timeout(Duration::from_secs(5)).unwrap(),
+            stand_in.heads.recv_timeout(Duration::from_secs(5)).unwrap(),
             "td-egress 1\nconnect [2001:db8::1] 443\n\n"
         );
     }
@@ -1099,7 +1122,7 @@ mod tests {
     /// refused, saying why.
     #[test]
     fn a_refused_link_says_why() {
-        let (socket, heads) = relay("refused");
+        let (socket, stand_in) = relay("refused");
         let (links, mut theirs) = links(Some(egress(
             Network::Allowlist,
             &["refused.test"],
@@ -1114,7 +1137,10 @@ mod tests {
             panic!("not refused");
         };
         assert!(why.contains("not on this workspace's allowlist"), "{why}");
-        assert!(heads.recv_timeout(Duration::from_millis(200)).is_err());
+        assert!(stand_in
+            .heads
+            .recv_timeout(Duration::from_millis(200))
+            .is_err());
         links.up(Link::Open {
             link: 2,
             host: "refused.test".into(),
@@ -1153,7 +1179,7 @@ mod tests {
     /// nothing, has its link shut.
     #[test]
     fn a_link_past_its_window_is_shut() {
-        let (socket, _heads) = relay("window");
+        let (socket, _stand_in) = relay("window");
         let (links, mut theirs) = links(Some(egress(Network::Open, &[], Some(socket))));
         links.up(Link::Open {
             link: 1,
@@ -1182,7 +1208,7 @@ mod tests {
     /// became of its link.
     #[test]
     fn a_links_id_is_never_used_twice() {
-        let (socket, _heads) = relay("ids");
+        let (socket, _stand_in) = relay("ids");
         let (links, mut theirs) = links(Some(egress(Network::Open, &[], Some(socket))));
         links.up(Link::Open {
             link: 5,
@@ -1209,7 +1235,7 @@ mod tests {
     /// holds no more than `MAX_CARRIERS` threads.
     #[test]
     fn links_shut_while_opening_keep_their_places() {
-        let (socket, _heads) = relay("churn");
+        let (socket, stand_in) = relay("churn");
         let (links, mut theirs) = links(Some(egress(Network::Open, &[], Some(socket))));
         for id in 1..=(MAX_CARRIERS as u64 + 8) {
             links.up(Link::Open {
@@ -1229,13 +1255,20 @@ mod tests {
         }
         assert_eq!(refused, 8);
         assert_eq!(links.open.lock().unwrap().live, MAX_CARRIERS);
+        // The relay's end closing gives the places back as the threads end.
+        drop(stand_in.hung);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while links.open.lock().unwrap().live > 0 {
+            assert!(Instant::now() < deadline, "the links' threads never ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// A reason past what a refusal carries is cut, so the tool host
     /// still reads it.
     #[test]
     fn a_long_refusal_is_cut_to_the_bound() {
-        let (socket, _heads) = relay("long");
+        let (socket, _stand_in) = relay("long");
         let (links, mut theirs) = links(Some(egress(Network::Open, &[], Some(socket))));
         links.up(Link::Open {
             link: 1,
@@ -1388,7 +1421,7 @@ mod tests {
     /// destination taking it without asking.
     #[test]
     fn a_link_asked_of_waits_for_the_answer_and_keeps_it() {
-        let (socket, heads) = relay("asked");
+        let (socket, stand_in) = relay("asked");
         let (asker, asked) = asker();
         let (links, mut theirs) = asking(
             Some(egress(Network::Allowlist, &[], Some(socket))),
@@ -1428,7 +1461,7 @@ mod tests {
         assert!(!links.waits(1));
         assert_eq!(down(&mut theirs), Link::Opened { link: 1 });
         assert_eq!(
-            heads.recv_timeout(Duration::from_secs(5)).unwrap(),
+            stand_in.heads.recv_timeout(Duration::from_secs(5)).unwrap(),
             "td-egress 1\nconnect elsewhere.example 443\n\n"
         );
         links.up(Link::Open {
@@ -1514,7 +1547,7 @@ mod tests {
     /// already running.
     #[test]
     fn a_changed_judge_reaches_a_running_instance() {
-        let (socket, _heads) = relay("changed");
+        let (socket, _stand_in) = relay("changed");
         let judge: Judge = Arc::new(Mutex::new(egress(Network::Open, &[], Some(socket))));
         let (ours, mut theirs) = UnixStream::pair().unwrap();
         theirs
@@ -1621,7 +1654,7 @@ mod tests {
     /// answer is given none: nothing is opened for it.
     #[test]
     fn a_link_shut_while_its_answer_is_given_gets_none() {
-        let (socket, heads) = relay("shut-taken");
+        let (socket, stand_in) = relay("shut-taken");
         let (asker, asked) = asker();
         let (links, mut theirs) = asking(
             Some(egress(Network::Allowlist, &[], Some(socket))),
@@ -1640,7 +1673,10 @@ mod tests {
         assert_eq!(taken.len(), 1);
         links.up(Link::Shut { link: 1 });
         links.give(taken, &Ok(()));
-        assert!(heads.recv_timeout(Duration::from_millis(300)).is_err());
+        assert!(stand_in
+            .heads
+            .recv_timeout(Duration::from_millis(300))
+            .is_err());
         theirs
             .set_read_timeout(Some(Duration::from_millis(300)))
             .unwrap();
