@@ -283,6 +283,7 @@ const FORWARDED: &[&str] = &[
     "approve",
     "override-checks",
     "set-main",
+    "repack-main",
     "land",
     "landing-log",
     "landed-bundle",
@@ -554,6 +555,16 @@ mod tests {
             assert!(forwarded(refused).is_none(), "{refused}");
         }
         assert!(forwarded("approve t r 0 -").is_some());
+    }
+
+    #[test]
+    fn only_the_operator_repacks_main() {
+        assert_eq!(route("operator", "repack-main"), Some(Route::Operator));
+        let cli = forwarded("repack-main").unwrap();
+        assert!(cli.get_args().eq(["repack-main", REPO]));
+        for role in ["agent alpha", "builder b1", "worker w1", "reader", "backup"] {
+            assert_ne!(route(role, "repack-main"), Some(Route::Operator), "{role}");
+        }
     }
 
     #[test]

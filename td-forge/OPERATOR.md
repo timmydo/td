@@ -1489,6 +1489,38 @@ the destination, then send it with `ssh operator publish NAME ID
 RESULT ATTEMPT` using the latest ATTEMPT. The appliance restarts its
 publisher once the mirror is no longer refused.
 
+### Repack main
+
+Main's stored packs count against the 256 MiB pack limit. Landings
+before delta storage, and promoted branches pushed with weak
+compression, can leave far more bytes than main's history needs.
+`repack-main` rewrites them into one pack of the same history without
+moving main:
+
+```sh
+ssh operator repack-main
+ssh operator ref-log
+```
+
+It prints the bytes main's packs held and the new pack's size, and
+`ref-log` shows a main entry whose old and new tips are equal. Run it
+once after deploying a forge with delta landings, and again when
+`push-refusals.log` shows a push refused over the pack size limit. A
+main already in one pack is refused with `main is already one pack`,
+and a repack that would not shrink main with `a repack would not
+shrink main's packs`; neither stores anything.
+
+The old packs stay on disk, so budget the new pack's size for each
+run. It is safe to interrupt: main changes only in the final
+transaction, and a rerun stores the same pack. If a landing commits
+while the repack runs, the repack fails stale and changes nothing;
+run it again. A landing that starts during the repack may fail stale
+the same way; run `land` again. Approved candidates stay valid, since
+main's tip does not move. Clients holding an older main fetch main
+whole once afterwards. Repacking does not reduce main's reconstructed
+size, which counts every object's full body against an 8 GiB limit
+however it is stored ([Repack main](DESIGN.md#repack-main)).
+
 ### Review in a browser
 
 Use a dedicated private HTTPS origin with its own process account.

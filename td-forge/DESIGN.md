@@ -450,7 +450,9 @@ the seed is stored once. Each subsequent entry can occur once as an
 increment and at most once at each segment level. Forks share immutable
 files by digest and can compact independently. This bounds duplication
 along one line of development. Provision for new data, divergent
-histories, reports and interrupted writes separately.
+histories, reports and interrupted writes separately. The operator
+can [repack main](#repack-main) into one standalone pack when its
+stored bytes outgrow its history.
 
 ### Inspecting submitted files
 
@@ -2133,6 +2135,71 @@ forward|rewrite AGAINST RESULT BRANCH REASON`. The review site's
 repository details list the latest eight under "Main set by the
 owner". A set ID is not a landing ticket: `landed-bundle` and
 `candidate-status` do not accept it.
+
+### Repack main
+
+Landings once stored every new object whole, and a promoted branch
+keeps the packs its client sent, so main's snapshot can hold far more
+pack bytes than its history needs, toward the 256 MiB pack limit that
+its full transfer and every advance check. The operator consolidates
+it with `repack-main REPO`, or `ssh operator repack-main` on the
+appliance. Only the operator reaches it. Run it once after deploying
+delta landings, and again when `push-refusals.log` shows a push
+refused over the pack size limit against a stored snapshot near
+256 MiB. It is a command, not a step of every landing: a landing's
+cost stays bounded by what it adds, and the rewrite, which reads all
+of main, runs only when the operator chooses.
+
+The command rewrites main's snapshot as one standalone pack of the
+same closure and points main at it without moving its tip. It prints
+the bytes main's packs held and the new pack's size. A main that is
+already one pack with no increments is refused with "main is already
+one pack", and a repack that would not be smaller than main's packs
+with "a repack would not shrink main's packs"; neither stores
+anything.
+
+The new pack starts with main's root seed as stored, with its entries
+in place so the seed's own deltas still resolve, under a version 2
+header. Every object after it, from checkpoint segments and
+increments alike, is written as [exporting a
+candidate](#exporting-a-candidate-for-checks) writes a landing's
+objects: commits parents first, each whole, then what its root tree
+adds over its first parent's, as a delta of the same path where that
+is small and the chain stays short, else whole, copying a whole
+stored entry as stored. Objects main no longer reaches outside the
+seed are dropped. The pack is built in memory under the 256 MiB pack
+limit. Main is read through one reader whose read budget, and the
+tree-entry walk, restart for each commit, as one request's would: a
+commit whose reads cross a verification cap refuses the repack with
+that cap's name, and a tree nested more than 64 levels deep refuses
+it too. The result is verified as a standalone snapshot of main's
+tip, as an imported root is, before it is stored.
+
+Store the pack with the immutable link, file and directory synced,
+and its verified-root index before the transaction. The transaction
+(`repack_main`, forge.tdb version 8) requires main's tip, root and
+series as read, records the pack in `external_objects`, gives main
+that root with series zero and records a main ref event at a new
+generation whose old and new tips are both main's tip, so `ref-log`
+shows it and a later push resolves that tip to the new snapshot.
+Main's old packs stay: historical events keep naming them, and there
+is no collection yet. An interruption before the transaction
+leaves main as it was beside an unreferenced pack; the next run writes
+the same bytes under the same digest. A landing or set-main that
+commits between the read and the transaction makes the repack fail
+stale. A landing that read main before the repack committed fails
+stale the same way and is run again. Candidates stay valid, since
+main's tip does not move.
+
+Afterwards main has no pack boundaries, so a client holding an older
+main tip fetches main whole once. Branches forked before the repack
+keep their own packs. Their landings rebuild onto main instead of
+promoting, since promotion requires the branch to share main's root.
+Each run adds the new pack's size to disk, less than the packs it
+replaces. Repacking changes how objects are stored, not main's
+closure: td-git charges the reconstructed size of every object body
+in a snapshot against its 8 GiB limit, however the objects are
+stored, so a repack does not move that limit.
 
 ### Export a completed landing
 

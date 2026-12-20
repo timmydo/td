@@ -241,6 +241,14 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         }
     }
 
+    /// The offset of the entry that stores `id`, or Error::Missing.
+    pub(crate) fn offset_of(&self, id: Id) -> Result<usize, Error> {
+        match &self.source {
+            Source::Memory(_, index) | Source::Indexed(_, index) => index.named(id),
+            Source::Pinned(_, view) => view.named(id),
+        }
+    }
+
     fn commit_tree(&mut self, id: Id) -> Result<Id, Error> {
         let commit = self.lookup(id, Kind::Commit)?;
         Ok(crate::object::Commit::parse(self.format, &commit)

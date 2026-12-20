@@ -12,6 +12,7 @@ mod queue;
 mod reports;
 mod review;
 pub(crate) use review::advisory::worker as work_advisor;
+mod repack;
 mod schedule;
 mod set_main;
 
@@ -201,6 +202,9 @@ pub(crate) fn run(
     }
     if command == "set-main" {
         return set_main::run(admission, path, args);
+    }
+    if command == "repack-main" {
+        return repack::run(admission, path, args, out);
     }
     if command == "review-audit" {
         let (Some(ticket), None) = (args.next(), args.next()) else {

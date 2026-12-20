@@ -23,7 +23,7 @@ pub(crate) const DEPTH: u8 = MAX_DEPTH / 2;
 // Recently written bodies, kept as the next commit's bases.
 const MAX_CACHE: usize = 64 << 20;
 const MAX_CACHED: usize = 4096;
-// Trees and blobs walked across all commits of one pack.
+// Tree entries walked for a landing, or for each commit of a repack.
 const MAX_LINKS: usize = 1 << 23;
 
 /// The objects a pack is written from.
@@ -155,7 +155,10 @@ impl<'a, A: Reservations> Export<'a, A> {
         if let Some((_, (old_body, _))) = &old {
             let mut input = old_body.as_slice();
             while !input.is_empty() {
-                self.links = self.links.checked_sub(1).ok_or(Error::Limit)?;
+                self.links = self
+                    .links
+                    .checked_sub(1)
+                    .ok_or(Error::Exceeds(Bound::Links))?;
                 let entry =
                     TreeEntry::read(format, &mut input).ok_or(Error::Malformed(Kind::Tree))?;
                 push_in(self.admission, &mut prior, entry)?;
@@ -164,7 +167,10 @@ impl<'a, A: Reservations> Export<'a, A> {
         }
         let mut input = new.body.as_slice();
         while !input.is_empty() {
-            self.links = self.links.checked_sub(1).ok_or(Error::Limit)?;
+            self.links = self
+                .links
+                .checked_sub(1)
+                .ok_or(Error::Exceeds(Bound::Links))?;
             let entry = TreeEntry::read(format, &mut input).ok_or(Error::Malformed(Kind::Tree))?;
             let Some(link) = entry.link() else {
                 continue;
@@ -443,6 +449,119 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Objects for Landing<'_, '_, '_
 
     fn identify(&mut self, object: &[u8], body: usize) -> Result<Id, Error> {
         self.topic.identify_object(object, body)
+    }
+}
+
+/// A repack: one snapshot supplies every object, and its seed, the
+/// entries before `end`, is the base the rest is written against.
+pub(super) struct Repack<'r, 's, A, H> {
+    pub reader: &'r mut Reader<'s, A, H>,
+    pub end: usize,
+}
+
+impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Objects for Repack<'_, '_, A, H> {
+    fn format(&self) -> Format {
+        self.reader.format
+    }
+
+    fn in_base(&mut self, id: Id) -> Result<bool, Error> {
+        Ok(self.reader.offset_of(id)? < self.end)
+    }
+
+    fn base(&mut self, id: Id) -> Result<(Kind, Vec<u8>, Shape), Error> {
+        self.reader.shaped(id)
+    }
+
+    fn read(&mut self, id: Id, kind: Kind) -> Result<Vec<u8>, Error> {
+        self.reader.lookup(id, kind)
+    }
+
+    fn entry(&mut self, id: Id, out: &mut Vec<u8>) -> Result<Option<(Option<Id>, usize)>, Error> {
+        self.reader.entry_stream(id, out).map(Some)
+    }
+
+    fn inflate(&mut self, stream: &[u8], len: usize) -> Result<Vec<u8>, Error> {
+        self.reader.inflate_stream(stream, len)
+    }
+
+    fn identify(&mut self, object: &[u8], body: usize) -> Result<Id, Error> {
+        self.reader.identify_object(object, body)
+    }
+}
+
+impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
+    /// Append to `out`, which holds this snapshot's seed as a pack
+    /// without its trailer (its first `end` bytes, as they are in this
+    /// snapshot), every other object of the snapshot, written as a
+    /// landing writes them, then the count and trailer. The result is a
+    /// standalone pack of the same closure, which the caller verifies.
+    /// Each commit gets one read budget, as one request would.
+    pub fn repack(&mut self, end: usize, out: &mut Vec<u8>) -> Result<(), Error> {
+        if end < 12 || out.len() != end {
+            return Err(Error::Framing);
+        }
+        let commits = self.repack_order(end)?;
+        let admission = self.admission;
+        let format = self.format;
+        let hash = self.hash;
+        let writer = Writer::resume(admission, out, 0, MAX_PACK)?;
+        let mut export = Export::new(admission, writer);
+        let mut objects = Repack { reader: self, end };
+        for (id, parent) in commits {
+            objects.reader.work = Work::new();
+            export.links = MAX_LINKS;
+            let body = objects.reader.lookup(id, Kind::Commit)?;
+            let tree = crate::object::Commit::parse(format, &body)
+                .ok_or(Error::Malformed(Kind::Commit))?
+                .tree;
+            let parent = match parent {
+                Some(p) => Some(objects.reader.commit_tree(p)?),
+                None => None,
+            };
+            export.commit(&mut objects, id, body)?;
+            export.root(&mut objects, tree, parent)?;
+        }
+        export.finish(format, &hash)
+    }
+
+    // The commits after the seed with their first parents, parents
+    // first.
+    fn repack_order(&mut self, end: usize) -> Result<Vec<(Id, Option<Id>)>, Error> {
+        let mut order = Vec::new();
+        // Commits whose parents were pushed. Marking a commit only when
+        // it is expanded keeps every parent ahead of its children.
+        let mut seen = IdSet::default();
+        let mut stack = Vec::new();
+        if self.offset_of(self.tip)? >= end {
+            push_in(self.admission, &mut stack, (self.tip, None))?;
+        }
+        while let Some((id, expanded)) = stack.pop() {
+            if let Some(parent) = expanded {
+                push_in(self.admission, &mut order, (id, parent))?;
+                continue;
+            }
+            if !seen.add(self.admission, id)?.1 {
+                continue;
+            }
+            if seen.len() > MAX_ENTRIES {
+                return Err(Error::Exceeds(Bound::Entries));
+            }
+            self.work = Work::new();
+            let body = self.lookup(id, Kind::Commit)?;
+            let commit = crate::object::Commit::parse(self.format, &body)
+                .ok_or(Error::Malformed(Kind::Commit))?;
+            push_in(
+                self.admission,
+                &mut stack,
+                (id, Some(commit.parents().next())),
+            )?;
+            for parent in commit.parents() {
+                if self.offset_of(parent)? >= end && seen.find(parent).is_none() {
+                    push_in(self.admission, &mut stack, (parent, None))?;
+                }
+            }
+        }
+        Ok(order)
     }
 }
 

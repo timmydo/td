@@ -1081,6 +1081,60 @@ impl Objects {
         self.bound_index(admission, head, tip, &snapshot)
     }
 
+    /// Store `head`'s closure as one standalone pack: its root's seed as
+    /// stored, then every other object as a landing writes it. Returns
+    /// the pack and the bytes it replaces, or None when the snapshot
+    /// already is one pack. The pack is durable and verified on return;
+    /// nothing references it yet.
+    pub(super) fn repack(
+        &self,
+        admission: &(impl Reservations + Sync),
+        head: &Head,
+        tip: td_git::Tip<'_>,
+    ) -> Result<Option<(Pack, u64)>, Failure> {
+        let (first, length) = self.open_pack(&head.digest)?;
+        let root = self.root_layout(&head.digest, &first, length)?;
+        drop(first);
+        if root.packs().len() == 1 && head.parts.is_empty() {
+            return Ok(None);
+        }
+        let replaced = self.stored_size(head)?;
+        let seed = root.packs().first().ok_or_else(invalid)?;
+        let (mut file, size) = self.open_pack(seed)?;
+        let mut out =
+            td_alloc::filled_vec(admission, size as usize, 0).map_err(pack::Error::from)?;
+        Self::verify(
+            &mut file,
+            seed,
+            size as usize,
+            None,
+            &mut out.as_mut_slice(),
+        )?;
+        drop(file);
+        // The seed's entries lead the assembled snapshot at the same
+        // offsets, so its bytes without the trailer start the new pack.
+        let end = out
+            .len()
+            .checked_sub(head.id.as_bytes().len())
+            .ok_or_else(invalid)?;
+        out.truncate(end);
+        // Versions 2 and 3 share the entry format; td-git writes 2, as
+        // an assembled snapshot's header is.
+        out.get_mut(4..8)
+            .ok_or_else(invalid)?
+            .copy_from_slice(&2u32.to_be_bytes());
+        self.inspect(admission, head, tip, |reader| {
+            timed("repack", || reader.repack(end, &mut out))?;
+            Ok(())
+        })?;
+        // A repack that would not shrink main is not stored.
+        if out.len() as u64 >= replaced {
+            return Err(Failure::NoGain);
+        }
+        let (_, pack) = self.install_pack(admission, tip, &out)?;
+        Ok(Some((pack, replaced)))
+    }
+
     fn bound_index(
         &self,
         admission: &impl Reservations,

@@ -3251,7 +3251,7 @@ restart=always
     fn the_schema_version_is_the_store_header_s() {
         assert_eq!(
             schema_version(include_bytes!("../../td-forge/forge.tdb")),
-            Some(7)
+            Some(8)
         );
         assert_eq!(schema_version(b"store s version 12;"), Some(12));
         assert_eq!(

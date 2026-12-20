@@ -1,4 +1,4 @@
-store forge version 7;
+store forge version 8;
 
 role forge;
 abort moved = 1;
@@ -1416,6 +1416,20 @@ command set_main(g u64, branch text(211), old text(64), tip text(64), series u64
         values ($g, 1, $branch, $tip, '-');
     insert main_sets (generation, id, branch, old_tip, new_tip, forward, actor, reason, at_ms)
         values ($g, $id, $branch, $old, $tip, $forward, $actor, $reason, $at_ms);
+}
+
+-- The operator's consolidation: main keeps its tip and takes one
+-- standalone pack of the same closure. The event keeps the tip, so
+-- main_tip and main_at resolve to the repacked snapshot.
+command repack_main(g u64, tip text(64), root bytes(32), series u64,
+                    pack bytes(32), size u64) for forge {
+    require one branches where name = 'refs/heads/main' and tip = $tip
+        and pack = $root and series = $series else stale;
+    insert external_objects (digest, size) values ($pack, $size) on conflict ignore;
+    require one external_objects where digest = $pack and size = $size else wrong_size;
+    update branches set pack = $pack, series = 0 where name = 'refs/heads/main';
+    insert events (generation, position, name, old_tip, new_tip, pack, series)
+        values ($g, 0, 'refs/heads/main', $tip, $tip, $pack, 0);
 }
 
 query main_sets_after(after u64) for forge {
