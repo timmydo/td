@@ -1362,5 +1362,7 @@ fn landed_bundle_contains_only_the_exact_public_history() {
     }
 }
 
+#[path = "integrate/cost.rs"]
+mod cost;
 #[path = "integrate/mirror.rs"]
 mod mirror;

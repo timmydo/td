@@ -84,11 +84,15 @@ impl Db<'_> {
         let mut cont = Continuation::new();
         loop {
             let mut status = Ok(());
+            let mut rows = 0;
             let done = self.client.query(stmt, args, &mut cont, &mut |r| {
+                rows += 1;
                 if status.is_ok() {
                     status = row(r);
                 }
-            })?;
+            });
+            crate::meter::query(rows);
+            let done = done?;
             status?;
             if !done.partial {
                 return Ok(());
@@ -117,6 +121,7 @@ impl Db<'_> {
             deadline_ms: 5000,
         };
         let guarded = calls.first().map(|c| c.statement) == Some(self.statement("advance")?);
+        crate::meter::transaction();
         match timed("transaction", || self.client.txn(&head, calls)) {
             Outcome::Committed { .. } => Ok(true),
             Outcome::Aborted {

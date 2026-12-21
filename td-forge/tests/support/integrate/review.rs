@@ -3,13 +3,13 @@ use super::*;
 #[path = "advisory.rs"]
 mod advisory;
 
-const HOST: &str = "review.example.org";
-const USER: &str = "alex";
+pub(super) const HOST: &str = "review.example.org";
+pub(super) const USER: &str = "alex";
 
 #[path = "review/feedback.rs"]
 mod feedback;
 #[path = "review/sessions.rs"]
-mod sessions;
+pub(super) mod sessions;
 
 pub(super) fn request(f: &Fixture, query: &str) -> Command {
     let mut cmd = f.command(&["review-cgi", "repo", HOST, USER]);
@@ -23,7 +23,7 @@ pub(super) fn request(f: &Fixture, query: &str) -> Command {
     cmd
 }
 
-fn response(output: std::process::Output, status: u16) -> String {
+pub(super) fn response(output: std::process::Output, status: u16) -> String {
     assert!(
         output.status.success(),
         "{}",

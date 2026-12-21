@@ -1,0 +1,743 @@
+//! Work checks: pinned counts of what a forge request does, read from the
+//! `td-forge-work` lines `TD_FORGE_WORK` turns on. Counts do not depend
+//! on the host's load, so a limit here does not flake. DESIGN.md, "Work
+//! checks", says what each limit guards and how to raise one.
+use super::*;
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Main's generated history: enough that one complete verification
+/// (about 18,000 objects and 13 MB of rebuilt bodies) dwarfs any
+/// incremental step, and cheap to build (about half a second).
+const COMMITS: usize = 3000;
+
+/// Scenarios still over a limit, each with what remains. Each still runs
+/// and must still exceed a limit: once its fix lands the check fails
+/// until its entry here is removed, so a guard cannot stay off by
+/// accident.
+const PENDING: &[(&str, &str)] = &[
+    (
+        "cold-review-page",
+        "a missed branch index is rebuilt by a complete verification, not advanced from main's",
+    ),
+    (
+        "one-commit-push",
+        "a push rebuilds main's missed index without publishing it; each push pays until a read does",
+    ),
+    (
+        "push-to-earlier-branch",
+        "a push to a branch indexed before the change verifies main's history again",
+    ),
+    (
+        "prepare-after-main-moves",
+        "a missed branch index is rebuilt by a complete verification, not advanced from main's",
+    ),
+];
+
+/// One process's or one span's totals, as `td-forge-work` reports them.
+#[derive(Clone, Copy, Debug, Default)]
+struct Work {
+    complete: u64,
+    complete_entries: u64,
+    verified: u64,
+    inflated: u64,
+    reconstructed: u64,
+    queries: u64,
+    rows: u64,
+    transactions: u64,
+}
+
+impl Work {
+    fn line(line: &str) -> Option<(u64, Self)> {
+        let fields: BTreeMap<&str, u64> = line
+            .split_once("td-forge-work ")?
+            .1
+            .split_whitespace()
+            .map(|f| {
+                let (k, v) = f.split_once('=').unwrap();
+                (k, v.parse().unwrap())
+            })
+            .collect();
+        let get = |k: &str| *fields.get(k).unwrap();
+        let work = Self {
+            complete: get("complete"),
+            complete_entries: get("complete-entries"),
+            verified: get("verified"),
+            inflated: get("inflated"),
+            reconstructed: get("reconstructed"),
+            queries: get("queries"),
+            rows: get("rows"),
+            transactions: get("transactions"),
+        };
+        Some((get("pid"), work))
+    }
+
+    fn zip(self, other: Self, f: impl Fn(u64, u64) -> u64) -> Self {
+        Self {
+            complete: f(self.complete, other.complete),
+            complete_entries: f(self.complete_entries, other.complete_entries),
+            verified: f(self.verified, other.verified),
+            inflated: f(self.inflated, other.inflated),
+            reconstructed: f(self.reconstructed, other.reconstructed),
+            queries: f(self.queries, other.queries),
+            rows: f(self.rows, other.rows),
+            transactions: f(self.transactions, other.transactions),
+        }
+    }
+
+    /// The sum over processes of each one's last, cumulative, line.
+    fn parse(stderr: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(stderr);
+        let lines = text.split(['\n', '\r']);
+        let last: BTreeMap<u64, Self> = lines.filter_map(Self::line).collect();
+        assert!(!last.is_empty(), "no work reported: {text}");
+        last.into_values()
+            .fold(Self::default(), |a, b| a.zip(b, |x, y| x + y))
+    }
+
+    fn since(self, before: Self) -> Self {
+        self.zip(before, |x, y| x - y)
+    }
+}
+
+/// A scenario's limits, judged together once every step has run.
+struct Limits {
+    scenario: &'static str,
+    over: Vec<String>,
+}
+
+impl Limits {
+    fn new(scenario: &'static str) -> Self {
+        Self {
+            scenario,
+            over: Vec::new(),
+        }
+    }
+
+    fn at_most(&mut self, step: &str, what: &str, measured: u64, limit: u64) {
+        // Measured counts are what a deliberate raise cites.
+        let scenario = self.scenario;
+        eprintln!("{scenario}: {step}: {what} {measured}, limit {limit}");
+        if measured > limit {
+            self.over
+                .push(format!("{step}: {what} {measured}, limit {limit}"));
+        }
+    }
+
+    /// At most one complete verification, of at most `entries` objects:
+    /// one pass over the history the step reads, which is what a cold
+    /// cache costs. A second request then finds the index it left.
+    fn one_complete(&mut self, step: &str, w: Work, entries: u64) {
+        self.at_most(step, "complete verifications", w.complete, 1);
+        self.at_most(step, "complete entries", w.complete_entries, entries);
+    }
+
+    /// An advance by one small commit over a warm index verifies the new
+    /// objects and decodes again the old bases their deltas name. Git's
+    /// deltas chain at most 50 deep (the verifier admits 64) and this
+    /// fixture's bodies are under 2 KiB, so 200 objects, 64 KiB inflated
+    /// and 256 KiB rebuilt cover three new objects' chains with room
+    /// (measured: 46 objects, 3 KiB and 20 KiB). One complete
+    /// verification here is 18,000 objects, 8 MB and 13 MB.
+    fn small_advance(&mut self, step: &str, w: Work) {
+        self.at_most(step, "complete verifications", w.complete, 0);
+        self.at_most(step, "objects verified", w.verified, 200);
+        self.at_most(step, "bytes inflated", w.inflated, 64 << 10);
+        self.at_most(step, "bytes reconstructed", w.reconstructed, 256 << 10);
+    }
+
+    /// A request that reads a few named objects through warm indexes:
+    /// the trees and files of a PR's commits, each along a delta chain of
+    /// at most 50 bodies under 2 KiB (measured for the PR page: 7 KiB
+    /// inflated, 40 KiB rebuilt). Verifying the PR's own increments
+    /// again fits too; one complete verification does not.
+    fn warm_read(&mut self, step: &str, w: Work) {
+        self.at_most(step, "complete verifications", w.complete, 0);
+        self.at_most(step, "objects verified", w.verified, 200);
+        self.at_most(step, "bytes inflated", w.inflated, 256 << 10);
+        self.at_most(step, "bytes reconstructed", w.reconstructed, 512 << 10);
+    }
+
+    fn finish(self) {
+        match PENDING.iter().find(|(s, _)| *s == self.scenario) {
+            None => assert!(
+                self.over.is_empty(),
+                "{} is over its limits:\n{}",
+                self.scenario,
+                self.over.join("\n")
+            ),
+            Some((_, why)) => {
+                assert!(
+                    !self.over.is_empty(),
+                    "{} is now within its limits: remove its PENDING entry ({why})",
+                    self.scenario
+                );
+                println!(
+                    "{} still over its limits ({why}):\n{}",
+                    self.scenario,
+                    self.over.join("\n")
+                );
+            }
+        }
+    }
+}
+
+// Main's history: 256 files of 32 lines in 16 directories, each commit
+// after the first rewriting one line in each of one to three files. The
+// same stream, and so the same object IDs, every run.
+fn history(dir: &Path) {
+    let mut files: Vec<Vec<String>> = (0..256)
+        .map(|f| {
+            (0..32)
+                .map(|l| format!("file {f} line {l}: initial content of this line\n"))
+                .collect()
+        })
+        .collect();
+    let mut stream = Vec::new();
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n as u64) as usize
+    };
+    for c in 0..COMMITS {
+        let time = 1_700_000_000 + c * 60;
+        let message = format!("change {c}\n");
+        write!(
+            stream,
+            "commit {MAIN}\nauthor A <a@example.test> {time} +0000\ncommitter A <a@example.test> {time} +0000\ndata {}\n{message}",
+            message.len()
+        )
+        .unwrap();
+        let touched: Vec<usize> = if c == 0 {
+            (0..256).collect()
+        } else {
+            (0..1 + next(3)).map(|_| next(256)).collect()
+        };
+        for f in touched {
+            let lines = files.get_mut(f).unwrap();
+            if c > 0 {
+                let l = next(32);
+                *lines.get_mut(l).unwrap() = format!("file {f} line {l}: revised by change {c}\n");
+            }
+            let body = lines.concat();
+            write!(
+                stream,
+                "M 100644 inline d{:02}/f{:02}.txt\ndata {}\n{body}\n",
+                f / 16,
+                f % 16,
+                body.len()
+            )
+            .unwrap();
+        }
+        stream.push(b'\n');
+    }
+    let mut child = git_command(dir, Path::new(""))
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&stream).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+/// A forge whose main holds the generated history as production keeps
+/// it, a root pack and an increment, with an agent granted `work/` and
+/// a client clone of main.
+fn forge() -> Fixture {
+    let f = Fixture {
+        db: Database::start(),
+        scratch: TempDir::new("forge-cost").unwrap(),
+    };
+    f.run(&["init", "repo", "sha1"]);
+    f.git(&["init", "-q", "--object-format=sha1", "-b", "main"]);
+    history(f.scratch.path());
+    f.git(&["bundle", "create", "-q", "main.bundle", MAIN]);
+    f.run(&["update-refs", "repo", MAIN, "-", "main.bundle"]);
+    let base = main_tip(&f);
+    f.run(&["protect-main", "repo", &base, "0", "branch", SUITE]);
+    let work = "refs/heads/work/";
+    f.run(&["set-agent", "repo", "alpha", "0", work, "trusted-sha1"]);
+    ssh(&f, &["clone", "-q", "host:td.git", "client"]);
+    let (seed, _) = branch(&f, "seed");
+    land(&f, "seed", &seed, &base);
+    ssh(&f, &["-C", "client", "fetch", "-q", "origin"]);
+    f
+}
+
+fn main_tip(f: &Fixture) -> String {
+    let refs = f.run(&["show-ref", "repo"]);
+    let line = refs.lines().find(|l| l.ends_with(&format!(" {MAIN}")));
+    line.unwrap().split_whitespace().next().unwrap().to_owned()
+}
+
+fn ssh(f: &Fixture, args: &[&str]) -> Work {
+    let root = f.scratch.path();
+    let out = channel(root, f.db.run(), &root.join("repo"))
+        .env("TD_FORGE_WORK", "1")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Work::parse(&out.stderr)
+}
+
+/// Start `work/NAME` at main with one new file and push it.
+fn branch(f: &Fixture, name: &str) -> (String, Work) {
+    ssh(f, &["-C", "client", "fetch", "-q", "origin"]);
+    let branch = format!("work/{name}");
+    f.git(&[
+        "-C",
+        "client",
+        "checkout",
+        "-q",
+        "-b",
+        &branch,
+        "origin/main",
+    ]);
+    let tip = commit(f, name);
+    (tip, push(f))
+}
+
+fn commit(f: &Fixture, file: &str) -> String {
+    fs::write(f.scratch.join("client").join(file), file).unwrap();
+    f.git(&["-C", "client", "add", file]);
+    f.git(&["-C", "client", "commit", "-q", "-m", file]);
+    f.git(&["-C", "client", "rev-parse", "HEAD"])
+}
+
+fn push(f: &Fixture) -> Work {
+    ssh(f, &["-C", "client", "push", "-q", "origin", "HEAD"])
+}
+
+/// The pin of `work/NAME`'s push of `tip`.
+fn pin(f: &Fixture, name: &str, tip: &str) -> String {
+    let branch = format!("refs/heads/work/{name}");
+    let inbox = f.run(&["inbox", "repo"]);
+    let line = inbox
+        .lines()
+        .find(|l| l.split_whitespace().nth(1) == Some(branch.as_str()))
+        .unwrap();
+    assert!(line.ends_with(tip), "{inbox}");
+    format!("{}:{tip}", line.split_whitespace().next().unwrap())
+}
+
+/// Prepare `work/NAME` against main at `base` as preparation
+/// `previous + 1`: its PR and the work it took.
+fn prepare_pr(f: &Fixture, name: &str, tip: &str, base: &str, previous: u64) -> (String, Work) {
+    let branch = format!("refs/heads/work/{name}");
+    let pin = pin(f, name, tip);
+    let previous = previous.to_string();
+    let args = ["prepare", "repo", &branch, &pin, base, tip, WHO, &previous];
+    let out = f.command(&args).env("TD_FORGE_WORK", "1").output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let row = String::from_utf8(out.stdout).unwrap();
+    let pr = row.split_whitespace().nth(1).unwrap().to_owned();
+    (pr, Work::parse(&out.stderr))
+}
+
+/// Land `work/NAME` onto main at `base`: main's new tip.
+fn land(f: &Fixture, name: &str, tip: &str, base: &str) -> String {
+    let branch = format!("refs/heads/work/{name}");
+    let pin = pin(f, name, tip);
+    let p = plan_on(f, &branch, &pin, base, tip, "0");
+    p.pass_on(f, &branch, &pin, 0);
+    p.approve(f, "1");
+    f.run(&p.land());
+    p.tip
+}
+
+/// The objects `git rev-list --objects REVS` lists in the client.
+fn objects(f: &Fixture, revs: &[&str]) -> u64 {
+    let args = [&["-C", "client", "rev-list", "--objects"][..], revs].concat();
+    f.git(&args).lines().count() as u64
+}
+
+/// Turn every verified index into the previous format's, as a deploy
+/// that changes the format finds them.
+fn invalidate(f: &Fixture) {
+    let mut n = 0;
+    for e in fs::read_dir(f.scratch.join("repo")).unwrap() {
+        let path = e.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if name.starts_with("verified-ref-") || name.starts_with("verified-root-") {
+            let mut bytes = fs::read(&path).unwrap();
+            assert_eq!(bytes.get(..8), Some(&b"tdgit\0\0\x04"[..]));
+            *bytes.get_mut(7).unwrap() = 3;
+            fs::write(&path, bytes).unwrap();
+            n += 1;
+        }
+    }
+    assert!(n > 1, "no verified indexes to invalidate");
+}
+
+/// One review page through the CGI: its body and the work it took.
+fn page(f: &Fixture, query: &str, status: u16) -> (String, Work) {
+    let out = review::request(f, query)
+        .env("TD_FORGE_WORK", "1")
+        .output()
+        .unwrap();
+    let work = Work::parse(&out.stderr);
+    (review::response(out, status), work)
+}
+
+// The session key a response sets.
+fn cookie(response: &str) -> &str {
+    let set = response.split_once("Set-Cookie: ").unwrap().1;
+    set.split_once(';').unwrap().0
+}
+
+/// The review handler as the appliance runs it, paired, with the
+/// totals it reports after each request and its other stderr.
+struct Handler {
+    service: schedule::Service,
+    dir: fs::File,
+    cookie: String,
+    requests: AtomicUsize,
+    reports: Arc<Mutex<Vec<Work>>>,
+    log: Arc<Mutex<String>>,
+}
+
+impl Handler {
+    fn start(f: &Fixture) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let gateway = f.scratch.join("gateway");
+        fs::create_dir(&gateway).unwrap();
+        fs::set_permissions(&gateway, fs::Permissions::from_mode(0o2710)).unwrap();
+        let args = ["review-scgi", "repo", review::HOST, review::USER, "gateway"];
+        let mut child = f
+            .command(&args)
+            .env("TD_FORGE_WORK", "1")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::new(Mutex::new(String::new()));
+        let (sink, text) = (Arc::clone(&reports), Arc::clone(&log));
+        std::thread::spawn(move || {
+            for line in stderr.lines().map_while(Result::ok) {
+                match Work::line(&line) {
+                    Some((_, work)) => sink.lock().unwrap().push(work),
+                    None => text.lock().unwrap().push_str(&(line + "\n")),
+                }
+            }
+        });
+        let mut handler = Self {
+            service: schedule::Service(child),
+            dir: fs::File::open(&gateway).unwrap(),
+            cookie: String::new(),
+            requests: AtomicUsize::new(0),
+            reports,
+            log,
+        };
+        let mut up = false;
+        for _ in 0..1000 {
+            let exited = handler.service.0.try_wait().unwrap();
+            assert!(exited.is_none(), "{}", handler.log.lock().unwrap());
+            up = handler.socket().is_ok();
+            if up {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(up, "the review handler did not start");
+        // The probe that connected reports as a request.
+        handler.requests.store(1, Ordering::SeqCst);
+        handler.cookie = handler.pair(f);
+        handler
+    }
+
+    // Pair as a browser does: start, approve on the control socket,
+    // claim.
+    fn pair(&self, f: &Fixture) -> String {
+        let start = self.send("", "", "pair=start");
+        let code = start.split_once("td-forge pair-review RUN ").unwrap().1;
+        let code = code.split_once('<').unwrap().0;
+        let pending = cookie(&start);
+        f.run(&["pair-review", "gateway", code]);
+        cookie(&self.send("", pending, "pair=claim")).to_owned()
+    }
+
+    fn send(&self, query: &str, cookie: &str, form: &str) -> String {
+        let (dir, host) = (&self.dir, review::HOST);
+        let page = review::sessions::visit(dir, query, cookie, form, host, 200);
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        page
+    }
+
+    fn get(&self, query: &str) -> String {
+        self.send(query, &self.cookie, "")
+    }
+
+    /// A page as a browser gets it while an index is rebuilt: the
+    /// handler answers 503 and the page reloads until it can answer.
+    fn load(&self, query: &str) -> String {
+        let (host, cookie) = (review::HOST, &self.cookie);
+        let head = format!("CONTENT_LENGTH\x000\0SCGI\x001\0REQUEST_METHOD\0GET\0PATH_INFO\0/\0QUERY_STRING\0{query}\0HTTPS\0on\0HTTP_HOST\0{host}\0HTTP_COOKIE\0{cookie}\0");
+        let mut text = String::new();
+        for _ in 0..3000 {
+            text = review::sessions::exchange(&self.dir, &head, b"");
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            if !text.starts_with("Status: 503 ") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let log = self.log.lock().unwrap();
+        assert!(text.starts_with("Status: 200 "), "{query}: {text}\n{log}");
+        drop(log);
+        text
+    }
+
+    /// The process's totals once every request so far has reported, as
+    /// each does after its response. Each field only grows.
+    fn totals(&self) -> Work {
+        let requests = self.requests.load(Ordering::SeqCst);
+        for _ in 0..6000 {
+            let reports = self.reports.lock().unwrap();
+            if reports.len() >= requests {
+                return reports
+                    .iter()
+                    .fold(Work::default(), |a, &b| a.zip(b, u64::max));
+            }
+            drop(reports);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let reported = self.reports.lock().unwrap().len();
+        let log = self.log.lock().unwrap();
+        assert!(reported >= requests, "{reported} of {requests}: {log}");
+        Work::default()
+    }
+
+    fn socket(&self) -> std::io::Result<std::os::unix::net::UnixStream> {
+        use std::os::fd::AsRawFd;
+        let path = format!("/proc/self/fd/{}/review.sock", self.dir.as_raw_fd());
+        std::os::unix::net::UnixStream::connect(path)
+    }
+}
+
+/// The first requests for a PR page after a deploy changed the verified
+/// index format, two at once as the handler's workers take them, share
+/// at most one pass over the history; the next request does none.
+#[test]
+#[ignore = "requires host Git"]
+fn cold_review_page_verifies_once() {
+    let f = forge();
+    let base = main_tip(&f);
+    let (_, _) = branch(&f, "a");
+    let tip = commit(&f, "a2");
+    push(&f);
+    let (pr, _) = prepare_pr(&f, "a", &tip, &base, 0);
+    let read = objects(&f, &["work/a", "origin/main"]);
+    invalidate(&f);
+    let handler = Handler::start(&f);
+    let query = format!("pr={pr}");
+    let before = handler.totals();
+    let start = std::sync::Barrier::new(2);
+    let get = || {
+        start.wait();
+        handler.load(&query)
+    };
+    std::thread::scope(|s| {
+        let pages = [s.spawn(get), s.spawn(get)];
+        for p in pages {
+            assert!(p.join().unwrap().contains("work/a"));
+        }
+    });
+    let first = handler.totals();
+    handler.get(&query);
+    let next = handler.totals();
+    // The rebuild is shared, and what it publishes the next request
+    // reads; both hold now and are guarded while the pass count waits.
+    let mut bounds = Limits::new("cold-review-bounds");
+    let shared = first.since(before);
+    bounds.at_most(
+        "two first requests",
+        "complete verifications",
+        shared.complete,
+        2,
+    );
+    bounds.at_most(
+        "two first requests",
+        "complete entries",
+        shared.complete_entries,
+        2 * read,
+    );
+    bounds.warm_read("the next request", next.since(first));
+    bounds.finish();
+    let mut limits = Limits::new("cold-review-page");
+    limits.one_complete("two first requests", shared, read);
+    limits.finish();
+}
+
+/// A one-commit push to a new or an existing branch costs its own
+/// objects, with main's index warm and after a format change has
+/// invalidated it, once one request has paid the cold cache's pass.
+#[test]
+#[ignore = "requires host Git"]
+fn one_commit_pushes_cost_their_objects() {
+    let f = forge();
+    let main = objects(&f, &["origin/main"]);
+    // What already holds is guarded now; the rest waits on its fix.
+    let mut bounds = Limits::new("push-bounds");
+    let mut limits = Limits::new("one-commit-push");
+    let mut earlier = Limits::new("push-to-earlier-branch");
+    let (_, w) = branch(&f, "a");
+    bounds.small_advance("a new branch", w);
+    commit(&f, "a2");
+    bounds.small_advance("an existing branch", push(&f));
+    invalidate(&f);
+    let (_, w) = branch(&f, "b");
+    bounds.one_complete("a new branch after the format change", w, main);
+    let (_, w) = branch(&f, "c");
+    limits.small_advance("the next new branch", w);
+    commit(&f, "c2");
+    bounds.small_advance("then a branch made since", push(&f));
+    f.git(&["-C", "client", "checkout", "-q", "work/a"]);
+    commit(&f, "a3");
+    earlier.small_advance("then a branch from before the change", push(&f));
+    earlier.finish();
+    bounds.finish();
+    limits.finish();
+}
+
+/// Preparing a PR again once main has moved by one commit works from
+/// verified indexes, warm or after one pass following a format change.
+#[test]
+#[ignore = "requires host Git"]
+fn prepare_after_main_moves_is_bounded() {
+    let f = forge();
+    let base = main_tip(&f);
+    let (a, _) = branch(&f, "a");
+    let (o, _) = branch(&f, "o");
+    let mut bounds = Limits::new("prepare-bounds");
+    let mut limits = Limits::new("prepare-after-main-moves");
+    let (_, w) = prepare_pr(&f, "a", &a, &base, 0);
+    bounds.warm_read("the first preparation", w);
+    let moved = land(&f, "o", &o, &base);
+    let (_, w) = prepare_pr(&f, "a", &a, &moved, 1);
+    bounds.warm_read("after main moved", w);
+    let (p, _) = branch(&f, "p");
+    invalidate(&f);
+    let read = objects(&f, &["work/a", "origin/main"]);
+    let (_, w) = prepare_pr(&f, "a", &a, &moved, 2);
+    limits.one_complete("the first preparation after the format change", w, read);
+    let again = land(&f, "p", &p, &moved);
+    let (_, w) = prepare_pr(&f, "a", &a, &again, 3);
+    bounds.warm_read("after main moved again", w);
+    bounds.finish();
+    limits.finish();
+}
+
+/// A client holding main as it was 400 commits ago, off every stored
+/// boundary, gets about the objects it lacks, not all of main. Past 512
+/// missing commits the forge sends the whole snapshot by design
+/// (DESIGN.md, "Publication boundary"), so this client stays inside.
+#[test]
+#[ignore = "requires host Git"]
+fn fetch_from_mid_history_sends_what_is_missing() {
+    let f = forge();
+    let mid = f.git(&["-C", "client", "rev-parse", "origin/main~400"]);
+    let mid = mid.trim();
+    f.git(&["branch", "mid", mid]);
+    let missing = objects(&f, &["origin/main", &format!("^{mid}")]);
+    f.git(&["init", "-q", "--object-format=sha1", "mid-client"]);
+    let local = ["-C", "mid-client", "fetch", "-q", ".."];
+    f.git(&[&local[..], &["mid:refs/remotes/origin/main"]].concat());
+    f.git(&["-C", "mid-client", "remote", "add", "origin", "host:td.git"]);
+    // Git's progress counts the objects in the pack it receives, before
+    // any thin base is appended; unpacking would skip objects it holds.
+    let root = f.scratch.path();
+    let out = channel(root, f.db.run(), &root.join("repo"))
+        .env("TD_FORGE_WORK", "1")
+        .args(["-C", "mid-client", "-c", "fetch.unpackLimit=1"])
+        .args(["fetch", "--progress", "origin"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let count = stderr.rsplit_once("Receiving objects: 100% (");
+    let count = count.map_or("", |(_, rest)| rest).split('/').next();
+    let sent = count.and_then(|n| n.parse::<u64>().ok());
+    assert!(sent.is_some(), "no received count: {stderr}");
+    let sent = sent.unwrap();
+    let w = Work::parse(&out.stderr);
+    let mut limits = Limits::new("fetch-from-mid-history");
+    limits.at_most("the fetch", "complete verifications", w.complete, 0);
+    // Exactly the missing set is the goal; a sixteenth more leaves room
+    // for a stored segment that straddles the client's tip.
+    limits.at_most("the fetch", "objects sent", sent, missing + missing / 16);
+    limits.finish();
+}
+
+/// A full clone over warm indexes sends main's stored packs without
+/// decoding them, and each review page reads the database with a fixed
+/// number of queries and rows for a queue of six PRs.
+#[test]
+#[ignore = "requires host Git"]
+fn warm_clone_and_review_pages_are_bounded() {
+    let f = forge();
+    // Main is the only ref, as a root pack and an increment.
+    let main = objects(&f, &["origin/main"]);
+    let w = ssh(&f, &["clone", "-q", "host:td.git", "fresh"]);
+    let mut limits = Limits::new("warm-full-clone");
+    limits.at_most("the clone", "complete verifications", w.complete, 0);
+    limits.at_most("the clone", "objects verified", w.verified, 0);
+    // At most a few named objects, such as main's tip commit (205
+    // bytes): the packs go out as stored, never inflated (8 MB).
+    limits.at_most("the clone", "bytes inflated", w.inflated, 4 << 10);
+    limits.at_most("the clone", "bytes reconstructed", w.reconstructed, 0);
+    let counts = f.git(&["-C", "fresh", "count-objects", "-v"]);
+    let line = counts.lines().find_map(|l| l.strip_prefix("in-pack: "));
+    let sent: u64 = line.unwrap().parse().unwrap();
+    // The stored snapshot holds exactly main's closure.
+    limits.at_most("the clone", "objects sent", sent, main);
+    limits.finish();
+
+    let base = main_tip(&f);
+    let mut prs = Vec::new();
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        let (tip, _) = branch(&f, name);
+        prs.push(prepare_pr(&f, name, &tip, &base, 0).0);
+    }
+    f.run(&["set-builder", "repo", "laptop", "0", "10", "2"]);
+    let claimed = f.run(&["claim-check", "repo", SUITE]);
+    let job = claimed.split_whitespace().next().unwrap();
+    let pr = prs.first().unwrap();
+    let mut limits = Limits::new("review-page-queries");
+    // Each limit sits a little above what the page does today for this
+    // fixture (in parentheses: queries, rows), below what one more query
+    // per PR in the queue (six) or per check would add. The queue already
+    // queries each PR's state.
+    for (name, query, status, queries, rows) in [
+        ("queue", String::new(), 200, 45, 28),   // (42, 23)
+        ("PR", format!("pr={pr}"), 200, 30, 18), // (27, 15)
+        ("commit", format!("pr={pr}&commit=1"), 200, 19, 16), // (16, 13)
+        ("history", format!("history={pr}"), 200, 25, 13), // (22, 10)
+        ("builders", "builders".to_owned(), 200, 6, 4), // (4, 2)
+        ("publication", "mirrors=".to_owned(), 200, 5, 4), // (3, 2)
+        // A claimed job with no output yet: the page says so.
+        ("log", format!("log={job}"), 404, 4, 3), // (2, 1)
+    ] {
+        let (_, w) = page(&f, &query, status);
+        limits.at_most(name, "queries", w.queries, queries);
+        limits.at_most(name, "rows", w.rows, rows);
+        limits.warm_read(name, w);
+        // A page view changes nothing.
+        limits.at_most(name, "transactions", w.transactions, 0);
+    }
+    limits.finish();
+}

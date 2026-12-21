@@ -781,6 +781,24 @@ The Google login protocol shares `net/src/infra/syntax.rs` across
 the helper and td-infra. Changes there run net-test and the same
 Cargo checks as an edit to td-infra.
 
+# Work limits, not time limits
+
+A check that guards how expensive a request is counts work, never
+wall time: the hosts that run `ready` are shared and loaded, and a
+time threshold there flakes. It pins a count that does not depend on
+load (complete verifications, bytes inflated or rebuilt, objects
+verified, objects sent, database queries and rows, or allocations
+where the allocation gate already counts them) and says beside each
+limit why it holds. The forge's work checks run in the td-forge
+client tests, which any change to td-forge, td-git or a td-db crate
+selects (td-forge/DESIGN.md, "Work checks").
+
+Raising a limit is a reviewed change: the commit that raises it gives
+the measured counts and the reason in its message. A scenario still
+over a limit is listed as pending with what remains to fix and
+must still exceed its limit, so the check fails once the fix lands
+until the entry is removed.
+
 # Check host memory pool
 
 At startup the per-user check host sets aside one quarter of physical

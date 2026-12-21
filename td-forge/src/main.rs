@@ -15,6 +15,7 @@ mod appliance;
 mod html;
 mod job_runtime;
 mod keys;
+mod meter;
 mod repository;
 mod scgi;
 mod snapshot;
@@ -738,6 +739,7 @@ fn main() -> ExitCode {
     } else {
         timed("command", run).map(|()| ExitCode::SUCCESS)
     };
+    meter::report();
     match result {
         Ok(code) => code,
         Err(e) => {

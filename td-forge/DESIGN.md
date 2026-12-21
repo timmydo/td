@@ -3816,6 +3816,67 @@ require a separately configured automation mode permitted by that
 provider, with a budget, concurrency cap and cancellation. Terminal
 attachment conveys no permission to automate a subscription.
 
+## Work checks
+
+`ready` measures what a forge request costs by counting work, never
+time: a count does not change with the host's load, so a limit on it
+does not flake. `td_git::meter` counts, for the process, complete
+verifications (a resolution with no verified base) and the entries
+they resolved, advances, objects a resolution hashed (an indexed read
+hashes without counting), bytes inflated and bytes of bodies rebuilt
+from deltas. The forge counts database query round trips, the rows
+they return and transactions. Nothing reads the counts to
+decide anything. With `TD_FORGE_WORK` set the forge writes them on
+stderr as one `td-forge-work` line when it exits, and the review
+handler after each request; the totals are the process's so far.
+
+The client tests in `tests/support/integrate/cost.rs` read those lines.
+Their fixture generates a main of 3,000 commits over 256 files with
+`git fast-import` from a fixed stream, so its object IDs never change;
+one complete verification of it is about 18,000 objects and 13 MB of
+rebuilt bodies, far from any incremental step. It needs no network,
+takes under a second to generate, and lands one commit so main is a
+root pack and an increment, as the live forge keeps it. To model a
+deploy that changes the verified index format, a test rewrites every
+`verified-ref-` and `verified-root-` file's version byte to the
+previous format's. The scenarios and what each limit allows:
+
+- A PR page after the format change, two first requests at once on the
+  review handler's workers, each reloading through the 503 it answers
+  while indexes are rebuilt: one complete verification in all, of at
+  most the history the page reads. The next request verifies nothing
+  complete and reads within the warm bounds below.
+- A one-commit push to a new or an existing branch, with a warm index
+  and after the format change once one push has paid the cold pass,
+  to a branch made since and to one whose index predates it: no
+  complete verification, at most 200 objects verified, 64 KiB inflated
+  and 256 KiB rebuilt, which covers the new objects' delta chains.
+- A preparation after main moves by one landing, warm and after one
+  cold pass: no complete verification and the warm read bounds of at
+  most 200 objects verified, 256 KiB inflated and 512 KiB rebuilt.
+- A fetch by a client holding main as it was 400 commits ago, inside
+  the 512-commit selection: at most a sixteenth more objects than it
+  lacks, by Git's own count of the pack it receives, and no complete
+  verification.
+- A full clone over warm indexes: nothing verified or rebuilt, at most
+  4 KiB inflated, and exactly main's closure sent.
+- The queue, PR, commit, history, builders, publication and log pages:
+  each under a pinned count of queries and rows for a queue of six PRs,
+  a little above today's, and the warm read bounds.
+
+Each limit is a constant beside the comment that says why it holds. A
+change that needs more is a reviewed change: raise the constant in the
+same commit and give the measured counts and the reason in the commit
+message. A limit is never raised only to make a check pass.
+
+A scenario still over a limit stays listed in the file's `PENDING`
+with what remains to fix. The gate runs every ignored test
+(`--include-ignored`), so a pending scenario still runs, and it must
+still exceed a limit: it fails once its fix lands until the entry is
+removed, so a guard cannot stay off by accident. Steps of the same
+test that already hold are judged apart, unpended, so a pending step
+never hides a regression in them.
+
 ## Comparing with stock Git
 
 Run the on-demand release comparison from the checkout root after

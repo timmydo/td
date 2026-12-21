@@ -1,6 +1,6 @@
 //! Self-contained pack verification. See gitformat-pack and td-forge/DESIGN.md.
 
-use crate::{crc32, Format, Tip};
+use crate::{crc32, meter, Format, Tip};
 use td_alloc::{extend_from_slice_in, format_into, push_in, with_capacity_in, Reservations};
 use td_std::vec::Vec;
 
@@ -323,6 +323,7 @@ fn inflate(
         .bytes
         .checked_sub(len)
         .ok_or(Error::Exceeds(Bound::Inflated))?;
+    meter::add(&meter::INFLATED, len);
     // Accept the standard Git 32 KiB zlib window and no dictionary.
     let header @ [method, flags] = bytes(input)?;
     if method != 0x78 || flags & 32 != 0 || !u16::from_be_bytes(header).is_multiple_of(31) {
@@ -692,6 +693,7 @@ fn reconstruct(
     if len > available {
         return Err(Error::Exceeds(over));
     }
+    meter::add(&meter::RECONSTRUCTED, len);
     // Check the entire delta before reserving its advertised result.
     segments(input, base, len, |_| Ok(()))?;
     begin_object(admission, out, kind, len)?;
@@ -870,6 +872,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
             )?;
             (id, data.as_slice())
         };
+        meter::add(&meter::VERIFIED, 1);
         if let Some(graph) = self.graph.as_mut().filter(|_| lazy) {
             graph.record(self.admission, self.format, id, kind, data)?;
         }
@@ -1190,6 +1193,7 @@ impl<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'a, A, H> {
         mut budget: Budget,
     ) -> Result<(Self, Vec<Entry>), Error> {
         let split = base.map_or(12, |(_, old)| old.end);
+        meter::resolution(section.count, base.is_some());
         let inflation = &mut budget.inflation;
         let mut entries = entries(admission, format, section, split, inflation, false)?;
         if let Some((index, old)) = base {

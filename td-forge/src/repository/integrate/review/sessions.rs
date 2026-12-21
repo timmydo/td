@@ -608,6 +608,7 @@ pub(in super::super) fn listen(
                     let _ = write!(err, "td-forge: review request failed after {ms} ms: ");
                     let _ = crate::report(&e, &mut err);
                 }
+                crate::meter::report();
             },
             4,
         )

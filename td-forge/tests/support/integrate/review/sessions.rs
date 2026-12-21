@@ -66,7 +66,7 @@ fn socket(fd: &fs::File) -> std::io::Result<UnixStream> {
     UnixStream::connect(format!("/proc/self/fd/{}/review.sock", fd.as_raw_fd()))
 }
 
-fn visit(
+pub(in super::super) fn visit(
     fd: &fs::File,
     query: &str,
     cookie: &str,
@@ -91,7 +91,7 @@ fn visit_at(
     send(fd, &head, form.as_bytes(), status)
 }
 
-fn exchange(fd: &fs::File, head: &str, form: &[u8]) -> String {
+pub(in super::super) fn exchange(fd: &fs::File, head: &str, form: &[u8]) -> String {
     let mut stream = socket(fd).unwrap();
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(30)))
