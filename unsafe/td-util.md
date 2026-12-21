@@ -73,7 +73,7 @@ digest interface keeps SHA-256's CPU dispatch within the existing
 
 `main.rs` reaches the td-util-model applet algorithms, td-alloc, the
 engine's CRC, tar extractor, tar writer and bounded gzip file
-read, and td-inflate's decoder by
+read, and td-inflate's decoder and encoder by
 `#[path = "../../td-util-model/src/model_archive.rs"]`,
 `#[path = "../../td-util-model/src/model_printf.rs"]`,
 `#[path = "../../td-util-model/src/model_bytes.rs"]`,
@@ -86,7 +86,8 @@ read, and td-inflate's decoder by
 `#[path = "../../engine/src/crc32.rs"]`,
 `#[path = "../../engine/src/tar_extract.rs"]`,
 `#[path = "../../engine/src/tar_write.rs"]`,
-`#[path = "../../engine/src/gzip_file.rs"]` and
+`#[path = "../../engine/src/gzip_file.rs"]`,
+`#[path = "../../td-inflate/src/deflate.rs"]` and
 `#[path = "../../td-inflate/src/gzip.rs"]`. These attributes are the
 only decoupling constructs the confinement scan admits, each pinned
 verbatim and removed exactly once before the scan refuses the rest,

@@ -13,8 +13,9 @@ DEFLATE reader), and the checksums are the engine's (`engine/src/crc32.rs`),
 mounted by `#[path]` as td-util mounts them rather than copied: the one
 inflater td trusts for source preparation is the one that reads image data.
 Neither it nor td-png's own source opens anything.
-The DEFLATE encoder is td-util's (`td-util/src/deflate.rs`, its gzip
-applet's), mounted the same way; its gzip framing is unused here.
+The DEFLATE encoder is td-inflate's (`td-inflate/src/deflate.rs`, which
+td-util's gzip applet mounts too), mounted the same way; its gzip
+framing is unused here.
 
 ## Public surface
 
@@ -147,8 +148,9 @@ depth 8, not interlaced, no ancillary chunk, so the stream depends only
 on the pixels. Each row takes the filter whose bytes sum smallest as
 signed values, libpng's heuristic, which picks Sub or Up for the flat
 fields and gradients of a desktop. The filtered rows go through
-td-util's encoder at its first level (fixed Huffman or stored blocks
-over short hash chains, no dynamic tables) inside a zlib header of
+td-inflate's encoder at its first level (greedy matches over short hash
+chains, each block in a dynamic or the fixed Huffman code or stored,
+whichever is smallest) inside a zlib header of
 `78 01` and an Adler-32, cut into `IDAT`s of one MiB. A 1920x1080
 desktop encodes in about 170 ms at the compositor's `opt-level = "s"`,
 to about a sixteenth of its RGB bytes; noise falls back to stored
@@ -203,9 +205,9 @@ observable tie order, and `lib.rs`'s holds each filter to the decoder's
 Python's zlib when the encoder landed.
 
 `tests/confinement.rs` pins two source files of td-png's own that open
-nothing, the checksum and td-inflate mounts and td-util's encoder and
+nothing, the checksum mount and td-inflate's inflater and encoder and
 nothing else, a `lib.rs` that opens with the `no_std` attribute ahead of
-`forbid(unsafe_code)`, `lib.rs`, the encoder and td-util's `deflate.rs`
+`forbid(unsafe_code)`, `lib.rs`, the encoder and td-inflate's `deflate.rs`
 naming no `std` or `extern` outside their one test module, which is
 last (the build alone would admit an `extern crate std`, which any
 crate may declare where the target has std), and the two mounted files

@@ -1925,6 +1925,9 @@ td-image-transfer/src/main.rs	allocation-macro	1
 td-image-transfer/src/transfer.rs	allocating-conversion	1
 td-image-transfer/src/transfer.rs	allocation-macro	1
 td-image-transfer/src/transfer.rs	unchecked-growth-or-clone	10
+td-inflate/src/deflate.rs	allocating-constructor	1
+td-inflate/src/deflate.rs	allocation-macro	2
+td-inflate/src/deflate.rs	unchecked-growth-or-clone	9
 td-inflate/src/gzip.rs	allocating-conversion	5
 td-inflate/src/gzip.rs	allocation-macro	4
 td-inflate/src/gzip.rs	heap-owner	1
@@ -4025,9 +4028,6 @@ td-util/src/cmp.rs	unchecked-growth-or-clone	1
 td-util/src/cpio.rs	allocating-conversion	20
 td-util/src/cpio.rs	allocation-macro	23
 td-util/src/cpio.rs	unchecked-growth-or-clone	9
-td-util/src/deflate.rs	allocating-constructor	2
-td-util/src/deflate.rs	allocation-macro	3
-td-util/src/deflate.rs	unchecked-growth-or-clone	9
 td-util/src/diff.rs	allocating-conversion	11
 td-util/src/diff.rs	allocation-macro	13
 td-util/src/diff.rs	unchecked-growth-or-clone	6

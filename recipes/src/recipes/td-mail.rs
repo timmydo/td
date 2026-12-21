@@ -7,8 +7,8 @@ use crate::types::Recipe;
 /// pane a message is read in, td-page, which makes, lays out and paints
 /// a message's HTML as a page, and td-charset, td-css, td-dom, td-layout,
 /// td-svg and td-url, which it does that with, td-picture and its
-/// decoders for a message's own pictures (with engine, td-inflate and
-/// td-util, whose sources td-png names), td's other shared crates it
+/// decoders for a message's own pictures (with engine and td-inflate,
+/// whose sources td-png names), td's other shared crates it
 /// names, and the compositor's shared font and wire sources staged beside
 /// it, the `td-mail-source` seed pinned by the compiled seed-digest
 /// table, and the crate's committed lock naming itself and those crates.
@@ -43,7 +43,6 @@ pub fn recipe() -> Recipe {
             "td-webp",
             "engine",
             "td-inflate",
-            "td-util",
             "td-regex",
             "td-toml",
             "td-std",
@@ -107,7 +106,6 @@ mod tests {
                 "td-webp".into(),
                 "engine".into(),
                 "td-inflate".into(),
-                "td-util".into(),
                 "td-regex".into(),
                 "td-toml".into(),
                 "td-std".into(),

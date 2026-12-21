@@ -1239,7 +1239,7 @@ a queued job completes even if the session locks before it is done. The
 input layer settles the card's capture from every answer, a failed
 closing paint included, so a card that is down never swallows keys.
 The worker encodes PNG with td-png's encoder (td-png/DESIGN.md,
-"The encoder"), mounted with td-util's DEFLATE encoder and the engine's
+"The encoder"), mounted with td-inflate's DEFLATE encoder and the engine's
 CRC and not the decoder, so neither the encode nor a file write holds
 the runtime lock or the input reader. Its outcome replaces the bar's
 status line for four seconds, ended by the sampler's next tick past

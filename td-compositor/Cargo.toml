@@ -28,7 +28,7 @@ td-agent-prompt = { path = "../td-agent-prompt" }
 td-backlight = { path = "../td-backlight" }
 td-gpu = { path = "../td-gpu" }
 td-pulse = { path = "../td-pulse" }
-# The heap facade the mounted td-util DEFLATE encoder, td-png PNG encoder,
+# The heap facade the mounted td-inflate DEFLATE encoder, td-png PNG encoder,
 # td-font sfnt reader, td-coverage rasterizer, atlas, face, Unifont reader, wire codec and (in tests) td-inflate
 # inflater name their types through.
 td-std = { path = "../td-std" }

@@ -1,6 +1,7 @@
 # td-inflate
 
 One dependency-free, safe Rust inflater for gzip, zlib and raw DEFLATE,
+and td's DEFLATE encoder ("The encoder"),
 `no_std` over td-std (`td-std/DESIGN.md`) with td-alloc's reservations. The
 library exposes bounded byte decoders and opens no file: the engine's
 `gzip_file.rs` reads a whole gzip file, refusing input past
@@ -98,6 +99,51 @@ registry dependency, unsafe code, shell or host decompression tool.
 Recipe source staging and both control-plane fingerprints include the
 relocated implementation. td-web, td-mail and td-news do not change.
 
+## The encoder
+
+`src/deflate.rs` is td's one DEFLATE encoder, public as `deflate`.
+td-util's gzip, td-png's encoder and, through it, td-compositor's
+screenshots mount it by `#[path]` beside `gzip.rs`, and it names its
+heap types and the CRC the same way, so the root's test holds it to the
+same words (`td_std`'s `vec` alone).
+
+LZ77 runs over hash chains of three-byte prefixes: greedy at levels 1
+to 3, lazy from 4 (a match is emitted only if the next position has
+no longer one), with zlib's per-level chain, lazy, good and nice
+lengths, so a level costs and gains about what zlib's does. A
+three-byte match further than 4,096 back is a literal. Matches reach
+back at most 32,767 bytes, one short of the window, so a candidate's
+chain link is never the slot the current position just took. Each
+block holds at most 16,384 tokens and is written in whichever of a
+dynamic Huffman code, the fixed code or stored blocks costs fewest
+bits. Dynamic codes come from a two-queue Huffman build over the
+block's counts, its weights halved (never below one) until no code
+passes 15 bits, or 7 for the code-length code. Every tree has at least
+two codes, so each is complete, as every reader requires of the
+code-length code and accepts of the others. The output depends only on the
+input and the level.
+
+`compress_into(scratch, level, input, sink)` allocates nothing: the
+hash heads, one window of chain links and one block's tokens are the
+caller's `SCRATCH_WORDS` (81,920) words, 320 KiB, reusable across calls
+whatever they hold, of which a short input clears only a table sized
+to it. Output goes to the sink a run of at most 4 KiB, or one stored
+block's bytes, at a time, from a 4 KiB buffer on the stack; a refusal
+ends the stream with the sink's error. Work is linear in the input:
+one call visits at most `STEPS_PER_BYTE` (64) chain candidates per
+input byte plus 65,536 before every later search visits one, each
+comparing at most 258 bytes, and a block's codes take a fixed bound of
+Huffman builds over at most 288 symbols. Table positions restart every
+GiB of input so they fit a word. `compress` and `gzip` hold the whole
+output for td-png and td-util and are outside the caller-storage rule.
+
+On this repository's 5,359 tracked files (163 MB) at level 6 the
+encoder writes 54.8 MB of raw DEFLATE, as zlib's level 6 does within
+0.2%, at about 63 MB/s on one core of the development host; level 1
+writes 61.3 MB at 180 MB/s and level 9 54.5 MB.
+
+## Tests
+
 Tests retain the original stored, fixed and dynamic Huffman, malformed
 stream, checksum, output-bound, block-budget and member-budget cases.
 The streaming reader is held to the whole buffer's bytes, consumed
@@ -106,7 +152,12 @@ window at the furthest distance (`src/lib.rs`, outside the mounted file).
 Zlib tests cover framing, dictionary refusal, checksum, trailing bytes,
 empty output and every truncated prefix. Fetch-service loopback tests
 exercise negotiation and framing through the actual HTTP reader. PNG's
-independent oracle suite continues to check image decoding.
+independent oracle suite continues to check image decoding. The
+encoder is read back by the inflater at every level over text, source,
+noise, runs and every byte value in the fixed code, each block form
+where it is smallest, matches almost a window back across blocks,
+reused scratch against fresh, a short scratch and a refusing sink, and
+skewed counts against the length limits and completeness.
 
 Allocation helpers use the sibling `td-alloc` implementation under its
 reservation and error contract (`td-alloc/DESIGN.md`).

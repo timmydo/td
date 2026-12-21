@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 //! What the compiler cannot say about td-png: two source files of its
-//! own that open nothing, the engine's CRC and inflater and td-util's
+//! own that open nothing, the engine's CRC and td-inflate's inflater and
 //! DEFLATE encoder mounted as source and nothing else, a manifest of no dependencies, the bounds DESIGN.md
 //! names, and the fixtures and hashes the decoder is held to.
 
@@ -24,7 +24,7 @@ fn names(dir: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// What the encoder and td-util's DEFLATE encoder, which other crates
+/// What the encoder and the mounted DEFLATE encoder, which other crates
 /// mount, may not name outside their tests.
 const MOUNTED_REFUSED: &[&str] = &[
     "std",
@@ -47,7 +47,7 @@ fn two_source_files_that_open_nothing_and_mount_checksums_inflate_and_deflate() 
     let lib = read("src/lib.rs");
     // no_std outside tests, so the mounted files name no std either.
     assert!(lib.starts_with("#![cfg_attr(not(test), no_std)]\n#![forbid(unsafe_code)]\n"));
-    // Exactly the checksum and inflater files and td-util's DEFLATE encoder, each by
+    // Exactly the checksum file and td-inflate's inflater and encoder, each by
     // its relative path.
     let mounts: Vec<&str> = lib
         .lines()
@@ -58,7 +58,7 @@ fn two_source_files_that_open_nothing_and_mount_checksums_inflate_and_deflate() 
         [
             "#[path = \"../../engine/src/crc32.rs\"]",
             "#[path = \"../../td-inflate/src/gzip.rs\"]",
-            "#[path = \"../../td-util/src/deflate.rs\"]",
+            "#[path = \"../../td-inflate/src/deflate.rs\"]",
         ]
     );
     assert!(lib.contains("mod crc32;") && lib.contains("mod gzip;"));
@@ -101,7 +101,7 @@ fn two_source_files_that_open_nothing_and_mount_checksums_inflate_and_deflate() 
     // the encoder and the mounted DEFLATE encoder are read for the words
     // outside their one test module, which must be last; the two mounted
     // files may not reach another file either.
-    let deflate = std::fs::read_to_string(root().join("../td-util/src/deflate.rs")).unwrap();
+    let deflate = std::fs::read_to_string(root().join("../td-inflate/src/deflate.rs")).unwrap();
     let files = [
         ("lib.rs", lib.as_str(), &["std", "extern"][..]),
         ("encode.rs", encode.as_str(), MOUNTED_REFUSED),

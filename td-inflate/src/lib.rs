@@ -1,9 +1,11 @@
-//! Shared bounded gzip, zlib and raw DEFLATE decoding.
+//! Shared bounded gzip, zlib and raw DEFLATE decoding, and td's DEFLATE
+//! encoder.
 //!
-//! `no_std` over td-std: it decodes bytes and opens no file. The code is
+//! `no_std` over td-std: it codes bytes and opens no file. The decoder is
 //! `gzip.rs`, which the engine, td-util, td-png and td-compositor's tests
-//! mount by `#[path]`; this root holds only what a mounted module cannot
-//! carry.
+//! mount by `#[path]`; the encoder is `deflate.rs`, which td-util, td-png
+//! and td-compositor mount. This root holds only what a mounted module
+//! cannot carry.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -12,6 +14,7 @@ pub use td_alloc as allocation;
 #[path = "../../engine/src/crc32.rs"]
 mod crc32;
 pub use crc32::adler32;
+pub mod deflate;
 mod gzip;
 pub use gzip::*;
 
@@ -235,12 +238,25 @@ mod tests {
     /// The engine mounts `gzip.rs` beside std, naming alloc as `td_std`
     /// (engine/src/lib.rs): it has alloc's `format`, `string` and `vec`
     /// and nothing else of td-std. No mounted module may carry a
-    /// crate-level attribute, and the recipes stage that one file by name,
+    /// crate-level attribute, and the recipes stage each file by name,
     /// so its production code reaches no other, and names no std. Read by
     /// word, so no rename (`extern crate std as ..`, `use td_std as ..`)
     /// escapes, over everything but the test module, which must be last.
+    /// `deflate.rs`, mounted by td-util, td-png and td-compositor, is held
+    /// to the same, with `vec` alone.
     #[test]
-    fn the_mounted_body_needs_only_what_every_mounter_has() {
+    fn the_mounted_bodies_need_only_what_every_mounter_has() {
+        mounted_body(
+            "gzip.rs",
+            include_str!("gzip.rs"),
+            &["format;", "string::", "vec::"],
+        );
+        mounted_body("deflate.rs", include_str!("deflate.rs"), &["vec;", "vec::"]);
+    }
+
+    /// `body` names td-std only by the `allowed` paths after `td_std::`,
+    /// a trailing `::` admitting what follows it.
+    fn mounted_body(name: &str, body: &str, allowed: &[&str]) {
         const REFUSED: &[&str] = &[
             "std",
             "alloc",
@@ -251,10 +267,9 @@ mod tests {
             "include_str",
             "include_bytes",
         ];
-        let body = include_str!("gzip.rs");
         let (production, tests) = body
             .split_once("#[cfg(test)]\nmod tests {")
-            .expect("gzip.rs has its test module");
+            .unwrap_or_else(|| panic!("{name} has its test module"));
         let mut depth = 1usize;
         let close = tests
             .char_indices()
@@ -269,7 +284,7 @@ mod tests {
             .expect("the test module closes");
         assert!(
             tests[close + 1..].trim().is_empty(),
-            "an item follows gzip.rs's test module"
+            "an item follows {name}'s test module"
         );
         let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
         let mut names_td_std = false;
@@ -282,14 +297,15 @@ mod tests {
             while let Some(at) = rest.find(is_word) {
                 let from = &rest[at..];
                 let (word, after) = from.split_at(from.find(|c| !is_word(c)).unwrap_or(from.len()));
-                assert!(!REFUSED.contains(&word), "gzip.rs names `{word}`: {line}");
+                assert!(!REFUSED.contains(&word), "{name} names `{word}`: {line}");
                 if word == "td_std" {
                     let path = after.strip_prefix("::").unwrap_or("");
                     assert!(
-                        path == "format;"
-                            || path.starts_with("string::")
-                            || path.starts_with("vec::"),
-                        "{line}"
+                        allowed.iter().any(|a| match a.ends_with("::") {
+                            true => path.starts_with(a),
+                            false => path == *a,
+                        }),
+                        "{name}: {line}"
                     );
                     names_td_std = true;
                 }

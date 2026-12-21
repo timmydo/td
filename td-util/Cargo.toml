@@ -20,7 +20,7 @@ td-civil = { path = "../td-civil" }
 td-civil-std = { path = "../td-civil-std" }
 td-fs = { path = "../td-fs" }
 td-primitives = { path = "../td-primitives" }
-# The heap facade deflate.rs and td-inflate's mounted gzip.rs name their
+# The heap facade td-inflate's mounted deflate.rs and gzip.rs name their
 # types through.
 td-std = { path = "../td-std" }
 

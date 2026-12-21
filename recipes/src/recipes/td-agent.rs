@@ -5,7 +5,7 @@ use crate::types::Recipe;
 /// tree with its path dependencies staged beside it, including the editor
 /// file publisher used by its workspace tools. It stages td-compositor for the
 /// font and wire sources td-widgets mounts, engine for the SHA-256 td-agent
-/// mounts and td-png's checksums, td-inflate for its decoder, td-util for its DEFLATE
+/// mounts and td-png's checksums, td-inflate for its decoder and DEFLATE
 /// encoder, and td-test-compositor, the native harness its tests use, which
 /// cargo reads to resolve the lock. No feature is enabled: `test-key-root`,
 /// which moves the key walk's top for the native fixtures, never ships. It
@@ -47,7 +47,6 @@ pub fn recipe() -> Recipe {
             "td-pixels",
             "td-math",
             "td-url",
-            "td-util",
             "td-compositor",
             "engine",
             "td-inflate",
@@ -105,7 +104,6 @@ mod tests {
                 "td-pixels".into(),
                 "td-math".into(),
                 "td-url".into(),
-                "td-util".into(),
                 "td-compositor".into(),
                 "engine".into(),
                 "td-inflate".into(),

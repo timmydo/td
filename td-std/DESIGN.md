@@ -74,11 +74,12 @@ recipe builds td-std's rlib first. td-inflate is a third: td-util,
 td-png and td-compositor's tests mount its `gzip.rs` and depend on
 td-std, and the engine names `alloc` as `td_std` for it as the evaluator
 does for td-encoding, which holds while the file names nothing of td-std
-but `format`, `string` and `vec`, as td-inflate's test pins.
+but `format`, `string` and `vec`, as td-inflate's test pins; td-util,
+td-png and td-compositor also mount its DEFLATE encoder `deflate.rs`,
+held by the same test to `vec` alone.
 td-png is a fourth: td-compositor mounts its `encode.rs`, and with it
-td-util's DEFLATE encoder `deflate.rs`, which td-png mounts too, so
-td-png's `no_std` build holds that td-util file to no std, and
-td-compositor and td-util depend on td-std. td-font is a fifth: the
+td-inflate's `deflate.rs`, so td-png's `no_std` build holds both to no
+std, and td-compositor and td-util depend on td-std. td-font is a fifth: the
 compositor mounts its `sfnt.rs` with td-std linked, and the evaluator
 names `alloc` as `td_std` for it, which holds while the file names
 nothing of td-std but `vec` and `sync` (`Arc`, its `FaceBytes`), as

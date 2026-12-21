@@ -75,7 +75,10 @@ const MODULES: &[(&str, &str)] = &[
     ),
     ("crc32", include_str!("../../../engine/src/crc32.rs")),
     ("sha256", include_str!("../../../engine/src/sha256.rs")),
-    ("deflate", include_str!("../../../td-util/src/deflate.rs")),
+    (
+        "deflate",
+        include_str!("../../../td-inflate/src/deflate.rs"),
+    ),
     (
         "desktop",
         include_str!("../../../td-compositor/src/desktop.rs"),

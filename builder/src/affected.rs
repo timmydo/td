@@ -887,6 +887,21 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
+    // td-inflate's encoder: td-net builds the td-inflate library it is part
+    // of, and target-static td-util, td-png and td-compositor mount it.
+    if p == "td-inflate/src/deflate.rs" {
+        sel.add_preflight("cargo-test");
+        sel.add_preflight("net-test");
+        sel.add_target("check");
+        sel.add_target("recipe-checks");
+        sel.add_note(
+            "td-inflate/src/deflate.rs is td's DEFLATE encoder, built into td-net \
+             and mounted by target-static td-util's gzip, td-png and td-compositor: \
+             recipe-checks builds the target crates and the full check exercises them.",
+        );
+        return;
+    }
+
     // The shared std-only engine lib and its wire fixtures, plus the
     // workspace-root manifest/lock. The engine compiles INTO td-builder (build
     // engine -> check-engine), td-recipe-eval (recipe surface -> recipe-rs +
@@ -2768,6 +2783,11 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_contains!("td-inflate/src/gzip.rs", "source extraction");
     assert_target!("td-inflate/src/gzip.rs", "recipe-checks");
     assert_contains!("td-inflate/src/gzip.rs", "target-static td-util");
+    assert_preflight!("td-inflate/src/deflate.rs", "net-test");
+    assert_preflight!("td-inflate/src/deflate.rs", "cargo-test");
+    assert_target!("td-inflate/src/deflate.rs", "check");
+    assert_target!("td-inflate/src/deflate.rs", "recipe-checks");
+    assert_contains!("td-inflate/src/deflate.rs", "DEFLATE encoder");
     assert_preflight!("engine/src/ostree.rs", "net-test");
     assert_preflight!("engine/src/lib.rs", "net-test");
     // The three trees staged into td-net's seed are re-derived LIVE from the

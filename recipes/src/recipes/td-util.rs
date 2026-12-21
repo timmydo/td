@@ -75,7 +75,6 @@ const MODULES: &[(&str, &str)] = &[
     ("cat", include_str!("../../../td-util/src/cat.rs")),
     ("cmp", include_str!("../../../td-util/src/cmp.rs")),
     ("cpio", include_str!("../../../td-util/src/cpio.rs")),
-    ("deflate", include_str!("../../../td-util/src/deflate.rs")),
     ("diff", include_str!("../../../td-util/src/diff.rs")),
     ("dmesg", include_str!("../../../td-util/src/dmesg.rs")),
     ("fileattr", include_str!("../../../td-util/src/fileattr.rs")),
@@ -106,8 +105,8 @@ const MODULES: &[(&str, &str)] = &[
 ];
 
 // The files main.rs reaches by `#[path]` (td-util-model's, td-alloc's, td-inflate's and the
-// engine's): its CRC, inflater, gzip file read and SHA-256, the ones source
-// preparation trusts, the tar reader and writer, and td-alloc. Staged at the
+// engine's): its CRC, inflater, DEFLATE encoder, gzip file read and SHA-256, the ones
+// source preparation trusts, the tar reader and writer, and td-alloc. Staged at the
 // checkout's own layout so the relative path resolves.
 // Each with its staged path spelled out: builder/src/affected.rs reads this
 // text for the destination of every `#[path]` include it routes here.
@@ -166,6 +165,11 @@ const ENGINE: &[(&str, &str, &str)] = &[
         "allocation",
         "{src}/td-alloc/src/lib.rs",
         include_str!("../../../td-alloc/src/lib.rs"),
+    ),
+    (
+        "deflate",
+        "{src}/td-inflate/src/deflate.rs",
+        include_str!("../../../td-inflate/src/deflate.rs"),
     ),
     (
         "gzip",
@@ -286,7 +290,7 @@ const CIVIL: &[(&str, &str)] = &[
     ("tzif.rs", include_str!("../../../td-civil/src/tzif.rs")),
 ];
 
-// deflate.rs and td-inflate's gzip.rs name their heap types through td-std,
+// td-inflate's deflate.rs and gzip.rs name their heap types through td-std,
 // whose one file is built as an rlib beside td-civil's.
 const STD: &[(&str, &str)] = &[("lib.rs", include_str!("../../../td-std/src/lib.rs"))];
 
@@ -626,7 +630,7 @@ mod tests {
         for (name, path, source) in ENGINE {
             let tree = if name.starts_with("model_") {
                 "td-util-model"
-            } else if *name == "gzip" {
+            } else if *name == "gzip" || *name == "deflate" {
                 "td-inflate"
             } else {
                 "engine"

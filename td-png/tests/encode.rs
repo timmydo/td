@@ -116,7 +116,7 @@ fn flat_screens_compress_and_noise_spills_into_several_idats() {
 }
 
 /// One small stream byte for byte, as `png_ref.py` and Python's zlib read
-/// it when it was pinned: a change to the encoder or td-util's DEFLATE
+/// it when it was pinned: a change to the encoder or td-inflate's DEFLATE
 /// encoder changes every screenshot's bytes, and this says so.
 #[test]
 fn a_pinned_stream_is_reproduced_exactly() {

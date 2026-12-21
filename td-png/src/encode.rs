@@ -1,6 +1,6 @@
 //! PNG encoder: eight-bit RGB, not interlaced, each row under the filter
 //! whose bytes sum smallest as signed values (libpng's heuristic), the
-//! filtered rows in one zlib stream of td-util's DEFLATE encoder. The
+//! filtered rows in one zlib stream of td-inflate's DEFLATE encoder. The
 //! output depends only on the pixels. Nothing here reads a file, the
 //! environment or a clock.
 //!
@@ -16,7 +16,7 @@ use td_std::vec::Vec;
 const IDAT_BYTES: usize = 1 << 20;
 /// The largest axis PNG can name (2^31 - 1).
 const PNG_AXIS: usize = (1 << 31) - 1;
-/// td-util's levels trade chain length; screenshots and other flat
+/// The encoder's levels trade chain length; screenshots and other flat
 /// pictures match within the shortest chains.
 const LEVEL: u8 = 1;
 

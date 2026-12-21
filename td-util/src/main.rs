@@ -39,9 +39,9 @@
 mod cat;
 mod cmp;
 mod cpio;
-// The engine's CRC, inflater and the rest of ENGINE below, the ones source
-// preparation trusts, rather than a second copy. The confinement tests below
-// pin each attribute and scan each file.
+// The engine's CRC, td-inflate's inflater and encoder and the rest of ENGINE
+// below, the ones source preparation trusts, rather than a second copy. The
+// confinement tests below pin each attribute and scan each file.
 #[path = "../../td-alloc/src/lib.rs"]
 #[allow(dead_code)]
 mod allocation;
@@ -58,6 +58,8 @@ mod allocation;
     )
 )]
 mod crc32;
+// td-inflate's DEFLATE encoder, for `gzip`.
+#[path = "../../td-inflate/src/deflate.rs"]
 mod deflate;
 mod diff;
 mod dmesg;
@@ -464,6 +466,10 @@ mod confinement {
             concat!("#[", "path=\"../../engine/src/crc32.rs\"]"),
         ),
         (
+            "deflate.rs",
+            concat!("#[", "path=\"../../td-inflate/src/deflate.rs\"]"),
+        ),
+        (
             "gzip.rs",
             concat!("#[", "path=\"../../td-inflate/src/gzip.rs\"]"),
         ),
@@ -510,7 +516,7 @@ mod confinement {
             assert_eq!(main.matches(attr).count(), 1, "{file}'s #[path] attribute");
             let (tree, source_file) = match *file {
                 "allocation.rs" => ("td-alloc", "lib.rs"),
-                "gzip.rs" => ("td-inflate", *file),
+                "gzip.rs" | "deflate.rs" => ("td-inflate", *file),
                 name if name.starts_with("model_") => ("td-util-model", *file),
                 _ => ("engine", *file),
             };
@@ -547,8 +553,8 @@ mod confinement {
         }
         assert_eq!(
             declared.len(),
-            28,
-            "expected twenty-eight modules in src/ beside the crate root"
+            27,
+            "expected twenty-seven modules in src/ beside the crate root"
         );
         // ...and nothing scanned is orphaned: a file present but declared by no
         // `mod` line is either dead or reached a way this scan does not model.
@@ -580,7 +586,6 @@ mod confinement {
                 "cat.rs",
                 "cmp.rs",
                 "cpio.rs",
-                "deflate.rs",
                 "diff.rs",
                 "dmesg.rs",
                 "fileattr.rs",

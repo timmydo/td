@@ -47,7 +47,7 @@ mod sfnt;
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-font/src/style.rs")]
 mod style;
 
-// td-png's encoder for Print's picture, over td-util's DEFLATE encoder and
+// td-png's encoder for Print's picture, over td-inflate's DEFLATE encoder and
 // the engine's CRC, which it reaches as `crate::deflate` and `crate::crc32`
 // (td-png/DESIGN.md, "The encoder"). The decoder is not mounted.
 #[allow(dead_code, reason = "the engine CRC's other entry points")]
@@ -62,8 +62,11 @@ mod style;
 )]
 #[cfg_attr(not(feature = "target-recipe"), path = "../../engine/src/crc32.rs")]
 mod crc32;
-#[allow(dead_code, reason = "td-util's gzip framing is unused here")]
-#[cfg_attr(not(feature = "target-recipe"), path = "../../td-util/src/deflate.rs")]
+#[allow(dead_code, reason = "the encoder's gzip framing is unused here")]
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../td-inflate/src/deflate.rs"
+)]
 mod deflate;
 #[cfg_attr(not(feature = "target-recipe"), path = "../../td-png/src/encode.rs")]
 mod png_encode;
@@ -1520,7 +1523,10 @@ mod confinement {
         ("math.rs", include_str!("../../td-coverage/src/std_math.rs")),
         ("crc32.rs", include_str!("../../engine/src/crc32.rs")),
         ("sha256.rs", SHARED_SHA256),
-        ("deflate.rs", include_str!("../../td-util/src/deflate.rs")),
+        (
+            "deflate.rs",
+            include_str!("../../td-inflate/src/deflate.rs"),
+        ),
         ("desktop.rs", include_str!("desktop.rs")),
         ("desktop_viewport.rs", include_str!("desktop_viewport.rs")),
         (

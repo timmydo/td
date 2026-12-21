@@ -15,7 +15,7 @@
 //! (DESIGN.md).
 //!
 //! The inflater is td-inflate's and the CRC is the engine's, mounted rather
-//! than copied. `encode_rgb8` writes eight-bit RGB over td-util's DEFLATE
+//! than copied. `encode_rgb8` writes eight-bit RGB over td-inflate's DEFLATE
 //! encoder, mounted the same way (`encode.rs`). The crate is `no_std` over
 //! td-std, which this build holds the three mounted files to: the
 //! inflater and the encoder name their heap types through `td_std`, and
@@ -47,8 +47,8 @@ mod crc32;
     )
 )]
 mod gzip;
-// td-util's DEFLATE encoder, for `encode.rs`; its gzip framing is unused.
-#[path = "../../td-util/src/deflate.rs"]
+// td-inflate's DEFLATE encoder, for `encode.rs`; its gzip framing is unused.
+#[path = "../../td-inflate/src/deflate.rs"]
 #[allow(dead_code)]
 mod deflate;
 mod encode;

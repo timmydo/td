@@ -11,7 +11,7 @@ use crate::types::Recipe;
 /// confinement, td-primitives and
 /// td-encoding for inline source hashes), td-compositor for
 /// the font and wire sources td-widgets mounts, engine for td-png's
-/// checksums, td-inflate for its decoder and td-util for its DEFLATE
+/// checksums, td-inflate for its decoder and DEFLATE
 /// encoder, td-woff for a page's own fonts' containers, td-civil for
 /// cookies' expiry dates, td-kv for its profile, td-adblock for the
 /// filter lists it blocks requests by, td-fs for bounded socket connects
@@ -68,7 +68,6 @@ pub fn recipe() -> Recipe {
             "td-url",
             "td-web-content",
             "td-webp",
-            "td-util",
             "td-compositor",
             "engine",
             "td-inflate",
@@ -141,7 +140,6 @@ mod tests {
                 "td-url".into(),
                 "td-web-content".into(),
                 "td-webp".into(),
-                "td-util".into(),
                 "td-compositor".into(),
                 "engine".into(),
                 "td-inflate".into(),
